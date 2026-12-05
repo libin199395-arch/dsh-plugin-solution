@@ -34,11 +34,10 @@
         # 场景包根：扫每个子目录里的 scenario.json（换场景 = 换一个目录，不改代码）
         # 留空 = 自动取 <dataRoot>/scenarios；要额外挂别处的场景包再显式写。
         scenarioRoots: []
-        # 对话目录根：新对话建在 <dialogsRoot>/<日期>_<名称>，产物按对话归类
-        # （v0.26.0 起只给不选工作区的老调用方兜底；界面默认走下面的 projectRoot）
-        dialogsRoot: '~/DSH/日常/对话'
-        # v0.26.0：新建项目 = <projectRoot>/<项目名>，并把该目录注册成工作区（项目 ↔ 工作区一对一）
-        projectRoot: '~/DSH/项目'
+        # 对话目录根：留空 = 不额外扫描历史对话目录，仅在显式配置时启用
+        dialogsRoot: ''
+        # 项目目录根：留空 = 自动落到 <dataRoot>/projects（默认即 ~/DSH/方案工作台/projects），仍支持用户显式覆盖
+        projectRoot: ''
         # LLM 初审：只给意见不拦；审稿与生成并行，不吃写池的额度
         reviewEnabled: true
         reviewerPreset: ''
