@@ -1,0 +1,44 @@
+# @local/dsh-plugin-solution 装配清单。
+# 列入 profile 的 bundles 后由 boot 层按此清单装配；plugin_manager 安装时读取它。
+- insert:
+    - id: dsh-plugin-solution
+      name: '@local/dsh-plugin-solution'
+      config:
+        stateDir: ''
+        slots:
+          # 写池（生成）：4 → 8（2026-11-16 老板定；账号并发 2500，不是瓶颈）
+          write: 8
+          review: 2
+          # 宿主名额：必须等于「设置 → 插件 → Subagent → 子智能体并行数量上限」
+          # 写作 + 审稿共用一个池；8 + 2 = 10，留余量给审稿尾巴 → 16
+          host: 16
+        leaseMs: 600000
+        # 单节超时（2026-11-23）：默认 600s 对 q10 这类大表不够——实测 q10 跑满 600s 时子代理仍在写，
+        # 产物还没落盘就被判「产物不存在 + TIMEOUT」→ blocked。抬到 30 分钟；
+        # 租约自动跟到 timeout+60s（driver.claimUnit），不会半路被回收。
+        maxUnitMs: 1800000
+        # 子代理装配：这两个必须给，否则子代理只有 2 个工具 / 首次请求报 model 未定义
+        agentPreset: standard
+        llmProvider: deepseek-account
+        model: deepseek-flash
+        # 节卡目录（旧配置；场景自带 units.cardDir 时以场景为准；空 = 不附卡）
+        cardDir: ''
+        # 锚点会话的 cwd：空 = 统一放 <stateDir>/anchors（2026-11-23 起）
+        # 锚点会话是每轮派工的父会话，本身不是"对话"：目录与用户工作区隔离（标题「项目名（方案工作台）」），
+        # 以前填用户工作区根目录会让它散落在各个工作区的会话列表里（表现为一堆「未命名」）。
+        sessionCwd: ''
+        # 路径写法（2026-12-03 起统一收口）：绝对路径照旧；`~/` 展开成主目录；相对路径按仓库根解析。
+        # 数据根（v0.61.0 统一 dataRoot 布局）：场景包 / 节点库 / 派工外壳 / 格式库 / 封面库均按纯逻辑引用存于此目录，与代码仓库彻底分离（零 officecli、零 Python）。
+        # 布局：<dataRoot>/scenarios、<dataRoot>/nodes、<dataRoot>/library、<dataRoot>/shared、<dataRoot>/formats、<dataRoot>/covers。空 = ~/DSH/方案工作台。
+        dataRoot: '~/DSH/方案工作台'
+        # 场景包根：扫每个子目录里的 scenario.json（换场景 = 换一个目录，不改代码）
+        # 留空 = 自动取 <dataRoot>/scenarios；要额外挂别处的场景包再显式写。
+        scenarioRoots: []
+        # 对话目录根：新对话建在 <dialogsRoot>/<日期>_<名称>，产物按对话归类
+        # （v0.26.0 起只给不选工作区的老调用方兜底；界面默认走下面的 projectRoot）
+        dialogsRoot: '~/DSH/日常/对话'
+        # v0.26.0：新建项目 = <projectRoot>/<项目名>，并把该目录注册成工作区（项目 ↔ 工作区一对一）
+        projectRoot: '~/DSH/项目'
+        # LLM 初审：只给意见不拦；审稿与生成并行，不吃写池的额度
+        reviewEnabled: true
+        reviewerPreset: ''
