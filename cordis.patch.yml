@@ -41,3 +41,7 @@
         # LLM 初审：只给意见不拦；审稿与生成并行，不吃写池的额度
         reviewEnabled: true
         reviewerPreset: ''
+
+# 显式声明启用，避免 DSHM 宿主机将仅含 insert 的插件误判为延迟挂载并隐藏侧边栏入口
+- id: dsh-plugin-solution
+  disabled: false
