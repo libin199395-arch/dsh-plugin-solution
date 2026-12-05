@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-plugin-solution",
-  "version": "0.62.2",
+  "version": "0.62.3",
   "description": "方案工作台：场景包驱动的过程可视化与可控驱动（侧栏面板 + 驱动 + 判定）",
   "type": "module",
   "main": "./lib/index.js",
