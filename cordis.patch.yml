@@ -1,0 +1,45 @@
+# @local/dsh-plugin-solution 插件装配与默认配置清单
+# 由 DSH 插件管理器在安装与加载时读取；所有配置项均可在 DSH 插件设置中按需调整。
+- insert:
+    - id: dsh-plugin-solution
+      name: '@local/dsh-plugin-solution'
+      config:
+        # 插件内部状态注册表目录（任务板、事件流与锚点会话）；留空默认落至 <DSH_HOME>/dsh-plugin-solution
+        stateDir: ''
+        # 子智能体并发槽位配置
+        slots:
+          # 并行写作槽位上限
+          write: 8
+          # 并行审稿槽位上限
+          review: 2
+          # 宿主并行名额上限（应与 DSH「设置 → 插件 → Subagent → 子智能体并行数量上限」保持一致）
+          host: 16
+        # 单任务租约时长（毫秒，默认 10 分钟）
+        leaseMs: 600000
+        # 单节写作任务超时上限（毫秒，默认 30 分钟，适用于大型复杂章节或长表格生成）
+        maxUnitMs: 1800000
+        # 子智能体预设与模型配置（用于派工写作与审稿）
+        agentPreset: standard
+        llmProvider: deepseek-account
+        model: deepseek-flash
+        # 全局节卡参考目录（场景自带节卡配置时以场景为准；留空表示不附带）
+        cardDir: ''
+        # 锚点会话工作目录；留空默认隔离存放在 <stateDir>/anchors
+        sessionCwd: ''
+        # 业务数据根目录（支持绝对路径、`~/` 主目录展开及相对路径；留空默认 ~/DSH/方案工作台）
+        # 与插件安装目录隔离，用于存放场景包、节点库、样式库、封面库、配套材料与项目数据，更新插件不会覆盖用户数据
+        dataRoot: '~/DSH/方案工作台'
+        # 额外场景包扫描根目录列表；留空默认自动扫描 <dataRoot>/scenarios
+        scenarioRoots: []
+        # 历史对话扫描根目录；留空表示仅在显式配置时启用
+        dialogsRoot: ''
+        # 新建项目存放根目录；留空默认落至 <dataRoot>/projects
+        projectRoot: ''
+        # 是否启用 AI 初审（仅输出审阅建议，不阻断主写作流程，独立占用审稿槽位）
+        reviewEnabled: true
+        # 审稿子智能体预设；留空默认沿用 agentPreset
+        reviewerPreset: ''
+
+# 显式声明启用，确保 DSH/DSHM 启动时立即加载并在侧边栏展示插件入口
+- id: dsh-plugin-solution
+  disabled: false

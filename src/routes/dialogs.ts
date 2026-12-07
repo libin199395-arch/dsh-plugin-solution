@@ -1,0 +1,1017 @@
+/**
+ * 项目与工作区组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
+ *
+ * 包含：/workspaces、/dialogs、/workspace/link、/build、/dialog/create、/dialog/meta、
+ * /project/import-preview、/project/import-create、/dialog/delete、/preset/refresh、/projects。
+ */
+import { randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
+import { appendEvent, boardFile, load, save, withLock } from '../store.js'
+import { isRunning } from '../driver.js'
+import { parseScenario, resolveBoardScenario, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
+import { applyUpgrade, diffUpgrade, UpgradeInputError, type UpgradeApplyInput, type UpgradeContext } from '../upgrade.js'
+import type { Framework } from '../framework.js'
+import { buildBoard, dialogDir } from '../create.js'
+import { parseDocx, parseMarkdownFile, type ParsedImport } from '../docimport.js'
+import { buildImportedBoard, matchSectionsToLibrary, suggestImportTree, suggestProjectName, type ImportCreateItem } from '../projectimport.js'
+import { readInstructionText } from '../instruction.js'
+import { buildInfo as readBuildInfo } from '../buildinfo.js'
+import { WorkspaceUnavailableError, type WorkspaceBridge } from '../workspaces.js'
+import { lockSha1, parseLock, type LibraryManifest, type Lock } from '../lock.js'
+import type { BuildInfo, WorkspaceSummary } from '../api.js'
+import {
+  assetRootOf, attachBindings, buildScenarioUpgradeAssets, dirKey, errText, isUncPath, locateManifest, normDir,
+  readBody, readLibraryManifest, resolvePluginRootFrom, resolveScenarioByName, safeDialogName, sameOrigin, scenarioSlug,
+  sendErr, sendJson, targetOf, upgradeFrameworkOf,
+  type RouteDeps, type RouteHandler, type ScenarioUpgradeAssets,
+} from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
+
+export interface DialogsCtx {
+  deps: RouteDeps
+}
+
+function projectsPath(stateDir: string): string { return join(stateDir, 'projects.json') }
+
+/** 读项目登记：**按目录判重**（两种斜杠写法合成一条，留 `at` 新的那条） */
+export function readProjects(stateDir: string): Array<{ path: string; name: string; at: string }> {
+  try {
+    const f = projectsPath(stateDir)
+    if (!existsSync(f)) return []
+    const o = JSON.parse(readFileSync(f, 'utf8')) as Record<string, { name?: string; at?: string }>
+    const byKey = new Map<string, { path: string; name: string; at: string }>()
+    for (const [rawPath, v] of Object.entries(o)) {
+      const path = normDir(rawPath)
+      const entry = { path, name: v.name ?? '', at: v.at ?? '' }
+      const key = dirKey(path)
+      const prev = byKey.get(key)
+      if (prev == null || prev.at < entry.at) byKey.set(key, entry)
+    }
+    return [...byKey.values()].sort((a, b) => (a.at < b.at ? 1 : -1))
+  } catch { return [] }
+}
+
+/**
+ * T-14（2026-11-17）：`/state` 是 2.5–5 秒一次的轮询，以前每次都 read-modify-write `projects.json` ——
+ * 一个面板一天就是几万次写盘，多页签还会互相覆盖（读-改-写没有锁）。
+ *
+ * 现在的口径：
+ *  - 进程内记一份「上次写进去的登记」，**值没变就不写**（`at` 只做粗粒度刷新，见 RECENT_TOUCH_MS）；
+ *  - 真写的时候串行化（`withLock(stateDir)`），同一 stateDir 的读-改-写排队，不再丢条目；
+ *  - 失败只影响"最近项目"列表，绝不影响 /state 本身（保持原来"记忆失败不影响读取"）。
+ */
+const remembered = new Map<string, Map<string, { name: string; writtenAt: number }>>()
+
+/** `at` 的刷新粒度：10 分钟。再密就是拿写盘换"最近项目"排序，不值 */
+const RECENT_TOUCH_MS = 10 * 60 * 1000
+
+export function rememberProject(stateDir: string, projectRaw: string, name: string): void {
+  const project = normDir(projectRaw)
+  const key = dirKey(project)
+  const now = Date.now()
+  let byDir = remembered.get(stateDir)
+  if (byDir == null) {
+    byDir = new Map()
+    remembered.set(stateDir, byDir)
+  }
+  const prev = byDir.get(key)
+  // 名字没变、且刚写过（< 10 分钟）→ 这次轮询什么都不做
+  if (prev != null && prev.name === name && now - prev.writtenAt <= RECENT_TOUCH_MS) return
+  byDir.set(key, { name, writtenAt: now })
+  void withLock(stateDir, () => {
+    mkdirSync(stateDir, { recursive: true })
+    const f = projectsPath(stateDir)
+    const o = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown> : {}
+    /**
+     * 写的时候顺手合并重复键（同一目录的两种斜杠写法）：否则老账会一直留着双份。
+     * 只动「与本项目同一目录」的键，别的项目原样。
+     */
+    const clean: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(o)) {
+      if (dirKey(k) !== key) clean[k] = v
+    }
+    clean[project] = { name, at: new Date().toISOString() }
+    writeFileSyncRetry(f, JSON.stringify(clean, null, 2), 'utf8')
+  }).catch(() => {
+    // 写失败：把缓存清掉，下一次轮询还有机会重试（否则会哑火 10 分钟）
+    byDir.delete(key)
+  })
+}
+
+/** 从工作台登记里摘掉一个项目（v0.26.3 删除项目板时用；目录本身不动） */
+export async function forgetProject(stateDir: string, projectRaw: string): Promise<void> {
+  const project = normDir(projectRaw)
+  const key = dirKey(project)
+  const byDir = remembered.get(stateDir)
+  if (byDir != null) for (const k of [...byDir.keys()]) if (k === key) byDir.delete(k)
+  await withLock(stateDir, () => {
+    try {
+      const f = projectsPath(stateDir)
+      if (!existsSync(f)) return
+      const o = JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown>
+      // 同一目录的两种写法一起摘（否则删完项目，列表里还会剩一条幽灵）
+      const drop = Object.keys(o).filter((k) => dirKey(k) === key)
+      if (drop.length === 0) return
+      for (const k of drop) delete o[k]
+      writeFileAtomic(f, JSON.stringify(o, null, 2), 'utf8')
+    } catch { /* 摘不掉就下次再摘，删板子本身不依赖它 */ }
+  })
+}
+
+/** 项目 ↔ 工作区的绑定文件：`.plan-board/workspace.json` */
+export function workspaceLinkFile(project: string): string {
+  return join(project, '.plan-board', 'workspace.json')
+}
+
+/**
+ * 读项目的绑定工作区；没有绑定 / 文件坏了返回 null（老项目照常显示，不报错）。
+ *
+ * 绑定文件里的 `title` 只是**登记那一刻**的快照，老板在 DSH 里改了工作区名后它会过期，
+ * 所以能给 registry 就用 id 查实时名字（2026-11-17：老板改名后列表还显示旧名）。
+ */
+export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): WorkspaceSummary | null {
+  try {
+    const f = workspaceLinkFile(project)
+    if (!existsSync(f)) return null
+    const o = JSON.parse(readFileSync(f, 'utf8')) as { workspaceId?: unknown; path?: unknown; title?: unknown }
+    const path = typeof o.path === 'string' ? o.path : ''
+    if (path === '') return null
+    const stored: WorkspaceSummary = {
+      id: typeof o.workspaceId === 'string' ? o.workspaceId : '',
+      path,
+      title: typeof o.title === 'string' ? o.title : '',
+    }
+    if (workspaces != null && stored.id !== '') {
+      try {
+        const live = workspaces.get(stored.id)
+        if (live != null) return live
+      } catch { /* 工作区服务不可用 → 退回快照 */ }
+    }
+    if (!isAbsolute(stored.path) || !existsSync(stored.path) || !statSync(stored.path).isDirectory()) {
+      return null
+    }
+    return stored
+  } catch { return null }
+}
+
+/** 一个项目目录的列表摘要：读板子（场景 / 节点数 / 更新时间）并带上绑定的工作区；读不到返回 null */
+export interface DialogEntry {
+  name: string
+  dir: string
+  scenario: string
+  /** 板子里记的逻辑场景 ID（v0.61.0） */
+  scenarioId: string
+  /** 板子里记的场景目录（旧字段兼容） */
+  scenarioDir: string
+  /** 传入 scenarioRoots 时，项目记录了场景但当前场景库中已找不到有效场景包 */
+  scenarioMissing?: boolean
+  nodes: number
+  tasks: number
+  done: number
+  updatedAt: string
+  workspace: WorkspaceSummary | null
+}
+
+export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: WorkspaceBridge): DialogEntry | null {
+  const f = boardFile(dir)
+  if (!existsSync(f)) return null
+  try {
+    const b = JSON.parse(readFileSync(f, 'utf8')) as { plan?: { name?: string }; nodes?: unknown[]; scenario?: { id?: string; name?: string; dir?: string } }
+    const rawNodes = Array.isArray(b.nodes) ? (b.nodes as Array<Pick<Unit, 'id' | 'parent' | 'deliverable'> & { type?: string; status?: string }>) : []
+    const mainNodes = rawNodes.filter((n) => !isDeliverableNode(rawNodes, n))
+    const taskNodes = mainNodes.filter((x) => x.type === 'task' && x.status !== 'canceled')
+    return {
+      name: b.plan?.name ?? fallbackName,
+      dir,
+      scenario: b.scenario?.name ?? '',
+      scenarioId: b.scenario?.id ?? '',
+      scenarioDir: b.scenario?.dir ?? '',
+      nodes: mainNodes.length,
+      tasks: taskNodes.length,
+      done: taskNodes.filter((x) => x.status === 'done').length,
+      updatedAt: statSync(f).mtime.toISOString(),
+      workspace: workspaceLinkOf(dir, workspaces),
+    }
+  } catch { return null /* 坏板不进列表 */ }
+}
+
+/**
+ * 项目列表（v0.61.0）：自动扫描 `projectRoot` 下一级含 `.plan-board/plan.board.json` 的目录，
+ * 兼扫可选 `dialogsRoot`，并与 `<stateDir>/projects.json` 按 `dirKey()` 去重合并，按更新时间倒序。
+ * 传入非空 `scenarioRoots` 时，按逻辑 `scenarioId` 或 `scenarioDir` 实时解析最新场景名，
+ * 避免场景改名后项目列表仍显示板内旧快照名。
+ */
+export function listDialogs(
+  dialogsRoot: string,
+  stateDir: string,
+  workspaces?: WorkspaceBridge,
+  projectRoot = '',
+  scenarioRoots?: string[],
+): DialogEntry[] {
+  const out = new Map<string, DialogEntry>()
+  const scanDir = (root: string): void => {
+    if (root.trim() === '') return
+    let names: string[] = []
+    try {
+      names = readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+    } catch { names = [] }
+    for (const n of names) {
+      const dir = normDir(join(root, n))
+      const key = dirKey(dir)
+      if (out.has(key)) continue
+      const entry = dialogEntryOf(dir, n, workspaces)
+      if (entry != null) out.set(key, entry)
+    }
+  }
+  scanDir(projectRoot)
+  scanDir(dialogsRoot)
+  for (const p of readProjects(stateDir)) {
+    const key = dirKey(p.path)
+    if (out.has(key)) continue
+    const entry = dialogEntryOf(p.path, p.name, workspaces)
+    if (entry != null) out.set(key, entry)
+  }
+  const list = [...out.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+  if (scenarioRoots == null || scenarioRoots.length === 0) return list
+  const liveById = new Map<string, string>()
+  const liveByDir = new Map<string, string>()
+  const liveByName = new Map<string, string>()
+  const liveByAlias = new Map<string, string>()
+  for (const s of scanScenarioRoots(scenarioRoots).scenarios) {
+    const sid = scenarioIdOf(s.dir)
+    if (sid !== '' && !liveById.has(sid)) liveById.set(sid, s.name)
+    const dkey = dirKey(s.dir)
+    if (dkey !== '' && !liveByDir.has(dkey)) liveByDir.set(dkey, s.name)
+    if (s.name !== '' && !liveByName.has(s.name)) liveByName.set(s.name, s.name)
+    if (Array.isArray(s.aliases)) {
+      for (const al of s.aliases) {
+        if (al !== '' && !liveByAlias.has(al)) liveByAlias.set(al, s.name)
+      }
+    }
+  }
+  return list.map((entry) => {
+    const hasScenario = entry.scenario !== '' || entry.scenarioId !== '' || entry.scenarioDir !== ''
+    if (!hasScenario) return { ...entry, scenarioMissing: false }
+    const sid = entry.scenarioId.trim()
+    const sdir = entry.scenarioDir.trim()
+    const legacySlug = sdir !== '' ? (sdir.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop()?.trim() ?? '') : ''
+    const liveName = (sid !== '' ? liveById.get(sid) : undefined)
+      ?? (sdir !== '' ? liveByDir.get(dirKey(sdir)) : undefined)
+      ?? (entry.scenario !== '' ? liveByName.get(entry.scenario) : undefined)
+      ?? (entry.scenario !== '' ? liveByAlias.get(entry.scenario) : undefined)
+      ?? (legacySlug !== '' ? liveById.get(legacySlug) : undefined)
+    if (liveName === undefined) {
+      return { ...entry, scenarioMissing: true }
+    }
+    return liveName !== entry.scenario
+      ? { ...entry, scenario: liveName, scenarioMissing: false }
+      : { ...entry, scenarioMissing: false }
+  })
+}
+
+/**
+ * 组装「按 lock 升级」的上下文：框架目标已解析好，这里补库、清单、内容指纹、项目覆盖。
+ *
+ * 内容指纹用**磁盘 md**（与 B2 的 `changed` 同判据），不用清单里可能过期的 sha1；
+ * 清单仍照读，用来比对版本/JSON 指纹并写回 lock（v0.23.0 的口径）。
+ */
+export function upgradeContextOf(
+  project: string,
+  board: Board,
+  scenario: Scenario,
+  framework: Framework,
+  lock: Lock | null,
+  preloaded?: ScenarioUpgradeAssets | null,
+): { ctx: UpgradeContext | null; error: string; manifestFile: string } {
+  let assets = preloaded ?? null
+  if (assets == null) {
+    const built = buildScenarioUpgradeAssets(scenario, framework)
+    if (built.assets == null) return { ctx: null, error: built.error, manifestFile: '' }
+    assets = built.assets
+  }
+  const lockManifest = (lock?.library.manifest ?? '').trim()
+  let manifest: LibraryManifest | null = assets.defaultManifest
+  let manifestFile = assets.defaultManifestFile
+  if (lockManifest !== '') {
+    const found = locateManifest(lockManifest, scenario.dir, project)
+    if (found == null) {
+      manifest = null
+      manifestFile = ''
+    } else if (dirKey(found.file) !== dirKey(assets.defaultManifestFile)) {
+      manifestFile = found.file
+      manifest = readLibraryManifest(found.file).manifest
+      if (manifest != null) attachBindings(manifest, scenario)
+    }
+  }
+  const overrides: Record<string, boolean> = {}
+  for (const node of board.nodes) {
+    if (node.type !== 'task') continue
+    try {
+      const text = readInstructionText(project, node.id)
+      overrides[node.id] = text != null && text.trim() !== ''
+    } catch {
+      overrides[node.id] = false
+    }
+  }
+  return {
+    ctx: {
+      board,
+      lock,
+      framework,
+      library: assets.lib,
+      manifest,
+      mdSha1ByKey: assets.mdSha1ByKey,
+      jsonSha1ByKey: assets.jsonSha1ByKey,
+      overrides,
+    },
+    error: '',
+    manifestFile,
+  }
+}
+
+/**
+ * 把 HTTP 里的 `apply` 体解析成 `UpgradeApplyInput`（形状不对抛 UpgradeInputError → 400）。
+ * 三组都可省：只给 `structure:true` 就是"只采纳结构改动"；`keys` 只收字符串；`slots` 只收布尔值。
+ */
+function parseUpgradeApply(raw: unknown): UpgradeApplyInput {
+  if (raw == null) return {}
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new UpgradeInputError('apply 必须是对象：{ structure?: true, keys?: string[], slots?: {id: boolean} }')
+  const o = raw as Record<string, unknown>
+  const unknownKeys = Object.keys(o).filter((k) => k !== 'structure' && k !== 'keys' && k !== 'slots')
+  if (unknownKeys.length > 0) throw new UpgradeInputError('apply 里有未知字段 ' + unknownKeys.join('、') + '（只认 structure / keys / slots）')
+  const out: UpgradeApplyInput = {}
+  if (o.structure !== undefined && o.structure !== false) {
+    if (o.structure !== true) throw new UpgradeInputError('apply.structure 只能是 true（不传就是不改结构）')
+    out.structure = true
+  }
+  if (o.keys !== undefined) {
+    if (!Array.isArray(o.keys)) throw new UpgradeInputError('apply.keys 必须是字符串数组（要升级的库 key）')
+    const keys: string[] = []
+    for (const k of o.keys) {
+      if (typeof k !== 'string' || k.trim() === '') throw new UpgradeInputError('apply.keys 里只能放非空字符串')
+      if (!keys.includes(k)) keys.push(k)
+    }
+    if (keys.length > 0) out.keys = keys
+  }
+  if (o.slots !== undefined) {
+    if (o.slots == null || typeof o.slots !== 'object' || Array.isArray(o.slots)) {
+      throw new UpgradeInputError('apply.slots 必须是对象：{ slotId: true|false }')
+    }
+    const slots: Record<string, boolean> = {}
+    for (const [id, v] of Object.entries(o.slots as Record<string, unknown>)) {
+      if (typeof v !== 'boolean') throw new UpgradeInputError('apply.slots「' + id + '」必须是布尔值')
+      slots[id] = v
+    }
+    if (Object.keys(slots).length > 0) out.slots = slots
+  }
+  return out
+}
+
+/**
+ * 构建标记（v0.16.0）：版本号 + 服务端/前端产物的构建时间。
+ *
+ * 为什么由服务端算：`tsdown.config.ts` 不在这次允许改的文件里，没法往 client bundle 里
+ * 注入常量；但 lib/client.js 的 mtime 就是前端构建时间，lib/index.js 是后端构建时间，
+ * 面板拿它显示 `v0.2.0 · 18:03` 就能区分"没构建"还是"浏览器缓存"。
+ *
+ * 版本号来源改为 `buildinfo.ts`（2026-11-17 T-08）：优先 git describe，其次 package.json ——
+ * 原来只读 package.json 的 `0.2.1`，和 tag（v0.26.1）对不上，构建标记没有意义。
+ */
+function buildInfo(): BuildInfo {
+  return readBuildInfo()
+}
+
+export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
+  const { deps } = ctx
+  return [
+    /**
+     * GET /workspaces（v0.26.0）：新建项目时可关联的工作区 + 新建工作区的父目录。
+     * 宿主没装配工作区服务时回 503 —— 前端据此如实提示，而不是假装能关联。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/workspaces',
+      run: async (req, res, u) => {
+        try {
+          return sendJson(res, 200, { ok: true, workspaces: deps.workspaces.list(), projectRoot: deps.projectRoot })
+        } catch (e) {
+          return sendErr(res, e instanceof WorkspaceUnavailableError ? 503 : 500, '读工作区列表失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/dialogs',
+      run: async (req, res, u) => {
+        return sendJson(res, 200, { ok: true, dialogs: listDialogs(deps.dialogsRoot, deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots) })
+      },
+    },
+    /**
+     * POST /workspace/link（2026-11-24，老板：项目跟工作区对不上，能不能手动挂）。
+     *
+     * 给**已有项目**补绑 / 改绑工作区（`.plan-board/workspace.json`）：
+     *  - `{ dialog, workspaceId }`：挂到现成工作区；
+     *  - `{ dialog, create: true }`：用这个项目目录现有建/取一个工作区（宿主 create 幂等）。
+     * 项目与工作区一对一，所以只写绑定文件，不动板子内容。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/workspace/link',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawDialog = String(body.dialog ?? '').trim()
+        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        const project = normDir(rawDialog)
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+        let ws: WorkspaceSummary | null = null
+        try {
+          if (body.create === true) {
+            ws = await deps.workspaces.create(project)
+          } else {
+            const id = String(body.workspaceId ?? '').trim()
+            if (id === '') return sendErr(res, 400, '需要 workspaceId（或 create:true 用项目目录建一个）')
+            ws = deps.workspaces.get(id) ?? null
+            if (ws == null) return sendErr(res, 404, '找不到工作区：' + id + '（侧栏里删掉了？）')
+          }
+        } catch (e) {
+          return sendErr(res, e instanceof WorkspaceUnavailableError ? 503 : 500, '工作区服务不可用：' + errText(e))
+        }
+        try {
+          mkdirSync(join(project, '.plan-board'), { recursive: true })
+          writeFileSyncRetry(workspaceLinkFile(project), JSON.stringify({
+            workspaceId: ws.id, path: ws.path, title: ws.title, linkedAt: new Date().toISOString(),
+          }, null, 2), 'utf8')
+          appendEvent(project, { kind: 'board_edit', mode: 'workspace_link', workspaceId: ws.id, path: ws.path })
+        } catch (e) {
+          return sendErr(res, 500, '写工作区绑定失败：' + errText(e))
+        }
+        return sendJson(res, 200, { ok: true, workspace: ws })
+      },
+    },
+    // v0.17.1：构建标记给入口屏用（入口屏没有 project，拿不到 /state）。
+    // 只回版本与两个文件的 mtime，不碰任何对话目录，鉴权走上面的 loopback 判定。
+    {
+      match: (method, sub) => method === 'GET' && sub === '/build',
+      run: async (req, res, u) => {
+        return sendJson(res, 200, { ok: true, build: buildInfo() })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/dialog/create',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        let name = safeDialogName(String(body.name ?? ''))
+        const scenarioName = String(body.scenario ?? '')
+        const scenario = resolveScenarioByName(deps, scenarioName)
+        if (scenario == null) {
+          return sendErr(res, 400, '找不到场景：' + (scenarioName === '' ? '（未指定）' : scenarioName) + '；检查 scenarioRoots')
+        }
+        // v0.25.0：板型（preset）概念下线 —— 建板只走“场景框架 + 节点库”，body.preset 忽略
+        // v0.26.0：项目与工作区一对一 —— 先定目录/工作区，再建板
+        const mode = body.workspaceMode === 'existing' ? 'existing' : (body.workspaceMode === 'new' ? 'new' : '')
+        let dir = ''
+        let workspace: WorkspaceSummary | null = null
+        if (mode === 'existing') {
+          const id = String(body.workspaceId ?? '').trim()
+          if (id === '') return sendErr(res, 400, '关联已有工作区需要 workspaceId')
+          try {
+            workspace = deps.workspaces.get(id) ?? null
+          } catch (e) {
+            return sendErr(res, e instanceof WorkspaceUnavailableError ? 503 : 500, '读工作区失败：' + errText(e))
+          }
+          if (workspace == null) return sendErr(res, 404, '找不到工作区：' + id + '（侧栏里删掉了？）')
+          // 关联模式：名字留空 = 用工作区标题（标题不可用再用目录名）。
+          // 工作区本身就是这个项目，没必要让老板把名字再手打一遍。
+          if (name === '') name = safeDialogName(workspace.title)
+          if (name === '') name = safeDialogName(baseName(workspace.path))
+          if (name === '') return sendErr(res, 400, '这个工作区没有可用名字，请手动填一个项目名')
+          dir = workspace.path
+        } else if (mode === 'new') {
+          if (name === '') return sendErr(res, 400, '需要项目名（新建工作区时目录名取项目名）')
+          const slug = scenarioSlug(name)
+          if (slug === '') return sendErr(res, 400, '项目名不能全是非法字符')
+          const base = (deps.projectRoot ?? '') !== '' ? resolvePath(deps.projectRoot) : join(assetRootOf(deps), 'projects')
+          dir = join(base, slug)
+          try {
+            mkdirSync(dir, { recursive: true })
+          } catch (e) {
+            return sendErr(res, 500, '建项目目录失败：' + dir + ' — ' + errText(e))
+          }
+          /**
+           * 2026-11-24（老板：放弃每项目一个工作区）：新建项目只建目录 + 建板，
+           * **不再**调 `workspaces.create` 注册工作区，也不写 `.plan-board/workspace.json`。
+           * 侧栏分组统一交给「方案工作台会话」那一个工作区（见 scripts/fix-workspace-sessions.mjs）。
+           */
+        } else {
+          // 旧口径（老调用方 / 老项目重建）：不绑工作区，建在对话根目录
+          if (name === '') return sendErr(res, 400, '需要 name（对话名）')
+          if (typeof body.dir === 'string' && body.dir.trim() !== '') {
+            if (isUncPath(body.dir) || !isAbsolute(body.dir)) {
+              return sendErr(res, 400, 'dir 必须是本机绝对路径（不允许网络共享路径）')
+            }
+            dir = resolvePath(body.dir)
+          } else {
+            const fallbackRoot = (deps.dialogsRoot ?? '') !== ''
+              ? deps.dialogsRoot
+              : ((deps.projectRoot ?? '') !== '' ? deps.projectRoot : join(assetRootOf(deps), 'projects'))
+            dir = dialogDir(fallbackRoot, name)
+          }
+        }
+        return await withLock(dir, () => {
+          if (existsSync(boardFile(dir))) return sendErr(res, 409, '这个对话已经有节点表了，直接打开即可')
+          let built
+          try {
+            built = buildBoard({ dir, name, goal: String(body.goal ?? ''), scenario })
+          } catch (e) {
+            return sendErr(res, 400, e instanceof Error ? e.message : String(e))
+          }
+          try { mkdirSync(join(dir, '.plan-board'), { recursive: true }) } catch { /* 已存在 */ }
+          const saved = save(dir, built.board, { backupFrom: 2, actor: 'solution:dialog_create' })
+          rememberProject(deps.stateDir, dir, name)
+          if (workspace != null) {
+            // 绑定文件独立于 board：老板不用迁移，读不到也只是不归类
+            try {
+              writeFileSyncRetry(workspaceLinkFile(dir), JSON.stringify({
+                workspaceId: workspace.id, path: workspace.path, title: workspace.title, linkedAt: new Date().toISOString(),
+              }, null, 2) + '\n', 'utf8')
+            } catch { /* 绑定写失败不挡建板 */ }
+          }
+          deps.log('dialog create ' + dir + ' scenario=' + scenario.name + ' preset=' + built.presetName + ' nodes=' + built.nodes
+            + (workspace == null ? '' : ' workspace=' + workspace.title))
+          return sendJson(res, 200, {
+            ok: true, dir, scenario: scenario.name, preset: built.presetName,
+            nodes: built.nodes, filled: built.filled.filled, cards: built.filled.cards, human: built.filled.human, version: saved.version,
+            workspace,
+          })
+        })
+      },
+    },
+    /**
+     * 首页「导入已有方案」第 1 步：上传文件 → 写入暂存目录 → 解析目录/正文/表格/图片/批注
+     * + 软匹配节点库提示词 + 生成树预览默认值。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/project/import-preview',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req, 45e6)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法或超过 45MB 上限')
+        const fileName = (typeof body.name === 'string' ? body.name : '').trim()
+        const rawData = typeof body.data === 'string' ? body.data : ''
+        if (fileName === '') return sendErr(res, 400, '需要 name（文件名）')
+        if (!/\.(docx|md|txt)$/i.test(fileName)) {
+          return sendErr(res, 400, '只支持 .docx / .md / .txt（.doc / .wps 请先在 Word 中另存为 .docx）：' + fileName)
+        }
+        if (rawData === '') return sendErr(res, 400, '需要 data（base64 或 data URL）')
+        const ext = (/\.(docx|md|txt)$/i.exec(fileName)?.[1] ?? '').toLowerCase()
+        const b64 = /^data:[^,]*,/.test(rawData) ? rawData.slice(rawData.indexOf(',') + 1) : rawData
+        let buf: Buffer
+        try { buf = Buffer.from(b64, 'base64') } catch (e) {
+          return sendErr(res, 400, 'base64 解码失败：' + errText(e))
+        }
+        if (buf.length === 0) return sendErr(res, 400, '文件内容为空')
+        if (buf.length > 30 * 1024 * 1024) return sendErr(res, 413, '文件超过 30MB 上限：' + String(buf.length) + ' 字节')
+
+        const stagingRoot = join(deps.stateDir, 'import-staging')
+        try {
+          mkdirSync(stagingRoot, { recursive: true })
+          // 清理超过 24 小时的过期暂存目录
+          const cutoff = Date.now() - 24 * 3600 * 1000
+          for (const entry of readdirSync(stagingRoot)) {
+            const p = join(stagingRoot, entry)
+            try {
+              const st = statSync(p)
+              if (st.mtimeMs < cutoff) rmSync(p, { recursive: true, force: true })
+            } catch { /* 单个清理失败忽略 */ }
+          }
+        } catch { /* 暂存根目录创建在下面处理 */ }
+
+        const stagingId = Date.now().toString(36) + '-' + randomBytes(6).toString('hex')
+        const stagingDir = join(stagingRoot, stagingId)
+        const original = join(stagingDir, '原文件.' + ext)
+        try {
+          mkdirSync(stagingDir, { recursive: true })
+          writeFileSyncRetry(original, buf)
+        } catch (e) {
+          try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          return sendErr(res, 500, '写暂存文件失败：' + errText(e))
+        }
+
+        const parsedRes = ext === 'docx'
+          ? await parseDocx({
+            docxPath: original,
+            mediaDir: join(stagingDir, 'media'),
+            mediaRel: '_源/媒体',
+            spawn: deps.spawn,
+          })
+          : parseMarkdownFile(original)
+
+        if (!parsedRes.ok) {
+          try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          return sendErr(res, 422, '解析失败：' + parsedRes.error)
+        }
+
+        const parsed: ParsedImport = { ...parsedRes.parsed, fileName }
+        try {
+          writeFileSyncRetry(join(stagingDir, 'parsed.json'), JSON.stringify(parsed, null, 2), 'utf8')
+          writeFileSyncRetry(join(stagingDir, 'meta.json'), JSON.stringify({ fileName, ext, createdAt: new Date().toISOString() }, null, 2), 'utf8')
+        } catch (e) {
+          try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+          return sendErr(res, 500, '保存解析暂存失败：' + errText(e))
+        }
+
+        const pluginRoot = resolvePluginRootFrom(import.meta.url)
+        const nodesDir = join(pluginRoot, 'library', 'nodes')
+        const libMatches = matchSectionsToLibrary(parsed.sections, nodesDir)
+        const treeDefaults = suggestImportTree(parsed.sections)
+        const suggestedName = suggestProjectName(fileName)
+        return sendJson(res, 200, { ok: true, stagingId, suggestedName, parsed, treeDefaults, libMatches })
+      },
+    },
+    /**
+     * 首页「导入已有方案」第 2 步：按确认后的目录树直接建无场景项目板子、拷媒体与原件、落盘正文/v1/指令/批注。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/project/import-create',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const stagingId = typeof body.stagingId === 'string' ? body.stagingId.trim() : ''
+        if (!/^[a-zA-Z0-9_-]{8,64}$/.test(stagingId)) {
+          return sendErr(res, 400, 'stagingId 非法')
+        }
+        const stagingDir = join(deps.stateDir, 'import-staging', stagingId)
+        const parsedPath = join(stagingDir, 'parsed.json')
+        if (!existsSync(parsedPath)) {
+          return sendErr(res, 404, '暂存解析结果不存在或已过期，请重新上传文件')
+        }
+        let parsed: ParsedImport
+        let meta: { fileName: string; ext: string } = { fileName: '原文件.docx', ext: 'docx' }
+        try {
+          parsed = JSON.parse(readFileSync(parsedPath, 'utf8')) as ParsedImport
+          const metaPath = join(stagingDir, 'meta.json')
+          if (existsSync(metaPath)) {
+            const m = JSON.parse(readFileSync(metaPath, 'utf8')) as { fileName?: string; ext?: string }
+            meta = {
+              fileName: typeof m.fileName === 'string' && m.fileName.trim() !== '' ? m.fileName.trim() : parsed.fileName,
+              ext: typeof m.ext === 'string' && m.ext.trim() !== '' ? m.ext.trim() : 'docx',
+            }
+          }
+        } catch (e) {
+          return sendErr(res, 500, '读取暂存解析结果失败：' + errText(e))
+        }
+
+        const name = safeDialogName(String(body.name ?? ''))
+        if (name === '') return sendErr(res, 400, '需要合法的项目名')
+        const slug = scenarioSlug(name)
+        if (slug === '') return sendErr(res, 400, '项目名不能全是非法字符')
+
+        const rawItems = Array.isArray(body.items) ? (body.items as unknown[]) : []
+        const items: ImportCreateItem[] = []
+        for (const raw of rawItems) {
+          if (raw == null || typeof raw !== 'object') continue
+          const o = raw as Record<string, unknown>
+          const i = Number(o.i)
+          if (!Number.isInteger(i) || i < 0) continue
+          items.push({
+            i,
+            include: o.include === true,
+            ...(o.role === 'module' || o.role === 'task' ? { role: o.role } : {}),
+            ...(typeof o.title === 'string' ? { title: o.title } : {}),
+            ...(o.useLibPrompt === true ? { useLibPrompt: true } : {}),
+            ...(typeof o.libKey === 'string' ? { libKey: o.libKey } : {}),
+          })
+        }
+        if (!items.some((x) => x.include)) {
+          return sendErr(res, 400, '请至少勾选一个章节进行导入')
+        }
+        const importComments = body.importComments !== undefined
+          ? body.importComments !== false
+          : (body.importCommentsAsNotes !== undefined ? body.importCommentsAsNotes === true : true)
+
+        const base = (deps.projectRoot ?? '') !== '' ? resolvePath(deps.projectRoot) : join(assetRootOf(deps), 'projects')
+        const dir = join(base, slug)
+        if (existsSync(boardFile(dir))) {
+          return sendErr(res, 409, '这个项目目录已经有节点表了，请换一个项目名')
+        }
+        try {
+          mkdirSync(dir, { recursive: true })
+        } catch (e) {
+          return sendErr(res, 500, '建项目目录失败：' + dir + ' — ' + errText(e))
+        }
+
+        return await withLock(dir, () => {
+          if (existsSync(boardFile(dir))) {
+            return sendErr(res, 409, '这个项目目录已经有节点表了，请换一个项目名')
+          }
+          const pluginRoot = resolvePluginRootFrom(import.meta.url)
+          const nodesDir = join(pluginRoot, 'library', 'nodes')
+          try {
+            // 复制暂存媒体文件到 <dir>/_源/媒体/
+            const stagingMedia = join(stagingDir, 'media')
+            if (existsSync(stagingMedia)) {
+              const destMedia = join(dir, '_源', '媒体')
+              mkdirSync(destMedia, { recursive: true })
+              for (const fname of readdirSync(stagingMedia)) {
+                if (fname.startsWith('.tmp-')) continue
+                const src = join(stagingMedia, fname)
+                if (!statSync(src).isFile()) continue
+                const dst = join(destMedia, fname)
+                if (!existsSync(dst)) copyFileSync(src, dst)
+              }
+            }
+            // 保留一份原文件到 <dir>/_源/导入原件/<fileName>
+            const origSrc = join(stagingDir, '原文件.' + meta.ext)
+            if (existsSync(origSrc)) {
+              const origDir = join(dir, '_源', '导入原件')
+              mkdirSync(origDir, { recursive: true })
+              const safeOrigName = baseName(meta.fileName).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || ('原文件.' + meta.ext)
+              copyFileSync(origSrc, join(origDir, safeOrigName))
+            }
+
+            const built = buildImportedBoard({
+              dir,
+              name,
+              parsed,
+              items,
+              nodesDir,
+              importComments,
+            })
+            const { errors } = lint(built.board)
+            if (errors.length > 0) {
+              return sendErr(res, 400, '生成节点表校验未通过：' + errors.slice(0, 3).join('；'))
+            }
+            mkdirSync(join(dir, '.plan-board'), { recursive: true })
+            save(dir, built.board, { backupFrom: 2, actor: 'solution:import_create' })
+            rememberProject(deps.stateDir, dir, name)
+            try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* 清理失败不影响已建项目 */ }
+            deps.log('project import-create ' + dir + ' modules=' + String(built.stats.modules)
+              + ' done=' + String(built.stats.doneTasks) + ' planned=' + String(built.stats.plannedTasks))
+            return sendJson(res, 200, { ok: true, dir, name, stats: built.stats })
+          } catch (e) {
+            return sendErr(res, 500, '创建导入项目失败：' + errText(e))
+          }
+        })
+      },
+    },
+    /**
+     * POST /dialog/meta（Prompt 121-6）：项目元数据轻量更新（重命名 / 切换场景 / 解除场景绑定）。
+     * 只更新 plan.board.json 的 plan.name 与 scenario 元数据，严禁改动 board.nodes 与任何已生成产物文件。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/dialog/meta',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawDialog = targetOf(body)
+        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        const dialog = normDir(rawDialog)
+        if (!existsSync(dialog)) return sendErr(res, 404, '项目目录不存在：' + dialog)
+        const hasNameArg = body.name !== undefined
+        const nextName = typeof body.name === 'string' ? body.name.trim() : ''
+        const hasScenarioArg = body.scenarioId !== undefined
+        if (hasNameArg && nextName === '' && !hasScenarioArg) {
+          return sendErr(res, 400, '项目名称不能为空')
+        }
+        if (hasScenarioArg && typeof body.scenarioId !== 'string') {
+          return sendErr(res, 400, 'scenarioId 必须是字符串')
+        }
+        if (nextName === '' && !hasScenarioArg) {
+          return sendErr(res, 400, '需要传入非空 name 或 scenarioId')
+        }
+        return await withLock(dialog, () => {
+          if (!existsSync(boardFile(dialog))) return sendErr(res, 404, '这个目录里没有项目板：' + dialog)
+          let loaded
+          try { loaded = load(dialog) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const board = loaded.board
+          if (nextName !== '') {
+            board.plan = { ...board.plan, name: nextName }
+          }
+          if (hasScenarioArg) {
+            const rawSid = String(body.scenarioId ?? '').trim()
+            if (rawSid === '') {
+              delete board.scenario
+            } else {
+              const scanned = scanScenarioRoots(deps.scenarioRoots).scenarios
+              const hit = scanned.find((s) => scenarioIdOf(s.dir) === rawSid)
+              if (hit == null) return sendErr(res, 404, '找不到目标场景：' + rawSid)
+              let defaultPreset = hit.presets[0]?.name ?? ''
+              try {
+                const parsed = parseScenario(hit.dir)
+                if (parsed.board.default !== '') defaultPreset = parsed.board.default
+              } catch { /* 回退第一个预设 */ }
+              board.scenario = {
+                id: scenarioIdOf(hit.dir),
+                name: hit.name,
+                version: hit.version,
+                preset: board.scenario?.preset ?? defaultPreset,
+              }
+            }
+          }
+          save(dialog, board, { actor: 'solution:dialog_meta' })
+          if (nextName !== '') rememberProject(deps.stateDir, dialog, nextName)
+          invalidateStateSnapshot(dialog)
+          deps.log('dialog meta ' + dialog + ' name=' + board.plan.name + ' scenario=' + (board.scenario?.id ?? ''))
+          return sendJson(res, 200, {
+            ok: true,
+            name: board.plan.name,
+            scenario: board.scenario?.name ?? '',
+            scenarioId: board.scenario?.id ?? '',
+            scenarioMissing: false,
+          })
+        })
+      },
+    },
+    /**
+     * POST /dialog/delete（v0.26.3）：删项目板 —— 只删 `<项目>/.plan-board`（节点表、运行记录、工作区绑定），
+     * 并把项目从工作台登记里摘掉；**目录与目录里的交付件/素材、侧栏工作区都保留**。
+     * 正在跑的项目拒绝（先中止再删），避免删到一半还有子代理在写。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/dialog/delete',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
+        return await withLock(project, async () => {
+          if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板：' + project)
+          if (isRunning(project)) return sendErr(res, 409, '这个项目正在跑，先「中止」再删除')
+          const boardDir = join(project, '.plan-board')
+          let removed = false
+          if (existsSync(boardDir)) {
+            try {
+              rmSync(boardDir, { recursive: true, force: true })
+              removed = true
+            } catch (e) {
+              return sendErr(res, 500, '删项目板失败：' + errText(e))
+            }
+          }
+          await forgetProject(deps.stateDir, project)
+          invalidateStateSnapshot(project)
+          deps.cloudDaemon?.markProjectDeletedLocally(baseName(normDir(project)))
+          deps.log('dialog delete ' + project + ' board=' + String(removed))
+          return sendJson(res, 200, { ok: true, dir: project, removed })
+        })
+      },
+    },
+    /**
+     * 更新预设 = **按 lock 逐项升级**（D 批，v0.25.0；口径见 `docs\按lock升级.md`）。
+     *
+     * 三件事变了（相对 v0.24.0 以前的"整包覆盖"）：
+     *  1. 场景有框架 → 出**四组**差异：结构 / 节点版本 / 内容 / 开关；板内 lock 决定 mode（lock / no-lock）；
+     *  2. **不再整包覆盖**：不传 `apply` 只出计划；传了只改点名项（`structure` / `keys` / `slots`）；
+     *  3. 场景没有框架 → 退回旧预设口径（`mode='preset'`，只有结构组，`apply.structure` 才落盘）。
+     *
+     * `dryRun:true` 与"只出计划"结果一样（忽略 apply，绝不写盘）；`apply` 形状不对 → 400，不做"猜你想改什么"。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/preset/refresh',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const dryRun = body.dryRun === true
+        let apply: UpgradeApplyInput
+        try {
+          apply = parseUpgradeApply(body.apply)
+        } catch (e) {
+          return sendErr(res, 400, errText(e))
+        }
+        const hasApply = apply.structure === true
+          || (apply.keys != null && apply.keys.length > 0)
+          || (apply.slots != null && Object.keys(apply.slots).length > 0)
+        if (!dryRun && !hasApply) {
+          return sendErr(res, 400, '更新预设已改为「按 lock 逐项升级」：先 POST { dryRun:true } 看计划，'
+            + '再带 apply 指定要采纳的项（structure / keys / slots）。不再整包覆盖。')
+        }
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (loaded.errors.length > 0) {
+            return sendErr(res, 409, '节点表校验未通过，先修这些再更新预设：', { errors: loaded.errors })
+          }
+          // ① 场景：按逻辑引用（id → name）从 scenarioRoots 实时解析，不依赖绝对路径
+          const ref = loaded.board.scenario
+          const scenario: Scenario | null = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          if (scenario == null) {
+            const what = ref == null
+              ? '板子里没有 scenario 字段（历史板，不知道它用哪个场景）'
+              : (ref.name !== '' ? '「' + ref.name + '」' : (ref.id ?? ref.dir ?? '未知'))
+            return sendErr(res, 400, '找不到板子绑定的场景：' + what + '；也不在场景根目录（scenarioRoots）里')
+          }
+
+          /* ================= A. 框架口径：四组差异 ================= */
+          const fwHit = upgradeFrameworkOf(scenario, loaded.board)
+          if (fwHit.error !== '') return sendErr(res, 400, fwHit.error)
+          if (fwHit.framework != null) {
+            let lock: Lock | null = null
+            if (loaded.board.lock != null) {
+              try {
+                lock = parseLock(loaded.board.lock, '板子的 lock')
+              } catch (e) {
+                return sendErr(res, 409, '板内 lock 解析失败（先修 lock 或重跑 /lock/migrate）：' + errText(e))
+              }
+            }
+            const built = upgradeContextOf(project, loaded.board, scenario, fwHit.framework, lock)
+            if (built.ctx == null) return sendErr(res, 400, built.error)
+            const ctx = built.ctx
+            const plan = diffUpgrade(ctx)
+            if (dryRun) {
+              return sendJson(res, 200, { ...plan, dryRun: true, version: loaded.board.version, applied: null })
+            }
+            let out
+            try {
+              out = applyUpgrade(ctx, plan, apply, {
+                manifestPath: built.manifestFile,
+                manifestBaseDir: scenario.dir,
+                writtenBy: 'solution:preset_refresh',
+              })
+            } catch (e) {
+              return sendErr(res, e instanceof UpgradeInputError ? 400 : 500, errText(e))
+            }
+            const appliedCount = out.structure.added.length + out.structure.canceled.length
+              + out.structure.moved.length + out.structure.retitled.length
+              + out.versions.length
+              + out.slots.filter((s) => s.canceled.length > 0 || s.revived.length > 0).length
+            // 幂等：一项都没落实 → 不写盘、不升 version、不落事件
+            if (!out.changed) {
+              const after = diffUpgrade(ctx)
+              return sendJson(res, 200, {
+                ok: true, dryRun: false, mode: plan.mode, version: loaded.board.version,
+                changed: 0, remaining: after.changed,
+                applied: out.applied, structure: out.structure, versions: out.versions,
+                reconfirm: out.reconfirm, slots: out.slots, skipped: out.skipped, lockWritten: false,
+                added: after.added, updated: after.updated, canceled: after.canceled, kept: after.kept,
+                warnings: after.warnings, plan: after,
+              })
+            }
+            if (out.lock != null) loaded.board.lock = out.lock
+            let saved
+            try { saved = save(project, loaded.board, { actor: 'solution:preset_refresh' }) } catch (e) {
+              const errs = (e as { errors?: unknown }).errors
+              return sendErr(res, 409, '按 lock 升级后的节点表校验未通过，未写入：' + errText(e),
+                Array.isArray(errs) ? { errors: errs } : {})
+            }
+            // 收尾计划必须用**新的 lock** 算：applyUpgrade 返回的 lock 才是"刚采纳完"的账，
+            // 用旧 lock 会把已采纳的项再报一遍（remaining 虚高，面板永远显示"还剩 N 项"）。
+            const after = diffUpgrade({ ...ctx, lock: out.lock ?? ctx.lock })
+            appendEvent(project, {
+              kind: 'board_edit', mode: 'upgrade', version: saved.version,
+              scenario: scenario.name,
+              framework: fwHit.framework.name + '@' + fwHit.framework.version,
+              structure: out.structure,
+              keys: out.versions,
+              slots: out.applied.slots,
+              reconfirm: out.reconfirm,
+              remaining: after.changed,
+              lock: out.lock == null ? undefined : lockSha1(out.lock),
+            })
+            deps.log('upgrade ' + project + ' framework=' + fwHit.framework.name + '@' + fwHit.framework.version
+              + ' structure=' + String(out.structure.added.length + out.structure.canceled.length
+                + out.structure.moved.length + out.structure.retitled.length)
+              + ' keys=' + String(out.versions.length)
+              + ' reconfirm=' + String(out.reconfirm.length)
+              + ' slots=' + String(Object.keys(out.applied.slots).length)
+              + ' remaining=' + String(after.changed)
+              + ' → v' + String(saved.version))
+            return sendJson(res, 200, {
+              ok: true, dryRun: false, mode: plan.mode, version: saved.version,
+              changed: appliedCount, remaining: after.changed,
+              applied: out.applied, structure: out.structure, versions: out.versions,
+              reconfirm: out.reconfirm, slots: out.slots, skipped: out.skipped, lockWritten: out.lock != null,
+              added: after.added, updated: after.updated, canceled: after.canceled, kept: after.kept,
+              warnings: after.warnings, plan: after,
+            })
+          }
+
+          /* ================= B. 旧预设口径：已下线（v0.25.0） ================= */
+          // 板型概念删除：场景没有框架 → 没有可算的升级账
+          return sendErr(res, 400, '场景「' + scenario.name + '」没有 board.frameworks：v0.25.0 起只支持按框架 + 节点库升级')
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/projects',
+      run: async (req, res, u) => {
+        return sendJson(res, 200, { ok: true, projects: readProjects(deps.stateDir) })
+      },
+    },
+  ]
+}

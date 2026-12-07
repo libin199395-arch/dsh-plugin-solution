@@ -1,0 +1,584 @@
+/**
+ * 版本与合稿历史组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
+ *
+ * 包含：/versions/overview、/merge/versions、/merge/version、/merge/diff、
+ * /merge/version/rebuild、/merge/version/restore、/content/media、
+ * /unit/versions、/unit/version、/unit/version/open、/unit/version/restore。
+ */
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename as baseName, dirname, extname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path'
+import { writeFileSyncRetry } from '../fsretry.js'
+import { appendEvent, boardFile, load, save, withLock } from '../store.js'
+import { outputAbs } from '../packet.js'
+import {
+  archiveVersion, artifactSha1, ensureFirstVersion, isFileArtifactOutput, isSafeVersionId,
+  listVersions, readVersionBytes, rollbackVersion, updateVersionNote, versionsDir, versionsOverview,
+} from '../versions.js'
+import {
+  findMergeVersion, listMergeVersions, mergeDocxAbs, mergeDocxBaseName,
+  mergeMergedPath, mergeSpecPath, readMergeVersion, restoreMergeVersion,
+} from '../mergeversions.js'
+import { buildDocx, type OoxmlDocSpec } from '../ooxml.js'
+import { preRasterizeSpecSvgs } from '../svgraster.js'
+import type { DocSpec } from '../docgen.js'
+import { formDraftFile, formOutputRel, readFormFullValues, summaryOf, writeStoredFormData } from '../form.js'
+import { parseInfoList } from '../snippet.js'
+import {
+  SAFE_OPEN_EXTS, errText, isUncPath, openFileWithSystem, projectOf, readBody, sameOrigin,
+  sendErr, sendJson, targetOf, type RouteDeps, type RouteHandler,
+} from './shared.js'
+import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
+
+export interface VersionsCtx {
+  deps: RouteDeps
+}
+
+export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
+  const { deps } = ctx
+  return [
+    /**
+     * 生成内容版本（v0.21.0，老板拍板：回滚=写成新版本、确认锁版本、重生成自动取消确认、
+     * 每节点最多保留 30 版）。
+     *
+     * 存储：`_源/内容源/节/.versions/<id>/v<N>_<sha8>.md` + 同目录 `index.json`（真值在磁盘）。
+     * 三个口都走 loopback + withLock；`GET /unit/versions` 可能"懒补 v1"（会写板子指针），所以也进锁。
+     */
+    /**
+     * 版本中心（v0.29.0 B0）：全项目节点版本总览。
+     * 只读、不补 v1、不落盘 —— 打开版本页不该改任何数据。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/versions/overview',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const ov = versionsOverview(project, loaded.board)
+          return sendJson(res, 200, {
+            ok: true,
+            version: loaded.board.version,
+            errors: loaded.errors,
+            ...ov,
+          })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/merge/versions',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
+        const list = listMergeVersions(project)
+        return sendJson(res, 200, { ok: true, limit: list.limit, versions: list.versions })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/merge/version',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const n = Number(u.searchParams.get('n') ?? '')
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        const r = readMergeVersion(project, n)
+        if (!r.ok) return sendErr(res, 404, r.error)
+        return sendJson(res, 200, { ok: true, entry: r.entry, text: r.text })
+      },
+    },
+    /**
+     * 两版合稿对比：返回两份正文 + 组成变化（红字由客户端按段落/逐字算，服务端不重复实现）。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/merge/diff',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const from = Number(u.searchParams.get('from') ?? '')
+        const to = Number(u.searchParams.get('to') ?? '')
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (!Number.isInteger(from) || from < 1 || !Number.isInteger(to) || to < 1) {
+          return sendErr(res, 400, '需要 from / to（版本号，从 1 开始）')
+        }
+        const a = readMergeVersion(project, from)
+        if (!a.ok) return sendErr(res, 404, '起始版本不可用：' + a.error)
+        const b = readMergeVersion(project, to)
+        if (!b.ok) return sendErr(res, 404, '目标版本不可用：' + b.error)
+        const titles = new Map<string, string>()
+        try {
+          for (const node of load(project).board.nodes) titles.set(node.id, node.title)
+        } catch { /* 读不到板子不影响看两版正文差异 */ }
+        const nodeChanges: Array<{ id: string; title: string; fromN: number; toN: number; changed: boolean }> = []
+        const seen = new Set<string>()
+        const push = (id: string): void => {
+          if (seen.has(id)) return
+          seen.add(id)
+          const fa = a.entry.nodes.find((x) => x.id === id)
+          const fb = b.entry.nodes.find((x) => x.id === id)
+          nodeChanges.push({
+            id,
+            title: titles.get(id) ?? id,
+            fromN: fa?.n ?? 0,
+            toN: fb?.n ?? 0,
+            changed: fa == null || fb == null || fa.n !== fb.n || fa.sha1 !== fb.sha1,
+          })
+        }
+        for (const x of a.entry.nodes) push(x.id)
+        for (const x of b.entry.nodes) push(x.id)
+        nodeChanges.sort((x, y) => Number(y.changed) - Number(x.changed) || x.id.localeCompare(y.id))
+        return sendJson(res, 200, {
+          ok: true, from: a.entry, to: b.entry,
+          leftText: a.text, rightText: b.text,
+          nodeChanges,
+        })
+      },
+    },
+    /**
+     * 重出 docx：用该版归档的排版规格 + 合稿正文重跑转换器，覆盖 `成果/` 同名文件。
+     * 不动节点、不动板子；同步等待（转换器自身 5 分钟超时）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/merge/version/rebuild',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const n = Number(body.n)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        const entry = findMergeVersion(project, n)
+        if (entry == null) return sendErr(res, 404, '合稿版本 v' + String(n) + ' 不存在')
+        const specPath = mergeSpecPath(project, n)
+        const mergedPath = mergeMergedPath(project, n)
+        if (!existsSync(specPath) || !existsSync(mergedPath)) {
+          return sendErr(res, 409, '版本 v' + String(n) + ' 的快照文件不完整（排版规格或合稿正文缺失），不能重出')
+        }
+        const outPath = mergeDocxAbs(project, entry)
+        if (outPath === '') return sendErr(res, 400, '成品路径越界：' + entry.docxName)
+        let r: { ok: boolean; code: number; stdout: string; stderr: string; error?: string }
+        try {
+          const spec = JSON.parse(readFileSync(specPath, 'utf8')) as OoxmlDocSpec | DocSpec
+          const loadImgFn = (imgPath: string): Buffer | null => {
+            const candidates = [
+              isAbsolute(imgPath) ? imgPath : join(project, imgPath),
+              outputAbs(project, imgPath),
+            ].filter(Boolean)
+            for (const p of candidates) {
+              if (existsSync(p)) {
+                try { return readFileSync(p) } catch { /* ignore */ }
+              }
+            }
+            return null
+          }
+          const svgPngMap = await preRasterizeSpecSvgs(spec, loadImgFn, {
+            cacheDir: join(project, '.plan-board', 'svg-cache'),
+            log: deps.log,
+          })
+          const buf = buildDocx(spec, {
+            loadImage: loadImgFn,
+            rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
+          })
+          mkdirSync(dirname(outPath), { recursive: true })
+          writeFileSyncRetry(outPath, Buffer.from(buf))
+          r = { ok: true, code: 0, stdout: 'ooxml.ts 进程内重出完成', stderr: '' }
+        } catch (e) {
+          r = { ok: false, code: -1, stdout: '', stderr: '', error: errText(e) }
+        }
+        appendEvent(project, { kind: 'merge_rebuild', n, ok: r.ok, output: entry.docxName, error: r.error })
+        if (!r.ok) {
+          return sendJson(res, 500, {
+            ok: false, error: r.error ?? ('转换器退出码 ' + String(r.code)),
+            code: 'INTERNAL', stdout: r.stdout.slice(0, 4000), stderr: r.stderr.slice(0, 4000),
+          })
+        }
+        return sendJson(res, 200, {
+          ok: true, output: entry.docxName, name: mergeDocxBaseName(entry),
+          stdout: r.stdout.slice(0, 4000), stderr: r.stderr.slice(0, 4000),
+        })
+      },
+    },
+    /**
+     * 整册回退：把某一版合稿的各节快照写回节点。
+     * dryRun 先给影响面（会写 N 节 / 没变 M 节 / 跳过 K 节）；真跑逐节生成 `restore` 版本并取消确认。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/merge/version/restore',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const n = Number(body.n)
+        const dryRun = body.dryRun === true
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再回退：', { errors: loaded.errors })
+          const r = restoreMergeVersion(project, n, loaded.board, { dryRun })
+          if (!r.ok) return sendErr(res, 404, r.error ?? '回退失败')
+          const written = r.items.filter((x) => x.action === 'write')
+          const unchanged = r.items.filter((x) => x.action === 'unchanged').length
+          const skipped = r.items.filter((x) => x.action === 'skip')
+          if (!dryRun && written.length > 0) {
+            try { save(project, loaded.board, { actor: 'human:merge-restore' }) } catch (e) {
+              return sendErr(res, 500, '已写回 ' + String(written.length) + ' 节，但板子保存失败：' + errText(e), { items: r.items })
+            }
+            for (const w of written) {
+              appendEvent(project, { kind: 'unit_version', id: w.id, outcome: 'restore', via: 'merge-restore', n })
+            }
+          }
+          if (!dryRun) appendEvent(project, { kind: 'merge_restore', n, written: written.map((x) => x.id), skipped: skipped.map((x) => x.id) })
+          return sendJson(res, 200, {
+            ok: true, n, dryRun,
+            items: r.items,
+            counts: { write: written.length, unchanged, skip: skipped.length },
+          })
+        })
+      },
+    },
+    /**
+     * 项目内图片预览（v0.30.0）：生成内容里的 Markdown 图片 / 图节点 SVG 走这里，
+     * 只认项目目录内的图片扩展名，其它一律 400/403。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/content/media',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const rel = (u.searchParams.get('rel') ?? '').trim()
+        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要有效的 dialog')
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+        if (rel === '') return sendErr(res, 400, '需要 rel（项目内图片相对路径）')
+        if (isUncPath(rel)) return sendErr(res, 400, 'rel 不允许使用网络共享路径')
+        const abs = isAbsolute(rel) ? resolvePath(rel) : resolvePath(join(project, rel))
+        const root = resolvePath(project)
+        const norm = (x: string): string => (process.platform === 'win32' ? x.toLowerCase() : x)
+        const inside = norm(abs) === norm(root) || norm(abs).startsWith(norm(root) + pathSep)
+        if (!inside) return sendErr(res, 403, '路径越界：只能读项目目录内的图片', { path: abs })
+        const ext = (/\.([a-z0-9]+)$/i.exec(abs)?.[1] ?? '').toLowerCase()
+        const mime = ext === 'png' ? 'image/png'
+          : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+            : ext === 'gif' ? 'image/gif'
+              : ext === 'webp' ? 'image/webp'
+                : ext === 'bmp' ? 'image/bmp'
+                  : ext === 'tif' || ext === 'tiff' ? 'image/tiff'
+                    : ext === 'svg' ? 'image/svg+xml'
+                      : ''
+        if (mime === '') return sendErr(res, 400, '只支持图片文件（png/jpg/gif/webp/bmp/tiff/svg）：' + rel)
+        try {
+          const st = statSync(abs)
+          if (!st.isFile()) return sendErr(res, 400, '不是文件：' + rel)
+          if (st.size > 25 * 1024 * 1024) return sendErr(res, 413, '图片超过 25MB：' + rel)
+          /**
+           * 2026-11-24（老板：正文里的图要能打开去编辑）：改完外部文件回来必须能看到新图，
+           * 所以不能再用 `max-age=3600` —— 换成 ETag + `no-cache`（每次回来都校验，没变就 304）。
+           */
+          const etag = 'W/"' + String(st.size) + '-' + String(Math.round(st.mtimeMs)) + '"'
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { etag, 'cache-control': 'private, no-cache' })
+            res.end('')
+            return
+          }
+          const buf = readFileSync(abs)
+          res.writeHead(200, {
+            'content-type': mime,
+            'cache-control': 'private, no-cache',
+            etag,
+            'x-content-type-options': 'nosniff',
+            ...(ext === 'svg' ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
+          })
+          res.end(buf)
+        } catch (e) {
+          return sendErr(res, 404, '图片读不到：' + errText(e))
+        }
+        return
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/versions',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const id = u.searchParams.get('id') ?? ''
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
+          // 懒补 v1：没有索引但产物在 → 归档为 v1 并写指针（历史对话第一次打开历史时走这里）
+          let lazy = null
+          try {
+            lazy = ensureFirstVersion(project, node)
+          } catch (e) {
+            return sendErr(res, 500, '补建 v1 失败：' + errText(e))
+          }
+          if (lazy != null && lazy.ok && !lazy.unchanged) {
+            node.updatedAt = new Date().toISOString()
+            try {
+              save(project, loaded.board, { actor: 'human:version' })
+              appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true })
+            } catch (e) {
+              // 板子存不下不挡"看历史"：版本文件已经在磁盘，指针下次打开还能补
+              appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true, error: errText(e) })
+            }
+          }
+          const list = listVersions(project, id)
+          return sendJson(res, 200, {
+            ok: true, id,
+            output: node.output,
+            isFile: isFileArtifactOutput(node.output),
+            isForm: node.form != null,
+            current: node.outputVersion?.n ?? list.current,
+            confirmed: node.confirmedVersion ?? null,
+            versions: list.versions.map((v) => ({
+              n: v.n, sha1: v.sha1, bytes: v.bytes, at: v.at, attempt: v.attempt, outcome: v.outcome,
+              ...(v.note !== undefined ? { note: v.note } : {}),
+            })),
+          })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/version',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const id = u.searchParams.get('id') ?? ''
+        const n = Number(u.searchParams.get('n') ?? '')
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((x) => x.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          const r = readVersionBytes(project, id, n)
+          if (!r.ok) return sendErr(res, 404, r.error)
+          if (isFileArtifactOutput(node.output) || r.bytes.includes(0)) {
+            return sendJson(res, 200, {
+              ok: true, binary: true, n: r.entry.n, sha1: r.entry.sha1, bytes: r.entry.bytes, at: r.entry.at, output: node.output,
+            })
+          }
+          return sendJson(res, 200, {
+            ok: true, n: r.entry.n, sha1: r.entry.sha1, bytes: r.entry.bytes, at: r.entry.at, text: r.bytes.toString('utf8'),
+          })
+        })
+      },
+    },
+    /**
+     * 用系统默认程序打开某一历史版本的独立只读副本（不直接打开 .versions/<id>/vN_xxxx.* 原件，
+     * 防止用户在 Excel/Word 中误按保存污染历史归档；同时 100% 兼容存量 .md 后缀的二进制归档）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/version/open',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const n = Number(body.n)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((x) => x.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
+          const outRel = (node.output ?? '').trim()
+          if (outRel === '') return sendErr(res, 400, '节点没有声明产物路径（output）')
+          if (outputAbs(project, outRel) === '') return sendErr(res, 400, '节点产物路径越界或非法')
+          const ext = extname(outRel).toLowerCase()
+          if (!SAFE_OPEN_EXTS.has(ext)) {
+            return sendErr(res, 400, '不支持直接打开该类型文件：' + (ext === '' ? '（无扩展名）' : ext))
+          }
+          const src = readVersionBytes(project, id, n)
+          if (!src.ok) return sendErr(res, 404, src.error)
+
+          const verDir = resolvePath(versionsDir(project, id))
+          const previewDir = join(verDir, '.preview')
+          const rawBase = baseName(outRel, extname(outRel))
+          const cleanBase = rawBase
+            .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+            .replace(/^\.+/, '')
+            .replace(/[. ]+$/, '')
+            .trim()
+            .slice(0, 80) || id
+          const normPath = (x: string): string => (process.platform === 'win32' ? x.toLowerCase() : x)
+          const makePreview = (suffix: string): { name: string; path: string } | null => {
+            const name = cleanBase + '_v' + String(n) + suffix + ext
+            const full = resolvePath(previewDir, name)
+            if (!normPath(full).startsWith(normPath(verDir) + pathSep)) return null
+            return { name, path: full }
+          }
+          let target = makePreview('')
+          if (target == null) return sendErr(res, 403, '预览副本路径越界')
+          mkdirSync(previewDir, { recursive: true })
+          const writeCopy = (dest: string): void => {
+            if (existsSync(dest)) {
+              try { chmodSync(dest, 0o666) } catch { /* 忽略 */ }
+            }
+            writeFileSync(dest, src.bytes)
+            try { chmodSync(dest, 0o444) } catch { /* 忽略 */ }
+          }
+          try {
+            writeCopy(target.path)
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException | null)?.code
+            if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+              const alt = makePreview('_' + Date.now().toString(36))
+              if (alt == null) return sendErr(res, 403, '预览副本路径越界')
+              try {
+                writeCopy(alt.path)
+                target = alt
+              } catch {
+                return sendErr(res, 423, '该版本副本可能已在外部程序中打开，请先关闭后再试')
+              }
+            } else {
+              return sendErr(res, 500, '写入版本预览副本失败：' + errText(e))
+            }
+          }
+          const launched = openFileWithSystem(target.path, project, deps, 'unit-version-open')
+          if (!launched.ok) return sendErr(res, launched.code, launched.error, { path: target.path })
+          return sendJson(res, 200, { ok: true, id, n, path: target.path, name: target.name })
+        })
+      },
+    },
+    /**
+     * 回滚：把旧版内容**写回产物路径**，再归档成一个新版本（outcome=restore）。
+     * 旧版本一个字节都不动；与当前内容相同 → 200 `{ok:true, unchanged:true}`，不建版本。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/version/restore',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const n = Number(body.n)
+        const rawNote = typeof body.note === 'string' ? body.note.trim() : ''
+        const restoreNote = rawNote !== '' ? rawNote : ('回滚自 v' + String(n))
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（要回滚到的版本号，从 1 开始）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再回滚：', { errors: loaded.errors })
+          const node = loaded.board.nodes.find((x) => x.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
+          // B4：正在生成中 → 双写。子代理还在写产物，这里回滚/人工保存必然被它随后的写入覆盖，
+          // 归档出来的版本也是"半成品"。与打回 doing 同口径：等结算后再改。
+          if (node.status === 'doing') return sendErr(res, 409, '正在生成中，等结算后再改')
+          const rb = rollbackVersion(project, node, n, { note: restoreNote })
+          if (!rb.ok) return sendErr(res, rb.status ?? 500, String(rb.error ?? '回滚失败'))
+          if (rb.unchanged) {
+            return sendJson(res, 200, {
+              ok: true, unchanged: true, from: rb.from, to: rb.to, output: node.output,
+            })
+          }
+          const now = new Date().toISOString()
+          if (node.form != null) {
+            // 清除残留表单草稿，避免再次打开「填写表单」时被旧草稿覆盖
+            try { rmSync(formDraftFile(project, id), { force: true }) } catch { /* 删不掉不影响回滚 */ }
+            // 兼容无 formSnapshot 的存量老版本：从写回后的 Markdown 经 parseInfoList 还原标量真值
+            if (rb.restoredFormSnapshot !== true) {
+              const abs = outputAbs(project, node.output)
+              if (abs !== '' && existsSync(abs)) {
+                try {
+                  const parsed = parseInfoList(readFileSync(abs, 'utf8'))
+                  writeStoredFormData(project, id, { at: now, values: parsed, tables: {} })
+                } catch { /* 读不到就不覆盖 */ }
+              }
+            }
+            const effForm = effectiveFormOf(scenarioOfBoard(loaded.board, deps.scenarioRoots), node) ?? node.form
+            const full = readFormFullValues(project, effForm, id, formOutputRel(node))
+            node.answer = summaryOf(effForm, full.values, full.tables)
+          }
+          node.updatedAt = now
+          try {
+            save(project, loaded.board, { actor: 'human:restore' })
+          } catch (e) {
+            return sendErr(res, 500, '内容已回滚并归档 v' + String(rb.to) + '，但板子保存失败：' + errText(e))
+          }
+          appendEvent(project, { kind: 'unit_version_restore', id, from: n, to: rb.to })
+          return sendJson(res, 200, {
+            ok: true, unchanged: false, from: n, to: rb.to, n: rb.n,
+            sha1: rb.sha1, bytes: rb.bytes, output: node.output, pruned: rb.pruned,
+            ...(rb.restoredMedia != null ? { restoredMedia: rb.restoredMedia } : {}),
+          })
+        })
+      },
+    },
+    /**
+     * 事后补写或修改任意历史版本的备注（空串 = 清空备注）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/version/note',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        const n = Number(body.n)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        if (body.note !== undefined && typeof body.note !== 'string') {
+          return sendErr(res, 400, 'note 必须是字符串')
+        }
+        const note = typeof body.note === 'string' ? body.note : ''
+        return await withLock(project, () => {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((x) => x.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
+          const r = updateVersionNote(project, id, n, note)
+          if (!r.ok) {
+            const status = r.error.includes('不存在') ? 404 : 500
+            return sendErr(res, status, r.error)
+          }
+          appendEvent(project, { kind: 'unit_version_note', id, n: r.n, note: r.note })
+          return sendJson(res, 200, { ok: true, id, n: r.n, note: r.note })
+        })
+      },
+    },
+  ]
+}

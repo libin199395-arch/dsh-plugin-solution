@@ -1,0 +1,1465 @@
+/**
+ * 导入方案：docx → 章节树（v0.61.0 100% 纯 TS 进程内 ZIP/XML 解析，零外部子进程）。
+ *
+ * 目标：把一份"过程稿"解析成可和板子节点对齐的结构，**文字/表格/图片/批注/修订全保留**：
+ *  - 正文/标题：直读 `word/document.xml` + `word/styles.xml`（跳过 `<w:del>`、保留 `<w:ins>` 终稿文本）；
+ *  - 表格：直接解析 `<w:tbl>` 行列、合并格提示与单元格内加粗；
+ *  - 图片：直读 `word/_rels/document.xml.rels` 与 `word/media/*`，导出到 `_源/媒体/<sha8>.<ext>`（内容寻址去重）；
+ *  - 批注：直读 `word/comments.xml` + `word/commentsExtended.xml` 与正文锚点；
+ *  - 修订：直读 `<w:ins>` / `<w:del>`（类型/作者/时间/文本）。
+ *
+ * 边界（与设计 §2.3 一致）：
+ *  - 只保留"文字 + 段落 + 标题层级 + 表格行列 + 图片"；字符样式（颜色/字体）不导入；
+ *  - 修订只读展示，**比对与写回一律用修订后的终稿**；
+ *  - 不解析页眉页脚/脚注/公式/文本框（页眉/文本框图片计数并给告警）；
+ *  - 本模块只读原 docx（复制由路由层做），只写 `mediaDir` 下的图片文件。
+ */
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { inflateRawSync } from 'node:zlib'
+import { writeFileSyncRetry } from './fsretry.js'
+
+export interface SpawnLike {
+  (command: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }>
+}
+
+/** 解析结果版本号（以后字段增删要升） */
+export const IMPORT_SCHEMA = 'dsh-import/1'
+
+export interface ImportedImage {
+  /** 内容 sha1 前 8 位（文件名） */
+  sha8: string
+  /** 完整 sha1 */
+  sha1: string
+  ext: string
+  /** 相对项目根：`_源/媒体/<sha8>.<ext>` */
+  relPath: string
+  /** 图题（没有就是空串） */
+  alt: string
+  width?: string
+  height?: string
+  relId?: string
+}
+
+export interface ImportedComment {
+  id: string
+  author: string
+  initials: string
+  date: string
+  done: boolean
+  text: string
+  /** 锚定段落原文（截断 200 字），供界面显示"批的是哪句" */
+  anchorText: string
+}
+
+export interface ImportedRevision {
+  id: string
+  type: string
+  author: string
+  date: string
+  text: string
+}
+
+export interface ImportedSection {
+  /** 在 headings 里的序号（0 起），与 mapping 的 i 对齐 */
+  i: number
+  level: number
+  /** 文档原标题（含自动编号） */
+  rawTitle: string
+  /** 去编号后的标题（对齐用） */
+  title: string
+  /** 祖先标题链（从外到内） */
+  path: string[]
+  /** 本节正文（含子标题；子标题用 `##` 表示，相对本节层级） */
+  bodyMd: string
+  /** 起始段落行号（1 起，= outline.heading.line） */
+  startLine: number
+  /** 结束行号（不含；= 下一个同级或更高级标题的 line） */
+  endLine: number
+  /** 直接子标题的 i（用于"已包含在上级"判断） */
+  children: number[]
+  images: ImportedImage[]
+  comments: ImportedComment[]
+  revisions: ImportedRevision[]
+  warnings: string[]
+}
+
+export interface ParsedImport {
+  schema: typeof IMPORT_SCHEMA
+  /** 原文件文件名 */
+  fileName: string
+  /** 原文件 sha1（40 hex） */
+  sha1: string
+  bytes: number
+  parsedAt: string
+  sections: ImportedSection[]
+  /** 全文级警告（跳过前置件、超限等） */
+  warnings: string[]
+  /** 是否通过伪标题规则兜底识别目录（原文档未套用 Word 标题样式） */
+  inferredHeadings?: boolean
+  stats: {
+    headings: number
+    elements: number
+    tables: number
+    images: number
+    comments: number
+    revisions: number
+  }
+}
+
+export interface ParseOptions {
+  docxPath: string
+  /** 图片落盘目录（绝对路径） */
+  mediaDir: string
+  /** 图片在 Markdown 里的相对前缀（如 `_源/媒体`） */
+  mediaRel: string
+  /** 保留兼容旧调用方类型，运行时不再调用外部子进程 */
+  spawn?: SpawnLike
+  /** 保留兼容旧调用方类型 */
+  timeoutMs?: number
+  /** 解析上限：块数（缺省 20000） */
+  maxElements?: number
+}
+
+export type ParseResult = { ok: true; parsed: ParsedImport } | { ok: false; error: string }
+
+const SKIP_TITLES = new Set(['目录', '图目录', '表目录', '封面', '修订记录', '版本记录'])
+/** 前置件标题比对前先去掉所有空白：Word 里常见"目 录""表 目 录"（全角/半角空格都有） */
+const skipKey = (s: string): string => s.replace(/\s+/g, '')
+/** 这个标题算不算前置件（封面/目录/图目录/表目录/修订记录）——导出给测试与映射层复用 */
+export function isFrontMatterTitle(title: string): boolean {
+  return SKIP_TITLES.has(skipKey(title))
+}
+const MD_HEADING_RE = /^(#{1,9})\s+(.+)$/
+const CAPTION_RE = /^(图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+)?\s*[:：、.]?\s*(.*)$/
+const AUTO_NUMBER_RE = /^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/
+const IMG_MIME_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+  'image/webp': 'webp',
+  'image/x-emf': 'emf',
+  'image/emf': 'emf',
+  'image/x-wmf': 'wmf',
+  'image/wmf': 'wmf',
+}
+
+const sha1Of = (buf: Buffer): string => createHash('sha1').update(buf).digest('hex')
+const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
+
+/** 去自动编号后的标题（空串兜底原文） */
+export function plainTitle(raw: string): string {
+  const t = raw.replace(/\s+/g, ' ').trim()
+  const s = t.replace(AUTO_NUMBER_RE, '').trim()
+  return s === '' ? t : s
+}
+
+interface Element { path: string; type: string; text: string }
+interface Heading { line: number; level: number; text: string; style: string }
+
+/** body 深度视图里的一小段文字（同一段按 run 拆开） */
+export interface AnnotatedRun { text: string; bold: boolean }
+
+const PSEUDO_END_PUNCT_RE = /[。；！？.;!?]$/
+const PSEUDO_L1_CHAPTER_RE = /^第[一二三四五六七八九十百千零〇\d]+[章节篇](?:\s+|$)/
+const PSEUDO_L1_CN_NUM_RE = /^[一二三四五六七八九十]+[、.．]\s*\S/
+const PSEUDO_L1_ARABIC_RE = /^\d+[、.．]\s*[^\d\s]/
+const PSEUDO_L2_DOT_RE = /^\d+\.\d+(?!\.\d)(?:[、.．]|\s)+\S/
+const PSEUDO_L2_PAREN_RE = /^[（(][一二三四五六七八九十]+[)）]\s*\S/
+const PSEUDO_L3_DOT_RE = /^\d+\.\d+\.\d+(?!\.\d)(?:[、.．]|\s)+\S/
+const PSEUDO_L4_DOT_RE = /^\d+\.\d+\.\d+\.\d+(?:[、.．]|\s)+\S/
+
+/**
+ * 无标题样式兜底：仅在 outline 返回 0 个标题时启用，按编号与整段加粗推断候选目录。
+ * line 使用「段落序号（1 起，不数表格）」以与 ordToElem 口径完全一致。
+ */
+export function inferPseudoHeadings(
+  elements: readonly Element[],
+  annotatedByPath: ReadonlyMap<string, readonly AnnotatedRun[]>,
+): Heading[] {
+  const out: Heading[] = []
+  let paraOrd = 0
+  for (const el of elements) {
+    if (el.type !== 'paragraph' && el.type !== '') continue
+    paraOrd += 1
+    const t = el.text.trim()
+    if (t.length < 2 || t.length > 60) continue
+    if (PSEUDO_END_PUNCT_RE.test(t)) continue
+    if (CAPTION_RE.test(t)) continue
+    const runs = annotatedByPath.get(el.path)
+    const nonEmptyRuns = runs != null ? runs.filter((r) => r.text.trim() !== '') : []
+    const allBold = nonEmptyRuns.length > 0 && nonEmptyRuns.every((r) => r.bold === true)
+
+    let level = 0
+    if (
+      PSEUDO_L1_CHAPTER_RE.test(t)
+      || (allBold && PSEUDO_L1_CN_NUM_RE.test(t))
+      || (allBold && PSEUDO_L1_ARABIC_RE.test(t))
+    ) {
+      level = 1
+    } else if (
+      PSEUDO_L2_DOT_RE.test(t)
+      || (allBold && PSEUDO_L2_PAREN_RE.test(t))
+    ) {
+      level = 2
+    } else if (PSEUDO_L3_DOT_RE.test(t)) {
+      level = 3
+    } else if (PSEUDO_L4_DOT_RE.test(t)) {
+      level = 4
+    }
+    if (level > 0) out.push({ line: paraOrd, level, text: t, style: 'inferred' })
+  }
+  return out
+}
+
+interface DocxZip {
+  readBuf: (entryName: string) => Buffer | null
+  readText: (entryName: string) => string | null
+  listEntries: () => string[]
+}
+
+/** 一次读入 .docx（ZIP）并索引中央目录，支持 O(1) 读取 XML 与 `word/media/*` */
+function openDocxZip(docxPath: string): DocxZip | null {
+  try {
+    const buf = readFileSync(docxPath)
+    const minEocd = Math.max(0, buf.length - 65_557)
+    let eocd = -1
+    for (let i = buf.length - 22; i >= minEocd; i -= 1) {
+      if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
+    }
+    if (eocd < 0) return null
+    const cdCount = buf.readUInt16LE(eocd + 10)
+    const cdOffset = buf.readUInt32LE(eocd + 16)
+    const entries = new Map<string, { method: number; compSize: number; localOffset: number }>()
+    let pos = cdOffset
+    for (let i = 0; i < cdCount && pos + 46 <= buf.length; i += 1) {
+      if (buf.readUInt32LE(pos) !== 0x02014b50) break
+      const method = buf.readUInt16LE(pos + 10)
+      const compSize = buf.readUInt32LE(pos + 20)
+      const nameLen = buf.readUInt16LE(pos + 28)
+      const extraLen = buf.readUInt16LE(pos + 30)
+      const commentLen = buf.readUInt16LE(pos + 32)
+      const localOffset = buf.readUInt32LE(pos + 42)
+      const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8').replace(/\\/g, '/').toLowerCase()
+      pos += 46 + nameLen + extraLen + commentLen
+      entries.set(name, { method, compSize, localOffset })
+    }
+    const readBuf = (entryName: string): Buffer | null => {
+      const hit = entries.get(entryName.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase())
+      if (hit == null) return null
+      const { method, compSize, localOffset } = hit
+      if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) return null
+      const lNameLen = buf.readUInt16LE(localOffset + 26)
+      const lExtraLen = buf.readUInt16LE(localOffset + 28)
+      const dataStart = localOffset + 30 + lNameLen + lExtraLen
+      if (dataStart + compSize > buf.length) return null
+      const raw = buf.subarray(dataStart, dataStart + compSize)
+      if (method === 0) return Buffer.from(raw)
+      if (method === 8) return inflateRawSync(raw)
+      return null
+    }
+    return {
+      readBuf,
+      readText: (entryName: string): string | null => {
+        const b = readBuf(entryName)
+        return b == null ? null : b.toString('utf8')
+      },
+      listEntries: (): string[] => [...entries.keys()],
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 从 .docx（ZIP）直接读取指定条目文本（非合法 ZIP 或条目不存在时返回 null） */
+function readZipEntryText(docxPath: string, entryName: string): string | null {
+  return openDocxZip(docxPath)?.readText(entryName) ?? null
+}
+
+function parseRelsMap(relsXml: string | null, baseDir: string): Map<string, string> {
+  const map = new Map<string, string>()
+  if (relsXml == null) return map
+  const tagRe = /<Relationship\b([^>]*)\/?>/gi
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(relsXml)) != null) {
+    const attrs = m[1]
+    const id = /\bId\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    const target = /\bTarget\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    const mode = /\bTargetMode\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    if (id == null || target == null || mode?.toLowerCase() === 'external') continue
+    const clean = target.replace(/\\/g, '/')
+    let resolved: string
+    if (clean.startsWith('/')) {
+      resolved = clean.replace(/^\/+/, '')
+    } else {
+      const segs = (baseDir === '' ? [] : baseDir.split('/')).concat(clean.split('/'))
+      const norm: string[] = []
+      for (const s of segs) {
+        if (s === '' || s === '.') continue
+        if (s === '..') norm.pop()
+        else norm.push(s)
+      }
+      resolved = norm.join('/')
+    }
+    map.set(id, resolved)
+  }
+  return map
+}
+
+interface StyleMeta {
+  name: string
+  outlineLvl?: number
+  basedOn?: string
+}
+
+function parseStylesMap(stylesXml: string | null): Map<string, StyleMeta> {
+  const map = new Map<string, StyleMeta>()
+  if (stylesXml == null) return map
+  const styleRe = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/gi
+  let m: RegExpExecArray | null
+  while ((m = styleRe.exec(stylesXml)) != null) {
+    const attrs = m[1]
+    const body = m[2]
+    const type = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '').toLowerCase()
+    if (type !== '' && type !== 'paragraph') continue
+    const id = /\bw:styleId\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    if (id == null || id === '') continue
+    const name = /<w:name\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1] ?? id
+    const basedOn = /<w:basedOn\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]
+    const olRaw = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(body)?.[1]
+    const ol = olRaw != null ? Number(olRaw) : undefined
+    map.set(id, {
+      name,
+      ...(ol != null && Number.isInteger(ol) ? { outlineLvl: ol } : {}),
+      ...(basedOn != null ? { basedOn } : {}),
+    })
+  }
+  return map
+}
+
+function headingLevelByName(nameOrId: string): number {
+  const s = nameOrId.trim()
+  if (s === '' || /^toc\s*\d*$/i.test(s)) return 0
+  const m = /^(?:heading|标题)\s*([1-9])$/i.exec(s)
+  return m != null ? Number(m[1]) : 0
+}
+
+function headingLevelOfPPr(pPr: string, styleMap: ReadonlyMap<string, StyleMeta>): { level: number; style: string } {
+  const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1] ?? ''
+  const styleName = styleMap.get(styleId)?.name ?? styleId
+  const directOl = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPr)?.[1]
+  if (directOl != null) {
+    const n = Number(directOl)
+    if (Number.isInteger(n) && n >= 0 && n <= 8) return { level: n + 1, style: styleName }
+    if (n >= 9) return { level: 0, style: styleName }
+  }
+  if (styleId !== '') {
+    let cur: string | undefined = styleId
+    const visited = new Set<string>()
+    for (let hop = 0; hop < 10 && cur != null && !visited.has(cur); hop += 1) {
+      visited.add(cur)
+      const meta = styleMap.get(cur)
+      if (meta == null) break
+      if (meta.outlineLvl != null) {
+        if (meta.outlineLvl >= 0 && meta.outlineLvl <= 8) return { level: meta.outlineLvl + 1, style: styleName }
+        return { level: 0, style: styleName }
+      }
+      cur = meta.basedOn
+    }
+    const byName = headingLevelByName(styleId) || headingLevelByName(styleName)
+    if (byName > 0) return { level: byName, style: styleName }
+  }
+  return { level: 0, style: styleName }
+}
+
+function extractBodyDirectNodes(bodyXml: string): Array<{ tag: 'w:p' | 'w:tbl'; xml: string }> {
+  const out: Array<{ tag: 'w:p' | 'w:tbl'; xml: string }> = []
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let depth = 0
+  let inTag: 'w:p' | 'w:tbl' | null = null
+  let inStart = -1
+  let innerDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(bodyXml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (inTag != null) {
+      if (slash === '' && selfClose === '') innerDepth += 1
+      else if (slash === '/') {
+        innerDepth -= 1
+        if (innerDepth === 0) {
+          out.push({ tag: inTag, xml: bodyXml.slice(inStart, m.index + m[0].length) })
+          inTag = null
+          inStart = -1
+        }
+      }
+      continue
+    }
+    if (depth === 0 && slash === '' && (name === 'w:p' || name === 'w:tbl')) {
+      if (selfClose === '/') out.push({ tag: name, xml: m[0] })
+      else { inTag = name; inStart = m.index; innerDepth = 1 }
+    } else if (slash === '' && selfClose === '') {
+      depth += 1
+    } else if (slash === '/' && depth > 0) {
+      depth -= 1
+    }
+  }
+  return out
+}
+
+interface RawXmlPic {
+  rId: string
+  width?: string
+  height?: string
+}
+
+function extractInlinePictures(xml: string): RawXmlPic[] {
+  const cleaned = stripXmlBlocks(xml, new Set(['mc:Fallback', 'w:txbxContent', 'w:del', 'w:moveFrom']))
+  const out: RawXmlPic[] = []
+  const blockRe = /<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>|<w:pict\b[^>]*>[\s\S]*?<\/w:pict>/gi
+  let m: RegExpExecArray | null
+  while ((m = blockRe.exec(cleaned)) != null) {
+    const blk = m[0]
+    if (/^<w:drawing\b/i.test(blk)) {
+      const blip = /<a:blip\b[^>]*\br:(?:embed|link)\s*=\s*["']([^"']+)["']/i.exec(blk)
+      if (blip == null) continue
+      const ext = /<wp:extent\b([^>]*)\/?>/i.exec(blk)?.[1] ?? ''
+      const cx = Number(/\bcx\s*=\s*["'](\d+)["']/i.exec(ext)?.[1] ?? '0')
+      const cy = Number(/\bcy\s*=\s*["'](\d+)["']/i.exec(ext)?.[1] ?? '0')
+      out.push({
+        rId: blip[1],
+        ...(cx > 0 ? { width: String(Math.round((cx / 360_000) * 10) / 10) + 'cm' } : {}),
+        ...(cy > 0 ? { height: String(Math.round((cy / 360_000) * 10) / 10) + 'cm' } : {}),
+      })
+    } else {
+      const img = /<v:imagedata\b[^>]*\b(?:r:id|o:relid)\s*=\s*["']([^"']+)["']/i.exec(blk)
+      if (img != null) out.push({ rId: img[1] })
+    }
+  }
+  return out
+}
+
+function countXmlPictures(xml: string): number {
+  const cleaned = stripXmlBlocks(xml, new Set(['mc:Fallback', 'w:del', 'w:moveFrom']))
+  const matches = cleaned.match(/<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>|<w:pict\b[^>]*>[\s\S]*?<\/w:pict>/gi)
+  return matches?.length ?? 0
+}
+
+function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: boolean } {
+  const inner = innerXmlOf(tblXml)
+  const trXmls = extractDirectXmlChildren(inner, 'w:tr')
+  const rows: string[][] = []
+  let hasExplicitMerge = false
+  let minCols = Infinity
+  let maxCols = 0
+  for (const trXml of trXmls) {
+    const tcXmls = extractDirectXmlChildren(innerXmlOf(trXml), 'w:tc')
+    const row: string[] = []
+    for (const tcXml of tcXmls) {
+      const tcInner = innerXmlOf(tcXml)
+      const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
+      const span = Number(/<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)?.[1] ?? '1')
+      if (span > 1 || /<w:vMerge\b/i.test(tcPr)) hasExplicitMerge = true
+      const pXmls = extractDirectXmlChildren(tcInner, 'w:p')
+      const parts: string[] = []
+      let hasBold = false
+      for (const pXml of pXmls) {
+        const runs = parseParagraphRunsXml(pXml)
+        if (runs.some((r) => r.bold)) {
+          hasBold = true
+          parts.push(runs.map((r) => (r.bold ? '**' + escStars(r.text) + '**' : escStars(r.text))).join(''))
+        } else {
+          parts.push(runs.map((r) => r.text).join(''))
+        }
+      }
+      row.push(hasBold ? parts.join(' ').trim() : parts.join(' ').trim())
+    }
+    if (row.length < minCols) minCols = row.length
+    if (row.length > maxCols) maxCols = row.length
+    rows.push(row)
+  }
+  const suspectedMerge = hasExplicitMerge || (rows.length > 0 && minCols !== maxCols)
+  if (rows.length > 0) rows[0] = rows[0].map((c) => c.replace(/\*\*/g, ''))
+  return { rows, suspectedMerge }
+}
+
+const KNOWN_EXT_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  webp: 'image/webp',
+  emf: 'image/x-emf',
+  wmf: 'image/x-wmf',
+}
+
+function sniffMime(buf: Buffer, mediaPath: string): string {
+  const extM = /\.([A-Za-z0-9]+)$/.exec(mediaPath)
+  const byExt = extM != null ? KNOWN_EXT_MIME[extM[1].toLowerCase()] : undefined
+  if (byExt != null) return byExt
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (buf.length >= 6 && buf.subarray(0, 3).toString('latin1') === 'GIF') return 'image/gif'
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('latin1') === 'RIFF' && buf.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
+  return ''
+}
+
+function extractXmlPlainText(xml: string, tag: 'w:t' | 'w:delText'): string {
+  const re = new RegExp('<' + tag + '\\b[^>]*>([\\s\\S]*?)<\\/' + tag + '>', 'g')
+  let out = ''
+  let m: RegExpExecArray | null
+  while ((m = re.exec(xml)) != null) out += decodeXmlEntities(m[1] ?? '')
+  return out.trim()
+}
+
+function extractRevisionsInXml(xml: string, elemIdx: number): Array<ImportedRevision & { elemIdx: number }> {
+  const out: Array<ImportedRevision & { elemIdx: number }> = []
+  const revRe = /<w:(ins|del)\b([^>]*)>([\s\S]*?)<\/w:\1>/g
+  let m: RegExpExecArray | null
+  while ((m = revRe.exec(xml)) != null) {
+    const kind = m[1] === 'ins' ? 'insert' : 'delete'
+    const attrs = m[2]
+    const inner = m[3]
+    const id = /\bw:id\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? ''
+    const author = decodeXmlEntities(/\bw:author\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '')
+    const date = /\bw:date\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? ''
+    const text = kind === 'insert' ? extractXmlPlainText(inner, 'w:t') : extractXmlPlainText(inner, 'w:delText')
+    out.push({ id, type: kind, author, date, text, elemIdx })
+  }
+  return out
+}
+
+function parseCommentsFromZip(zip: DocxZip): Array<Omit<ImportedComment, 'anchorText'>> {
+  const xml = zip.readText('word/comments.xml')
+  if (xml == null) return []
+  const doneByParaId = new Set<string>()
+  const extXml = zip.readText('word/commentsExtended.xml')
+  if (extXml != null) {
+    const extRe = /<w15:commentEx\b([^>]*)\/?>/gi
+    let em: RegExpExecArray | null
+    while ((em = extRe.exec(extXml)) != null) {
+      const attrs = em[1]
+      const pid = /\bw15:paraId\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+      const done = /\bw15:done\s*=\s*["']1["']/i.test(attrs)
+      if (pid != null && done) doneByParaId.add(pid)
+    }
+  }
+  const out: Array<Omit<ImportedComment, 'anchorText'>> = []
+  const cRe = /<w:comment\b([^>]*)>([\s\S]*?)<\/w:comment>/g
+  let m: RegExpExecArray | null
+  while ((m = cRe.exec(xml)) != null) {
+    const attrs = m[1]
+    const inner = m[2]
+    const id = /\bw:id\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? ''
+    const author = decodeXmlEntities(/\bw:author\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '')
+    const initials = decodeXmlEntities(/\bw:initials\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '')
+    const date = /\bw:date\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? ''
+    const pId = /\bw14:paraId\s*=\s*["']([^"']+)["']/i.exec(inner)?.[1]
+    const done = pId != null && doneByParaId.has(pId)
+    const text = extractXmlPlainText(inner, 'w:t')
+    out.push({ id, author, initials, date, done, text })
+  }
+  return out
+}
+
+function decodeXmlEntities(s: string): string {
+  return s.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
+    if (ent === 'amp') return '&'
+    if (ent === 'lt') return '<'
+    if (ent === 'gt') return '>'
+    if (ent === 'quot') return '"'
+    if (ent === 'apos') return "'"
+    if (ent.startsWith('#x') || ent.startsWith('#X')) {
+      const n = Number.parseInt(ent.slice(2), 16)
+      return Number.isFinite(n) ? String.fromCodePoint(n) : ''
+    }
+    if (ent.startsWith('#')) {
+      const n = Number.parseInt(ent.slice(1), 10)
+      return Number.isFinite(n) ? String.fromCodePoint(n) : ''
+    }
+    return ''
+  })
+}
+
+function extractDirectXmlChildren(parentXml: string, tagName: string): string[] {
+  const out: string[] = []
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let depth = 0
+  let inStart = -1
+  let innerDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(parentXml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (inStart >= 0) {
+      if (slash === '' && selfClose === '') innerDepth += 1
+      else if (slash === '/') {
+        innerDepth -= 1
+        if (innerDepth === 0) {
+          out.push(parentXml.slice(inStart, m.index + m[0].length))
+          inStart = -1
+        }
+      }
+      continue
+    }
+    if (depth === 0 && slash === '' && name === tagName) {
+      if (selfClose === '/') out.push(m[0])
+      else { inStart = m.index; innerDepth = 1 }
+    } else if (slash === '' && selfClose === '') {
+      depth += 1
+    } else if (slash === '/' && depth > 0) {
+      depth -= 1
+    }
+  }
+  return out
+}
+
+function innerXmlOf(elXml: string): string {
+  const openEnd = elXml.indexOf('>')
+  const closeStart = elXml.lastIndexOf('</')
+  if (openEnd < 0 || closeStart <= openEnd) return ''
+  return elXml.slice(openEnd + 1, closeStart)
+}
+
+function stripXmlBlocks(xml: string, skipTags: ReadonlySet<string>): string {
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let out = ''
+  let last = 0
+  let skipDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(xml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (skipDepth > 0) {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/') {
+        skipDepth -= 1
+        if (skipDepth === 0) last = m.index + m[0].length
+      }
+      continue
+    }
+    if (slash === '' && skipTags.has(name)) {
+      out += xml.slice(last, m.index)
+      if (selfClose === '/') last = m.index + m[0].length
+      else skipDepth = 1
+    }
+  }
+  if (skipDepth === 0) out += xml.slice(last)
+  return out
+}
+
+const SKIP_PARA_SUBTREES = new Set(['w:pPr', 'w:del', 'w:moveFrom', 'mc:Fallback', 'w:txbxContent', 'w:drawing', 'w:pict'])
+const SKIP_RUN_SUBTREES = new Set(['w:rPr', 'w:drawing', 'w:pict', 'mc:Fallback', 'w:instrText', 'w:delText'])
+
+function parseOoxmlBool(attrs: string): boolean {
+  const val = /\bw:val\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+  if (val == null) return true
+  const s = val.trim().toLowerCase()
+  if (s === '0' || s === 'false' || s === 'off') return false
+  return s === '1' || s === 'true' || s === 'on'
+}
+
+/** 精确判断 `<w:rPr>` 是否加粗：显式 `<w:b w:val="0|false"/>` 为 false，`<w:b/>` / `1` / `true` 为 true */
+function isRunBold(rPr: string): boolean {
+  if (rPr === '') return false
+  const bMatch = /<w:b(?:\s([^>]*))?\/?>/.exec(rPr)
+  if (bMatch != null) return parseOoxmlBool(bMatch[1] ?? '')
+  const bCsMatch = /<w:bCs(?:\s([^>]*))?\/?>/.exec(rPr)
+  if (bCsMatch != null) return parseOoxmlBool(bCsMatch[1] ?? '')
+  return false
+}
+
+function parseParagraphRunsXml(pXml: string): AnnotatedRun[] {
+  const inner = innerXmlOf(pXml)
+  if (inner === '') return []
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  const runXmls: string[] = []
+  let skipDepth = 0
+  let runStart = -1
+  let runDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(inner)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (skipDepth > 0) {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/') skipDepth -= 1
+      continue
+    }
+    if (runStart >= 0) {
+      if (slash === '' && selfClose === '') runDepth += 1
+      else if (slash === '/') {
+        runDepth -= 1
+        if (runDepth === 0) {
+          runXmls.push(inner.slice(runStart, m.index + m[0].length))
+          runStart = -1
+        }
+      }
+      continue
+    }
+    if (slash === '' && SKIP_PARA_SUBTREES.has(name)) {
+      if (selfClose === '') skipDepth = 1
+    } else if (slash === '' && name === 'w:r' && selfClose === '') {
+      runStart = m.index
+      runDepth = 1
+    }
+  }
+
+  const out: AnnotatedRun[] = []
+  for (const runXml of runXmls) {
+    const runInner = innerXmlOf(runXml)
+    if (runInner === '') continue
+    const rPr = /<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/.exec(runInner)?.[1] ?? ''
+    const bold = isRunBold(rPr)
+    const content = stripXmlBlocks(runInner, SKIP_RUN_SUBTREES)
+    const tokRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>/g
+    let text = ''
+    let tm: RegExpExecArray | null
+    while ((tm = tokRe.exec(content)) != null) {
+      if (tm[0].startsWith('<w:tab')) text += '\t'
+      else text += decodeXmlEntities(tm[1] ?? '')
+    }
+    if (text !== '') out.push({ text, bold })
+  }
+  return out
+}
+
+/**
+ * 直接从 docx ZIP 内的 `word/document.xml` 解析 `<w:body>` 直接子级段落的 run 级加粗信息。
+ *
+ * 进程内纯 TypeScript 解析优势：
+ *  - 无子进程 stdout 缓冲区上限限制（彻底避免大文档 JSON 截断）；
+ *  - 零额外子进程开销；
+ *  - 跳过 `<w:del>` 删除修订、保留 `<w:ins>` 插入修订，精确识别 `<w:b w:val="0|false"/>`。
+ * 非合法 ZIP 或读不到 `word/document.xml` 时返回 null。
+ */
+export function readBodyRunsFromDocx(docxPath: string): Map<string, AnnotatedRun[]> | null {
+  const docXml = readZipEntryText(docxPath, 'word/document.xml')
+  if (docXml == null) return null
+  const cleaned = docXml.replace(/<!--[\s\S]*?-->/g, '')
+  const bodyOpen = /<w:body\b[^>]*>/.exec(cleaned)
+  if (bodyOpen == null) return null
+  const bodyStart = bodyOpen.index + bodyOpen[0].length
+  const bodyClose = cleaned.lastIndexOf('</w:body>')
+  if (bodyClose < bodyStart) return null
+  const bodyXml = cleaned.slice(bodyStart, bodyClose)
+
+  const paraXmls = extractDirectXmlChildren(bodyXml, 'w:p')
+  const map = new Map<string, AnnotatedRun[]>()
+  for (let i = 0; i < paraXmls.length; i += 1) {
+    const pXml = paraXmls[i]
+    const runs = parseParagraphRunsXml(pXml)
+    if (runs.length > 0) {
+      map.set('/body/p[' + String(i + 1) + ']', runs)
+      const openEnd = pXml.indexOf('>')
+      if (openEnd > 0) {
+        const paraId = /\b(?:w14:)?paraId\s*=\s*["']([^"']+)["']/i.exec(pXml.slice(0, openEnd))?.[1]
+        if (paraId != null && paraId !== '') {
+          map.set('/body/p[@paraId=' + paraId + ']', runs)
+        }
+      }
+    }
+  }
+  return map
+}
+
+/** 转义字面量 `**`（导入再导出时不会被误当成加粗开关） */
+const escStars = (s: string): string => s.replace(/\*\*/g, '\\*\\*')
+
+/**
+ * 把"加粗片段"还原成 Markdown 标记：在原文里按顺序找到每个加粗片段，外面包 `**…**`。
+ * 不重建原文 —— annotated 可能省略列表编号/拆段，重建会丢字；只在原文上插标记。
+ */
+function applyBoldMarkers(text: string, runs: AnnotatedRun[] | undefined): string {
+  if (runs == null || !runs.some((r) => r.bold)) return text
+  let out = ''
+  let cursor = 0
+  for (const r of runs) {
+    if (!r.bold) continue
+    const needle = r.text
+    if (needle.trim() === '') continue
+    const idx = text.indexOf(needle, cursor)
+    if (idx < 0) continue
+    out += escStars(text.slice(cursor, idx)) + '**' + escStars(needle) + '**'
+    cursor = idx + needle.length
+  }
+  out += escStars(text.slice(cursor))
+  return out
+}
+
+/** GFM 管道表（单元格里的 | 与换行转义） */
+function pipeTable(rows: string[][]): string {
+  if (rows.length === 0) return ''
+  const cols = rows.reduce((m, r) => Math.max(m, r.length), 0)
+  const pad = (r: string[]): string[] => [...r, ...new Array<string>(Math.max(0, cols - r.length)).fill('')]
+  const cell = (s: string): string => s.replace(/\|/g, '\\|').replace(/\n/g, ' ')
+  const header = pad(rows[0]).map(cell)
+  const body = rows.slice(1).map((r) => pad(r).map(cell))
+  const lines = [
+    '| ' + header.join(' | ') + ' |',
+    '| ' + new Array<string>(cols).fill('---').join(' | ') + ' |',
+    ...body.map((r) => '| ' + r.join(' | ') + ' |'),
+  ]
+  return lines.join('\n')
+}
+
+/** 图片题注：`图7-1 应用架构图` → `应用架构图`（无编号原样） */
+function captionTitle(text: string): string {
+  const m = CAPTION_RE.exec(text.trim())
+  return m == null ? text.trim() : (m[2] ?? '').trim()
+}
+
+/** 保存一张图片到 `_源/媒体`（内容寻址）；同内容已存在就复用 */
+function saveImage(
+  mediaDir: string,
+  mediaRel: string,
+  buf: Buffer,
+  contentType: string,
+  /** 已存在的媒体：sha1 → 文件名（复用原文件名，避免"同一张图换个名字"被当成改动） */
+  existingOf?: (sha1: string) => string,
+): { relPath: string; sha1: string; sha8: string; ext: string } {
+  const sha1 = sha1Of(buf)
+  const sha8 = sha1.slice(0, 8)
+  const mime = contentType.trim().toLowerCase()
+  let ext = IMG_MIME_EXT[mime] ?? ''
+  if (ext === '') ext = 'bin'
+  mkdirSync(mediaDir, { recursive: true })
+  // 先看项目里有没有同内容的旧文件（名字可能不是 sha8）——原样沿用，保证"没换图"不比出差异
+  const existed = existingOf?.(sha1) ?? ''
+  const name = existed !== '' ? existed : sha8 + '.' + ext
+  const final = join(mediaDir, name)
+  if (!existsSync(final)) writeFileSyncRetry(final, buf)
+  return { relPath: (mediaRel.replace(/\\/g, '/').replace(/\/+$/, '') + '/' + name), sha1, sha8, ext }
+}
+
+/**
+ * 解析 docx。
+ *
+ * 前置：原文件已复制到项目内（路由层负责），`mediaDir` 是项目内的 `_源/媒体`。
+ * 返回 `ok:false` 时不会写任何图片以外的文件；图片可能已落盘（内容寻址，可安全重试）。
+ */
+export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
+  const maxElements = opts.maxElements ?? 20_000
+  const file = opts.docxPath
+  let bytes = 0
+  let sha1 = ''
+  try {
+    if (!existsSync(file)) return { ok: false, error: '文件不存在：' + file }
+    const st = statSync(file)
+    if (!st.isFile()) return { ok: false, error: '不是文件：' + file }
+    bytes = st.size
+    sha1 = sha1Of(readFileSync(file))
+  } catch (e) {
+    return { ok: false, error: '读原文件失败：' + errText(e) }
+  }
+  if (bytes <= 0) return { ok: false, error: '文件是空的：' + file }
+  if (bytes > 30 * 1024 * 1024) return { ok: false, error: '文件超过 30MB 上限：' + String(bytes) }
+
+  const zip = openDocxZip(file)
+  const docXml = zip?.readText('word/document.xml') ?? null
+  if (zip == null || docXml == null) {
+    return { ok: false, error: '这份文档不是合法的 .docx（读不到 word/document.xml）' }
+  }
+  const cleanedDoc = docXml.replace(/<!--[\s\S]*?-->/g, '')
+  const bodyOpen = /<w:body\b[^>]*>/.exec(cleanedDoc)
+  const bodyClose = cleanedDoc.lastIndexOf('</w:body>')
+  if (bodyOpen == null || bodyClose < bodyOpen.index + bodyOpen[0].length) {
+    return { ok: false, error: '这份文档没有可读的正文块（缺少 <w:body>）' }
+  }
+  const bodyXml = cleanedDoc.slice(bodyOpen.index + bodyOpen[0].length, bodyClose)
+  const docRels = parseRelsMap(zip.readText('word/_rels/document.xml.rels'), 'word')
+  const styleMap = parseStylesMap(zip.readText('word/styles.xml'))
+  const directNodes = extractBodyDirectNodes(bodyXml)
+
+  const warnings: string[] = []
+  const elements: Element[] = []
+  const allHeadings: Heading[] = []
+  const annotatedByPath = new Map<string, AnnotatedRun[]>()
+  const rawPicsByPara = new Map<string, RawXmlPic[]>()
+  const rawPicsByTable = new Map<string, RawXmlPic[]>()
+  const tableXmlByPath = new Map<string, string>()
+  const commentAnchorById = new Map<string, number>()
+  const rawRevisions: Array<ImportedRevision & { elemIdx: number }> = []
+
+  let pCount = 0
+  let tblCount = 0
+  for (const node of directNodes) {
+    const elemIdx = elements.length
+    const anchorRe = /<w:(?:commentRangeStart|commentReference)\b[^>]*\bw:id\s*=\s*["']([^"']+)["']/gi
+    let am: RegExpExecArray | null
+    while ((am = anchorRe.exec(node.xml)) != null) {
+      if (!commentAnchorById.has(am[1])) commentAnchorById.set(am[1], elemIdx)
+    }
+    for (const rev of extractRevisionsInXml(node.xml, elemIdx)) rawRevisions.push(rev)
+
+    if (node.tag === 'w:p') {
+      pCount += 1
+      const path = '/body/p[' + String(pCount) + ']'
+      const runs = parseParagraphRunsXml(node.xml)
+      const text = runs.map((r) => r.text).join('')
+      if (runs.length > 0) {
+        annotatedByPath.set(path, runs)
+        const openEnd = node.xml.indexOf('>')
+        if (openEnd > 0) {
+          const paraId = /\b(?:w14:)?paraId\s*=\s*["']([^"']+)["']/i.exec(node.xml.slice(0, openEnd))?.[1]
+          if (paraId != null && paraId !== '') annotatedByPath.set('/body/p[@paraId=' + paraId + ']', runs)
+        }
+      }
+      elements.push({ path, type: 'paragraph', text })
+      const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(node.xml)?.[1] ?? ''
+      const { level, style } = headingLevelOfPPr(pPr, styleMap)
+      if (level >= 1 && text.trim() !== '') {
+        allHeadings.push({ line: pCount, level, text: text.trim(), style })
+      }
+      const pics = extractInlinePictures(node.xml)
+      if (pics.length > 0) rawPicsByPara.set(path, pics)
+    } else {
+      tblCount += 1
+      const path = '/body/tbl[' + String(tblCount) + ']'
+      elements.push({ path, type: 'table', text: '' })
+      tableXmlByPath.set(path, node.xml)
+      const pics = extractInlinePictures(node.xml)
+      if (pics.length > 0) rawPicsByTable.set(path, pics)
+    }
+  }
+
+  if (elements.length === 0) return { ok: false, error: '这份文档没有可读的正文块（可能是加密/损坏的 docx）' }
+  if (elements.length > maxElements) {
+    return { ok: false, error: '文档太大：' + String(elements.length) + ' 个块，超过 ' + String(maxElements) + ' 上限' }
+  }
+
+  let inferredHeadings = false
+  if (allHeadings.length === 0) {
+    const inferred = inferPseudoHeadings(elements, annotatedByPath)
+    if (inferred.length > 0) {
+      allHeadings.push(...inferred)
+      inferredHeadings = true
+      warnings.push('未检测到 Word 标题样式，已按编号/加粗自动识别候选目录（共 ' + String(inferred.length) + ' 节），请在预览中核对层级与勾选')
+    } else {
+      return { ok: false, error: '这份文档没有识别到标题：请先在 Word 中给章/节套用「标题 1/2/3」样式后再导入。' }
+    }
+  }
+  allHeadings.sort((a, b) => a.line - b.line)
+
+  // 前置件：从第一个"一级标题且不是目录/封面"开始；之前的标题与正文都不进章节树
+  let first = 0
+  for (let i = 0; i < allHeadings.length; i += 1) {
+    if (allHeadings[i].level === 1 && !isFrontMatterTitle(plainTitle(allHeadings[i].text))) { first = i; break }
+  }
+  if (first > 0) warnings.push('已跳过封面/目录等前置内容（' + String(first) + ' 个标题）')
+  const headings = allHeadings.slice(first)
+  if (headings.length === 0) return { ok: false, error: '去掉目录/封面后没有正文标题' }
+
+  const ordToElem: number[] = [-1]
+  elements.forEach((e, i) => { if (e.type === 'paragraph' || e.type === '') ordToElem.push(i) })
+  const elemAtLine = (line: number): number => ordToElem[line] ?? Math.min(elements.length - 1, Math.max(0, line - 1))
+  interface AlignedHeading extends Heading { at: number }
+  const heads: AlignedHeading[] = headings
+    .map((hd) => ({ ...hd, at: elemAtLine(hd.line) }))
+    .sort((a, b) => a.at - b.at)
+  const headingByAt = new Map<number, AlignedHeading>()
+  const lineOfAt = new Map<number, number>()
+  for (const hd of heads) { headingByAt.set(hd.at, hd); lineOfAt.set(hd.at, hd.line) }
+
+  const sectionOf = (idx: number): number => {
+    let hit = -1
+    for (let s = 0; s < heads.length; s += 1) {
+      if (heads[s].at <= idx) hit = s
+      else break
+    }
+    return hit
+  }
+
+  // 图片：直接从 docx ZIP 的 word/media/* 提取，内容寻址去重
+  const picturesByPara = new Map<string, ImportedImage[]>()
+  const picturesByTable = new Map<string, ImportedImage[]>()
+  const imageCache = new Map<string, ImportedImage>()
+  let imageCount = 0
+  let skippedPictures = 0
+  // 统计页眉/页脚/文本框里的非正文图片
+  const txbxRe = /<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/gi
+  let tbm: RegExpExecArray | null
+  while ((tbm = txbxRe.exec(bodyXml)) != null) skippedPictures += countXmlPictures(tbm[0])
+  for (const entryName of zip.listEntries()) {
+    if (/^word\/(?:header|footer)\d*\.xml$/i.test(entryName)) {
+      const partXml = zip.readText(entryName)
+      if (partXml != null) skippedPictures += countXmlPictures(partXml)
+    }
+  }
+
+  let mediaIndex: Map<string, string> | null = null
+  const existingNameOf = (sha: string): string => {
+    if (mediaIndex == null) {
+      mediaIndex = new Map()
+      try {
+        for (const name of readdirSync(opts.mediaDir)) {
+          if (name.startsWith('.tmp-')) continue
+          try {
+            const s = sha1Of(readFileSync(join(opts.mediaDir, name)))
+            if (!mediaIndex.has(s)) mediaIndex.set(s, name)
+          } catch { /* 单个文件读不到跳过 */ }
+        }
+      } catch { /* 目录不存在 = 没有可复用 */ }
+    }
+    return mediaIndex.get(sha) ?? ''
+  }
+
+  const exportRawPics = (raws: RawXmlPic[]): ImportedImage[] => {
+    const out: ImportedImage[] = []
+    for (const rp of raws) {
+      if (imageCount >= 400) { warnings.push('图片超过 400 张，后面的已跳过'); break }
+      const mediaPath = docRels.get(rp.rId)
+      if (mediaPath == null) continue
+      let saved = imageCache.get(mediaPath)
+      if (saved == null) {
+        const buf = zip.readBuf(mediaPath)
+        if (buf == null || buf.length === 0) {
+          warnings.push('图片导出失败（' + mediaPath + '）：ZIP 内缺失')
+          continue
+        }
+        const mime = sniffMime(buf, mediaPath)
+        const s = saveImage(opts.mediaDir, opts.mediaRel, buf, mime, existingNameOf)
+        saved = {
+          sha8: s.sha8, sha1: s.sha1, ext: s.ext, relPath: s.relPath, alt: '',
+          ...(rp.width != null ? { width: rp.width } : {}),
+          ...(rp.height != null ? { height: rp.height } : {}),
+          relId: rp.rId,
+        }
+        imageCache.set(mediaPath, saved)
+      }
+      imageCount += 1
+      out.push({ ...saved })
+    }
+    return out
+  }
+
+  for (const [paraPath, raws] of rawPicsByPara.entries()) {
+    const imgs = exportRawPics(raws)
+    if (imgs.length > 0) picturesByPara.set(paraPath, imgs)
+  }
+  for (const [tablePath, raws] of rawPicsByTable.entries()) {
+    const imgs = exportRawPics(raws)
+    if (imgs.length > 0) picturesByTable.set(tablePath, imgs)
+  }
+  if (skippedPictures > 0) {
+    warnings.push('有 ' + String(skippedPictures) + ' 张图片位于页眉/文本框等非正文区域，未导入')
+  }
+
+  // 表格内容（纯 XML 解析 + 缓存）
+  interface CachedTable { rows: string[][]; suspectedMerge: boolean }
+  const tableCache = new Map<string, CachedTable>()
+  const suspectedMergeTables = new Set<string>()
+  const tableRows = async (path: string): Promise<CachedTable | null> => {
+    const hit = tableCache.get(path)
+    if (hit != null) return hit
+    if (tableCache.size >= 200) { warnings.push('表格超过 200 张，后面的已跳过'); return null }
+    const xml = tableXmlByPath.get(path)
+    if (xml == null) { tableCache.set(path, { rows: [], suspectedMerge: false }); return null }
+    const entry = parseTableXml(xml)
+    tableCache.set(path, entry)
+    return entry
+  }
+
+  // v0.38.0（老板拍板）：每节正文只到下一个标题为止（不分层级）——父节不再累计子节全文
+  const sections: ImportedSection[] = []
+  const childrenOf: number[][] = heads.map(() => [])
+  const stack: number[] = []
+  for (let i = 0; i < heads.length; i += 1) {
+    while (stack.length > 0 && heads[stack[stack.length - 1]].level >= heads[i].level) stack.pop()
+    if (stack.length > 0) childrenOf[stack[stack.length - 1]].push(i)
+    stack.push(i)
+  }
+  const pathOf = (i: number): string[] => {
+    const out: string[] = []
+    let cur = i
+    // 向上找祖先：扫前面的标题，取最近的、level 更小的
+    while (true) {
+      let parent = -1
+      for (let j = cur - 1; j >= 0; j -= 1) {
+        if (heads[j].level < heads[cur].level) { parent = j; break }
+      }
+      if (parent < 0) break
+      out.unshift(plainTitle(heads[parent].text))
+      cur = parent
+    }
+    return out
+  }
+  /**
+   * v0.38.0（老板拍板："每节就是每节，不用功能去预判"）：
+   * 一节正文只到**下一个标题**为止（不分层级）——父节不再累计子节全文。
+   * 要不要跟着父节一起导入、哪些一起建节点，全由人勾选决定。
+   * 老批次仍是旧口径（parsed.json 已落盘），重新解析后切到新口径（老板：不用管旧项目）。
+   */
+  const endOf = (i: number): number => (i + 1 < heads.length ? heads[i + 1].at : elements.length)
+
+  for (let i = 0; i < heads.length; i += 1) {
+    const h = heads[i]
+    const start = h.at // elements 下标（0 起）
+    const end = endOf(i) // exclusive
+    const body: string[] = []
+    const imgs: ImportedImage[] = []
+    const warns: string[] = []
+    /** 已被当作图题吃掉的元素下标，下一轮跳过 */
+    const skipIdx = new Set<number>()
+    let pendingCaption = '' // 表题（在表前一段） / 图题（在图片前一段）
+    let pendingCaptionKind: '' | '表' | '图' = ''
+    for (let idx = start; idx < end && idx < elements.length; idx += 1) {
+      if (skipIdx.has(idx)) continue
+      const el = elements[idx]
+      const hh = headingByAt.get(idx)
+      if (hh != null) {
+        // 挂起的"像题注"的短句后面是标题：按普通正文补回去，不能丢
+        if (pendingCaption !== '') {
+          body.push(pendingCaption)
+          pendingCaption = ''
+          pendingCaptionKind = ''
+        }
+        if (idx !== start) {
+          const depth = Math.max(2, Math.min(9, hh.level - h.level + 1))
+          body.push('#'.repeat(depth) + ' ' + hh.text.trim())
+        }
+        continue
+      }
+      if (el.type === 'table') {
+        const tbl = await tableRows(el.path)
+        const rows = tbl?.rows ?? null
+        const tblPics = picturesByTable.get(el.path) ?? []
+        if (rows == null || rows.length === 0) {
+          warns.push('表格是空的，已跳过：' + el.path)
+          if (tblPics.length > 0) {
+            for (const p of tblPics) {
+              imgs.push(p)
+              body.push('![' + p.alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+            }
+            warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
+          }
+          continue
+        }
+        let caption = ''
+        if (pendingCaption !== '' && pendingCaptionKind === '表') {
+          caption = pendingCaption
+        } else if (body.length > 0) {
+          const last = body[body.length - 1]
+          if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && last.length <= 120) {
+            caption = body.pop() as string
+          }
+        }
+        if (caption !== '') body.push(caption)
+        body.push(pipeTable(rows))
+        if (tbl?.suspectedMerge === true) {
+          warns.push('表格存在疑似合并单元格，导入后请核对列对齐')
+          suspectedMergeTables.add(el.path)
+        }
+        if (tblPics.length > 0) {
+          for (const p of tblPics) {
+            imgs.push(p)
+            body.push('![' + p.alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+          }
+          warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
+        }
+        pendingCaption = ''
+        pendingCaptionKind = ''
+        continue
+      }
+      if (el.type === 'paragraph' || el.type === '') {
+        const pics = picturesByPara.get(el.path) ?? []
+        if (pics.length > 0) {
+          let alt = ''
+          if (pendingCaption !== '' && pendingCaptionKind === '图') {
+            alt = captionTitle(pendingCaption)
+            pendingCaption = ''
+            pendingCaptionKind = ''
+          } else {
+            if (pendingCaption !== '') {
+              body.push(pendingCaption)
+              pendingCaption = ''
+              pendingCaptionKind = ''
+            }
+            if (body.length > 0) {
+              const last = body[body.length - 1]
+              if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && last.length <= 120) {
+                alt = captionTitle(body.pop() as string)
+              }
+            }
+          }
+          // Word 里图题通常在图下面（本仓库转换器也是）：下一段如果是"图 N-M 标题"，当图题并跳过
+          if (alt === '' && idx + 1 < elements.length) {
+            const next = elements[idx + 1]
+            const nt = next.type === 'paragraph' || next.type === '' ? next.text.trim() : ''
+            if (nt !== '' && nt.length <= 120 && !headingByAt.has(idx + 1)) {
+              const cm = CAPTION_RE.exec(nt)
+              if (cm != null && cm[1] === '图') {
+                alt = captionTitle(nt)
+                skipIdx.add(idx + 1)
+              }
+            }
+          }
+          const t = el.text.trim()
+          const isUsedCaption = CAPTION_RE.test(t) && t.length <= 120 && alt !== '' && captionTitle(t) === alt
+          if (t !== '' && !isUsedCaption) {
+            body.push(applyBoldMarkers(t, annotatedByPath.get(el.path)))
+          }
+          for (const p of pics) {
+            p.alt = alt
+            imgs.push(p)
+            body.push('![' + alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+          }
+          continue
+        }
+        const t = el.text.trim()
+        if (t === '') continue
+        const cap = CAPTION_RE.exec(t)
+        if (cap != null && t.length <= 120) {
+          // 章节标题/普通"图 1 的说明见下"这类短句：先挂起，下一块是表/图才算题注
+          pendingCaption = t
+          pendingCaptionKind = cap[1] === '表' ? '表' : '图'
+          continue
+        }
+        if (pendingCaption !== '') {
+          // 题注后面不是表/图：按普通正文补回去
+          body.push(pendingCaption)
+          pendingCaption = ''
+          pendingCaptionKind = ''
+        }
+        body.push(applyBoldMarkers(t, annotatedByPath.get(el.path)))
+      }
+    }
+    if (pendingCaption !== '') body.push(pendingCaption)
+    sections.push({
+      i,
+      level: h.level,
+      rawTitle: h.text.trim(),
+      title: plainTitle(h.text),
+      path: pathOf(i),
+      bodyMd: body.join('\n\n').trim(),
+      startLine: h.line,
+      endLine: end >= elements.length ? elements.length + 1 : (lineOfAt.get(end) ?? h.line + 1),
+      children: childrenOf[i],
+      images: imgs,
+      comments: [],
+      revisions: [],
+      warnings: warns,
+    })
+  }
+
+  // 批注：从 word/comments.xml 读取并按 commentAnchorById 锚定到所属节
+  const comments: ImportedComment[] = []
+  for (const c of parseCommentsFromZip(zip)) {
+    const idx = commentAnchorById.get(c.id) ?? -1
+    const s = idx >= 0 ? sectionOf(idx) : -1
+    const anchorText = idx >= 0 ? elements[idx].text.trim().slice(0, 200) : ''
+    const item: ImportedComment = { ...c, anchorText }
+    comments.push(item)
+    if (s >= 0) sections[s].comments.push(item)
+    else warnings.push('有 1 条批注没锚到正文（' + item.text.slice(0, 30) + '…）')
+  }
+
+  // 修订：直接按解析到的 elemIdx 归入所属节
+  const revisions: ImportedRevision[] = []
+  for (const rev of rawRevisions) {
+    const s = sectionOf(rev.elemIdx)
+    const item: ImportedRevision = {
+      id: rev.id,
+      type: rev.type,
+      author: rev.author,
+      date: rev.date,
+      text: rev.text,
+    }
+    revisions.push(item)
+    if (s >= 0) sections[s].revisions.push(item)
+  }
+
+  // 统计
+  const uniqueImages = new Map<string, ImportedImage>()
+  for (const s of sections) {
+    for (const x of s.images) {
+      if (!uniqueImages.has(x.sha1)) uniqueImages.set(x.sha1, x)
+    }
+  }
+  const images = uniqueImages.size
+  if (suspectedMergeTables.size > 0) {
+    warnings.push('检测到 ' + String(suspectedMergeTables.size) + ' 张表格存在疑似合并单元格，导入后请核对列对齐')
+  }
+  let vectorCount = 0
+  for (const img of uniqueImages.values()) {
+    if (img.ext === 'emf' || img.ext === 'wmf' || img.ext === 'bin') vectorCount += 1
+  }
+  if (vectorCount > 0) {
+    warnings.push('检测到 ' + String(vectorCount) + ' 张 EMF/WMF 矢量图（多来自 Visio/公式），前端可能无法预览，建议在 Word 中另存为 PNG 后替换')
+  }
+  const stats = {
+    headings: sections.length,
+    elements: elements.length,
+    tables: tableCache.size,
+    images,
+    comments: comments.length,
+    revisions: revisions.length,
+  }
+  if (sections.length > 2000) warnings.push('标题超过 2000 个，只保留前 2000 个')
+  // v0.33.4：父节正文里重复粘贴的子树内容截掉（否则小标题全糊在正文里、比对全是噪声）
+  const dedupe = stripDuplicatedSubtrees(sections)
+  if (dedupe.cut > 0) {
+    warnings.push('已去掉 ' + String(dedupe.cut) + ' 节正文里重复粘贴的子节内容（共 '
+      + String(Math.round(dedupe.droppedChars / 1000)) + ' 千字符）')
+  }
+  return {
+    ok: true,
+    parsed: {
+      schema: IMPORT_SCHEMA,
+      fileName: file.replace(/\\/g, '/').split('/').pop() ?? file,
+      sha1,
+      bytes,
+      parsedAt: new Date().toISOString(),
+      sections: sections.slice(0, 2000),
+      warnings,
+      ...(inferredHeadings ? { inferredHeadings: true } : {}),
+      stats,
+    },
+  }
+}
+
+/**
+ * 去掉"把子树内容又用 Markdown 粘了一遍"的正文（v0.33.4）。
+ *
+ * 真实过程稿里常见这种损坏：每个标题的正文开头又写了一份 `## 子标题` + 子标题正文
+ * （多半是"先把整章 md 贴进 Word、再手动套标题样式"留下的）。
+ * 结果：父节正文把整棵子树又装了一遍（实测 90 节重复、52.6 万字符），
+ * 导入页里小标题全糊在正文里、比对也全是噪声。
+ *
+ * 判据很保守：只有当正文里出现 `#{1,6} 标题`，且**同名标题在文档序后面、层级更深**
+ * （即确实是它的真子节）时，才从这一行起截断；截下来的内容在子节里本来就有。
+ * 不动标题、不改层级、不删任何子节。
+ */
+export function stripDuplicatedSubtrees(sections: ImportedSection[]): { cut: number; droppedChars: number } {
+  const norm = (t: string): string => t
+    .replace(/^#{1,9}\s+/, '')
+    .replace(/\s+/g, '')
+    .trim()
+  const byTitle = new Map<string, number[]>()
+  sections.forEach((s, i) => {
+    const k = norm(s.title)
+    const arr = byTitle.get(k) ?? []
+    arr.push(i)
+    byTitle.set(k, arr)
+  })
+  let cut = 0
+  let droppedChars = 0
+  sections.forEach((s, i) => {
+    const lines = s.bodyMd.split(/\r?\n/)
+    for (let k = 0; k < lines.length; k += 1) {
+      const m = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lines[k])
+      if (m == null) continue
+      const cands = byTitle.get(norm(m[2])) ?? []
+      // 同名标题必须是"文档序在后面、层级更深"的真子节，否则不截（防误伤正文里的 #### 写法）
+      if (!cands.some((j) => j > i && sections[j].level > s.level)) continue
+      const kept = lines.slice(0, k).join('\n').trim()
+      const dropped = lines.slice(k).join('\n')
+      if (dropped.trim() === '') break
+      s.bodyMd = kept
+      s.warnings = [...s.warnings, '正文里重复粘贴了子节内容，已截断（' + String(dropped.length) + ' 字符）']
+      cut += 1
+      droppedChars += dropped.length
+      break
+    }
+  })
+  return { cut, droppedChars }
+}
+
+/**
+ * Markdown / 纯文本兜底（`.md` / `.txt`）：按 ATX 标题切节，图片只记引用不导出。
+ *
+ * 用于"手上只有 md 过程稿"的调试与兜底；不读批注/修订，正文原样保留（管道表照旧）。
+ */
+export function parseMarkdownFile(filePath: string): ParseResult {
+  let text = ''
+  let bytes = 0
+  let sha1 = ''
+  try {
+    if (!existsSync(filePath)) return { ok: false, error: '文件不存在：' + filePath }
+    const st = statSync(filePath)
+    if (!st.isFile()) return { ok: false, error: '不是文件：' + filePath }
+    bytes = st.size
+    const buf = readFileSync(filePath)
+    sha1 = sha1Of(buf)
+    text = buf.toString('utf8').replace(/^\uFEFF/, '')
+  } catch (e) {
+    return { ok: false, error: '读文件失败：' + errText(e) }
+  }
+  if (text.trim() === '') return { ok: false, error: '文件是空的：' + filePath }
+  const lines = text.split(/\r?\n/)
+  const heads: Array<{ line: number; level: number; text: string }> = []
+  lines.forEach((line, i) => {
+    const m = MD_HEADING_RE.exec(line)
+    if (m != null) heads.push({ line: i, level: m[1].length, text: m[2].trim() })
+  })
+  if (heads.length === 0) return { ok: false, error: '没有识别到 Markdown 标题（# / ## …）' }
+  // 前置件同 docx：封面/目录/图目录/表目录不进章节树（v0.32.2，否则"目 录"会变成一节）
+  const kept = ((): Array<{ line: number; level: number; text: string }> => {
+    let first = 0
+    for (let i = 0; i < heads.length; i += 1) {
+      if (heads[i].level === 1 && !isFrontMatterTitle(plainTitle(heads[i].text))) { first = i; break }
+    }
+    return first > 0 ? heads.slice(first) : heads
+  })()
+  if (kept.length === 0) return { ok: false, error: '去掉目录/封面后没有正文标题' }
+  const childrenOf: number[][] = kept.map(() => [])
+  const stack: number[] = []
+  for (let i = 0; i < kept.length; i += 1) {
+    while (stack.length > 0 && kept[stack[stack.length - 1]].level >= kept[i].level) stack.pop()
+    if (stack.length > 0) childrenOf[stack[stack.length - 1]].push(i)
+    stack.push(i)
+  }
+  const pathOf = (i: number): string[] => {
+    const out: string[] = []
+    let cur = i
+    for (;;) {
+      let parent = -1
+      for (let j = cur - 1; j >= 0; j -= 1) if (kept[j].level < kept[cur].level) { parent = j; break }
+      if (parent < 0) break
+      out.unshift(kept[parent].text)
+      cur = parent
+    }
+    return out
+  }
+  const sections: ImportedSection[] = kept.map((h, i) => {
+    let end = lines.length
+    for (let j = i + 1; j < kept.length; j += 1) if (kept[j].level <= h.level) { end = kept[j].line; break }
+    const body = lines.slice(h.line + 1, end).join('\n').trim()
+    const images: ImportedImage[] = []
+    for (const line of body.split(/\r?\n/)) {
+      const m = /^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line.trim())
+      if (m == null) continue
+      images.push({ sha8: '', sha1: '', ext: '', relPath: m[2], alt: m[1] })
+    }
+    return {
+      i, level: h.level, rawTitle: h.text, title: plainTitle(h.text), path: pathOf(i),
+      bodyMd: body, startLine: h.line + 1, endLine: end + 1, children: childrenOf[i],
+      images, comments: [], revisions: [], warnings: [],
+    }
+  })
+  return {
+    ok: true,
+    parsed: {
+      schema: IMPORT_SCHEMA,
+      fileName: filePath.replace(/\\/g, '/').split('/').pop() ?? filePath,
+      sha1, bytes, parsedAt: new Date().toISOString(),
+      sections, warnings: ['Markdown 兜底解析：不读批注/修订，图片只保留引用'],
+      stats: {
+        headings: sections.length, elements: lines.length, tables: 0,
+        images: sections.reduce((n, s) => n + s.images.length, 0), comments: 0, revisions: 0,
+      },
+    },
+  }
+}

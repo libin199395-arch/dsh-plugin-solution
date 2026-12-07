@@ -1,0 +1,70 @@
+Source-Available Proprietary License (All Rights Reserved)
+源码可见专有使用许可协议（保留所有权利）
+
+Copyright (c) 2026 libin199395-arch. All Rights Reserved.
+版权所有 (c) 2026 libin199395-arch。保留所有权利。
+
+================================================================================
+中文许可条款
+================================================================================
+
+本软件及其源代码、编译产物与随附文档（统称“本软件”）受著作权法及相关法律法规保护，
+全部知识产权归版权人所有。本软件采用“源码可见（Source-Available）”专有许可发布，
+而非 OSI 定义的开源许可证。
+
+1. 许可权限
+   在遵守本协议的前提下，版权人授予您一项非独占、不可转让、免许可费的有限许可：
+   (a) 个人及组织可通过 DeepSeek Harness (DSH) 客户端免费安装、配置与运行本插件；
+   (b) 社区维护者及用户可阅读、审阅与安全审计本公开仓库中的源代码，以核验本软件的
+       功能、隐私边界与安全性。
+
+2. 限制条款
+   未经版权人事先书面明确许可，任何个人或组织不得：
+   (a) 对本软件的源代码或编译产物进行商业转售、收费分发或变相售卖；
+   (b) 对本软件进行二次打包分发、镜像再发布或去除、篡改版权声明与作者署名后再发布；
+   (c) 将本软件（无论全部或部分、源码或编译产物）嵌入或集成至第三方商业产品中，
+       或作为第三方托管服务/SaaS 的组成部分对外提供服务。
+
+3. 免责声明
+   本软件按“现状（AS IS）”提供，不附带任何明示或暗示的担保，包括但不限于适销性、
+   特定用途适用性及不侵权的担保。在任何情况下，版权人均不对因使用或无法使用本软件
+   所引起的任何直接、间接、附带或后果性损害承担责任。
+
+================================================================================
+English License Terms
+================================================================================
+
+This software, including its source code, compiled artifacts, and accompanying
+documentation (collectively, the "Software"), is proprietary and protected by
+applicable copyright laws. All intellectual property rights are owned by the
+copyright holder. This Software is made available under a Source-Available
+proprietary license and is NOT an OSI-approved open source license.
+
+1. Permitted Uses
+   Subject to the terms of this License, the copyright holder grants you a
+   non-exclusive, non-transferable, royalty-free, limited license to:
+   (a) Install, configure, and run this plugin free of charge for personal or
+       organizational use within DeepSeek Harness (DSH) clients; and
+   (b) Read, inspect, and audit the source code in the public repository for
+       functional verification and security review by community maintainers and
+       end users.
+
+2. Restrictions
+   Without the prior express written permission of the copyright holder, you
+   may NOT:
+   (a) Commercially resell, sublicense, or distribute the Software (in source
+       or compiled form) for a fee;
+   (b) Repackage, redistribute, re-publish, or remove/alter copyright notices
+       or author attribution; or
+   (c) Incorporate the Software (in whole or in part, in source or compiled
+       form) into any third-party product or provide it as part of an external
+       or hosted service to third parties.
+
+3. Disclaimer of Warranty & Limitation of Liability
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY,
+   WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF,
+   OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.

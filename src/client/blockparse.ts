@@ -1,0 +1,1537 @@
+/**
+ * 块级就地编辑 · 纯函数解析与精确区间补丁（零运行期依赖，无 React/DOM）。
+ *
+ * 与 `mdview.ts`（parseArtMarkdown）、`mdtable.ts`、`tablemerge.ts` 保持同一套语法识别口径：
+ *  - 识别：heading / caption / image / table / code / pendingTip / paragraph；
+ *  - 每个块记录在 `rawText` 中的精确字符偏移 `[start, end]`，满足 `rawText.slice(b.start, b.end) === b.raw`；
+ *  - 增/删/改只操作目标区间切片，其余块、空行、`〖粗〗`、`【合并上】/【合并左】`、`【待确认】` 100% 原样保留。
+ */
+import type { MdTableAlign, MdTableStyle } from './mdtable.js'
+import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
+import type { DocFormatImagePageRule } from '../imagepagerule.js'
+import type { DocPreviewBlock } from '../docgen.js'
+
+export interface EditableBlockBase {
+  /** 稳定块序号（从 0 起） */
+  id: string
+  /** 在 rawText 中的起始字符偏移（含） */
+  start: number
+  /** 在 rawText 中的结束字符偏移（不含） */
+  end: number
+  /** 精确原文切片 `rawText.slice(start, end)` */
+  raw: string
+}
+
+export type BlockTextAlign = 'left' | 'center' | 'right' | 'justify'
+
+export interface EditableHeadingBlock extends EditableBlockBase {
+  kind: 'heading'
+  level: number
+  text: string
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  lineSpacing?: number
+  color?: string
+}
+
+export interface EditableParagraphBlock extends EditableBlockBase {
+  kind: 'paragraph'
+  text: string
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+}
+
+export interface EditableCaptionBlock extends EditableBlockBase {
+  kind: 'caption'
+  tag: '表' | '图'
+  text: string
+}
+
+export interface EditableTableBlock extends EditableBlockBase {
+  kind: 'table'
+  headers: string[]
+  aligns: MdTableAlign[]
+  rows: string[][]
+  /** 用于 parseTableMerges 渲染合并单元格的原始二维表（含表头首行） */
+  rawRows: string[][]
+  /** 用于预览对齐（纯 `---` 为 null，与 tablemerge.parseTableColAligns 同口径） */
+  colAligns?: TableColAlign[]
+  /** 表格框线预设 */
+  tableStyle?: MdTableStyle
+  /** 表格字号（pt） */
+  fontSize?: number
+  /** 显式列宽（cm） */
+  colWidths?: number[]
+  /** 显式最小行高（pt，null 表示自动） */
+  rowHeights?: Array<number | null>
+}
+
+export interface EditableImageBlock extends EditableBlockBase {
+  kind: 'image'
+  alt: string
+  path: string
+}
+
+export interface EditableCodeBlock extends EditableBlockBase {
+  kind: 'code'
+  fence: string
+  lang: string
+  text: string
+}
+
+export interface EditablePendingTipBlock extends EditableBlockBase {
+  kind: 'pendingTip'
+  text: string
+}
+
+export interface EditablePageBreakBlock extends EditableBlockBase {
+  kind: 'pagebreak'
+}
+
+export interface EditableOrientationBlock extends EditableBlockBase {
+  kind: 'orientation'
+  orientation: 'portrait' | 'landscape'
+}
+
+export type EditableBlock =
+  | EditableHeadingBlock
+  | EditableParagraphBlock
+  | EditableCaptionBlock
+  | EditableTableBlock
+  | EditableImageBlock
+  | EditableCodeBlock
+  | EditablePendingTipBlock
+  | EditablePageBreakBlock
+  | EditableOrientationBlock
+
+interface LineSpan {
+  text: string
+  start: number
+  end: number
+}
+
+function splitLinesWithOffsets(text: string): LineSpan[] {
+  const out: LineSpan[] = []
+  let lineStart = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      const end = i > lineStart && text.charCodeAt(i - 1) === 13 ? i - 1 : i
+      out.push({ text: text.slice(lineStart, end), start: lineStart, end })
+      lineStart = i + 1
+    }
+  }
+  const tailEnd = text.length > lineStart && text.charCodeAt(text.length - 1) === 13
+    ? text.length - 1
+    : text.length
+  out.push({ text: text.slice(lineStart, tailEnd), start: lineStart, end: tailEnd })
+  return out
+}
+
+function splitPipeRow(line: string): string[] {
+  let s = line.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|')) {
+    let slashes = 0
+    for (let i = s.length - 2; i >= 0 && s.charCodeAt(i) === 92; i -= 1) slashes += 1
+    if (slashes % 2 === 0) s = s.slice(0, -1)
+  }
+  const out: string[] = []
+  let buf = ''
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\' && s[i + 1] === '|') {
+      buf += '|'
+      i += 1
+      continue
+    }
+    if (s[i] === '|') {
+      out.push(buf.trim())
+      buf = ''
+      continue
+    }
+    buf += s[i]
+  }
+  out.push(buf.trim())
+  return out
+}
+
+function unescapeCell(raw: string): string {
+  return raw.trim().replace(/<br\s*\/?>/gi, '\n')
+}
+
+function isSeparatorCells(cells: string[]): boolean {
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c))
+}
+
+function parseMdAligns(cells: string[], cols: number): MdTableAlign[] {
+  const out: MdTableAlign[] = []
+  for (let i = 0; i < cols; i += 1) {
+    const c = (cells[i] ?? '').trim()
+    const left = c.startsWith(':')
+    const right = c.endsWith(':')
+    if (left && right) out.push('center')
+    else if (right) out.push('right')
+    else out.push('left')
+  }
+  return out
+}
+
+function parsePreviewColAligns(cells: string[], cols: number): TableColAlign[] | undefined {
+  const out: TableColAlign[] = []
+  let hasExplicit = false
+  for (let i = 0; i < cols; i += 1) {
+    const raw = (cells[i] ?? '').trim()
+    let a: TableColAlign = null
+    if (/^:-+:$/.test(raw)) a = 'center'
+    else if (/^:-+$/.test(raw)) a = 'left'
+    else if (/^-+:$/.test(raw)) a = 'right'
+    if (a != null) hasExplicit = true
+    out.push(a)
+  }
+  return hasExplicit ? out : undefined
+}
+
+function isTableAt(lines: LineSpan[], i: number): boolean {
+  const line = lines[i]?.text
+  const next = lines[i + 1]?.text
+  if (line == null || next == null || !line.includes('|') || !next.includes('|')) return false
+  if (/^\s*#{1,6}\s/.test(line)) return false
+  return isSeparatorCells(splitPipeRow(next))
+}
+
+/** `【待确认】` 开头段落判定（允许前导空白、列表/引用前缀或左括号，与 pendingtips.ts 同口径） */
+const PENDING_TIP_LINE_RE = /^\s*(?:(?:[-*+>]|\d+[.)])\s*|[（(]?\s*[>*_]*\s*)[【〖]待确认[】〗]/
+
+/**
+ * 将 Markdown 原文解析为带精确字符起止偏移 `[start, end]` 的可编辑块列表。
+ * 与 `mdview.ts`（parseArtMarkdown）及 `mdtable.ts` 保持一致口径。
+ */
+/** 解析段首/标题首的 `<!-- fmt: font=仿宋; size=12; align=center; indent=2; line=1.5; color=#DC2626 -->` 块级样式指令 */
+export function parseBlockStyleDirective(raw: string): {
+  text: string
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+} {
+  const m = /^<!--\s*fmt:\s*([^>]+?)\s*-->\s*/i.exec(raw)
+  if (m == null) return { text: raw }
+  let font: string | undefined
+  let size: number | undefined
+  let align: BlockTextAlign | undefined
+  let firstLineIndent: number | undefined
+  let lineSpacing: number | undefined
+  let color: string | undefined
+  for (const part of m[1].split(';')) {
+    const kv = part.trim()
+    const eq = kv.indexOf('=')
+    if (eq <= 0) continue
+    const k = kv.slice(0, eq).trim().toLowerCase()
+    const v = kv.slice(eq + 1).trim()
+    if (k === 'font' && v !== '') font = v
+    else if (k === 'size') {
+      const n = Number(v.replace(/pt$/i, ''))
+      if (Number.isFinite(n) && n >= 6 && n <= 72) size = Math.round(n * 10) / 10
+    } else if (k === 'align' && (v === 'left' || v === 'center' || v === 'right' || v === 'justify')) align = v
+    else if (k === 'indent') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0 && n <= 12) firstLineIndent = Math.round(n * 100) / 100
+    } else if (k === 'line' || k === 'linespacing') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0.8 && n <= 4) lineSpacing = Math.round(n * 100) / 100
+    } else if (k === 'color') {
+      const cm = /^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(v)
+      if (cm != null) {
+        const h = cm[1]
+        color = '#' + (h.length === 3 ? h[0] + h[0] + h[1] + h[1] + h[2] + h[2] : h).toUpperCase()
+      }
+    }
+  }
+  return {
+    text: raw.slice(m[0].length),
+    ...(font != null ? { font } : {}),
+    ...(size != null ? { size } : {}),
+    ...(align != null ? { align } : {}),
+    ...(firstLineIndent != null ? { firstLineIndent } : {}),
+    ...(lineSpacing != null ? { lineSpacing } : {}),
+    ...(color != null ? { color } : {}),
+  }
+}
+
+export interface BlockStyleMeta {
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+}
+
+/** 序列化块级字体/字号/对齐/首行缩进/行距/颜色指令前缀（均为空时不写任何注释，保持纯净 Markdown） */
+export function formatBlockWithStyle(
+  text: string,
+  style?: BlockStyleMeta,
+): string {
+  const parts: string[] = []
+  const font = (style?.font ?? '').trim()
+  const size = style?.size
+  const align = style?.align
+  const indent = style?.firstLineIndent
+  const line = style?.lineSpacing
+  const color = (style?.color ?? '').trim()
+  if (font !== '') parts.push('font=' + font)
+  if (size != null && Number.isFinite(size) && size >= 6 && size <= 72) parts.push('size=' + String(Math.round(size * 10) / 10))
+  if (align != null) parts.push('align=' + align)
+  if (indent != null && Number.isFinite(indent) && indent >= 0) parts.push('indent=' + String(Math.round(indent * 100) / 100))
+  if (line != null && Number.isFinite(line) && line >= 0.8 && line <= 4) parts.push('line=' + String(Math.round(line * 100) / 100))
+  if (/^#[0-9a-fA-F]{6}$/.test(color)) parts.push('color=' + color.toUpperCase())
+  if (parts.length === 0) return text
+  return '<!-- fmt: ' + parts.join('; ') + ' -->' + text
+}
+
+/** 清除行内富文本格式标记（加粗/斜体/下划线/删除线/字体颜色/HTML 标签），保留纯文本与换行 */
+export function stripInlineFormatMd(md: string): string {
+  let s = String(md ?? '')
+  // 去除块级 fmt 注释前缀
+  s = s.replace(/^<!--\s*fmt:[^>]*-->/, '')
+  // 反复剥离嵌套 HTML 格式标签（span/font/u/b/strong/i/em/s/del/code）
+  let prev = ''
+  while (prev !== s) {
+    prev = s
+    s = s.replace(/<\/?(?:span|font|u|b|strong|i|em|s|del|strike|code)\b[^>]*>/gi, '')
+    s = s.replace(/\*\*([\s\S]+?)\*\*/g, '$1')
+    s = s.replace(/__([\s\S]+?)__/g, '$1')
+    s = s.replace(/~~([\s\S]+?)~~/g, '$1')
+    s = s.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, '$1')
+    s = s.replace(/`([^`\n]+?)`/g, '$1')
+  }
+  return s
+}
+
+export interface TableMetaLine {
+  tableStyle?: MdTableStyle
+  fontSize?: number
+  colWidths?: number[]
+  rowHeights?: Array<number | null>
+}
+
+const BP_TABLE_STYLE_LABEL: Record<MdTableStyle, string> = {
+  doubleOuter: '外双内单',
+  grid: '全网格',
+  threeLine: '三线表',
+  borderless: '无边框',
+}
+
+function parseBpTableStyle(raw: string): MdTableStyle | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '外双内单' || t === '双外单内' || t === 'doubleouter') return 'doubleOuter'
+  if (t === '全网格' || t === '网格' || t === '有边框' || t === 'grid') return 'grid'
+  if (t === '三线表' || t === '三线' || t === 'threeline') return 'threeLine'
+  if (t === '无边框' || t === '无框线' || t === 'borderless') return 'borderless'
+  return null
+}
+
+/** 解析表格元数据行 `<!-- 表格|框线=三线表|字号=9pt|列宽=3.5,6.0|行高=28,0,36 -->`（同时兼容旧格式 `【表格|...】`） */
+export function parseTableMetaLine(line: string): TableMetaLine | null {
+  const trimmed = line.trim()
+  const cm = /^<!--\s*表格\s*[|｜](.+?)\s*-->$/.exec(trimmed)
+  const bm = cm == null ? /^[【〖]表格[|｜]([^】〗]+)[】〗]$/.exec(trimmed) : null
+  const body = cm?.[1] ?? bm?.[1]
+  if (body == null) return null
+  let tableStyle: MdTableStyle | undefined
+  let fontSize: number | undefined
+  let colWidths: number[] | undefined
+  let rowHeights: Array<number | null> | undefined
+  for (const part of body.split(/[|｜]/)) {
+    const t = part.trim()
+    if (t === '') continue
+    const st = /^(?:框线|边框|样式|style|tableStyle)\s*[=:]\s*(.+)$/i.exec(t)
+    if (st != null) {
+      const parsed = parseBpTableStyle(st[1])
+      if (parsed != null) tableStyle = parsed
+      continue
+    }
+    const bareStyle = parseBpTableStyle(t)
+    if (bareStyle != null) {
+      tableStyle = bareStyle
+      continue
+    }
+    const fs = /^(?:字号|fontSize|size)\s*[=:]\s*([\d.]+)\s*(?:pt|磅)?$/i.exec(t)
+    if (fs != null) {
+      const n = Number(fs[1])
+      if (Number.isFinite(n) && n >= 6 && n <= 72) fontSize = Math.round(n * 10) / 10
+      continue
+    }
+    const cw = /^(?:列宽|colWidths?)\s*[=:]\s*([0-9.,\s]+)$/i.exec(t)
+    if (cw != null) {
+      const arr = cw[1].split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
+      if (arr.length > 0) colWidths = arr.map((n) => Math.round(n * 100) / 100)
+      continue
+    }
+    const rh = /^(?:行高|rowHeights?)\s*[=:]\s*([0-9.,\s-]+)$/i.exec(t)
+    if (rh != null) {
+      const arr = rh[1].split(',').map((s) => {
+        const x = s.trim()
+        if (x === '' || x === '-' || x === '0') return null
+        const n = Number(x)
+        return Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : null
+      })
+      if (arr.some((x) => x != null)) rowHeights = arr
+    }
+  }
+  if (tableStyle == null && fontSize == null && colWidths == null && rowHeights == null) return null
+  return {
+    ...(tableStyle != null ? { tableStyle } : {}),
+    ...(fontSize != null ? { fontSize } : {}),
+    ...(colWidths != null ? { colWidths } : {}),
+    ...(rowHeights != null ? { rowHeights } : {}),
+  }
+}
+
+/** 序列化表格元数据注释行 `<!-- 表格|... -->`（均为空时不写注释） */
+export function formatTableMetaLine(
+  colWidthsOrMeta?: number[] | TableMetaLine,
+  rowHeights?: Array<number | null>,
+): string {
+  const meta: TableMetaLine = Array.isArray(colWidthsOrMeta) || colWidthsOrMeta == null
+    ? { colWidths: colWidthsOrMeta, rowHeights }
+    : colWidthsOrMeta
+  const mods: string[] = []
+  if (meta.tableStyle != null && BP_TABLE_STYLE_LABEL[meta.tableStyle] != null) {
+    mods.push('框线=' + BP_TABLE_STYLE_LABEL[meta.tableStyle])
+  }
+  if (meta.fontSize != null && Number.isFinite(meta.fontSize) && meta.fontSize >= 6 && meta.fontSize <= 72) {
+    mods.push('字号=' + String(Math.round(meta.fontSize * 10) / 10) + 'pt')
+  }
+  if (meta.colWidths != null && meta.colWidths.length > 0) {
+    mods.push('列宽=' + meta.colWidths.map((w) => String(Math.round(w * 100) / 100)).join(','))
+  }
+  if (meta.rowHeights != null && meta.rowHeights.some((h) => h != null && h > 0)) {
+    mods.push('行高=' + meta.rowHeights.map((h) => (h != null && h > 0 ? String(Math.round(h * 10) / 10) : '0')).join(','))
+  }
+  return mods.length > 0 ? '<!-- 表格|' + mods.join('|') + ' -->' : ''
+}
+
+export function parseEditableBlocks(rawText: string): EditableBlock[] {
+  if (rawText === '') return []
+  const lines = splitLinesWithOffsets(rawText)
+  const out: EditableBlock[] = []
+  let seq = 0
+  const nextId = (kind: string): string => kind + '-' + String(seq++)
+
+  let paraStartIdx = -1
+  let paraEndIdx = -1
+
+  const flushParagraph = (): void => {
+    if (paraStartIdx < 0 || paraEndIdx < paraStartIdx) {
+      paraStartIdx = -1
+      paraEndIdx = -1
+      return
+    }
+    const start = lines[paraStartIdx].start
+    const end = lines[paraEndIdx].end
+    const raw = rawText.slice(start, end)
+    paraStartIdx = -1
+    paraEndIdx = -1
+    if (raw.trim() !== '') {
+      const parsed = parseBlockStyleDirective(raw)
+      out.push({
+        kind: 'paragraph',
+        id: nextId('p'),
+        start,
+        end,
+        raw,
+        text: parsed.text,
+        ...(parsed.font != null ? { font: parsed.font } : {}),
+        ...(parsed.size != null ? { size: parsed.size } : {}),
+        ...(parsed.align != null ? { align: parsed.align } : {}),
+        ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
+        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
+        ...(parsed.color != null ? { color: parsed.color } : {}),
+      })
+    }
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const span = lines[i]
+    const line = span.text
+
+    // 1. 代码围栏
+    const fenceOpen = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (fenceOpen != null) {
+      flushParagraph()
+      const fenceMark = fenceOpen[1]
+      const fenceChar = fenceMark[0]
+      const lang = fenceOpen[2].trim()
+      const closeRe = new RegExp('^\\s{0,3}' + fenceChar + '{' + String(fenceMark.length) + ',}\\s*$')
+      let j = i + 1
+      const innerLines: string[] = []
+      while (j < lines.length && !closeRe.test(lines[j].text)) {
+        innerLines.push(lines[j].text)
+        j += 1
+      }
+      const endLineIdx = j < lines.length ? j : lines.length - 1
+      const start = lines[i].start
+      const end = lines[endLineIdx].end
+      out.push({
+        kind: 'code',
+        id: nextId('code'),
+        start,
+        end,
+        raw: rawText.slice(start, end),
+        fence: fenceMark,
+        lang,
+        text: innerLines.join('\n'),
+      })
+      i = endLineIdx
+      continue
+    }
+
+    // 2. 空行
+    if (line.trim() === '') {
+      flushParagraph()
+      continue
+    }
+
+    // 2.5 分页符与页面方向切换注释（<!-- pagebreak --> / <!-- orientation: landscape|portrait -->）
+    const trimmedDir = line.trim()
+    if (/^<!--\s*pagebreak\s*-->$/i.test(trimmedDir)) {
+      flushParagraph()
+      out.push({
+        kind: 'pagebreak',
+        id: nextId('pb'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+      })
+      continue
+    }
+    const orientMatch = /^<!--\s*orientation\s*:\s*(landscape|portrait)\s*-->$/i.exec(trimmedDir)
+    if (orientMatch != null) {
+      flushParagraph()
+      out.push({
+        kind: 'orientation',
+        id: nextId('ori'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+        orientation: orientMatch[1].toLowerCase() as 'portrait' | 'landscape',
+      })
+      continue
+    }
+
+    // 3. 独占一行的图片
+    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line)
+    if (im != null) {
+      flushParagraph()
+      out.push({
+        kind: 'image',
+        id: nextId('img'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+        alt: im[1],
+        path: im[2],
+      })
+      continue
+    }
+
+    // 4. 题注标记独占一行（〖表〗…〖/表〗 / 〖图〗…〖/图〗 及方括号别名）
+    const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
+    if (cap != null) {
+      flushParagraph()
+      out.push({
+        kind: 'caption',
+        id: nextId('cap'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+        tag: cap[1] as '表' | '图',
+        text: cap[2].trim(),
+      })
+      continue
+    }
+
+    // 5. 标题
+    const hm = /^ {0,3}(#{1,9})\s+(.+?)\s*#*\s*$/.exec(line)
+    if (hm != null) {
+      flushParagraph()
+      const parsed = parseBlockStyleDirective(hm[2])
+      out.push({
+        kind: 'heading',
+        id: nextId('h'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+        level: hm[1].length,
+        text: parsed.text,
+        ...(parsed.font != null ? { font: parsed.font } : {}),
+        ...(parsed.size != null ? { size: parsed.size } : {}),
+        ...(parsed.align != null ? { align: parsed.align } : {}),
+        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
+        ...(parsed.color != null ? { color: parsed.color } : {}),
+      })
+      continue
+    }
+
+    // 6. 可选 `【表格|列宽=...|行高=...】` + GFM 管道表
+    const tblMeta = parseTableMetaLine(line)
+    if (tblMeta != null && i + 1 < lines.length && isTableAt(lines, i + 1)) {
+      flushParagraph()
+      const tIdx = i + 1
+      const headerRaw = splitPipeRow(lines[tIdx].text)
+      const sepRaw = splitPipeRow(lines[tIdx + 1].text)
+      const dataRaw: string[][] = []
+      let j = tIdx + 2
+      while (j < lines.length && lines[j].text.trim() !== '' && lines[j].text.includes('|')) {
+        dataRaw.push(splitPipeRow(lines[j].text))
+        j += 1
+      }
+      const endLineIdx = j - 1
+      let colCount = Math.max(headerRaw.length, sepRaw.length, 1)
+      for (const r of dataRaw) {
+        if (r.length > colCount) colCount = r.length
+      }
+      const headers: string[] = []
+      for (let c = 0; c < colCount; c += 1) headers.push(unescapeCell(headerRaw[c] ?? ''))
+      const aligns = parseMdAligns(sepRaw, colCount)
+      const colAligns = parsePreviewColAligns(sepRaw, colCount)
+      const rows = dataRaw.map((r) => {
+        const padded: string[] = []
+        for (let c = 0; c < colCount; c += 1) padded.push(unescapeCell(r[c] ?? ''))
+        return padded
+      })
+      const rawRows: string[][] = [headerRaw, ...dataRaw]
+      const start = lines[i].start
+      const end = lines[endLineIdx].end
+      out.push({
+        kind: 'table',
+        id: nextId('tbl'),
+        start,
+        end,
+        raw: rawText.slice(start, end),
+        headers,
+        aligns,
+        rows,
+        rawRows,
+        ...(colAligns != null ? { colAligns } : {}),
+        ...(tblMeta.tableStyle != null ? { tableStyle: tblMeta.tableStyle } : {}),
+        ...(tblMeta.fontSize != null ? { fontSize: tblMeta.fontSize } : {}),
+        ...(tblMeta.colWidths != null ? { colWidths: tblMeta.colWidths } : {}),
+        ...(tblMeta.rowHeights != null ? { rowHeights: tblMeta.rowHeights } : {}),
+      })
+      i = endLineIdx
+      continue
+    }
+
+    // 6b. GFM 管道表
+    if (isTableAt(lines, i)) {
+      flushParagraph()
+      const headerRaw = splitPipeRow(line)
+      const sepRaw = splitPipeRow(lines[i + 1].text)
+      const dataRaw: string[][] = []
+      let j = i + 2
+      while (j < lines.length && lines[j].text.trim() !== '' && lines[j].text.includes('|')) {
+        dataRaw.push(splitPipeRow(lines[j].text))
+        j += 1
+      }
+      const endLineIdx = j - 1
+      let colCount = Math.max(headerRaw.length, sepRaw.length, 1)
+      for (const r of dataRaw) {
+        if (r.length > colCount) colCount = r.length
+      }
+      const headers: string[] = []
+      for (let c = 0; c < colCount; c += 1) headers.push(unescapeCell(headerRaw[c] ?? ''))
+      const aligns = parseMdAligns(sepRaw, colCount)
+      const colAligns = parsePreviewColAligns(sepRaw, colCount)
+      const rows = dataRaw.map((r) => {
+        const padded: string[] = []
+        for (let c = 0; c < colCount; c += 1) padded.push(unescapeCell(r[c] ?? ''))
+        return padded
+      })
+      const rawRows: string[][] = [headerRaw, ...dataRaw]
+      const start = lines[i].start
+      const end = lines[endLineIdx].end
+      out.push({
+        kind: 'table',
+        id: nextId('tbl'),
+        start,
+        end,
+        raw: rawText.slice(start, end),
+        headers,
+        aligns,
+        rows,
+        rawRows,
+        ...(colAligns != null ? { colAligns } : {}),
+      })
+      i = endLineIdx
+      continue
+    }
+
+    // 7. 【待确认】开头段落（独立成块，避免编辑普通正文时被误删或吞并）
+    if (PENDING_TIP_LINE_RE.test(line)) {
+      flushParagraph()
+      out.push({
+        kind: 'pendingTip',
+        id: nextId('tip'),
+        start: span.start,
+        end: span.end,
+        raw: rawText.slice(span.start, span.end),
+        text: rawText.slice(span.start, span.end),
+      })
+      continue
+    }
+
+    // 8. 普通正文段落
+    if (paraStartIdx < 0) paraStartIdx = i
+    paraEndIdx = i
+  }
+
+  flushParagraph()
+  return out
+}
+
+/** 检测文本主换行符（兼容 CRLF 与 LF） */
+function detectEol(raw: string): string {
+  return raw.includes('\r\n') ? '\r\n' : '\n'
+}
+
+/** 精确替换目标块切片 `[block.start, block.end]`，其余文本与空行 100% 原样保留 */
+export function replaceBlockSlice(
+  raw: string,
+  block: Pick<EditableBlockBase, 'start' | 'end'>,
+  nextMarkdown: string,
+): string {
+  return raw.slice(0, block.start) + nextMarkdown + raw.slice(block.end)
+}
+
+/** 在目标块后插入新块（`block == null` 时追加到文末或写入空文档），保证段落间单空行且不破坏其它区间 */
+export function insertBlockAfter(
+  raw: string,
+  block: Pick<EditableBlockBase, 'start' | 'end'> | null,
+  newMarkdown: string,
+): string {
+  const eol = detectEol(raw)
+  const payload = eol === '\r\n' ? newMarkdown.replace(/\r?\n/g, '\r\n') : newMarkdown
+  if (block == null) {
+    if (raw.trim() === '') return payload
+    const trimmedEnd = raw.replace(/(?:\r?\n)+$/, '')
+    return trimmedEnd + eol + eol + payload
+  }
+  const before = raw.slice(0, block.end)
+  const after = raw.slice(block.end)
+  const lead = eol + eol
+  if (after === '') return before + lead + payload
+  if (/^\r?\n\r?\n/.test(after)) return before + lead + payload + after
+  if (/^\r?\n/.test(after)) return before + lead + payload + eol + after
+  return before + lead + payload + eol + eol + after
+}
+
+/**
+ * 在目标块前后成对插入分节/分页指令（例如宽表/大图前切横向、后恢复纵向），
+ * 自动规避多余空行与相邻重复指令。
+ */
+export function wrapBlockWithDirectives(
+  src: string,
+  block: EditableBlock,
+  beforeDirective: string,
+  afterDirective?: string,
+): string {
+  const eol = detectEol(src)
+  const sep = eol + eol
+  const norm = (s: string): string => (eol === '\r\n' ? s.trim().replace(/\r?\n/g, '\r\n') : s.trim().replace(/\r?\n/g, '\n'))
+  const beforeDir = norm(beforeDirective)
+  const afterDir = norm(afterDirective ?? '')
+
+  const rawPrefix = src.slice(0, block.start)
+  const target = src.slice(block.start, block.end)
+  const rawSuffix = src.slice(block.end)
+
+  let left = rawPrefix
+  if (beforeDir !== '' && !rawPrefix.trimEnd().endsWith(beforeDir)) {
+    const trimmedPrefix = rawPrefix.replace(/(?:\r?\n)+$/, '')
+    left = trimmedPrefix === '' ? (beforeDir + sep) : (trimmedPrefix + sep + beforeDir + sep)
+  }
+
+  let right = rawSuffix
+  if (afterDir !== '' && !rawSuffix.trimStart().startsWith(afterDir)) {
+    const trimmedSuffix = rawSuffix.replace(/^(?:\r?\n)+/, '')
+    right = trimmedSuffix === '' ? (sep + afterDir) : (sep + afterDir + sep + trimmedSuffix)
+  }
+
+  return left + target + right
+}
+
+/**
+ * 将段落按选区前/中/后三段 Markdown 拆分为带块级样式与成对分节/分页指令的新片段：
+ *  - 有选中内容（`selectedMd.trim() !== ''`）：在选中内容前后成对插入 `beforeDirective` 与 `afterDirective`，首尾空段自动省略；
+ *  - 无选中内容（纯光标）：退化为光标处单点插入 `beforeDirective`；
+ *  - 完整保留 `font / size / align / firstLineIndent / lineSpacing / color` 与行内富文本格式。
+ */
+export function splitParagraphWithDirectives(
+  style: BlockStyleMeta,
+  beforeMd: string,
+  selectedMd: string,
+  afterMd: string,
+  beforeDirective: string,
+  afterDirective?: string,
+  eol = '\n',
+): string {
+  const sep = eol + eol
+  const b = beforeMd.trim()
+  const s = selectedMd.trim()
+  const a = afterMd.trim()
+  const bDir = beforeDirective.trim()
+  const aDir = (afterDirective ?? '').trim()
+
+  const parts: string[] = []
+  if (s !== '') {
+    if (b !== '') parts.push(formatBlockWithStyle(b, style))
+    if (bDir !== '') parts.push(bDir)
+    parts.push(formatBlockWithStyle(s, style))
+    if (aDir !== '') parts.push(aDir)
+    if (a !== '') parts.push(formatBlockWithStyle(a, style))
+    return parts.join(sep)
+  }
+  if (b !== '') parts.push(formatBlockWithStyle(b, style))
+  if (bDir !== '') parts.push(bDir)
+  if (a !== '') parts.push(formatBlockWithStyle(a, style))
+  return parts.join(sep)
+}
+
+/** 精确删除目标块切片，同时平滑处理相邻空行（不留三连空行、不把前后两块黏在一起） */
+export function deleteBlockSlice(
+  raw: string,
+  block: Pick<EditableBlockBase, 'start' | 'end'>,
+): string {
+  const before = raw.slice(0, block.start)
+  const after = raw.slice(block.end)
+  if (before === '') return after.replace(/^(?:\r?\n)+/, '')
+  if (after === '') return before.replace(/(?:\r?\n)+$/, '')
+  if (/\r?\n\r?\n$/.test(before)) return before + after.replace(/^(?:\r?\n){1,2}/, '')
+  if (/\r?\n$/.test(before)) return before + after.replace(/^\r?\n/, '')
+  return before + after
+}
+
+/** 段内插入分页/分节符拆分后记录的前后半段指纹 */
+export interface SplitOriginRecord {
+  beforeTrim: string
+  afterTrim: string
+}
+
+const SENTENCE_END_PUNCT_RE = /[。！？.!?;；]$/
+
+function stripZhuInlineMarkers(s: string): string {
+  return s
+    .replace(/〖\/?(?:粗|色(?::#[0-9a-fA-F]{3,6})?)〗/g, '')
+    .replace(/【\/?粗】/g, '')
+}
+
+/** 计算段落行内 Markdown 渲染后的可见纯文本长度（用于合并段落后精准定位光标） */
+export function visibleInlineTextLength(md: string): number {
+  return stripZhuInlineMarkers(stripInlineFormatMd(md)).length
+}
+
+/** 判断段落文本末尾是否以句末终结标点（[。！？.!?;；]）结尾（忽略尾随行内格式闭合标记） */
+export function endsWithSentencePunct(text: string): boolean {
+  const plain = stripZhuInlineMarkers(stripInlineFormatMd(text)).trimEnd()
+  return SENTENCE_END_PUNCT_RE.test(plain)
+}
+
+function paragraphStyleOf(b: EditableParagraphBlock): {
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+} {
+  return {
+    font: b.font,
+    size: b.size,
+    align: b.align,
+    firstLineIndent: b.firstLineIndent,
+    lineSpacing: b.lineSpacing,
+    color: b.color,
+  }
+}
+
+/**
+ * 删除分页/页面方向指令块时的智能回合并：
+ * - 若前后块同为 paragraph，且满足：① 命中段内拆分指纹 splitOrigins，或 ② 前段不以句末终结标点结尾，
+ *   则将 prev + block + next 三块原地无损合回单一段落（保留前段块级样式与行内富文本）；
+ * - 若前后本就是两段独立完整段落，则只删指令块、保持原有两段不误合并。
+ */
+export function removeDirectiveBlockSmart(
+  raw: string,
+  blocks: ReadonlyArray<EditableBlock>,
+  idx: number,
+  splitOrigins?: ReadonlyArray<SplitOriginRecord>,
+): { next: string; merged: boolean; consumedOriginIdx: number; joinTextOffset: number } {
+  const block = blocks[idx]
+  if (block == null) return { next: raw, merged: false, consumedOriginIdx: -1, joinTextOffset: 0 }
+  if (block.kind !== 'pagebreak' && block.kind !== 'orientation') {
+    return { next: deleteBlockSlice(raw, block), merged: false, consumedOriginIdx: -1, joinTextOffset: 0 }
+  }
+  const prev = blocks[idx - 1]
+  const next = blocks[idx + 1]
+  if (prev?.kind === 'paragraph' && next?.kind === 'paragraph') {
+    const prevTrim = prev.text.trim()
+    const nextTrim = next.text.trim()
+    const originIdx = splitOrigins != null
+      ? splitOrigins.findIndex((o) => o.beforeTrim === prevTrim && o.afterTrim === nextTrim)
+      : -1
+    if (originIdx >= 0 || !endsWithSentencePunct(prev.text)) {
+      const mergedMd = formatBlockWithStyle(prev.text + next.text, paragraphStyleOf(prev))
+      return {
+        next: raw.slice(0, prev.start) + mergedMd + raw.slice(next.end),
+        merged: true,
+        consumedOriginIdx: originIdx,
+        joinTextOffset: visibleInlineTextLength(prev.text),
+      }
+    }
+  }
+  return { next: deleteBlockSlice(raw, block), merged: false, consumedOriginIdx: -1, joinTextOffset: 0 }
+}
+
+/**
+ * 段首 Backspace 向前合并段落：将第 idx 个段落拼接到第 idx - 1 个段落末尾，
+ * 保留前段块级样式与双边行内富文本，返回合并后的 Markdown 及拼接处可见文本偏移。
+ */
+export function mergeParagraphWithPrev(
+  raw: string,
+  blocks: ReadonlyArray<EditableBlock>,
+  idx: number,
+): { next: string; joinTextOffset: number; prevIdx: number } | null {
+  if (idx <= 0 || idx >= blocks.length) return null
+  const prev = blocks[idx - 1]
+  const curr = blocks[idx]
+  if (prev?.kind !== 'paragraph' || curr?.kind !== 'paragraph') return null
+  const mergedMd = formatBlockWithStyle(prev.text + curr.text, paragraphStyleOf(prev))
+  return {
+    next: raw.slice(0, prev.start) + mergedMd + raw.slice(curr.end),
+    joinTextOffset: visibleInlineTextLength(prev.text),
+    prevIdx: idx - 1,
+  }
+}
+
+/**
+ * 段落选区 `〖粗〗…〖/粗〗` 加粗/取消加粗切换（严禁插入 `**`）。
+ * 支持两种取消情形：选区外侧紧贴 `〖粗〗…〖/粗〗`，或选区本身以 `〖粗〗` 开头且以 `〖/粗〗` 结尾。
+ */
+export function toggleZhuBold(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  placeholder = '加粗文字',
+): { next: string; start: number; end: number } {
+  const open = '〖粗〗'
+  const close = '〖/粗〗'
+  const s = Math.max(0, Math.min(selStart, text.length))
+  const e = Math.max(s, Math.min(selEnd, text.length))
+  const sel = text.slice(s, e)
+
+  // 情况 1：选区外侧已被包裹
+  if (s >= open.length && text.slice(s - open.length, s) === open && text.slice(e, e + close.length) === close) {
+    const next = text.slice(0, s - open.length) + sel + text.slice(e + close.length)
+    return { next, start: s - open.length, end: e - open.length }
+  }
+  // 情况 2：选区本身包含起止标记
+  if (sel.startsWith(open) && sel.endsWith(close) && sel.length >= open.length + close.length) {
+    const inner = sel.slice(open.length, sel.length - close.length)
+    const next = text.slice(0, s) + inner + text.slice(e)
+    return { next, start: s, end: s + inner.length }
+  }
+  const inner = sel !== '' ? sel : placeholder
+  const next = text.slice(0, s) + open + inner + close + text.slice(e)
+  return { next, start: s + open.length, end: s + open.length + inner.length }
+}
+
+/** `domToInlineMd` 可接受的最小 DOM 节点形状（兼容浏览器 HTMLElement/Node 与单测轻量 mock） */
+export interface InlineDomNode {
+  nodeType: number
+  nodeName?: string
+  textContent?: string | null
+  childNodes?: ArrayLike<InlineDomNode>
+  color?: string
+  getAttribute?(name: string): string | null
+  style?: {
+    fontWeight?: string
+    fontStyle?: string
+    textDecoration?: string
+    textDecorationLine?: string
+    color?: string
+  } | null
+}
+
+interface InlineFmtCtx {
+  bold: boolean
+  italic: boolean
+  underline: boolean
+  strike: boolean
+  color?: string
+}
+
+function normalizeDomColor(raw: string | null | undefined): string | null {
+  if (raw == null) return null
+  const s = raw.trim()
+  if (s === '' || s === 'inherit' || s === 'initial' || s === 'currentcolor' || s === 'transparent') return null
+  const hex3 = /^#?([0-9a-fA-F]{3})$/.exec(s)
+  if (hex3 != null) {
+    const h = hex3[1]
+    return '#' + (h[0] + h[0] + h[1] + h[1] + h[2] + h[2]).toUpperCase()
+  }
+  const hex6 = /^#?([0-9a-fA-F]{6})$/.exec(s)
+  if (hex6 != null) return '#' + hex6[1].toUpperCase()
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)$/i.exec(s)
+  if (rgb != null) {
+    const toHex = (n: string): string => Math.max(0, Math.min(255, Number(n) || 0)).toString(16).padStart(2, '0').toUpperCase()
+    return '#' + toHex(rgb[1]) + toHex(rgb[2]) + toHex(rgb[3])
+  }
+  return null
+}
+
+function isBoldStyle(fw: string | undefined): boolean {
+  if (fw == null || fw === '') return false
+  const s = fw.trim().toLowerCase()
+  if (s === 'bold' || s === 'bolder') return true
+  const n = Number(s)
+  return Number.isFinite(n) && n >= 600
+}
+
+function hasDecoStyle(style: InlineDomNode['style'], token: string): boolean {
+  if (style == null) return false
+  const a = (style.textDecorationLine ?? '').toLowerCase()
+  const b = (style.textDecoration ?? '').toLowerCase()
+  return a.includes(token) || b.includes(token)
+}
+
+function isBlockTag(tag: string): boolean {
+  return tag === 'DIV' || tag === 'P' || tag === 'LI'
+}
+
+function isOnlySingleBr(node: InlineDomNode): boolean {
+  const kids = node.childNodes
+  if (kids == null || kids.length !== 1) return false
+  const first = kids[0]
+  return first.nodeType === 1 && (first.nodeName ?? '').toUpperCase() === 'BR'
+}
+
+function serializeChildren(node: InlineDomNode, ctx: InlineFmtCtx): string {
+  const kids = node.childNodes
+  if (kids == null || kids.length === 0) {
+    return node.nodeType === 3 ? (node.textContent ?? '').replace(/\u00a0/g, ' ').replace(/\u200b/g, '') : ''
+  }
+  let out = ''
+  for (let i = 0; i < kids.length; i += 1) {
+    const ch = kids[i]
+    if (ch.nodeType === 3) {
+      out += (ch.textContent ?? '').replace(/\u00a0/g, ' ').replace(/\u200b/g, '')
+      continue
+    }
+    if (ch.nodeType !== 1) continue
+    const tag = (ch.nodeName ?? '').toUpperCase()
+    if (tag === 'BR') {
+      // 跳过容器末尾浏览器自动补的哨兵 <br>
+      if (i === kids.length - 1 && out !== '' && !out.endsWith('\n')) continue
+      out += '\n'
+      continue
+    }
+    if (isBlockTag(tag)) {
+      if (out !== '' && !out.endsWith('\n')) out += '\n'
+      if (isOnlySingleBr(ch)) {
+        out += '\n'
+      } else {
+        out += serializeChildren(ch, ctx)
+      }
+      continue
+    }
+    const isSpan = tag === 'SPAN' || tag === 'FONT'
+    const bold = tag === 'STRONG' || tag === 'B' || (isSpan && isBoldStyle(ch.style?.fontWeight))
+    const italic = tag === 'EM' || tag === 'I' || (isSpan && /^(italic|oblique)$/i.test((ch.style?.fontStyle ?? '').trim()))
+    const underline = tag === 'U' || (isSpan && hasDecoStyle(ch.style, 'underline'))
+    const strike = tag === 'S' || tag === 'DEL' || tag === 'STRIKE' || (isSpan && hasDecoStyle(ch.style, 'line-through'))
+    const ownColor = isSpan
+      ? normalizeDomColor(ch.style?.color ?? (typeof ch.getAttribute === 'function' ? ch.getAttribute('color') : null) ?? ch.color)
+      : null
+    const effColor = ownColor ?? ctx.color
+
+    const nextCtx: InlineFmtCtx = {
+      bold: ctx.bold || bold,
+      italic: ctx.italic || italic,
+      underline: ctx.underline || underline,
+      strike: ctx.strike || strike,
+      ...(effColor != null ? { color: effColor } : {}),
+    }
+    let inner = serializeChildren(ch, nextCtx)
+    if (inner.trim() === '') {
+      out += inner
+      continue
+    }
+    if (italic && !ctx.italic) inner = '*' + inner + '*'
+    if (underline && !ctx.underline) inner = '<u>' + inner + '</u>'
+    if (strike && !ctx.strike) inner = '~~' + inner + '~~'
+    if (bold && !ctx.bold) inner = '**' + inner + '**'
+    if (ownColor != null && ownColor !== ctx.color) inner = '〖色:' + ownColor + '〗' + inner + '〖/色〗'
+    out += inner
+  }
+  return out
+}
+
+/**
+ * 将 `contentEditable` 富文本 DOM 节点无损序列化为标准行内 Markdown：
+ * `<strong>/<b>` → `**...**`，`<em>/<i>` → `*...*`，`<u>` → `<u>...</u>`，`<s>/<del>` → `~~...~~`。
+ * 自动忽略祖先重复嵌套、空样式标签与浏览器哨兵 `<br>`，并合并紧邻同类标记。
+ */
+export function domToInlineMd(el: InlineDomNode | null | undefined): string {
+  if (el == null) return ''
+  const raw = serializeChildren(el, { bold: false, italic: false, underline: false, strike: false })
+  return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\*\*\*\*/g, '')
+    .replace(/<\/u><u>/g, '')
+    .replace(/~~~~/g, '')
+}
+
+/**
+ * 解析图片块对应的有效图注文本（与 `docgen.ts` 保持同一优先级）：
+ * 1. 紧随其后的独立图题注块（`〖图〗…〖/图〗`）；
+ * 2. 紧邻其前且未归属上一张图的独立图题注块；
+ * 3. 图片自身的 `alt` 文本。
+ */
+export function resolveImageBlockCaption(blocks: readonly EditableBlock[], idx: number): string {
+  const blk = blocks[idx]
+  if (blk == null || blk.kind !== 'image') return ''
+  const next = blocks[idx + 1]
+  if (next != null && next.kind === 'caption' && next.tag === '图' && next.text.trim() !== '') {
+    return next.text.trim()
+  }
+  const prev = idx > 0 ? blocks[idx - 1] : null
+  const prevPrev = idx > 1 ? blocks[idx - 2] : null
+  if (prev != null && prev.kind === 'caption' && prev.tag === '图' && prevPrev?.kind !== 'image' && prev.text.trim() !== '') {
+    return prev.text.trim()
+  }
+  return blk.alt.trim()
+}
+
+export function formatStandaloneImageRuleLabel(rule: Pick<DocFormatImagePageRule, 'size' | 'orientation'>): string {
+  const sizeTxt = rule.size === 'A3' ? 'A3' : 'A4'
+  const oriTxt = rule.orientation === 'landscape' ? '横向' : '纵向'
+  return `${sizeTxt} ${oriTxt} · 独立大图页`
+}
+
+export type ImagePageRuleMatcher = (
+  caption: string | undefined,
+  path: string | undefined,
+) => DocFormatImagePageRule | null
+
+export interface SheetSeg<T = unknown> {
+  paperSize: 'A4' | 'A3'
+  orientation: 'portrait' | 'landscape'
+  standaloneImage?: boolean
+  ruleLabel?: string
+  divider: EditablePageBreakBlock | EditableOrientationBlock | null
+  items: T[]
+}
+
+/**
+ * 检测块序列中是否存在命中独立大图分页规则（`ownPage !== false`）的图片块。
+ */
+export function hasAutoPageRuleImageBlocks(
+  blocks: readonly EditableBlock[],
+  matchRule?: ImagePageRuleMatcher | null,
+): boolean {
+  if (matchRule == null) return false
+  for (let i = 0; i < blocks.length; i += 1) {
+    const blk = blocks[i]
+    if (blk.kind !== 'image') continue
+    const caption = resolveImageBlockCaption(blocks, i)
+    const matched = matchRule(caption, blk.path)
+    if (matched != null && matched.ownPage !== false) return true
+  }
+  return false
+}
+
+/**
+ * 将块序列拆分为多纸页渲染段（`SheetSeg`）：
+ *  - 支持手工 `<!-- pagebreak -->` 与 `<!-- orientation: landscape|portrait -->`；
+ *  - 支持格式库 `image.pageRules`（`ownPage !== false`）：命中规则的图片单独拆为对应纸张尺寸与方向的独立大图页
+ *    （紧随其后的独立图题注留在同页），并在其后有其他内容块时自动新起一张恢复到先前方向（`curOri`）与 `A4` 尺寸的纸页。
+ */
+export function splitEditableBlocksIntoSheets<T = EditableBlock>(
+  blocks: readonly EditableBlock[],
+  options: {
+    initialOrientation: 'portrait' | 'landscape'
+    matchRule?: ImagePageRuleMatcher | null
+    mapItem?: (block: EditableBlock, index: number) => T
+  },
+): SheetSeg<T>[] {
+  const mapItem = options.mapItem ?? ((blk: EditableBlock) => blk as unknown as T)
+  const matchRule = options.matchRule ?? null
+  let curOri: 'portrait' | 'landscape' = options.initialOrientation
+  const sheets: SheetSeg<T>[] = [{ paperSize: 'A4', orientation: curOri, divider: null, items: [] }]
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const blk = blocks[i]
+    if (blk.kind === 'pagebreak') {
+      sheets.push({ paperSize: 'A4', orientation: curOri, divider: blk, items: [] })
+      continue
+    }
+    if (blk.kind === 'orientation') {
+      curOri = blk.orientation
+      sheets.push({ paperSize: 'A4', orientation: curOri, divider: blk, items: [] })
+      continue
+    }
+    if (blk.kind === 'image' && matchRule != null) {
+      const caption = resolveImageBlockCaption(blocks, i)
+      const matched = matchRule(caption, blk.path)
+      if (matched != null && matched.ownPage !== false) {
+        const segItems: T[] = [mapItem(blk, i)]
+        const next = blocks[i + 1]
+        if (next != null && next.kind === 'caption' && next.tag === '图') {
+          segItems.push(mapItem(next, i + 1))
+          i += 1
+        }
+        const last = sheets[sheets.length - 1]
+        const ruleLabel = formatStandaloneImageRuleLabel(matched)
+        if (last.items.length === 0 && last.standaloneImage !== true) {
+          last.paperSize = matched.size
+          last.orientation = matched.orientation
+          last.standaloneImage = true
+          last.ruleLabel = ruleLabel
+          last.items = segItems
+        } else {
+          sheets.push({
+            paperSize: matched.size,
+            orientation: matched.orientation,
+            standaloneImage: true,
+            ruleLabel,
+            divider: null,
+            items: segItems,
+          })
+        }
+        continue
+      }
+    }
+    const last = sheets[sheets.length - 1]
+    if (last.standaloneImage === true) {
+      sheets.push({ paperSize: 'A4', orientation: curOri, divider: null, items: [mapItem(blk, i)] })
+    } else {
+      last.items.push(mapItem(blk, i))
+    }
+  }
+
+  return sheets
+}
+
+/**
+ * 将跨页表格切片中的局部行号（`localRowIdx`，0 为表头/重复表头，>=1 为数据行）映射为原表格全局行号。
+ */
+export function computeTableSliceRowIndex(localRowIdx: number, sliceRowOffset: number): number {
+  if (localRowIdx <= 0) return 0
+  return sliceRowOffset > 0 ? sliceRowOffset + localRowIdx - 1 : localRowIdx
+}
+
+/**
+ * 将文本节点原始 Markdown 投射为预览块列表，并为每个业务块精确标注 `sourceBlockIdx`（与 `parseEditableBlocks(md)` 0-based 下标 1:1 对齐）。
+ * 自动保留原节点首条大纲主标题、`headingNum`、已解析图片路径与 `svgText` 检索索引。
+ */
+export function projectNodeMdToPreviewBlocks(
+  nid: string,
+  title: string,
+  md: string,
+  origNodeBlocks: readonly DocPreviewBlock[] = [],
+  parseMerges?: (rawRows: string[][]) => { rows: string[][]; cells: TableCellSpec[][] },
+): DocPreviewBlock[] {
+  const out: DocPreviewBlock[] = []
+  const firstOrig = origNodeBlocks[0]
+  const hasNodeHeading = firstOrig != null && firstOrig.kind === 'heading' && firstOrig.anchorId == null
+  if (hasNodeHeading) out.push(firstOrig)
+  const baseLevel = hasNodeHeading ? firstOrig.level : 1
+  const origSubHeadings = origNodeBlocks.filter(
+    (b): b is Extract<DocPreviewBlock, { kind: 'heading' }> => b.kind === 'heading' && b.anchorId != null,
+  )
+  const origImgByPath = new Map<string, Extract<DocPreviewBlock, { kind: 'image' }>>()
+  for (const b of origNodeBlocks) {
+    if (b.kind === 'image') origImgByPath.set(b.path, b)
+  }
+  const parsed = parseEditableBlocks(md)
+  const consumedCapIdx = new Set<number>()
+  const tblCapIdxByTbl = new Map<number, number>()
+  const imgCapIdxByImg = new Map<number, number>()
+  for (let i = 0; i < parsed.length; i += 1) {
+    const b = parsed[i]
+    if (b.kind === 'table' && i > 0 && parsed[i - 1].kind === 'caption' && (parsed[i - 1] as { tag?: string }).tag === '表') {
+      consumedCapIdx.add(i - 1)
+      tblCapIdxByTbl.set(i, i - 1)
+    }
+    if (b.kind === 'image') {
+      if (i + 1 < parsed.length && parsed[i + 1].kind === 'caption' && (parsed[i + 1] as { tag?: string }).tag === '图') {
+        consumedCapIdx.add(i + 1)
+        imgCapIdxByImg.set(i, i + 1)
+      } else if (i > 0 && parsed[i - 1].kind === 'caption' && (parsed[i - 1] as { tag?: string }).tag === '图') {
+        consumedCapIdx.add(i - 1)
+        imgCapIdxByImg.set(i, i - 1)
+      }
+    }
+  }
+  let hSeq = 1
+  for (let i = 0; i < parsed.length; i += 1) {
+    if (consumedCapIdx.has(i)) continue
+    const b = parsed[i]
+    if (b.kind === 'pendingTip') continue
+    if (b.kind === 'pagebreak') {
+      out.push({ kind: 'pagebreak', sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i })
+      continue
+    }
+    if (b.kind === 'orientation') {
+      out.push({ kind: 'orientation', orientation: b.orientation, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i })
+      continue
+    }
+    if (b.kind === 'heading') {
+      const subIdx = hSeq - 1
+      const origSub = origSubHeadings[subIdx]
+      const numMatch = /^\s*(\d+(?:\.\d+)+)(?:\s|$)/.exec(b.text)
+      const explicitDepth = numMatch != null ? numMatch[1].split('.').length : 0
+      const computedLv = explicitDepth > baseLevel
+        ? Math.min(9, explicitDepth)
+        : Math.min(9, Math.max(1, baseLevel + Math.max(1, b.level - 1)))
+      const effLv = origSub != null && origSub.text === b.text ? origSub.level : computedLv
+      out.push({
+        kind: 'heading',
+        level: effLv,
+        text: b.text,
+        ...(b.font != null ? { font: b.font } : {}),
+        ...(b.size != null ? { size: b.size } : {}),
+        ...(b.align != null ? { align: b.align } : {}),
+        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+        ...(b.color != null ? { color: b.color } : {}),
+        sourceNodeId: nid,
+        sourceTitle: title,
+        ...(origSub?.headingNum != null && origSub.level === effLv ? { headingNum: origSub.headingNum } : {}),
+        anchorId: nid + '#h' + String(hSeq++),
+        sourceBlockIdx: i,
+      })
+      continue
+    }
+    if (b.kind === 'paragraph') {
+      out.push({
+        kind: 'para',
+        text: b.text,
+        ...(b.font != null ? { font: b.font } : {}),
+        ...(b.size != null ? { size: b.size } : {}),
+        ...(b.align != null ? { align: b.align } : {}),
+        ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
+        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+        ...(b.color != null ? { color: b.color } : {}),
+        sourceNodeId: nid,
+        sourceTitle: title,
+        sourceBlockIdx: i,
+      })
+      continue
+    }
+    if (b.kind === 'table') {
+      const capIdx = tblCapIdxByTbl.get(i)
+      const prevCap = capIdx != null ? (parsed[capIdx] as { text: string }).text : undefined
+      const rawRows = [b.headers, ...b.rows]
+      const merged = parseMerges != null ? parseMerges(rawRows) : { rows: rawRows, cells: undefined }
+      out.push({
+        kind: 'table',
+        rows: merged.rows,
+        ...(merged.cells != null ? { cells: merged.cells } : {}),
+        colAligns: b.colAligns,
+        ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
+        ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
+        ...(b.tableStyle != null ? { style: b.tableStyle } : {}),
+        ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
+        ...(prevCap != null ? { caption: prevCap } : {}),
+        sourceNodeId: nid,
+        sourceTitle: title,
+        sourceBlockIdx: i,
+        ...(capIdx != null ? { captionSourceBlockIdx: capIdx } : {}),
+      } as DocPreviewBlock)
+      continue
+    }
+    if (b.kind === 'image') {
+      const capIdx = imgCapIdxByImg.get(i)
+      const cap = resolveImageBlockCaption(parsed, i)
+      const origImg = origImgByPath.get(b.path)
+        ?? Array.from(origImgByPath.values()).find((o) => o.path.endsWith('/' + b.path) || b.path.endsWith('/' + o.path))
+      out.push({
+        kind: 'image',
+        path: origImg?.path ?? b.path,
+        ...(origImg?.svgText != null ? { svgText: origImg.svgText } : {}),
+        ...(cap !== '' ? { caption: cap } : {}),
+        sourceNodeId: nid,
+        sourceTitle: title,
+        sourceBlockIdx: i,
+        ...(capIdx != null ? { captionSourceBlockIdx: capIdx } : {}),
+      } as DocPreviewBlock)
+      continue
+    }
+    if (b.kind === 'caption' || b.kind === 'code') {
+      out.push({ kind: 'para', text: b.text, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i })
+    }
+  }
+  return out
+}
+
+const ASCII_TOKEN_CHAR_RE = /[A-Za-z0-9_+./%-]/
+const CN_BREAK_PUNCT_RE = /[。；！？，、）]/
+
+/**
+ * 估算段落视觉行数（字宽参数校准：中文 1.02×fontSize、ASCII/数字 0.56，
+ * 贴合真实宋体 + 中文标点避头尾 + 两端对齐渲染宽度，避免页底挤出 3~5 字碎行）。
+ */
+export function estimateParaLines(
+  text: string,
+  contentW: number,
+  fontSizePx: number,
+  firstIndentChars: number,
+): number {
+  const clean = text.replace(/\*\*|〖\/?粗〗|【\/?粗】/g, '')
+  const paragraphs = clean.split('\n')
+  const avgCharW = fontSizePx * 1.02
+  const charsPerLine = Math.max(12, Math.floor(contentW / avgCharW))
+  let totalLines = 0
+  for (let pi = 0; pi < paragraphs.length; pi += 1) {
+    const seg = paragraphs[pi]
+    if (seg.trim() === '') { totalLines += 1; continue }
+    let weight = pi === 0 ? firstIndentChars : 0
+    for (let i = 0; i < seg.length; i += 1) {
+      weight += seg.charCodeAt(i) > 255 ? 1 : 0.56
+    }
+    totalLines += Math.max(1, Math.ceil(weight / charsPerLine))
+  }
+  return Math.max(1, totalLines)
+}
+
+/**
+ * 按当前页可容纳行数（maxLines >= 2）自然切分长段落：
+ *  - 切分点绝不截断 `〖粗〗…〖/粗〗`、`【粗】…【/粗】` 或 `**…**` 成对标记（落在标记内时回退到起始标记之前）；
+ *  - 绝不截断连续 ASCII 字母/数字/表达式（如 `2026`、`1+10+N`），落在中间时回退到词首；
+ *  - 切分点前 1~4 个字符内若有中文句读（`。；！？，、）`），优先在句读后断行；
+ *  - 双边孤行控制 + 孤行回退：当 `firstLines >= 2` 但 `restLines < 2` 且 `maxLines > 2` 时，
+ *    自动以 `maxLines - 1` 回退重切，使前后段均 >= 2 行，彻底消除标题下整页空白。
+ */
+export function splitParaAtLines(
+  text: string,
+  maxLines: number,
+  contentW: number,
+  fontSizePx: number,
+  firstIndentChars: number,
+): { first: string; rest: string } | null {
+  if (maxLines < 2) return null
+  const avgCharW = fontSizePx * 1.02
+  const charsPerLine = Math.max(12, Math.floor(contentW / avgCharW))
+  let visualLine = 1
+  let lineWeight = firstIndentChars
+  let inZhuBold = false
+  let inStarBold = false
+  let openMarkStart = -1
+  let splitIdx = -1
+
+  let i = 0
+  while (i < text.length) {
+    if (text.startsWith('〖粗〗', i) || text.startsWith('【粗】', i)) {
+      if (!inZhuBold && !inStarBold) openMarkStart = i
+      inZhuBold = true
+      i += 3
+      continue
+    }
+    if (text.startsWith('〖/粗〗', i) || text.startsWith('【/粗】', i)) {
+      inZhuBold = false
+      if (!inStarBold) openMarkStart = -1
+      i += 4
+      continue
+    }
+    if (text.startsWith('**', i)) {
+      if (!inStarBold) {
+        if (!inZhuBold) openMarkStart = i
+        inStarBold = true
+      } else {
+        inStarBold = false
+        if (!inZhuBold) openMarkStart = -1
+      }
+      i += 2
+      continue
+    }
+    const ch = text[i]
+    if (ch === '\n') {
+      visualLine += 1
+      lineWeight = 0
+      if (visualLine > maxLines) {
+        splitIdx = i
+        break
+      }
+      i += 1
+      continue
+    }
+    const w = text.charCodeAt(i) > 255 ? 1 : 0.56
+    if (lineWeight + w > charsPerLine) {
+      visualLine += 1
+      lineWeight = w
+      if (visualLine > maxLines) {
+        splitIdx = i
+        break
+      }
+    } else {
+      lineWeight += w
+    }
+    i += 1
+  }
+
+  if (splitIdx <= 0 || splitIdx >= text.length) return null
+  if ((inZhuBold || inStarBold) && openMarkStart >= 0) {
+    if (openMarkStart === 0) return null
+    splitIdx = openMarkStart
+  }
+
+  // 词边界保护：切分点落在连续 ASCII 字母/数字/组合词（如 2026、1+10+N）中间时，向前回退到该词之前
+  if (
+    splitIdx > 0
+    && splitIdx < text.length
+    && ASCII_TOKEN_CHAR_RE.test(text[splitIdx - 1])
+    && ASCII_TOKEN_CHAR_RE.test(text[splitIdx])
+  ) {
+    let back = splitIdx
+    while (back > 0 && ASCII_TOKEN_CHAR_RE.test(text[back - 1])) back -= 1
+    if (back > 0) splitIdx = back
+  }
+
+  // 中文句读优先断行：切分点前 1~4 个字符内恰好有中文句读（。；！？，、））时，回退至句读之后
+  if (splitIdx > 1 && !CN_BREAK_PUNCT_RE.test(text[splitIdx - 1])) {
+    for (let back = 1; back <= 4; back += 1) {
+      const cand = splitIdx - back
+      if (cand <= 0) break
+      const skipped = text[cand]
+      if (skipped === '\n' || skipped === '〗' || skipped === '】' || skipped === '*') break
+      if (CN_BREAK_PUNCT_RE.test(text[cand - 1])) {
+        splitIdx = cand
+        break
+      }
+    }
+  }
+
+  const first = text.slice(0, splitIdx).replace(/[ \t]+$/, '')
+  const rest = text.slice(splitIdx).replace(/^\n+/, '')
+  if (first.trim() === '' || rest.trim() === '') {
+    if (maxLines > 2) return splitParaAtLines(text, maxLines - 1, contentW, fontSizePx, firstIndentChars)
+    return null
+  }
+
+  const firstLines = estimateParaLines(first, contentW, fontSizePx, firstIndentChars)
+  const restLines = estimateParaLines(rest, contentW, fontSizePx, 0)
+  if (firstLines >= 2 && restLines < 2 && maxLines > 2) {
+    return splitParaAtLines(text, maxLines - 1, contentW, fontSizePx, firstIndentChars)
+  }
+  if (firstLines < 2 || restLines < 2) return null
+
+  return { first, rest }
+}

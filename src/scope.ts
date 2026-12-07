@@ -1,0 +1,255 @@
+/**
+ * 取材范围（V1.0）：**唯一**计算"这一节能读什么、按什么顺序读"的地方。
+ *
+ * 口径（2026-11-23 定；2026-11-26 放宽写范围）：
+ *  - 允许读：本节产物、本节 `.work/`、本节材料、上一版（仅打回）、上游 `deps` 产物、本节技能目录；
+ *    技能必须自包含（引擎、模板、参考都在本目录内），不展开 SKILL.md 里的 `../` 引用；
+ *  - 允许写：项目目录内均可写，仅禁止写出项目目录外以及禁止写 `.plan-board/` 和 `素材库/`（审稿子代理仍保持只读不变）；
+ *  - 读侧仍按上述白名单隔离；
+ *  - 必读顺序：材料 → 上一版（打回）→ 上游（按 deps 声明顺序）。
+ *
+ * 消费者（必须同源）：
+ *  1. `readscope.buildReadScope()` —— 拍平成闸门用的 roots/files；
+ *  2. `packet.ts` 段 3 —— 渲染必读清单；
+ *  3. `denialOf()` —— 拒绝文案用 `denyText`。
+ *
+ * 纯函数 + 只读磁盘（existsSync），不写盘、不碰网络。
+ */
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
+
+import { outputAbs } from './artifact.js'
+import { INFO_LIST_REL } from './form.js'
+import type { Unit } from './schema.js'
+import { resolveXlsxSidecarPath } from './xlsxparse.js'
+
+/** 一个必读项：标题（人看）+ 绝对路径 + 是否存在 */
+export interface ScopeEntry {
+  label: string
+  abs: string
+  exists: boolean
+}
+
+export interface ScopeSpec {
+  /** 段 3 的三段，顺序即读取顺序 */
+  must: { materials: ScopeEntry[]; prev?: ScopeEntry; upstreams: ScopeEntry[] }
+  /** 闸门用：允许读的目录 / 文件（绝对路径） */
+  readRoots: string[]
+  readFiles: string[]
+  /** 闸门用：允许写的目录 / 文件（绝对路径） */
+  writeRoots: string[]
+  writeFiles: string[]
+  /** 闸门用：禁止写的目录（绝对路径，优先级高于 writeRoots，例如 .plan-board/、素材库/） */
+  writeDenyRoots: string[]
+  /** 本节允许的技能名（同时用于 skill 工具白名单） */
+  skills: string[]
+  /** F-13：只读模式（审稿子代理：清空写范围与技能，禁写与 shell） */
+  readOnly?: boolean
+  /** 拒绝文案（与 allow 同源，别另写一句） */
+  denyText: string
+}
+
+export interface ScopeInput {
+  /** 项目根（绝对） */
+  project: string
+  unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'skills' | 'lastReject'>
+  /** 板子上的全部节点（把 deps 的 id 换成产物路径） */
+  nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'>>
+  /** 本节材料（绝对路径，已解析） */
+  materials?: readonly string[]
+  /** true = 打回重做，上一版进必读 */
+  redo?: boolean
+  /** false = 不给上游（审稿只读产物 + 材料）；缺省 true */
+  includeUpstreams?: boolean
+  /** F-13：true = 只读模式（审稿子代理：禁写、禁 shell、清空技能） */
+  readOnly?: boolean
+}
+
+/** 技能根目录（与宿主约定一致；宿主设了 `DSH_HOME` 就跟随它，否则 `~/.dsh`） */
+export const SKILLS_ROOT = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'skills')
+
+const skillDirOf = (name: string): string => {
+  const n = String(name ?? '').trim()
+  if (n === '' || /[\\/]/.test(n) || n.includes('..')) return ''
+  return join(SKILLS_ROOT, n)
+}
+
+/** 本节临时目录：产物同目录下的 `.work/`（合稿跳过、成功后清理） */
+export function workDirOf(project: string, output: string | undefined): string {
+  const rel = String(output ?? '').trim()
+  if (rel === '') return ''
+  const abs = outputAbs(project, rel)
+  return abs === '' ? '' : join(dirname(abs), '.work')
+}
+
+/** 产物必须落在项目内（绝对路径也不行） */
+export function outputInsideProject(project: string, output: string | undefined): boolean {
+  const rel = String(output ?? '').trim()
+  if (rel === '') return false
+  const abs = outputAbs(project, rel)
+  const root = resolve(project)
+  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const a = norm(abs)
+  const r = norm(root)
+  return a.startsWith(r + '/')
+}
+
+/** deps 产物路径（与 packet 同口径：表单节点 → 项目信息清单；其它 → 自己的 output） */
+export function upstreamPathsOf(project: string, unit: Pick<Unit, 'deps'>, nodes: ScopeInput['nodes']): Array<{ id: string; abs: string }> {
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  const out: Array<{ id: string; abs: string }> = []
+  const seen = new Set<string>()
+  for (const id of unit.deps ?? []) {
+    const dep = byId.get(id)
+    if (dep == null || dep.type !== 'task') continue
+    const abs = dep.form != null ? outputAbs(project, INFO_LIST_REL) : outputAbs(project, String(dep.output ?? ''))
+    if (abs === '') continue
+    const key = abs.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ id, abs })
+  }
+  return out
+}
+
+export function scopeOf(input: ScopeInput): ScopeSpec {
+  const project = input.project
+  const output = outputAbs(project, String(input.unit.output ?? ''))
+  const work = workDirOf(project, input.unit.output)
+
+  const materials: ScopeEntry[] = (input.materials ?? [])
+    .map((x) => String(x ?? '').trim())
+    .filter((x) => x !== '')
+    .map((abs) => ({ label: '素材', abs: isAbsolute(abs) ? abs : resolve(project, abs), exists: existsSync(abs) }))
+
+  const prevPath = input.redo === true ? String(input.unit.lastReject?.prevOutput ?? '').trim() : ''
+  const prev: ScopeEntry | undefined = prevPath === ''
+    ? undefined
+    : { label: '上一版', abs: prevPath, exists: existsSync(prevPath) }
+
+  const upstreams: ScopeEntry[] = (input.includeUpstreams === false ? [] : upstreamPathsOf(project, input.unit, input.nodes))
+    .map((u) => ({ label: '上游', abs: u.abs, exists: existsSync(u.abs) }))
+
+  const readOnly = input.readOnly === true
+  const skills = !readOnly && Array.isArray(input.unit.skills)
+    ? input.unit.skills.map(String).map((s) => s.trim()).filter((s) => s !== '')
+    : []
+  /**
+   * 技能目录：只放行声明技能自己的目录。
+   * 技能必须自包含（引擎、模板、参考都在本目录内）；
+   * 不再展开 SKILL.md 里的 `../<兄弟技能>/`，避免一个技能把读取范围带到别的技能目录。
+   */
+  const skillDirs: string[] = []
+  const skillNameSet = new Set<string>()
+  for (const name of skills) {
+    const dir = skillDirOf(name)
+    if (dir === '') continue
+    skillNameSet.add(name)
+    if (!skillDirs.includes(dir)) skillDirs.push(dir)
+  }
+
+  // 附属产物（图等）：与 output 一样算本节产物，读写都放行
+  const figuresAbs = (Array.isArray(input.unit.figures) ? input.unit.figures : [])
+    .map((f) => String(f ?? '').trim())
+    .filter((f) => f !== '')
+    .map((f) => outputAbs(project, f))
+    .filter((x) => x !== '')
+  // 2026-11-25：附加产物（一节点多产物）与 output / figures 同一套读写放行
+  const productsAbs = (Array.isArray(input.unit.products) ? input.unit.products : [])
+    .map((f) => String(f ?? '').trim())
+    .filter((f) => f !== '')
+    .map((f) => outputAbs(project, f))
+    .filter((x) => x !== '')
+  // 2026-12-07（Prompt 143）：为素材与上游中的 .xlsx 自动放行 _源/解析缓存/<basename>-<sha1>.xlsx.md 预解析侧车（写手与审稿只读均适用）
+  const xlsxSidecars: string[] = []
+  const seenSidecar = new Set<string>()
+  for (const entry of [...materials, ...upstreams]) {
+    if (!entry.exists) continue
+    const sc = resolveXlsxSidecarPath(project, entry.abs)
+    if (sc == null) continue
+    const key = sc.toLowerCase()
+    if (seenSidecar.has(key)) continue
+    seenSidecar.add(key)
+    xlsxSidecars.push(sc)
+  }
+  const readFiles = [
+    output,
+    prevPath,
+    ...figuresAbs,
+    ...productsAbs,
+    ...materials.map((m) => m.abs),
+    ...upstreams.map((u) => u.abs),
+    ...xlsxSidecars,
+  ].filter((x) => x !== '')
+  // F-27：打回/重做时会把本节素材快照到 `_源/材料快照/<unit.id>/`，同步放行该只读目录，避免子代理读快照被闸门拦截
+  const uid = String(input.unit.id ?? '').trim()
+  const snapshotRoot = !readOnly && input.unit.lastReject != null && uid !== '' && !/[\\/]/.test(uid) && !uid.includes('..')
+    ? join(project, '_源', '材料快照', uid)
+    : ''
+  const readRoots = readOnly ? [] : [work, snapshotRoot, ...skillDirs].filter((x) => x !== '')
+  // 2026-11-26（配了必检、多写不拦）：写手在项目目录内均可写，仅禁止写出项目目录外及 .plan-board/、素材库/；审稿保持只读
+  const projectRoot = String(project ?? '').trim() === '' ? '' : resolve(project)
+  const writeFiles: string[] = []
+  const writeRoots = readOnly || projectRoot === '' ? [] : [projectRoot]
+  const writeDenyRoots = readOnly || projectRoot === ''
+    ? []
+    : [join(projectRoot, '.plan-board'), join(projectRoot, '素材库')]
+
+  const denyText = readOnly
+    ? '审稿只读范围外：只允许读「本节产物 / 本节材料」'
+    : '取材范围外：本节只允许读「本节产物 / .work / 本节材料 / 上一版（仅打回）/ 上游依赖产物 / 本节技能目录」'
+  return {
+    must: { materials, prev, upstreams },
+    readRoots,
+    readFiles,
+    writeRoots,
+    writeFiles,
+    writeDenyRoots,
+    skills: readOnly ? [] : [...skillNameSet],
+    ...(readOnly ? { readOnly: true } : {}),
+    denyText,
+  }
+}
+
+/** 允许读的绝对路径 */
+export function canRead(spec: ScopeSpec, abs: string): boolean {
+  const raw = String(abs ?? '').trim()
+  if (raw === '') return false
+  const norm = (s: string): string => resolve(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const target = norm(raw)
+  for (const f of spec.readFiles) {
+    if (String(f ?? '').trim() === '') continue
+    if (norm(f) === target) return true
+  }
+  for (const r of spec.readRoots) {
+    if (String(r ?? '').trim() === '') continue
+    const root = norm(r)
+    if (target === root || target.startsWith(root + '/')) return true
+  }
+  return false
+}
+
+/** 允许写的绝对路径（禁止目录优先级高于允许目录） */
+export function canWrite(spec: ScopeSpec, abs: string): boolean {
+  if (spec.readOnly === true) return false
+  const raw = String(abs ?? '').trim()
+  if (raw === '') return false
+  const norm = (s: string): string => resolve(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const target = norm(raw)
+  for (const d of spec.writeDenyRoots ?? []) {
+    if (String(d ?? '').trim() === '') continue
+    const deny = norm(d)
+    if (target === deny || target.startsWith(deny + '/')) return false
+  }
+  for (const f of spec.writeFiles) {
+    if (String(f ?? '').trim() === '') continue
+    if (norm(f) === target) return true
+  }
+  for (const r of spec.writeRoots) {
+    if (String(r ?? '').trim() === '') continue
+    const root = norm(r)
+    if (target === root || target.startsWith(root + '/')) return true
+  }
+  return false
+}

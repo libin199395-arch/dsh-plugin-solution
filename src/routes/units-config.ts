@@ -1,0 +1,1094 @@
+/**
+ * 节点配置、模板与内容联动组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
+ *
+ * 包含：/unit/edit、/unit/move、/unit/inputs、/unit/brief、/skills、
+ * /unit/instruction（GET/POST/DELETE）、/unit/template（GET/POST/DELETE）、
+ * /unit/template/preview、/content/status、/content/diff、/content/merge、
+ * /content/batch-reset、/unit/add、/unit/remove、/unit/complete。
+ */
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { hasFreezeEvidence, isProjectInfoForm, type Board, type Unit } from '../schema.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { SKILLS_ROOT } from '../scope.js'
+import { resolveBoardScenario, type Scenario } from '../scenario.js'
+import {
+  briefOf,
+  libraryTemplateOf,
+  missingScenarioMessage,
+  NO_NODES_DIR,
+  openLibraryWithFallback,
+  templatePromptOf,
+  type LibraryView,
+} from '../briefkit.js'
+import { applyHunks, contentDiffOf, contentStatusOf, sha1OfText } from '../contentlink.js'
+import { completeHumanUnits } from '../review.js'
+import { addUnit, applyUnitEdit, removeUnit, type NewUnit, type UnitPatch } from '../edit.js'
+import {
+  INSTRUCTION_MAX_BYTES, instructionPath, isSafeInstructionId,
+  readInstructionText, removeInstructionText, writeInstructionText,
+} from '../instruction.js'
+import {
+  TEMPLATE_MAX_BYTES, buildScriptVars, isSafeTemplateId, listTemplateVars, loadSnippetIndex,
+  previewVars, projectTemplatePath, readProjectTemplateText, removeProjectTemplateText,
+  writeProjectTemplateText,
+} from '../snippet.js'
+import { normalizeInputs, resolveMaterials } from '../materials.js'
+import { parseLock, type Lock } from '../lock.js'
+import { INFO_LIST_REL } from '../form.js'
+import {
+  assetRootOf, errText, projectOf, readBody, safeScenario, sameOrigin, scenarioEditTarget,
+  scenarioNodesDir, scenarioTemplateVarsOf, sendErr, sendJson, shareMaterialsOf, snippetDirFor, targetOf,
+  type RouteDeps, type RouteHandler,
+} from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
+
+export interface UnitsConfigCtx {
+  deps: RouteDeps
+}
+
+/**
+ * 内容联动（B2）四个口共用的上下文：场景 → 节点库 → 板内 lock。
+ *
+ * lock 坏了**不拖垮对比**：只把它当"不知道板子吃的是哪版库"（`lockError` 说出来），
+ * 差异照算、`lib.changed` 一律 false —— 宁可少报"库变了"，也不拿脏 lock 去比。
+ */
+function libraryAndLockOf(board: Board, scenarioRoots: string[]): {
+  scenario: Scenario | null
+  lib: LibraryView | null
+  lock: Lock | null
+  lockError: string
+} {
+  const scenario = resolveBoardScenario(board, scenarioRoots)
+  const lib = openLibraryWithFallback(scenario, scenarioRoots)
+  let lock: Lock | null = null
+  let lockError = ''
+  if (board.lock != null) {
+    try { lock = parseLock(board.lock, '板子的 lock') } catch (e) { lockError = '板内 lock 解析失败：' + errText(e) }
+  }
+  return { scenario, lib, lock, lockError }
+}
+
+export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
+  const { deps } = ctx
+  return [
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/edit',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (id === '') return sendErr(res, 400, '需要 id（单元 id）')
+        const fields = (body.fields ?? {}) as UnitPatch
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再编辑：', { code: 'BOARD_INVALID', errors: loaded.errors })
+          // T-11：记下"本次编辑基于哪一版板子"，save 时回读磁盘校验（跨进程并发写 → 409）
+          const seen = loaded.board.version
+          const targetBefore = loaded.board.nodes.find((n) => n.id === id)
+          const oldTitle = targetBefore?.title ?? ''
+          const r = applyUnitEdit(loaded.board, id, fields)
+          if (r.changed.length === 0) return sendErr(res, 400, (r.skipped[0]?.reason ?? '没有改动') + '', { skipped: r.skipped })
+
+          // 全文预览原地改名：同名独子 task 改标题时，同锁内同步更新父模块标题，避免合并展示的标题裂成两级
+          let syncedParentId: string | undefined
+          if (
+            body.syncMergedParent === true
+            && typeof fields.title === 'string'
+            && fields.title.trim() !== ''
+            && targetBefore != null
+            && targetBefore.type !== 'module'
+            && targetBefore.parent != null
+            && targetBefore.parent !== ''
+          ) {
+            const norm = (s: string): string => s.replace(/\s+/g, '').trim()
+            const parentNode = loaded.board.nodes.find((n) => n.id === targetBefore.parent && n.type === 'module')
+            if (parentNode != null && norm(parentNode.title) === norm(oldTitle)) {
+              const activeChildren = loaded.board.nodes.filter(
+                (n) => n.parent === parentNode.id && n.status !== 'canceled',
+              )
+              if (activeChildren.length === 1 && activeChildren[0].id === id) {
+                parentNode.title = fields.title.trim()
+                syncedParentId = parentNode.id
+              }
+            }
+          }
+
+          const saved = save(project, loaded.board, { actor: 'human:edit', expectVersion: seen })
+          appendEvent(project, { kind: 'board_edit', id, fields: Object.keys(fields), version: saved.version })
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          return sendJson(res, 200, { ok: true, node, skipped: r.skipped, ...(syncedParentId != null ? { syncedParentId } : {}) })
+        })
+      },
+    },
+    /**
+     * v0.25.0：树里拖动节点 —— 支持"同层上下调序"（之前只能跨层，因为只改 parent）。
+     * body: { id, before?: 节点id, parent?: 模块id|null }
+     *  - 带 before：插到那个节点前面（parent 跟着 before 走；跨层也能用）
+     *  - 只带 parent：挂到该模块末尾（原来的"拖到模块标题上"行为）
+     * 顺序 = board.nodes 数组顺序（树按数组顺序渲染），所以这里直接重排数组。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/move',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (id === '') return sendErr(res, 400, '需要 id（单元 id）')
+        const before = typeof body.before === 'string' && body.before !== '' ? body.before : ''
+        const hasParent = body.parent === null || typeof body.parent === 'string'
+        const parentIn = body.parent === null ? null : (typeof body.parent === 'string' ? body.parent : undefined)
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再移动：', { errors: loaded.errors })
+          const nodes = loaded.board.nodes
+          const node = nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (before === id) return sendErr(res, 400, '不能移到自己前面')
+          const target = before !== '' ? nodes.find((n) => n.id === before) : null
+          if (before !== '' && target == null) return sendErr(res, 404, '目标节点不存在：' + before)
+          if (target != null && parentIn !== undefined && parentIn !== (target.parent ?? null)) {
+            return sendErr(res, 400, 'before 与 parent 不一致：' + before + ' 的父模块是 ' + String(target.parent ?? '（顶层）'))
+          }
+          // 目标父模块：before 优先；否则用显式 parent
+          let newParent: string | null
+          if (target != null) newParent = target.parent ?? null
+          else if (hasParent) newParent = parentIn ?? null
+          else return sendErr(res, 400, '需要 before（插到谁前面）或 parent（挂到哪个模块）')
+          if (newParent != null && !nodes.some((n) => n.id === newParent && n.type === 'module')) {
+            return sendErr(res, 404, '父模块不存在：' + newParent)
+          }
+          // F-30：任务节点必须挂在模块下，不允许移到顶层 parent: null
+          if (node.type === 'task' && newParent == null) {
+            return sendErr(res, 400, '任务节点必须挂在模块下，不能移到顶层')
+          }
+          // 不能把模块挂到自己的子孙下（成环）
+          if (node.type === 'module' && newParent != null) {
+            let cur: string | null = newParent
+            for (let i = 0; i < 200 && cur != null; i++) {
+              if (cur === id) return sendErr(res, 400, '不能把模块移到自己的子孙下面')
+              cur = nodes.find((n) => n.id === cur)?.parent ?? null
+            }
+          }
+          // 先摘掉自己，再算插入位置（插在自己前面的情形也安全）
+          const from = nodes.indexOf(node)
+          nodes.splice(from, 1)
+          let at: number
+          if (target != null) {
+            const ti = nodes.indexOf(target)
+            at = ti >= 0 ? ti : nodes.length
+          } else {
+            // 挂到父模块末尾：最后一个同父节点的后面；没有就放到该模块（或其第一个子模块）后面
+            let last = -1
+            for (let i = 0; i < nodes.length; i++) if ((nodes[i].parent ?? null) === newParent) last = i
+            if (last >= 0) at = last + 1
+            else if (newParent == null) at = nodes.length
+            else {
+              const mi = nodes.findIndex((n) => n.id === newParent)
+              at = mi >= 0 ? mi + 1 : nodes.length
+            }
+          }
+          node.parent = newParent
+          node.updatedAt = new Date().toISOString()
+          nodes.splice(at, 0, node)
+          const saved = save(project, loaded.board, { actor: 'human:move' })
+          appendEvent(project, { kind: 'unit_move', id, parent: newParent, before, version: saved.version })
+          return sendJson(res, 200, { ok: true, id, parent: newParent, before, version: saved.version })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/inputs',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再挂材料：', { errors: loaded.errors })
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          const inputs = normalizeInputs(body.inputs)
+          node.inputs = inputs
+          node.updatedAt = new Date().toISOString()
+          // 材料分发（2026-11-16）：手工编辑取材清单时同样按场景规则同步给下游
+          const shared = shareMaterialsOf(loaded.board, id, node.updatedAt, deps.scenarioRoots)
+          const saved = save(project, loaded.board, { actor: 'human:inputs' })
+          appendEvent(project, { kind: 'unit_inputs', id, count: inputs.length, shared, version: saved.version })
+          return sendJson(res, 200, { ok: true, version: saved.version, inputs, shared, materials: resolveMaterials(project, node) })
+        })
+      },
+    },
+    /**
+     * 节点配置「作用层」只读视图（C3c1）：一份总 MD = 引用段 + 提示词 + 验收。
+     *
+     * 模板只从节点库来（`<nodesDir>/_index.json` 的 `bindings[id]` → `<key>.md`）；
+     * 库缺失 / 坏 JSON / 模板不在 → `key:null, template:null, templateError`，**仍然 200**：
+     * 图节点、q20、库没同步到本机都是常态，读不到不是 500。
+     * 内容层（`_源/内容源/指令/<id>.md`）优先于模板，与 `/unit/instruction` 同一套读法。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/brief',
+      run: async (req, res, u) => {
+        const project = u.searchParams.get('dialog') ?? ''
+        const id = u.searchParams.get('id') ?? ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          // P2-4：模块是容器，没有"本节内容要求"；只有任务节点才有写作指导可看/可编。
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点没有本节内容（只有任务节点能看/写写作要求）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+
+          // 节点库：按逻辑引用实时解析场景包；找不到场景时自动回落全局节点库（<dataRoot>/library/nodes）
+          const sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          const lib = openLibraryWithFallback(sc, deps.scenarioRoots)
+          const scenarioError = sc == null && lib == null
+            ? missingScenarioMessage(loaded.board.scenario?.name)
+            : ''
+          // 组装已抽到 briefkit（唯一真源）：键序/字段与搬走前逐字节一致
+          return sendJson(res, 200, briefOf({
+            project, board: loaded.board, unit: node, scenario: sc,
+            lib, scenarioError,
+          }))
+        })
+      },
+    },
+    /**
+     * 本节内容要求（v0.20.0）：每个节点一份**项目级**可编辑的「这一节要写什么」。
+     *
+     * 最简语义：`_源/内容源/指令/<id>.md` 存在且非空 = 用文件（custom）；否则用节点库
+     * `<nodesDir>/<key>.md` 渲染出的提示词（template）。
+     * **两边都没有 = 这一节没有提示词**：`text:''` + `reason`（2026-11-23 起不再回落节卡）。
+     * 不做版本/合并/diff，「恢复模板」就是删文件。落盘不改板子（node.updatedAt 不动）。
+     * 三个口都走 loopback + withLock；POST/DELETE 追加 sameOrigin 同源校验，失败原因原样给面板。
+     */
+    /**
+     * 双源合并扫描技能目录：优先读取 `<assetRoot>/skills`（即 `<dataRoot>/skills`），
+     * 再合并宿主 `SKILLS_ROOT`（`$DSH_HOME/skills`）；按目录名去重（同名以 `<dataRoot>/skills` 优先），
+     * 仅扫描含 `SKILL.md` 的子目录；任一目录不存在时静默跳过不报错。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/skills',
+      run: async (_req, res) => {
+        try {
+          const readTitle = (mdPath: string): string => {
+            try {
+              const md = readFileSync(mdPath, 'utf8')
+              const m = md.match(/^#\s+(.+)$/m)
+              return m == null ? '' : String(m[1]).trim()
+            } catch {
+              return ''
+            }
+          }
+          const scanSkillsDir = (rootDir: string): Map<string, string> => {
+            const out = new Map<string, string>()
+            if (!rootDir || !existsSync(rootDir)) return out
+            try {
+              for (const e of readdirSync(rootDir, { withFileTypes: true })) {
+                if (!e.isDirectory()) continue
+                const mdPath = join(rootDir, e.name, 'SKILL.md')
+                if (!existsSync(mdPath)) continue
+                out.set(e.name, readTitle(mdPath))
+              }
+            } catch { /* 目录不可读时静默跳过 */ }
+            return out
+          }
+
+          const assetSkillsDir = join(assetRootOf(deps), 'skills')
+          const hostSkillsDir = (typeof deps.hostSkillsRoot === 'string' && deps.hostSkillsRoot.trim() !== '')
+            ? deps.hostSkillsRoot.trim()
+            : SKILLS_ROOT
+
+          const assetMap = scanSkillsDir(assetSkillsDir)
+          const hostMap = scanSkillsDir(hostSkillsDir)
+
+          const merged = new Map<string, { name: string; title: string; source: 'asset' | 'host' | 'both' }>()
+          for (const [name, title] of assetMap.entries()) {
+            const inHost = hostMap.has(name)
+            const fallbackTitle = inHost ? (hostMap.get(name) ?? '') : ''
+            merged.set(name, {
+              name,
+              title: title !== '' ? title : fallbackTitle,
+              source: inHost ? 'both' : 'asset',
+            })
+          }
+          for (const [name, title] of hostMap.entries()) {
+            if (merged.has(name)) continue
+            merged.set(name, { name, title, source: 'host' })
+          }
+
+          const skills = [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))
+          return sendJson(res, 200, { ok: true, skills })
+        } catch (e) {
+          return sendJson(res, 200, { ok: true, skills: [], error: e instanceof Error ? e.message : String(e) })
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/instruction',
+      run: async (req, res, u) => {
+        const project = u.searchParams.get('dialog') ?? ''
+        const id = u.searchParams.get('id') ?? ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        // 读也进项目锁：与 POST 的写入串行，避免读到写了一半的文件
+        return await withLock(project, () => {
+          let node: Unit | undefined
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能写本节内容要求（只有任务节点可以）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+          // 2026-11-23：这里**不再定位/读取节卡**。提示词只有两个来源：
+          // 项目覆盖（custom）> 节点库 md 渲染（template）；两者都没有就是空串 + 原因。
+          let sc: Scenario | null = null
+          sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          const libView = openLibraryWithFallback(sc, deps.scenarioRoots)
+          const missingErr = sc == null ? missingScenarioMessage(loaded.board.scenario?.name) : NO_NODES_DIR
+          const lib = libraryTemplateOf(libView, id, missingErr)
+          let custom: string | null = null
+          try {
+            custom = readInstructionText(project, id)
+          } catch (e) {
+            return sendErr(res, 500, '读指令文件失败：' + errText(e))
+          }
+          const libText = templatePromptOf(lib.template)
+          const effective = custom != null && custom.trim() !== '' ? custom : libText
+          const body: Record<string, unknown> = {
+            ok: true, id,
+            source: custom != null && custom.trim() !== '' ? 'custom' : 'template',
+            text: effective,
+            path: instructionPath(project, id),
+          }
+          // 空 = 这一节真的没有提示词（不是"卡读不到"）：把原因原样给面板，界面据此报缺，别再猜
+          if (effective.trim() === '') {
+            body.reason = lib.templateError !== ''
+              ? lib.templateError
+              : (lib.key == null || lib.key === ''
+                ? '节点库里没有这个节点的定义（节点 id 对不上库里的 id）：先按库维护补定义，或在「提示词」里写一份项目覆盖'
+                : '节点库里这条定义的 md 是空的：' + lib.key)
+          }
+          return sendJson(res, 200, body)
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/instruction',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        if (typeof body.text !== 'string') return sendErr(res, 400, '需要 text（字符串）：要保存的本节内容要求')
+        const text = body.text
+        const bytes = Buffer.byteLength(text, 'utf8')
+        if (bytes > INSTRUCTION_MAX_BYTES) {
+          return sendErr(res, 400, '本节内容要求超长：' + String(bytes) + ' 字节，上限 '
+            + String(INSTRUCTION_MAX_BYTES) + ' 字节（200KB）；请精简后再保存', { bytes, limit: INSTRUCTION_MAX_BYTES })
+        }
+        return await withLock(project, () => {
+          let node: Unit | undefined
+          try {
+            node = load(project).board.nodes.find((n) => n.id === id)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能写本节内容要求（只有任务节点可以）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+          let written = 0
+          // 空白内容 = 恢复模板（v0.19.2 验收时统一语义）：保存空串不该留下"已自定义但派工不注入"的怪状态
+          if (text.trim() === '') {
+            let removed = false
+            try {
+              removed = removeInstructionText(project, id)
+            } catch (e) {
+              return sendErr(res, 500, '清空指令文件失败：' + errText(e))
+            }
+            appendEvent(project, { kind: 'unit_instruction', id, bytes: 0, mode: 'reset', reason: 'blank' })
+            invalidateStateSnapshot(project)
+            return sendJson(res, 200, { ok: true, source: 'template', removed })
+          }
+          try {
+            written = writeInstructionText(project, id, text)
+          } catch (e) {
+            return sendErr(res, 500, '写指令文件失败：' + errText(e))
+          }
+          // 只记事件：不动板子（它不是板子数据，node.updatedAt / board.version 都不改）
+          appendEvent(project, { kind: 'unit_instruction', id, bytes: written, mode: 'save' })
+          invalidateStateSnapshot(project)
+          return sendJson(res, 200, { ok: true, source: 'custom', bytes: written })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'DELETE' && sub === '/unit/instruction',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        return await withLock(project, () => {
+          let node: Unit | undefined
+          try {
+            node = load(project).board.nodes.find((n) => n.id === id)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能写本节内容要求（只有任务节点可以）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+          let removed = false
+          try {
+            removed = removeInstructionText(project, id)
+          } catch (e) {
+            return sendErr(res, 500, '删除指令文件失败：' + errText(e))
+          }
+          // 文件本来就不在也 200（removed:false）——"恢复模板"到这个节点已经是模板态
+          appendEvent(project, { kind: 'unit_instruction', id, bytes: 0, mode: 'reset' })
+          invalidateStateSnapshot(project)
+          return sendJson(res, 200, { ok: true, source: 'template', removed })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/template',
+      run: async (req, res, u) => {
+        const project = u.searchParams.get('dialog') ?? ''
+        const id = u.searchParams.get('id') ?? ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能配置固定模板（只有任务节点可以）：' + id)
+          if (!isSafeTemplateId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当模板文件名：' + id)
+          }
+          let sc: Scenario | null = null
+          sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          let overrideText: string | null = null
+          try {
+            overrideText = readProjectTemplateText(project, id)
+          } catch (e) {
+            return sendErr(res, 500, '读项目模板覆盖文件失败：' + errText(e))
+          }
+          const hasOverride = overrideText != null && overrideText.trim() !== ''
+          const cmd = (node.cmd ?? '').trim()
+          const snippetId = cmd.startsWith('snippet:') ? cmd.slice('snippet:'.length).trim() : ''
+          let libText: string | null = null
+          let snippetError = ''
+          if (snippetId !== '') {
+            const nodesDir = sc != null ? scenarioNodesDir(sc) : ''
+            const sDir = snippetDirFor(deps, sc, nodesDir)
+            if (sDir === '') {
+              snippetError = '未配置模板片段库目录'
+            } else {
+              try {
+                const idx = loadSnippetIndex(sDir)
+                const ent = idx.byId.get(snippetId)
+                if (ent != null) libText = readFileSync(ent.file, 'utf8')
+                else snippetError = '节点库片段索引里没有 id：' + snippetId
+              } catch (e) {
+                snippetError = errText(e)
+              }
+            }
+          }
+          const inlineText = typeof node.config === 'string' ? node.config : ''
+          let source: string = 'none'
+          let text = ''
+          if (hasOverride) {
+            source = 'project-override'
+            text = overrideText as string
+          } else if (libText !== null) {
+            source = 'snippet:' + snippetId
+            text = libText
+          } else if (inlineText.trim() !== '') {
+            source = 'inline'
+            text = inlineText
+          }
+          const vars = listTemplateVars({ project, board: loaded.board, unit: node, scenario: sc })
+          return sendJson(res, 200, {
+            ok: true,
+            id,
+            mode: node.mode ?? null,
+            cmd,
+            source,
+            text,
+            hasOverride,
+            libText: libText ?? '',
+            snippetId,
+            snippetError,
+            path: projectTemplatePath(project, id),
+            vars,
+          })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/template/preview',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const text = typeof body.text === 'string' ? body.text : ''
+        const project = targetOf(body)
+        const rawDir = typeof body.dir === 'string' ? body.dir.trim() : ''
+        if (project !== '') {
+          const id = typeof body.id === 'string' ? body.id.trim() : ''
+          return await withLock(project, () => {
+            let loaded
+            try {
+              loaded = load(project)
+            } catch (e) {
+              const code = (e as { code?: string }).code
+              return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+            }
+            const node = (id !== '' ? loaded.board.nodes.find((n) => n.id === id) : undefined)
+              ?? { id: id || 'preview', type: 'task' as const, parent: null, title: '预览', status: 'planned' as const, deps: [], acceptance: [], scope: [] }
+            let sc: Scenario | null = null
+            sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+            const vars = buildScriptVars({ project, board: loaded.board, unit: node, scenario: sc })
+            const r = previewVars(text, vars)
+            return sendJson(res, 200, {
+              ok: r.ok,
+              text: r.text,
+              used: r.used,
+              missing: r.missing,
+              ...(r.error != null ? { error: r.error } : {}),
+            })
+          })
+        }
+        if (rawDir !== '') {
+          const target = scenarioEditTarget(rawDir, deps.scenarioRoots)
+          if (!target.ok) return sendErr(res, target.code, target.error)
+          const nodesDir = scenarioNodesDir(target.scenario)
+          const items = nodesDir !== '' ? scenarioTemplateVarsOf(nodesDir, target.scenario) : []
+          const sampleVars: Record<string, string> = {}
+          for (const it of items) sampleVars[it.key] = it.currentValue
+          const r = previewVars(text, sampleVars)
+          return sendJson(res, 200, {
+            ok: r.ok,
+            text: r.text,
+            used: r.used,
+            missing: r.missing,
+            ...(r.error != null ? { error: r.error } : {}),
+          })
+        }
+        return sendErr(res, 400, '需要 dialog（项目目录）或 dir（场景目录）')
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/template',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        const hasText = typeof body.text === 'string'
+        const text = hasText ? (body.text as string) : ''
+        const reset = body.reset === true
+        const modeReq = body.mode === 'generated' || body.mode === 'fixed' ? (body.mode as 'generated' | 'fixed') : undefined
+        if (body.mode !== undefined && modeReq === undefined) {
+          return sendErr(res, 400, 'mode 仅支持 generated 或 fixed')
+        }
+        if (!hasText && !reset && modeReq === undefined) {
+          return sendErr(res, 400, '需要 text / reset / mode 至少一项')
+        }
+        if (hasText) {
+          const bytes = Buffer.byteLength(text, 'utf8')
+          if (bytes > TEMPLATE_MAX_BYTES) {
+            return sendErr(res, 400, '固定模板正文超长：' + String(bytes) + ' 字节，上限 ' + String(TEMPLATE_MAX_BYTES) + ' 字节', { bytes, limit: TEMPLATE_MAX_BYTES })
+          }
+        }
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能配置固定模板（只有任务节点可以）：' + id)
+          if (node.form != null && modeReq !== undefined) return sendErr(res, 400, '表单节点暂不支持切换类型')
+          if (!isSafeTemplateId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当模板文件名：' + id)
+          }
+          if (node.status === 'doing' && modeReq !== undefined) {
+            return sendErr(res, 409, '这一节正在运行中，先「中止本节」再切换节点类型')
+          }
+
+          let boardChanged = false
+          const now = new Date().toISOString()
+          if (modeReq === 'fixed') {
+            const curCmd = (node.cmd ?? '').trim()
+            const safeCmd = curCmd !== '' ? curCmd : ('snippet:' + id.replace(/[^A-Za-z0-9._-]/g, '_'))
+            if (node.mode !== 'fixed' || curCmd !== safeCmd) {
+              node.mode = 'fixed'
+              node.cmd = safeCmd
+              node.waitsHuman = false
+              node.updatedAt = now
+              boardChanged = true
+            }
+          } else if (modeReq === 'generated') {
+            if (node.mode !== 'generated' || (node.cmd ?? '').trim() !== '') {
+              node.mode = 'generated'
+              delete node.cmd
+              node.waitsHuman = false
+              if (node.status === 'blocked') {
+                node.status = 'planned'
+                delete node.phase
+                node.owner = null
+                node.lease = null
+                node.lastReject = null
+                if (!hasFreezeEvidence(node)) delete node.baseline
+              }
+              node.updatedAt = now
+              boardChanged = true
+            }
+          }
+          if (boardChanged) {
+            save(project, loaded.board, { actor: 'human:template' })
+          }
+
+          let source = 'project-override'
+          let bytes = 0
+          let removed = false
+          if (reset || (hasText && text.trim() === '')) {
+            try {
+              removed = removeProjectTemplateText(project, id)
+            } catch (e) {
+              return sendErr(res, 500, '删除项目模板覆盖失败：' + errText(e))
+            }
+            source = (node.cmd ?? '').trim().startsWith('snippet:') ? (node.cmd ?? '').trim() : 'none'
+            appendEvent(project, { kind: 'unit_template', id, bytes: 0, mode: 'reset' })
+          } else if (hasText) {
+            try {
+              bytes = writeProjectTemplateText(project, id, text)
+            } catch (e) {
+              return sendErr(res, 500, '写项目模板覆盖失败：' + errText(e))
+            }
+            source = 'project-override'
+            appendEvent(project, { kind: 'unit_template', id, bytes, mode: 'save' })
+          } else if (boardChanged) {
+            appendEvent(project, { kind: 'unit_template', id, mode: node.mode ?? 'generated', action: 'switch' })
+          }
+          invalidateStateSnapshot(project)
+          return sendJson(res, 200, {
+            ok: true,
+            id,
+            mode: node.mode ?? null,
+            cmd: node.cmd ?? '',
+            source,
+            bytes,
+            removed,
+          })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'DELETE' && sub === '/unit/template',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        return await withLock(project, () => {
+          let node: Unit | undefined
+          try {
+            node = load(project).board.nodes.find((n) => n.id === id)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能配置固定模板：' + id)
+          if (!isSafeTemplateId(id)) return sendErr(res, 400, '节点 id 非法：' + id)
+          let removed = false
+          try {
+            removed = removeProjectTemplateText(project, id)
+          } catch (e) {
+            return sendErr(res, 500, '删除项目模板覆盖失败：' + errText(e))
+          }
+          appendEvent(project, { kind: 'unit_template', id, bytes: 0, mode: 'reset' })
+          invalidateStateSnapshot(project)
+          return sendJson(res, 200, { ok: true, removed })
+        })
+      },
+    },
+    /**
+     * GET /content/status?dialog=<dir>：全板内容联动总览（只读）。
+     *
+     * 每个 task 一行：库 key / 库版本 / md 指纹 / lock 记的那版（`changed` = 库内容变了）/ 有没有项目覆盖。
+     * 库缺失、索引坏、旧板没 lock 都是 **200 + 原因**（与 `/unit/brief` 同一口径：读不到不是 500）。
+     * 批量「恢复库默认」用它出清单与计数，避免面板拿 148 个节点各发一次请求。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/content/status',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
+          return sendJson(res, 200, contentStatusOf({
+            project, board: loaded.board, lib: ctx.lib, lock: ctx.lock, lockError: ctx.lockError,
+          }))
+        })
+      },
+    },
+    /**
+     * GET /content/diff?dialog=<dir>&id=<id>：单节点「项目覆盖 ↔ 库模板」逐段对比（只读）。
+     *
+     * 两侧文本都取**派工实际注入的那一份**：覆盖 = `_源/内容源/指令/<id>.md` 原文；
+     * 库侧 = 库 md 渲染出的提示词（库里没定义 / md 为空 → 空串，**不再回落节卡**）。
+     * 没有项目覆盖时 `source='template'`、`hunks=[]`，响应里仍带 `lib.text` 供「库模板预览」。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/content/diff',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const id = u.searchParams.get('id') ?? ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点没有本节内容（只有任务节点能对比）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
+          return sendJson(res, 200, contentDiffOf({
+            project, board: loaded.board, unit: node, scenario: ctx.scenario, lib: ctx.lib, lock: ctx.lock,
+          }))
+        })
+      },
+    },
+    /**
+     * POST /content/merge：按段号采纳库侧内容，写回项目覆盖文件（**唯一的差异采纳写入口**）。
+     *
+     * 防"对着旧内容合"：必须带对比时两侧的 sha1（`mineSha1` / `libSha1`），任一与当前不符 → 409 让面板重对比。
+     * 段号只是上次 `GET /content/diff` 的序号，不落到文件里；合完的全文写回 `_源/内容源/指令/<id>.md`，
+     * 行尾沿用原覆盖（CRLF 不会被改成 LF）。合出来纯空白 → 删文件（与 POST /unit/instruction 空白口径一致）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/content/merge',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
+        const rawHunks = body.hunks
+        if (!Array.isArray(rawHunks)) return sendErr(res, 400, '需要 hunks（要采纳的差异段号数组）')
+        if (rawHunks.length === 0) {
+          return sendErr(res, 400, '至少要选一段差异再采纳；一段都不选等于什么都不做')
+        }
+        if (rawHunks.length > 500) return sendErr(res, 400, '一次最多采纳 500 段差异')
+        const adopt: number[] = []
+        for (const x of rawHunks) {
+          if (typeof x !== 'number' || !Number.isInteger(x)) {
+            return sendErr(res, 400, 'hunks 里只能放整数段号：' + JSON.stringify(x))
+          }
+          adopt.push(x)
+        }
+        const mineSha1 = typeof body.mineSha1 === 'string' ? body.mineSha1 : ''
+        const libSha1 = typeof body.libSha1 === 'string' ? body.libSha1 : ''
+        if (mineSha1 === '' || libSha1 === '') {
+          return sendErr(res, 400, '需要 mineSha1、libSha1（对比时两侧的指纹，用来防"对着旧内容合"）')
+        }
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const node = loaded.board.nodes.find((n) => n.id === id)
+          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+          if (node.type !== 'task') return sendErr(res, 400, '模块节点没有本节内容（只有任务节点能写）：' + id)
+          if (!isSafeInstructionId(id)) {
+            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
+          }
+          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
+          const view = contentDiffOf({
+            project, board: loaded.board, unit: node, scenario: ctx.scenario, lib: ctx.lib, lock: ctx.lock,
+          })
+          if (view.source !== 'custom') {
+            return sendErr(res, 409, '这个节点没有项目覆盖（当前生效的就是库默认）：没有可采纳的差异。'
+              + '要改就在「本节内容要求」里写并保存；要跟随库就什么都不用做。')
+          }
+          if (view.mine.sha1 !== mineSha1) {
+            return sendErr(res, 409, '项目覆盖在对比之后被改过（可能刚保存过、或被外部编辑器改过），请重新对比再采纳',
+              { mineSha1: view.mine.sha1 })
+          }
+          const libNowSha1 = sha1OfText(view.lib.text)
+          if (libNowSha1 !== libSha1) {
+            return sendErr(res, 409, '库模板在对比之后变了，请重新对比再采纳', { libSha1: libNowSha1 })
+          }
+          let merged
+          try {
+            merged = applyHunks(view.mine.text, view.lib.text, adopt)
+          } catch (e) {
+            return sendErr(res, 400, errText(e))
+          }
+          // 合出来是纯空白 = 回到"没有覆盖"（与空白保存同一口径）：删文件，不留空覆盖
+          if (merged.text.trim() === '') {
+            let removed = false
+            try {
+              removed = removeInstructionText(project, id)
+            } catch (e) {
+              return sendErr(res, 500, '清空指令文件失败：' + errText(e))
+            }
+            appendEvent(project, {
+              kind: 'unit_instruction', id, bytes: 0, mode: 'merge', reason: 'blank',
+              adopted: merged.adopted, kept: merged.kept, total: merged.total,
+            })
+            return sendJson(res, 200, {
+              ok: true, source: 'template', removed, adopted: merged.adopted, kept: merged.kept,
+              total: merged.total, changed: true, approximate: merged.approximate,
+            })
+          }
+          let written = 0
+          try {
+            written = writeInstructionText(project, id, merged.text)
+          } catch (e) {
+            return sendErr(res, 500, '写指令文件失败：' + errText(e))
+          }
+          appendEvent(project, {
+            kind: 'unit_instruction', id, bytes: written, mode: 'merge',
+            adopted: merged.adopted, kept: merged.kept, total: merged.total,
+          })
+          return sendJson(res, 200, {
+            ok: true, source: 'custom', bytes: written, sha1: sha1OfText(merged.text),
+            adopted: merged.adopted, kept: merged.kept, total: merged.total,
+            changed: merged.text !== view.mine.text, approximate: merged.approximate,
+          })
+        })
+      },
+    },
+    /**
+     * POST /content/batch-reset：批量「恢复库默认」（= 删这些节点的项目覆盖文件）。
+     *
+     * **必须显式给 ids**（与 `/unit/complete` 同一道防误触）：不带 ids 或空数组 → 400。
+     * 逐个判：节点不存在 / 模块节点 / id 非法 → 进 `skipped` 并说原因；
+     * 文件本来就不在 → 进 `untouched`（已经是库默认态，不算错）。不动板子（不是板子数据）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/content/batch-reset',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog')
+        const rawIds = body.ids
+        if (!Array.isArray(rawIds) || rawIds.length === 0) {
+          return sendErr(res, 400, '需要 ids（要恢复库默认的节点 id 列表）；不带 ids 的批量恢复等于误触，已拒绝')
+        }
+        if (rawIds.length > 500) return sendErr(res, 400, '一次最多恢复 500 个节点')
+        return await withLock(project, () => {
+          let loaded
+          try {
+            loaded = load(project)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          const byId = new Map(loaded.board.nodes.map((n) => [n.id, n]))
+          const reset: string[] = []
+          const untouched: string[] = []
+          const skipped: Array<{ id: string; reason: string }> = []
+          const seen = new Set<string>()
+          for (const raw of rawIds) {
+            if (typeof raw !== 'string' || raw.trim() === '') {
+              skipped.push({ id: String(raw), reason: '不是合法的节点 id（空串/非字符串）' })
+              continue
+            }
+            const nid = raw
+            if (seen.has(nid)) continue
+            seen.add(nid)
+            const node = byId.get(nid)
+            if (node == null) { skipped.push({ id: nid, reason: '节点不存在' }); continue }
+            if (node.type !== 'task') { skipped.push({ id: nid, reason: '模块节点没有本节内容' }); continue }
+            if (!isSafeInstructionId(nid)) {
+              skipped.push({ id: nid, reason: 'id 含路径分隔符或非法字符，不能当文件名' })
+              continue
+            }
+            let removed = false
+            try {
+              removed = removeInstructionText(project, nid)
+            } catch (e) {
+              skipped.push({ id: nid, reason: '删文件失败：' + errText(e) })
+              continue
+            }
+            if (!removed) { untouched.push(nid); continue }
+            appendEvent(project, { kind: 'unit_instruction', id: nid, bytes: 0, mode: 'reset', reason: 'batch' })
+            reset.push(nid)
+          }
+          return sendJson(res, 200, {
+            ok: true, reset, untouched, skipped, version: loaded.board.version,
+          })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/add',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const rawIn = (body.node ?? null) as (NewUnit & { templateText?: unknown }) | null
+        if (rawIn == null || typeof rawIn !== 'object') return sendErr(res, 400, '需要 node（要新增的单元）')
+        const tplRaw = typeof body.templateText === 'string'
+          ? body.templateText
+          : (typeof rawIn.templateText === 'string' ? rawIn.templateText : '')
+        const raw: NewUnit = { ...rawIn }
+        delete (raw as unknown as Record<string, unknown>).templateText
+        if (raw.type !== 'module' && raw.mode === 'fixed' && (raw.cmd == null || String(raw.cmd).trim() === '') && tplRaw.trim() !== '') {
+          const safeId = String(raw.id ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '_')
+          if (safeId !== '') raw.cmd = 'snippet:' + safeId
+        }
+        if (raw.type !== 'module' && raw.form != null) {
+          if (raw.mode == null) raw.mode = 'question'
+          const safeId = String(raw.id ?? '').trim()
+          if ((raw.output == null || String(raw.output).trim() === '') && safeId !== '') {
+            raw.output = isProjectInfoForm(safeId, raw.form) ? INFO_LIST_REL : ('_源/表单_' + safeId + '.md')
+          }
+        }
+        if (tplRaw !== '' && Buffer.byteLength(tplRaw, 'utf8') > TEMPLATE_MAX_BYTES) {
+          return sendErr(res, 400, '固定模板正文超长（上限 ' + String(TEMPLATE_MAX_BYTES) + ' 字节）')
+        }
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再新增：', { errors: loaded.errors })
+          const r = addUnit(loaded.board, raw)
+          if (r.changed.length === 0) return sendErr(res, 400, r.skipped[0]?.reason ?? '新增失败', { skipped: r.skipped })
+          const saved = save(project, loaded.board, { actor: 'human:add' })
+          const newId = r.changed[0]
+          if (raw.mode === 'fixed' && tplRaw.trim() !== '' && isSafeTemplateId(newId)) {
+            try {
+              writeProjectTemplateText(project, newId, tplRaw)
+              appendEvent(project, { kind: 'unit_template', id: newId, bytes: Buffer.byteLength(tplRaw, 'utf8'), mode: 'save' })
+            } catch (e) {
+              return sendErr(res, 500, '节点已创建，但写入固定模板失败：' + errText(e))
+            }
+          }
+          appendEvent(project, { kind: 'board_edit', id: newId, mode: 'add', version: saved.version })
+          const node = loaded.board.nodes.find((n) => n.id === newId)
+          return sendJson(res, 200, { ok: true, node, skipped: r.skipped })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/remove',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (id === '') return sendErr(res, 400, '需要 id（单元 id）')
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再删除：', { errors: loaded.errors })
+          const r = removeUnit(loaded.board, id, { force: body.force === true })
+          if (r.changed.length === 0) return sendErr(res, 400, r.skipped[0]?.reason ?? '删除失败', { skipped: r.skipped })
+          const saved = save(project, loaded.board, { actor: 'human:remove' })
+          appendEvent(project, { kind: 'board_edit', id, mode: 'remove', version: saved.version })
+          return sendJson(res, 200, { ok: true, removed: r.removed ?? [id], skipped: r.skipped })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/complete',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map(String).filter((x) => x !== '') : undefined
+        // S3：显式要求 ids，禁止"不带 ids = 完成全部人工节点"（一次点掉十几个的批量口子已下架）。
+        // 这里只收紧路由口；review.completeHumanUnits 仍保留 undefined=全量的兼容语义。
+        if (!Array.isArray(ids) || ids.length === 0) return sendErr(res, 400, '需要 ids（逐节点完成；批量完成已下架）')
+        const note = typeof body.note === 'string' ? body.note : ''
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再批量完成：', { errors: loaded.errors })
+          const r = completeHumanUnits(loaded.board, ids, { note: note === '' ? undefined : note })
+          if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:complete' })
+          appendEvent(project, { kind: 'human_sign', ids: r.changed, skipped: r.skipped, mode: 'complete' })
+          return sendJson(res, 200, { ok: true, completed: r.changed, skipped: r.skipped })
+        })
+      },
+    },
+  ]
+}

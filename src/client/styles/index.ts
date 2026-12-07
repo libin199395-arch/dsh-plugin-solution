@@ -1,0 +1,7 @@
+/** 客户端完整样式表：按原始声明顺序拼接，保证 CSS 优先级与拆分前 100% 一致 */
+import { BASE_CSS } from './base.js'
+import { WORK_CSS } from './work.js'
+import { MANAGERS_CSS } from './managers.js'
+import { PREVIEW_CSS } from './preview.js'
+
+export const CSS = [BASE_CSS.slice(1, -1), WORK_CSS.slice(1, -1), MANAGERS_CSS.slice(1, -1), PREVIEW_CSS.slice(1, -1)].join('\n')

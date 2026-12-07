@@ -1,0 +1,672 @@
+/**
+ * Markdown 预览（生成内容 / 内容版本共用）：只认标题、段落、代码围栏、管道表、独占一行的图片、题注；
+ * 其余按原文保留。目的不是完整 Markdown，而是让表格和图片在面板/版本弹窗里**能看**。
+ *
+ * 2026-11-24：从 index.ts 抽出（版本中心的「查看某版」也改成弹窗并要渲染，两边共用同一套解析）。
+ * 2026-12-03（方案 A）：`ArtPreview` 新增可选 `docFormat`，行内富文本 / 正文样式 / 表格边框与表头底纹
+ * 统一复用 `doc-render.ts` 内核 —— 与格式管理 A4 预览、合稿全文预览同一口径；不传 docFormat 时保持原阅读样式。
+ */
+import { createElement as h, useMemo } from 'react'
+import { API } from './http.js'
+import {
+  cellBorderStylesOf,
+  cssFontFamily,
+  DOC_PT_TO_PX,
+  DocTableView,
+  renderInlineRich,
+  renderInlineRichHighlighted,
+  type DocTableData,
+} from './doc-render.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import {
+  isTableSeparatorCells,
+  parseTableColAligns,
+  parseTableMerges,
+  type TableCellSpec,
+  type TableColAlign,
+} from '../tablemerge.js'
+import { parseBlockStyleDirective, parseTableMetaLine, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+
+/* ---------------- v0.30.0：生成内容预览（Markdown 表格 / 图片） ---------------- */
+
+type ArtMdBlock =
+  | { kind: 'h'; level: number; text: string; font?: string; size?: number; align?: BlockTextAlign; lineSpacing?: number; color?: string }
+  | { kind: 'p'; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
+  | { kind: 'code'; text: string }
+  | { kind: 'table'; rows: string[][]; cells?: TableCellSpec[][]; colAligns?: TableColAlign[]; tableStyle?: TableMetaLine['tableStyle']; fontSize?: number; colWidths?: number[]; rowHeights?: Array<number | null> }
+  | { kind: 'image'; alt: string; path: string }
+  /** v0.48.2：`〖表〗…〖/表〗` / `〖图〗…〖/图〗`（含方括号别名）→ 题注样式，不再把标记露出来 */
+  | { kind: 'caption'; tag?: '表' | '图'; text: string }
+
+/** 项目内图片预览地址（只读、服务端限项目目录与图片扩展名） */
+export function contentMediaUrl(dir: string, rel: string, rev?: number): string {
+  // rev：回填后强制换 URL（浏览器对同一 URL 的 <img> 会吃内存缓存；服务端 ETag 管的是 HTTP 缓存）
+  const tail = rev != null && rev > 0 ? '&v=' + String(rev) : ''
+  return API + '/content/media?dialog=' + encodeURIComponent(dir) + '&rel=' + encodeURIComponent(rel) + tail
+}
+
+/**
+ * 用系统默认程序打开正文里引用的图片（2026-11-24，老板：正文里的图也要能像文件卡那样打开去编辑）。
+ *
+ * 与「生成内容」文件卡的「打开文件」走同一个口（`POST /unit/open-file`，服务端校验路径必须在对话目录内），
+ * 所以相对路径直接拼到项目根下；服务端越界会回 403，这里把原因原样带回去显示。
+ * 返回 '' = 成功；非空 = 给人看的原因。
+ */
+async function openRelFile(dir: string, rel: string): Promise<string> {
+  try {
+    const r = await fetch(API + '/unit/open-file', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dialog: dir, path: dir.replace(/[\\/]+$/, '') + '\\' + rel.replace(/\//g, '\\') }),
+    })
+    const j = await r.json() as { ok?: boolean; error?: string }
+    return j.ok === true ? '' : String(j.error ?? '打开失败')
+  } catch (e) {
+    return '打开失败：' + (e instanceof Error ? e.message : String(e))
+  }
+}
+
+export interface HighlightSpec {
+  query: string
+  caseSensitive?: boolean
+  /** 当前焦点命中序号（0-based） */
+  activeIndex: number
+}
+
+/**
+ * 纯 React 元素拆分高亮：严禁 dangerouslySetInnerHTML，不破坏表格/标题/段落排版。
+ * 同一轮渲染共用 `counter` 递增值，为所有命中生成连续 `data-hit-idx` 与 `.sw-hit` / `.sw-hit.cur`。
+ */
+function highlightChunk(
+  text: string,
+  spec: HighlightSpec | null | undefined,
+  counter: { n: number },
+  keyPrefix: string,
+): unknown {
+  if (spec == null || spec.query === '' || text === '') return text
+  const needle = spec.caseSensitive === true ? spec.query : spec.query.toLowerCase()
+  const hay = spec.caseSensitive === true ? text : text.toLowerCase()
+  if (needle === '' || !hay.includes(needle)) return text
+  const parts: unknown[] = []
+  let pos = 0
+  while (pos <= hay.length - needle.length) {
+    const idx = hay.indexOf(needle, pos)
+    if (idx === -1) break
+    if (idx > pos) parts.push(text.slice(pos, idx))
+    const occ = counter.n
+    counter.n += 1
+    const isCur = occ === spec.activeIndex
+    parts.push(h('mark', {
+      key: keyPrefix + '-h' + String(occ),
+      className: isCur ? 'sw-hit cur' : 'sw-hit',
+      'data-hit-idx': String(occ),
+    }, text.slice(idx, idx + needle.length)))
+    pos = idx + needle.length
+  }
+  if (pos < text.length) parts.push(text.slice(pos))
+  return parts.length === 1 ? parts[0] : parts
+}
+
+/** 原文（raw）模式复用：将整段文本安全拆分为普通文字与 `<mark className="sw-hit">` */
+export function highlightPlainText(text: string, spec: HighlightSpec | null | undefined): unknown {
+  if (spec == null || spec.query === '') return text
+  return highlightChunk(text, spec, { n: 0 }, 'raw')
+}
+
+/**
+ * 行内加粗：`**文字**` 与写节约定里的 `〖粗〗文字〖/粗〗`（含方括号别名 `【粗】…【/粗】`）。
+ * v0.48.2：以前预览只认 `**`，产物里按格式要求写的 `【粗】` 会原样露出标记 —— 现在预览与合稿同一口径。
+ * 标记没闭合时按普通文字显示（不吞后面的内容）。
+ */
+export function inlineBold(
+  text: string,
+  spec?: HighlightSpec | null,
+  counter?: { n: number },
+  keyPrefix = 'ib',
+): unknown[] {
+  // 方括号别名先归一（与 docgen.normalizeMarkBrackets 同一口径）
+  const src = String(text ?? '')
+    .replace(/【粗】/g, '〖粗〗')
+    .replace(/【\/粗】|【／粗】/g, '〖/粗〗')
+  const out: unknown[] = []
+  const ctr = counter ?? { n: 0 }
+  let buf = ''
+  let i = 0
+  let key = 0
+  const flush = (): void => {
+    if (buf !== '') {
+      out.push(highlightChunk(buf, spec, ctr, keyPrefix + '-t' + String(key)))
+      key += 1
+      buf = ''
+    }
+  }
+  while (i < src.length) {
+    if (src.startsWith('\\*\\*', i)) { buf += '**'; i += 3; continue }
+    if (src.startsWith('**', i)) {
+      const close = src.indexOf('**', i + 2)
+      if (close > i + 2) {
+        flush()
+        out.push(h('b', { key: 'b' + String(key) }, highlightChunk(src.slice(i + 2, close), spec, ctr, keyPrefix + '-b' + String(key))))
+        key += 1
+        i = close + 2
+        continue
+      }
+    }
+    // 写节约定的加粗标记：〖粗〗…〖/粗〗（长度 3 / 4 个字符）
+    if (src.startsWith('〖粗〗', i)) {
+      const close = src.indexOf('〖/粗〗', i + 3)
+      if (close > i + 3) {
+        flush()
+        out.push(h('b', { key: 'b' + String(key) }, highlightChunk(src.slice(i + 3, close), spec, ctr, keyPrefix + '-b' + String(key))))
+        key += 1
+        i = close + 4
+        continue
+      }
+    }
+    buf += src[i]
+    i += 1
+  }
+  flush()
+  return out
+}
+
+/* ---------------- 2026-12-03：按生效格式渲染节点正文（方案 A，统一渲染内核） ---------------- */
+
+/**
+ * 面板字号缩放：节点正文不是纸页（栏宽 ≠ A4 版心），字号按屏幕阅读比例展示 ——
+ * 既保留格式里各级标题/正文/表格的相对大小差异，又保证仿宋等细笔画字体在屏幕上清晰不发虚。
+ */
+export const ART_DOC_SCALE = 0.9
+
+export type ArtDensity = 'normal' | 'sidebar'
+
+function artEffectiveBodyPx(fmt: DocFormatRecord, density: ArtDensity): number {
+  const raw = Math.max(8, Number(fmt.body.size) || 12) * DOC_PT_TO_PX
+  if (density === 'sidebar') {
+    // 窄侧栏舒适阅读区间：下限 15px 避免仿宋发虚，上限 16.5px 避免三号字在窄栏里过挤
+    return Math.max(15, Math.min(16.5, raw * 0.92))
+  }
+  return Math.max(14.5, Math.min(18.5, raw * ART_DOC_SCALE))
+}
+
+function artEffectiveScale(fmt: DocFormatRecord, density: ArtDensity): number {
+  const raw = Math.max(8, Number(fmt.body.size) || 12) * DOC_PT_TO_PX
+  return artEffectiveBodyPx(fmt, density) / raw
+}
+
+function artPtPx(ptValue: number, scale = ART_DOC_SCALE): string {
+  return (ptValue * DOC_PT_TO_PX * scale).toFixed(2) + 'px'
+}
+
+function artAlign(align: string | undefined): 'left' | 'center' | 'right' | 'justify' | undefined {
+  if (align == null) return undefined
+  return align === 'both' ? 'justify' : (align as 'left' | 'center' | 'right')
+}
+
+/**
+ * 行内富文本渲染（ArtPreview 用）：统一走 `doc-render.renderInlineRich`，
+ * 同时保留既有 `HighlightSpec` 检索高亮（文本叶子先拆 `.sw-hit`，再套加粗/倾斜/下划线/横杆）。
+ */
+function artInline(
+  text: string,
+  hl: HighlightSpec | null | undefined,
+  counter: { n: number },
+  keyPrefix: string,
+): unknown {
+  if (hl == null || hl.query === '') return renderInlineRich(text)
+  return renderInlineRichHighlighted(text, {
+    query: hl.query,
+    caseSensitive: hl.caseSensitive,
+    activeIndex: hl.activeIndex,
+  }, counter, keyPrefix)
+}
+
+/** 按密度计算正文容器样式：保留格式字体栈，窄侧栏微调字号与行距防发虚 */
+export function artBodyStyleFor(fmt: DocFormatRecord, density: ArtDensity = 'normal'): Record<string, string> {
+  const bodyPx = artEffectiveBodyPx(fmt, density)
+  const minLine = density === 'sidebar' ? 1.72 : 1.65
+  const lineH = Math.max(fmt.body.lineSpacing ?? 1.5, minLine)
+  return {
+    fontFamily: cssFontFamily(fmt.body.font, fmt.body.westFont),
+    fontSize: bodyPx.toFixed(2) + 'px',
+    lineHeight: String(lineH),
+  }
+}
+
+/** 正文容器样式：字体/字号/行距按生效格式（docFormat 缺省时返回 undefined，走原有 CSS） */
+export function artBodyStyle(fmt: DocFormatRecord): Record<string, string> {
+  return artBodyStyleFor(fmt, 'normal')
+}
+
+/** 按密度计算某级标题样式：取格式里对应 level 的字体/字号/加粗/对齐/段距 */
+export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density: ArtDensity = 'normal'): Record<string, string | number> {
+  const hd = fmt.headings.find((x) => x.level === level) ?? fmt.headings[0]
+  if (hd == null) return {}
+  const bodyPx = artEffectiveBodyPx(fmt, density)
+  const scale = artEffectiveScale(fmt, density)
+  const maxHeadPx = density === 'sidebar' ? 21 : 26
+  const headPx = Math.max(bodyPx, Math.min(maxHeadPx, (Number(hd.size) || fmt.body.size) * DOC_PT_TO_PX * scale))
+  return {
+    fontFamily: cssFontFamily(hd.font, hd.westFont ?? fmt.body.westFont),
+    fontSize: headPx.toFixed(2) + 'px',
+    fontWeight: hd.bold !== false ? 700 : 400,
+    lineHeight: Math.max(hd.lineSpacing ?? 1.4, 1.4),
+    textAlign: artAlign(hd.align) ?? (level === 1 ? 'center' : 'left'),
+    marginTop: artPtPx(hd.spaceBefore ?? 10, scale),
+    marginBottom: artPtPx(hd.spaceAfter ?? 5, scale),
+  }
+}
+
+/** 某级标题样式：取格式里对应 level 的字体/字号/加粗/对齐/段距 */
+export function artHeadingStyle(fmt: DocFormatRecord, level: number): Record<string, string | number> {
+  return artHeadingStyleFor(fmt, level, 'normal')
+}
+
+/** 按密度计算正文段落样式：首行缩进 / 段前段后 / 对齐 */
+export function artParaStyleFor(fmt: DocFormatRecord, density: ArtDensity = 'normal'): Record<string, string | number> {
+  const scale = artEffectiveScale(fmt, density)
+  const indent = fmt.body.firstLineIndent ?? 0
+  return {
+    textIndent: indent > 0 ? String(indent) + 'em' : '0',
+    textAlign: artAlign(fmt.body.align) ?? 'justify',
+    marginTop: artPtPx(fmt.body.spaceBefore ?? 0, scale),
+    marginBottom: artPtPx(fmt.body.spaceAfter ?? 4, scale),
+  }
+}
+
+/** 正文段落样式：首行缩进 / 段前段后 / 对齐 */
+export function artParaStyle(fmt: DocFormatRecord): Record<string, string | number> {
+  return artParaStyleFor(fmt, 'normal')
+}
+
+/** 题注样式（表注 / 图注）：字体/字号/加粗/对齐与生效格式一致 */
+export function artCaptionStyle(fmt: DocFormatRecord, tag?: '表' | '图', density: ArtDensity = 'normal'): Record<string, string | number> {
+  const cap = tag === '图' ? fmt.figureCaption : fmt.tableCaption
+  const scale = artEffectiveScale(fmt, density)
+  const capPx = Math.max(12.5, Math.min(16, (Number(cap.size) || 10.5) * DOC_PT_TO_PX * scale))
+  return {
+    fontFamily: cssFontFamily(cap.font, fmt.body.westFont),
+    fontSize: capPx.toFixed(2) + 'px',
+    fontWeight: cap.bold ? 700 : 400,
+    textAlign: artAlign(cap.align) ?? 'center',
+  }
+}
+
+/** 拆一行管道表（处理 `\|` 转义；空单元格保留） */
+export function splitPipeRow(line: string): string[] {
+  let s = line.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
+  const out: string[] = []
+  let buf = ''
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\' && s[i + 1] === '|') { buf += '|'; i += 1; continue }
+    if (s[i] === '|') { out.push(buf.trim()); buf = ''; continue }
+    buf += s[i]
+  }
+  out.push(buf.trim())
+  return out
+}
+
+/**
+ * 管道表：首行有 |，第二行是分隔行。
+ * 分隔行判定与合稿同一口径（`tablemerge.isTableSeparatorCells`，GFM `:?-+:?`，1 个短横也认）——
+ * 以前这里自带一份 `-{3,}`，`|--:|---|` 的表在预览里和解稿时一起认不出（2026-11-24）。
+ */
+function artTableAt(lines: string[], i: number): boolean {
+  const line = lines[i]
+  const next = lines[i + 1]
+  if (line == null || next == null || !line.includes('|') || !next.includes('|')) return false
+  if (/^\s*#{1,6}\s/.test(line)) return false
+  return isTableSeparatorCells(splitPipeRow(next))
+}
+
+/**
+ * 生成内容的"轻量 Markdown"解析：只认标题 / 段落 / 代码围栏 / 管道表 / 独占一行的图片。
+ * 目的不是完整 Markdown 渲染，而是让表格和图片在面板里**能看**；其余内容按原文保留。
+ */
+function parseArtMarkdown(text: string): ArtMdBlock[] {
+  const out: ArtMdBlock[] = []
+  const lines = text.split(/\r?\n/)
+  let buf: string[] = []
+  let inFence = false
+  const flush = (): void => {
+    const t = buf.join('\n').trim()
+    buf = []
+    if (t !== '') {
+      const parsed = parseBlockStyleDirective(t)
+      out.push({
+        kind: 'p',
+        text: parsed.text,
+        ...(parsed.font != null ? { font: parsed.font } : {}),
+        ...(parsed.size != null ? { size: parsed.size } : {}),
+        ...(parsed.align != null ? { align: parsed.align } : {}),
+        ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
+        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
+        ...(parsed.color != null ? { color: parsed.color } : {}),
+      })
+    }
+  }
+  let pendingTblMeta: TableMetaLine | null = null
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (/^\s{0,3}(`{3,}|~{3,})/.test(line)) {
+      if (inFence) { out.push({ kind: 'code', text: buf.join('\n') }); buf = [] }
+      else flush()
+      inFence = !inFence
+      continue
+    }
+    if (inFence) { buf.push(line); continue }
+    if (line.trim() === '') { flush(); continue }
+    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line)
+    if (im != null) { flush(); out.push({ kind: 'image', alt: im[1], path: im[2] }); continue }
+    // v0.48.2：题注标记独占一行（`【表】表名【/表】` / `〖图〗图名〖/图〗`）→ 题注样式，与合稿一致
+    const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
+    if (cap != null) { flush(); out.push({ kind: 'caption', tag: cap[1] as '表' | '图', text: cap[2].trim() }); continue }
+    const hm = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
+    if (hm != null) {
+      flush()
+      const parsed = parseBlockStyleDirective(hm[2])
+      out.push({
+        kind: 'h',
+        level: hm[1].length,
+        text: parsed.text,
+        ...(parsed.font != null ? { font: parsed.font } : {}),
+        ...(parsed.size != null ? { size: parsed.size } : {}),
+        ...(parsed.align != null ? { align: parsed.align } : {}),
+        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
+        ...(parsed.color != null ? { color: parsed.color } : {}),
+      })
+      continue
+    }
+    const tblMeta = parseTableMetaLine(line)
+    if (tblMeta != null) {
+      flush()
+      pendingTblMeta = tblMeta
+      continue
+    }
+    if (artTableAt(lines, i)) {
+      flush()
+      const header = splitPipeRow(line)
+      const colAligns = parseTableColAligns(splitPipeRow(lines[i + 1] ?? ''), header.length)
+      const rows: string[][] = [header]
+      let j = i + 2
+      while (j < lines.length && lines[j].trim() !== '' && lines[j].includes('|')) {
+        rows.push(splitPipeRow(lines[j]))
+        j += 1
+      }
+      // v0.48.2：合并标记（【合并上】/【合并左】）与合稿同一口径，预览也按合并显示
+      const merged = parseTableMerges(rows)
+      out.push({
+        kind: 'table',
+        rows: merged.rows,
+        cells: merged.cells,
+        ...(colAligns != null ? { colAligns } : {}),
+        ...(pendingTblMeta?.tableStyle != null ? { tableStyle: pendingTblMeta.tableStyle } : {}),
+        ...(pendingTblMeta?.fontSize != null ? { fontSize: pendingTblMeta.fontSize } : {}),
+        ...(pendingTblMeta?.colWidths != null ? { colWidths: pendingTblMeta.colWidths } : {}),
+        ...(pendingTblMeta?.rowHeights != null ? { rowHeights: pendingTblMeta.rowHeights } : {}),
+      })
+      pendingTblMeta = null
+      i = j - 1
+      continue
+    }
+    pendingTblMeta = null
+    buf.push(line)
+  }
+  if (inFence && buf.length > 0) out.push({ kind: 'code', text: buf.join('\n') })
+  else flush()
+  return out
+}
+
+/**
+ * 《项目信息清单》表格本地化（2026-11-24，老板：表格第 1 列要显示中文「填写项」）。
+ *
+ * 只改**显示**：产物文件里的 `cover.type` 这类变量键一个字不动（下游 `snippet.ts parseInfoList`
+ * 仍按变量键取值）。规则：
+ *  - 预览只从表格开始：开头的 `# 项目信息清单` 标题与 `>` 说明（由工作台表单生成 / 键是点号变量键…）
+ *    在面板里是冗余，去掉（老板：内容冗余了，去掉）；文件里这些行原样保留，切「原文」仍能看到；
+ *  - 表头 `| 键 | 值 |` → `| 填写项 | 值 |`；
+ *  - 数据行第 1 格是变量键且映射表里有中文标签 → 换成标签，其余格原样；
+ *  - **派生项不显示**（`DERIVED_INFO_KEYS`）：金额三项不是人填的、是概算表带出来的，
+ *    老板看表格时会以为"表单里怎么还有这三项"（2026-11-24：这个怎么还有）。文件里照写，给下游用。
+ */
+const DERIVED_INFO_KEYS = new Set(['budget.total', 'budget.engineering', 'budget.other'])
+
+/** 常用内置表单变量键兜底中文名（优先取项目表单字段定义，缺失时回退至此表，避免表格裸露英文变量键） */
+export const BUILTIN_INFO_KEY_LABELS: Record<string, string> = {
+  'cover.type': '封面类型',
+  'project.name': '项目名称',
+  'project.schemeType': '方案类型',
+  'project.owner': '建设单位',
+  'project.start': '开工时间',
+  'project.accept': '验收时间',
+  'bid.method': '招标方式',
+  'org.author': '编制单位',
+  'org.phone': '联系电话',
+  'org.address': '单位地址',
+  'doc.date': '编制日期',
+  'doc.version': '版本号',
+  'doc.volume': '册名',
+  'doc.subtitle': '副标题',
+}
+
+export function localizeInfoList(md: string, labels: Record<string, string>): string {
+  if (md === '') return md
+  const lines = md.split(/\r?\n/)
+  // 跳过开头的空行 / 标题 / 引用说明，停在第一段正文（也就是表格）
+  let start = 0
+  while (start < lines.length) {
+    const t = lines[start].trim()
+    if (t === '' || /^#{1,6}\s/.test(t) || /^>\s?/.test(t)) { start += 1; continue }
+    break
+  }
+  const body = lines.slice(start)
+  const out: string[] = []
+  for (const line of body) {
+    const head = /^\|\s*键\s*\|/.exec(line)
+    if (head != null) { out.push(line.replace(head[0], '| 填写项 |')); continue }
+    const row = /^\|\s*([a-z][a-zA-Z0-9_.]*)\s*\|/.exec(line)
+    if (row == null) { out.push(line); continue }
+    if (DERIVED_INFO_KEYS.has(row[1])) continue
+    const label = labels[row[1]] ?? BUILTIN_INFO_KEY_LABELS[row[1]]
+    out.push(label == null ? line : line.replace(row[0], '| ' + label + ' |'))
+  }
+  return out.join('\n')
+}
+
+/** 生成内容预览：表格渲染成真表格、图片走 /content/media，其它按段落保留换行 */
+export function ArtPreview(props: {
+  text: string
+  dir: string
+  onPreview?: (src: string) => void
+  /** 刷新计数：换图后 +1 强制换 URL（否则 <img> 还是老的） */
+  rev?: number
+  /** 搜索关键词高亮（纯 React 节点拆分，不改原文、不用 dangerouslySetInnerHTML） */
+  highlight?: HighlightSpec | null
+  /**
+   * 生效的全局格式（2026-12-03，方案 A）：给了就按格式渲染正文/标题/表格（字体、字号、行距、
+   * 段前段后、首行缩进、表格边框预设与表头底纹）；**不传 = 保持原有默认阅读样式**（100% 向后兼容）。
+   */
+  docFormat?: DocFormatRecord | null
+  /** 可选：所属章号（用于图注/表注实时算号，缺省按正文标题或 1 起算） */
+  chapterNum?: number | string
+  /** 渲染密度：'sidebar' 用于节点详情窄侧栏，微调字号与行距提升屏幕清晰度 */
+  density?: ArtDensity
+}): unknown {
+  const blocks = useMemo(() => parseArtMarkdown(props.text), [props.text])
+  if (blocks.length === 0) return h('span', { className: 'sw-dim' }, '（空内容）')
+  const hl = props.highlight != null && props.highlight.query !== '' ? props.highlight : null
+  const fmt = props.docFormat ?? null
+  const density: ArtDensity = props.density ?? 'normal'
+  const tblScale = fmt != null ? artEffectiveScale(fmt, density) : ART_DOC_SCALE
+  const counter = { n: 0 }
+  const rawChap = props.chapterNum != null ? String(props.chapterNum).trim() : ''
+  const chapMatch = /^(\d+)/.exec(rawChap)
+  let capChap = chapMatch != null ? Math.max(1, Number(chapMatch[1])) : 0
+  let capFigSeq = 0
+  let capTblSeq = 0
+  return h('div', {
+    className: 'sw-md' + (density === 'sidebar' ? ' sw-md-sidebar' : ''),
+    style: fmt != null ? artBodyStyleFor(fmt, density) : undefined,
+  }, blocks.map((b, i) => {
+    const bIdx = String(i)
+    if (b.kind === 'h') {
+      if (b.level === 1 && chapMatch == null) {
+        const hm = /^(\d+)/.exec(b.text.trim())
+        capChap = hm != null ? Math.max(1, Number(hm[1])) : capChap + 1
+        capFigSeq = 0
+        capTblSeq = 0
+      }
+      return h('div', {
+        className: 'sw-md-h sw-md-h' + String(Math.min(6, b.level)),
+        key: 'h' + bIdx,
+        'data-block-idx': bIdx,
+        ...(fmt != null ? { style: artHeadingStyleFor(fmt, b.level, density) } : {}),
+      }, artInline(b.text, hl, counter, 'h' + bIdx))
+    }
+    if (b.kind === 'caption') {
+      const curChap = Math.max(1, capChap || 1)
+      let capPrefix = ''
+      if (b.tag === '图') {
+        capFigSeq += 1
+        if (!/^图\s*\d/.test(b.text.trim())) capPrefix = '图 ' + String(curChap) + '-' + String(capFigSeq) + ' '
+      } else if (b.tag === '表') {
+        capTblSeq += 1
+        if (!/^表\s*\d/.test(b.text.trim())) capPrefix = '表 ' + String(curChap) + '-' + String(capTblSeq) + ' '
+      }
+      return h('div', {
+        className: 'sw-md-cap',
+        key: 'cap' + bIdx,
+        'data-block-idx': bIdx,
+        ...(fmt != null ? { style: artCaptionStyle(fmt, b.tag, density) } : {}),
+      }, capPrefix, artInline(b.text, hl, counter, 'cap' + bIdx))
+    }
+    if (b.kind === 'code') return h('pre', { className: 'sw-md-code', key: 'c' + bIdx, 'data-block-idx': bIdx }, highlightChunk(b.text, hl, counter, 'c' + bIdx))
+    if (b.kind === 'image') {
+      // 只读查看态保持纯粹浏览：单击放大看原图，不挂打开文件/编辑 SVG/回填按钮，不触发双击开 SVG 编辑器
+      const src = contentMediaUrl(props.dir, b.path, props.rev)
+      const next = blocks[i + 1]
+      const altEcho = b.alt.trim() !== '' && next != null
+        && (next.kind === 'caption' || next.kind === 'p')
+        && next.text.trim() === b.alt.trim()
+      const hasCaption = b.alt !== '' && !altEcho
+      return h('figure', {
+        className: 'sw-md-fig',
+        key: 'i' + String(i),
+        'data-block-idx': String(i),
+      },
+        h('img', {
+          className: 'sw-md-img', src, alt: b.alt, loading: 'lazy',
+          title: '点一下看原图',
+          style: { cursor: 'zoom-in' },
+          onError: (e: { currentTarget: HTMLImageElement }) => {
+            const img = e.currentTarget
+            img.style.display = 'none'
+            const box = img.parentElement
+            if (box == null || box.querySelector('.sw-md-imgerr') != null) return
+            const tip = document.createElement('div')
+            tip.className = 'sw-dim sw-md-imgerr'
+            tip.textContent = '图未找到：' + b.path + '（图必须放进对话目录，如 _源/图/xxx.svg，正文只写相对路径）'
+            box.appendChild(tip)
+          },
+          onClick: props.onPreview == null ? undefined : () => props.onPreview?.(src),
+        }),
+        hasCaption
+          ? h('div', { className: 'sw-md-figcap' },
+            h('span', { className: 'sw-md-cap' }, inlineBold(b.alt, hl, counter, 'img' + String(i))),
+          )
+          : null,
+      )
+    }
+    if (b.kind === 'table') {
+      /**
+       * v0.48.2：表格按 `cells` 渲染（`colspan` / `vmerge` 来自 `【合并左】/【合并上】`）。
+       * 合并要跨"表头行 → 数据行"，所以整表放一个 tbody（`th` 仍按第一行出，样式不变）；
+       * 被横向并掉的格（merged）与纵向 continue 格不渲染 —— 它们由首格的 colSpan / rowSpan 覆盖。
+       */
+      const cells: TableCellSpec[][] = b.cells ?? b.rows.map((r) => r.map((text) => ({ text })))
+      // 2026-12-03（方案 A）：有生效格式或单表显式框线/字号时走统一内核 DocTableView（边框预设/字号/表头底纹/行距同出稿）
+      if (fmt != null || b.tableStyle != null || b.fontSize != null) {
+        const data: DocTableData = {
+          rows: b.rows,
+          cells,
+          ...(b.colAligns != null ? { colAligns: b.colAligns } : {}),
+          ...(b.tableStyle != null ? { tableStyle: b.tableStyle } : {}),
+          ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
+          ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
+          ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
+        }
+        return h('div', {
+          className: 'sw-md-tblwrap',
+          // 有格式或显式框线时去掉面板默认的外框/圆角：三线表/无边框要一眼看出来，不能被一个灰框包住
+          style: { border: 'none', borderRadius: 0, overflow: 'auto' },
+          key: 't' + String(i),
+          'data-block-idx': String(i),
+        },
+          DocTableView({
+            data,
+            table: fmt?.table ?? null,
+            scale: fmt != null ? tblScale : 1,
+            className: 'sw-md-table',
+            keyPrefix: 't' + String(i),
+            renderText: (text: string, key: string) => (text.trim() === '' ? '\u00a0' : artInline(text, hl, counter, key)),
+          }),
+        )
+      }
+      const rowSpanOf = (r: number, c: number): number => {
+        if (cells[r]?.[c]?.vmerge !== 'restart') return 1
+        let n = 1
+        while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
+        return n
+      }
+      return h('div', { className: 'sw-md-tblwrap', key: 't' + String(i), 'data-block-idx': String(i) },
+        h('table', { className: 'sw-md-table' },
+          h('tbody', null, cells.map((row, ri) => h('tr', { key: 'r' + String(ri) },
+            row.map((cell, ci) => {
+              if (cell.merged === true || cell.vmerge === 'continue') return null
+              const span = rowSpanOf(ri, ci)
+              const colSpan = Math.max(1, Number(cell.colspan) || 1)
+              const tag = ri === 0 ? 'th' : 'td'
+              const attrs: Record<string, unknown> = { key: 'c' + String(ci) }
+              if (span > 1) attrs.rowSpan = span
+              if (colSpan > 1) attrs.colSpan = colSpan
+              const cellStyle: Record<string, string | number> = {
+                verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
+                ...cellBorderStylesOf(cell.borders),
+              }
+              const cellAlign = cell.align ?? (ri > 0 ? b.colAligns?.[ci] : undefined)
+              if (cellAlign != null) cellStyle.textAlign = cellAlign
+              if (cell.font != null && cell.font !== '') cellStyle.fontFamily = cssFontFamily(cell.font)
+              if (cell.fontSize != null) cellStyle.fontSize = String(cell.fontSize) + 'pt'
+              if (cell.shading === 'none') {
+                cellStyle.backgroundColor = 'transparent'
+              } else if (cell.shading != null && cell.shading !== '') {
+                cellStyle.background = /^[0-9a-fA-F]{6}$/.test(cell.shading) ? '#' + cell.shading : cell.shading
+              }
+              attrs.style = cellStyle
+              return h(tag, attrs, cell.text.trim() === '' ? '\u00a0' : artInline(cell.text, hl, counter, 't' + String(i) + '-' + String(ri) + '-' + String(ci)))
+            }),
+          ))),
+        ),
+      )
+    }
+    const pStyle: Record<string, string | number> | undefined = (fmt != null || b.font != null || b.size != null || b.align != null || b.firstLineIndent != null || b.lineSpacing != null || b.color != null)
+      ? {
+        ...(fmt != null ? artParaStyleFor(fmt, density) : {}),
+        ...(b.font != null ? { fontFamily: cssFontFamily(b.font, fmt?.body.westFont) } : {}),
+        ...(b.size != null ? { fontSize: String(b.size) + 'pt' } : {}),
+        ...(b.align != null ? { textAlign: b.align } : {}),
+        ...(b.firstLineIndent != null ? { textIndent: b.firstLineIndent > 0 ? String(b.firstLineIndent) + 'em' : '0' } : {}),
+        ...(b.lineSpacing != null ? { lineHeight: String(b.lineSpacing) } : {}),
+        ...(b.color != null ? { color: b.color } : {}),
+      }
+      : undefined
+    return h('div', {
+      className: 'sw-md-p',
+      key: 'p' + String(i),
+      'data-block-idx': String(i),
+      ...(pStyle != null ? { style: pStyle } : {}),
+    }, artInline(b.text, hl, counter, 'p' + String(i)))
+  }))
+}

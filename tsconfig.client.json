@@ -1,0 +1,19 @@
+{
+  // 客户端 TypeScript 静态类型检查配置（独立于主配置，包含 DOM 类型库并启用 noEmit）
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noImplicitAny": false,
+    "types": ["node"],
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".tsbuildinfo.client"
+  },
+  "include": ["src/client"]
+}

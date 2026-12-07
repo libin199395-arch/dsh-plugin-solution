@@ -1,0 +1,1042 @@
+/**
+ * 封面 Markdown：显式排版属性统一模型（所改即所得 = Word 出稿）。
+ *
+ * 标记口径（一行一个块，标记在行首；成对写在行尾也认，见 stripClosing）：
+ *  - `【段落|字体=黑体|字号=26pt|加粗|居中|段前=12pt|段后=12pt|行距=1.5】文字`：显式排版属性；未写属性统一回落项目当前生效格式库 `DocFormatRecord['body']`；
+ *  - 普通无标记行：等价于 `【段落】文字`（全部回落格式库正文）；
+ *  - 存量旧标记 `【封面大标题】` / `【封面副标题】` / `【封面正文】` / `【封内正文】` 仅在解析入口做一次薄映射转成对应显式属性，下游渲染与 `ooxml.ts` 不再感知任何 `AA封面*`；
+ *  - `【封面空行】`：空段落（`×3` 可重复；支持 `段前/段后/行距`）；
+ *  - `【封面图片】` / `【封面背景】` / `【封面页眉图片】` / `【封面页脚图片】`：图片块；
+ *  - `【封面分页】` / `【页面方向】` / `【标题1..9】` / `【图注】` / `【表注】` / `【动态表格】` / Markdown 管道表。
+ *
+ * 变量：`{{project.name}}` / `{{doc.date}}` / `{{key|默认值}}`。
+ */
+import {
+  isTableSeparatorCells,
+  parseTableMerges,
+  setCellAlign,
+  setCellBorders,
+  setCellFont,
+  setCellFontSize,
+  setCellShading,
+  setCellVAlign,
+  type TableCellSpec,
+} from './tablemerge.js'
+
+/** 一个封面块（解析后的中间形态，不依赖 DocSpec） */
+export type CoverLineKind =
+  | 'text'
+  | 'blank'
+  | 'image'
+  | 'pagebreak'
+  | 'table'
+  | 'orientation'
+  | 'heading'
+  | 'figureCaption'
+  | 'tableCaption'
+  | 'section'
+  | 'formTable'
+export type CoverImageRole = 'body' | 'header' | 'footer' | 'background'
+export type CoverAlign = 'left' | 'center' | 'right' | 'both'
+export type CoverOrientation = 'portrait' | 'landscape'
+export type CoverTableStyle = 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
+
+export interface CoverMdLine {
+  kind: CoverLineKind
+  /** text：行文字（变量未渲染，渲染交给 renderCoverLines） */
+  text?: string
+  /** text：模板样式名（AA封面标题 / AA封面副标题 / AA封面正文 / AA封内正文） */
+  style?: string
+  /** text / image：显式对齐覆盖（省略时按模板样式默认） */
+  align?: CoverAlign
+  /** text / blank：段前距（pt，0..120；省略时走模板样式默认） */
+  spaceBefore?: number
+  /** text / blank：段后距（pt，0..120；省略时走模板样式默认） */
+  spaceAfter?: number
+  /** text / blank：倍行距（如 1 / 1.25 / 1.5 / 2，范围 0.8..4；省略时走模板样式默认） */
+  lineSpacing?: number
+  /** image：图片路径（项目相对 / 库内 `assets/xxx` / 绝对，由调用方决定口径） */
+  image?: string
+  /** image：图片位置（body 正文插图 / header 页眉图 / footer 页脚图 / background 整页背景或水印） */
+  role?: CoverImageRole
+  /** image：宽（cm）；background 省略时表示整页铺满 */
+  width?: number
+  /** orientation / pagebreak：纸张方向（纵向 21×29.7cm / 横向 29.7×21cm） */
+  orientation?: CoverOrientation
+  /** table：单元格纯文本矩阵 */
+  rows?: string[][]
+  /** table：单元格合并规格（由 `【合并左】`/`【合并上】` 解析而来） */
+  cells?: TableCellSpec[][]
+  /** table：无边框排版表（`【封面表格|无边框】`） */
+  borderless?: boolean
+  /** table：各列水平对齐（来自 GFM 分隔行 `:---:` / `---:` / `:---`） */
+  colAligns?: Array<'left' | 'center' | 'right'>
+  /** heading：标题级别 1..9 */
+  level?: number
+  /** 块级字体/字号/颜色/行内粗斜/首行缩进 */
+  font?: string
+  westFont?: string
+  size?: number
+  bold?: boolean
+  italic?: boolean
+  color?: string
+  firstLineIndent?: number
+  /** image：高 / 宽% / 限高 */
+  height?: number
+  widthPct?: number
+  maxHeight?: number
+  /** section：四边页边距 (cm) */
+  margins?: { top?: number; bottom?: number; left?: number; right?: number }
+  /** table / formTable：表格样式预设、字号、表头底纹、列宽、行高 */
+  tableStyle?: CoverTableStyle
+  fontSize?: number
+  headerBg?: string
+  colWidths?: number[]
+  rowHeights?: Array<number | null>
+  rowShading?: string[]
+  cellStyles?: Array<Array<{ shading?: string; align?: CoverAlign; vAlign?: 'top' | 'center' | 'bottom'; fontSize?: number }>>
+  /** formTable：动态表单表格键名 */
+  formTableKey?: string
+}
+
+export interface CoverMdParseResult {
+  lines: CoverMdLine[]
+  warnings: string[]
+}
+
+export interface CoverBodyFallback {
+  font?: string
+  westFont?: string
+  size?: number
+  bold?: boolean
+  align?: 'left' | 'center' | 'right' | 'both' | 'justify'
+  lineSpacing?: number
+  spaceBefore?: number
+  spaceAfter?: number
+  firstLineIndent?: number
+}
+
+export interface ResolvedCoverTextStyle {
+  font: string
+  westFont: string
+  size: number
+  bold: boolean
+  italic: boolean
+  color?: string
+  align: CoverAlign
+  lineSpacing: number
+  spaceBefore: number
+  spaceAfter: number
+  firstLineIndent?: number
+}
+
+/**
+ * 封面文字块显式属性解析唯一真源（前后端共用）：
+ * 优先取行级显式属性，未显式指定时统一回落项目当前生效格式库 `DocFormatRecord['body']`。
+ */
+export function resolveCoverTextStyle(
+  line: Pick<CoverMdLine, 'font' | 'westFont' | 'size' | 'bold' | 'italic' | 'color' | 'align' | 'lineSpacing' | 'spaceBefore' | 'spaceAfter' | 'firstLineIndent'>,
+  bodyFallback?: CoverBodyFallback | null,
+): ResolvedCoverTextStyle {
+  const fbAlign = bodyFallback?.align === 'both' || bodyFallback?.align === 'justify' ? 'left' : bodyFallback?.align
+  const effIndent = line.firstLineIndent ?? bodyFallback?.firstLineIndent
+  return {
+    font: line.font ?? bodyFallback?.font ?? '仿宋',
+    westFont: line.westFont ?? bodyFallback?.westFont ?? 'Times New Roman',
+    size: line.size ?? bodyFallback?.size ?? 12,
+    bold: line.bold ?? bodyFallback?.bold ?? false,
+    italic: line.italic ?? false,
+    ...(line.color != null && line.color !== '' ? { color: line.color } : {}),
+    align: line.align ?? fbAlign ?? 'left',
+    lineSpacing: line.lineSpacing ?? bodyFallback?.lineSpacing ?? 1.5,
+    spaceBefore: line.spaceBefore ?? bodyFallback?.spaceBefore ?? 0,
+    spaceAfter: line.spaceAfter ?? bodyFallback?.spaceAfter ?? 0,
+    ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
+  }
+}
+
+/**
+ * 存量旧标记一次性薄映射表（仅在 parseCoverMd 入口转为标准显式属性，下游不感知任何 AA封面* 名称）。
+ */
+export const LEGACY_COVER_MARKER_PROPS: Record<string, {
+  font: string
+  size: number
+  bold: boolean
+  align: CoverAlign
+  lineSpacing: number
+}> = {
+  封面大标题: { font: '黑体', size: 26, bold: true, align: 'center', lineSpacing: 1 },
+  封面副标题: { font: '黑体', size: 20, bold: true, align: 'center', lineSpacing: 1.5 },
+  封面正文: { font: '黑体', size: 20, bold: true, align: 'center', lineSpacing: 1 },
+  封内正文: { font: '黑体', size: 16, bold: false, align: 'left', lineSpacing: 1.5 },
+}
+
+const LEGACY_ALIGN_ONLY_MARKERS: Record<string, CoverAlign> = {
+  居中正文: 'center',
+  右对齐: 'right',
+}
+
+/** 遇到空内容时静默转空行或忽略的普通段落标记（绝不向用户暴露内部方括号语法警告） */
+const SILENT_EMPTY_PARA_MARKERS = new Set([
+  '段落',
+  '文字',
+  '正文',
+  '封内正文',
+  '封面正文',
+  '居中正文',
+  '右对齐',
+])
+
+/** 标记 → 块类型 */
+export const COVER_MARKERS: Record<string, { kind: CoverLineKind; role?: CoverImageRole }> = {
+  段落: { kind: 'text' },
+  文字: { kind: 'text' },
+  正文: { kind: 'text' },
+  封面大标题: { kind: 'text' },
+  封面副标题: { kind: 'text' },
+  封面正文: { kind: 'text' },
+  封内正文: { kind: 'text' },
+  居中正文: { kind: 'text' },
+  右对齐: { kind: 'text' },
+  封面空行: { kind: 'blank' },
+  封面图片: { kind: 'image', role: 'body' },
+  封面背景: { kind: 'image', role: 'background' },
+  背景图片: { kind: 'image', role: 'background' },
+  封面水印: { kind: 'image', role: 'background' },
+  封面页眉图片: { kind: 'image', role: 'header' },
+  页眉图片: { kind: 'image', role: 'header' },
+  封面页脚图片: { kind: 'image', role: 'footer' },
+  页脚图片: { kind: 'image', role: 'footer' },
+  封面分页: { kind: 'pagebreak' },
+  封面表格: { kind: 'table' },
+  页面方向: { kind: 'orientation' },
+  封面方向: { kind: 'orientation' },
+  页边距: { kind: 'section' },
+  页面边距: { kind: 'section' },
+  动态表格: { kind: 'formTable' },
+  表单表格: { kind: 'formTable' },
+  图注: { kind: 'figureCaption' },
+  表注: { kind: 'tableCaption' },
+}
+
+const HEADING_MARKER_RE = /^标题([1-9])$/
+const FORM_TABLE_TOKEN_RE = /^\{\{\s*table\s*:\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)\s*\}\}$/
+
+function parseTableStyleMod(mods: string[], body: string): CoverTableStyle | undefined {
+  const all = [...mods, body.trim()]
+  for (const x of all) {
+    if (/^(?:无边框|无框|borderless|noborder)$/i.test(x)) return 'borderless'
+    if (/^(?:三线表|三线|threeLine)$/i.test(x)) return 'threeLine'
+    if (/^(?:外双内单|doubleOuter)$/i.test(x)) return 'doubleOuter'
+    if (/^(?:全网格|网格|grid)$/i.test(x)) return 'grid'
+  }
+  return undefined
+}
+
+export function alignLabel(align: CoverAlign): string {
+  if (align === 'center') return '居中'
+  if (align === 'right') return '右对齐'
+  if (align === 'both') return '两端对齐'
+  return '左对齐'
+}
+
+function parseAlignToken(raw: string): CoverAlign | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '居中' || t === '中' || t === 'center' || t === 'centre') return 'center'
+  if (t === '左对齐' || t === '居左' || t === '左' || t === 'left') return 'left'
+  if (t === '右对齐' || t === '居右' || t === '右' || t === 'right') return 'right'
+  if (t === '两端对齐' || t === '两端' || t === '齐' || t === 'both' || t === 'justify') return 'both'
+  return null
+}
+
+function parseOrientationToken(raw: string): CoverOrientation | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '横向' || t === '横' || t === '横版' || t === 'landscape') return 'landscape'
+  if (t === '纵向' || t === '纵' || t === '竖向' || t === '竖' || t === '竖版' || t === 'portrait') return 'portrait'
+  return null
+}
+
+const round1 = (n: number): number => Math.round(n * 10) / 10
+const round2 = (n: number): number => Math.round(n * 100) / 100
+
+function parseMarginsMods(
+  mods: string[],
+  body: string,
+): { top?: number; bottom?: number; left?: number; right?: number } | null {
+  const extra = body.trim() !== ''
+    ? body.split(/[|｜]/).map((s) => s.trim()).filter((s) => s !== '')
+    : []
+  const out: { top?: number; bottom?: number; left?: number; right?: number } = {}
+  let hit = false
+  for (const tok of [...mods, ...extra]) {
+    const m = /^(上|下|左|右|top|bottom|left|right)\s*[=:：]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:cm)?$/i.exec(tok.trim())
+    if (m == null) continue
+    const raw = Number(m[2])
+    if (!Number.isFinite(raw)) continue
+    const val = round2(Math.max(0.5, Math.min(8, raw)))
+    const key = m[1].toLowerCase()
+    if (key === '上' || key === 'top') out.top = val
+    else if (key === '下' || key === 'bottom') out.bottom = val
+    else if (key === '左' || key === 'left') out.left = val
+    else if (key === '右' || key === 'right') out.right = val
+    hit = true
+  }
+  return hit ? out : null
+}
+
+/** 解析字体修饰：`字体=黑体` / `font=SimHei` */
+function parseFontToken(raw: string): string | null {
+  const m = /^(?:字体|font)\s*[=:]\s*(.+)$/i.exec(raw.trim())
+  if (m == null) return null
+  const v = m[1].trim()
+  return v !== '' ? v : null
+}
+
+/** 解析西文字体修饰：`西文字体=Times New Roman` / `westFont=...` */
+function parseWestFontToken(raw: string): string | null {
+  const m = /^(?:西文字体|westFont)\s*[=:]\s*(.+)$/i.exec(raw.trim())
+  if (m == null) return null
+  const v = m[1].trim()
+  return v !== '' ? v : null
+}
+
+/** 解析字号修饰：`字号=26pt` / `字号=26` / `size=16pt`（范围 6..120pt） */
+function parseSizeToken(raw: string): number | null {
+  const m = /^(?:字号|size)\s*[=:]\s*([\d.]+)\s*(pt|磅)?$/i.exec(raw.trim())
+  if (m == null) return null
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n <= 0) return null
+  return round1(Math.min(120, Math.max(6, n)))
+}
+
+/** 解析加粗修饰：`加粗`/`粗体`/`bold` → true；`常规`/`不加粗`/`normal`/`bold=false` → false */
+function parseBoldToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '加粗' || t === '粗体' || t === 'bold' || t === '加粗=true' || t === '加粗=1' || t === 'bold=true' || t === 'bold=1') return true
+  if (t === '常规' || t === '不加粗' || t === 'normal' || t === '加粗=false' || t === '加粗=0' || t === 'bold=false' || t === 'bold=0') return false
+  return null
+}
+
+/** 解析斜体修饰：`斜体` / `italic` */
+function parseItalicToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '斜体' || t === 'italic' || t === 'italic=true') return true
+  if (t === '不斜体' || t === 'italic=false') return false
+  return null
+}
+
+/** 解析颜色修饰：`颜色=#333333` / `color=#333333` */
+function parseColorToken(raw: string): string | null {
+  const m = /^(?:颜色|color)\s*[=:]\s*(#?[0-9a-fA-F]{3,8})$/i.exec(raw.trim())
+  if (m == null) return null
+  return m[1].startsWith('#') ? m[1] : '#' + m[1]
+}
+
+/** 解析首行缩进修饰：`首行缩进=2` / `首行缩进=0` / `缩进=2` / `indent=2` */
+function parseFirstLineIndentToken(raw: string): number | null {
+  const m = /^(?:首行缩进|缩进|indent)\s*[=:]\s*([\d.]+)\s*(?:字符|字|ch|em)?$/i.exec(raw.trim())
+  if (m == null) return null
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n < 0 || n > 12) return null
+  return Math.round(n * 100) / 100
+}
+
+/** 解析表格列宽修饰：`列宽=3.5,6.0,4.5`（单位 cm） */
+function parseTableColWidthsMod(mods: string[]): number[] | undefined {
+  for (const mod of mods) {
+    const m = /^(?:列宽|colWidths?)\s*[=:]\s*([0-9.,\s]+)$/i.exec(mod.trim())
+    if (m == null) continue
+    const arr = m[1].split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
+    if (arr.length > 0) return arr.map((n) => Math.round(n * 100) / 100)
+  }
+  return undefined
+}
+
+/** 解析表格行高修饰：`行高=28,0,36`（单位 pt，0 表示自动） */
+function parseTableRowHeightsMod(mods: string[]): Array<number | null> | undefined {
+  for (const mod of mods) {
+    const m = /^(?:行高|rowHeights?)\s*[=:]\s*([0-9.,\s-]+)$/i.exec(mod.trim())
+    if (m == null) continue
+    const arr = m[1].split(',').map((s) => {
+      const t = s.trim()
+      if (t === '' || t === '-' || t === '0') return null
+      const n = Number(t)
+      return Number.isFinite(n) && n > 0 ? Math.round(n * 10) / 10 : null
+    })
+    if (arr.some((x) => x != null)) return arr
+  }
+  return undefined
+}
+
+/** 解析段前/段后距修饰：`段前=12pt` / `段前=12` / `before=12pt` / `段前=0.5行`（范围 0..120pt） */
+function parseSpaceToken(raw: string, kind: 'before' | 'after', baseFontPt: number): number | null {
+  const re = kind === 'before'
+    ? /^(?:段前|before)\s*[=:]\s*([\d.]+)\s*(pt|磅|行|lines?)?$/i
+    : /^(?:段后|after)\s*[=:]\s*([\d.]+)\s*(pt|磅|行|lines?)?$/i
+  const m = re.exec(raw.trim())
+  if (m == null) return null
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n < 0) return null
+  const unit = (m[2] ?? '').toLowerCase()
+  const ptVal = unit === '行' || unit === 'line' || unit === 'lines' ? n * baseFontPt : n
+  return round1(Math.min(120, Math.max(0, ptVal)))
+}
+
+/** 解析倍行距修饰：`行距=1.5` / `行距=1.5倍` / `line=1.5`（范围 0.8..4） */
+function parseLineSpacingToken(raw: string): number | null {
+  const m = /^(?:行距|line)\s*[=:]\s*([\d.]+)\s*(倍|x)?$/i.exec(raw.trim())
+  if (m == null) return null
+  const n = Number(m[1])
+  if (!Number.isFinite(n) || n <= 0) return null
+  return round2(Math.min(4, Math.max(0.8, n)))
+}
+
+/** 手写/导入的标记两侧可能混用【】〖〗；行首标记（可带 `|居中|段前=12pt|行距=1.5` 等修饰） + 可选行尾同标记 */
+const MARK_RE = /^[【〖]([^【】〖〗]{1,4096})[】〗](.*)$/
+/** 变量：`{{key}}` / `{{key|默认值}}`；键只认点号变量键，避免把正文里的花括号当变量 */
+const VAR_RE = /\{\{\s*([A-Za-z0-9_.\-]+)\s*(?:\|\s*([^}]*))?\}\}/g
+/** 兼容老口径：`{{project}}` / `{{date}}` */
+const VAR_ALIAS: Record<string, string> = { project: 'project.name', date: 'doc.date' }
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+function decodeCoverSoftBreaks(raw: string): string {
+  return raw.replace(/<br\s*\/?>/gi, '\n')
+}
+
+function encodeCoverSoftBreaks(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/\n/g, '<br>')
+}
+
+/** 把行尾的 `【/标记】`（或老板习惯的 `【标记】`）剥掉：行首模板已经定过类型 */
+function stripClosing(body: string, marker: string): string {
+  const m = escapeRe(marker)
+  const re = new RegExp('\\s*[【〖]\\/?' + m + '(?:[|｜][^【】〖〗]*)?[】〗]\\s*$')
+  return body.replace(re, '')
+}
+
+/** 空行标记后面的次数：`×3` / `x3` / `3` / `3行`；认不出就 1 次 */
+function blankRepeat(body: string): number {
+  const t = body.trim().replace(/^[×xX*]\s*/, '').replace(/\s*行$/, '')
+  if (t === '') return 1
+  const n = Number(t)
+  if (!Number.isInteger(n) || n < 1) return 1
+  return Math.min(n, 30)
+}
+
+/** 图片宽：`宽=4cm` / `width=4.5` / 裸 `4cm`；未写宽时按 defaultWidth 返回（background 为 undefined = 整页铺满） */
+function parseImageWidth(raw: string, defaultWidth: number | undefined): number | undefined {
+  const m = /(?:宽|width)\s*[=:]\s*([\d.]+)\s*(cm)?/i.exec(raw) ?? /(?:^|[|｜])\s*([\d.]+)\s*cm\s*(?:$|[|｜])/i.exec(raw)
+  if (m == null) return defaultWidth
+  const n = Number(m[1])
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 40) : defaultWidth
+}
+
+/** 图片行：`路径 | 宽=4cm | 左对齐`；路径里允许有空格（中文文件名常见） */
+function parseImageBody(body: string, defaultWidth: number | undefined): { path: string; width?: number; align?: CoverAlign } | null {
+  const t = body.trim()
+  if (t === '') return null
+  const bar = t.search(/[|｜]/)
+  const path = (bar < 0 ? t : t.slice(0, bar)).trim().replace(/^["'“”]|["'“”]$/g, '')
+  if (path === '') return null
+  const rest = bar < 0 ? '' : t.slice(bar + 1)
+  let align: CoverAlign | undefined
+  for (const part of rest.split(/[|｜]/)) {
+    const a = parseAlignToken(part)
+    if (a != null) align = a
+  }
+  const width = parseImageWidth(rest, defaultWidth)
+  return { path, ...(width != null ? { width } : {}), ...(align != null ? { align } : {}) }
+}
+
+/** 拆一行 GFM 管道表（处理 `\|` 转义；空单元格保留） */
+function splitPipeRow(line: string): string[] {
+  let s = line.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
+  const out: string[] = []
+  let buf = ''
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === '\\' && s[i + 1] === '|') { buf += '|'; i += 1; continue }
+    if (s[i] === '|') { out.push(buf.trim()); buf = ''; continue }
+    buf += s[i]
+  }
+  out.push(buf.trim())
+  return out
+}
+
+function isPipeCandidate(line: string): boolean {
+  const t = line.trim()
+  if (t === '' || !t.includes('|')) return false
+  if (t.startsWith('|')) return true
+  return !t.startsWith('【') && !t.startsWith('〖')
+}
+
+function parseColAligns(sepCells: string[]): Array<'left' | 'center' | 'right'> {
+  return sepCells.map((c) => {
+    const t = c.trim()
+    const l = t.startsWith(':')
+    const r = t.endsWith(':')
+    if (l && r) return 'center'
+    if (r) return 'right'
+    return 'left'
+  })
+}
+
+/**
+ * 解析封面 MD。**纯函数**：不读盘、不渲染变量。
+ *
+ * 行序 = 封面块序；解析不出任何块时 `lines` 为空（调用方据此报"封面 MD 是空的"）。
+ */
+export function parseCoverMd(md: string): CoverMdParseResult {
+  const lines: CoverMdLine[] = []
+  const warnings: string[] = []
+  const text = String(md ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
+  const rawLines = text.split('\n')
+  let pendingTableBorderless = false
+  let pendingTableStyle: CoverTableStyle | undefined
+  let pendingTableFontSize: number | undefined
+  let pendingTableColWidths: number[] | undefined
+  let pendingTableRowHeights: Array<number | null> | undefined
+
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const line = rawLines[i].trim()
+    if (line === '') continue // 普通空行只是分隔，不留白（要留白写【封面空行】）
+
+    // 动态表单表格独立占位行 `{{table:key}}`
+    const ftTok = FORM_TABLE_TOKEN_RE.exec(line)
+    if (ftTok != null) {
+      lines.push({
+        kind: 'formTable',
+        formTableKey: ftTok[1],
+        ...(pendingTableBorderless ? { borderless: true } : {}),
+        ...(pendingTableStyle != null ? { tableStyle: pendingTableStyle } : {}),
+        ...(pendingTableFontSize != null ? { fontSize: pendingTableFontSize } : {}),
+      })
+      pendingTableBorderless = false
+      pendingTableStyle = undefined
+      pendingTableFontSize = undefined
+      continue
+    }
+
+    // Markdown 标题 `# ` .. `###### `
+    const mdH = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
+    if (mdH != null) {
+      pendingTableBorderless = false
+      pendingTableStyle = undefined
+      lines.push({ kind: 'heading', level: mdH[1].length, text: mdH[2].trim() })
+      continue
+    }
+
+    // Markdown 管道表：当前行与下一行构成「表头 + GFM 分隔行」
+    if (isPipeCandidate(line) && i + 1 < rawLines.length) {
+      const nextLine = rawLines[i + 1].trim()
+      if (isPipeCandidate(nextLine)) {
+        const sepCells = splitPipeRow(nextLine)
+        if (isTableSeparatorCells(sepCells)) {
+          const headCells = splitPipeRow(line)
+          const rawRows: string[][] = [headCells]
+          const colAligns = parseColAligns(sepCells)
+          let j = i + 2
+          while (j < rawLines.length) {
+            const rl = rawLines[j].trim()
+            if (!isPipeCandidate(rl)) break
+            rawRows.push(splitPipeRow(rl))
+            j += 1
+          }
+          const cols = Math.max(colAligns.length, ...rawRows.map((r) => r.length))
+          const normRows = rawRows.map((r) => (r.length >= cols ? r.slice(0, cols) : [...r, ...new Array<string>(cols - r.length).fill('')]))
+          const normAligns: Array<'left' | 'center' | 'right'> = new Array<'left' | 'center' | 'right'>(cols).fill('left').map((d, c) => colAligns[c] ?? d)
+          const merged = parseTableMerges(normRows, { auto: false })
+          for (const w of merged.warnings) warnings.push('封面表格：' + w)
+          lines.push({
+            kind: 'table',
+            rows: merged.rows,
+            cells: merged.cells,
+            ...(pendingTableBorderless ? { borderless: true } : {}),
+            ...(pendingTableStyle != null ? { tableStyle: pendingTableStyle } : {}),
+            ...(pendingTableFontSize != null ? { fontSize: pendingTableFontSize } : {}),
+            ...(pendingTableColWidths != null ? { colWidths: pendingTableColWidths } : {}),
+            ...(pendingTableRowHeights != null ? { rowHeights: pendingTableRowHeights } : {}),
+            ...(normAligns.some((a) => a !== 'left') ? { colAligns: normAligns } : {}),
+          })
+          pendingTableBorderless = false
+          pendingTableStyle = undefined
+          pendingTableFontSize = undefined
+          pendingTableColWidths = undefined
+          pendingTableRowHeights = undefined
+          i = j - 1
+          continue
+        }
+      }
+    }
+
+    // 手写内容以【开头时用 \【 转义
+    if (line.startsWith('\\【') || line.startsWith('\\〖')) {
+      pendingTableBorderless = false
+      lines.push({ kind: 'text', text: decodeCoverSoftBreaks(line.slice(1)) })
+      continue
+    }
+    const m = MARK_RE.exec(line)
+    if (m == null) {
+      pendingTableBorderless = false
+      lines.push({ kind: 'text', text: decodeCoverSoftBreaks(line) })
+      continue
+    }
+    const rawHead = m[1].trim()
+    const headParts = rawHead.split(/[|｜]/).map((s) => s.trim()).filter((s) => s !== '')
+    const marker = (headParts[0] ?? '').replace(/[：:]$/, '')
+    const mods = headParts.slice(1)
+    const body = m[2]
+    const hMarker = HEADING_MARKER_RE.exec(marker)
+    const spec: { kind: CoverLineKind; role?: CoverImageRole; level?: number } | undefined = hMarker != null
+      ? { kind: 'heading', level: Number(hMarker[1]) }
+      : COVER_MARKERS[marker]
+    if (spec == null) {
+      pendingTableBorderless = false
+      pendingTableStyle = undefined
+      // 不认识的标记：不猜，整行按普通段落印出来（并提醒），避免内容凭空消失
+      warnings.push('不认识的封面标记【' + rawHead + '】，这一行按普通段落处理：' + line.slice(0, 40))
+      lines.push({ kind: 'text', text: decodeCoverSoftBreaks(line) })
+      continue
+    }
+
+    if (spec.kind === 'table') {
+      const ts = parseTableStyleMod(mods, body)
+      pendingTableStyle = ts
+      pendingTableBorderless = ts === 'borderless'
+      pendingTableFontSize = undefined
+      for (const mod of mods) {
+        const sz = parseSizeToken(mod)
+        if (sz != null) { pendingTableFontSize = sz; break }
+      }
+      pendingTableColWidths = parseTableColWidthsMod(mods)
+      pendingTableRowHeights = parseTableRowHeightsMod(mods)
+      continue
+    }
+    pendingTableBorderless = false
+    pendingTableStyle = undefined
+    pendingTableFontSize = undefined
+    pendingTableColWidths = undefined
+    pendingTableRowHeights = undefined
+
+    if (spec.kind === 'formTable') {
+      const key = stripClosing(body, marker).trim().replace(/^\{\{\s*table\s*:\s*|\s*\}\}$/g, '').trim()
+      if (key === '') {
+        warnings.push('动态表格缺少绑定键名，已跳过')
+        continue
+      }
+      const ts = parseTableStyleMod(mods, '')
+      lines.push({
+        kind: 'formTable',
+        formTableKey: key,
+        ...(ts === 'borderless' ? { borderless: true } : {}),
+        ...(ts != null ? { tableStyle: ts } : {}),
+      })
+      continue
+    }
+
+    if (spec.kind === 'heading') {
+      const value = decodeCoverSoftBreaks(stripClosing(body, marker).trim())
+      if (value === '') {
+        continue
+      }
+      let modAlign: CoverAlign | undefined
+      for (const mod of mods) {
+        const a = parseAlignToken(mod)
+        if (a != null) modAlign = a
+      }
+      lines.push({
+        kind: 'heading',
+        level: ('level' in spec && typeof spec.level === 'number') ? spec.level : 1,
+        text: value,
+        ...(modAlign != null ? { align: modAlign } : {}),
+      })
+      continue
+    }
+
+    if (spec.kind === 'figureCaption' || spec.kind === 'tableCaption') {
+      const value = decodeCoverSoftBreaks(stripClosing(body, marker).trim())
+      if (value === '') continue
+      lines.push({ kind: spec.kind, text: value })
+      continue
+    }
+
+    const legacyProps = LEGACY_COVER_MARKER_PROPS[marker]
+    let modFont: string | undefined
+    let modWestFont: string | undefined
+    let modSize: number | undefined
+    let modBold: boolean | undefined
+    let modItalic: boolean | undefined
+    let modColor: string | undefined
+    let modAlign: CoverAlign | undefined
+    let modOrient: CoverOrientation | undefined
+    let modSpaceBefore: number | undefined
+    let modSpaceAfter: number | undefined
+    let modLineSpacing: number | undefined
+    let modFirstLineIndent: number | undefined
+    // 先预扫字号，确保 `段前=0.5行` 等行单位按当前行字号折算
+    for (const mod of mods) {
+      const sz = parseSizeToken(mod)
+      if (sz != null) modSize = sz
+    }
+    const baseFontPt = modSize ?? legacyProps?.size ?? 12
+    for (const mod of mods) {
+      const fn = parseFontToken(mod)
+      if (fn != null) { modFont = fn; continue }
+      const wf = parseWestFontToken(mod)
+      if (wf != null) { modWestFont = wf; continue }
+      if (parseSizeToken(mod) != null) continue
+      const bd = parseBoldToken(mod)
+      if (bd != null) { modBold = bd; continue }
+      const it = parseItalicToken(mod)
+      if (it != null) { modItalic = it; continue }
+      const cl = parseColorToken(mod)
+      if (cl != null) { modColor = cl; continue }
+      const a = parseAlignToken(mod)
+      if (a != null) { modAlign = a; continue }
+      const o = parseOrientationToken(mod)
+      if (o != null) { modOrient = o; continue }
+      const sb = parseSpaceToken(mod, 'before', baseFontPt)
+      if (sb != null) { modSpaceBefore = sb; continue }
+      const sa = parseSpaceToken(mod, 'after', baseFontPt)
+      if (sa != null) { modSpaceAfter = sa; continue }
+      const ls = parseLineSpacingToken(mod)
+      if (ls != null) { modLineSpacing = ls; continue }
+      const ind = parseFirstLineIndentToken(mod)
+      if (ind != null) { modFirstLineIndent = ind; continue }
+    }
+
+    if (spec.kind === 'orientation') {
+      const orient = modOrient ?? parseOrientationToken(stripClosing(body, marker))
+      if (orient == null) {
+        warnings.push('页面方向设置无效（请设为横向或纵向）')
+        continue
+      }
+      lines.push({ kind: 'orientation', orientation: orient })
+      continue
+    }
+    if (spec.kind === 'section') {
+      const margins = parseMarginsMods(mods, stripClosing(body, marker))
+      if (margins == null) {
+        warnings.push('页边距设置缺少有效数值，已跳过')
+        continue
+      }
+      lines.push({ kind: 'section', margins })
+      continue
+    }
+    if (spec.kind === 'blank') {
+      const spacingProps = {
+        ...(modSpaceBefore != null ? { spaceBefore: modSpaceBefore } : {}),
+        ...(modSpaceAfter != null ? { spaceAfter: modSpaceAfter } : {}),
+        ...(modLineSpacing != null ? { lineSpacing: modLineSpacing } : {}),
+      }
+      for (let k = 0; k < blankRepeat(body); k += 1) lines.push({ kind: 'blank', ...spacingProps })
+      continue
+    }
+    if (spec.kind === 'pagebreak') {
+      const bodyTrim = stripClosing(body, marker).trim()
+      const orient = modOrient ?? (bodyTrim !== '' ? parseOrientationToken(bodyTrim) ?? undefined : undefined)
+      if (bodyTrim !== '' && orient == null) {
+        warnings.push('分页符后的多余文字已忽略：' + bodyTrim.slice(0, 40))
+      }
+      lines.push({ kind: 'pagebreak', ...(orient != null ? { orientation: orient } : {}) })
+      continue
+    }
+    if (spec.kind === 'image') {
+      const role = spec.role ?? 'body'
+      const img = parseImageBody(body, role === 'background' ? undefined : 4)
+      if (img == null) {
+        warnings.push('图片块缺少图片路径，已跳过')
+        continue
+      }
+      const align = modAlign ?? img.align
+      lines.push({
+        kind: 'image',
+        image: img.path,
+        ...(role !== 'body' ? { role } : {}),
+        ...(img.width != null ? { width: img.width } : {}),
+        ...(align != null ? { align } : {}),
+      })
+      continue
+    }
+    const value = decodeCoverSoftBreaks(stripClosing(body, marker).trim())
+    if (value === '') {
+      if (SILENT_EMPTY_PARA_MARKERS.has(marker)) {
+        if (mods.length > 0 || lines.length > 0) {
+          lines.push({
+            kind: 'blank',
+            ...(modSpaceBefore != null ? { spaceBefore: modSpaceBefore } : {}),
+            ...(modSpaceAfter != null ? { spaceAfter: modSpaceAfter } : {}),
+            ...(modLineSpacing != null ? { lineSpacing: modLineSpacing } : {}),
+          })
+        }
+        continue
+      }
+      warnings.push('封面标题内容为空，已跳过')
+      continue
+    }
+    const effFont = modFont ?? legacyProps?.font
+    const effSize = modSize ?? legacyProps?.size
+    const effBold = modBold ?? legacyProps?.bold
+    const effAlign = modAlign ?? legacyProps?.align ?? LEGACY_ALIGN_ONLY_MARKERS[marker]
+    const effLineSpacing = modLineSpacing ?? legacyProps?.lineSpacing
+    lines.push({
+      kind: 'text',
+      text: value,
+      ...(effFont != null ? { font: effFont } : {}),
+      ...(modWestFont != null ? { westFont: modWestFont } : {}),
+      ...(effSize != null ? { size: effSize } : {}),
+      ...(effBold != null ? { bold: effBold } : {}),
+      ...(modItalic != null ? { italic: modItalic } : {}),
+      ...(modColor != null ? { color: modColor } : {}),
+      ...(effAlign != null ? { align: effAlign } : {}),
+      ...(modSpaceBefore != null ? { spaceBefore: modSpaceBefore } : {}),
+      ...(modSpaceAfter != null ? { spaceAfter: modSpaceAfter } : {}),
+      ...(effLineSpacing != null ? { lineSpacing: effLineSpacing } : {}),
+      ...(modFirstLineIndent != null ? { firstLineIndent: modFirstLineIndent } : {}),
+    })
+  }
+  return { lines, warnings }
+}
+
+export interface CoverRenderOptions {
+  /** 变量表（`project.name` / `doc.date` …）；键就是《项目信息清单》的点号键 */
+  vars?: Record<string, unknown>
+  /** 预览模式：缺值用 `〔未填：key〕` 占位，方便在界面上看出还差什么 */
+  preview?: boolean
+}
+
+export interface CoverRenderResult {
+  lines: CoverMdLine[]
+  warnings: string[]
+}
+
+function renderVarsInString(
+  raw: string,
+  vars: Record<string, unknown>,
+  preview: boolean,
+  warnings: string[],
+): string {
+  const missing: string[] = []
+  const rendered = raw.replace(VAR_RE, (_all, rawKey: string, fallback: string | undefined) => {
+    const key = VAR_ALIAS[rawKey] ?? rawKey
+    const value = vars[key]
+    const text = typeof value === 'string' ? value.trim() : (value == null ? '' : String(value).trim())
+    if (text !== '') return text
+    if (fallback != null && fallback.trim() !== '') return fallback.trim()
+    missing.push(key)
+    return preview ? '〔未填：' + key + '〕' : ''
+  })
+  for (const key of missing) warnings.push('封面：变量 ' + key + ' 没有值' + (preview ? '（预览用〔未填〕占位）' : '，这一处留空'))
+  return rendered
+}
+
+/**
+ * 渲染行文字里的变量。**缺值不印占位符**：
+ *  - 有 `{{key|默认值}}` → 用默认值；
+ *  - 没有默认值 → 空串，并记 warning；
+ *  - 整行只剩空串 → 这一行不出现（与封面预设"取不到值就跳过这一行"同口径）。
+ * 预览模式例外：缺值显示 `〔未填：key〕`，行不删（人要知道还差哪一项）。
+ */
+export function renderCoverLines(lines: CoverMdLine[], opts: CoverRenderOptions = {}): CoverRenderResult {
+  const vars = opts.vars ?? {}
+  const preview = opts.preview === true
+  const out: CoverMdLine[] = []
+  const warnings: string[] = []
+  for (const line of lines) {
+    if (line.kind === 'table' && Array.isArray(line.rows)) {
+      const nextRows = line.rows.map((r) => r.map((cell) => renderVarsInString(cell, vars, preview, warnings)))
+      const nextCells = line.cells == null
+        ? undefined
+        : line.cells.map((r, ri) => r.map((c, ci) => (
+          c.merged === true || c.vmerge === 'continue'
+            ? { ...c }
+            : { ...c, text: nextRows[ri]?.[ci] ?? renderVarsInString(c.text, vars, preview, warnings) }
+        )))
+      out.push({ ...line, rows: nextRows, ...(nextCells != null ? { cells: nextCells } : {}) })
+      continue
+    }
+    if (line.kind === 'heading' || line.kind === 'figureCaption' || line.kind === 'tableCaption') {
+      const rendered = line.text != null ? renderVarsInString(line.text, vars, preview, warnings) : ''
+      out.push({ ...line, text: rendered })
+      continue
+    }
+    if (line.kind !== 'text' || line.text == null) {
+      out.push(line)
+      continue
+    }
+    const rendered = renderVarsInString(line.text, vars, preview, warnings)
+    if (!preview && rendered.trim() === '') {
+      warnings.push('封面：这一行取不到值，已跳过（' + line.text.slice(0, 40) + '）')
+      continue
+    }
+    out.push({ ...line, text: rendered })
+  }
+  return { lines: out, warnings }
+}
+
+/** 一行的可读文字（预览/日志用） */
+export function coverLineText(line: CoverMdLine): string {
+  if (line.kind === 'blank') return '（空行）'
+  if (line.kind === 'pagebreak') return line.orientation === 'landscape' ? '（分页·横向）' : line.orientation === 'portrait' ? '（分页·纵向）' : '（分页）'
+  if (line.kind === 'orientation') return line.orientation === 'landscape' ? '（页面方向：横向）' : '（页面方向：纵向）'
+  if (line.kind === 'section') {
+    const m = line.margins
+    if (m != null) {
+      const parts: string[] = []
+      if (m.top != null) parts.push('上=' + String(round2(m.top)))
+      if (m.bottom != null) parts.push('下=' + String(round2(m.bottom)))
+      if (m.left != null) parts.push('左=' + String(round2(m.left)))
+      if (m.right != null) parts.push('右=' + String(round2(m.right)))
+      if (parts.length > 0) return '（页边距：' + parts.join(' / ') + ' cm）'
+    }
+    return '（分节）'
+  }
+  if (line.kind === 'table') return '[表格 ' + String(line.rows?.length ?? 0) + ' 行]'
+  if (line.kind === 'formTable') return '[动态表格 {{table:' + String(line.formTableKey ?? '') + '}}]'
+  if (line.kind === 'heading') return '[标题' + String(line.level ?? 1) + '] ' + String(line.text ?? '')
+  if (line.kind === 'image') {
+    const tag = line.role === 'background' ? '[背景图] ' : line.role === 'header' ? '[页眉图] ' : line.role === 'footer' ? '[页脚图] ' : '[图片] '
+    return tag + String(line.image ?? '')
+  }
+  return String(line.text ?? '')
+}
+
+function escapePipeCell(s: string): string {
+  return String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim()
+}
+
+function sepCellForAlign(a: CoverAlign | undefined): string {
+  if (a === 'center') return ':---:'
+  if (a === 'right') return '---:'
+  return '---'
+}
+
+function formatSpacingMods(l: Pick<CoverMdLine, 'spaceBefore' | 'spaceAfter' | 'lineSpacing'>): string {
+  let s = ''
+  if (l.spaceBefore != null && Number.isFinite(l.spaceBefore)) s += '|段前=' + String(round1(l.spaceBefore)) + 'pt'
+  if (l.spaceAfter != null && Number.isFinite(l.spaceAfter)) s += '|段后=' + String(round1(l.spaceAfter)) + 'pt'
+  if (l.lineSpacing != null && Number.isFinite(l.lineSpacing)) s += '|行距=' + String(round2(l.lineSpacing))
+  return s
+}
+
+/**
+ * 把解析后的封面块**写回 MD**（老预设转成可编辑 MD 时用）。
+ * 与 `parseCoverMd` 互逆：空行/图片/分页/方向/表格写成显式标记，文字写成对应样式标记。
+ */
+export function serializeCoverMd(lines: CoverMdLine[]): string {
+  const out: string[] = []
+  for (const l of lines) {
+    if (l.kind === 'blank') { out.push('【封面空行' + formatSpacingMods(l) + '】'); continue }
+    if (l.kind === 'orientation') {
+      out.push('【页面方向】' + (l.orientation === 'landscape' ? '横向' : '纵向'))
+      continue
+    }
+    if (l.kind === 'section') {
+      const m = l.margins
+      if (m != null) {
+        const parts: string[] = []
+        const fmt = (v: number): string => String(round2(Math.max(0.5, Math.min(8, v))))
+        if (m.top != null && Number.isFinite(m.top)) parts.push('上=' + fmt(m.top))
+        if (m.bottom != null && Number.isFinite(m.bottom)) parts.push('下=' + fmt(m.bottom))
+        if (m.left != null && Number.isFinite(m.left)) parts.push('左=' + fmt(m.left))
+        if (m.right != null && Number.isFinite(m.right)) parts.push('右=' + fmt(m.right))
+        if (parts.length > 0) out.push('【页边距|' + parts.join('|') + '】')
+      }
+      continue
+    }
+    if (l.kind === 'pagebreak') {
+      const o = l.orientation === 'landscape' ? '|横向' : l.orientation === 'portrait' ? '|纵向' : ''
+      out.push('【封面分页' + o + '】')
+      continue
+    }
+    if (l.kind === 'formTable' && l.formTableKey != null && l.formTableKey !== '') {
+      const tsMod = l.tableStyle === 'borderless' || l.borderless ? '|无边框'
+        : l.tableStyle === 'threeLine' ? '|三线表'
+          : l.tableStyle === 'doubleOuter' ? '|外双内单'
+            : l.tableStyle === 'grid' ? '|全网格' : ''
+      out.push('【动态表格' + tsMod + '】' + l.formTableKey)
+      continue
+    }
+    if (l.kind === 'heading') {
+      const lv = Math.max(1, Math.min(9, l.level ?? 1))
+      const alignMod = l.align != null ? '|' + alignLabel(l.align) : ''
+      out.push('【标题' + String(lv) + alignMod + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
+      continue
+    }
+    if (l.kind === 'figureCaption' || l.kind === 'tableCaption') {
+      out.push('【' + (l.kind === 'figureCaption' ? '图注' : '表注') + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
+      continue
+    }
+    if (l.kind === 'table') {
+      const rows = l.rows ?? []
+      if (rows.length === 0) continue
+      const cols = rows.reduce((m, r) => Math.max(m, r.length), 0)
+      if (cols === 0) continue
+      const tblMods: string[] = []
+      if (l.tableStyle === 'borderless' || l.borderless === true) tblMods.push('无边框')
+      else if (l.tableStyle === 'threeLine') tblMods.push('三线表')
+      else if (l.tableStyle === 'doubleOuter') tblMods.push('外双内单')
+      else if (l.tableStyle === 'grid') tblMods.push('全网格')
+      if (l.fontSize != null && Number.isFinite(l.fontSize) && l.fontSize >= 6 && l.fontSize <= 72) {
+        tblMods.push('字号=' + String(Math.round(l.fontSize * 10) / 10) + 'pt')
+      }
+      if (l.colWidths != null && l.colWidths.length > 0) {
+        tblMods.push('列宽=' + l.colWidths.map((w) => String(Math.round(w * 100) / 100)).join(','))
+      }
+      if (l.rowHeights != null && l.rowHeights.some((h) => h != null && h > 0)) {
+        tblMods.push('行高=' + l.rowHeights.map((h) => (h != null && h > 0 ? String(Math.round(h * 10) / 10) : '0')).join(','))
+      }
+      if (tblMods.length > 0) out.push('【封面表格|' + tblMods.join('|') + '】')
+      const mdRows = rows.map((row, ri) => {
+        const padded: string[] = []
+        for (let ci = 0; ci < cols; ci += 1) {
+          const spec = l.cells?.[ri]?.[ci]
+          if (spec?.merged === true) { padded.push('【合并左】'); continue }
+          if (spec?.vmerge === 'continue') { padded.push('【合并上】'); continue }
+          let cellRaw = spec?.text ?? row[ci] ?? ''
+          if (spec?.shading != null) cellRaw = setCellShading(cellRaw, spec.shading)
+          if (spec?.vAlign != null) cellRaw = setCellVAlign(cellRaw, spec.vAlign)
+          if (spec?.align != null) cellRaw = setCellAlign(cellRaw, spec.align)
+          if (spec?.font != null) cellRaw = setCellFont(cellRaw, spec.font)
+          if (spec?.fontSize != null) cellRaw = setCellFontSize(cellRaw, spec.fontSize)
+          if (spec?.borders != null) cellRaw = setCellBorders(cellRaw, spec.borders)
+          padded.push(escapePipeCell(cellRaw))
+        }
+        return '| ' + padded.join(' | ') + ' |'
+      })
+      const sep = '| ' + new Array<number>(cols).fill(0).map((_, ci) => sepCellForAlign(l.colAligns?.[ci])).join(' | ') + ' |'
+      out.push(mdRows[0], sep, ...mdRows.slice(1))
+      continue
+    }
+    if (l.kind === 'image') {
+      const p = String(l.image ?? '').trim()
+      if (p === '') continue
+      const roleMarker = l.role === 'background' ? '封面背景' : l.role === 'header' ? '封面页眉图片' : l.role === 'footer' ? '封面页脚图片' : '封面图片'
+      const alignMod = l.role !== 'background' && l.align != null && l.align !== 'center' ? '|' + alignLabel(l.align) : ''
+      const w = l.width != null && Number.isFinite(l.width) && l.width > 0 ? '|宽=' + String(l.width) + 'cm' : ''
+      out.push('【' + roleMarker + alignMod + '】' + p + w)
+      continue
+    }
+    if (String(l.text ?? '').trim() === '') {
+      out.push('【封面空行' + formatSpacingMods(l) + '】')
+      continue
+    }
+    const mods: string[] = []
+    if (l.font != null && l.font.trim() !== '') mods.push('字体=' + l.font.trim())
+    if (l.westFont != null && l.westFont.trim() !== '') mods.push('西文字体=' + l.westFont.trim())
+    if (l.size != null && Number.isFinite(l.size) && l.size > 0) mods.push('字号=' + String(round1(l.size)) + 'pt')
+    if (l.bold === true) mods.push('加粗')
+    else if (l.bold === false) mods.push('常规')
+    if (l.italic === true) mods.push('斜体')
+    if (l.color != null && l.color.trim() !== '') mods.push('颜色=' + l.color.trim())
+    if (l.align != null) mods.push(alignLabel(l.align))
+    if (l.spaceBefore != null && Number.isFinite(l.spaceBefore)) mods.push('段前=' + String(round1(l.spaceBefore)) + 'pt')
+    if (l.spaceAfter != null && Number.isFinite(l.spaceAfter)) mods.push('段后=' + String(round1(l.spaceAfter)) + 'pt')
+    if (l.lineSpacing != null && Number.isFinite(l.lineSpacing)) mods.push('行距=' + String(round2(l.lineSpacing)))
+    if (l.firstLineIndent != null && Number.isFinite(l.firstLineIndent)) mods.push('首行缩进=' + String(l.firstLineIndent))
+    out.push('【段落' + (mods.length > 0 ? '|' + mods.join('|') : '') + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
+  }
+  return out.join('\n') + (out.length > 0 ? '\n' : '')
+}

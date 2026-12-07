@@ -1,0 +1,923 @@
+/**
+ * 统一预设模板文档工作台（`TemplateDocWorkbench`）：
+ * 供「封面管理（CoverLibraryModal）」与「配套材料管理（DeliverableModal）」共用。
+ *
+ * 统一规范：
+ *  1. 左侧模板列表：顶部通栏主按钮（新建/导入 Word），列表项行内直接「改名」「删除」（二次确认）；
+ *     彻底消除主编辑区上方浪费整行的「名称」输入条与顶栏孤立「删除」按钮；
+ *  2. 彻底移除多余的「实值态 / 占位态」「显示：实值 / 配置」全局开关，全程所见即所得
+ *     （非编辑态渲染实值 / 〔未填：xxx〕，点击激活块自然编辑 {{变量}} 与 AI 块提示词）；
+ *  3. 统一顶栏：视图切换（可视化编辑 | 分栏源码 | 仅源码）、缩放（适合单页 | 适合宽度）、
+ *     状态徽章（已保存 / 有未保存修改）、保存 (Ctrl+S) 与未保存切换/关闭守卫；
+ *  4. 内嵌统一的 CoverInteractivePreview + MdTableModal，业务差异仅通过扩展插槽挂载。
+ */
+import { createElement as h, useEffect, useRef, useState } from 'react'
+import type { DocFormatRecord } from '../formatlib.js'
+import { CoverPreview, type CoverPreviewLine } from './cover-render.js'
+import {
+  CoverInteractivePreview,
+  coverMdToPreviewLines,
+  replaceCoverBlockSlice,
+  serializeCoverBlock,
+  type CoverEditorCommandHandle,
+  type CoverTableBlock,
+  type CoverTableStyle,
+  type CoverChapterOptionLite,
+  type ProjectFormCatalogLite,
+} from './coverblock.js'
+import {
+  hasLiveCoverValues,
+  insertCoverBlockAfter,
+  parseCoverBlocks,
+  serializeAiSlotToken,
+} from './coverparse.js'
+import { DocInsertToolbar } from './unified-toolbar.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { AlertBanner, HScrollBar, InfoHelpButton, MdTableModal, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared.js'
+import {
+  TEMPLATE_UNDO_LIMIT,
+  createTemplateHistory,
+  pushTemplateHistory,
+  redoTemplateHistory,
+  undoTemplateHistory,
+  type TemplateUndoHistory,
+} from './workbench-history.js'
+export {
+  TEMPLATE_UNDO_LIMIT,
+  createTemplateHistory,
+  pushTemplateHistory,
+  redoTemplateHistory,
+  undoTemplateHistory,
+  type TemplateUndoHistory,
+} from './workbench-history.js'
+
+export interface TemplateDocItem {
+  id: string
+  name: string
+  sub?: string
+  badge?: string
+  badgeTone?: 'default' | 'ok' | 'warn'
+}
+
+export type TemplateViewMode = 'view' | 'edit'
+export type TemplateFitMode = 'page' | 'width'
+
+export interface TemplateDocWorkbenchProps {
+  title: string
+  entityLabel: string
+  onClose: () => void
+
+  /* ---- 左侧列表 ---- */
+  items: TemplateDocItem[]
+  selectedId: string
+  listLoading?: boolean
+  listError?: string
+  onRetryList?: () => void
+  onSelect: (id: string) => void
+  primaryActionLabel: string
+  primaryActionTitle?: string
+  primaryActionDisabled?: boolean
+  onPrimaryAction: () => void
+  /** 行内改名提交（可选：不传时隐藏「改名」按钮与双击改名） */
+  onRename?: (id: string, nextName: string) => void
+  /** 当前选中项的实时展示名（未保存改名时优先展示） */
+  activeDisplayName?: string
+  /** 可选：删除回调（不传时隐藏「删除」按钮） */
+  onDelete?: (item: TemplateDocItem) => Promise<void> | void
+  deleteConfirmDesc?: (item: TemplateDocItem) => string
+  deleting?: boolean
+  deleteError?: string
+  /** 可选：列表卡片低频「存入模板库」回调（配套材料 / 项目封面传入） */
+  onSaveToLibrary?: (item: TemplateDocItem) => void
+  saveToLibraryBusy?: boolean
+  saveToLibraryTitle?: string
+  /** 可选：左侧卡片操作区扩展按钮（如项目封面的「拉取最新模板」） */
+  renderItemExtraActions?: (item: TemplateDocItem) => unknown
+  emptyListText?: string
+  emptyCanvasText?: string
+
+  /* ---- 当前编辑态 ---- */
+  md: string
+  onMdChange: (nextMd: string) => void
+  dirty: boolean
+  saving: boolean
+  saveDisabled?: boolean
+  /** 顶栏主保存按钮文案（默认「保存」，如项目封面可传「保存到本项目」） */
+  saveLabel?: string
+  /** 顶栏标题旁位于保存状态胶囊之前的前置状态胶囊（如「项目副本」「来自封面管理」） */
+  subMetaPrefix?: unknown
+  onSave: () => Promise<boolean>
+  onDiscard?: () => void
+  saveError?: string
+  detailLoading?: boolean
+  detailError?: string
+  onRetryDetail?: () => void
+  warnings?: string[]
+  rawPlaceholder?: string
+  defaultFitMode?: TemplateFitMode
+
+  /* ---- 预览与可视化直编 ---- */
+  previewLines: CoverPreviewLine[]
+  previewBusy?: boolean
+  onRequestPreview?: (md: string) => void
+  format?: DocFormatRecord | null
+  formCatalog?: ProjectFormCatalogLite | null
+  /** 可选：实值态 | 占位态 变量渲染模式（传入 onRenderModeChange 时在画布副栏显示切换控件） */
+  renderMode?: 'values' | 'placeholder'
+  onRenderModeChange?: (mode: 'values' | 'placeholder') => void
+  chapters?: CoverChapterOptionLite[]
+  /** 是否在顶部插入菜单中启用「✨ AI 生成块」（配套材料传 true，封面管理默认 false） */
+  enableAiBlock?: boolean
+  aiSlotValues?: Record<string, string>
+  aiGeneratingKeys?: string[]
+  onRegenerateAiSlot?: (slot: { key: string; title: string; prompt: string; deps: string[] }) => void
+  onUpdateAiSlotValue?: (key: string, value: string) => void
+
+  /* ---- 业务差异扩展插槽 ---- */
+  toolbarPrefixSlot?: unknown
+  /** 画布二级工具栏右侧高频操作插槽（如「AI 生成」「导出」「历史成稿」） */
+  subbarSuffixSlot?: unknown
+  /** 兼容别名：同样挂载在画布二级工具栏右侧 */
+  toolbarSuffixSlot?: unknown
+  /** 顶栏右上角 `?` 信息帮助气泡内容（紧贴 `×` 左侧） */
+  helpItems?: ReadonlyArray<InfoHelpItem>
+  helpTitle?: string
+  emptyHeaderSlot?: unknown
+  overlayPanel?: unknown
+  replaceCanvasWithOverlay?: boolean
+  rightDrawerSlot?: unknown
+}
+
+export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown {
+  const isMobile = useMobileNarrow(768)
+  const isCompact = useMobileNarrow(1199)
+  const isTablet = !isMobile && isCompact
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(false)
+  const [tabletListOpen, setTabletListOpen] = useState(true)
+  const [mode, setMode] = useState<TemplateViewMode>('edit')
+  const [fitMode, setFitMode] = useState<TemplateFitMode>(() => (isMobile ? 'width' : (props.defaultFitMode ?? 'page')))
+  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
+
+  // 手机竖屏默认走适宽避免 A4 缩成邮票
+  useEffect(() => {
+    if (isMobile) setFitMode('width')
+  }, [isMobile])
+  const [renamingId, setRenamingId] = useState('')
+  const [renameDraft, setRenameDraft] = useState('')
+  const [delTarget, setDelTarget] = useState<TemplateDocItem | null>(null)
+  const [pendingNav, setPendingNav] = useState<{ kind: 'select'; id: string } | { kind: 'close' } | null>(null)
+  const [activeBlockId, setActiveBlockId] = useState<string | null>(null)
+  const [localRenderMode, setLocalRenderMode] = useState<'values' | 'placeholder'>('values')
+  const editorCmdRef = useRef<CoverEditorCommandHandle | null>(null)
+  const [tblEdit, setTblEdit] = useState<{
+    block: CoverTableBlock
+    borderless: boolean
+    tableStyle?: CoverTableStyle
+  } | null>(null)
+
+  const insertCoverSnippet = (snippet: string): void => {
+    const blocks = parseCoverBlocks(props.md)
+    const target = activeBlockId != null ? (blocks.find((b) => b.id === activeBlockId) ?? null) : null
+    commitMdChange(insertCoverBlockAfter(props.md, target, snippet))
+  }
+
+  const nextAiBlockKey = (): string => {
+    const blocks = parseCoverBlocks(props.md)
+    const used = new Set(blocks.filter((b) => b.kind === 'ai').map((b) => b.aiKey))
+    let idx = used.size + 1
+    while (used.has('AI内容块' + String(idx))) idx += 1
+    return 'AI内容块' + String(idx)
+  }
+  const [undoHist, setUndoHist] = useState<TemplateUndoHistory>(() => createTemplateHistory(props.md))
+
+  const saveRef = useRef<() => Promise<boolean>>(props.onSave)
+  saveRef.current = props.onSave
+  const mdChangeRef = useRef<(nextMd: string) => void>(props.onMdChange)
+  mdChangeRef.current = props.onMdChange
+  const histRef = useRef<TemplateUndoHistory>(undoHist)
+  histRef.current = undoHist
+  const prevSelectedIdRef = useRef(props.selectedId)
+  const prevDetailLoadingRef = useRef(props.detailLoading === true)
+
+  // 切换模板或重载完成时重置撤销/重做历史栈；外部变更（如 AI 生成回填）入栈同步
+  useEffect(() => {
+    const selChanged = prevSelectedIdRef.current !== props.selectedId
+    const finishedLoad = prevDetailLoadingRef.current && props.detailLoading !== true
+    prevSelectedIdRef.current = props.selectedId
+    prevDetailLoadingRef.current = props.detailLoading === true
+    if (selChanged || finishedLoad) {
+      const reset = createTemplateHistory(props.md)
+      histRef.current = reset
+      setUndoHist(reset)
+      return
+    }
+    if (props.md !== histRef.current.present) {
+      // 若尚未有任何历史且原 present 为空（首次异步载入），直接作为基线，不污染撤销栈
+      const nextHist = histRef.current.past.length === 0 && histRef.current.present === ''
+        ? createTemplateHistory(props.md)
+        : pushTemplateHistory(histRef.current, props.md)
+      histRef.current = nextHist
+      setUndoHist(nextHist)
+    }
+  }, [props.selectedId, props.detailLoading, props.md])
+
+  const commitMdChange = (nextMd: string): void => {
+    if (nextMd === histRef.current.present) return
+    const nextHist = pushTemplateHistory(histRef.current, nextMd)
+    histRef.current = nextHist
+    setUndoHist(nextHist)
+    mdChangeRef.current(nextMd)
+  }
+
+  const doUndo = (): void => {
+    const cur = histRef.current
+    if (cur.past.length === 0) return
+    const next = undoTemplateHistory(cur)
+    histRef.current = next
+    setUndoHist(next)
+    mdChangeRef.current(next.present)
+  }
+
+  const doRedo = (): void => {
+    const cur = histRef.current
+    if (cur.future.length === 0) return
+    const next = redoTemplateHistory(cur)
+    histRef.current = next
+    setUndoHist(next)
+    mdChangeRef.current(next.present)
+  }
+
+  // Ctrl+S 保存 + Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z 撤销重做（捕获阶段防 CoverLiveEditable 原生撤销打架/宿主截胡）
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onKey = (e: KeyboardEvent): void => {
+      if (!isModKey(e)) return
+      const key = shortcutKeyOf(e)
+      if (key === 's' && !e.shiftKey) {
+        if (tblEdit != null) return
+        e.preventDefault()
+        e.stopPropagation()
+        if (!props.saving && props.selectedId !== '' && props.replaceCanvasWithOverlay !== true && props.saveDisabled !== true) {
+          void saveRef.current()
+        }
+        return
+      }
+      if (props.selectedId === '' || props.replaceCanvasWithOverlay === true || tblEdit != null || renamingId !== '') return
+      // 若焦点在独立原生 <input> / <select>（例如侧栏搜索/改名框）内，让浏览器原生撤销生效
+      const activeEl = e.target as HTMLElement | null
+      const tag = activeEl?.tagName?.toLowerCase() ?? ''
+      if (tag === 'input' || tag === 'select') return
+      if (key === 'z' && !e.shiftKey) {
+        if (histRef.current.past.length > 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          doUndo()
+        }
+      } else if ((key === 'y' && !e.shiftKey) || (key === 'z' && e.shiftKey)) {
+        if (histRef.current.future.length > 0) {
+          e.preventDefault()
+          e.stopPropagation()
+          doRedo()
+        }
+      }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => { document.removeEventListener('keydown', onKey, true) }
+  }, [props.saving, props.selectedId, props.replaceCanvasWithOverlay, props.saveDisabled, tblEdit, renamingId])
+
+  // 切换选中项时清空临时状态
+  useEffect(() => {
+    setPendingNav(null)
+    setTblEdit(null)
+  }, [props.selectedId])
+
+  // 手机竖屏：打开新建/导入覆盖面板时自动收起左侧列表抽屉；切回大屏时收起浮层抽屉
+  useEffect(() => {
+    if (props.replaceCanvasWithOverlay === true) setLeftDrawerOpen(false)
+  }, [props.replaceCanvasWithOverlay])
+  useEffect(() => {
+    if (!isMobile) setLeftDrawerOpen(false)
+  }, [isMobile])
+  const mobileEmptyPromptedRef = useRef(false)
+  useEffect(() => {
+    if (!isMobile) { mobileEmptyPromptedRef.current = false; return }
+    if (props.listLoading !== true && props.selectedId === '' && props.replaceCanvasWithOverlay !== true && props.items.length > 0 && !mobileEmptyPromptedRef.current) {
+      mobileEmptyPromptedRef.current = true
+      setLeftDrawerOpen(true)
+    }
+  }, [isMobile, props.listLoading, props.selectedId, props.replaceCanvasWithOverlay, props.items.length])
+
+  const proceedPending = (act: { kind: 'select'; id: string } | { kind: 'close' }): void => {
+    setPendingNav(null)
+    props.onDiscard?.()
+    if (act.kind === 'close') {
+      props.onClose()
+      return
+    }
+    props.onSelect(act.id)
+    if (isMobile) setLeftDrawerOpen(false)
+  }
+
+  const requestSelect = (id: string): void => {
+    if (id === props.selectedId && props.replaceCanvasWithOverlay !== true) {
+      if (isMobile) setLeftDrawerOpen(false)
+      return
+    }
+    if (props.dirty && props.replaceCanvasWithOverlay !== true) {
+      setPendingNav({ kind: 'select', id })
+      if (isMobile) setLeftDrawerOpen(false)
+      return
+    }
+    props.onSelect(id)
+    if (isMobile) setLeftDrawerOpen(false)
+  }
+
+  const requestClose = (): void => {
+    if (props.dirty && props.replaceCanvasWithOverlay !== true) {
+      setPendingNav({ kind: 'close' })
+      return
+    }
+    props.onClose()
+  }
+
+  const startInlineRename = (item: TemplateDocItem): void => {
+    if (props.onRename == null) return
+    const curName = item.id === props.selectedId && props.activeDisplayName != null && props.activeDisplayName !== ''
+      ? props.activeDisplayName
+      : item.name
+    setRenamingId(item.id)
+    setRenameDraft(curName)
+  }
+
+  const commitInlineRename = (item: TemplateDocItem): void => {
+    const clean = renameDraft.trim()
+    setRenamingId('')
+    if (clean !== '' && clean !== item.name) {
+      props.onRename?.(item.id, clean)
+    }
+  }
+
+  const showEditorToolbar = props.selectedId !== '' && props.replaceCanvasWithOverlay !== true
+  const showHeaderActions = showEditorToolbar
+  const warnings = props.warnings ?? []
+  const activeItemObj = props.items.find((it) => it.id === props.selectedId) ?? null
+  const activeTitleText = props.replaceCanvasWithOverlay === true
+    ? ('新建 / 导入' + props.entityLabel)
+    : ((props.activeDisplayName != null && props.activeDisplayName !== '') ? props.activeDisplayName : (activeItemObj?.name ?? props.entityLabel))
+  const delConfirmEl = delTarget == null
+    ? null
+    : h('div', { className: 'sw-covlib-delbar', role: 'alert' },
+      h('div', null, props.deleteConfirmDesc != null
+        ? props.deleteConfirmDesc(delTarget)
+        : ('确定删除' + props.entityLabel + '「' + delTarget.name + '」？')),
+      props.deleteError != null && props.deleteError !== ''
+        ? h('div', { className: 'sw-ferr' }, props.deleteError)
+        : null,
+      h('div', { className: 'sw-covlib-delacts' },
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: props.deleting === true,
+          onClick: () => setDelTarget(null),
+        }, '取消'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn danger',
+          disabled: props.deleting === true,
+          onClick: () => {
+            const victim = delTarget
+            void Promise.resolve(props.onDelete?.(victim)).then(() => setDelTarget(null))
+          },
+        }, props.deleting === true ? '删除中…' : '确认删除'),
+      ),
+    )
+
+  const leftListPanel = h('div', { className: 'sw-covlib-left' + (isMobile ? ' is-in-drawer' : '') },
+    isMobile
+      ? h('div', { className: 'sw-covlib-drawerhd' },
+        h('span', { className: 'sw-covlib-drawertitle' }, props.entityLabel + '列表（' + String(props.items.length) + '）'),
+        h('span', { className: 'sw-grow' }),
+        h('button', {
+          type: 'button',
+          className: 'sw-x',
+          title: '关闭列表抽屉',
+          'aria-label': '关闭列表抽屉',
+          onClick: () => setLeftDrawerOpen(false),
+        }, '×'),
+      )
+      : null,
+    h('div', { className: 'sw-covlib-top' },
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        style: { width: '100%' },
+        disabled: props.primaryActionDisabled === true,
+        title: props.primaryActionTitle ?? props.primaryActionLabel,
+        onClick: () => {
+          if (isMobile) setLeftDrawerOpen(false)
+          props.onPrimaryAction()
+        },
+      }, props.primaryActionLabel),
+    ),
+    isMobile ? delConfirmEl : null,
+    h('div', { className: 'sw-covlib-list' },
+      props.listLoading === true
+        ? h('div', { className: 'sw-nlm-empty' }, '正在读取' + props.entityLabel + '列表…')
+        : props.listError != null && props.listError !== ''
+          ? h('div', { className: 'sw-nlm-empty' },
+            h('div', { className: 'sw-ferr', role: 'alert' }, props.listError),
+            props.onRetryList != null
+              ? h('button', { type: 'button', className: 'sw-btn', style: { marginTop: '8px' }, onClick: props.onRetryList }, '重试')
+              : null)
+          : props.items.length === 0
+            ? h('div', { className: 'sw-nlm-empty' }, props.emptyListText ?? ('还没有' + props.entityLabel))
+            : props.items.map((item) => {
+              const isSel = item.id === props.selectedId && props.replaceCanvasWithOverlay !== true
+              const isRenaming = renamingId === item.id
+              const displayName = isSel && props.activeDisplayName != null && props.activeDisplayName !== ''
+                ? props.activeDisplayName
+                : item.name
+              const subText = (item.sub ?? '').trim()
+              const extraActionEl = !isRenaming && props.renderItemExtraActions != null
+                ? props.renderItemExtraActions(item)
+                : null
+              const hasExtraAct = extraActionEl != null && extraActionEl !== false
+                && (!Array.isArray(extraActionEl) || extraActionEl.some((x) => x != null && x !== false))
+              const hasRowActs = !isRenaming && (
+                props.onSaveToLibrary != null
+                || hasExtraAct
+                || props.onRename != null
+                || props.onDelete != null
+              )
+              return h('div', {
+                key: item.id,
+                role: 'button',
+                tabIndex: 0,
+                className: 'sw-covlib-row' + (isSel ? ' on' : ''),
+                title: subText !== '' ? (displayName + ' · ' + subText) : displayName,
+                onClick: () => { if (!isRenaming) requestSelect(item.id) },
+                onKeyDown: (e: KeyboardEvent) => {
+                  if (!isRenaming && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault()
+                    requestSelect(item.id)
+                  }
+                },
+              },
+                h('span', { className: 'sw-covlib-rmain' },
+                  h('div', { className: 'sw-covlib-rhead' },
+                    isRenaming
+                      ? h('input', {
+                        className: 'sw-input sw-covlib-rowin',
+                        value: renameDraft,
+                        autoFocus: true,
+                        'aria-label': props.entityLabel + '名称',
+                        placeholder: props.entityLabel + '名称',
+                        onClick: (e: MouseEvent) => e.stopPropagation(),
+                        onInput: (e: { target: { value: string } }) => setRenameDraft(e.target.value),
+                        onBlur: () => commitInlineRename(item),
+                        onKeyDown: (e: KeyboardEvent) => {
+                          e.stopPropagation()
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            commitInlineRename(item)
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setRenamingId('')
+                          }
+                        },
+                      })
+                      : h('span', {
+                        className: 'sw-covlib-rt',
+                        title: props.onRename != null ? ('双击修改' + props.entityLabel + '名称') : displayName,
+                        onDoubleClick: props.onRename != null
+                          ? (e: MouseEvent) => {
+                            e.stopPropagation()
+                            startInlineRename(item)
+                          }
+                          : undefined,
+                      }, displayName),
+                    !isRenaming && item.badge != null && item.badge !== ''
+                      ? h('span', {
+                        className: 'sw-badge sw-covlib-rbadge' + (item.badgeTone === 'ok' ? ' sw-badge-ok' : (item.badgeTone === 'warn' ? ' sw-badge-warn' : '')),
+                      }, item.badge)
+                      : null,
+                  ),
+                  subText !== '' ? h('span', { className: 'sw-covlib-rsub' }, subText) : null,
+                ),
+                hasRowActs
+                  ? h('span', { className: 'sw-covlib-rowacts' },
+                    props.onSaveToLibrary != null
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini sw-covlib-actbtn',
+                        disabled: props.saving || props.saveToLibraryBusy === true,
+                        title: props.saveToLibraryTitle ?? '存入全局模板库',
+                        onClick: (e: MouseEvent) => {
+                          e.stopPropagation()
+                          props.onSaveToLibrary?.(item)
+                        },
+                      }, props.saveToLibraryBusy === true ? '存入中…' : '存入模板库')
+                      : null,
+                    hasExtraAct ? extraActionEl : null,
+                    props.onRename != null
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini sw-covlib-actbtn',
+                        disabled: props.saving,
+                        title: '修改' + props.entityLabel + '名称',
+                        onClick: (e: MouseEvent) => {
+                          e.stopPropagation()
+                          startInlineRename(item)
+                        },
+                      }, '改名')
+                      : null,
+                    props.onDelete != null
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini danger sw-covlib-actbtn',
+                        disabled: props.deleting === true || props.saving,
+                        title: '删除此' + props.entityLabel,
+                        onClick: (e: MouseEvent) => {
+                          e.stopPropagation()
+                          setDelTarget(item)
+                        },
+                      }, '删除')
+                      : null,
+                  )
+                  : null,
+              )
+            }),
+    ),
+  )
+
+  const effRenderMode: 'values' | 'placeholder' = props.renderMode ?? 'values'
+  const hasProjectLiveValues = props.onRenderModeChange != null || hasLiveCoverValues(props.formCatalog)
+  const activeRenderMode: 'values' | 'placeholder' = props.onRenderModeChange != null
+    ? effRenderMode
+    : (hasProjectLiveValues ? localRenderMode : 'placeholder')
+  const setActiveRenderMode = (next: 'values' | 'placeholder'): void => {
+    if (props.onRenderModeChange != null) props.onRenderModeChange(next)
+    else setLocalRenderMode(next)
+  }
+  const saveBtnText = props.saveLabel != null && props.saveLabel !== '' ? props.saveLabel : '保存'
+  const rightSubbarExtra = props.subbarSuffixSlot ?? props.toolbarSuffixSlot ?? null
+  const helpBtnEl = props.helpItems != null && props.helpItems.length > 0
+    ? h(InfoHelpButton, {
+      items: props.helpItems,
+      title: props.helpTitle ?? (props.title + '说明'),
+      align: 'right',
+    })
+    : null
+
+  return h(Sheet, {
+    title: props.title,
+    className: 'sw-covlib-sheet',
+    wrapClassName: 'sw-mgr-fullwrap',
+    onClose: requestClose,
+    subMeta: showHeaderActions
+      ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+        props.subMetaPrefix ?? null,
+        h('span', {
+          className: props.saving ? 'sw-badge' : (props.dirty ? 'sw-badge sw-badge-warn' : 'sw-badge sw-badge-ok'),
+          title: props.saving ? '正在保存改动…' : (props.dirty ? '当前文档存在未保存改动' : '所有改动已保存'),
+        }, props.saving ? '保存中…' : (props.dirty ? '未保存' : '已保存')),
+      )
+      : (props.subMetaPrefix != null
+        ? props.subMetaPrefix
+        : (props.items.length > 0 ? h('span', null, '共 ' + String(props.items.length) + ' 项') : undefined)),
+    headAction: showHeaderActions
+      ? h('div', { className: 'sw-covlib-hacts' },
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: props.saving || props.saveDisabled === true,
+          title: saveBtnText + '（Ctrl+S）',
+          onClick: () => { void props.onSave() },
+        }, h(UiIcon, { name: 'save' }), props.saving ? '保存中…' : (props.saveLabel != null && props.saveLabel !== '' ? props.saveLabel : '保存')),
+        helpBtnEl,
+      )
+      : (props.emptyHeaderSlot != null || helpBtnEl != null
+        ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl)
+        : undefined),
+  },
+    h('div', { className: 'sw-covlib' + (isMobile ? ' sw-mob-single' : '') },
+      !isMobile && (!isTablet || tabletListOpen) ? leftListPanel : null,
+      h('div', {
+        className: 'sw-covlib-main',
+        style: props.rightDrawerSlot != null ? { display: 'flex', flexDirection: 'row', overflow: 'hidden', padding: 0 } : undefined,
+      },
+        h('div', { className: 'sw-covlib-col' },
+          isMobile
+            ? h('div', { className: 'sw-mob-backbar' },
+              h('button', {
+                type: 'button',
+                className: 'sw-mob-backbtn sw-mob-drawerbtn' + (leftDrawerOpen ? ' on' : ''),
+                'aria-expanded': leftDrawerOpen,
+                title: '打开左侧列表抽屉切换文档',
+                onClick: () => setLeftDrawerOpen(true),
+              }, '☰ 列表'),
+              h('span', { className: 'sw-mob-backtitle', title: activeTitleText }, activeTitleText),
+            )
+            : null,
+          showEditorToolbar
+            ? h(HScrollBar, { className: 'sw-covlib-subbar', innerClassName: 'sw-covlib-subbar-in', size: 'sub', fadeBg: '#ffffff' },
+              h('div', { className: 'sw-covlib-subbar-l' },
+                isTablet
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini sw-covlib-listtog' + (tabletListOpen ? ' on' : ''),
+                    'aria-pressed': tabletListOpen,
+                    title: tabletListOpen ? '收起左侧文档列表' : '展开左侧文档列表',
+                    onClick: () => setTabletListOpen((v) => !v),
+                  }, '☰ 列表')
+                  : null,
+                props.toolbarPrefixSlot ?? null,
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: props.saving || mode === 'view' || undoHist.past.length === 0,
+                  title: '撤销（Ctrl+Z）',
+                  onClick: doUndo,
+                }, h(UiIcon, { name: 'undo' }), '撤销'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: props.saving || mode === 'view' || undoHist.future.length === 0,
+                  title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
+                  onClick: doRedo,
+                }, h(UiIcon, { name: 'redo' }), '重做'),
+                h(DocInsertToolbar, {
+                  btnClassName: 'sw-mini',
+                  disabled: props.saving || mode === 'view',
+                  onInsertParagraph: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('paragraph')
+                    else insertCoverSnippet('【段落】')
+                  },
+                  onInsertHeading: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('heading')
+                    else insertCoverSnippet('【标题1】新标题')
+                  },
+                  onInsertTable: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('table')
+                    else insertCoverSnippet('【封面表格|全网格】\n| 列1 | 列2 |\n| :-- | :-- |\n|  |  |')
+                  },
+                  onInsertBlank: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('blank')
+                    else insertCoverSnippet('【封面空行】')
+                  },
+                  onInsertFigureCaption: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('figureCaption')
+                    else insertCoverSnippet('【图注】图 1 示例图注')
+                  },
+                  onInsertTableCaption: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('tableCaption')
+                    else insertCoverSnippet('【表注】表 1 示例表注')
+                  },
+                  formFields: props.formCatalog?.fields,
+                  onInsertFormField: (props.formCatalog?.fields.length ?? 0) > 0
+                    ? (k, lbl) => {
+                      if (editorCmdRef.current != null) editorCmdRef.current.insertFormField(k, lbl)
+                      else insertCoverSnippet('【段落】' + lbl + '：{{' + k + '}}')
+                    }
+                    : undefined,
+                  formTables: props.formCatalog?.tables,
+                  onInsertFormTable: (props.formCatalog?.tables.length ?? 0) > 0
+                    ? (k) => {
+                      if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('formTable', k)
+                      else insertCoverSnippet('【动态表格|全网格】' + k)
+                    }
+                    : undefined,
+                  onInsertAiBlock: props.enableAiBlock === true
+                    ? () => {
+                      const tok = serializeAiSlotToken(nextAiBlockKey(), '请结合项目资料与依赖章节，撰写本块正文内容。', [])
+                      if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('ai', tok)
+                      else insertCoverSnippet(tok)
+                    }
+                    : undefined,
+                  onInsertPageBreak: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页】')
+                    else insertCoverSnippet('【封面分页】')
+                  },
+                  onInsertLandscape: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|横向】')
+                    else insertCoverSnippet('【封面分页|横向】')
+                  },
+                  onInsertPortrait: () => {
+                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|纵向】')
+                    else insertCoverSnippet('【封面分页|纵向】')
+                  },
+                }),
+              ),
+              h('div', { className: 'sw-covlib-subbar-r' },
+                h('div', { className: 'sw-edseg', role: 'tablist', 'aria-label': '视图模式切换' },
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-edseg-b' + (mode === 'view' ? ' on' : ''),
+                    disabled: props.saving,
+                    title: '纯净只读成品浏览态（隐藏虚线框与悬浮工具条）',
+                    onClick: () => {
+                      setMode('view')
+                      props.onRequestPreview?.(props.md)
+                    },
+                  }, '浏览'),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-edseg-b' + (mode === 'edit' ? ' on' : ''),
+                    disabled: props.saving,
+                    title: '在 A4 渲染界面直接点选修改文字、样式、空行、表格、图片与 AI 块',
+                    onClick: () => {
+                      setMode('edit')
+                      props.onRequestPreview?.(props.md)
+                    },
+                  }, '编辑'),
+                ),
+                h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '缩放模式' },
+                  h('button', {
+                    type: 'button',
+                    className: fitMode === 'page' ? 'on' : undefined,
+                    title: '按画布高度缩放，一屏完整预览整张 A4 页面',
+                    onClick: () => setFitMode('page'),
+                  }, '单页'),
+                  h('button', {
+                    type: 'button',
+                    className: fitMode === 'width' ? 'on' : undefined,
+                    title: '按画布宽度缩放，适合精细查看与编辑文字细节',
+                    onClick: () => setFitMode('width'),
+                  }, '适宽'),
+                ),
+                (mode === 'edit' && hasProjectLiveValues) || (mode === 'view' && props.onRenderModeChange != null)
+                  ? h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '变量显示模式' },
+                    h('button', {
+                      type: 'button',
+                      className: activeRenderMode === 'values' ? 'on' : undefined,
+                      title: mode === 'edit'
+                        ? '实值调版：所见即所得真实项目文字排版，支持真光标直编、Shift+Enter 换行与 Enter 拆段，变量自动受保护'
+                        : '实值态：使用当前项目表单字段实时渲染内容',
+                      onClick: () => setActiveRenderMode('values'),
+                    }, mode === 'edit' ? '实值调版' : '实值态'),
+                    h('button', {
+                      type: 'button',
+                      className: activeRenderMode === 'placeholder' ? 'on' : undefined,
+                      title: mode === 'edit'
+                        ? '编辑占位符：点选即直接展开原始文案与 {{...}} 变量占位符'
+                        : '占位态：直接展示 {{...}} 变量占位符，便于直观核对模板字段',
+                      onClick: () => setActiveRenderMode('placeholder'),
+                    }, mode === 'edit' ? '编辑占位符' : '占位态'),
+                  )
+                  : null,
+                rightSubbarExtra,
+              ),
+            )
+            : null,
+          showEditorToolbar && mode === 'edit' && props.replaceCanvasWithOverlay !== true && props.selectedId !== '' && props.detailLoading !== true && (props.detailError == null || props.detailError === '')
+            ? h('div', {
+              className: 'sw-covlib-ribbon',
+              role: 'region',
+              'aria-label': props.entityLabel + '格式工具栏',
+            },
+              h('div', { className: 'sw-ribbon-slot', ref: setRibbonSlotEl }),
+            )
+            : null,
+          h('div', {
+            className: 'sw-covlib-canvas',
+            style: props.rightDrawerSlot != null ? { flex: 1, minWidth: 0, overflow: 'auto', padding: '14px' } : undefined,
+          },
+          props.overlayPanel != null && props.replaceCanvasWithOverlay !== true ? props.overlayPanel : null,
+          props.saveError != null && props.saveError !== ''
+            ? h('div', { className: 'sw-ferr', role: 'alert' }, props.saveError)
+            : null,
+          !isMobile ? delConfirmEl : null,
+          props.replaceCanvasWithOverlay === true
+            ? props.overlayPanel
+            : props.selectedId === ''
+              ? h('div', { className: 'sw-nlm-empty', style: { textAlign: 'center', padding: '48px 16px' } },
+                h('div', null, props.emptyCanvasText ?? ('从左侧选择一个' + props.entityLabel + '查看或编辑')),
+                isMobile
+                  ? h('div', { style: { marginTop: '12px', display: 'flex', justifyContent: 'center', gap: '8px' } },
+                    h('button', { type: 'button', className: 'sw-btn', onClick: () => setLeftDrawerOpen(true) }, '☰ 打开列表'),
+                    h('button', { type: 'button', className: 'sw-btn pri', disabled: props.primaryActionDisabled === true, onClick: props.onPrimaryAction }, props.primaryActionLabel),
+                  )
+                  : null)
+              : props.detailError != null && props.detailError !== ''
+                ? h('div', { className: 'sw-nlm-empty' },
+                  h('div', { className: 'sw-ferr', role: 'alert' }, props.detailError),
+                  props.onRetryDetail != null
+                    ? h('button', { type: 'button', className: 'sw-btn', style: { marginTop: '8px' }, onClick: props.onRetryDetail }, '重试')
+                    : null)
+                : props.detailLoading === true
+                  ? h('div', { className: 'sw-nlm-empty' }, '正在读取' + props.entityLabel + '…')
+                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 } },
+                    pendingNav != null && props.dirty
+                      ? h('div', { className: 'sw-covlib-dirtybar', role: 'alert' },
+                        h('div', null, props.saveLabel != null && props.saveLabel !== ''
+                          ? ('当前' + props.entityLabel + '有未保存修改：先「' + props.saveLabel + '」或「放弃修改」。')
+                          : ('当前' + props.entityLabel + '有未保存修改：先「保存」或「放弃修改」。')),
+                        h('div', { className: 'sw-covlib-delacts' },
+                          h('button', { type: 'button', className: 'sw-btn', disabled: props.saving, onClick: () => setPendingNav(null) }, '继续编辑'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-btn danger',
+                            disabled: props.saving,
+                            onClick: () => proceedPending(pendingNav),
+                          }, '放弃修改'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-btn pri',
+                            disabled: props.saving || props.saveDisabled === true,
+                            onClick: () => {
+                              const act = pendingNav
+                              void props.onSave().then((ok) => { if (ok) proceedPending(act) })
+                            },
+                          }, props.saving ? '保存中…' : '保存并继续'),
+                        ),
+                      )
+                      : null,
+                    warnings.length === 0
+                      ? null
+                      : h(AlertBanner, { tone: 'warning' },
+                        ...warnings.slice(0, 8).map((w, i) => h('div', { key: i, style: { fontSize: '12.5px', lineHeight: 1.55 } }, '· ' + w)),
+                        warnings.length > 8 ? h('div', { style: { fontSize: '12.5px', lineHeight: 1.55 } }, '… 还有 ' + String(warnings.length - 8) + ' 条') : null,
+                      ),
+                    mode === 'view'
+                      ? h(CoverPreview, {
+                        lines: coverMdToPreviewLines(props.md, props.previewLines, props.formCatalog, props.aiSlotValues, activeRenderMode),
+                        fitMode,
+                        format: props.format ?? null,
+                      })
+                      : h(CoverInteractivePreview, {
+                        md: props.md,
+                        onChange: commitMdChange,
+                        onActiveBlockChange: setActiveBlockId,
+                        editorCmdRef,
+                        toolbarPortalTarget: ribbonSlotEl,
+                        previewLines: props.previewLines,
+                        fitMode,
+                        format: props.format ?? null,
+                        formCatalog: props.formCatalog ?? null,
+                        renderMode: activeRenderMode,
+                        chapters: props.chapters,
+                        aiSlotValues: props.aiSlotValues,
+                        aiGeneratingKeys: props.aiGeneratingKeys,
+                        enableAiBlock: props.enableAiBlock,
+                        onRegenerateAiSlot: props.onRegenerateAiSlot,
+                        onUpdateAiSlotValue: props.onUpdateAiSlotValue,
+                        onEditTable: (block) => setTblEdit({
+                          block,
+                          borderless: block.borderless,
+                          tableStyle: block.tableStyle,
+                        }),
+                      }),
+                  ),
+          ),
+        ),
+        props.rightDrawerSlot ?? null,
+      ),
+      isMobile
+        ? h(SideDrawer, {
+          open: leftDrawerOpen,
+          side: 'left',
+          width: 'min(84vw, 340px)',
+          ariaLabel: props.entityLabel + '列表',
+          onClose: () => setLeftDrawerOpen(false),
+        }, leftListPanel)
+        : null,
+    ),
+    tblEdit == null
+      ? null
+      : h(MdTableModal, {
+        initial: {
+          headers: tblEdit.block.headers,
+          aligns: tblEdit.block.aligns,
+          rows: tblEdit.block.rows,
+          ...(tblEdit.block.tableStyle != null ? { tableStyle: tblEdit.block.tableStyle } : {}),
+          ...(tblEdit.block.fontSize != null ? { fontSize: tblEdit.block.fontSize } : {}),
+          ...(tblEdit.block.colWidths != null ? { colWidths: tblEdit.block.colWidths } : {}),
+          ...(tblEdit.block.rowHeights != null ? { rowHeights: tblEdit.block.rowHeights } : {}),
+        },
+        isEdit: true,
+        formFields: props.formCatalog?.fields,
+        borderless: tblEdit.borderless,
+        onBorderlessChange: (v) => setTblEdit((cur) => (cur == null ? cur : { ...cur, borderless: v })),
+        tableStyle: tblEdit.tableStyle,
+        onTableStyleChange: (v) => setTblEdit((cur) => (cur == null ? cur : { ...cur, tableStyle: v, borderless: v === 'borderless' })),
+        applyLabel: '应用到' + props.entityLabel,
+        onClose: () => setTblEdit(null),
+        onApply: (nextTbl) => {
+          const effStyle = nextTbl.tableStyle ?? tblEdit.tableStyle
+          const updated = serializeCoverBlock({
+            ...tblEdit.block,
+            borderless: effStyle === 'borderless' || (effStyle == null && tblEdit.borderless),
+            tableStyle: effStyle,
+            fontSize: nextTbl.fontSize,
+            headers: nextTbl.headers,
+            aligns: nextTbl.aligns,
+            rows: nextTbl.rows,
+            colWidths: nextTbl.colWidths,
+            rowHeights: nextTbl.rowHeights,
+          })
+          commitMdChange(replaceCoverBlockSlice(props.md, tblEdit.block, updated))
+          setTblEdit(null)
+        },
+      }),
+  )
+}
