@@ -389,6 +389,41 @@ export interface ScenarioSyncResponse {
  * GET /library/projects：节点库「同步到项目」的候选项目与字段差异（2026-11-26）。
  * 只列绑定了这个场景的项目；可按单个节点 `key` 或全库计算差异。
  */
+/** 节点级推理等级联合类型（兼容多模型常见档位） */
+export type ReasoningEffortValue = 'none' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+/** GET /models：单个推理等级选项 */
+export interface AvailableReasoningEffortView {
+  id: string
+  name: string
+  description?: string
+}
+
+/** GET /models：单个可用模型条目 */
+export interface AvailableModelView {
+  provider: string
+  providerName: string
+  id: string
+  name: string
+  description?: string
+  contextWindow?: number
+  reasoning?: {
+    efforts: AvailableReasoningEffortView[]
+    defaultEffort?: string
+  }
+}
+
+/** GET /models：宿主可用供应商与模型目录响应 */
+export interface AvailableModelsResponse {
+  ok: true
+  defaultProvider: string
+  defaultModel: string
+  defaultReasoningEffort: string
+  fallback?: boolean
+  providers: Array<{ id: string; name: string }>
+  models: AvailableModelView[]
+}
+
 export interface LibrarySyncDiffItemView {
   id: string
   title: string
@@ -413,6 +448,7 @@ export interface LibrarySyncProjectView {
     title: LibrarySyncDiffItemView[]
     mode: LibrarySyncDiffItemView[]
     form: LibrarySyncDiffItemView[]
+    model?: LibrarySyncDiffItemView[]
     reasoningEffort?: LibrarySyncDiffItemView[]
     action?: LibrarySyncDiffItemView[]
     count: number
@@ -453,6 +489,7 @@ export interface LibrarySyncResultView {
   title?: number
   mode?: number
   form?: number
+  model?: number
   reasoningEffort?: number
   action?: number
   note?: string
@@ -490,8 +527,12 @@ export interface ScenarioNodeRowView {
   cmd?: string
   /** 附加图件数量 */
   figuresCount?: number
+  /** 节点级默认模型供应商（null / 缺省 = 跟随默认） */
+  llmProvider?: string | null
+  /** 节点级默认模型标识（null / 缺省 = 跟随默认） */
+  model?: string | null
   /** 节点级默认思考深度（null / 缺省 = 跟随默认） */
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | null
+  reasoningEffort?: ReasoningEffortValue | null
   /** 节点派工开头提示词（空串 = 使用默认） */
   action?: string
 }
@@ -526,8 +567,12 @@ export interface ScenarioNodeDefView {
   form: unknown
   acceptance: string[]
   skills: string[]
+  /** 节点级默认模型供应商（null / 缺省 = 跟随默认） */
+  llmProvider?: string | null
+  /** 节点级默认模型标识（null / 缺省 = 跟随默认） */
+  model?: string | null
   /** 节点级默认思考深度（null / 缺省 = 跟随默认） */
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | null
+  reasoningEffort?: ReasoningEffortValue | null
   /** 节点派工开头提示词（空串 = 使用默认） */
   action?: string
   version: string
@@ -596,8 +641,12 @@ export interface ScenarioNodeSaveRequest {
   templateText?: string
   /** 表单结构（仅表单类节点可编辑，含系统保留键保护） */
   form?: UnitForm
+  /** 节点级默认模型供应商（'' / null 表示清除显式设置、恢复跟随默认） */
+  llmProvider?: string | null
+  /** 节点级默认模型标识（'' / null 表示清除显式设置、恢复跟随默认） */
+  model?: string | null
   /** 节点级默认思考深度（'' / null 表示清除显式设置、恢复跟随默认） */
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | '' | null
+  reasoningEffort?: ReasoningEffortValue | '' | null
   /** 节点派工开头提示词（空串表示清除显式设置、恢复默认） */
   action?: string
 }
@@ -769,11 +818,16 @@ export interface UnitView {
    */
   cfgNewer?: boolean
   /**
+   * Prompt 159：节点级模型供应商与模型标识（null / 缺省 = 跟随插件默认）。
+   */
+  llmProvider?: string | null
+  model?: string | null
+  /**
    * v0.49.0：这一节的思考深度（节点配置里选的）。
    * `null` / 缺省 = 没设过，派工时不传 `reasoningEffort`、跟随宿主默认档。
-   * 取值与 `schema.ts` 的 `REASONING_EFFORTS` 同一套（本文件只导类型，不引运行时代码）。
+   * 取值与 `schema.ts` 的 `EXTENDED_REASONING_EFFORTS` 同一套（本文件只导类型，不引运行时代码）。
    */
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | null
+  reasoningEffort?: ReasoningEffortValue | null
   /**
    * v0.37.0：派工时是否带上「对话背景」（缺省 = 带，默认开）。
    * 面板据此画开关；服务端按节点上的 `chatCtx !== false` 判定。
@@ -972,10 +1026,15 @@ export interface UnitPatch {
   /** 脚本段命令：`snippet:<id>` 或任意命令 */
   cmd?: string
   /**
+   * Prompt 159：节点级模型供应商与模型标识。`null` / 空串 = 清除设置（跟随默认）。
+   */
+  llmProvider?: string | null
+  model?: string | null
+  /**
    * v0.49.0：节点级思考深度。`null` = 清除设置（回到跟随宿主默认）；
    * 只影响之后**新开**的派工会话（人打回续用原对话，档位不变）。
    */
-  reasoningEffort?: 'off' | 'low' | 'high' | 'max' | null
+  reasoningEffort?: ReasoningEffortValue | null
 }
 /** POST /unit/edit：改单个单元的字段 */
 export interface EditRequest { dialog: string; id: string; fields: UnitPatch }

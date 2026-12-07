@@ -4,12 +4,12 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import {
-  AcceptanceEditor, EffortSegment, FormDesignerModal, FormModal, HScrollBar, ImageLightbox, InfoHelpButton,
-  PROMPT_CATS, ProductsEditor, STAGE_TEXT, Sheet, SkillsEditor,
-  TemplateEditor, acceptanceItems, fmtLocal, fmtStamp, formatAcceptance, outputNameBad,
-  parsePromptSections, promptRows, sameList, serializePromptParts, sizeText, splitIds,
-  splitLines, splitOutput, splitProductPath, stageClass, useInstalledSkills, useMobileNarrow,
-  type AuditUnit, type EffortValue, type MaterialCard, type Node, type PrimaryAction, type PromptParts,
+  AcceptanceEditor, FormDesignerModal, FormModal, HScrollBar, ImageLightbox, InfoHelpButton,
+  ModelEffortPicker, PROMPT_CATS, ProductsEditor, PromptSectionsEditor, STAGE_TEXT, Sheet, SkillsEditor,
+  TemplateEditor, acceptanceItems, buildNodeDispatchPromptPreview, fmtLocal, fmtStamp, formatAcceptance, outputNameBad,
+  parsePromptSections, sameList, serializePromptParts, sizeText, splitIds,
+  splitLines, splitOutput, splitProductPath, stageClass, useAvailableModels, useInstalledSkills, useMobileNarrow,
+  type AuditUnit, type MaterialCard, type Node, type PrimaryAction, type PromptParts,
   type UploadResult,
 } from './ui-shared.js'
 import { displayHeadingNum } from './work-tree.js'
@@ -32,7 +32,10 @@ import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 export type Draft = {
   title: string; output: string
   deps: string; acceptance: string; mode: string; config: string
-  /** 思考深度（v0.49.0）：'' = 跟随宿主默认；否则 off / low / high / max */
+  /** 模型供应商与模型标识（Prompt 159）：'' = 跟随插件默认 */
+  llmProvider: string
+  model: string
+  /** 思考深度（v0.49.0 / Prompt 159）：'' = 跟随目标模型默认 */
   effort: string
   /** 动作说明（2026-11-24）：派工第一段整段；'' = 用默认 */
   actionText: string
@@ -51,6 +54,8 @@ export function draftOf(n: Node): Draft {
     acceptance: (n.acceptance ?? []).join('\n'),
     mode: n.mode == null || n.mode === '' ? 'generated' : n.mode,
     config: n.config ?? '',
+    llmProvider: n.llmProvider ?? '',
+    model: n.model ?? '',
     effort: n.reasoningEffort ?? '',
     // 空串 = 未自定义（提示词区默认折为「+ 添加派工开头提示词」胶囊，非空时自动展开）
     actionText: (n.actionText ?? '').trim() !== '' ? (n.actionText ?? '') : '',
@@ -700,11 +705,12 @@ export function RetryReviewButton(props: { dir: string; id: string; toast: (s: s
       .catch((err: unknown) => props.toast('重试失败：' + (err instanceof Error ? err.message : String(err))))
       .finally(() => setBusy(false))
   }
-  // 2026-11-24（老板截图）：改蓝底白字 —— 与主操作同一套实底蓝（原来白底蓝字，挤在审核块下面）
+  // Prompt 158：统一为辅助栏白底 1px 描边紧凑操作钮，与「打开会话」「添加批注」同高齐平
   return h('button', {
-    className: 'sw-btn pri',
+    type: 'button',
+    className: 'sw-mini sw-infobar-btn',
     disabled: busy,
-    title: '重新跑一次这一节的 AI 审核（只对「无需审核 / 审核失败」的节能点）',
+    title: '重新跑一次这一节的 AI 审核（只对「无需审核 / 审核失败」的节点）',
     onClick,
   }, busy ? '提交中…' : '重试审核')
 }
@@ -718,6 +724,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [configOpen, setConfigOpen] = useState(false)
   /** 技能下拉（2026-11-24）：本机 ~/.dsh/skills 里装好的技能；打开配置页时拉一次 */
   const installedSkills = useInstalledSkills(configOpen)
+  /** 可用模型目录（Prompt 159）：打开配置页时拉取宿主可用模型与推理等级 */
+  const availableModels = useAvailableModels(configOpen)
   /**
    * 关闭守卫（P1-3）：有脏时弹层内弹一条确认条，不再「点遮罩/× 直接丢草稿」。
    * 文案由 `dirtyKind()` 生成；非空 = 正在问。页脚取消、×、遮罩、Esc 全走同一个 requestCloseConfig。
@@ -765,9 +773,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [tplErr, setTplErr] = useState('')
   const [tplResetBusy, setTplResetBusy] = useState(false)
   const tplReq = useRef(0)
-  /** Task L：AI 审核折叠态（null = 按规则自动：通过默认收起、不通过/失败默认展开） */
+  /** Prompt 158：AI 审核折叠态（null = 默认收起，切节点自动重置） */
   const [reviewToggle, setReviewToggle] = useState<boolean | null>(null)
-  /** Task M：AI 建议（【待确认】）折叠态（null = 按规则自动：已确认默认收起、未确认默认展开） */
+  /** Prompt 158：AI 建议（【待确认】）折叠态（null = 默认收起，切节点自动重置） */
   const [tipsToggle, setTipsToggle] = useState<boolean | null>(null)
   /**
    * 生成内容版本（v0.21.0）：历史弹层懒加载（点「历史」才请求），列表一次拿全（每节点 ≤30 版）。
@@ -780,8 +788,10 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   /** 与节点管理一致：仅非空提示词分类默认展开，空分类折为「+ 添加」胶囊（始终保留 logic 展开） */
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({ logic: true })
   const [actionExpanded, setActionExpanded] = useState(false)
-  const actionInputRef = useRef<HTMLTextAreaElement | null>(null)
-  /** 离开输入框时戳一下，让「未保存」回执刷新（不逐键重渲染） */
+  /** 节点配置：实时预览派工提示词开关（切节点或关闭弹层自动收起） */
+  const [dispatchPreviewOpen, setDispatchPreviewOpen] = useState(false)
+  const instrDirtyRef = useRef(false)
+  /** 离开输入框或实时预览开启时刷新回执/预览（非受控 textarea 不丢光标与输入法状态） */
   const [, setPartsRev] = useState(0)
   /** 拖放视觉提示已删除（v0.17.2：宿主有自己的全局拖动识别，两套抢事件） */
   const boxRef = useRef<HTMLDivElement | null>(null)
@@ -836,6 +846,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     setTplErr('')
     setReviewToggle(null)
     setTipsToggle(null)
+    setDispatchPreviewOpen(false)
   }, [n.id])
 
   const reloadTemplate = async (): Promise<void> => {
@@ -893,6 +904,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           if ((parsed[ck] ?? '').trim() !== '') nextExp[ck] = true
         }
         setExpandedCats(nextExp)
+        instrDirtyRef.current = false
       } else setInstrErr(String(j.error ?? '读不到本节内容要求'))
     } catch (e: unknown) {
       if (my !== instrReq.current) return
@@ -1102,6 +1114,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     setRejecting(false)
     setReason('')
     setActionExpanded(d.actionText.trim() !== '')
+    setDispatchPreviewOpen(false)
+    instrDirtyRef.current = false
     setEdit({ orig: d, cur: d })
   }
   const setField = (k: keyof Draft, v: string): void => {
@@ -1132,7 +1146,17 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (!sameList(acceptanceItems(c.acceptance), acceptanceItems(o.acceptance))) fields.acceptance = acceptanceItems(c.acceptance)
     if (c.mode !== o.mode) fields.mode = c.mode as UnitPatch['mode']
     if (c.config !== o.config) fields.config = c.config
-    // 思考深度（v0.49.0）：'' = 清除设置（null），提交后会真删掉板子上的键
+    // 节点级模型与供应商（Prompt 159）：清除模型时同步清空供应商，回到默认模型
+    if (c.model !== o.model || c.llmProvider !== o.llmProvider) {
+      if (c.model === '') {
+        fields.model = null
+        fields.llmProvider = null
+      } else {
+        fields.model = c.model
+        fields.llmProvider = c.llmProvider === '' ? null : c.llmProvider
+      }
+    }
+    // 思考深度（v0.49.0 / Prompt 159）：'' = 清除设置（null），提交后会真删掉板子上的键
     if (c.effort !== o.effort) fields.reasoningEffort = c.effort === '' ? null : (c.effort as UnitPatch['reasoningEffort'])
     // 动作说明（2026-11-24）：空 = 删掉覆盖，回到默认句
     if (c.actionText.trim() !== o.actionText.trim()) fields.actionText = c.actionText.trim() === '' ? '' : c.actionText
@@ -1160,7 +1184,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     const parts: string[] = []
     if (instrDirty) parts.push('内容有 ' + String(chars) + ' 字未保存')
     if (tplDirty) parts.push('固定模板有改动未保存')
-    if (relDirty) parts.push('技能/开头提示词/思考深度有改动未保存')
+    if (relDirty) parts.push('技能/开头提示词/模型/推理等级有改动未保存')
     return parts.join('，')
   }
   /** 关闭节点配置：有脏先问（弹层内确认条），无脏直接关 */
@@ -1170,6 +1194,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (d != null) { setAskClose(d); return }
     setAskClose(null)
     setAskReset(false)
+    setDispatchPreviewOpen(false)
     setEdit(null)
     setConfigOpen(false)
   }
@@ -1280,6 +1305,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (!isFixedDraft && instrDirtyOf() && !await saveInstr()) return
     setAskClose(null)
     setAskReset(false)
+    setDispatchPreviewOpen(false)
     setEdit(null)
     setConfigOpen(false)
   }
@@ -1377,6 +1403,13 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     }),
     h('span', { className: 'sw-grow' }),
     h('button', {
+      type: 'button',
+      className: 'sw-mini' + (dispatchPreviewOpen ? ' on' : ''),
+      disabled: instrBusy || instr == null,
+      title: '实时预览当前节点派工给 AI 写手的完整提示词（含未保存修改）',
+      onClick: () => setDispatchPreviewOpen((v) => !v),
+    }, dispatchPreviewOpen ? '收起预览' : '预览节点派工提示词'),
+    h('button', {
       className: 'sw-mini',
       disabled: instrBusy,
       title: '按分类左右对比：当前（本项目） vs 节点库预设（只读）',
@@ -1399,16 +1432,25 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         h('button', { className: 'sw-mini pri', disabled: instrBusy, onClick: () => { void resetInstr() } }, '确认'),
         h('button', { className: 'sw-mini', disabled: instrBusy, onClick: () => setAskReset(false) }, '取消')),
   )
-  /** 当前生效提示词拆成六类（一次算好，六个子栏共用） */
+  /** 当前生效提示词拆成固定分类（供 PromptSectionsEditor 共用） */
   const instrSeed = instrSeedMap
   const defaultActionPlaceholder = '留空 = 使用系统默认开头句（' + defaultActionSentence(actionRoleOf(n.scripted === true ? 'script' : null, n.figure), n.action) + '）'
-  const showCfgAction = edit != null && (actionExpanded || edit.cur.actionText.trim() !== '')
-  const visibleCfgCats = PROMPT_CATS.filter(([ck]) => expandedCats[ck] === true || ((instrSeed?.[ck] ?? '').trim() !== ''))
-  const collapsedCfgCats = PROMPT_CATS.filter(([ck]) => !(expandedCats[ck] === true || ((instrSeed?.[ck] ?? '').trim() !== '')))
+  const dispatchPreviewText = dispatchPreviewOpen && edit != null && instr != null
+    ? buildNodeDispatchPromptPreview({
+      title: edit.cur.title.trim() || n.title,
+      provider: edit.cur.llmProvider,
+      model: edit.cur.model,
+      effort: edit.cur.effort,
+      catalog: availableModels.catalog,
+      skills: splitIds(edit.cur.skills),
+      actionText: edit.cur.actionText,
+      promptBody: instrSerialized(),
+      acceptance: acceptanceItems(edit.cur.acceptance),
+    })
+    : ''
   /**
-   * 2026-11-23（老板：不要再兜底，不然不知道哪里出错）：
-   * 库侧为空时**明说这一节没有提示词**（原因来自 `reason`），不再拿节卡顶。
-   * 仍允许在下面六个子栏里写一份项目覆盖——那是人明确的动作，不是系统的静默兜底。
+   * 库侧为空时明说这一节没有提示词（原因来自 `reason`），不再静默兜底。
+   * 仍允许在下面分类子栏里写一份项目覆盖。
    */
   /** 表单节点本来就不写正文（靠弹窗填值），没有提示词不算缺 */
   const instrMissing = n.form == null && instr != null && (instr.text ?? '').trim() === '' && (instr.reason ?? '') !== ''
@@ -1428,81 +1470,33 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             : h('div', { className: 'sw-warn', role: 'alert' },
               '这一节没有提示词：' + instrMissing
               + '（这里不会再拿节卡顶替；要么按库补定义，要么在下面写一份。）'),
-          /**
-           * 节点派工开头提示词：与节点管理统一 —— 非空展开、空时折为「+ 添加「派工开头提示词」」胶囊。
-           */
-          showCfgAction && edit != null
-            ? h('div', { className: 'sw-prompt-cat', key: 'action' },
-              h('div', { className: 'sw-prompt-h' },
-                h('span', null, '节点派工开头提示词'),
-                h(InfoHelpButton, {
-                  compact: true,
-                  title: '派工开头提示词说明',
-                  items: [
-                    '派工包第一段（身份与交付纪律），非空时替换系统默认开头句；一般不用修改。',
-                    '清空并保存可恢复使用系统默认开头句。',
-                  ],
-                }),
-              ),
-              h('textarea', {
-                ref: (el: HTMLTextAreaElement | null) => { actionInputRef.current = el },
-                className: 'sw-prompt-ta',
-                'aria-label': '节点派工开头提示词',
-                rows: 2,
-                value: edit.cur.actionText,
-                placeholder: defaultActionPlaceholder,
-                onInput: (e: { target: { value: string } }) => setField('actionText', e.target.value),
-              }),
-            )
-            : null,
-          // 六类子栏（与节点管理统一：仅展开非空分类与 logic，空分类折为胶囊）
-          ...visibleCfgCats.map(([key, label, hint]) => {
-            const seed = instrSeed == null ? '' : instrSeed[key]
-            return h('div', { className: 'sw-prompt-cat', key },
-              h('div', { className: 'sw-prompt-h', title: hint },
-                h('span', { className: 'sw-prompt-h-t' }, label)),
-              h('textarea', {
-                // instrSeq / instr.source：覆盖文件换过正文或来源变了就重挂载，显示新的分类内容
-                key: n.id + ':' + instr.source + ':' + String(instrSeq) + ':' + key,
-                className: 'sw-prompt-ta',
-                'aria-label': '提示词 · ' + label,
-                rows: promptRows(seed),
-                defaultValue: seed,
-                ref: (el: HTMLTextAreaElement | null) => { partRefs.current[key] = el },
-                spellCheck: false,
-                onBlur: () => setPartsRev((x) => x + 1),
-                placeholder: hint !== '' ? hint : '（这一类暂时没有要求，留空即可）',
-              }))
+          h(PromptSectionsEditor, {
+            previewOpen: dispatchPreviewOpen,
+            previewText: dispatchPreviewText,
+            showAction: edit != null,
+            actionText: edit?.cur.actionText ?? '',
+            actionExpanded,
+            onExpandAction: () => setActionExpanded(true),
+            onChangeAction: (v) => setField('actionText', v),
+            actionPlaceholder: defaultActionPlaceholder,
+            seedParts: instrSeed ?? {},
+            mountKey: n.id + ':' + instr.source + ':' + String(instrSeq),
+            expandedCats,
+            onExpandCat: (ck) => setExpandedCats((prev) => ({ ...prev, [ck]: true })),
+            partRefs,
+            onPartsInput: () => {
+              const nextDirty = instrDirtyOf()
+              if (dispatchPreviewOpen || nextDirty !== instrDirtyRef.current) {
+                instrDirtyRef.current = nextDirty
+                setPartsRev((x) => x + 1)
+              }
+            },
+            onPartsBlur: () => {
+              instrDirtyRef.current = instrDirtyOf()
+              setPartsRev((x) => x + 1)
+            },
           }),
-          (!showCfgAction || collapsedCfgCats.length > 0)
-            ? h('div', { className: 'sw-nlm-catpills' },
-              !showCfgAction && edit != null
-                ? h('button', {
-                  key: 'pill-action',
-                  type: 'button',
-                  className: 'sw-nlm-catpill',
-                  onClick: () => {
-                    setActionExpanded(true)
-                    if (typeof requestAnimationFrame === 'function') {
-                      requestAnimationFrame(() => { actionInputRef.current?.focus() })
-                    }
-                  },
-                }, '+ 添加「派工开头提示词」')
-                : null,
-              collapsedCfgCats.map(([ck, label]) => h('button', {
-                key: 'pill-' + ck,
-                type: 'button',
-                className: 'sw-nlm-catpill',
-                onClick: () => {
-                  setExpandedCats((prev) => ({ ...prev, [ck]: true }))
-                  if (typeof requestAnimationFrame === 'function') {
-                    requestAnimationFrame(() => { partRefs.current[ck]?.focus() })
-                  }
-                },
-              }, '+ 添加「' + label + '」')),
-            )
-            : null,
-          // 回执只在「未保存 / 保存失败」时出现；平时不占一行（2026-11-17：删掉「全部留空=重置」的误导说法）
+          // 回执只在「未保存 / 保存失败」时出现；平时不占一行
           instrReceipt == null
             ? null
             : h('div', { className: 'sw-instr-f' }, h('span', { className: 'sw-grow' }), instrReceipt),
@@ -1511,9 +1505,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         ),
   )
 
-  /* ---------- 节点配置（与节点管理统一三块架构）：基本信息 / 提示词 / 自查清单 ---------- */
+  /* ---------- 节点配置（与节点管理统一三块架构）：基本信息 / 提示词 / AI审查 ---------- */
 
-  const basicRows = edit == null || isFixedDraft ? null : h('div', { className: 'sw-cfg-form' },
+  const basicRows = edit == null || isFixedDraft ? null : h('div', { className: 'sw-block-b sw-nlm-infobody' },
     h(ProductsEditor, {
       mainOutput: edit.cur.output,
       extras: edit.cur.products === '' ? [] : edit.cur.products.split('\n'),
@@ -1533,21 +1527,30 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     h('div', { className: 'sw-nlm-infrow' },
       h('span', {
         className: 'sw-nlm-infk',
-        title: '未显式设置时按默认档 low 高亮；再点一次已选档可恢复默认',
-      }, '思考深度'),
+        title: '为本节指定独立模型与推理等级；未显式设置时跟随系统默认配置',
+      }, '模型与推理'),
       h('div', { className: 'sw-nlm-infv' },
-        h(EffortSegment, {
-          value: edit.cur.effort as EffortValue,
-          onChange: (next) => setField('effort', next),
+        h(ModelEffortPicker, {
+          provider: edit.cur.llmProvider,
+          model: edit.cur.model,
+          effort: edit.cur.effort,
+          catalog: availableModels.catalog,
+          loading: availableModels.loading,
           compact: true,
-          ariaLabel: '节点思考深度',
+          ariaLabel: '节点模型与推理等级',
+          onChange: (next) => {
+            setEdit((e) => (e == null ? e : {
+              ...e,
+              cur: { ...e.cur, llmProvider: next.provider, model: next.model, effort: next.effort },
+            }))
+          },
         }),
         h(InfoHelpButton, {
           compact: true,
-          title: '思考深度说明',
+          title: '模型与推理等级说明',
           items: [
-            '只影响本节派工给 AI 写手时的推理深度；未显式设置时按默认档（low）高亮。',
-            '再次点击已高亮的档位可清除显式设置、恢复跟随默认。',
+            '只影响本节新发起派工时的模型与推理等级；未显式设置时跟随系统默认。',
+            '切换模型后，推理等级列表会按该模型实际支持的能力动态联动。',
           ],
         }),
       ),
@@ -1560,7 +1563,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         compact: true,
         title: '节点基本信息说明',
         items: [
-          '生成类：由 AI 写手按提示词、挂载技能与思考深度撰写正文。',
+          '生成类：由 AI 写手按提示词、挂载技能与模型/推理等级撰写正文。',
           '固定模板：直接用项目变量渲染产出正文，不调用 AI、0 Token 直出。',
           n.status === 'doing' ? '当前节点正在运行中，如需切换节点类型请先中止本节。' : '修改仅作用于当前项目，不会改动全局节点库。',
         ],
@@ -1587,9 +1590,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         )
         : null,
     ),
-    basicRows != null ? h('div', { className: 'sw-block-b' }, basicRows) : null,
+    basicRows,
   )
-  /** 自查清单：与节点管理共用 AcceptanceEditor（条数统计 + 条目模式 / 纯文本切换） */
+  /** AI审查：与节点管理共用 AcceptanceEditor（条数统计 + 条目模式 / 纯文本切换） */
   const acceptBox = edit == null
     ? null
     : h(AcceptanceEditor, {
@@ -1690,8 +1693,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           ),
         )
         : null,
-      // Task L：「AI 审核情况」按需显隐与折叠降噪
-      // 未审核时零占位（不渲染整张卡片，释放 ~70px 垂直空间给正文）；有结果时紧凑单行可折叠条（通过默认收起，有问题默认展开）
+      // Prompt 158：「AI 审核」统一紧凑折叠条（除生成内容外辅助栏一律默认收起，切节点重置）
       (() => {
         if (isForm) return null
         const rv = n.review ?? null
@@ -1703,63 +1705,67 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           'no-points': '无需审核', 'host-full': '名额不足', disabled: '审核未开启',
           timeout: '审核超时', error: '审核失败', stale: '审核结果已过期', upload: '产物上传（未审）',
         }
-        // Task M-2：AI 审核通过（即使附带建议/自查明细）默认折叠；仅不通过或失败时默认展开
-        const hasIssues = st === 'error' || rv?.pass === false
         const hasDetails = items.length > 0 || (n.ai != null && n.ai !== '' && st !== 'passed')
-        const expanded = hasDetails ? (reviewToggle ?? hasIssues) : false
+        const expanded = hasDetails ? (reviewToggle ?? false) : false
         let tone: 'ok' | 'warn' | 'info' | 'muted' = 'ok'
-        let summary = '✓ AI 审核通过'
+        let summary = '通过'
         if (st === 'running') {
           tone = 'info'
-          summary = 'AI 审核中…'
+          summary = '审核中…'
         } else if (st === 'error') {
           tone = 'warn'
-          summary = '⚠ AI 审核失败'
+          summary = '审核失败'
         } else if (st === 'skipped') {
           tone = 'muted'
           summary = rv?.reason === 'no-points'
-            ? 'AI 无需审核（本节没有审查项）'
-            : 'AI 未审核（' + (reasonText[String(rv?.reason)] ?? '未跑') + '）'
+            ? '无需审核'
+            : '未审核（' + (reasonText[String(rv?.reason)] ?? '未跑') + '）'
         } else if (items.length > 0) {
           tone = rv?.pass === false ? 'warn' : 'ok'
           summary = rv?.pass === false
-            ? '⚠ AI 审核提出 ' + String(items.length) + ' 条意见'
-            : '✓ AI 审核通过（附 ' + String(items.length) + ' 条建议）'
+            ? '提出 ' + String(items.length) + ' 条意见'
+            : '通过 · 附 ' + String(items.length) + ' 条建议'
         } else if (st === 'passed') {
           tone = 'ok'
-          summary = '✓ AI 审核通过'
+          summary = '通过'
         } else if (n.ai != null && n.ai !== '') {
           tone = 'warn'
-          summary = '⚠ AI 审核意见'
+          summary = '审核意见'
         }
-        return h('div', { className: 'sw-rvbar ' + tone },
+        const hasSession = n.review?.childId != null && n.review.childId !== ''
+        const hasRetry = n.review != null && (n.review.state === 'skipped' || n.review.state === 'error')
+        return h('div', { className: 'sw-rvbar ' + tone + ' sw-infobar is-' + tone },
           h('div', {
-            className: 'sw-rvbar-h' + (hasDetails ? ' clickable' : ''),
+            className: 'sw-infobar-h sw-rvbar-h' + (hasDetails ? ' clickable' : ''),
             onClick: hasDetails ? () => setReviewToggle(!expanded) : undefined,
           },
-            h('span', { className: 'sw-rvbar-sum' }, summary),
+            h('span', { className: 'sw-infobar-kind' }, 'AI审查'),
+            h('span', { className: 'sw-infobar-sum sw-rvbar-sum', title: summary }, summary),
             rv?.at != null && rv.at !== ''
-              ? h('span', { className: 'sw-rvbar-at' }, fmtStamp(String(rv.at)))
-              : null,
-            hasDetails
-              ? h('span', { className: 'sw-rvbar-tog' }, expanded ? '· 收起详情 ▴' : '· 展开详情 ▾')
+              ? h('span', { className: 'sw-infobar-meta sw-rvbar-at' }, fmtStamp(String(rv.at)))
               : null,
             h('span', { className: 'sw-grow' }),
-            h('span', {
-              className: 'sw-rvbar-acts',
-              onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-            },
-              n.review?.childId != null && n.review.childId !== ''
-                ? h('button', {
-                  className: 'sw-mini sw-rvbar-btn',
-                  title: '在宿主里打开这一节的 AI 审核会话：' + String(n.review.childId),
-                  onClick: () => props.onWatch?.(String(n.review!.childId)),
-                }, '打开会话')
-                : null,
-              n.review != null && (n.review.state === 'skipped' || n.review.state === 'error')
-                ? h(RetryReviewButton, { dir: props.dir, id: n.id, toast: props.toast, onDone: props.onDone })
-                : null,
-            ),
+            hasSession || hasRetry
+              ? h('span', {
+                className: 'sw-infobar-acts sw-rvbar-acts',
+                onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+              },
+                hasSession
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini sw-infobar-btn sw-rvbar-btn',
+                    title: '在宿主里打开这一节的 AI 审核会话：' + String(n.review!.childId),
+                    onClick: () => props.onWatch?.(String(n.review!.childId)),
+                  }, '打开会话')
+                  : null,
+                hasRetry
+                  ? h(RetryReviewButton, { dir: props.dir, id: n.id, toast: props.toast, onDone: props.onDone })
+                  : null,
+              )
+              : null,
+            hasDetails
+              ? h('span', { className: 'sw-infobar-tog sw-rvbar-tog' }, expanded ? '收起 ▴' : '展开 ▾')
+              : null,
           ),
           expanded
             ? h('div', { className: 'sw-rvbar-b' },
@@ -1780,25 +1786,22 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             : null,
         )
       })(),
-      // AI 建议（【待确认】）：默认折叠为 1 行紧凑条（已确认与未确认一致，避免双黄框叠压），仅用户主动展开时显示明细
+      // Prompt 158：「AI 建议（【待确认】）」统一紧凑折叠条（默认收起，切节点重置）
       (() => {
         const tips = art == null ? [] : splitPendingTips(art).tips
         if (tips.length === 0) return null
         const tipsExpanded = tipsToggle ?? false
-        return h('div', { className: 'sw-tipsbar' },
+        const tipsSummary = String(tips.length) + ' 条待确认'
+        return h('div', { className: 'sw-tipsbar sw-infobar is-warn' },
           h('div', {
-            className: 'sw-tipsbar-h',
+            className: 'sw-infobar-h sw-tipsbar-h clickable',
             title: '产物里标了【待确认】的段落：只在这里显示（给写手/审稿核对），不进合稿正文，也不进 Word。',
             onClick: () => setTipsToggle(!tipsExpanded),
           },
-            h('span', { className: 'sw-tipsbar-ico', 'aria-hidden': 'true' }, '⚠'),
-            h('span', { className: 'sw-tipsbar-sum' }, 'AI 建议（' + String(tips.length) + ' 条）'),
-            h('span', {
-              className: 'sw-tipsbar-tag',
-              title: '产物里的「【待确认】…」段：AI 自己标的不确定 / 待核内容。只在这里显示，不进合稿正文，也不进 Word。',
-            }, '不进合稿'),
+            h('span', { className: 'sw-infobar-kind' }, 'AI建议'),
+            h('span', { className: 'sw-infobar-sum sw-tipsbar-sum', title: tipsSummary }, tipsSummary),
             h('span', { className: 'sw-grow' }),
-            h('span', { className: 'sw-tipsbar-tog' }, tipsExpanded ? '收起 ▴' : '展开 ▾'),
+            h('span', { className: 'sw-infobar-tog sw-tipsbar-tog' }, tipsExpanded ? '收起 ▴' : '展开 ▾'),
           ),
           tipsExpanded
             ? h('div', { className: 'sw-tipsbar-b' },
@@ -1848,10 +1851,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     }),
     // 图片大图预览（补充内容（文件）/暂存/历史里的缩略图点开都走这里）
     h(ImageLightbox, { src: preview === '' ? '' : matUrl(preview), alt: preview, onClose: () => setPreview('') }),
-    // 节点配置弹层（2026-11-17 简化）：按信息页的分栏来 ——
-    //   基本信息（名称 / 依赖可编辑，其余只读一行）→ 内容（可编辑）→ 自查清单（可编辑）。
-    //   「引用（只读）」整块已删（v0.45.13，老板：这个引用没用）。
-    // 页脚只有一颗「保存」：名称/技能与内容一起落盘再关；「高级（会偏离模板）」整段删掉。
+    // 节点配置弹层：基本信息 → 提示词 → AI审查。
+    // 页脚只有一颗「保存」：名称/技能与内容一起落盘再关。
     // 关闭一律走 requestCloseConfig（有脏先出确认条，遮罩/×/Esc/页脚取消同一套）。
     // 节点配置弹层（v0.26.4）：整块搬到 UnitConfigSheet，纯搬运（草稿状态仍在父组件）
     configOpen && isForm
@@ -1913,7 +1914,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         onCancel: () => requestCloseConfig(),
         onSave: () => { void save() },
         onSaveThenClose: () => { void saveThenClose() },
-        onAbandon: () => { setAskClose(null); setAskReset(false); setEdit(null); setConfigOpen(false) },
+        onAbandon: () => { setAskClose(null); setAskReset(false); setDispatchPreviewOpen(false); setEdit(null); setConfigOpen(false) },
         onDismissAsk: () => setAskClose(null),
       })
       : null,
@@ -2388,7 +2389,6 @@ function UnitCommentsBlock(props: {
   onRevisionChanged?: () => void
 }): unknown {
   const [comments, setComments] = useState<ProjectCommentView[]>([])
-  const [loadedKey, setLoadedKey] = useState('')
   const [expanded, setExpanded] = useState<boolean | null>(null)
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState('')
@@ -2398,23 +2398,28 @@ function UnitCommentsBlock(props: {
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
 
   const curKey = props.dir + ':' + props.nodeId
+  const prevKeyRef = useRef(curKey)
 
   const reload = async (): Promise<void> => {
     if (props.dir === '' || props.nodeId === '') return
     try {
       const res = await fetchProjectComments(props.dir, props.nodeId)
       setComments(res.comments)
-      setLoadedKey(curKey)
     } catch {
       // 静默容错，不阻断正文阅读
     }
   }
 
   useEffect(() => {
-    setExpanded(null)
-    setAdding(false)
-    setDraft('')
-    setConfirmDelId('')
+    const nodeChanged = prevKeyRef.current !== curKey
+    prevKeyRef.current = curKey
+    if (nodeChanged) {
+      setComments([])
+      setExpanded(null)
+      setAdding(false)
+      setDraft('')
+      setConfirmDelId('')
+    }
     let alive = true
     if (props.dir === '' || props.nodeId === '') {
       setComments([])
@@ -2424,7 +2429,6 @@ function UnitCommentsBlock(props: {
       .then((res) => {
         if (!alive) return
         setComments(res.comments)
-        setLoadedKey(curKey)
       })
       .catch(() => {
         if (alive) setComments([])
@@ -2434,11 +2438,11 @@ function UnitCommentsBlock(props: {
 
   const openCount = comments.filter((c) => c.status !== 'closed').length
   const totalCount = comments.length
-  const isExpanded = expanded != null ? expanded : openCount > 0
+  const hasList = totalCount > 0
+  const isExpanded = expanded ?? false
 
   const startAdd = (): void => {
     setAdding(true)
-    setExpanded(true)
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))
     }
@@ -2507,39 +2511,43 @@ function UnitCommentsBlock(props: {
     }
   }
 
-  // 无批注且未展开添加框时：只留一行轻量入口，不渲染空大卡片，避免视觉噪音
-  if (totalCount === 0 && !adding) {
-    if (loadedKey !== curKey) return null
-    return h('div', { className: 'sw-ucmt-emptybar' },
-      h('button', {
-        type: 'button',
-        className: 'sw-mini sw-ucmt-addbtn',
-        title: '为本节添加一条独立批注（写入意见修订中心，不混入补充信息）',
-        onClick: startAdd,
-      }, '+ 批注'),
-    )
-  }
+  if (props.dir === '' || props.nodeId === '') return null
 
-  return h('div', { className: 'sw-ucmt' + (openCount > 0 ? ' has-open' : '') },
+  const tone: 'warn' | 'muted' = openCount > 0 ? 'warn' : 'muted'
+  const summary = totalCount === 0
+    ? '暂无批注'
+    : openCount > 0
+      ? '未处理 ' + String(openCount) + ' / 共 ' + String(totalCount)
+      : '已全部处理（共 ' + String(totalCount) + ' 条）'
+
+  return h('div', { className: 'sw-ucmt sw-infobar is-' + tone + (openCount > 0 ? ' has-open' : '') },
     h('div', {
-      className: 'sw-ucmt-h',
-      onClick: () => setExpanded(!isExpanded),
+      className: 'sw-infobar-h sw-ucmt-h' + (hasList ? ' clickable' : ''),
+      onClick: hasList ? () => setExpanded(!isExpanded) : undefined,
     },
-      h('span', { className: 'sw-ucmt-sum' }, '批注'),
-      h('span', { className: 'sw-ucmt-badge' + (openCount > 0 ? ' open' : ' done') },
-        '未处理 ' + String(openCount) + ' / 共 ' + String(totalCount)),
+      h('span', { className: 'sw-infobar-kind' }, '节点批注'),
+      h('span', {
+        className: 'sw-infobar-sum sw-ucmt-sum' + (totalCount === 0 ? ' is-empty' : ''),
+        title: summary,
+      }, summary),
       h('span', { className: 'sw-grow' }),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini sw-ucmt-addbtn',
-        title: '新增一条本节批注',
-        onClick: (e: { stopPropagation(): void }) => {
-          e.stopPropagation()
-          if (adding) setAdding(false)
-          else startAdd()
-        },
-      }, adding ? '收起输入' : '+ 批注'),
-      h('span', { className: 'sw-ucmt-tog' }, isExpanded ? '收起 ▴' : '展开 ▾'),
+      h('span', {
+        className: 'sw-infobar-acts',
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        h('button', {
+          type: 'button',
+          className: 'sw-mini sw-infobar-btn sw-ucmt-addbtn',
+          title: adding ? '收起批注输入框' : '为本节添加一条独立批注（写入意见修订中心，不混入补充信息）',
+          onClick: () => {
+            if (adding) setAdding(false)
+            else startAdd()
+          },
+        }, adding ? '收起输入' : '添加批注'),
+      ),
+      hasList
+        ? h('span', { className: 'sw-infobar-tog sw-ucmt-tog' }, isExpanded ? '收起 ▴' : '展开 ▾')
+        : null,
     ),
     adding
       ? h('div', { className: 'sw-ucmt-form', onClick: (e: { stopPropagation(): void }) => e.stopPropagation() },

@@ -11,7 +11,7 @@
  * 这里必须在写入前全部拦掉，不能让板子带着 lint 错误离开这个模块。
  */
 import type { Board, Unit, UnitAction, UnitForm, UnitRole } from './schema.js'
-import { parseReasoningEffort, parseUnitForm, REASONING_EFFORTS, UNIT_ACTIONS, UNIT_ROLES, type ReasoningEffort } from './schema.js'
+import { EXTENDED_REASONING_EFFORTS, parseModelField, parseReasoningEffort, parseUnitForm, UNIT_ACTIONS, UNIT_ROLES, type ReasoningEffort } from './schema.js'
 import { resolveNodeType } from './nodetype.js'
 
 export interface EditSkip { id: string; reason: string }
@@ -36,7 +36,12 @@ export interface UnitPatch {
    */
   form?: UnitForm | null
   /**
-   * 节点级思考深度（v0.49.0）：`null` = 清除设置、跟随宿主默认；给了就必须是四档之一。
+   * 节点级模型供应商与模型标识（Prompt 159）：`null` / 空串 = 清除设置、跟随插件默认模型。
+   */
+  llmProvider?: string | null
+  model?: string | null
+  /**
+   * 节点级思考深度（v0.49.0）：`null` = 清除设置、跟随宿主默认；给了就必须在标准档位内。
    * 走编辑口（而不是像 chatCtx 那样单开端点）是因为它在「节点配置」弹层里，跟名称/依赖同一颗保存。
    */
   reasoningEffort?: ReasoningEffort | null
@@ -72,6 +77,8 @@ export interface NewUnit {
   role?: UnitRole
   action?: UnitAction
   skills?: string[]
+  llmProvider?: string | null
+  model?: string | null
 }
 
 const MODES = ['question', 'fixed', 'generated'] as const
@@ -213,13 +220,39 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     }
     nextCmd = trimmed
   }
-  // 思考深度（v0.49.0）：null=清除（跟随宿主默认）；其余必须在四档内，坏值整条 patch 不写
+  // 节点级模型与供应商（Prompt 159）：null/空串 = 清除（跟随默认）；清除 model 时未显式给新 provider 则同步清除 llmProvider
+  const modelTouched = patch.model !== undefined || patch.llmProvider !== undefined
+  let nextModel: string | null = node.model ?? null
+  let nextProvider: string | null = node.llmProvider ?? null
+  if (patch.model !== undefined) {
+    if (patch.model === null || (typeof patch.model === 'string' && patch.model.trim() === '')) {
+      nextModel = null
+      if (patch.llmProvider === undefined) nextProvider = null
+    } else {
+      const parsed = parseModelField(patch.model)
+      if (parsed == null) return fail(id, '非法模型标识：' + String(patch.model))
+      nextModel = parsed
+    }
+  }
+  if (patch.llmProvider !== undefined) {
+    if (patch.llmProvider === null || (typeof patch.llmProvider === 'string' && patch.llmProvider.trim() === '')) {
+      nextProvider = null
+    } else {
+      const parsed = parseModelField(patch.llmProvider)
+      if (parsed == null) return fail(id, '非法模型供应商：' + String(patch.llmProvider))
+      nextProvider = parsed
+    }
+  }
+  if (nextProvider != null && nextModel == null) {
+    return fail(id, '指定模型供应商时必须同时指定模型')
+  }
+  // 思考深度（v0.49.0 / Prompt 159）：null=清除（跟随宿主默认）；其余必须在标准档位内，坏值整条 patch 不写
   let nextEffort: ReasoningEffort | null = node.reasoningEffort ?? null
   if (patch.reasoningEffort !== undefined) {
     if (patch.reasoningEffort === null) nextEffort = null
     else {
       const parsed = parseReasoningEffort(patch.reasoningEffort)
-      if (parsed == null) return fail(id, '非法思考深度：' + String(patch.reasoningEffort) + '（只能是 ' + REASONING_EFFORTS.join(' / ') + '，或 null = 跟随默认）')
+      if (parsed == null) return fail(id, '非法思考深度：' + String(patch.reasoningEffort) + '（只能是 ' + EXTENDED_REASONING_EFFORTS.join(' / ') + '，或 null = 跟随默认）')
       nextEffort = parsed
     }
   }
@@ -298,6 +331,12 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     if (patch.skills.length === 0) delete next.skills
     else next.skills = patch.skills.map((x) => String(x).trim())
   }
+  if (modelTouched) {
+    if (nextModel == null) delete next.model
+    else next.model = nextModel
+    if (nextProvider == null) delete next.llmProvider
+    else next.llmProvider = nextProvider
+  }
   if (patch.reasoningEffort !== undefined) {
     if (nextEffort == null) delete next.reasoningEffort
     else next.reasoningEffort = nextEffort
@@ -328,6 +367,8 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
   if (patch.form === null) delete node.form
   // 同理：`reasoningEffort:null` = 清除设置（回到跟随宿主默认），必须真把键删掉
   if (patch.reasoningEffort === null) delete node.reasoningEffort
+  if (modelTouched && nextModel == null) delete node.model
+  if (modelTouched && nextProvider == null) delete node.llmProvider
   // 技能清空 = 删键（Object.assign 不会删键）
   if (patch.skills !== undefined && patch.skills.length === 0) delete node.skills
   // 动作说明清空 = 删键（回到 defaultActionSentence 默认）
@@ -435,6 +476,21 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
     const bad = unit.skills.filter((x) => typeof x !== 'string' || x.trim() === '' || /[\\/]/.test(String(x)) || String(x).includes('..'))
     if (bad.length > 0) return fail(id, 'skills 含非法技能名：' + bad.map(String).join('、'))
     node.skills = unit.skills.map((x) => String(x).trim())
+  }
+  if (unit.model !== undefined || unit.llmProvider !== undefined) {
+    let addModel: string | null = null
+    let addProvider: string | null = null
+    if (unit.model !== undefined && unit.model !== null && !(typeof unit.model === 'string' && unit.model.trim() === '')) {
+      addModel = parseModelField(unit.model)
+      if (addModel == null) return fail(id, '非法模型标识：' + String(unit.model))
+    }
+    if (unit.llmProvider !== undefined && unit.llmProvider !== null && !(typeof unit.llmProvider === 'string' && unit.llmProvider.trim() === '')) {
+      addProvider = parseModelField(unit.llmProvider)
+      if (addProvider == null) return fail(id, '非法模型供应商：' + String(unit.llmProvider))
+    }
+    if (addProvider != null && addModel == null) return fail(id, '指定模型供应商时必须同时指定模型')
+    if (addModel != null) node.model = addModel
+    if (addProvider != null) node.llmProvider = addProvider
   }
   // v0.42.1：按库添加可直接带一份表单声明（与 preset 同口径：严格解析，坏就拒绝）
   if (unit.form != null) {

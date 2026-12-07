@@ -983,9 +983,18 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-editbody{flex:1;min-height:0;padding:10px 14px;overflow:hidden;box-sizing:border-box}
 .sw-ap-editft{display:flex;align-items:center;gap:8px;padding:10px 14px;border-top:1px solid var(--sw-line);background:#f8fafc;flex:none}
 /* 2026-12-02：节点管理（NodeLibManager）分组折叠 / 技能徽标 / 吸顶头 / 空提示词胶囊 / 条目化自查清单 */
-.sw-nlm-grp-h{width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:7px;padding:8px 12px;border:none;border-bottom:1px solid #e5e7eb;background:#f1f5f9;color:#334155;font:inherit;font-size:12.5px;font-weight:650;cursor:pointer;text-align:left;position:sticky;top:0;z-index:1;transition:background-color .1s}
-.sw-nlm-grp-h:hover{background:#e8eefc;color:#1e40af}
-.sw-nlm-grp-cnt{font-size:11px;font-weight:600;color:#475569;background:#e2e8f0;border-radius:999px;padding:1px 7px;line-height:1.4;flex:none;font-variant-numeric:tabular-nums}
+.sw-nlm-grp+.sw-nlm-grp{margin-top:2px}
+.sw-nlm-grp-h{width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:6px;padding:6px 8px;border:none;border-radius:7px;background:transparent;color:#334155;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;text-align:left;transition:background-color .12s,color .12s}
+.sw-nlm-grp-h:hover{background:#f1f5f9;color:#0f172a}
+.sw-nlm-grp-h.is-open{background:#f8fafc}
+.sw-nlm-grp-h.is-open:hover{background:#f1f5f9}
+.sw-nlm-grp-h.is-active{color:#1d4ed8}
+.sw-nlm-grp-caret{width:12px;text-align:center;font-size:11px;color:#94a3b8;flex:none;line-height:1}
+.sw-nlm-grp-h.is-active .sw-nlm-grp-caret{color:#3b82f6}
+.sw-nlm-grp-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-nlm-grp-cnt{font-size:11px;font-weight:600;color:#64748b;background:#eef2f6;border-radius:999px;padding:1px 7px;line-height:1.4;flex:none;font-variant-numeric:tabular-nums}
+.sw-nlm-grp-h.is-active .sw-nlm-grp-cnt{background:#dbeafe;color:#1d4ed8}
+.sw-nlm-grp-kids{margin:2px 0 4px 11px;padding-left:8px;border-left:1px solid #e2e8f0;display:flex;flex-direction:column;gap:1px}
 .sw-nlm-row-tags{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;margin-left:4px}
 .sw-nlm-skilltag{font-size:10.5px;color:#1d4ed8;background:#eff6ff;border:1px solid #bfdbfe;border-radius:4px;padding:0 5px;line-height:1.5;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-nlm-scripttag{font-size:10.5px;color:#7c3aed;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:4px;padding:0 5px;line-height:1.5}
@@ -1008,7 +1017,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-nlm-catpills{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding-top:4px}
 .sw-nlm-catpill{border:1px dashed #cbd5e1;background:#f8fafc;color:#475569;border-radius:999px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer}
 .sw-nlm-catpill:hover{border-color:#60a5fa;background:#eff6ff;color:#1d4ed8}
-.sw-nlm-dispatch{margin-bottom:10px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font:12.5px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;color:var(--sw-ink)}
+.sw-nlm-dispatch{margin:0;padding:10px 12px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font:12.5px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto;color:var(--sw-ink)}
 .sw-nlm-acclist{display:flex;flex-direction:column;gap:6px}
 .sw-nlm-accrow{display:flex;align-items:center;gap:6px}
 .sw-nlm-accrow .sw-input{flex:1;min-width:0}

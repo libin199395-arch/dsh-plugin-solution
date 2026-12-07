@@ -25,8 +25,8 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 
 import { renameSyncRetry, writeFileSyncRetry } from './fsretry.js'
 import {
+  NODE_EXTENDED_REASONING_EFFORTS,
   NODE_INDEX_SCHEMA,
-  NODE_REASONING_EFFORTS,
   checkNodeIndex,
   keyToRelPath,
   loadNodeLibrary,
@@ -45,7 +45,7 @@ import {
   extractTemplateVars,
   loadSnippetIndex,
 } from './snippet.js'
-import { checkReservedFormKeys, parseUnitForm, type UnitForm } from './schema.js'
+import { checkReservedFormKeys, parseModelField, parseUnitForm, type UnitForm } from './schema.js'
 
 /** 提示词上限（字符）：超了拒绝，避免一次 HTTP 把几十 MB 写进库 */
 export const NODE_PROMPT_MAX_CHARS = 200_000
@@ -108,6 +108,10 @@ export interface ScenarioNodeRow {
   cmd: string
   /** 附加图件数量 */
   figuresCount: number
+  /** 节点级默认模型供应商（null = 跟随默认） */
+  llmProvider: string | null
+  /** 节点级默认模型标识（null = 跟随默认） */
+  model: string | null
   /** 节点级默认思考深度（null = 跟随默认） */
   reasoningEffort: NodeReasoningEffort | null
   /** 节点派工开头提示词（空串 = 使用默认） */
@@ -131,6 +135,8 @@ export interface ScenarioNodeDetail {
   form: unknown
   acceptance: string[]
   skills: string[]
+  llmProvider: string | null
+  model: string | null
   reasoningEffort: NodeReasoningEffort | null
   action: string
   version: string
@@ -164,7 +170,11 @@ export interface ScenarioNodeEditInput {
   templateText?: unknown
   /** 未提供 = 不改；表单定义（仅表单节点可改，含保留键保护） */
   form?: unknown
-  /** 未提供 = 不改；'' / null = 清除显式设置（跟随默认），否则 'off' | 'low' | 'high' | 'max' */
+  /** 未提供 = 不改；'' / null = 清除显式设置（跟随默认） */
+  llmProvider?: unknown
+  /** 未提供 = 不改；'' / null = 清除显式设置（跟随默认，未给新供应商时一并清除 llmProvider） */
+  model?: unknown
+  /** 未提供 = 不改；'' / null = 清除显式设置（跟随默认），否则标准推理档位 */
   reasoningEffort?: unknown
   /** 未提供 = 不改；空串 / null = 清除显式设置（使用默认开头句） */
   action?: unknown
@@ -360,6 +370,8 @@ export async function readScenarioNodeList(
       skills: Array.isArray(d.skills) ? [...d.skills] : [],
       cmd: typeof d.cmd === 'string' ? d.cmd : '',
       figuresCount: Array.isArray(d.figures) ? d.figures.length : 0,
+      llmProvider: d.llmProvider ?? null,
+      model: d.model ?? null,
       reasoningEffort: d.reasoningEffort ?? null,
       action: typeof d.action === 'string' ? d.action : '',
     }))
@@ -444,6 +456,8 @@ export async function readScenarioNodeDetail(
       form: def.form ?? null,
       acceptance: Array.isArray(def.acceptance) ? [...def.acceptance] : [],
       skills: Array.isArray(def.skills) ? [...def.skills] : [],
+      llmProvider: def.llmProvider ?? null,
+      model: def.model ?? null,
       reasoningEffort: def.reasoningEffort ?? null,
       action: typeof def.action === 'string' ? def.action : '',
       version: def.version,
@@ -706,17 +720,37 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const skillsReq = parseSkills(input.skills)
   const modeReq = parseMode(input.mode)
   const templateReq = parseTemplateText(input.templateText)
+  let llmProviderReq: string | null | undefined
+  if (input.llmProvider !== undefined) {
+    if (input.llmProvider === null || (typeof input.llmProvider === 'string' && input.llmProvider.trim() === '')) {
+      llmProviderReq = null
+    } else {
+      const parsed = parseModelField(input.llmProvider)
+      if (parsed == null) throw new LibraryEditError(400, '非法模型供应商：' + String(input.llmProvider))
+      llmProviderReq = parsed
+    }
+  }
+  let modelReq: string | null | undefined
+  if (input.model !== undefined) {
+    if (input.model === null || (typeof input.model === 'string' && input.model.trim() === '')) {
+      modelReq = null
+    } else {
+      const parsed = parseModelField(input.model)
+      if (parsed == null) throw new LibraryEditError(400, '非法模型标识：' + String(input.model))
+      modelReq = parsed
+    }
+  }
   let reasoningEffortReq: NodeReasoningEffort | null | undefined
   if (input.reasoningEffort !== undefined) {
     if (input.reasoningEffort === null || (typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim() === '')) {
       reasoningEffortReq = null
     } else if (
       typeof input.reasoningEffort === 'string'
-      && (NODE_REASONING_EFFORTS as readonly string[]).includes(input.reasoningEffort)
+      && (NODE_EXTENDED_REASONING_EFFORTS as readonly string[]).includes(input.reasoningEffort)
     ) {
       reasoningEffortReq = input.reasoningEffort as NodeReasoningEffort
     } else {
-      throw new LibraryEditError(400, '非法思考深度：' + String(input.reasoningEffort) + '（只允许 off / low / high / max 或空串）')
+      throw new LibraryEditError(400, '非法思考深度：' + String(input.reasoningEffort) + '（只允许 ' + NODE_EXTENDED_REASONING_EFFORTS.join(' / ') + ' 或空串）')
     }
   }
   let actionReq: string | undefined
@@ -749,10 +783,12 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     && modeReq === undefined
     && templateReq === undefined
     && formReq === undefined
+    && llmProviderReq === undefined
+    && modelReq === undefined
     && reasoningEffortReq === undefined
     && actionReq === undefined
   ) {
-    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / figures / skills / mode / templateText / form / reasoningEffort / action 至少给一个）')
+    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / figures / skills / mode / templateText / form / llmProvider / model / reasoningEffort / action 至少给一个）')
   }
 
   const nodesDir = input.nodesDir
@@ -778,6 +814,9 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   }
   if (def.form != null && reasoningEffortReq !== undefined && reasoningEffortReq !== null) {
     throw new LibraryEditError(400, '表单节点不支持设置思考深度')
+  }
+  if (def.form != null && ((modelReq !== undefined && modelReq !== null) || (llmProviderReq !== undefined && llmProviderReq !== null))) {
+    throw new LibraryEditError(400, '表单节点不支持设置自定义模型')
   }
   if (formReq !== undefined) {
     const reservedIssues = checkReservedFormKeys(def.id, def.form, formReq)
@@ -881,6 +920,22 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   }
   if (skillsReq !== undefined && (nextSkills.length !== prevSkills.length || nextSkills.some((x, i) => x !== prevSkills[i]))) {
     changed.push('skills')
+  }
+  const prevProvider: string | null = def.llmProvider ?? null
+  const prevModel: string | null = def.model ?? null
+  const nextModel: string | null = modelReq !== undefined ? modelReq : prevModel
+  let nextProvider: string | null = llmProviderReq !== undefined ? llmProviderReq : prevProvider
+  if (modelReq === null && llmProviderReq === undefined) {
+    nextProvider = null
+  }
+  if (nextProvider !== null && nextModel === null) {
+    throw new LibraryEditError(400, '指定模型供应商时必须同时指定模型')
+  }
+  if ((llmProviderReq !== undefined || modelReq === null) && nextProvider !== prevProvider) {
+    changed.push('llmProvider')
+  }
+  if (modelReq !== undefined && nextModel !== prevModel) {
+    changed.push('model')
   }
   const prevEffort: NodeReasoningEffort | null = def.reasoningEffort ?? null
   const nextEffort: NodeReasoningEffort | null = reasoningEffortReq !== undefined ? reasoningEffortReq : prevEffort
@@ -1032,6 +1087,10 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   else rawDef.figures = nextFigures
   if (nextSkills.length === 0) delete rawDef.skills
   else rawDef.skills = nextSkills
+  if (nextProvider !== null) rawDef.llmProvider = nextProvider
+  else delete rawDef.llmProvider
+  if (nextModel !== null) rawDef.model = nextModel
+  else delete rawDef.model
   if (nextEffort !== null) rawDef.reasoningEffort = nextEffort
   else delete rawDef.reasoningEffort
   if (nextAction.trim() !== '') rawDef.action = nextAction
@@ -1831,6 +1890,8 @@ export async function duplicateScenarioNode(input: ScenarioNodeDuplicateInput): 
     acceptance: [...src.acceptance],
     ...(src.figures.length > 0 ? { figures: [...src.figures] } : {}),
     ...(src.skills.length > 0 ? { skills: [...src.skills] } : {}),
+    ...(src.llmProvider != null ? { llmProvider: src.llmProvider } : {}),
+    ...(src.model != null ? { model: src.model } : {}),
     ...(src.reasoningEffort != null ? { reasoningEffort: src.reasoningEffort } : {}),
     ...(src.action.trim() !== '' ? { action: src.action } : {}),
     ...(formCopy != null ? { form: formCopy } : {}),
@@ -2174,6 +2235,13 @@ export interface ScenarioNodeBatchAcceptanceOp {
   remove?: string[]
 }
 
+export interface ScenarioNodeBatchModelOp {
+  /** 可选：模型供应商；清空 model 时一并清除 llmProvider */
+  provider?: string
+  /** '' 表示清除显式设置、恢复跟随默认模型 */
+  model: string
+}
+
 export interface ScenarioNodeBatchEffortOp {
   /** '' 表示清除显式设置、恢复跟随默认 */
   value: '' | NodeReasoningEffort
@@ -2190,6 +2258,7 @@ export interface ScenarioNodeBatchInput {
   skillsOp?: ScenarioNodeBatchSkillsOp
   promptOp?: ScenarioNodeBatchPromptOp
   acceptanceOp?: ScenarioNodeBatchAcceptanceOp
+  modelOp?: ScenarioNodeBatchModelOp
   effortOp?: ScenarioNodeBatchEffortOp
   tagsOp?: ScenarioNodeBatchTagsOp
 }
@@ -2203,6 +2272,8 @@ export interface ScenarioNodeBatchUpdatedItem {
   summary: string[]
   beforePrompt?: string
   afterPrompt?: string
+  beforeModel?: string
+  afterModel?: string
   beforeEffort?: string
   afterEffort?: string
   beforeTags?: string[]
@@ -2283,15 +2354,35 @@ export async function batchEditScenarioNodes(
   const accRemove = input.acceptanceOp?.remove !== undefined ? (parseAcceptance(input.acceptanceOp.remove) ?? []) : []
   const hasAcceptanceOp = accAdd.length > 0 || accRemove.length > 0
 
+  let modelTarget: { provider: string; model: string } | undefined
+  if (input.modelOp != null) {
+    const rawM = (input.modelOp as { model?: unknown }).model
+    const rawP = (input.modelOp as { provider?: unknown }).provider
+    if (rawM === '' || rawM === null) {
+      modelTarget = { provider: '', model: '' }
+    } else {
+      const pm = parseModelField(rawM)
+      if (pm == null) throw new LibraryEditError(400, '非法模型标识：' + String(rawM ?? ''))
+      let pp = ''
+      if (rawP !== undefined && rawP !== null && !(typeof rawP === 'string' && rawP.trim() === '')) {
+        const parsedP = parseModelField(rawP)
+        if (parsedP == null) throw new LibraryEditError(400, '非法模型供应商：' + String(rawP))
+        pp = parsedP
+      }
+      modelTarget = { provider: pp, model: pm }
+    }
+  }
+  const hasModelOp = modelTarget !== undefined
+
   let effortTarget: '' | NodeReasoningEffort | undefined
   if (input.effortOp != null) {
     const rawV = (input.effortOp as { value?: unknown }).value
     if (rawV === '' || rawV === null) {
       effortTarget = ''
-    } else if (typeof rawV === 'string' && (NODE_REASONING_EFFORTS as readonly string[]).includes(rawV)) {
+    } else if (typeof rawV === 'string' && (NODE_EXTENDED_REASONING_EFFORTS as readonly string[]).includes(rawV)) {
       effortTarget = rawV as NodeReasoningEffort
     } else {
-      throw new LibraryEditError(400, '非法思考深度：' + String(rawV ?? '') + '（只允许空串或 off / low / high / max）')
+      throw new LibraryEditError(400, '非法思考深度：' + String(rawV ?? '') + '（只允许空串或 ' + NODE_EXTENDED_REASONING_EFFORTS.join(' / ') + '）')
     }
   }
   const hasEffortOp = effortTarget !== undefined
@@ -2300,8 +2391,8 @@ export async function batchEditScenarioNodes(
   const tagsRemove = input.tagsOp?.remove !== undefined ? (parseTagsInput(input.tagsOp.remove, 'tagsOp.remove') ?? []) : []
   const hasTagsOp = tagsAdd.length > 0 || tagsRemove.length > 0
 
-  if (!hasSkillsOp && !hasPromptOp && !hasAcceptanceOp && !hasEffortOp && !hasTagsOp) {
-    throw new LibraryEditError(400, '请至少配置一项批量修改操作（技能、提示词、自查清单、思考深度或标签）')
+  if (!hasSkillsOp && !hasPromptOp && !hasAcceptanceOp && !hasModelOp && !hasEffortOp && !hasTagsOp) {
+    throw new LibraryEditError(400, '请至少配置一项批量修改操作（技能、提示词、AI审查、模型/推理等级或标签）')
   }
 
   const lib = await loadNodeLibrary(nodesDir)
@@ -2322,6 +2413,8 @@ export async function batchEditScenarioNodes(
     jsonSha1: string
     beforePrompt?: string
     afterPrompt?: string
+    beforeModel?: string
+    afterModel?: string
     beforeEffort?: string
     afterEffort?: string
     beforeTags?: string[]
@@ -2342,14 +2435,14 @@ export async function batchEditScenarioNodes(
     const isGenerated = !isForm && !isFixed
 
     if (!isGenerated && !hasAcceptanceOp && !hasTagsOp) {
-      const onlyEffort = hasEffortOp && !hasSkillsOp && !hasPromptOp
+      const onlyModelOrEffort = (hasModelOp || hasEffortOp) && !hasSkillsOp && !hasPromptOp
       skipped.push({
         key,
         id: def.id,
         title: def.title,
         reason: isForm
-          ? (onlyEffort ? '表单类节点不支持设置思考深度' : '表单类节点不适用技能/提示词/思考深度批量修改')
-          : (onlyEffort ? '固定模板节点不支持设置思考深度' : '固定模板节点不适用技能/提示词/思考深度批量修改'),
+          ? (onlyModelOrEffort ? '表单类节点不支持设置模型/思考深度' : '表单类节点不适用技能/提示词/模型/思考深度批量修改')
+          : (onlyModelOrEffort ? '固定模板节点不支持设置模型/思考深度' : '固定模板节点不适用技能/提示词/模型/思考深度批量修改'),
       })
       continue
     }
@@ -2447,7 +2540,7 @@ export async function batchEditScenarioNodes(
       }
     }
 
-    // 3) 自查清单调整（所有类型均适用）
+    // 3) AI审查调整（所有类型均适用）
     let nextAcceptance = Array.isArray(def.acceptance) ? [...def.acceptance] : []
     if (hasAcceptanceOp) {
       const added: string[] = []
@@ -2467,13 +2560,36 @@ export async function batchEditScenarioNodes(
         }
       }
       if (nextAcceptance.length > ACCEPTANCE_MAX_ITEMS) {
-        throw new LibraryEditError(400, '节点「' + def.title + '」自查清单超过 ' + String(ACCEPTANCE_MAX_ITEMS) + ' 条上限')
+        throw new LibraryEditError(400, '节点「' + def.title + '」AI审查超过 ' + String(ACCEPTANCE_MAX_ITEMS) + ' 条上限')
       }
-      if (added.length > 0) summary.push('自查清单 +' + String(added.length) + ' 条')
-      if (removed.length > 0) summary.push('自查清单 -' + String(removed.length) + ' 条')
+      if (added.length > 0) summary.push('AI审查 +' + String(added.length) + ' 条')
+      if (removed.length > 0) summary.push('AI审查 -' + String(removed.length) + ' 条')
     }
 
-    // 4) 思考深度设置（仅生成类非表单节点）
+    // 4a) 模型设置（仅生成类非表单节点）
+    const fmtModelLabel = (prov: string, mdl: string): string => {
+      if (mdl === '') return '默认'
+      return prov !== '' ? prov + '/' + mdl : mdl
+    }
+    let nextProvider: string | undefined = def.llmProvider
+    let nextModel: string | undefined = def.model
+    let beforeModel: string | undefined
+    let afterModel: string | undefined
+    if (hasModelOp && modelTarget !== undefined && isGenerated) {
+      const curProv = def.llmProvider ?? ''
+      const curMdl = def.model ?? ''
+      if (curProv !== modelTarget.provider || curMdl !== modelTarget.model) {
+        beforeModel = fmtModelLabel(curProv, curMdl)
+        afterModel = fmtModelLabel(modelTarget.provider, modelTarget.model)
+        nextProvider = modelTarget.model === '' || modelTarget.provider === '' ? undefined : modelTarget.provider
+        nextModel = modelTarget.model === '' ? undefined : modelTarget.model
+        summary.push('模型：' + beforeModel + ' → ' + afterModel)
+      } else {
+        skipReasons.push('模型已是「' + fmtModelLabel(modelTarget.provider, modelTarget.model) + '」，无需修改')
+      }
+    }
+
+    // 4b) 思考深度设置（仅生成类非表单节点）
     let nextEffort: NodeReasoningEffort | undefined = def.reasoningEffort
     let beforeEffort: string | undefined
     let afterEffort: string | undefined
@@ -2546,11 +2662,15 @@ export async function batchEditScenarioNodes(
       acceptance: nextAcceptance,
       ...(nextTags.length > 0 ? { tags: nextTags } : { tags: undefined }),
       ...(nextSkills.length > 0 ? { skills: nextSkills } : { skills: undefined }),
+      ...(nextProvider !== undefined ? { llmProvider: nextProvider } : { llmProvider: undefined }),
+      ...(nextModel !== undefined ? { model: nextModel } : { model: undefined }),
       ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : { reasoningEffort: undefined }),
       ...(nextContent !== undefined ? { content: nextContent } : {}),
     }
     if (nextTags.length === 0) delete nextDef.tags
     if (nextSkills.length === 0) delete nextDef.skills
+    if (nextProvider === undefined) delete nextDef.llmProvider
+    if (nextModel === undefined) delete nextDef.model
     if (nextEffort === undefined) delete nextDef.reasoningEffort
     const jsonAbs = absOf(nodesDir, keyToRelPath(key))
     const jsonBeforeBuf = readBufOrNull(jsonAbs)
@@ -2571,6 +2691,8 @@ export async function batchEditScenarioNodes(
       jsonSha1,
       beforePrompt,
       afterPrompt,
+      beforeModel,
+      afterModel,
       beforeEffort,
       afterEffort,
       beforeTags,
@@ -2587,6 +2709,8 @@ export async function batchEditScenarioNodes(
     summary: p.summary,
     ...(p.beforePrompt !== undefined ? { beforePrompt: p.beforePrompt } : {}),
     ...(p.afterPrompt !== undefined ? { afterPrompt: p.afterPrompt } : {}),
+    ...(p.beforeModel !== undefined ? { beforeModel: p.beforeModel } : {}),
+    ...(p.afterModel !== undefined ? { afterModel: p.afterModel } : {}),
     ...(p.beforeEffort !== undefined ? { beforeEffort: p.beforeEffort } : {}),
     ...(p.afterEffort !== undefined ? { afterEffort: p.afterEffort } : {}),
     ...(p.beforeTags !== undefined ? { beforeTags: p.beforeTags } : {}),

@@ -1130,6 +1130,19 @@ function compareSemanticConfig(
     pushDiff('skills', '技能', lSkills.length > 0 ? lSkills.join('、') : '（无）', iSkills.length > 0 ? iSkills.join('、') : '（无）')
   }
 
+  // 6b. model / llmProvider
+  const formatModelText = (prov: string, mdl: string): string => {
+    if (mdl === '') return '（默认）'
+    return prov !== '' ? prov + '/' + mdl : mdl
+  }
+  const lProv = strOf(locObj, 'llmProvider')
+  const iProv = strOf(incObj, 'llmProvider')
+  const lModel = strOf(locObj, 'model')
+  const iModel = strOf(incObj, 'model')
+  if (lProv !== iProv || lModel !== iModel) {
+    pushDiff('model', '默认模型', formatModelText(lProv, lModel), formatModelText(iProv, iModel))
+  }
+
   // 7. reasoningEffort
   const lEff = strOf(locObj, 'reasoningEffort')
   const iEff = strOf(incObj, 'reasoningEffort')
@@ -1144,7 +1157,7 @@ function compareSemanticConfig(
   const lAcc = normStrList(locObj.acceptance)
   const iAcc = normStrList(incObj.acceptance)
   if (JSON.stringify(lAcc) !== JSON.stringify(iAcc)) {
-    pushDiff('acceptance', '自查清单', lAcc.length > 0 ? lAcc.join('\n') : '（无）', iAcc.length > 0 ? iAcc.join('\n') : '（无）')
+    pushDiff('acceptance', 'AI审查', lAcc.length > 0 ? lAcc.join('\n') : '（无）', iAcc.length > 0 ? iAcc.join('\n') : '（无）')
   }
 
   // 10. form

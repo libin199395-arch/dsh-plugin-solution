@@ -1183,6 +1183,9 @@ function Work(props: { dir: string; name: string; toast: (s: string) => void; on
       // F-28：补映射 chatCtx 与 figure，避免配置/新建产物目录/默认角色失真
       chatCtx: u.chatCtx !== false,
       figure: u.figure === true,
+      // Prompt 159：节点级默认模型与供应商（老服务端不返回 → null，节点配置里显示"跟随默认"）
+      llmProvider: u.llmProvider ?? null,
+      model: u.model ?? null,
       // v0.49.0：节点级思考深度（老服务端不返回 → null，节点配置里显示"跟随默认"）
       reasoningEffort: u.reasoningEffort ?? null,
       action: u.action ?? 'build',

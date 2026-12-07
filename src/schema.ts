@@ -75,14 +75,29 @@ export type ReviewReason = (typeof REVIEW_REASONS)[number]
  * 这里**不写死 high**：换模型、宿主默认档调整时，没配过的节点要能自动跟着变。
  */
 export const REASONING_EFFORTS = ['off', 'low', 'high', 'max'] as const
-export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
+/** 扩展推理等级全集（兼容多模型常见推理档位；保留 REASONING_EFFORTS 四档导出不变以兼容既有单测） */
+export const EXTENDED_REASONING_EFFORTS = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type ReasoningEffort = (typeof EXTENDED_REASONING_EFFORTS)[number]
 
 /**
  * 解析节点级思考深度：非法值 / 缺省一律 `null`（= 跟随宿主默认）。
  * 脏值绝不能塞进 `agentOptions`（宿主会当整条路由非法拒绝），所以出口统一走这里。
  */
 export function parseReasoningEffort(x: unknown): ReasoningEffort | null {
-  return typeof x === 'string' && (REASONING_EFFORTS as readonly string[]).includes(x) ? (x as ReasoningEffort) : null
+  return typeof x === 'string' && (EXTENDED_REASONING_EFFORTS as readonly string[]).includes(x)
+    ? (x as ReasoningEffort)
+    : null
+}
+
+/**
+ * 解析节点级模型标识 / 模型供应商字段：trim 后非空、长度 <= 128、不含换行或控制字符，非法返回 `null`。
+ */
+export function parseModelField(x: unknown): string | null {
+  if (typeof x !== 'string') return null
+  const s = x.trim()
+  if (s === '' || s.length > 128) return null
+  if (/[\x00-\x1f\x7f]/.test(s)) return null
+  return s
 }
 
 export interface Lease {
@@ -308,6 +323,11 @@ export interface Unit {
    * 缺省 = 带（老板拍板默认开）；显式 false 才不带。
    */
   chatCtx?: boolean
+  /**
+   * 节点级模型供应商与模型标识（Prompt 159）：缺省 = 跟随插件全局默认模型。
+   */
+  llmProvider?: string
+  model?: string
   /**
    * 节点级思考深度（v0.49.0）：只影响**这一节**派工时子代理的 `reasoningEffort`。
    * 缺省 = 跟随宿主默认（不传这个键）；改档只对之后**新开**的那次派工生效
@@ -602,12 +622,40 @@ export function migrate(input: unknown): MigrateResult {
       delete out.confirmedVersion
       changed = true
     }
-    // 节点级思考深度（v0.49.0）：缺省不补（= 跟随宿主默认）；有就必须是四档之一。
+    // 节点级模型与供应商（Prompt 159）：缺省不加键；非法值清理并告警；仅剩 llmProvider 无 model 时清理残留
+    if (out.model !== undefined) {
+      const parsed = parseModelField(out.model)
+      if (parsed == null) {
+        warnings.push(n.id + ' 的模型设置「' + String(out.model) + '」非法，已清空（按跟随默认模型处理）')
+        delete out.model
+        changed = true
+      } else if (parsed !== out.model) {
+        out.model = parsed
+        changed = true
+      }
+    }
+    if (out.llmProvider !== undefined) {
+      const parsed = parseModelField(out.llmProvider)
+      if (parsed == null) {
+        warnings.push(n.id + ' 的模型供应商「' + String(out.llmProvider) + '」非法，已清空')
+        delete out.llmProvider
+        changed = true
+      } else if (parsed !== out.llmProvider) {
+        out.llmProvider = parsed
+        changed = true
+      }
+    }
+    if (out.llmProvider !== undefined && out.model === undefined) {
+      warnings.push(n.id + ' 指定了模型供应商「' + out.llmProvider + '」但缺少模型设置，已清空残留供应商')
+      delete out.llmProvider
+      changed = true
+    }
+    // 节点级思考深度（v0.49.0）：缺省不补（= 跟随宿主默认）；有就必须在标准档位内。
     // 坏值清掉并提示 —— 带进 agentOptions 会被宿主整条拒绝，比"没设"更糟。
     if (out.reasoningEffort !== undefined) {
       const parsed = parseReasoningEffort(out.reasoningEffort)
       if (parsed == null) {
-        warnings.push(n.id + ' 的思考深度「' + String(out.reasoningEffort) + '」不在 ' + REASONING_EFFORTS.join(' / ') + ' 内，已清空（按跟随宿主默认处理）')
+        warnings.push(n.id + ' 的思考深度「' + String(out.reasoningEffort) + '」不在 ' + EXTENDED_REASONING_EFFORTS.join(' / ') + ' 内，已清空（按跟随宿主默认处理）')
         delete out.reasoningEffort
         changed = true
       } else if (parsed !== out.reasoningEffort) {

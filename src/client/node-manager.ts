@@ -2,6 +2,7 @@
  * 节点库管理与批量修改弹窗（从 src/client/index.ts 迁出，纯搬运）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import type {
   LibrarySyncProjectView, LibrarySyncResponse, LibrarySyncResultView, LibrarySyncTargetsResponse,
@@ -11,16 +12,26 @@ import type {
 import { PROMPT_SECTION_TITLES } from '../template.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import {
-  AcceptanceEditor, EffortSegment, FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, PROMPT_CATS, Sheet,
-  TemplateEditor, UiIcon, acceptanceItems, buildDefaultGeneratedNodePrompt, formatAcceptance, parsePromptSections, promptRows, safeFileBase, sameList,
-  serializePromptParts, splitProductPath, useInstalledSkills, useMobileNarrow,
-  type EffortValue, type InstalledSkill, type LibRow, type ProductRow, type PromptParts,
+  AcceptanceEditor, FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, ModelEffortPicker, PROMPT_CATS,
+  ProductsEditor, PromptSectionsEditor, Sheet, SkillsEditor, TemplateEditor, UiIcon,
+  acceptanceItems, buildDefaultGeneratedNodePrompt, buildNodeDispatchPromptPreview, formatAcceptance, parsePromptSections,
+  resolveModelDisplayName, sameList,
+  serializePromptParts, splitProductPath, useAvailableModels, useInstalledSkills, useMobileNarrow,
+  type AvailableModelsResponse, type LibRow, type PromptParts,
 } from './ui-shared.js'
 
 export type NodeLibKind = 'all' | 'text' | 'script' | 'form' | 'skill'
 const NODE_LIB_KIND_LABEL: Array<[NodeLibKind, string]> = [
   ['all', '全部'], ['text', '生成类'], ['script', '固定模板'], ['form', '表单类'], ['skill', '脚本/技能'],
 ]
+const FILTER_KIND_OPTIONS: ReadonlyArray<[NodeLibKind, string]> = [
+  ['all', '全部'], ['text', '正文'], ['script', '固定模板'], ['form', '表单'],
+]
+function filterKindLabelOf(k: NodeLibKind): string {
+  return FILTER_KIND_OPTIONS.find(([key]) => key === k)?.[1]
+    ?? NODE_LIB_KIND_LABEL.find(([key]) => key === k)?.[1]
+    ?? '全部'
+}
 
 export function groupOfNodeKey(key: string): string {
   const i = key.indexOf('/')
@@ -92,16 +103,17 @@ export function countHiddenSearchMatches(
 }
 
 const LIB_SYNC_FIELDS_UI: ReadonlyArray<{
-  key: 'prompt' | 'figures' | 'skills' | 'acceptance' | 'title' | 'mode' | 'form' | 'reasoningEffort' | 'action'
+  key: 'prompt' | 'figures' | 'skills' | 'acceptance' | 'title' | 'mode' | 'form' | 'model' | 'reasoningEffort' | 'action'
   label: string
   hint: string
 }> = [
   { key: 'prompt', label: '提示词（清覆盖）', hint: '删掉项目里该节点的提示词覆盖文件，恢复读取节点库最新版' },
   { key: 'figures', label: '图产物', hint: '同步节点库里配置的图/附加产物（figures）' },
   { key: 'skills', label: '默认技能', hint: '同步节点库里配置的默认技能（skills）' },
+  { key: 'model', label: '默认模型', hint: '同步节点库里配置的默认模型与供应商（model / llmProvider）' },
   { key: 'reasoningEffort', label: '思考深度', hint: '同步节点库里配置的默认思考深度（reasoningEffort）' },
   { key: 'action', label: '派工开头提示词', hint: '同步节点库里配置的节点派工开头提示词（action）' },
-  { key: 'acceptance', label: '自查清单', hint: '同步节点库里配置的自查清单（acceptance）' },
+  { key: 'acceptance', label: 'AI审查', hint: '同步节点库里配置的 AI 审查要点（acceptance）' },
   { key: 'title', label: '节点名称', hint: '同步节点库里配置的节点名称（title）' },
   { key: 'mode', label: '执行方式 / 固定模板', hint: '同步节点库里的执行方式（mode）与固定模板片段（cmd），并清除项目级模板覆盖以恢复读库最新版' },
   { key: 'form', label: '表单结构', hint: '同步节点库里的表单字段定义（仅更新字段结构，严禁清空项目已填数据）' },
@@ -116,6 +128,8 @@ interface BatchPreviewUpdated {
   summary: string[]
   beforePrompt?: string
   afterPrompt?: string
+  beforeModel?: string
+  afterModel?: string
   beforeEffort?: string
   afterEffort?: string
   beforeTags?: string[]
@@ -137,49 +151,94 @@ interface BatchPreviewRes {
   error?: string
 }
 
-/** 节点管理 · 两步批量修改向导（Step 1 配置改动 → Step 2 变更预览与确认 → Step 3 完成与顺手同步） */
+/** 按变更摘要聚合分组，防止大批量修改时节点卡片刷屏 */
+export function aggregateBatchPreviewSummaries(
+  updated: readonly BatchPreviewUpdated[],
+  catalog: AvailableModelsResponse | null = null,
+): Array<{ label: string; count: number }> {
+  const fmtModelToken = (raw: string): string => {
+    const t = raw.trim()
+    if (t === '' || t === '默认') return t
+    const slash = t.indexOf('/')
+    const prov = slash > 0 ? t.slice(0, slash) : ''
+    const mdl = slash > 0 ? t.slice(slash + 1) : t
+    return resolveModelDisplayName(catalog, prov, mdl) || t
+  }
+  const formatSummaryLabel = (raw: string): string => {
+    let s = raw.replace(/自查清单/g, 'AI审查')
+    if (s.startsWith('思考深度：')) s = '推理等级：' + s.slice('思考深度：'.length)
+    if (s.startsWith('模型：')) {
+      const rest = s.slice('模型：'.length)
+      const parts = rest.split(' → ')
+      if (parts.length === 2) {
+        s = '默认模型：' + fmtModelToken(parts[0]) + ' → ' + fmtModelToken(parts[1])
+      }
+    }
+    return s
+  }
+  const counts = new Map<string, number>()
+  for (const u of updated) {
+    const seen = new Set<string>()
+    for (const raw of u.summary ?? []) {
+      const label = formatSummaryLabel(raw)
+      if (label === '' || seen.has(label)) continue
+      seen.add(label)
+      counts.set(label, (counts.get(label) ?? 0) + 1)
+    }
+  }
+  return [...counts.entries()]
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => (b.count - a.count) || a.label.localeCompare(b.label, 'zh-Hans-CN'))
+}
+
+/** 节点管理 · 一页式批量修改节点弹窗（高频平铺直达 + 低频轻量折叠 + 按需归类就地预览 + 高风险就地确认） */
 export function BatchEditNodesModal(props: {
   dir: string
   selectedRows: LibRow[]
   installedSkills: string[]
   allTags: Array<{ name: string; count: number }>
+  catalog: AvailableModelsResponse | null
+  modelsLoading?: boolean
   toast: (s: string) => void
-  onApplied: () => void
-  onOpenSync: () => void
+  onApplied: (res: { updatedCount: number; skippedCount: number }) => void
   onClose: () => void
 }): unknown {
-  const [step, setStep] = useState<1 | 2 | 3>(1)
-  // 区块 A · 技能调整
-  const [enSkills, setEnSkills] = useState(false)
+  // 高频 1 · 模型与推理（直接配置，无需外层勾选；保持「保持不变」即不提交）
+  const [batchKeepModel, setBatchKeepModel] = useState(true)
+  const [batchProvider, setBatchProvider] = useState('')
+  const [batchModel, setBatchModel] = useState('')
+  const [batchKeepEffort, setBatchKeepEffort] = useState(true)
+  const [batchEffort, setBatchEffort] = useState('')
+  // 高频 2 · 技能
   const [skillsAdd, setSkillsAdd] = useState<string[]>([])
   const [skillPick, setSkillPick] = useState('')
   const [skillsRemove, setSkillsRemove] = useState<string[]>([])
-  // 区块 B · 提示词分类批量修改
-  const [enPrompt, setEnPrompt] = useState(false)
+  // 高频 3 · 标签
+  const [tagsAdd, setTagsAdd] = useState<string[]>([])
+  const [tagInput, setTagInput] = useState('')
+  const [tagsRemove, setTagsRemove] = useState<string[]>([])
+  // 低频 1 · 提示词批量修改（默认收起）
+  const [promptOpen, setPromptOpen] = useState(false)
   const [promptCat, setPromptCat] = useState<string>('format')
   const [promptMode, setPromptMode] = useState<'replace' | 'append' | 'overwrite' | 'clear'>('append')
   const [promptFind, setPromptFind] = useState('')
   const [promptReplacement, setPromptReplacement] = useState('')
   const [promptText, setPromptText] = useState('')
-  // 区块 C · 自查清单调整
-  const [enAccept, setEnAccept] = useState(false)
+  // 低频 2 · AI审查调整（默认收起）
+  const [acceptOpen, setAcceptOpen] = useState(false)
   const [accAddText, setAccAddText] = useState('')
   const [accRemoveText, setAccRemoveText] = useState('')
-  // 区块 D · 思考深度设置
-  const [enEffort, setEnEffort] = useState(false)
-  const [effortVal, setEffortVal] = useState<EffortValue>('high')
-  // 区块 E · 标签调整（适用于全部类型节点）
-  const [enTags, setEnTags] = useState(false)
-  const [tagsAdd, setTagsAdd] = useState<string[]>([])
-  const [tagInput, setTagInput] = useState('')
-  const [tagsRemove, setTagsRemove] = useState<string[]>([])
 
-  const [busy, setBusy] = useState(false)
+  // 预览与执行状态
+  const [busyAction, setBusyAction] = useState<'preview' | 'apply' | null>(null)
   const [err, setErr] = useState('')
+  const [confirmRisk, setConfirmRisk] = useState(false)
   const [preview, setPreview] = useState<{ updated: BatchPreviewUpdated[]; skipped: BatchPreviewSkipped[] } | null>(null)
-  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
+  const [showDetails, setShowDetails] = useState(false)
   const [showSkipped, setShowSkipped] = useState(false)
-  const [doneRes, setDoneRes] = useState<{ updated: BatchPreviewUpdated[]; skipped: BatchPreviewSkipped[] } | null>(null)
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
+
+  const busy = busyAction != null
 
   // 已选节点当前已挂载的全部技能（供点选移除）
   const existingSkills = useMemo(() => {
@@ -201,90 +260,31 @@ export function BatchEditNodesModal(props: {
 
   const rowByKey = useMemo(() => new Map(props.selectedRows.map((r) => [r.key, r])), [props.selectedRows])
 
-  const addBatchTag = (raw: string): void => {
-    const t = raw.trim()
-    if (t === '' || t.length > 20 || /[\r\n]/.test(t)) return
-    setTagsAdd((prev) => (prev.includes(t) ? prev : [...prev, t]))
-    setTagInput('')
-  }
+  const accAdd = useMemo(
+    () => accAddText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x !== ''),
+    [accAddText],
+  )
+  const accRemove = useMemo(
+    () => accRemoveText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x !== ''),
+    [accRemoveText],
+  )
 
-  const buildPayload = (): Record<string, unknown> => {
-    const body: Record<string, unknown> = {
-      dir: props.dir,
-      keys: props.selectedRows.map((r) => r.key),
-    }
-    if (enSkills && (skillsAdd.length > 0 || skillsRemove.length > 0)) {
-      body.skillsOp = {
-        ...(skillsAdd.length > 0 ? { add: skillsAdd } : {}),
-        ...(skillsRemove.length > 0 ? { remove: skillsRemove } : {}),
-      }
-    }
-    if (enPrompt) {
-      body.promptOp = {
-        category: promptCat,
-        mode: promptMode,
-        ...(promptMode === 'replace' ? { find: promptFind, replacement: promptReplacement } : {}),
-        ...(promptMode === 'append' || promptMode === 'overwrite' ? { text: promptText } : {}),
-      }
-    }
-    if (enAccept) {
-      const add = accAddText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x !== '')
-      const remove = accRemoveText.split(/\r?\n/).map((x) => x.trim()).filter((x) => x !== '')
-      if (add.length > 0 || remove.length > 0) {
-        body.acceptanceOp = {
-          ...(add.length > 0 ? { add } : {}),
-          ...(remove.length > 0 ? { remove } : {}),
-        }
-      }
-    }
-    if (enEffort) {
-      body.effortOp = { value: effortVal }
-    }
-    if (enTags && (tagsAdd.length > 0 || tagsRemove.length > 0)) {
-      body.tagsOp = {
-        ...(tagsAdd.length > 0 ? { add: tagsAdd } : {}),
-        ...(tagsRemove.length > 0 ? { remove: tagsRemove } : {}),
-      }
-    }
-    return body
-  }
+  const hasModelEffort = !batchKeepModel || !batchKeepEffort
+  const hasSkills = skillsAdd.length > 0 || skillsRemove.length > 0
+  const hasTags = tagsAdd.length > 0 || tagsRemove.length > 0
+  const hasPrompt = promptMode === 'clear'
+    || (promptMode === 'replace' && promptFind.trim() !== '')
+    || ((promptMode === 'append' || promptMode === 'overwrite') && promptText.trim() !== '')
+  const hasAccept = accAdd.length > 0 || accRemove.length > 0
+  const isDestructivePrompt = hasPrompt && (promptMode === 'overwrite' || promptMode === 'clear')
 
-  const runPreview = async (): Promise<void> => {
-    if (busy) return
-    setBusy(true)
-    setErr('')
-    try {
-      const j = await apiPost<BatchPreviewRes>(API + '/library/scenario-nodes/batch-preview', buildPayload())
-      if (j.ok !== true) { setErr(String(j.error ?? '预演失败')); return }
-      setPreview({ updated: j.updated ?? [], skipped: j.skipped ?? [] })
-      setExpandedKeys({})
-      setShowSkipped((j.updated ?? []).length === 0)
-      setStep(2)
-    } catch (e: unknown) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const runApply = async (): Promise<void> => {
-    if (busy || preview == null || preview.updated.length === 0) return
-    setBusy(true)
-    setErr('')
-    try {
-      const j = await apiPost<BatchPreviewRes>(API + '/library/scenario-nodes/batch-apply', buildPayload())
-      if (j.ok !== true) { setErr(String(j.error ?? '批量写入失败')); return }
-      const res = { updated: j.updated ?? [], skipped: j.skipped ?? [] }
-      setDoneRes(res)
-      setStep(3)
-      props.toast('批量修改完成：已更新 ' + String(res.updated.length) + ' 个节点，跳过 ' + String(res.skipped.length) + ' 个')
-      props.onApplied()
-    } catch (e: unknown) {
-      setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const activeLabels: string[] = []
+  if (hasModelEffort) activeLabels.push('模型与推理')
+  if (hasSkills) activeLabels.push('技能')
+  if (hasTags) activeLabels.push('标签')
+  if (hasPrompt) activeLabels.push('提示词')
+  if (hasAccept) activeLabels.push('AI审查')
+  const hasAnyChange = activeLabels.length > 0
 
   const addSkillTag = (raw: string): void => {
     const s = raw.trim()
@@ -293,363 +293,564 @@ export function BatchEditNodesModal(props: {
     setSkillPick('')
   }
 
-  const footer = step === 1
-    ? h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-hint' }, '已选 ' + String(props.selectedRows.length) + ' 个节点 · 先预演再写入，未命中/不适用的节点将自动跳过'),
-      h('span', { className: 'sw-grow' }),
-      h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),
-      h('button', { type: 'button', className: 'sw-btn pri', disabled: busy, onClick: () => { void runPreview() } },
-        busy ? '预演中…' : '下一步：预览变更 →'),
-    )
-    : step === 2
-      ? h('div', { className: 'sw-sheet-f' },
-        h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: () => { setErr(''); setStep(1) } }, '← 返回修改条件'),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: busy || preview == null || preview.updated.length === 0,
-          onClick: () => { void runApply() },
-        }, busy ? '写入中…' : '确认写入节点库（' + String(preview?.updated.length ?? 0) + ' 个）'),
+  const addBatchTag = (raw: string): void => {
+    const t = raw.trim()
+    if (t === '' || t.length > 20 || /[\r\n]/.test(t)) return
+    setTagsAdd((prev) => (prev.includes(t) ? prev : [...prev, t]))
+    setTagInput('')
+  }
+
+  const clearPromptConfig = (): void => {
+    setPromptMode('append')
+    setPromptFind('')
+    setPromptReplacement('')
+    setPromptText('')
+  }
+
+  const clearAcceptConfig = (): void => {
+    setAccAddText('')
+    setAccRemoveText('')
+  }
+
+  const buildPayload = (): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      dir: props.dir,
+      keys: props.selectedRows.map((r) => r.key),
+    }
+    if (hasSkills) {
+      body.skillsOp = {
+        ...(skillsAdd.length > 0 ? { add: skillsAdd } : {}),
+        ...(skillsRemove.length > 0 ? { remove: skillsRemove } : {}),
+      }
+    }
+    if (hasPrompt) {
+      body.promptOp = {
+        category: promptCat,
+        mode: promptMode,
+        ...(promptMode === 'replace' ? { find: promptFind, replacement: promptReplacement } : {}),
+        ...(promptMode === 'append' || promptMode === 'overwrite' ? { text: promptText } : {}),
+      }
+    }
+    if (hasAccept) {
+      body.acceptanceOp = {
+        ...(accAdd.length > 0 ? { add: accAdd } : {}),
+        ...(accRemove.length > 0 ? { remove: accRemove } : {}),
+      }
+    }
+    if (hasModelEffort) {
+      if (!batchKeepModel) {
+        body.modelOp = {
+          ...(batchProvider !== '' ? { provider: batchProvider } : {}),
+          model: batchModel,
+        }
+      }
+      if (!batchKeepEffort) {
+        body.effortOp = { value: batchEffort }
+      }
+    }
+    if (hasTags) {
+      body.tagsOp = {
+        ...(tagsAdd.length > 0 ? { add: tagsAdd } : {}),
+        ...(tagsRemove.length > 0 ? { remove: tagsRemove } : {}),
+      }
+    }
+    return body
+  }
+
+  // 任意配置项变更时自动清空旧预览与高风险确认条，避免展示过期结果
+  const configSig = JSON.stringify(buildPayload())
+  useEffect(() => {
+    setPreview(null)
+    setShowDetails(false)
+    setShowSkipped(false)
+    setExpandedKeys({})
+    setConfirmRisk(false)
+    setErr('')
+  }, [configSig])
+
+  const previewGroups = useMemo(
+    () => (preview == null ? [] : aggregateBatchPreviewSummaries(preview.updated, props.catalog)),
+    [preview, props.catalog],
+  )
+
+  const runPreview = async (): Promise<void> => {
+    if (busy || !hasAnyChange) return
+    setBusyAction('preview')
+    setErr('')
+    try {
+      const j = await apiPost<BatchPreviewRes>(API + '/library/scenario-nodes/batch-preview', buildPayload())
+      if (j.ok !== true) { setErr(String(j.error ?? '预览失败')); return }
+      setPreview({ updated: j.updated ?? [], skipped: j.skipped ?? [] })
+      setShowDetails(false)
+      setShowSkipped(false)
+      setExpandedKeys({})
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const runApply = async (): Promise<void> => {
+    if (busy || !hasAnyChange) return
+    setBusyAction('apply')
+    setErr('')
+    try {
+      const j = await apiPost<BatchPreviewRes>(API + '/library/scenario-nodes/batch-apply', buildPayload())
+      if (j.ok !== true) { setErr(String(j.error ?? '批量修改失败')); return }
+      const updatedCount = (j.updated ?? []).length
+      const skippedCount = (j.skipped ?? []).length
+      setConfirmRisk(false)
+      props.toast(
+        '批量修改已完成：更新 ' + String(updatedCount) + ' 个节点'
+        + (skippedCount > 0 ? '，跳过 ' + String(skippedCount) + ' 个' : ''),
       )
-      : h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-grow' }),
-        h('button', { type: 'button', className: 'sw-btn', onClick: props.onClose }, '完成'),
-        h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onOpenSync }, '同步到项目 →'),
-      )
+      props.onApplied({ updatedCount, skippedCount })
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleApplyClick = (): void => {
+    if (busy || !hasAnyChange) return
+    if (isDestructivePrompt && !confirmRisk) {
+      setConfirmRisk(true)
+      return
+    }
+    void runApply()
+  }
+
+  const footer = h('div', { className: 'sw-sheet-f' },
+    h('span', { className: 'sw-footl' },
+      hasAnyChange ? '待修改：' + activeLabels.join('、') : '请直接配置上方要修改的项'),
+    h('span', { className: 'sw-grow' }),
+    h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),
+    h('button', {
+      type: 'button',
+      className: 'sw-btn',
+      disabled: busy || !hasAnyChange,
+      title: '预览本次批量修改将影响的节点范围（不写入磁盘）',
+      onClick: () => { void runPreview() },
+    }, busyAction === 'preview' ? '预览中…' : '预览影响'),
+    h('button', {
+      type: 'button',
+      className: 'sw-btn pri',
+      disabled: busy || !hasAnyChange,
+      onClick: handleApplyClick,
+    }, busyAction === 'apply' ? '应用中…' : '应用修改'),
+  )
 
   return h(Sheet, {
-    title: step === 1 ? '批量修改节点 · 配置改动' : step === 2 ? '批量修改节点 · 变更预览' : '批量修改节点 · 已完成',
+    title: '批量修改节点',
     sub: '已选 ' + String(props.selectedRows.length) + ' 个节点',
     wide: true,
+    headAction: h(InfoHelpButton, {
+      compact: true,
+      title: '批量修改适用范围',
+      items: [
+        '模型与推理、技能、提示词仅对生成类非表单节点生效，固定模板与表单类节点将自动跳过。',
+        '标签与 AI审查调整对所有类型节点均可生效。',
+        '保持「保持不变」或留空的项不会被修改，可随时点击底部「预览影响」查看汇总。',
+      ],
+    }),
     onClose: busy ? () => {} : props.onClose,
     footer,
   },
-    h('div', { style: { padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '70vh', overflow: 'auto' } },
+    h('div', { className: 'sw-nlm-bmodal' },
       err !== '' ? h('div', { className: 'sw-instr-err', role: 'alert' }, err) : null,
-      step === 1
-        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-          // 区块 A · 技能调整
-          h('div', { className: 'sw-nlm-bsec' + (enSkills ? ' on' : '') },
-            h('label', { className: 'sw-nlm-bsec-h' },
-              h('input', { type: 'checkbox', checked: enSkills, onChange: () => setEnSkills((v) => !v) }),
-              '区块 A · 技能调整（仅对生成类非表单节点生效）',
-            ),
-            enSkills
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '20px' } },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '批量挂载技能：'),
-                  props.installedSkills.length > 0
-                    ? h('select', {
-                      className: 'sw-input',
-                      style: { width: '180px' },
-                      value: '',
-                      onChange: (e: { target: { value: string } }) => { if (e.target.value !== '') addSkillTag(e.target.value) },
-                    },
-                      h('option', { value: '' }, '选择已安装技能…'),
-                      props.installedSkills.map((sk) => h('option', { key: sk, value: sk }, sk)),
-                    )
-                    : null,
-                  h('input', {
-                    className: 'sw-input',
-                    style: { width: '180px' },
-                    value: skillPick,
-                    placeholder: '或输入技能名按回车…',
-                    onInput: (e: { target: { value: string } }) => setSkillPick(e.target.value),
-                    onKeyDown: (e: { key: string; preventDefault(): void }) => {
-                      if (e.key === 'Enter') { e.preventDefault(); addSkillTag(skillPick) }
-                    },
-                  }),
-                  h('button', { type: 'button', className: 'sw-mini', onClick: () => addSkillTag(skillPick) }, '+ 添加'),
-                ),
-                skillsAdd.length > 0
-                  ? h('div', { className: 'sw-nlm-bpills' },
-                    skillsAdd.map((sk) => h('button', {
-                      key: 'add-' + sk,
-                      type: 'button',
-                      className: 'sw-nlm-bpill add',
-                      title: '点击取消挂载',
-                      onClick: () => setSkillsAdd((prev) => prev.filter((x) => x !== sk)),
-                    }, '+ ' + sk + ' ×')),
-                  )
-                  : null,
-                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                  h('span', { className: 'sw-dim', style: { fontSize: '12px' } },
-                    '批量移除技能（点选已选节点当前挂载的技能）：'),
-                  existingSkills.length === 0
-                    ? h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '（当前所选节点均未挂载任何技能）')
-                    : h('div', { className: 'sw-nlm-bpills' },
-                      existingSkills.map((sk) => {
-                        const marked = skillsRemove.includes(sk)
-                        return h('button', {
-                          key: 'rm-' + sk,
-                          type: 'button',
-                          className: 'sw-nlm-bpill' + (marked ? ' rm' : ''),
-                          onClick: () => setSkillsRemove((prev) => (marked ? prev.filter((x) => x !== sk) : [...prev, sk])),
-                        }, (marked ? '− ' : '') + sk)
-                      }),
-                    ),
-                ),
-              )
-              : null,
+      // 高频 3 项直接平铺（与基本信息同款紧凑键值行）
+      h('div', { className: 'sw-nlm-bflat' },
+        // 1. 模型与推理
+        h('div', { className: 'sw-nlm-infrow' },
+          h('span', { className: 'sw-nlm-infk' }, '模型与推理'),
+          h('div', { className: 'sw-nlm-infv' },
+            h(ModelEffortPicker, {
+              provider: batchProvider,
+              model: batchModel,
+              effort: batchEffort,
+              catalog: props.catalog,
+              loading: props.modelsLoading,
+              batchMode: true,
+              keepModel: batchKeepModel,
+              keepEffort: batchKeepEffort,
+              compact: true,
+              ariaLabel: '批量设置模型与推理等级',
+              onChange: () => {},
+              onBatchChange: (next) => {
+                setBatchKeepModel(next.keepModel)
+                setBatchProvider(next.provider)
+                setBatchModel(next.model)
+                setBatchKeepEffort(next.keepEffort)
+                setBatchEffort(next.effort)
+              },
+            }),
+            h(InfoHelpButton, {
+              compact: true,
+              title: '模型与推理批量设置说明',
+              items: [
+                '可在下拉中分别设置「模型」与「推理等级」：任一项保持「保持不变」即不改动原值。',
+                '选择「跟随默认」将清除节点级显式设置，恢复跟随系统默认配置。',
+              ],
+            }),
           ),
-          // 区块 B · 提示词分类批量修改
-          h('div', { className: 'sw-nlm-bsec' + (enPrompt ? ' on' : '') },
-            h('label', { className: 'sw-nlm-bsec-h' },
-              h('input', { type: 'checkbox', checked: enPrompt, onChange: () => setEnPrompt((v) => !v) }),
-              '区块 B · 提示词分类批量修改（仅对生成类非表单节点生效，其余分类原样不动）',
+        ),
+        // 2. 技能
+        h('div', { className: 'sw-nlm-infrow' },
+          h('span', { className: 'sw-nlm-infk' }, '技能'),
+          h('div', { className: 'sw-nlm-infv-col' },
+            h('div', { className: 'sw-nlm-bsubrow' },
+              h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '挂载：'),
+              props.installedSkills.length > 0
+                ? h('select', {
+                  className: 'sw-input',
+                  style: { width: '168px', height: '28px', fontSize: '12.5px' },
+                  'aria-label': '选择要挂载的技能',
+                  value: '',
+                  onChange: (e: { target: { value: string } }) => { if (e.target.value !== '') addSkillTag(e.target.value) },
+                },
+                  h('option', { value: '' }, '选择已安装技能…'),
+                  props.installedSkills.map((sk) => h('option', { key: sk, value: sk }, sk)),
+                )
+                : null,
+              h('input', {
+                className: 'sw-input',
+                style: { width: '160px', height: '28px', fontSize: '12.5px' },
+                value: skillPick,
+                placeholder: '输入技能名按回车…',
+                'aria-label': '输入挂载技能名',
+                onInput: (e: { target: { value: string } }) => setSkillPick(e.target.value),
+                onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                  if (e.key === 'Enter') { e.preventDefault(); addSkillTag(skillPick) }
+                },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: skillPick.trim() === '',
+                onClick: () => addSkillTag(skillPick),
+              }, '+ 添加'),
+              ...skillsAdd.map((sk) => h('button', {
+                key: 'add-' + sk,
+                type: 'button',
+                className: 'sw-nlm-bpill add',
+                title: '点击取消挂载',
+                onClick: () => setSkillsAdd((prev) => prev.filter((x) => x !== sk)),
+              }, '+ ' + sk + ' ×')),
             ),
-            enPrompt
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '20px' } },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                  h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '目标分类：'),
-                  h('select', {
-                    className: 'sw-input',
-                    style: { width: '180px' },
-                    value: promptCat,
-                    onChange: (e: { target: { value: string } }) => setPromptCat(e.target.value),
-                  }, PROMPT_CATS.map(([ck, label]) => h('option', { key: ck, value: ck }, label))),
-                  h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '操作模式：'),
-                  h('div', { className: 'sw-edseg', role: 'group' },
-                    ([
-                      ['replace', '查找替换'],
-                      ['append', '末尾追加'],
-                      ['overwrite', '整块覆盖'],
-                      ['clear', '清空该分类'],
-                    ] as const).map(([m, label]) => h('button', {
-                      key: m,
-                      type: 'button',
-                      className: 'sw-edseg-b' + (promptMode === m ? ' on' : ''),
-                      onClick: () => setPromptMode(m),
-                    }, label)),
-                  ),
-                ),
-                promptMode === 'replace'
-                  ? h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' } },
-                    h('input', {
-                      className: 'sw-input',
-                      value: promptFind,
-                      placeholder: '查找原文（精确字面匹配，非正则）',
-                      onInput: (e: { target: { value: string } }) => setPromptFind(e.target.value),
-                    }),
-                    h('input', {
-                      className: 'sw-input',
-                      value: promptReplacement,
-                      placeholder: '替换为（留空表示删除命中原文）',
-                      onInput: (e: { target: { value: string } }) => setPromptReplacement(e.target.value),
-                    }),
-                  )
-                  : promptMode === 'append' || promptMode === 'overwrite'
-                    ? h('textarea', {
-                      className: 'sw-prompt-ta',
-                      rows: 3,
-                      value: promptText,
-                      placeholder: promptMode === 'append'
-                        ? '输入要追加到该分类末尾的内容（已包含相同内容的节点将自动跳过）'
-                        : '输入要覆盖写入该分类的新内容',
-                      onInput: (e: { target: { value: string } }) => setPromptText(e.target.value),
-                    })
-                    : h('div', { className: 'sw-form-hint' }, '将清空所有选中生成类节点的该提示词分类，其余分类不受影响。'),
-              )
-              : null,
-          ),
-          // 区块 C · 自查清单调整
-          h('div', { className: 'sw-nlm-bsec' + (enAccept ? ' on' : '') },
-            h('label', { className: 'sw-nlm-bsec-h' },
-              h('input', { type: 'checkbox', checked: enAccept, onChange: () => setEnAccept((v) => !v) }),
-              '区块 C · 自查清单调整（所有类型节点均可生效）',
-            ),
-            enAccept
-              ? h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', paddingLeft: '20px' } },
-                h('textarea', {
-                  className: 'sw-prompt-ta',
-                  rows: 3,
-                  value: accAddText,
-                  placeholder: '批量追加条目（每行一条，自动去重）',
-                  onInput: (e: { target: { value: string } }) => setAccAddText(e.target.value),
-                }),
-                h('textarea', {
-                  className: 'sw-prompt-ta',
-                  rows: 3,
-                  value: accRemoveText,
-                  placeholder: '批量移除包含指定文案的条目（每行一条）',
-                  onInput: (e: { target: { value: string } }) => setAccRemoveText(e.target.value),
-                }),
-              )
-              : null,
-          ),
-          // 区块 D · 思考深度设置
-          h('div', { className: 'sw-nlm-bsec' + (enEffort ? ' on' : '') },
-            h('label', { className: 'sw-nlm-bsec-h' },
-              h('input', { type: 'checkbox', checked: enEffort, onChange: () => setEnEffort((v) => !v) }),
-              '区块 D · 思考深度设置（仅对生成类非表单节点生效）',
-            ),
-            enEffort
-              ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', paddingLeft: '20px' } },
-                h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '目标档位：'),
-                h(EffortSegment, {
-                  value: effortVal,
-                  onChange: setEffortVal,
-                  includeDefaultOption: true,
-                  compact: true,
-                  ariaLabel: '批量设置思考深度',
-                }),
-                h(InfoHelpButton, {
-                  compact: true,
-                  title: '思考深度批量设置说明',
-                  items: [
-                    '选择「跟随默认」将清除节点级显式设置，恢复跟随系统默认档（low）。',
-                    '表单类与固定模板节点会自动跳过并在下一步列出跳过原因。',
-                  ],
-                }),
-              )
-              : null,
-          ),
-          // 区块 E · 标签调整
-          h('div', { className: 'sw-nlm-bsec' + (enTags ? ' on' : '') },
-            h('label', { className: 'sw-nlm-bsec-h' },
-              h('input', { type: 'checkbox', checked: enTags, onChange: () => setEnTags((v) => !v) }),
-              '标签调整（适用于全部类型节点）',
-            ),
-            enTags
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', paddingLeft: '20px' } },
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                  h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '批量添加标签：'),
-                  ...tagsAdd.map((t) => h('span', { key: 'tadd-' + t, className: 'sw-nlm-tag is-edit' },
-                    t,
-                    h('button', {
-                      type: 'button',
-                      className: 'sw-nlm-tagx',
-                      'aria-label': '移除待添加标签 ' + t,
-                      onClick: () => setTagsAdd((prev) => prev.filter((x) => x !== t)),
-                    }, '×'),
-                  )),
-                  h('input', {
-                    type: 'text',
-                    className: 'sw-nlm-tagin',
-                    value: tagInput,
-                    maxLength: 20,
-                    placeholder: '输入标签后回车…',
-                    onInput: (e: { target: { value: string } }) => setTagInput(e.target.value),
-                    onKeyDown: (e: KeyboardEvent) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        addBatchTag(tagInput)
-                      }
-                    },
-                  }),
-                  h('button', {
+            existingSkills.length > 0
+              ? h('div', { className: 'sw-nlm-bsubrow' },
+                h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '移除：'),
+                ...existingSkills.map((sk) => {
+                  const marked = skillsRemove.includes(sk)
+                  return h('button', {
+                    key: 'rm-' + sk,
                     type: 'button',
-                    className: 'sw-mini',
-                    disabled: tagInput.trim() === '',
-                    onClick: () => addBatchTag(tagInput),
-                  }, '+ 添加'),
-                ),
-                props.allTags.filter((x) => !tagsAdd.includes(x.name)).length > 0
-                  ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' } },
-                    h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, '点选已有标签：'),
-                    ...props.allTags
-                      .filter((x) => !tagsAdd.includes(x.name))
-                      .slice(0, 16)
-                      .map((x) => h('button', {
-                        key: 'topt-' + x.name,
-                        type: 'button',
-                        className: 'sw-mini',
-                        onClick: () => addBatchTag(x.name),
-                      }, '+ ' + x.name)),
-                  )
-                  : null,
-                existingTags.length > 0
-                  ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                    h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '点选移除已有标签：'),
-                    ...existingTags.map((t) => {
-                      const on = tagsRemove.includes(t)
-                      return h('button', {
-                        key: 'trm-' + t,
-                        type: 'button',
-                        className: 'sw-mini' + (on ? ' danger' : ''),
-                        onClick: () => setTagsRemove((prev) => (on ? prev.filter((x) => x !== t) : [...prev, t])),
-                      }, (on ? '✓ 将移除 ' : '') + t)
-                    }),
-                  )
-                  : null,
+                    className: 'sw-nlm-bpill' + (marked ? ' rm' : ''),
+                    title: marked ? '点击取消移除' : '点击标记移除该技能',
+                    onClick: () => setSkillsRemove((prev) => (marked ? prev.filter((x) => x !== sk) : [...prev, sk])),
+                  }, (marked ? '− ' : '') + sk)
+                }),
               )
               : null,
           ),
-        )
-        : step === 2 && preview != null
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-            h('div', { className: 'sw-nlm-prevsum' },
-              h('span', null, '将修改 ' + String(preview.updated.length) + ' 个节点 · 自动跳过 ' + String(preview.skipped.length) + ' 个节点'),
-            ),
-            preview.updated.length > 0
-              ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-                preview.updated.map((u) => {
-                  const hasDiff = u.beforePrompt !== undefined || u.afterPrompt !== undefined
-                  const opened = expandedKeys[u.key] === true
-                  const curTags = u.afterTags ?? rowByKey.get(u.key)?.tags ?? []
-                  return h('div', { key: 'u-' + u.key, className: 'sw-nlm-previtem' },
-                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                      h('b', null, u.title),
-                      ...curTags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag' }, tg)),
-                      h('span', { className: 'sw-badge' }, 'v' + u.oldVersion + ' → v' + u.newVersion),
-                      ...u.summary.map((s, si) => h('span', { key: String(si), className: 'sw-nlm-skilltag' }, s)),
-                      h('span', { className: 'sw-grow' }),
-                      hasDiff
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-mini',
-                          onClick: () => setExpandedKeys((prev) => ({ ...prev, [u.key]: !opened })),
-                        }, opened ? '收起对照' : '查看改前/改后')
-                        : null,
-                    ),
-                    hasDiff && opened
-                      ? h('div', { className: 'sw-nlm-prevdiff' },
-                        h('div', null,
-                          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginBottom: '2px' } }, '改前'),
-                          h('pre', { className: 'bef' }, u.beforePrompt || '（空）'),
-                        ),
-                        h('div', null,
-                          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginBottom: '2px' } }, '改后'),
-                          h('pre', { className: 'aft' }, u.afterPrompt || '（空）'),
-                        ),
-                      )
-                      : null,
-                  )
-                }),
-              )
-              : h('div', { className: 'sw-vempty' }, '没有将被修改的节点，请返回调整条件。'),
-            preview.skipped.length > 0
-              ? h('div', { className: 'sw-nlm-bsec' },
+        ),
+        // 3. 标签
+        h('div', { className: 'sw-nlm-infrow' },
+          h('span', { className: 'sw-nlm-infk' }, '标签'),
+          h('div', { className: 'sw-nlm-infv-col' },
+            h('div', { className: 'sw-nlm-bsubrow' },
+              h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '添加：'),
+              ...tagsAdd.map((t) => h('span', { key: 'tadd-' + t, className: 'sw-nlm-tag is-edit' },
+                t,
                 h('button', {
                   type: 'button',
+                  className: 'sw-nlm-tagx',
+                  'aria-label': '移除待添加标签 ' + t,
+                  onClick: () => setTagsAdd((prev) => prev.filter((x) => x !== t)),
+                }, '×'),
+              )),
+              h('input', {
+                type: 'text',
+                className: 'sw-nlm-tagin',
+                value: tagInput,
+                maxLength: 20,
+                placeholder: '输入标签后回车…',
+                'aria-label': '添加批量标签',
+                onInput: (e: { target: { value: string } }) => setTagInput(e.target.value),
+                onKeyDown: (e: KeyboardEvent) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addBatchTag(tagInput)
+                  }
+                },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: tagInput.trim() === '',
+                onClick: () => addBatchTag(tagInput),
+              }, '+ 添加'),
+              ...props.allTags
+                .filter((x) => !tagsAdd.includes(x.name))
+                .slice(0, 10)
+                .map((x) => h('button', {
+                  key: 'topt-' + x.name,
+                  type: 'button',
                   className: 'sw-mini',
-                  style: { alignSelf: 'flex-start' },
-                  onClick: () => setShowSkipped((v) => !v),
-                }, (showSkipped ? '▾ ' : '▸ ') + '自动跳过的节点（' + String(preview.skipped.length) + ' 个）'),
-                showSkipped
-                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12.5px' } },
-                    preview.skipped.map((sk) => {
-                      const skTags = rowByKey.get(sk.key)?.tags ?? []
-                      return h('div', { key: 'sk-' + sk.key, style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                        h('span', { style: { fontWeight: 600 } }, sk.title),
-                        ...skTags.map((tg) => h('span', { key: 'skt-' + tg, className: 'sw-nlm-tag' }, tg)),
-                        h('span', { className: 'sw-dim' }, '— ' + sk.reason),
-                      )
-                    }),
-                  )
-                  : null,
+                  title: '复用已有标签「' + x.name + '」',
+                  onClick: () => addBatchTag(x.name),
+                }, '+ ' + x.name)),
+            ),
+            existingTags.length > 0
+              ? h('div', { className: 'sw-nlm-bsubrow' },
+                h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '移除：'),
+                ...existingTags.map((t) => {
+                  const on = tagsRemove.includes(t)
+                  return h('button', {
+                    key: 'trm-' + t,
+                    type: 'button',
+                    className: 'sw-nlm-bpill' + (on ? ' rm' : ''),
+                    onClick: () => setTagsRemove((prev) => (on ? prev.filter((x) => x !== t) : [...prev, t])),
+                  }, (on ? '− ' : '') + t)
+                }),
               )
               : null,
-          )
-          : doneRes != null
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px', padding: '12px 0' } },
-              h('div', { className: 'sw-nlm-savedbar' },
-                h('b', null, '批量修改已写入节点库：成功更新 ' + String(doneRes.updated.length) + ' 个节点，跳过 ' + String(doneRes.skipped.length) + ' 个。'),
+          ),
+        ),
+      ),
+
+      // 低频 1 · 提示词批量修改（默认收起）
+      h('div', { className: 'sw-nlm-bacc' + (hasPrompt ? ' has-val' : '') },
+        h('div', {
+          className: 'sw-nlm-bacc-h',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': promptOpen,
+          onClick: () => setPromptOpen((v) => !v),
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPromptOpen((v) => !v) }
+          },
+        },
+          h('span', null, promptOpen ? '▾' : '▸'),
+          h('span', null, '提示词批量修改'),
+          hasPrompt ? h('span', { className: 'sw-nlm-bacc-tag' }, '已配置') : null,
+          h('span', { className: 'sw-grow' }),
+          hasPrompt
+            ? h('button', {
+              type: 'button',
+              className: 'sw-nlm-bacc-clr',
+              onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); clearPromptConfig() },
+            }, '清除')
+            : null,
+        ),
+        promptOpen
+          ? h('div', { className: 'sw-nlm-bacc-b' },
+            h('div', { className: 'sw-nlm-bsubrow' },
+              h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '目标分类：'),
+              h('select', {
+                className: 'sw-input',
+                style: { width: '170px', height: '28px', fontSize: '12.5px' },
+                'aria-label': '目标提示词分类',
+                value: promptCat,
+                onChange: (e: { target: { value: string } }) => setPromptCat(e.target.value),
+              }, PROMPT_CATS.map(([ck, label]) => h('option', { key: ck, value: ck }, label))),
+              h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '操作模式：'),
+              h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '提示词操作模式' },
+                ([
+                  ['replace', '查找替换'],
+                  ['append', '末尾追加'],
+                  ['overwrite', '整块覆盖'],
+                  ['clear', '清空该分类'],
+                ] as const).map(([m, label]) => h('button', {
+                  key: m,
+                  type: 'button',
+                  className: 'sw-edseg-b' + (promptMode === m ? ' on' : ''),
+                  onClick: () => setPromptMode(m),
+                }, label)),
               ),
-              h('div', { className: 'sw-form-hint' }, '已自动递增版本号并同步更新 _index.json 与 nodes.manifest.json。如需将这些修改推送到在研项目，请点击右下角「同步到项目 →」。'),
+            ),
+            promptMode === 'replace'
+              ? h('div', { className: 'sw-nlm-bacc-grid2' },
+                h('input', {
+                  className: 'sw-input',
+                  value: promptFind,
+                  placeholder: '查找原文（精确字面匹配，非正则）',
+                  onInput: (e: { target: { value: string } }) => setPromptFind(e.target.value),
+                }),
+                h('input', {
+                  className: 'sw-input',
+                  value: promptReplacement,
+                  placeholder: '替换为（留空表示删除命中原文）',
+                  onInput: (e: { target: { value: string } }) => setPromptReplacement(e.target.value),
+                }),
+              )
+              : promptMode === 'append' || promptMode === 'overwrite'
+                ? h('textarea', {
+                  className: 'sw-prompt-ta',
+                  rows: 3,
+                  value: promptText,
+                  placeholder: promptMode === 'append'
+                    ? '输入要追加到该分类末尾的内容（已包含相同内容的节点将自动跳过）'
+                    : '输入要覆盖写入该分类的新内容',
+                  onInput: (e: { target: { value: string } }) => setPromptText(e.target.value),
+                })
+                : h('div', { className: 'sw-form-hint' }, '将清空已选生成类节点的该提示词分类，其余分类不受影响。'),
+          )
+          : null,
+      ),
+
+      // 低频 2 · AI审查调整（默认收起）
+      h('div', { className: 'sw-nlm-bacc' + (hasAccept ? ' has-val' : '') },
+        h('div', {
+          className: 'sw-nlm-bacc-h',
+          role: 'button',
+          tabIndex: 0,
+          'aria-expanded': acceptOpen,
+          onClick: () => setAcceptOpen((v) => !v),
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setAcceptOpen((v) => !v) }
+          },
+        },
+          h('span', null, acceptOpen ? '▾' : '▸'),
+          h('span', null, 'AI审查调整'),
+          hasAccept ? h('span', { className: 'sw-nlm-bacc-tag' }, '已配置') : null,
+          h('span', { className: 'sw-grow' }),
+          hasAccept
+            ? h('button', {
+              type: 'button',
+              className: 'sw-nlm-bacc-clr',
+              onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); clearAcceptConfig() },
+            }, '清除')
+            : null,
+        ),
+        acceptOpen
+          ? h('div', { className: 'sw-nlm-bacc-b' },
+            h('div', { className: 'sw-nlm-bacc-grid2' },
+              h('textarea', {
+                className: 'sw-prompt-ta',
+                rows: 3,
+                value: accAddText,
+                placeholder: '批量追加审查要点（每行一条，自动去重）',
+                onInput: (e: { target: { value: string } }) => setAccAddText(e.target.value),
+              }),
+              h('textarea', {
+                className: 'sw-prompt-ta',
+                rows: 3,
+                value: accRemoveText,
+                placeholder: '批量移除包含指定文案的审查要点（每行一条）',
+                onInput: (e: { target: { value: string } }) => setAccRemoveText(e.target.value),
+              }),
+            ),
+          )
+          : null,
+      ),
+
+      // 按需就地预览区（聚合分组防刷屏 + 明细与跳过原因默认折叠）
+      preview != null
+        ? h('div', { className: 'sw-nlm-prevagg', role: 'status' },
+          h('div', { className: 'sw-nlm-prevagg-h' },
+            h('span', null,
+              '将修改 ' + String(preview.updated.length) + ' 个节点 · 自动跳过 ' + String(preview.skipped.length) + ' 个节点'),
+          ),
+          previewGroups.length > 0
+            ? h('div', { className: 'sw-nlm-prevagg-list' },
+              previewGroups.map((g) => h('span', { key: 'agg-' + g.label, className: 'sw-nlm-prevagg-chip' },
+                h('span', null, g.label),
+                h('span', { className: 'sw-nlm-prevagg-cnt' }, '（' + String(g.count) + ' 个节点）'),
+              )),
+            )
+            : preview.updated.length === 0
+              ? h('div', { className: 'sw-dim', style: { fontSize: '12.5px' } }, '当前条件不会修改任何节点。')
+              : null,
+          h('div', { className: 'sw-nlm-prevagg-togs' },
+            preview.updated.length > 0
+              ? h('button', {
+                type: 'button',
+                className: 'sw-mini' + (showDetails ? ' on' : ''),
+                onClick: () => setShowDetails((v) => !v),
+              }, (showDetails ? '▾ 收起节点明细（' : '▸ 查看节点明细（') + String(preview.updated.length) + ' 个）')
+              : null,
+            preview.skipped.length > 0
+              ? h('button', {
+                type: 'button',
+                className: 'sw-mini' + (showSkipped ? ' on' : ''),
+                onClick: () => setShowSkipped((v) => !v),
+              }, (showSkipped ? '▾ 收起跳过原因（' : '▸ 查看跳过原因（') + String(preview.skipped.length) + ' 个）')
+              : null,
+          ),
+          showDetails && preview.updated.length > 0
+            ? h('div', { className: 'sw-nlm-prevagg-detail' },
+              preview.updated.map((u) => {
+                const hasDiff = u.beforePrompt !== undefined || u.afterPrompt !== undefined
+                const opened = expandedKeys[u.key] === true
+                const curTags = u.afterTags ?? rowByKey.get(u.key)?.tags ?? []
+                return h('div', { key: 'u-' + u.key, className: 'sw-nlm-previtem' },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                    h('b', null, u.title),
+                    ...curTags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag' }, tg)),
+                    h('span', { className: 'sw-badge' }, 'v' + u.oldVersion + ' → v' + u.newVersion),
+                    ...u.summary.map((s, si) => h('span', { key: String(si), className: 'sw-nlm-skilltag' }, s.replace(/自查清单/g, 'AI审查'))),
+                    h('span', { className: 'sw-grow' }),
+                    hasDiff
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        onClick: () => setExpandedKeys((prev) => ({ ...prev, [u.key]: !opened })),
+                      }, opened ? '收起对照' : '查看改前/改后')
+                      : null,
+                  ),
+                  hasDiff && opened
+                    ? h('div', { className: 'sw-nlm-prevdiff' },
+                      h('div', null,
+                        h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginBottom: '2px' } }, '改前'),
+                        h('pre', { className: 'bef' }, u.beforePrompt || '（空）'),
+                      ),
+                      h('div', null,
+                        h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginBottom: '2px' } }, '改后'),
+                        h('pre', { className: 'aft' }, u.afterPrompt || '（空）'),
+                      ),
+                    )
+                    : null,
+                )
+              }),
             )
             : null,
+          showSkipped && preview.skipped.length > 0
+            ? h('div', { className: 'sw-nlm-prevagg-detail', style: { fontSize: '12.5px' } },
+              preview.skipped.map((sk) => {
+                const skTags = rowByKey.get(sk.key)?.tags ?? []
+                return h('div', { key: 'sk-' + sk.key, style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                  h('span', { style: { fontWeight: 600 } }, sk.title),
+                  ...skTags.map((tg) => h('span', { key: 'skt-' + tg, className: 'sw-nlm-tag' }, tg)),
+                  h('span', { className: 'sw-dim' }, '— ' + sk.reason),
+                )
+              }),
+            )
+            : null,
+        )
+        : null,
+
+      // 高破坏性操作就地确认条（仅提示词整块覆盖或清空该分类时触发）
+      confirmRisk
+        ? h('div', { className: 'sw-closeguard', role: 'alert', style: { marginBottom: 0 } },
+          h('span', null, '将对已选节点执行提示词覆盖/清空，确认写入？'),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: busy,
+            onClick: () => { void runApply() },
+          }, busyAction === 'apply' ? '写入中…' : '确认写入'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            disabled: busy,
+            onClick: () => setConfirmRisk(false),
+          }, '取消'),
+        )
+        : null,
     ),
   )
 }
@@ -764,206 +965,6 @@ function CompactTagsRow(props: {
   )
 }
 
-/** 节点管理专用 · 紧凑单行产物区（主产物只读 + 附加产物行内改名/删 + .md/.svg/.xlsx 添加菜单） */
-function CompactProductsRow(props: {
-  mainOutput: string
-  extras: string[]
-  onChangeExtras: (next: string[]) => void
-  baseName: string
-  resetKey?: string
-}): unknown {
-  const ridSeq = useRef(0)
-  const prevReset = useRef(props.resetKey)
-  const rowsRef = useRef<ProductRow[]>([])
-
-  const buildRow = (p: string, reuseRid?: number): ProductRow => {
-    const s = splitProductPath(p)
-    return { rid: reuseRid ?? ++ridSeq.current, dir: s.dir, stem: s.stem, ext: s.ext, path: p }
-  }
-
-  if (prevReset.current !== props.resetKey) {
-    prevReset.current = props.resetKey
-    rowsRef.current = props.extras.map((p) => buildRow(p))
-  } else {
-    const cur = rowsRef.current
-    const same = cur.length === props.extras.length && cur.every((r, i) => r.path === props.extras[i])
-    if (!same) {
-      rowsRef.current = props.extras.map((p, i) => {
-        const old = cur[i]
-        const s = splitProductPath(p)
-        const canReuse = old != null && old.dir === s.dir && old.ext === s.ext
-        return buildRow(p, canReuse ? old.rid : undefined)
-      })
-    }
-  }
-  const rows = rowsRef.current
-  const hasOut = props.mainOutput.trim() !== ''
-  const outParts = splitProductPath(props.mainOutput)
-
-  const setProductName = (i: number, stem: string): void => {
-    const next = rows.map((r, idx) => (idx !== i ? r : { ...r, stem, path: r.dir + stem + r.ext }))
-    rowsRef.current = next
-    props.onChangeExtras(next.map((r) => r.path))
-  }
-  const removeProduct = (i: number): void => {
-    const next = rows.filter((_, idx) => idx !== i)
-    rowsRef.current = next
-    props.onChangeExtras(next.map((r) => r.path))
-  }
-  const addProduct = (ext: string): void => {
-    const used = new Set([props.mainOutput, ...rows.map((r) => r.path)].map((x) => x.replace(/\\/g, '/')))
-    const base = safeFileBase(props.baseName)
-    const dir = ext === '.svg' ? '_源/图/' : (hasOut && outParts.dir !== '' ? outParts.dir : '_源/内容源/节/')
-    let seq = 1
-    let stem = base
-    let rel = dir + stem + ext
-    while (used.has(rel) && seq < 999) {
-      seq += 1
-      stem = base + '_' + String(seq)
-      rel = dir + stem + ext
-    }
-    const next = [...rows, { rid: ++ridSeq.current, dir, stem, ext, path: rel }]
-    rowsRef.current = next
-    props.onChangeExtras(next.map((r) => r.path))
-  }
-
-  return h('div', { className: 'sw-nlm-infrow' },
-    h('span', {
-      className: 'sw-nlm-infk',
-      title: '路径由系统默认（.svg 放 _源/图/）；名称可改、可删；列出的产物完工必检，未列不限制。',
-    }, '产物'),
-    h('div', { className: 'sw-nlm-infv' },
-      hasOut
-        ? h('span', {
-          key: 'main',
-          className: 'sw-nlm-pchip ro',
-          title: '主产物（只读）：' + (outParts.dir !== '' ? outParts.dir : '') + outParts.stem + outParts.ext,
-        },
-          h('span', { className: 'sw-nlm-pchip-tag' }, '主'),
-          h('span', { className: 'sw-nlm-pchip-name' }, outParts.stem + outParts.ext),
-        )
-        : null,
-      ...rows.map((r, i) => h('span', {
-        key: 'extra:' + String(r.rid),
-        className: 'sw-nlm-pchip edit',
-        title: '目录：' + (r.dir === '' ? '（无目录）' : r.dir) + ' · 点击名称可直接修改',
-      },
-        h('input', {
-          className: 'sw-nlm-pchip-in',
-          value: r.stem,
-          size: Math.max(6, Math.min(28, r.stem.length + 2)),
-          'aria-label': '产物名称',
-          title: '只改文件名，扩展名/目录不动',
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          onInput: (e: { target: { value: string } }) => setProductName(i, e.target.value),
-        }),
-        h('span', { className: 'sw-nlm-pchip-ext' }, r.ext),
-        h('button', {
-          type: 'button',
-          className: 'sw-nlm-pchip-x',
-          title: '删除这个产物（保存后生效）',
-          'aria-label': '删除产物 ' + r.stem + r.ext,
-          onClick: () => removeProduct(i),
-        }, '×'),
-      )),
-      h('details', { className: 'sw-outadd sw-nlm-outadd' },
-        h('summary', {
-          className: 'sw-mini sw-nlm-addbtn',
-          title: '添加一个附加产物：.svg 默认放到 _源/图/，其它沿用主产物目录',
-        }, '+ 添加产物'),
-        h('div', { className: 'sw-outadd-menu' },
-          ...['.md', '.svg', '.xlsx'].map((ext) => h('button', {
-            key: ext,
-            type: 'button',
-            className: 'sw-mini',
-            onClick: (e: { currentTarget: Element }) => {
-              addProduct(ext)
-              e.currentTarget.closest('details')?.removeAttribute('open')
-            },
-          }, ext)),
-        ),
-      ),
-    ),
-  )
-}
-
-/** 节点管理专用 · 紧凑单行技能区（已选胶囊 + 选择按钮，无外层空框） */
-function CompactSkillsRow(props: {
-  value: string[]
-  onChange: (next: string[]) => void
-  skills: InstalledSkill[]
-  error?: string
-  resetKey?: string
-}): unknown {
-  const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
-  useEffect(() => {
-    setOpen(false)
-    setQ('')
-  }, [props.resetKey])
-  const sel = props.value
-  const toggle = (name: string): void => {
-    props.onChange(sel.includes(name) ? sel.filter((x) => x !== name) : [...sel, name])
-  }
-  const query = q.trim().toLowerCase()
-  const cands = props.skills.filter((s) => query === ''
-    || s.name.toLowerCase().includes(query)
-    || String(s.title ?? '').toLowerCase().includes(query))
-  const err = props.error ?? ''
-
-  return h('div', { className: 'sw-nlm-infrow' },
-    h('span', {
-      className: 'sw-nlm-infk',
-      title: '不选择技能默认由 Agent 自由发挥',
-    }, '技能'),
-    h('div', { className: 'sw-nlm-infv-col' },
-      h('div', { className: 'sw-nlm-infv' },
-        ...sel.map((name) => h('span', {
-          key: 'sk-' + name,
-          className: 'sw-dep-chip sw-nlm-skchip',
-          title: name,
-        },
-          h('span', { className: 'sw-dep-chip-t' }, name),
-          h('button', {
-            className: 'sw-dep-x',
-            type: 'button',
-            'aria-label': '移除技能 ' + name,
-            onClick: () => toggle(name),
-          }, '×'),
-        )),
-        h('button', {
-          className: 'sw-mini sw-nlm-addbtn' + (open ? ' on' : ''),
-          type: 'button',
-          'aria-expanded': open,
-          onClick: () => setOpen((x) => !x),
-        }, open ? '收起选择' : '+ 选择技能'),
-      ),
-      open
-        ? h('div', { className: 'sw-dep-pick sw-nlm-skpick' },
-          h('input', {
-            className: 'sw-input',
-            value: q,
-            placeholder: '按名称过滤…',
-            'aria-label': '过滤技能',
-            onInput: (e: { target: { value: string } }) => setQ(e.target.value),
-          }),
-          err !== ''
-            ? h('div', { className: 'sw-warn', role: 'alert' }, '读不到技能目录：' + err)
-            : cands.length === 0
-              ? h('div', { className: 'sw-dim', style: { padding: '6px 2px' } },
-                props.skills.length === 0 ? '本机没有安装技能' : '没有匹配的技能')
-              : h('div', { className: 'sw-dep-list' }, ...cands.map((s) => h('label', {
-                key: 'sk-opt-' + s.name,
-                className: 'sw-dep-item',
-              },
-                h('input', { type: 'checkbox', checked: sel.includes(s.name), onChange: () => toggle(s.name) }),
-                h('span', { className: 'sw-dep-t', title: s.title ?? s.name }, s.name),
-                s.title != null && s.title !== '' ? h('span', { className: 'sw-hint' }, s.title) : null))))
-        : null,
-    ),
-  )
-}
-
 export function NodeLibManager(props: {
   scenarios: ScenarioView[]
   initialDir: string
@@ -983,6 +984,10 @@ export function NodeLibManager(props: {
   const [tagMgrErr, setTagMgrErr] = useState('')
   const [scenarioTags, setScenarioTags] = useState<string[]>([])
   const [scenarioTagFilter, setScenarioTagFilter] = useState('')
+  const [filterPopOpen, setFilterPopOpen] = useState(false)
+  const [filterPopPos, setFilterPopPos] = useState<{ top: number; left: number; width: number } | null>(null)
+  const filterBtnRef = useRef<HTMLButtonElement | null>(null)
+  const filterPopRef = useRef<HTMLDivElement | null>(null)
   const [listIssues, setListIssues] = useState<string[]>([])
   const [listBusy, setListBusy] = useState(false)
   const [listErr, setListErr] = useState('')
@@ -1008,12 +1013,14 @@ export function NodeLibManager(props: {
   const [figures, setFigures] = useState<string[]>([])
   /** 默认技能（skills）：通过共享 SkillsEditor 读写，保存到节点库的 skills */
   const [skills, setSkills] = useState<string[]>([])
-  /** 思考深度（reasoningEffort）：'' = 跟随默认，否则 off / low / high / max */
-  const [reasoningEffort, setReasoningEffort] = useState<EffortValue>('')
+  /** 默认模型与供应商（Prompt 159）：'' = 跟随默认 */
+  const [llmProvider, setLlmProvider] = useState('')
+  const [model, setModel] = useState('')
+  /** 思考深度（reasoningEffort）：'' = 跟随默认 */
+  const [reasoningEffort, setReasoningEffort] = useState('')
   /** 节点派工开头提示词（action）：空串 = 使用默认开头句 */
   const [actionText, setActionText] = useState('')
   const [actionExpanded, setActionExpanded] = useState(false)
-  const actionRef = useRef<HTMLTextAreaElement | null>(null)
   /** 执行方式（生成类 ↔ 固定模板）与固定模板正文 */
   const [nodeMode, setNodeMode] = useState<'generated' | 'fixed'>('generated')
   const [templateText, setTemplateText] = useState('')
@@ -1042,7 +1049,7 @@ export function NodeLibManager(props: {
   const [searchPrompt, setSearchPrompt] = useState(false)
   const [promptMatches, setPromptMatches] = useState<Record<string, string>>({})
   const [promptSearching, setPromptSearching] = useState(false)
-  /** 右侧：吸顶操作（复制/删除/保存后直达单节点同步）+ 空提示词分类折叠 + 派工预览 + 条目化自查清单 */
+  /** 右侧：吸顶操作（复制/删除/保存后直达单节点同步）+ 空提示词分类折叠 + 派工预览 + 条目化AI审查 */
   const [savedBanner, setSavedBanner] = useState(false)
   const [dupBusy, setDupBusy] = useState(false)
   const [delConfirmOpen, setDelConfirmOpen] = useState(false)
@@ -1052,17 +1059,20 @@ export function NodeLibManager(props: {
   const [delErr, setDelErr] = useState('')
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({ logic: true })
   const [dispatchPreviewOpen, setDispatchPreviewOpen] = useState(false)
-  /** 批量选择与两步批量修改向导 */
+  const [, setPreviewRev] = useState(0)
+  /** 批量选择与一页式批量修改弹窗 */
   const [batchMode, setBatchMode] = useState(false)
   const [batchSel, setBatchSel] = useState<Record<string, boolean>>({})
   const [batchWizardOpen, setBatchWizardOpen] = useState(false)
+  const [batchDoneBanner, setBatchDoneBanner] = useState<{ updated: number; skipped: number } | null>(null)
   const installedSkills = useInstalledSkills(true)
+  const availableModels = useAvailableModels(true)
   const [baseline, setBaseline] = useState<{
     title: string; tags: string[]; prompt: string; acceptance: string[]; figures: string[]; skills: string[]
-    reasoningEffort: EffortValue; action: string
+    llmProvider: string; model: string; reasoningEffort: string; action: string
     mode: 'generated' | 'fixed'; templateText: string; formJson: string
   }>({
-    title: '', tags: [], prompt: '', acceptance: [], figures: [], skills: [], reasoningEffort: '', action: '', mode: 'generated', templateText: '', formJson: '',
+    title: '', tags: [], prompt: '', acceptance: [], figures: [], skills: [], llmProvider: '', model: '', reasoningEffort: '', action: '', mode: 'generated', templateText: '', formJson: '',
   })
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
@@ -1071,7 +1081,7 @@ export function NodeLibManager(props: {
   const [syncOpen, setSyncOpen] = useState(false)
   const [syncScope, setSyncScope] = useState<'all' | 'one'>('all')
   const [syncFields, setSyncFields] = useState<Record<string, boolean>>({
-    prompt: true, figures: true, skills: true, reasoningEffort: true, action: true, acceptance: true, title: true, mode: true, form: true,
+    prompt: true, figures: true, skills: true, model: true, reasoningEffort: true, action: true, acceptance: true, title: true, mode: true, form: true,
   })
   const [syncProjects, setSyncProjects] = useState<LibrarySyncProjectView[]>([])
   const [syncSel, setSyncSel] = useState<Record<string, boolean>>({})
@@ -1091,6 +1101,7 @@ export function NodeLibManager(props: {
   const syncPromptDirty = (): void => {
     const dirty = serializedPrompt() !== baseline.prompt
     setPromptDirty((prev) => (prev === dirty ? prev : dirty))
+    if (dispatchPreviewOpen) setPreviewRev((x) => x + 1)
   }
   const dirtyFields = (): string[] => {
     const out: string[] = []
@@ -1106,6 +1117,8 @@ export function NodeLibManager(props: {
         if (promptDirty || serializedPrompt() !== baseline.prompt) out.push('prompt')
         if (!sameList(figures.map((x) => x.trim()), baseline.figures)) out.push('figures')
         if (!sameList(skills, baseline.skills)) out.push('skills')
+        if (llmProvider !== baseline.llmProvider) out.push('llmProvider')
+        if (model !== baseline.model) out.push('model')
         if (reasoningEffort !== baseline.reasoningEffort) out.push('reasoningEffort')
         if (actionText.trim() !== baseline.action.trim()) out.push('action')
       }
@@ -1124,10 +1137,11 @@ export function NodeLibManager(props: {
     if (f.includes('templateText')) parts.push('固定模板')
     if (f.includes('figures')) parts.push('产物')
     if (f.includes('skills')) parts.push('技能')
+    if (f.includes('model') || f.includes('llmProvider')) parts.push('模型')
     if (f.includes('reasoningEffort')) parts.push('思考深度')
     if (f.includes('action')) parts.push('派工开头提示词')
     if (f.includes('prompt')) parts.push('提示词')
-    if (f.includes('acceptance')) parts.push('自查清单')
+    if (f.includes('acceptance')) parts.push('AI审查')
     return parts.join('/ ') + '有改动未保存'
   }
 
@@ -1211,8 +1225,12 @@ export function NodeLibManager(props: {
       setAccept(formatAcceptance((d.def.acceptance ?? []).join('\n')))
       setFigures([...(d.def.figures ?? [])])
       setSkills([...(d.def.skills ?? [])])
-      const initEffort: EffortValue = d.def.reasoningEffort ?? ''
+      const initProvider = typeof d.def.llmProvider === 'string' ? d.def.llmProvider : ''
+      const initModel = typeof d.def.model === 'string' ? d.def.model : ''
+      const initEffort = typeof d.def.reasoningEffort === 'string' ? d.def.reasoningEffort : ''
       const initAction = typeof d.def.action === 'string' ? d.def.action : ''
+      setLlmProvider(initProvider)
+      setModel(initModel)
       setReasoningEffort(initEffort)
       setActionText(initAction)
       setActionExpanded(initAction.trim() !== '')
@@ -1232,6 +1250,8 @@ export function NodeLibManager(props: {
         acceptance: [...(d.def.acceptance ?? [])],
         figures: [...(d.def.figures ?? [])],
         skills: [...(d.def.skills ?? [])],
+        llmProvider: initProvider,
+        model: initModel,
         reasoningEffort: initEffort,
         action: initAction,
         mode: initMode,
@@ -1366,6 +1386,15 @@ export function NodeLibManager(props: {
       if (fields.includes('acceptance')) body.acceptance = acceptanceItems(accept)
       if (fields.includes('figures')) body.figures = cleanedFigures
       if (fields.includes('skills')) body.skills = skills
+      if (fields.includes('model') || fields.includes('llmProvider')) {
+        if (model === '') {
+          body.model = ''
+          body.llmProvider = ''
+        } else {
+          body.model = model
+          body.llmProvider = llmProvider
+        }
+      }
       if (fields.includes('reasoningEffort')) body.reasoningEffort = reasoningEffort
       if (fields.includes('action')) body.action = actionText.trim() === '' ? '' : actionText
       const j = await apiPost<ScenarioNodeSaveResponse & { ok?: boolean; error?: string }>(
@@ -1377,7 +1406,10 @@ export function NodeLibManager(props: {
       }
       const nextBase = {
         title: title.trim(), tags: [...tags], prompt: serializedPrompt(), acceptance: acceptanceItems(accept),
-        figures: cleanedFigures, skills: [...skills], reasoningEffort, action: actionText.trim() === '' ? '' : actionText,
+        figures: cleanedFigures, skills: [...skills],
+        llmProvider: model === '' ? '' : llmProvider,
+        model,
+        reasoningEffort, action: actionText.trim() === '' ? '' : actionText,
         mode: nodeMode, templateText,
         formJson: formDraft != null ? JSON.stringify(formDraft) : '',
       }
@@ -1392,7 +1424,9 @@ export function NodeLibManager(props: {
           acceptance: [...nextBase.acceptance],
           figures: [...nextBase.figures],
           skills: [...nextBase.skills],
-          reasoningEffort: nextBase.reasoningEffort === '' ? null : nextBase.reasoningEffort,
+          llmProvider: nextBase.llmProvider === '' ? null : nextBase.llmProvider,
+          model: nextBase.model === '' ? null : nextBase.model,
+          reasoningEffort: nextBase.reasoningEffort === '' ? null : (nextBase.reasoningEffort as ScenarioNodeDefView['reasoningEffort']),
           action: nextBase.action,
         },
         prompt: nextBase.prompt,
@@ -1598,11 +1632,54 @@ export function NodeLibManager(props: {
     return nodeLibKindOf(r) === kind
   })
   const hiddenMatchCount = countHiddenSearchMatches(queryMatchedRows.length, filtered.length, hasQuery)
+  const activeFilterCount = (kind !== 'all' ? 1 : 0) + (scenarioTagFilter !== '' ? 1 : 0) + (tagFilter !== '' ? 1 : 0)
   const resetListFilters = (): void => {
     setKind('all')
     setScenarioTagFilter('')
     setTagFilter('')
   }
+  const computeFilterPopPos = (): { top: number; left: number; width: number } | null => {
+    const el = filterBtnRef.current
+    if (el == null || typeof window === 'undefined') return null
+    const rect = el.getBoundingClientRect()
+    const vw = window.innerWidth
+    const vh = window.innerHeight
+    const width = Math.min(312, Math.max(248, vw - 16))
+    const left = Math.max(8, Math.min(rect.left, vw - width - 8))
+    const top = Math.max(8, Math.min(rect.bottom + 6, Math.max(8, vh - 260)))
+    return { top, left, width }
+  }
+  const toggleFilterPop = (): void => {
+    if (filterPopOpen) { setFilterPopOpen(false); return }
+    setFilterPopPos(computeFilterPopPos())
+    setFilterPopOpen(true)
+  }
+  useEffect(() => {
+    if (!filterPopOpen || typeof document === 'undefined') return
+    const onDown = (e: MouseEvent): void => {
+      const target = e.target as Node | null
+      if (target != null && (filterBtnRef.current?.contains(target) || filterPopRef.current?.contains(target))) return
+      setFilterPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setFilterPopOpen(false)
+      }
+    }
+    const onResize = (): void => setFilterPopPos(computeFilterPopPos())
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    window.addEventListener('resize', onResize)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('resize', onResize)
+    }
+  }, [filterPopOpen])
+  useEffect(() => {
+    if (isMobile && mobilePane === 'detail') setFilterPopOpen(false)
+  }, [isMobile, mobilePane])
 
   const runManageTag = async (action: 'rename' | 'delete', tag: string, newTag?: string): Promise<void> => {
     if (tagMgrBusy) return
@@ -1756,11 +1833,16 @@ export function NodeLibManager(props: {
         : r.figure === true
           ? { label: '图件', cls: 'is-fig' }
           : null
+    const rowModelLabel = resolveModelDisplayName(availableModels.catalog, r.llmProvider, r.model)
     const tipParts = [r.title]
     if (rowTags.length > 0) tipParts.push('标签：' + rowTags.join('、'))
     if (rowSkills.length > 0) tipParts.push('技能：' + rowSkills.join('、'))
+    if (r.model != null && r.model !== '') {
+      tipParts.push('模型：' + (r.llmProvider != null && r.llmProvider !== '' ? r.llmProvider + '/' + r.model : r.model))
+    }
     if (r.reasoningEffort != null) tipParts.push('思考深度：' + r.reasoningEffort)
     if (rowScenarios.length > 0) tipParts.push('所属场景：' + rowScenarios.join('、'))
+    const showModelTag = rowKind === 'text' && r.model != null && r.model !== ''
     const showEffortTag = rowKind === 'text' && r.reasoningEffort != null && r.reasoningEffort !== 'low'
     const hasSubTags = rowTags.length > 0 || (isDupTitle && rowScenarios.length > 0)
     return h('button', {
@@ -1789,6 +1871,12 @@ export function NodeLibManager(props: {
           title: '已挂载技能：' + rowSkills.join('、'),
           'aria-label': '已挂载 ' + String(rowSkills.length) + ' 个技能',
         })
+        : null,
+      showModelTag
+        ? h('span', {
+          className: 'sw-nlm-modeltag',
+          title: '节点默认模型：' + (r.llmProvider != null && r.llmProvider !== '' ? r.llmProvider + '/' + String(r.model) : String(r.model)),
+        }, rowModelLabel)
         : null,
       showEffortTag
         ? h('span', {
@@ -1823,7 +1911,7 @@ export function NodeLibManager(props: {
       return h('div', { className: 'sw-nlm-empty' },
         '从左列选一个节点。',
         h('br'),
-        '右边可编辑节点名称 / 产物 / 技能 / 提示词 / 自查清单。')
+        '右边可编辑节点名称 / 产物 / 技能 / 提示词 / AI审查。')
     }
     if (detailErr !== '') {
       return h('div', { className: 'sw-nlm-empty' },
@@ -1844,39 +1932,19 @@ export function NodeLibManager(props: {
         ? '内置技能脚本：boq-split（从投资概算表直出，不耗 AI Token）'
         : '生成类由 AI 写手按提示词与默认技能撰写正文；固定模板直接用变量渲染 Markdown 产出正文，0 Token 直出。'
 
-    const visibleCats = PROMPT_CATS.filter(([ck]) => expandedCats[ck] === true || (parts[ck] ?? '').trim() !== '')
-    const collapsedCats = PROMPT_CATS.filter(([ck]) => !(expandedCats[ck] === true || (parts[ck] ?? '').trim() !== ''))
-
-    const promptCats = visibleCats.map(([key, label, hint]) => h('div', { className: 'sw-prompt-cat', key },
-      h('div', { className: 'sw-prompt-h', title: hint },
-        h('span', { className: 'sw-prompt-lbl' }, label)),
-      h('textarea', {
-        // v0.47.7：非受控 —— 每次 render 都带 key（promptSeq 在换节点/重置时 +1）重挂载一次，
-        // 打字期间不再被 React 回写 value，行尾回车就能正常换行
-        key: String(promptSeq) + ':' + key,
-        className: 'sw-prompt-ta',
-        'aria-label': '提示词 · ' + label,
-        rows: promptRows(parts[key] ?? ''),
-        defaultValue: parts[key] ?? '',
-        ref: (el: HTMLTextAreaElement | null) => { promptRefs.current[key] = el },
-        onInput: syncPromptDirty,
-        onBlur: syncPromptDirty,
-        spellCheck: false,
-        placeholder: hint !== '' ? hint : '（这一类暂时没有要求，留空即可）',
-      })))
-
-    const buildDispatchPreview = (): string => {
-      const lines: string[] = ['# ' + (title.trim() || d.title)]
-      if (reasoningEffort !== '') lines.push('', '思考深度：' + reasoningEffort)
-      if (skills.length > 0) lines.push('', '挂载技能：' + skills.join('、'))
-      if (actionText.trim() !== '') lines.push('', '【派工开头提示词】', actionText.trim())
-      const bodyPrompt = serializedPrompt().trim()
-      if (bodyPrompt !== '') lines.push('', bodyPrompt)
-      else lines.push('', '（当前未填写任何提示词分类）')
-      return lines.join('\n')
-    }
-
-    const showActionField = actionExpanded || actionText.trim() !== ''
+    const dispatchPreviewText = dispatchPreviewOpen
+      ? buildNodeDispatchPromptPreview({
+        title: title.trim() || d.title,
+        provider: llmProvider,
+        model,
+        effort: reasoningEffort,
+        catalog: availableModels.catalog,
+        skills,
+        actionText,
+        promptBody: serializedPrompt(),
+        acceptance: acceptanceItems(accept),
+      })
+      : ''
 
     return h('div', { style: { display: 'flex', flexDirection: 'column', minHeight: '100%' } },
       // 通栏吸顶节点头（点击节点名称可直接原地改名；左两行分层 + 右核心按钮与「⋯」更多菜单）
@@ -2017,6 +2085,20 @@ export function NodeLibManager(props: {
         h('div', { className: 'sw-block sw-nlm-infoblock' },
           h('div', { className: 'sw-block-h' },
             h('span', { title: typeTip }, '基本信息'),
+            h(InfoHelpButton, {
+              compact: true,
+              title: '节点基本信息说明',
+              items: d.hasForm
+                ? [
+                  '表单类节点暂锁定，暂不支持切换为生成类或固定模板。',
+                  '修改保存后影响后续新建项目；已有项目可通过「同步本节点」按需同步。',
+                ]
+                : [
+                  '生成类：由 AI 写手按提示词、默认技能与模型/推理等级撰写正文。',
+                  '固定模板：直接用项目变量渲染产出正文，不调用 AI、0 Token 直出。',
+                  '修改保存后影响后续新建项目；已有项目可通过「同步本节点」按需同步。',
+                ],
+            }),
             h('span', { className: 'sw-grow' }),
             h('div', { className: 'sw-nlm-typebar-hd', title: typeTip },
               d.hasForm
@@ -2047,14 +2129,14 @@ export function NodeLibManager(props: {
             }),
             showInfoBody
               ? h('div', { style: { display: 'flex', flexDirection: 'column', borderTop: '1px solid #f1f5f9' } },
-                h(CompactProductsRow, {
+                h(ProductsEditor, {
                   mainOutput: d.output,
                   extras: figures,
                   onChangeExtras: setFigures,
                   baseName: d.id + '_' + (title.trim() || d.title),
                   resetKey: d.key,
                 }),
-                h(CompactSkillsRow, {
+                h(SkillsEditor, {
                   value: skills,
                   onChange: setSkills,
                   skills: installedSkills.skills,
@@ -2064,21 +2146,29 @@ export function NodeLibManager(props: {
                 h('div', { className: 'sw-nlm-infrow' },
                   h('span', {
                     className: 'sw-nlm-infk',
-                    title: '未显式设置时按默认档 low 高亮；再点一次已选档可恢复默认',
-                  }, '思考深度'),
+                    title: '决定本节派工给 AI 写手时的默认模型与推理等级；未显式设置时跟随系统默认',
+                  }, '模型与推理'),
                   h('div', { className: 'sw-nlm-infv' },
-                    h(EffortSegment, {
-                      value: reasoningEffort,
-                      onChange: setReasoningEffort,
+                    h(ModelEffortPicker, {
+                      provider: llmProvider,
+                      model,
+                      effort: reasoningEffort,
+                      catalog: availableModels.catalog,
+                      loading: availableModels.loading,
                       compact: true,
-                      ariaLabel: '节点默认思考深度',
+                      ariaLabel: '节点默认模型与推理等级',
+                      onChange: (next) => {
+                        setLlmProvider(next.provider)
+                        setModel(next.model)
+                        setReasoningEffort(next.effort)
+                      },
                     }),
                     h(InfoHelpButton, {
                       compact: true,
-                      title: '思考深度说明',
+                      title: '模型与推理等级说明',
                       items: [
-                        '决定本节派工给 AI 写手时的默认推理深度；未显式设置时跟随系统默认档（low）。',
-                        '再次点击已高亮的档位可恢复为跟随默认。',
+                        '决定本节派工给 AI 写手时的默认模型与推理等级；未显式设置时跟随系统默认配置。',
+                        '切换模型后，推理等级会自动按目标模型支持的能力联动，避免无效组合。',
                       ],
                     }),
                   ),
@@ -2124,71 +2214,39 @@ export function NodeLibManager(props: {
           : h('div', { className: 'sw-block' },
             h('div', { className: 'sw-block-h' },
               h('span', null, '提示词'),
+              h(InfoHelpButton, {
+                compact: true,
+                title: '提示词说明',
+                items: [
+                  '这里编辑节点库中派工给 AI 写手的写作要求；保存后影响后续新建项目，已有项目可通过「同步本节点」按需同步。',
+                  '空分类默认折叠为底部「+ 添加」胶囊，点击即可按需展开填写。',
+                ],
+              }),
               h('span', { className: 'sw-grow' }),
               h('button', {
                 type: 'button',
                 className: 'sw-mini' + (dispatchPreviewOpen ? ' on' : ''),
+                title: '实时预览当前节点派工给 AI 写手的完整提示词（含未保存修改）',
                 onClick: () => setDispatchPreviewOpen((v) => !v),
-              }, dispatchPreviewOpen ? '收起派工预览' : '预览派工文本'),
+              }, dispatchPreviewOpen ? '收起预览' : '预览节点派工提示词'),
             ),
             h('div', { className: 'sw-block-b' },
-              dispatchPreviewOpen
-                ? h('pre', { className: 'sw-nlm-dispatch' }, buildDispatchPreview())
-                : null,
-              h('div', { className: 'sw-nlm-prompts' },
-                showActionField
-                  ? h('div', { className: 'sw-prompt-cat', key: 'action' },
-                    h('div', { className: 'sw-prompt-h' },
-                      h('span', { className: 'sw-prompt-lbl' }, '节点派工开头提示词'),
-                      h(InfoHelpButton, {
-                        compact: true,
-                        title: '派工开头提示词说明',
-                        items: [
-                          '派工包第一段（身份与交付纪律），非空时替换系统默认开头句；一般不用修改。',
-                          '清空并保存可恢复使用系统默认开头句。',
-                        ],
-                      }),
-                    ),
-                    h('textarea', {
-                      ref: (el: HTMLTextAreaElement | null) => { actionRef.current = el },
-                      className: 'sw-prompt-ta',
-                      'aria-label': '节点派工开头提示词',
-                      rows: 2,
-                      value: actionText,
-                      placeholder: '留空 = 使用系统默认开头句（一般不用修改）',
-                      onInput: (e: { target: { value: string } }) => setActionText(e.target.value),
-                    }),
-                  )
-                  : null,
-                ...promptCats,
-                (!showActionField || collapsedCats.length > 0)
-                  ? h('div', { className: 'sw-nlm-catpills' },
-                    !showActionField
-                      ? h('button', {
-                        key: 'pill-action',
-                        type: 'button',
-                        className: 'sw-nlm-catpill',
-                        onClick: () => {
-                          setActionExpanded(true)
-                          if (typeof requestAnimationFrame === 'function') {
-                            requestAnimationFrame(() => { actionRef.current?.focus() })
-                          }
-                        },
-                      }, '+ 添加「派工开头提示词」')
-                      : null,
-                    collapsedCats.map(([ck, label]) => h('button', {
-                      key: 'pill-' + ck,
-                      type: 'button',
-                      className: 'sw-nlm-catpill',
-                      onClick: () => {
-                        setExpandedCats((prev) => ({ ...prev, [ck]: true }))
-                        if (typeof requestAnimationFrame === 'function') {
-                          requestAnimationFrame(() => { promptRefs.current[ck]?.focus() })
-                        }
-                      },
-                    }, '+ 添加「' + label + '」')),
-                  )
-                  : null))),
+              h(PromptSectionsEditor, {
+                previewOpen: dispatchPreviewOpen,
+                previewText: dispatchPreviewText,
+                showAction: true,
+                actionText,
+                actionExpanded,
+                onExpandAction: () => setActionExpanded(true),
+                onChangeAction: setActionText,
+                seedParts: parts,
+                mountKey: String(promptSeq),
+                expandedCats,
+                onExpandCat: (ck) => setExpandedCats((prev) => ({ ...prev, [ck]: true })),
+                partRefs: promptRefs,
+                onPartsInput: syncPromptDirty,
+                onPartsBlur: syncPromptDirty,
+              }))),
       h(AcceptanceEditor, {
         value: accept,
         onChange: setAccept,
@@ -2201,7 +2259,102 @@ export function NodeLibManager(props: {
     )
   })()
 
-  const nodeDirty = dirtyFields().length > 0
+  const filterPopover = filterPopOpen && filterPopPos != null && typeof document !== 'undefined'
+    ? createPortal(
+      h('div', { className: 'sw-nlm-fltpop-layer' },
+        h('div', {
+          ref: filterPopRef,
+          className: 'sw-nlm-fltpop',
+          role: 'dialog',
+          'aria-label': '节点筛选条件',
+          style: {
+            top: String(filterPopPos.top) + 'px',
+            left: String(filterPopPos.left) + 'px',
+            width: String(filterPopPos.width) + 'px',
+          },
+        },
+          h('div', { className: 'sw-nlm-fltsec' },
+            h('div', { className: 'sw-nlm-fltsec-t' }, '节点类型'),
+            h('div', { className: 'sw-nlm-fltpills' },
+              ...FILTER_KIND_OPTIONS.map(([k, label]) => h('button', {
+                key: 'fp-k-' + k,
+                type: 'button',
+                className: 'sw-nlm-fltpill' + (kind === k ? ' on' : ''),
+                'aria-pressed': kind === k,
+                onClick: () => setKind(k),
+              }, label + ' (' + String(kindCounts[k]) + ')')),
+            ),
+          ),
+          scenarioTags.length > 0
+            ? h('div', { className: 'sw-nlm-fltsec' },
+              h('div', { className: 'sw-nlm-fltsec-t' }, '所属场景'),
+              h('div', { className: 'sw-nlm-fltpills' },
+                h('button', {
+                  key: 'fp-sc-all',
+                  type: 'button',
+                  className: 'sw-nlm-fltpill' + (scenarioTagFilter === '' ? ' on' : ''),
+                  'aria-pressed': scenarioTagFilter === '',
+                  onClick: () => setScenarioTagFilter(''),
+                }, '全部场景'),
+                ...scenarioTags.map((tag) => h('button', {
+                  key: 'fp-sc-' + tag,
+                  type: 'button',
+                  className: 'sw-nlm-fltpill' + (scenarioTagFilter === tag ? ' on' : ''),
+                  'aria-pressed': scenarioTagFilter === tag,
+                  onClick: () => setScenarioTagFilter(scenarioTagFilter === tag ? '' : tag),
+                }, tag)),
+              ),
+            )
+            : null,
+          h('div', { className: 'sw-nlm-fltsec' },
+            h('div', { className: 'sw-nlm-fltsec-t' }, '自定义标签'),
+            allTags.length === 0
+              ? h('div', { className: 'sw-nlm-fltpop-empty' },
+                h('span', null, '暂无自定义标签'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-nlm-fltpop-link',
+                  onClick: () => {
+                    setFilterPopOpen(false)
+                    setTagMgrErr('')
+                    setTagMgrRenaming(null)
+                    setTagMgrDeleting('')
+                    setTagMgrOpen(true)
+                  },
+                }, '管理标签'),
+              )
+              : h('div', { className: 'sw-nlm-fltpills' },
+                h('button', {
+                  key: 'fp-tg-all',
+                  type: 'button',
+                  className: 'sw-nlm-fltpill' + (tagFilter === '' ? ' on' : ''),
+                  'aria-pressed': tagFilter === '',
+                  onClick: () => setTagFilter(''),
+                }, '全部标签'),
+                ...allTags.map((t) => h('button', {
+                  key: 'fp-tg-' + t.name,
+                  type: 'button',
+                  className: 'sw-nlm-fltpill' + (tagFilter === t.name ? ' on' : ''),
+                  'aria-pressed': tagFilter === t.name,
+                  onClick: () => setTagFilter(tagFilter === t.name ? '' : t.name),
+                }, t.name + ' (' + String(t.count) + ')')),
+              ),
+          ),
+          activeFilterCount > 0
+            ? h('div', { className: 'sw-nlm-fltpop-foot' },
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                onClick: () => { resetListFilters(); setFilterPopOpen(false) },
+              }, '重置全部筛选'),
+            )
+            : null,
+        ),
+      ),
+      document.body,
+    )
+    : null
+
   return h(Sheet, {
     key: 'node-lib',
     kind: 'config',
@@ -2212,14 +2365,8 @@ export function NodeLibManager(props: {
       props.scenarios.length === 0
         ? h('span', { key: 'glb', className: 'sw-badge', title: '当前未创建场景，直接管理全局节点库' }, '全局节点库')
         : null,
-      detail != null
-        ? h('span', {
-          key: 'st',
-          className: saving ? 'sw-badge' : (nodeDirty ? 'sw-badge sw-badge-warn' : 'sw-badge sw-badge-ok'),
-        }, saving ? '保存中…' : (nodeDirty ? '未保存' : '已保存'))
-        : null,
-      detail?.def != null
-        ? h('span', { key: 'grp', className: 'sw-badge' }, groupOfNodeKey(detail.def.key))
+      rows.length > 0
+        ? h('span', { key: 'cnt', className: 'sw-nlm-cntpill' }, String(rows.length) + ' 个节点')
         : null,
     ],
     onClose: requestClose,
@@ -2228,7 +2375,7 @@ export function NodeLibManager(props: {
         type: 'button',
         className: 'sw-mini' + (batchMode ? ' on' : ''),
         disabled: saving || listBusy,
-        title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量挂载/移除技能、修改提示词分类或自查清单',
+        title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量挂载/移除技能、修改提示词分类或AI审查',
         onClick: toggleBatchMode,
       }, batchMode ? '退出批量选择' : '批量选择'),
       h('button', {
@@ -2253,7 +2400,7 @@ export function NodeLibManager(props: {
           ? '尚未创建场景，新建场景与项目后可同步节点配置'
           : (dirtyFields().length > 0
             ? '先保存当前节点改动，再同步到项目'
-            : '把节点管理中的提示词（清覆盖）、图产物、默认技能、自查清单、名称、执行方式、表单结构同步给已有项目'),
+            : '把节点管理中的提示词（清覆盖）、图产物、默认技能、AI审查、名称、执行方式、表单结构同步给已有项目'),
         onClick: () => { void openSync('all') },
       }, '同步到项目'),
       h(InfoHelpButton, {
@@ -2391,6 +2538,25 @@ export function NodeLibManager(props: {
                 : '生成类节点创建后生成初始提示词文件，立即进入编辑。'),
         )
         : null,
+      batchDoneBanner != null
+        ? h('div', { className: 'sw-nlm-savedbar', role: 'status', style: { margin: '8px 14px 4px' } },
+          h('span', null,
+            '批量修改已完成：更新 ' + String(batchDoneBanner.updated) + ' 个节点'
+            + (batchDoneBanner.skipped > 0 ? '，跳过 ' + String(batchDoneBanner.skipped) + ' 个' : '')),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            onClick: () => { setBatchDoneBanner(null); void openSync('all') },
+          }, '立即同步到项目 →'),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            'aria-label': '关闭提示',
+            onClick: () => setBatchDoneBanner(null),
+          }, '×'),
+        )
+        : null,
       listIssues.length > 0
         ? h('div', { className: 'sw-warn', role: 'alert' },
           '节点库有问题：' + listIssues.slice(0, 3).join('；') + (listIssues.length > 3 ? '…（还有 ' + String(listIssues.length - 3) + ' 条）' : ''))
@@ -2425,48 +2591,55 @@ export function NodeLibManager(props: {
         !isMobile || mobilePane === 'list'
           ? h('div', { className: 'sw-nlm-left' },
           h('div', { className: 'sw-nlm-lsearch' },
-            h('input', {
-              className: 'sw-input sw-nlm-q',
-              value: q,
-              placeholder: '搜索名称 / 标签 / 章节 / 技能…',
-              'aria-label': '搜索节点',
-              onChange: (e: { target: { value: string } }) => setQ(e.target.value),
-            }),
-            h('label', {
-              className: 'sw-nlm-promptpill' + (searchPrompt ? ' on' : ''),
-              title: '勾选后同时全文检索所有节点的提示词正文与固定模板（防抖 300ms）',
-            },
+            h('div', { className: 'sw-nlm-qwrap' },
               h('input', {
-                type: 'checkbox',
-                checked: searchPrompt,
-                onChange: () => setSearchPrompt((v) => !v),
+                className: 'sw-input sw-nlm-q',
+                value: q,
+                placeholder: '搜索名称 / 标签 / 章节 / 技能…',
+                'aria-label': '搜索节点',
+                onChange: (e: { target: { value: string } }) => setQ(e.target.value),
               }),
-              promptSearching ? '检索中…' : '搜提示词',
+              q !== ''
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-nlm-qclr',
+                  title: '清空搜索关键词',
+                  'aria-label': '清空搜索关键词',
+                  onClick: () => setQ(''),
+                }, '×')
+                : null,
             ),
+            h('button', {
+              type: 'button',
+              className: 'sw-nlm-promptpill' + (searchPrompt ? ' on' : ''),
+              'aria-pressed': searchPrompt,
+              title: '开启后同时全文检索所有节点的提示词正文与固定模板（防抖 300ms）',
+              onClick: () => setSearchPrompt((v) => !v),
+            }, promptSearching ? '检索中…' : '含提示词'),
           ),
           h('div', { className: 'sw-nlm-lfilters', role: 'group', 'aria-label': '筛选与视图切换' },
-            h('select', {
-              className: 'sw-nlm-kind-sel',
-              'aria-label': '按类型筛选节点',
-              value: kind,
-              onChange: (e: { target: { value: string } }) => setKind(e.target.value as NodeLibKind),
-            },
-              ...NODE_LIB_KIND_LABEL.map(([k, label]) => h('option', {
-                key: 'kf-' + k,
-                value: k,
-              }, label + ' (' + String(kindCounts[k]) + ')')),
-            ),
-            scenarioTags.length > 0
-              ? h('select', {
-                className: 'sw-nlm-kindsel',
-                'aria-label': '按所属场景标签筛选',
-                value: scenarioTagFilter,
-                onChange: (e: { target: { value: string } }) => setScenarioTagFilter(e.target.value),
+            h('button', {
+              ref: filterBtnRef,
+              type: 'button',
+              className: 'sw-nlm-fltbtn' + (activeFilterCount > 0 || filterPopOpen ? ' on' : ''),
+              'aria-haspopup': 'dialog',
+              'aria-expanded': filterPopOpen,
+              title: '按节点类型、所属场景或自定义标签筛选节点',
+              onClick: toggleFilterPop,
+            }, activeFilterCount > 0 ? '筛选 (' + String(activeFilterCount) + ') ▾' : '筛选 ▾'),
+            h('button', {
+              type: 'button',
+              className: 'sw-nlm-tmgrbtn',
+              title: '查看全库标签节点数、重命名/合并近义标签或移除标签',
+              onClick: () => {
+                setFilterPopOpen(false)
+                setTagMgrErr('')
+                setTagMgrRenaming(null)
+                setTagMgrDeleting('')
+                setTagMgrOpen(true)
               },
-                h('option', { value: '' }, '全部场景 (' + String(scenarioTags.length) + ')'),
-                ...scenarioTags.map((tag) => h('option', { key: 'st-' + tag, value: tag }, '场景：' + tag)),
-              )
-              : null,
+            }, '标签管理'),
+            h('span', { className: 'sw-grow' }),
             h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '列表视图' },
               h('button', {
                 type: 'button',
@@ -2482,29 +2655,50 @@ export function NodeLibManager(props: {
               }, '平铺'),
             ),
           ),
-          h('div', { className: 'sw-nlm-lfilters-row2', role: 'group', 'aria-label': '自定义标签筛选与管理' },
-            h('select', {
-              className: 'sw-nlm-kind-sel',
-              style: { flex: 1, minWidth: 0 },
-              'aria-label': '按自定义标签筛选',
-              value: tagFilter,
-              onChange: (e: { target: { value: string } }) => setTagFilter(e.target.value),
-            },
-              h('option', { value: '' }, '全部标签 (' + String(allTags.length) + ')'),
-              ...allTags.map((t) => h('option', { key: 'tf-' + t.name, value: t.name }, '标签：' + t.name + ' (' + String(t.count) + ')')),
-            ),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              title: '查看全库标签节点数、重命名/合并近义标签或移除标签',
-              onClick: () => {
-                setTagMgrErr('')
-                setTagMgrRenaming(null)
-                setTagMgrDeleting('')
-                setTagMgrOpen(true)
-              },
-            }, '标签管理'),
-          ),
+          activeFilterCount > 0
+            ? h('div', { className: 'sw-nlm-fltbar', role: 'region', 'aria-label': '已生效筛选条件' },
+              h('div', { className: 'sw-nlm-fltchips' },
+                kind !== 'all'
+                  ? h('span', { key: 'fc-kind', className: 'sw-nlm-fltchip' },
+                    '类型：' + filterKindLabelOf(kind),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-nlm-fltchip-x',
+                      'aria-label': '清除类型筛选',
+                      onClick: () => setKind('all'),
+                    }, '×'),
+                  )
+                  : null,
+                scenarioTagFilter !== ''
+                  ? h('span', { key: 'fc-scn', className: 'sw-nlm-fltchip' },
+                    '场景：' + scenarioTagFilter,
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-nlm-fltchip-x',
+                      'aria-label': '清除场景筛选',
+                      onClick: () => setScenarioTagFilter(''),
+                    }, '×'),
+                  )
+                  : null,
+                tagFilter !== ''
+                  ? h('span', { key: 'fc-tag', className: 'sw-nlm-fltchip' },
+                    '标签：' + tagFilter,
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-nlm-fltchip-x',
+                      'aria-label': '清除标签筛选',
+                      onClick: () => setTagFilter(''),
+                    }, '×'),
+                  )
+                  : null,
+              ),
+              h('button', {
+                type: 'button',
+                className: 'sw-nlm-fltclr',
+                onClick: resetListFilters,
+              }, '重置'),
+            )
+            : null,
           batchMode
             ? h('div', { className: 'sw-nlm-batchbar' },
               h('button', { type: 'button', className: 'sw-mini', onClick: selectAllFiltered }, '全选当前筛选'),
@@ -2553,12 +2747,13 @@ export function NodeLibManager(props: {
                       ? filtered.map(rowOf)
                       : groupedFiltered.map(([gName, gRows]) => {
                         const opened = isGroupOpen(gName)
+                        const hasSelected = selKey !== '' && gRows.some((r) => r.key === selKey)
                         const selInGrp = batchMode ? gRows.filter((r) => batchSel[r.key] === true).length : 0
                         const allGrp = batchMode && gRows.length > 0 && selInGrp === gRows.length
                         const someGrp = batchMode && selInGrp > 0 && selInGrp < gRows.length
-                        return h('div', { key: 'grp-' + gName },
+                        return h('div', { key: 'grp-' + gName, className: 'sw-nlm-grp' },
                           h('div', {
-                            className: 'sw-nlm-grp-h',
+                            className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
                             onClick: () => toggleGroup(gName),
                           },
                             batchMode
@@ -2571,13 +2766,14 @@ export function NodeLibManager(props: {
                                 onChange: () => toggleBatchGroup(gRows),
                               })
                               : null,
-                            h('span', null, opened ? '▾' : '▸'),
-                            h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, gName),
+                            h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
+                            h('span', { className: 'sw-nlm-grp-t' }, gName),
                             h('span', { className: 'sw-nlm-grp-cnt' }, String(gRows.length)),
                           ),
-                          opened ? gRows.map(rowOf) : null,
+                          opened ? h('div', { className: 'sw-nlm-grp-kids' }, gRows.map(rowOf)) : null,
                         )
-                      })))
+                      })),
+          filterPopover)
           : null,
         !isMobile || mobilePane === 'detail'
           ? h('div', { className: 'sw-nlm-edit' },
@@ -2603,16 +2799,16 @@ export function NodeLibManager(props: {
           selectedRows: batchSelectedRows,
           installedSkills: installedSkills.skills.map((s) => s.name),
           allTags,
+          catalog: availableModels.catalog,
+          modelsLoading: availableModels.loading,
           toast: props.toast,
-          onApplied: () => {
-            void loadList(startDir)
-            if (selKey !== '') void loadDetail(selKey)
-          },
-          onOpenSync: () => {
+          onApplied: (res) => {
             setBatchWizardOpen(false)
             setBatchMode(false)
             setBatchSel({})
-            void openSync('all')
+            setBatchDoneBanner({ updated: res.updatedCount, skipped: res.skippedCount })
+            void loadList(startDir)
+            if (selKey !== '') void loadDetail(selKey)
           },
           onClose: () => setBatchWizardOpen(false),
         })
@@ -2820,9 +3016,10 @@ export function NodeLibManager(props: {
                               h('span', { className: 'sw-cmp-badge' + (df.prompt.length > 0 ? ' new' : '') }, '提示词覆盖 ' + String(df.prompt.length)),
                               h('span', { className: 'sw-cmp-badge' + (df.figures.length > 0 ? ' new' : '') }, '图产物 ' + String(df.figures.length)),
                               h('span', { className: 'sw-cmp-badge' + (df.skills.length > 0 ? ' new' : '') }, '默认技能 ' + String(df.skills.length)),
+                              h('span', { className: 'sw-cmp-badge' + ((df.model?.length ?? 0) > 0 ? ' new' : '') }, '默认模型 ' + String(df.model?.length ?? 0)),
                               h('span', { className: 'sw-cmp-badge' + ((df.reasoningEffort?.length ?? 0) > 0 ? ' new' : '') }, '思考深度 ' + String(df.reasoningEffort?.length ?? 0)),
                               h('span', { className: 'sw-cmp-badge' + ((df.action?.length ?? 0) > 0 ? ' new' : '') }, '开头提示词 ' + String(df.action?.length ?? 0)),
-                              h('span', { className: 'sw-cmp-badge' + (df.acceptance.length > 0 ? ' new' : '') }, '自查清单 ' + String(df.acceptance.length)),
+                              h('span', { className: 'sw-cmp-badge' + (df.acceptance.length > 0 ? ' new' : '') }, 'AI审查 ' + String(df.acceptance.length)),
                               h('span', { className: 'sw-cmp-badge' }, '名称 ' + String(df.title.length)),
                               h('span', { className: 'sw-cmp-badge' + ((df.mode?.length ?? 0) > 0 ? ' new' : '') }, '执行方式 ' + String(df.mode?.length ?? 0)),
                             ),
@@ -2841,8 +3038,8 @@ export function NodeLibManager(props: {
                       : r.changed === false
                         ? (r.note != null && r.note !== '' ? r.note : '已是最新')
                         : '清提示词覆盖 ' + String(r.prompt ?? 0) + '、图产物 ' + String(r.figures ?? 0)
-                          + '、默认技能 ' + String(r.skills ?? 0) + '、思考深度 ' + String(r.reasoningEffort ?? 0)
-                          + '、开头提示词 ' + String(r.action ?? 0) + '、自查清单 ' + String(r.acceptance ?? 0)
+                          + '、默认技能 ' + String(r.skills ?? 0) + '、默认模型 ' + String(r.model ?? 0) + '、思考深度 ' + String(r.reasoningEffort ?? 0)
+                          + '、开头提示词 ' + String(r.action ?? 0) + '、AI审查 ' + String(r.acceptance ?? 0)
                           + '、名称 ' + String(r.title ?? 0) + '、执行方式 ' + String(r.mode ?? 0)
                           + '（板子 v' + String(r.version ?? '?') + '）'))),
               ),

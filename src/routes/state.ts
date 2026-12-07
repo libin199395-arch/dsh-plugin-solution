@@ -218,6 +218,9 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       lastReject: n.lastReject ?? null, review: reviewOf(n), deps: n.deps ?? [],
       // P2-6：deps 里板子不存在的 id（面板据此显示「依赖不存在」并可定位）
       depsMissing: (n.deps ?? []).filter((d) => !byId.has(d)),
+      // Prompt 159：节点级默认模型与供应商（null = 跟随插件默认）
+      llmProvider: n.llmProvider ?? null,
+      model: n.model ?? null,
       // v0.49.0：节点级思考深度（null = 没设过，派工时不传 reasoningEffort）
       reasoningEffort: n.reasoningEffort ?? null,
       // V1.0：动作与技能（配置页回填；role 由类型派生，不回传）

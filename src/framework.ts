@@ -122,6 +122,8 @@ export const FRAMEWORK_ACTION_FIELDS = [
   'figures',
   'acceptance',
   'skills',
+  'llmProvider',
+  'model',
   'reasoningEffort',
   'action',
   'freezeBaseline',

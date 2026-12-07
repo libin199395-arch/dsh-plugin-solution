@@ -43,9 +43,11 @@ export type NodeKind = (typeof NODE_KINDS)[number]
 export const NODE_MODES = ['question', 'fixed', 'generated', 'stub'] as const
 export type NodeMode = (typeof NODE_MODES)[number]
 
-/** 节点级默认思考深度：缺省（undefined）= 跟随默认档 */
+/** 节点级默认思考深度四档常量（保留导出不变以兼容既有引用） */
 export const NODE_REASONING_EFFORTS = ['off', 'low', 'high', 'max'] as const
-export type NodeReasoningEffort = (typeof NODE_REASONING_EFFORTS)[number]
+/** 节点级扩展推理等级全集（兼容多模型常见推理档位） */
+export const NODE_EXTENDED_REASONING_EFFORTS = ['none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+export type NodeReasoningEffort = (typeof NODE_EXTENDED_REASONING_EFFORTS)[number]
 
 /**
  * NodeDef 的**唯一键序**：解析、序列化、diff 全按它走。
@@ -68,6 +70,8 @@ export const NODE_DEF_KEYS = [
   'form',
   'acceptance',
   'skills',
+  'llmProvider',
+  'model',
   'reasoningEffort',
   'action',
   'freezeBaseline',
@@ -194,6 +198,10 @@ export interface NodeDef {
   acceptance: string[]
   /** V1.0：本节允许读的技能名（`~/.dsh/skills/<name>`）；缺省 = 不读技能目录 */
   skills?: string[]
+  /** 节点级默认模型供应商：未设/空串表示跟随默认 */
+  llmProvider?: string
+  /** 节点级默认模型标识：未设/空串表示跟随默认 */
+  model?: string
   /** 节点级默认思考深度：未设/空串表示跟随默认 */
   reasoningEffort?: NodeReasoningEffort
   /** 节点派工开头提示词：非空才落盘，空表示使用默认开头句 */
@@ -571,16 +579,56 @@ export function parseNodeDef(raw: unknown, where = 'node'): NodeDef {
     }
   }
 
+  let llmProvider: string | undefined
+  if (raw.llmProvider !== undefined && raw.llmProvider !== null) {
+    if (typeof raw.llmProvider !== 'string') {
+      issues.push(where + '：llmProvider 必须是字符串，实际「' + show(raw.llmProvider) + '」')
+    } else {
+      const trimmed = raw.llmProvider.trim()
+      if (trimmed !== '') {
+        if (trimmed.length > 128) {
+          issues.push(where + '：llmProvider 不能超过 128 字符')
+        } else if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+          issues.push(where + '：llmProvider 不能包含换行或控制字符')
+        } else {
+          llmProvider = trimmed
+        }
+      }
+    }
+  }
+
+  let model: string | undefined
+  if (raw.model !== undefined && raw.model !== null) {
+    if (typeof raw.model !== 'string') {
+      issues.push(where + '：model 必须是字符串，实际「' + show(raw.model) + '」')
+    } else {
+      const trimmed = raw.model.trim()
+      if (trimmed !== '') {
+        if (trimmed.length > 128) {
+          issues.push(where + '：model 不能超过 128 字符')
+        } else if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+          issues.push(where + '：model 不能包含换行或控制字符')
+        } else {
+          model = trimmed
+        }
+      }
+    }
+  }
+
+  if (llmProvider !== undefined && model === undefined) {
+    issues.push(where + '：指定 llmProvider（' + llmProvider + '）时必须同时指定 model')
+  }
+
   let reasoningEffort: NodeReasoningEffort | undefined
   if (raw.reasoningEffort !== undefined && raw.reasoningEffort !== null) {
     if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim() === '') {
       // 空串 = 跟随默认（不落盘该键，保持对象形状稳定）
     } else if (
       typeof raw.reasoningEffort !== 'string'
-      || !(NODE_REASONING_EFFORTS as readonly string[]).includes(raw.reasoningEffort)
+      || !(NODE_EXTENDED_REASONING_EFFORTS as readonly string[]).includes(raw.reasoningEffort)
     ) {
       issues.push(
-        where + '：reasoningEffort 只能是 ' + NODE_REASONING_EFFORTS.join(' / ')
+        where + '：reasoningEffort 只能是 ' + NODE_EXTENDED_REASONING_EFFORTS.join(' / ')
           + '，实际「' + show(raw.reasoningEffort) + '」',
       )
     } else {
@@ -759,6 +807,8 @@ export function parseNodeDef(raw: unknown, where = 'node'): NodeDef {
   if (cmd !== undefined) def.cmd = cmd
   if (form !== undefined) def.form = form
   if (skills !== undefined) def.skills = skills
+  if (llmProvider !== undefined) def.llmProvider = llmProvider
+  if (model !== undefined) def.model = model
   if (reasoningEffort !== undefined) def.reasoningEffort = reasoningEffort
   if (action !== undefined) def.action = action
   if (freezeBaseline === true) def.freezeBaseline = true

@@ -7,7 +7,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
-import { applyCardModes, fillArtifacts, parseUnitForm, type Board, type Unit } from './schema.js'
+import { applyCardModes, fillArtifacts, parseModelField, parseReasoningEffort, parseUnitForm, type Board, type Unit } from './schema.js'
 import { cardDirAbs, figureCardDirAbs, resolveFrom, scenarioIdOf, type PresetRef, type Scenario } from './scenario.js'
 import {
   assertFrameworkCoverage,
@@ -94,9 +94,17 @@ export function instantiateNodes(srcNodes: Array<Record<string, unknown>>, now: 
 
     // V1.0：节点库里的技能白名单随建板带入（空/缺省 = 不读技能目录）
     if (Array.isArray(n.skills) && n.skills.length > 0) node.skills = (n.skills as unknown[]).map(String)
-    // Prompt 141：节点库里的思考深度与派工开头提示词随建板带入
-    if (n.reasoningEffort === 'off' || n.reasoningEffort === 'low' || n.reasoningEffort === 'high' || n.reasoningEffort === 'max') {
-      node.reasoningEffort = n.reasoningEffort
+    // Prompt 159：节点库里的默认模型与供应商随建板带入
+    const parsedModel = parseModelField(n.model)
+    const parsedProvider = parseModelField(n.llmProvider)
+    if (parsedModel != null) {
+      node.model = parsedModel
+      if (parsedProvider != null) node.llmProvider = parsedProvider
+    }
+    // Prompt 141 / 159：节点库里的思考深度与派工开头提示词随建板带入
+    const parsedEffort = parseReasoningEffort(n.reasoningEffort)
+    if (parsedEffort != null) {
+      node.reasoningEffort = parsedEffort
     }
     if (n.role === 'writer' || n.role === 'figure' || n.role === 'script') node.role = n.role
     if (n.action === 'copy' || n.action === 'build' || n.action === 'transform') {

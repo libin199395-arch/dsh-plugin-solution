@@ -12,7 +12,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from 'node:url'
 import { randomUUID, createHash } from 'node:crypto'
 import { projectKey } from './artifact.js'
-import { activeUnits, applyCardModes, isDeliverableNode, parseReasoningEffort, readyScriptedUnits, readyUnits, type Board, type Unit, type ReasoningEffort, type ReviewReason, type ReviewState } from './schema.js'
+import { activeUnits, applyCardModes, isDeliverableNode, parseModelField, parseReasoningEffort, readyScriptedUnits, readyUnits, type Board, type Unit, type ReasoningEffort, type ReviewReason, type ReviewState } from './schema.js'
 import { isGenerateType, resolveNodeType } from './nodetype.js'
 import { effectiveRunner, resolveFrom } from './scenepath.js'
 import type { Scenario } from './scenario.js'
@@ -90,18 +90,97 @@ export interface UnitResult {
 }
 
 /**
- * 子代理路由（v0.49.0）：provider / model 来自插件配置，**思考深度来自节点配置**。
+ * 子代理路由（v0.49.0 / Prompt 159）：provider / model / 思考深度均支持节点级覆盖，缺省回落插件配置。
  *
- * 2026-11-25（老板：默认模型深度都改为 low）：节点没设 / 脏值时按 **low** 派工，
- * 不再"整键不传让宿主默认（deepseek-flash 默认 high）"。显式设了档位就按节点的。
- * 锚点会话同样走 low（`agentOptionsOf(deps, null)`）。
+ * 锚点会话继续走插件默认模型 + low（`agentOptionsOf(deps, null)`），不受单节点配置污染。
  */
-function agentOptionsOf(
+export function agentOptionsOf(
   deps: DriverDeps,
   unit: Unit | null,
 ): { provider: string; model: string; reasoningEffort: ReasoningEffort } {
+  const provider = (unit == null ? null : parseModelField(unit.llmProvider)) ?? deps.llmProvider
+  const model = (unit == null ? null : parseModelField(unit.model)) ?? deps.model
   const effort = (unit == null ? null : parseReasoningEffort(unit.reasoningEffort)) ?? 'low'
-  return { provider: deps.llmProvider, model: deps.model, reasoningEffort: effort }
+  return { provider, model, reasoningEffort: effort }
+}
+
+/**
+ * 异步模型能力校验封装（Prompt 159）：派工前向宿主 `llm.resolveModelInfo` 核对目标模型的推理等级能力，
+ * 自动防御不支持推理等级的模型（严格省略 `reasoningEffort` 键）或不兼容的档位（记录结构化日志并安全回落）。
+ */
+export async function resolveAgentOptionsOf(
+  deps: DriverDeps,
+  unit: Unit | null,
+): Promise<{ provider: string; model: string; reasoningEffort?: ReasoningEffort }> {
+  const base = agentOptionsOf(deps, unit)
+  const rawEffort = unit == null ? null : parseReasoningEffort(unit.reasoningEffort)
+  const llm = deps.resolve('llm') as {
+    resolveModelInfo?: (provider: string, model: string) => Promise<unknown> | unknown
+  } | undefined
+  if (llm == null || typeof llm.resolveModelInfo !== 'function') return base
+
+  let info: unknown
+  try {
+    info = await new Promise<unknown>((resolveP, rejectP) => {
+      let done = false
+      const t = setTimeout(() => {
+        if (!done) { done = true; rejectP(new Error('resolveModelInfo timeout')) }
+      }, 2000)
+      Promise.resolve()
+        .then(() => llm.resolveModelInfo!(base.provider, base.model))
+        .then(
+          (v) => { if (!done) { done = true; clearTimeout(t); resolveP(v) } },
+          (e) => { if (!done) { done = true; clearTimeout(t); rejectP(e) } },
+        )
+    })
+  } catch {
+    return base
+  }
+  if (info == null || typeof info !== 'object') return base
+  const rec = info as { reasoning?: { efforts?: unknown[]; defaultEffort?: unknown } | null }
+  const reasoning = rec.reasoning
+  const efforts: string[] = []
+  if (reasoning != null && typeof reasoning === 'object' && Array.isArray(reasoning.efforts)) {
+    for (const item of reasoning.efforts) {
+      const id = typeof item === 'string'
+        ? item.trim()
+        : (item != null && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'
+          ? String((item as { id: string }).id).trim()
+          : '')
+      if (id !== '' && !efforts.includes(id)) efforts.push(id)
+    }
+  }
+  // 目标模型不支持推理等级：严格不附带 reasoningEffort 键，避免宿主拒单
+  if (reasoning == null || efforts.length === 0) {
+    return { provider: base.provider, model: base.model }
+  }
+  const defEff = typeof reasoning.defaultEffort === 'string' ? parseReasoningEffort(reasoning.defaultEffort.trim()) : null
+  const pickFallback = (): ReasoningEffort | null => {
+    if (efforts.includes('low')) return 'low'
+    if (defEff != null && efforts.includes(defEff)) return defEff
+    return null
+  }
+  if (rawEffort != null) {
+    if (efforts.includes(rawEffort)) {
+      return { provider: base.provider, model: base.model, reasoningEffort: rawEffort }
+    }
+    const fb = pickFallback()
+    deps.log('unit reasoningEffort unsupported by model, falling back', {
+      unitId: unit?.id ?? '',
+      provider: base.provider,
+      model: base.model,
+      requested: rawEffort,
+      supported: efforts,
+      fallback: fb ?? '',
+    })
+    return fb != null
+      ? { provider: base.provider, model: base.model, reasoningEffort: fb }
+      : { provider: base.provider, model: base.model }
+  }
+  const autoEff = pickFallback()
+  return autoEff != null
+    ? { provider: base.provider, model: base.model, reasoningEffort: autoEff }
+    : { provider: base.provider, model: base.model }
 }
 
 export interface WaveResult {
@@ -809,7 +888,7 @@ async function startReview(
       const auditFields = {
         parent: reviewParent,
         agentPreset: deps.reviewerPreset != null && deps.reviewerPreset !== '' ? deps.reviewerPreset : deps.agentPreset,
-        agentOptions: agentOptionsOf(deps, u),
+        agentOptions: await resolveAgentOptionsOf(deps, u),
         cwd: project,
         prompt: promptOf(packet, att),
         outputSchema: AUDIT_VERDICT_SCHEMA,
@@ -2155,8 +2234,8 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       const childFields = {
         parent: anchorAgent,
         agentPreset: deps.agentPreset,
-        // v0.49.0：思考深度按**这一节**的节点配置走（没配就不传，跟随宿主默认）
-        agentOptions: agentOptionsOf(deps, u),
+        // v0.49.0 / Prompt 159：模型与思考深度按**这一节**的节点配置路由，并自动校验目标模型推理能力
+        agentOptions: await resolveAgentOptionsOf(deps, u),
         cwd: project,
         prompt,
         outputSchema: OUT_SCHEMA,
@@ -2629,7 +2708,7 @@ export async function runScopedSubagent(
   const fields: Record<string, unknown> = {
     parent: ensured.anchorAgent,
     agentPreset: preset,
-    agentOptions: agentOptionsOf(deps, opts.writeUnit ?? null),
+    agentOptions: await resolveAgentOptionsOf(deps, opts.writeUnit ?? null),
     cwd: project,
     prompt: [{ type: 'text', text: opts.prompt }],
   }

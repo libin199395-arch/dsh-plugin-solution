@@ -20,7 +20,7 @@ import {
   manageLibraryTags, normalizePrompt,
   readScenarioNodeDetail, readScenarioNodeList, searchScenarioNodePrompts,
 } from '../libraryedit.js'
-import { keyToRelPath } from '../nodes.js'
+import { keyToRelPath, type NodeReasoningEffort } from '../nodes.js'
 import { parseNodeTemplate } from '../template.js'
 import { isSafeInstructionId, readInstructionText, removeInstructionText } from '../instruction.js'
 import { isSafeTemplateId, readProjectTemplateText, removeProjectTemplateText } from '../snippet.js'
@@ -72,13 +72,13 @@ export interface LibraryCtx {
   deps: RouteDeps
 }
 
-const LIBRARY_SYNC_FIELDS = ['prompt', 'figures', 'skills', 'acceptance', 'title', 'mode', 'form', 'reasoningEffort', 'action'] as const
+const LIBRARY_SYNC_FIELDS = ['prompt', 'figures', 'skills', 'acceptance', 'title', 'mode', 'form', 'model', 'reasoningEffort', 'action'] as const
 
 type LibrarySyncField = (typeof LIBRARY_SYNC_FIELDS)[number]
 
 function parseLibrarySyncFields(raw: unknown): Set<LibrarySyncField> {
   if (raw === undefined) return new Set<LibrarySyncField>(LIBRARY_SYNC_FIELDS)
-  if (!Array.isArray(raw)) throw new Error('fields 必须是字符串数组（prompt/figures/skills/acceptance/title/mode/form/reasoningEffort/action）')
+  if (!Array.isArray(raw)) throw new Error('fields 必须是字符串数组（prompt/figures/skills/acceptance/title/mode/form/model/reasoningEffort/action）')
   const out = new Set<LibrarySyncField>()
   for (const item of raw) {
     const s = String(item ?? '')
@@ -118,6 +118,7 @@ function probeProjectLibrary(
     title: Array<{ id: string; title: string; key: string }>
     mode: Array<{ id: string; title: string; key: string }>
     form: Array<{ id: string; title: string; key: string }>
+    model: Array<{ id: string; title: string; key: string }>
     reasoningEffort: Array<{ id: string; title: string; key: string }>
     action: Array<{ id: string; title: string; key: string }>
     count: number
@@ -143,6 +144,7 @@ function probeProjectLibrary(
   const title: Array<{ id: string; title: string; key: string }> = []
   const mode: Array<{ id: string; title: string; key: string }> = []
   const form: Array<{ id: string; title: string; key: string }> = []
+  const model: Array<{ id: string; title: string; key: string }> = []
   const reasoningEffort: Array<{ id: string; title: string; key: string }> = []
   const action: Array<{ id: string; title: string; key: string }> = []
   for (const node of board.nodes) {
@@ -185,6 +187,11 @@ function probeProjectLibrary(
       }
       if (curFormJson !== libFormJson || node.formCustom === true) form.push(item)
     }
+    const curProvider = String(node.llmProvider ?? '').trim()
+    const libProvider = String(def.llmProvider ?? '').trim()
+    const curModel = String(node.model ?? '').trim()
+    const libModel = String(def.model ?? '').trim()
+    if (curProvider !== libProvider || curModel !== libModel) model.push(item)
     const curEffort = String(node.reasoningEffort ?? '').trim()
     const libEffort = String(def.reasoningEffort ?? '').trim()
     if (curEffort !== libEffort) reasoningEffort.push(item)
@@ -192,14 +199,14 @@ function probeProjectLibrary(
     const libAction = String(def.action ?? '').trim()
     if (curAction !== libAction) action.push(item)
   }
-  const count = prompt.length + figures.length + skills.length + acceptance.length + title.length + mode.length + form.length + reasoningEffort.length + action.length
+  const count = prompt.length + figures.length + skills.length + acceptance.length + title.length + mode.length + form.length + model.length + reasoningEffort.length + action.length
   return {
     name,
     running,
     version: board.version,
     nodes: taskCount,
     error: '',
-    diff: { prompt, figures, skills, acceptance, title, mode, form, reasoningEffort, action, count },
+    diff: { prompt, figures, skills, acceptance, title, mode, form, model, reasoningEffort, action, count },
   }
 }
 
@@ -512,6 +519,8 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               mode: body.mode,
               templateText: body.templateText,
               form: body.form,
+              llmProvider: body.llmProvider,
+              model: body.model,
               reasoningEffort: body.reasoningEffort,
               action: body.action,
             })
@@ -772,7 +781,8 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
             find?: string; replacement?: string; text?: string
           } | undefined,
           acceptanceOp: body.acceptanceOp as { add?: string[]; remove?: string[] } | undefined,
-          effortOp: body.effortOp as { value: '' | 'off' | 'low' | 'high' | 'max' } | undefined,
+          modelOp: body.modelOp as { provider?: string; model: string } | undefined,
+          effortOp: body.effortOp as { value: '' | NodeReasoningEffort } | undefined,
           tagsOp: body.tagsOp as { add?: string[]; remove?: string[] } | undefined,
         }
         try {
@@ -958,6 +968,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
             let titleCnt = 0
             let modeCnt = 0
             let formCnt = 0
+            let modelCnt = 0
             let reasoningEffortCnt = 0
             let actionCnt = 0
             let boardChanged = false
@@ -1088,6 +1099,26 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
                   }
                 }
               }
+              if (wantFields.has('model')) {
+                const curProvider = String(node.llmProvider ?? '').trim()
+                const libProvider = String(def.llmProvider ?? '').trim()
+                const curModel = String(node.model ?? '').trim()
+                const libModel = String(def.model ?? '').trim()
+                if (curProvider !== libProvider || curModel !== libModel) {
+                  if (libModel !== '') {
+                    node.model = def.model
+                    if (libProvider !== '') node.llmProvider = def.llmProvider
+                    else delete node.llmProvider
+                  } else {
+                    delete node.model
+                    delete node.llmProvider
+                  }
+                  node.updatedAt = now
+                  modelCnt += 1
+                  boardChanged = true
+                  nodeTouched = true
+                }
+              }
               if (wantFields.has('reasoningEffort')) {
                 const curEffort = String(node.reasoningEffort ?? '').trim()
                 const libEffort = String(def.reasoningEffort ?? '').trim()
@@ -1114,12 +1145,12 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               }
               if (nodeTouched) touchedIds.push(node.id)
             }
-            const total = promptCnt + figuresCnt + skillsCnt + acceptanceCnt + titleCnt + modeCnt + formCnt + reasoningEffortCnt + actionCnt
+            const total = promptCnt + figuresCnt + skillsCnt + acceptanceCnt + titleCnt + modeCnt + formCnt + modelCnt + reasoningEffortCnt + actionCnt
             if (total === 0) {
               return {
                 dir: project, ok: true, name: board.plan?.name ?? '', version: board.version,
                 changed: false, prompt: 0, figures: 0, skills: 0, acceptance: 0, title: 0, mode: 0, form: 0,
-                reasoningEffort: 0, action: 0,
+                model: 0, reasoningEffort: 0, action: 0,
                 note: '所选节点库字段已是最新',
               }
             }
@@ -1140,6 +1171,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               title: titleCnt,
               mode: modeCnt,
               form: formCnt,
+              model: modelCnt,
               reasoningEffort: reasoningEffortCnt,
               action: actionCnt,
               ids: touchedIds,
@@ -1150,7 +1182,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               changed: true,
               prompt: promptCnt, figures: figuresCnt, skills: skillsCnt,
               acceptance: acceptanceCnt, title: titleCnt, mode: modeCnt, form: formCnt,
-              reasoningEffort: reasoningEffortCnt, action: actionCnt,
+              model: modelCnt, reasoningEffort: reasoningEffortCnt, action: actionCnt,
             }
           })
           results.push(outcome)

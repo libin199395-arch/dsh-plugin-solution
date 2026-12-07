@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-plugin-solution",
-  "version": "0.63.0",
+  "version": "0.63.1",
   "description": "方案工作台：结构化方案编排、所见即所得 Word 排版预览、批注修订闭环与本地优先 .docx/.pdf 出稿",
   "keywords": [
     "dsh-plugin",

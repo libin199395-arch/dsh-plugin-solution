@@ -610,18 +610,7 @@ export const BASE_CSS = `
    点 × 先出「删除这条？[删除][取消]」，不用 window.confirm */
 .sw-note-t{font-size:12px;color:var(--sw-mut);margin-bottom:2px;display:flex;align-items:center;gap:6px;min-width:0}
 .sw-note-legacy-tag{display:inline-flex;align-items:center;padding:0 6px;height:18px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b;font-size:11px;font-weight:500;flex:none;white-space:nowrap}
-/* 单节点详情页独立「批注」区（与底部补充信息解耦） */
-.sw-ucmt-emptybar{display:flex;justify-content:flex-end;margin:-2px 0 4px}
-.sw-ucmt{border:1px solid #e2e8f0;border-radius:10px;background:#ffffff;margin-bottom:8px;overflow:hidden}
-.sw-ucmt.has-open{border-color:#fde68a;background:#fffdf7}
-.sw-ucmt-h{display:flex;align-items:center;gap:7px;padding:7px 10px;cursor:pointer;user-select:none;background:#f8fafc;border-bottom:1px solid transparent}
-.sw-ucmt.has-open .sw-ucmt-h{background:#fffbeb}
-.sw-ucmt-sum{font-size:13px;font-weight:650;color:#0f172a}
-.sw-ucmt-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11.5px;font-weight:600;font-variant-numeric:tabular-nums}
-.sw-ucmt-badge.open{background:#fef3c7;border:1px solid #fcd34d;color:#b45309}
-.sw-ucmt-badge.done{background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b}
-.sw-ucmt-addbtn{height:24px !important;min-height:24px !important;padding:0 8px !important;font-size:12px !important}
-.sw-ucmt-tog{font-size:12px;color:#64748b;flex:none}
+/* 单节点详情页独立「批注」区明细（头部统一复用 work.ts 的 .sw-infobar 规范） */
 .sw-ucmt-form{padding:8px 10px;border-top:1px solid #e2e8f0;background:#ffffff;display:flex;flex-direction:column;gap:6px}
 .sw-ucmt-ta{width:100%;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px;padding:6px 8px;font:13px/1.5 inherit;color:#0f172a;resize:vertical;min-height:54px;outline:none}
 .sw-ucmt-ta:focus{border-color:#60a5fa;box-shadow:0 0 0 2px rgba(59,130,246,.14)}

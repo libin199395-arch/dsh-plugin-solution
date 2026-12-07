@@ -8,6 +8,7 @@
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
 import { hasFreezeEvidence, isProjectInfoForm, type Board, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { SKILLS_ROOT } from '../scope.js'
@@ -341,6 +342,256 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           return sendJson(res, 200, { ok: true, skills })
         } catch (e) {
           return sendJson(res, 200, { ok: true, skills: [], error: e instanceof Error ? e.message : String(e) })
+        }
+      },
+    },
+    /**
+     * Prompt 159：动态读取宿主 `llm` 服务已注册的供应商、可用模型及推理等级能力；
+     * 无 `llm` 服务或返回空列表时优雅降级返回 fallback 清单（含插件默认配置与 4 档兜底推理等级）。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/models',
+      run: async (_req, res) => {
+        const defaultProvider = String(deps.driver.llmProvider ?? '').trim()
+        const defaultModel = String(deps.driver.model ?? '').trim()
+        const fallbackEfforts: AvailableReasoningEffortView[] = [
+          { id: 'off', name: 'Off', description: '关闭推理，响应最快' },
+          { id: 'low', name: 'Low', description: '轻量推理（推荐默认）' },
+          { id: 'high', name: 'High', description: '深度推理，质量优先' },
+          { id: 'max', name: 'Max', description: '最高推理深度' },
+        ]
+        const buildFallback = (): AvailableModelsResponse => ({
+          ok: true,
+          defaultProvider,
+          defaultModel,
+          defaultReasoningEffort: 'low',
+          fallback: true,
+          providers: defaultProvider !== '' ? [{ id: defaultProvider, name: defaultProvider }] : [],
+          models: defaultModel !== ''
+            ? [{
+              provider: defaultProvider,
+              providerName: defaultProvider !== '' ? defaultProvider : '默认',
+              id: defaultModel,
+              name: defaultModel,
+              reasoning: { efforts: fallbackEfforts, defaultEffort: 'low' },
+            }]
+            : [],
+        })
+
+        interface HostProviderLite { id?: unknown; name?: unknown }
+        interface HostModelLite { id?: unknown; name?: unknown; description?: unknown; contextWindow?: unknown }
+        interface HostModelInfoLite {
+          id?: unknown
+          name?: unknown
+          description?: unknown
+          contextWindow?: unknown
+          context?: { contextWindow?: unknown } | null
+          reasoning?: {
+            efforts?: unknown[]
+            defaultEffort?: unknown
+          } | null
+        }
+        interface HostLlmLite {
+          listProviders?: () => Promise<HostProviderLite[]> | HostProviderLite[]
+          listModels?: (providerId: string) => Promise<HostModelLite[]> | HostModelLite[]
+          resolveModelInfo?: (providerId: string, modelId: string) => Promise<HostModelInfoLite | null | undefined> | HostModelInfoLite | null | undefined
+        }
+
+        const withTimeout2s = <T>(work: () => Promise<T> | T): Promise<T> => new Promise<T>((resolveP, rejectP) => {
+          let settled = false
+          const timer = setTimeout(() => {
+            if (!settled) { settled = true; rejectP(new Error('timeout')) }
+          }, 2000)
+          Promise.resolve()
+            .then(work)
+            .then(
+              (v) => { if (!settled) { settled = true; clearTimeout(timer); resolveP(v) } },
+              (e) => { if (!settled) { settled = true; clearTimeout(timer); rejectP(e) } },
+            )
+        })
+
+        const parseEfforts = (raw: unknown): AvailableReasoningEffortView[] => {
+          if (!Array.isArray(raw)) return []
+          const out: AvailableReasoningEffortView[] = []
+          const seen = new Set<string>()
+          for (const item of raw) {
+            if (typeof item === 'string') {
+              const id = item.trim()
+              if (id === '' || seen.has(id)) continue
+              seen.add(id)
+              out.push({ id, name: id })
+            } else if (item != null && typeof item === 'object') {
+              const rec = item as { id?: unknown; name?: unknown; description?: unknown }
+              const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+              if (id === '' || seen.has(id)) continue
+              seen.add(id)
+              const name = typeof rec.name === 'string' && rec.name.trim() !== '' ? rec.name.trim() : id
+              const desc = typeof rec.description === 'string' && rec.description.trim() !== '' ? rec.description.trim() : undefined
+              out.push({ id, name, ...(desc != null ? { description: desc } : {}) })
+            }
+          }
+          return out
+        }
+
+        const parseInfoToModel = (
+          providerId: string,
+          providerName: string,
+          modelId: string,
+          summary: HostModelLite | null,
+          info: HostModelInfoLite | null,
+          infoResolved: boolean,
+        ): AvailableModelView => {
+          const name = (typeof info?.name === 'string' && info.name.trim() !== '' ? info.name.trim() : '')
+            || (typeof summary?.name === 'string' && summary.name.trim() !== '' ? summary.name.trim() : '')
+            || modelId
+          const description = (typeof info?.description === 'string' && info.description.trim() !== '' ? info.description.trim() : undefined)
+            ?? (typeof summary?.description === 'string' && summary.description.trim() !== '' ? summary.description.trim() : undefined)
+          const cwRaw = info?.context?.contextWindow ?? info?.contextWindow ?? summary?.contextWindow
+          const contextWindow = typeof cwRaw === 'number' && Number.isFinite(cwRaw) && cwRaw > 0 ? cwRaw : undefined
+          let reasoning: AvailableModelView['reasoning']
+          if (infoResolved && info != null) {
+            if (info.reasoning != null && typeof info.reasoning === 'object') {
+              const efforts = parseEfforts(info.reasoning.efforts)
+              const defEff = typeof info.reasoning.defaultEffort === 'string' && info.reasoning.defaultEffort.trim() !== ''
+                ? info.reasoning.defaultEffort.trim()
+                : undefined
+              reasoning = { efforts, ...(defEff != null ? { defaultEffort: defEff } : {}) }
+            } else {
+              reasoning = { efforts: [] }
+            }
+          }
+          return {
+            provider: providerId,
+            providerName,
+            id: modelId,
+            name,
+            ...(description != null ? { description } : {}),
+            ...(contextWindow != null ? { contextWindow } : {}),
+            ...(reasoning != null ? { reasoning } : {}),
+          }
+        }
+
+        try {
+          const llm = typeof deps.driver.resolve === 'function'
+            ? (deps.driver.resolve('llm') as HostLlmLite | undefined)
+            : undefined
+          if (llm == null || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+            return sendJson(res, 200, buildFallback())
+          }
+
+          const rawProviders = await withTimeout2s(() => llm.listProviders!())
+          if (!Array.isArray(rawProviders) || rawProviders.length === 0) {
+            return sendJson(res, 200, buildFallback())
+          }
+
+          const providers: Array<{ id: string; name: string }> = []
+          const seenProv = new Set<string>()
+          for (const rp of rawProviders) {
+            const id = typeof rp?.id === 'string' ? rp.id.trim() : ''
+            if (id === '' || seenProv.has(id)) continue
+            seenProv.add(id)
+            const name = typeof rp?.name === 'string' && rp.name.trim() !== '' ? rp.name.trim() : id
+            providers.push({ id, name })
+          }
+          if (providers.length === 0) return sendJson(res, 200, buildFallback())
+
+          const modelLists = await Promise.allSettled(
+            providers.map(async (p) => {
+              const list = await withTimeout2s(() => llm.listModels!(p.id))
+              return { provider: p, list: Array.isArray(list) ? list : [] }
+            }),
+          )
+
+          const pairs: Array<{ provider: { id: string; name: string }; raw: HostModelLite; id: string }> = []
+          const seenModel = new Set<string>()
+          for (const settled of modelLists) {
+            if (settled.status !== 'fulfilled') continue
+            const { provider, list } = settled.value
+            for (const rm of list) {
+              const mid = typeof rm?.id === 'string' ? rm.id.trim() : ''
+              if (mid === '') continue
+              const key = provider.id + '\0' + mid
+              if (seenModel.has(key)) continue
+              seenModel.add(key)
+              pairs.push({ provider, raw: rm, id: mid })
+            }
+          }
+
+          if (pairs.length === 0) return sendJson(res, 200, buildFallback())
+
+          const hasResolve = typeof llm.resolveModelInfo === 'function'
+          const infoResults = hasResolve
+            ? await Promise.allSettled(
+              pairs.map((pair) => withTimeout2s(() => llm.resolveModelInfo!(pair.provider.id, pair.id))),
+            )
+            : pairs.map(() => ({ status: 'rejected' as const, reason: null }))
+
+          const models: AvailableModelView[] = pairs.map((pair, idx) => {
+            const r = infoResults[idx]
+            const resolved = hasResolve && r != null && r.status === 'fulfilled' && r.value != null && typeof r.value === 'object'
+            return parseInfoToModel(
+              pair.provider.id,
+              pair.provider.name,
+              pair.id,
+              pair.raw,
+              resolved ? (r.value as HostModelInfoLite) : null,
+              resolved,
+            )
+          })
+
+          // 若插件默认 (defaultProvider, defaultModel) 不在清单中，尝试补齐或追加兜底条目
+          if (defaultModel !== '') {
+            const hasDefault = models.some((m) =>
+              m.id === defaultModel && (defaultProvider === '' || m.provider === defaultProvider),
+            )
+            if (!hasDefault) {
+              const provName = providers.find((p) => p.id === defaultProvider)?.name || defaultProvider || '默认'
+              if (defaultProvider !== '' && !seenProv.has(defaultProvider)) {
+                seenProv.add(defaultProvider)
+                providers.push({ id: defaultProvider, name: provName })
+              }
+              let resolvedDef: HostModelInfoLite | null = null
+              if (hasResolve && defaultProvider !== '') {
+                try {
+                  const info = await withTimeout2s(() => llm.resolveModelInfo!(defaultProvider, defaultModel))
+                  if (info != null && typeof info === 'object') resolvedDef = info
+                } catch { /* ignore */ }
+              }
+              if (resolvedDef != null) {
+                models.push(parseInfoToModel(defaultProvider, provName, defaultModel, null, resolvedDef, true))
+              } else {
+                models.push({
+                  provider: defaultProvider,
+                  providerName: provName,
+                  id: defaultModel,
+                  name: defaultModel,
+                  reasoning: { efforts: fallbackEfforts, defaultEffort: 'low' },
+                })
+              }
+            }
+          }
+
+          const defEntry = models.find((m) =>
+            m.id === defaultModel && (defaultProvider === '' || m.provider === defaultProvider),
+          ) ?? models.find((m) => m.id === defaultModel)
+          let defaultReasoningEffort = 'low'
+          if (defEntry?.reasoning != null) {
+            const effIds = defEntry.reasoning.efforts.map((e) => e.id)
+            if (effIds.includes('low')) defaultReasoningEffort = 'low'
+            else defaultReasoningEffort = defEntry.reasoning.defaultEffort ?? ''
+          }
+
+          const resp: AvailableModelsResponse = {
+            ok: true,
+            defaultProvider,
+            defaultModel,
+            defaultReasoningEffort,
+            providers,
+            models,
+          }
+          return sendJson(res, 200, resp)
+        } catch {
+          return sendJson(res, 200, buildFallback())
         }
       },
     },
