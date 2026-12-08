@@ -94,6 +94,7 @@ export interface CloudSyncDaemon {
   flushPending(): Promise<void>
   notifyLocalProjectWrite(projectDir: string): void
   notifyLocalAssetsWrite(): void
+  onProjectRenamedLocally(oldDir: string, oldName: string, newDir: string, newName: string): void
   markProjectDeletedLocally(projectName: string): void
   clearDeletedProject(projectName: string): void
   isProjectDeletedLocally(projectName: string): boolean
@@ -832,6 +833,19 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     scheduleDebouncePush()
   }
 
+  const onProjectRenamedLocally = (oldDir: string, oldName: string, newDir: string, newName: string): void => {
+    if (stopped) return
+    removePendingProject(oldDir, oldName)
+    removeConflict('project', oldName)
+    const cleanNew = typeof newName === 'string' ? newName.trim() : ''
+    if (cleanNew !== '' && isDeletedName(cleanNew)) {
+      clearDeletedProject(cleanNew)
+    }
+    if (typeof newDir === 'string' && newDir.trim() !== '') {
+      notifyLocalProjectWrite(newDir)
+    }
+  }
+
   const markProjectDeletedLocally = (projectName: string): void => {
     const clean = typeof projectName === 'string' ? projectName.trim() : ''
     if (clean === '') return
@@ -949,6 +963,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     flushPending,
     notifyLocalProjectWrite,
     notifyLocalAssetsWrite,
+    onProjectRenamedLocally,
     markProjectDeletedLocally,
     clearDeletedProject,
     isProjectDeletedLocally: isDeletedName,

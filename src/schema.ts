@@ -258,6 +258,8 @@ export interface Unit {
   waitsHuman?: boolean
   /** true = 图节点：产出是图片，不进合稿大纲（只作为父节里插图的工作项） */
   figure?: boolean
+  /** true = 父模块直属导语正文节点，合稿与编号归属父标题本身，不额外生成下级子标题 */
+  lead?: boolean
   /** 本次任务的输入材料（相对对话目录或绝对路径）；另有约定目录 _源/输入/&lt;id&gt;/ 自动收 */
   inputs?: string[]
   /** 第几批生成（调度池按批推进：只派当前最小批；缺省=1） */
@@ -304,6 +306,8 @@ export interface Unit {
   doc?: boolean
   /** 独立评审材料/交付物节点（不并入主方案合稿，可独立预览与导出 Word/PDF/打印） */
   deliverable?: boolean
+  /** 独立交付物类型：'doc'（默认 Word 文档）| 'ppt'（16:9 汇报 PPT） */
+  deliverableKind?: 'doc' | 'ppt'
   /** 独立交付物绑定的全局格式库 formatId（复用 formatlib） */
   formatId?: string
   /** 独立交付物内容形态：'ai'（纯 AI 生成）| 'template'（固定模板：表单变量 + {{ai:...}} 槽位） */

@@ -292,19 +292,27 @@ export function artCaptionStyle(fmt: DocFormatRecord, tag?: '表' | '图', densi
   }
 }
 
-/** 拆一行管道表（处理 `\|` 转义；空单元格保留） */
+/** 拆一行管道表（处理 `\|` 转义；还原 `&nbsp;` 与 `<br>`；保留单元格内连续空格与全角空格；空单元格保留） */
 export function splitPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
+  if (s.endsWith('|')) {
+    let slashes = 0
+    for (let i = s.length - 2; i >= 0 && s.charCodeAt(i) === 92; i -= 1) slashes += 1
+    if (slashes % 2 === 0) s = s.slice(0, -1)
+  }
   const out: string[] = []
   let buf = ''
   for (let i = 0; i < s.length; i += 1) {
     if (s[i] === '\\' && s[i + 1] === '|') { buf += '|'; i += 1; continue }
-    if (s[i] === '|') { out.push(buf.trim()); buf = ''; continue }
+    if (s[i] === '|') {
+      out.push(buf.replace(/^[ \t]+|[ \t]+$/g, '').replace(/&nbsp;/gi, ' ').replace(/<br\s*\/?>/gi, '\n'))
+      buf = ''
+      continue
+    }
     buf += s[i]
   }
-  out.push(buf.trim())
+  out.push(buf.replace(/^[ \t]+|[ \t]+$/g, '').replace(/&nbsp;/gi, ' ').replace(/<br\s*\/?>/gi, '\n'))
   return out
 }
 
@@ -645,7 +653,9 @@ export function ArtPreview(props: {
                 cellStyle.background = /^[0-9a-fA-F]{6}$/.test(cell.shading) ? '#' + cell.shading : cell.shading
               }
               attrs.style = cellStyle
-              return h(tag, attrs, cell.text.trim() === '' ? '\u00a0' : artInline(cell.text, hl, counter, 't' + String(i) + '-' + String(ri) + '-' + String(ci)))
+              const rawCellText = cell.text ?? ''
+              const displayCellText = rawCellText.endsWith('\n') ? rawCellText + '\u00a0' : rawCellText
+              return h(tag, attrs, rawCellText === '' ? '\u00a0' : artInline(displayCellText, hl, counter, 't' + String(i) + '-' + String(ri) + '-' + String(ci)))
             }),
           ))),
         ),

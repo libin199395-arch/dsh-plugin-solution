@@ -11,6 +11,21 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib'
 export interface ZipEntryInput {
   name: string
   data: Uint8Array | Buffer | string
+  /** 可选修改时间（默认当前时间，写入合法 DOS 日期时间，避免 PowerPoint/Office 修复警告） */
+  mtime?: Date
+}
+
+function toDosDateTime(input?: Date): { dosTime: number; dosDate: number } {
+  const d = input != null && Number.isFinite(input.getTime()) ? input : new Date()
+  const year = Math.min(2107, Math.max(1980, d.getFullYear()))
+  const month = Math.min(12, Math.max(1, d.getMonth() + 1))
+  const day = Math.min(31, Math.max(1, d.getDate()))
+  const hours = Math.min(23, Math.max(0, d.getHours()))
+  const minutes = Math.min(59, Math.max(0, d.getMinutes()))
+  const seconds = Math.min(59, Math.max(0, d.getSeconds()))
+  const dosTime = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | ((seconds >> 1) & 0x1f)
+  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f)
+  return { dosTime, dosDate }
 }
 
 const CRC_TABLE = (() => {
@@ -50,6 +65,7 @@ export function buildZip(entries: readonly ZipEntryInput[]): Buffer {
   const localParts: Buffer[] = []
   const centralParts: Buffer[] = []
   let offset = 0
+  const defaultNow = new Date()
 
   for (const item of entries) {
     const name = normalizeZipEntryName(item.name)
@@ -63,6 +79,7 @@ export function buildZip(entries: readonly ZipEntryInput[]): Buffer {
     const useDeflate = deflated.length < rawBuf.length
     const method = useDeflate ? 8 : 0
     const compBuf = useDeflate ? deflated : rawBuf
+    const { dosTime, dosDate } = toDosDateTime(item.mtime ?? defaultNow)
 
     // Local file header (30 bytes)
     const lh = Buffer.alloc(30)
@@ -70,8 +87,8 @@ export function buildZip(entries: readonly ZipEntryInput[]): Buffer {
     lh.writeUInt16LE(20, 4) // version needed
     lh.writeUInt16LE(0x0800, 6) // UTF-8 filename flag
     lh.writeUInt16LE(method, 8)
-    lh.writeUInt16LE(0, 10) // mod time
-    lh.writeUInt16LE(0, 12) // mod date
+    lh.writeUInt16LE(dosTime, 10) // mod time (valid DOS time)
+    lh.writeUInt16LE(dosDate, 12) // mod date (valid DOS date)
     lh.writeUInt32LE(crc, 14)
     lh.writeUInt32LE(compBuf.length, 18)
     lh.writeUInt32LE(rawBuf.length, 22)
@@ -86,8 +103,8 @@ export function buildZip(entries: readonly ZipEntryInput[]): Buffer {
     ch.writeUInt16LE(20, 6) // version needed
     ch.writeUInt16LE(0x0800, 8) // UTF-8 flag
     ch.writeUInt16LE(method, 10)
-    ch.writeUInt16LE(0, 12)
-    ch.writeUInt16LE(0, 14)
+    ch.writeUInt16LE(dosTime, 12)
+    ch.writeUInt16LE(dosDate, 14)
     ch.writeUInt32LE(crc, 16)
     ch.writeUInt32LE(compBuf.length, 20)
     ch.writeUInt32LE(rawBuf.length, 24)

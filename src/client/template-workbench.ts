@@ -33,7 +33,7 @@ import {
 } from './coverparse.js'
 import { DocInsertToolbar } from './unified-toolbar.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { AlertBanner, HScrollBar, InfoHelpButton, MdTableModal, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared.js'
+import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared.js'
 import {
   TEMPLATE_UNDO_LIMIT,
   createTemplateHistory,
@@ -134,8 +134,10 @@ export interface TemplateDocWorkbenchProps {
   onUpdateAiSlotValue?: (key: string, value: string) => void
 
   /* ---- 业务差异扩展插槽 ---- */
+  /** 最顶栏右上角主蓝「保存」按钮紧左侧插槽（如「✨ AI 一键生成 (N)」，与「保存」等高 32px，间距 6px） */
+  headerBeforeSaveSlot?: unknown
   toolbarPrefixSlot?: unknown
-  /** 画布二级工具栏右侧高频操作插槽（如「AI 生成」「导出」「历史成稿」） */
+  /** 画布二级工具栏右侧高频操作插槽（如「历史成稿」「导出」） */
   subbarSuffixSlot?: unknown
   /** 兼容别名：同样挂载在画布二级工具栏右侧 */
   toolbarSuffixSlot?: unknown
@@ -145,13 +147,55 @@ export interface TemplateDocWorkbenchProps {
   emptyHeaderSlot?: unknown
   overlayPanel?: unknown
   replaceCanvasWithOverlay?: boolean
+  /** 搭配 replaceCanvasWithOverlay 使用：去除画布内边距与外层滚动，供嵌入子工作台（如 PptEditor）铺满右侧 */
+  overlayFlush?: boolean
+  /** 搭配 overlayFlush 使用：嵌入子工作台仍复用最顶栏的「已保存/未保存」状态胶囊与主蓝「保存」按钮（支持 Ctrl+S） */
+  keepHeaderSaveInOverlay?: boolean
   rightDrawerSlot?: unknown
+
+  /* ---- 窗口放大与左侧抽屉化（Prompt 223） ---- */
+  /** 是否在右上角显示「全屏放大 / 还原」按钮（偏好持久化至 localStorage 'sw-twb-maximized'） */
+  allowMaximize?: boolean
+  /** 首次未存偏好时是否默认放大展开 */
+  defaultMaximized?: boolean
+  /** 桌面端也允许左侧列表收起为按需滑出抽屉（释放 272px 给主编辑区/PPT 画布） */
+  collapsibleSidebar?: boolean
+  /** 点选左侧任意项或初次已有选中项时自动收起左侧列表；列表为空时自动保持展开 */
+  autoCollapseSidebarOnSelect?: boolean
+}
+
+const TWB_MAXIMIZED_STORAGE_KEY = 'sw-twb-maximized'
+
+function readTwbMaximizedPref(fallback: boolean): boolean {
+  try {
+    if (typeof window === 'undefined' || window.localStorage == null) return fallback
+    const raw = window.localStorage.getItem(TWB_MAXIMIZED_STORAGE_KEY)
+    if (raw === '1' || raw === 'true') return true
+    if (raw === '0' || raw === 'false') return false
+  } catch { /* ignore */ }
+  return fallback
 }
 
 export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown {
   const isMobile = useMobileNarrow(768)
   const isCompact = useMobileNarrow(1199)
   const isTablet = !isMobile && isCompact
+  const useDrawerSidebar = isMobile || props.collapsibleSidebar === true
+  const [maximized, setMaximized] = useState<boolean>(() => (
+    props.allowMaximize === true ? readTwbMaximizedPref(props.defaultMaximized === true) : false
+  ))
+  const isMaximized = props.allowMaximize === true && maximized
+  const toggleMaximize = (): void => {
+    setMaximized((prev) => {
+      const next = !prev
+      try {
+        if (typeof window !== 'undefined' && window.localStorage != null) {
+          window.localStorage.setItem(TWB_MAXIMIZED_STORAGE_KEY, next ? '1' : '0')
+        }
+      } catch { /* ignore */ }
+      return next
+    })
+  }
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(false)
   const [tabletListOpen, setTabletListOpen] = useState(true)
   const [mode, setMode] = useState<TemplateViewMode>('edit')
@@ -166,6 +210,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   const [renameDraft, setRenameDraft] = useState('')
   const [delTarget, setDelTarget] = useState<TemplateDocItem | null>(null)
   const [pendingNav, setPendingNav] = useState<{ kind: 'select'; id: string } | { kind: 'close' } | null>(null)
+  const [warnOpen, setWarnOpen] = useState(false)
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null)
   const [localRenderMode, setLocalRenderMode] = useState<'values' | 'placeholder'>('values')
   const editorCmdRef = useRef<CoverEditorCommandHandle | null>(null)
@@ -254,10 +299,10 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       if (!isModKey(e)) return
       const key = shortcutKeyOf(e)
       if (key === 's' && !e.shiftKey) {
-        if (tblEdit != null) return
+        if (tblEdit != null || (props.overlayFlush === true && props.keepHeaderSaveInOverlay !== true)) return
         e.preventDefault()
         e.stopPropagation()
-        if (!props.saving && props.selectedId !== '' && props.replaceCanvasWithOverlay !== true && props.saveDisabled !== true) {
+        if (!props.saving && props.selectedId !== '' && (props.replaceCanvasWithOverlay !== true || props.keepHeaderSaveInOverlay === true) && props.saveDisabled !== true) {
           void saveRef.current()
         }
         return
@@ -283,29 +328,51 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [props.saving, props.selectedId, props.replaceCanvasWithOverlay, props.saveDisabled, tblEdit, renamingId])
+  }, [props.saving, props.selectedId, props.replaceCanvasWithOverlay, props.overlayFlush, props.keepHeaderSaveInOverlay, props.saveDisabled, tblEdit, renamingId])
 
   // 切换选中项时清空临时状态
   useEffect(() => {
     setPendingNav(null)
     setTblEdit(null)
+    setWarnOpen(false)
   }, [props.selectedId])
 
-  // 手机竖屏：打开新建/导入覆盖面板时自动收起左侧列表抽屉；切回大屏时收起浮层抽屉
+  // 手机竖屏 / 可折叠桌面抽屉：打开覆盖面板时自动收起；切回非抽屉模式时收起；列表为空自动展开、选中项变更自动收起
+  const prevDrawerSelIdRef = useRef(props.selectedId)
   useEffect(() => {
     if (props.replaceCanvasWithOverlay === true) setLeftDrawerOpen(false)
   }, [props.replaceCanvasWithOverlay])
   useEffect(() => {
-    if (!isMobile) setLeftDrawerOpen(false)
-  }, [isMobile])
+    if (!useDrawerSidebar) setLeftDrawerOpen(false)
+  }, [useDrawerSidebar])
+  useEffect(() => {
+    if (props.collapsibleSidebar !== true) return
+    if (props.listLoading === true) return
+    const prevSel = prevDrawerSelIdRef.current
+    prevDrawerSelIdRef.current = props.selectedId
+    if (props.items.length === 0 && props.replaceCanvasWithOverlay !== true) {
+      setLeftDrawerOpen(true)
+      return
+    }
+    if (props.autoCollapseSidebarOnSelect === true && props.selectedId !== '' && prevSel !== props.selectedId) {
+      setLeftDrawerOpen(false)
+    }
+  }, [
+    props.collapsibleSidebar,
+    props.autoCollapseSidebarOnSelect,
+    props.listLoading,
+    props.items.length,
+    props.selectedId,
+    props.replaceCanvasWithOverlay,
+  ])
   const mobileEmptyPromptedRef = useRef(false)
   useEffect(() => {
-    if (!isMobile) { mobileEmptyPromptedRef.current = false; return }
+    if (!isMobile || props.collapsibleSidebar === true) { mobileEmptyPromptedRef.current = false; return }
     if (props.listLoading !== true && props.selectedId === '' && props.replaceCanvasWithOverlay !== true && props.items.length > 0 && !mobileEmptyPromptedRef.current) {
       mobileEmptyPromptedRef.current = true
       setLeftDrawerOpen(true)
     }
-  }, [isMobile, props.listLoading, props.selectedId, props.replaceCanvasWithOverlay, props.items.length])
+  }, [isMobile, props.collapsibleSidebar, props.listLoading, props.selectedId, props.replaceCanvasWithOverlay, props.items.length])
 
   const proceedPending = (act: { kind: 'select'; id: string } | { kind: 'close' }): void => {
     setPendingNav(null)
@@ -315,21 +382,21 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       return
     }
     props.onSelect(act.id)
-    if (isMobile) setLeftDrawerOpen(false)
+    if (isMobile || props.autoCollapseSidebarOnSelect === true) setLeftDrawerOpen(false)
   }
 
   const requestSelect = (id: string): void => {
-    if (id === props.selectedId && props.replaceCanvasWithOverlay !== true) {
-      if (isMobile) setLeftDrawerOpen(false)
+    if (id === props.selectedId && (props.replaceCanvasWithOverlay !== true || props.overlayFlush === true)) {
+      if (isMobile || props.autoCollapseSidebarOnSelect === true) setLeftDrawerOpen(false)
       return
     }
     if (props.dirty && props.replaceCanvasWithOverlay !== true) {
       setPendingNav({ kind: 'select', id })
-      if (isMobile) setLeftDrawerOpen(false)
+      if (isMobile || props.autoCollapseSidebarOnSelect === true) setLeftDrawerOpen(false)
       return
     }
     props.onSelect(id)
-    if (isMobile) setLeftDrawerOpen(false)
+    if (isMobile || props.autoCollapseSidebarOnSelect === true) setLeftDrawerOpen(false)
   }
 
   const requestClose = (): void => {
@@ -358,10 +425,10 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   }
 
   const showEditorToolbar = props.selectedId !== '' && props.replaceCanvasWithOverlay !== true
-  const showHeaderActions = showEditorToolbar
+  const showHeaderActions = showEditorToolbar || (props.selectedId !== '' && props.keepHeaderSaveInOverlay === true)
   const warnings = props.warnings ?? []
   const activeItemObj = props.items.find((it) => it.id === props.selectedId) ?? null
-  const activeTitleText = props.replaceCanvasWithOverlay === true
+  const activeTitleText = props.replaceCanvasWithOverlay === true && props.overlayFlush !== true
     ? ('新建 / 导入' + props.entityLabel)
     : ((props.activeDisplayName != null && props.activeDisplayName !== '') ? props.activeDisplayName : (activeItemObj?.name ?? props.entityLabel))
   const delConfirmEl = delTarget == null
@@ -392,16 +459,16 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       ),
     )
 
-  const leftListPanel = h('div', { className: 'sw-covlib-left' + (isMobile ? ' is-in-drawer' : '') },
-    isMobile
+  const leftListPanel = h('div', { className: 'sw-covlib-left' + (useDrawerSidebar ? ' is-in-drawer' : '') },
+    useDrawerSidebar
       ? h('div', { className: 'sw-covlib-drawerhd' },
         h('span', { className: 'sw-covlib-drawertitle' }, props.entityLabel + '列表（' + String(props.items.length) + '）'),
         h('span', { className: 'sw-grow' }),
         h('button', {
           type: 'button',
           className: 'sw-x',
-          title: '关闭列表抽屉',
-          'aria-label': '关闭列表抽屉',
+          title: '收起列表抽屉',
+          'aria-label': '收起列表抽屉',
           onClick: () => setLeftDrawerOpen(false),
         }, '×'),
       )
@@ -414,12 +481,12 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
         disabled: props.primaryActionDisabled === true,
         title: props.primaryActionTitle ?? props.primaryActionLabel,
         onClick: () => {
-          if (isMobile) setLeftDrawerOpen(false)
+          if (useDrawerSidebar) setLeftDrawerOpen(false)
           props.onPrimaryAction()
         },
       }, props.primaryActionLabel),
     ),
-    isMobile ? delConfirmEl : null,
+    useDrawerSidebar ? delConfirmEl : null,
     h('div', { className: 'sw-covlib-list' },
       props.listLoading === true
         ? h('div', { className: 'sw-nlm-empty' }, '正在读取' + props.entityLabel + '列表…')
@@ -432,7 +499,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
           : props.items.length === 0
             ? h('div', { className: 'sw-nlm-empty' }, props.emptyListText ?? ('还没有' + props.entityLabel))
             : props.items.map((item) => {
-              const isSel = item.id === props.selectedId && props.replaceCanvasWithOverlay !== true
+              const isSel = item.id === props.selectedId && (props.replaceCanvasWithOverlay !== true || props.overlayFlush === true)
               const isRenaming = renamingId === item.id
               const displayName = isSel && props.activeDisplayName != null && props.activeDisplayName !== ''
                 ? props.activeDisplayName
@@ -568,12 +635,50 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       align: 'right',
     })
     : null
+  const maximizeBtnEl = props.allowMaximize === true
+    ? h('button', {
+      type: 'button',
+      className: 'sw-twb-maxbtn' + (isMaximized ? ' on' : ''),
+      title: isMaximized ? '还原窗口大小' : '全屏放大',
+      'aria-label': isMaximized ? '还原窗口大小' : '全屏放大',
+      'aria-pressed': isMaximized,
+      onClick: toggleMaximize,
+    },
+      isMaximized
+        ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M6 2.5V6H2.5' }),
+          h('path', { d: 'M10 13.5V10h3.5' }),
+          h('path', { d: 'M13.5 6H10V2.5' }),
+          h('path', { d: 'M2.5 10H6v3.5' }),
+        )
+        : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M2.5 6V2.5H6' }),
+          h('path', { d: 'M13.5 10v3.5H10' }),
+          h('path', { d: 'M10 2.5h3.5V6' }),
+          h('path', { d: 'M6 13.5H2.5V10' }),
+        ),
+    )
+    : null
+  const sidebarListLabel = props.entityLabel === '配套材料模板'
+    ? '模板列表'
+    : (props.entityLabel === '配套材料' ? '材料列表' : (props.entityLabel + '列表'))
+  const headLeftEl = props.collapsibleSidebar === true
+    ? h('button', {
+      type: 'button',
+      className: 'sw-mini sw-covlib-listtog' + (leftDrawerOpen ? ' on' : ''),
+      'aria-expanded': leftDrawerOpen,
+      'aria-pressed': leftDrawerOpen,
+      title: leftDrawerOpen ? ('收起' + sidebarListLabel) : ('展开' + sidebarListLabel),
+      onClick: () => setLeftDrawerOpen((v) => !v),
+    }, '☰ ' + sidebarListLabel + ' (' + String(props.items.length) + ')')
+    : undefined
 
   return h(Sheet, {
     title: props.title,
-    className: 'sw-covlib-sheet',
+    className: 'sw-covlib-sheet' + (isMaximized ? ' is-maximized' : ''),
     wrapClassName: 'sw-mgr-fullwrap',
     onClose: requestClose,
+    headLeft: headLeftEl,
     subMeta: showHeaderActions
       ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
         props.subMetaPrefix ?? null,
@@ -587,6 +692,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
         : (props.items.length > 0 ? h('span', null, '共 ' + String(props.items.length) + ' 项') : undefined)),
     headAction: showHeaderActions
       ? h('div', { className: 'sw-covlib-hacts' },
+        props.headerBeforeSaveSlot ?? null,
         h('button', {
           type: 'button',
           className: 'sw-btn pri',
@@ -595,19 +701,20 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
           onClick: () => { void props.onSave() },
         }, h(UiIcon, { name: 'save' }), props.saving ? '保存中…' : (props.saveLabel != null && props.saveLabel !== '' ? props.saveLabel : '保存')),
         helpBtnEl,
+        maximizeBtnEl,
       )
-      : (props.emptyHeaderSlot != null || helpBtnEl != null
-        ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl)
+      : (props.emptyHeaderSlot != null || helpBtnEl != null || maximizeBtnEl != null
+        ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl, maximizeBtnEl)
         : undefined),
   },
     h('div', { className: 'sw-covlib' + (isMobile ? ' sw-mob-single' : '') },
-      !isMobile && (!isTablet || tabletListOpen) ? leftListPanel : null,
+      !useDrawerSidebar && (!isTablet || tabletListOpen) ? leftListPanel : null,
       h('div', {
         className: 'sw-covlib-main',
         style: props.rightDrawerSlot != null ? { display: 'flex', flexDirection: 'row', overflow: 'hidden', padding: 0 } : undefined,
       },
         h('div', { className: 'sw-covlib-col' },
-          isMobile
+          isMobile && props.collapsibleSidebar !== true
             ? h('div', { className: 'sw-mob-backbar' },
               h('button', {
                 type: 'button',
@@ -622,7 +729,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
           showEditorToolbar
             ? h(HScrollBar, { className: 'sw-covlib-subbar', innerClassName: 'sw-covlib-subbar-in', size: 'sub', fadeBg: '#ffffff' },
               h('div', { className: 'sw-covlib-subbar-l' },
-                isTablet
+                isTablet && !useDrawerSidebar
                   ? h('button', {
                     type: 'button',
                     className: 'sw-mini sw-covlib-listtog' + (tabletListOpen ? ' on' : ''),
@@ -780,19 +887,21 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
             : null,
           h('div', {
             className: 'sw-covlib-canvas',
-            style: props.rightDrawerSlot != null ? { flex: 1, minWidth: 0, overflow: 'auto', padding: '14px' } : undefined,
+            style: props.replaceCanvasWithOverlay === true && props.overlayFlush === true
+              ? { flex: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', padding: 0, display: 'flex', flexDirection: 'column' }
+              : (props.rightDrawerSlot != null ? { flex: 1, minWidth: 0, overflow: 'auto', padding: '14px' } : undefined),
           },
           props.overlayPanel != null && props.replaceCanvasWithOverlay !== true ? props.overlayPanel : null,
           props.saveError != null && props.saveError !== ''
             ? h('div', { className: 'sw-ferr', role: 'alert' }, props.saveError)
             : null,
-          !isMobile ? delConfirmEl : null,
+          !useDrawerSidebar ? delConfirmEl : null,
           props.replaceCanvasWithOverlay === true
             ? props.overlayPanel
             : props.selectedId === ''
               ? h('div', { className: 'sw-nlm-empty', style: { textAlign: 'center', padding: '48px 16px' } },
                 h('div', null, props.emptyCanvasText ?? ('从左侧选择一个' + props.entityLabel + '查看或编辑')),
-                isMobile
+                useDrawerSidebar
                   ? h('div', { style: { marginTop: '12px', display: 'flex', justifyContent: 'center', gap: '8px' } },
                     h('button', { type: 'button', className: 'sw-btn', onClick: () => setLeftDrawerOpen(true) }, '☰ 打开列表'),
                     h('button', { type: 'button', className: 'sw-btn pri', disabled: props.primaryActionDisabled === true, onClick: props.onPrimaryAction }, props.primaryActionLabel),
@@ -834,9 +943,34 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                       : null,
                     warnings.length === 0
                       ? null
-                      : h(AlertBanner, { tone: 'warning' },
-                        ...warnings.slice(0, 8).map((w, i) => h('div', { key: i, style: { fontSize: '12.5px', lineHeight: 1.55 } }, '· ' + w)),
-                        warnings.length > 8 ? h('div', { style: { fontSize: '12.5px', lineHeight: 1.55 } }, '… 还有 ' + String(warnings.length - 8) + ' 条') : null,
+                      : h('div', { className: 'sw-twb-warnbar' + (warnings.length > 1 && warnOpen ? ' is-open' : ''), role: 'status' },
+                        h('div', {
+                          className: 'sw-twb-warnbar-h' + (warnings.length > 1 ? ' clickable' : ''),
+                          onClick: warnings.length > 1 ? () => setWarnOpen((v) => !v) : undefined,
+                        },
+                          h('span', {
+                            className: 'sw-twb-warnbar-sum',
+                            title: warnings.length === 1 ? warnings[0] : warnings.join('\n'),
+                          }, warnings.length === 1
+                            ? ('⚠ ' + warnings[0])
+                            : ('⚠ ' + String(warnings.length) + ' 项变量/格式提醒：' + warnings[0] + ' 等')),
+                          warnings.length > 1
+                            ? h('button', {
+                              type: 'button',
+                              className: 'sw-twb-warnbar-tog',
+                              'aria-expanded': warnOpen,
+                              onClick: (e: { stopPropagation(): void }) => {
+                                e.stopPropagation()
+                                setWarnOpen((v) => !v)
+                              },
+                            }, warnOpen ? '收起 ▴' : '展开 ▾')
+                            : null,
+                        ),
+                        warnings.length > 1 && warnOpen
+                          ? h('div', { className: 'sw-twb-warnbar-b' },
+                            ...warnings.map((w, i) => h('div', { key: i, className: 'sw-twb-warnbar-item' }, '· ' + w)),
+                          )
+                          : null,
                       ),
                     mode === 'view'
                       ? h(CoverPreview, {
@@ -872,11 +1006,11 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
         ),
         props.rightDrawerSlot ?? null,
       ),
-      isMobile
+      useDrawerSidebar
         ? h(SideDrawer, {
           open: leftDrawerOpen,
           side: 'left',
-          width: 'min(84vw, 340px)',
+          width: isMobile ? 'min(84vw, 340px)' : '280px',
           ariaLabel: props.entityLabel + '列表',
           onClose: () => setLeftDrawerOpen(false),
         }, leftListPanel)

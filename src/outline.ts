@@ -25,6 +25,8 @@ export interface OutlineItem {
   output?: string
   /** 任务节点是否取消（取消的不进大纲） */
   canceled?: boolean
+  /** true = 父模块直属导语正文节点（合稿与编号归属父标题本身，不额外生成下级子标题） */
+  lead?: boolean
 }
 
 export interface OutlineOptions {
@@ -93,23 +95,39 @@ function collectOutline(
         kind: 'task',
         output: n.output ?? '',
         canceled: n.status === 'canceled',
+        ...(n.lead === true ? { lead: true } : {}),
       })
     }
   }
   walk(null, 1)
-  // 去重："节"模块下只有一个同名节点时（章→节→节），合并成一行，避免标题出现两遍
+  // 同名独子合并 & 父模块导语正文归一化（Prompt 240）：
+  //  - 情况 A（目录树下只有这 1 个同名正文节点，后面没有其他子节点：`after == null || after.level <= mod.level`）：
+  //    将 mod 与 next 合并成 1 条，并清除 lead 标记，确保 headingNumbersOf 正常递增父编号且合稿仅输出 1 次标题 + 正文；
+  //  - 情况 B（目录树下除首位同名正文节点外，后面还有其他子节：`after != null && after.level > mod.level`）：
+  //    保留 mod 在 out[i] 输出父标题，next 留在 out[i + 1] 并带 level=mod.level、lead=true（紧贴父标题输出导语正文、不占子编号）。
   const norm = (s: string): string => s.replace(/\s+/g, '').trim()
   const mergedModByTask = new Map<string, string>()
   for (let i = 0; i < out.length; i += 1) {
     const mod = out[i]
     const next = out[i + 1]
     if (mod.kind !== 'module' || next == null || next.kind !== 'task') continue
-    if (next.level !== mod.level + 1 || norm(next.title) !== norm(mod.title)) continue
+    if (next.level !== mod.level + 1) continue
     const after = out[i + 2]
-    if (after != null && after.level > mod.level) continue // 模块下还有别的节点，不能合并
-    out[i] = { ...next, level: mod.level }
-    mergedModByTask.set(next.id, mod.id)
-    out.splice(i + 1, 1)
+    const hasMoreChildren = after != null && after.level > mod.level
+    if (!hasMoreChildren) {
+      if (norm(next.title) === norm(mod.title)) {
+        const { lead: _dropLead, ...rest } = next
+        out[i] = { ...rest, level: mod.level }
+        mergedModByTask.set(next.id, mod.id)
+        out.splice(i + 1, 1)
+      } else if (next.lead === true) {
+        out[i + 1] = { ...next, level: mod.level, lead: true }
+      }
+      continue
+    }
+    if (next.lead === true || norm(next.title) === norm(mod.title)) {
+      out[i + 1] = { ...next, level: mod.level, lead: true }
+    }
   }
   return { items: out, mergedModByTask }
 }
@@ -130,6 +148,11 @@ export function headingNumbersOf(board: Board): HeadingNumbers {
   const counters: number[] = []
   for (const it of items) {
     if (it.kind === 'figure') continue
+    if (it.lead === true) {
+      const parentNum = counters.join('.')
+      if (parentNum !== '') detail[it.id] = parentNum
+      continue
+    }
     const lv = Math.max(1, Math.min(9, it.level))
     if (counters.length > lv) counters.length = lv
     while (counters.length < lv) counters.push(0)
@@ -151,7 +174,7 @@ export function headingNumbersOf(board: Board): HeadingNumbers {
 /** 目录（只列标题，层级用 Markdown 标题表达）；图件不是标题，不进目录 */
 export function renderOutlineMd(items: OutlineItem[]): string {
   const lines = items
-    .filter((it) => it.kind !== 'figure')
+    .filter((it) => it.kind !== 'figure' && it.lead !== true)
     .map((it) => '#'.repeat(Math.max(1, Math.min(9, it.level))) + ' ' + it.title)
   return lines.join('\n') + (lines.length === 0 ? '' : '\n')
 }
@@ -171,7 +194,9 @@ export function renderMergedMd(items: OutlineItem[], read: (rel: string) => stri
       parts.push(text == null ? `（图「${it.title}」还没有产物）` : `![${alt}](${rel})`)
       continue
     }
-    parts.push('#'.repeat(Math.max(1, Math.min(9, it.level))) + ' ' + it.title)
+    if (it.lead !== true) {
+      parts.push('#'.repeat(Math.max(1, Math.min(9, it.level))) + ' ' + it.title)
+    }
     if (it.kind !== 'task') continue
     const rel = (it.output ?? '').replace(/\\/g, '/')
     const text = rel === '' ? null : read(rel)

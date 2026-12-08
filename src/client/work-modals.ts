@@ -6,6 +6,7 @@ import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
 export { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
+import { AssembleXlsxTab } from './assemble-xlsx-tab.js'
 import {
   ConfirmDialog, Sheet, TemplateEditor, buildDefaultGeneratedNodePrompt, fmtMin, fmtStamp, sizeText,
   type MaterialCard, type MatsItem, type RState, type RUnit,
@@ -1039,6 +1040,7 @@ export function AssembleSheet(props: {
   overPreview?: boolean
   mode?: 'assemble' | 'history'
   defaultTrackChanges?: boolean
+  previewDrafts?: Record<string, string>
   units?: RUnit[]
   headingNums?: Record<string, string>
   retryErr?: string
@@ -1049,7 +1051,9 @@ export function AssembleSheet(props: {
   onRetry: (opts: { withPdf: boolean; refreshToc?: boolean; formatId?: string; trackChanges?: boolean; baseline?: string }) => void
   toast: (s: string) => void
 }): unknown {
-  type AssembleFileItem = { name: string; rel: string; abs: string; ext?: '.docx' | '.pdf'; bytes: number; mtime: string }
+  type AssembleFileItem = { name: string; rel: string; abs: string; ext?: '.docx' | '.pdf' | '.xlsx'; bytes: number; mtime: string }
+  const [activeTab, setActiveTab] = useState<'doc' | 'xlsx'>('doc')
+  const [highlightedRel, setHighlightedRel] = useState('')
   const [openErr, setOpenErr] = useState('')
   const [openingPath, setOpeningPath] = useState('')
   const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1064,11 +1068,14 @@ export function AssembleSheet(props: {
   const [dirExists, setDirExists] = useState(false)
   const [loadingFiles, setLoadingFiles] = useState(true)
   const [filesErr, setFilesErr] = useState('')
-  const [fileFilter, setFileFilter] = useState<'all' | 'word' | 'pdf'>('all')
+  const [fileFilter, setFileFilter] = useState<'all' | 'word' | 'pdf' | 'xlsx'>('all')
   const [cfgOpen, setCfgOpen] = useState<boolean>(() => props.mode !== 'history')
   useEffect(() => {
     if (props.assembling || props.mode === 'assemble') setCfgOpen(true)
-    else if (props.mode === 'history') setCfgOpen(false)
+    else if (props.mode === 'history') {
+      setCfgOpen(false)
+      setActiveTab('doc')
+    }
   }, [props.mode, props.assembling])
   const [withPdf, setWithPdf] = useState<boolean>(() => readAsmWithPdf())
   const [refreshToc, setRefreshToc] = useState<boolean>(() => readAsmRefreshToc())
@@ -1614,21 +1621,27 @@ export function AssembleSheet(props: {
   if (trackChanges) cfgSummaryParts.push('含修订留痕')
   const cfgSummaryText = '当前配置：' + cfgSummaryParts.join(' · ')
   const isPdfFile = (f: AssembleFileItem): boolean => (f.ext ?? '').toLowerCase() === '.pdf' || f.name.toLowerCase().endsWith('.pdf')
-  const wordCount = files.filter((f) => !isPdfFile(f)).length
-  const pdfCount = files.length - wordCount
+  const isXlsxFile = (f: AssembleFileItem): boolean => (f.ext ?? '').toLowerCase() === '.xlsx' || f.name.toLowerCase().endsWith('.xlsx')
+  const pdfCount = files.filter((f) => isPdfFile(f)).length
+  const xlsxCount = files.filter((f) => isXlsxFile(f)).length
+  const wordCount = files.length - pdfCount - xlsxCount
   const latestAbs = files[0]?.abs ?? ''
-  const showFilter = files.length > 3
+  const showFilter = files.length > 3 || (xlsxCount > 0 && files.length > 1)
   const visibleFiles = !showFilter || fileFilter === 'all'
     ? files
-    : files.filter((f) => (fileFilter === 'pdf' ? isPdfFile(f) : !isPdfFile(f)))
+    : files.filter((f) => {
+      if (fileFilter === 'pdf') return isPdfFile(f)
+      if (fileFilter === 'xlsx') return isXlsxFile(f)
+      return !isPdfFile(f) && !isXlsxFile(f)
+    })
   const selectedSet = new Set(selectedRels)
   const visibleSelectedCount = visibleFiles.filter((f) => selectedSet.has(f.rel)).length
   const allVisibleSelected = visibleFiles.length > 0 && visibleSelectedCount === visibleFiles.length
   const selectOldFiles = (): void => {
-    const latestStem = (files[0]?.name ?? '').replace(/\.(docx|pdf)$/i, '')
+    const latestStem = (files[0]?.name ?? '').replace(/\.(docx|pdf|xlsx)$/i, '')
     const olderByBatch = visibleFiles.filter((f) => {
       if (f.abs === latestAbs) return false
-      const stem = f.name.replace(/\.(docx|pdf)$/i, '')
+      const stem = f.name.replace(/\.(docx|pdf|xlsx)$/i, '')
       return stem !== latestStem
     })
     const picked = olderByBatch.length > 0
@@ -1652,17 +1665,18 @@ export function AssembleSheet(props: {
   const tocChecked = withPdf || refreshToc
   const tocDisabled = withPdf || props.busy || props.assembling || confirmingAll
   const tcDisabled = props.busy || props.assembling
+  const isXlsxTab = !isHistoryMode && activeTab === 'xlsx'
   return h('div', { style: { display: 'contents' } }, h(Sheet, {
     title: sheetTitle,
     sub: sheetSub,
     wrapClassName: props.overPreview ? 'sw-asm-over' : undefined,
     onClose: props.onClose,
     footer: h('div', { className: 'sw-asm-fo' },
-      isHistoryMode ? null : blockerBanner,
+      isXlsxTab ? null : (isHistoryMode ? null : blockerBanner),
       h('div', { className: 'sw-sheet-f' },
         h('span', { className: 'sw-grow' }),
         h('button', { className: 'sw-btn', onClick: props.onClose }, '关闭'),
-        isHistoryMode
+        isHistoryMode || isXlsxTab
           ? null
           : h('button', {
             className: 'sw-btn pri',
@@ -1680,6 +1694,45 @@ export function AssembleSheet(props: {
     ),
   },
     h('div', { className: 'sw-form sw-asm-body' },
+      isHistoryMode
+        ? null
+        : h('div', { className: 'sw-asm-tabs', role: 'tablist', 'aria-label': '合稿导出类型' },
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': activeTab === 'doc',
+            className: 'sw-asm-tab' + (activeTab === 'doc' ? ' on' : ''),
+            onClick: () => setActiveTab('doc'),
+          }, '整册文档（Word / PDF）'),
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': activeTab === 'xlsx',
+            className: 'sw-asm-tab' + (activeTab === 'xlsx' ? ' on' : ''),
+            onClick: () => setActiveTab('xlsx'),
+          }, '表格合集（Excel）'),
+        ),
+      isXlsxTab
+        ? h(AssembleXlsxTab, {
+          dir: props.dir,
+          previewDrafts: props.previewDrafts,
+          busy: props.busy || props.assembling,
+          toast: props.toast,
+          onSavedToOutput: (info) => {
+            setHighlightedRel(info.rel)
+            void loadFiles()
+          },
+          onOpenOutputRel: (savedRel) => {
+            setHighlightedRel(savedRel)
+            setFileFilter('all')
+            setActiveTab('doc')
+            void loadFiles()
+          },
+        })
+        : null,
+      isXlsxTab
+        ? null
+        : h('div', { style: { display: 'contents' } },
       showStatus && status != null
         ? h('div', { className: 'sw-asm-status sw-asm-' + status.cls },
           h('span', { className: 'sw-asm-dot' }),
@@ -1834,6 +1887,13 @@ export function AssembleSheet(props: {
                 className: 'sw-asm-flt-b' + (fileFilter === 'pdf' ? ' on' : ''),
                 onClick: () => setFileFilter('pdf'),
               }, 'PDF (' + String(pdfCount) + ')'),
+              xlsxCount > 0
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-asm-flt-b' + (fileFilter === 'xlsx' ? ' on' : ''),
+                  onClick: () => setFileFilter('xlsx'),
+                }, 'Excel (' + String(xlsxCount) + ')')
+                : null,
             )
             : null,
           h('span', { className: 'sw-grow' }),
@@ -1938,16 +1998,20 @@ export function AssembleSheet(props: {
             : files.length === 0
               ? h('div', { className: 'sw-form-hint' }, isHistoryMode
                 ? '暂无成稿文件，请先点击「合稿」生成成品'
-                : (dirExists ? '成果目录下暂无 .docx / .pdf 成品文件。' : '成果目录尚未创建，点击下方「开始合稿」生成 Word 成品。'))
+                : (dirExists ? '成果目录下暂无 .docx / .pdf / .xlsx 成品文件。' : '成果目录尚未创建，点击下方「开始合稿」生成 Word 成品。'))
               : visibleFiles.length === 0
                 ? h('div', { className: 'sw-form-hint' }, '当前筛选下暂无成稿。')
                 : h('div', { className: 'sw-asm-list' },
                   ...visibleFiles.map((f) => {
                     const isPdf = isPdfFile(f)
+                    const isXlsx = isXlsxFile(f)
                     const isCurrentAsm = asm?.ok === true && ((rel !== '' && f.rel === rel) || (pdfRel !== '' && f.rel === pdfRel))
-                    const tag = isCurrentAsm ? '本次合稿' : (f.abs === latestAbs ? '最新' : '')
+                    const isHighlighted = highlightedRel !== '' && f.rel === highlightedRel
+                    const tag = isHighlighted ? '刚刚导出' : (isCurrentAsm ? '本次合稿' : (f.abs === latestAbs ? '最新' : ''))
                     const checked = batchMode && selectedSet.has(f.rel)
-                    return h('div', { key: f.abs, className: 'sw-asm-row' + (checked ? ' selected' : ''), title: f.abs },
+                    const extCls = isPdf ? 'sw-asm-ext-pdf' : (isXlsx ? 'sw-asm-ext-xlsx' : 'sw-asm-ext-word')
+                    const extLabel = isPdf ? 'PDF' : (isXlsx ? 'Excel' : 'Word')
+                    return h('div', { key: f.abs, className: 'sw-asm-row' + (checked ? ' selected' : '') + (isHighlighted ? ' hl' : ''), title: f.abs },
                       batchMode
                         ? h('input', {
                           type: 'checkbox',
@@ -1960,7 +2024,7 @@ export function AssembleSheet(props: {
                         : null,
                       h('div', { className: 'sw-asm-row-main' },
                         h('div', { className: 'sw-asm-row-top' },
-                          h('span', { className: 'sw-asm-ext ' + (isPdf ? 'sw-asm-ext-pdf' : 'sw-asm-ext-word') }, isPdf ? 'PDF' : 'Word'),
+                          h('span', { className: 'sw-asm-ext ' + extCls }, extLabel),
                           h('span', { className: 'sw-asm-name' }, f.name),
                           tag === '' ? null : h('span', { className: 'sw-asm-tag' }, tag),
                         ),
@@ -1971,17 +2035,17 @@ export function AssembleSheet(props: {
                           type: 'button',
                           className: 'sw-mini',
                           disabled: props.assembling || openingPath === f.abs,
-                          title: isPdf ? '用系统默认程序打开这份 PDF' : '用系统默认程序打开这份 Word',
+                          title: isPdf ? '用系统默认程序打开这份 PDF' : (isXlsx ? '用系统默认程序打开这份 Excel' : '用系统默认程序打开这份 Word'),
                           onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
                         }, openingPath === f.abs ? '打开中…' : '打开'),
                         h('button', {
                           type: 'button',
                           className: 'sw-mini',
                           disabled: props.assembling,
-                          title: isPdf ? '下载这份 PDF 到本地' : '下载这份 Word 到本地',
+                          title: isPdf ? '下载这份 PDF 到本地' : (isXlsx ? '下载这份 Excel 到本地' : '下载这份 Word 到本地'),
                           onClick: () => downloadRelFile(f.rel, f.name),
                         }, '下载'),
-                        !isPdf
+                        !isPdf && !isXlsx
                           ? h('button', {
                             type: 'button',
                             className: 'sw-mini',
@@ -2032,6 +2096,7 @@ export function AssembleSheet(props: {
         : h('details', { className: 'sw-asm-log' },
           h('summary', null, '转换器输出'),
           h('pre', null, (asm?.stdout ?? '') + (asm?.stderr == null || asm.stderr === '' ? '' : '\n' + asm.stderr))),
+      ),
     ),
   ),
     delConfirmTargets != null && delConfirmTargets.length > 0

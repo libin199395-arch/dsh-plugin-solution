@@ -790,6 +790,10 @@ export interface UnitView {
   /** true = 脚本段（fixed + cmd）：服务端直接产出，不派子代理 */
   scripted?: boolean
   attempts: number; output: string; card: string; childId: string | null
+  /** Prompt 174：运行中节点实时步骤轻提示（如「第 6 步 · 正在写入正文」），非运行态省略 */
+  livePhase?: string | null
+  /** Prompt 174：哨兵告警摘要，无告警时省略 */
+  liveAlert?: { category: string; label?: string; code: string; summary: string; at: string; shouldAbort?: boolean } | null
   lastReject: unknown | null; review: unknown | null; deps: string[]; answer?: string | null
   /** deps 里板子中不存在的 id（悬空依赖：挡派工/挡表单，但只警告不阻断保存） */
   depsMissing?: string[]
@@ -840,6 +844,8 @@ export interface StateStats {
   scripted: number; scriptedDone: number
   /** 吃的是旧口径的 done 节点数（0 = 全库都对得上当前基线） */
   staleCount: number
+  /** Prompt 174：哨兵异常/熔断告警计数 */
+  anomalyCount?: number
 }
 /** GET /state 的 limits：运行参数的**生效值**（不是插件配置原值） */
 export interface StateLimits {

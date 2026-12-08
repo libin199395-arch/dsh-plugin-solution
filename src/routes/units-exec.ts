@@ -22,7 +22,14 @@ import {
   enqueuePendingUnits, extractSubagentText, hasWriteCapacity, isAutoRunning, isRunning, isUnitBusy,
   liveReviewChildIds, retryReview, runScopedSubagent, runWave, slotsOf,
 } from '../driver.js'
-import { POLISH_OUTPUT_SCHEMA, buildPolishPrompt, stripPolishFences } from '../polish.js'
+import {
+  POLISH_OUTPUT_SCHEMA,
+  POLISH_QUICK_SYSTEM,
+  buildPolishPrompt,
+  buildQuickPolishPrompt,
+  stripPolishFences,
+} from '../polish.js'
+import { runQuickLlmText } from '../quickllm.js'
 import { writeSlotsConf } from '../slotsconf.js'
 import { resolveFrom, type Scenario } from '../scenario.js'
 import { outputAbs } from '../packet.js'
@@ -39,7 +46,7 @@ import { inflight, isAbortRequested, requestPause } from '../control.js'
 import { lockFromBoard, lockSha1, logicalManifestPath, parseLock, type Lock } from '../lock.js'
 import {
   attachBindings, errText, locateManifest, loopback, projectOf, readBody, readLibraryManifest,
-  sameOrigin, scenarioForLock, sendErr, sendJson, targetOf,
+  recordSubagentBillingAsync, sameOrigin, scenarioForLock, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler, type RunState,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
@@ -1032,14 +1039,43 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           : mode === 'formal'
             ? '请将文字改写为更加严谨、规范的工程设计/可研初设书面语，逻辑清晰、用词准确。'
             : '请对文字进行流畅度、逻辑与专业表达润色，修正语病与生硬措辞，不改变原有技术数据与核心口径。'
+        const t0 = Date.now()
         const board = load(project).board
         const drv = driverWithRunOptions(project, deps.driver)
+
+        // Prompt 189：优先走宿主 ctx.llm.prepareCall/stream 极速直连
+        const quick = await runQuickLlmText(drv, {
+          system: POLISH_QUICK_SYSTEM,
+          prompt: buildQuickPolishPrompt(text, modeHint),
+          maxTokens: Math.min(8192, Math.max(1024, text.length * 2)),
+          timeoutMs: 30_000,
+          billing: {
+            stateDir: deps.stateDir,
+            category: 'polish',
+            project,
+            projectName: board.plan.name || undefined,
+            label: '选段润色（' + mode + '）',
+          },
+        })
+        if (quick.ok) {
+          deps.log(`unit/polish done channel=quickllm durationMs=${quick.durationMs} mode=${mode}`)
+          deps.driver.log?.('unit/polish done', { channel: 'quickllm', durationMs: quick.durationMs, mode, model: quick.model })
+          return sendJson(res, 200, { ok: true, text: stripPolishFences(quick.text), channel: 'quickllm' })
+        }
+
         const r = await runScopedSubagent(project, board, drv, {
           label: 'ai-polish',
           readOnly: true,
           prompt: buildPolishPrompt(text, modeHint),
           outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
           timeoutMs: 45_000,
+        })
+        recordSubagentBillingAsync(deps, {
+          childId: r.childId,
+          category: 'polish',
+          project,
+          projectName: board.plan.name || undefined,
+          label: '选段润色（' + mode + '）',
         })
         const structuredText = r.structured != null && typeof r.structured === 'object' && !Array.isArray(r.structured)
           && typeof (r.structured as Record<string, unknown>).text === 'string'
@@ -1052,7 +1088,10 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           }
           return sendErr(res, 502, r.error ?? 'AI 润色未返回有效内容')
         }
-        return sendJson(res, 200, { ok: true, text: stripPolishFences(rawText) })
+        const durationMs = Date.now() - t0
+        deps.log(`unit/polish done channel=subagent durationMs=${durationMs} mode=${mode} fallback=${quick.reason}`)
+        deps.driver.log?.('unit/polish done', { channel: 'subagent', durationMs, mode, fallbackReason: quick.reason })
+        return sendJson(res, 200, { ok: true, text: stripPolishFences(rawText), channel: 'subagent' })
       },
     },
     {

@@ -7,7 +7,14 @@ import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 
 import { writeFileSyncRetry } from './fsretry.js'
-import { matchImagePageRule, type DocFormatImagePageRule } from './imagepagerule.js'
+import {
+  matchImagePageRule,
+  matchStandalonePageRule,
+  normalizePageRules,
+  normalizePageRuleTarget,
+  type DocFormatImagePageRule,
+  type DocFormatPageRuleTarget,
+} from './imagepagerule.js'
 import {
   diffFormatOverrides,
   FORMAT_SECTION_KEYS,
@@ -22,9 +29,13 @@ export {
   FORMAT_SECTION_KEYS,
   FORMAT_SECTION_LABELS,
   matchImagePageRule,
+  matchStandalonePageRule,
+  normalizePageRules,
+  normalizePageRuleTarget,
   normalizeFormatOverrides,
   resolveEffectiveFormat,
   type DocFormatImagePageRule,
+  type DocFormatPageRuleTarget,
   type FormatSectionKey,
 }
 import type { DocProfile, DocHeadingStyle } from './docgen.js'
@@ -493,10 +504,19 @@ export function listFormats(dataRoot: string): DocFormatMeta[] {
   })
 }
 
+function normalizeFormatImage(img: DocFormatRecord['image']): DocFormatRecord['image'] {
+  return {
+    ...img,
+    ...(Array.isArray(img.pageRules) ? { pageRules: normalizePageRules(img.pageRules) } : {}),
+  }
+}
+
 export function readFormat(dataRoot: string, id: string): DocFormatRecord | null {
   ensureFormatLibrary(dataRoot)
   if (!id || id.includes('/') || id.includes('\\') || id.includes('..')) return null
-  return readJson<DocFormatRecord>(formatFile(dataRoot, id))
+  const rec = readJson<DocFormatRecord>(formatFile(dataRoot, id))
+  if (rec == null) return null
+  return rec.image != null ? { ...rec, image: normalizeFormatImage(rec.image) } : rec
 }
 
 function newFormatId(): string {
@@ -534,7 +554,7 @@ export function createFormat(
     body: { ...base.body, ...input.body },
     headings: Array.isArray(input.headings) && input.headings.length > 0 ? input.headings : base.headings,
     table: { ...base.table, ...input.table },
-    image: { ...base.image, ...input.image },
+    image: normalizeFormatImage({ ...base.image, ...input.image }),
     figureCaption: { ...base.figureCaption, ...input.figureCaption },
     tableCaption: { ...base.tableCaption, ...input.tableCaption },
   }
@@ -575,7 +595,7 @@ export function updateFormat(
     body: { ...existing.body, ...patch.body },
     headings: Array.isArray(patch.headings) && patch.headings.length > 0 ? patch.headings : existing.headings,
     table: { ...existing.table, ...patch.table },
-    image: { ...existing.image, ...patch.image },
+    image: normalizeFormatImage({ ...existing.image, ...patch.image }),
     figureCaption: { ...existing.figureCaption, ...patch.figureCaption },
     tableCaption: { ...existing.tableCaption, ...patch.tableCaption },
   }

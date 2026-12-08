@@ -165,12 +165,13 @@ export function CoverLibraryModal(props: {
     setPreviewBusy(true)
     setSaveErr('')
     try {
+      const hasDir = props.dir != null && props.dir !== ''
       const j = await apiPost<GlobalCoverResp>(API + '/cover/preview', {
         source: 'library',
         id: snapId,
         md: snapMd,
-        renderMode: 'values',
-        ...(props.dir != null && props.dir !== '' ? { dialog: props.dir } : {}),
+        renderMode: hasDir ? 'values' : 'placeholder',
+        ...(hasDir ? { dialog: props.dir } : {}),
       })
       if (my !== previewSeq.current) return
       if (j.ok !== true) { setSaveErr(String(j.error ?? '预览失败')); return }
@@ -377,6 +378,7 @@ export function CoverLibraryModal(props: {
   return h(TemplateDocWorkbench, {
     title: '封面管理',
     entityLabel: '封面',
+    allowMaximize: true,
     onClose: props.onClose,
     items: workbenchItems,
     selectedId: selId,

@@ -6,25 +6,39 @@
  */
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { writeFileSyncRetry } from '../fsretry.js'
+import { recalculateMarkdownTables } from '../formula.js'
 import { isInside } from '../editmedia.js'
-import { artifactPathOf, type Board, type Unit } from '../schema.js'
+import { artifactPathOf, isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import type { SpawnFn } from '../spawn.js'
 import { outputAbs } from '../packet.js'
 import { archiveVersion, artifactSha1 } from '../versions.js'
 import { findMergeVersion, readMergeNodeSnapshot } from '../mergeversions.js'
-import { parseDocx, parseMarkdownFile, type ParsedImport } from '../docimport.js'
+import { parseDocx, parseMarkdownFile, type ImportedComment, type ImportedSection, type ParsedImport } from '../docimport.js'
+import { foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
 import { autoMapping, compareImported, normTitle, parentSuggestions } from '../impmap.js'
 import {
   batchDir, batchFile, isSafeBatchId, makeBatchDir, makeBatchId, readImportIndex, readMapping,
   readParsed, readResult, removeBatch, upsertBatch, writeMapping, writeParsed, writeResult,
   type ImportBatchEntry, type ImportResult,
 } from '../importstore.js'
-import type { ImportedComment } from '../docimport.js'
 import { importDocCommentsAsRevisionRound } from '../revisionstore.js'
 import { addUnit } from '../edit.js'
+import { buildBoard } from '../create.js'
+import {
+  buildImportedBoard,
+  extractScenarioPrereqNodes,
+  matchSectionsToLibrary,
+  suggestImportTree,
+  suggestProjectName,
+  type BuildImportedBoardStats,
+  type ImportCreateItem,
+} from '../projectimport.js'
+import type { Scenario } from '../scenario.js'
+import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, type WorkspaceBridge } from '../workspaces.js'
+import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import {
   errText, isUncPath, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler,
@@ -101,6 +115,485 @@ async function parseIntoBatch(input: {
     return { ok: false, error: '写解析结果失败：' + errText(e) }
   }
   return { ok: true, parsed: pr.parsed, plan: autoMapping(pr.parsed, input.board) }
+}
+
+/** 构造章节父索引与祖先拆节去重提取器（`/import/apply` 与新建导入项目共用） */
+function createSectionTextExtractor(secs: readonly ImportedSection[]): {
+  writtenSections: Set<number>
+  textForSection: (i: number) => string
+} {
+  const secParent: number[] = []
+  for (let i = 0; i < secs.length; i += 1) {
+    let p = -1
+    for (let j = i - 1; j >= 0; j -= 1) {
+      if (secs[j].level < secs[i].level) { p = j; break }
+    }
+    secParent.push(p)
+  }
+  const isDescendantOf = (anc: number, i: number): boolean => {
+    let p = secParent[i] ?? -1
+    while (p >= 0) {
+      if (p === anc) return true
+      p = secParent[p] ?? -1
+    }
+    return false
+  }
+  const writtenSections = new Set<number>()
+  const textForSection = (i: number): string => {
+    const sec = secs[i]
+    if (sec == null) return ''
+    const full = sec.bodyMd.trim()
+    const desc = [...writtenSections].filter((j) => j !== i && isDescendantOf(i, j))
+    if (desc.length === 0) return full
+    const paras = full.split('\n\n')
+    const drop = new Set<number>()
+    for (const j of desc) {
+      const child = secs[j]
+      if (child == null) continue
+      const depth = Math.max(2, Math.min(9, child.level - sec.level + 1))
+      const marker = '#'.repeat(depth) + ' ' + child.rawTitle
+      const start = paras.findIndex((p) => p.trim() === marker)
+      if (start < 0) continue
+      let end = paras.length
+      for (let k = start + 1; k < paras.length; k += 1) {
+        const m = /^(#{1,9})\s/.exec(paras[k].trim())
+        if (m != null && m[1].length <= depth) { end = k; break }
+      }
+      for (let k = start; k < end; k += 1) drop.add(k)
+    }
+    if (drop.size === 0) return full
+    return paras.filter((_, k) => !drop.has(k)).join('\n\n').trim() || full
+  }
+  return { writtenSections, textForSection }
+}
+
+export interface ProjectImportPreviewSummary {
+  mode: 'scenario' | 'original'
+  name: string
+  suggestedName: string
+  scenario: string
+  sectionsCount: number
+  maxTreeDepth?: number
+  foldedSubheadingsCount?: number
+  matchedDoneNodes: number
+  pendingNodes: number
+  libMatchedSections: number
+  prereqNodesCount?: number
+  unmatchedWithBodyCount: number
+  unmatchedTitles: string[]
+  unmatchedSummary: string
+  matchedPairs: Array<{ sectionIndex: number; sectionTitle: string; nodeId: string; nodeTitle: string }>
+}
+
+/** 纯 TS 导入建项目预览：绝不写盘，汇总识别章节、自动匹配直标完成节点、待生成节点与未匹配摘要 */
+export function previewImportedProject(opts: {
+  parsed: ParsedImport
+  name?: string
+  mode: 'scenario' | 'original'
+  scenario?: Scenario | null
+  includePrereqs?: boolean
+  prereqScenario?: Scenario | null
+  maxTreeDepth?: number
+  dirForBuild: string
+  nodesDir: string
+}): ProjectImportPreviewSummary {
+  const suggestedName = suggestProjectName(opts.parsed.fileName)
+  const name = (opts.name ?? '').trim() || suggestedName
+  const libMatches = matchSectionsToLibrary(opts.parsed.sections, opts.nodesDir)
+  const libMatchedSections = libMatches.filter((m) => m != null).length
+
+  if (opts.mode === 'scenario' && opts.scenario != null) {
+    const built = buildBoard({ dir: opts.dirForBuild, name, goal: '', scenario: opts.scenario })
+    const plan = autoMapping(opts.parsed, built.board)
+    const nodeById = new Map(built.board.nodes.map((n) => [n.id, n]))
+    const matchedNodeIds = new Set<string>()
+    const matchedPairs: ProjectImportPreviewSummary['matchedPairs'] = []
+    const unmatchedTitles: string[] = []
+
+    for (const row of plan.sections) {
+      const sec = opts.parsed.sections[row.i]
+      if (sec == null) continue
+      const hasBody = sec.bodyMd.trim() !== ''
+      if (row.nodeId != null) {
+        const node = nodeById.get(row.nodeId)
+        if (
+          node != null
+          && node.type === 'task'
+          && node.status !== 'canceled'
+          && node.figure !== true
+          && node.form == null
+          && (node.output ?? '').trim() !== ''
+          && hasBody
+          && !matchedNodeIds.has(node.id)
+        ) {
+          matchedNodeIds.add(node.id)
+          matchedPairs.push({
+            sectionIndex: sec.i,
+            sectionTitle: sec.title,
+            nodeId: node.id,
+            nodeTitle: node.title,
+          })
+        }
+      } else if (row.status === 'unmatched' && hasBody) {
+        unmatchedTitles.push(sec.title)
+      }
+    }
+
+    const docTasks = built.board.nodes.filter(
+      (n) => n.type === 'task' && n.status !== 'canceled' && !isDeliverableNode(built.board.nodes, n),
+    )
+    const matchedDoneNodes = matchedNodeIds.size
+    const pendingNodes = Math.max(0, docTasks.length - matchedDoneNodes)
+    const unmatchedWithBodyCount = unmatchedTitles.length
+    const unmatchedSummary = unmatchedWithBodyCount === 0
+      ? '文档中有正文的章节均已匹配或归入上级章节'
+      : `共 ${unmatchedWithBodyCount} 个带正文章节未匹配到场景预设节点（如：${unmatchedTitles.slice(0, 5).join('、')}），原文档将保留在项目 _源/导入原件/ 供后续按需导入或补充`
+
+    return {
+      mode: 'scenario',
+      name,
+      suggestedName,
+      scenario: opts.scenario.name,
+      sectionsCount: opts.parsed.sections.length,
+      matchedDoneNodes,
+      pendingNodes,
+      libMatchedSections,
+      unmatchedWithBodyCount,
+      unmatchedTitles: unmatchedTitles.slice(0, 12),
+      unmatchedSummary,
+      matchedPairs: matchedPairs.slice(0, 40),
+    }
+  }
+
+  const effectiveDepth = normalizeImportMaxTreeDepth(opts.maxTreeDepth)
+  const folded = foldImportSections(opts.parsed.sections, effectiveDepth)
+  const foldedByOrigIdx = new Map(folded.sections.map((s) => [s.i, s]))
+  const treeDefaults = suggestImportTree(folded.sections)
+  let matchedDoneNodes = 0
+  let pendingNodes = 0
+  for (const item of treeDefaults) {
+    if (!item.include) continue
+    const sec = foldedByOrigIdx.get(item.i)
+    if (sec == null) continue
+    if (item.role === 'module') {
+      if (item.hasLeadBody) matchedDoneNodes += 1
+    } else if (sec.bodyMd.trim() !== '') {
+      matchedDoneNodes += 1
+    } else {
+      pendingNodes += 1
+    }
+  }
+  let prereqNodesCount = 0
+  const prereqSc = opts.includePrereqs === true ? (opts.prereqScenario ?? opts.scenario ?? null) : null
+  if (prereqSc != null) {
+    try {
+      const extracted = extractScenarioPrereqNodes({
+        dir: opts.dirForBuild,
+        name,
+        scenario: prereqSc,
+        fallbackNodesDir: opts.nodesDir,
+      })
+      prereqNodesCount = extracted.nodes.length
+      pendingNodes += extracted.nodes.filter((n) => n.type === 'task').length
+    } catch { /* 前置环节预览提取失败不阻断目录预览 */ }
+  }
+  const prereqHint = prereqNodesCount > 0 ? `，另带入场景前置环节 ${prereqNodesCount} 项（不进正文合稿）` : ''
+  const unmatchedSummary = folded.foldedTotal > 0
+    ? `按原文档目录直接建树（共识别 ${opts.parsed.sections.length} 个标题，按第 ${effectiveDepth} 级拆分得到 ${folded.sections.length} 个目录节点，其余 ${folded.foldedTotal} 个深层子标题已完整识别并折入对应上级节点正文不会丢失，其中 ${libMatchedSections} 节匹配到节点库写作提示词${prereqHint}）`
+    : `按原文档目录直接建树（保留全部 ${folded.sections.length} 个章节，其中 ${libMatchedSections} 节匹配到节点库写作提示词${prereqHint}）`
+  return {
+    mode: 'original',
+    name,
+    suggestedName,
+    scenario: prereqSc?.name ?? opts.scenario?.name ?? '',
+    sectionsCount: opts.parsed.sections.length,
+    maxTreeDepth: effectiveDepth,
+    foldedSubheadingsCount: folded.foldedTotal,
+    matchedDoneNodes,
+    pendingNodes,
+    libMatchedSections,
+    ...(prereqNodesCount > 0 ? { prereqNodesCount } : {}),
+    unmatchedWithBodyCount: 0,
+    unmatchedTitles: [],
+    unmatchedSummary,
+    matchedPairs: [],
+  }
+}
+
+export interface ExecuteImportCreateProjectOpts {
+  dir: string
+  baseDir?: string
+  name: string
+  parsed: ParsedImport
+  mode: 'scenario' | 'original'
+  scenario?: Scenario | null
+  /** mode=original 时可选引入前置环节（doc === false && deliverable !== true） */
+  includePrereqs?: boolean
+  /** mode=original 时前置环节来源场景 */
+  prereqScenario?: Scenario | null
+  items?: readonly ImportCreateItem[]
+  /** mode=original 时目录树最大拆分深度（默认 4，9 表示全部展开） */
+  maxTreeDepth?: number
+  nodesDir: string
+  mediaSourceDir?: string
+  originalFilePath?: string
+  originalFileName?: string
+  importComments?: boolean
+  actor?: string
+  rememberProject?: (dir: string, name: string) => void
+  workspaces?: WorkspaceBridge
+  cloudDaemon?: Pick<CloudSyncDaemon, 'notifyLocalProjectWrite'>
+}
+
+export type ExecuteImportCreateProjectResult =
+  | {
+    ok: true
+    dir: string
+    name: string
+    mode: 'scenario' | 'original'
+    scenario: string
+    board: Board
+    stats: BuildImportedBoardStats
+    totalNodes: number
+    unmatchedWithBody: number
+  }
+  | {
+    ok: false
+    code: 'CONFLICT' | 'INVALID' | 'IO_ERROR'
+    error: string
+  }
+
+/**
+ * 导入已有方案建项目的共用纯 TS 落盘执行函数（首页 `/project/import-create` 与原生工具 `solution_import_project` 共用）：
+ *  - 创建项目目录并在项目写锁内防重；
+ *  - 复制提取媒体到 `_源/媒体/`、保留原件到 `_源/导入原件/`；
+ *  - `mode === 'original'`：调用 `buildImportedBoard` 按原文档目录直接建树落盘；
+ *  - `mode === 'scenario'`：按所选场景建板，自动匹配章节写入正文与 v1 归档并标为 `done`；
+ *  - 校验板子、落盘 `plan.board.json`、登记项目、按需注册统一工作区并通知云同步。
+ */
+export async function executeImportCreateProject(
+  opts: ExecuteImportCreateProjectOpts,
+): Promise<ExecuteImportCreateProjectResult> {
+  const { dir, name, parsed, mode, nodesDir } = opts
+  const importComments = opts.importComments !== false
+  const actor = opts.actor ?? 'solution:import_create'
+
+  if (mode === 'scenario' && opts.scenario == null) {
+    return { ok: false, code: 'INVALID', error: '按场景导入模式必须提供有效场景对象' }
+  }
+  if (existsSync(boardFile(dir))) {
+    return { ok: false, code: 'CONFLICT', error: '这个项目目录已经有节点表了，请换一个项目名' }
+  }
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch (e) {
+    return { ok: false, code: 'IO_ERROR', error: '建项目目录失败：' + dir + ' — ' + errText(e) }
+  }
+
+  const locked = await withLock(dir, (): ExecuteImportCreateProjectResult => {
+    if (existsSync(boardFile(dir))) {
+      return { ok: false, code: 'CONFLICT', error: '这个项目目录已经有节点表了，请换一个项目名' }
+    }
+    try {
+      // 1) 复制已提取的媒体文件到 <dir>/_源/媒体/
+      const mediaSrc = opts.mediaSourceDir ?? ''
+      if (mediaSrc !== '' && existsSync(mediaSrc)) {
+        const destMedia = join(dir, '_源', '媒体')
+        mkdirSync(destMedia, { recursive: true })
+        for (const fname of readdirSync(mediaSrc)) {
+          if (fname.startsWith('.tmp-')) continue
+          const src = join(mediaSrc, fname)
+          if (!statSync(src).isFile()) continue
+          const dst = join(destMedia, fname)
+          if (!existsSync(dst)) copyFileSync(src, dst)
+        }
+      }
+
+      // 2) 保留原文件到 <dir>/_源/导入原件/<fileName>
+      const origSrc = opts.originalFilePath ?? ''
+      if (origSrc !== '' && existsSync(origSrc)) {
+        const origDir = join(dir, '_源', '导入原件')
+        mkdirSync(origDir, { recursive: true })
+        const rawName = opts.originalFileName || parsed.fileName || baseName(origSrc)
+        const safeOrigName = baseName(rawName).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || '原文件.docx'
+        copyFileSync(origSrc, join(origDir, safeOrigName))
+      }
+
+      if (mode === 'original') {
+        const effectiveDepth = normalizeImportMaxTreeDepth(opts.maxTreeDepth)
+        const items: readonly ImportCreateItem[] = opts.items != null && opts.items.length > 0
+          ? opts.items
+          : (() => {
+            const folded = foldImportSections(parsed.sections, effectiveDepth)
+            const tree = suggestImportTree(folded.sections)
+            const libMatches = matchSectionsToLibrary(parsed.sections, nodesDir)
+            return tree.map((t) => {
+              const m = libMatches[t.i]
+              return {
+                i: t.i,
+                include: t.include,
+                role: t.role,
+                ...(m != null ? { useLibPrompt: true, libKey: m.key } : {}),
+              }
+            })
+          })()
+
+        const prereqScenario = opts.includePrereqs === true
+          ? (opts.prereqScenario ?? opts.scenario ?? null)
+          : null
+        const built = buildImportedBoard({
+          dir,
+          name,
+          parsed,
+          items,
+          nodesDir,
+          maxTreeDepth: effectiveDepth,
+          importComments,
+          includePrereqs: opts.includePrereqs === true && prereqScenario != null,
+          prereqScenario,
+        })
+        const { errors } = lint(built.board)
+        if (errors.length > 0) {
+          return { ok: false, code: 'INVALID', error: '生成节点表校验未通过：' + errors.slice(0, 3).join('；') }
+        }
+        mkdirSync(join(dir, '.plan-board'), { recursive: true })
+        save(dir, built.board, { backupFrom: 2, actor })
+        opts.rememberProject?.(dir, name)
+        return {
+          ok: true,
+          dir,
+          name,
+          mode: 'original',
+          scenario: '',
+          board: built.board,
+          stats: built.stats,
+          totalNodes: built.board.nodes.length,
+          unmatchedWithBody: 0,
+        }
+      }
+
+      // mode === 'scenario'：按所选场景建板并写入已匹配章节正文与提取图片
+      const sc = opts.scenario!
+      const builtScenario = buildBoard({ dir, name, goal: '', scenario: sc })
+      const board = builtScenario.board
+      const plan = autoMapping(parsed, board)
+      const byNode = new Map<string, number>()
+      let unmatchedWithBody = 0
+      for (const row of plan.sections) {
+        const sec = parsed.sections[row.i]
+        if (sec == null) continue
+        if (row.nodeId != null && !byNode.has(row.nodeId)) {
+          byNode.set(row.nodeId, row.i)
+        } else if (row.nodeId == null && row.status === 'unmatched' && sec.bodyMd.trim() !== '') {
+          unmatchedWithBody += 1
+        }
+      }
+
+      const { writtenSections, textForSection } = createSectionTextExtractor(parsed.sections)
+      const matchedIds = [...byNode.keys()].sort((a, b) => {
+        const ia = byNode.get(a)
+        const ib = byNode.get(b)
+        const la = ia != null ? (parsed.sections[ia]?.level ?? 0) : 0
+        const lb = ib != null ? (parsed.sections[ib]?.level ?? 0) : 0
+        return lb - la
+      })
+
+      const nowIso = new Date().toISOString()
+      let doneTasks = 0
+      const imageKeys = new Set<string>()
+      const commentEntries: Array<{ unitId: string; sectionTitle: string; comments: readonly ImportedComment[] }> = []
+
+      for (const id of matchedIds) {
+        const node = board.nodes.find((n) => n.id === id)
+        if (node == null || node.type !== 'task' || node.status === 'canceled') continue
+        if (node.figure === true || node.form != null) continue
+        const si = byNode.get(id)
+        if (si == null) continue
+        const section = parsed.sections[si]
+        if (section == null || section.bodyMd.trim() === '') continue
+        const outAbs = outputAbs(dir, node.output)
+        if (outAbs === '') continue
+        const text = textForSection(si)
+        mkdirSync(dirname(outAbs), { recursive: true })
+        writeFileSyncRetry(outAbs, recalculateMarkdownTables(text).text, 'utf8')
+        const arch = archiveVersion(dir, node, 'manual', 0, { note: '导入方案：' + parsed.fileName })
+        if (!arch.ok) {
+          return { ok: false, code: 'IO_ERROR', error: '归档初始版本失败（' + id + '）：' + String(arch.error) }
+        }
+        node.status = 'done'
+        node.confirmed = false
+        node.evidence = [
+          ...(Array.isArray(node.evidence) ? node.evidence : []),
+          { check: 'file', path: node.output, ok: true, at: nowIso, note: 'import:project' },
+        ]
+        node.updatedAt = nowIso
+        writtenSections.add(si)
+        doneTasks += 1
+        for (const img of section.images) {
+          imageKeys.add(img.sha1 !== '' ? img.sha1 : img.relPath)
+        }
+        if (importComments && section.comments.length > 0) {
+          commentEntries.push({ unitId: id, sectionTitle: node.title, comments: section.comments })
+        }
+      }
+
+      const { errors } = lint(board)
+      if (errors.length > 0) {
+        return { ok: false, code: 'INVALID', error: '生成节点表校验未通过：' + errors.slice(0, 3).join('；') }
+      }
+      mkdirSync(join(dir, '.plan-board'), { recursive: true })
+      save(dir, board, { backupFrom: 2, actor })
+      opts.rememberProject?.(dir, name)
+
+      const commentRes = commentEntries.length > 0
+        ? importDocCommentsAsRevisionRound(dir, { fileName: parsed.fileName, entries: commentEntries })
+        : null
+      const docTasks = board.nodes.filter(
+        (n) => n.type === 'task' && n.status !== 'canceled' && !isDeliverableNode(board.nodes, n),
+      )
+      const modules = board.nodes.filter((n) => n.type === 'module' && n.status !== 'canceled').length
+      const plannedTasks = Math.max(0, docTasks.length - doneTasks)
+
+      return {
+        ok: true,
+        dir,
+        name,
+        mode: 'scenario',
+        scenario: sc.name,
+        board,
+        stats: {
+          modules,
+          doneTasks,
+          plannedTasks,
+          libMatchedTasks: 0,
+          prereqNodes: 0,
+          images: imageKeys.size,
+          notes: 0,
+          commentsCount: commentRes?.count ?? 0,
+          ...(commentRes != null ? { commentRoundId: commentRes.roundId } : {}),
+        },
+        totalNodes: board.nodes.length,
+        unmatchedWithBody,
+      }
+    } catch (e) {
+      return { ok: false, code: 'IO_ERROR', error: '创建导入项目失败：' + errText(e) }
+    }
+  })
+
+  if (!locked.ok) return locked
+
+  if (opts.workspaces != null && (opts.baseDir ?? '').trim() !== '') {
+    try {
+      await ensureUnifiedWorkspace(opts.workspaces, opts.baseDir!, UNIFIED_WORKSPACE_TITLE)
+    } catch { /* 工作区注册失败不阻断建项目 */ }
+  }
+  if (opts.cloudDaemon != null) {
+    try {
+      opts.cloudDaemon.notifyLocalProjectWrite(dir)
+    } catch { /* 云同步通知失败不影响本地创建 */ }
+  }
+
+  return locked
 }
 
 export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
@@ -635,49 +1128,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             loaded.board.nodes.splice(insertAt, 0, node)
           }
 
-          /**
-           * v0.35.6 拆节去重：被单独采纳的节，从祖先正文里剪掉它那一块（含子标题行），
-           * 祖先只写"自己那段"；祖先和子节同时采纳时正文不再重复。
-           * 先写深层、后写浅层，剪的只是**已经成功写盘**的子孙；找不到子标题行就不剪（宁可重复，不丢内容）。
-           */
           const secs = parsed.sections
-          const secParent: number[] = []
-          for (let i = 0; i < secs.length; i += 1) {
-            let p = -1
-            for (let j = i - 1; j >= 0; j -= 1) { if (secs[j].level < secs[i].level) { p = j; break } }
-            secParent.push(p)
-          }
-          const isDescendantOf = (anc: number, i: number): boolean => {
-            let p = secParent[i] ?? -1
-            while (p >= 0) { if (p === anc) return true; p = secParent[p] ?? -1 }
-            return false
-          }
-          const writtenSections = new Set<number>()
-          const textForSection = (i: number): string => {
-            const sec = secs[i]
-            if (sec == null) return ''
-            const full = sec.bodyMd.trim()
-            const desc = [...writtenSections].filter((j) => j !== i && isDescendantOf(i, j))
-            if (desc.length === 0) return full
-            const paras = full.split('\n\n')
-            const drop = new Set<number>()
-            for (const j of desc) {
-              const child = secs[j]
-              if (child == null) continue
-              const depth = Math.max(2, Math.min(9, child.level - sec.level + 1))
-              const marker = '#'.repeat(depth) + ' ' + child.rawTitle
-              const start = paras.findIndex((p) => p.trim() === marker)
-              if (start < 0) continue
-              let end = paras.length
-              for (let k = start + 1; k < paras.length; k += 1) {
-                const m = /^(#{1,9})\s/.exec(paras[k].trim())
-                if (m != null && m[1].length <= depth) { end = k; break }
-              }
-              for (let k = start; k < end; k += 1) drop.add(k)
-            }
-            if (drop.size === 0) return full
-            return paras.filter((_, k) => !drop.has(k)).join('\n\n').trim() || full
-          }
+          const { writtenSections, textForSection } = createSectionTextExtractor(secs)
           /** 深层先写：祖先写的时候，被单独采纳的子节已经在盘上、可以剪 */
           const levelOf = (i: number): number => secs[i]?.level ?? 0
           const createsSorted = [...creates].sort((a, b) => levelOf(b.i) - levelOf(a.i))
@@ -723,7 +1175,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             if (outAbs === '') { skipped.push({ id: tag, reason: '产物路径越界：' + node.output }); dropAdded(); continue }
             try {
               mkdirSync(dirname(outAbs), { recursive: true })
-              writeFileSyncRetry(outAbs, text, 'utf8')
+              writeFileSyncRetry(outAbs, recalculateMarkdownTables(text).text, 'utf8')
             } catch (e) {
               skipped.push({ id: tag, reason: '新建后写产物失败：' + errText(e) })
               dropAdded()
@@ -778,7 +1230,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             }
             try {
               mkdirSync(dirname(outAbs), { recursive: true })
-              writeFileSyncRetry(outAbs, text, 'utf8')
+              writeFileSyncRetry(outAbs, recalculateMarkdownTables(text).text, 'utf8')
             } catch (e) {
               skipped.push({ id, reason: '写产物失败：' + errText(e) })
               continue

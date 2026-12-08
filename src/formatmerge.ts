@@ -2,6 +2,7 @@
  * 合稿格式「默认样式兜底 + 按模块可选覆写」纯函数合并模块（core 层，Node 与浏览器共用，零 Node 依赖）。
  */
 import type { DocFormatRecord } from './formatlib.js'
+import { normalizePageRules } from './imagepagerule.js'
 
 export type FormatSectionKey = 'page' | 'body' | 'headings' | 'table' | 'media' | 'hf' | 'toc'
 
@@ -60,7 +61,7 @@ function cloneToc(toc: DocFormatRecord['toc']): DocFormatRecord['toc'] {
 function cloneImage(image: DocFormatRecord['image']): DocFormatRecord['image'] {
   return {
     ...image,
-    ...(Array.isArray(image.pageRules) ? { pageRules: image.pageRules.map((r) => ({ ...r })) } : {}),
+    ...(Array.isArray(image.pageRules) ? { pageRules: normalizePageRules(image.pageRules) } : {}),
   }
 }
 

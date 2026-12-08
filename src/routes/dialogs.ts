@@ -6,17 +6,27 @@
  */
 import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
-import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
-import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
+import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { renameRemoteProject } from '../cloudsync.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
-import { isRunning } from '../driver.js'
+import { isRunning, isSameOrAncestorDir } from '../driver.js'
 import { parseScenario, resolveBoardScenario, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
 import { applyUpgrade, diffUpgrade, UpgradeInputError, type UpgradeApplyInput, type UpgradeContext } from '../upgrade.js'
 import type { Framework } from '../framework.js'
 import { buildBoard, dialogDir } from '../create.js'
 import { parseDocx, parseMarkdownFile, type ParsedImport } from '../docimport.js'
-import { buildImportedBoard, matchSectionsToLibrary, suggestImportTree, suggestProjectName, type ImportCreateItem } from '../projectimport.js'
+import { DEFAULT_IMPORT_MAX_TREE_DEPTH, foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
+import { resolveNodesDir } from '../libview.js'
+import {
+  matchBoardUnitsToLibrary,
+  matchSectionsToLibrary,
+  suggestImportTree,
+  suggestProjectName,
+  type ImportCreateItem,
+} from '../projectimport.js'
+import { executeImportCreateProject } from './import.js'
 import { readInstructionText } from '../instruction.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
 import { WorkspaceUnavailableError, type WorkspaceBridge } from '../workspaces.js'
@@ -35,6 +45,21 @@ export interface DialogsCtx {
 }
 
 function projectsPath(stateDir: string): string { return join(stateDir, 'projects.json') }
+
+function resolveScenarioLoose(deps: RouteDeps, raw: string): Scenario | null {
+  const clean = raw.trim()
+  if (clean === '') return null
+  const byName = resolveScenarioByName(deps, clean)
+  if (byName != null) return byName
+  const scanned = scanScenarioRoots(deps.scenarioRoots)
+  const cleanDir = normDir(clean)
+  for (const s of scanned.scenarios) {
+    if (scenarioIdOf(s.dir) === clean || normDir(s.dir) === cleanDir) {
+      try { return parseScenario(s.dir) } catch { return null }
+    }
+  }
+  return null
+}
 
 /** 读项目登记：**按目录判重**（两种斜杠写法合成一条，留 `at` 新的那条） */
 export function readProjects(stateDir: string): Array<{ path: string; name: string; at: string }> {
@@ -68,7 +93,7 @@ const remembered = new Map<string, Map<string, { name: string; writtenAt: number
 /** `at` 的刷新粒度：10 分钟。再密就是拿写盘换"最近项目"排序，不值 */
 const RECENT_TOUCH_MS = 10 * 60 * 1000
 
-export function rememberProject(stateDir: string, projectRaw: string, name: string): void {
+async function rememberProjectAsync(stateDir: string, projectRaw: string, name: string): Promise<void> {
   const project = normDir(projectRaw)
   const key = dirKey(project)
   const now = Date.now()
@@ -81,24 +106,30 @@ export function rememberProject(stateDir: string, projectRaw: string, name: stri
   // 名字没变、且刚写过（< 10 分钟）→ 这次轮询什么都不做
   if (prev != null && prev.name === name && now - prev.writtenAt <= RECENT_TOUCH_MS) return
   byDir.set(key, { name, writtenAt: now })
-  void withLock(stateDir, () => {
-    mkdirSync(stateDir, { recursive: true })
-    const f = projectsPath(stateDir)
-    const o = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown> : {}
-    /**
-     * 写的时候顺手合并重复键（同一目录的两种斜杠写法）：否则老账会一直留着双份。
-     * 只动「与本项目同一目录」的键，别的项目原样。
-     */
-    const clean: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(o)) {
-      if (dirKey(k) !== key) clean[k] = v
-    }
-    clean[project] = { name, at: new Date().toISOString() }
-    writeFileSyncRetry(f, JSON.stringify(clean, null, 2), 'utf8')
-  }).catch(() => {
+  try {
+    await withLock(stateDir, () => {
+      mkdirSync(stateDir, { recursive: true })
+      const f = projectsPath(stateDir)
+      const o = existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) as Record<string, unknown> : {}
+      /**
+       * 写的时候顺手合并重复键（同一目录的两种斜杠写法）：否则老账会一直留着双份。
+       * 只动「与本项目同一目录」的键，别的项目原样。
+       */
+      const clean: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(o)) {
+        if (dirKey(k) !== key) clean[k] = v
+      }
+      clean[project] = { name, at: new Date().toISOString() }
+      writeFileSyncRetry(f, JSON.stringify(clean, null, 2), 'utf8')
+    })
+  } catch {
     // 写失败：把缓存清掉，下一次轮询还有机会重试（否则会哑火 10 分钟）
     byDir.delete(key)
-  })
+  }
+}
+
+export function rememberProject(stateDir: string, projectRaw: string, name: string): void {
+  void rememberProjectAsync(stateDir, projectRaw, name)
 }
 
 /** 从工作台登记里摘掉一个项目（v0.26.3 删除项目板时用；目录本身不动） */
@@ -147,10 +178,26 @@ export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): 
     if (workspaces != null && stored.id !== '') {
       try {
         const live = workspaces.get(stored.id)
-        if (live != null) return live
+        if (live != null) {
+          if (
+            typeof live.path === 'string'
+            && isAbsolute(live.path)
+            && existsSync(live.path)
+            && statSync(live.path).isDirectory()
+            && isSameOrAncestorDir(live.path, project)
+          ) {
+            return live
+          }
+          return null
+        }
       } catch { /* 工作区服务不可用 → 退回快照 */ }
     }
-    if (!isAbsolute(stored.path) || !existsSync(stored.path) || !statSync(stored.path).isDirectory()) {
+    if (
+      !isAbsolute(stored.path)
+      || !existsSync(stored.path)
+      || !statSync(stored.path).isDirectory()
+      || !isSameOrAncestorDir(stored.path, project)
+    ) {
       return null
     }
     return stored
@@ -624,12 +671,31 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           return sendErr(res, 500, '保存解析暂存失败：' + errText(e))
         }
 
+        const rawSc = typeof body.prereqScenario === 'string'
+          ? body.prereqScenario.trim()
+          : (typeof body.scenario === 'string' ? body.scenario.trim() : '')
+        const optScenario = rawSc !== '' ? resolveScenarioLoose(deps, rawSc) : null
         const pluginRoot = resolvePluginRootFrom(import.meta.url)
-        const nodesDir = join(pluginRoot, 'library', 'nodes')
+        const nodesDir = resolveNodesDir({
+          scenario: optScenario,
+          scenarioRoots: deps.scenarioRoots,
+          dataRoot: deps.dataRoot,
+          pluginNodesDir: join(pluginRoot, 'library', 'nodes'),
+        })
         const libMatches = matchSectionsToLibrary(parsed.sections, nodesDir)
-        const treeDefaults = suggestImportTree(parsed.sections)
+        const defaultMaxTreeDepth = DEFAULT_IMPORT_MAX_TREE_DEPTH
+        const folded = foldImportSections(parsed.sections, defaultMaxTreeDepth)
+        const treeDefaults = suggestImportTree(folded.sections)
         const suggestedName = suggestProjectName(fileName)
-        return sendJson(res, 200, { ok: true, stagingId, suggestedName, parsed, treeDefaults, libMatches })
+        return sendJson(res, 200, {
+          ok: true,
+          stagingId,
+          suggestedName,
+          parsed,
+          defaultMaxTreeDepth,
+          treeDefaults,
+          libMatches,
+        })
       },
     },
     /**
@@ -693,70 +759,124 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         const importComments = body.importComments !== undefined
           ? body.importComments !== false
           : (body.importCommentsAsNotes !== undefined ? body.importCommentsAsNotes === true : true)
+        const maxTreeDepth = body.maxTreeDepth !== undefined
+          ? normalizeImportMaxTreeDepth(Number(body.maxTreeDepth))
+          : DEFAULT_IMPORT_MAX_TREE_DEPTH
+
+        const includePrereqs = body.includePrereqs === true
+        const rawPrereqSc = typeof body.prereqScenario === 'string'
+          ? body.prereqScenario.trim()
+          : (typeof body.scenario === 'string' ? body.scenario.trim() : '')
+        const prereqScenario = rawPrereqSc !== '' ? resolveScenarioLoose(deps, rawPrereqSc) : null
+        if (includePrereqs && rawPrereqSc !== '' && prereqScenario == null) {
+          return sendErr(res, 404, '找不到前置环节来源场景：' + rawPrereqSc)
+        }
 
         const base = (deps.projectRoot ?? '') !== '' ? resolvePath(deps.projectRoot) : join(assetRootOf(deps), 'projects')
         const dir = join(base, slug)
-        if (existsSync(boardFile(dir))) {
-          return sendErr(res, 409, '这个项目目录已经有节点表了，请换一个项目名')
-        }
-        try {
-          mkdirSync(dir, { recursive: true })
-        } catch (e) {
-          return sendErr(res, 500, '建项目目录失败：' + dir + ' — ' + errText(e))
-        }
-
-        return await withLock(dir, () => {
-          if (existsSync(boardFile(dir))) {
-            return sendErr(res, 409, '这个项目目录已经有节点表了，请换一个项目名')
-          }
-          const pluginRoot = resolvePluginRootFrom(import.meta.url)
-          const nodesDir = join(pluginRoot, 'library', 'nodes')
-          try {
-            // 复制暂存媒体文件到 <dir>/_源/媒体/
-            const stagingMedia = join(stagingDir, 'media')
-            if (existsSync(stagingMedia)) {
-              const destMedia = join(dir, '_源', '媒体')
-              mkdirSync(destMedia, { recursive: true })
-              for (const fname of readdirSync(stagingMedia)) {
-                if (fname.startsWith('.tmp-')) continue
-                const src = join(stagingMedia, fname)
-                if (!statSync(src).isFile()) continue
-                const dst = join(destMedia, fname)
-                if (!existsSync(dst)) copyFileSync(src, dst)
-              }
-            }
-            // 保留一份原文件到 <dir>/_源/导入原件/<fileName>
-            const origSrc = join(stagingDir, '原文件.' + meta.ext)
-            if (existsSync(origSrc)) {
-              const origDir = join(dir, '_源', '导入原件')
-              mkdirSync(origDir, { recursive: true })
-              const safeOrigName = baseName(meta.fileName).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim() || ('原文件.' + meta.ext)
-              copyFileSync(origSrc, join(origDir, safeOrigName))
-            }
-
-            const built = buildImportedBoard({
-              dir,
-              name,
-              parsed,
-              items,
-              nodesDir,
-              importComments,
-            })
-            const { errors } = lint(built.board)
-            if (errors.length > 0) {
-              return sendErr(res, 400, '生成节点表校验未通过：' + errors.slice(0, 3).join('；'))
-            }
-            mkdirSync(join(dir, '.plan-board'), { recursive: true })
-            save(dir, built.board, { backupFrom: 2, actor: 'solution:import_create' })
-            rememberProject(deps.stateDir, dir, name)
-            try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* 清理失败不影响已建项目 */ }
-            deps.log('project import-create ' + dir + ' modules=' + String(built.stats.modules)
-              + ' done=' + String(built.stats.doneTasks) + ' planned=' + String(built.stats.plannedTasks))
-            return sendJson(res, 200, { ok: true, dir, name, stats: built.stats })
-          } catch (e) {
-            return sendErr(res, 500, '创建导入项目失败：' + errText(e))
-          }
+        const pluginRoot = resolvePluginRootFrom(import.meta.url)
+        const nodesDir = resolveNodesDir({
+          scenario: prereqScenario,
+          scenarioRoots: deps.scenarioRoots,
+          dataRoot: deps.dataRoot,
+          pluginNodesDir: join(pluginRoot, 'library', 'nodes'),
         })
+        const created = await executeImportCreateProject({
+          dir,
+          baseDir: base,
+          name,
+          parsed,
+          mode: 'original',
+          items,
+          maxTreeDepth,
+          nodesDir,
+          includePrereqs: includePrereqs && prereqScenario != null,
+          prereqScenario,
+          mediaSourceDir: join(stagingDir, 'media'),
+          originalFilePath: join(stagingDir, '原文件.' + meta.ext),
+          originalFileName: meta.fileName,
+          importComments,
+          actor: 'solution:import_create',
+          rememberProject: (d, n) => rememberProject(deps.stateDir, d, n),
+          workspaces: deps.workspaces,
+          cloudDaemon: deps.cloudDaemon,
+        })
+        if (!created.ok) {
+          const status = created.code === 'CONFLICT' ? 409 : created.code === 'INVALID' ? 400 : 500
+          return sendErr(res, status, created.error)
+        }
+        try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* 清理失败不影响已建项目 */ }
+        deps.log('project import-create ' + dir + ' modules=' + String(created.stats.modules)
+          + ' done=' + String(created.stats.doneTasks) + ' planned=' + String(created.stats.plannedTasks)
+          + ' libMatched=' + String(created.stats.libMatchedTasks)
+          + (created.stats.prereqNodes > 0 ? ' prereqs=' + String(created.stats.prereqNodes) : ''))
+        return sendJson(res, 200, { ok: true, dir, name, stats: created.stats })
+      },
+    },
+    /**
+     * 存量项目一键按同名补匹配节点库（0 Token 本地操作）：
+     *  - `dryRun: true` 仅返回命中清单与跳过统计，绝不写盘；
+     *  - `dryRun !== true` 落盘写入指令文件与缺失的 skills/acceptance/role/action，绝不改动正文与确认状态。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/project/match-library',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawDialog = targetOf(body)
+        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        const dialog = normDir(rawDialog)
+        if (!existsSync(dialog) || !existsSync(boardFile(dialog))) {
+          return sendErr(res, 404, '项目或节点表不存在：' + dialog)
+        }
+        const dryRun = body.dryRun === true
+        const overwriteCustom = body.overwriteCustom === true
+        const pluginNodesDir = join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes')
+
+        const out = await withLock(dialog, () => {
+          let loaded
+          try {
+            loaded = load(dialog)
+          } catch (e) {
+            return { ok: false as const, status: 500, error: '读取项目节点表失败：' + errText(e) }
+          }
+          if (loaded.errors.length > 0) {
+            return { ok: false as const, status: 400, error: '节点表校验未通过：' + loaded.errors.slice(0, 3).join('；') }
+          }
+          const sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          const nodesDir = resolveNodesDir({
+            scenario: sc,
+            scenarioRoots: deps.scenarioRoots,
+            dataRoot: deps.dataRoot,
+            pluginNodesDir,
+          })
+          const result = matchBoardUnitsToLibrary({
+            dir: dialog,
+            board: loaded.board,
+            nodesDir,
+            dryRun,
+            overwriteCustom,
+          })
+          if (!dryRun && result.applied > 0) {
+            const saved = save(dialog, loaded.board, { actor: 'solution:match_library' })
+            appendEvent(dialog, {
+              kind: 'board_edit',
+              mode: 'match_library',
+              applied: result.applied,
+              skippedCustom: result.skippedCustom,
+              version: saved.version,
+            })
+            invalidateStateSnapshot(dialog)
+          }
+          return { ok: true as const, result }
+        })
+        if (!out.ok) return sendErr(res, out.status, out.error)
+        if (!dryRun && out.result.applied > 0) {
+          try { deps.cloudDaemon?.notifyLocalProjectWrite(dialog) } catch { /* ignore */ }
+          deps.log('project match-library ' + dialog + ' applied=' + String(out.result.applied) + ' skippedCustom=' + String(out.result.skippedCustom))
+        }
+        return sendJson(res, 200, { ok: true, ...out.result })
       },
     },
     /**
@@ -785,7 +905,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         if (nextName === '' && !hasScenarioArg) {
           return sendErr(res, 400, '需要传入非空 name 或 scenarioId')
         }
-        return await withLock(dialog, () => {
+        return await withLock(dialog, async () => {
           if (!existsSync(boardFile(dialog))) return sendErr(res, 404, '这个目录里没有项目板：' + dialog)
           let loaded
           try { loaded = load(dialog) } catch (e) {
@@ -793,13 +913,13 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
           }
           const board = loaded.board
-          if (nextName !== '') {
-            board.plan = { ...board.plan, name: nextName }
-          }
+
+          // 先解析并校验目标场景，避免目录改完才因场景不存在返回 404
+          let nextScenario: Board['scenario'] | undefined | null = null
           if (hasScenarioArg) {
             const rawSid = String(body.scenarioId ?? '').trim()
             if (rawSid === '') {
-              delete board.scenario
+              nextScenario = undefined
             } else {
               const scanned = scanScenarioRoots(deps.scenarioRoots).scenarios
               const hit = scanned.find((s) => scenarioIdOf(s.dir) === rawSid)
@@ -809,7 +929,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
                 const parsed = parseScenario(hit.dir)
                 if (parsed.board.default !== '') defaultPreset = parsed.board.default
               } catch { /* 回退第一个预设 */ }
-              board.scenario = {
+              nextScenario = {
                 id: scenarioIdOf(hit.dir),
                 name: hit.name,
                 version: hit.version,
@@ -817,13 +937,160 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               }
             }
           }
-          save(dialog, board, { actor: 'solution:dialog_meta' })
-          if (nextName !== '') rememberProject(deps.stateDir, dialog, nextName)
-          invalidateStateSnapshot(dialog)
-          deps.log('dialog meta ' + dialog + ' name=' + board.plan.name + ' scenario=' + (board.scenario?.id ?? ''))
+
+          let effectiveDir = dialog
+          let renamedDir = false
+          let dirRenameSkippedReason: 'external_dir' | undefined
+          const oldFolderName = baseName(dialog)
+          let targetFolderName = oldFolderName
+
+          if (nextName !== '' && body.renameDir !== false) {
+            if (isRunning(dialog)) {
+              return sendErr(res, 409, '项目正在生成中，请先中止任务后再重命名')
+            }
+            targetFolderName = safeDialogName(nextName).replace(/^[.\s]+|[.\s]+$/g, '')
+            const parentDir = normDir(dirname(dialog))
+            const parentKey = dirKey(parentDir)
+            const isManaged = (typeof deps.projectRoot === 'string' && deps.projectRoot.trim() !== '' && parentKey === dirKey(deps.projectRoot))
+              || (typeof deps.dialogsRoot === 'string' && deps.dialogsRoot.trim() !== '' && parentKey === dirKey(deps.dialogsRoot))
+            if (!isManaged) {
+              dirRenameSkippedReason = 'external_dir'
+            } else if (targetFolderName !== '' && targetFolderName !== oldFolderName) {
+              const targetDir = normDir(join(parentDir, targetFolderName))
+              const sameKeyCaseRename = dirKey(targetDir) === dirKey(dialog)
+              if (existsSync(targetDir) && !sameKeyCaseRename) {
+                return sendErr(res, 409, '工作区中已存在同名目录「' + targetFolderName + '」，请换一个项目名称')
+              }
+              try {
+                if (sameKeyCaseRename) {
+                  const tmpDir = normDir(join(parentDir, targetFolderName + '.__renaming_' + randomBytes(4).toString('hex')))
+                  renameSyncRetry(dialog, tmpDir)
+                  try {
+                    renameSyncRetry(tmpDir, targetDir)
+                  } catch (e2) {
+                    try { renameSyncRetry(tmpDir, dialog) } catch { /* 尽力回滚 */ }
+                    throw e2
+                  }
+                } else {
+                  renameSyncRetry(dialog, targetDir)
+                }
+                effectiveDir = targetDir
+                renamedDir = true
+              } catch (e) {
+                const code = (e as { code?: string }).code
+                if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+                  return sendErr(res, 409, '项目目录正被其他程序占用（如 Word、WPS 或资源管理器），请关闭占用窗口后重试')
+                }
+                return sendErr(res, 500, '重命名项目目录失败：' + errText(e))
+              }
+            }
+          }
+
+          if (nextName !== '') {
+            board.plan = { ...board.plan, name: nextName }
+          }
+          if (nextScenario !== null) {
+            if (nextScenario === undefined) delete board.scenario
+            else board.scenario = nextScenario
+          }
+          save(effectiveDir, board, { actor: 'solution:dialog_meta' })
+
+          if (renamedDir) {
+            await forgetProject(deps.stateDir, dialog)
+            await rememberProjectAsync(deps.stateDir, effectiveDir, nextName || board.plan.name)
+            const wsFile = workspaceLinkFile(effectiveDir)
+            if (existsSync(wsFile)) {
+              try {
+                const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
+                  workspaceId?: unknown
+                  path?: unknown
+                  title?: unknown
+                  linkedAt?: unknown
+                }
+                const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
+                if (wsPath !== '' && dirKey(wsPath) === dirKey(dialog)) {
+                  let wsId = typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : ''
+                  try {
+                    const synced = await deps.workspaces?.create(effectiveDir, nextName)
+                    if (synced?.id) wsId = synced.id
+                  } catch { /* 失败静默不阻断 */ }
+                  writeFileSyncRetry(wsFile, JSON.stringify({
+                    workspaceId: wsId,
+                    path: effectiveDir,
+                    title: nextName,
+                    linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
+                      ? rawWs.linkedAt
+                      : new Date().toISOString(),
+                  }, null, 2) + '\n', 'utf8')
+                }
+              } catch { /* 绑定文件异常不阻断重命名 */ }
+            }
+            invalidateStateSnapshot(dialog)
+            invalidateStateSnapshot(effectiveDir)
+          } else {
+            if (nextName !== '') {
+              await rememberProjectAsync(deps.stateDir, effectiveDir, nextName)
+              if (dirRenameSkippedReason === 'external_dir') {
+                const wsFile = workspaceLinkFile(effectiveDir)
+                if (existsSync(wsFile)) {
+                  try {
+                    const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
+                      workspaceId?: unknown
+                      path?: unknown
+                      title?: unknown
+                      linkedAt?: unknown
+                    }
+                    const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
+                    if (wsPath !== '' && dirKey(wsPath) === dirKey(effectiveDir)) {
+                      writeFileSyncRetry(wsFile, JSON.stringify({
+                        workspaceId: typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : '',
+                        path: wsPath,
+                        title: nextName,
+                        linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
+                          ? rawWs.linkedAt
+                          : new Date().toISOString(),
+                      }, null, 2) + '\n', 'utf8')
+                    }
+                  } catch { /* 外部工作区绑定文件异常不阻断 */ }
+                }
+              }
+            }
+            invalidateStateSnapshot(effectiveDir)
+          }
+
+          let cloudRenamed = false
+          let cloudRenameWarning: string | undefined
+          if (renamedDir && targetFolderName !== '' && targetFolderName !== oldFolderName) {
+            const cloudRes = await renameRemoteProject({
+              stateDir: deps.stateDir,
+              oldProjectName: oldFolderName,
+              newProjectName: targetFolderName,
+              projectDir: effectiveDir,
+              fetchFn: deps.cloudFetch,
+            })
+            if (cloudRes.ok && cloudRes.renamed === true) {
+              cloudRenamed = true
+            } else if (!cloudRes.ok) {
+              cloudRenameWarning = cloudRes.error || '云盘目录重命名失败，将在下次云同步时自动重试'
+            }
+            deps.cloudDaemon?.onProjectRenamedLocally(dialog, oldFolderName, effectiveDir, targetFolderName)
+          }
+
+          deps.log('dialog meta ' + effectiveDir
+            + (renamedDir ? ' (from ' + dialog + ')' : '')
+            + ' name=' + board.plan.name
+            + ' scenario=' + (board.scenario?.id ?? '')
+            + (cloudRenamed ? ' cloudRenamed=true' : '')
+            + (cloudRenameWarning ? ' cloudWarn=' + cloudRenameWarning : ''))
           return sendJson(res, 200, {
             ok: true,
             name: board.plan.name,
+            dir: effectiveDir,
+            oldDir: dialog,
+            renamedDir,
+            cloudRenamed,
+            ...(cloudRenameWarning ? { cloudRenameWarning } : {}),
+            ...(dirRenameSkippedReason ? { dirRenameSkippedReason } : {}),
             scenario: board.scenario?.name ?? '',
             scenarioId: board.scenario?.id ?? '',
             scenarioMissing: false,

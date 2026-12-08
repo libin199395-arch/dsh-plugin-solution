@@ -606,37 +606,23 @@ async function renderOneSvgToPng(
 }
 
 /**
- * 预光栅化 `OoxmlDocSpec` 中的所有 `.svg` 图片（含正文与封面）：
+ * 预光栅化一组指定路径中的 `.svg` 图片（供 `ooxml.ts` 与 `pptxgen.ts` 共用）：
  * - 按路径去重，并按内容 SHA-1 命中持久化缓存；
  * - 未命中项经系统 Edge/Chrome Headless 并发渲染为 2× 高清 PNG 并回写缓存；
- * - 返回 `Map<imagePath, pngBytes>`，可直接通过 `rasterizeSvg: (_b, _w, _h, key) => map.get(key) ?? null` 传给 `buildDocx`。
+ * - 本机无 Chromium 时自动返回空/部分 Map，绝不抛错。
  */
-export async function preRasterizeSpecSvgs(
-  spec: OoxmlDocSpec | DocSpec,
+export async function preRasterizeSvgPaths(
+  paths: Iterable<string>,
   loadImage: (p: string) => Uint8Array | null | undefined,
   opts: PreRasterizeSvgOpts = {},
 ): Promise<Map<string, Uint8Array>> {
   const startMs = Date.now()
   const result = new Map<string, Uint8Array>()
   const uniquePaths = new Set<string>()
-
-  const ooxmlSpec = spec as OoxmlDocSpec
-  if (ooxmlSpec.cover?.lines != null) {
-    for (const rawLine of ooxmlSpec.cover.lines) {
-      const line = rawLine as OoxmlCoverLineSpec
-      if (line.image != null && line.image.trim() !== '') {
-        uniquePaths.add(line.image)
-      }
-    }
+  for (const p of paths) {
+    const clean = typeof p === 'string' ? p.trim() : ''
+    if (clean !== '') uniquePaths.add(clean)
   }
-  if (Array.isArray(spec.blocks)) {
-    for (const block of spec.blocks) {
-      if (block.kind === 'image' && typeof block.path === 'string' && block.path.trim() !== '') {
-        uniquePaths.add(block.path)
-      }
-    }
-  }
-
   if (uniquePaths.size === 0) return result
 
   const tasksBySha1 = new Map<string, SvgTask>()
@@ -765,4 +751,35 @@ export async function preRasterizeSpecSvgs(
   const mode = usedCdp && usedCli ? 'cdp+cli' : (usedCdp ? 'cdp' : 'cli')
   logDone(renderedCount, mode)
   return result
+}
+
+/**
+ * 预光栅化 `OoxmlDocSpec` 中的所有 `.svg` 图片（含正文与封面）：
+ * - 按路径去重，并按内容 SHA-1 命中持久化缓存；
+ * - 未命中项经系统 Edge/Chrome Headless 并发渲染为 2× 高清 PNG 并回写缓存；
+ * - 返回 `Map<imagePath, pngBytes>`，可直接通过 `rasterizeSvg: (_b, _w, _h, key) => map.get(key) ?? null` 传给 `buildDocx`。
+ */
+export async function preRasterizeSpecSvgs(
+  spec: OoxmlDocSpec | DocSpec,
+  loadImage: (p: string) => Uint8Array | null | undefined,
+  opts: PreRasterizeSvgOpts = {},
+): Promise<Map<string, Uint8Array>> {
+  const uniquePaths = new Set<string>()
+  const ooxmlSpec = spec as OoxmlDocSpec
+  if (ooxmlSpec.cover?.lines != null) {
+    for (const rawLine of ooxmlSpec.cover.lines) {
+      const line = rawLine as OoxmlCoverLineSpec
+      if (line.image != null && line.image.trim() !== '') {
+        uniquePaths.add(line.image)
+      }
+    }
+  }
+  if (Array.isArray(spec.blocks)) {
+    for (const block of spec.blocks) {
+      if (block.kind === 'image' && typeof block.path === 'string' && block.path.trim() !== '') {
+        uniquePaths.add(block.path)
+      }
+    }
+  }
+  return preRasterizeSvgPaths(uniquePaths, loadImage, opts)
 }

@@ -124,7 +124,7 @@ export function openLibrary(scenario: Scenario | null): LibraryView | null {
 
 /**
  * 推导全局节点库兜底目录（`<dataRoot>/library/nodes`）：
- * 依次检查每个 `scenarioRoots` 的 `resolve(root, '..', 'library', 'nodes')` 及显式 `dataRoot/library/nodes`，
+ * 优先检查显式 `dataRoot/library/nodes`，再依次检查每个 `scenarioRoots` 的 `resolve(root, '..', 'library', 'nodes')`，
  * 仅当目录下 `_index.json` 真实存在时命中返回。
  */
 export function fallbackGlobalNodesDir(scenarioRoots?: readonly string[], dataRoot?: string): string | null {
@@ -137,19 +137,43 @@ export function fallbackGlobalNodesDir(scenarioRoots?: readonly string[], dataRo
     seen.add(key)
     candidates.push(abs)
   }
+  if (typeof dataRoot === 'string' && dataRoot.trim() !== '') {
+    push(join(dataRoot.trim(), 'library', 'nodes'))
+  }
   if (Array.isArray(scenarioRoots)) {
     for (const root of scenarioRoots) {
       if (typeof root !== 'string' || root.trim() === '') continue
       push(resolve(root.trim(), '..', 'library', 'nodes'))
     }
   }
-  if (typeof dataRoot === 'string' && dataRoot.trim() !== '') {
-    push(join(dataRoot.trim(), 'library', 'nodes'))
-  }
   for (const dir of candidates) {
     if (existsSync(join(dir, '_index.json'))) return dir
   }
   return null
+}
+
+/**
+ * 统一解析导入与存量补匹配使用的真实节点库目录（共享单源）：
+ *  1. 若指定了有效场景且其 `units.nodesDir` 指向存在 `_index.json` 的目录 → 使用该场景 `nodesDir`；
+ *  2. 否则优先使用 `fallbackGlobalNodesDir(scenarioRoots, dataRoot)`（优先 `<dataRoot>/library/nodes`）；
+ *  3. 最后兜底 `pluginNodesDir`（通常为 `join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes')`）。
+ */
+export function resolveNodesDir(opts: {
+  scenario?: Scenario | null
+  scenarioRoots?: readonly string[]
+  dataRoot?: string
+  pluginNodesDir?: string
+}): string {
+  if (opts.scenario != null) {
+    const raw = (opts.scenario.units?.nodesDir ?? '').trim()
+    if (raw !== '') {
+      const scDir = resolveFrom(opts.scenario.dir, raw)
+      if (existsSync(join(scDir, '_index.json'))) return scDir
+    }
+  }
+  const globalDir = fallbackGlobalNodesDir(opts.scenarioRoots, opts.dataRoot)
+  if (globalDir != null) return globalDir
+  return (opts.pluginNodesDir ?? '').trim()
 }
 
 /**

@@ -28,9 +28,16 @@ export function stripDeliverableMarkers(md: string): string {
     .trim()
 }
 
-/** 剪贴板文件的默认名：`剪贴板-1111221530123`（到毫秒，连贴两张不会撞名） */
-export function stampName(): string {
-  return new Date().toISOString().replace(/[-:T.Z]/g, '').slice(4, 17)
+/** 剪贴板文件的默认名：`剪贴板-1111221530123`（本地时间 MMDDHHmmssSSS，到毫秒，连贴两张不会撞名） */
+export function stampName(now = new Date()): string {
+  const p2 = (n: number): string => String(n).padStart(2, '0')
+  const p3 = (n: number): string => String(n).padStart(3, '0')
+  return p2(now.getMonth() + 1)
+    + p2(now.getDate())
+    + p2(now.getHours())
+    + p2(now.getMinutes())
+    + p2(now.getSeconds())
+    + p3(now.getMilliseconds())
 }
 
 /**
@@ -73,6 +80,8 @@ export type UnitContentProps = {
   toast: (s: string) => void
   /** 回滚成功后：让父组件重读生成内容并刷新 state */
   onContentChanged: () => void
+  /** 可选附加按钮（Prompt 233 起正文区极简净化，UnitPanel 传 null，上传成品收纳至节点配置弹层） */
+  artifactBtn?: unknown
   /** 打开全局版本管理（内容版本中心）并自动定位到当前节点 */
   onOpenVersions?: () => void
   /** 全项目搜索联动高亮（仅正文预览态生效） */
@@ -269,6 +278,7 @@ export function UnitContent(p: UnitContentProps): unknown {
             h(UiIcon, { name: 'history' }),
             isMobile ? '版本' : '版本管理',
           ),
+          p.artifactBtn ?? null,
         ),
       ),
       h('div', { className: 'sw-block-b sw-art' },
@@ -399,34 +409,40 @@ export function UnitContent(p: UnitContentProps): unknown {
 }
 
 /**
- * 「直接上传节点产物」入口按钮（2026-11-24）。
+ * 「直接上传节点产物」入口按钮（2026-11-24；Prompt 233 收纳至节点配置弹层）。
  * 只负责开弹层；选文件 / 校验 / 提交都在 `ArtifactUploadSheet` 里。
  * 传 `output` 是为了在弹层里写清"会存成哪个文件名"，并在没有产物路径时直接禁用按钮。
  */
-export function ArtifactUpload(props: { dir: string; id: string; output: string; title: string; toast: (s: string) => void; onDone?: () => void }): unknown {
+export function ArtifactUpload(props: {
+  dir: string; id: string; output: string; title: string
+  toast: (s: string) => void; onDone?: () => void
+  label?: string; className?: string; overSheet?: boolean
+}): unknown {
   const [open, setOpen] = useState(false)
-  // 2026-11-24（老板：按钮名称要完全显示，改叫「直接上传节点产物」；点了要打开类似「附件管理」的界面，
-  // 界面里选文件，并提示要把文件改成什么名字）—— 所以按钮只负责开弹层，选文件/校验/上传都在下面那张 Sheet 里。
+  const label = props.label ?? '上传产物'
   return h('div', { style: { display: 'contents' } },
     h('button', {
-      className: 'sw-composer-mat',
+      type: 'button',
+      className: props.className ?? 'sw-art-btn',
       disabled: props.output === '',
+      'aria-label': label,
       title: props.output === ''
         ? '这一节还没有产物路径，不能直接上传'
-        : '直接上传节点产物：选一个文件写成这一节的产物（覆盖现有内容，旧版留在版本记录里）',
+        : '直接将本地文件写入本节产物，旧版自动保留在版本管理中，不消耗 AI 费用',
       onClick: () => setOpen(true),
     },
-      h('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false' },
+      h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' },
         h('path', {
-          d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
-          fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+          d: 'M8 10.5V3M5.2 5.8L8 3l2.8 2.8M3 12.5h10',
+          fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round',
         }),
       ),
-      '直接上传节点产物',
+      label,
     ),
     open
       ? h(ArtifactUploadSheet, {
         dir: props.dir, id: props.id, output: props.output, title: props.title,
+        overSheet: props.overSheet,
         toast: props.toast, onDone: props.onDone, onClose: () => setOpen(false),
       })
       : null,
@@ -445,6 +461,7 @@ export function ArtifactUpload(props: { dir: string; id: string; output: string;
  */
 export function ArtifactUploadSheet(props: {
   dir: string; id: string; output: string; title: string
+  overSheet?: boolean
   toast: (s: string) => void; onDone?: () => void; onClose: () => void
 }): unknown {
   const [file, setFile] = useState<File | null>(null)
@@ -509,6 +526,7 @@ export function ArtifactUploadSheet(props: {
     key: 'art-up',
     title: '直接上传节点产物',
     sub: props.title,
+    wrapClassName: props.overSheet === true ? 'sw-asm-over' : undefined,
     onClose: props.onClose,
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-hint' }, '上传 = 直接覆盖这一节的产物；旧版仍留在「版本记录」里。'),

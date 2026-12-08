@@ -14,14 +14,22 @@ import { mountRoutes } from './routes.js'
 import { rememberProject } from './routes/dialogs.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
-import { workspaceBridge } from './workspaces.js'
-import { disposeAnchors, isRunning } from './driver.js'
+import { formatDraftLintFeedback, lintWrittenDraft } from './draft-lint.js'
+import { registerSolutionHostTools, type HostToolsRegistryLike } from './host-tools.js'
+import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
+import { buildDshUserMessage, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
 import { foldEvents } from './usage.js'
 import { findSessionLog, readCatalog, readSessionLog } from './sessionlog.js'
-import { denialOf, readScopeOf } from './readscope.js'
+import { denialOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
+import {
+  extractScopeChildId,
+  getSharedPrefixForChild,
+  setSharedPrefixHookActive,
+  SHARED_PREFIX_SECTION_NAME,
+} from './shared-prefix.js'
 
 export const name = 'dsh-plugin-solution'
 
@@ -413,6 +421,133 @@ export function createHostConvertPdf(
   }
 }
 
+const DRAFT_LINT_WRITE_TOOLS = new Set(['write', 'write_file', 'edit', 'edit_file'])
+
+function extractWritePathArg(rawArgs: unknown): string {
+  if (rawArgs == null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return ''
+  const rec = rawArgs as Record<string, unknown>
+  for (const k of ['file_path', 'path', 'Path', 'TargetFile', 'filePath']) {
+    const v = rec[k]
+    if (typeof v === 'string' && v.trim() !== '') return v.trim()
+  }
+  return ''
+}
+
+export interface PostExecuteDecisionLike {
+  kind: 'accept' | 'block'
+  additionalContexts?: unknown[]
+  [key: string]: unknown
+}
+
+/**
+ * Prompt 189：构造 `tools/post-execute` 写后即时自检瀑布钩子。
+ * 仅对本插件在飞的非只读写手子代理、成功写入本节主/附属 `.md` 时同步执行 `lintWrittenDraft`；
+ * 命中确定性质量问题且未超过单会话 2 次提示上限时，通过 `PostToolDecision.additionalContexts`
+ * 注入 `[工作台写后自检提示]`，引导模型在当前会话原地修好。
+ */
+export function createDraftPostExecuteHandler(
+  log?: (msg: string, data?: Record<string, unknown>) => void,
+): (
+  exec: unknown,
+  result: unknown,
+  next: () => Promise<PostExecuteDecisionLike>,
+) => Promise<PostExecuteDecisionLike> {
+  return async (exec, result, next) => {
+    const decision = await next()
+    try {
+      if (decision != null && decision.kind !== 'accept') return decision
+      const resObj = result != null && typeof result === 'object' ? (result as { isError?: unknown }) : null
+      if (resObj?.isError === true) return decision
+      const execObj = exec != null && typeof exec === 'object'
+        ? (exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown } })
+        : null
+      if (execObj == null) return decision
+      const toolName = String(execObj.name ?? '').trim().toLowerCase()
+      if (!DRAFT_LINT_WRITE_TOOLS.has(toolName)) return decision
+      const cid = String(execObj.agent?.id ?? '').trim()
+      if (cid === '') return decision
+      const scope = readScopeOf(cid)
+      if (scope == null || scope.spec.readOnly === true) return decision
+
+      const rawTarget = extractWritePathArg(execObj.arguments)
+      if (rawTarget === '') return decision
+      const absTarget = isAbsolute(rawTarget) ? rawTarget : resolvePath(scope.project, rawTarget)
+      if (!isScopeTargetMdPath(scope, absTarget)) return decision
+      if (!existsSync(absTarget)) return decision
+
+      const md = readFileSync(absTarget, 'utf8')
+      const issues = lintWrittenDraft(md)
+      if (issues.length === 0) return decision
+      if (!tryConsumeDraftLintHint(cid)) return decision
+
+      const feedback = formatDraftLintFeedback(issues)
+      log?.('draft post-execute lint hint injected', {
+        childId: cid,
+        unitId: scope.unitId,
+        codes: issues.map((i) => i.code),
+      })
+      const base: PostExecuteDecisionLike = decision ?? { kind: 'accept' }
+      const prevCtxs = Array.isArray(base.additionalContexts) ? base.additionalContexts : []
+      return {
+        ...base,
+        additionalContexts: [...prevCtxs, buildDshUserMessage(feedback, 'plugin')],
+      }
+    } catch {
+      return decision
+    }
+  }
+}
+
+export interface PromptAssemblyLike {
+  sections: Array<{ name: string; text: string }>
+  contexts: Array<{ name: string; text: string }>
+  tools: unknown[]
+  variables: Record<string, string | undefined>
+  [key: string]: unknown
+}
+
+/**
+ * Prompt 190：构造 `system-prompt/assemble` 瀑布钩子。
+ * 仅通过 `context.scope` 精准命中已登记在 `sharedPrefixByChild` 中的在飞写手子代理，
+ * 在 `assembly.sections` 固定位置注入字节级稳定的项目公共底座前置段；绝不污染宿主普通聊天、
+ * 其他插件或未依赖公共底座的节点。
+ */
+export function createSharedPrefixAssembleHandler(
+  log?: (msg: string, data?: Record<string, unknown>) => void,
+): (
+  assembly: PromptAssemblyLike,
+  context: unknown,
+  next: () => Promise<PromptAssemblyLike>,
+) => Promise<PromptAssemblyLike> {
+  return async (_assembly, context, next) => {
+    const assembled = await next()
+    try {
+      const cid = extractScopeChildId(context)
+      if (cid === '') return assembled
+      const binding = getSharedPrefixForChild(cid)
+      if (binding == null || binding.text === '') return assembled
+      const sections = Array.isArray(assembled.sections) ? assembled.sections : []
+      const nextSection = { name: SHARED_PREFIX_SECTION_NAME, text: binding.text }
+      const existingIdx = sections.findIndex((s) => s?.name === SHARED_PREFIX_SECTION_NAME)
+      const nextSections = existingIdx >= 0
+        ? sections.map((s, idx) => (idx === existingIdx ? nextSection : s))
+        : [...sections, nextSection]
+      log?.('shared prefix injected into system prompt', {
+        childId: cid,
+        prefixHash: binding.prefixHash,
+        nodes: binding.includedNodeIds.size,
+        chars: binding.text.length,
+      })
+      return {
+        ...assembled,
+        sections: nextSections,
+      }
+    } catch {
+      return assembled
+    }
+  }
+}
+
 export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   const cfg: Config = { ...DEFAULTS, ...raw, slots: { ...DEFAULTS.slots, ...(raw.slots ?? {}) } }
   const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -465,16 +600,14 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
    * 默认项目目录（v0.61.0）：默认 `<dataRoot>/projects`，支持 `projectRoot` 显式覆盖与外部挂接。
    */
   const projectRoot = cfg.projectRoot !== '' ? expandPath(cfg.projectRoot) : join(dataRoot, 'projects')
+  try { mkdirSync(projectRoot, { recursive: true }) } catch { /* 建失败不阻断装配 */ }
   /**
-   * 锚点会话（方案工作台每轮派工的父会话）统一落在一个固定目录，不散在各个项目工作区：
-   * `<stateDir>/anchors`。它不是注册工作区。
-   * **它必须保持普通根会话**：不能标 `origin:'subagent'`（宿主会拒绝这种父会话，见 driver 建锚点处注释），
-   * 所以它会出现在宿主会话列表里，靠「<项目名>（方案工作台）」这个标题认。
-   * 配置里显式给了 `sessionCwd` 才用它（老用法：会话出现在那个工作区下）。
+   * Prompt 186：默认 `anchorCwd` 收口至 `projectRoot` 并幂等注册唯一「方案工作台」工作区，
+   * 将所有项目父锚点（仍保持普通根会话、绝不标 `origin:'subagent'`）统一收拢，清零左侧「未分组」。
+   * 若配置里显式给了 `sessionCwd` 则尊重外部覆盖。
    */
-  const anchorsDir = join(stateDir, 'anchors')
-  try { mkdirSync(anchorsDir, { recursive: true }) } catch { /* 建失败不阻断装配 */ }
-  const anchorCwd = cfg.sessionCwd !== '' ? cfg.sessionCwd : anchorsDir
+  const anchorCwd = cfg.sessionCwd !== '' ? expandPath(cfg.sessionCwd) : projectRoot
+  const shouldRegisterUnifiedWorkspace = cfg.sessionCwd === '' || resolvePath(anchorCwd) === resolvePath(projectRoot)
 
   const log = (msg: string, data?: Record<string, unknown>): void => {
     try { ctx.logger?.info?.('[dsh-plugin-solution] ' + msg + (data == null ? '' : ' ' + JSON.stringify(data))) } catch { /* ignore */ }
@@ -490,33 +623,131 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     return (ctx as unknown as Record<string, unknown>)[name]
   }
 
+  /** Prompt 186：幂等注册唯一「方案工作台」统一工作区（捕获全部异常，绝不阻断插件启动） */
+  const registerUnifiedWorkspace = (resolver: (n: string) => unknown): void => {
+    if (!shouldRegisterUnifiedWorkspace) return
+    void ensureUnifiedWorkspace(workspaceBridge(resolver), anchorCwd, UNIFIED_WORKSPACE_TITLE)
+      .then((ws) => {
+        if (ws != null) log('unified workspace ready', { id: ws.id, title: ws.title, path: ws.path })
+      })
+      .catch(() => { /* 静默降级，不阻断启动 */ })
+  }
+  try {
+    ctx.inject(['workspaceRegistry'], (wsub) => {
+      const resolveFromWsub = (n: string): unknown => {
+        const s = wsub as unknown as { get?: (x: string) => unknown }
+        if (typeof s.get === 'function') {
+          try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
+        }
+        return resolve(n)
+      }
+      registerUnifiedWorkspace(resolveFromWsub)
+    })
+  } catch { /* 旧宿主未暴露 workspaceRegistry 注入时由 webServer / driver 兜底 */ }
+
   /**
-   * 子代理取材范围闸门（2026-11-22）：
-   * driver 派工时登记 childId → 允许的路径，这里在 read / glob / grep / write / edit / pwsh 上拦；
-   * 审稿子代理使用 readOnly 模式，额外禁写、禁 shell、禁技能。
+   * 子代理取材范围闸门（2026-11-22）+ Prompt 188 / Prompt 196 / Prompt 197 方案工作台原生聊天工具注册与写手静默隔离：
+   *  - driver 派工时登记 childId → 允许的路径，在 read / glob / grep / write / edit / pwsh 及全部 9 个跨项目聊天工具上拦；
+   *  - 宿主暴露 `tools.register` 时默认注册 9 个原生工作台工具并在卸载时逐一 dispose，受控写手/审稿子代理调用时自动拒绝。
    */
+  let cloudDaemonRef: ReturnType<typeof createCloudSyncDaemon> | null = null
+  let driverDepsRef: DriverDeps | null = null
   try {
     ctx.inject(['tools'], (tsub) => {
       const tools = (tsub as unknown as {
-        tools?: { guard?: (fn: (exec: unknown) => string | undefined) => () => void }
+        tools?: HostToolsRegistryLike & { guard?: (fn: (exec: unknown) => string | undefined) => () => void }
       }).tools
+      const disposers: Array<() => void> = []
+
       if (tools?.guard == null) {
         log('tools 服务没有 guard()：取材范围闸门未注册（读限制不生效）')
-        return
+      } else {
+        const offGuard = tools.guard((exec) => {
+          const e = exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown } }
+          const cid = String(e.agent?.id ?? '')
+          const scope = readScopeOf(cid)
+          if (scope == null) return undefined
+          const reason = denialOf(scope, { name: String(e.name ?? ''), args: e.arguments })
+          if (reason != null && cid !== '') {
+            try { recordReadscopeDenial(cid, String(e.name ?? ''), reason) } catch { /* 静默降级 */ }
+          }
+          return reason
+        })
+        if (typeof offGuard === 'function') disposers.push(offGuard)
+        log('read-scope guard registered（read/glob/grep 按派工范围放行）')
       }
-      const offGuard = tools.guard((exec) => {
-        const e = exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown } }
-        const scope = readScopeOf(String(e.agent?.id ?? ''))
-        if (scope == null) return undefined
-        return denialOf(scope, { name: String(e.name ?? ''), args: e.arguments })
+
+      const offChatTools = registerSolutionHostTools(tools, {
+        stateDir,
+        dataRoot,
+        dialogsRoot,
+        projectRoot,
+        scenarioRoots: effectiveScenarioRoots,
+        workspaces: workspaceBridge(resolve),
+        get driver() {
+          return driverDepsRef ?? undefined
+        },
+        cloudDaemon: {
+          notifyLocalProjectWrite: (projectDir: string) => {
+            cloudDaemonRef?.notifyLocalProjectWrite(projectDir)
+          },
+          notifyLocalAssetsWrite: () => {
+            cloudDaemonRef?.notifyLocalAssetsWrite()
+          },
+        },
+        resolveScenario: (board: Board): Scenario | null => resolveBoardScenario(board, effectiveScenarioRoots),
+        log,
       })
-      log('read-scope guard registered（read/glob/grep 按派工范围放行）')
+      disposers.push(offChatTools)
+
+      if (disposers.length === 0) return
       return () => {
-        try { offGuard?.() } catch { /* 卸载幂等 */ }
+        for (let i = disposers.length - 1; i >= 0; i -= 1) {
+          try { disposers[i]() } catch { /* 卸载幂等 */ }
+        }
       }
     })
   } catch (e) {
-    log('read-scope guard 注册失败', { error: e instanceof Error ? e.message : String(e) })
+    log('tools 注入注册失败', { error: e instanceof Error ? e.message : String(e) })
+  }
+
+  /**
+   * Prompt 174：按能力探测优雅订阅宿主 `tools/result` 与 `session/event` 事件，
+   * 实时驱动内存态进度追踪与 `[工作台/沙箱]` 熔断哨兵；旧宿主未暴露时静默降级。
+   */
+  const imEventOffs: Array<() => void> = []
+  try {
+    const bus = ctx as unknown as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
+    }
+    if (typeof bus.on === 'function') {
+      const offToolResult = bus.on('tools/result', (ev: unknown) => {
+        try { recordHostToolResult(ev) } catch { /* 静默降级 */ }
+      })
+      if (typeof offToolResult === 'function') imEventOffs.push(offToolResult)
+      const offSessionEvent = bus.on('session/event', (ev: unknown) => {
+        try { recordHostSessionEvent(ev) } catch { /* 静默降级 */ }
+      })
+      if (typeof offSessionEvent === 'function') imEventOffs.push(offSessionEvent)
+      // Prompt 189：订阅 tools/post-execute 瀑布钩子，写手落盘后零 Token 即时自检引导原地自修
+      const offPostExec = bus.on('tools/post-execute', createDraftPostExecuteHandler(log) as (...args: unknown[]) => unknown)
+      if (typeof offPostExec === 'function') imEventOffs.push(offPostExec)
+      // Prompt 190：订阅 system-prompt/assemble 瀑布钩子，为命中公共底座的写手子代理注入字节级稳定前置 KV 缓存
+      const offSysPrompt = bus.on('system-prompt/assemble', createSharedPrefixAssembleHandler(log) as (...args: unknown[]) => unknown)
+      if (typeof offSysPrompt === 'function') {
+        setSharedPrefixHookActive(true)
+        let released = false
+        imEventOffs.push(() => {
+          if (!released) {
+            released = true
+            setSharedPrefixHookActive(false)
+          }
+          offSysPrompt()
+        })
+      }
+    }
+  } catch {
+    /* 旧宿主未暴露事件总线时静默降级，不影响既有功能 */
   }
 
   /**
@@ -594,6 +825,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     log: (m) => log(m),
     autoStart: true,
   })
+  cloudDaemonRef = cloudDaemon
   try {
     const lifecycle = ctx as unknown as { on?: (event: string, listener: () => void) => void }
     lifecycle.on?.('dispose', () => {
@@ -612,14 +844,56 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       return resolve(n)
     }
     const hostConvertPdf = createHostConvertPdf(resolveFromSub, log)
+    registerUnifiedWorkspace(resolveFromSub)
+    const hostDriverDeps: DriverDeps = {
+      resolve: (n) => {
+        const s = sub as unknown as { get?: (x: string) => unknown }
+        if (typeof s.get === 'function') {
+          try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
+        }
+        return resolve(n)
+      },
+      log,
+      agentPreset: cfg.agentPreset,
+      llmProvider: cfg.llmProvider,
+      model: cfg.model,
+      leaseMs: cfg.leaseMs,
+      maxUnitMs: cfg.maxUnitMs,
+      cardDir: cfg.cardDir,
+      dataRoot,
+      stateDir,
+      scenarioRoots: effectiveScenarioRoots,
+      sharedRoot,
+      anchorCwd,
+      snippetDir: cfg.snippetDir,
+      spawn: spawnCommand,
+      dialogsRoot,
+      slots: cfg.slots,
+      reviewEnabled: cfg.reviewEnabled,
+      reviewerPreset: cfg.reviewerPreset,
+
+      // 板子绑了场景就按逻辑引用（id → name）实时解析；解析失败退回内置文案
+      resolveScenario: (board: Board): Scenario | null => {
+        return resolveBoardScenario(board, effectiveScenarioRoots)
+      },
+    }
+    driverDepsRef = hostDriverDeps
     const off = mountRoutes(ws as never, {
       stateDir,
       dataRoot,
+      dshHome: process.env.DSH_HOME ?? join(homedir(), '.dsh'),
       scenarioRoots: effectiveScenarioRoots,
       sharedRoot,
       dialogsRoot,
       projectRoot,
       cloudDaemon,
+      /**
+       * 直读会话原始 JSONL 事件（供 IM 消息中心读取历史消息与指标；可被单测注入替身）。
+       */
+      readSessionEvents: (sessionId: string) => {
+        const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+        return readSessionLog(dshHome, sessionId)
+      },
       /**
        * 工作区桥（v0.26.0）：新建项目时注册工作区 / 关联已有工作区时按 id 找路径。
        * 懒解析：apply 阶段 registry 未必已挂载，请求到来时再取（见 workspaces.ts）。
@@ -657,37 +931,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
           try { return statSync(file).size } catch { return -1 }
         },
       },
-      driver: {
-        resolve: (n) => {
-          const s = sub as unknown as { get?: (x: string) => unknown }
-          if (typeof s.get === 'function') {
-            try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
-          }
-          return resolve(n)
-        },
-        log,
-        agentPreset: cfg.agentPreset,
-        llmProvider: cfg.llmProvider,
-        model: cfg.model,
-        leaseMs: cfg.leaseMs,
-        maxUnitMs: cfg.maxUnitMs,
-        cardDir: cfg.cardDir,
-        dataRoot,
-        scenarioRoots: effectiveScenarioRoots,
-        sharedRoot,
-        anchorCwd,
-        snippetDir: cfg.snippetDir,
-        spawn: spawnCommand,
-        dialogsRoot,
-        slots: cfg.slots,
-        reviewEnabled: cfg.reviewEnabled,
-        reviewerPreset: cfg.reviewerPreset,
-
-        // 板子绑了场景就按逻辑引用（id → name）实时解析；解析失败退回内置文案
-        resolveScenario: (board: Board): Scenario | null => {
-          return resolveBoardScenario(board, effectiveScenarioRoots)
-        },
-      },
+      driver: hostDriverDeps,
     })
     log('routes ready · slots=' + cfg.slots.write + '/' + cfg.slots.review + ' · host=' + cfg.slots.host + ' · preset=' + cfg.agentPreset + ' · model=' + cfg.model + ' · stateDir=' + stateDir + ' · scenarioRoots=' + effectiveScenarioRoots.length + ' · dataRoot=' + dataRoot + ' · dialogsRoot=' + dialogsRoot + ' · projectRoot=' + projectRoot + ' · snippetDir=' + (cfg.snippetDir === '' ? '(场景/技能目录)' : cfg.snippetDir))
     return () => {
@@ -698,6 +942,9 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   })
 
   return () => {
+    for (const offEv of imEventOffs) {
+      try { offEv() } catch { /* 卸载幂等 */ }
+    }
     try { cloudDaemon.stop() } catch { /* 卸载幂等 */ }
   }
 }

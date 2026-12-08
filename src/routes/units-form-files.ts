@@ -29,7 +29,6 @@ import { outputInsideProject } from '../scope.js'
 import { resolveBoardScenario, resolveFrom, type Scenario } from '../scenario.js'
 import { cardDirAbs, figureCardDirAbs, outputAbs } from '../packet.js'
 import { openLibrary } from '../briefkit.js'
-import type { SpawnFn } from '../spawn.js'
 import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from '../versions.js'
 import { inflight } from '../control.js'
 import { MATERIAL_HINTS, type FormTables } from '../api.js'
@@ -49,131 +48,16 @@ import {
   snapshotFile, snapshotXlsxFile,
 } from '../manifest.js'
 import {
-  SAFE_OPEN_EXTS, assetRootOf, errText, isUncPath, normPathOf, openFileWithSystem, projectOf,
+  SAFE_OPEN_EXTS, assetRootOf, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
   readBody, sameOrigin, sendErr, sendJson, shareMaterialsOf, storeStatus, targetOf, withinDir,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
+export { openDirWithSystem } from './shared.js'
 import { importPathsInto } from './materials.js'
 import { invalidateStateSnapshot } from './state.js'
 
 export interface UnitsFormFilesCtx {
   deps: RouteDeps
-}
-
-const OPEN_DIR_TIMEOUT_MS = 5000
-
-async function runSpawnWithTimeout(
-  spawnFn: SpawnFn,
-  cmd: string,
-  args: string[],
-  cwd: string,
-  timeoutMs: number,
-): Promise<{ status: 'ok' } | { status: 'timeout' } | { status: 'fail'; reason: string }> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const p = Promise.resolve(spawnFn(cmd, args, cwd))
-    const race = await Promise.race([
-      p.then((r) => ({ kind: 'done' as const, r })),
-      new Promise<{ kind: 'timeout' }>((resolve) => {
-        timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs)
-        if (typeof timer.unref === 'function') timer.unref()
-      }),
-    ])
-    if (race.kind === 'timeout') {
-      p.catch(() => {})
-      return { status: 'timeout' }
-    }
-    const r = race.r
-    if (r == null || r.code === 0) return { status: 'ok' }
-    const detail = (r.stderr || r.stdout || '').trim()
-    return {
-      status: 'fail',
-      reason: detail !== '' ? 'exit=' + String(r.code) + ': ' + detail.slice(0, 300) : 'exit=' + String(r.code),
-    }
-  } catch (e) {
-    return { status: 'fail', reason: e instanceof Error ? e.message : String(e) }
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-/**
- * 在系统文件管理器中打开目录或高亮选中文件：
- * - Windows：UTF-8 Base64 + PowerShell Start-Process（失败回退 explorer /select，绝不经 cmd.exe）；
- * - macOS：`open -R <target>`（select）或 `open <target>`（dir）；
- * - 其他平台（Linux/平板容器等）：返回 501 友好提示，引导使用界面上传/下载功能。
- */
-export async function openDirWithSystem(
-  target: string,
-  cwd: string,
-  mode: 'dir' | 'select',
-  deps: { spawn?: SpawnFn; log: (s: string) => void },
-  timeoutMs = OPEN_DIR_TIMEOUT_MS,
-  platform: NodeJS.Platform = process.platform,
-): Promise<{ ok: true } | { ok: false; code: number; error: string }> {
-  if (platform !== 'win32' && platform !== 'darwin') {
-    return { ok: false, code: 501, error: '当前设备不支持直接打开本地文件夹，请使用界面中的「上传 / 下载」功能管理文件' }
-  }
-  if (typeof deps.spawn !== 'function') {
-    return { ok: false, code: 501, error: MATERIAL_HINTS.openDirUnavailable }
-  }
-  const spawnFn = deps.spawn
-  const tag = mode === 'select' ? 'open-dir /select' : 'open-dir'
-  if (platform === 'darwin') {
-    const args = mode === 'select' ? ['-R', target] : [target]
-    const r = await runSpawnWithTimeout(spawnFn, 'open', args, cwd, timeoutMs)
-    if (r.status === 'ok' || r.status === 'timeout') {
-      deps.log(tag + ' ' + target + (r.status === 'timeout' ? ' (timeout fallback ok)' : ''))
-      return { ok: true }
-    }
-    deps.log(tag + ' macOS open failed: ' + r.reason)
-    return { ok: false, code: 500, error: '无法打开访达：' + r.reason }
-  }
-  const b64 = Buffer.from(target, 'utf8').toString('base64')
-  const decodePrefix = "$ErrorActionPreference='Stop';$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + b64 + "'));"
-
-  const primary: { cmd: string; args: string[]; label: string } = mode === 'select'
-    ? {
-      cmd: 'powershell.exe',
-      args: ['-NoProfile', '-Command', decodePrefix + "Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,\"' + $p + '\"')"],
-      label: 'powershell Start-Process explorer /select',
-    }
-    : {
-      cmd: 'powershell.exe',
-      args: ['-NoProfile', '-Command', decodePrefix + 'Start-Process -FilePath $p'],
-      label: 'powershell Start-Process dir',
-    }
-
-  const fallback: { cmd: string; args: string[]; label: string } = mode === 'select'
-    ? {
-      cmd: 'explorer.exe',
-      args: ['/select,' + target],
-      label: 'explorer.exe /select',
-    }
-    : {
-      cmd: 'powershell.exe',
-      args: ['-NoProfile', '-Command', decodePrefix + "Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $p + '\"')"],
-      label: 'powershell Start-Process explorer.exe',
-    }
-
-  const r1 = await runSpawnWithTimeout(spawnFn, primary.cmd, primary.args, cwd, timeoutMs)
-  if (r1.status === 'ok' || r1.status === 'timeout') {
-    deps.log(tag + ' ' + target + (r1.status === 'timeout' ? ' (timeout fallback ok)' : ''))
-    return { ok: true }
-  }
-  deps.log(tag + ' primary failed (' + primary.label + ': ' + r1.reason + ')，回退尝试 ' + fallback.label)
-
-  const r2 = await runSpawnWithTimeout(spawnFn, fallback.cmd, fallback.args, cwd, timeoutMs)
-  if (r2.status === 'ok' || r2.status === 'timeout') {
-    deps.log(tag + ' fallback ok (' + fallback.label + ') ' + target)
-    return { ok: true }
-  }
-  deps.log(tag + ' fallback failed (' + fallback.label + ': ' + r2.reason + ')')
-  return {
-    ok: false,
-    code: 500,
-    error: '无法打开资源管理器：' + r1.reason + '（回退也失败：' + r2.reason + '）',
-  }
 }
 
 /** 闸门里的一个未完成前置（GET /unit/form 与 409 回显共用同一形状） */
@@ -621,6 +505,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
 
         const DOWNLOAD_MIME: Record<string, string> = {
           '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
           '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           '.pdf': 'application/pdf',
           '.md': 'text/markdown; charset=utf-8',

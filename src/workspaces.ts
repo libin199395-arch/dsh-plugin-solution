@@ -10,7 +10,12 @@
  * registry 一写侧栏就实时出现，不用刷新页面。服务没装配时**如实报错**，不静默降级成
  * 「建在对话根目录」——否则用户以为绑了工作区，会话却还堆在「日常」下。
  */
+import { existsSync, statSync } from 'node:fs'
+import { isAbsolute, resolve } from 'node:path'
 import type { WorkspaceSummary } from './api.js'
+
+/** Prompt 186：收拢全部项目父锚点的唯一统一工作区名称 */
+export const UNIFIED_WORKSPACE_TITLE = '方案工作台'
 
 /** 宿主 registry 的最小形状（只声明这里用到的成员） */
 interface RegistryWorkspace {
@@ -27,8 +32,8 @@ interface Registry {
 /** routes 侧使用的工作区接口 */
 export interface WorkspaceBridge {
   list(): WorkspaceSummary[]
-  /** 把已存在的目录注册成工作区（已注册则原样返回），标题 = 目录末段 */
-  create(path: string): Promise<WorkspaceSummary>
+  /** 把已存在的目录注册成工作区（已注册则原样返回），支持透传可选自定义标题 */
+  create(path: string, title?: string): Promise<WorkspaceSummary>
   get(id: string): WorkspaceSummary | undefined
 }
 
@@ -53,7 +58,44 @@ export function workspaceBridge(resolve: (name: string) => unknown): WorkspaceBr
   }
   return {
     list: () => registry().list().map(summaryOf),
-    create: async (path: string) => summaryOf(await registry().create(path)),
+    create: async (path: string, title?: string) => summaryOf(
+      title !== undefined ? await registry().create(path, title) : await registry().create(path),
+    ),
     get: (id: string) => registry().list().map(summaryOf).find((w) => w.id === id),
+  }
+}
+
+/** 规范化工作区路径用于幂等去重（统一斜杠、去尾斜杠；Windows 大小写不敏感） */
+export function normalizeWorkspacePath(p: string): string {
+  const trimmed = String(p ?? '').trim()
+  if (trimmed === '') return ''
+  const resolved = isAbsolute(trimmed) ? resolve(trimmed) : trimmed
+  const unified = resolved.replace(/\\/g, '/').replace(/\/+$/, '')
+  return (process.platform === 'win32' || /^[A-Za-z]:\//.test(unified)) ? unified.toLowerCase() : unified
+}
+
+/**
+ * 幂等确保唯一统一工作区已注册：
+ *  - 先调用 `bridge.list()` 按规范化路径判断是否已存在同路径工作区（存在则直接返回，绝不重复创建）；
+ *  - 不存在且目标目录真实存在时，调用 `bridge.create(dirPath, title)` 注册；
+ *  - 宿主未装配 `workspaceRegistry` 或调用异常时静默返回 null，绝不阻断启动或派工。
+ */
+export async function ensureUnifiedWorkspace(
+  bridge: WorkspaceBridge,
+  dirPath: string,
+  title: string = UNIFIED_WORKSPACE_TITLE,
+): Promise<WorkspaceSummary | null> {
+  const trimmed = String(dirPath ?? '').trim()
+  if (trimmed === '') return null
+  const target = resolve(trimmed)
+  const targetNorm = normalizeWorkspacePath(target)
+  if (targetNorm === '') return null
+  try {
+    const existing = bridge.list().find((w) => normalizeWorkspacePath(w.path) === targetNorm)
+    if (existing != null) return existing
+    if (!existsSync(target) || !statSync(target).isDirectory()) return null
+    return await bridge.create(target, title)
+  } catch {
+    return null
   }
 }

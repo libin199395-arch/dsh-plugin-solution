@@ -8,19 +8,23 @@
 import { existsSync } from 'node:fs'
 import {
   POLISH_OUTPUT_SCHEMA,
+  POLISH_QUICK_SYSTEM,
   buildPolishPrompt,
+  buildQuickPolishPrompt,
   polishPresetsFile,
   readPolishPresets,
   stripPolishFences,
   writePolishPresets,
 } from '../polish.js'
 import { driverWithRunOptions, extractSubagentText, runScopedSubagent } from '../driver.js'
+import { runQuickLlmText } from '../quickllm.js'
 import { load } from '../store.js'
 import {
   assetRootOf,
   errText,
   projectOf,
   readBody,
+  recordSubagentBillingAsync,
   sameOrigin,
   sendErr,
   sendJson,
@@ -137,20 +141,52 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
         if (instruction === '') return sendErr(res, 400, '润色指令不能为空')
         if (instruction.length > 1_000) return sendErr(res, 400, '润色指令过长（上限 1000 字）')
 
-        const prompt = buildPolishPrompt(selectedText, instruction)
+        const t0 = Date.now()
         const dialog = projectOf(u) || (typeof body.dialog === 'string' ? body.dialog.trim() : '')
-        let r: { ok: boolean; structured?: unknown; text?: string; error?: string }
+        let board: ReturnType<typeof load>['board'] | null = null
         if (dialog !== '' && existsSync(dialog)) {
-          let board: ReturnType<typeof load>['board'] | null = null
           try { board = load(dialog).board } catch { board = null }
+        }
+        const effDriver = dialog !== '' && board != null ? driverWithRunOptions(dialog, deps.driver) : deps.driver
+
+        // Prompt 189：优先走宿主 ctx.llm.prepareCall/stream 极速直连（零子代理与沙箱开销）
+        const quick = await runQuickLlmText(effDriver, {
+          system: POLISH_QUICK_SYSTEM,
+          prompt: buildQuickPolishPrompt(selectedText, instruction),
+          maxTokens: Math.min(8192, Math.max(1024, selectedText.length * 2)),
+          timeoutMs: 30_000,
+          billing: {
+            stateDir: deps.stateDir,
+            category: 'polish',
+            project: dialog || undefined,
+            projectName: board?.plan.name || undefined,
+            label: 'AI 润色',
+          },
+        })
+        if (quick.ok) {
+          deps.log(`ai-polish done channel=quickllm durationMs=${quick.durationMs} model=${quick.model}`)
+          deps.driver.log?.('ai-polish done', { channel: 'quickllm', durationMs: quick.durationMs, model: quick.model })
+          return sendJson(res, 200, { ok: true, text: stripPolishFences(quick.text), channel: 'quickllm' })
+        }
+
+        // 回退既有 subagents 通道，保证 100% 向后兼容
+        const prompt = buildPolishPrompt(selectedText, instruction)
+        let r: { ok: boolean; structured?: unknown; text?: string; childId?: string; error?: string }
+        if (dialog !== '' && existsSync(dialog)) {
           if (board != null) {
-            const drv = driverWithRunOptions(dialog, deps.driver)
-            r = await runScopedSubagent(dialog, board, drv, {
+            r = await runScopedSubagent(dialog, board, effDriver, {
               label: 'ai-polish',
               prompt,
               readOnly: true,
               outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
               timeoutMs: 45_000,
+            })
+            recordSubagentBillingAsync(deps, {
+              childId: r.childId,
+              category: 'polish',
+              project: dialog,
+              projectName: board.plan.name || undefined,
+              label: 'AI 润色',
             })
           } else {
             r = await runDirectPolish(deps, dialog, prompt)
@@ -170,7 +206,10 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
           }
           return sendErr(res, 502, r.error ?? 'AI 润色未返回有效内容')
         }
-        sendJson(res, 200, { ok: true, text: stripPolishFences(rawText) })
+        const durationMs = Date.now() - t0
+        deps.log(`ai-polish done channel=subagent durationMs=${durationMs} fallback=${quick.reason}`)
+        deps.driver.log?.('ai-polish done', { channel: 'subagent', durationMs, fallbackReason: quick.reason })
+        sendJson(res, 200, { ok: true, text: stripPolishFences(rawText), channel: 'subagent' })
       },
     },
   ]

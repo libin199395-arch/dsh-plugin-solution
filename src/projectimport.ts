@@ -11,13 +11,30 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { outputAbs } from './artifact.js'
+import { buildBoard } from './create.js'
 import type { ImportedComment, ImportedSection, ParsedImport } from './docimport.js'
 import { writeFileSyncRetry } from './fsretry.js'
+import {
+  DEFAULT_IMPORT_MAX_TREE_DEPTH,
+  foldImportSections,
+  normalizeImportMaxTreeDepth,
+  suggestImportTreeForSections,
+  type ImportTreeDefault,
+} from './importfold.js'
 import { normTitle } from './impmap.js'
-import { writeInstructionText } from './instruction.js'
+import { isSafeInstructionId, readInstructionText, writeInstructionText } from './instruction.js'
 import { keyToRelPath } from './nodes.js'
 import { importDocCommentsAsRevisionRound } from './revisionstore.js'
-import { artifactPathOf, type Board, type Unit } from './schema.js'
+import type { Scenario } from './scenario.js'
+import { resolveFrom } from './scenepath.js'
+import {
+  artifactPathOf,
+  isDeliverableNode,
+  type Board,
+  type Unit,
+  type UnitAction,
+  type UnitRole,
+} from './schema.js'
 import { parseNodeTemplate, renderPrompt } from './template.js'
 import { archiveVersion } from './versions.js'
 
@@ -25,14 +42,20 @@ export interface SectionLibMatch {
   key: string
   title: string
   skills?: string[]
+  acceptanceCount?: number
 }
 
-export interface ImportTreeDefault {
-  i: number
-  include: boolean
-  role: 'module' | 'task'
-  hasLeadBody: boolean
+export interface LibNodeBundle {
+  text: string
+  skills: string[]
+  acceptance: string[]
+  card?: string
+  role?: UnitRole
+  action?: UnitAction
+  actionText?: string
 }
+
+export type { ImportTreeDefault }
 
 export interface ImportCreateItem {
   i: number
@@ -49,16 +72,24 @@ export interface BuildImportedBoardOpts {
   parsed: ParsedImport
   items: readonly ImportCreateItem[]
   nodesDir: string
+  /** 目录树最大拆分深度（默认 4，传 9 表示全部展开；超出深度的 5–9 级标题无损折入上级节点正文） */
+  maxTreeDepth?: number
   /** 是否将 Word 批注导入到独立批注轮次（优先于旧字段 importCommentsAsNotes） */
   importComments?: boolean
   /** 旧字段兼容别名（不再写 unit_note，同样导入独立批注轮次） */
   importCommentsAsNotes?: boolean
+  /** 可选：引入场景前置环节（doc === false 且非 deliverable 的过程节点及其依赖链） */
+  includePrereqs?: boolean
+  /** 可选：前置环节来源场景（仅 includePrereqs === true 时生效） */
+  prereqScenario?: Scenario | null
 }
 
 export interface BuildImportedBoardStats {
   modules: number
   doneTasks: number
   plannedTasks: number
+  libMatchedTasks: number
+  prereqNodes: number
   images: number
   notes: number
   commentsCount: number
@@ -74,10 +105,25 @@ interface RawLibNodeEntry {
   title?: unknown
   md?: unknown
   skills?: unknown
+  card?: unknown
 }
 
 interface LoadedLibIndex {
   nodes: Record<string, RawLibNodeEntry>
+  bindings: Record<string, string>
+}
+
+const LIB_TITLE_PREFIX_RE = /^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇部分条项]|(?:\d+\.)+\d+[、.．]?|\d+[、.．]|[一二三四五六七八九十百千零〇]+[、.．]|[（(][一二三四五六七八九十百千零〇\d]+[）)][、.．]?)\s*/
+
+/** 节点库同名匹配专用标题归一化：在 normTitle 基础上剥离常见前置序号（第X章/1.2.3/一、/（一）等），避免剥成空串 */
+export function normLibTitle(s: string): string {
+  let cur = normTitle(s)
+  for (let pass = 0; pass < 3; pass += 1) {
+    const next = cur.replace(LIB_TITLE_PREFIX_RE, '').trim()
+    if (next === '' || next === cur) break
+    cur = next
+  }
+  return cur.replace(/\s+/g, ' ').trim()
 }
 
 function readLibIndex(nodesDir: string): LoadedLibIndex | null {
@@ -88,27 +134,85 @@ function readLibIndex(nodesDir: string): LoadedLibIndex | null {
     const raw = JSON.parse(readFileSync(idxFile, 'utf8')) as Record<string, unknown>
     const nodes = raw.nodes
     if (nodes == null || typeof nodes !== 'object' || Array.isArray(nodes)) return null
-    return { nodes: nodes as Record<string, RawLibNodeEntry> }
+    const bindings: Record<string, string> = {}
+    if (raw.bindings != null && typeof raw.bindings === 'object' && !Array.isArray(raw.bindings)) {
+      for (const [id, k] of Object.entries(raw.bindings as Record<string, unknown>)) {
+        if (typeof k === 'string' && k.trim() !== '') bindings[id] = k.trim()
+      }
+    }
+    return { nodes: nodes as Record<string, RawLibNodeEntry>, bindings }
   } catch {
     return null
   }
 }
 
+function safeRelParts(rel: string): string[] | null {
+  const parts = rel.replace(/\\/g, '/').split('/').filter(Boolean)
+  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..' || /[:*?"<>|\u0000-\u001f]/.test(p))) {
+    return null
+  }
+  return parts
+}
+
+function resolveLibFilePath(
+  nodesDir: string,
+  key: string,
+  ext: '.md' | '.json',
+  fallbackRel?: unknown,
+): string | null {
+  try {
+    const jsonRel = keyToRelPath(key)
+    const rel = ext === '.md' ? jsonRel.replace(/\.json$/, '.md') : jsonRel
+    const parts = safeRelParts(rel)
+    if (parts != null) {
+      const byKey = join(nodesDir, ...parts)
+      if (existsSync(byKey)) return byKey
+    }
+  } catch { /* 非法 key 时尝试 fallbackRel */ }
+  const fbStr = typeof fallbackRel === 'string' ? fallbackRel.trim() : ''
+  if (fbStr !== '') {
+    const rel = ext === '.json' ? fbStr.replace(/\.md$/i, '.json') : fbStr
+    const parts = safeRelParts(rel)
+    if (parts != null) {
+      const byFb = join(nodesDir, ...parts)
+      if (existsSync(byFb)) return byFb
+    }
+  }
+  return null
+}
+
 function resolveLibMdPath(nodesDir: string, key: string, mdField: unknown): string | null {
   const mdStr = typeof mdField === 'string' ? mdField.trim() : ''
   if (mdStr === '') return null
-  const relFromKey = keyToRelPath(key)
-  if (relFromKey != null) {
-    const byKey = join(nodesDir, ...relFromKey)
-    if (existsSync(byKey)) return byKey
-  }
-  const parts = mdStr.replace(/\\/g, '/').split('/').filter(Boolean)
-  if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) return null
-  const byMd = join(nodesDir, ...parts)
-  return existsSync(byMd) ? byMd : null
+  return resolveLibFilePath(nodesDir, key, '.md', mdStr)
 }
 
-function readLibPrompt(nodesDir: string, idx: LoadedLibIndex | null, key: string): { text: string; skills: string[] } | null {
+function stringListOf(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+}
+
+function readLibNodeJson(nodesDir: string, key: string, mdField: unknown, mdFile: string): Record<string, unknown> | null {
+  const candidates: string[] = []
+  const resolved = resolveLibFilePath(nodesDir, key, '.json', mdField)
+  if (resolved != null) candidates.push(resolved)
+  if (/\.md$/i.test(mdFile)) {
+    const sibling = mdFile.slice(0, -3) + '.json'
+    if (!candidates.includes(sibling) && existsSync(sibling)) candidates.push(sibling)
+  }
+  for (const file of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
+      if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch { /* 容错：json 损坏或不存在不阻断主流程 */ }
+  }
+  return null
+}
+
+/** 完整读取节点库 `<key>.md` 写作提示词 + 同目录 `<key>.json` 元数据（skills/acceptance/card/role/action/actionText） */
+function readLibNodeBundle(nodesDir: string, idx: LoadedLibIndex | null, key: string): LibNodeBundle | null {
   if (idx == null || key.trim() === '') return null
   const entry = idx.nodes[key]
   if (entry == null) return null
@@ -119,13 +223,90 @@ function readLibPrompt(nodesDir: string, idx: LoadedLibIndex | null, key: string
     const parsed = parseNodeTemplate(md)
     const rendered = renderPrompt(parsed).trim()
     if (rendered === '') return null
-    const skills = Array.isArray(entry.skills)
-      ? entry.skills.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
-      : []
-    return { text: rendered, skills }
+
+    const def = readLibNodeJson(nodesDir, key, entry.md, file)
+    const defSkills = def != null ? stringListOf(def.skills) : []
+    const idxSkills = stringListOf(entry.skills)
+    const skills = defSkills.length > 0 ? defSkills : idxSkills
+    const acceptance = def != null ? stringListOf(def.acceptance) : []
+
+    const defCard = typeof def?.card === 'string' ? def.card.trim() : ''
+    const idxCard = typeof entry.card === 'string' ? entry.card.trim() : ''
+    const card = defCard !== '' ? defCard : (idxCard !== '' ? idxCard : undefined)
+
+    const rawRole = def?.role
+    const role: UnitRole | undefined = rawRole === 'writer' || rawRole === 'figure' || rawRole === 'script'
+      ? rawRole
+      : undefined
+
+    let action: UnitAction | undefined
+    let actionText: string | undefined
+    const rawAction = def?.action
+    if (rawAction === 'copy' || rawAction === 'build' || rawAction === 'transform') {
+      action = rawAction
+    } else if (typeof rawAction === 'string' && rawAction.trim() !== '') {
+      actionText = rawAction.trim()
+    }
+    if (typeof def?.actionText === 'string' && def.actionText.trim() !== '') {
+      actionText = def.actionText.trim()
+    }
+
+    return {
+      text: rendered,
+      skills,
+      acceptance,
+      ...(card != null ? { card } : {}),
+      ...(role != null ? { role } : {}),
+      ...(action != null ? { action } : {}),
+      ...(actionText != null ? { actionText } : {}),
+    }
   } catch {
     return null
   }
+}
+
+function buildLibTitleLookup(idx: LoadedLibIndex): Map<string, { key: string; title: string }> {
+  const byNorm = new Map<string, { key: string; title: string }>()
+  for (const [key, entry] of Object.entries(idx.nodes)) {
+    const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+    const md = typeof entry.md === 'string' ? entry.md.trim() : ''
+    if (title === '' || md === '') continue
+    const nk = normTitle(title)
+    if (nk !== '' && !byNorm.has(nk)) byNorm.set(nk, { key, title })
+  }
+  for (const [key, entry] of Object.entries(idx.nodes)) {
+    const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+    const md = typeof entry.md === 'string' ? entry.md.trim() : ''
+    if (title === '' || md === '') continue
+    const stripped = normLibTitle(title)
+    if (stripped !== '' && !byNorm.has(stripped)) byNorm.set(stripped, { key, title })
+  }
+  return byNorm
+}
+
+function lookupLibByTitle(
+  byNorm: Map<string, { key: string; title: string }>,
+  title: string,
+  rawTitle?: string,
+): { key: string; title: string } | undefined {
+  const direct = normTitle(title)
+  if (direct !== '') {
+    const h = byNorm.get(direct)
+    if (h != null) return h
+  }
+  const stripped = normLibTitle(title)
+  if (stripped !== '' && stripped !== direct) {
+    const h = byNorm.get(stripped)
+    if (h != null) return h
+  }
+  if (typeof rawTitle === 'string' && rawTitle.trim() !== '' && rawTitle !== title) {
+    const rawStripped = normLibTitle(rawTitle)
+    if (rawStripped !== '') {
+      const h = byNorm.get(rawStripped)
+      if (h != null) return h
+    }
+  }
+  return undefined
 }
 
 /** 节点库软匹配（只作建议，不强绑）：按标题归一化精确匹配有非空模板的库节点 */
@@ -136,45 +317,33 @@ export function matchSectionsToLibrary(
   const idx = readLibIndex(nodesDir)
   if (idx == null) return sections.map(() => null)
 
-  const byNorm = new Map<string, { key: string; title: string }>()
-  for (const [key, entry] of Object.entries(idx.nodes)) {
-    const title = typeof entry.title === 'string' ? entry.title.trim() : ''
-    const md = typeof entry.md === 'string' ? entry.md.trim() : ''
-    if (title === '' || md === '') continue
-    const nk = normTitle(title)
-    if (nk === '' || byNorm.has(nk)) continue
-    byNorm.set(nk, { key, title })
-  }
-
-  const promptCache = new Map<string, { text: string; skills: string[] } | null>()
+  const byNorm = buildLibTitleLookup(idx)
+  const bundleCache = new Map<string, LibNodeBundle | null>()
   return sections.map((sec) => {
-    const hit = byNorm.get(normTitle(sec.title))
+    const hit = lookupLibByTitle(byNorm, sec.title, sec.rawTitle)
     if (hit == null) return null
-    let loaded = promptCache.get(hit.key)
+    let loaded = bundleCache.get(hit.key)
     if (loaded === undefined) {
-      loaded = readLibPrompt(nodesDir, idx, hit.key)
-      promptCache.set(hit.key, loaded)
+      loaded = readLibNodeBundle(nodesDir, idx, hit.key)
+      bundleCache.set(hit.key, loaded)
     }
     if (loaded == null) return null
     return {
       key: hit.key,
       title: hit.title,
       ...(loaded.skills.length > 0 ? { skills: loaded.skills } : {}),
+      ...(loaded.acceptance.length > 0 ? { acceptanceCount: loaded.acceptance.length } : {}),
     }
   })
 }
 
-/** 树预览默认规划：有子节 → module（含导语标记 hasLeadBody）；无子节 → task */
+/**
+ * 树预览默认规划（复用 `src/importfold.ts` 共享单源，Prompt 240 统一口径）：
+ *  - 整份文档至少有 1 节含正文时，所有保留层级标题默认 `role: 'module'`，有正文则 `hasLeadBody: true`（建板时自动挂同名 `lead: true` 正文 task）；
+ *  - 仅当整份文档所有标题均无正文（纯空白大纲模板）时，末级标题默认保留 `role: 'task'` 供后续生成。
+ */
 export function suggestImportTree(sections: readonly ImportedSection[]): ImportTreeDefault[] {
-  return sections.map((s) => {
-    const hasChildren = s.children.length > 0
-    return {
-      i: s.i,
-      include: true,
-      role: hasChildren ? 'module' : 'task',
-      hasLeadBody: hasChildren && s.bodyMd.trim() !== '',
-    }
-  })
+  return suggestImportTreeForSections(sections)
 }
 
 /** 从原文件名推导建议项目名（去掉扩展名与常见版本/日期前缀如 V1.0_261124_） */
@@ -199,9 +368,121 @@ function defaultInstructionFor(title: string): string {
   ].join('\n')
 }
 
+const DEFAULT_IMPORT_INSTRUCTION_RE = /^围绕本节主题「[^\r\n]+」编写或修订正文内容：\n\n- 保留并延续已有正文的核心事实、数据与业务口径；\n- 结合本节备注与补充材料进行修改、补全或扩写；\n- 保持与前后章节术语统一、结构清晰、逻辑连贯。$/
+
+/** 判断指令文本是否为空或 `defaultInstructionFor` 生成的默认导入兜底模板（用户手工改动过任何内容均返回 false） */
+export function isDefaultImportedInstruction(text: string | null | undefined): boolean {
+  if (text == null) return true
+  const norm = text.replace(/\r\n/g, '\n').trim()
+  if (norm === '') return true
+  return DEFAULT_IMPORT_INSTRUCTION_RE.test(norm)
+}
+
+/** 判断节点自身或其祖先是否标记为 `doc === false`（过程/前置环节）或独立配套材料 */
+function isNonDocOrDeliverableNode(nodes: readonly Unit[], node: Unit): boolean {
+  if (node.doc === false || node.deliverable === true) return true
+  if (isDeliverableNode(nodes, node)) return true
+  const byId = new Map(nodes.map((n) => [n.id, n]))
+  const seen = new Set<string>([node.id])
+  let cur: Unit | undefined = node
+  while (cur?.parent != null) {
+    if (seen.has(cur.parent)) break
+    seen.add(cur.parent)
+    const p = byId.get(cur.parent)
+    if (p == null) break
+    if (p.doc === false || p.deliverable === true) return true
+    cur = p
+  }
+  return false
+}
+
+/** 从指定场景提取前置环节（`doc === false && deliverable !== true` 的模块与下属节点及内部依赖链） */
+export function extractScenarioPrereqNodes(opts: {
+  dir: string
+  name: string
+  scenario: Scenario
+  fallbackNodesDir?: string
+}): { nodes: Unit[]; instructions: Map<string, string> } {
+  const built = buildBoard({
+    dir: opts.dir,
+    name: opts.name,
+    goal: '',
+    scenario: opts.scenario,
+  })
+  const scNodes = built.board.nodes
+  const byId = new Map(scNodes.map((n) => [n.id, n]))
+
+  const hasNonDocFlagInChain = (node: Unit): boolean => {
+    if (node.status === 'canceled' || isDeliverableNode(scNodes, node)) return false
+    if (node.doc === false) return true
+    const seen = new Set<string>([node.id])
+    let cur: Unit | undefined = node
+    while (cur?.parent != null) {
+      if (seen.has(cur.parent)) break
+      seen.add(cur.parent)
+      const p = byId.get(cur.parent)
+      if (p == null) break
+      if (p.status === 'canceled' || isDeliverableNode(scNodes, p)) return false
+      if (p.doc === false) return true
+      cur = p
+    }
+    return false
+  }
+
+  const picked = scNodes.filter((n) => hasNonDocFlagInChain(n))
+  if (picked.length === 0) return { nodes: [], instructions: new Map() }
+
+  const prereqIds = new Set(picked.map((n) => n.id))
+  const scNodesRel = (opts.scenario.units?.nodesDir ?? '').trim()
+  const scNodesAbs = scNodesRel !== '' ? resolveFrom(opts.scenario.dir, scNodesRel) : ''
+  const prereqNodesDir = scNodesAbs !== '' && existsSync(join(scNodesAbs, '_index.json'))
+    ? scNodesAbs
+    : (opts.fallbackNodesDir ?? '')
+  const prereqIdx = readLibIndex(prereqNodesDir)
+  const byTitle = prereqIdx != null ? buildLibTitleLookup(prereqIdx) : null
+  const instructions = new Map<string, string>()
+
+  const cloned: Unit[] = picked.map((orig) => {
+    const copy = JSON.parse(JSON.stringify(orig)) as Unit
+    copy.doc = false
+    if (copy.parent != null && !prereqIds.has(copy.parent)) {
+      copy.parent = null
+    }
+    if (Array.isArray(copy.deps)) {
+      copy.deps = copy.deps.filter((d) => prereqIds.has(d))
+    }
+    if (copy.type === 'task' && prereqIdx != null) {
+      const bindKey = prereqIdx.bindings[copy.id]
+      const titleHit = byTitle != null ? lookupLibByTitle(byTitle, copy.title) : undefined
+      const key = (typeof bindKey === 'string' && bindKey.trim() !== '' ? bindKey.trim() : '')
+        || (titleHit?.key ?? '')
+      if (key !== '') {
+        const bundle = readLibNodeBundle(prereqNodesDir, prereqIdx, key)
+        if (bundle != null) {
+          instructions.set(copy.id, bundle.text)
+          if ((copy.skills == null || copy.skills.length === 0) && bundle.skills.length > 0) {
+            copy.skills = [...bundle.skills]
+          }
+          if ((copy.acceptance == null || copy.acceptance.length === 0) && bundle.acceptance.length > 0) {
+            copy.acceptance = [...bundle.acceptance]
+          }
+          if (copy.role == null && bundle.role != null) copy.role = bundle.role
+          if (copy.action == null && bundle.action != null) copy.action = bundle.action
+          if ((copy.actionText == null || copy.actionText.trim() === '') && bundle.actionText != null) {
+            copy.actionText = bundle.actionText
+          }
+        }
+      }
+    }
+    return copy
+  })
+
+  return { nodes: cloned, instructions }
+}
+
 /**
  * 按用户确认后的目录树直接建板（不写 scenario / lock / preset），
- * 同时落盘有正文节的产物与 v1 版本、每个 task 的写作指令、以及可选的独立 Word 批注轮次。
+ * 同时落盘有正文节的产物与 v1 版本、每个 task 的写作指令、以及可选的独立 Word 批注轮次与场景前置环节。
  */
 export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedBoardResult {
   const { dir, name, parsed, items, nodesDir } = opts
@@ -210,15 +491,58 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
   const now = new Date().toISOString()
 
   const nodes: Unit[] = []
+  const usedIds = new Set<string>()
   let modSeq = 0
   let taskSeq = 0
+  let prereqModules = 0
+  let prereqTasks = 0
+  let prereqNodes = 0
   let doneTasks = 0
   let plannedTasks = 0
+  let libMatchedTasks = 0
   const commentEntries: Array<{ unitId: string; sectionTitle: string; comments: readonly ImportedComment[] }> = []
   const imageKeys = new Set<string>()
 
-  const nextModId = (): string => 'm' + String(++modSeq).padStart(2, '0')
-  const nextTaskId = (): string => 's' + String(++taskSeq).padStart(3, '0')
+  // 可选带入场景前置环节（doc === false && deliverable !== true），整体插入板子头部
+  if (opts.includePrereqs === true && opts.prereqScenario != null) {
+    const extracted = extractScenarioPrereqNodes({
+      dir,
+      name,
+      scenario: opts.prereqScenario,
+      fallbackNodesDir: nodesDir,
+    })
+    for (const pNode of extracted.nodes) {
+      nodes.push(pNode)
+      usedIds.add(pNode.id)
+      prereqNodes += 1
+      if (pNode.type === 'module') prereqModules += 1
+      else prereqTasks += 1
+    }
+    for (const [uid, text] of extracted.instructions.entries()) {
+      if (isSafeInstructionId(uid)) {
+        writeInstructionText(dir, uid, text)
+      }
+    }
+  }
+
+  const nextModId = (): string => {
+    let id = ''
+    do {
+      modSeq += 1
+      id = 'm' + String(modSeq).padStart(2, '0')
+    } while (usedIds.has(id))
+    usedIds.add(id)
+    return id
+  }
+  const nextTaskId = (): string => {
+    let id = ''
+    do {
+      taskSeq += 1
+      id = 's' + String(taskSeq).padStart(3, '0')
+    } while (usedIds.has(id))
+    usedIds.add(id)
+    return id
+  }
 
   const createTask = (params: {
     parent: string | null
@@ -226,6 +550,7 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
     section: ImportedSection
     useLibPrompt?: boolean
     libKey?: string
+    lead?: boolean
   }): Unit => {
     const id = nextTaskId()
     const title = params.title.trim().slice(0, 200) || '未命名节'
@@ -233,12 +558,13 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
     const bodyText = params.section.bodyMd.trim()
 
     let instructionText = defaultInstructionFor(title)
-    let skills: string[] = []
+    let bundle: LibNodeBundle | null = null
     if (params.useLibPrompt === true && typeof params.libKey === 'string' && params.libKey.trim() !== '') {
-      const hit = readLibPrompt(nodesDir, idx, params.libKey.trim())
+      const hit = readLibNodeBundle(nodesDir, idx, params.libKey.trim())
       if (hit != null) {
+        bundle = hit
         instructionText = hit.text
-        skills = hit.skills
+        libMatchedTasks += 1
       }
     }
     writeInstructionText(dir, id, instructionText)
@@ -251,12 +577,16 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
       status: bodyText !== '' ? 'done' : 'planned',
       confirmed: false,
       mode: 'generated',
-      card: title,
+      card: bundle?.card != null && bundle.card !== '' ? bundle.card : title,
       output,
       deps: [],
-      acceptance: [],
+      acceptance: bundle != null && bundle.acceptance.length > 0 ? [...bundle.acceptance] : [],
       scope: [],
-      ...(skills.length > 0 ? { skills } : {}),
+      ...(params.lead === true ? { lead: true } : {}),
+      ...(bundle != null && bundle.skills.length > 0 ? { skills: [...bundle.skills] } : {}),
+      ...(bundle?.role != null ? { role: bundle.role } : {}),
+      ...(bundle?.action != null ? { action: bundle.action } : {}),
+      ...(bundle?.actionText != null ? { actionText: bundle.actionText } : {}),
     }
 
     if (bodyText !== '') {
@@ -289,25 +619,38 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
     return unit
   }
 
+  // 按 maxTreeDepth（默认 4）无损折叠超深标题，并以原始 sec.i 建 Map 对齐 items，避免下标错位
+  const effectiveDepth = normalizeImportMaxTreeDepth(opts.maxTreeDepth ?? DEFAULT_IMPORT_MAX_TREE_DEPTH)
+  const folded = foldImportSections(parsed.sections, effectiveDepth)
+  const sectionByOrigIndex = new Map<number, ImportedSection>()
+  for (const s of folded.sections) sectionByOrigIndex.set(s.i, s)
+
   // 去重并按原文档顺序过滤已勾选节
   const seen = new Set<number>()
   const picked: ImportCreateItem[] = []
   for (const it of items) {
     if (!it.include) continue
-    if (!Number.isInteger(it.i) || it.i < 0 || it.i >= parsed.sections.length) continue
+    if (!Number.isInteger(it.i) || !sectionByOrigIndex.has(it.i)) continue
     if (seen.has(it.i)) continue
     seen.add(it.i)
     picked.push(it)
   }
   picked.sort((a, b) => a.i - b.i)
 
+  // 与 suggestImportTreeForSections 保持 100% 同源一致的默认角色映射
+  const defaultByOrigIndex = new Map<number, ImportTreeDefault>()
+  for (const def of suggestImportTreeForSections(folded.sections)) {
+    defaultByOrigIndex.set(def.i, def)
+  }
+  let createdBodyModules = 0
   const modStack: Array<{ level: number; id: string }> = []
   for (const it of picked) {
-    const sec = parsed.sections[it.i]
-    const title = (typeof it.title === 'string' && it.title.trim() !== '' ? it.title.trim() : sec.title).slice(0, 200)
+    const sec = sectionByOrigIndex.get(it.i)!
+    const title = ((typeof it.title === 'string' && it.title.trim() !== '' ? it.title.trim() : sec.title.trim()).slice(0, 200)) || '未命名节'
+    const defaultRole: 'module' | 'task' = defaultByOrigIndex.get(it.i)?.role ?? 'module'
     const role: 'module' | 'task' = it.role === 'module' || it.role === 'task'
       ? it.role
-      : (sec.children.length > 0 ? 'module' : 'task')
+      : defaultRole
 
     while (modStack.length > 0 && modStack[modStack.length - 1].level >= sec.level) {
       modStack.pop()
@@ -316,6 +659,7 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
 
     if (role === 'module') {
       const modId = nextModId()
+      createdBodyModules += 1
       nodes.push({
         id: modId,
         type: 'module',
@@ -327,14 +671,15 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
         scope: [],
       })
       modStack.push({ level: sec.level, id: modId })
-      // 有导语正文的父级模块：首位自动挂一个「概述」子 task 承载导语，保证一字不丢
+      // 标题下含正文时，在目录树首位自动创建 1 个同名正文节点（lead: true, status: 'done'）；无正文则仅保留纯目录树 module
       if (sec.bodyMd.trim() !== '') {
         createTask({
           parent: modId,
-          title: '概述',
+          title,
           section: sec,
           useLibPrompt: it.useLibPrompt,
           libKey: it.libKey,
+          lead: true,
         })
       }
       continue
@@ -344,6 +689,7 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
     let taskParent = parentId
     if (taskParent == null) {
       const wrapId = nextModId()
+      createdBodyModules += 1
       nodes.push({
         id: wrapId,
         type: 'module',
@@ -385,13 +731,170 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
   return {
     board,
     stats: {
-      modules: modSeq,
+      modules: createdBodyModules + prereqModules,
       doneTasks,
-      plannedTasks,
+      plannedTasks: plannedTasks + prereqTasks,
+      libMatchedTasks,
+      prereqNodes,
       images: imageKeys.size,
       notes: 0,
       commentsCount: commentRes?.count ?? 0,
       ...(commentRes != null ? { commentRoundId: commentRes.roundId } : {}),
     },
+  }
+}
+
+export interface MatchBoardUnitsToLibraryOpts {
+  dir: string
+  board: Board
+  nodesDir: string
+  dryRun?: boolean
+  overwriteCustom?: boolean
+}
+
+export interface BoardLibMatchItem {
+  unitId: string
+  title: string
+  libKey: string
+  libTitle: string
+  hasCustomInstruction: boolean
+  willApply: boolean
+  skillsCount: number
+  acceptanceCount: number
+}
+
+export interface MatchBoardUnitsToLibraryResult {
+  dryRun: boolean
+  nodesDir: string
+  scanned: number
+  matched: number
+  willApply: number
+  applied: number
+  skippedCustom: number
+  unmatched: number
+  items: BoardLibMatchItem[]
+}
+
+/**
+ * 存量项目一键按同名补匹配节点库（纯 TS，0 Token）：
+ *  - 仅扫描非取消、非表单、非图节点、非 `doc === false`/配套材料的正文 task（含 `lead: true`）；
+ *  - 默认保护已有手工定制指令的节点（`overwriteCustom !== true` 时记入 `skippedCustom` 跳过）；
+ *  - `dryRun === true` 绝不写盘、绝不改板；
+ *  - `dryRun !== true` 仅写 `_源/内容源/指令/<id>.md` 并补齐缺失的 `skills`/`acceptance`/`role`/`action`/`actionText`，
+ *    绝不改动节点 `status`、`confirmed`、`output`、`outputVersion` 或任何已生成正文。
+ */
+export function matchBoardUnitsToLibrary(opts: MatchBoardUnitsToLibraryOpts): MatchBoardUnitsToLibraryResult {
+  const dryRun = opts.dryRun === true
+  const overwriteCustom = opts.overwriteCustom === true
+  const eligible = opts.board.nodes.filter(
+    (n) => n.type === 'task'
+      && n.status !== 'canceled'
+      && n.form == null
+      && n.figure !== true
+      && !isNonDocOrDeliverableNode(opts.board.nodes, n),
+  )
+
+  const idx = readLibIndex(opts.nodesDir)
+  if (idx == null) {
+    return {
+      dryRun,
+      nodesDir: opts.nodesDir,
+      scanned: eligible.length,
+      matched: 0,
+      willApply: 0,
+      applied: 0,
+      skippedCustom: 0,
+      unmatched: eligible.length,
+      items: [],
+    }
+  }
+
+  const byNorm = buildLibTitleLookup(idx)
+  const bundleCache = new Map<string, LibNodeBundle | null>()
+  const items: BoardLibMatchItem[] = []
+  let matched = 0
+  let willApplyCount = 0
+  let applied = 0
+  let skippedCustom = 0
+  let unmatched = 0
+
+  for (const unit of eligible) {
+    const hit = lookupLibByTitle(byNorm, unit.title)
+    if (hit == null) {
+      unmatched += 1
+      continue
+    }
+    let bundle = bundleCache.get(hit.key)
+    if (bundle === undefined) {
+      bundle = readLibNodeBundle(opts.nodesDir, idx, hit.key)
+      bundleCache.set(hit.key, bundle)
+    }
+    if (bundle == null) {
+      unmatched += 1
+      continue
+    }
+
+    matched += 1
+    let existingInstr: string | null = null
+    if (isSafeInstructionId(unit.id)) {
+      try {
+        existingInstr = readInstructionText(opts.dir, unit.id)
+      } catch {
+        existingInstr = null
+      }
+    }
+    const hasCustomInstruction = !isDefaultImportedInstruction(existingInstr)
+    const willApply = overwriteCustom || !hasCustomInstruction
+
+    items.push({
+      unitId: unit.id,
+      title: unit.title,
+      libKey: hit.key,
+      libTitle: hit.title,
+      hasCustomInstruction,
+      willApply,
+      skillsCount: bundle.skills.length,
+      acceptanceCount: bundle.acceptance.length,
+    })
+
+    if (!willApply) {
+      skippedCustom += 1
+      continue
+    }
+
+    willApplyCount += 1
+    if (!dryRun) {
+      if (isSafeInstructionId(unit.id)) {
+        writeInstructionText(opts.dir, unit.id, bundle.text)
+      }
+      if ((unit.skills == null || unit.skills.length === 0) && bundle.skills.length > 0) {
+        unit.skills = [...bundle.skills]
+      }
+      if ((unit.acceptance == null || unit.acceptance.length === 0) && bundle.acceptance.length > 0) {
+        unit.acceptance = [...bundle.acceptance]
+      }
+      if (unit.role == null && bundle.role != null) {
+        unit.role = bundle.role
+      }
+      if (unit.action == null && bundle.action != null) {
+        unit.action = bundle.action
+      }
+      if ((unit.actionText == null || unit.actionText.trim() === '') && bundle.actionText != null) {
+        unit.actionText = bundle.actionText
+      }
+      applied += 1
+    }
+  }
+
+  return {
+    dryRun,
+    nodesDir: opts.nodesDir,
+    scanned: eligible.length,
+    matched,
+    willApply: willApplyCount,
+    applied,
+    skippedCustom,
+    unmatched,
+    items,
   }
 }

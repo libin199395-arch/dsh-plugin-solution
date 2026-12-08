@@ -34,6 +34,7 @@ const WORD_SIZES: Array<{ label: string; pt: number }> = [
   { label: '一号 (26pt)', pt: 26 },
   { label: '小一 (24pt)', pt: 24 },
   { label: '二号 (22pt)', pt: 22 },
+  { label: '20pt', pt: 20 },
   { label: '小二 (18pt)', pt: 18 },
   { label: '三号 (16pt)', pt: 16 },
   { label: '小三 (15pt)', pt: 15 },
@@ -568,9 +569,10 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     }
   }
 
-  const inputStyle = { width: '100%', height: '30px', boxSizing: 'border-box' as const, padding: '4px 6px', border: '1px solid #d1d5db', borderRadius: '5px', fontSize: '12px', background: '#fff', color: '#0f172a' }
-  const labelStyle = { display: 'flex', flexDirection: 'column' as const, gap: '3px', minWidth: 0, fontSize: '12px', color: '#334155' }
-  const btnStyle = { padding: '4px 8px', border: '1px solid #d1d5db', borderRadius: '5px', background: '#fff', cursor: 'pointer', fontSize: '12px', whiteSpace: 'nowrap' as const }
+  const inputStyle = { width: '100%', height: '30px', boxSizing: 'border-box' as const, padding: '4px 6px', border: '1px solid var(--sw-line, #d1d5db)', borderRadius: '5px', fontSize: '12px', background: 'var(--sw-card, #fff)', color: 'var(--sw-ink, #0f172a)' }
+  const { width: _omitRuleCtrlW, ...ruleCtrlStyle } = inputStyle
+  const labelStyle = { display: 'flex', flexDirection: 'column' as const, gap: '3px', minWidth: 0, fontSize: '12px', color: 'var(--sw-mut, #334155)' }
+  const btnStyle = { padding: '4px 8px', border: '1px solid var(--sw-btn-bd, #d1d5db)', borderRadius: '5px', background: 'var(--sw-btn-bg, #fff)', color: 'var(--sw-btn-fg, #334155)', cursor: 'pointer', fontSize: '12px', whiteSpace: 'nowrap' as const }
 
   const previewFormat = effectiveDraft ?? draft
   const pageWcm = previewFormat == null
@@ -933,7 +935,7 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
           { label: '格式数量', value: '共 ' + String(items.length) + ' 套格式' },
           '全局格式作用于正文、各级标题、目录、页眉页脚与正文表格；封面与扉页采用独立排版（在「封面管理」维护），默认不继承正文首行缩进。',
           '自定义格式默认实时继承「默认样式」，仅需按模块开启需要覆写的项。',
-          '独立大图分页规则：按图注或文件名关键词自动拆出独立 A3/A4 纸页（多关键词可用逗号或 | 分隔，首条命中生效）。',
+          '独立分页规则：按图注/图片文件名或表注为大图或宽表拆出独立 A3/A4 纸页（逗号、竖线或分号分隔，首条命中生效）。支持 * / XXX / ? 占位符做前缀、后缀或中间精准匹配（如 XXX系统功能架构图 或 *系统功能架构图 匹配所有以「系统功能架构图」结尾的题注）；不带占位符则按包含匹配。',
         ],
       }),
     ),
@@ -1377,16 +1379,16 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
               renderCaptionEditor('图注', d.figureCaption, false, (patch) => patchDraft((p) => ({ ...p, figureCaption: { ...p.figureCaption, ...patch } }))),
               renderCaptionEditor('表注', d.tableCaption, true, (patch) => patchDraft((p) => ({ ...p, tableCaption: { ...p.tableCaption, ...patch } }))),
               h('div', { style: { marginTop: '4px', paddingTop: '8px', borderTop: '1px dashed #e2e8f0', display: 'flex', flexDirection: 'column', gap: '6px' } },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } },
-                  h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '独立大图分页规则（按图名识别）'),
+                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+                  h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '独立分页规则（按图名 / 表名识别）'),
                   h('button', {
                     type: 'button',
-                    style: { ...btnStyle, padding: '2px 8px', fontSize: '11.5px' },
+                    style: { ...btnStyle, padding: '2px 8px', fontSize: '11.5px', flex: 'none' },
                     onClick: () => patchDraft((p) => ({
                       ...p,
                       image: {
                         ...p.image,
-                        pageRules: [...(p.image.pageRules ?? []), { pattern: '', size: 'A3', orientation: 'landscape', ownPage: true }],
+                        pageRules: [...(p.image.pageRules ?? []), { pattern: '', target: 'both', size: 'A3', orientation: 'landscape', ownPage: true }],
                       },
                     })),
                   }, '+ 添加规则'),
@@ -1418,45 +1420,61 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
                   const rulesLen = (d.image.pageRules ?? []).length
                   return h('div', {
                     key: 'img-rule-' + String(ri),
-                    style: { display: 'grid', gridTemplateColumns: 'minmax(0,1.5fr) 64px 68px auto auto', gap: '4px', alignItems: 'center', padding: '5px 6px', borderRadius: '6px', background: '#f8fafc', border: '1px solid #e2e8f0' },
+                    className: 'sw-fmt-rulerow',
                   },
                     h('input', {
                       type: 'text',
-                      style: inputStyle,
-                      placeholder: '图名关键词（如 总体架构|拓扑）',
+                      className: 'sw-fmt-rule-pat',
+                      style: ruleCtrlStyle,
+                      placeholder: '关键词或占位符（如 XXX系统功能架构图|*部署图|概算表）',
                       value: rule.pattern,
                       onChange: (e: Event) => updateRule({ pattern: (e.target as HTMLInputElement).value }),
                     }),
-                    h('select', {
-                      style: inputStyle,
-                      'aria-label': '纸张大小',
-                      value: rule.size,
-                      onChange: (e: Event) => updateRule({ size: (e.target as HTMLSelectElement).value as 'A3' | 'A4' }),
-                    },
-                      h('option', { value: 'A3' }, 'A3'),
-                      h('option', { value: 'A4' }, 'A4'),
-                    ),
-                    h('select', {
-                      style: inputStyle,
-                      'aria-label': '页面方向',
-                      value: rule.orientation,
-                      onChange: (e: Event) => updateRule({ orientation: (e.target as HTMLSelectElement).value as 'landscape' | 'portrait' }),
-                    },
-                      h('option', { value: 'landscape' }, '横向'),
-                      h('option', { value: 'portrait' }, '纵向'),
-                    ),
-                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '3px', fontSize: '11px', whiteSpace: 'nowrap', color: '#334155' } },
-                      h('input', {
-                        type: 'checkbox',
-                        checked: rule.ownPage !== false,
-                        onChange: (e: Event) => updateRule({ ownPage: (e.target as HTMLInputElement).checked }),
-                      }),
-                      '独占页',
-                    ),
-                    h('div', { style: { display: 'inline-flex', gap: '2px' } },
-                      h('button', { type: 'button', title: '上移', disabled: ri === 0, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(-1) }, '↑'),
-                      h('button', { type: 'button', title: '下移', disabled: ri === rulesLen - 1, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(1) }, '↓'),
-                      h('button', { type: 'button', title: '删除', style: { ...btnStyle, padding: '1px 5px', fontSize: '11px', color: '#dc2626' }, onClick: removeRule }, '×'),
+                    h('div', { className: 'sw-fmt-rule-opts' },
+                      h('select', {
+                        className: 'sw-fmt-rule-target',
+                        style: ruleCtrlStyle,
+                        'aria-label': '匹配对象',
+                        value: rule.target ?? 'image',
+                        onChange: (e: Event) => updateRule({ target: (e.target as HTMLSelectElement).value as 'image' | 'table' | 'both' }),
+                      },
+                        h('option', { value: 'both' }, '图与表'),
+                        h('option', { value: 'image' }, '仅图片'),
+                        h('option', { value: 'table' }, '仅表格'),
+                      ),
+                      h('select', {
+                        className: 'sw-fmt-rule-size',
+                        style: ruleCtrlStyle,
+                        'aria-label': '纸张大小',
+                        value: rule.size,
+                        onChange: (e: Event) => updateRule({ size: (e.target as HTMLSelectElement).value as 'A3' | 'A4' }),
+                      },
+                        h('option', { value: 'A3' }, 'A3'),
+                        h('option', { value: 'A4' }, 'A4'),
+                      ),
+                      h('select', {
+                        className: 'sw-fmt-rule-ori',
+                        style: ruleCtrlStyle,
+                        'aria-label': '页面方向',
+                        value: rule.orientation,
+                        onChange: (e: Event) => updateRule({ orientation: (e.target as HTMLSelectElement).value as 'landscape' | 'portrait' }),
+                      },
+                        h('option', { value: 'landscape' }, '横向'),
+                        h('option', { value: 'portrait' }, '纵向'),
+                      ),
+                      h('label', { className: 'sw-fmt-rule-own' },
+                        h('input', {
+                          type: 'checkbox',
+                          checked: rule.ownPage !== false,
+                          onChange: (e: Event) => updateRule({ ownPage: (e.target as HTMLInputElement).checked }),
+                        }),
+                        '独占页',
+                      ),
+                      h('div', { className: 'sw-fmt-rule-acts' },
+                        h('button', { type: 'button', title: '上移', disabled: ri === 0, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(-1) }, '↑'),
+                        h('button', { type: 'button', title: '下移', disabled: ri === rulesLen - 1, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(1) }, '↓'),
+                        h('button', { type: 'button', title: '删除', style: { ...btnStyle, padding: '1px 5px', fontSize: '11px', color: '#dc2626' }, onClick: removeRule }, '×'),
+                      ),
                     ),
                   )
                 }),
@@ -2128,29 +2146,12 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
                     type: 'button',
                     className: zoom === opt.value ? 'on' : undefined,
                     title: opt.value === 'auto'
-                      ? `自适应宽度（当前约 ${Math.round(effectiveZoom * 100)}%）`
+                      ? `自适应宽度（当前约 ${Math.round(effectiveZoom * 100)}%，支持 Ctrl+滚轮自由缩放）`
                       : `固定缩放 ${opt.label}`,
                     onClick: () => setZoom(opt.value),
                   }, opt.label),
                 ),
               ),
-              h('button', {
-                type: 'button',
-                className: 'sw-fmt-zstep',
-                'aria-label': '缩小 10%',
-                title: '缩小 10%（也可在预览区按 Ctrl+滚轮 缩放）',
-                disabled: effectiveZoom <= FMT_ZOOM_MIN + 0.001,
-                onClick: () => stepZoom(-FMT_ZOOM_STEP),
-              }, '−'),
-              h('span', { className: 'sw-fmt-zpct', title: '当前缩放比例' }, String(Math.round(effectiveZoom * 100)) + '%'),
-              h('button', {
-                type: 'button',
-                className: 'sw-fmt-zstep',
-                'aria-label': '放大 10%',
-                title: '放大 10%（也可在预览区按 Ctrl+滚轮 缩放）',
-                disabled: effectiveZoom >= FMT_ZOOM_MAX - 0.001,
-                onClick: () => stepZoom(FMT_ZOOM_STEP),
-              }, '+'),
             ),
           ),
           h('div', { ref: prevWrapRef, style: { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } },

@@ -23,8 +23,16 @@ import type { UnitBriefView } from './api.js'
 import { notesSection, type RenderNote } from './render.js'
 import { clearAbort, clearDialog, clearPause, clearUnitAbort, inflight, isAbortRequested, isPauseRequested, isUnitAbortRequested, requestAbort, requestUnitAbort, trackUnit, untrackUnit } from './control.js'
 import { buildReadScope, clearReadScope, setReadScope } from './readscope.js'
+import {
+  buildSharedPrefixForProject,
+  clearSharedPrefixForChild,
+  isSharedPrefixHookActive,
+  setSharedPrefixForChild,
+  unitUsesSharedPrefix,
+} from './shared-prefix.js'
 import { outputInsideProject, upstreamPathsOf } from './scope.js'
 import { ensureXlsxSidecar, isParseableXlsxPath, XLSX_CACHE_DIR_REL } from './xlsxparse.js'
+import { recalculateMarkdownTables } from './formula.js'
 import { AUDIT_VERDICT_SCHEMA, buildAuditPrompt, parseAuditVerdict, type AuditCheck, type AuditVerdict } from './aicheck.js'
 import { findForeignRefs, type CrossRefReport } from './crossref.js'
 import { hostFree, hostLimitOf, reviewCapacity, waveCapacity, type PoolSlots } from './slots.js'
@@ -38,10 +46,31 @@ import { blocksDownstream, fromUnit, toBoardPatch } from './statemachine.js'
 import { acquireLease, reclaimIfExpired } from './lease.js'
 import type { SpawnFn } from './spawn.js'
 import { appendEvent, appendSession, load, readAllEvents, save, withLock, writeRun } from './store.js'
-import { existingMaterials, finalMaterialsOf, resolveMaterials } from './materials.js'
+import { existingMaterials, finalMaterialsOf, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from './materials.js'
 import { attachMaterials, type AttachOutcome } from './attach.js'
 import { currentBaselineRef } from './manifest.js'
 import { archiveVersion } from './versions.js'
+import {
+  attachmentBaseName, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly,
+  isReadscopeDenialText, isSameChatMessage, safeRelativeAttachRef, toolPhaseLabel,
+  type ChatMessageItem, type DiagAlert, type DiagCategory,
+} from './session-diag.js'
+import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
+import {
+  HOME_ASSISTANT_THREAD_ID,
+  HOME_ASSISTANT_THREAD_TITLE,
+  HOME_IM_SCOPE,
+  isGlobalImThreadId,
+  isIdeaTitleAutoCandidate,
+  readIdeaThreads,
+  updateIdeaThread,
+} from './imstore.js'
+import {
+  HOME_BILLING_PROJECT,
+  HOME_BILLING_PROJECT_NAME,
+  appendBillingRecord,
+  normalizeTokenUsage,
+} from './billing.js'
 
 export interface DriverDeps {
   /** 从宿主 ctx 取名服务（agents / subagents） */
@@ -56,6 +85,8 @@ export interface DriverDeps {
   cardDir: string
   /** 私有数据根（优先查找 `<dataRoot>/skills/<name>/...` 及兜底 `<dataRoot>/library/nodes`） */
   dataRoot?: string
+  /** 插件状态目录（用于轻量直连账单 `ai-billing.jsonl` 落盘，缺省不落盘） */
+  stateDir?: string
   /** 场景根目录列表（用于场景缺失时推导全局节点库 `<root>/../library/nodes` 兜底） */
   scenarioRoots?: string[]
   /** 数据根下的 shared/（派工外壳、doc、样式母版）；空 = 退回插件自带 shared/ */
@@ -78,6 +109,8 @@ export interface DriverDeps {
   reviewerPreset?: string
   /** F-04：是否允许脚本段执行非 snippet: 的任意 shell 命令；默认 false（仅受控测试可开） */
   allowScriptedShell?: boolean
+  /** Prompt 190：显式覆写是否启用公共底座前置注入（缺省自动探测宿主 systemPrompt 与钩子状态） */
+  sharedPrefixEnabled?: boolean
 }
 
 export interface UnitResult {
@@ -209,8 +242,12 @@ const activeWaves = new Map<string, number>()
 const reserving = new Map<string, Set<string>>()
 /** 满槽待派队列：当前写池/宿主满载时暂存指定单元 id，槽位释放后自动续跑 */
 const pendingUnitQueue = new Map<string, { ids: Set<string>; deps: DriverDeps }>()
-/** 常驻锚点：子代理会话只在父会话在线时可写，所以跑完不能销毁父（键统一走 projectKey） */
-const anchors = new Map<string, { agent: unknown; dispose(): Promise<void> }>()
+/** 常驻锚点：子代理会话只在父会话在线时可写，所以跑完不能销毁父（键统一走 projectKey，同时记录建锚点时的 cwd 供复用校验） */
+interface CachedAnchor {
+  handle: { agent: unknown; dispose(): Promise<void> }
+  cwd: string
+}
+const anchors = new Map<string, CachedAnchor>()
 /** `ensureAnchor` 并发单飞（single-flight），避免并发波次同时 `agents.create` 创建重复锚点 */
 const anchorPending = new Map<string, Promise<{ ok: true; anchorAgent: unknown } | { ok: false; error: string }>>()
 /** F-13：在飞写手的 AbortController（键统一走 projectKey → unitId），中止/超时立即触发 ac.abort() */
@@ -250,8 +287,14 @@ function abortControllers(project: string, unitId?: string): void {
 export async function disposeAnchors(): Promise<void> {
   pendingUnitQueue.clear()
   anchorPending.clear()
+  for (const [k, h] of imAgentHandles) {
+    try { await h.dispose?.() } catch { /* 忽略 */ }
+    imAgentHandles.delete(k)
+  }
+  imActiveSessions.clear()
+  imAbortedSessions.clear()
   for (const [k, h] of anchors) {
-    try { await h.dispose() } catch { /* 忽略 */ }
+    try { await h.handle.dispose() } catch { /* 忽略 */ }
     clearDialog(k)
     anchors.delete(k)
   }
@@ -410,7 +453,7 @@ export async function abortWave(project: string, deps: DriverDeps): Promise<Abor
   requestAbort(project)
   abortControllers(project)
   const sub = deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
-  const anchor = anchors.get(pk) ?? null
+  const anchor = anchors.get(pk)?.handle ?? null
   // 中断要带"祖代 agent"；句柄里取不到 agent 时只停派新单元（别把 undefined 传给宿主）
   const anchorAgent = agentOfHandle(anchor)
   let n = 0
@@ -442,7 +485,7 @@ export async function abortUnit(project: string, id: string, deps: DriverDeps): 
   requestUnitAbort(project, id)
   abortControllers(project, id)
   const sub = deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
-  const anchorAgent = agentOfHandle(anchors.get(projectKey(project)) ?? null)
+  const anchorAgent = agentOfHandle(anchors.get(projectKey(project))?.handle ?? null)
   if (sub?.interrupt == null || anchorAgent == null) {
     deps.log('abort unit: 缺少 interrupt 能力，只置标记', { id })
     return { ok: true, aborted: false, error: '缺少 interrupt 能力，已标记中止' }
@@ -647,6 +690,20 @@ function isValidExistingDir(p: string): boolean {
   }
 }
 
+/**
+ * 判断 `parentDir` 是否与 `childDir` 为同一目录，或为其合法祖先目录。
+ * 基于 `resolve` + `projectKey` 规范化比较（Windows 下盘符/路径大小写不敏感），
+ * 防止如 `C:\foo` 被前缀误判为 `C:\foobar` 的祖先。
+ */
+export function isSameOrAncestorDir(parentDir: string, childDir: string): boolean {
+  const parent = projectKey(parentDir).replace(/\\/g, '/')
+  const child = projectKey(childDir).replace(/\\/g, '/')
+  if (parent === '' || child === '') return false
+  if (parent === child) return true
+  if (parent === '/') return child.startsWith('/')
+  return child.startsWith(parent + '/')
+}
+
 async function ensureAnchorInner(
   project: string,
   board: Board,
@@ -661,15 +718,24 @@ async function ensureAnchorInner(
   } | undefined
   if (agents == null) return { ok: false, error: '缺少锚点或子代理服务' }
 
-  let anchor: { agent: unknown; dispose(): Promise<void> } | null = anchors.get(pk) ?? null
+  const cached = anchors.get(pk) ?? null
+  let anchor: { agent: unknown; dispose(): Promise<void> } | null = cached?.handle ?? null
+  let forceProjectCwd = false
   try {
-    if (anchor != null && agentOfHandle(anchor) != null) {
-      deps.log('anchor reused', { sessionId: String((agentOfHandle(anchor) as { id?: unknown })?.id ?? '') })
+    if (cached != null && agentOfHandle(cached.handle) != null && isSameOrAncestorDir(cached.cwd, project)) {
+      deps.log('anchor reused', { sessionId: String((agentOfHandle(cached.handle) as { id?: unknown })?.id ?? ''), cwd: cached.cwd })
     } else {
-      if (anchor != null) {
-        try { await anchor.dispose() } catch { /* 忽略 */ }
+      if (cached != null) {
+        const cwdOutside = agentOfHandle(cached.handle) != null && !isSameOrAncestorDir(cached.cwd, project)
+        try { await cached.handle.dispose() } catch { /* 忽略 */ }
         anchors.delete(pk)
-        appendEvent(project, { kind: 'anchor_unusable', note: '内存里的锚点句柄没有 agent，重建', runId })
+        if (cwdOutside) {
+          forceProjectCwd = true
+          deps.log('stale cached anchor cwd disposed', { cwd: cached.cwd, project })
+          appendEvent(project, { kind: 'anchor_cwd_mismatch', cwd: cached.cwd, project, note: '缓存锚点 cwd 不覆盖当前项目，重建', runId })
+        } else {
+          appendEvent(project, { kind: 'anchor_unusable', note: '内存里的锚点句柄没有 agent，重建', runId })
+        }
         anchor = null
       }
       const anchorStateFile = join(project, '.plan-board', 'workbench.json')
@@ -678,31 +744,46 @@ async function ensureAnchorInner(
         const st = JSON.parse(readFileSync(anchorStateFile, 'utf8')) as { anchorSessionId?: string }
         if (typeof st.anchorSessionId === 'string') anchorSessionId = st.anchorSessionId
       } catch { /* 首次运行没有这个文件 */ }
-      let boundCwd = ''
-      try {
-        const link = JSON.parse(readFileSync(join(project, '.plan-board', 'workspace.json'), 'utf8')) as { path?: unknown }
-        if (typeof link.path === 'string' && link.path !== '') {
-          if (isValidExistingDir(link.path)) {
-            boundCwd = link.path
-          } else {
-            deps.log('stale workspace.json path ignored', { path: link.path, project })
-          }
-        }
-      } catch { /* 老项目没有绑定文件 */ }
 
       let anchorCwd = ''
-      if (boundCwd !== '') {
-        anchorCwd = boundCwd
-      } else if (deps.anchorCwd !== '' && isAbsolute(deps.anchorCwd)) {
-        if (!existsSync(deps.anchorCwd)) {
-          try { mkdirSync(deps.anchorCwd, { recursive: true }) } catch { /* 忽略 */ }
-        }
-        if (isValidExistingDir(deps.anchorCwd)) {
-          anchorCwd = deps.anchorCwd
-        }
-      }
-      if (anchorCwd === '') {
+      let validDefaultAnchor = ''
+      if (forceProjectCwd) {
         anchorCwd = resolve(project)
+      } else {
+        // Prompt 186：项目位于 deps.anchorCwd（默认 projectRoot）之内时，优先收拢到统一工作区目录
+        // （即便老项目残留了指向自身子目录的旧 workspace.json，也不再散落进 DSH 左侧「未分组」）。
+        if (deps.anchorCwd !== '' && isAbsolute(deps.anchorCwd) && isSameOrAncestorDir(deps.anchorCwd, project)) {
+          if (!existsSync(deps.anchorCwd)) {
+            try { mkdirSync(deps.anchorCwd, { recursive: true }) } catch { /* 忽略 */ }
+          }
+          if (isValidExistingDir(deps.anchorCwd)) {
+            validDefaultAnchor = resolve(deps.anchorCwd)
+          }
+        }
+
+        let boundCwd = ''
+        if (validDefaultAnchor === '') {
+          try {
+            const link = JSON.parse(readFileSync(join(project, '.plan-board', 'workspace.json'), 'utf8')) as { path?: unknown }
+            if (typeof link.path === 'string' && link.path !== '') {
+              if (!isValidExistingDir(link.path)) {
+                deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'invalid-or-missing' })
+              } else if (!isSameOrAncestorDir(link.path, project)) {
+                deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'outside-project' })
+              } else {
+                boundCwd = resolve(link.path)
+              }
+            }
+          } catch { /* 老项目没有绑定文件 */ }
+        }
+
+        if (validDefaultAnchor !== '') {
+          anchorCwd = validDefaultAnchor
+        } else if (boundCwd !== '') {
+          anchorCwd = boundCwd
+        } else {
+          anchorCwd = resolve(project)
+        }
       }
       const ANCHOR_RESUME_ENABLED = false
       if (ANCHOR_RESUME_ENABLED && anchorSessionId !== '' && typeof agents.resume === 'function') {
@@ -722,6 +803,9 @@ async function ensureAnchorInner(
         }
       }
       if (anchor == null) {
+        if (validDefaultAnchor !== '' && anchorCwd === validDefaultAnchor) {
+          await ensureUnifiedWorkspace(workspaceBridge(deps.resolve), anchorCwd, UNIFIED_WORKSPACE_TITLE)
+        }
         anchorSessionId = 'wb-' + runId
         anchor = await agents.create({
           sessionId: anchorSessionId,
@@ -749,7 +833,7 @@ async function ensureAnchorInner(
         } catch { /* 忽略 */ }
         deps.log('anchor created', { sessionId: anchorSessionId, cwd: anchorCwd })
       }
-      if (anchor != null) anchors.set(pk, anchor)
+      if (anchor != null) anchors.set(pk, { handle: anchor, cwd: anchorCwd })
     }
   } catch (e) {
     return { ok: false, error: '建锚点失败：' + (e instanceof Error ? e.message : String(e)) }
@@ -907,6 +991,16 @@ async function startReview(
       if (rcid !== '') {
         setReadScope(rcid, reviewScope)
         addReviewSession(project, rcid)
+        registerLiveChild(rcid, {
+          project,
+          unitId: u.id,
+          threadId: 'unit:' + u.id,
+          role: 'review',
+          expectedModel: auditFields.agentOptions.model,
+          expectedReasoningEffort: auditFields.agentOptions.reasoningEffort,
+          deps,
+          ac,
+        })
         // 2026-11-24：审稿也是子代理会话，同样记进台账 —— 否则审稿的 token 一分都不计
         appendSession(project, u.id, rcid, 'review')
         // 审核进行中即落盘 childId，面板可实时点开查看审稿会话
@@ -1001,6 +1095,7 @@ async function startReview(
       if (rcid !== '') {
         clearReadScope(rcid)
         removeReviewSession(project, rcid)
+        unregisterLiveChild(rcid)
       }
     }
   })()
@@ -1394,6 +1489,35 @@ export function copyBaseline(project: string, node: Unit): void {
  *
  * 导出给测试：`test/freeze.mjs` 用它验"结算成功要抄基线指纹"（不起子代理也能测这一段）。
  */
+/** 结算归档前对含公式注释的 Markdown 产物自动执行全表公式重算，根治 AI 算术误差 */
+function recalcArtifactFormulasIfNeeded(
+  project: string,
+  outputRel: string | undefined,
+  deps: DriverDeps,
+  unitId: string,
+): number | null {
+  if (outputRel == null || !outputRel.toLowerCase().endsWith('.md')) return null
+  const abs = outputAbs(project, outputRel)
+  if (abs === '' || !existsSync(abs)) return null
+  try {
+    const raw = readFileSync(abs, 'utf8')
+    if (!raw.includes('公式=') && !/formulas?\s*[=:]/i.test(raw)) return null
+    const recalc = recalculateMarkdownTables(raw)
+    if (recalc.cellsFixed > 0) {
+      writeFileSyncRetry(abs, recalc.text, 'utf8')
+      deps.log('formula recalc applied', {
+        id: unitId,
+        output: outputRel,
+        tablesUpdated: recalc.tablesUpdated,
+        cellsFixed: recalc.cellsFixed,
+        errors: recalc.errors.length,
+      })
+      return Buffer.byteLength(recalc.text, 'utf8')
+    }
+  } catch { /* 容错：重算异常不阻断结算 */ }
+  return null
+}
+
 export async function settleScripted(
   project: string,
   u: Unit,
@@ -1402,6 +1526,7 @@ export async function settleScripted(
   outcome: ScriptedOutcome,
   elapsedMs: number,
 ): Promise<UnitResult> {
+  if (outcome.ok) recalcArtifactFormulasIfNeeded(project, u.output, deps, u.id)
   const judged = outcome.ok
     ? judge(project, u)
     : { ok: false, reasons: outcome.reasons, bytes: outcome.bytes }
@@ -1475,6 +1600,12 @@ export async function settleScripted(
  */
 type PacketOutcome = { ok: true; text: string } | { ok: false; reason: string }
 
+function supportsSharedPrefix(deps: DriverDeps): boolean {
+  if (deps.sharedPrefixEnabled === false) return false
+  if (deps.sharedPrefixEnabled === true) return true
+  return isSharedPrefixHookActive() && deps.resolve('systemPrompt') != null
+}
+
 function packetText(
   project: string,
   board: Board,
@@ -1484,6 +1615,7 @@ function packetText(
   notes: readonly RenderNote[],
   lib: LibraryView | null,
   dataRoot?: string,
+  sharedPrefixNodeIds?: ReadonlySet<string>,
 ): PacketOutcome {
   // 2026-11-26：停用派工包自动追加「## 对话背景」（避免把无关的 DSH 主聊天记录串台塞进写手提示词）
   if (promptTemplate === '') {
@@ -1493,14 +1625,14 @@ function packetText(
   if (scenario == null) {
     // 无场景项目：有自定义指令时走内置 shared/prompt.md 渲染；否则（历史无场景板）退回内置文案
     if (promptMissingReason(b, lib) === '') {
-      return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario: null, promptTemplate, notes, instruction: '', brief: b, dataRoot }) }
+      return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario: null, promptTemplate, notes, instruction: '', brief: b, dataRoot, sharedPrefixNodeIds }) }
     }
     return { ok: true, text: packet(project, board, u, notes) }
   }
   const reason = promptMissingReason(b, lib)
   if (reason !== '') return { ok: false, reason }
   // instruction 传空串：项目覆盖已经并进总 MD 的「二、提示词」，单独追加会重复一遍
-  return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario, promptTemplate, notes, instruction: '', brief: b, dataRoot }) }
+  return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario, promptTemplate, notes, instruction: '', brief: b, dataRoot, sharedPrefixNodeIds }) }
 }
 
 /**
@@ -2158,6 +2290,18 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
 
   // T-25：整波共用一份事件快照（派工包里的"节点交代"从这里取，不再每节全量读盘）
   const notesOf = notesCacheOf(project)
+  // Prompt 190：宿主支持 system-prompt/assemble 前置注入时，全自动识别被 >=3 个活跃任务节点共同依赖的公共底座
+  const sharedPrefixBundle = supportsSharedPrefix(deps)
+    ? buildSharedPrefixForProject(project, board)
+    : null
+  if (sharedPrefixBundle != null) {
+    deps.log('shared prefix ready', {
+      runId,
+      prefixHash: sharedPrefixBundle.prefixHash,
+      files: sharedPrefixBundle.items.length,
+      totalChars: sharedPrefixBundle.totalChars,
+    })
+  }
 
   try {
     for (const u of picked) {
@@ -2206,8 +2350,10 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       let stage = 'packet'
       let text = ''
       let att: Awaited<ReturnType<typeof attachFor>>
+      const useSharedPrefix = sharedPrefixBundle != null && unitUsesSharedPrefix(u, sharedPrefixBundle)
+      const sharedPrefixNodeIds = useSharedPrefix ? sharedPrefixBundle.includedNodeIds : undefined
       try {
-        const out = packetText(project, board, u, scenario, promptTemplate, notesOf(u.id), lib, deps.dataRoot)
+        const out = packetText(project, board, u, scenario, promptTemplate, notesOf(u.id), lib, deps.dataRoot, sharedPrefixNodeIds)
         if (!out.ok) {
           unreserveOne(u.id)
           // 2026-11-23（老板：不要再兜底）：缺提示词就不派，标阻塞把原因写清楚；
@@ -2252,7 +2398,17 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       const mats = existingMaterials(resolveMaterials(project, u)).map((m) => m.abs)
       const redo = humanReject
       const writeScope = buildReadScope({ project, unit: u, nodes: board.nodes, materials: mats, redo })
-      if (resumeChildId !== '') setReadScope(resumeChildId, writeScope)
+      const sharedBinding = useSharedPrefix && sharedPrefixBundle != null
+        ? {
+            prefixHash: sharedPrefixBundle.prefixHash,
+            text: sharedPrefixBundle.text,
+            includedNodeIds: sharedPrefixBundle.includedNodeIds,
+          }
+        : null
+      if (resumeChildId !== '') {
+        setReadScope(resumeChildId, writeScope)
+        if (sharedBinding != null) setSharedPrefixForChild(resumeChildId, sharedBinding)
+      }
       const activate = async (childId: string): Promise<Activation> => sub.startActivation({
         provider: 'spawn',
         label: 'wb-' + u.id,
@@ -2273,12 +2429,16 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
           lastErr = e
           if (cid !== '') {
             clearReadScope(cid)
+            clearSharedPrefixForChild(cid)
             deps.log('child resume failed, spawning new', { id: u.id, childId: cid, error: e instanceof Error ? e.message : String(e) })
           }
         }
       }
       if (act == null) {
-        if (resumeChildId !== '') clearReadScope(resumeChildId)
+        if (resumeChildId !== '') {
+          clearReadScope(resumeChildId)
+          clearSharedPrefixForChild(resumeChildId)
+        }
         const msg = lastErr instanceof Error ? lastErr.message : String(lastErr)
         // F-16：宿主名额满 ≠ 派工中断、更 ≠ 这节失败：
         // 只释放当前单元（回退 attempts、不写 lastReject）并 break，已派出的健康任务照常跑完结算。
@@ -2315,8 +2475,24 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       }
       // F-13：紧接 startActivation 立刻登记范围（同步，无 await 间隙），再落盘 childId
       const cid = String((act as unknown as { childId?: unknown }).childId ?? '')
-      if (resumeChildId !== '' && cid !== resumeChildId) clearReadScope(resumeChildId)
-      if (cid !== '') setReadScope(cid, writeScope)
+      if (resumeChildId !== '' && cid !== resumeChildId) {
+        clearReadScope(resumeChildId)
+        clearSharedPrefixForChild(resumeChildId)
+      }
+      if (cid !== '') {
+        setReadScope(cid, writeScope)
+        if (sharedBinding != null) setSharedPrefixForChild(cid, sharedBinding)
+        registerLiveChild(cid, {
+          project,
+          unitId: u.id,
+          threadId: 'unit:' + u.id,
+          role: 'write',
+          expectedModel: childFields.agentOptions.model,
+          expectedReasoningEffort: childFields.agentOptions.reasoningEffort,
+          deps,
+          ac,
+        })
+      }
       registerController(project, u.id, ac)
       try {
         if (cid !== '') {
@@ -2370,6 +2546,8 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       try { await job.act.dispose() } catch { /* 忽略 */ }
       untrackUnit(project, job.u.id)
       clearReadScope(job.childId)
+      clearSharedPrefixForChild(job.childId)
+      unregisterLiveChild(job.childId)
       unregisterController(project, job.u.id)
       clearUnitAbort(project, job.u.id)
       settledJobs.add(job.u.id)
@@ -2399,6 +2577,8 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       const noRun = !wait.ok && !wroteThisRound && stopReason.startsWith(TIMEOUT_PREFIX)
       // 跨对话取材：产物里引用别的对话的路径 → 判不合格（便宜，先于完工校验）
       if (!wasAborted && v.ok) {
+        const nextBytes = recalcArtifactFormulasIfNeeded(project, job.u.output, deps, job.u.id)
+        if (nextBytes != null) v = { ...v, bytes: nextBytes }
         const x = crossRefOf(project, job.u, deps)
         if (!x.ok) {
           v = { ok: false, reasons: x.reasons.length > 0 ? x.reasons : ['引用了别的对话的材料'], bytes: v.bytes }
@@ -2542,6 +2722,8 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       try { await job.act.dispose() } catch { /* 忽略 */ }
       untrackUnit(project, job.u.id)
       clearReadScope(job.childId)
+      clearSharedPrefixForChild(job.childId)
+      unregisterLiveChild(job.childId)
       unregisterController(project, job.u.id)
       clearUnitAbort(project, job.u.id)
       settledJobs.add(job.u.id)
@@ -2598,6 +2780,7 @@ export interface ScopedSubagentResult {
   ok: boolean
   structured?: unknown
   text?: string
+  childId?: string
   error?: string
 }
 
@@ -2744,7 +2927,7 @@ export async function runScopedSubagent(
         keys: Object.keys(rec),
       })
     }
-    return { ok: true, structured, text }
+    return { ok: true, structured, text, ...(childId !== '' ? { childId } : {}) }
   } catch (e) {
     try { ac.abort() } catch { /* 忽略 */ }
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
@@ -2755,5 +2938,1656 @@ export async function runScopedSubagent(
     }
   }
 }
+
+/* ============================================================================
+ * Prompt 174：实时运行态追踪、熔断哨兵、steer 实时纠偏与 IM 会话桥接
+ * ============================================================================ */
+
+export interface LiveProgressAlert {
+  category: DiagCategory
+  label?: '[工作台/沙箱]' | '[取材闸门/配置]' | '[模型/网络]'
+  code: string
+  summary: string
+  detail?: string
+  at: string
+  shouldAbort?: boolean
+  toolName?: string
+  step?: number
+}
+
+export interface LiveProgressEntry {
+  step: number
+  toolCalls?: number
+  phaseText: string
+  lastTool: string
+  updatedAt: number
+  inputTokens: number
+  cachedTokens: number
+  outputTokens: number
+  tokPerSec: number
+  turns?: number
+  model?: string
+  reasoningEffort?: string
+  alert?: LiveProgressAlert
+}
+
+/** 纯内存实时运行态表（零磁盘轮询）：childId → 当前步数 / 阶段提示 / 用量 / 熔断告警 */
+export const liveProgressByChild = new Map<string, LiveProgressEntry>()
+
+interface ActiveChildMeta {
+  project: string
+  unitId?: string
+  threadId: string
+  role: 'write' | 'review' | 'idea'
+  expectedModel?: string
+  expectedReasoningEffort?: string
+  deps: DriverDeps
+  ac?: AbortController
+  readscopeDenials: number
+  consecutiveToolErrors: number
+  lastErrorTool: string
+  lastStepStartMs: number
+  totalGenMs: number
+  totalGenOut: number
+  abortedBySentinel?: boolean
+}
+
+const activeChildMeta = new Map<string, ActiveChildMeta>()
+const unitAlertByKey = new Map<string, LiveProgressAlert>()
+const liveProgressStamp = new Map<string, number>()
+
+export interface ImPushEvent {
+  type: 'progress' | 'alert' | 'message' | 'thread_updated' | 'done'
+  project: string
+  threadId?: string
+  unitId?: string
+  childId?: string
+  sessionId?: string
+  aborted?: boolean
+  step?: number
+  phaseText?: string
+  livePhase?: string
+  alert?: LiveProgressAlert
+  status?: 'sending' | 'delta' | 'done' | 'error'
+  boardChanged?: boolean
+  message?: ChatMessageItem
+  error?: string
+  updatedAt: number
+}
+
+const imListeners = new Map<string, Set<(ev: ImPushEvent) => void>>()
+const imPendingMessages = new Map<string, ChatMessageItem[]>()
+const imAgentHandles = new Map<string, { agent: unknown; dispose?: () => Promise<void> }>()
+const imActiveSessions = new Set<string>()
+const imAbortedSessions = new Set<string>()
+const imSessionErrors = new Map<string, string>()
+
+/** 供 `/im/messages` 读取会话最近一次异步调用失败原因（下次重新发送时自动清空） */
+export function getImSessionError(sessionId: string): string {
+  const sid = sessionId.trim()
+  return sid === '' ? '' : (imSessionErrors.get(sid) ?? '')
+}
+
+/** 清空会话最近一次内存错误记录 */
+export function clearImSessionError(sessionId: string): void {
+  const sid = sessionId.trim()
+  if (sid !== '') imSessionErrors.delete(sid)
+}
+
+/**
+ * Prompt 183：优先从内存活跃 Agent 的 `session.events` 读取实时事件流（零磁盘刷盘延迟）：
+ * 依次检查 `imAgentHandles` 与宿主 `agents.get(sid)`。
+ */
+export function getLiveSessionEvents(
+  sessionId: string,
+  deps?: Pick<DriverDeps, 'resolve'>,
+): readonly unknown[] | null {
+  const sid = sessionId.trim()
+  if (sid === '') return null
+  const readEventsFromAgent = (raw: unknown): readonly unknown[] | null => {
+    if (raw == null || typeof raw !== 'object') return null
+    const ag = (agentOfHandle(raw) ?? raw) as { session?: { events?: unknown } }
+    const evs = ag?.session?.events
+    return Array.isArray(evs) ? evs : null
+  }
+  const handle = imAgentHandles.get(sid)
+  if (handle != null) {
+    const evs = readEventsFromAgent(handle.agent)
+    if (evs != null) return evs
+  }
+  if (deps != null && typeof deps.resolve === 'function') {
+    try {
+      const agents = deps.resolve('agents') as { get?(id: string): unknown } | undefined
+      if (agents != null && typeof agents.get === 'function') {
+        const evs = readEventsFromAgent(agents.get(sid))
+        if (evs != null) return evs
+      }
+    } catch { /* 静默降级 */ }
+  }
+  return null
+}
+
+/** 构造符合 DSH `@deepseek-ai/dsh-llm` 契约的不可变标准 `UserMessage` 对象 */
+export function buildDshUserMessage(text: string, kind: 'user' | 'plugin' = 'user'): Readonly<{
+  id: string
+  role: 'user'
+  content: readonly Readonly<{ type: 'text'; text: string }>[]
+  source: Readonly<{ kind: 'user' }> | Readonly<{ kind: 'plugin'; plugin: 'dsh-plugin-solution' }>
+}> {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user' as const,
+    content: Object.freeze([Object.freeze({ type: 'text' as const, text })]),
+    source: kind === 'plugin'
+      ? Object.freeze({ kind: 'plugin' as const, plugin: 'dsh-plugin-solution' as const })
+      : Object.freeze({ kind: 'user' as const }),
+  })
+}
+
+/** 识别真实 DSH Agent（具备 `session` / `whenIdle` / `inject` 特征），仅对无这些特征的极简单测 stub 回退裸字符串 */
+function isRealDshAgent(agent: unknown): boolean {
+  if (agent == null || typeof agent !== 'object') return false
+  const a = agent as Record<string, unknown>
+  return (a.session != null && typeof a.session === 'object')
+    || typeof a.whenIdle === 'function'
+    || typeof a.inject === 'function'
+}
+
+const unitAlertKey = (project: string, unitId: string): string => projectKey(project) + '::' + unitId
+
+function bumpLiveStamp(project: string): void {
+  const pk = projectKey(project)
+  liveProgressStamp.set(pk, (liveProgressStamp.get(pk) ?? 0) + 1)
+}
+
+/** 供 /state 缓存键读取某项目的实时进展版本号（无进展变化为 0） */
+export function liveStampOf(project: string): number {
+  return liveProgressStamp.get(projectKey(project)) ?? 0
+}
+
+/** 订阅某项目的 IM 轻量推送事件（SSE 端点使用）；返回取消订阅函数 */
+export function subscribeImEvents(project: string, listener: (ev: ImPushEvent) => void): () => void {
+  const pk = projectKey(project)
+  let set = imListeners.get(pk)
+  if (set == null) {
+    set = new Set()
+    imListeners.set(pk, set)
+  }
+  set.add(listener)
+  return () => {
+    const cur = imListeners.get(pk)
+    if (cur == null) return
+    cur.delete(listener)
+    if (cur.size === 0) imListeners.delete(pk)
+  }
+}
+
+/** 向当前项目的所有 IM SSE 订阅者广播轻量事件 */
+export function emitImEvent(project: string, ev: Omit<ImPushEvent, 'project' | 'updatedAt'> & { updatedAt?: number }): void {
+  const pk = projectKey(project)
+  const set = imListeners.get(pk)
+  if (set == null || set.size === 0) return
+  const payload: ImPushEvent = { ...ev, project, updatedAt: ev.updatedAt ?? Date.now() }
+  for (const fn of [...set]) {
+    try { fn(payload) } catch { /* 单订阅者异常不影响其他连接 */ }
+  }
+}
+
+function registerLiveChild(
+  childId: string,
+  meta: Omit<ActiveChildMeta, 'readscopeDenials' | 'consecutiveToolErrors' | 'lastErrorTool' | 'lastStepStartMs' | 'totalGenMs' | 'totalGenOut'>,
+): void {
+  const cid = childId.trim()
+  if (cid === '') return
+  activeChildMeta.set(cid, {
+    ...meta,
+    readscopeDenials: 0,
+    consecutiveToolErrors: 0,
+    lastErrorTool: '',
+    lastStepStartMs: Date.now(),
+    totalGenMs: 0,
+    totalGenOut: 0,
+  })
+  if (meta.unitId != null && meta.unitId !== '' && meta.role === 'write') {
+    unitAlertByKey.delete(unitAlertKey(meta.project, meta.unitId))
+  }
+  const now = Date.now()
+  liveProgressByChild.set(cid, {
+    step: 0,
+    toolCalls: 0,
+    phaseText: meta.role === 'review' ? '正在启动审稿' : meta.role === 'idea' ? '正在思考…' : '正在准备执行',
+    lastTool: '',
+    updatedAt: now,
+    inputTokens: 0,
+    cachedTokens: 0,
+    outputTokens: 0,
+    tokPerSec: 0,
+    turns: 1,
+    ...(meta.expectedModel != null && meta.expectedModel !== '' ? { model: meta.expectedModel } : {}),
+    ...(meta.expectedReasoningEffort != null && meta.expectedReasoningEffort !== '' ? { reasoningEffort: meta.expectedReasoningEffort } : {}),
+  })
+  bumpLiveStamp(meta.project)
+  emitImEvent(meta.project, {
+    type: 'progress',
+    threadId: meta.threadId,
+    ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+    childId: cid,
+    step: 0,
+    phaseText: meta.role === 'review' ? '正在启动审稿' : '正在准备执行',
+    livePhase: meta.role === 'review' ? '正在启动审稿' : '正在准备执行',
+    updatedAt: now,
+  })
+}
+
+function unregisterLiveChild(childId: string): void {
+  const cid = childId.trim()
+  if (cid === '') return
+  const meta = activeChildMeta.get(cid)
+  activeChildMeta.delete(cid)
+  const entry = liveProgressByChild.get(cid)
+  // 无熔断告警时清掉运行态，避免已结束节点继续展示旧步骤；有告警时保留供界面诊断查看
+  if (entry != null && entry.alert == null) {
+    liveProgressByChild.delete(cid)
+  }
+  if (meta != null) {
+    bumpLiveStamp(meta.project)
+    emitImEvent(meta.project, {
+      type: 'thread_updated',
+      threadId: meta.threadId,
+      ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+      childId: cid,
+    })
+  }
+}
+
+export function getLiveProgress(childId: string | null | undefined): LiveProgressEntry | null {
+  const cid = String(childId ?? '').trim()
+  if (cid === '') return null
+  return liveProgressByChild.get(cid) ?? null
+}
+
+export function getUnitLiveProgress(project: string, unitId: string, childId?: string | null): LiveProgressEntry | null {
+  const live = inflight(project).find((x) => x.id === unitId)
+  if (live != null) {
+    const e = liveProgressByChild.get(live.childId)
+    if (e != null) return e
+  }
+  const cid = String(childId ?? '').trim()
+  if (cid !== '') {
+    const e = liveProgressByChild.get(cid)
+    if (e != null && (activeChildMeta.has(cid) || e.alert != null)) return e
+  }
+  return null
+}
+
+export function getUnitAlert(project: string, unitId: string, childId?: string | null): LiveProgressAlert | null {
+  const stored = unitAlertByKey.get(unitAlertKey(project, unitId))
+  if (stored != null) return stored
+  const cid = String(childId ?? '').trim()
+  if (cid !== '') {
+    const e = liveProgressByChild.get(cid)
+    if (e?.alert != null) return e.alert
+  }
+  return null
+}
+
+export function clearUnitAlert(project: string, unitId: string): void {
+  unitAlertByKey.delete(unitAlertKey(project, unitId))
+  const pk = projectKey(project)
+  for (const [cid, entry] of liveProgressByChild) {
+    if (entry.alert == null) continue
+    const meta = activeChildMeta.get(cid)
+    if (meta != null && projectKey(meta.project) === pk && meta.unitId === unitId) {
+      delete entry.alert
+    }
+  }
+  bumpLiveStamp(project)
+  emitImEvent(project, { type: 'thread_updated', threadId: 'unit:' + unitId, unitId })
+}
+
+export function getProjectAnomalyCount(project: string): number {
+  const prefix = projectKey(project) + '::'
+  let count = 0
+  for (const k of unitAlertByKey.keys()) {
+    if (k.startsWith(prefix)) count += 1
+  }
+  return count
+}
+
+export function isImSessionBusy(sessionId: string): boolean {
+  return sessionId !== '' && imActiveSessions.has(sessionId)
+}
+
+export function getImPendingMessages(sessionOrThreadKey: string): ChatMessageItem[] {
+  const list = imPendingMessages.get(sessionOrThreadKey)
+  return list == null ? [] : list.map((m) => ({ ...m }))
+}
+
+function pushImPendingMessage(key: string, msg: ChatMessageItem): void {
+  if (key === '') return
+  const list = imPendingMessages.get(key) ?? []
+  list.push(msg)
+  if (list.length > 60) list.splice(0, list.length - 60)
+  imPendingMessages.set(key, list)
+}
+
+/** 清理已在持久化会话事件流中落盘的 pending 条目，避免消息在顶部/底部重复出现 */
+function pruneImPendingMessages(key: string, persistedMessages: readonly ChatMessageItem[]): void {
+  if (key === '' || persistedMessages.length === 0) return
+  const list = imPendingMessages.get(key)
+  if (list == null || list.length === 0) return
+  const next = list.filter((pm) => !persistedMessages.some((m) => isSameChatMessage(m, pm)))
+  if (next.length === 0) imPendingMessages.delete(key)
+  else imPendingMessages.set(key, next)
+}
+
+function applyAlertToChild(cid: string, meta: ActiveChildMeta, entry: LiveProgressEntry, alert: DiagAlert): void {
+  const la: LiveProgressAlert = {
+    category: alert.category,
+    label: alert.label,
+    code: alert.code,
+    summary: alert.summary,
+    ...(alert.detail != null ? { detail: alert.detail } : {}),
+    at: alert.at,
+    shouldAbort: alert.shouldAbort,
+    ...(alert.toolName != null ? { toolName: alert.toolName } : {}),
+    ...(alert.step != null ? { step: alert.step } : {}),
+  }
+  // 已有高危熔断告警时，不被低优先级提示覆盖
+  if (entry.alert == null || !entry.alert.shouldAbort || la.shouldAbort) {
+    entry.alert = la
+  }
+  if (meta.unitId != null && meta.unitId !== '') {
+    const prev = unitAlertByKey.get(unitAlertKey(meta.project, meta.unitId))
+    if (prev == null || !prev.shouldAbort || la.shouldAbort) {
+      unitAlertByKey.set(unitAlertKey(meta.project, meta.unitId), la)
+    }
+  }
+  bumpLiveStamp(meta.project)
+  emitImEvent(meta.project, {
+    type: 'alert',
+    threadId: meta.threadId,
+    ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+    childId: cid,
+    alert: la,
+  })
+
+  // [工作台/沙箱] 高危异常：立即调用既有中止逻辑打断子代理，避免继续空转烧 Token
+  if (alert.shouldAbort && !meta.abortedBySentinel) {
+    meta.abortedBySentinel = true
+    appendEvent(meta.project, {
+      kind: 'sentinel_abort',
+      id: meta.unitId ?? '',
+      childId: cid,
+      category: alert.category,
+      code: alert.code,
+      summary: alert.summary,
+    })
+    meta.deps.log('sentinel circuit-breaker aborted child', {
+      childId: cid,
+      unitId: meta.unitId ?? '',
+      code: alert.code,
+      category: alert.category,
+    })
+    if (meta.role === 'write' && meta.unitId != null && meta.unitId !== '') {
+      void abortUnit(meta.project, meta.unitId, meta.deps).catch(() => { /* 静默兜底 */ })
+    } else {
+      try { meta.ac?.abort() } catch { /* ignore */ }
+      try {
+        const sub = meta.deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
+        const anchorAgent = agentOfHandle(anchors.get(projectKey(meta.project))?.handle ?? null)
+        if (sub?.interrupt != null && anchorAgent != null) {
+          sub.interrupt(cid, { kind: 'ancestor', agent: anchorAgent })
+        }
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+function extractTextFromUnknown(raw: unknown): string {
+  if (typeof raw === 'string') return raw
+  if (raw == null || typeof raw !== 'object') return ''
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (item != null && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+          return String((item as { text: string }).text)
+        }
+        return ''
+      })
+      .filter(Boolean)
+      .join('\n')
+  }
+  const o = raw as Record<string, unknown>
+  if (typeof o.text === 'string') return o.text
+  if (typeof o.error === 'string') return o.error
+  if (o.content != null) return extractTextFromUnknown(o.content)
+  if (o.message != null) return extractTextFromUnknown(o.message)
+  if (o.result != null) return extractTextFromUnknown(o.result)
+  return ''
+}
+
+function resolveChildIdFromHostEvent(ev: Record<string, unknown>): string {
+  const candidates = [
+    ev.sessionId,
+    ev.childId,
+    ev.agentId,
+    (ev.agent as { id?: unknown } | undefined)?.id,
+    (ev.session as { id?: unknown } | undefined)?.id,
+    (ev.context as { sessionId?: unknown; agentId?: unknown } | undefined)?.sessionId,
+    (ev.context as { sessionId?: unknown; agentId?: unknown } | undefined)?.agentId,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim() !== '') return c.trim()
+  }
+  return ''
+}
+
+/** 供 index.ts `tools.guard` 在取材闸门拦截时即时累计 readscope 拦截次数 */
+export function recordReadscopeDenial(childId: string, toolName: string, reason: string): void {
+  const cid = childId.trim()
+  if (cid === '') return
+  const meta = activeChildMeta.get(cid)
+  if (meta == null) return
+  meta.readscopeDenials += 1
+  const now = Date.now()
+  const entry = liveProgressByChild.get(cid) ?? {
+    step: 0, phaseText: toolPhaseLabel(toolName), lastTool: toolName, updatedAt: now,
+    inputTokens: 0, cachedTokens: 0, outputTokens: 0, tokPerSec: 0,
+  }
+  entry.lastTool = toolName
+  entry.updatedAt = now
+  liveProgressByChild.set(cid, entry)
+  const alert = inspectToolResultAnomaly({
+    toolName,
+    resultText: reason,
+    isError: true,
+    step: entry.step || undefined,
+    projectDir: meta.project,
+    readscopeDenials: meta.readscopeDenials,
+    at: now,
+  })
+  if (alert != null) applyAlertToChild(cid, meta, entry, alert)
+}
+
+/** 供 index.ts 订阅宿主 `tools/result` 事件时更新实时状态并执行熔断哨兵检查 */
+export function recordHostToolResult(raw: unknown): void {
+  if (raw == null || typeof raw !== 'object') return
+  const ev = raw as Record<string, unknown>
+  const cid = resolveChildIdFromHostEvent(ev)
+  if (cid === '') return
+  const meta = activeChildMeta.get(cid)
+  if (meta == null) return
+
+  const toolName = String(ev.name ?? ev.toolName ?? (ev.tool as { name?: unknown } | undefined)?.name ?? '').trim()
+  const msgObj = ev.message != null && typeof ev.message === 'object' ? ev.message as Record<string, unknown> : undefined
+  const resObj = ev.result != null && typeof ev.result === 'object' ? ev.result as Record<string, unknown> : undefined
+  const isError = ev.isError === true
+    || ev.ok === false
+    || msgObj?.isError === true
+    || msgObj?.ok === false
+    || resObj?.isError === true
+    || resObj?.ok === false
+  const rawCode = ev.errorCode ?? msgObj?.errorCode ?? resObj?.errorCode ?? (isError ? (ev.code ?? resObj?.code) : undefined)
+  const rawCodeStr = typeof rawCode === 'string' ? rawCode.trim() : ''
+  const errorCode = rawCodeStr !== '' && rawCodeStr !== '0' && rawCodeStr.toUpperCase() !== 'OK' ? rawCodeStr : ''
+  const resultText = extractTextFromUnknown(ev.result ?? ev.message ?? ev.output ?? ev.content ?? ev.error)
+  const cwd = String(
+    ev.cwd
+    ?? (ev.meta as { cwd?: unknown } | undefined)?.cwd
+    ?? (ev.agent as { cwd?: unknown } | undefined)?.cwd
+    ?? '',
+  ).trim()
+
+  const now = Date.now()
+  const entry = liveProgressByChild.get(cid) ?? {
+    step: 0, toolCalls: 0, phaseText: '正在处理任务', lastTool: '', updatedAt: now,
+    inputTokens: 0, cachedTokens: 0, outputTokens: 0, tokPerSec: 0,
+  }
+  if (toolName !== '') {
+    entry.lastTool = toolName
+    entry.phaseText = toolPhaseLabel(toolName)
+  }
+  entry.toolCalls = (entry.toolCalls ?? 0) + 1
+  if (entry.step < entry.toolCalls) entry.step = entry.toolCalls
+  const displayStep = Math.max(entry.step, entry.toolCalls)
+  entry.updatedAt = now
+  liveProgressByChild.set(cid, entry)
+
+  if (isError && isReadscopeDenialText(resultText)) {
+    meta.readscopeDenials += 1
+  } else if (!isError) {
+    meta.readscopeDenials = 0
+  }
+
+  if (isError) {
+    if (toolName !== '' && toolName === meta.lastErrorTool) meta.consecutiveToolErrors += 1
+    else {
+      meta.lastErrorTool = toolName
+      meta.consecutiveToolErrors = 1
+    }
+  } else {
+    meta.consecutiveToolErrors = 0
+    meta.lastErrorTool = ''
+  }
+
+  bumpLiveStamp(meta.project)
+  emitImEvent(meta.project, {
+    type: 'progress',
+    threadId: meta.threadId,
+    ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+    childId: cid,
+    step: displayStep,
+    phaseText: entry.phaseText,
+    livePhase: formatLivePhase(displayStep, entry.phaseText),
+    updatedAt: now,
+  })
+
+  const alert = inspectToolResultAnomaly({
+    toolName,
+    resultText,
+    isError,
+    errorCode,
+    step: entry.step,
+    cwd: cwd || undefined,
+    projectDir: meta.project,
+    readscopeDenials: meta.readscopeDenials,
+    consecutiveToolErrors: meta.consecutiveToolErrors,
+    at: now,
+  })
+  if (alert != null) applyAlertToChild(cid, meta, entry, alert)
+}
+
+/** 供 index.ts 订阅宿主 `session/event` 事件时更新实时步数、阶段、用量与配置哨兵 */
+export function recordHostSessionEvent(raw: unknown): void {
+  if (raw == null || typeof raw !== 'object') return
+  const outer = raw as Record<string, unknown>
+  const inner = (outer.event != null && typeof outer.event === 'object' ? outer.event : outer) as Record<string, unknown>
+  const cid = resolveChildIdFromHostEvent(outer) || resolveChildIdFromHostEvent(inner)
+  if (cid === '') return
+  const meta = activeChildMeta.get(cid)
+  if (meta == null) return
+
+  const type = typeof inner.type === 'string' ? inner.type : ''
+  const data = (inner.data != null && typeof inner.data === 'object' ? inner.data : {}) as Record<string, unknown>
+  const now = Date.now()
+  const entry = liveProgressByChild.get(cid) ?? {
+    step: 0, phaseText: '正在处理任务', lastTool: '', updatedAt: now,
+    inputTokens: 0, cachedTokens: 0, outputTokens: 0, tokPerSec: 0,
+  }
+
+  let changed = false
+
+  if (type === 'turn/start') {
+    const t = typeof data.turn === 'number' && Number.isFinite(data.turn) ? Math.floor(data.turn) : ((entry.turns ?? 0) + 1)
+    entry.turns = t
+    entry.updatedAt = now
+    changed = true
+  } else if (type === 'step/start') {
+    const s = typeof data.step === 'number' && Number.isFinite(data.step) ? Math.floor(data.step) : (entry.step + 1)
+    entry.step = Math.max(entry.step + 1, s)
+    meta.lastStepStartMs = now
+    entry.updatedAt = now
+    changed = true
+    const spinAlert = inspectToolResultAnomaly({ step: entry.step, projectDir: meta.project, at: now })
+    if (spinAlert != null) applyAlertToChild(cid, meta, entry, spinAlert)
+  } else if (type === 'tool/call') {
+    const name = typeof data.name === 'string' ? data.name.trim() : ''
+    if (name !== '') {
+      entry.lastTool = name
+      entry.phaseText = toolPhaseLabel(name)
+      entry.updatedAt = now
+      changed = true
+    }
+  } else if (type === 'tool/result') {
+    const msg = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
+    recordHostToolResult({
+      sessionId: cid,
+      name: data.name ?? entry.lastTool,
+      isError: msg.isError === true || data.isError === true || msg.ok === false || data.ok === false,
+      errorCode: msg.errorCode ?? data.errorCode,
+      result: msg.content ?? data.text ?? data.error,
+      cwd: (data.meta as { cwd?: unknown } | undefined)?.cwd,
+    })
+    return
+  } else if (type === 'request/header') {
+    const cfg = (data.header as { config?: { model?: unknown; reasoningEffort?: unknown } } | undefined)?.config
+    const actModel = typeof cfg?.model === 'string' ? cfg.model.trim() : ''
+    const actEffort = typeof cfg?.reasoningEffort === 'string' ? cfg.reasoningEffort.trim() : ''
+    if (actModel !== '') entry.model = actModel
+    if (actEffort !== '') entry.reasoningEffort = actEffort
+    const mismatch = inspectToolResultAnomaly({
+      expectedModel: meta.expectedModel,
+      actualModel: actModel || undefined,
+      expectedReasoningEffort: meta.expectedReasoningEffort,
+      actualReasoningEffort: actEffort || undefined,
+      step: entry.step || undefined,
+      at: now,
+    })
+    if (mismatch != null) applyAlertToChild(cid, meta, entry, mismatch)
+    entry.updatedAt = now
+    changed = true
+  } else if (type === 'assistant/chunk') {
+    if (now - entry.updatedAt >= 400) {
+      if (entry.lastTool === '') entry.phaseText = '正在生成回复'
+      entry.updatedAt = now
+      const displayStep = Math.max(entry.step, entry.toolCalls ?? 0)
+      liveProgressByChild.set(cid, entry)
+      emitImEvent(meta.project, {
+        type: 'progress',
+        threadId: meta.threadId,
+        ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+        childId: cid,
+        sessionId: cid,
+        step: displayStep,
+        phaseText: entry.phaseText,
+        livePhase: formatLivePhase(displayStep, entry.phaseText),
+        status: 'delta',
+      })
+    }
+    return
+  } else if (type === 'user/message') {
+    try {
+      const ext = extractChatMessagesFromEvents([inner])
+      if (ext.messages.length > 0) pruneImPendingMessages(cid, ext.messages)
+    } catch { /* 静默降级 */ }
+    return
+  } else if (type === 'assistant/message') {
+    try {
+      const ext = extractChatMessagesFromEvents([inner])
+      if (ext.messages.length > 0) pruneImPendingMessages(cid, ext.messages)
+    } catch { /* 静默降级 */ }
+    const u = data.usage as Record<string, unknown> | undefined
+    if (u != null && typeof u === 'object') {
+      const inp = typeof u.inputTokens === 'number' && Number.isFinite(u.inputTokens) && u.inputTokens > 0 ? Math.round(u.inputTokens) : 0
+      const cr = typeof u.cacheReadTokens === 'number' && Number.isFinite(u.cacheReadTokens) && u.cacheReadTokens > 0 ? Math.round(u.cacheReadTokens) : 0
+      const out = typeof u.outputTokens === 'number' && Number.isFinite(u.outputTokens) && u.outputTokens > 0 ? Math.round(u.outputTokens) : 0
+      entry.inputTokens += inp
+      entry.cachedTokens += cr
+      entry.outputTokens += out
+      const dur = Math.max(0, now - meta.lastStepStartMs)
+      if (out > 0 && dur >= 50) {
+        meta.totalGenOut += out
+        meta.totalGenMs += dur
+        entry.tokPerSec = Math.round((meta.totalGenOut * 1000) / meta.totalGenMs)
+      }
+    }
+    const msgObj = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
+    const asstText = extractTextFromUnknown(msgObj.content ?? data.text).trim()
+    if (asstText !== '' && entry.alert != null && !entry.alert.shouldAbort && entry.alert.category === 'model_network') {
+      delete entry.alert
+      if (meta.unitId != null && meta.unitId !== '') {
+        const curAlert = unitAlertByKey.get(unitAlertKey(meta.project, meta.unitId))
+        if (curAlert != null && !curAlert.shouldAbort && curAlert.category === 'model_network') {
+          unitAlertByKey.delete(unitAlertKey(meta.project, meta.unitId))
+        }
+      }
+    }
+    entry.updatedAt = now
+    changed = true
+    emitImEvent(meta.project, {
+      type: 'message',
+      threadId: meta.threadId,
+      ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+      childId: cid,
+      sessionId: cid,
+      status: 'delta',
+    })
+  }
+
+  if (changed) {
+    const displayStep = Math.max(entry.step, entry.toolCalls ?? 0)
+    liveProgressByChild.set(cid, entry)
+    bumpLiveStamp(meta.project)
+    emitImEvent(meta.project, {
+      type: 'progress',
+      threadId: meta.threadId,
+      ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+      childId: cid,
+      step: displayStep,
+      phaseText: entry.phaseText,
+      livePhase: formatLivePhase(displayStep, entry.phaseText),
+      updatedAt: now,
+    })
+  }
+}
+
+export interface SaveUnitNoteResult {
+  ok: true
+  note: string
+  version: number
+  attachments: Array<{ name: string; bytes: number; sha1: string }>
+  shared: string[]
+  inputs: string[]
+}
+
+/** 在项目写锁内保存节点补充说明与关联附件（供 `steerRunningUnit` 与 `/im/send` 复用） */
+export async function saveUnitNoteEntry(
+  project: string,
+  unitId: string,
+  text: string,
+  files: readonly string[],
+  deps: Pick<DriverDeps, 'resolveScenario'>,
+  actor = 'human:note',
+  extraEvent: Record<string, unknown> = {},
+): Promise<SaveUnitNoteResult | { ok: false; code: 'BOARD_INVALID' | 'NOT_FOUND' | 'INVALID'; error: string; missing?: string[] }> {
+  const cleanFiles = [...new Set(files.map((x) => String(x ?? '').trim()).filter((x) => x !== ''))].slice(0, 30)
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 'BOARD_INVALID' as const, error: '节点表校验未通过：' + loaded.errors.join('；') }
+    }
+    const node = loaded.board.nodes.find((n) => n.id === unitId)
+    if (node == null) return { ok: false as const, code: 'NOT_FOUND' as const, error: '节点不存在：' + unitId }
+
+    const attachments: Array<{ name: string; bytes: number; sha1: string }> = []
+    const missing: string[] = []
+    for (const raw of cleanFiles) {
+      const name = resolveLibraryKey(project, raw)
+      if (name == null) { missing.push(raw + '（不是素材库里的文件名）'); continue }
+      if (name === LIB_INDEX_FILE || name === LIB_TRASH) { missing.push(name + '（不是素材）'); continue }
+      const abs = join(libraryDir(project), name)
+      let exists = false
+      let bytes = 0
+      try { const st = statSync(abs); exists = st.isFile(); bytes = st.size } catch { exists = false }
+      if (!exists) { missing.push(name + '（素材库里没有这个文件）'); continue }
+      let sha1 = ''
+      try { sha1 = createHash('sha1').update(readFileSync(abs)).digest('hex') } catch { sha1 = '' }
+      attachments.push({ name, bytes, sha1 })
+    }
+    if (missing.length > 0) {
+      return { ok: false as const, code: 'INVALID' as const, error: '这些附件没法挂上：' + missing.join('；'), missing }
+    }
+
+    for (const a of attachments) {
+      const rel = join('素材库', a.name)
+      const inputs = Array.isArray(node.inputs) ? node.inputs : []
+      if (!inputs.includes(rel)) node.inputs = [...inputs, rel]
+    }
+    const now = new Date().toISOString()
+    const sc = deps.resolveScenario?.(loaded.board) ?? null
+    const rule = sc?.materials
+    const shared = rule != null && rule.from === unitId
+      ? shareLibraryInputs(loaded.board, unitId, rule.to, now)
+      : []
+
+    const trimmed = text.trim()
+    if (trimmed !== '') node.note = trimmed.slice(0, 4000)
+    node.updatedAt = now
+    const saved = save(project, loaded.board, { actor })
+    appendEvent(project, {
+      kind: 'unit_note',
+      id: unitId,
+      text: trimmed !== '' ? trimmed.slice(0, 4000) : '',
+      attachments,
+      shared,
+      version: saved.version,
+      ...extraEvent,
+    })
+    return {
+      ok: true as const,
+      note: node.note ?? '',
+      version: saved.version,
+      attachments,
+      shared,
+      inputs: Array.isArray(node.inputs) ? node.inputs : [],
+    }
+  })
+}
+
+export interface SteerUnitResult {
+  ok: boolean
+  steered: boolean
+  savedAsNote: boolean
+  childId?: string
+  note?: string
+  attachments?: Array<{ name: string; bytes: number; sha1: string }>
+  reason?: string
+}
+
+/**
+ * 对运行中的写手子代理发送实时纠偏（`agent.steer`），同时照常落盘节点补充记录以保证重跑继承。
+ * 若子代理恰好已结束或宿主不支持 `steer`，优雅降级为普通补充记录，绝不报错崩断。
+ */
+export async function steerRunningUnit(
+  project: string,
+  unitId: string,
+  text: string,
+  deps: DriverDeps,
+  opts?: { files?: readonly string[] },
+): Promise<SteerUnitResult> {
+  const files = opts?.files ?? []
+  const saved = await saveUnitNoteEntry(project, unitId, text, files, deps, 'human:steer')
+  if (!saved.ok) {
+    return { ok: false, steered: false, savedAsNote: false, reason: saved.error }
+  }
+
+  const item = inflight(project).find((x) => x.id === unitId)
+  if (item == null || item.childId === '') {
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason: '该节点已结束或未处于实时运行态，已保存为补充记录',
+    }
+  }
+
+  const agents = deps.resolve('agents') as { get?(id: string): unknown } | undefined
+  let liveAgent: { steer?: (msg: unknown) => Promise<unknown> | unknown } | null = null
+  try {
+    const raw = agents?.get?.(item.childId)
+    const unwrapped = raw != null && typeof raw === 'object' ? (agentOfHandle(raw) ?? raw) : null
+    if (unwrapped != null && typeof unwrapped === 'object') {
+      liveAgent = unwrapped as { steer?: (msg: unknown) => Promise<unknown> | unknown }
+    }
+  } catch {
+    liveAgent = null
+  }
+
+  if (liveAgent == null || typeof liveAgent.steer !== 'function') {
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason: '当前宿主未提供 steer 实时纠偏能力，已保存为补充记录',
+    }
+  }
+
+  const steerText = text.trim() !== ''
+    ? text.trim()
+    : (saved.attachments.length > 0 ? '新增参考附件：' + saved.attachments.map((a) => a.name).join('、') : '')
+
+  try {
+    const steerPayload = isRealDshAgent(liveAgent) ? buildDshUserMessage(steerText, 'user') : steerText
+    await liveAgent.steer(steerPayload)
+    pushImPendingMessage(item.childId, {
+      id: 'steer-' + Date.now().toString(36),
+      role: 'user',
+      text: steerText,
+      at: new Date().toISOString(),
+      ...(saved.attachments.length > 0 ? { attachments: saved.attachments.map((a) => ({ name: a.name, bytes: a.bytes })) } : {}),
+    })
+    emitImEvent(project, {
+      type: 'message',
+      threadId: 'unit:' + unitId,
+      unitId,
+      childId: item.childId,
+      sessionId: item.childId,
+      status: 'done',
+    })
+    deps.log('steer delivered to running unit', { unitId, childId: item.childId })
+    return {
+      ok: true,
+      steered: true,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+    }
+  } catch (e) {
+    const reason = '实时纠偏投递失败，已降级保存为补充记录：' + (e instanceof Error ? e.message : String(e))
+    deps.log('steer fallback to note', { unitId, childId: item.childId, error: reason })
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason,
+    }
+  }
+}
+
+export interface SendImSessionOptions {
+  project: string
+  threadId: string
+  kind: 'idea' | 'unit'
+  text: string
+  sessionId?: string
+  title?: string
+  unitId?: string
+  stagedFiles?: readonly string[]
+  llmProvider?: string | null
+  model?: string | null
+  reasoningEffort?: ReasoningEffort | null
+  /** Prompt 197：首页全局助手（__home__）专用自定义清单文件路径、工作目录与上传目录 */
+  isHome?: boolean
+  threadsFile?: string
+  agentCwd?: string
+  uploadsDir?: string
+  /** 可选由路由层注入的会话事件兜底读取器（仅在内存 agent.session.events 不可用时回退） */
+  readSessionEvents?: (sessionId: string) => readonly unknown[]
+}
+
+export interface SendImSessionResult {
+  ok: boolean
+  mode: 'chat'
+  sessionId: string
+  error?: string
+}
+
+/** 读取项目当前父锚点会话 ID（优先内存中活跃锚点，其次 `.plan-board/workbench.json`） */
+function readProjectAnchorId(project: string): string {
+  const mem = agentOfHandle(anchors.get(projectKey(project))?.handle ?? null) as { id?: unknown } | null
+  if (typeof mem?.id === 'string' && mem.id.trim() !== '') return mem.id.trim()
+  try {
+    const wbFile = join(project, '.plan-board', 'workbench.json')
+    const st = JSON.parse(readFileSync(wbFile, 'utf8')) as { anchorSessionId?: unknown }
+    if (typeof st?.anchorSessionId === 'string' && st.anchorSessionId.trim() !== '') {
+      return st.anchorSessionId.trim()
+    }
+  } catch { /* 尚无 workbench.json 或坏文件时静默忽略 */ }
+  return ''
+}
+
+/** 给日常会话/工作台助手子会话写入可读标题，确保宿主会话视图不会显示「未命名」（失败静默跳过） */
+function nameIdeaSession(deps: DriverDeps, handle: unknown, title?: string, isHome = false): void {
+  try {
+    const titles = deps.resolve('sessionTitle') as { rename?: (session: unknown, title: string) => unknown } | undefined
+    if (titles == null || typeof titles.rename !== 'function') return
+    const ag = (agentOfHandle(handle) ?? handle) as { session?: unknown } | null
+    const session = ag?.session
+    if (session == null) return
+    const fallback = isHome ? '主对话' : '新日常会话'
+    const prefix = isHome ? '工作台助手 · ' : '日常会话 · '
+    const raw = (title ?? '').trim()
+    const cleanTitle = raw !== '' && !(isHome && raw === HOME_ASSISTANT_THREAD_TITLE) ? raw : fallback
+    titles.rename(session, prefix + cleanTitle)
+  } catch (e) {
+    deps.log('idea session rename skipped', { error: e instanceof Error ? e.message : String(e) })
+  }
+}
+
+const IDEA_PREFIX_RE = /^(?:(?:你好|您好|嗨|哈喽)[，,、!！\s]*|请帮我|麻烦帮我|麻烦你帮我|麻烦你|麻烦|帮我|请帮忙|帮忙|请问一下|请问|请|能否帮我|能不能帮我|可以帮我|想让你帮我|我想让你|我想|我需要|想要|给我|帮咱)+/
+const IDEA_EDGE_PUNCT_RE = /^[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+|[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+$/g
+
+/** 阶段 1（0ms 兜底）：从首条用户输入或首附件提炼 4–16 字可读主题 */
+export function deriveFallbackIdeaTitle(text: string, stagedFiles?: readonly string[]): string {
+  const stripMd = (raw: string): string => raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, '')
+    .replace(/[*_~]+/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  const base = stripMd(String(text ?? ''))
+  if (base !== '') {
+    let cleaned = base.replace(IDEA_EDGE_PUNCT_RE, '')
+    const withoutPrefix = cleaned.replace(IDEA_PREFIX_RE, '').replace(IDEA_EDGE_PUNCT_RE, '')
+    if (withoutPrefix.length >= 2) cleaned = withoutPrefix
+    if (cleaned.length > 16) {
+      cleaned = cleaned.slice(0, 16).replace(IDEA_EDGE_PUNCT_RE, '')
+    }
+    if (cleaned !== '') return cleaned
+  }
+
+  if (Array.isArray(stagedFiles) && stagedFiles.length > 0) {
+    const first = String(stagedFiles[0] ?? '').replace(/\\/g, '/').trim()
+    const fileBase = first.split('/').pop() ?? ''
+    const dot = fileBase.lastIndexOf('.')
+    const stem = (dot > 0 ? fileBase.slice(0, dot) : fileBase).replace(IDEA_EDGE_PUNCT_RE, '').trim()
+    if (stem !== '') return stem.slice(0, 16)
+  }
+  return ''
+}
+
+/** 清洗阶段 2 LLM 生成的主题标题（2–24 字，去引号/前缀/末尾标点） */
+export function cleanGeneratedIdeaTitle(raw: string): string {
+  const firstLine = String(raw ?? '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => s !== '') ?? ''
+  if (firstLine === '') return ''
+  let s = firstLine
+    .replace(/^(?:主题|标题|题目|摘要)\s*[：:]\s*/, '')
+    .replace(/[。.！!？?：:；;,，]+$/g, '')
+    .replace(/^[「『《【"'“‘(\[\s]+|[」』》】"'”’)\]\s]+$/g, '')
+    .replace(/[。.！!？?：:；;,，]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (s.length > 24) s = s.slice(0, 24).trim()
+  return s.length >= 2 ? s : ''
+}
+
+/** 阶段 2（非阻塞异步精炼）：首轮回复完成后通过宿主原生 llm.prepareCall + stream 生成 6–14 字中文主题 */
+async function refineIdeaTitleWithLlm(params: {
+  project: string
+  threadId: string
+  threadsFile?: string
+  isHome?: boolean
+  userText: string
+  replyText: string
+  stagedFiles: readonly string[]
+  agent: unknown
+  agentOptions: { provider: string; model: string; reasoningEffort?: ReasoningEffort }
+  deps: DriverDeps
+}): Promise<void> {
+  const { project, threadId, threadsFile, isHome, userText, replyText, stagedFiles, agent, agentOptions, deps } = params
+  const llm = deps.resolve('llm') as {
+    prepareCall?: (
+      config: { provider: string; model: string; maxTokens: number; reasoningEffort?: string },
+      signal?: AbortSignal,
+    ) => Promise<{
+      config: Record<string, unknown>
+      stream: (options: Record<string, unknown>) => AsyncIterable<unknown>
+    }>
+  } | undefined
+  if (llm == null || typeof llm.prepareCall !== 'function') return
+
+  const ac = new AbortController()
+  const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, 10_000)
+  if (typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref()
+  }
+
+  try {
+    const effort = agentOptions.reasoningEffort
+    const prepared = await llm.prepareCall(
+      {
+        provider: agentOptions.provider,
+        model: agentOptions.model,
+        maxTokens: 48,
+        ...(effort != null ? { reasoningEffort: effort } : {}),
+      },
+      ac.signal,
+    )
+    if (prepared == null || typeof prepared.stream !== 'function') return
+
+    const system = '你是对话主题总结助手。请根据用户首条消息和助手首轮回复，总结一个 6-14 字的中文简洁主题标题。要求：仅输出标题文本本身，不要引号、书名号、句号、序号或任何前缀说明。'
+    const fileNote = stagedFiles.length > 0 ? `\n关联附件：${stagedFiles.slice(0, 5).join('、')}` : ''
+    const promptBody = `用户消息：${userText.slice(0, 400) || '（仅发送附件）'}${fileNote}\n\n助手回复：${replyText.slice(0, 600)}`
+    const messages = [buildDshUserMessage(promptBody, 'user')]
+
+    let collected = ''
+    let blockFallback = ''
+    let usageIn = 0
+    let usageCacheRead = 0
+    let usageCacheWrite = 0
+    let usageOut = 0
+    let sawUsage = false
+    const accTitleUsage = (raw: unknown): void => {
+      const u = normalizeTokenUsage(raw)
+      if (u == null) return
+      usageIn += u.in
+      usageCacheRead += u.cacheRead
+      usageCacheWrite += u.cacheWrite
+      usageOut += u.out
+      sawUsage = true
+    }
+    const stream = prepared.stream({
+      ...prepared.config,
+      system,
+      messages,
+      purpose: 'session-title',
+      signal: ac.signal,
+    })
+    for await (const rawChunk of stream) {
+      if (ac.signal.aborted) break
+      if (rawChunk == null || typeof rawChunk !== 'object') continue
+      const c = rawChunk as { type?: unknown; text?: unknown; usage?: unknown; block?: { type?: unknown; text?: unknown } }
+      if (c.type === 'usage') {
+        accTitleUsage(c.usage)
+      } else if (c.type === 'finish' && !sawUsage && c.usage != null) {
+        accTitleUsage(c.usage)
+      } else if (c.type === 'text-delta' && typeof c.text === 'string') {
+        collected += c.text
+      } else if (c.type === 'block-end' && c.block?.type === 'text' && typeof c.block.text === 'string') {
+        blockFallback += c.block.text
+      }
+    }
+
+    if (sawUsage) {
+      const effStateDir = String(deps.stateDir ?? '').trim() || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
+      if (effStateDir !== '') {
+        let projName = isHome === true ? HOME_BILLING_PROJECT_NAME : ''
+        if (!isHome && project !== '' && project !== HOME_IM_SCOPE) {
+          try { projName = load(project).board.plan.name || basename(project) } catch { projName = basename(project) }
+        }
+        appendBillingRecord(effStateDir, {
+          category: 'title',
+          project: isHome === true ? HOME_BILLING_PROJECT : project,
+          projectName: projName,
+          label: '自动总结对话主题',
+          model: agentOptions.model,
+          in: usageIn,
+          cacheRead: usageCacheRead,
+          cacheWrite: usageCacheWrite,
+          out: usageOut,
+        })
+      }
+    }
+
+    const refined = cleanGeneratedIdeaTitle(collected.trim() !== '' ? collected : blockFallback)
+    if (refined === '') return
+
+    let applied = false
+    const lockKey = threadsFile != null && threadsFile !== '' ? threadsFile : project
+    await withLock(lockKey, () => {
+      const cur = readIdeaThreads(project, threadsFile).find((t) => t.id === threadId)
+      if (cur == null || cur.id === HOME_ASSISTANT_THREAD_ID || cur.titleLocked === true) return
+      updateIdeaThread(project, threadId, { title: refined, titleAuto: false }, threadsFile)
+      applied = true
+    })
+    if (applied) {
+      nameIdeaSession(deps, agent, refined, isHome === true)
+      emitImEvent(project, { type: 'thread_updated', threadId })
+    }
+  } catch (e) {
+    deps.log('idea title llm refine skipped', { threadId, error: e instanceof Error ? e.message : String(e) })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * IM 对话发送桥接：
+ *  - 「项目会话」：首次发送懒创建项目级子 Agent（`origin: 'subagent'` 不污染左侧未分组、不强行注入背景，100% 纯净自然对话），已有 sessionId 则 get/resume（失败兜底新建）+ followup；
+ *  - 「已完成节点追问」：通过 agents.get / agents.resume 恢复节点会话并发起 followup，支持按次切换模型与推理等级。
+ */
+export async function sendImSessionMessage(
+  opts: SendImSessionOptions,
+  deps: DriverDeps,
+): Promise<SendImSessionResult> {
+  const agents = deps.resolve('agents') as {
+    create?(o: unknown): Promise<{ agent?: unknown; dispose?: () => Promise<void> } | unknown>
+    resume?(o: unknown): Promise<{ agent?: unknown; dispose?: () => Promise<void> } | unknown>
+    get?(id: string): unknown
+  } | undefined
+  if (agents == null) {
+    return { ok: false, mode: 'chat', sessionId: opts.sessionId ?? '', error: '宿主未提供 agents 服务，无法发起对话' }
+  }
+
+  const isHome = opts.isHome === true || opts.project === HOME_IM_SCOPE || isGlobalImThreadId(opts.threadId)
+  const storeProject = isHome ? HOME_IM_SCOPE : opts.project
+  const threadsFile = opts.threadsFile
+  const lockKey = threadsFile != null && threadsFile !== '' ? threadsFile : storeProject
+  const staged = (opts.stagedFiles ?? []).map((s) => String(s ?? '').trim()).filter(Boolean)
+  const userVisibleText = opts.text.trim()
+  const existingIdea = opts.kind === 'idea'
+    ? (readIdeaThreads(storeProject, threadsFile).find((t) => t.id === opts.threadId) ?? null)
+    : null
+  const shouldAutoTitle = existingIdea != null
+    && opts.threadId !== HOME_ASSISTANT_THREAD_ID
+    && isIdeaTitleAutoCandidate(existingIdea)
+  const stage1Title = shouldAutoTitle ? deriveFallbackIdeaTitle(userVisibleText, staged) : ''
+  const effectiveTitle = stage1Title !== '' ? stage1Title : (opts.title ?? existingIdea?.title ?? '')
+
+  const fakeUnitForOpts: Unit | null = (opts.llmProvider != null || opts.model != null || opts.reasoningEffort != null)
+    ? {
+      id: opts.unitId ?? opts.threadId,
+      type: 'task',
+      parent: null,
+      title: effectiveTitle,
+      status: 'planned',
+      deps: [],
+      acceptance: [],
+      scope: [],
+      ...(opts.llmProvider != null ? { llmProvider: opts.llmProvider } : {}),
+      ...(opts.model != null ? { model: opts.model } : {}),
+      ...(opts.reasoningEffort != null ? { reasoningEffort: opts.reasoningEffort } : {}),
+    }
+    : null
+  const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts)
+
+  let sid = String(opts.sessionId ?? '').trim()
+  let agent: Record<string, unknown> | null = null
+
+  try {
+    if (sid !== '') {
+      const live = typeof agents.get === 'function' ? agents.get(sid) : null
+      if (live != null && typeof live === 'object') {
+        agent = (agentOfHandle(live) ?? live) as Record<string, unknown>
+      } else if (imAgentHandles.has(sid)) {
+        agent = imAgentHandles.get(sid)!.agent as Record<string, unknown>
+      } else if (typeof agents.resume === 'function') {
+        try {
+          const handle = await agents.resume({ resumeSessionId: sid, agentOptions })
+          const extracted = agentOfHandle(handle)
+          if (extracted != null) {
+            agent = extracted as Record<string, unknown>
+            const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
+            imAgentHandles.set(sid, { agent, dispose })
+          } else if (opts.kind === 'idea') {
+            deps.log('idea session resume returned no agent, recreating', { sessionId: sid })
+            sid = ''
+          }
+        } catch (e) {
+          if (opts.kind !== 'idea') throw e
+          deps.log('idea session resume failed, recreating', {
+            sessionId: sid,
+            error: e instanceof Error ? e.message : String(e),
+          })
+          sid = ''
+        }
+      }
+    }
+
+    if (agent == null && opts.kind === 'idea') {
+      if (typeof agents.create !== 'function') {
+        return { ok: false, mode: 'chat', sessionId: sid, error: '宿主未提供 agents.create 能力' }
+      }
+      const parentAnchorId = isHome ? '' : readProjectAnchorId(opts.project)
+      const proposedId = sid !== '' ? sid : ((isHome ? 'im-home-' : 'im-idea-') + randomUUID().slice(0, 12))
+      const sessionCwd = isHome
+        ? resolve(
+          (opts.agentCwd ?? '').trim() !== ''
+            ? opts.agentCwd!.trim()
+            : (deps.anchorCwd || deps.dataRoot || process.cwd()),
+        )
+        : resolve(opts.project)
+      const handle = await agents.create({
+        sessionId: proposedId,
+        meta: {
+          cwd: sessionCwd,
+          agentPreset: deps.agentPreset,
+          origin: 'subagent',
+          delegationDepth: 1,
+          ...(parentAnchorId !== '' ? { parentSession: parentAnchorId } : {}),
+        },
+        agentOptions,
+      })
+      const extracted = agentOfHandle(handle)
+      if (extracted == null) {
+        return { ok: false, mode: 'chat', sessionId: '', error: '创建项目会话失败：宿主未返回有效 agent' }
+      }
+      agent = extracted as Record<string, unknown>
+      sid = String(agent.id ?? proposedId)
+      const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
+      imAgentHandles.set(sid, { agent, dispose })
+      nameIdeaSession(deps, handle, effectiveTitle, isHome)
+      try {
+        await withLock(lockKey, () => {
+          updateIdeaThread(storeProject, opts.threadId, {
+            sessionId: sid,
+            lastPreview: userVisibleText.slice(0, 120),
+            ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+            model: agentOptions.model,
+            llmProvider: agentOptions.provider,
+            ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
+          }, threadsFile)
+        })
+      } catch { /* 元数据写失败不阻断对话 */ }
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      mode: 'chat',
+      sessionId: sid,
+      error: '准备对话会话失败：' + (e instanceof Error ? e.message : String(e)),
+    }
+  }
+
+  if (agent == null) {
+    return {
+      ok: false,
+      mode: 'chat',
+      sessionId: sid,
+      error: '无法恢复历史节点会话（会话不在内存且宿主未提供 resume）',
+    }
+  }
+
+  const attachSuffix = staged.length > 0
+    ? '\n\n【关联附件】\n' + staged.map((f) => (isHome && opts.uploadsDir ? `- ${join(opts.uploadsDir, f)}` : `- 素材库/${f}`)).join('\n')
+    : ''
+  const dshAgent = isRealDshAgent(agent)
+  const userPrompt = `${userVisibleText}${attachSuffix}`
+
+  imSessionErrors.delete(sid)
+
+  const cleanPendingAttachments = (() => {
+    const out: Array<{ name: string; ref?: string }> = []
+    const seen = new Set<string>()
+    for (const rawName of staged) {
+      const base = attachmentBaseName(rawName) || rawName
+      const k = base.toLowerCase()
+      if (seen.has(k)) continue
+      seen.add(k)
+      if (isHome) {
+        out.push({ name: base })
+      } else {
+        const relRef = safeRelativeAttachRef(rawName, true)
+        out.push(relRef != null ? { name: base, ref: relRef } : { name: base })
+      }
+    }
+    return out
+  })()
+
+  const userMsg: ChatMessageItem = {
+    id: 'im-u-' + Date.now().toString(36),
+    role: 'user',
+    text: userVisibleText,
+    at: new Date().toISOString(),
+    ...(cleanPendingAttachments.length > 0 ? { attachments: cleanPendingAttachments } : {}),
+  }
+  pushImPendingMessage(sid, userMsg)
+  emitImEvent(storeProject, {
+    type: 'message',
+    threadId: opts.threadId,
+    ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+    sessionId: sid,
+    status: 'sending',
+    message: userMsg,
+  })
+
+  if (opts.kind === 'idea') {
+    try {
+      await withLock(lockKey, () => {
+        updateIdeaThread(storeProject, opts.threadId, {
+          sessionId: sid,
+          lastPreview: userVisibleText.slice(0, 120),
+          ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+          ...(opts.model !== undefined ? { model: opts.model } : {}),
+          ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
+          ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
+        }, threadsFile)
+      })
+    } catch { /* ignore */ }
+    if (stage1Title !== '') {
+      nameIdeaSession(deps, agent, stage1Title, isHome)
+      emitImEvent(storeProject, { type: 'thread_updated', threadId: opts.threadId })
+    }
+  }
+
+  const callFn = (
+    typeof agent.followup === 'function' ? agent.followup
+      : typeof agent.prompt === 'function' ? agent.prompt
+        : typeof agent.send === 'function' ? agent.send
+          : typeof agent.run === 'function' ? agent.run
+            : null
+  ) as ((input: unknown, options?: unknown) => Promise<unknown> | unknown) | null
+
+  if (callFn == null) {
+    return { ok: false, mode: 'chat', sessionId: sid, error: '当前宿主会话对象不支持 followup / prompt 调用' }
+  }
+
+  const readAgentEvents = (): readonly unknown[] | null => {
+    const evs = (agent as { session?: { events?: unknown } })?.session?.events
+    return Array.isArray(evs) ? evs : null
+  }
+  const collectPersistedChatMessages = (): ChatMessageItem[] => {
+    const evs = readAgentEvents()
+    if (evs != null && evs.length > 0) {
+      return extractChatMessagesFromEvents(evs, {
+        projectDir: isHome ? undefined : opts.project,
+        expectedModel: agentOptions.model,
+        expectedReasoningEffort: agentOptions.reasoningEffort,
+      }).messages
+    }
+    if (typeof opts.readSessionEvents === 'function') {
+      try {
+        const fallback = opts.readSessionEvents(sid)
+        if (Array.isArray(fallback) && fallback.length > 0) {
+          return extractChatMessagesFromEvents(fallback, {
+            projectDir: isHome ? undefined : opts.project,
+            expectedModel: agentOptions.model,
+            expectedReasoningEffort: agentOptions.reasoningEffort,
+          }).messages
+        }
+      } catch { /* 回退读取失败静默忽略 */ }
+    }
+    return []
+  }
+  const prevLen = readAgentEvents()?.length ?? 0
+
+  imAbortedSessions.delete(sid)
+  imActiveSessions.add(sid)
+  registerLiveChild(sid, {
+    project: storeProject,
+    ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+    threadId: opts.threadId,
+    role: opts.kind === 'idea' ? 'idea' : 'write',
+    expectedModel: agentOptions.model,
+    expectedReasoningEffort: agentOptions.reasoningEffort,
+    deps,
+  })
+
+  // Prompt 183 / Prompt 184：对齐 DSH 真实 UserMessage + whenIdle 契约，原样发送纯净用户消息并从内存 session.events 提取 AI 回复
+  void Promise.resolve()
+    .then(async () => {
+      const payload = dshAgent ? buildDshUserMessage(userPrompt, 'user') : userPrompt
+      const replyRaw = (dshAgent && callFn === agent.followup)
+        ? await callFn.call(agent, payload)
+        : await callFn.call(agent, payload, { agentOptions })
+      if (typeof agent.whenIdle === 'function') {
+        await (agent.whenIdle as () => Promise<unknown>).call(agent)
+      }
+      if (imAbortedSessions.has(sid)) return
+
+      // 优先从内存 agent.session.events 新增区间提取 AI 回复与 uiActions（零磁盘刷盘延迟）
+      let replyText = ''
+      let replyUiActions: ChatMessageItem['uiActions']
+      const curEvents = readAgentEvents()
+      if (curEvents != null && curEvents.length > prevLen) {
+        const delta = extractChatMessagesFromEvents(curEvents.slice(prevLen), {
+          projectDir: isHome ? undefined : opts.project,
+          expectedModel: agentOptions.model,
+          expectedReasoningEffort: agentOptions.reasoningEffort,
+        })
+        const asstMsgs = delta.messages.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+        if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
+        const collectedActions = delta.messages.flatMap((m) => m.uiActions ?? [])
+        if (collectedActions.length > 0) replyUiActions = collectedActions
+      }
+      if (replyText === '' && replyRaw !== undefined) {
+        replyText = (extractSubagentText(replyRaw) ?? extractTextFromUnknown(replyRaw)).trim()
+      }
+      if (replyText === '' && curEvents == null && typeof opts.readSessionEvents === 'function') {
+        try {
+          const fallbackEvents = opts.readSessionEvents(sid)
+          if (fallbackEvents.length > prevLen) {
+            const delta = extractChatMessagesFromEvents(fallbackEvents.slice(prevLen), { projectDir: isHome ? undefined : opts.project })
+            const asstMsgs = delta.messages.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+            if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
+            const collectedActions = delta.messages.flatMap((m) => m.uiActions ?? [])
+            if (collectedActions.length > 0) replyUiActions = collectedActions
+          }
+        } catch { /* 回退读取失败静默忽略 */ }
+      }
+
+      const persistedAfterTurn = collectPersistedChatMessages()
+      if (persistedAfterTurn.length > 0) {
+        pruneImPendingMessages(sid, persistedAfterTurn)
+      }
+
+      if (replyText !== '') {
+        const assistantMsg: ChatMessageItem = {
+          id: 'im-a-' + Date.now().toString(36),
+          role: 'assistant',
+          text: replyText,
+          at: new Date().toISOString(),
+          model: agentOptions.model,
+          ...(replyUiActions != null && replyUiActions.length > 0 ? { uiActions: replyUiActions } : {}),
+        }
+        if (!persistedAfterTurn.some((m) => isSameChatMessage(m, assistantMsg))) {
+          pushImPendingMessage(sid, assistantMsg)
+        }
+        if (opts.kind === 'idea') {
+          try {
+            await withLock(lockKey, () => {
+              updateIdeaThread(storeProject, opts.threadId, {
+                sessionId: sid,
+                lastPreview: replyText.replace(/\s+/g, ' ').slice(0, 120),
+              }, threadsFile)
+            })
+          } catch { /* ignore */ }
+        }
+        emitImEvent(storeProject, {
+          type: 'message',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'done',
+          message: assistantMsg,
+        })
+        if (opts.kind === 'idea' && shouldAutoTitle) {
+          void refineIdeaTitleWithLlm({
+            project: storeProject,
+            threadId: opts.threadId,
+            threadsFile,
+            isHome,
+            userText: userVisibleText,
+            replyText,
+            stagedFiles: staged,
+            agent,
+            agentOptions,
+            deps,
+          })
+        }
+      } else {
+        emitImEvent(storeProject, {
+          type: 'message',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'done',
+        })
+      }
+    })
+    .catch((e) => {
+      if (imAbortedSessions.has(sid)) {
+        deps.log('im session followup aborted by user', { threadId: opts.threadId, sessionId: sid })
+        return
+      }
+      const errMsg = e instanceof Error ? e.message : String(e)
+      imSessionErrors.set(sid, errMsg)
+      deps.log('im session followup failed', { threadId: opts.threadId, sessionId: sid, error: errMsg })
+      emitImEvent(storeProject, {
+        type: 'message',
+        threadId: opts.threadId,
+        ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+        sessionId: sid,
+        status: 'error',
+        error: errMsg,
+      })
+    })
+    .finally(() => {
+      try {
+        const finalPersisted = collectPersistedChatMessages()
+        if (finalPersisted.length > 0) {
+          pruneImPendingMessages(sid, finalPersisted)
+        }
+      } catch { /* 清理 pending 失败不影响收尾 */ }
+      imActiveSessions.delete(sid)
+      imAbortedSessions.delete(sid)
+      unregisterLiveChild(sid)
+    })
+
+  return { ok: true, mode: 'chat', sessionId: sid }
+}
+
+export interface ImAbortResult {
+  ok: boolean
+  aborted: boolean
+  wasBusy: boolean
+  sessionId: string
+  error?: string
+}
+
+/**
+ * 协作式中止 IM 日常会话 / 节点追问会话（Prompt 209）：
+ *  - 依次尝试 subagents.interrupt 与内存/宿主代理上的 interrupt / abort / cancel（捕获异常不抛错）；
+ *  - 立即移出 imActiveSessions、清理 liveProgressByChild 与 activeChildMeta，并推送 done(aborted:true) 事件。
+ */
+export async function abortImSession(
+  opts: { project: string; threadId: string; sessionId: string },
+  deps: DriverDeps,
+): Promise<ImAbortResult> {
+  const storeProject = opts.project.trim()
+  const threadId = opts.threadId.trim()
+  const sid = opts.sessionId.trim()
+  if (sid === '') {
+    return { ok: false, aborted: false, wasBusy: false, sessionId: '', error: '当前会话尚未建立有效 sessionId' }
+  }
+  const wasBusy = imActiveSessions.has(sid) || activeChildMeta.has(sid) || liveProgressByChild.has(sid)
+  imAbortedSessions.add(sid)
+  imSessionErrors.delete(sid)
+
+  let signaled = false
+  try {
+    const sub = deps.resolve('subagents') as { interrupt?: (id: string, authority?: unknown) => unknown } | undefined
+    if (typeof sub?.interrupt === 'function') {
+      const anchorAgent = agentOfHandle(anchors.get(projectKey(storeProject))?.handle ?? null)
+      if (anchorAgent != null) {
+        await Promise.resolve(sub.interrupt(sid, { kind: 'ancestor', agent: anchorAgent }))
+      } else {
+        await Promise.resolve(sub.interrupt(sid))
+      }
+      signaled = true
+    }
+  } catch (e) {
+    deps.log('abort im session: subagents.interrupt failed', {
+      threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+    })
+  }
+
+  const trySignalAgent = async (ag: unknown): Promise<void> => {
+    if (ag == null || typeof ag !== 'object') return
+    const obj = ag as Record<string, unknown>
+    for (const fnName of ['interrupt', 'abort', 'cancel'] as const) {
+      if (typeof obj[fnName] !== 'function') continue
+      try {
+        await Promise.resolve((obj[fnName] as () => unknown).call(obj))
+        signaled = true
+        return
+      } catch (e) {
+        deps.log(`abort im session: agent.${fnName} failed`, {
+          threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
+  }
+
+  const handle = imAgentHandles.get(sid)
+  if (handle?.agent != null) {
+    await trySignalAgent(handle.agent)
+  }
+  if (!signaled) {
+    try {
+      const agents = deps.resolve('agents') as { get?: (id: string) => unknown } | undefined
+      if (typeof agents?.get === 'function') {
+        const liveAgent = await Promise.resolve(agents.get(sid))
+        await trySignalAgent(liveAgent)
+      }
+    } catch (e) {
+      deps.log('abort im session: agents.get failed', {
+        threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+      })
+    }
+  }
+
+  const meta = activeChildMeta.get(sid)
+  imActiveSessions.delete(sid)
+  activeChildMeta.delete(sid)
+  liveProgressByChild.delete(sid)
+  bumpLiveStamp(storeProject)
+  emitImEvent(storeProject, {
+    type: 'done',
+    threadId,
+    ...(meta?.unitId != null ? { unitId: meta.unitId } : {}),
+    sessionId: sid,
+    status: 'done',
+    aborted: true,
+  })
+  emitImEvent(storeProject, {
+    type: 'thread_updated',
+    threadId,
+    ...(meta?.unitId != null ? { unitId: meta.unitId } : {}),
+    sessionId: sid,
+  })
+  deps.log('abort im session completed', { threadId, sessionId: sid, wasBusy, signaled })
+  return { ok: true, aborted: true, wasBusy, sessionId: sid }
+}
+
 
 

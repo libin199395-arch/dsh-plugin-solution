@@ -9,7 +9,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
-import { matchImagePageRule, type DocFormatImagePageRule } from '../imagepagerule.js'
+import { matchStandalonePageRule, type DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { API, apiPost } from './http.js'
 import { contentMediaUrl, type HighlightSpec } from './mdview.js'
@@ -53,6 +53,8 @@ import {
   domToInlineMd,
   formatBlockWithStyle,
   formatStandaloneImageRuleLabel,
+  formatStandalonePageRuleLabel,
+  hasAutoPageRuleBlocks,
   hasAutoPageRuleImageBlocks,
   insertBlockAfter,
   mergeParagraphWithPrev,
@@ -61,6 +63,7 @@ import {
   removeDirectiveBlockSmart,
   replaceBlockSlice,
   resolveImageBlockCaption,
+  resolveTableBlockCaption,
   splitEditableBlocksIntoSheets,
   splitParagraphWithDirectives,
   stripInlineFormatMd,
@@ -79,6 +82,7 @@ import {
   type EditablePendingTipBlock,
   type EditableTableBlock,
   type ImagePageRuleMatcher,
+  type TablePageRuleMatcher,
   type InlineDomNode,
   type SheetSeg,
   type SplitOriginRecord,
@@ -89,6 +93,8 @@ export {
   domToInlineMd,
   formatBlockWithStyle,
   formatStandaloneImageRuleLabel,
+  formatStandalonePageRuleLabel,
+  hasAutoPageRuleBlocks,
   hasAutoPageRuleImageBlocks,
   insertBlockAfter,
   mergeParagraphWithPrev,
@@ -97,6 +103,7 @@ export {
   removeDirectiveBlockSmart,
   replaceBlockSlice,
   resolveImageBlockCaption,
+  resolveTableBlockCaption,
   splitEditableBlocksIntoSheets,
   toggleZhuBold,
   type BlockTextAlign,
@@ -111,14 +118,15 @@ export {
   type EditablePendingTipBlock,
   type EditableTableBlock,
   type ImagePageRuleMatcher,
+  type TablePageRuleMatcher,
   type InlineDomNode,
   type SheetSeg,
   type SplitOriginRecord,
 }
 
 /**
- * 检测 Markdown 正文中是否存在命中格式库 `image.pageRules`（且 `ownPage !== false`）的独立分页图片块。
- * 复用 `parseEditableBlocks` 与 `matchImagePageRule`，与静态全文预览及 Word 出稿判定口径 100% 一致。
+ * 检测 Markdown 正文中是否存在命中格式库 `image.pageRules`（且 `ownPage !== false`）的独立分页图片块或表格块。
+ * 复用 `parseEditableBlocks` 与 `matchStandalonePageRule`，与静态全文预览及 Word 出稿判定口径 100% 一致。
  */
 export function mdHasAutoPageRuleImage(
   md: string,
@@ -126,7 +134,11 @@ export function mdHasAutoPageRuleImage(
 ): boolean {
   if (md === '' || !Array.isArray(rules) || rules.length === 0) return false
   const blocks = parseEditableBlocks(md)
-  return hasAutoPageRuleImageBlocks(blocks, (cap, p) => matchImagePageRule(cap, p, rules))
+  return hasAutoPageRuleImageBlocks(
+    blocks,
+    (cap, p) => matchStandalonePageRule('image', cap, p, rules),
+    (cap) => matchStandalonePageRule('table', cap, undefined, rules),
+  )
 }
 
 export type BlockImageUploadTarget =
@@ -615,10 +627,12 @@ function renderMergedTable(
             ...(cellBg != null ? { backgroundColor: cellBg } : {}),
             ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
           }
-          return h(tag, attrs, cell.text.trim() === '' ? '\u00a0'
+          const rawCellText = cell.text ?? ''
+          const displayCellText = rawCellText.endsWith('\n') ? rawCellText + '\u00a0' : rawCellText
+          return h(tag, attrs, rawCellText === '' ? '\u00a0'
             : (hl != null && hl.query !== '' && hlCounter != null
-              ? renderInlineRichHighlighted(cell.text, hl, hlCounter, keyPrefix + '-c' + String(ri) + '-' + String(ci))
-              : renderInlineRich(cell.text)))
+              ? renderInlineRichHighlighted(displayCellText, hl, hlCounter, keyPrefix + '-c' + String(ri) + '-' + String(ci))
+              : renderInlineRich(displayCellText)))
         }),
       )
       })),
@@ -733,11 +747,18 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (!Array.isArray(imagePageRules) || imagePageRules.length === 0) return map
     for (let i = 0; i < blocks.length; i += 1) {
       const blk = blocks[i]
-      if (blk.kind !== 'image') continue
-      const caption = resolveImageBlockCaption(blocks, i)
-      const matched = matchImagePageRule(caption, blk.path, imagePageRules)
-      if (matched != null && matched.ownPage !== false) {
-        map.set(i, matched)
+      if (blk.kind === 'image') {
+        const caption = resolveImageBlockCaption(blocks, i)
+        const matched = matchStandalonePageRule('image', caption, blk.path, imagePageRules)
+        if (matched != null && matched.ownPage !== false) {
+          map.set(i, matched)
+        }
+      } else if (blk.kind === 'table') {
+        const caption = resolveTableBlockCaption(blocks, i)
+        const matched = matchStandalonePageRule('table', caption, undefined, imagePageRules)
+        if (matched != null && matched.ownPage !== false) {
+          map.set(i, matched)
+        }
       }
     }
     return map
@@ -2782,6 +2803,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
         ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
         ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
+        ...(b.formulas != null ? { formulas: b.formulas } : {}),
       }
       return h('div', { className: 'sw-be-item active is-table', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         h(UnifiedTableGrid, {
@@ -3042,7 +3064,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const initOri = props.paperVisual!.initialOrientation
     const sheets: SheetSeg<unknown>[] = splitEditableBlocksIntoSheets(blocks, {
       initialOrientation: initOri,
-      matchRule: (cap, p) => matchImagePageRule(cap, p, imagePageRules),
+      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
+      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
       mapItem: (_blk, idx) => renderedBlocks[idx],
     })
     const sheetNodes: unknown[] = []
@@ -3084,7 +3107,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         ))
       } else if (si > 0 && seg.items.length > 0) {
         const autoLabel = seg.standaloneImage === true
-          ? '自动分页 · ' + (seg.ruleLabel ?? '独立大图页')
+          ? '自动分页 · ' + (seg.ruleLabel ?? '独立分页')
           : '自动恢复 · ' + (seg.paperSize === 'A3' ? 'A3 ' : 'A4 ') + (seg.orientation === 'landscape' ? '横向' : '纵向')
         sheetNodes.push(h('div', {
           key: 'gap-auto-' + String(si),

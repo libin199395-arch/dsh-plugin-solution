@@ -88,13 +88,13 @@ export function extractCellShading(raw: string): { shading?: string; text: strin
   const hex = (low === '无' || low === 'none' || low === 'transparent')
     ? 'none'
     : (SHADING_PRESET_MAP[tok] ?? tok.toUpperCase())
-  const cleaned = s.replace(CELL_SHADING_RE, '').trim()
+  const cleaned = s.replace(CELL_SHADING_RE, '')
   return { shading: hex, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的底纹标记（`hex` 为 `'none'`/`'transparent'`/`'无'` 时写入显式无底纹；为空/null 时清除） */
 export function setCellShading(raw: string, hex: string | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_SHADING_RE, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_SHADING_RE, '')
   const trimmed = String(hex ?? '').trim()
   const low = trimmed.toLowerCase()
   if (low === 'none' || low === 'transparent' || low === '无') {
@@ -116,13 +116,13 @@ export function extractCellVAlign(raw: string): { vAlign?: TableCellVAlign; text
   let vAlign: TableCellVAlign = 'center'
   if (low === '顶' || low === '上' || low === 'top') vAlign = 'top'
   else if (low === '底' || low === '下' || low === 'bottom') vAlign = 'bottom'
-  const cleaned = s.replace(CELL_VALIGN_RE, '').trim()
+  const cleaned = s.replace(CELL_VALIGN_RE, '')
   return { vAlign, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的垂直对齐标记（默认 `'center'` 或 `null` 时清除标记，与底纹标记正交） */
 export function setCellVAlign(raw: string, vAlign: TableCellVAlign | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_VALIGN_RE, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_VALIGN_RE, '')
   if (vAlign === 'top') return '【垂直=顶】' + cleaned
   if (vAlign === 'bottom') return '【垂直=底】' + cleaned
   return cleaned
@@ -140,13 +140,13 @@ export function extractCellAlign(raw: string): { align?: TableCellAlign; text: s
   let align: TableCellAlign = 'left'
   if (low === '中' || low === '居中' || low === 'center') align = 'center'
   else if (low === '右' || low === 'right') align = 'right'
-  const cleaned = s.replace(CELL_ALIGN_RE_G, '').trim()
+  const cleaned = s.replace(CELL_ALIGN_RE_G, '')
   return { align, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的水平对齐标记（`null`/`undefined` 时清除标记，与底纹/垂直对齐/框线正交） */
 export function setCellAlign(raw: string, align: TableCellAlign | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_ALIGN_RE_G, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_ALIGN_RE_G, '')
   if (align === 'left') return '【对齐=左】' + cleaned
   if (align === 'center') return '【对齐=中】' + cleaned
   if (align === 'right') return '【对齐=右】' + cleaned
@@ -171,13 +171,13 @@ export function extractCellFont(raw: string): { font?: string; text: string } {
   if (m == null) return { text: s }
   const font = normalizeCellFont(m[1])
   if (font == null) return { text: s }
-  const cleaned = s.replace(CELL_FONT_RE_G, '').trim()
+  const cleaned = s.replace(CELL_FONT_RE_G, '')
   return { font, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的字体标记（`null`/`undefined`/空串或非法字符时清除标记，与字号/底纹/对齐/框线正交） */
 export function setCellFont(raw: string, font: string | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_FONT_RE_G, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_FONT_RE_G, '')
   const norm = normalizeCellFont(font)
   if (norm == null) return cleaned
   return '【字体=' + norm + '】' + cleaned
@@ -199,13 +199,13 @@ export function extractCellFontSize(raw: string): { fontSize?: number; text: str
   if (m == null) return { text: s }
   const fontSize = normalizeCellFontSize(Number(m[1]))
   if (fontSize == null) return { text: s }
-  const cleaned = s.replace(CELL_FONT_SIZE_RE_G, '').trim()
+  const cleaned = s.replace(CELL_FONT_SIZE_RE_G, '')
   return { fontSize, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的字号标记（`null`/`undefined` 或越界时清除标记，与底纹/对齐/框线正交） */
 export function setCellFontSize(raw: string, fontSize: number | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_FONT_SIZE_RE_G, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_FONT_SIZE_RE_G, '')
   const norm = normalizeCellFontSize(fontSize)
   if (norm == null) return cleaned
   return '【字号=' + String(norm) + 'pt】' + cleaned
@@ -271,13 +271,13 @@ export function extractCellBorders(raw: string): { borders?: TableCellBorders; t
     }
   }
   if (count === 0) return { text: s }
-  const cleaned = s.replace(CELL_BORDERS_RE_G, '').trim()
+  const cleaned = s.replace(CELL_BORDERS_RE_G, '')
   return { borders: parsed, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的按边框线标记（仅序列化被覆盖的边；空对象或 `null` 时清除标记） */
 export function setCellBorders(raw: string, borders: TableCellBorders | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_BORDERS_RE_G, '').trim()
+  const cleaned = String(raw ?? '').replace(CELL_BORDERS_RE_G, '')
   if (borders == null) return cleaned
   const entries: string[] = []
   for (const [side, cn] of BORDER_SERIALIZE_ORDER) {
@@ -307,7 +307,7 @@ export function setCellBorders(raw: string, borders: TableCellBorders | null | u
 export type TableColAlign = 'left' | 'center' | 'right' | null
 
 export function isTableSeparatorCells(cells: string[]): boolean {
-  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c))
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.trim()))
 }
 
 /**
@@ -413,7 +413,6 @@ function autoMergeColumns(cells: TableCellSpec[][]): void {
     headCell.text = raw
       .replace(/[【〖]合并列[】〗]/g, '')
       .replace(/[【〖]不合并[】〗]/g, '')
-      .trim()
     if (optOut) continue
     let runTop = -1
     let runText = ''

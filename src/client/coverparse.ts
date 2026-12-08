@@ -10,6 +10,8 @@
  *
  * 每块记录精确字符区间 `[start, end]`，满足 `md.slice(b.start, b.end) === b.raw`。
  */
+import { parseFormulaMapJson, recalculateTableGrid, serializeFormulaMapJson, type TableFormulaMap } from '../formula.ts'
+
 /** 存量旧标记一次性薄映射表（与 src/covermd.ts 同源；保持 coverparse.ts 零运行期依赖便于直接 Node 单测） */
 const LEGACY_COVER_MARKER_PROPS: Record<string, {
   font: string
@@ -84,6 +86,7 @@ export interface CoverTableBlock extends CoverBlockBase {
   rawRows: string[][]
   colWidths?: number[]
   rowHeights?: Array<number | null>
+  formulas?: TableFormulaMap
 }
 
 export interface CoverHeadingBlock extends CoverBlockBase {
@@ -352,6 +355,16 @@ function parseTableRowHeightsMod(mods: string[]): Array<number | null> | undefin
   return undefined
 }
 
+function parseTableFormulasMod(mods: string[]): TableFormulaMap | undefined {
+  for (const mod of mods) {
+    const m = /^(?:公式|formulas?)\s*[=:]\s*(.+)$/i.exec(mod.trim())
+    if (m == null) continue
+    const parsed = parseFormulaMapJson(m[1])
+    if (parsed != null) return parsed
+  }
+  return undefined
+}
+
 function parseImageWidth(raw: string): number | undefined {
   const m = /(?:宽|width)\s*[=:]\s*([\d.]+)\s*(cm)?/i.exec(raw) ?? /(?:^|[|｜])\s*([\d.]+)\s*cm\s*(?:$|[|｜])/i.exec(raw)
   if (m == null) return undefined
@@ -375,6 +388,14 @@ function parseBlankRepeat(body: string): number {
   return Math.min(n, 30)
 }
 
+/** 剥离 Markdown 管道语法紧邻的至多 1 个前导空格与至多 1 个尾随空格（保留其余用户显式空格） */
+function stripPipePadding(raw: string): string {
+  let s = raw
+  if (s.startsWith(' ')) s = s.slice(1)
+  if (s.endsWith(' ')) s = s.slice(0, -1)
+  return s
+}
+
 function splitPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
@@ -387,15 +408,15 @@ function splitPipeRow(line: string): string[] {
   let buf = ''
   for (let i = 0; i < s.length; i += 1) {
     if (s[i] === '\\' && s[i + 1] === '|') { buf += '|'; i += 1; continue }
-    if (s[i] === '|') { out.push(buf.trim()); buf = ''; continue }
+    if (s[i] === '|') { out.push(stripPipePadding(buf)); buf = ''; continue }
     buf += s[i]
   }
-  out.push(buf.trim())
+  out.push(stripPipePadding(buf))
   return out
 }
 
 function isSeparatorCells(cells: string[]): boolean {
-  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c))
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.trim()))
 }
 
 function parseAlignsFromSep(cells: string[], cols: number): CoverBlockAlign[] {
@@ -725,12 +746,25 @@ export function expandCoverVarToPlainText(
   return { text: serializeLiveTokensToMd(nextTokens), changed }
 }
 
+function encodeEdgeSpaces(s: string): string {
+  return s
+    .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
+    .replace(/ +$/, (m) => '&nbsp;'.repeat(m.length))
+}
+
 function unescapeCell(raw: string): string {
-  return raw.trim().replace(/<br\s*\/?>/gi, '\n')
+  return raw
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
 }
 
 function escapeCell(raw: string): string {
-  return raw.replace(/\r\n?/g, '\n').trim().replace(/\|/g, '\\|').replace(/\n/g, '<br>')
+  const norm = String(raw ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\|/g, '\\|')
+    .replace(/\n/g, '<br>')
+  return encodeEdgeSpaces(norm)
 }
 
 const HEADING_MARKER_RE = /^标题([1-9])$/
@@ -896,6 +930,7 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
         }
         const colWidths = parseTableColWidthsMod(parts.slice(1))
         const rowHeights = parseTableRowHeightsMod(parts.slice(1))
+        const formulas = parseTableFormulasMod(parts.slice(1))
         // 向下找紧随其后的管道表（允许中间夹空行）
         let k = i + 1
         while (k < lines.length && lines[k].text.trim() === '') k += 1
@@ -932,6 +967,7 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
             ...(fontSize != null ? { fontSize } : {}),
             ...(colWidths != null ? { colWidths } : {}),
             ...(rowHeights != null ? { rowHeights } : {}),
+            ...(formulas != null ? { formulas } : {}),
             headers,
             aligns,
             rows,
@@ -1388,7 +1424,15 @@ export function serializeCoverBlock(b: CoverBlock): string {
   if (b.kind === 'table') {
     let cols = Math.max(b.headers.length, b.aligns.length, 1)
     for (const r of b.rows) if (r.length > cols) cols = r.length
-    const hd = Array.from({ length: cols }, (_, c) => escapeCell(b.headers[c] ?? ''))
+    let effHeaders = Array.from({ length: cols }, (_, c) => b.headers[c] ?? '')
+    let effRows = b.rows.map((r) => Array.from({ length: cols }, (_, c) => r[c] ?? ''))
+    const formulaJson = serializeFormulaMapJson(b.formulas)
+    if (formulaJson !== '' && b.formulas != null) {
+      const recalc = recalculateTableGrid([effHeaders, ...effRows], b.formulas)
+      effHeaders = recalc.rows[0] ?? effHeaders
+      effRows = recalc.rows.slice(1)
+    }
+    const hd = Array.from({ length: cols }, (_, c) => escapeCell(effHeaders[c] ?? ''))
     const sep = Array.from({ length: cols }, (_, c) => {
       const a = b.aligns[c] ?? 'left'
       return a === 'center' ? ':--:' : a === 'right' ? '--:' : ':--'
@@ -1406,10 +1450,13 @@ export function serializeCoverBlock(b: CoverBlock): string {
     if (b.rowHeights != null && b.rowHeights.some((h) => h != null && h > 0)) {
       tblMods.push('行高=' + b.rowHeights.map((h) => (h != null && h > 0 ? String(round1(h)) : '0')).join(','))
     }
+    if (formulaJson !== '') {
+      tblMods.push('公式=' + formulaJson)
+    }
     if (tblMods.length > 0) out.push('【封面表格|' + tblMods.join('|') + '】')
     out.push('| ' + hd.join(' | ') + ' |')
     out.push('| ' + sep.join(' | ') + ' |')
-    for (const r of b.rows) {
+    for (const r of effRows) {
       const cells = Array.from({ length: cols }, (_, c) => escapeCell(r[c] ?? ''))
       out.push('| ' + cells.join(' | ') + ' |')
     }

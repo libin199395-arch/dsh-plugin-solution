@@ -368,6 +368,12 @@ function renderInteractiveTable(
             : (cell.shading != null && cell.shading !== ''
               ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
               : 'transparent')
+          const rawCellText = cell.text ?? ''
+          const cellDisplay = rawCellText === ''
+            ? '\u00a0'
+            : rawCellText.endsWith('\n')
+              ? renderInlineRich(rawCellText + '\u00a0')
+              : renderInlineRich(rawCellText)
           return h(tag, {
             key: ci,
             ...(colSpan != null ? { colSpan } : {}),
@@ -382,7 +388,7 @@ function renderInteractiveTable(
               ...(cellBg != null ? { backgroundColor: cellBg } : {}),
               fontWeight: 400,
             },
-          }, cell.text.trim() === '' ? '\u00a0' : renderInlineRich(cell.text))
+          }, cellDisplay)
         }),
       )
       }),
@@ -664,7 +670,7 @@ function setDomCaretAtRawOffset(container: HTMLElement, targetRaw: number): void
 function renderLiveRichDisplay(raw: string, resolver: CoverVarResolver): unknown {
   const tokens = tokenizeCoverLiveText(raw)
   if (tokens.length === 0) return '\u00a0'
-  return tokens.map((tok, i) => {
+  const nodes: unknown[] = tokens.map((tok, i) => {
     if (tok.kind === 'br') return h('br', { key: 'br-' + String(i) })
     if (tok.kind === 'text') return h('span', { key: 't-' + String(i) }, renderInlineRich(tok.text))
     const val = resolver.resolveVar(tok.key, tok.fallback)
@@ -676,6 +682,10 @@ function renderLiveRichDisplay(raw: string, resolver: CoverVarResolver): unknown
       title: `${lbl} · ${tok.raw}（实值调版保护变量；点击该段后可右键或点「展开为纯文本」转为可编辑文字）`,
     }, val)
   })
+  if (tokens[tokens.length - 1]?.kind === 'br') {
+    nodes.push('\u00a0')
+  }
+  return nodes
 }
 
 /** 实值调版变量原子块富编辑器：受控 contentEditable，支持真光标/真换行/真删行、变量原子保护与右键转纯文本 */
@@ -690,6 +700,7 @@ function CoverLiveEditable(props: {
   onCaretChange?: (sel: { start: number; end: number }) => void
   onSplitAtCaret?: (start: number, end: number) => void
   onMergeWithPrev?: () => void
+  onDeleteEmpty?: () => void
   onChange: (next: string) => void
   onCommit: () => void
   onToast?: (msg: string) => void
@@ -1062,6 +1073,7 @@ function CoverLiveEditable(props: {
           }
           if (s >= curRaw.length) {
             e.preventDefault()
+            if (curRaw === '') propsRef.current.onDeleteEmpty?.()
             return
           }
           const spans = buildLiveTokenSpans(curRaw)
@@ -1150,6 +1162,8 @@ function CoverAutoTextarea(props: {
   textareaRef?: (el: HTMLTextAreaElement | null) => void
   onCaretChange?: (sel: { start: number; end: number }) => void
   onSplitAtCaret?: (start: number, end: number) => void
+  onMergeWithPrev?: () => void
+  onDeleteEmpty?: () => void
   onChange: (next: string) => void
   onCommit: () => void
   onToggleBold?: () => void
@@ -1225,6 +1239,22 @@ function CoverAutoTextarea(props: {
         e.preventDefault()
         props.onCommit()
         return
+      }
+      if (props.multiline !== true && k === 'backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const el = ref.current
+        if (el != null && props.readOnly !== true && (el.selectionStart ?? 0) === 0 && (el.selectionEnd ?? 0) === 0 && props.onMergeWithPrev != null) {
+          e.preventDefault()
+          props.onMergeWithPrev()
+          return
+        }
+      }
+      if (props.multiline !== true && k === 'delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const el = ref.current
+        if (el != null && props.readOnly !== true && el.value === '' && props.onDeleteEmpty != null) {
+          e.preventDefault()
+          props.onDeleteEmpty()
+          return
+        }
       }
       if (props.multiline !== true && k === 'enter') {
         e.preventDefault()
@@ -1338,7 +1368,7 @@ function CoverInteractivePage(props: {
   isLiveMode: boolean
   varResolver: CoverVarResolver
   onToast: (msg: string) => void
-  onSelect: (id: string | null, initialCaret?: 'start' | 'end' | number) => void
+  onSelect: (id: string | null, initialCaret?: 'start' | 'end' | number, skipEmptyNormalize?: boolean) => void
   onChange: (nextMd: string) => void
   onEditTable: (block: CoverTableBlock) => void
   imageUrls: Map<string, string>
@@ -2053,10 +2083,24 @@ function CoverInteractivePage(props: {
           generating ? h('span', { className: 'sw-spin' }) : null,
           generating ? 'AI 生成中…' : '✨ AI',
         ),
-        ...generatedText.split(/\r?\n\r?\n+/).map((para, pIdx) => h('p', {
-          key: pIdx,
-          style: paraStyle,
-        }, renderInlineRich(para))),
+        ...generatedText.split(/\r?\n/).map((ln, pIdx) => (
+          ln.trim() === ''
+            ? h('div', {
+              key: pIdx,
+              className: 'sw-covblank',
+              style: {
+                fontFamily: paraStyle.fontFamily,
+                fontSize: paraStyle.fontSize,
+                lineHeight: paraStyle.lineHeight,
+                marginTop: paraStyle.marginTop,
+                marginBottom: paraStyle.marginBottom,
+              },
+            }, '\u00a0')
+            : h('p', {
+              key: pIdx,
+              style: paraStyle,
+            }, renderInlineRich(ln))
+        )),
       )
     }
 
@@ -2141,7 +2185,20 @@ function CoverInteractivePage(props: {
     const e = Math.max(s, Math.min(end, b.text.length))
     const beforeText = b.text.slice(0, s)
     const afterText = b.text.slice(e)
-    const beforeMd = serializeCoverBlock({ ...b, text: beforeText })
+    const beforeMd = b.kind === 'text' && beforeText.trim() === ''
+      ? serializeCoverBlock({
+        kind: 'blank',
+        id: b.id,
+        start: b.start,
+        end: b.end,
+        raw: b.raw,
+        count: 1,
+        extraModifiers: [],
+        ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),
+        ...(b.spaceAfter != null ? { spaceAfter: b.spaceAfter } : {}),
+        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+      })
+      : serializeCoverBlock({ ...b, text: beforeText })
     const afterMd = serializeCoverBlock({ ...b, text: afterText })
     const eol = props.md.includes('\r\n') ? '\r\n' : '\n'
     const nextMd = replaceCoverBlockSlice(props.md, b, beforeMd + eol + afterMd)
@@ -2150,16 +2207,28 @@ function CoverInteractivePage(props: {
     const created = nextBlocks.find((nb) => nb.start >= targetStart && nb.kind === b.kind)
     props.onChange(nextMd)
     if (created != null) {
-      props.onSelect(created.id, 'start')
+      props.onSelect(created.id, 'start', true)
     }
+  }
+
+  const deleteEmptyBlock = (b: CoverTextBlock): void => {
+    if (b.text !== '' || props.allBlocks.length <= 1) return
+    const nextMd = deleteCoverBlockSlice(props.md, b)
+    props.onChange(nextMd)
+    props.onSelect(null, 'end', true)
   }
 
   const mergeBlockWithPrev = (b: CoverTextBlock): void => {
     const idxInAll = props.allBlocks.findIndex((x) => x.id === b.id)
-    if (idxInAll <= 0) return
+    if (idxInAll <= 0) {
+      if (b.text === '' && props.allBlocks.length > 1) deleteEmptyBlock(b)
+      return
+    }
     const prev = props.allBlocks[idxInAll - 1]
-    if (prev == null || prev.kind !== 'text') return
-    if (!props.page.blocks.some((pb) => pb.id === prev.id)) return
+    if (prev == null || prev.kind !== 'text' || !props.page.blocks.some((pb) => pb.id === prev.id)) {
+      if (b.text === '' && props.allBlocks.length > 1) deleteEmptyBlock(b)
+      return
+    }
     const joinPos = prev.text.length
     const mergedMd = serializeCoverBlock({ ...prev, text: prev.text + b.text })
     const nextMd = props.md.slice(0, prev.start) + mergedMd + props.md.slice(b.end)
@@ -2167,7 +2236,7 @@ function CoverInteractivePage(props: {
     const updatedPrev = nextBlocks.find((nb) => nb.start === prev.start && nb.kind === 'text')
     props.onChange(nextMd)
     if (updatedPrev != null) {
-      props.onSelect(updatedPrev.id, joinPos)
+      props.onSelect(updatedPrev.id, joinPos, true)
     }
   }
 
@@ -2280,15 +2349,23 @@ function CoverInteractivePage(props: {
     }
 
     if (!active) {
+      const rawText = b.text ?? ''
+      const hasVisibleSpaces = /[ \u00a0\u3000]/.test(rawText)
+      const needsMinHeight = rawText === '' || rawText.trim() === ''
+      const displayText = rawText === ''
+        ? '\u00a0'
+        : rawText.endsWith('\n')
+          ? rawText + '\u00a0'
+          : (rawText.trim() === '' && !hasVisibleSpaces ? '\u00a0' : rawText)
       return h('div', {
         key: b.id,
         className: 'sw-covline sw-cov-edblock',
-        style: typoStyle,
+        style: needsMinHeight ? { ...typoStyle, minHeight: '1em' } : typoStyle,
         title: '点击直接编辑该行（支持字体、字号、加粗、对齐、行距、表单变量）',
         onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(b.id) },
       }, isLiveLayout
         ? renderLiveRichDisplay(b.text, props.varResolver)
-        : (b.text !== '' ? renderInlineRich(b.text) : '\u00a0'))
+        : (displayText === '\u00a0' ? '\u00a0' : renderInlineRich(displayText)))
     }
 
     const onDown = (e: MouseEvent): void => e.preventDefault()
@@ -2356,7 +2433,7 @@ function CoverInteractivePage(props: {
           type: 'button',
           className: 'sw-cov-edbtn danger',
           onMouseDown: onDown,
-          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
+          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null, 'end', true) },
         }, '删除'),
         useRibbonPortal
           ? null
@@ -2377,6 +2454,7 @@ function CoverInteractivePage(props: {
           onCaretChange: (sel) => { props.activeLiveSelRef.current = { blockId: b.id, start: sel.start, end: sel.end } },
           onSplitAtCaret: (s, e) => splitBlockAtCaret(b, s, e),
           onMergeWithPrev: () => mergeBlockWithPrev(b),
+          onDeleteEmpty: () => deleteEmptyBlock(b),
           style: {
             ...typoStyle,
             marginTop: 0,
@@ -2399,6 +2477,8 @@ function CoverInteractivePage(props: {
           textareaRef: (el) => { props.activeTextAreaRef.current = el },
           onCaretChange: (sel) => { props.activeTextSelRef.current = { blockId: b.id, start: sel.start, end: sel.end } },
           onSplitAtCaret: (s, e) => splitBlockAtCaret(b, s, e),
+          onMergeWithPrev: () => mergeBlockWithPrev(b),
+          onDeleteEmpty: () => deleteEmptyBlock(b),
           style: {
             ...typoStyle,
             marginTop: 0,
@@ -2774,7 +2854,7 @@ function CoverInteractivePage(props: {
   }
 
   const renderBlankBlock = (b: CoverBlankBlock): unknown => {
-    const st = resolveCoverTextStyle(b, props.format?.body)
+    const st = resolveCoverTextStyle(b, props.format?.body ?? null)
     const n = Math.max(1, b.count)
     return h('div', {
       key: b.id,
@@ -2785,6 +2865,7 @@ function CoverInteractivePage(props: {
         key: idx,
         className: 'sw-covblank',
         style: {
+          fontFamily: cssFontFamily(st.font, st.westFont),
           fontSize: String(st.size) + 'pt',
           lineHeight: coverWordLineHeight(st.lineSpacing),
           marginTop: String(st.spaceBefore) + 'pt',
@@ -2852,6 +2933,8 @@ function CoverInteractivePage(props: {
       },
         h(UnifiedTableGrid, {
           tableId: b.id,
+          mode: 'inline',
+          autoMerge: false,
           table: {
             headers: b.headers,
             aligns: b.aligns,
@@ -2860,9 +2943,8 @@ function CoverInteractivePage(props: {
             ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
             ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
             ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
+            ...(b.formulas != null ? { formulas: b.formulas } : {}),
           },
-          mode: 'inline',
-          autoMerge: false,
           format: props.format ?? null,
           formFields: props.formCatalog?.fields,
           cmdRef: props.activeTableCmdRef,
@@ -2880,6 +2962,7 @@ function CoverInteractivePage(props: {
               rows: nextTbl.rows,
               colWidths: nextTbl.colWidths,
               rowHeights: nextTbl.rowHeights,
+              formulas: nextTbl.formulas,
             })
           },
           onOpenModal: () => {
@@ -3236,33 +3319,32 @@ export function CoverInteractivePreview(props: {
   }, [])
   const blocks = useMemo(() => parseCoverBlocks(props.md), [props.md])
 
-  const setActiveId = (id: string | null, initialCaret: 'start' | 'end' | number = 'end'): void => {
+  const setActiveId = (
+    id: string | null,
+    initialCaret: 'start' | 'end' | number = 'end',
+    skipEmptyNormalize = false,
+  ): void => {
     let nextId = id
-    // 失焦或切换块时，若原活动普通段落已被清空，自动转为【封面空行】（有显式间距时）或清理空脏行
-    if (activeId != null && activeId !== id) {
+    // 失焦或切换块时，若原活动普通段落已留空（用户按回车或工具栏留出空行），一律稳定序列化为【封面空行】
+    // 显式删除 / Backspace 合并 / 拆段切块时传 skipEmptyNormalize=true，避免覆盖已有修改
+    if (!skipEmptyNormalize && activeId != null && activeId !== id) {
       const prev = blocks.find((b) => b.id === activeId)
       if (prev != null && prev.kind === 'text' && prev.text.trim() === '') {
-        const hasSpacing = prev.spaceBefore != null || prev.spaceAfter != null || prev.lineSpacing != null
         const targetBefore = id != null ? (blocks.find((b) => b.id === id) ?? null) : null
-        let nextMd: string | null = null
-        if (hasSpacing) {
-          const blankSlice = serializeCoverBlock({
-            kind: 'blank',
-            id: prev.id,
-            start: prev.start,
-            end: prev.end,
-            raw: prev.raw,
-            count: 1,
-            extraModifiers: [],
-            ...(prev.spaceBefore != null ? { spaceBefore: prev.spaceBefore } : {}),
-            ...(prev.spaceAfter != null ? { spaceAfter: prev.spaceAfter } : {}),
-            ...(prev.lineSpacing != null ? { lineSpacing: prev.lineSpacing } : {}),
-          })
-          nextMd = replaceCoverBlockSlice(props.md, prev, blankSlice)
-        } else if (blocks.length > 1) {
-          nextMd = deleteCoverBlockSlice(props.md, prev)
-        }
-        if (nextMd != null && nextMd !== props.md) {
+        const blankSlice = serializeCoverBlock({
+          kind: 'blank',
+          id: prev.id,
+          start: prev.start,
+          end: prev.end,
+          raw: prev.raw,
+          count: 1,
+          extraModifiers: [],
+          ...(prev.spaceBefore != null ? { spaceBefore: prev.spaceBefore } : {}),
+          ...(prev.spaceAfter != null ? { spaceAfter: prev.spaceAfter } : {}),
+          ...(prev.lineSpacing != null ? { lineSpacing: prev.lineSpacing } : {}),
+        })
+        const nextMd = replaceCoverBlockSlice(props.md, prev, blankSlice)
+        if (nextMd !== props.md) {
           if (targetBefore != null) {
             const delta = nextMd.length - props.md.length
             const shiftedStart = targetBefore.start > prev.start ? targetBefore.start + delta : targetBefore.start
@@ -3646,11 +3728,10 @@ export function coverMdToPreviewLines(
       })
     } else if (b.kind === 'ai') {
       const val = (aiSlotValues?.[b.aiKey] ?? '').trim()
-      const paras = val !== '' ? val.split(/\r?\n/).filter((ln) => ln.trim() !== '') : ['〔待 AI 生成：' + b.aiKey + '〕']
-      for (const p of paras) {
+      if (val === '') {
         out.push({
           kind: 'text',
-          text: p,
+          text: '〔待 AI 生成：' + b.aiKey + '〕',
           ...(b.font != null ? { font: b.font } : {}),
           ...(b.westFont != null ? { westFont: b.westFont } : {}),
           ...(b.size != null ? { size: b.size } : {}),
@@ -3663,6 +3744,36 @@ export function coverMdToPreviewLines(
           ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
           ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
         })
+      } else {
+        for (const ln of val.split(/\r?\n/)) {
+          if (ln.trim() === '') {
+            out.push({
+              kind: 'blank',
+              ...(b.font != null ? { font: b.font } : {}),
+              ...(b.westFont != null ? { westFont: b.westFont } : {}),
+              ...(b.size != null ? { size: b.size } : {}),
+              ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),
+              ...(b.spaceAfter != null ? { spaceAfter: b.spaceAfter } : {}),
+              ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+            })
+            continue
+          }
+          out.push({
+            kind: 'text',
+            text: ln,
+            ...(b.font != null ? { font: b.font } : {}),
+            ...(b.westFont != null ? { westFont: b.westFont } : {}),
+            ...(b.size != null ? { size: b.size } : {}),
+            ...(b.bold != null ? { bold: b.bold } : {}),
+            ...(b.italic != null ? { italic: b.italic } : {}),
+            ...(b.color != null ? { color: b.color } : {}),
+            ...(b.align != null ? { align: b.align } : {}),
+            ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),
+            ...(b.spaceAfter != null ? { spaceAfter: b.spaceAfter } : {}),
+            ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+            ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
+          })
+        }
       }
     } else if (b.kind === 'text') {
       out.push({

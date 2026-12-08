@@ -291,7 +291,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
 
   return [
     /**
-     * 扫描项目 `<项目>/成果/` 目录下的真实 `.docx` / `.pdf` 成品文件（按修改时间倒序）。
+     * 扫描项目 `<项目>/成果/` 目录下的真实 `.docx` / `.pdf` / `.xlsx` 成品文件（按修改时间倒序）。
      * 解决手动修改/另存 Word 或重启工作台后，内存里的 lastAssemble 丢失导致合稿弹窗看不到成品的问题。
      */
     {
@@ -306,12 +306,12 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (!isDir) {
           return sendJson(res, 200, { ok: true, dir: outDir, exists: false, files: [] })
         }
-        const rows: Array<{ name: string; rel: string; abs: string; ext: '.docx' | '.pdf'; bytes: number; mtime: string; mtimeMs: number }> = []
+        const rows: Array<{ name: string; rel: string; abs: string; ext: '.docx' | '.pdf' | '.xlsx'; bytes: number; mtime: string; mtimeMs: number }> = []
         try {
           for (const name of readdirSync(outDir)) {
             if (name.startsWith('~$') || name.startsWith('.')) continue
             const ext = extname(name).toLowerCase()
-            if (ext !== '.docx' && ext !== '.pdf') continue
+            if (ext !== '.docx' && ext !== '.pdf' && ext !== '.xlsx') continue
             const abs = join(outDir, name)
             try {
               const st = statSync(abs)
@@ -337,7 +337,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
     },
     /**
      * 安全删除 `<项目>/成果/` 一级目录下的历史成稿（支持单文件或批量数组）。
-     * 严禁越界（`../` 或 `成果/配套材料/` 等子目录）与非 `.docx`/`.pdf` 文件；合稿或转 PDF 进行中拒绝删除。
+     * 严禁越界（`../` 或 `成果/配套材料/` 等子目录）与非 `.docx`/`.pdf`/`.xlsx` 文件；合稿或转 PDF 进行中拒绝删除。
      */
     {
       match: (method, sub) => method === 'POST' && sub === '/assemble/files/delete',
@@ -362,7 +362,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (typeof body.file === 'string' && body.file.trim() !== '') rawFiles.push(body.file)
 
         const outDir = resolvePath(project, '成果')
-        const r = deleteOutputFiles({ project, outDir, relPrefix: '成果', rawFiles })
+        const r = deleteOutputFiles({ project, outDir, relPrefix: '成果', rawFiles, allowedExts: ['.docx', '.pdf', '.xlsx'] })
         if (!r.ok) {
           return sendErr(res, r.status, r.error ?? '删除成稿失败', { deleted: r.deleted, failed: r.failed })
         }

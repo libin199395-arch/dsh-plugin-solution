@@ -205,7 +205,8 @@ export function NodeRow(props: {
    */
   const deps = Array.isArray(n.deps) ? n.deps.filter((d) => d !== n.id) : []
   const depText = deps.map((d) => props.titleOf?.(d) ?? d).join('、')
-  return h('div', {
+  const hasLivePhase = (n.status === 'doing' || n.stage === 'writing') && typeof n.livePhase === 'string' && n.livePhase !== ''
+  const rowEl = h('div', {
     className: 'sw-node' + (props.on ? ' on' : '') + (props.mark != null ? ' drop-' + props.mark : ''),
     'data-node-id': n.id,
     onClick: props.onPick,
@@ -364,6 +365,15 @@ export function NodeRow(props: {
         }, '⋯')
         : null,
     ),
+  )
+  if (!hasLivePhase) return rowEl
+  return h('div', { style: { display: 'contents' } },
+    rowEl,
+    h('div', {
+      className: 'sw-nrow-phase',
+      style: { paddingLeft: indent > 0 ? 'calc(var(--sw-tree-indent, 16px) + 22px)' : '22px' },
+      title: n.livePhase,
+    }, n.livePhase),
   )
 }
 

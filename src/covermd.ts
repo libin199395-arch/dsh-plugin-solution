@@ -449,19 +449,35 @@ function parseImageBody(body: string, defaultWidth: number | undefined): { path:
   return { path, ...(width != null ? { width } : {}), ...(align != null ? { align } : {}) }
 }
 
-/** 拆一行 GFM 管道表（处理 `\|` 转义；空单元格保留） */
+/** 剥离 Markdown 管道语法紧邻的至多 1 个前导空格与至多 1 个尾随空格（保留其余用户显式空格） */
+function stripPipePadding(raw: string): string {
+  let s = raw
+  if (s.startsWith(' ')) s = s.slice(1)
+  if (s.endsWith(' ')) s = s.slice(0, -1)
+  return s
+}
+
+/** 拆一行 GFM 管道表（处理 `\|` 转义；无损保留单元格内空格、`&nbsp;` 与 `<br>` 换行；空单元格保留） */
 function splitPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
-  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1)
+  if (s.endsWith('|')) {
+    let slashes = 0
+    for (let i = s.length - 2; i >= 0 && s.charCodeAt(i) === 92; i -= 1) slashes += 1
+    if (slashes % 2 === 0) s = s.slice(0, -1)
+  }
   const out: string[] = []
   let buf = ''
   for (let i = 0; i < s.length; i += 1) {
     if (s[i] === '\\' && s[i + 1] === '|') { buf += '|'; i += 1; continue }
-    if (s[i] === '|') { out.push(buf.trim()); buf = ''; continue }
+    if (s[i] === '|') {
+      out.push(stripPipePadding(buf).replace(/&nbsp;/gi, ' ').replace(/<br\s*\/?>/gi, '\n'))
+      buf = ''
+      continue
+    }
     buf += s[i]
   }
-  out.push(buf.trim())
+  out.push(stripPipePadding(buf).replace(/&nbsp;/gi, ' ').replace(/<br\s*\/?>/gi, '\n'))
   return out
 }
 
@@ -805,6 +821,8 @@ export interface CoverRenderOptions {
   vars?: Record<string, unknown>
   /** 预览模式：缺值用 `〔未填：key〕` 占位，方便在界面上看出还差什么 */
   preview?: boolean
+  /** 隐藏「变量 xxx 没有值」提醒（全局模板库无项目上下文时使用；语法/格式类提醒仍保留） */
+  suppressMissingVarWarnings?: boolean
 }
 
 export interface CoverRenderResult {
@@ -817,6 +835,8 @@ function renderVarsInString(
   vars: Record<string, unknown>,
   preview: boolean,
   warnings: string[],
+  seenMissing: Set<string>,
+  suppressMissingVarWarnings: boolean,
 ): string {
   const missing: string[] = []
   const rendered = raw.replace(VAR_RE, (_all, rawKey: string, fallback: string | undefined) => {
@@ -828,7 +848,13 @@ function renderVarsInString(
     missing.push(key)
     return preview ? '〔未填：' + key + '〕' : ''
   })
-  for (const key of missing) warnings.push('封面：变量 ' + key + ' 没有值' + (preview ? '（预览用〔未填〕占位）' : '，这一处留空'))
+  if (!suppressMissingVarWarnings) {
+    for (const key of missing) {
+      if (seenMissing.has(key)) continue
+      seenMissing.add(key)
+      warnings.push('封面：变量 ' + key + ' 没有值' + (preview ? '（预览用〔未填〕占位）' : '，这一处留空'))
+    }
+  }
   return rendered
 }
 
@@ -842,23 +868,25 @@ function renderVarsInString(
 export function renderCoverLines(lines: CoverMdLine[], opts: CoverRenderOptions = {}): CoverRenderResult {
   const vars = opts.vars ?? {}
   const preview = opts.preview === true
+  const suppressMissing = opts.suppressMissingVarWarnings === true
   const out: CoverMdLine[] = []
   const warnings: string[] = []
+  const seenMissing = new Set<string>()
   for (const line of lines) {
     if (line.kind === 'table' && Array.isArray(line.rows)) {
-      const nextRows = line.rows.map((r) => r.map((cell) => renderVarsInString(cell, vars, preview, warnings)))
+      const nextRows = line.rows.map((r) => r.map((cell) => renderVarsInString(cell, vars, preview, warnings, seenMissing, suppressMissing)))
       const nextCells = line.cells == null
         ? undefined
         : line.cells.map((r, ri) => r.map((c, ci) => (
           c.merged === true || c.vmerge === 'continue'
             ? { ...c }
-            : { ...c, text: nextRows[ri]?.[ci] ?? renderVarsInString(c.text, vars, preview, warnings) }
+            : { ...c, text: nextRows[ri]?.[ci] ?? renderVarsInString(c.text, vars, preview, warnings, seenMissing, suppressMissing) }
         )))
       out.push({ ...line, rows: nextRows, ...(nextCells != null ? { cells: nextCells } : {}) })
       continue
     }
     if (line.kind === 'heading' || line.kind === 'figureCaption' || line.kind === 'tableCaption') {
-      const rendered = line.text != null ? renderVarsInString(line.text, vars, preview, warnings) : ''
+      const rendered = line.text != null ? renderVarsInString(line.text, vars, preview, warnings, seenMissing, suppressMissing) : ''
       out.push({ ...line, text: rendered })
       continue
     }
@@ -866,7 +894,7 @@ export function renderCoverLines(lines: CoverMdLine[], opts: CoverRenderOptions 
       out.push(line)
       continue
     }
-    const rendered = renderVarsInString(line.text, vars, preview, warnings)
+    const rendered = renderVarsInString(line.text, vars, preview, warnings, seenMissing, suppressMissing)
     if (!preview && rendered.trim() === '') {
       warnings.push('封面：这一行取不到值，已跳过（' + line.text.slice(0, 40) + '）')
       continue
@@ -904,7 +932,14 @@ export function coverLineText(line: CoverMdLine): string {
 }
 
 function escapePipeCell(s: string): string {
-  return String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim()
+  const norm = String(s ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\|/g, '\\|')
+    .replace(/\n/g, '<br>')
+  return norm
+    .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
+    .replace(/ +$/, (m) => '&nbsp;'.repeat(m.length))
 }
 
 function sepCellForAlign(a: CoverAlign | undefined): string {

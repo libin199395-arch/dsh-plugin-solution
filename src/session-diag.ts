@@ -1,0 +1,1146 @@
+/**
+ * 纯规则实时诊断与会话消息解析（core 层，零业务硬编码、零外部依赖）。
+ *
+ * 职责：
+ *  1. 工具动作自然中文映射（`toolPhaseLabel` / `toolDoneLabel` / `formatLivePhase`）；
+ *  2. 三色归因与熔断判定（`inspectToolResultAnomaly`）：`[工作台/沙箱]` 高危熔断、`[取材闸门/配置]` 告警、`[模型/网络]` 提示；
+ *  3. 一键脱敏诊断摘要（`desensitizePaths` / `formatDesensitizedDiagSummary`），剥离本机绝对路径与项目目录名；
+ *  4. 会话日志轻量消息流提取（`extractChatMessagesFromEvents`），直接解析 `readSessionLog` 事件数组并输出 `metrics`。
+ */
+import { basename, isAbsolute, resolve } from 'node:path'
+
+/* ---------------- 1. 工具动作自然中文映射 ---------------- */
+
+const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
+  read: '正在查阅资料',
+  read_file: '正在查阅资料',
+  read_image: '正在查看图片',
+  glob: '正在检索文档',
+  grep: '正在检索内容',
+  list: '正在浏览目录',
+  ls: '正在浏览目录',
+  search: '正在检索资料',
+  write: '正在写入正文',
+  write_file: '正在写入正文',
+  edit: '正在修订内容',
+  edit_file: '正在修订内容',
+  web_search: '正在联网检索',
+  web_fetch: '正在抓取网页',
+  pwsh: '正在执行脚本',
+  bash: '正在执行脚本',
+  shell: '正在执行脚本',
+  skill: '正在加载技能',
+  structured_output: '正在整理结果',
+  todo_write: '正在梳理步骤',
+  subagent: '正在协同处理',
+  subagent_fork: '正在协同处理',
+  workflow: '正在编排任务',
+  deepseek_ocr: '正在识别图文',
+  present: '正在整理产物',
+  solution_list_projects: '正在查询项目列表',
+  solution_project_snapshot: '正在读取项目快照',
+  solution_read_unit: '正在读取节点正文',
+  solution_edit_unit: '正在修订节点正文',
+  solution_add_unit_note: '正在保存节点补充',
+  solution_check_table_formulas: '正在验算表格公式',
+  solution_library_query: '正在查询资产库',
+  solution_create_project: '正在创建方案项目',
+  solution_project_action: '正在执行项目操作',
+  solution_library_action: '正在管理资产库',
+  solution_read_attachment: '正在解析附件',
+  solution_import_project: '正在导入方案项目',
+}
+
+/** 将宿主工具名映射为克制简短的中文阶段提示 */
+export function toolPhaseLabel(toolName: string, _args?: unknown): string {
+  const key = String(toolName ?? '').trim().toLowerCase()
+  if (key === '') return '正在处理任务'
+  const direct = TOOL_PHASE_MAP[key]
+  if (direct != null) return direct
+  const slashIdx = key.lastIndexOf('/')
+  const colonIdx = key.lastIndexOf(':')
+  const sepIdx = Math.max(slashIdx, colonIdx)
+  if (sepIdx >= 0 && sepIdx + 1 < key.length) {
+    const suffix = TOOL_PHASE_MAP[key.slice(sepIdx + 1)]
+    if (suffix != null) return suffix
+  }
+  if (key.includes('search') || key.includes('web')) return '正在联网检索'
+  if (key.includes('read') || key.includes('view')) return '正在查阅资料'
+  if (key.includes('write') || key.includes('create')) return '正在写入正文'
+  if (key.includes('edit') || key.includes('patch')) return '正在修订内容'
+  if (key.includes('shell') || key.includes('pwsh') || key.includes('bash')) return '正在执行脚本'
+  return '正在调用工具'
+}
+
+/** 将宿主工具名映射为已完成态中文短语（去掉「正在」前缀，供历史消息与执行过程折叠条展示） */
+export function toolDoneLabel(toolName: string, args?: unknown): string {
+  const phase = toolPhaseLabel(toolName, args)
+  return phase.startsWith('正在') ? phase.slice(2) : phase
+}
+
+/** 拼装单行轻阶段提示（例如「第 6 步 · 正在写入正文」） */
+export function formatLivePhase(step: number, phaseText: string): string {
+  const p = String(phaseText ?? '').trim() || '正在处理任务'
+  return typeof step === 'number' && Number.isFinite(step) && step > 0
+    ? `第 ${Math.floor(step)} 步 · ${p}`
+    : p
+}
+
+/* ---------------- 2. 三色归因与熔断判定 ---------------- */
+
+export type DiagCategory = 'sandbox' | 'scope_config' | 'model_network'
+export type DiagSeverity = 'critical' | 'warning' | 'info'
+export type DiagCategoryLabel = '[工作台/沙箱]' | '[取材闸门/配置]' | '[模型/网络]'
+
+export interface DiagAlert {
+  category: DiagCategory
+  label: DiagCategoryLabel
+  severity: DiagSeverity
+  /** true = 触发立即熔断（高危沙箱异常） */
+  shouldAbort: boolean
+  code: string
+  summary: string
+  detail?: string
+  at: string
+  toolName?: string
+  step?: number
+}
+
+export interface ToolAnomalyInput {
+  toolName?: string
+  resultText?: string
+  isError?: boolean
+  errorCode?: string
+  step?: number
+  cwd?: string
+  projectDir?: string
+  /** 连续 readscope 拦截次数 */
+  readscopeDenials?: number
+  /** 同类工具连续报错次数 */
+  consecutiveToolErrors?: number
+  /** 节点期望模型 / 请求头实际模型 */
+  expectedModel?: string
+  actualModel?: string
+  /** 节点期望推理等级 / 请求头实际推理等级 */
+  expectedReasoningEffort?: string
+  actualReasoningEffort?: string
+  at?: string | number
+}
+
+const SANDBOX_DENIED_RE = /\bFS_SANDBOX_DENIED\b|\bSANDBOX_ESCALATION_REJECTED\b|\[sandbox:\s*file access denied/i
+const READSCOPE_DENIAL_RE = /读范围外|写范围外|只读审稿模式禁止|技能不在本节白名单|必须给\s*path|只许搜本节与上游范围内的目录|readscope/i
+const RATE_LIMIT_RE = /\bRATE_LIMIT\b|\bhttp\s*429\b|status(?:\s*code)?[:=\s]*429|error\s*429|too many requests|rate\s*limit|请求过于频繁|触发限流/i
+const NETWORK_ERR_RE = /\bECONNRESET\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bECONNREFUSED\b|socket hang up|fetch failed|network error|connection reset|网络断连|网络超时/i
+const WEB_TOOL_NAMES = new Set(['web_fetch', 'web_search', 'fetch'])
+
+function isExternalWebTool(toolName: string): boolean {
+  const key = toolName.trim().toLowerCase()
+  if (key === '') return false
+  if (WEB_TOOL_NAMES.has(key)) return true
+  return key.endsWith('/web_fetch') || key.endsWith('/web_search') || key.endsWith(':web_fetch') || key.endsWith(':web_search')
+}
+
+function toIsoTime(at?: string | number): string {
+  if (typeof at === 'string' && at.trim() !== '') return at
+  if (typeof at === 'number' && Number.isFinite(at) && at > 0) return new Date(at).toISOString()
+  return new Date().toISOString()
+}
+
+function normalizeForCompare(p: string): string {
+  const s = p.trim()
+  if (s === '') return ''
+  // Windows 盘符路径（即使在非 win32 环境单测传入也能按统一口径比较）
+  if (/^[A-Za-z]:[\\/]/.test(s)) {
+    const unified = s.replace(/\\/g, '/').replace(/\/+$/, '')
+    return unified.toLowerCase()
+  }
+  const abs = isAbsolute(s) ? resolve(s) : s
+  const unified = abs.replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' ? unified.toLowerCase() : unified
+}
+
+function isAbsoluteAny(p: string): boolean {
+  const s = p.trim()
+  return s !== '' && (isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s) || s.startsWith('/'))
+}
+
+/** 判 `child` 是否等于或位于 `root` 目录之内 */
+export function isPathWithinRoot(child: string, root: string): boolean {
+  const c = normalizeForCompare(child)
+  const r = normalizeForCompare(root)
+  if (c === '' || r === '') return true
+  return c === r || c.startsWith(r + '/')
+}
+
+/** 判断工具报错文本是否属于本插件取材闸门（readscope）拦截 */
+export function isReadscopeDenialText(text: string): boolean {
+  const s = String(text ?? '')
+  return s !== '' && READSCOPE_DENIAL_RE.test(s)
+}
+
+/**
+ * 纯函数三色归因与熔断判定：
+ *  - `[工作台/沙箱]`（高危，触发立即熔断）：FS_SANDBOX_DENIED / SANDBOX_ESCALATION_REJECTED / 意外越界工作目录；
+ *  - `[取材闸门/配置]`（告警）：readscope 连续拦截 >= 2 次，或请求头实际模型/推理等级与节点配置不一致；
+ *  - `[模型/网络]`（提示）：RATE_LIMIT / 429 / 网络断连 / 同类工具连续报错 >= 3 次 / 空转 >= 25 步。
+ */
+export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | null {
+  const at = toIsoTime(input.at)
+  const toolName = String(input.toolName ?? '').trim()
+  const resultText = String(input.resultText ?? '')
+  const errorCode = String(input.errorCode ?? '').trim()
+  const hasError = input.isError === true || errorCode !== ''
+  const combined = errorCode !== '' ? `${errorCode}\n${resultText}` : resultText
+  const step = typeof input.step === 'number' && Number.isFinite(input.step) ? Math.floor(input.step) : undefined
+
+  // 1) [工作台/沙箱] —— 高危，立即熔断（基于文本的沙箱判定仅在真实报错时执行，避免扫描正常读出的文档内容）
+  if (hasError && SANDBOX_DENIED_RE.test(combined)) {
+    const code = /SANDBOX_ESCALATION_REJECTED/i.test(combined)
+      ? 'SANDBOX_ESCALATION_REJECTED'
+      : 'FS_SANDBOX_DENIED'
+    return {
+      category: 'sandbox',
+      label: '[工作台/沙箱]',
+      severity: 'critical',
+      shouldAbort: true,
+      code,
+      summary: code === 'SANDBOX_ESCALATION_REJECTED'
+        ? '沙箱提权被拒，已自动止损中止以防继续空转'
+        : '触发工作台沙箱文件访问拒绝，已自动止损中止',
+      detail: resultText.slice(0, 600),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  const cwd = String(input.cwd ?? '').trim()
+  const projectDir = String(input.projectDir ?? '').trim()
+  if (cwd !== '' && projectDir !== '' && isAbsoluteAny(cwd) && isAbsoluteAny(projectDir)) {
+    if (!isPathWithinRoot(cwd, projectDir)) {
+      return {
+        category: 'sandbox',
+        label: '[工作台/沙箱]',
+        severity: 'critical',
+        shouldAbort: true,
+        code: 'CWD_OUT_OF_WORKSPACE',
+        summary: '子代理工作目录意外越界项目目录，已自动止损中止',
+        detail: `cwd=${cwd} | project=${projectDir}`,
+        at,
+        ...(toolName !== '' ? { toolName } : {}),
+        ...(step != null ? { step } : {}),
+      }
+    }
+  }
+
+  // 2) [取材闸门/配置] —— 告警
+  const denials = typeof input.readscopeDenials === 'number' && Number.isFinite(input.readscopeDenials)
+    ? Math.floor(input.readscopeDenials)
+    : 0
+  if (denials >= 2) {
+    return {
+      category: 'scope_config',
+      label: '[取材闸门/配置]',
+      severity: 'warning',
+      shouldAbort: false,
+      code: 'READSCOPE_REPEATED_DENIAL',
+      summary: `取材闸门连续拦截 ${denials} 次，请检查本节关联素材或上游依赖范围`,
+      detail: resultText.slice(0, 500),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  const expModel = String(input.expectedModel ?? '').trim()
+  const actModel = String(input.actualModel ?? '').trim()
+  if (expModel !== '' && actModel !== '' && expModel.toLowerCase() !== actModel.toLowerCase()) {
+    return {
+      category: 'scope_config',
+      label: '[取材闸门/配置]',
+      severity: 'warning',
+      shouldAbort: false,
+      code: 'MODEL_CONFIG_MISMATCH',
+      summary: `实际请求模型（${actModel}）与节点配置（${expModel}）不一致`,
+      detail: `expectedModel=${expModel}, actualModel=${actModel}`,
+      at,
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  const expEffort = String(input.expectedReasoningEffort ?? '').trim()
+  const actEffort = String(input.actualReasoningEffort ?? '').trim()
+  if (expEffort !== '' && actEffort !== '' && expEffort.toLowerCase() !== actEffort.toLowerCase()) {
+    return {
+      category: 'scope_config',
+      label: '[取材闸门/配置]',
+      severity: 'warning',
+      shouldAbort: false,
+      code: 'REASONING_EFFORT_MISMATCH',
+      summary: `实际推理等级（${actEffort}）与节点配置（${expEffort}）不一致`,
+      detail: `expectedReasoningEffort=${expEffort}, actualReasoningEffort=${actEffort}`,
+      at,
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  // 3) [模型/网络] —— 提示（仅在真实报错时扫描文本，绝不误判正常 read/glob/grep/web_fetch 正文）
+  if (hasError && RATE_LIMIT_RE.test(combined)) {
+    return {
+      category: 'model_network',
+      label: '[模型/网络]',
+      severity: 'info',
+      shouldAbort: false,
+      code: 'RATE_LIMIT',
+      summary: '模型接口触发限流（429 / RATE_LIMIT），建议稍后重试或降低并发',
+      detail: resultText.slice(0, 400),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  const consecutiveErrors = typeof input.consecutiveToolErrors === 'number' && Number.isFinite(input.consecutiveToolErrors)
+    ? Math.floor(input.consecutiveToolErrors)
+    : 0
+  const externalWebTool = isExternalWebTool(toolName)
+
+  // 外部网页工具（web_fetch / web_search / fetch）单次或偶发超时/断连属于目标站点正常波动，不触发 NETWORK_DISCONNECT；
+  // 仅当连续报错 >= 3 次或发生非网页工具/模型级网络断连时才告警。
+  if (hasError && NETWORK_ERR_RE.test(combined)) {
+    if (!externalWebTool || consecutiveErrors >= 3) {
+      return {
+        category: 'model_network',
+        label: '[模型/网络]',
+        severity: 'info',
+        shouldAbort: false,
+        code: 'NETWORK_DISCONNECT',
+        summary: externalWebTool
+          ? `网页工具 ${toolName} 连续 ${consecutiveErrors} 次网络断连/超时`
+          : '检测到模型或工具网络断连/超时',
+        detail: resultText.slice(0, 400),
+        at,
+        ...(toolName !== '' ? { toolName } : {}),
+        ...(step != null ? { step } : {}),
+      }
+    }
+  }
+
+  if (consecutiveErrors >= 3) {
+    return {
+      category: 'model_network',
+      label: '[模型/网络]',
+      severity: 'info',
+      shouldAbort: false,
+      code: 'CONSECUTIVE_TOOL_ERRORS',
+      summary: `${toolName !== '' ? `工具 ${toolName}` : '同类工具'}连续报错 ${consecutiveErrors} 次，建议关注执行是否陷入循环`,
+      detail: resultText.slice(0, 400),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  if (step != null && step >= 25) {
+    return {
+      category: 'model_network',
+      label: '[模型/网络]',
+      severity: 'info',
+      shouldAbort: false,
+      code: 'STEP_SPIN_LIMIT',
+      summary: `已连续运行 ${step} 步仍未收尾，疑似空转，可发纠偏指令或中止重跑`,
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      step,
+    }
+  }
+
+  return null
+}
+
+/* ---------------- 3. 一键脱敏诊断摘要 ---------------- */
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/** 剥离本机绝对路径与项目目录名，避免复制诊断时泄露隐私与目录结构 */
+export function desensitizePaths(text: string, projectDir?: string): string {
+  let out = String(text ?? '')
+  if (out === '') return ''
+
+  const proj = String(projectDir ?? '').trim()
+  if (proj !== '') {
+    const cleanProj = proj.replace(/[\\/]+$/, '')
+    const slashForm = cleanProj.replace(/\\/g, '/')
+    const backForm = cleanProj.replace(/\//g, '\\')
+    const doubleBackForm = backForm.replace(/\\/g, '\\\\')
+    for (const variant of [...new Set([cleanProj, slashForm, backForm, doubleBackForm])]) {
+      if (variant.length >= 2) {
+        out = out.replace(new RegExp(escapeRegExp(variant), 'gi'), '<project>')
+      }
+    }
+    const base = basename(slashForm).trim()
+    if (base.length >= 2) {
+      out = out.replace(new RegExp(escapeRegExp(base), 'gi'), '<project-name>')
+    }
+  }
+
+  // Windows 用户主目录路径 C:\Users\<user>\... 或 C:/Users/<user>/...
+  out = out.replace(/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"'`<>|)\],;]+/gi, '<home>')
+  // macOS / Linux 用户主目录路径
+  out = out.replace(/(?:\/Users|\/home)\/[^/\s"'`<>|)\],;]+/g, '<home>')
+  // 剩余 Windows 盘符绝对路径（保留最后一层文件名以便排障，剥离盘符和中间目录）
+  out = out.replace(/[A-Za-z]:(?:\\\\|\\|\/)[^\s"'`<>|)\],;]+/g, (m) => {
+    const segs = m.split(/[\\/]+/).filter(Boolean)
+    const last = segs.length > 1 ? segs[segs.length - 1] : ''
+    return last !== '' && !/^[A-Za-z]:$/.test(last) ? `<path>/${last}` : '<path>'
+  })
+  // 剩余 Unix 绝对路径（排除 URL 与 <project>/<home>/<path> 占位）
+  out = out.replace(/(^|[\s"'`(=:])(\/(?:var|tmp|opt|etc|mnt|private|Volumes|root|usr)\/[^\s"'`<>|)\],;]+)/g, (_m, pfx: string, full: string) => {
+    const segs = full.split('/').filter(Boolean)
+    const last = segs.length > 1 ? segs[segs.length - 1] : ''
+    return pfx + (last !== '' ? `<path>/${last}` : '<path>')
+  })
+
+  return out
+}
+
+export interface DesensitizedDiagSummary {
+  oneLine: string
+  markdown: string
+}
+
+/** 生成一键可复制的脱敏诊断摘要（单行 + Markdown 简报） */
+export function formatDesensitizedDiagSummary(
+  diag: DiagAlert,
+  opts?: { projectDir?: string; unitId?: string; unitTitle?: string },
+): DesensitizedDiagSummary {
+  const proj = opts?.projectDir
+  const summary = desensitizePaths(diag.summary, proj)
+  const detail = diag.detail != null && diag.detail.trim() !== ''
+    ? desensitizePaths(diag.detail.trim(), proj).slice(0, 400)
+    : ''
+  const unitTag = opts?.unitId != null && opts.unitId !== ''
+    ? (opts.unitTitle != null && opts.unitTitle !== '' ? `${opts.unitId}（${opts.unitTitle}）` : opts.unitId)
+    : ''
+  const stepPart = diag.step != null && diag.step > 0 ? `第 ${diag.step} 步` : ''
+  const toolPart = diag.toolName != null && diag.toolName !== '' ? `工具 ${diag.toolName}` : ''
+  const metaParts = [unitTag, stepPart, toolPart].filter(Boolean)
+
+  const oneLine = `${diag.label} ${diag.code}${metaParts.length > 0 ? `（${metaParts.join(' · ')}）` : ''}：${summary}`
+
+  const advice = diag.category === 'sandbox'
+    ? '建议操作：点击「清理并重跑」重置本节运行态；若持续复现，请检查工作区目录权限或沙箱配置。'
+    : diag.category === 'scope_config'
+      ? '建议操作：核对本节关联附件、上游依赖及模型/推理等级配置后重试。'
+      : '建议操作：稍候重试或发送纠偏指令引导模型收敛。'
+
+  const lines: string[] = [
+    `### 哨兵诊断报告 ${diag.label}`,
+    '',
+    `- **异常代码**：\`${diag.code}\``,
+    ...(unitTag !== '' ? [`- **涉及节点**：${unitTag}`] : []),
+    ...(stepPart !== '' || toolPart !== '' ? [`- **触发位置**：${[stepPart, toolPart].filter(Boolean).join(' · ')}`] : []),
+    `- **触发时间**：${diag.at}`,
+    `- **处置状态**：${diag.shouldAbort ? '已自动熔断止损' : '已告警提示'}`,
+    `- **原因摘要**：${summary}`,
+  ]
+  if (detail !== '') {
+    lines.push('', '```text', detail, '```')
+  }
+  lines.push('', advice)
+
+  return {
+    oneLine,
+    markdown: lines.join('\n'),
+  }
+}
+
+/* ---------------- 4. 会话日志轻量消息流提取 ---------------- */
+
+export interface ChatToolSummary {
+  callId?: string
+  name: string
+  phase: string
+  doneLabel?: string
+  ok: boolean
+  brief?: string
+}
+
+export interface ChatUiAction {
+  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager'
+  label?: string
+  project?: string
+  name?: string
+  unitId?: string
+  deliverableId?: string
+  view?: 'project' | 'deliverables' | 'versions' | 'assemble'
+  manager?: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
+  scenario?: string
+  nodeKey?: string
+  coverId?: string
+  templateId?: string
+}
+
+export interface ChatMessageAttachment {
+  name: string
+  bytes?: number
+  ref?: string
+  exists?: boolean
+}
+
+export interface ChatMessageItem {
+  id: string
+  role: 'user' | 'assistant' | 'system'
+  text: string
+  at: string
+  turn?: number
+  step?: number
+  attachments?: ChatMessageAttachment[]
+  tools?: ChatToolSummary[]
+  uiActions?: ChatUiAction[]
+  model?: string
+  isNote?: boolean
+}
+
+export interface SessionMetrics {
+  turns: number
+  steps: number
+  inputTokens: number
+  cachedTokens: number
+  outputTokens: number
+  totalTokens: number
+  cacheHitPct: number
+  tokPerSec: number
+  model?: string
+  reasoningEffort?: string
+}
+
+export interface ExtractedSessionChat {
+  messages: ChatMessageItem[]
+  metrics: SessionMetrics
+  lastPhase?: string
+  detectedAlert: DiagAlert | null
+}
+
+const IGNORED_USER_SOURCES = new Set([
+  'agent-instructions',
+  'runtime-context',
+  'skill-catalog',
+  'time-context',
+  'dsh-session-title-llm',
+  'system-prompt',
+  'plugin',
+  'working-directory',
+  'working-directory/change',
+  'cwd-change',
+  'workspace-context',
+  'environment-context',
+])
+
+const IGNORED_SYSTEM_USER_TEXT_RE = /^(?:<system-reminder>|The working directory changed from\b)/i
+
+/** 匹配内部拼接给模型的附件路径块（如 `\n\n【关联附件】\n- ...` / `\n\n【关联项目附件】\n- ...`） */
+const INTERNAL_ATTACH_BLOCK_RE = /(?:^|\r?\n[ \t]*\r?\n|\r?\n)【关联(?:项目)?附件】[ \t]*\r?\n((?:[ \t]*[-*•][ \t]+[^\r\n]+(?:\r?\n|$))+)[ \t]*$/
+
+/** 跨平台提取附件纯文件名（兼容 Windows `\` 与 POSIX `/` 路径，绝不外露目录前缀） */
+export function attachmentBaseName(raw: string): string {
+  const cleaned = String(raw ?? '').trim().replace(/^["'`]|["'`]$/g, '').trim()
+  if (cleaned === '') return ''
+  const parts = cleaned.replace(/\\/g, '/').split('/').filter((s) => s !== '')
+  return parts.length > 0 ? parts[parts.length - 1] : ''
+}
+
+/**
+ * 提取可安全暴露给前端的素材库相对 `ref`（剥离可选 `素材库/` 前缀）：
+ * - 绝对路径（POSIX `/`、Windows 盘符 `C:\`、UNC `\\`）、含 `\0`、`..`、`.` 或任意以 `.` 开头的隐藏目录段一律返回 `undefined`；
+ * - 默认 `allowBare = false`：仅有 `素材库/` 前缀或含合法子目录（如 `_im/示例合同.docx`）才返回 `ref`，纯文件名交由服务端按作用域回退解析；
+ * - 传入 `allowBare = true` 时（如项目态暂存区已确认为素材库相对项）也保留单段文件名。
+ */
+export function safeRelativeAttachRef(raw: string, allowBare = false): string | undefined {
+  const trimmed = String(raw ?? '').trim().replace(/^["'`]|["'`]$/g, '').trim()
+  if (trimmed === '' || trimmed.includes('\0')) return undefined
+  const norm = trimmed.replace(/\\/g, '/')
+  if (norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) return undefined
+  const hadLibPrefix = norm.startsWith('素材库/')
+  const rel = hadLibPrefix ? norm.slice('素材库/'.length) : norm
+  if (rel === '' || rel.startsWith('/') || rel.endsWith('/')) return undefined
+  const segs = rel.split('/')
+  if (segs.length === 0) return undefined
+  for (const seg of segs) {
+    if (seg === '' || seg === '.' || seg === '..' || seg.startsWith('.') || seg.includes(':')) {
+      return undefined
+    }
+  }
+  if (segs.length === 1 && !hadLibPrefix && !allowBare) return undefined
+  return segs.join('/')
+}
+
+/**
+ * 剥离用户消息尾部内部拼接的 `\n\n【关联(?:项目)?附件】\n- ...` 段落，
+ * 返回干净正文与去重附件条目（保留可安全还原的相对 `ref`，绝对路径仅保留纯文件名绝不透出目录前缀）。
+ */
+export function extractInternalAttachmentItems(rawText: string): {
+  text: string
+  attachments: Array<{ name: string; ref?: string }>
+} {
+  let current = String(rawText ?? '')
+  const collected: Array<{ name: string; ref?: string }> = []
+  for (let guard = 0; guard < 4; guard += 1) {
+    const m = INTERNAL_ATTACH_BLOCK_RE.exec(current)
+    if (m == null) break
+    const listLines = m[1].split(/\r?\n/)
+    const blockItems: Array<{ name: string; ref?: string }> = []
+    for (const line of listLines) {
+      const stripped = line.replace(/^[ \t]*[-*•][ \t]+/, '').trim()
+      if (stripped === '') continue
+      const base = attachmentBaseName(stripped)
+      if (base === '') continue
+      const ref = safeRelativeAttachRef(stripped, false)
+      blockItems.push(ref != null ? { name: base, ref } : { name: base })
+    }
+    for (let i = blockItems.length - 1; i >= 0; i -= 1) {
+      collected.unshift(blockItems[i])
+    }
+    current = current.slice(0, m.index).replace(/\s+$/, '')
+  }
+  const attachments: Array<{ name: string; ref?: string }> = []
+  const byKey = new Map<string, { name: string; ref?: string }>()
+  for (const item of collected) {
+    const key = item.name.toLowerCase()
+    const prev = byKey.get(key)
+    if (prev != null) {
+      if (prev.ref == null && item.ref != null) prev.ref = item.ref
+      continue
+    }
+    const entry = item.ref != null ? { name: item.name, ref: item.ref } : { name: item.name }
+    byKey.set(key, entry)
+    attachments.push(entry)
+  }
+  return { text: current.trim(), attachments }
+}
+
+/**
+ * 剥离用户消息尾部内部拼接的 `\n\n【关联(?:项目)?附件】\n- ...` 段落，
+ * 仅面向前端展示清洗（发给模型的原始事件不变）：返回干净正文与去重纯文件名列表。
+ */
+export function stripInternalAttachmentBlock(rawText: string): { text: string; attachments: string[] } {
+  const parsed = extractInternalAttachmentItems(rawText)
+  return { text: parsed.text, attachments: parsed.attachments.map((a) => a.name) }
+}
+
+/** 规范化单条会话消息的展示正文与附件纯文件名集合（供 pending 与 persisted 联合去重） */
+function normalizedChatIdentity(msg: Pick<ChatMessageItem, 'text' | 'attachments'>): {
+  text: string
+  attachKeys: string[]
+} {
+  const stripped = stripInternalAttachmentBlock(msg.text ?? '')
+  const set = new Set<string>()
+  if (Array.isArray(msg.attachments)) {
+    for (const a of msg.attachments) {
+      const base = attachmentBaseName(a?.name ?? '')
+      if (base !== '') set.add(base.toLowerCase())
+    }
+  }
+  for (const name of stripped.attachments) {
+    const base = attachmentBaseName(name)
+    if (base !== '') set.add(base.toLowerCase())
+  }
+  return {
+    text: stripped.text,
+    attachKeys: [...set].sort(),
+  }
+}
+
+/** 判断两条聊天消息是否代表同一条用户/助手气泡（支持 id 匹配、清洗后正文与 basename 附件集联合去重） */
+export function isSameChatMessage(a: ChatMessageItem, b: ChatMessageItem): boolean {
+  if (a.id !== '' && a.id === b.id) return true
+  if (a.role !== b.role) return false
+  const na = normalizedChatIdentity(a)
+  const nb = normalizedChatIdentity(b)
+  if (na.text === '' && na.attachKeys.length === 0) return false
+  if (nb.text === '' && nb.attachKeys.length === 0) return false
+  if (na.text !== nb.text) return false
+  if (na.attachKeys.length !== nb.attachKeys.length) return false
+  return na.attachKeys.every((k, idx) => k === nb.attachKeys[idx])
+}
+
+const numVal = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
+
+function extractContentParts(content: unknown): { text: string; attachments: Array<{ name: string; bytes?: number }> } {
+  if (typeof content === 'string') return { text: content, attachments: [] }
+  if (!Array.isArray(content)) return { text: '', attachments: [] }
+  const texts: string[] = []
+  const attachments: Array<{ name: string; bytes?: number }> = []
+  for (const item of content) {
+    if (item == null || typeof item !== 'object') continue
+    const b = item as { type?: unknown; text?: unknown; attachment?: { name?: unknown; bytes?: unknown }; name?: unknown }
+    if (b.type === 'text' && typeof b.text === 'string' && b.text !== '') {
+      texts.push(b.text)
+    } else if (b.type === 'file') {
+      const name = typeof b.attachment?.name === 'string'
+        ? b.attachment.name
+        : (typeof b.name === 'string' ? b.name : '')
+      if (name !== '') {
+        const bytes = typeof b.attachment?.bytes === 'number' && Number.isFinite(b.attachment.bytes) ? b.attachment.bytes : undefined
+        attachments.push(bytes != null ? { name, bytes } : { name })
+      }
+    }
+  }
+  return { text: texts.join('\n').trim(), attachments }
+}
+
+const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_view', 'open_manager'])
+const UI_ACTION_VIEWS = new Set(['project', 'deliverables', 'versions', 'assemble'])
+const UI_ACTION_MANAGERS = new Set(['scenarios', 'nodes', 'covers', 'formats', 'deliverables'])
+
+function strField(obj: Record<string, unknown>, key: string): string | undefined {
+  const v = obj[key]
+  if (typeof v !== 'string') return undefined
+  const s = v.trim()
+  return s !== '' ? s : undefined
+}
+
+export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  const kind = strField(o, 'kind')
+  if (kind == null || !UI_ACTION_KINDS.has(kind)) return null
+  const out: ChatUiAction = { kind: kind as ChatUiAction['kind'] }
+  const label = strField(o, 'label')
+  const project = strField(o, 'project')
+  const name = strField(o, 'name')
+  const unitId = strField(o, 'unitId')
+  const deliverableId = strField(o, 'deliverableId')
+  const view = strField(o, 'view')
+  const manager = strField(o, 'manager')
+  const scenario = strField(o, 'scenario')
+  const nodeKey = strField(o, 'nodeKey')
+  const coverId = strField(o, 'coverId')
+  const templateId = strField(o, 'templateId')
+  if (label != null) out.label = label
+  if (project != null) out.project = project
+  if (name != null) out.name = name
+  if (unitId != null) out.unitId = unitId
+  if (deliverableId != null) out.deliverableId = deliverableId
+  if (view != null && UI_ACTION_VIEWS.has(view)) out.view = view as ChatUiAction['view']
+  if (manager != null && UI_ACTION_MANAGERS.has(manager)) out.manager = manager as ChatUiAction['manager']
+  if (scenario != null) out.scenario = scenario
+  if (nodeKey != null) out.nodeKey = nodeKey
+  if (coverId != null) out.coverId = coverId
+  if (templateId != null) out.templateId = templateId
+  return out
+}
+
+export function mergeUniqueUiActions(
+  base: readonly ChatUiAction[] | undefined,
+  incoming: readonly ChatUiAction[],
+  limit = 12,
+): ChatUiAction[] {
+  const out: ChatUiAction[] = []
+  const seen = new Set<string>()
+  const push = (item: ChatUiAction): void => {
+    const key = JSON.stringify([
+      item.kind,
+      item.project ?? '',
+      item.unitId ?? '',
+      item.deliverableId ?? '',
+      item.view ?? '',
+      item.manager ?? '',
+      item.scenario ?? '',
+      item.nodeKey ?? '',
+      item.coverId ?? '',
+      item.templateId ?? '',
+    ])
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(item)
+  }
+  if (Array.isArray(base)) for (const a of base) push(a)
+  for (const a of incoming) push(a)
+  return out.slice(-limit)
+}
+
+function extractUiActionsFromToolResult(
+  data: Record<string, unknown>,
+  msg: Record<string, unknown>,
+): ChatUiAction[] {
+  const rawList: unknown[] = []
+  const collectFromObj = (container: unknown): void => {
+    if (container == null || typeof container !== 'object' || Array.isArray(container)) return
+    const c = container as Record<string, unknown>
+    if (c.uiAction != null) rawList.push(c.uiAction)
+    if (Array.isArray(c.uiActions)) rawList.push(...c.uiActions)
+  }
+  collectFromObj(data.meta)
+  collectFromObj(data.value)
+  collectFromObj(data)
+  collectFromObj(msg.meta)
+  collectFromObj(msg)
+  const out: ChatUiAction[] = []
+  for (const item of rawList) {
+    const norm = normalizeChatUiAction(item)
+    if (norm != null) out.push(norm)
+  }
+  return mergeUniqueUiActions(undefined, out)
+}
+
+function estimateStreamDurationMs(ev: Record<string, unknown>, stepStartTime: number, evTime: number): number {
+  const data = ev.data as { stream?: unknown[] } | undefined
+  if (Array.isArray(data?.stream) && data.stream.length >= 2) {
+    let minT = Infinity
+    let maxT = -Infinity
+    for (const item of data.stream) {
+      if (item == null || typeof item !== 'object') continue
+      const t = (item as { time?: unknown; time0?: unknown }).time ?? (item as { time0?: unknown }).time0
+      if (typeof t === 'number' && Number.isFinite(t)) {
+        if (t < minT) minT = t
+        if (t > maxT) maxT = t
+      }
+    }
+    if (Number.isFinite(minT) && Number.isFinite(maxT) && maxT > minT) {
+      return maxT - minT
+    }
+  }
+  if (stepStartTime > 0 && evTime > stepStartTime) {
+    return evTime - stepStartTime
+  }
+  return 0
+}
+
+/**
+ * 从 `readSessionLog` 返回的 JSONL 事件数组中提取轻量可读对话流与运行指标。
+ * 单次线性扫描、容忍未知/残缺事件格式不抛错。
+ */
+export function extractChatMessagesFromEvents(
+  events: readonly unknown[],
+  opts?: { projectDir?: string; expectedModel?: string; expectedReasoningEffort?: string },
+): ExtractedSessionChat {
+  const messages: ChatMessageItem[] = []
+  let turns = 0
+  let steps = 0
+  let inputTokens = 0
+  let cachedTokens = 0
+  let cacheWriteTokens = 0
+  let outputTokens = 0
+  let totalTokensSum = 0
+  let totalGenMs = 0
+  let totalGenOut = 0
+  let lastModel = ''
+  let lastReasoningEffort = ''
+  let lastPhase = ''
+  let lastStepStartTime = 0
+  let currentTurn = 0
+  let currentStep = 0
+  let readscopeDenials = 0
+  let consecutiveToolErrors = 0
+  let lastErrorTool = ''
+  let detectedAlert: DiagAlert | null = null
+
+  const toolCallById = new Map<string, ChatToolSummary>()
+  let pendingTools: ChatToolSummary[] = []
+  let pendingUiActions: ChatUiAction[] = []
+  let msgSeq = 0
+
+  const recordAlert = (a: DiagAlert | null): void => {
+    if (a == null) return
+    if (detectedAlert == null || (a.shouldAbort && !detectedAlert.shouldAbort)) {
+      detectedAlert = a
+    }
+  }
+  const clearTransientInfoAlert = (): void => {
+    if (detectedAlert != null && !detectedAlert.shouldAbort && detectedAlert.severity === 'info') {
+      detectedAlert = null
+    }
+  }
+
+  for (const raw of events) {
+    if (raw == null || typeof raw !== 'object') continue
+    try {
+      const ev = raw as Record<string, unknown>
+      const type = typeof ev.type === 'string' ? ev.type : ''
+      const evTime = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : 0
+      const at = evTime > 0 ? new Date(evTime).toISOString() : ''
+      const data = (ev.data != null && typeof ev.data === 'object' ? ev.data : {}) as Record<string, unknown>
+
+      if (type === 'turn/start') {
+        const t = numVal(data.turn)
+        currentTurn = t > 0 ? t : currentTurn + 1
+        if (currentTurn > turns) turns = currentTurn
+        continue
+      }
+
+      if (type === 'step/start') {
+        const s = numVal(data.step)
+        currentStep = s > 0 ? s : currentStep + 1
+        steps += 1
+        lastStepStartTime = evTime
+        const t = numVal(data.turn)
+        if (t > turns) turns = t
+        continue
+      }
+
+      if (type === 'request/header') {
+        const header = data.header as { config?: { model?: unknown; reasoningEffort?: unknown } } | undefined
+        const cfg = header?.config
+        const m = typeof cfg?.model === 'string' ? cfg.model.trim() : ''
+        const eff = typeof cfg?.reasoningEffort === 'string' ? cfg.reasoningEffort.trim() : ''
+        if (m !== '') lastModel = m
+        if (eff !== '') lastReasoningEffort = eff
+        recordAlert(inspectToolResultAnomaly({
+          expectedModel: opts?.expectedModel,
+          actualModel: m || undefined,
+          expectedReasoningEffort: opts?.expectedReasoningEffort,
+          actualReasoningEffort: eff || undefined,
+          step: currentStep || undefined,
+          at: evTime || undefined,
+        }))
+        continue
+      }
+
+      if (type === 'user/message') {
+        const msgObj = (data.message != null && typeof data.message === 'object'
+          ? data.message
+          : data) as Record<string, unknown>
+        const source = (msgObj.source ?? data.source) as { kind?: unknown } | undefined
+        const sourceKind = typeof source?.kind === 'string' ? source.kind.trim() : ''
+        if (sourceKind !== '' && IGNORED_USER_SOURCES.has(sourceKind.toLowerCase())) continue
+        const contentRaw = msgObj.content ?? data.content ?? data.text
+        const rawParts = extractContentParts(contentRaw)
+        const stripped = extractInternalAttachmentItems(rawParts.text)
+        const text = stripped.text
+        const attachments: ChatMessageAttachment[] = []
+        const byAttachKey = new Map<string, ChatMessageAttachment>()
+        const addAttachment = (rawName: string, bytes?: number, ref?: string): void => {
+          const cleanName = attachmentBaseName(rawName)
+          if (cleanName === '') return
+          const k = cleanName.toLowerCase()
+          const existing = byAttachKey.get(k)
+          if (existing != null) {
+            if (existing.bytes == null && bytes != null) existing.bytes = bytes
+            if (existing.ref == null && ref != null) existing.ref = ref
+            return
+          }
+          const item: ChatMessageAttachment = {
+            name: cleanName,
+            ...(bytes != null ? { bytes } : {}),
+            ...(ref != null ? { ref } : {}),
+          }
+          byAttachKey.set(k, item)
+          attachments.push(item)
+        }
+        for (const a of rawParts.attachments) addAttachment(a.name, a.bytes, safeRelativeAttachRef(a.name, false))
+        for (const a of stripped.attachments) addAttachment(a.name, undefined, a.ref)
+        if (text === '' && attachments.length === 0) continue
+        if (attachments.length === 0 && IGNORED_SYSTEM_USER_TEXT_RE.test(text.trim())) continue
+        msgSeq += 1
+        const rawId = typeof msgObj.id === 'string' && msgObj.id !== ''
+          ? msgObj.id
+          : (typeof data.id === 'string' && data.id !== '' ? data.id : '')
+        const id = rawId !== '' ? rawId : `u-${msgSeq}`
+        messages.push({
+          id,
+          role: 'user',
+          text,
+          at,
+          ...(currentTurn > 0 ? { turn: currentTurn } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
+        })
+        if (turns === 0) turns = 1
+        continue
+      }
+
+      if (type === 'tool/call') {
+        const name = typeof data.name === 'string' ? data.name : ''
+        const callId = typeof data.callId === 'string' ? data.callId : ''
+        const phase = toolPhaseLabel(name)
+        const doneLabel = toolDoneLabel(name)
+        lastPhase = phase
+        const summary: ChatToolSummary = {
+          ...(callId !== '' ? { callId } : {}),
+          name: name || 'tool',
+          phase,
+          doneLabel,
+          ok: true,
+        }
+        if (callId !== '') toolCallById.set(callId, summary)
+        pendingTools.push(summary)
+        continue
+      }
+
+      if (type === 'tool/result') {
+        const msg = (data.message != null && typeof data.message === 'object'
+          ? data.message
+          : data) as Record<string, unknown>
+        const callId = typeof msg.toolCallId === 'string'
+          ? msg.toolCallId
+          : (typeof data.callId === 'string' ? data.callId : '')
+        const isError = msg.isError === true || data.isError === true || msg.ok === false || data.ok === false
+        const rawCode = msg.errorCode ?? data.errorCode
+        const rawCodeStr = typeof rawCode === 'string' ? rawCode.trim() : ''
+        const errorCode = rawCodeStr !== '' && rawCodeStr !== '0' && rawCodeStr.toUpperCase() !== 'OK' ? rawCodeStr : ''
+        const { text: resultText } = extractContentParts(msg.content ?? data.text ?? data.error)
+        const tracked = callId !== '' ? toolCallById.get(callId) : undefined
+        const toolName = tracked?.name ?? (typeof data.name === 'string' ? data.name : '')
+        if (tracked != null) {
+          tracked.ok = !isError
+          if (isError && resultText !== '') {
+            tracked.brief = resultText.split(/\r?\n/)[0].slice(0, 120)
+          }
+        }
+        if (isError && isReadscopeDenialText(resultText)) {
+          readscopeDenials += 1
+        } else if (!isError) {
+          readscopeDenials = 0
+        }
+        if (isError) {
+          if (toolName !== '' && toolName === lastErrorTool) consecutiveToolErrors += 1
+          else {
+            lastErrorTool = toolName
+            consecutiveToolErrors = 1
+          }
+        } else {
+          consecutiveToolErrors = 0
+          lastErrorTool = ''
+        }
+        if (!isError) {
+          const extractedActions = extractUiActionsFromToolResult(data, msg)
+          if (extractedActions.length > 0) {
+            pendingUiActions = mergeUniqueUiActions(pendingUiActions, extractedActions)
+          }
+        }
+        const meta = data.meta as { cwd?: unknown } | undefined
+        const cwd = typeof meta?.cwd === 'string' ? meta.cwd : undefined
+        recordAlert(inspectToolResultAnomaly({
+          toolName,
+          resultText,
+          isError,
+          ...(errorCode !== '' ? { errorCode } : {}),
+          step: currentStep || steps || undefined,
+          cwd,
+          projectDir: opts?.projectDir,
+          readscopeDenials,
+          consecutiveToolErrors,
+          at: evTime || undefined,
+        }))
+        continue
+      }
+
+      if (type === 'assistant/message') {
+        const u = data.usage as Record<string, unknown> | undefined
+        if (u != null && typeof u === 'object') {
+          const inp = numVal(u.inputTokens)
+          const cr = numVal(u.cacheReadTokens)
+          const cw = numVal(u.cacheWriteTokens)
+          const out = numVal(u.outputTokens)
+          const tot = numVal(u.totalTokens)
+          inputTokens += inp
+          cachedTokens += cr
+          cacheWriteTokens += cw
+          outputTokens += out
+          if (inp + cr + cw + out === 0 && tot > 0) inputTokens += tot
+          totalTokensSum += inp + cr + cw + out > 0 ? (inp + cr + cw + out) : tot
+          const durMs = estimateStreamDurationMs(ev, lastStepStartTime, evTime)
+          if (out > 0 && durMs >= 50) {
+            totalGenOut += out
+            totalGenMs += durMs
+          }
+        }
+        const msgObj = (data.message != null && typeof data.message === 'object'
+          ? data.message
+          : data) as Record<string, unknown>
+        const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
+          ? String((msgObj.source as { model: string }).model).trim()
+          : ''
+        if (srcModel !== '') lastModel = srcModel
+        const { text } = extractContentParts(msgObj.content ?? data.text)
+
+        // 若没有独立 step/start，则按 assistant/message 补计步数
+        const evStep = numVal(data.step)
+        const evTurn = numVal(data.turn)
+        if (evTurn > turns) turns = evTurn
+        if (steps === 0 || (evStep > steps)) steps = Math.max(steps, evStep || (steps + 1))
+
+        if (text !== '' || pendingTools.length > 0 || pendingUiActions.length > 0) {
+          // 若早期出现过非熔断瞬时 info 级工具提示，但后续步骤恢复正常并产出有效助手正文，自动清除残留轻告警
+          if (text.trim() !== '') clearTransientInfoAlert()
+          msgSeq += 1
+          const id = typeof msgObj.id === 'string' && msgObj.id !== '' ? msgObj.id : `a-${msgSeq}`
+          const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-12) : undefined
+          const attachedActions = pendingUiActions.length > 0 ? pendingUiActions.slice(-12) : undefined
+          pendingTools = []
+          pendingUiActions = []
+          // Prompt 239：仅当上一条本身是纯工具消息（无正文）时才合并后续纯工具摘要；
+          // 若上一条已有正文（如调工具前的过渡句），新推纯工具消息以严格保留真实时间顺序
+          const prev = messages[messages.length - 1]
+          const isPureToolMsg = text.trim() === '' && (attachedTools != null || attachedActions != null)
+          if (isPureToolMsg && prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
+            if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-16)
+            if (attachedActions != null) prev.uiActions = mergeUniqueUiActions(prev.uiActions, attachedActions)
+          } else {
+            messages.push({
+              id,
+              role: 'assistant',
+              text: isPureToolMsg ? '' : text,
+              at,
+              ...(evTurn > 0 ? { turn: evTurn } : (currentTurn > 0 ? { turn: currentTurn } : {})),
+              ...(evStep > 0 ? { step: evStep } : (currentStep > 0 ? { step: currentStep } : {})),
+              ...(attachedTools != null ? { tools: attachedTools } : {}),
+              ...(attachedActions != null ? { uiActions: attachedActions } : {}),
+              ...(lastModel !== '' ? { model: lastModel } : {}),
+            })
+          }
+        }
+        continue
+      }
+    } catch {
+      /* 容忍未知或残缺事件格式，绝不抛错 */
+    }
+  }
+
+  // Prompt 239：仅当最后一条助手消息本身为纯工具消息时才归并尾部未附着的工具摘要/界面动作；
+  // 若上一条已有正文（如调工具前的过渡句），新推纯工具消息以严格保留真实时间顺序
+  if (pendingTools.length > 0 || pendingUiActions.length > 0) {
+    const prev = messages[messages.length - 1]
+    if (prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
+      if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-16)
+      if (pendingUiActions.length > 0) prev.uiActions = mergeUniqueUiActions(prev.uiActions, pendingUiActions)
+    } else {
+      msgSeq += 1
+      messages.push({
+        id: `a-${msgSeq}`,
+        role: 'assistant',
+        text: '',
+        at: '',
+        ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-12) } : {}),
+        ...(pendingUiActions.length > 0 ? { uiActions: pendingUiActions.slice(-12) } : {}),
+      })
+    }
+  }
+
+  const promptTokens = inputTokens + cachedTokens + cacheWriteTokens
+  const cacheHitPct = promptTokens > 0 ? Math.min(100, Math.max(0, Math.round((cachedTokens / promptTokens) * 100))) : 0
+  const totalTokens = totalTokensSum > 0 ? totalTokensSum : (inputTokens + cachedTokens + cacheWriteTokens + outputTokens)
+  const tokPerSec = totalGenMs > 0 && totalGenOut > 0
+    ? Math.round((totalGenOut * 1000) / totalGenMs)
+    : 0
+
+  return {
+    messages,
+    metrics: {
+      turns: Math.max(turns, messages.some((m) => m.role === 'assistant' || m.role === 'user') ? 1 : 0),
+      steps,
+      inputTokens,
+      cachedTokens,
+      outputTokens,
+      totalTokens,
+      cacheHitPct,
+      tokPerSec,
+      ...(lastModel !== '' ? { model: lastModel } : {}),
+      ...(lastReasoningEffort !== '' ? { reasoningEffort: lastReasoningEffort } : {}),
+    },
+    ...(lastPhase !== '' ? { lastPhase } : {}),
+    detectedAlert,
+  }
+}

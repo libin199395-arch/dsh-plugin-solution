@@ -15,8 +15,12 @@
  */
 import { isAbsolute, resolve } from 'node:path'
 
+import { outputAbs, projectKey } from './artifact.js'
 import { canRead, canWrite, scopeOf, type ScopeSpec } from './scope.js'
 import type { Unit } from './schema.js'
+
+/** 单会话写后即时自检提示上限（防止模型反复修稿陷入死循环） */
+export const MAX_DRAFT_LINT_HINTS = 2
 
 export interface ReadScope {
   /** 对话/项目目录（绝对） */
@@ -25,6 +29,10 @@ export interface ReadScope {
   unitId: string
   /** 唯一范围 */
   spec: ScopeSpec
+  /** 本节主产物与附属 .md 目标绝对路径（供 tools/post-execute 写后即时自检匹配） */
+  targetMdPaths?: string[]
+  /** 本会话已下发的写后自检提示次数（上限 MAX_DRAFT_LINT_HINTS） */
+  draftLintHints?: number
 }
 
 /** childId → 范围；没登记 = 不拦（主代理等） */
@@ -43,6 +51,28 @@ export function clearReadScope(childId: string): void {
 export function readScopeOf(childId: string | undefined | null): ReadScope | null {
   const id = String(childId ?? '').trim()
   return id === '' ? null : (scopes.get(id) ?? null)
+}
+
+/** 判 `absPath` 是否属于当前写手会话登记的主/附属 `.md` 目标文件 */
+export function isScopeTargetMdPath(scope: ReadScope, absPath: string): boolean {
+  const clean = String(absPath ?? '').trim()
+  if (clean === '' || !/\.md$/i.test(clean)) return false
+  const targets = scope.targetMdPaths ?? []
+  if (targets.length === 0) return false
+  const key = projectKey(clean)
+  return targets.some((t) => projectKey(t) === key)
+}
+
+/** 消耗一次写后即时自检提示额度；达到单会话上限返回 false，防止死循环 */
+export function tryConsumeDraftLintHint(childId: string, maxHints = MAX_DRAFT_LINT_HINTS): boolean {
+  const id = String(childId ?? '').trim()
+  if (id === '') return false
+  const scope = scopes.get(id)
+  if (scope == null) return false
+  const used = scope.draftLintHints ?? 0
+  if (used >= maxHints) return false
+  scope.draftLintHints = used + 1
+  return true
 }
 
 /** 允许读的绝对路径（兼容旧调用/测试） */
@@ -65,6 +95,15 @@ export interface BuildScopeInput {
 }
 
 export function buildReadScope(input: BuildScopeInput): ReadScope {
+  const mdSet = new Map<string, string>()
+  const addMd = (rel: string | undefined): void => {
+    const r = String(rel ?? '').trim()
+    if (r === '' || !/\.md$/i.test(r)) return
+    const abs = outputAbs(input.project, r)
+    if (abs !== '') mdSet.set(projectKey(abs), abs)
+  }
+  addMd(input.unit.output)
+  for (const p of input.unit.products ?? []) addMd(p)
   return {
     project: input.project,
     unitId: String(input.unit.id),
@@ -77,6 +116,8 @@ export function buildReadScope(input: BuildScopeInput): ReadScope {
       includeUpstreams: input.includeUpstreams,
       readOnly: input.readOnly,
     }),
+    targetMdPaths: [...mdSet.values()],
+    draftLintHints: 0,
   }
 }
 
@@ -88,6 +129,21 @@ const READ_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'glob', '
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit'])
 /** shell 类：只做路径预检，不做沙箱 */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'shell'])
+/** 跨项目工作台聊天工具（共 12 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
+const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
+  'solution_list_projects',
+  'solution_project_snapshot',
+  'solution_read_unit',
+  'solution_edit_unit',
+  'solution_add_unit_note',
+  'solution_check_table_formulas',
+  'solution_library_query',
+  'solution_create_project',
+  'solution_project_action',
+  'solution_library_action',
+  'solution_read_attachment',
+  'solution_import_project',
+])
 
 function pickPath(args: Record<string, unknown>): string {
   for (const k of ['file_path', 'path']) {
@@ -132,6 +188,10 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
     ? input.args as Record<string, unknown>
     : {}
   const cwd = String(input.cwd ?? '').trim() === '' ? scope.project : String(input.cwd)
+
+  if (SOLUTION_CHAT_TOOLS.has(name)) {
+    return '受控写手/审稿子代理禁止调用跨项目工作台聊天工具（' + name + '），请仅使用派工范围内的读写工具'
+  }
 
   if (name === 'skill') {
     if (scope.spec.readOnly === true) return '只读审稿模式禁止调用技能'

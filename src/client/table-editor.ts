@@ -9,6 +9,17 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { DocFormatRecord } from '../formatlib.js'
+import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../formula.js'
+import {
+  TableExcelActions,
+  TableFormulaBar,
+  TableSelectionStatsBar,
+  formulaErrorTooltip,
+  renderFormulaRefRing,
+  renderTableFillHandle,
+  swapRowFormulas,
+  useTableFormulaController,
+} from './table-formula-bar.js'
 import {
   extractCellAlign,
   extractCellBorders,
@@ -84,15 +95,6 @@ export {
 
 const DEFAULT_TABLE_WIDTH_CM = 14.6
 
-const TABLE_SHADING_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: '无底纹' },
-  { value: 'F3F4F6', label: '浅灰' },
-  { value: 'EFF6FF', label: '浅蓝' },
-  { value: 'FEF9C3', label: '浅黄' },
-  { value: 'ECFDF5', label: '浅绿' },
-  { value: 'FEF2F2', label: '浅红' },
-]
-
 const TABLE_STYLE_OPTIONS: Array<{ value: '' | MdTableStyle; label: string }> = [
   { value: '', label: '框线:默认' },
   { value: 'doubleOuter', label: '外双内单' },
@@ -142,10 +144,18 @@ function escapeHtmlText(s: string): string {
     .replace(/"/g, '&quot;')
 }
 
-/** 行内 Markdown → contentEditable HTML（支持加粗/斜体/下划线/删除线/颜色与换行） */
+function normalizeTableCellMd(s: string): string {
+  return String(s ?? '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\u00a0/g, ' ')
+}
+
+/** 行内 Markdown → contentEditable HTML（支持加粗/斜体/下划线/删除线/颜色与换行，完整保留空格） */
 export function tableCellMdToHtml(md: string): string {
   if (md === '') return ''
-  const normalized = md.replace(/<br\s*\/?>/gi, '\n')
+  const normalized = normalizeTableCellMd(md)
   const runs = parseInlineRichRuns(normalized)
   let html = ''
   for (const r of runs) {
@@ -179,6 +189,8 @@ function TableCellEditable(props: {
   multiSelected?: boolean
   editorRef: (el: HTMLDivElement | null) => void
   onChangeMd: (nextMd: string) => void
+  onFocus?: () => void
+  onBlurCommit?: (curMd: string) => void
   onSelectionSync: () => void
   onTsvPaste: (tsv: string[][]) => void
   onKeyDown: (e: {
@@ -199,27 +211,30 @@ function TableCellEditable(props: {
   useEffect(() => {
     const el = elRef.current
     if (el == null) return
+    const normInit = normalizeTableCellMd(props.initialMd)
     if (lastKeyRef.current !== props.cellKey) {
       el.innerHTML = tableCellMdToHtml(props.initialMd)
       lastKeyRef.current = props.cellKey
-      lastMdRef.current = props.initialMd
+      lastMdRef.current = normInit
       return
     }
-    if (lastMdRef.current !== props.initialMd) {
-      // 正在该单元格内键入时，若仅是序列化首尾空白归一化差异，绝不覆写 innerHTML 以防丢焦点/跳光标
-      if (typeof document !== 'undefined' && document.activeElement === el && domToInlineMd(el).trim() === props.initialMd.trim()) {
-        lastMdRef.current = props.initialMd
+    if (lastMdRef.current !== normInit) {
+      // 正在该单元格内键入时，仅当 DOM 规范化结果已与传入 initialMd 完全一致（含空格）才跳过覆写，既防跳光标又不吞空格编辑
+      const isActive = typeof document !== 'undefined' && document.activeElement === el
+      if (isActive && normalizeTableCellMd(domToInlineMd(el)) === normInit) {
+        lastMdRef.current = normInit
         return
       }
       el.innerHTML = tableCellMdToHtml(props.initialMd)
-      lastMdRef.current = props.initialMd
+      lastMdRef.current = normInit
+      if (isActive) placeCaretAtEnd(el)
     }
   }, [props.cellKey, props.initialMd])
 
   const emit = (): void => {
     const el = elRef.current
     if (el == null) return
-    const next = domToInlineMd(el)
+    const next = normalizeTableCellMd(domToInlineMd(el))
     if (next !== lastMdRef.current) {
       lastMdRef.current = next
       props.onChangeMd(next)
@@ -235,11 +250,21 @@ function TableCellEditable(props: {
     style: props.style,
     contentEditable: true,
     suppressContentEditableWarning: true,
+    onFocus: () => props.onFocus?.(),
     onInput: () => {
       emit()
       props.onSelectionSync()
     },
-    onBlur: () => emit(),
+    onBlur: () => {
+      const el = elRef.current
+      if (el != null && props.onBlurCommit != null) {
+        const cur = normalizeTableCellMd(domToInlineMd(el))
+        lastMdRef.current = cur
+        props.onBlurCommit(cur)
+        return
+      }
+      emit()
+    },
     onKeyUp: () => props.onSelectionSync(),
     onMouseUp: () => props.onSelectionSync(),
     onPaste: (e: { preventDefault(): void; clipboardData?: DataTransfer | null }) => {
@@ -338,6 +363,9 @@ export function insertTokenIntoTableCell(
     ...(table.fontSize != null ? { fontSize: table.fontSize } : {}),
     ...(table.colWidths != null ? { colWidths: [...table.colWidths] } : {}),
     ...(table.rowHeights != null ? { rowHeights: [...table.rowHeights] } : {}),
+    ...(table.formulas != null && Object.keys(table.formulas).length > 0
+      ? { formulas: Object.fromEntries(Object.entries(table.formulas).map(([k, v]) => [k, { ...v }])) }
+      : {}),
   }
   const prevRaw = r === 0 ? (next.headers[c] ?? '') : (next.rows[r - 1]?.[c] ?? '')
   const { shading, text: s1 } = extractCellShading(prevRaw)
@@ -647,13 +675,12 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const { minR, maxR, minC, maxC } = computeCellRectRange(anchor, extent, totalRows, totalCols)
 
   const cloneGrid = (): MdTable => ({
-    headers: [...table.headers],
-    aligns: [...table.aligns],
-    rows: table.rows.map((r) => [...r]),
+    headers: [...table.headers], aligns: [...table.aligns], rows: table.rows.map((r) => [...r]),
     ...(table.tableStyle != null ? { tableStyle: table.tableStyle } : {}),
     ...(table.fontSize != null ? { fontSize: table.fontSize } : {}),
     ...(table.colWidths != null ? { colWidths: [...table.colWidths] } : {}),
     ...(table.rowHeights != null ? { rowHeights: [...table.rowHeights] } : {}),
+    ...(table.formulas != null && Object.keys(table.formulas).length > 0 ? { formulas: Object.fromEntries(Object.entries(table.formulas).map(([k, v]) => [k, { ...v }])) } : {}),
   })
 
   const getRawCell = (g: MdTable, r: number, c: number): string => (
@@ -719,8 +746,27 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }
 
     if (!changed) return
+    if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+      const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+      g.headers = recalc.rows[0] ?? g.headers
+      g.rows = recalc.rows.slice(1)
+    }
     props.onChange(g)
   }
+
+  const fx = useTableFormulaController({
+    table,
+    rawRows,
+    anchor,
+    minR,
+    maxR,
+    minC,
+    maxC,
+    activeCellText: cells[anchor.r]?.[anchor.c]?.text ?? '',
+    onChange: props.onChange,
+    onPlainTextChange: updateCellText,
+    rebuildRawWithMeta,
+  })
 
   const saveActiveCellSelection = (): void => {
     if (typeof window === 'undefined') return
@@ -876,6 +922,15 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       heights.splice(target + 1, 0, mh)
       g.rowHeights = heights
     }
+    if (g.formulas != null) {
+      const swapped = swapRowFormulas(g.formulas, idx + 1, target + 1)
+      if (swapped != null) {
+        g.formulas = swapped
+        const recalc = recalculateTableGrid([g.headers, ...g.rows], swapped)
+        g.headers = recalc.rows[0] ?? g.headers
+        g.rows = recalc.rows.slice(1)
+      }
+    }
     props.onChange(g)
     focusCell(target + 1, anchor.c)
   }
@@ -900,7 +955,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     focusCell(minR, res.focusCol)
   }
 
-  const setSelectedAlign = (al: MdTableAlign): void => {
+  const setSelectedAlign = (al: TableCellAlign): void => {
     const g = cloneGrid()
     for (let r = minR; r <= maxR; r += 1) {
       for (let c = minC; c <= maxC; c += 1) {
@@ -1586,7 +1641,13 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     )
   }
 
-  const curCellAlign: TableCellAlign = cells[anchor.r]?.[anchor.c]?.align ?? table.aligns[anchor.c] ?? 'left'
+  const explicitMdAlign = (a: MdTableAlign | undefined): TableCellAlign | undefined =>
+    a === 'left' || a === 'center' || a === 'right' ? a : undefined
+  const curCellAlign: TableCellAlign | 'both' | 'justify' = cells[anchor.r]?.[anchor.c]?.align
+    ?? props.colAligns?.[anchor.c]
+    ?? explicitMdAlign(table.aligns[anchor.c])
+    ?? (anchor.r === 0 ? format?.table.headerAlign : format?.table.align)
+    ?? 'left'
   const curCellVAlign: TableCellVAlign = cells[anchor.r]?.[anchor.c]?.vAlign ?? 'center'
   const rawCellShading = cells[anchor.r]?.[anchor.c]?.shading ?? ''
   const curCellShading = rawCellShading === 'none' ? '' : rawCellShading
@@ -1703,6 +1764,12 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   }): void => {
     const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
     if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
+    if (e.altKey && (e.key === '=' || e.key === '+')) {
+      e.preventDefault()
+      e.stopPropagation()
+      fx.handleAutoSum()
+      return
+    }
     if (!isModKey(e)) return
     const k = shortcutKeyOf(e)
     if (!e.shiftKey && k === 'b') { e.preventDefault(); execCellFmt('bold'); return }
@@ -1787,6 +1854,11 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }),
   ]
 
+  const renderExcelActions = (keyPrefix: string): unknown => h(TableExcelActions, {
+    key: keyPrefix + '-xlsx', table, btnClassName: btnCls,
+    onImportTable: (imp) => props.onChange({ ...table, headers: imp.headers, aligns: imp.aligns, rows: imp.rows, formulas: imp.formulas }),
+  })
+
   const renderModalToolbarItems = (): unknown[] => [
     h('button', { key: 'ra', type: 'button', className: btnCls, title: '在当前行上方插入新行', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(minR - 1) }, '+上方插行'),
     h('button', { key: 'rb', type: 'button', className: btnCls, title: '在当前行下方插入新行', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(Math.max(0, maxR)) }, '+下方插行'),
@@ -1834,7 +1906,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     h('button', { key: 'fu', type: 'button', className: btnCls + (fmtState.underline ? ' on' : ''), style: { textDecoration: 'underline' }, title: '下划线（Ctrl+U）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('underline') }, 'U'),
     h('button', { key: 'fs', type: 'button', className: btnCls + (fmtState.strike ? ' on' : ''), style: { textDecoration: 'line-through' }, title: '删除线（Ctrl+Shift+X）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('strikeThrough') }, 'S'),
     h('span', { key: 's4', className: sepCls }),
-    ...(['left', 'center', 'right'] as MdTableAlign[]).map((al) => h('button', {
+    ...(['left', 'center', 'right'] as TableCellAlign[]).map((al) => h('button', {
       key: 'tal-' + al,
       type: 'button',
       className: btnCls + (curCellAlign === al ? ' on' : ''),
@@ -1855,6 +1927,8 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     ...renderStyleAndSizeSelects('m'),
     h('span', { key: 's6', className: sepCls }),
     renderDimensionsDropdown('m'),
+    h('span', { key: 's6x', className: sepCls }),
+    renderExcelActions('m'),
     ...(formFields.length > 0 ? [h('span', { key: 's7', className: sepCls }), renderVarDropdown('m')] : []),
   ]
 
@@ -1866,7 +1940,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   },
     h('div', { className: 'sw-flt-drop-sec' }, '水平对齐'),
     h('div', { style: { display: 'flex', alignItems: 'center', gap: '3px', padding: '2px 4px' } },
-      ...(['left', 'center', 'right'] as MdTableAlign[]).map((al) => h('button', {
+      ...(['left', 'center', 'right'] as TableCellAlign[]).map((al) => h('button', {
         key: 'tal-' + al,
         type: 'button',
         className: btnCls + (curCellAlign === al ? ' on' : ''),
@@ -1961,6 +2035,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
           renderCompactAlignDropdown(),
           h('span', { key: 'is4', className: sepCls }),
           renderDimensionsDropdown('i'),
+          renderExcelActions('ip'),
           ...(formFields.length > 0 ? [h('span', { key: 'is4v', className: sepCls }), renderVarDropdown('i')] : []),
           h('span', { key: 'is5', className: sepCls }),
           props.onOpenModal != null
@@ -2026,7 +2101,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             onClearColor: () => execCellColor(null),
           }),
           h('span', { key: 'is3', className: sepCls }),
-          ...(['left', 'center', 'right'] as MdTableAlign[]).map((al) => h('button', {
+          ...(['left', 'center', 'right'] as TableCellAlign[]).map((al) => h('button', {
             key: 'tal-' + al,
             type: 'button',
             className: btnCls + (curCellAlign === al ? ' on' : ''),
@@ -2049,6 +2124,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
           ...renderStyleAndSizeSelects('i'),
           h('span', { key: 'is5', className: sepCls }),
           renderDimensionsDropdown('i'),
+          renderExcelActions('if'),
           props.onOpenModal != null
             ? h('button', { key: 'imod', type: 'button', className: btnCls, title: '打开大窗口表格编辑器', onClick: props.onOpenModal }, '放大编辑')
             : null,
@@ -2068,6 +2144,21 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     onKeyDown: handleTableContainerKeyDown,
   },
     usePortalBar ? createPortal(toolbarNode, props.toolbarPortalTarget!) : toolbarNode,
+    h(TableFormulaBar, {
+      coord: fx.activeCoord,
+      value: fx.activeFormulaValue,
+      hasFormula: fx.activeHasFormula,
+      result: fx.activeResult,
+      currentFmt: fx.activeFmt,
+      showCoords: fx.showCoords,
+      barHandleRef: fx.barHandleRef,
+      onDraftChange: fx.onBarDraftChange,
+      onToggleCoords: fx.toggleCoords,
+      onAutoSum: fx.handleAutoSum,
+      onNumberFormat: fx.handleNumberFormat,
+      onCommit: (nextVal) => fx.commitCellInput(anchor.r, anchor.c, nextVal),
+      onCancel: fx.clearFormulaDraft,
+    }),
     h('div', {
       className: 'sw-utbl-scroll-shell'
         + (scrollHint.left ? ' can-scroll-l' : '')
@@ -2086,7 +2177,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       },
         h('table', {
           ref: tableRef,
-          className: 'sw-md-table sw-utbl-grid',
+          className: 'sw-md-table sw-utbl-grid' + (fx.showCoords ? ' has-coords' : ''),
           style: {
             ...bdr.table,
             ...(tblFont != null ? { fontFamily: tblFont } : {}),
@@ -2097,7 +2188,21 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
           },
         },
         colWidthPcts != null
-          ? h('colgroup', null, ...colWidthPcts.map((pct, ci) => h('col', { key: props.tableId + '-col-' + String(ci), style: { width: pct } })))
+          ? h('colgroup', null,
+            fx.showCoords ? h('col', { key: props.tableId + '-col-rn', style: { width: '32px' } }) : null,
+            ...colWidthPcts.map((pct, ci) => h('col', { key: props.tableId + '-col-' + String(ci), style: { width: pct } })),
+          )
+          : null,
+        fx.showCoords
+          ? h('thead', { className: 'sw-tbl-coord-hd' },
+            h('tr', null,
+              h('th', { className: 'sw-tbl-coord-corner', 'aria-hidden': 'true' }, ''),
+              ...Array.from({ length: totalCols }, (_, ci) => h('th', {
+                key: props.tableId + '-ch-' + String(ci),
+                className: 'sw-tbl-coord-th' + (ci >= minC && ci <= maxC ? ' act' : ''),
+              }, colIndexToLetters(ci))),
+            ),
+          )
           : null,
         h('tbody', null, cells.map((row, ri) => {
           const rowH = table.rowHeights?.[ri]
@@ -2105,6 +2210,12 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             key: props.tableId + '-er-' + String(ri),
             style: rowH != null && rowH > 0 ? { height: String(rowH) + 'pt' } : undefined,
           },
+            fx.showCoords
+              ? h('th', {
+                key: props.tableId + '-rn-' + String(ri),
+                className: 'sw-tbl-coord-rn' + (ri >= minR && ri <= maxR ? ' act' : ''),
+              }, String(ri + 1))
+              : null,
             row.map((cell, ci) => {
               if (cell.merged === true || cell.vmerge === 'continue') return null
               const span = rowSpanOf(ri, ci)
@@ -2113,7 +2224,23 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
               const tag = isHeader ? 'th' : 'td'
               const isSelected = ri >= minR && ri <= maxR && ci >= minC && ci <= maxC
               const isAnchor = ri === anchor.r && ci === anchor.c
-              const align = cell.align ?? props.colAligns?.[ci] ?? table.aligns[ci] ?? (isHeader ? format?.table.headerAlign : format?.table.align)
+              const cKey = cellKey(ri, ci)
+              const cCoord = formatCellCoord(ri, ci)
+              const cellFormula = table.formulas?.[cCoord]
+              const cellFormulaRes = cellFormula != null ? fx.formulaResults[cCoord] : undefined
+              const cellFormulaErr = cellFormulaRes?.error
+              const isCellFocused = fx.focusedCellKey === cKey
+              const refHl = fx.refHighlights.get(cKey)
+              const inFillPreview = fx.fillPreview != null
+                && ri >= fx.fillPreview.r0 && ri <= fx.fillPreview.r1
+                && ci >= fx.fillPreview.c0 && ci <= fx.fillPreview.c1
+                && !(ri === fx.fillPreview.srcR && ci === fx.fillPreview.srcC)
+              const rawAlign = cell.align
+                ?? props.colAligns?.[ci]
+                ?? explicitMdAlign(table.aligns[ci])
+                ?? (isHeader ? format?.table.headerAlign : format?.table.align)
+                ?? 'left'
+              const align = rawAlign === 'both' ? 'justify' : rawAlign
               const cellBg = cell.shading === 'none'
                 ? 'transparent'
                 : (cell.shading != null && cell.shading !== ''
@@ -2128,7 +2255,15 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                 'data-tbl-r': String(ri),
                 'data-tbl-c': String(ci),
                 ...(isAnchor ? { 'data-tbl-active': '1' } : {}),
-                className: 'sw-be-tbl-cell sw-utbl-cell' + (isSelected && (maxR > minR || maxC > minC) ? ' sel' : '') + (isAnchor ? ' anc' : ''),
+                ...(cellFormula != null
+                  ? { title: cellFormulaErr != null ? formulaErrorTooltip(cellFormulaErr) + ' · ' + cellFormula.f : '公式：' + cellFormula.f }
+                  : {}),
+                className: 'sw-be-tbl-cell sw-utbl-cell'
+                  + (isSelected && (maxR > minR || maxC > minC) ? ' sel' : '')
+                  + (isAnchor ? ' anc' : '')
+                  + (cellFormula != null ? ' has-formula' : '')
+                  + (cellFormulaErr != null ? ' has-formula-err' : '')
+                  + (inFillPreview ? ' fill-preview' : ''),
                 style: {
                   ...(isHeader ? bdr.th : bdr.td),
                   ...cellBorderStylesOf(cell.borders),
@@ -2141,6 +2276,10 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   position: 'relative',
                 },
                 onMouseDown: (e: { shiftKey: boolean; preventDefault(): void }) => {
+                  if (fx.tryStartRefPick(ri, ci)) {
+                    e.preventDefault()
+                    return
+                  }
                   if (rangeSelectMode) {
                     e.preventDefault()
                     return
@@ -2155,6 +2294,8 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   setExtent({ r: ri, c: ci })
                 },
                 onMouseEnter: () => {
+                  fx.extendRefPick(ri, ci)
+                  fx.extendFillDrag(ri, ci)
                   if (!rangeSelectMode && draggingRef.current) setExtent({ r: ri, c: ci })
                 },
                 onClick: rangeSelectMode
@@ -2173,7 +2314,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                 h(TableCellEditable, {
                   key: props.tableId + ':ed:' + String(ri) + ':' + String(ci),
                   cellKey: props.tableId + ':' + String(ri) + ':' + String(ci),
-                  initialMd: cell.text,
+                  initialMd: isCellFocused && cellFormula != null ? cellFormula.f : cell.text,
                   multiSelected: isMultiCellSelected,
                   style: {
                     ...(align != null ? { textAlign: align } : {}),
@@ -2182,34 +2323,62 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                     minHeight: '1.4em',
                   },
                   editorRef: (el) => {
-                    const k = cellKey(ri, ci)
-                    if (el != null) cellRefs.current.set(k, el)
-                    else cellRefs.current.delete(k)
+                    if (el != null) cellRefs.current.set(cKey, el)
+                    else cellRefs.current.delete(cKey)
                   },
-                  onChangeMd: (nextMd) => updateCellText(ri, ci, nextMd),
+                  onFocus: () => fx.setFocusedCellKey(cKey),
+                  onChangeMd: (nextMd) => {
+                    if (cellFormula != null || nextMd.trim().startsWith('=')) {
+                      fx.setCellFormulaDraft(cKey, nextMd)
+                      return
+                    }
+                    updateCellText(ri, ci, nextMd)
+                  },
+                  onBlurCommit: (curMd) => {
+                    fx.setFocusedCellKey((cur) => (cur === cKey ? null : cur))
+                    fx.commitCellInput(ri, ci, curMd)
+                  },
                   onSelectionSync: () => { saveActiveCellSelection(); refreshFmt() },
                   onTsvPaste: (tsv) => props.onChange(applyTsvPasteToTable(table, ri, ci, tsv)),
                   onKeyDown: (e) => {
                     const k = shortcutKeyOf(e)
+                    const flushPendingFormula = (): void => {
+                      const curEl = cellRefs.current.get(cKey)
+                      if (curEl == null) return
+                      const curMd = domToInlineMd(curEl)
+                      if (cellFormula != null || curMd.trim().startsWith('=')) {
+                        fx.commitCellInput(ri, ci, curMd)
+                      }
+                    }
+                    if (e.altKey && (e.key === '=' || e.key === '+')) {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      fx.handleAutoSum()
+                      return
+                    }
                     if (k === 'escape' && props.onDone != null) {
                       e.preventDefault()
                       e.stopPropagation()
+                      fx.clearFormulaDraft()
                       props.onDone()
                       return
                     }
                     if (isModKey(e) && !e.shiftKey && k === 's' && props.onSave != null) {
                       e.preventDefault()
                       e.stopPropagation()
+                      flushPendingFormula()
                       props.onSave()
                       return
                     }
                     if (k === 'tab') {
                       e.preventDefault()
+                      flushPendingFormula()
                       moveNextCell(e.shiftKey ? -1 : 1)
                       return
                     }
                     if (k === 'enter' && !e.shiftKey) {
                       e.preventDefault()
+                      flushPendingFormula()
                       if (ri + 1 < totalRows) focusCell(ri + 1, ci)
                       else insertRowAt(table.rows.length)
                       return
@@ -2304,6 +2473,10 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   },
                   onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
                 }),
+                renderFormulaRefRing(refHl),
+                isAnchor && !isMultiCellSelected && !rangeSelectMode
+                  ? renderTableFillHandle(() => fx.startFillDrag(ri, ci))
+                  : null,
               )
             }),
           )
@@ -2335,6 +2508,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     scrollHint.right
       ? h('div', { className: 'sw-utbl-scroll-tip', 'aria-hidden': 'true' }, '右滑查看其余列 →')
       : null,
+    h(TableSelectionStatsBar, { stats: fx.selStats }),
     ),
   )
 }

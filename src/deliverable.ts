@@ -20,8 +20,14 @@ import {
   type CoverMdLine,
 } from './covermd.js'
 import type { DocFormatRecord } from './formatlib.js'
-import { writeFileSyncRetry } from './fsretry.js'
+import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { buildDocx, type OoxmlBuildOptions, type OoxmlCoverLineSpec, type OoxmlDocSpec } from './ooxml.js'
+import {
+  createDefaultPptDeck,
+  normalizePptDeck,
+  type PptDeck,
+  type PptThemeId,
+} from './pptschema.js'
 import { preRasterizeSpecSvgs } from './svgraster.js'
 import { exportDocxToPdf, type ExportPdfOpts, type ExportPdfResult, type PdfEngine } from './pdfexport.js'
 import { parseTableMerges } from './tablemerge.js'
@@ -69,7 +75,10 @@ export interface DeliverableGenerateResult {
   aiSlotValues: Record<string, string>
 }
 
+export type DeliverableKind = 'doc' | 'ppt'
+
 export interface DeliverableStoredState {
+  kind?: DeliverableKind
   mode?: 'ai' | 'template'
   formatId?: string
   template?: string
@@ -79,6 +88,7 @@ export interface DeliverableStoredState {
 
 export interface DeliverableItemView {
   id: string
+  kind: DeliverableKind
   title: string
   status: string
   output: string
@@ -91,6 +101,9 @@ export interface DeliverableItemView {
   template: string
   aiSlots: DeliverableAiSlot[]
   aiSlotValues: Record<string, string>
+  /** 仅 kind === 'ppt' 时填充 */
+  slideCount?: number
+  themeId?: PptThemeId
 }
 
 export interface DeliverableRenderResult {
@@ -253,6 +266,110 @@ export function writeDeliverableState(project: string, unitId: string, state: De
   const file = deliverableStatePath(project, unitId)
   mkdirSync(dirname(file), { recursive: true })
   writeFileSyncRetry(file, JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2))
+}
+
+/** PPT 交付物数据目录（`<project>/_源/配套材料/<id>/`） */
+export function pptDeckDir(project: string, unitId: string): string {
+  return join(project, '_源', '配套材料', safeNamePart(unitId))
+}
+
+/** PPT 交付物 `deck.json` 绝对路径 */
+export function pptDeckPath(project: string, unitId: string): string {
+  return join(pptDeckDir(project, unitId), 'deck.json')
+}
+
+/** 判定配套材料节点的交付物类型（缺省 `'doc'`，100% 兼容既有 Word 配套材料） */
+export function deliverableKindOf(
+  project: string,
+  unit: Pick<Unit, 'id' | 'deliverableKind'>,
+  state?: DeliverableStoredState,
+): DeliverableKind {
+  if (state?.kind === 'ppt' || unit.deliverableKind === 'ppt') return 'ppt'
+  if (existsSync(pptDeckPath(project, unit.id))) return 'ppt'
+  return 'doc'
+}
+
+/** 读取并规范化 PPT `deck.json`（文件不存在或损坏时安全回落默认骨架） */
+export function readPptDeck(project: string, unitId: string, fallbackTitle = '项目汇报材料'): PptDeck {
+  const file = pptDeckPath(project, unitId)
+  if (!existsSync(file)) return createDefaultPptDeck(fallbackTitle)
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown
+    return normalizePptDeck(raw, fallbackTitle)
+  } catch {
+    return createDefaultPptDeck(fallbackTitle)
+  }
+}
+
+/** 原子写盘 PPT `deck.json`（使用 `writeFileAtomic` 防并发/异常写坏） */
+export function writePptDeck(project: string, unitId: string, deck: PptDeck): PptDeck {
+  const normalized = normalizePptDeck(
+    { ...deck, updatedAt: new Date().toISOString() },
+    deck.title || '项目汇报材料',
+  )
+  const file = pptDeckPath(project, unitId)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileAtomic(file, JSON.stringify(normalized, null, 2), 'utf8')
+  return normalized
+}
+
+const PPT_UNIT_ALIAS_KEYWORDS = ['建设单位', '项目建设单位', '业主单位', '实施单位', '申报单位'] as const
+const PPT_UNIT_ALIAS_EXCLUDE_RE = /(?:联系人|负责人|电话|手机|座机|传真|邮箱|地址|邮编|账号|税号|代码|日期|时间|简介|说明|意见)/
+const PPT_PROJECT_NAME_ALIAS_KEYWORDS = ['项目名称', '工程名称', '建设项目名称', '方案名称', '项目全称'] as const
+const PPT_PROJECT_NAME_EXCLUDE_RE = /(?:编号|代码|地点|地址|投资|资金|周期|工期|日期|时间|简介|说明)/
+
+function pickAliasFormValue(
+  vars: Readonly<Record<string, string>>,
+  keywords: readonly string[],
+  excludeRe: RegExp,
+): string {
+  const entries = Object.entries(vars)
+    .map(([k, v]) => [k.trim(), String(v ?? '').trim()] as const)
+    .filter(([k, v]) => k !== '' && v !== '')
+  for (const kw of keywords) {
+    const exact = entries.find(([k]) => k === kw)
+    if (exact != null) return exact[1]
+    const fuzzy = entries.find(([k]) => k.includes(kw) && !excludeRe.test(k))
+    if (fuzzy != null) return fuzzy[1]
+  }
+  return ''
+}
+
+/** 为高频 PPT 封面变量补齐常见表单字段别名兜底（不覆盖已直接存在的非空目标字段） */
+export function applyPptCoverVarAliases(vars: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = { ...vars }
+  if ((out['建设单位'] ?? '').trim() === '') {
+    const unitVal = pickAliasFormValue(out, PPT_UNIT_ALIAS_KEYWORDS, PPT_UNIT_ALIAS_EXCLUDE_RE)
+    if (unitVal !== '') out['建设单位'] = unitVal
+  }
+  if ((out['项目名称'] ?? '').trim() === '') {
+    const nameVal = pickAliasFormValue(out, PPT_PROJECT_NAME_ALIAS_KEYWORDS, PPT_PROJECT_NAME_EXCLUDE_RE)
+    if (nameVal !== '') out['项目名称'] = nameVal
+  }
+  return out
+}
+
+/** 汇总项目表单变量（同时暴露中文标签名与字段 key，供 PPT 封面/过渡/结束页 0 Token 自动替换） */
+export function collectPptFormVars(project: string, board?: Board): Record<string, string> {
+  const catalog = collectProjectFormCatalog(project || undefined)
+  const rawVars: Record<string, string> = {}
+  for (const f of catalog.fields) {
+    const val = String(f.value ?? '').trim()
+    if (val === '') continue
+    if (f.key.trim() !== '') rawVars[f.key.trim()] = val
+    if (f.label.trim() !== '' && rawVars[f.label.trim()] == null) rawVars[f.label.trim()] = val
+  }
+  const vars = applyPptCoverVarAliases(rawVars)
+  const planName = (board?.plan?.name ?? '').trim()
+  if (planName !== '') {
+    if (!vars['项目名称']) vars['项目名称'] = planName
+    if (!vars['project.name']) vars['project.name'] = planName
+  }
+  if (!vars['编制日期']) {
+    const now = new Date()
+    vars['编制日期'] = `${now.getFullYear()}年${String(now.getMonth() + 1).padStart(2, '0')}月`
+  }
+  return vars
 }
 
 /** 提取模板中全部 `{{ai:槽位名|写作指引|deps=...}}` 槽位（去重保序） */
@@ -636,11 +753,40 @@ export async function generateDeliverableAiSlots(
 }
 
 /** 列出项目全部配套材料（独立出稿节点） */
-export function listDeliverables(board: Board, project: string, assetRoot: string): DeliverableItemView[] {
+export function listDeliverables(board: Board, project: string, _assetRoot: string): DeliverableItemView[] {
   const out: DeliverableItemView[] = []
   for (const unit of board.nodes) {
     if (!isDeliverableUnit(board, unit)) continue
     const st = readDeliverableState(project, unit.id)
+    const kind = deliverableKindOf(project, unit, st)
+    if (kind === 'ppt') {
+      const deckFile = pptDeckPath(project, unit.id)
+      const hasDeck = existsSync(deckFile)
+      const deck = hasDeck ? readPptDeck(project, unit.id, unit.title) : null
+      let updatedAt = deck?.updatedAt ?? st.updatedAt ?? ''
+      if (updatedAt === '' && hasDeck) {
+        try { updatedAt = statSync(deckFile).mtime.toISOString() } catch { /* ignore */ }
+      }
+      out.push({
+        id: unit.id,
+        kind: 'ppt',
+        title: unit.title,
+        status: unit.status,
+        output: unit.output ?? (DELIVERABLE_SRC_REL + '/' + safeNamePart(unit.id) + '/deck.json'),
+        deps: Array.isArray(unit.deps) ? [...unit.deps] : [],
+        deliverableMode: 'template',
+        formatId: '',
+        formatName: '16:9 演示文稿',
+        hasArtifact: hasDeck,
+        updatedAt,
+        template: '',
+        aiSlots: [],
+        aiSlotValues: {},
+        slideCount: deck?.slides.length ?? 0,
+        themeId: deck?.themeId ?? 'gov-blue',
+      })
+      continue
+    }
     const template = st.template ?? unit.deliverableTemplate ?? ''
     const mode: 'ai' | 'template' = template.trim() !== '' ? 'template' : (st.mode ?? unit.deliverableMode ?? 'template')
     const abs = unit.output != null && unit.output !== '' ? outputAbs(project, unit.output) : ''
@@ -652,6 +798,7 @@ export function listDeliverables(board: Board, project: string, assetRoot: strin
     }
     out.push({
       id: unit.id,
+      kind: 'doc',
       title: unit.title,
       status: unit.status,
       output: unit.output ?? '',

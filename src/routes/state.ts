@@ -10,8 +10,10 @@ import { projectKey } from '../artifact.js'
 import { applyCardModes, displayStage, isDeliverableNode, isScriptedUnit, scriptedUnits, type Board, type Unit } from '../schema.js'
 import { load, readSessions, sessionsFile, tailEvents } from '../store.js'
 import {
-  concurrencyOf, dispatchableCount, driverWithRunOptions, isRunning, stateDispatchIds, unitTimeoutMsOf, type DriverDeps,
+  concurrencyOf, dispatchableCount, driverWithRunOptions, getProjectAnomalyCount, getUnitAlert,
+  getUnitLiveProgress, isRunning, liveStampOf, stateDispatchIds, unitTimeoutMsOf, type DriverDeps,
 } from '../driver.js'
+import { formatLivePhase } from '../session-diag.js'
 import { isPauseRequested } from '../control.js'
 import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { cardDirAbs, figureCardDirAbs } from '../packet.js'
@@ -132,6 +134,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     isRunning(project) ? '1' : '0',
     isPauseRequested(project) ? '1' : '0',
     String(live.writing) + ':' + String(live.reviewing),
+    String(liveStampOf(project)),
     runOf?.runId ?? '', runOf?.finishedAt ?? '',
     asmOf?.startedAt ?? '', asmOf?.finishedAt ?? '',
   ].join('|')
@@ -201,6 +204,17 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       owner: n.owner ?? null, attempts: n.attempts ?? 0, output: n.output ?? '', card: n.card ?? '',
       acceptance: n.acceptance ?? [], note: n.note ?? '',
       leaseAt: n.lease?.at ?? null, childId: n.childId ?? null,
+      // Prompt 174：仅在运行中/存在告警时透出轻量 livePhase / liveAlert，不破坏既有 /state 普通节点字段集合
+      ...(() => {
+        const lp = (n.status === 'doing' || n.review?.state === 'running')
+          ? getUnitLiveProgress(project, n.id, n.childId)
+          : null
+        const alert = getUnitAlert(project, n.id, n.childId)
+        return {
+          ...(lp != null ? { livePhase: formatLivePhase(lp.step, lp.phaseText) } : {}),
+          ...(alert != null ? { liveAlert: alert } : {}),
+        }
+      })(),
       waitsHuman: n.waitsHuman === true, confirmed: n.confirmed === true,
       // v0.33.2：节点配置（本节内容要求）比当前产物新 → 面板给「重新生成」入口。
       // 判据是文件 mtime vs 产物版本的归档时间，不改板子、不新增契约字段。
@@ -280,6 +294,8 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       scripted: scriptedAll.length, scriptedDone: scriptedAll.filter((n) => n.status === 'done').length,
       // 吃的是旧口径的 done 节点数（面板红点/提示用；0 表示全库都对得上当前基线）
       staleCount: units.filter((x) => x.stale).length,
+      // Prompt 174：哨兵异常/熔断告警计数
+      anomalyCount: getProjectAnomalyCount(project),
     },
     units,
     // 全部主方案节点（含模块，已彻底排除独立配套材料节点及其专属模块）：面板用来还原"模块 → 节"的层级

@@ -66,7 +66,7 @@ function parentDirOf(rel: string | undefined): string {
  */
 export function historyFileGroupKey(file: HistoryPruneFileLike, fallbackIndex = 0): string {
   const rawName = String(file.name ?? '').trim()
-  const stem = rawName.replace(/\.(docx|pdf)$/i, '').trim()
+  const stem = rawName.replace(/\.(docx|pdf|xlsx)$/i, '').trim()
   const baseStem = (stem.replace(/_修订版$/u, '').trim() || stem).toLowerCase()
   if (baseStem === '') {
     const id = String(file.rel ?? file.abs ?? '').trim().toLowerCase()

@@ -2,7 +2,6 @@
  * 客户端共用 UI 基元、通用类型与纯辅助函数（从 src/client/index.ts 抽出，避免管理页与主入口循环依赖）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS } from '../api.js'
 import { isProjectInfoForm } from '../formschema.js'
@@ -47,6 +46,10 @@ export type Node = {
   /** 悬空依赖（v0.22.3，/state units[].depsMissing）：客户端只读显示，绝不自动改 deps */
   depsMissing?: string[]
   human?: boolean; childId?: string
+  /** Prompt 174/175：运行中节点的实时步骤副行（如「第 6 步 · 正在写入正文」） */
+  livePhase?: string
+  /** Prompt 174/175：哨兵告警摘要 */
+  liveAlert?: { category: string; label?: string; code: string; summary: string; at: string; shouldAbort?: boolean } | null
   /** 脚本段（服务端 units[].scripted = fixed + 非空 cmd）：不派人，开工时自动产出 */
   scripted?: boolean
   /** 图节点（服务端 units[].figure）：默认第一段的身份用「图作者」 */
@@ -1348,7 +1351,7 @@ export function FormDesignerModal(props: {
                   className: 'sw-input',
                   value: col.key,
                   placeholder: '列键（英文）',
-                  style: { fontFamily: 'ui-monospace,Consolas,monospace' },
+                  style: { fontFamily: 'var(--sw-font-mono)' },
                   onInput: (e: { target: { value: string } }) => patchCol({ key: e.target.value }),
                 }),
                 h('select', {
@@ -1426,7 +1429,7 @@ export function FormDesignerModal(props: {
                 h('div', { className: 'sw-fdm-plab' }, h('span', null, '正则校验（pattern）')),
                 h('input', {
                   className: 'sw-input',
-                  style: { fontFamily: 'ui-monospace,Consolas,monospace', fontSize: '12px' },
+                  style: { fontFamily: 'var(--sw-font-mono)', fontSize: '12px' },
                   value: f.pattern ?? '',
                   placeholder: '例如：^V\\d+\\.\\d+$',
                   onInput: (e: { target: { value: string } }) => updateField(idx, { pattern: e.target.value.trim() === '' ? undefined : e.target.value }),
@@ -1841,8 +1844,6 @@ export function FormDesignerModal(props: {
   )
 }
 
-export type InstalledSkill = { name: string; title?: string; source?: 'asset' | 'host' | 'both' }
-
 /** 监听窄屏视口（默认 <= 768px）：响应手机横竖屏切换与折叠屏开合，SSR/单测无 matchMedia 时安全回退 false */
 export function useMobileNarrow(maxWidth = 768): boolean {
   const query = '(max-width: ' + String(maxWidth) + 'px)'
@@ -2007,286 +2008,6 @@ export function SideDrawer(props: SideDrawerProps): unknown {
   )
 }
 
-/** 拉本机 `~/.dsh/skills` 已安装技能列表（「节点配置」与「节点库管理」共用） */
-export function useInstalledSkills(active: boolean): { skills: InstalledSkill[]; error: string } {
-  const [skills, setSkills] = useState<InstalledSkill[]>([])
-  const [error, setError] = useState('')
-  useEffect(() => {
-    if (!active) return
-    let alive = true
-    apiGet<{ ok?: boolean; skills?: InstalledSkill[]; error?: string }>(API + '/skills')
-      .then((j) => {
-        if (!alive) return
-        if (j.ok !== true) { setError(String(j.error ?? '读不到技能目录')); return }
-        setError(j.error != null && j.error !== '' ? String(j.error) : '')
-        setSkills(Array.isArray(j.skills) ? j.skills : [])
-      })
-      .catch((e: unknown) => { if (alive) setError(e instanceof Error ? e.message : String(e)) })
-    return () => { alive = false }
-  }, [active])
-  return { skills, error }
-}
-
-let cachedModelsCatalog: AvailableModelsResponse | null = null
-let cachedModelsAt = 0
-const MODELS_CACHE_TTL_MS = 30_000
-
-/** 拉取宿主可用供应商、模型及各模型支持的推理等级清单（带轻量模块级缓存） */
-export function useAvailableModels(active: boolean): {
-  catalog: AvailableModelsResponse | null
-  loading: boolean
-  error: string
-} {
-  const [catalog, setCatalog] = useState<AvailableModelsResponse | null>(() => cachedModelsCatalog)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  useEffect(() => {
-    if (!active) return
-    if (cachedModelsCatalog != null && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
-      setCatalog(cachedModelsCatalog)
-      return
-    }
-    let alive = true
-    setLoading(true)
-    apiGet<AvailableModelsResponse & { error?: string }>(API + '/models')
-      .then((j) => {
-        if (!alive) return
-        if (j == null || j.ok !== true) {
-          setError(String(j?.error ?? '读取可用模型清单失败'))
-          return
-        }
-        cachedModelsCatalog = j
-        cachedModelsAt = Date.now()
-        setError('')
-        setCatalog(j)
-      })
-      .catch((e: unknown) => {
-        if (alive) setError(e instanceof Error ? e.message : String(e))
-      })
-      .finally(() => {
-        if (alive) setLoading(false)
-      })
-    return () => { alive = false }
-  }, [active])
-  return { catalog, loading, error }
-}
-
-/** 共享技能选择行（单行紧凑键值架构）：「节点配置」与「节点管理」共用 */
-export function SkillsEditor(props: {
-  value: string[]
-  onChange: (next: string[]) => void
-  skills: InstalledSkill[]
-  error?: string
-  resetKey?: string
-}): unknown {
-  const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
-  useEffect(() => {
-    setOpen(false)
-    setQ('')
-  }, [props.resetKey])
-  const sel = props.value
-  const toggle = (name: string): void => {
-    props.onChange(sel.includes(name) ? sel.filter((x) => x !== name) : [...sel, name])
-  }
-  const query = q.trim().toLowerCase()
-  const cands = props.skills.filter((s) => query === ''
-    || s.name.toLowerCase().includes(query)
-    || String(s.title ?? '').toLowerCase().includes(query))
-  const err = props.error ?? ''
-  return h('div', { className: 'sw-nlm-infrow' },
-    h('span', {
-      className: 'sw-nlm-infk',
-      title: '不选择技能默认由 Agent 自由发挥',
-    }, '技能'),
-    h('div', { className: 'sw-nlm-infv-col' },
-      h('div', { className: 'sw-nlm-infv' },
-        ...sel.map((name) => h('span', {
-          key: 'sk-' + name,
-          className: 'sw-dep-chip sw-nlm-skchip',
-          title: name,
-        },
-          h('span', { className: 'sw-dep-chip-t' }, name),
-          h('button', {
-            className: 'sw-dep-x',
-            type: 'button',
-            'aria-label': '移除技能 ' + name,
-            onClick: () => toggle(name),
-          }, '×'),
-        )),
-        h('button', {
-          className: 'sw-mini sw-nlm-addbtn' + (open ? ' on' : ''),
-          type: 'button',
-          'aria-expanded': open,
-          onClick: () => setOpen((x) => !x),
-        }, open ? '收起选择' : '选择技能'),
-      ),
-      open
-        ? h('div', { className: 'sw-dep-pick sw-nlm-skpick' },
-          h('input', {
-            className: 'sw-input',
-            value: q,
-            placeholder: '按名称过滤…',
-            'aria-label': '过滤技能',
-            onInput: (e: { target: { value: string } }) => setQ(e.target.value),
-          }),
-          err !== ''
-            ? h('div', { className: 'sw-warn', role: 'alert' }, '读不到技能目录：' + err)
-            : cands.length === 0
-              ? h('div', { className: 'sw-dim', style: { padding: '6px 2px' } },
-                props.skills.length === 0 ? '本机没有安装技能' : '没有匹配的技能')
-              : h('div', { className: 'sw-dep-list' }, ...cands.map((s) => h('label', {
-                key: 'sk-opt-' + s.name,
-                className: 'sw-dep-item',
-              },
-                h('input', { type: 'checkbox', checked: sel.includes(s.name), onChange: () => toggle(s.name) }),
-                h('span', { className: 'sw-dep-t', title: s.title ?? s.name }, s.name),
-                s.title != null && s.title !== '' ? h('span', { className: 'sw-hint' }, s.title) : null))))
-        : null,
-    ),
-  )
-}
-
-export type ProductRow = { rid: number; dir: string; stem: string; ext: string; path: string }
-
-/**
- * 共享产物编辑行（单行紧凑键值架构）：「节点配置」（读写 unit.products）与「节点管理」（读写 def.figures）共用。
- * 主产物只读胶囊；附加产物用稳定行号 rid 作 key（行内改名不失焦、删除中间行不串位）。
- */
-export function ProductsEditor(props: {
-  mainOutput: string
-  extras: string[]
-  onChangeExtras: (next: string[]) => void
-  /** 仅主产物为空且允许回填主产物时传入（节点配置）；节点管理主产物只读不传 */
-  onSetMainOutput?: (rel: string) => void
-  /** 新增产物时的默认文件基名（如 `<id>_<title>`） */
-  baseName: string
-  /** 切换节点时变化，用于重置行 key */
-  resetKey?: string
-}): unknown {
-  const ridSeq = useRef(0)
-  const prevReset = useRef(props.resetKey)
-  const rowsRef = useRef<ProductRow[]>([])
-
-  const buildRow = (p: string, reuseRid?: number): ProductRow => {
-    const s = splitProductPath(p)
-    return { rid: reuseRid ?? ++ridSeq.current, dir: s.dir, stem: s.stem, ext: s.ext, path: p }
-  }
-
-  if (prevReset.current !== props.resetKey) {
-    prevReset.current = props.resetKey
-    rowsRef.current = props.extras.map((p) => buildRow(p))
-  } else {
-    const cur = rowsRef.current
-    const same = cur.length === props.extras.length && cur.every((r, i) => r.path === props.extras[i])
-    if (!same) {
-      rowsRef.current = props.extras.map((p, i) => {
-        const old = cur[i]
-        const s = splitProductPath(p)
-        const canReuse = old != null && old.dir === s.dir && old.ext === s.ext
-        return buildRow(p, canReuse ? old.rid : undefined)
-      })
-    }
-  }
-  const rows = rowsRef.current
-
-  const hasOut = props.mainOutput.trim() !== ''
-  const outParts = splitProductPath(props.mainOutput)
-
-  /** 附加产物改名（只改文件名，目录/扩展名与行 key 不动） */
-  const setProductName = (i: number, stem: string): void => {
-    const next = rows.map((r, idx) => (idx !== i ? r : { ...r, stem, path: r.dir + stem + r.ext }))
-    rowsRef.current = next
-    props.onChangeExtras(next.map((r) => r.path))
-  }
-  /** 删除附加产物（主产物不在这里删） */
-  const removeProduct = (i: number): void => {
-    const next = rows.filter((_, idx) => idx !== i)
-    rowsRef.current = next
-    props.onChangeExtras(next.map((r) => r.path))
-  }
-  /** 添加产物：.svg 默认进 _源/图/，.md/.xlsx 沿用主产物所在目录（缺省 _源/内容源/节/） */
-  const addProduct = (ext: string): void => {
-    const used = new Set([props.mainOutput, ...rows.map((r) => r.path)].map((x) => x.replace(/\\/g, '/')))
-    const base = safeFileBase(props.baseName)
-    const dir = ext === '.svg' ? '_源/图/' : (hasOut && outParts.dir !== '' ? outParts.dir : '_源/内容源/节/')
-    let seq = 1
-    let stem = base
-    let rel = dir + stem + ext
-    while (used.has(rel) && seq < 999) {
-      seq += 1
-      stem = base + '_' + String(seq)
-      rel = dir + stem + ext
-    }
-    if (!hasOut && props.onSetMainOutput != null) {
-      props.onSetMainOutput(rel)
-    } else {
-      const next = [...rows, { rid: ++ridSeq.current, dir, stem, ext, path: rel }]
-      rowsRef.current = next
-      props.onChangeExtras(next.map((r) => r.path))
-    }
-  }
-
-  return h('div', { className: 'sw-nlm-infrow' },
-    h('span', {
-      className: 'sw-nlm-infk',
-      title: '路径由系统默认（.svg 放 _源/图/）；名称可改、可删；列出的产物完工必检，未列不限制。',
-    }, '产物'),
-    h('div', { className: 'sw-nlm-infv' },
-      hasOut
-        ? h('span', {
-          key: 'main',
-          className: 'sw-nlm-pchip ro',
-          title: '主产物（只读）：' + (outParts.dir !== '' ? outParts.dir : '') + outParts.stem + outParts.ext,
-        },
-          h('span', { className: 'sw-nlm-pchip-tag' }, '主'),
-          h('span', { className: 'sw-nlm-pchip-name' }, outParts.stem + outParts.ext),
-        )
-        : null,
-      ...rows.map((r, i) => h('span', {
-        key: 'extra:' + String(r.rid),
-        className: 'sw-nlm-pchip edit',
-        title: '目录：' + (r.dir === '' ? '（无目录）' : r.dir) + ' · 点击名称可直接修改',
-      },
-        h('input', {
-          className: 'sw-nlm-pchip-in',
-          value: r.stem,
-          size: Math.max(6, Math.min(28, r.stem.length + 2)),
-          'aria-label': '产物名称',
-          title: '只改文件名，扩展名/目录不动',
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          onInput: (e: { target: { value: string } }) => setProductName(i, e.target.value),
-        }),
-        h('span', { className: 'sw-nlm-pchip-ext' }, r.ext),
-        h('button', {
-          type: 'button',
-          className: 'sw-nlm-pchip-x',
-          title: '删除这个产物（保存后生效）',
-          'aria-label': '删除产物 ' + r.stem + r.ext,
-          onClick: () => removeProduct(i),
-        }, '×'),
-      )),
-      h('details', { className: 'sw-outadd sw-nlm-outadd' },
-        h('summary', {
-          className: 'sw-mini sw-nlm-addbtn',
-          title: '添加一个附加产物：.svg 默认放到 _源/图/，其它沿用主产物目录',
-        }, '+ 添加产物'),
-        h('div', { className: 'sw-outadd-menu' },
-          ...['.md', '.svg', '.xlsx'].map((ext) => h('button', {
-            key: ext,
-            type: 'button',
-            className: 'sw-mini',
-            onClick: (e: { currentTarget: Element }) => {
-              addProduct(ext)
-              e.currentTarget.closest('details')?.removeAttribute('open')
-            },
-          }, ext)),
-        ),
-      ),
-    ),
-  )
-}
-
 /** 弹层标题 id 的序号（测试与源码扫描都按这个前缀找 aria-labelledby 的目标） */
 let sheetSeq = 0
 /** 焦点陷阱里算"可 Tab"的元素（与浏览器默认 Tab 序列一致；`:not([disabled])` 一定要排除） */
@@ -2442,6 +2163,9 @@ export function MdTableModal(props: {
       ...(props.initial.fontSize != null ? { fontSize: props.initial.fontSize } : {}),
       ...(props.initial.colWidths != null ? { colWidths: [...props.initial.colWidths] } : {}),
       ...(props.initial.rowHeights != null ? { rowHeights: [...props.initial.rowHeights] } : {}),
+      ...(props.initial.formulas != null
+        ? { formulas: Object.fromEntries(Object.entries(props.initial.formulas).map(([k, v]) => [k, { ...v }])) }
+        : {}),
     }
   })
   const maskDownRef = useRef(false)
@@ -3252,6 +2976,8 @@ export type RUnit = {
   id: string; title: string; status: string; phase: string | null; stage: string
   mode: string | null
   owner: string | null; attempts: number; output: string; card: string; leaseAt: string | null; childId: string | null
+  livePhase?: string | null
+  liveAlert?: { category: string; label?: string; code: string; summary: string; at: string; shouldAbort?: boolean } | null
   waitsHuman: boolean
   /** 服务端算好的脚本段标记（fixed + 非空 cmd，与后端 isScriptedUnit 同一口径） */
   scripted?: boolean
@@ -3314,7 +3040,7 @@ export type RState = {
   /** R12：可派工总数（不按波次截断）；老服务端没有 → 用 ready.length */
   dispatchable?: number
   /** stats 里 staleCount / baselineVersion 都是后端可选新增（没有就按 units 自己推） */
-  stats: { total: number; pending: number; doing: number; done: number; blocked: number; canceled: number; staleCount?: number; baselineVersion?: number }
+  stats: { total: number; pending: number; doing: number; done: number; blocked: number; canceled: number; staleCount?: number; baselineVersion?: number; anomalyCount?: number }
   units: RUnit[]; nodes: RNode[]
   /** 按合稿口径自动计算的标题层级编号（纯展示用） */
   headingNums?: { tree: Record<string, string>; detail: Record<string, string> }
@@ -3606,6 +3332,9 @@ export type UiIconName =
   | 'settings'
   | 'eye'
   | 'code'
+  | 'moon'
+  | 'sun'
+  | 'monitor'
 
 type UiIconSpec = {
   paths?: readonly string[]
@@ -3647,6 +3376,12 @@ export const UI_ICON_SPECS: Readonly<Record<UiIconName, UiIconSpec>> = {
   settings: { paths: ['M3 5h10', 'M3 11h10', 'M6 3.5v3', 'M10 9.5v3'] },
   eye: { paths: ['M2 8s2.3-4 6-4 6 4 6 4-2.3 4-6 4-6-4-6-4z'], circles: [{ cx: 8, cy: 8, r: 1.7 }] },
   code: { paths: ['M5.5 5L2.5 8l3 3', 'M10.5 5l3 3-3 3', 'M8.8 4l-1.6 8'] },
+  moon: { paths: ['M13.2 9.8A5.4 5.4 0 1 1 6.2 2.8a4.4 4.4 0 0 0 7 7z'] },
+  sun: {
+    paths: ['M8 2v1.6', 'M8 12.4V14', 'M2 8h1.6', 'M12.4 8H14', 'M3.8 3.8l1.1 1.1', 'M11.1 11.1l1.1 1.1', 'M12.2 3.8l-1.1 1.1', 'M4.9 11.1l-1.1 1.1'],
+    circles: [{ cx: 8, cy: 8, r: 2.8 }],
+  },
+  monitor: { paths: ['M2.5 3.5h11v7.5h-11z', 'M6 13.5h4', 'M8 11v2.5'] },
 }
 
 export interface UiIconProps {
@@ -3868,912 +3603,155 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
   )
 }
 
-/** 思考深度四档枚举（节点库与项目内节点配置共用） */
-export type EffortTier = 'off' | 'low' | 'high' | 'max'
-export type EffortValue = '' | EffortTier
-export const EFFORT_TIERS: readonly EffortTier[] = ['off', 'low', 'high', 'max'] as const
-export const DEFAULT_EFFORT_TIER: EffortTier = 'low'
+export type ThemePref = 'auto' | 'light' | 'dark'
 
-const EFFORT_HINTS: Record<EffortTier, string> = {
-  off: '关：最快，几乎不推理',
-  low: '低：默认档，例行/短节',
-  high: '高：较难的质量优先节',
-  max: '最高：最难的质量优先节',
+export interface ThemeModePickerProps {
+  pref: ThemePref
+  effectiveMode: 'light' | 'dark'
+  hostDark?: boolean
+  variant: 'home-nav' | 'proj-tool'
+  onChange: (next: ThemePref) => void
+}
+
+const THEME_PREF_LABELS: Readonly<Record<ThemePref, { short: string; full: string }>> = {
+  auto: { short: '跟随 DSH', full: '跟随 DSH' },
+  light: { short: '浅色', full: '浅色模式' },
+  dark: { short: '深色', full: '深色模式' },
 }
 
 /**
- * 共用思考深度分段控件：
- * - 默认模式（includeDefaultOption=false）：off / low / high / max 四档，未显式设置时按默认档 low 高亮，再次点击已选档恢复默认 ''；
- * - 批量模式（includeDefaultOption=true）：跟随默认 / off / low / high / max 五档显式选择。
+ * Prompt 228：全站统一极简 3 态外观下拉选择器（跟随 DSH / 浅色模式 / 深色模式）
+ * - 支持 home-nav（首页顶栏文字+图标）与 proj-tool（项目页右上角图标钮）两种触发样式；
+ * - 固定视口防溢出定位，支持点击外部与 Esc 关闭。
  */
-export function EffortSegment(props: {
-  value: EffortValue
-  onChange: (next: EffortValue) => void
-  disabled?: boolean
-  includeDefaultOption?: boolean
-  compact?: boolean
-  className?: string
-  ariaLabel?: string
-}): unknown {
-  const segCls = 'sw-seg sw-effort-seg'
-    + (props.compact === true ? ' is-compact' : '')
-    + (props.className != null && props.className !== '' ? ' ' + props.className : '')
-
-  if (props.includeDefaultOption === true) {
-    const opts: ReadonlyArray<{ val: EffortValue; label: string; tip: string }> = [
-      { val: '', label: '跟随默认', tip: '清除节点级显式设置，恢复跟随系统默认档（low）' },
-      ...EFFORT_TIERS.map((t) => ({ val: t as EffortValue, label: t, tip: EFFORT_HINTS[t] })),
-    ]
-    return h('div', {
-      className: segCls,
-      role: 'group',
-      'aria-label': props.ariaLabel ?? '思考深度',
-    },
-      ...opts.map((opt) => h('button', {
-        key: opt.val === '' ? '__default__' : opt.val,
-        type: 'button',
-        disabled: props.disabled === true,
-        className: props.value === opt.val ? 'on' : undefined,
-        'aria-pressed': props.value === opt.val,
-        title: opt.tip,
-        onClick: () => props.onChange(opt.val),
-      }, opt.label)),
-    )
-  }
-
-  const activeEffort: EffortTier = props.value !== '' ? props.value : DEFAULT_EFFORT_TIER
-  return h('div', {
-    className: segCls,
-    role: 'group',
-    'aria-label': props.ariaLabel ?? '思考深度',
-  },
-    ...EFFORT_TIERS.map((x) => h('button', {
-      key: x,
-      type: 'button',
-      disabled: props.disabled === true,
-      className: activeEffort === x ? 'on' : undefined,
-      'aria-pressed': activeEffort === x,
-      title: EFFORT_HINTS[x] + (props.value === '' && x === DEFAULT_EFFORT_TIER ? '（当前默认）' : ''),
-      onClick: () => props.onChange(props.value === x ? '' : x),
-    }, x)),
-  )
-}
-
-const FALLBACK_MODEL_EFFORTS: readonly AvailableReasoningEffortView[] = [
-  { id: 'off', name: 'Off', description: '关闭推理，响应最快' },
-  { id: 'low', name: 'Low', description: '轻量推理（推荐默认）' },
-  { id: 'high', name: 'High', description: '深度推理，质量优先' },
-  { id: 'max', name: 'Max', description: '最高推理深度' },
-]
-
-function findCatalogModel(
-  catalog: AvailableModelsResponse | null,
-  provider: string,
-  modelId: string,
-): AvailableModelView | null {
-  if (catalog == null || modelId === '') return null
-  if (provider !== '') {
-    const exact = catalog.models.find((m) => m.provider === provider && m.id === modelId)
-    if (exact != null) return exact
-  }
-  return catalog.models.find((m) => m.id === modelId) ?? null
-}
-
-/** 格式化模型展示名（列表徽标与选择器共用） */
-export function resolveModelDisplayName(
-  catalog: AvailableModelsResponse | null,
-  provider: string | null | undefined,
-  modelId: string | null | undefined,
-): string {
-  const m = String(modelId ?? '').trim()
-  if (m === '') return ''
-  const p = String(provider ?? '').trim()
-  const hit = findCatalogModel(catalog, p, m)
-  return hit != null && hit.name.trim() !== '' ? hit.name.trim() : m
-}
-
-function formatEffortName(efforts: readonly AvailableReasoningEffortView[], id: string): string {
-  const hit = efforts.find((e) => e.id === id)
-  if (hit != null && hit.name.trim() !== '') return hit.name.trim()
-  switch (id) {
-    case 'none': return 'None'
-    case 'off': return 'Off'
-    case 'minimal': return 'Minimal'
-    case 'low': return 'Low'
-    case 'medium': return 'Medium'
-    case 'high': return 'High'
-    case 'xhigh': return 'XHigh'
-    case 'max': return 'Max'
-    default: return id
-  }
-}
-
-function formatContextWindow(cw?: number): string {
-  if (cw == null || !Number.isFinite(cw) || cw <= 0) return ''
-  if (cw >= 1_000_000) {
-    const v = cw / 1_000_000
-    return (Number.isInteger(v) ? String(v) : v.toFixed(1)) + 'M'
-  }
-  if (cw >= 1_000) {
-    return String(Math.round(cw / 1_000)) + 'K'
-  }
-  return String(cw)
-}
-
-export interface ModelEffortPickerProps {
-  /** '' 表示跟随默认 */
-  provider: string
-  /** '' 表示跟随默认 */
-  model: string
-  /** '' 表示跟随默认 */
-  effort: string
-  onChange: (next: { provider: string; model: string; effort: string }) => void
-  catalog: AvailableModelsResponse | null
-  loading?: boolean
-  /** 批量模式：支持「保持不变」态，允许独立只改模型、只改推理等级或同时改两者 */
-  batchMode?: boolean
-  keepModel?: boolean
-  keepEffort?: boolean
-  onBatchChange?: (next: {
-    keepModel: boolean
-    provider: string
-    model: string
-    keepEffort: boolean
-    effort: string
-  }) => void
-  disabled?: boolean
-  compact?: boolean
-  ariaLabel?: string
-}
-
-/**
- * 共用节点级「模型 + 推理等级」级联浮层选择器（Prompt 159）：
- * - 紧凑白底触发胶囊（遵循 3 档按钮规范，无静止阴影）；
- * - 纯白 Portal 浮层（挂 document.body + 视口防溢出定位），内含「模型 >」「推理等级 >」双行级联选择；
- * - 桌面宽屏在左侧/右侧自动择侧展开二级可滚动浮层；窄屏/移动端自动降级为同浮层内带「‹ 返回」子视图；
- * - 切换模型自动做推理等级兼容性防呆（不支持推理或不支持当前档位时自动复位为跟随默认）。
- */
-export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
-  const isBatch = props.batchMode === true
-  const keepModel = isBatch && props.keepModel === true
-  const keepEffort = isBatch && props.keepEffort === true
+export function ThemeModePicker(props: ThemeModePickerProps): unknown {
   const [open, setOpen] = useState(false)
-  const [activeSub, setActiveSub] = useState<'model' | 'effort' | null>(null)
-  const [popPos, setPopPos] = useState<{
-    top: number
-    left: number
-    width: number
-    drillDown: boolean
-    subSide: 'right' | 'left'
-    subTop: number
-    subLeft: number
-  } | null>(null)
-
-  const triggerRef = useRef<HTMLButtonElement | null>(null)
-  const mainPopRef = useRef<HTMLDivElement | null>(null)
-  const subPopRef = useRef<HTMLDivElement | null>(null)
-
-  const catalog = props.catalog
-  const defaultProvider = catalog?.defaultProvider ?? ''
-  const defaultModel = catalog?.defaultModel ?? ''
-  const defaultModelEntry = useMemo(
-    () => findCatalogModel(catalog, defaultProvider, defaultModel),
-    [catalog, defaultProvider, defaultModel],
-  )
-  const defaultModelName = defaultModelEntry?.name || defaultModel || '系统默认'
-
-  const selectedModelEntry = useMemo(
-    () => (!keepModel && props.model !== '' ? findCatalogModel(catalog, props.provider, props.model) : null),
-    [catalog, keepModel, props.provider, props.model],
-  )
-  const targetModelEntry = (!keepModel && props.model !== '') ? selectedModelEntry : defaultModelEntry
-  const hasExplicitReasoning = targetModelEntry?.reasoning != null
-  const effortUnsupported = hasExplicitReasoning && (targetModelEntry!.reasoning!.efforts.length === 0)
-  const effortsList: readonly AvailableReasoningEffortView[] = hasExplicitReasoning
-    ? targetModelEntry!.reasoning!.efforts
-    : FALLBACK_MODEL_EFFORTS
-  const targetDefaultEffort = effortUnsupported
-    ? ''
-    : (hasExplicitReasoning
-      ? (effortsList.some((e) => e.id === 'low') ? 'low' : (targetModelEntry!.reasoning!.defaultEffort ?? ''))
-      : (catalog?.defaultReasoningEffort || 'low'))
-
-  // 模型列表按供应商分组（多供应商时分组，单供应商平铺）
-  const modelGroups = useMemo(() => {
-    const models = catalog?.models ?? []
-    const byProv = new Map<string, { id: string; name: string; items: AvailableModelView[] }>()
-    for (const m of models) {
-      const pid = m.provider || '__default__'
-      const cur = byProv.get(pid)
-      if (cur != null) cur.items.push(m)
-      else byProv.set(pid, { id: pid, name: m.providerName || m.provider || '默认', items: [m] })
-    }
-    return [...byProv.values()]
-  }, [catalog])
-  const multiProvider = modelGroups.length > 1
-  const missingSavedModel = !keepModel && props.model !== '' && selectedModelEntry == null && catalog != null
-
-  const updatePositions = (): void => {
-    const btn = triggerRef.current
-    if (btn == null || typeof window === 'undefined') return
-    const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    const mainW = Math.min(280, Math.max(248, vw - 16))
-    const estMainH = 104
-    const subW = 280
-    const subGap = 6
-    const margin = 8
-
-    let left = rect.left
-    if (left + mainW > vw - margin) left = Math.max(margin, vw - mainW - margin)
-    if (left < margin) left = margin
-
-    let top = rect.bottom + 6
-    if (top + estMainH > vh - margin && rect.top - estMainH - 6 >= margin) {
-      top = Math.max(margin, rect.top - estMainH - 6)
-    }
-
-    const canRight = vw - (left + mainW + subGap) >= subW + margin
-    const canLeft = left - subGap >= subW + margin
-    const drillDown = vw < 680 || (!canRight && !canLeft)
-    const subSide: 'right' | 'left' = canRight ? 'right' : 'left'
-    const subLeft = subSide === 'right'
-      ? Math.min(vw - subW - margin, left + mainW + subGap)
-      : Math.max(margin, left - subW - subGap)
-    const estSubH = Math.min(360, vh - margin * 2)
-    const subTop = Math.max(margin, Math.min(top, vh - estSubH - margin))
-
-    setPopPos({ top, left, width: mainW, drillDown, subSide, subTop, subLeft })
-  }
+  const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    if (!open) return
-    updatePositions()
-    const onResize = (): void => updatePositions()
+    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
+    const updatePos = (): void => {
+      const btn = btnRef.current
+      if (btn == null) return
+      const rect = btn.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return
+      const menu = menuRef.current
+      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 188
+      const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 132
+      setPos(computeInfoHelpPopoverPos(rect, 'right', window.innerWidth, window.innerHeight, menuW, menuH))
+    }
+    updatePos()
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
     const onDown = (e: MouseEvent): void => {
-      const target = e.target as Node | null
-      if (target == null) return
-      if (triggerRef.current?.contains(target as unknown as globalThis.Node)) return
-      if (mainPopRef.current?.contains(target as unknown as globalThis.Node)) return
-      if (subPopRef.current?.contains(target as unknown as globalThis.Node)) return
+      const t = e.target as globalThis.Node | null
+      if (t != null && (wrapRef.current?.contains(t) || menuRef.current?.contains(t))) return
       setOpen(false)
-      setActiveSub(null)
     }
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        setOpen(false)
-        setActiveSub(null)
-      }
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      setOpen(false)
     }
-    window.addEventListener('resize', onResize)
-    window.addEventListener('scroll', onResize, true)
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos, true)
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
     return () => {
-      window.removeEventListener('resize', onResize)
-      window.removeEventListener('scroll', onResize, true)
+      if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos, true)
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
     }
   }, [open])
 
-  const sanitizeEffortForModel = (
-    nextProvider: string,
-    nextModel: string,
-    curEffort: string,
-  ): string => {
-    const entry = nextModel !== '' ? findCatalogModel(catalog, nextProvider, nextModel) : defaultModelEntry
-    if (entry?.reasoning != null) {
-      if (entry.reasoning.efforts.length === 0) return ''
-      if (curEffort !== '' && !entry.reasoning.efforts.some((e) => e.id === curEffort)) return ''
-    }
-    return curEffort
-  }
+  const hostIsDark = props.hostDark ?? (props.effectiveMode === 'dark')
+  const isEffectiveDark = props.effectiveMode === 'dark'
+  const triggerIcon: UiIconName = isEffectiveDark ? 'moon' : 'sun'
+  const triggerLabel = isEffectiveDark ? '深色模式' : '浅色模式'
+  const curLbl = THEME_PREF_LABELS[props.pref] ?? THEME_PREF_LABELS.auto
+  const titleText = props.pref === 'auto'
+    ? '外观：跟随 DSH（当前' + (hostIsDark ? '深色' : '浅色') + '）'
+    : '外观：' + curLbl.full
+  const btnCls = props.variant === 'home-nav'
+    ? 'sw-home-navbtn sw-theme-trigger' + (open ? ' on' : '')
+    : 'sw-btn sw-h1-tool sw-h1-theme sw-theme-trigger' + (open ? ' on' : '')
 
-  const pickModel = (nextKeep: boolean, nextProvider: string, nextModel: string): void => {
-    if (isBatch && props.onBatchChange != null) {
-      if (nextKeep) {
-        props.onBatchChange({
-          keepModel: true,
-          provider: '',
-          model: '',
-          keepEffort,
-          effort: props.effort,
-        })
-      } else {
-        const safeEff = keepEffort ? props.effort : sanitizeEffortForModel(nextProvider, nextModel, props.effort)
-        const target = nextModel !== '' ? findCatalogModel(catalog, nextProvider, nextModel) : defaultModelEntry
-        const unsupported = target?.reasoning != null && target.reasoning.efforts.length === 0
-        props.onBatchChange({
-          keepModel: false,
-          provider: nextProvider,
-          model: nextModel,
-          keepEffort: unsupported ? true : keepEffort,
-          effort: unsupported ? '' : safeEff,
-        })
-      }
-    } else {
-      const safeEff = sanitizeEffortForModel(nextProvider, nextModel, props.effort)
-      props.onChange({ provider: nextProvider, model: nextModel, effort: safeEff })
-    }
-    if (popPos?.drillDown === true) setActiveSub(null)
-  }
+  const options: ReadonlyArray<{ id: ThemePref; icon: UiIconName; label: string; sub?: string }> = [
+    { id: 'auto', icon: 'monitor', label: '跟随 DSH', sub: hostIsDark ? '当前深色' : '当前浅色' },
+    { id: 'light', icon: 'sun', label: '浅色模式' },
+    { id: 'dark', icon: 'moon', label: '深色模式' },
+  ]
 
-  const pickEffort = (nextKeep: boolean, nextEffort: string): void => {
-    if (isBatch && props.onBatchChange != null) {
-      props.onBatchChange({
-        keepModel,
-        provider: props.provider,
-        model: props.model,
-        keepEffort: nextKeep,
-        effort: nextKeep ? '' : nextEffort,
-      })
-    } else {
-      props.onChange({ provider: props.provider, model: props.model, effort: nextEffort })
-    }
-    if (popPos?.drillDown === true) setActiveSub(null)
-  }
-
-  // 触发器文案
-  const modelValueText = keepModel
-    ? '保持不变'
-    : (props.model !== '' ? (selectedModelEntry?.name || props.model) : '跟随默认')
-  const effortValueText = keepEffort
-    ? '保持不变'
-    : effortUnsupported
-      ? '不支持调节'
-      : (props.effort !== '' ? formatEffortName(effortsList, props.effort) : '跟随默认')
-
-  const triggerModelLabel = isBatch
-    ? (keepModel ? '模型：保持不变' : (props.model === '' ? '模型：跟随默认' : '模型：' + (selectedModelEntry?.name || props.model)))
-    : (props.model !== '' ? (selectedModelEntry?.name || props.model) : ('默认（' + defaultModelName + '）'))
-  const triggerEffortLabel = isBatch
-    ? (keepEffort ? '推理：保持不变' : effortUnsupported ? '推理：不支持' : (props.effort === '' ? '推理：跟随默认' : '推理：' + formatEffortName(effortsList, props.effort)))
-    : (effortUnsupported
-      ? '不支持推理'
-      : (props.effort !== ''
-        ? formatEffortName(effortsList, props.effort)
-        : (targetDefaultEffort !== '' ? formatEffortName(effortsList, targetDefaultEffort) : '默认')))
-
-  const fullTitleParts: string[] = []
-  if (isBatch) {
-    fullTitleParts.push(triggerModelLabel)
-    fullTitleParts.push(triggerEffortLabel)
-  } else {
-    const effProvider = props.model !== '' ? (props.provider || defaultProvider) : defaultProvider
-    const effModel = props.model !== '' ? props.model : defaultModel
-    fullTitleParts.push('模型：' + (effModel !== '' ? (effProvider !== '' ? effProvider + '/' + effModel : effModel) : '跟随默认')
-      + (props.model === '' ? '（跟随默认）' : ''))
-    fullTitleParts.push('推理等级：' + (effortUnsupported
-      ? '当前模型不支持调节'
-      : (props.effort !== '' ? props.effort : (targetDefaultEffort !== '' ? targetDefaultEffort + '（默认）' : '跟随默认'))))
-  }
-
-  const renderModelList = (): unknown => {
-    const rows: unknown[] = []
-    if (isBatch) {
-      rows.push(h('button', {
-        key: '__keep_model__',
-        type: 'button',
-        className: 'sw-mep-opt' + (keepModel ? ' on' : ''),
-        onClick: () => pickModel(true, '', ''),
-      },
-        h('span', { className: 'sw-mep-opt-main' },
-          h('span', { className: 'sw-mep-opt-t' }, '保持不变'),
-          h('span', { className: 'sw-mep-opt-sub' }, '不改动选中节点当前的模型设置'),
-        ),
-        keepModel ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-      ))
-    }
-    const isFollowDefault = !keepModel && props.model === ''
-    rows.push(h('button', {
-      key: '__default_model__',
-      type: 'button',
-      className: 'sw-mep-opt' + (isFollowDefault ? ' on' : ''),
-      onClick: () => pickModel(false, '', ''),
-    },
-      h('span', { className: 'sw-mep-opt-main' },
-        h('span', { className: 'sw-mep-opt-t' }, '跟随默认'),
-        h('span', { className: 'sw-mep-opt-sub' }, '当前默认：' + defaultModelName),
-      ),
-      isFollowDefault ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-    ))
-
-    if (missingSavedModel) {
-      const savedText = props.provider !== '' ? props.provider + '/' + props.model : props.model
-      rows.push(h('div', {
-        key: '__missing_saved__',
-        className: 'sw-mep-opt is-saved-missing on',
-        title: '节点当前保存的模型不在宿主返回的可用列表中，已原样保留，切换其他模型可替换',
-      },
-        h('span', { className: 'sw-mep-opt-main' },
-          h('span', { className: 'sw-mep-opt-t' }, '当前已保存（未在可用列表中）'),
-          h('span', { className: 'sw-mep-opt-sub' }, savedText),
-        ),
-        h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓'),
-      ))
-    }
-
-    if (props.loading === true && modelGroups.length === 0) {
-      rows.push(h('div', { key: '__loading__', className: 'sw-mep-empty' }, '正在加载可用模型…'))
-    } else if (modelGroups.length > 0) {
-      rows.push(h('div', { key: '__sep__', className: 'sw-mep-sep' }))
-      for (const grp of modelGroups) {
-        if (multiProvider) {
-          rows.push(h('div', { key: 'grp-' + grp.id, className: 'sw-mep-grph' }, grp.name))
-        }
-        for (const m of grp.items) {
-          const isSel = !keepModel && props.model === m.id && (props.provider === '' || props.provider === m.provider)
-          const cw = formatContextWindow(m.contextWindow)
-          const subParts: string[] = []
-          if (m.id !== m.name) subParts.push(m.id)
-          if (cw !== '') subParts.push(cw)
-          const subText = subParts.join(' · ')
-          rows.push(h('button', {
-            key: m.provider + ':' + m.id,
-            type: 'button',
-            className: 'sw-mep-opt' + (isSel ? ' on' : ''),
-            title: m.description != null && m.description !== '' ? m.description : (m.providerName + ' / ' + m.id),
-            onClick: () => pickModel(false, m.provider, m.id),
-          },
-            h('span', { className: 'sw-mep-opt-main' },
-              h('span', { className: 'sw-mep-opt-t' }, m.name),
-              subText !== '' ? h('span', { className: 'sw-mep-opt-sub' }, subText) : null,
-            ),
-            isSel ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-          ))
-        }
-      }
-    }
-    return rows
-  }
-
-  const renderEffortList = (): unknown => {
-    const rows: unknown[] = []
-    if (isBatch) {
-      rows.push(h('button', {
-        key: '__keep_effort__',
-        type: 'button',
-        className: 'sw-mep-opt' + (keepEffort ? ' on' : ''),
-        onClick: () => pickEffort(true, ''),
-      },
-        h('span', { className: 'sw-mep-opt-main' },
-          h('span', { className: 'sw-mep-opt-t' }, '保持不变'),
-          h('span', { className: 'sw-mep-opt-sub' }, '不改动选中节点当前的推理等级'),
-        ),
-        keepEffort ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-      ))
-    }
-    if (effortUnsupported) {
-      rows.push(h('div', { key: '__unsup__', className: 'sw-mep-empty' }, '当前目标模型不支持调节推理等级'))
-      return rows
-    }
-    const isFollowDef = !keepEffort && props.effort === ''
-    rows.push(h('button', {
-      key: '__default_effort__',
-      type: 'button',
-      className: 'sw-mep-opt' + (isFollowDef ? ' on' : ''),
-      onClick: () => pickEffort(false, ''),
-    },
-      h('span', { className: 'sw-mep-opt-main' },
-        h('span', { className: 'sw-mep-opt-t' }, '跟随默认'),
-        h('span', { className: 'sw-mep-opt-sub' }, targetDefaultEffort !== '' ? '当前默认：' + formatEffortName(effortsList, targetDefaultEffort) : '跟随目标模型默认'),
-      ),
-      isFollowDef ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-    ))
-    rows.push(h('div', { key: '__esep__', className: 'sw-mep-sep' }))
-    for (const ef of effortsList) {
-      const isSel = !keepEffort && props.effort === ef.id
-      rows.push(h('button', {
-        key: 'ef-' + ef.id,
-        type: 'button',
-        className: 'sw-mep-opt' + (isSel ? ' on' : ''),
-        onClick: () => pickEffort(false, ef.id),
-      },
-        h('span', { className: 'sw-mep-opt-main' },
-          h('span', { className: 'sw-mep-opt-t' }, ef.name || ef.id),
-          ef.description != null && ef.description !== '' ? h('span', { className: 'sw-mep-opt-sub' }, ef.description) : null,
-        ),
-        isSel ? h('span', { className: 'sw-mep-chk', 'aria-hidden': 'true' }, '✓') : null,
-      ))
-    }
-    return rows
-  }
-
-  const portalContent = open && popPos != null && typeof document !== 'undefined' && document.body != null
-    ? createPortal(
-      h('div', { className: 'sw-mep-layer' },
-        h('div', {
-          ref: mainPopRef,
-          className: 'sw-mep-pop',
-          role: 'menu',
-          'aria-label': props.ariaLabel ?? '模型与推理等级',
-          style: {
-            top: String(popPos.top) + 'px',
-            left: String(popPos.left) + 'px',
-            width: String(popPos.width) + 'px',
-          },
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-        },
-          popPos.drillDown && activeSub != null
-            ? h('div', { className: 'sw-mep-drill' },
-              h('div', { className: 'sw-mep-drill-hd' },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mep-back',
-                  onClick: () => setActiveSub(null),
-                }, '‹ 返回'),
-                h('span', { className: 'sw-mep-drill-t' }, activeSub === 'model' ? '选择模型' : '选择推理等级'),
-              ),
-              h('div', { className: 'sw-mep-scroll' },
-                activeSub === 'model' ? renderModelList() : renderEffortList(),
-              ),
-            )
-            : h('div', { className: 'sw-mep-rows' },
-              h('button', {
-                type: 'button',
-                className: 'sw-mep-row' + (activeSub === 'model' ? ' on' : ''),
-                onMouseEnter: () => { if (!popPos.drillDown) setActiveSub('model') },
-                onClick: () => setActiveSub((cur) => (popPos.drillDown ? 'model' : (cur === 'model' ? null : 'model'))),
-              },
-                h('span', { className: 'sw-mep-row-k' }, '模型'),
-                h('span', { className: 'sw-mep-row-v' }, modelValueText),
-                h('span', { className: 'sw-mep-row-arr', 'aria-hidden': 'true' }, '›'),
-              ),
-              h('button', {
-                type: 'button',
-                disabled: effortUnsupported && !isBatch,
-                className: 'sw-mep-row' + (activeSub === 'effort' ? ' on' : '') + (effortUnsupported && !isBatch ? ' is-dis' : ''),
-                onMouseEnter: () => { if (!popPos.drillDown && (!effortUnsupported || isBatch)) setActiveSub('effort') },
-                onClick: () => {
-                  if (effortUnsupported && !isBatch) return
-                  setActiveSub((cur) => (popPos.drillDown ? 'effort' : (cur === 'effort' ? null : 'effort')))
-                },
-              },
-                h('span', { className: 'sw-mep-row-k' }, '推理等级'),
-                h('span', { className: 'sw-mep-row-v' + (effortUnsupported ? ' is-mut' : '') }, effortValueText),
-                h('span', { className: 'sw-mep-row-arr', 'aria-hidden': 'true' }, '›'),
-              ),
-            ),
-        ),
-        !popPos.drillDown && activeSub != null
-          ? h('div', {
-            ref: subPopRef,
-            className: 'sw-mep-sub',
-            role: 'menu',
-            'aria-label': activeSub === 'model' ? '选择模型' : '选择推理等级',
-            style: {
-              top: String(popPos.subTop) + 'px',
-              left: String(popPos.subLeft) + 'px',
-            },
-            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          },
-            h('div', { className: 'sw-mep-sub-hd' }, activeSub === 'model' ? '模型' : '推理等级'),
-            h('div', { className: 'sw-mep-scroll' },
-              activeSub === 'model' ? renderModelList() : renderEffortList(),
-            ),
-          )
-          : null,
-      ),
-      document.body,
-    )
-    : null
-
-  return h('span', { className: 'sw-mep' },
+  return h('span', { className: 'sw-theme-wrap', ref: wrapRef },
     h('button', {
-      ref: triggerRef,
+      ref: btnRef,
       type: 'button',
-      disabled: props.disabled === true,
-      className: 'sw-mep-trigger'
-        + (props.compact === true ? ' is-compact' : '')
-        + (open ? ' is-open' : '')
-        + (isBatch ? ' is-batch' : ''),
+      className: btnCls,
+      title: titleText,
+      'aria-label': titleText,
       'aria-haspopup': 'menu',
       'aria-expanded': open,
-      'aria-label': props.ariaLabel ?? '模型与推理等级',
-      title: fullTitleParts.join('\n'),
       onClick: (e: { stopPropagation(): void }) => {
         e.stopPropagation()
-        if (props.disabled === true) return
-        setOpen((v) => {
-          const next = !v
-          if (!next) setActiveSub(null)
-          return next
-        })
+        setOpen((v) => !v)
       },
     },
-      h('span', { className: 'sw-mep-t-model' + (!isBatch && props.model === '' ? ' is-def' : '') }, triggerModelLabel),
-      h('span', { className: 'sw-mep-t-dot', 'aria-hidden': 'true' }, '·'),
-      h('span', { className: 'sw-mep-t-eff' + (effortUnsupported ? ' is-mut' : '') }, triggerEffortLabel),
-      h('span', { className: 'sw-mep-t-caret', 'aria-hidden': 'true' }, '▾'),
+      props.variant === 'home-nav'
+        ? h('span', { className: 'sw-home-ic', 'aria-hidden': 'true' }, h(UiIcon, { name: triggerIcon, size: 16 }))
+        : h(UiIcon, { name: triggerIcon, size: 16, className: 'sw-h1-ico' }),
+      props.variant === 'home-nav' ? h('span', null, triggerLabel) : null,
     ),
-    portalContent,
-  )
-}
-
-/**
- * 共用 AI审查 编辑器（节点管理与项目内节点配置共用，底层字段保持 acceptance 不变）：
- * 含条数统计、「条目模式 / 纯文本」分段切换、逐行编辑、回车新增下一条、单条删除。
- */
-export function AcceptanceEditor(props: {
-  value: string
-  onChange: (next: string) => void
-  title?: string
-  ariaLabel?: string
-  placeholder?: string
-  resetKey?: string
-  disabled?: boolean
-}): unknown {
-  const [mode, setMode] = useState<'list' | 'raw'>('list')
-  const accRefs = useRef<Array<HTMLInputElement | null>>([])
-
-  useEffect(() => {
-    if (props.resetKey !== undefined) setMode('list')
-  }, [props.resetKey])
-
-  const count = acceptanceItems(props.value).length
-  const accLines = props.value.split(/\r?\n/)
-  const accListItems = accLines.length === 1 && accLines[0] === '' ? [] : accLines
-  const setAccList = (nextItems: string[]): void => props.onChange(nextItems.join('\n'))
-
-  return h('div', { className: 'sw-block' },
-    h('div', { className: 'sw-block-h' },
-      h('span', null, (props.title ?? 'AI审查') + '（' + String(count) + ' 条）'),
-      h(InfoHelpButton, {
-        compact: true,
-        title: 'AI审查说明',
-        items: [
-          '用于 AI 审查阶段逐条核验正文质量，一行一条，保存时自动去编号。',
-          '条目模式下按回车可快速新增下一条，也可随时切换至纯文本批量粘贴。',
-        ],
-      }),
-      h('span', { className: 'sw-grow' }),
-      h('div', { className: 'sw-seg sw-acc-modeseg', role: 'group', 'aria-label': 'AI审查编辑模式' },
-        h('button', {
-          type: 'button',
-          className: mode === 'list' ? 'on' : undefined,
-          'aria-pressed': mode === 'list',
-          onClick: () => setMode('list'),
-        }, '条目模式'),
-        h('button', {
-          type: 'button',
-          className: mode === 'raw' ? 'on' : undefined,
-          'aria-pressed': mode === 'raw',
-          onClick: () => setMode('raw'),
-        }, '纯文本'),
-      ),
-    ),
-    h('div', { className: 'sw-block-b' },
-      mode === 'raw'
-        ? h('div', { className: 'sw-cfg-accept' },
-          h('textarea', {
-            className: 'sw-prompt-ta sw-cfg-accept-ta',
-            'aria-label': props.ariaLabel ?? 'AI审查',
-            rows: 5,
-            disabled: props.disabled === true,
-            value: props.value,
-            placeholder: props.placeholder ?? '一行一条（例：3–4 段，覆盖政策/区域/缘由）',
-            onInput: (e: { target: { value: string } }) => props.onChange(e.target.value),
-          }),
-        )
-        : h('div', { className: 'sw-nlm-acclist' },
-          accListItems.map((item, idx) => h('div', { key: 'acc-' + String(idx), className: 'sw-nlm-accrow' },
-            h('span', { className: 'sw-nlm-accidx' }, String(idx + 1) + '.'),
-            h('input', {
-              ref: (el: HTMLInputElement | null) => { accRefs.current[idx] = el },
-              className: 'sw-input',
-              disabled: props.disabled === true,
-              value: item.replace(/^\d+[.、．)]\s*/, ''),
-              placeholder: '输入审查要点，按回车新增下一条…',
-              onInput: (e: { target: { value: string } }) => {
-                const next = accListItems.map((x) => x.replace(/^\d+[.、．)]\s*/, ''))
-                next[idx] = e.target.value
-                setAccList(next)
-              },
-              onKeyDown: (e: { key: string; preventDefault(): void }) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  const clean = accListItems.map((x) => x.replace(/^\d+[.、．)]\s*/, ''))
-                  const next = [...clean.slice(0, idx + 1), '', ...clean.slice(idx + 1)]
-                  setAccList(next)
-                  if (typeof requestAnimationFrame === 'function') {
-                    requestAnimationFrame(() => { accRefs.current[idx + 1]?.focus() })
-                  }
-                }
-              },
-            }),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.disabled === true,
-              title: '删除这一条',
-              onClick: () => setAccList(accListItems.filter((_, i) => i !== idx).map((x) => x.replace(/^\d+[.、．)]\s*/, ''))),
-            }, '×'),
-          )),
-          h('div', null,
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.disabled === true,
-              onClick: () => {
-                const nextIdx = accListItems.length
-                setAccList([...accListItems, ''])
-                if (typeof requestAnimationFrame === 'function') {
-                  requestAnimationFrame(() => { accRefs.current[nextIdx]?.focus() })
-                }
-              },
-            }, '+ 添加一条'),
-          ),
-        ),
-    ),
-  )
-}
-
-export interface NodeDispatchPreviewInput {
-  title: string
-  provider?: string | null
-  model?: string | null
-  effort?: string | null
-  catalog?: AvailableModelsResponse | null
-  skills?: readonly string[]
-  actionText?: string | null
-  promptBody: string
-  acceptance?: readonly string[]
-}
-
-/** 拼装「预览节点派工提示词」纯文本（节点配置与节点管理共用） */
-export function buildNodeDispatchPromptPreview(input: NodeDispatchPreviewInput): string {
-  const title = String(input.title ?? '').trim() || '未命名节点'
-  const lines: string[] = ['# ' + title]
-  const prov = String(input.provider ?? '').trim()
-  const mdl = String(input.model ?? '').trim()
-  if (mdl !== '') {
-    const displayName = resolveModelDisplayName(input.catalog ?? null, prov, mdl)
-    const rawId = prov !== '' ? prov + '/' + mdl : mdl
-    const modelText = displayName !== mdl ? displayName + '（' + rawId + '）' : rawId
-    lines.push('', '模型：' + modelText)
-  }
-  const eff = String(input.effort ?? '').trim()
-  if (eff !== '') {
-    const hit = findCatalogModel(input.catalog ?? null, prov, mdl)
-    const effLabel = formatEffortName(hit?.reasoning?.efforts ?? FALLBACK_MODEL_EFFORTS, eff)
-    lines.push('', '推理等级：' + effLabel)
-  }
-  const skills = Array.isArray(input.skills)
-    ? input.skills.map((s) => String(s).trim()).filter((s) => s !== '')
-    : []
-  if (skills.length > 0) lines.push('', '挂载技能：' + skills.join('、'))
-  const action = String(input.actionText ?? '').trim()
-  if (action !== '') lines.push('', '【派工开头提示词】', action)
-  const body = String(input.promptBody ?? '').trim()
-  if (body !== '') lines.push('', body)
-  else lines.push('', '（当前未填写任何提示词分类）')
-  const acc = Array.isArray(input.acceptance)
-    ? input.acceptance.map((x) => String(x).trim()).filter((x) => x !== '')
-    : []
-  if (acc.length > 0) {
-    lines.push(
-      '',
-      '【AI审查要点（' + String(acc.length) + ' 条）】',
-      ...acc.map((item, idx) => String(idx + 1) + '. ' + item),
-    )
-  }
-  return lines.join('\n')
-}
-
-export interface PromptSectionsEditorProps {
-  /** 是否在顶部展开派工提示词预览面板 */
-  previewOpen?: boolean
-  previewText?: string
-  /** 是否显示节点派工开头提示词 */
-  showAction?: boolean
-  actionText: string
-  actionExpanded: boolean
-  onExpandAction: () => void
-  onChangeAction: (next: string) => void
-  actionPlaceholder?: string
-  /** 分类初始内容（非受控 textarea 的 defaultValue 与初始行数来源） */
-  seedParts: PromptParts
-  /** 非受控 textarea 重挂载 key 前缀（切换节点 / 重置 / 刷新来源时变化） */
-  mountKey: string
-  /** 展开态的提示词分类 */
-  expandedCats: Record<string, boolean>
-  onExpandCat: (catKey: string) => void
-  /** 外部持有的 textarea ref 表，便于保存、脏判定与实时预览读取 */
-  partRefs: { current: Record<string, HTMLTextAreaElement | null> }
-  onPartsInput?: () => void
-  onPartsBlur?: () => void
-}
-
-/**
- * 共用提示词编辑区（「节点配置」与「节点管理」统一封装）：
- * - 顶部条件展开的派工提示词预览面板；
- * - 可折叠的「节点派工开头提示词」（非空展开，空时折为底部胶囊）；
- * - 固定分类子栏（非受控 defaultValue + ref，不破坏行尾回车换行与中文输入法）；
- * - 底部折叠胶囊区（点击展开并自动聚焦对应输入框）。
- */
-export function PromptSectionsEditor(props: PromptSectionsEditorProps): unknown {
-  const actionInputRef = useRef<HTMLTextAreaElement | null>(null)
-  const allowAction = props.showAction !== false
-  const showAction = allowAction && (props.actionExpanded || props.actionText.trim() !== '')
-  const visibleCats = PROMPT_CATS.filter(([ck]) => props.expandedCats[ck] === true || (props.seedParts[ck] ?? '').trim() !== '')
-  const collapsedCats = PROMPT_CATS.filter(([ck]) => !(props.expandedCats[ck] === true || (props.seedParts[ck] ?? '').trim() !== ''))
-
-  return h('div', { className: 'sw-nlm-prompts' },
-    props.previewOpen === true
-      ? h('pre', { className: 'sw-nlm-dispatch' }, props.previewText ?? '')
-      : null,
-    showAction
-      ? h('div', { className: 'sw-prompt-cat', key: 'action' },
-        h('div', { className: 'sw-prompt-h' },
-          h('span', { className: 'sw-prompt-lbl' }, '节点派工开头提示词'),
-          h(InfoHelpButton, {
-            compact: true,
-            title: '派工开头提示词说明',
-            items: [
-              '派工包第一段（身份与交付纪律），非空时替换系统默认开头句；一般不用修改。',
-              '清空并保存可恢复使用系统默认开头句。',
-            ],
-          }),
-        ),
-        h('textarea', {
-          ref: (el: HTMLTextAreaElement | null) => { actionInputRef.current = el },
-          className: 'sw-prompt-ta',
-          'aria-label': '节点派工开头提示词',
-          rows: 2,
-          value: props.actionText,
-          placeholder: props.actionPlaceholder ?? '留空 = 使用系统默认开头句（一般不用修改）',
-          onInput: (e: { target: { value: string } }) => props.onChangeAction(e.target.value),
+    open
+      ? h('div', {
+        ref: menuRef,
+        className: 'sw-theme-menu' + (pos == null ? ' is-abs' : ''),
+        role: 'menu',
+        'aria-label': '外观主题',
+        style: pos == null ? undefined : {
+          top: String(pos.top) + 'px',
+          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+        },
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        ...options.map((opt) => {
+          const active = props.pref === opt.id
+          return h('button', {
+            key: opt.id,
+            type: 'button',
+            role: 'menuitemradio',
+            'aria-checked': active,
+            className: 'sw-theme-item' + (active ? ' on' : ''),
+            onClick: () => {
+              setOpen(false)
+              props.onChange(opt.id)
+            },
+          },
+            h('span', { className: 'sw-theme-item-ic', 'aria-hidden': 'true' }, h(UiIcon, { name: opt.icon, size: 15 })),
+            h('span', { className: 'sw-theme-item-body' },
+              h('span', { className: 'sw-theme-item-lbl' }, opt.label),
+              opt.sub != null ? h('span', { className: 'sw-theme-item-sub' }, opt.sub) : null,
+            ),
+            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? '✓' : ''),
+          )
         }),
       )
       : null,
-    ...visibleCats.map(([ck, label, hint]) => {
-      const seed = props.seedParts[ck] ?? ''
-      return h('div', { className: 'sw-prompt-cat', key: ck },
-        h('div', { className: 'sw-prompt-h', title: hint },
-          h('span', { className: 'sw-prompt-lbl' }, label)),
-        h('textarea', {
-          key: props.mountKey + ':' + ck,
-          className: 'sw-prompt-ta',
-          'aria-label': '提示词 · ' + label,
-          rows: promptRows(seed),
-          defaultValue: seed,
-          ref: (el: HTMLTextAreaElement | null) => { props.partRefs.current[ck] = el },
-          onInput: () => props.onPartsInput?.(),
-          onBlur: () => props.onPartsBlur?.(),
-          spellCheck: false,
-          placeholder: hint !== '' ? hint : '（这一类暂时没有要求，留空即可）',
-        }))
-    }),
-    ((allowAction && !showAction) || collapsedCats.length > 0)
-      ? h('div', { className: 'sw-nlm-catpills' },
-        allowAction && !showAction
-          ? h('button', {
-            key: 'pill-action',
-            type: 'button',
-            className: 'sw-nlm-catpill',
-            onClick: () => {
-              props.onExpandAction()
-              if (typeof requestAnimationFrame === 'function') {
-                requestAnimationFrame(() => { actionInputRef.current?.focus() })
-              }
-            },
-          }, '+ 添加「派工开头提示词」')
-          : null,
-        collapsedCats.map(([ck, label]) => h('button', {
-          key: 'pill-' + ck,
-          type: 'button',
-          className: 'sw-nlm-catpill',
-          onClick: () => {
-            props.onExpandCat(ck)
-            if (typeof requestAnimationFrame === 'function') {
-              requestAnimationFrame(() => { props.partRefs.current[ck]?.focus() })
-            }
-          },
-        }, '+ 添加「' + label + '」')),
-      )
-      : null,
   )
 }
+
+/* 节点配置与节点管理共用编辑器簇已拆至 ./node-config-editors.ts，此处统一 re-export 保持向后兼容 */
+export {
+  DEFAULT_EFFORT_TIER, EFFORT_TIERS,
+  AcceptanceEditor, ModelEffortPicker, ProductsEditor, PromptSectionsEditor, SkillsEditor,
+  buildNodeDispatchPromptPreview, resolveModelDisplayName, useAvailableModels, useInstalledSkills,
+} from './node-config-editors.js'
+export type {
+  EffortTier, EffortValue, InstalledSkill, ModelEffortPickerProps,
+  NodeDispatchPreviewInput, ProductRow, PromptSectionsEditorProps,
+} from './node-config-editors.js'

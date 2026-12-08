@@ -210,6 +210,12 @@ export function renderCoverTable(
             : (cell.shading != null && cell.shading !== ''
               ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
               : 'transparent')
+          const rawCellText = cell.text ?? ''
+          const cellDisplay = rawCellText === ''
+            ? '\u00a0'
+            : rawCellText.endsWith('\n')
+              ? renderInlineRich(rawCellText + '\u00a0')
+              : renderInlineRich(rawCellText)
           return h(tag, {
             key: ci,
             ...(colSpan != null ? { colSpan } : {}),
@@ -224,7 +230,7 @@ export function renderCoverTable(
               ...(cellBg != null ? { backgroundColor: cellBg } : {}),
               fontWeight: 400,
             },
-          }, cell.text.trim() === '' ? '\u00a0' : renderInlineRich(cell.text))
+          }, cellDisplay)
         }),
       )
       }),
@@ -377,11 +383,12 @@ export function CoverPageCard(props: {
       h('div', { className: 'sw-covbody' },
         ...bodyLines.map((l, i) => {
           if (l.kind === 'blank') {
-            const blankSt = resolveCoverTextStyle(l, null)
+            const blankSt = resolveCoverTextStyle(l, props.format?.body ?? null)
             return h('div', {
               key: i,
               className: 'sw-covblank',
               style: {
+                fontFamily: cssFontFamily(blankSt.font, blankSt.westFont),
                 fontSize: String(blankSt.size) + 'pt',
                 lineHeight: coverWordLineHeight(blankSt.lineSpacing),
                 marginTop: String(blankSt.spaceBefore) + 'pt',
@@ -463,8 +470,16 @@ export function CoverPageCard(props: {
                 : h('span', { className: 'sw-dim' }, l.label ?? ('[图片] ' + String(l.image ?? ''))),
             )
           }
-          const st = resolveCoverTextStyle(l, null)
+          const st = resolveCoverTextStyle(l, props.format?.body ?? null)
           const textAlign = st.align === 'both' ? 'justify' : st.align
+          const rawText = String(l.text ?? '')
+          const hasVisibleSpaces = /[ \u00a0\u3000]/.test(rawText)
+          const needsMinHeight = rawText === '' || rawText.trim() === ''
+          const displayText = rawText === ''
+            ? '\u00a0'
+            : rawText.endsWith('\n')
+              ? rawText + '\u00a0'
+              : (rawText.trim() === '' && !hasVisibleSpaces ? '\u00a0' : rawText)
           return h('div', {
             key: i,
             className: 'sw-covline',
@@ -478,9 +493,10 @@ export function CoverPageCard(props: {
               lineHeight: coverWordLineHeight(st.lineSpacing),
               marginTop: String(st.spaceBefore) + 'pt',
               marginBottom: String(st.spaceAfter) + 'pt',
+              ...(needsMinHeight ? { minHeight: '1em' } : {}),
               ...(st.firstLineIndent != null ? { textIndent: st.firstLineIndent > 0 ? String(st.firstLineIndent) + 'em' : '0' } : {}),
             },
-          }, renderInlineRich(String(l.text ?? '')))
+          }, displayText === '\u00a0' ? '\u00a0' : renderInlineRich(displayText))
         }),
       ),
     ),

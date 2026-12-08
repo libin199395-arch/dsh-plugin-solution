@@ -120,6 +120,12 @@ export interface ParseOptions {
   timeoutMs?: number
   /** 解析上限：块数（缺省 20000） */
   maxElements?: number
+  /** 为 true 时不跳过首个一级标题前的前置标题/正文/表格；首个标题前若有正文则自动合成「文首内容」节置于首位（缺省 false） */
+  includeFrontMatter?: boolean
+  /** 为 true 时若全篇无标题样式且无伪标题，不报错，将全篇段落与表格按原序汇总为单节「全文」（缺省 false） */
+  allowNoHeadings?: boolean
+  /** 为 true 时额外提取文本框 `<w:txbxContent>` 内文字与表格（先剥离 `<mc:Fallback>` 避免重复，缺省 false） */
+  includeTextBoxes?: boolean
 }
 
 export type ParseResult = { ok: true; parsed: ParsedImport } | { ok: false; error: string }
@@ -132,7 +138,9 @@ export function isFrontMatterTitle(title: string): boolean {
   return SKIP_TITLES.has(skipKey(title))
 }
 const MD_HEADING_RE = /^(#{1,9})\s+(.+)$/
-const CAPTION_RE = /^(图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+)?\s*[:：、.]?\s*(.*)$/
+const CAPTION_RE = /^附?(图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+){0,3}\s*[:：、.．]?\s*(.*)$/
+const CAPTION_SENTENCE_END_RE = /[。；！？!?]$/
+const TABLE_MARK_RE = /^(?:〖表〗|【表】)([\s\S]*?)(?:〖[\/／]表〗|【[\/／]表】)$/
 const AUTO_NUMBER_RE = /^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/
 const IMG_MIME_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -165,16 +173,21 @@ interface Heading { line: number; level: number; text: string; style: string }
 export interface AnnotatedRun { text: string; bold: boolean }
 
 const PSEUDO_END_PUNCT_RE = /[。；！？.;!?]$/
+const PSEUDO_TOC_LINE_RE = /(?:\.{3,}|…{2,})\s*\d+$|\t\d+$/
 const PSEUDO_L1_CHAPTER_RE = /^第[一二三四五六七八九十百千零〇\d]+[章节篇](?:\s+|$)/
 const PSEUDO_L1_CN_NUM_RE = /^[一二三四五六七八九十]+[、.．]\s*\S/
 const PSEUDO_L1_ARABIC_RE = /^\d+[、.．]\s*[^\d\s]/
-const PSEUDO_L2_DOT_RE = /^\d+\.\d+(?!\.\d)(?:[、.．]|\s)+\S/
 const PSEUDO_L2_PAREN_RE = /^[（(][一二三四五六七八九十]+[)）]\s*\S/
-const PSEUDO_L3_DOT_RE = /^\d+\.\d+\.\d+(?!\.\d)(?:[、.．]|\s)+\S/
-const PSEUDO_L4_DOT_RE = /^\d+\.\d+\.\d+\.\d+(?:[、.．]|\s)+\S/
+const PSEUDO_DOT_NUM_RE = /^(\d+(?:\.\d+){1,5})(?!\.\d)(?:[、.．]|\s)+\S/
+
+function matchPseudoDotLevel(t: string): number {
+  const m = PSEUDO_DOT_NUM_RE.exec(t)
+  if (m == null) return 0
+  return Math.min(6, m[1].split('.').length)
+}
 
 /**
- * 无标题样式兜底：仅在 outline 返回 0 个标题时启用，按编号与整段加粗推断候选目录。
+ * 无标题样式兜底：仅在文档未检测到任何 Word 标题样式时启用，按编号（点分数字支持至 6 级）与整段加粗推断候选目录。
  * line 使用「段落序号（1 起，不数表格）」以与 ordToElem 口径完全一致。
  */
 export function inferPseudoHeadings(
@@ -188,32 +201,207 @@ export function inferPseudoHeadings(
     paraOrd += 1
     const t = el.text.trim()
     if (t.length < 2 || t.length > 60) continue
-    if (PSEUDO_END_PUNCT_RE.test(t)) continue
+    if (PSEUDO_END_PUNCT_RE.test(t) || PSEUDO_TOC_LINE_RE.test(t)) continue
     if (CAPTION_RE.test(t)) continue
     const runs = annotatedByPath.get(el.path)
     const nonEmptyRuns = runs != null ? runs.filter((r) => r.text.trim() !== '') : []
     const allBold = nonEmptyRuns.length > 0 && nonEmptyRuns.every((r) => r.bold === true)
 
     let level = 0
-    if (
+    const dotLevel = matchPseudoDotLevel(t)
+    if (dotLevel > 0) {
+      level = dotLevel
+    } else if (
       PSEUDO_L1_CHAPTER_RE.test(t)
       || (allBold && PSEUDO_L1_CN_NUM_RE.test(t))
       || (allBold && PSEUDO_L1_ARABIC_RE.test(t))
     ) {
       level = 1
-    } else if (
-      PSEUDO_L2_DOT_RE.test(t)
-      || (allBold && PSEUDO_L2_PAREN_RE.test(t))
-    ) {
+    } else if (allBold && PSEUDO_L2_PAREN_RE.test(t)) {
       level = 2
-    } else if (PSEUDO_L3_DOT_RE.test(t)) {
-      level = 3
-    } else if (PSEUDO_L4_DOT_RE.test(t)) {
-      level = 4
     }
     if (level > 0) out.push({ line: paraOrd, level, text: t, style: 'inferred' })
   }
   return out
+}
+
+function parseCnOrArabicInt(raw: string): number | null {
+  const s = raw.trim()
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    return Number.isInteger(n) && n > 0 ? n : null
+  }
+  const digitMap: Record<string, number> = {
+    零: 0, 〇: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  }
+  if (s === '十') return 10
+  let total = 0
+  let cur = 0
+  for (const ch of s) {
+    if (ch === '十') {
+      total += (cur === 0 ? 1 : cur) * 10
+      cur = 0
+    } else if (ch === '百') {
+      total += (cur === 0 ? 1 : cur) * 100
+      cur = 0
+    } else if (ch in digitMap) {
+      cur = digitMap[ch]
+    } else {
+      return null
+    }
+  }
+  const res = total + cur
+  return res > 0 ? res : null
+}
+
+function extractChapterNumFromL1(text: string): number | null {
+  const m = /^第([一二三四五六七八九十百千零〇\d]+)[章节篇](?:\s+|$)/.exec(text.trim())
+  return m != null ? parseCnOrArabicInt(m[1]) : null
+}
+
+function extractFirstChapterNum(text: string): number | null {
+  const fromCh = extractChapterNumFromL1(text)
+  if (fromCh != null) return fromCh
+  const parts = extractHeadingNumParts(text)
+  if (parts == null || parts.length === 0) return null
+  const n = Number(parts[0])
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
+/**
+ * 混合样式文档高置信补漏：当文档已有部分 Word 标题样式时，严格仅补漏与现有编号体系一致的段落：
+ *  1. 显式多级点分数字编号（2~6 级，无句末标点、非图/表题注、非目录行，且首段章号不超过文档最大章号或衔接相邻标题章号）；
+ *  2. 仅当已有 level=1 标题也采用「第X章」风格且存在缺失章号时，补识别整段加粗的「第X章」；
+ * 绝不把正文里加粗的「一、」「二、」「（一）」「1.」提拔为章节目录节点。
+ */
+function inferMixedSupplementHeadings(
+  elements: readonly Element[],
+  annotatedByPath: ReadonlyMap<string, readonly AnnotatedRun[]>,
+  existingHeadings: readonly Heading[],
+  skipLines: ReadonlySet<number>,
+): Heading[] {
+  const sortedExisting = [...existingHeadings].sort((a, b) => a.line - b.line)
+  const existingLines = new Set<number>(sortedExisting.map((h) => h.line))
+  const existingL1ChapterNums = new Set<number>()
+  let maxExplicitChapter = 0
+  let maxExistingL1Chapter = 0
+  let nonFrontL1Count = 0
+
+  const existingChapterByIdx: Array<number | null> = sortedExisting.map((h) => {
+    const ch = extractFirstChapterNum(h.text)
+    if (ch != null && ch > maxExplicitChapter) maxExplicitChapter = ch
+    if (h.level === 1 && !isFrontMatterTitle(plainTitle(h.text))) {
+      nonFrontL1Count += 1
+      const l1Ch = extractChapterNumFromL1(h.text)
+      if (l1Ch != null) {
+        existingL1ChapterNums.add(l1Ch)
+        if (l1Ch > maxExistingL1Chapter) maxExistingL1Chapter = l1Ch
+      }
+    }
+    return ch
+  })
+
+  const maxDocChapter = Math.max(maxExplicitChapter, nonFrontL1Count)
+  const maxKnownChapter = Math.max(maxExistingL1Chapter, maxExplicitChapter)
+
+  const adjacentChapterNums = (paraOrd: number): { prev: number | null; next: number | null } => {
+    let prev: number | null = null
+    let next: number | null = null
+    for (let i = 0; i < sortedExisting.length; i += 1) {
+      if (sortedExisting[i].line < paraOrd) {
+        if (existingChapterByIdx[i] != null) prev = existingChapterByIdx[i]
+      } else if (sortedExisting[i].line > paraOrd) {
+        if (existingChapterByIdx[i] != null) {
+          next = existingChapterByIdx[i]
+          break
+        }
+      }
+    }
+    return { prev, next }
+  }
+
+  const out: Heading[] = []
+  let paraOrd = 0
+  for (const el of elements) {
+    if (el.type !== 'paragraph' && el.type !== '') continue
+    paraOrd += 1
+    if (existingLines.has(paraOrd) || skipLines.has(paraOrd)) continue
+    const t = el.text.trim()
+    if (t.length < 2 || t.length > 60) continue
+    if (PSEUDO_END_PUNCT_RE.test(t) || PSEUDO_TOC_LINE_RE.test(t)) continue
+    if (CAPTION_RE.test(t)) continue
+
+    let level = 0
+    const dotMatch = PSEUDO_DOT_NUM_RE.exec(t)
+    if (dotMatch != null) {
+      const parts = dotMatch[1].split('.')
+      const firstSeg = Number(parts[0])
+      if (Number.isInteger(firstSeg) && firstSeg >= 1) {
+        const { prev, next } = adjacentChapterNums(paraOrd)
+        const fitsChapter =
+          (maxDocChapter > 0 && firstSeg <= maxDocChapter)
+          || (prev != null && (firstSeg === prev || firstSeg === prev + 1))
+          || (next != null && (firstSeg === next || firstSeg + 1 === next))
+          || (maxDocChapter === 0 && firstSeg <= 30)
+        if (fitsChapter) level = Math.min(6, parts.length)
+      }
+    } else if (existingL1ChapterNums.size > 0 && PSEUDO_L1_CHAPTER_RE.test(t)) {
+      const candCh = extractChapterNumFromL1(t)
+      if (candCh != null && !existingL1ChapterNums.has(candCh) && candCh <= maxKnownChapter) {
+        const runs = annotatedByPath.get(el.path)
+        const nonEmptyRuns = runs != null ? runs.filter((r) => r.text.trim() !== '') : []
+        const allBold = nonEmptyRuns.length > 0 && nonEmptyRuns.every((r) => r.bold === true)
+        if (allBold) level = 1
+      }
+    }
+    if (level > 0) out.push({ line: paraOrd, level, text: t, style: 'inferred-mixed' })
+  }
+  return out
+}
+
+function extractHeadingNumParts(text: string): string[] | null {
+  const t = text.trim()
+  const multi = /^(\d+(?:\.\d+)+)(?!\.\d)(?:[、.．]|\s|$)/.exec(t)
+  if (multi != null) return multi[1].split('.')
+  const ch = /^第(\d+)[章节篇](?:\s+|$)/.exec(t)
+  if (ch != null) return [ch[1]]
+  const single = /^(\d+)[、.．]\s*[^\d\s]/.exec(t)
+  if (single != null) return [single[1]]
+  return null
+}
+
+function isStrictNumPrefix(prefix: readonly string[], full: readonly string[]): boolean {
+  if (prefix.length >= full.length) return false
+  for (let k = 0; k < prefix.length; k += 1) {
+    if (prefix[k] !== full[k]) return false
+  }
+  return true
+}
+
+/**
+ * 显式手打编号深度校正：若前序祖先标题带 `4.4.3.1`、后续子标题带 `4.4.3.1.1`，
+ * 而样式给出的 level 把后者压平到 `<= 祖先 level`，按编号段数差自动校正为 `parentLevel + diff`。
+ */
+function correctExplicitNumberingLevels(headings: Heading[]): void {
+  const partsList = headings.map((h) => extractHeadingNumParts(h.text))
+  for (let i = 1; i < headings.length; i += 1) {
+    const parts = partsList[i]
+    if (parts == null || parts.length < 2) continue
+    for (let j = i - 1; j >= 0; j -= 1) {
+      const prevParts = partsList[j]
+      if (prevParts == null) {
+        if (headings[j].level === 1) break
+        continue
+      }
+      if (isStrictNumPrefix(prevParts, parts)) {
+        if (headings[i].level <= headings[j].level) {
+          headings[i].level = Math.min(9, headings[j].level + (parts.length - prevParts.length))
+        }
+        break
+      }
+      if (prevParts[0] !== parts[0]) break
+    }
+  }
 }
 
 interface DocxZip {
@@ -310,10 +498,130 @@ function parseRelsMap(relsXml: string | null, baseDir: string): Map<string, stri
   return map
 }
 
+interface NumPr {
+  numId?: string
+  ilvl?: number
+}
+
 interface StyleMeta {
   name: string
   outlineLvl?: number
   basedOn?: string
+  numId?: string
+  ilvl?: number
+}
+
+interface NumberingLvlMeta {
+  ilvl: number
+  numFmt: string
+  lvlText: string
+  pStyle?: string
+}
+
+interface NumberingInfo {
+  levelsByNumId: Map<string, Map<number, NumberingLvlMeta>>
+  multiLevelNumIds: Set<string>
+  bulletNumIds: Set<string>
+  styleNumPr: Map<string, { numId: string; ilvl: number }>
+}
+
+function parseNumPr(xml: string): NumPr | undefined {
+  const numPrBody = /<w:numPr\b[^>]*>([\s\S]*?)<\/w:numPr>/i.exec(xml)?.[1]
+  if (numPrBody == null) return undefined
+  const numId = /<w:numId\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(numPrBody)?.[1]?.trim()
+  const ilvlRaw = /<w:ilvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(numPrBody)?.[1]
+  const ilvl = ilvlRaw != null ? Number(ilvlRaw) : undefined
+  const validIlvl = ilvl != null && Number.isInteger(ilvl) && ilvl >= 0 && ilvl <= 8 ? ilvl : undefined
+  const validNumId = numId != null && numId !== '' ? numId : undefined
+  if (validNumId == null && validIlvl == null) return undefined
+  return {
+    ...(validNumId != null ? { numId: validNumId } : {}),
+    ...(validIlvl != null ? { ilvl: validIlvl } : {}),
+  }
+}
+
+function parseNumberingLevels(xml: string): Map<number, NumberingLvlMeta> {
+  const map = new Map<number, NumberingLvlMeta>()
+  const lvlRe = /<w:lvl\b([^>]*)>([\s\S]*?)<\/w:lvl>/gi
+  let m: RegExpExecArray | null
+  while ((m = lvlRe.exec(xml)) != null) {
+    const attrs = m[1]
+    const body = m[2]
+    const ilvlRaw = /\bw:ilvl\s*=\s*["'](\d+)["']/i.exec(attrs)?.[1]
+    if (ilvlRaw == null) continue
+    const ilvl = Number(ilvlRaw)
+    if (!Number.isInteger(ilvl) || ilvl < 0 || ilvl > 8) continue
+    const numFmt = (/<w:numFmt\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1] ?? '').trim().toLowerCase()
+    const lvlText = /<w:lvlText\b[^>]*\bw:val\s*=\s*["']([^"']*)["']/i.exec(body)?.[1] ?? ''
+    const pStyle = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]?.trim()
+    map.set(ilvl, {
+      ilvl,
+      numFmt,
+      lvlText,
+      ...(pStyle != null && pStyle !== '' ? { pStyle } : {}),
+    })
+  }
+  return map
+}
+
+function parseNumberingMap(numberingXml: string | null): NumberingInfo {
+  const levelsByNumId = new Map<string, Map<number, NumberingLvlMeta>>()
+  const multiLevelNumIds = new Set<string>()
+  const bulletNumIds = new Set<string>()
+  const styleNumPr = new Map<string, { numId: string; ilvl: number }>()
+  if (numberingXml == null) {
+    return { levelsByNumId, multiLevelNumIds, bulletNumIds, styleNumPr }
+  }
+  const cleaned = numberingXml.replace(/<!--[\s\S]*?-->/g, '')
+  const abstractLevels = new Map<string, Map<number, NumberingLvlMeta>>()
+  const absRe = /<w:abstractNum\b([^>]*)>([\s\S]*?)<\/w:abstractNum>/gi
+  let am: RegExpExecArray | null
+  while ((am = absRe.exec(cleaned)) != null) {
+    const absId = /\bw:abstractNumId\s*=\s*["']([^"']+)["']/i.exec(am[1])?.[1]?.trim()
+    if (absId == null || absId === '') continue
+    abstractLevels.set(absId, parseNumberingLevels(am[2]))
+  }
+
+  const numRe = /<w:num\b([^>]*)>([\s\S]*?)<\/w:num>/gi
+  let nm: RegExpExecArray | null
+  while ((nm = numRe.exec(cleaned)) != null) {
+    const numId = /\bw:numId\s*=\s*["']([^"']+)["']/i.exec(nm[1])?.[1]?.trim()
+    if (numId == null || numId === '' || numId === '0') continue
+    const body = nm[2]
+    const absId = /<w:abstractNumId\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]?.trim()
+    const lvls = new Map<number, NumberingLvlMeta>()
+    const baseLvls = absId != null ? abstractLevels.get(absId) : undefined
+    if (baseLvls != null) {
+      for (const [k, v] of baseLvls.entries()) lvls.set(k, v)
+    }
+    const ovRe = /<w:lvlOverride\b[^>]*>([\s\S]*?)<\/w:lvlOverride>/gi
+    let om: RegExpExecArray | null
+    while ((om = ovRe.exec(body)) != null) {
+      for (const [k, v] of parseNumberingLevels(om[1]).entries()) lvls.set(k, v)
+    }
+    levelsByNumId.set(numId, lvls)
+
+    const vals = [...lvls.values()]
+    const allBullet = vals.length > 0 && vals.every((l) => l.numFmt === 'bullet')
+    if (allBullet) {
+      bulletNumIds.add(numId)
+      continue
+    }
+    const hasMultiPlaceholder = vals.some((l) => l.numFmt !== 'bullet' && /%[1-9][^%]*%[1-9]/.test(l.lvlText))
+    if (hasMultiPlaceholder) multiLevelNumIds.add(numId)
+    for (const l of vals) {
+      if (l.pStyle != null && l.numFmt !== 'bullet' && !styleNumPr.has(l.pStyle)) {
+        styleNumPr.set(l.pStyle, { numId, ilvl: l.ilvl })
+      }
+    }
+  }
+  return { levelsByNumId, multiLevelNumIds, bulletNumIds, styleNumPr }
+}
+
+function isBulletAtLevel(numbering: NumberingInfo, numId: string, ilvl: number): boolean {
+  if (numbering.bulletNumIds.has(numId)) return true
+  const meta = numbering.levelsByNumId.get(numId)?.get(ilvl)
+  return meta?.numFmt === 'bullet'
 }
 
 function parseStylesMap(stylesXml: string | null): Map<string, StyleMeta> {
@@ -332,48 +640,159 @@ function parseStylesMap(stylesXml: string | null): Map<string, StyleMeta> {
     const basedOn = /<w:basedOn\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]
     const olRaw = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(body)?.[1]
     const ol = olRaw != null ? Number(olRaw) : undefined
+    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i.exec(body)?.[1] ?? body
+    const numPr = parseNumPr(pPr)
     map.set(id, {
       name,
       ...(ol != null && Number.isInteger(ol) ? { outlineLvl: ol } : {}),
       ...(basedOn != null ? { basedOn } : {}),
+      ...(numPr?.numId != null ? { numId: numPr.numId } : {}),
+      ...(numPr?.ilvl != null ? { ilvl: numPr.ilvl } : {}),
     })
   }
   return map
 }
 
-function headingLevelByName(nameOrId: string): number {
-  const s = nameOrId.trim()
-  if (s === '' || /^toc\s*\d*$/i.test(s)) return 0
-  const m = /^(?:heading|标题)\s*([1-9])$/i.exec(s)
-  return m != null ? Number(m[1]) : 0
+const CN_HEADING_DIGITS: Record<string, number> = {
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
 }
 
-function headingLevelOfPPr(pPr: string, styleMap: ReadonlyMap<string, StyleMeta>): { level: number; style: string } {
+function isExcludedHeadingStyle(nameOrId: string): boolean {
+  const s = nameOrId.trim()
+  if (s === '') return false
+  return /^toc|^目录|(?:图题|表题|题注)/i.test(s)
+}
+
+function headingLevelByName(nameOrId: string): number {
+  const s = nameOrId.trim()
+  if (s === '' || isExcludedHeadingStyle(s)) return 0
+  const mStd = /^(?:heading|标题)\s*([1-9])$/i.exec(s)
+  if (mStd != null) return Number(mStd[1])
+  const mDigitLvl = /^([1-9])\s*级标题$/.exec(s)
+  if (mDigitLvl != null) return Number(mDigitLvl[1])
+  const mCnLvl = /^([一二三四五六七八九])\s*级标题$/.exec(s)
+  if (mCnLvl != null) return CN_HEADING_DIGITS[mCnLvl[1]] ?? 0
+  const mTitleCn = /^标题\s*([一二三四五六七八九])$/.exec(s)
+  if (mTitleCn != null) return CN_HEADING_DIGITS[mTitleCn[1]] ?? 0
+  const mH = /^H\s*([1-9])$/i.exec(s)
+  if (mH != null) return Number(mH[1])
+  if (s === '章标题') return 1
+  if (s === '节标题') return 2
+  return 0
+}
+
+function resolveStyleHeadingLevel(styleId: string, styleMap: ReadonlyMap<string, StyleMeta>): number {
+  if (styleId === '') return 0
+  const styleName = styleMap.get(styleId)?.name ?? styleId
+  if (isExcludedHeadingStyle(styleId) || isExcludedHeadingStyle(styleName)) return 0
+  let cur: string | undefined = styleId
+  const visited = new Set<string>()
+  for (let hop = 0; hop < 10 && cur != null && !visited.has(cur); hop += 1) {
+    visited.add(cur)
+    const meta = styleMap.get(cur)
+    if (meta == null) break
+    if (meta.outlineLvl != null) {
+      return meta.outlineLvl >= 0 && meta.outlineLvl <= 8 ? meta.outlineLvl + 1 : 0
+    }
+    cur = meta.basedOn
+  }
+  return headingLevelByName(styleId) || headingLevelByName(styleName)
+}
+
+function resolveStyleNumPr(
+  styleId: string,
+  styleMap: ReadonlyMap<string, StyleMeta>,
+  numbering: NumberingInfo,
+): NumPr {
+  if (styleId === '') return {}
+  let numId: string | undefined
+  let ilvl: number | undefined
+  let cur: string | undefined = styleId
+  const visited = new Set<string>()
+  for (let hop = 0; hop < 10 && cur != null && !visited.has(cur); hop += 1) {
+    visited.add(cur)
+    const meta = styleMap.get(cur)
+    if (meta != null) {
+      if (numId == null && meta.numId != null) numId = meta.numId
+      if (ilvl == null && meta.ilvl != null) ilvl = meta.ilvl
+    }
+    if (numId == null) {
+      const linked = numbering.styleNumPr.get(cur)
+      if (linked != null) {
+        numId = linked.numId
+        if (ilvl == null) ilvl = linked.ilvl
+      }
+    }
+    if (numId === '0') return {}
+    if (numId != null && ilvl != null) break
+    if (meta == null) break
+    cur = meta.basedOn
+  }
+  if (numId === '0') return {}
+  return {
+    ...(numId != null ? { numId } : {}),
+    ...(ilvl != null ? { ilvl } : {}),
+  }
+}
+
+interface PPrHeadingInfo {
+  level: number
+  style: string
+  excludedStyle: boolean
+  explicitBodyOutline: boolean
+  numId?: string
+  ilvl?: number
+  hasDirectIlvl: boolean
+}
+
+function headingLevelOfPPr(
+  pPr: string,
+  styleMap: ReadonlyMap<string, StyleMeta>,
+  numbering: NumberingInfo,
+): PPrHeadingInfo {
   const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1] ?? ''
   const styleName = styleMap.get(styleId)?.name ?? styleId
+  const excludedStyle = isExcludedHeadingStyle(styleId) || isExcludedHeadingStyle(styleName)
+
+  const directNumPr = parseNumPr(pPr)
+  let numId = directNumPr?.numId
+  let ilvl = directNumPr?.ilvl
+  let hasDirectIlvl = directNumPr?.ilvl != null
+  if (numId === '0') {
+    numId = undefined
+    ilvl = undefined
+    hasDirectIlvl = false
+  } else if (styleId !== '' && (numId == null || ilvl == null)) {
+    const inherited = resolveStyleNumPr(styleId, styleMap, numbering)
+    if (numId == null && inherited.numId != null) numId = inherited.numId
+    if (ilvl == null && inherited.ilvl != null) ilvl = inherited.ilvl
+    if (numId === '0') {
+      numId = undefined
+      ilvl = undefined
+      hasDirectIlvl = false
+    }
+  }
+
+  let level = 0
+  let explicitBodyOutline = false
   const directOl = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPr)?.[1]
   if (directOl != null) {
     const n = Number(directOl)
-    if (Number.isInteger(n) && n >= 0 && n <= 8) return { level: n + 1, style: styleName }
-    if (n >= 9) return { level: 0, style: styleName }
+    if (Number.isInteger(n) && n >= 0 && n <= 8) level = n + 1
+    else if (n >= 9) explicitBodyOutline = true
+  } else if (styleId !== '' && !excludedStyle) {
+    level = resolveStyleHeadingLevel(styleId, styleMap)
   }
-  if (styleId !== '') {
-    let cur: string | undefined = styleId
-    const visited = new Set<string>()
-    for (let hop = 0; hop < 10 && cur != null && !visited.has(cur); hop += 1) {
-      visited.add(cur)
-      const meta = styleMap.get(cur)
-      if (meta == null) break
-      if (meta.outlineLvl != null) {
-        if (meta.outlineLvl >= 0 && meta.outlineLvl <= 8) return { level: meta.outlineLvl + 1, style: styleName }
-        return { level: 0, style: styleName }
-      }
-      cur = meta.basedOn
-    }
-    const byName = headingLevelByName(styleId) || headingLevelByName(styleName)
-    if (byName > 0) return { level: byName, style: styleName }
+
+  return {
+    level,
+    style: styleName,
+    excludedStyle,
+    explicitBodyOutline,
+    ...(numId != null ? { numId } : {}),
+    ...(ilvl != null ? { ilvl } : {}),
+    hasDirectIlvl,
   }
-  return { level: 0, style: styleName }
 }
 
 function extractBodyDirectNodes(bodyXml: string): Array<{ tag: 'w:p' | 'w:tbl'; xml: string }> {
@@ -454,36 +873,56 @@ function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: bool
   const inner = innerXmlOf(tblXml)
   const trXmls = extractDirectXmlChildren(inner, 'w:tr')
   const rows: string[][] = []
-  let hasExplicitMerge = false
   let minCols = Infinity
   let maxCols = 0
-  for (const trXml of trXmls) {
+  for (let rowIdx = 0; rowIdx < trXmls.length; rowIdx += 1) {
+    const trXml = trXmls[rowIdx]
     const tcXmls = extractDirectXmlChildren(innerXmlOf(trXml), 'w:tc')
     const row: string[] = []
     for (const tcXml of tcXmls) {
       const tcInner = innerXmlOf(tcXml)
       const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
-      const span = Number(/<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)?.[1] ?? '1')
-      if (span > 1 || /<w:vMerge\b/i.test(tcPr)) hasExplicitMerge = true
-      const pXmls = extractDirectXmlChildren(tcInner, 'w:p')
-      const parts: string[] = []
-      let hasBold = false
-      for (const pXml of pXmls) {
-        const runs = parseParagraphRunsXml(pXml)
-        if (runs.some((r) => r.bold)) {
-          hasBold = true
-          parts.push(runs.map((r) => (r.bold ? '**' + escStars(r.text) + '**' : escStars(r.text))).join(''))
-        } else {
-          parts.push(runs.map((r) => r.text).join(''))
+      const rawSpan = Number(/<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)?.[1] ?? '1')
+      const span = Number.isInteger(rawSpan) && rawSpan > 1 ? rawSpan : 1
+
+      const hMergeM = /<w:hMerge\b([^>]*)\/?>/i.exec(tcPr)
+      const hMergeVal = hMergeM != null
+        ? (/\bw:val\s*=\s*["']([^"']+)["']/i.exec(hMergeM[1])?.[1] ?? '').trim().toLowerCase()
+        : null
+      const isHMergeCont = hMergeM != null && hMergeVal !== 'restart'
+
+      const vMergeM = /<w:vMerge\b([^>]*)\/?>/i.exec(tcPr)
+      const vMergeVal = vMergeM != null
+        ? (/\bw:val\s*=\s*["']([^"']+)["']/i.exec(vMergeM[1])?.[1] ?? '').trim().toLowerCase()
+        : null
+      const isVMergeCont = rowIdx > 0 && vMergeM != null && vMergeVal !== 'restart'
+
+      if (isHMergeCont) {
+        row.push('【合并左】')
+      } else if (isVMergeCont) {
+        row.push('【合并上】')
+      } else {
+        const pXmls = extractDirectXmlChildren(tcInner, 'w:p')
+        const parts: string[] = []
+        for (const pXml of pXmls) {
+          const runs = parseParagraphRunsXml(pXml)
+          if (runs.some((r) => r.bold)) {
+            parts.push(runs.map((r) => (r.bold ? '**' + escStars(r.text) + '**' : escStars(r.text))).join(''))
+          } else {
+            parts.push(runs.map((r) => r.text).join(''))
+          }
         }
+        row.push(parts.join(' ').trim())
       }
-      row.push(hasBold ? parts.join(' ').trim() : parts.join(' ').trim())
+      for (let k = 1; k < span; k += 1) {
+        row.push('【合并左】')
+      }
     }
     if (row.length < minCols) minCols = row.length
     if (row.length > maxCols) maxCols = row.length
     rows.push(row)
   }
-  const suspectedMerge = hasExplicitMerge || (rows.length > 0 && minCols !== maxCols)
+  const suspectedMerge = rows.length > 0 && minCols !== maxCols
   if (rows.length > 0) rows[0] = rows[0].map((c) => c.replace(/\*\*/g, ''))
   return { rows, suspectedMerge }
 }
@@ -680,6 +1119,44 @@ function isRunBold(rPr: string): boolean {
   return false
 }
 
+function extractTextBoxElements(xml: string): Array<{ type: 'textbox'; text: string } | { type: 'table'; xml: string }> {
+  if (!xml.includes('txbxContent')) return []
+  const cleaned = stripXmlBlocks(xml, new Set(['mc:Fallback', 'w:del', 'w:moveFrom']))
+  const tagRe = /<(\/?)w:txbxContent(?:\s[^<>]*?)?(\/?)>/g
+  const blocks: string[] = []
+  let depth = 0
+  let start = -1
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(cleaned)) != null) {
+    const slash = m[1]
+    const selfClose = m[2]
+    if (slash === '' && selfClose === '') {
+      if (depth === 0) start = m.index + m[0].length
+      depth += 1
+    } else if (slash === '/' && depth > 0) {
+      depth -= 1
+      if (depth === 0 && start >= 0) {
+        blocks.push(cleaned.slice(start, m.index))
+        start = -1
+      }
+    }
+  }
+  const out: Array<{ type: 'textbox'; text: string } | { type: 'table'; xml: string }> = []
+  for (const blk of blocks) {
+    const children = extractBodyDirectNodes(blk)
+    for (const child of children) {
+      if (child.tag === 'w:p') {
+        const runs = parseParagraphRunsXml(child.xml)
+        const text = runs.map((r) => r.text).join('').trim()
+        if (text !== '') out.push({ type: 'textbox', text: '> [文本框] ' + applyBoldMarkers(text, runs) })
+      } else if (child.tag === 'w:tbl') {
+        out.push({ type: 'table', xml: child.xml })
+      }
+    }
+  }
+  return out
+}
+
 function parseParagraphRunsXml(pXml: string): AnnotatedRun[] {
   const inner = innerXmlOf(pXml)
   if (inner === '') return []
@@ -815,10 +1292,73 @@ function pipeTable(rows: string[][]): string {
   return lines.join('\n')
 }
 
-/** 图片题注：`图7-1 应用架构图` → `应用架构图`（无编号原样） */
+/** 图片/表格题注：`图7-1 应用架构图` → `应用架构图`、`表 4.4-1：汇总表` → `汇总表`、`附表 2 参数对照表` → `参数对照表` */
 function captionTitle(text: string): string {
   const m = CAPTION_RE.exec(text.trim())
   return m == null ? text.trim() : (m[2] ?? '').trim()
+}
+
+/**
+ * 将表格题注规范化为工作台标准标记 `〖表〗纯表名〖/表〗`：
+ *  - 若已是 `〖表〗…〖/表〗` 或 `【表】…【/表】`，去重（防套娃）并剥离残留静态表号；
+ *  - 剥离 `表32`、`表 4-1：`、`表 4.4-1`、`附表 1` 等编号前缀，纯表名非空时包装为 `〖表〗纯表名〖/表〗`；
+ *  - 纯编号无表名时原样兜底，不输出空标记也不丢字。
+ */
+function formatTableCaption(raw: string): string {
+  let inner = raw.trim()
+  if (inner === '') return ''
+  let unwrapped = false
+  for (let hop = 0; hop < 4; hop += 1) {
+    const m = TABLE_MARK_RE.exec(inner)
+    if (m == null) break
+    inner = m[1].trim()
+    unwrapped = true
+  }
+  const clean = captionTitle(inner).trim()
+  if (clean !== '') return '〖表〗' + clean + '〖/表〗'
+  if (unwrapped) return ''
+  return raw.trim()
+}
+
+const MD_PIPE_SEP_RE = /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/
+
+/** 规范化 Markdown 正文中紧贴管道表上方的静态表注行（如 `表 4.4-1：汇总表` → `〖表〗汇总表〖/表〗`） */
+function normalizeMarkdownTableCaptions(md: string): string {
+  const lines = md.split(/\r?\n/)
+  const fenceFlags: boolean[] = new Array(lines.length).fill(false)
+  let inFence = false
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/.test(lines[i])) {
+      inFence = !inFence
+      fenceFlags[i] = true
+      continue
+    }
+    fenceFlags[i] = inFence
+  }
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    if (fenceFlags[i] || fenceFlags[i + 1]) continue
+    const cur = lines[i].trim()
+    const next = lines[i + 1].trim()
+    if (!cur.includes('|') || !MD_PIPE_SEP_RE.test(next) || !next.includes('|')) continue
+    let p = i - 1
+    while (p >= 0 && lines[p].trim() === '') p -= 1
+    if (p < 0 || fenceFlags[p]) continue
+    const cand = lines[p].trim()
+    if (cand.length === 0 || cand.length > 120) continue
+    if (cand.startsWith('#') || cand.startsWith('|') || cand.startsWith('![')) continue
+    if (TABLE_MARK_RE.test(cand)) {
+      const formatted = formatTableCaption(cand)
+      if (formatted !== '') lines[p] = formatted
+      continue
+    }
+    const unwrapped = cand.replace(/^\*{2}(.+?)\*{2}$/, '$1').trim()
+    const cm = CAPTION_RE.exec(unwrapped)
+    if (cm != null && cm[1] === '表' && !CAPTION_SENTENCE_END_RE.test(unwrapped)) {
+      const formatted = formatTableCaption(unwrapped)
+      if (formatted !== '') lines[p] = formatted
+    }
+  }
+  return lines.join('\n')
 }
 
 /** 保存一张图片到 `_源/媒体`（内容寻址）；同内容已存在就复用 */
@@ -881,11 +1421,19 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const bodyXml = cleanedDoc.slice(bodyOpen.index + bodyOpen[0].length, bodyClose)
   const docRels = parseRelsMap(zip.readText('word/_rels/document.xml.rels'), 'word')
   const styleMap = parseStylesMap(zip.readText('word/styles.xml'))
+  const numbering = parseNumberingMap(zip.readText('word/numbering.xml'))
   const directNodes = extractBodyDirectNodes(bodyXml)
 
   const warnings: string[] = []
   const elements: Element[] = []
   const allHeadings: Heading[] = []
+  interface ParaParseInfo extends PPrHeadingInfo {
+    line: number
+    elemIdx: number
+    text: string
+  }
+  const paraInfos: ParaParseInfo[] = []
+  const paraInfoByElemIdx = new Map<number, ParaParseInfo>()
   const annotatedByPath = new Map<string, AnnotatedRun[]>()
   const rawPicsByPara = new Map<string, RawXmlPic[]>()
   const rawPicsByTable = new Map<string, RawXmlPic[]>()
@@ -893,8 +1441,27 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const commentAnchorById = new Map<string, number>()
   const rawRevisions: Array<ImportedRevision & { elemIdx: number }> = []
 
+  const includeFrontMatter = opts.includeFrontMatter === true
+  const allowNoHeadings = opts.allowNoHeadings === true
+  const includeTextBoxes = opts.includeTextBoxes === true
+
   let pCount = 0
   let tblCount = 0
+  let txbxCount = 0
+  const appendTextBoxesFrom = (xml: string, hostPath: string): void => {
+    if (!includeTextBoxes) return
+    const items = extractTextBoxElements(xml)
+    for (const item of items) {
+      txbxCount += 1
+      if (item.type === 'textbox') {
+        elements.push({ path: hostPath + '/txbx[' + String(txbxCount) + ']', type: 'textbox', text: item.text })
+      } else {
+        const tPath = hostPath + '/txbx-tbl[' + String(txbxCount) + ']'
+        elements.push({ path: tPath, type: 'table', text: '' })
+        tableXmlByPath.set(tPath, item.xml)
+      }
+    }
+  }
   for (const node of directNodes) {
     const elemIdx = elements.length
     const anchorRe = /<w:(?:commentRangeStart|commentReference)\b[^>]*\bw:id\s*=\s*["']([^"']+)["']/gi
@@ -919,12 +1486,17 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       }
       elements.push({ path, type: 'paragraph', text })
       const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(node.xml)?.[1] ?? ''
-      const { level, style } = headingLevelOfPPr(pPr, styleMap)
-      if (level >= 1 && text.trim() !== '') {
-        allHeadings.push({ line: pCount, level, text: text.trim(), style })
+      const pInfo: ParaParseInfo = {
+        ...headingLevelOfPPr(pPr, styleMap, numbering),
+        line: pCount,
+        elemIdx,
+        text: text.trim(),
       }
+      paraInfos.push(pInfo)
+      paraInfoByElemIdx.set(elemIdx, pInfo)
       const pics = extractInlinePictures(node.xml)
       if (pics.length > 0) rawPicsByPara.set(path, pics)
+      appendTextBoxesFrom(node.xml, path)
     } else {
       tblCount += 1
       const path = '/body/tbl[' + String(tblCount) + ']'
@@ -932,6 +1504,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       tableXmlByPath.set(path, node.xml)
       const pics = extractInlinePictures(node.xml)
       if (pics.length > 0) rawPicsByTable.set(path, pics)
+      appendTextBoxesFrom(node.xml, path)
     }
   }
 
@@ -940,38 +1513,186 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     return { ok: false, error: '文档太大：' + String(elements.length) + ' 个块，超过 ' + String(maxElements) + ' 上限' }
   }
 
+  // 汇总主标题体系的 numId：优先确认 word/numbering.xml 中含多级占位（%1.%2...）的非项目符号列表
+  const styleHeadingNumIds = new Set<string>()
+  for (const [sid] of styleMap.entries()) {
+    if (resolveStyleHeadingLevel(sid, styleMap) >= 1) {
+      const snp = resolveStyleNumPr(sid, styleMap, numbering)
+      if (snp.numId != null && snp.numId !== '0' && !numbering.bulletNumIds.has(snp.numId)) {
+        styleHeadingNumIds.add(snp.numId)
+      }
+    }
+  }
+  for (const [pStyle, linked] of numbering.styleNumPr.entries()) {
+    if (resolveStyleHeadingLevel(pStyle, styleMap) >= 1 && !numbering.bulletNumIds.has(linked.numId)) {
+      styleHeadingNumIds.add(linked.numId)
+    }
+  }
+  const headingCountByNumId = new Map<string, number>()
+  for (const p of paraInfos) {
+    if (p.level >= 1 && p.text !== '' && p.numId != null && !numbering.bulletNumIds.has(p.numId)) {
+      headingCountByNumId.set(p.numId, (headingCountByNumId.get(p.numId) ?? 0) + 1)
+    }
+  }
+  const mainHeadingNumIds = new Set<string>()
+  const candidateNumIds = new Set<string>([...styleHeadingNumIds, ...headingCountByNumId.keys()])
+  for (const numId of candidateNumIds) {
+    if (numbering.bulletNumIds.has(numId)) continue
+    if (numbering.multiLevelNumIds.has(numId)) {
+      mainHeadingNumIds.add(numId)
+    } else if (numbering.levelsByNumId.has(numId)) {
+      if (styleHeadingNumIds.has(numId)) mainHeadingNumIds.add(numId)
+    } else if (styleHeadingNumIds.has(numId) || (headingCountByNumId.get(numId) ?? 0) >= 2) {
+      mainHeadingNumIds.add(numId)
+    }
+  }
+
+  // 1) 已判定为标题的段落：若直接挂主标题体系 <w:numPr><w:ilvl> 且 ilvl+1 > level（Word 按 Tab 降级），以 ilvl+1 为真实层级
+  for (const p of paraInfos) {
+    if (
+      p.level >= 1
+      && p.text !== ''
+      && p.numId != null
+      && mainHeadingNumIds.has(p.numId)
+      && p.hasDirectIlvl
+      && p.ilvl != null
+      && !isBulletAtLevel(numbering, p.numId, p.ilvl)
+      && p.ilvl + 1 > p.level
+    ) {
+      p.level = Math.min(9, p.ilvl + 1)
+    }
+  }
+
+  // 2) 原本无 outlineLvl 但直接挂在主标题体系 numId 下的短标题段落（紧接正文或更深层级子标题、非句末标点）：按 ilvl+1 补识别为对应层级标题
+  const isFollowedByBodyOrChildHeading = (p: ParaParseInfo): boolean => {
+    const curIlvl = p.ilvl
+    if (curIlvl == null) return false
+    for (let k = p.elemIdx + 1; k < elements.length; k += 1) {
+      const next = elements[k]
+      if (next.type === 'table') return true
+      if (rawPicsByPara.has(next.path)) return true
+      if (next.text.trim() === '') continue
+      const nextInfo = paraInfoByElemIdx.get(k)
+      if (nextInfo == null) return false
+      if (nextInfo.level >= 1) return nextInfo.level > curIlvl + 1
+      if (nextInfo.numId != null && mainHeadingNumIds.has(nextInfo.numId)) {
+        return (
+          nextInfo.ilvl != null
+          && !isBulletAtLevel(numbering, nextInfo.numId, nextInfo.ilvl)
+          && nextInfo.ilvl > curIlvl
+        )
+      }
+      return true
+    }
+    return false
+  }
+  for (const p of paraInfos) {
+    if (
+      p.level === 0
+      && !p.excludedStyle
+      && !p.explicitBodyOutline
+      && p.numId != null
+      && mainHeadingNumIds.has(p.numId)
+      && p.ilvl != null
+      && !isBulletAtLevel(numbering, p.numId, p.ilvl)
+      && p.text.length >= 2
+      && p.text.length <= 60
+      && !PSEUDO_END_PUNCT_RE.test(p.text)
+      && !PSEUDO_TOC_LINE_RE.test(p.text)
+      && !CAPTION_RE.test(p.text)
+      && isFollowedByBodyOrChildHeading(p)
+    ) {
+      p.level = Math.min(9, p.ilvl + 1)
+      if (p.style === '') p.style = 'numPr'
+    }
+  }
+
+  const skipMixedLines = new Set<number>()
+  for (const p of paraInfos) {
+    if (p.level >= 1 && p.text !== '') {
+      allHeadings.push({ line: p.line, level: p.level, text: p.text, style: p.style })
+    } else if (
+      p.excludedStyle
+      || p.explicitBodyOutline
+      || (p.numId != null && p.ilvl != null && isBulletAtLevel(numbering, p.numId, p.ilvl))
+    ) {
+      skipMixedLines.add(p.line)
+    }
+  }
+
   let inferredHeadings = false
+  let noHeadingsFallback = false
+  const mixedSupplementLines = new Set<number>()
   if (allHeadings.length === 0) {
     const inferred = inferPseudoHeadings(elements, annotatedByPath)
     if (inferred.length > 0) {
       allHeadings.push(...inferred)
       inferredHeadings = true
       warnings.push('未检测到 Word 标题样式，已按编号/加粗自动识别候选目录（共 ' + String(inferred.length) + ' 节），请在预览中核对层级与勾选')
+    } else if (allowNoHeadings) {
+      noHeadingsFallback = true
     } else {
       return { ok: false, error: '这份文档没有识别到标题：请先在 Word 中给章/节套用「标题 1/2/3」样式后再导入。' }
     }
+  } else {
+    const supplemented = inferMixedSupplementHeadings(elements, annotatedByPath, allHeadings, skipMixedLines)
+    if (supplemented.length > 0) {
+      for (const h of supplemented) {
+        allHeadings.push(h)
+        mixedSupplementLines.add(h.line)
+      }
+    }
   }
   allHeadings.sort((a, b) => a.line - b.line)
+  correctExplicitNumberingLevels(allHeadings)
 
-  // 前置件：从第一个"一级标题且不是目录/封面"开始；之前的标题与正文都不进章节树
+  // 前置件：默认从第一个"一级标题且不是目录/封面"开始；includeFrontMatter=true 时保留全部标题与前置正文/表格
   let first = 0
-  for (let i = 0; i < allHeadings.length; i += 1) {
-    if (allHeadings[i].level === 1 && !isFrontMatterTitle(plainTitle(allHeadings[i].text))) { first = i; break }
+  if (!includeFrontMatter && !noHeadingsFallback) {
+    for (let i = 0; i < allHeadings.length; i += 1) {
+      if (allHeadings[i].level === 1 && !isFrontMatterTitle(plainTitle(allHeadings[i].text))) { first = i; break }
+    }
+    if (first > 0) warnings.push('已跳过封面/目录等前置内容（' + String(first) + ' 个标题）')
   }
-  if (first > 0) warnings.push('已跳过封面/目录等前置内容（' + String(first) + ' 个标题）')
-  const headings = allHeadings.slice(first)
-  if (headings.length === 0) return { ok: false, error: '去掉目录/封面后没有正文标题' }
+  const headings = noHeadingsFallback ? [] : allHeadings.slice(first)
+  if (!noHeadingsFallback && headings.length === 0) return { ok: false, error: '去掉目录/封面后没有正文标题' }
+  if (mixedSupplementLines.size > 0) {
+    const keptMixed = headings.filter((h) => mixedSupplementLines.has(h.line)).length
+    if (keptMixed > 0) {
+      warnings.push('检测到文档存在未套标题样式的章节，已按多级编号/加粗自动补识别 ' + String(keptMixed) + ' 节，请在预览中核对层级')
+    }
+  }
 
   const ordToElem: number[] = [-1]
   elements.forEach((e, i) => { if (e.type === 'paragraph' || e.type === '') ordToElem.push(i) })
   const elemAtLine = (line: number): number => ordToElem[line] ?? Math.min(elements.length - 1, Math.max(0, line - 1))
-  interface AlignedHeading extends Heading { at: number }
-  const heads: AlignedHeading[] = headings
-    .map((hd) => ({ ...hd, at: elemAtLine(hd.line) }))
-    .sort((a, b) => a.at - b.at)
+  interface AlignedHeading extends Heading { at: number; synthetic?: boolean }
+  const heads: AlignedHeading[] = noHeadingsFallback
+    ? [{ line: 1, level: 1, text: '全文', style: 'synthetic', at: 0, synthetic: true }]
+    : headings
+      .map((hd) => ({ ...hd, at: elemAtLine(hd.line) }))
+      .sort((a, b) => a.at - b.at)
+  if (includeFrontMatter && !noHeadingsFallback && heads.length > 0 && heads[0].at > 0) {
+    let hasLeadContent = false
+    for (let k = 0; k < heads[0].at; k += 1) {
+      const el = elements[k]
+      if (el.type === 'table' || el.type === 'textbox' || el.text.trim() !== '' || rawPicsByPara.has(el.path)) {
+        hasLeadContent = true
+        break
+      }
+    }
+    if (hasLeadContent) {
+      heads.unshift({ line: 1, level: 1, text: '文首内容', style: 'synthetic', at: 0, synthetic: true })
+    }
+  }
   const headingByAt = new Map<number, AlignedHeading>()
   const lineOfAt = new Map<number, number>()
-  for (const hd of heads) { headingByAt.set(hd.at, hd); lineOfAt.set(hd.at, hd.line) }
+  for (const hd of heads) {
+    if (hd.synthetic !== true) {
+      headingByAt.set(hd.at, hd)
+      lineOfAt.set(hd.at, hd.line)
+    }
+  }
 
   const sectionOf = (idx: number): number => {
     let hit = -1
@@ -1113,7 +1834,8 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     const warns: string[] = []
     /** 已被当作图题吃掉的元素下标，下一轮跳过 */
     const skipIdx = new Set<number>()
-    let pendingCaption = '' // 表题（在表前一段） / 图题（在图片前一段）
+    let pendingCaption = '' // 表题（在表前一段） / 图题（在图片前一段）原始文本
+    let pendingCaptionMd = '' // 未被表/图认领时按普通正文回填的 Markdown（保留加粗）
     let pendingCaptionKind: '' | '表' | '图' = ''
     for (let idx = start; idx < end && idx < elements.length; idx += 1) {
       if (skipIdx.has(idx)) continue
@@ -1122,8 +1844,9 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       if (hh != null) {
         // 挂起的"像题注"的短句后面是标题：按普通正文补回去，不能丢
         if (pendingCaption !== '') {
-          body.push(pendingCaption)
+          body.push(pendingCaptionMd || pendingCaption)
           pendingCaption = ''
+          pendingCaptionMd = ''
           pendingCaptionKind = ''
         }
         if (idx !== start) {
@@ -1137,6 +1860,12 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         const rows = tbl?.rows ?? null
         const tblPics = picturesByTable.get(el.path) ?? []
         if (rows == null || rows.length === 0) {
+          if (pendingCaption !== '') {
+            body.push(pendingCaptionMd || pendingCaption)
+            pendingCaption = ''
+            pendingCaptionMd = ''
+            pendingCaptionKind = ''
+          }
           warns.push('表格是空的，已跳过：' + el.path)
           if (tblPics.length > 0) {
             for (const p of tblPics) {
@@ -1150,13 +1879,27 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         let caption = ''
         if (pendingCaption !== '' && pendingCaptionKind === '表') {
           caption = pendingCaption
-        } else if (body.length > 0) {
-          const last = body[body.length - 1]
-          if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && last.length <= 120) {
-            caption = body.pop() as string
+        } else {
+          if (pendingCaption !== '') {
+            body.push(pendingCaptionMd || pendingCaption)
+          }
+          if (body.length > 0) {
+            const last = body[body.length - 1]
+            const lastCap = CAPTION_RE.exec(last)
+            if (
+              !last.startsWith('#')
+              && !last.startsWith('![')
+              && last.length <= 120
+              && (TABLE_MARK_RE.test(last) || (lastCap != null && lastCap[1] === '表' && !CAPTION_SENTENCE_END_RE.test(last)))
+            ) {
+              caption = body.pop() as string
+            }
           }
         }
-        if (caption !== '') body.push(caption)
+        if (caption !== '') {
+          const formatted = formatTableCaption(caption)
+          if (formatted !== '') body.push(formatted)
+        }
         body.push(pipeTable(rows))
         if (tbl?.suspectedMerge === true) {
           warns.push('表格存在疑似合并单元格，导入后请核对列对齐')
@@ -1170,7 +1913,18 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
         }
         pendingCaption = ''
+        pendingCaptionMd = ''
         pendingCaptionKind = ''
+        continue
+      }
+      if (el.type === 'textbox') {
+        if (pendingCaption !== '') {
+          body.push(pendingCaptionMd || pendingCaption)
+          pendingCaption = ''
+          pendingCaptionMd = ''
+          pendingCaptionKind = ''
+        }
+        if (el.text.trim() !== '') body.push(el.text.trim())
         continue
       }
       if (el.type === 'paragraph' || el.type === '') {
@@ -1180,16 +1934,18 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           if (pendingCaption !== '' && pendingCaptionKind === '图') {
             alt = captionTitle(pendingCaption)
             pendingCaption = ''
+            pendingCaptionMd = ''
             pendingCaptionKind = ''
           } else {
             if (pendingCaption !== '') {
-              body.push(pendingCaption)
+              body.push(pendingCaptionMd || pendingCaption)
               pendingCaption = ''
+              pendingCaptionMd = ''
               pendingCaptionKind = ''
             }
             if (body.length > 0) {
               const last = body[body.length - 1]
-              if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && last.length <= 120) {
+              if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && !CAPTION_SENTENCE_END_RE.test(last) && last.length <= 120) {
                 alt = captionTitle(body.pop() as string)
               }
             }
@@ -1198,7 +1954,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           if (alt === '' && idx + 1 < elements.length) {
             const next = elements[idx + 1]
             const nt = next.type === 'paragraph' || next.type === '' ? next.text.trim() : ''
-            if (nt !== '' && nt.length <= 120 && !headingByAt.has(idx + 1)) {
+            if (nt !== '' && nt.length <= 120 && !CAPTION_SENTENCE_END_RE.test(nt) && !headingByAt.has(idx + 1)) {
               const cm = CAPTION_RE.exec(nt)
               if (cm != null && cm[1] === '图') {
                 alt = captionTitle(nt)
@@ -1220,23 +1976,29 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         }
         const t = el.text.trim()
         if (t === '') continue
-        const cap = CAPTION_RE.exec(t)
-        if (cap != null && t.length <= 120) {
+        const isTableMark = t.length <= 120 && TABLE_MARK_RE.test(t)
+        const cap = !isTableMark && t.length <= 120 && !CAPTION_SENTENCE_END_RE.test(t) ? CAPTION_RE.exec(t) : null
+        if (isTableMark || cap != null) {
+          if (pendingCaption !== '') {
+            body.push(pendingCaptionMd || pendingCaption)
+          }
           // 章节标题/普通"图 1 的说明见下"这类短句：先挂起，下一块是表/图才算题注
           pendingCaption = t
-          pendingCaptionKind = cap[1] === '表' ? '表' : '图'
+          pendingCaptionMd = applyBoldMarkers(t, annotatedByPath.get(el.path))
+          pendingCaptionKind = isTableMark || cap?.[1] === '表' ? '表' : '图'
           continue
         }
         if (pendingCaption !== '') {
           // 题注后面不是表/图：按普通正文补回去
-          body.push(pendingCaption)
+          body.push(pendingCaptionMd || pendingCaption)
           pendingCaption = ''
+          pendingCaptionMd = ''
           pendingCaptionKind = ''
         }
         body.push(applyBoldMarkers(t, annotatedByPath.get(el.path)))
       }
     }
-    if (pendingCaption !== '') body.push(pendingCaption)
+    if (pendingCaption !== '') body.push(pendingCaptionMd || pendingCaption)
     sections.push({
       i,
       level: h.level,
@@ -1308,11 +2070,18 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     revisions: revisions.length,
   }
   if (sections.length > 2000) warnings.push('标题超过 2000 个，只保留前 2000 个')
-  // v0.33.4：父节正文里重复粘贴的子树内容截掉（否则小标题全糊在正文里、比对全是噪声）
-  const dedupe = stripDuplicatedSubtrees(sections)
-  if (dedupe.cut > 0) {
-    warnings.push('已去掉 ' + String(dedupe.cut) + ' 节正文里重复粘贴的子节内容（共 '
-      + String(Math.round(dedupe.droppedChars / 1000)) + ' 千字符）')
+  // v0.33.4：父节正文里重复粘贴的子树内容截掉（否则小标题全糊在正文里、比对全是噪声）；无损阅读模式跳过裁剪
+  if (!includeFrontMatter) {
+    const dedupe = stripDuplicatedSubtrees(sections)
+    if (dedupe.cut > 0) {
+      warnings.push('已去掉 ' + String(dedupe.cut) + ' 节正文里重复粘贴的子节内容（共 '
+        + String(Math.round(dedupe.droppedChars / 1000)) + ' 千字符）')
+    }
+  }
+  const keptSections = sections.slice(0, 2000)
+  const emptyLeafCount = keptSections.filter((s) => s.children.length === 0 && s.bodyMd.trim() === '').length
+  if (emptyLeafCount > 0) {
+    warnings.push('检测到 ' + String(emptyLeafCount) + ' 个无子节且正文为空的标题节（可能在原 Word 中与下级设平或为占位标题），可在预览树中调整角色或取消勾选')
   }
   return {
     ok: true,
@@ -1322,7 +2091,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       sha1,
       bytes,
       parsedAt: new Date().toISOString(),
-      sections: sections.slice(0, 2000),
+      sections: keptSections,
       warnings,
       ...(inferredHeadings ? { inferredHeadings: true } : {}),
       stats,
@@ -1436,7 +2205,7 @@ export function parseMarkdownFile(filePath: string): ParseResult {
   const sections: ImportedSection[] = kept.map((h, i) => {
     let end = lines.length
     for (let j = i + 1; j < kept.length; j += 1) if (kept[j].level <= h.level) { end = kept[j].line; break }
-    const body = lines.slice(h.line + 1, end).join('\n').trim()
+    const body = normalizeMarkdownTableCaptions(lines.slice(h.line + 1, end).join('\n').trim())
     const images: ImportedImage[] = []
     for (const line of body.split(/\r?\n/)) {
       const m = /^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line.trim())

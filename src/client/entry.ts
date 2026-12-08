@@ -8,6 +8,7 @@ import { DeliverableLibraryModal } from './deliverable-lib-manager.js'
 import { FormatLibraryModal } from './format-manager.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal, cloudIconSvg } from './cloudsync-modal.js'
+import { BillingModal } from './billing-modal.js'
 import {
   CLOUD_AUTO_STATE_POLL_MS,
   cloudDotClass,
@@ -22,7 +23,14 @@ import {
 import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
 import { buildScenarioFilterOptions } from './home-filter.js'
-import { InfoHelpButton, Sheet, UiIcon, fileDataUrl, fmtLocalFull, fmtMin, type RState } from './ui-shared.js'
+import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fileDataUrl, fmtLocalFull, fmtMin, type RState, type ThemePref } from './ui-shared.js'
+import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
+import {
+  DEFAULT_IMPORT_MAX_TREE_DEPTH,
+  foldImportSections,
+  normalizeImportMaxTreeDepth,
+  suggestImportTreeForSections,
+} from '../importfold.js'
 import type {
   DialogCreateResponse, DialogListResponse, DialogView,
   ScenarioListResponse, ScenarioView, WorkspaceListResponse, WorkspaceSummary,
@@ -60,6 +68,7 @@ export interface ImportPreviewSection {
 export interface ImportPreviewData {
   stagingId: string
   suggestedName: string
+  defaultMaxTreeDepth?: number
   parsed: {
     fileName: string
     sections: ImportPreviewSection[]
@@ -68,8 +77,15 @@ export interface ImportPreviewData {
     stats: { headings: number; elements: number; tables: number; images: number; comments: number; revisions: number }
   }
   treeDefaults: Array<{ i: number; include: boolean; role: 'module' | 'task'; hasLeadBody: boolean }>
-  libMatches: Array<{ key: string; title: string; skills?: string[] } | null>
+  libMatches: Array<{ key: string; title: string; skills?: string[]; acceptanceCount?: number } | null>
 }
+
+const IMPORT_DEPTH_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 2, label: '2 级' },
+  { value: 3, label: '3 级' },
+  { value: 4, label: '4 级（推荐）' },
+  { value: 9, label: '全部层级' },
+]
 
 export interface ImportRowState {
   i: number
@@ -82,8 +98,9 @@ export interface ImportRowState {
 
 /** 首页「导入已有方案」两步弹窗：选文件预解析 → 核对目录树与告警 → 直接建无场景项目 */
 export function ImportProjectModal(props: {
+  scenarios?: ScenarioView[]
   onClose: () => void
-  onCreated: (dir: string, name: string, stats: { doneTasks: number; plannedTasks: number }) => void
+  onCreated: (dir: string, name: string, stats: { doneTasks: number; plannedTasks: number; libMatchedTasks?: number; prereqNodes?: number }) => void
   toast: (s: string) => void
 }): unknown {
   const [step, setStep] = useState<1 | 2>(1)
@@ -91,12 +108,59 @@ export function ImportProjectModal(props: {
   const [parsing, setParsing] = useState(false)
   const [parseErr, setParseErr] = useState('')
   const [preview, setPreview] = useState<ImportPreviewData | null>(null)
+  const [maxTreeDepth, setMaxTreeDepth] = useState<number>(DEFAULT_IMPORT_MAX_TREE_DEPTH)
   const [projName, setProjName] = useState('')
   const [rows, setRows] = useState<ImportRowState[]>([])
   const [importComments, setImportComments] = useState(true)
+  const [availScenarios, setAvailScenarios] = useState<ScenarioView[]>(props.scenarios ?? [])
+  const [prereqScenario, setPrereqScenario] = useState('')
+  const [includePrereqs, setIncludePrereqs] = useState(false)
   const [creating, setCreating] = useState(false)
   const [createErr, setCreateErr] = useState('')
   const fileRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (props.scenarios != null && props.scenarios.length > 0) {
+      setAvailScenarios(props.scenarios)
+      return
+    }
+    let alive = true
+    void apiGet<ScenarioListResponse>(API + '/scenarios').then((b) => {
+      if (!alive) return
+      if (b != null && Array.isArray(b.scenarios)) setAvailScenarios(b.scenarios)
+    }).catch(() => { /* 忽略场景列表拉取失败 */ })
+    return () => { alive = false }
+  }, [props.scenarios])
+
+  const foldedView = useMemo(
+    () => (preview == null ? null : foldImportSections(preview.parsed.sections, maxTreeDepth)),
+    [preview, maxTreeDepth],
+  )
+
+  const buildRowsForDepth = (data: ImportPreviewData, depth: number): ImportRowState[] => {
+    const folded = foldImportSections(data.parsed.sections, depth)
+    const defaults = suggestImportTreeForSections(folded.sections)
+    return folded.sections.map((sec, idx) => {
+      const def = defaults[idx]
+      const hit = data.libMatches[sec.i] ?? null
+      return {
+        i: sec.i,
+        include: def?.include ?? true,
+        role: def?.role ?? 'module',
+        title: sec.title,
+        useLibPrompt: hit != null,
+        libKey: hit?.key ?? '',
+      }
+    })
+  }
+
+  const switchTreeDepth = (nextDepth: number): void => {
+    const norm = normalizeImportMaxTreeDepth(nextDepth)
+    setMaxTreeDepth(norm)
+    if (preview != null) {
+      setRows(buildRowsForDepth(preview, norm))
+    }
+  }
 
   const handleFile = async (f: File): Promise<void> => {
     if (parsing) return
@@ -132,21 +196,14 @@ export function ImportProjectModal(props: {
         return
       }
       const data = j as ImportPreviewData
+      const initDepth = normalizeImportMaxTreeDepth(data.defaultMaxTreeDepth)
       setPreview(data)
+      setMaxTreeDepth(initDepth)
       setProjName(data.suggestedName || '')
-      setRows(data.parsed.sections.map((sec, idx) => {
-        const def = data.treeDefaults[idx]
-        const hit = data.libMatches[idx]
-        return {
-          i: sec.i,
-          include: def?.include ?? true,
-          role: def?.role ?? (sec.children.length > 0 ? 'module' : 'task'),
-          title: sec.title,
-          useLibPrompt: false,
-          libKey: hit?.key ?? '',
-        }
-      }))
+      setRows(buildRowsForDepth(data, initDepth))
       setImportComments(true)
+      setPrereqScenario('')
+      setIncludePrereqs(false)
       setCreateErr('')
       setStep(2)
     } catch (e) {
@@ -178,11 +235,13 @@ export function ImportProjectModal(props: {
             useLibPrompt: x.useLibPrompt,
             ...(x.libKey !== '' ? { libKey: x.libKey } : {}),
           })),
+          maxTreeDepth,
           importComments,
+          ...(includePrereqs && prereqScenario !== '' ? { includePrereqs: true, prereqScenario } : {}),
         }),
       })
       const txt = await r.text()
-      let j: { ok?: boolean; error?: string; dir?: string; name?: string; stats?: { doneTasks?: number; plannedTasks?: number } } = {}
+      let j: { ok?: boolean; error?: string; dir?: string; name?: string; stats?: { doneTasks?: number; plannedTasks?: number; libMatchedTasks?: number; prereqNodes?: number } } = {}
       try { j = JSON.parse(txt) as typeof j } catch {
         setCreateErr('创建响应异常（HTTP ' + String(r.status) + '）')
         return
@@ -194,6 +253,8 @@ export function ImportProjectModal(props: {
       props.onCreated(j.dir, j.name ?? nm, {
         doneTasks: Number(j.stats?.doneTasks ?? 0),
         plannedTasks: Number(j.stats?.plannedTasks ?? 0),
+        libMatchedTasks: Number(j.stats?.libMatchedTasks ?? 0),
+        prereqNodes: Number(j.stats?.prereqNodes ?? 0),
       })
     } catch (e) {
       setCreateErr('创建项目失败：' + (e instanceof Error ? e.message : String(e)))
@@ -202,10 +263,14 @@ export function ImportProjectModal(props: {
     }
   }
 
-  const sections = preview?.parsed.sections ?? []
+  const sections = foldedView?.sections ?? []
+  const foldedMetaByIndex = foldedView?.foldedMetaByIndex ?? {}
+  const foldedTotal = foldedView?.foldedTotal ?? 0
   const libMatches = preview?.libMatches ?? []
-  const hasLibMatches = libMatches.some((m) => m != null)
-  const allLibChecked = hasLibMatches && rows.every((r, idx) => libMatches[idx] == null || r.useLibPrompt)
+  const libMatchedCount = rows.filter((r) => libMatches[r.i] != null).length
+  const libCheckedCount = rows.filter((r) => libMatches[r.i] != null && r.useLibPrompt).length
+  const hasLibMatches = libMatchedCount > 0
+  const allLibChecked = hasLibMatches && rows.every((r) => libMatches[r.i] == null || r.useLibPrompt)
 
   let chapCount = 0
   let secCount = 0
@@ -319,18 +384,70 @@ export function ImportProjectModal(props: {
           }),
         ),
         h('div', { className: 'sw-pi-stats' },
-          '识别 ' + String(chapCount) + ' 章 ' + String(secCount) + ' 节 · '
+          '识别 ' + String(chapCount) + ' 章 ' + String(secCount) + ' 节'
+          + (foldedTotal > 0 ? '（已将 ' + String(foldedTotal) + ' 个深层子标题折入正文）' : '') + ' · '
           + '有正文 ' + String(withBodyCount) + ' 节（直接导入） / 空白 ' + String(blankCount) + ' 节（待生成） · '
           + '图片 ' + String(preview?.parsed.stats.images ?? 0) + ' 张 · '
           + '表格 ' + String(preview?.parsed.stats.tables ?? 0) + ' 张 · '
           + '批注 ' + String(preview?.parsed.stats.comments ?? 0) + ' 条',
         ),
+        hasLibMatches
+          ? h('div', { className: 'sw-pi-lib-banner', role: 'status' },
+            '已自动匹配到 ' + String(libMatchedCount) + ' 节同名节点库提示词（默认套用'
+            + (libCheckedCount !== libMatchedCount ? '，当前已勾选 ' + String(libCheckedCount) + ' 节' : '')
+            + '）',
+          )
+          : null,
+        h('div', { className: 'sw-pi-depth-note' }, '1–9 级标题均已识别；超出所选深度的子标题自动作为正文小节并入上级节点，导出 Word 时仍保留原层级目录'),
+        availScenarios.length > 0
+          ? h('div', { className: 'sw-pi-prereq' },
+            h('span', { className: 'sw-pi-depth-lbl' }, '可选前置环节'),
+            h('select', {
+              className: 'sw-pi-prereq-sel',
+              value: prereqScenario,
+              disabled: creating,
+              'aria-label': '选择前置环节来源场景',
+              onChange: (e: { target: { value: string } }) => {
+                const v = e.target.value
+                setPrereqScenario(v)
+                setIncludePrereqs(v !== '')
+              },
+            },
+              h('option', { value: '' }, '不引入场景前置环节（默认）'),
+              ...availScenarios.map((s) => h('option', { key: s.dir, value: s.name }, s.name)),
+            ),
+            prereqScenario !== ''
+              ? h('label', { className: 'sw-pi-lib', title: '仅带入该场景的表单/过程前置节点（doc=false），不强绑场景且不进入正文合稿' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: includePrereqs,
+                  disabled: creating,
+                  onChange: (e: { target: { checked: boolean } }) => setIncludePrereqs(e.target.checked),
+                }),
+                '引入该场景前置环节（不进正文合稿）',
+              )
+              : null,
+          )
+          : null,
         (preview?.parsed.warnings.length ?? 0) > 0
           ? h('div', { className: 'sw-pi-warn', role: 'status' },
             ...(preview?.parsed.warnings ?? []).map((w, wi) => h('div', { key: wi }, '⚠ ' + w)),
           )
           : null,
         h('div', { className: 'sw-pi-tools' },
+          h('div', { className: 'sw-pi-depth-wrap' },
+            h('span', { className: 'sw-pi-depth-lbl' }, '目录拆分深度'),
+            h('div', { className: 'sw-pi-depth-seg', role: 'group', 'aria-label': '目录拆分深度' },
+              ...IMPORT_DEPTH_OPTIONS.map((opt) => h('button', {
+                key: String(opt.value),
+                type: 'button',
+                className: 'sw-pi-depth-btn' + (maxTreeDepth === opt.value ? ' on' : ''),
+                disabled: creating,
+                'aria-pressed': maxTreeDepth === opt.value,
+                onClick: () => switchTreeDepth(opt.value),
+              }, opt.label)),
+            ),
+          ),
           h('button', {
             className: 'sw-mini',
             disabled: creating,
@@ -345,7 +462,7 @@ export function ImportProjectModal(props: {
             ? h('button', {
               className: 'sw-mini',
               disabled: creating,
-              onClick: () => setRows((prev) => prev.map((r, idx) => (libMatches[idx] != null ? { ...r, useLibPrompt: !allLibChecked } : r))),
+              onClick: () => setRows((prev) => prev.map((r) => (libMatches[r.i] != null ? { ...r, useLibPrompt: !allLibChecked } : r))),
             }, allLibChecked ? '取消批量复用节点库提示词' : '批量复用命中节点库提示词')
             : null,
         ),
@@ -354,7 +471,8 @@ export function ImportProjectModal(props: {
             const sec = sections[idx]
             if (sec == null) return null
             const hasBody = sec.bodyMd.trim() !== ''
-            const match = libMatches[idx]
+            const match = libMatches[sec.i] ?? null
+            const foldedMeta = foldedMetaByIndex[sec.i]
             const indent = Math.max(0, Math.min(5, sec.level - 1)) * 16
             return h('div', { key: r.i, className: 'sw-pi-row' + (r.include ? '' : ' off') },
               h('input', {
@@ -384,12 +502,25 @@ export function ImportProjectModal(props: {
                 onClick: () => setRows((prev) => prev.map((x, k) => (k === idx ? { ...x, role: x.role === 'module' ? 'task' : 'module' } : x))),
               }, r.role === 'module' ? '章' : '节'),
               r.role === 'module' && hasBody
-                ? h('span', { className: 'sw-pi-tag lead', title: '建板时将在本章首位自动创建「概述」子节点承载导语' }, '含导语')
-                : hasBody
-                  ? h('span', { className: 'sw-pi-tag ok' }, '有正文')
-                  : h('span', { className: 'sw-pi-tag blank' }, '空白·待生成'),
+                ? h('span', { className: 'sw-pi-tag lead', title: '保留为目录树，并在下方自动创建同名正文节点；合稿导出不产生重复标题' }, '含正文')
+                : r.role === 'module'
+                  ? h('span', { className: 'sw-pi-tag blank', title: '仅保留为目录树分组，不自动创建空正文节点' }, '纯目录')
+                  : hasBody
+                    ? h('span', { className: 'sw-pi-tag ok' }, '有正文')
+                    : h('span', { className: 'sw-pi-tag blank' }, '空白·待生成'),
+              foldedMeta != null && foldedMeta.count > 0
+                ? h('span', {
+                  className: 'sw-pi-tag sub',
+                  title: '已折入正文的深层子标题：' + foldedMeta.titles.join('、') + (foldedMeta.count > foldedMeta.titles.length ? ' 等' : ''),
+                }, '含 ' + String(foldedMeta.count) + ' 个子标题')
+                : null,
               match != null
-                ? h('label', { className: 'sw-pi-lib', title: '命中节点库：' + match.key },
+                ? h('label', {
+                  className: 'sw-pi-lib',
+                  title: '命中节点库：' + match.key
+                    + (match.skills != null && match.skills.length > 0 ? ' · 技能：' + match.skills.join('、') : '')
+                    + (match.acceptanceCount != null && match.acceptanceCount > 0 ? ' · 验收 ' + String(match.acceptanceCount) + ' 条' : ''),
+                },
                   h('input', {
                     type: 'checkbox',
                     checked: r.useLibPrompt,
@@ -411,7 +542,28 @@ export function ImportProjectModal(props: {
 }
 
 /** 入口屏：选场景 → 建项目；或打开已有项目。没有当前项目时显示。 */
-export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?: boolean }) => void; toast: (s: string) => void }): unknown {
+export interface OpenProjectOpts {
+  lib?: boolean
+  deliverableId?: string
+  view?: 'project' | 'deliverables' | 'versions' | 'assemble'
+}
+
+export interface EntryOpenManagerReq {
+  seq: number
+  manager: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
+  scenario?: string
+}
+
+export function Entry(props: {
+  onOpen: (dir: string, name: string, opts?: OpenProjectOpts) => void
+  toast: (s: string) => void
+  openManagerReq?: EntryOpenManagerReq | null
+  refreshSeq?: number
+  themeMode?: 'light' | 'dark'
+  themePref?: ThemePref
+  hostDark?: boolean
+  onChangeThemePref?: (next: ThemePref) => void
+}): unknown {
   const [scenarios, setScenarios] = useState<ScenarioView[]>([])
   const [dialogs, setDialogs] = useState<DialogView[]>([])
   const [scanErrors, setScanErrors] = useState<Array<{ dir: string; error: string }>>([])
@@ -463,6 +615,7 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
   const [formatLib, setFormatLib] = useState(false)
   const [deliverableLib, setDeliverableLib] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
+  const [billingOpen, setBillingOpen] = useState(false)
   const [cloudOpen, setCloudOpen] = useState(false)
   const [cloudAuto, setCloudAuto] = useState<CloudAutoStateSnapshot>(() => createEmptyCloudAutoState())
   const [cloudConflictDismissSig, setCloudConflictDismissSig] = useState('')
@@ -491,6 +644,9 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
   const [scnDelErr, setScnDelErr] = useState('')
   // v0.17.1：构建标记搬到入口屏最下方（项目顶栏不再显示版本）。入口屏没有 project，走 GET /build
   const [build, setBuild] = useState<RState['build']>(undefined)
+  /** Prompt 202：接收来自顶层「工作台助手」uiActions 的受控刷新与管理弹层直达请求 */
+  const lastRefreshSeqRef = useRef(props.refreshSeq ?? 0)
+  const lastHandledMgrSeqRef = useRef(0)
 
   /**
    * 拉工作区列表（关联已有项目用）。单独成函数：老板在 DSH 里改了工作区名之后，
@@ -695,21 +851,67 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
     }
     props.toast('已开始导出交接包：' + dlg.name)
   }
+  const safeFolderNameOf = (name: string): string => String(name)
+    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+    .trim()
+    .replace(/^[.\s]+|[.\s]+$/g, '')
+  const dirBaseNameOf = (dir: string): string => {
+    const clean = String(dir).replace(/[\\/]+$/, '')
+    const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+    return idx >= 0 ? clean.slice(idx + 1) : clean
+  }
   const submitRename = async (): Promise<void> => {
     const d = renameDlg
     if (d == null || renameBusy) return
     const trimmed = renameVal.trim()
     if (trimmed === '') { setRenameErr('项目名称不能为空'); return }
-    if (trimmed === d.name) { setRenameDlg(null); return }
+    const targetFolder = safeFolderNameOf(trimmed)
+    const curFolder = dirBaseNameOf(d.dir)
+    if (trimmed === d.name && (targetFolder === '' || curFolder === targetFolder)) {
+      setRenameDlg(null)
+      return
+    }
     setRenameBusy(true); setRenameErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string; name?: string }>(API + '/dialog/meta', {
+      const j = await apiPost<{
+        ok?: boolean
+        error?: string
+        name?: string
+        dir?: string
+        oldDir?: string
+        renamedDir?: boolean
+        cloudRenamed?: boolean
+        cloudRenameWarning?: string
+        dirRenameSkippedReason?: string
+      }>(API + '/dialog/meta', {
         dialog: d.dir,
         name: trimmed,
       })
       if (j.ok !== true) { setRenameErr(String(j.error ?? '重命名失败')); return }
+      const finalName = typeof j.name === 'string' && j.name.trim() !== '' ? j.name.trim() : trimmed
+      const nextDir = typeof j.dir === 'string' && j.dir.trim() !== '' ? j.dir.trim() : d.dir
+      if (nextDir !== d.dir) {
+        const curSaved = readCurrent()
+        if (curSaved != null && normDirKey(curSaved) === normDirKey(d.dir)) {
+          writeCurrent(nextDir)
+        }
+        const savedTabs = readTabs()
+        if (savedTabs.some((t) => normDirKey(t.dir) === normDirKey(d.dir))) {
+          writeTabs(savedTabs.map((t) => (
+            normDirKey(t.dir) === normDirKey(d.dir) ? { ...t, dir: nextDir, name: finalName } : t
+          )))
+        }
+      }
       setRenameDlg(null)
-      props.toast('已重命名项目为「' + trimmed + '」')
+      if (typeof j.cloudRenameWarning === 'string' && j.cloudRenameWarning.trim() !== '') {
+        props.toast('已重命名本地项目，但' + j.cloudRenameWarning.trim())
+      } else if (j.renamedDir === true && j.cloudRenamed === true) {
+        props.toast('已重命名项目为「' + finalName + '」（已同步本地文件夹与云盘）')
+      } else if (j.renamedDir === true) {
+        props.toast('已重命名项目为「' + finalName + '」（已同步本地文件夹）')
+      } else {
+        props.toast('已重命名项目为「' + finalName + '」')
+      }
       await load()
     } catch (e) {
       setRenameErr(e instanceof Error ? e.message : String(e))
@@ -743,15 +945,53 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
   const cur: ScenarioView | null = scenarios.length === 0 ? null : (scenarios[Math.min(sel, scenarios.length - 1)] ?? null)
 
   /** 首页点击「场景管理」一键直达 ScenarioEditor 工作台（0 场景时直接打开新建场景弹窗） */
-  const openScenarioManager = (): void => {
+  const openScenarioManager = (preferredScenarioName?: string): void => {
     if (scenarios.length === 0) {
       setNewScn(true)
       return
     }
-    const target = scenarios.find((s) => s.dir === lastScnDirRef.current) ?? cur ?? scenarios[0]
+    const want = String(preferredScenarioName ?? '').trim().toLowerCase()
+    const byName = want !== ''
+      ? scenarios.find((s) => s.name.trim().toLowerCase() === want || s.name.toLowerCase().includes(want))
+      : undefined
+    const target = byName ?? scenarios.find((s) => s.dir === lastScnDirRef.current) ?? cur ?? scenarios[0]
     lastScnDirRef.current = target.dir
     setEditingScn(target)
   }
+
+  // Prompt 202：顶层工作台助手完成建项目/改库后自动刷新首页项目列表
+  useEffect(() => {
+    const seq = props.refreshSeq ?? 0
+    if (seq > lastRefreshSeqRef.current) {
+      lastRefreshSeqRef.current = seq
+      void load()
+    }
+  }, [props.refreshSeq])
+
+  // Prompt 202：响应来自顶层工作台助手的 open_manager 跳转请求，直达对应全局管理弹层
+  useEffect(() => {
+    const req = props.openManagerReq
+    if (req == null || req.seq <= lastHandledMgrSeqRef.current) return
+    if ((req.manager === 'scenarios' || req.manager === 'nodes') && loading) return
+    lastHandledMgrSeqRef.current = req.seq
+    void load()
+    if (req.manager === 'scenarios') {
+      openScenarioManager(req.scenario)
+    } else if (req.manager === 'nodes') {
+      const want = String(req.scenario ?? '').trim().toLowerCase()
+      if (want !== '') {
+        const idx = scenarios.findIndex((s) => s.name.trim().toLowerCase() === want || s.name.toLowerCase().includes(want))
+        if (idx >= 0) setSel(idx)
+      }
+      setLibMgr(true)
+    } else if (req.manager === 'covers') {
+      setCoverLib(true)
+    } else if (req.manager === 'formats') {
+      setFormatLib(true)
+    } else if (req.manager === 'deliverables') {
+      setDeliverableLib(true)
+    }
+  }, [props.openManagerReq, loading, scenarios])
 
   /**
    * 2026-11-24：新建项目（只有这一条路）—— 建目录 + 建板，不再碰工作区。
@@ -996,7 +1236,7 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
           className: 'sw-home-navbtn',
           disabled: loading,
           title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景',
-          onClick: openScenarioManager,
+          onClick: () => openScenarioManager(),
         },
           navIcon('M2.5 4.5h11M2.5 8h11M2.5 11.5h7'),
           h('span', null, '场景管理'),
@@ -1050,6 +1290,15 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
         ),
         h('button', {
           type: 'button',
+          className: 'sw-home-navbtn',
+          title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省',
+          onClick: () => setBillingOpen(true),
+        },
+          navIcon('M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5'),
+          h('span', null, 'AI 账单'),
+        ),
+        h('button', {
+          type: 'button',
           className: 'sw-home-navbtn sw-home-cloudbtn',
           title: formatCloudButtonTitle({
             connected: cloudAuto.connected,
@@ -1081,6 +1330,15 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
           navIcon('M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3'),
           h('span', null, '并发设置'),
         ),
+        props.onChangeThemePref != null
+          ? h(ThemeModePicker, {
+            pref: props.themePref ?? 'auto',
+            effectiveMode: props.themeMode ?? 'light',
+            hostDark: props.hostDark,
+            variant: 'home-nav',
+            onChange: props.onChangeThemePref,
+          })
+          : null,
       ),
     ),
     // 主工作区（浅灰画布 + 2 列项目卡片网格）
@@ -1512,6 +1770,14 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
         onImportedProject: (dir, nm) => props.onOpen(dir, nm),
       })
       : null,
+    billingOpen
+      ? h(BillingModal, {
+        key: 'billing-modal',
+        onClose: () => setBillingOpen(false),
+        onOpenProject: (dir, nm) => props.onOpen(dir, nm),
+        toast: props.toast,
+      })
+      : null,
     cloudOpen
       ? h(CloudSyncModal, {
         key: 'cloudsync-modal',
@@ -1535,10 +1801,15 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
     importProjOpen
       ? h(ImportProjectModal, {
         key: 'import-proj',
+        scenarios,
         onClose: () => setImportProjOpen(false),
         onCreated: (dir, nm, stats) => {
           setImportProjOpen(false)
-          props.toast('已创建项目：导入 ' + String(stats.doneTasks) + ' 节，' + String(stats.plannedTasks) + ' 节待生成')
+          props.toast(
+            '已创建项目：导入 ' + String(stats.doneTasks) + ' 节，' + String(stats.plannedTasks) + ' 节待生成'
+            + ((stats.libMatchedTasks ?? 0) > 0 ? '，套用节点库 ' + String(stats.libMatchedTasks) + ' 节' : '')
+            + ((stats.prereqNodes ?? 0) > 0 ? '，含前置环节 ' + String(stats.prereqNodes) + ' 项' : ''),
+          )
           props.onOpen(dir, nm)
         },
         toast: props.toast,
@@ -1646,7 +1917,7 @@ export function Entry(props: { onOpen: (dir: string, name: string, opts?: { lib?
         sub: renameDlg.name,
         onClose: () => { if (!renameBusy) setRenameDlg(null) },
         footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '仅修改项目显示名称，不动目录与已有内容'),
+          h('span', { className: 'sw-footl' }, '将同步修改项目名称、本地文件夹名与已连接的云盘目录（不改动已有内容）'),
           h('span', { className: 'sw-grow' }),
           h('button', { type: 'button', className: 'sw-btn', disabled: renameBusy, onClick: () => setRenameDlg(null) }, '取消'),
           h('button', {

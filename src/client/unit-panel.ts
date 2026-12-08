@@ -1,21 +1,24 @@
 /**
- * 节点详情栏、节点配置弹层、表单配置弹层、补充内容输入器与抽屉壳（从 src/client/index.ts 拆出）。
+ * 节点详情栏、节点配置弹层、表单配置弹层与抽屉壳（从 src/client/index.ts 拆出）。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import {
-  AcceptanceEditor, FormDesignerModal, FormModal, HScrollBar, ImageLightbox, InfoHelpButton,
-  ModelEffortPicker, PROMPT_CATS, ProductsEditor, PromptSectionsEditor, STAGE_TEXT, Sheet, SkillsEditor,
-  TemplateEditor, acceptanceItems, buildNodeDispatchPromptPreview, fmtLocal, fmtStamp, formatAcceptance, outputNameBad,
+  FormDesignerModal, FormModal, HScrollBar, ImageLightbox, InfoHelpButton,
+  PROMPT_CATS, STAGE_TEXT, Sheet,
+  TemplateEditor, acceptanceItems, fmtStamp, outputNameBad,
   parsePromptSections, sameList, serializePromptParts, sizeText, splitIds,
-  splitLines, splitOutput, splitProductPath, stageClass, useAvailableModels, useInstalledSkills, useMobileNarrow,
+  splitLines, splitOutput, splitProductPath, stageClass, useMobileNarrow,
   type AuditUnit, type MaterialCard, type Node, type PrimaryAction, type PromptParts,
-  type UploadResult,
 } from './ui-shared.js'
+import {
+  AcceptanceEditor, ModelEffortPicker, ProductsEditor, PromptSectionsEditor, SkillsEditor,
+  buildNodeDispatchPromptPreview, useAvailableModels, useInstalledSkills,
+} from './node-config-editors.js'
 import { displayHeadingNum } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { attCard, versionOfName } from './work-modals.js'
-import { ArtifactUpload, UnitContent, stampName } from './unit-content.js'
+import { ArtifactUpload, UnitContent } from './unit-content.js'
 import type { ContentDiffResponse, InstructionView, UnitForm, UnitPatch, UnitTemplateResponse } from '../api.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { confirmActionOf, depsActionOf } from '../gatelogic.js'
@@ -64,24 +67,6 @@ export function draftOf(n: Node): Draft {
   }
 }
 
-/**
- * 暂存区里的一项（v0.17.2：粘贴进来先**只在本机**，发送时才落素材库）。
- *  - `file` / `dataUrl`：本地原始内容（还没有素材库名字）；发送时上传，拿到 `name/bytes/sha1`
- *  - `previewUrl`：本地预览地址（object URL），发送成功或移除时释放
- *  - 已上传过的项（来自「素材库」勾选）没有 `file`/`dataUrl`，直接用 `name`
- */
-export type StagedFile = {
-  name: string
-  bytes: number
-  sha1: string
-  file?: File
-  dataUrl?: string
-  previewUrl?: string
-}
-
-
-/** 一条补充内容（说明）历史（GET /unit/notes） */
-export type NoteRow = { at: string; text: string; attachments: Array<{ name: string; bytes: number; sha1: string }>; legacy?: boolean }
 /** 节点类型（v0.16.2）—— 名称给徽标，同时决定主按钮；顺序即优先级；图类节点已下线（2026-11-24） */
 export type NodeKind = 'form' | 'script' | 'text' | 'human'
 
@@ -179,6 +164,10 @@ export type UnitPanelProps = {
   busy: boolean
   toast: (s: string) => void
   onWatch?: (id: string) => void
+  /** Prompt 175：呼出双栏消息浮窗并自动定位到当前节点的会话（pending / doing / done 始终可用） */
+  onOpenIm?: (unitId: string) => void
+  /** Prompt 187：在消息中心内直接打开当前节点的 AI 审查会话（review:<unitId>） */
+  onOpenImReview?: (unitId: string) => void
   onSign: (id: string) => void
   /** 清单节点（q10）的「确认」= 留底基线（POST /unit/freeze）；普通节点仍走 onSign */
   onFreeze: (id: string) => void
@@ -194,12 +183,8 @@ export type UnitPanelProps = {
   onComplete: (id: string) => void
   /** 保存编辑：只带改过的字段；解析成 true 才收起编辑区 */
   onEdit: (id: string, fields: UnitPatch) => Promise<boolean>
-  /** 上传一个文件到素材库（data 是 data URL）；成功返回落库信息，失败返回 error 文案 */
-  onUpload: (id: string, name: string, data: string) => Promise<UploadResult>
   /** 移除一个补充内容（文件）：传素材库相对键（`<file>` 或 `<unitId>/<file>`） */
   onRemoveInput: (libKey: string) => Promise<boolean>
-  /** 保存一条补充内容（说明）（自由文本 + 附件文件名，一起写进同一条历史） */
-  onNote: (id: string, note: string, files: string[]) => Promise<boolean>
   /** 打开「补充内容（文件）」弹层（v0.16.1：一个列表 + 关联/删除/全选）；pasteHint=true 时顶部给"粘贴没反应"的降级提示 */
   onPickFiles: (opts?: { pasteHint?: boolean }) => void
   /** 打开全局版本管理（内容版本中心）并自动定位到当前节点 */
@@ -292,6 +277,7 @@ export type UnitHeaderProps = {
   /** 点「节点配置」：父组件装载草稿并打开配置弹层 */
   onConfig: () => void
   onWatch: () => void
+  onOpenIm?: () => void
   onClose?: () => void
   onComplete: () => void
   onSign: () => void
@@ -410,7 +396,7 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           ),
         ),
       ),
-      h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: '#ffffff' },
+      h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)' },
         showDelivPrimary
           ? h('button', {
             className: 'sw-btn pri',
@@ -471,14 +457,16 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           ? h(AbortUnitButton, { dir: p.dir, id: n.id, toast: p.toast, onDone: p.onUnitDone })
           : null,
         hasWorkflowActs ? h('span', { className: 'sw-panel-h-sep', 'aria-hidden': 'true' }) : null,
-        p.hasSession
-          ? h('button', {
-            className: 'sw-mini sw-panel-util',
-            title: '在宿主里打开这个节点的派工会话：' + String(n.childId),
-            'aria-label': '打开会话',
-            onClick: () => p.onWatch(),
-          }, panelIcon(['M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6l-3 2v-2h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z']), h('span', { className: 'sw-panel-h-lbl' }, p.isMobile ? '会话' : '打开会话'))
-          : null,
+        h('button', {
+          type: 'button',
+          className: 'sw-mini sw-panel-util',
+          title: '在工作台助手打开「' + n.title + '」会话（支持查看实时进度、纠偏与补充材料）',
+          'aria-label': '打开会话',
+          onClick: () => {
+            if (p.onOpenIm != null) p.onOpenIm()
+            else if (p.hasSession) p.onWatch()
+          },
+        }, panelIcon(['M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6l-3 2v-2h-.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z']), h('span', { className: 'sw-panel-h-lbl' }, p.isMobile ? '会话' : '打开会话')),
         nodeKindOf(n) === 'form'
           ? h('button', {
             className: 'sw-mini sw-panel-util',
@@ -513,6 +501,11 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
 /** 节点配置弹层（v0.26.4：从 UnitPanel 搬出，纯搬运 —— 草稿状态仍在父组件，这里只渲染） */
 export type UnitConfigSheetProps = {
   n: Node
+  dir: string
+  isForm: boolean
+  mats: MaterialCard[]
+  matUrl: (name: string) => string
+  toast: (s: string) => void
   saving: boolean
   instrBusy: boolean
   busy: boolean
@@ -526,6 +519,10 @@ export type UnitConfigSheetProps = {
   /** 传了就替代 ×：红底白字「关闭」 */
   closeLabel?: string
   closeDanger?: boolean
+  onPreview: (name: string) => void
+  onRemoveInput: (libKey: string) => Promise<boolean>
+  onPickFiles: (opts?: { pasteHint?: boolean }) => void
+  onArtifactUploaded: () => void
   onClose: () => void
   onCancel: () => void
   onSave: () => void
@@ -661,8 +658,126 @@ export function UnitConfigSheet(p: UnitConfigSheetProps): unknown {
               h('div', { className: 'sw-block-b' }, p.instrBody),
             ),
             p.acceptBox,
+            h(UnitLocalFilesBlock, {
+              dir: p.dir,
+              n,
+              isForm: p.isForm,
+              mats: p.mats,
+              matUrl: p.matUrl,
+              toast: p.toast,
+              onPreview: p.onPreview,
+              onRemoveInput: p.onRemoveInput,
+              onPickFiles: p.onPickFiles,
+              onArtifactUploaded: p.onArtifactUploaded,
+            }),
           ),
         )
+  )
+}
+
+/**
+ * Prompt 233：节点配置弹层内「本地文件（0 费用，不消耗 AI）」分组。
+ * 收纳两项纯本地、零 Token 文件操作：
+ *  1. 参考素材附件（展示本节已关联素材、图片点击预览、点 × 解除关联、打开素材库上传/勾选绑定）；
+ *  2. 上传成品覆盖本节（非表单节点且存在主产物路径时展示，复用 ArtifactUpload / ArtifactUploadSheet）。
+ */
+function UnitLocalFilesBlock(props: {
+  dir: string
+  n: Node
+  isForm: boolean
+  mats: MaterialCard[]
+  matUrl: (name: string) => string
+  toast: (s: string) => void
+  onPreview: (name: string) => void
+  onRemoveInput: (libKey: string) => Promise<boolean>
+  onPickFiles: (opts?: { pasteHint?: boolean }) => void
+  onArtifactUploaded: () => void
+}): unknown {
+  const n = props.n
+  const showArtifactUpload = !props.isForm && n.output !== ''
+  const matTip = (m: MaterialCard): string => {
+    const lines = [m.name, '大小：' + sizeText(m.bytes ?? 0), '版本：v' + String(m.version ?? versionOfName(m.name))]
+    if (m.exists === false) lines.push('文件不存在（被移走或删掉了）')
+    return lines.join('\n')
+  }
+  return h('div', { className: 'sw-block sw-cfg-localfiles' },
+    h('div', { className: 'sw-block-h' },
+      h('span', null, '本地文件（0 费用，不消耗 AI）'),
+      h(InfoHelpButton, {
+        compact: true,
+        title: '本地文件操作说明',
+        items: [
+          '以下操作完全在本地读写文件，不调用 AI，不产生任何费用。',
+          '参考素材附件会在下次生成本节时提供给 AI 参考；上传成品文件会直接写入本节产物，旧版自动保留在「版本管理」中。',
+        ],
+      }),
+    ),
+    h('div', { className: 'sw-block-b sw-cfg-lf-body' },
+      h('div', { className: 'sw-cfg-lf-sec' },
+        h('div', { className: 'sw-cfg-lf-row' },
+          h('div', { className: 'sw-cfg-lf-meta' },
+            h('div', { className: 'sw-cfg-lf-title' },
+              '参考素材附件',
+              props.mats.length > 0
+                ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(props.mats.length) + ' 个')
+                : null,
+            ),
+            h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
+              props.mats.length > 0
+                ? '点击图片可预览大图，点击 × 解除本节关联（保留项目素材库原文件），不消耗 AI 费用。'
+                : '暂未关联参考素材；可 0 费用上传本地文件或从项目素材库勾选绑定到本节。'),
+          ),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            title: '0 费用上传本地文件或从项目素材库勾选绑定到本节',
+            onClick: () => props.onPickFiles(),
+          }, '管理 / 上传参考素材'),
+        ),
+        props.mats.length > 0
+          ? h('div', { className: 'sw-atts sw-cfg-lf-mats' },
+            ...props.mats.map((m) => {
+              const src = (m.sources ?? [])[0]
+              const libKey = materialLibKey(m)
+              return attCard({
+                key: m.rel,
+                name: m.name,
+                bytes: m.bytes,
+                url: props.matUrl(m.name),
+                exists: m.exists,
+                version: m.version,
+                source: src != null ? '来自 ' + src.nodeId : '未登记来源',
+                tip: matTip(m),
+                onPreview: () => props.onPreview(m.name),
+                onRemove: () => { void props.onRemoveInput(libKey) },
+              })
+            }),
+          )
+          : null,
+      ),
+      showArtifactUpload
+        ? h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
+          h('div', { className: 'sw-cfg-lf-row' },
+            h('div', { className: 'sw-cfg-lf-meta' },
+              h('div', { className: 'sw-cfg-lf-title' }, '上传成品覆盖本节'),
+              h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
+                '直接将本地文件写入本节产物，旧版自动保留在版本管理中，不消耗 AI 费用'),
+            ),
+            h(ArtifactUpload, {
+              dir: props.dir,
+              id: n.id,
+              output: n.output,
+              title: n.title,
+              label: '上传成品文件',
+              className: 'sw-btn',
+              overSheet: true,
+              toast: props.toast,
+              onDone: props.onArtifactUploaded,
+            }),
+          ),
+        )
+        : null,
+    ),
   )
 }
 
@@ -765,7 +880,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [cmp, setCmp] = useState<ContentDiffResponse | null>(null)
   const [cmpErr, setCmpErr] = useState('')
   const [cmpBusy, setCmpBusy] = useState(false)
-  const [instrSeq, setInstrSeq] = useState(0)
+  const [instrSeq] = useState(0)
   /** 项目级固定模板（原脚本类）状态：打开节点配置时加载 */
   const [tplData, setTplData] = useState<UnitTemplateResponse | null>(null)
   const [tplText, setTplText] = useState('')
@@ -1616,6 +1731,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       onFill: () => setFilling(true),
       onConfig: () => { openEdit(); setConfigOpen(true) },
       onWatch: () => props.onWatch?.(String(n.childId)),
+      onOpenIm: props.onOpenIm != null ? () => props.onOpenIm?.(n.id) : undefined,
       onClose: props.onClose,
       onComplete: () => props.onComplete(n.id),
       onSign: () => props.onSign(n.id),
@@ -1754,8 +1870,11 @@ export function UnitPanel(props: UnitPanelProps): unknown {
                   ? h('button', {
                     type: 'button',
                     className: 'sw-mini sw-infobar-btn sw-rvbar-btn',
-                    title: '在宿主里打开这一节的 AI 审核会话：' + String(n.review!.childId),
-                    onClick: () => props.onWatch?.(String(n.review!.childId)),
+                    title: '在工作台助手查看本节 AI 审查会话',
+                    onClick: () => {
+                      if (props.onOpenImReview != null) props.onOpenImReview(n.id)
+                      else props.onWatch?.(String(n.review!.childId))
+                    },
                   }, '打开会话')
                   : null,
                 hasRetry
@@ -1811,7 +1930,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             : null,
         )
       })(),
-      // 独立批注区（与底部「补充信息」解耦，展示导入批注 / 在线批注 / 意见修订并支持单条闭环）
+      // 独立批注区（展示导入批注 / 在线批注 / 意见修订并支持单条闭环）
       h(UnitCommentsBlock, {
         key: 'comments-' + n.id,
         dir: props.dir,
@@ -1821,7 +1940,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         toast: props.toast,
         onRevisionChanged: props.onRevisionChanged,
       }),
-      // ② 生成内容 + 版本历史（v0.26.4：整块搬到 UnitContent，纯搬运；历史弹层的 state 也跟着搬进去了）
+      // ② 生成内容 + 版本历史（Prompt 233：正文区极简净化，移除补充材料折叠条，右上角仅留「编辑」「版本管理」）
       h(UnitContent, {
         key: 'content-' + n.id,
         n, primary, isForm, art, artErr, artBinary, artBytes, formLabels,
@@ -1833,25 +1952,12 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         onInlineDirtyChange: props.onInlineDirtyChange,
         onOpenVersions: props.onOpenVersions != null ? () => props.onOpenVersions?.(n.id) : undefined,
         onContentChanged: () => { setArtSeq((x) => x + 1); props.onDone?.() },
+        artifactBtn: null,
       }),
     ),
-    // 底部：会话窗式补充内容（说明）区（v0.26.4：整块搬到 UnitComposer，纯搬运 —— 输入框/暂存区/粘贴与发送都在组件里）
-    // 2026-11-24（老板）：产物上传不再是详情栏一块，做成按钮跟「附件管理」并排（见 UnitComposer 表头）
-    h(UnitComposer, {
-      n, mats, matUrl,
-      dir: props.dir, busy: props.busy, toast: props.toast,
-      onPreview: setPreview,
-      onPickFiles: props.onPickFiles,
-      onRemoveInput: props.onRemoveInput,
-      onUpload: props.onUpload, onNote: props.onNote, onDone: props.onDone,
-      artifactBtn: h(ArtifactUpload, {
-        dir: props.dir, id: n.id, output: n.output, title: n.title,
-        toast: props.toast, onDone: () => { setArtSeq((x) => x + 1); props.onDone?.() },
-      }),
-    }),
-    // 图片大图预览（补充内容（文件）/暂存/历史里的缩略图点开都走这里）
+    // 图片大图预览（节点配置中参考素材附件缩略图点开走这里）
     h(ImageLightbox, { src: preview === '' ? '' : matUrl(preview), alt: preview, onClose: () => setPreview('') }),
-    // 节点配置弹层：基本信息 → 提示词 → AI审查。
+    // 节点配置弹层：基本信息 → 提示词 → AI审查 → 本地文件（0 费用）。
     // 页脚只有一颗「保存」：名称/技能与内容一起落盘再关。
     // 关闭一律走 requestCloseConfig（有脏先出确认条，遮罩/×/Esc/页脚取消同一套）。
     // 节点配置弹层（v0.26.4）：整块搬到 UnitConfigSheet，纯搬运（草稿状态仍在父组件）
@@ -1866,7 +1972,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       })
       : configOpen && edit != null
         ? h(UnitConfigSheet, {
-        n, saving, instrBusy: instrBusy || tplBusy, busy: props.busy, askClose,
+        n, dir: props.dir, isForm, mats, matUrl, toast: props.toast,
+        saving, instrBusy: instrBusy || tplBusy, busy: props.busy, askClose,
         basicBlock,
         instrHead: isBoqSplitScript
           ? h('div', { className: 'sw-block-h' },
@@ -1908,6 +2015,10 @@ export function UnitPanel(props: UnitPanelProps): unknown {
               }))
             : instrBody,
         acceptBox,
+        onPreview: setPreview,
+        onRemoveInput: props.onRemoveInput,
+        onPickFiles: props.onPickFiles,
+        onArtifactUploaded: () => { setArtSeq((x) => x + 1); props.onDone?.() },
         closeLabel: '关闭',
         closeDanger: true,
         onClose: () => requestCloseConfig(),
@@ -1951,402 +2062,6 @@ export function materialLibKey(m: Pick<MaterialCard, 'rel' | 'name'>): string {
     if (key !== '') return key
   }
   return m.name
-}
-
-/** 底部补充记录区（v0.26.4：从 UnitPanel 搬出，纯搬运 —— 输入框 / 暂存区 / 粘贴 / 发送都在这里，父组件只留一行 h(UnitComposer, ...)） */
-export type UnitComposerProps = {
-  n: Node
-  /** 对话目录（补记历史 / 附件 URL 用） */
-  dir: string
-  busy: boolean
-  toast: (s: string) => void
-  /** 节点上已挂的补充内容（文件）：聊天记录去重时还要用到 */
-  mats: MaterialCard[]
-  /** 附件 URL 拼装：父组件的图片预览层也要用，所以留在父组件、按需传下来 */
-  matUrl: (name: string) => string
-  /** 点缩略图 → 父组件打开大图预览 */
-  onPreview: (name: string) => void
-  onPickFiles: (opts?: { pasteHint?: boolean }) => void
-  onRemoveInput: (libKey: string) => Promise<boolean>
-  onUpload: (id: string, name: string, data: string) => Promise<UploadResult>
-  onNote: (id: string, note: string, files: string[]) => Promise<boolean>
-  onDone?: () => void
-  /**
-   * 2026-11-24（老板：把「产物上传」做成一个按钮，放在「附件管理」旁边）：
-   * 父组件把 `ArtifactUpload` 传进来当按钮渲染 —— 上传逻辑仍只在那个组件里，这里只负责摆位置。
-   */
-  artifactBtn?: unknown
-}
-
-/** 补充节点内容输入框的未发送草稿缓存：按 `dir:nodeId` 隔离，不回填已发送的 `n.note` */
-export const composerDrafts = new Map<string, string>()
-
-export function UnitComposer(props: UnitComposerProps): unknown {
-  const n = props.n
-  const draftKey = props.dir + ':' + n.id
-  // 下面这些别名只为让搬过来的 JSX / 处理器一字不改
-  const mats = props.mats
-  const matUrl = props.matUrl
-  const setPreview = props.onPreview
-  const [upBusy, setUpBusy] = useState(false)
-  /** P6：发送 in-flight 标记（含上传 + 写记录 + 刷新）；发送期间按钮 disabled，杜绝重复提交 */
-  const [sending, setSending] = useState(false)
-  /** 上传状态提示（只留进度与错误；成功不再留一行游离的「已上传 xxx」） */
-  const [upMsg, setUpMsg] = useState('')
-  /** 输入框用非受控（受控会在每次按键重渲染整块面板，打字卡）；只用布尔标记追踪空/非空以驱动紧凑态展开 */
-  const noteRef = useRef<HTMLTextAreaElement | null>(null)
-  const [hasText, setHasText] = useState<boolean>(() => (composerDrafts.get(draftKey) ?? '') !== '')
-  /** 补充内容（说明）历史（像聊天记录：文字 + 同一条里的附件卡片） */
-  const [notes, setNotes] = useState<NoteRow[]>([])
-  /** 暂存区：已落进素材库、但**还没登记到节点**的附件；一次"发送"才把它和文字绑成一条记录 */
-  const [staged, setStaged] = useState<StagedFile[]>([])
-  /** 暂存区增删：同名只留一份（同内容重复粘贴不叠卡片） */
-  const stageAdd = (list: StagedFile[]): void => {
-    setStaged((cur) => {
-      const next = [...cur]
-      for (const f of list) if (!next.some((x) => x.name === f.name)) next.push(f)
-      return next
-    })
-  }
-  const stageRemove = (name: string): void => setStaged((cur) => {
-    for (const x of cur) if (x.name === name && x.previewUrl != null && x.previewUrl.startsWith('blob:')) URL.revokeObjectURL(x.previewUrl)
-    return cur.filter((x) => x.name !== name)
-  })
-  const reloadNotes = (): void => {
-    void apiGet<{ ok?: boolean; notes?: NoteRow[] }>(API + '/unit/notes?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(n.id))
-      .then((j) => { if (j.ok === true && Array.isArray(j.notes)) setNotes(j.notes) })
-      .catch(() => { /* 读不到就不显示历史 */ })
-  }
-  useEffect(() => { reloadNotes() }, [props.dir, n.id])
-  /**
-   * 2026-11-24（老板：增加对历史会话的删除功能，在历史聊天记录里）：
-   * 每条记录右上角一个 ×，点了先出「删除 / 取消」两步确认（不用 window.confirm）。
-   * 服务端只记一条删除墓碑（事件流 append-only），删掉的那条也不再进派工包。
-   */
-  const [noteDel, setNoteDel] = useState<string | null>(null)
-  const [noteBusy, setNoteBusy] = useState(false)
-  const delNote = async (at: string): Promise<void> => {
-    setNoteBusy(true)
-    try {
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/note/delete', { dialog: props.dir, id: n.id, at })
-      if (j.ok !== true) {
-        const msg = String(j.error ?? '请求失败')
-        // 2026-11-24：新路由只在宿主重启后注册；别把「未知路径 /unit/note/delete」原样糊给老板
-        props.toast(msg.includes('未知路径')
-          ? '服务端还是旧版本：重启 DSH 后这个删除才生效（面板已经更新）'
-          : '删除失败：' + msg)
-        return
-      }
-      props.toast('已删除这条记录')
-      setNoteDel(null)
-      reloadNotes()
-      await Promise.resolve(props.onDone?.())
-    } catch (e) {
-      props.toast('删除失败：' + (e instanceof Error ? e.message : String(e)))
-    } finally {
-      setNoteBusy(false)
-    }
-  }
-  /** 切项目或切节点时清掉暂存区（它是"这一节待发的东西"，跟着节点走）；删除确认也一起收掉 */
-  useEffect(() => { setStaged([]); setNoteDel(null) }, [props.dir, n.id])
-  /** 切项目或切节点时恢复目标节点的未发送草稿（无草稿则置空），并重置 textarea 高度 */
-  useEffect(() => {
-    const el = noteRef.current
-    const draft = composerDrafts.get(draftKey) ?? ''
-    setHasText(draft !== '')
-    if (el == null) return
-    el.value = draft
-    el.style.height = ''
-    if (draft !== '') {
-      el.style.height = 'auto'
-      el.style.height = String(Math.min(Math.max(el.scrollHeight || 96, 96), 220)) + 'px'
-    }
-  }, [props.dir, n.id])
-  /** File → dataURL，交给 /unit/upload（stage=true：先落素材库，发送时才登记到节点） */
-  const readAsDataUrl = (f: File): Promise<string> => new Promise((resolve) => {
-    const r = new FileReader()
-    r.onload = () => resolve(String(r.result ?? ''))
-    r.onerror = () => resolve('')
-    r.readAsDataURL(f)
-  })
-  /** 附件卡片的悬浮详情：大小 / 版本 / 来源（节点 + 时间 + 方式 + 原路径）/ 指纹 */
-  const matTip = (m: MaterialCard): string => {
-    const lines = [m.name, '大小：' + sizeText(m.bytes ?? 0), '版本：v' + String(m.version ?? versionOfName(m.name))]
-    const src = m.sources ?? []
-    if (src.length === 0) lines.push('来源：索引里没有这个文件的记录')
-    for (const x of src) {
-      lines.push('来源：' + x.nodeId + (x.nodeTitle !== '' ? '（' + x.nodeTitle + '）' : '') + ' · ' + x.at
-        + (x.how !== '' ? ' · ' + x.how : '') + (x.originPath !== '' ? '\n原路径：' + x.originPath : ''))
-    }
-    if (m.sha1 != null && m.sha1 !== '') lines.push('指纹：' + m.sha1.slice(0, 10))
-    if (m.exists === false) lines.push('⚠ 文件不存在（被移走或删掉了）')
-    return lines.join('\n')
-  }
-  /**
-   * 本地暂存（v0.17.2）：粘贴进来的文件/截图**只在本机排队**，不碰服务端 ——
-   * 老板要求「别直接传素材库，等我按发送」：贴错了直接点 × 丢掉，库和台账都不会脏。
-   */
-  const localOfFile = (f: File): StagedFile => ({
-    name: f.name !== '' ? f.name : ('剪贴板-' + stampName() + '.png'),
-    bytes: f.size,
-    sha1: '',
-    file: f,
-    previewUrl: /^image\//i.test(f.type) ? URL.createObjectURL(f) : undefined,
-  })
-  const localOfDataUrl = (dataUrl: string): StagedFile => {
-    const m = /^data:image\/([a-z+]+);/i.exec(dataUrl)
-    const ext = m == null ? 'png' : (m[1] === 'jpeg' ? 'jpg' : m[1])
-    const b64 = dataUrl.split(',')[1] ?? ''
-    // base64 每 4 字符 3 字节（含 padding，够显示用了，不追求精确）
-    const bytes = Math.floor((b64.length * 3) / 4)
-    return { name: '剪贴板-' + stampName() + '.' + ext, bytes, sha1: '', dataUrl, previewUrl: dataUrl }
-  }
-  /** 暂存里的 object URL 要显式释放（不然贴几十张图会攒内存） */
-  const revokeStaged = (list: StagedFile[]): void => {
-    for (const x of list) if (x.previewUrl != null && x.previewUrl.startsWith('blob:')) URL.revokeObjectURL(x.previewUrl)
-  }
-
-  /**
-   * 粘贴（v0.17.2）：**只在「补充内容（说明）」输入框里**接（handler 挂在 textarea 上）。
-   * 以前是 document/window 全局监听，于是在宿主会话里 Ctrl+V 也会被截走、直接传进素材库 ——
-   * 现在点进输入框才识别，而且只进本地暂存区，等「↑ 发送」才上传。
-   * 纯文字不拦：让 textarea 自己粘，别抢宿主的粘贴语义。
-   */
-  const handlePaste = (e: {
-    clipboardData?: { items?: ArrayLike<{ kind: string; type: string; getAsFile(): File | null }>; files?: ArrayLike<File>; getData(t: string): string }
-    preventDefault?: () => void
-  }): void => {
-    const dt = e.clipboardData
-    if (dt == null) return
-    const files: File[] = []
-    for (const it of Array.from(dt.items ?? [])) {
-      if (it.kind === 'file') {
-        const f = it.getAsFile()
-        if (f != null) files.push(f)
-      }
-    }
-    if (files.length === 0 && dt.files != null) files.push(...Array.from(dt.files))
-    if (files.length > 0) {
-      e.preventDefault?.()
-      stageAdd(files.map(localOfFile))
-      props.toast('已放进「待发送」（还没上传），点 ↑ 才上传')
-      return
-    }
-    const html = dt.getData('text/html') ?? ''
-    const text = dt.getData('text/plain') ?? ''
-    const hit = /src=["'](data:image\/[a-z+]+;base64,[^"']+)["']/i.exec(html)
-      ?? /(data:image\/[a-z+]+;base64,[A-Za-z0-9+/=\s]+)/i.exec(text)
-    if (hit != null) {
-      e.preventDefault?.()
-      stageAdd([localOfDataUrl(hit[1].replace(/\s+/g, ''))])
-      props.toast('已放进「待发送」（还没上传），点 ↑ 才上传')
-    }
-  }
-
-  // v0.17.2：全局粘贴监听与拖放拦截全部删除 ——
-  //   ① 粘贴只挂在「补充内容（说明）」textarea 上（见 handlePaste），点进去才识别；
-  //   ② 宿主（DSH）有自己的全局拖动识别，我们再拦 drop 会跟它抢事件，所以整个去掉。
-
-  /** 发送：文字 + 暂存附件 = **一条**历史记录（只发附件也允许）。本地暂存的附件在这一步才上传 */
-  const sendNote = async (): Promise<void> => {
-    // P6：in-flight 防抖 —— 双击 / 连按 Ctrl+Enter 不会产生两条重复记录
-    if (sending) return
-    const text = (noteRef.current?.value ?? '').trim()
-    if (text === '' && staged.length === 0) { props.toast('先写点什么，或用「附件管理」挂文件/ 在输入框里粘贴'); return }
-    setSending(true)
-    setUpBusy(true)
-    try {
-      // ① 本地暂存的附件先上传（这一步才落素材库）；任何一件失败就中止，暂存区原样留着让人重试
-      const names: string[] = []
-      for (const s of staged) {
-        if (s.file == null && s.dataUrl == null) { names.push(s.name); continue }
-        setUpMsg('上传中：' + s.name)
-        const data = s.dataUrl ?? await readAsDataUrl(s.file as File)
-        if (data === '') { setUpMsg(''); props.toast('读不到 ' + s.name + '，这次没有发送'); return }
-        const r = await props.onUpload(n.id, s.name, data)
-        if (r.error != null) { setUpMsg(''); props.toast('上传失败（' + s.name + '）：' + r.error + '，这次没有发送'); return }
-        names.push(r.name)
-      }
-      setUpMsg('')
-      // ② 文字 + 附件 = 同一条记录
-      const ok = await props.onNote(n.id, text, names)
-      if (!ok) return
-      revokeStaged(staged)
-      setStaged([])
-      // 发送成功才清空输入框并删除该节点草稿（失败时原样留着，不用重打）
-      composerDrafts.delete(draftKey)
-      setHasText(false)
-      if (noteRef.current != null) {
-        noteRef.current.value = ''
-        noteRef.current.style.height = ''
-      }
-      props.toast(names.length === 0 ? '已保存' : '已保存（含 ' + String(names.length) + ' 个附件）')
-      // ③ P6：立即同步 —— 先拉这一节的记录，再让项目刷新补充内容（文件）（不再等 2.5s 轮询）
-      reloadNotes()
-      await Promise.resolve(props.onDone?.())
-    } finally {
-      setUpBusy(false)
-      setSending(false)
-    }
-  }
-
-  return (
-    // 底部：会话窗式补充内容（说明）区（v0.17.8：补充内容（文件）不再是独立区块，而是聊天记录里的一条）
-    h('div', { className: 'sw-composer' },
-      // 聊天记录：补充内容（文件）（挂在节点上的文件）作为第一条，然后是文字/附件补充内容（说明）；
-      // v0.34.2：一条都没有时不再显示「还没有记录：…」空态（老板：那句去掉；输入框 placeholder 已说明怎么用）
-      // R17：已经出现在某条聊天记录里的文件不在顶部重复列（同一个文件只出现一次）——
-      // 顶部那条只放"没有交代记录、只挂在节点上"的文件（素材库导入 / 上游分发 / 直接关联的）。
-      // 去重按文件名：两边都来自同一份补充内容台账，名字是唯一键（同名不同内容会带 -vN）。
-      (() => {
-        const inNotes = new Set<string>()
-        for (const x of notes) for (const a of x.attachments ?? []) inNotes.add(a.name)
-        const matOnly = mats.filter((m) => !inNotes.has(m.name))
-        // 2026-11-25（老板：按钮行到输入框的空隙太高、和上半部分不一致）：
-        // 一条记录都没有时不要再渲染空的 .sw-notes（它会让 flex gap 多出一段）
-        if (matOnly.length === 0 && notes.length === 0) return null
-        return h('div', { className: 'sw-notes' },
-          // P5：补充内容（文件）这条只渲染附件卡片，不再有「补充内容（文件） · 挂在节点上的…」这类自带标题
-          matOnly.length === 0
-            ? null
-            : h('div', { className: 'sw-note sw-note-mat', key: '__mats' },
-              h('div', { className: 'sw-note-atts' },
-                ...matOnly.map((m) => {
-                  const src = (m.sources ?? [])[0]
-                  const libKey = materialLibKey(m)
-                  return attCard({
-                    key: m.rel, name: m.name, bytes: m.bytes, url: matUrl(m.name),
-                    exists: m.exists, version: m.version,
-                    source: src != null ? '来自 ' + src.nodeId : '未登记来源',
-                    tip: matTip(m),
-                    onPreview: () => setPreview(m.name),
-                    onRemove: () => { void props.onRemoveInput(libKey) },
-                  })
-                })),
-            ),
-          ...notes.map((x, i) => {
-            const isLegacyImport = x.text.trimStart().startsWith('【导入批注】')
-            return h('div', { className: 'sw-note', key: String(i) },
-              // 2026-11-24（老板）：时间行右侧给删除入口 —— 点 × 出「删除 / 取消」两步确认
-              h('div', { className: 'sw-note-t' },
-                h('span', null, fmtLocal(x.at)),
-                isLegacyImport
-                  ? h('span', { className: 'sw-note-legacy-tag', title: '旧版导入产生的批注备注；新版导入批注已归口上方独立「批注」区' }, '旧版导入记录')
-                  : null,
-                h('span', { className: 'sw-grow' }),
-                noteDel === x.at
-                  ? h('span', { className: 'sw-note-delask' },
-                    h('span', null, '删除这条？'),
-                    h('button', { className: 'sw-mini', disabled: noteBusy, onClick: () => { void delNote(x.at) } }, noteBusy ? '删除中…' : '删除'),
-                    h('button', { className: 'sw-mini', onClick: () => setNoteDel(null) }, '取消'))
-                  : h('button', {
-                    className: 'sw-note-x',
-                    title: '删除这条历史记录：删除后不再出现在这里，也不会再进派工包（不可恢复）',
-                    onClick: () => setNoteDel(x.at),
-                  }, '×'),
-              ),
-              // P5：只有附件、没有文字的那条不再显示「上传 N 个文件」—— 卡片自己已经说明
-              x.text.trim() === '' ? null : h('div', { className: 'sw-note-b' }, x.text),
-              x.attachments.length === 0
-                ? (x.legacy === true && mats.length > 0 ? h('div', { className: 'sw-note-miss' }, '（该条无附件记录）') : null)
-                : h('div', { className: 'sw-note-atts' },
-                  ...x.attachments.map((a) => attCard({
-                    key: a.name, name: a.name, bytes: a.bytes, url: matUrl(a.name),
-                    onPreview: () => setPreview(a.name),
-                  }))),
-            )
-          }),
-        )
-      })(),
-      // 暂存区（还没登记到节点）：虚线框 + 「待发送」—— 本地排队的附件点 ↑ 才上传
-      staged.length === 0
-        ? null
-        : h('div', { className: 'sw-staged' },
-          h('div', { className: 'sw-staged-h' },
-            '待发送 ', h('b', null, String(staged.length) + ' 个'), ' · 本机暂存，点 ↑ 才上传（点 × 移除）'),
-          h('div', { className: 'sw-atts' },
-            ...staged.map((s) => attCard({
-              key: s.name, name: s.name, bytes: s.bytes, url: s.previewUrl ?? matUrl(s.name),
-              onRemove: () => stageRemove(s.name),
-              onPreview: s.previewUrl == null ? () => setPreview(s.name) : undefined,
-            })),
-          ),
-        ),
-      // 只管进度与错误；成功不再留一行游离的「已上传 xxx」（附件已经变成卡片了）
-      upMsg === '' ? null : h('div', { className: 'sw-composer-status' }, upMsg),
-      // 紧凑态默认 1-2 行高度，聚焦（:focus-within）或非空 / 有待发附件时平滑展开
-      h('div', { className: 'sw-composer-row' + (hasText || staged.length > 0 ? ' expanded' : '') },
-        h('textarea', {
-          className: 'sw-composer-input',
-          rows: 1,
-          placeholder: '补充节点内容，可上传图片、文件。',
-          defaultValue: composerDrafts.get(draftKey) ?? '',
-          ref: noteRef,
-          // v0.17.2：粘贴只挂在这个输入框上（不再是 window/document 全局）
-          onPaste: handlePaste,
-          onInput: (e: { currentTarget?: { value?: string; style?: { height: string }; scrollHeight?: number } }) => {
-            const el = e.currentTarget
-            if (el == null) return
-            const v = el.value ?? ''
-            const nonEmpty = v !== ''
-            setHasText((prev) => (prev === nonEmpty ? prev : nonEmpty))
-            if (!nonEmpty) composerDrafts.delete(draftKey)
-            else composerDrafts.set(draftKey, v)
-            if (el.style == null) return
-            if (!nonEmpty) {
-              el.style.height = ''
-              return
-            }
-            el.style.height = 'auto'
-            el.style.height = String(Math.min(Math.max(el.scrollHeight ?? 96, 96), 220)) + 'px'
-          },
-          onKeyDown: (e: { key: string; code?: string; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean; preventDefault?: () => void }) => {
-            if (shortcutKeyOf(e) === 'enter' && isModKey(e)) {
-              e.preventDefault?.()
-              void sendNote()
-            }
-          },
-        }),
-        h('div', { className: 'sw-composer-foot' },
-          h('div', { className: 'sw-composer-tools' },
-            h('button', {
-              className: 'sw-composer-mat',
-              title: '打开「附件管理」：勾选文件后「关联到该节点」，或「删除」移入 素材库\\_已删除（可在资源管理器中恢复）',
-              disabled: upBusy,
-              onClick: () => { props.onPickFiles() },
-            },
-              h('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false' },
-                h('path', {
-                  d: 'M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48',
-                  fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
-                }),
-              ),
-              '附件管理',
-            ),
-            props.artifactBtn ?? null,
-          ),
-          h('div', { className: 'sw-composer-actions' },
-            h('span', { className: 'sw-composer-kbd' }, 'Ctrl+Enter'),
-            h('button', {
-              className: 'sw-composer-send',
-              // P6：发送期间禁用，杜绝并发双击产生两条重复的 unit_note
-              disabled: props.busy || sending,
-              title: sending ? '正在发送…' : '保存这节补充节点内容（Ctrl+Enter）',
-              onClick: () => { void sendNote() },
-            },
-              // 矢量箭头（24 网格：竖杆 + 两条斜边，圆头圆角），18px 显示；不用字符箭头——字符随字体变细
-              h('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false' },
-                h('path', {
-                  d: 'M12 20V5M12 5l-6.5 6.5M12 5l6.5 6.5',
-                  fill: 'none', stroke: 'currentColor', strokeWidth: 2.6, strokeLinecap: 'round', strokeLinejoin: 'round',
-                }),
-              ),
-            ),
-          ),
-        ),
-      ),
-    )
-  )
 }
 
 /** 窄屏时详情重新生成抽屉（原行为）：点空白处关闭。

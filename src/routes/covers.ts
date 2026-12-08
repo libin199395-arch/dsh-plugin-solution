@@ -239,7 +239,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
           const entry = readCover(assetRoot, want)
           if (entry == null) return sendErr(res, 404, '封面不存在：' + want)
           const parsed = parseCoverMd(entry.md)
-          const rendered = renderCoverLines(parsed.lines, { vars: {}, preview: true })
+          const rendered = renderCoverLines(parsed.lines, { vars: {}, preview: true, suppressMissingVarWarnings: true })
           return sendJson(res, 200, {
             ok: true,
             covers,
@@ -320,7 +320,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
             mergedVars[f.key] = f.value
           }
         }
-        const rendered = renderCoverLines(expanded, { vars: mergedVars, preview: true })
+        const rendered = renderCoverLines(expanded, { vars: mergedVars, preview: true, suppressMissingVarWarnings: project === '' })
         return sendJson(res, 200, {
           ok: true,
           md,
@@ -371,7 +371,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
             }
             const vars = project !== '' ? coverPreviewVarsOf(project) : {}
             const parsed = parseCoverMd(imported.md)
-            const rendered = renderCoverLines(parsed.lines, { vars, preview: true })
+            const rendered = renderCoverLines(parsed.lines, { vars, preview: true, suppressMissingVarWarnings: project === '' })
             return sendJson(res, 200, {
               ok: true,
               id: meta.id,
@@ -411,7 +411,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
             const entry = readCover(assetRoot, meta.id)
             const nextMd = entry?.md ?? ''
             const parsed = parseCoverMd(nextMd)
-            const rendered = renderCoverLines(parsed.lines, { vars: {}, preview: true })
+            const rendered = renderCoverLines(parsed.lines, { vars: {}, preview: true, suppressMissingVarWarnings: true })
             return sendJson(res, 200, {
               ok: true,
               cover: meta,

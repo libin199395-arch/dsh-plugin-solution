@@ -580,8 +580,8 @@ export function createMaterialsHandlers(ctx: MaterialsCtx): MaterialsHandler[] {
         try { buf = Buffer.from(b64, 'base64') } catch { return sendErr(res, 400, 'base64 解码失败') }
         if (buf.length === 0) return sendErr(res, 400, '文件是空的')
         if (buf.length > 20 * 1024 * 1024) return sendErr(res, 413, '单个文件超过 20MB，请直接放到「素材库」目录里')
-        // v0.16.0：`stage=true` = 只落进素材库、**先不登记到节点**（面板的暂存区，等一次"发送"再绑）
-        const stageOnly = body.stage === true
+        // v0.16.0：`stage=true` / `stageOnly=true` = 只落进素材库、**先不登记到节点**（面板的暂存区，等一次"发送"再绑）
+        const stageOnly = body.stage === true || body.stageOnly === true
         return await withLock(project, () => {
           const loaded = load(project)
           if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再挂材料：', { errors: loaded.errors })

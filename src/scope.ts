@@ -29,6 +29,8 @@ export interface ScopeEntry {
   label: string
   abs: string
   exists: boolean
+  /** 仅上游依赖条目携带：对应的板子节点 ID */
+  nodeId?: string
 }
 
 export interface ScopeSpec {
@@ -129,7 +131,7 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     : { label: '上一版', abs: prevPath, exists: existsSync(prevPath) }
 
   const upstreams: ScopeEntry[] = (input.includeUpstreams === false ? [] : upstreamPathsOf(project, input.unit, input.nodes))
-    .map((u) => ({ label: '上游', abs: u.abs, exists: existsSync(u.abs) }))
+    .map((u) => ({ label: '上游', abs: u.abs, exists: existsSync(u.abs), nodeId: u.id }))
 
   const readOnly = input.readOnly === true
   const skills = !readOnly && Array.isArray(input.unit.skills)

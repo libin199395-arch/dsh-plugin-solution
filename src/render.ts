@@ -58,6 +58,8 @@ export interface RenderUpstream {
   path: string
   kind: string
   exists: boolean
+  /** 已在系统前置公共底座中提供，可直接引用、无需再调 read */
+  preloaded?: boolean
 }
 
 /** 渲染上下文：对话级信息 + 当前单元（渲染对话级模板时没有 unit）。 */
@@ -343,7 +345,8 @@ export function upstreamSection(upstreams: readonly RenderUpstream[] | undefined
     const path = u.path === '' ? '（无产物路径）' : u.path
     const kind = u.kind === '' ? '' : '（' + u.kind + '）'
     const missing = u.exists ? '' : '（产物不存在：未生成/已删除）'
-    return '- ' + u.title + ' → ' + path + kind + missing
+    const preloaded = u.preloaded === true ? '（已在系统前置公共底座中提供，可直接引用、无需再调 read）' : ''
+    return '- ' + u.title + ' → ' + path + kind + missing + preloaded
   })
   return '\n## 上游依赖（先读这些）\n\n' + lines.join('\n') + '\n\n需要细节直接读路径，不要整段照抄。\n'
 }

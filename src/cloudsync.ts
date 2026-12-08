@@ -137,6 +137,7 @@ export interface SyncFileEntry {
 export interface SyncManifest {
   schema: typeof SYNC_MANIFEST_SCHEMA
   mode?: 'hybrid-zip'
+  displayName?: string
   boardVersion: number
   updatedAt: string
   deviceName: string
@@ -170,6 +171,7 @@ export interface LocalSyncState {
   lastSyncAt: string
   remoteRoot: string
   filesHash?: string
+  pendingRemoteRenameFrom?: string
 }
 
 export type SyncStatus =
@@ -1690,6 +1692,9 @@ function readLocalSyncStateFile(file: string): LocalSyncState | null {
       lastSyncAt: typeof raw.lastSyncAt === 'string' ? raw.lastSyncAt : '',
       remoteRoot: typeof raw.remoteRoot === 'string' ? raw.remoteRoot : DEFAULT_REMOTE_ROOT,
       ...(typeof raw.filesHash === 'string' ? { filesHash: raw.filesHash } : {}),
+      ...(typeof raw.pendingRemoteRenameFrom === 'string' && raw.pendingRemoteRenameFrom.trim() !== ''
+        ? { pendingRemoteRenameFrom: raw.pendingRemoteRenameFrom.trim() }
+        : {}),
     }
   } catch {
     return null
@@ -1740,6 +1745,7 @@ async function fetchRemoteManifest(
     return {
       schema: SYNC_MANIFEST_SCHEMA,
       ...(mode != null ? { mode } : {}),
+      ...(typeof raw.displayName === 'string' && raw.displayName.trim() !== '' ? { displayName: raw.displayName.trim() } : {}),
       boardVersion: typeof raw.boardVersion === 'number' && Number.isFinite(raw.boardVersion) ? raw.boardVersion : 0,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
       deviceName: typeof raw.deviceName === 'string' ? raw.deviceName : '',
@@ -1886,7 +1892,7 @@ export async function getCloudOverview(opts: {
     )
     return {
       projectName,
-      displayName: local?.displayName ?? projectName,
+      displayName: local?.displayName ?? remote?.displayName ?? projectName,
       projectDir: local?.projectDir ?? null,
       status,
       localVersion: local != null ? local.version : null,
@@ -2368,6 +2374,127 @@ async function executeHybridPull(opts: {
   }
 }
 
+/**
+ * 轻量同步重命名 OneDrive 云盘上的单个项目目录（单次 Graph `PATCH`，零文件重传）：
+ *  - 未连接 OneDrive：静默跳过；
+ *  - 新旧安全名一致：静默跳过；
+ *  - 200 OK：清除本地 `sync-state.json` 中的 `pendingRemoteRenameFrom`（如有）；
+ *  - 404 Not Found：云盘尚无旧目录（`local_only`），清除残留 `pendingRemoteRenameFrom` 并静默跳过；
+ *  - 409 Conflict：云盘已存在同名目标目录，返回冲突告警（绝不覆盖）；
+ *  - 网络/服务异常：若传入 `projectDir` 且本地已有 `sync-state.json`，写入 `pendingRemoteRenameFrom` 待下次推送自动补救。
+ */
+export async function renameRemoteProject(opts: {
+  stateDir: string
+  oldProjectName: string
+  newProjectName: string
+  projectDir?: string
+  fetchFn?: FetchFn
+  signal?: AbortSignal
+}): Promise<{
+  ok: boolean
+  renamed?: boolean
+  skipped?: boolean
+  reason?: 'not_connected' | 'same_name' | 'remote_not_found'
+  conflict?: boolean
+  error?: string
+}> {
+  if (getCloudStatus(opts.stateDir).connected !== true) {
+    return { ok: true, skipped: true, reason: 'not_connected' }
+  }
+
+  let oldSafe: string
+  let newSafe: string
+  try {
+    const oldRaw = String(opts.oldProjectName ?? '').trim()
+    const newRaw = String(opts.newProjectName ?? '').trim()
+    oldSafe = validateProjectName(safeNamePart(oldRaw) || oldRaw)
+    newSafe = validateProjectName(safeNamePart(newRaw) || newRaw)
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+
+  if (oldSafe === newSafe) {
+    return { ok: true, skipped: true, reason: 'same_name' }
+  }
+
+  const clearPendingFlag = (): void => {
+    if (opts.projectDir == null || opts.projectDir.trim() === '') return
+    try {
+      const syncFile = projectSyncStatePath(resolve(opts.projectDir))
+      const existing = readLocalSyncStateFile(syncFile)
+      if (existing != null && existing.pendingRemoteRenameFrom != null) {
+        const { pendingRemoteRenameFrom: _drop, ...rest } = existing
+        writeLocalSyncStateFile(syncFile, rest)
+      }
+    } catch { /* 清理离线标记失败不阻断 */ }
+  }
+
+  const markPendingFlag = (): void => {
+    if (opts.projectDir == null || opts.projectDir.trim() === '') return
+    try {
+      const syncFile = projectSyncStatePath(resolve(opts.projectDir))
+      const existing = readLocalSyncStateFile(syncFile)
+      if (existing == null) return
+      const originOld = existing.pendingRemoteRenameFrom || oldSafe
+      if (originOld === newSafe) {
+        const { pendingRemoteRenameFrom: _drop, ...rest } = existing
+        writeLocalSyncStateFile(syncFile, rest)
+      } else {
+        writeLocalSyncStateFile(syncFile, { ...existing, pendingRemoteRenameFrom: originOld })
+      }
+    } catch { /* 写离线标记失败不阻断 */ }
+  }
+
+  try {
+    assertNotAborted(opts.signal)
+    const token = await ensureValidAccessToken(
+      opts.stateDir,
+      opts.fetchFn,
+      opts.fetchFn != null ? 0 : undefined,
+      opts.signal,
+    )
+    const cfg = readAuthConfig(opts.stateDir)
+    const oldRemotePath = `${cfg.remoteRoot}/projects/${oldSafe}`
+    const encodedOldRemotePath = encodeGraphPath(oldRemotePath)
+    const url = `${GRAPH_BASE}/me/drive/root:/${encodedOldRemotePath}`
+    const res = await requestWithRetry(
+      url,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: newSafe }),
+      },
+      opts.fetchFn,
+      opts.fetchFn != null ? 0 : undefined,
+      cfg.proxyUrl,
+      opts.signal,
+    )
+    if (res.status === 200 || res.ok) {
+      clearPendingFlag()
+      return { ok: true, renamed: true }
+    }
+    if (res.status === 404) {
+      clearPendingFlag()
+      return { ok: true, skipped: true, reason: 'remote_not_found' }
+    }
+    if (res.status === 409) {
+      return { ok: false, conflict: true, error: '云盘中已存在同名目录，请前往云同步检查' }
+    }
+    const err = await formatGraphError(res, '云盘目录重命名')
+    markPendingFlag()
+    return { ok: false, error: err.message }
+  } catch (e) {
+    markPendingFlag()
+    const msg = e instanceof CloudSyncError
+      ? e.message
+      : (e instanceof Error ? formatNetworkError(e) : String(e))
+    return { ok: false, error: msg }
+  }
+}
+
 /** 增量推送单个项目到 OneDrive（小文件合包 + 大文件独立增量 + 防覆盖版本闸门 + 最后写 manifest） */
 export async function pushProject(opts: {
   stateDir: string
@@ -2394,8 +2521,23 @@ export async function pushProject(opts: {
   const proxyUrl = cfg.proxyUrl
   const scopeRemotePath = `${remoteRoot}/projects/${projectName}`
 
-  const { version: localVersion } = readBoardVersionOf(projectDir)
-  const localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+  const { version: localVersion, displayName: localDisplayName } = readBoardVersionOf(projectDir)
+  let localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+  const pendingFrom = localState?.pendingRemoteRenameFrom?.trim() ?? ''
+  if (pendingFrom !== '' && pendingFrom !== projectName) {
+    const renameRes = await renameRemoteProject({
+      stateDir: opts.stateDir,
+      oldProjectName: pendingFrom,
+      newProjectName: projectName,
+      projectDir,
+      fetchFn: opts.fetchFn,
+      signal: opts.signal,
+    })
+    assertNotAborted(opts.signal)
+    if (renameRes.ok) {
+      localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+    }
+  }
   const baseVersion = localState?.baseBoardVersion ?? 0
   const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
 
@@ -2434,6 +2576,7 @@ export async function pushProject(opts: {
   const manifest: SyncManifest = {
     schema: SYNC_MANIFEST_SCHEMA,
     mode: 'hybrid-zip',
+    ...(localDisplayName !== '' ? { displayName: localDisplayName } : {}),
     boardVersion: localVersion,
     updatedAt,
     deviceName: opts.deviceName?.trim() || defaultDeviceName(),

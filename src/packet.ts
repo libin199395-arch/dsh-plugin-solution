@@ -56,6 +56,8 @@ export interface PacketInput {
   brief?: UnitBriefView | null
   /** 私有数据根（可选；优先识别 `<dataRoot>/skills/<name>/SKILL.md`） */
   dataRoot?: string
+  /** 已通过 system-prompt/assemble 前置到系统上下文的公共底座上游节点 ID 集合 */
+  sharedPrefixNodeIds?: ReadonlySet<string>
 }
 
 /**
@@ -174,7 +176,12 @@ export type DepKind = '正文' | '表单' | '清单' | '图'
  *  - 图节点 / 其它任务节点 → 自己的 `output`。
  * 模块节点跳过（没有产物）；同一产物只列一行（去重）；标题/路径不截断。
  */
-export function upstreamsOf(dialog: string, board: Board, unit: Unit): RenderUpstream[] {
+export function upstreamsOf(
+  dialog: string,
+  board: Board,
+  unit: Unit,
+  sharedPrefixNodeIds?: ReadonlySet<string>,
+): RenderUpstream[] {
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const seen = new Set<string>()
   const out: RenderUpstream[] = []
@@ -198,11 +205,14 @@ export function upstreamsOf(dialog: string, board: Board, unit: Unit): RenderUps
     const key = path !== '' ? path : '#' + dep.id
     if (seen.has(key)) continue
     seen.add(key)
+    const exists = path !== '' && existsSync(path)
+    const preloaded = exists && sharedPrefixNodeIds?.has(dep.id) === true
     out.push({
       title: (dep.title ?? '').trim() !== '' ? dep.title : dep.id,
       path,
       kind,
-      exists: path !== '' && existsSync(path),
+      exists,
+      ...(preloaded ? { preloaded: true } : {}),
     })
   }
   return out
@@ -410,8 +420,15 @@ function headerOf(unit: Unit): string {
   return parts.join('')
 }
 
-/** 段 3：材料清单（素材 → 上一版 → 上游），只给路径 */
-function materialsBlockOf(unit: Unit, board: Board, project: string, redo: boolean, mats: readonly { abs: string }[]): string {
+/** 段 3：材料清单（素材 → 上一版 → 上游），只给路径；已前置公共底座的上游标注无需再调 read */
+function materialsBlockOf(
+  unit: Unit,
+  board: Board,
+  project: string,
+  redo: boolean,
+  mats: readonly { abs: string }[],
+  sharedPrefixNodeIds?: ReadonlySet<string>,
+): string {
   const spec = scopeOf({
     project,
     unit,
@@ -421,8 +438,11 @@ function materialsBlockOf(unit: Unit, board: Board, project: string, redo: boole
   })
   const lines: string[] = []
   let i = 0
-  const row = (label: string, e: { abs: string; exists: boolean }, allowXlsxSidecar = false): void => {
-    lines.push(String(++i) + '. ' + label + '：' + e.abs + (e.exists ? '' : '（不存在）'))
+  const row = (label: string, e: { abs: string; exists: boolean }, allowXlsxSidecar = false, preloaded = false): void => {
+    const suffix = !e.exists
+      ? '（不存在）'
+      : (preloaded ? '（已在系统前置公共底座中提供，可直接引用、无需再调 read）' : '')
+    lines.push(String(++i) + '. ' + label + '：' + e.abs + suffix)
     if (allowXlsxSidecar && e.exists && isParseableXlsxPath(e.abs)) {
       const sidecar = ensureXlsxSidecar(project, e.abs)
       if (sidecar != null) {
@@ -432,7 +452,10 @@ function materialsBlockOf(unit: Unit, board: Board, project: string, redo: boole
   }
   for (const m of spec.must.materials) row('素材', m, true)
   if (spec.must.prev != null) row('上一版', spec.must.prev, false)
-  for (const u of spec.must.upstreams) row('上游', u, true)
+  for (const u of spec.must.upstreams) {
+    const preloaded = u.exists && u.nodeId != null && sharedPrefixNodeIds?.has(u.nodeId) === true
+    row('上游', u, !preloaded, preloaded)
+  }
   if (lines.length === 0) lines.push('（无）')
   lines.push('可读范围 = 上面这些 + 本节产物 + 本节 `.work/` + 本节技能目录（选了技能才有）；其余会被工具拒绝。')
   return lines.join('\n')
@@ -455,7 +478,7 @@ export function buildRenderContext(input: PacketInput): RenderContext {
   }
   const notes = historyOfNotes(unit, input.notes)
   const mats = existingMaterials(resolveMaterials(dialog, unit))
-  const ups = upstreamsOf(dialog, board, unit)
+  const ups = upstreamsOf(dialog, board, unit, input.sharedPrefixNodeIds)
   const redo = isHumanReject(unit.lastReject)
   const acceptance = (Array.isArray(unit.acceptance) ? unit.acceptance.map(String) : [])
     .map(stripCheckbox)
@@ -492,7 +515,7 @@ export function buildRenderContext(input: PacketInput): RenderContext {
     products: productsBlockOf(unit, dialog),
     workDir: workDirTextOf(unit, dialog),
     skillsBlock: skillsBlockOf(unit, input.dataRoot),
-    materialsBlock: materialsBlockOf(unit, board, dialog, redo, mats),
+    materialsBlock: materialsBlockOf(unit, board, dialog, redo, mats, input.sharedPrefixNodeIds),
     exceptions,
     outDir: defaultOutDir(dialog, unit.title),
     promptSections: compactPromptSections(brief?.prompt ?? ''),
@@ -569,7 +592,7 @@ export function renderPacket(input: PacketInput, opts: { snapshot?: boolean } = 
     if (snap != null) {
       ctx.materialSnapshot = snap.dir
       ctx.materials = snap.files.map((f) => f.abs)
-      ctx.materialsBlock = materialsBlockOf(input.unit, input.board, input.dialog, redo, snap.files)
+      ctx.materialsBlock = materialsBlockOf(input.unit, input.board, input.dialog, redo, snap.files, input.sharedPrefixNodeIds)
     }
   }
   return buildPacket({ promptTemplate: input.promptTemplate, ctx })

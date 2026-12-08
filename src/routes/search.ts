@@ -11,6 +11,7 @@ import type { Board, Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { readArtifact, withinDialog } from '../artifact.js'
+import { recalculateMarkdownTables } from '../formula.js'
 import {
   SEARCH_MAX_BYTES, extractReferencedSvgRels, replaceSvgTextNodes, replaceTextOccurrences,
   searchProjectCurrentContent,
@@ -387,7 +388,8 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
         if (typeof body.text !== 'string') return sendErr(res, 400, '需要 text（字符串）：要保存的产物正文')
-        const text = body.text
+        const recalc = recalculateMarkdownTables(body.text)
+        const text = recalc.text
         const note = typeof body.note === 'string' ? body.note : undefined
         // P2-9：空白产物与"没产出"同义（合稿/确认都按未产出处理），人工保存一律拒绝，
         // 避免写出一份 0 字节正文再归档成空版本。

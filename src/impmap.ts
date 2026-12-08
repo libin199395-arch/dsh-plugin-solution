@@ -63,7 +63,8 @@ export function normBody(text: string): string {
     if (s === '') continue
     s = s.replace(/^#{1,9}\s+/, '')
     s = s.replace(/^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/, '')
-    s = s.replace(/^(?:图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+)?\s*[:：、.]?\s*/, '')
+    s = s.replace(/^(?:〖(?:表|图)〗|【(?:表|图)】)([\s\S]*?)(?:〖[\/／](?:表|图)〗|【[\/／](?:表|图)】)$/, '$1').trim()
+    s = s.replace(/^附?(?:图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+){0,3}\s*[:：、.．]?\s*/, '')
     lines.push(s.replace(/\s+/g, ' '))
   }
   return lines.join('\n')

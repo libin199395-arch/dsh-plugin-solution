@@ -497,6 +497,7 @@ function buildDocSpecCore(
     const staleIds = [...new Set(staleAffected.map((a) => a.id))]
     warn('有 ' + staleIds.length + ' 个节点生成时的上游版本已更新（已按当前确认内容继续合稿）：' + preview(staleIds))
   }
+  let lastModuleNum = ''
   for (const it of items) {
     const u = unitById.get(it.id)
     const status = u?.status ?? 'planned'
@@ -536,23 +537,31 @@ function buildDocSpecCore(
     }
     // 标题层级封顶 9 级（Word 内置「标题 1–9」/母版 heading 1–9），再深的节点并到 9 级并报警
     const nodeLevel = Math.min(MAX_HEADING_LEVEL, Math.max(1, it.level))
-    if (it.level > MAX_HEADING_LEVEL) {
-      warn(`节点「${it.title}」在第 ${it.level} 层，超过 9 级上限，已按 9 级标题输出`)
-    }
-    const hNum = nextHeadingNum(nodeLevel, it.title)
-    blocks.push(tagBlock({ kind: 'heading', level: nodeLevel, text: it.title }, it, hNum))
-    if (it.kind !== 'task') {
-      if (previewMode) {
-        tocItems.push({
-          id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
-          status, confirmed, reconfirm, hasOutput: true, isFigure: false,
-        })
-        nodeStates[it.id] = {
-          id: it.id, title: it.title, kind: 'module', status, confirmed, reconfirm,
-          hasOutput: true, output: '', isText: false, headingNum: hNum,
-        }
+    const isLead = it.kind === 'task' && it.lead === true
+    let hNum = ''
+    if (isLead) {
+      // 父模块直属导语正文：不占编号、不另起子标题，直接挂在父标题正下方
+      hNum = lastModuleNum
+    } else {
+      if (it.level > MAX_HEADING_LEVEL) {
+        warn(`节点「${it.title}」在第 ${it.level} 层，超过 9 级上限，已按 9 级标题输出`)
       }
-      continue
+      hNum = nextHeadingNum(nodeLevel, it.title)
+      blocks.push(tagBlock({ kind: 'heading', level: nodeLevel, text: it.title }, it, hNum))
+      if (it.kind !== 'task') {
+        lastModuleNum = hNum
+        if (previewMode) {
+          tocItems.push({
+            id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
+            status, confirmed, reconfirm, hasOutput: true, isFigure: false,
+          })
+          nodeStates[it.id] = {
+            id: it.id, title: it.title, kind: 'module', status, confirmed, reconfirm,
+            hasOutput: true, output: '', isText: false, headingNum: hNum,
+          }
+        }
+        continue
+      }
     }
     /**
      * 2026-11-22：**非文本产物不进正文**。以前对 xlsx/docx 也按 utf8 读，ZIP 二进制直接灌进 Word 会含 NUL 字节导致合稿失败。
@@ -571,10 +580,12 @@ function buildDocSpecCore(
       else if (confirmed) warn(`【${it.title}】当前暂无正文内容，合稿已跳过正文`)
       if (previewMode) {
         if (!confirmed || reconfirm !== 'none') unconfirmedCount += 1
-        tocItems.push({
-          id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
-          status, confirmed, reconfirm, hasOutput: false, isFigure: false,
-        })
+        if (!isLead) {
+          tocItems.push({
+            id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
+            status, confirmed, reconfirm, hasOutput: false, isFigure: false,
+          })
+        }
         nodeStates[it.id] = {
           id: it.id, title: it.title, kind: 'task', status, confirmed, reconfirm,
           hasOutput: false, output: rel, isText, headingNum: hNum,
@@ -585,10 +596,12 @@ function buildDocSpecCore(
     hasOutput = true
     if (previewMode) {
       if (!confirmed || reconfirm !== 'none') unconfirmedCount += 1
-      tocItems.push({
-        id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
-        status, confirmed, reconfirm, hasOutput, isFigure: false,
-      })
+      if (!isLead) {
+        tocItems.push({
+          id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
+          status, confirmed, reconfirm, hasOutput, isFigure: false,
+        })
+      }
       nodeStates[it.id] = {
         id: it.id, title: it.title, kind: 'task', status, confirmed, reconfirm,
         hasOutput, output: rel, isText, headingNum: hNum,
@@ -935,7 +948,7 @@ export function splitTableRow(line: string): string[] {
     i += 1
   }
   cells.push(buf)
-  return cells.map((c) => c.trim())
+  return cells.map((c) => c.replace(/^[ \t]+|[ \t]+$/g, '').replace(/&nbsp;/gi, ' '))
 }
 
 /**
@@ -1307,6 +1320,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         let fontSize: number | undefined
         let colWidths: number[] | undefined
         let rowHeights: Array<number | null> | undefined
+        let hasFormulaMeta = false
         const parseStyleVal = (v: string): 'doubleOuter' | 'grid' | 'threeLine' | 'borderless' | null => {
           const s = v.trim().toLowerCase()
           if (s === '外双内单' || s === '双外单内' || s === 'doubleouter') return 'doubleOuter'
@@ -1318,6 +1332,10 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         for (const part of metaBody.split(/[|｜]/)) {
           const t = part.trim()
           if (t === '') continue
+          if (/^(?:公式|formulas?)\s*[=:]/i.test(t)) {
+            hasFormulaMeta = true
+            continue
+          }
           const st = /^(?:框线|边框|样式|style|tableStyle)\s*[=:]\s*(.+)$/i.exec(t)
           if (st != null) {
             const ps = parseStyleVal(st[1])
@@ -1360,6 +1378,10 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
             ...(colWidths != null ? { colWidths } : {}),
             ...(rowHeights != null ? { rowHeights } : {}),
           }
+          continue
+        }
+        if (hasFormulaMeta) {
+          flush()
           continue
         }
       }

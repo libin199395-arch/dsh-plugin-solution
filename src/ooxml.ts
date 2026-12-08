@@ -10,7 +10,7 @@
  */
 import { deflateRawSync, deflateSync } from 'node:zlib'
 import { stripLeadingHeadingNumber } from './headingnum.js'
-import { matchImagePageRule, type DocFormatImagePageRule } from './imagepagerule.js'
+import { matchStandalonePageRule, type DocFormatImagePageRule } from './imagepagerule.js'
 import type {
   CoverLineSpec,
   DocBlock,
@@ -525,7 +525,7 @@ function parseSvgImageInfo(bytes: Uint8Array): ImageInfo | null {
 let cachedFallback1x1Png: Uint8Array | null = null
 
 /** 纯 Node deflateSync 生成最小合法 1×1 白色 PNG（含完整 CRC32），用于 SVG 无光栅兜底时的合法回退 */
-function getFallback1x1Png(): Uint8Array {
+export function getFallback1x1Png(): Uint8Array {
   if (cachedFallback1x1Png != null) return cachedFallback1x1Png
   const makeChunk = (type: string, data: Uint8Array): Uint8Array => {
     const out = new Uint8Array(12 + data.length)
@@ -3173,7 +3173,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const rId = pkg.ensureDocImageRel(asset)
       const svgRId = asset.svgAsset != null ? pkg.ensureDocImageRel(asset.svgAsset) : undefined
       const hasCap = block.caption != null && block.caption.trim() !== ''
-      const matchedRule = matchImagePageRule(block.caption, block.path, ooxmlSpec.imagePageRules)
+      const matchedRule = matchStandalonePageRule('image', block.caption, block.path, ooxmlSpec.imagePageRules)
 
       if (matchedRule != null && matchedRule.ownPage !== false) {
         const ruleSize = matchedRule.size
@@ -3311,6 +3311,97 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
 
     if (block.kind === 'table') {
       const hasCap = block.caption != null && block.caption.trim() !== ''
+      const matchedRule = matchStandalonePageRule('table', block.caption, undefined, ooxmlSpec.imagePageRules)
+      if (matchedRule != null && matchedRule.ownPage !== false) {
+        const ruleSize = matchedRule.size
+        const ruleOrient = matchedRule.orientation
+        const ruleMargins: PageMarginsCm = {
+          top: Math.min(baseMargins.top, 2.0),
+          bottom: Math.min(baseMargins.bottom, 2.0),
+          left: Math.min(baseMargins.left, 1.8),
+          right: Math.min(baseMargins.right, 1.8),
+        }
+        const tblSecProps: SectionProps = {
+          size: ruleSize,
+          orientation: ruleOrient,
+          margins: ruleMargins,
+          headerRId: bodyHeaderRId,
+          footerRId: bodyFooterRId,
+          pageNumber: spec.footer?.pageNumber === false ? 'none' : 'decimal',
+          ...(currentSec.elements.length === 0 && currentSec.props.pageNumberStart != null
+            ? { pageNumberStart: currentSec.props.pageNumberStart }
+            : {}),
+        }
+        let targetSec: SectionChunk
+        if (currentSec.elements.length === 0) {
+          currentSec.props = tblSecProps
+          targetSec = currentSec
+        } else {
+          startEstNewPage()
+          targetSec = { props: tblSecProps, elements: [] }
+          sections.push(targetSec)
+        }
+        if (hasCap) {
+          tblCounter += 1
+          const capText = block.caption!.trim()
+          let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.caption, westFont)
+          if (tocEnabled && ooxmlSpec.toc?.listOfTables === true) {
+            const bm = allocBookmark('_Lot')
+            capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
+            lotEntries.push({
+              bookmark: bm.name,
+              level: 1,
+              text: formatCaptionLabelText('表', capText, chapterCounter, tblCounter),
+              estPage,
+            })
+          }
+          targetSec.elements.push(capXml)
+        }
+        const tblXml = buildTableXml(
+          {
+            rows: block.rows,
+            cells: block.cells,
+            colAligns: block.colAligns,
+            colWidths: block.colWidths,
+            rowHeights: block.rowHeights,
+            header: block.header,
+            style: block.style ?? defaultTablePreset,
+            fontSize: block.fontSize,
+            headerBg: block.headerBg,
+            headerBold: block.headerBold ?? spec.table?.headerBold,
+            headerAlign: block.headerAlign,
+            align: block.align,
+            rowShading: block.rowShading,
+          },
+          contentWidthCmOf(targetSec.props),
+          spec.styles?.tableText,
+          westFont,
+          revCounter,
+          revMeta,
+        )
+        if (tblXml !== '') {
+          targetSec.elements.push(tblXml)
+          targetSec.elements.push('<w:p><w:pPr><w:spacing w:before="0" w:after="80" w:line="120" w:lineRule="exact"/></w:pPr></w:p>')
+          const estRowCount = block.cells != null ? block.cells.length : block.rows.length
+          consumeEstHeight(estRowCount * 24 + (hasCap ? 26 : 10))
+        }
+        if (bi + 1 < rawBodyBlocks.length) {
+          startEstNewPage()
+          currentSec = {
+            props: {
+              size: baseSize,
+              orientation: 'portrait',
+              margins: baseMargins,
+              headerRId: bodyHeaderRId,
+              footerRId: bodyFooterRId,
+              pageNumber: spec.footer?.pageNumber === false ? 'none' : 'decimal',
+            },
+            elements: [],
+          }
+          sections.push(currentSec)
+        }
+        continue
+      }
       if (hasCap) {
         ensureSpaceOrFlip(56)
         tblCounter += 1

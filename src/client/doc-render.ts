@@ -12,7 +12,7 @@
 import { createElement as h } from 'react'
 
 import { stripLeadingHeadingNumber } from '../headingnum.js'
-import { matchImagePageRule } from '../imagepagerule.js'
+import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocFormatImage, DocFormatRecord, DocFormatTable } from '../formatlib.js'
 import type { HeadingNumberingPreset, PageNumberFormat, TableStylePreset, TextAlign } from '../ooxml.js'
 import type { CellBorderValue, TableCellBorders, TableCellSpec, TableColAlign } from '../tablemerge.js'
@@ -389,6 +389,7 @@ export interface InlineRichRun {
   underline?: boolean
   strike?: boolean
   color?: string
+  code?: boolean
 }
 
 interface InlineState {
@@ -397,6 +398,7 @@ interface InlineState {
   underline: boolean
   strike: boolean
   color?: string
+  code?: boolean
 }
 
 /** 归一行内颜色值（支持 #RGB / #RRGGBB / RRGGBB / rgb(r,g,b) → #RRGGBB） */
@@ -476,6 +478,15 @@ function findClosingToken(src: string, from: number, token: string): number {
   let i = from
   while (i < src.length) {
     if (src[i] === '\\' && i + 1 < src.length) { i += 2; continue }
+    if (src[i] === '`' && src[i + 1] !== '`') {
+      const lineEnd = src.indexOf('\n', i + 1)
+      const searchEnd = lineEnd === -1 ? src.length : lineEnd
+      const closeTick = src.indexOf('`', i + 1)
+      if (closeTick > i + 1 && closeTick < searchEnd && !src.slice(i + 1, closeTick).includes('\r')) {
+        i = closeTick + 1
+        continue
+      }
+    }
     if (src.startsWith(token, i)) {
       if (token === '*' && src[i + 1] === '*' && src[i + 2] !== '*') { i += 2; continue }
       if (i > from) return i
@@ -513,6 +524,7 @@ function parseInlineRec(src: string, st: InlineState, out: InlineRichRun[]): voi
       Boolean(prev.italic) === st.italic &&
       Boolean(prev.underline) === st.underline &&
       Boolean(prev.strike) === st.strike &&
+      Boolean(prev.code) === Boolean(st.code) &&
       (prev.color ?? '') === (st.color ?? '')
     ) {
       prev.text += buf
@@ -524,6 +536,7 @@ function parseInlineRec(src: string, st: InlineState, out: InlineRichRun[]): voi
         ...(st.underline ? { underline: true } : {}),
         ...(st.strike ? { strike: true } : {}),
         ...(st.color != null && st.color !== '' ? { color: st.color } : {}),
+        ...(st.code === true ? { code: true } : {}),
       })
     }
     buf = ''
@@ -531,6 +544,29 @@ function parseInlineRec(src: string, st: InlineState, out: InlineRichRun[]): voi
 
   let i = 0
   while (i < src.length) {
+    // Prompt 242：优先识别同行单反引号行内代码 `...`（不跨行，内容字面保留不递归解析 */__/~~；未闭合按普通字符输出）
+    if (src[i] === '`' && src[i + 1] !== '`') {
+      const lineEnd = src.indexOf('\n', i + 1)
+      const searchEnd = lineEnd === -1 ? src.length : lineEnd
+      const close = src.indexOf('`', i + 1)
+      if (close > i + 1 && close < searchEnd) {
+        const codeText = src.slice(i + 1, close)
+        if (!codeText.includes('\r')) {
+          flush()
+          out.push({
+            text: codeText,
+            ...(st.bold ? { bold: true } : {}),
+            ...(st.italic ? { italic: true } : {}),
+            ...(st.underline ? { underline: true } : {}),
+            ...(st.strike ? { strike: true } : {}),
+            ...(st.color != null && st.color !== '' ? { color: st.color } : {}),
+            code: true,
+          })
+          i = close + 1
+          continue
+        }
+      }
+    }
     // 反斜杠转义（\* \_ \~ \\ \ < >）
     if (src[i] === '\\' && i + 1 < src.length && '*_~\\<>'.includes(src[i + 1])) {
       buf += src[i + 1]
@@ -679,6 +715,7 @@ function wrapInlineRun(
   key: string,
 ): unknown {
   let out = node
+  if (run.code === true) out = h('code', { key: key + '-cd' }, out)
   if (run.strike === true) out = h('s', { key }, out)
   if (run.underline === true) out = h('u', { key }, out)
   if (run.italic === true) out = h('em', { key }, out)
@@ -870,6 +907,7 @@ export function DocTableView(props: DocTableViewProps): unknown {
           style: {
             padding: cellPad,
             verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
+            whiteSpace: 'pre-wrap',
             ...(isHeader ? borders.th : borders.td),
             ...cellBorderStylesOf(cell.borders, scale),
             ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
@@ -891,7 +929,10 @@ export function DocTableView(props: DocTableViewProps): unknown {
         if (colSpan > 1) attrs.colSpan = colSpan
         const tag = useTh ? 'th' : 'td'
         const rawText = cell.text ?? ''
-        return h(tag, attrs, rawText.trim() === '' ? '\u00a0' : renderText(rawText, kp + '-' + String(ri) + '-' + String(ci)))
+        const displayText = rawText === ''
+          ? '\u00a0'
+          : renderText(rawText.endsWith('\n') ? rawText + '\u00a0' : rawText, kp + '-' + String(ri) + '-' + String(ci))
+        return h(tag, attrs, displayText)
       }),
     )
     })),
@@ -928,7 +969,6 @@ export const DOC_PAGE_SAMPLE: DocSampleBlock[] = [
       ['2', '智能分析平台', '提供多维指标分析与可视化看板', '大数据局'],
       ['3', '安全保障体系', '满足等保三级与数据分类分级要求', '安全运维部'],
     ],
-    colAligns: ['center', 'left', 'left', 'left'],
   },
   { kind: 'heading', level: 3, text: '核心模块说明' },
   { kind: 'para', text: '正文段落演示首行缩进与段前段后间距，开启一级标题章前分页时下一章将自动另起新页。' },
@@ -1042,7 +1082,7 @@ export function buildFormatPreviewPages(
         tocEntryMeta.push({ level: lv, text: prefix + hText, bodyPageIdx: bodyPages.length })
       }
     } else if (block.kind === 'image') {
-      const matched = matchImagePageRule(block.caption, undefined, format.image.pageRules)
+      const matched = matchStandalonePageRule('image', block.caption, undefined, format.image.pageRules)
       if (matched != null && matched.ownPage !== false) {
         flushCur()
         bodyPages.push({
@@ -1066,10 +1106,29 @@ export function buildFormatPreviewPages(
         lofEntries.push({ text: (block.caption ?? '').trim() || block.hint || '示例图', bodyPageIdx: bodyPages.length })
       }
     } else if (block.kind === 'table') {
-      const target = ensureCur()
-      target.blocks.push({ block, blockIndex: bi })
-      target.hasTable = true
-      lotEntries.push({ text: (block.caption ?? '').trim() || '示例表', bodyPageIdx: bodyPages.length })
+      const matched = matchStandalonePageRule('table', block.caption, undefined, format.image.pageRules)
+      if (matched != null && matched.ownPage !== false) {
+        flushCur()
+        bodyPages.push({
+          size: matched.size,
+          orientation: matched.orientation,
+          blocks: [{ block, blockIndex: bi }],
+          hasTable: true,
+          hasMedia: false,
+          matchedRulePattern: matched.pattern,
+        })
+        lotEntries.push({ text: (block.caption ?? '').trim() || '示例表', bodyPageIdx: bodyPages.length - 1 })
+      } else {
+        const target = ensureCur()
+        if (matched != null) {
+          target.size = matched.size
+          target.orientation = matched.orientation
+          target.matchedRulePattern = matched.pattern
+        }
+        target.blocks.push({ block, blockIndex: bi })
+        target.hasTable = true
+        lotEntries.push({ text: (block.caption ?? '').trim() || '示例表', bodyPageIdx: bodyPages.length })
+      }
     } else {
       const target = ensureCur()
       target.blocks.push({ block, blockIndex: bi })
@@ -1303,6 +1362,7 @@ export function DocPagePreview(props: DocPagePreviewProps): unknown {
               width: pgWpx + 'px',
               minHeight: pgHpx + 'px',
               background: '#fff',
+              color: '#111827',
               boxShadow: '0 3px 14px rgba(15,23,42,0.10), 0 0 0 1px rgba(15,23,42,0.05)',
               boxSizing: 'border-box',
               display: 'flex',

@@ -110,6 +110,21 @@ export function writePolishPresets(dataRoot: string, raw: unknown): PolishPreset
   return list
 }
 
+/** 极速直连 LLM 润色系统提示词（零工具开销，直接返回纯正文） */
+export const POLISH_QUICK_SYSTEM =
+  '你是资深工程方案文字编辑。请按用户要求润色下方原文，严格保留全部技术指标、数字、专有名词及行内格式标记（**加粗**、*斜体*、<u>下划线</u>、~~删除线~~、〖粗〗〖/粗〗）。仅直接输出润色后的纯正文，不要包含开场白、解释、引号或 Markdown 代码围栏。'
+
+/** 构造极速直连 LLM 润色用户输入（无 structured_output 工具说明） */
+export function buildQuickPolishPrompt(selectedText: string, instruction: string): string {
+  return [
+    '【润色要求】',
+    instruction.trim(),
+    '',
+    '【待润色原文】',
+    selectedText.trim(),
+  ].join('\n')
+}
+
 /** 构造极简润色提示词（只带选区原文 + 指令，不读节点提示词与无关上下文） */
 export function buildPolishPrompt(selectedText: string, instruction: string): string {
   return [

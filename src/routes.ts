@@ -33,6 +33,9 @@ import { createSearchHandlers } from './routes/search.js'
 import { createUnitsExecHandlers } from './routes/units-exec.js'
 import { createUnitsConfigHandlers } from './routes/units-config.js'
 import { createUnitsFormFilesHandlers } from './routes/units-form-files.js'
+import { createTableXlsxHandlers } from './routes/table-xlsx.js'
+import { createImHandlers } from './routes/im.js'
+import { createBillingHandlers } from './routes/billing.js'
 
 interface WebServer {
   register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: Req, res: Res) => void | Promise<void> }): () => void
@@ -49,6 +52,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/deliverable-templates/preview',
   '/unit/template/preview',
   '/project/import-preview',
+  '/project/match-library',
   '/transfer/scenario/dry-run',
   '/library/scenario-nodes/batch-preview',
   '/import/parse',
@@ -60,6 +64,10 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/abort',
   '/unit/abort',
   '/assemble/to-pdf/cancel',
+  '/table/export-xlsx',
+  '/table/import-xlsx',
+  '/im/send',
+  '/im/alert/clear',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -111,6 +119,7 @@ function notifyWriteToDaemon(
 
   const reqBody = lastParsedBodyOf(req)
   if (sub === '/preset/refresh' && reqBody?.dryRun === true) return
+  if (sub === '/dialog/meta' && resJson?.renamedDir === true) return
 
   if (isAssetsWriteRoute(sub)) {
     daemon.notifyLocalAssetsWrite()
@@ -118,6 +127,7 @@ function notifyWriteToDaemon(
   }
 
   const projectDir = pickAbsolutePath(
+    sub === '/dialog/meta' ? resJson?.dir : undefined,
     u.searchParams.get('project'),
     u.searchParams.get('dialog'),
     reqBody?.project,
@@ -189,6 +199,9 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createSearchHandlers({ deps: effDeps }),
     ...createVersionsHandlers({ deps: effDeps }),
     ...createImportHandlers({ deps: effDeps }),
+    ...createTableXlsxHandlers(),
+    ...createImHandlers({ deps: effDeps }),
+    ...createBillingHandlers(effDeps),
   ]
 
   const off = ws.register({

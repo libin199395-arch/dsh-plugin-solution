@@ -1472,7 +1472,7 @@ export function ScenarioEditor(props: {
         headLeftEl,
         h('span', { className: 'sw-grow' }),
         headRightEl,
-        h('button', { type: 'button', className: 'sw-btn', onClick: back }, '返回'),
+        h('button', { type: 'button', className: 'sw-btn sw-scned-back', onClick: back }, '返回'),
       ),
     fixedBannersEl,
     h('div', { className: 'sw-scned-body' + (isMobile ? ' sw-mob-single' : '') },

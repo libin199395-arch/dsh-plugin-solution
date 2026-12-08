@@ -7,6 +7,7 @@
  *  - 增/删/改只操作目标区间切片，其余块、空行、`〖粗〗`、`【合并上】/【合并左】`、`【待确认】` 100% 原样保留。
  */
 import type { MdTableAlign, MdTableStyle } from './mdtable.js'
+import { parseFormulaMapJson, serializeFormulaMapJson, type TableFormulaMap } from '../formula.ts'
 import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
 import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocPreviewBlock } from '../docgen.js'
@@ -69,6 +70,10 @@ export interface EditableTableBlock extends EditableBlockBase {
   colWidths?: number[]
   /** 显式最小行高（pt，null 表示自动） */
   rowHeights?: Array<number | null>
+  /** 单元格公式映射（键为大写 A1 坐标） */
+  formulas?: TableFormulaMap
+  /** 可选表格自身题注（无紧邻前置 〖表〗 块时作为兜底） */
+  caption?: string
 }
 
 export interface EditableImageBlock extends EditableBlockBase {
@@ -132,6 +137,13 @@ function splitLinesWithOffsets(text: string): LineSpan[] {
   return out
 }
 
+function stripPipePadding(raw: string): string {
+  let s = raw
+  if (s.startsWith(' ')) s = s.slice(1)
+  if (s.endsWith(' ')) s = s.slice(0, -1)
+  return s
+}
+
 function splitPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
@@ -149,22 +161,24 @@ function splitPipeRow(line: string): string[] {
       continue
     }
     if (s[i] === '|') {
-      out.push(buf.trim())
+      out.push(stripPipePadding(buf))
       buf = ''
       continue
     }
     buf += s[i]
   }
-  out.push(buf.trim())
+  out.push(stripPipePadding(buf))
   return out
 }
 
 function unescapeCell(raw: string): string {
-  return raw.trim().replace(/<br\s*\/?>/gi, '\n')
+  return raw
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
 }
 
 function isSeparatorCells(cells: string[]): boolean {
-  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c))
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.trim()))
 }
 
 function parseMdAligns(cells: string[], cols: number): MdTableAlign[] {
@@ -175,7 +189,8 @@ function parseMdAligns(cells: string[], cols: number): MdTableAlign[] {
     const right = c.endsWith(':')
     if (left && right) out.push('center')
     else if (right) out.push('right')
-    else out.push('left')
+    else if (left) out.push('left')
+    else out.push('default')
   }
   return out
 }
@@ -319,6 +334,7 @@ export interface TableMetaLine {
   fontSize?: number
   colWidths?: number[]
   rowHeights?: Array<number | null>
+  formulas?: TableFormulaMap
 }
 
 const BP_TABLE_STYLE_LABEL: Record<MdTableStyle, string> = {
@@ -348,9 +364,16 @@ export function parseTableMetaLine(line: string): TableMetaLine | null {
   let fontSize: number | undefined
   let colWidths: number[] | undefined
   let rowHeights: Array<number | null> | undefined
+  let formulas: TableFormulaMap | undefined
   for (const part of body.split(/[|｜]/)) {
     const t = part.trim()
     if (t === '') continue
+    const fm = /^(?:公式|formulas?)\s*[=:]\s*(.+)$/i.exec(t)
+    if (fm != null) {
+      const parsedFormulas = parseFormulaMapJson(fm[1])
+      if (parsedFormulas != null) formulas = parsedFormulas
+      continue
+    }
     const st = /^(?:框线|边框|样式|style|tableStyle)\s*[=:]\s*(.+)$/i.exec(t)
     if (st != null) {
       const parsed = parseBpTableStyle(st[1])
@@ -385,12 +408,13 @@ export function parseTableMetaLine(line: string): TableMetaLine | null {
       if (arr.some((x) => x != null)) rowHeights = arr
     }
   }
-  if (tableStyle == null && fontSize == null && colWidths == null && rowHeights == null) return null
+  if (tableStyle == null && fontSize == null && colWidths == null && rowHeights == null && formulas == null) return null
   return {
     ...(tableStyle != null ? { tableStyle } : {}),
     ...(fontSize != null ? { fontSize } : {}),
     ...(colWidths != null ? { colWidths } : {}),
     ...(rowHeights != null ? { rowHeights } : {}),
+    ...(formulas != null ? { formulas } : {}),
   }
 }
 
@@ -414,6 +438,10 @@ export function formatTableMetaLine(
   }
   if (meta.rowHeights != null && meta.rowHeights.some((h) => h != null && h > 0)) {
     mods.push('行高=' + meta.rowHeights.map((h) => (h != null && h > 0 ? String(Math.round(h * 10) / 10) : '0')).join(','))
+  }
+  const formulaJson = serializeFormulaMapJson(meta.formulas)
+  if (formulaJson !== '') {
+    mods.push('公式=' + formulaJson)
   }
   return mods.length > 0 ? '<!-- 表格|' + mods.join('|') + ' -->' : ''
 }
@@ -625,6 +653,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         ...(tblMeta.fontSize != null ? { fontSize: tblMeta.fontSize } : {}),
         ...(tblMeta.colWidths != null ? { colWidths: tblMeta.colWidths } : {}),
         ...(tblMeta.rowHeights != null ? { rowHeights: tblMeta.rowHeights } : {}),
+        ...(tblMeta.formulas != null ? { formulas: tblMeta.formulas } : {}),
       })
       i = endLineIdx
       continue
@@ -1120,62 +1149,117 @@ export function resolveImageBlockCaption(blocks: readonly EditableBlock[], idx: 
   return blk.alt.trim()
 }
 
+/**
+ * 解析表格块对应的有效表注文字：
+ * 1. 优先取紧邻其前的独立表题注块（`〖表〗…〖/表〗`）；
+ * 2. 否则取表格块自身的 `caption` 字段。
+ */
+export function resolveTableBlockCaption(blocks: readonly EditableBlock[], idx: number): string {
+  const blk = blocks[idx]
+  if (blk == null || blk.kind !== 'table') return ''
+  const prev = idx > 0 ? blocks[idx - 1] : null
+  if (prev != null && prev.kind === 'caption' && prev.tag === '表' && prev.text.trim() !== '') {
+    return prev.text.trim()
+  }
+  return (blk.caption ?? '').trim()
+}
+
 export function formatStandaloneImageRuleLabel(rule: Pick<DocFormatImagePageRule, 'size' | 'orientation'>): string {
   const sizeTxt = rule.size === 'A3' ? 'A3' : 'A4'
   const oriTxt = rule.orientation === 'landscape' ? '横向' : '纵向'
-  return `${sizeTxt} ${oriTxt} · 独立大图页`
+  return `${sizeTxt} ${oriTxt} · 独立分页`
 }
+
+export const formatStandalonePageRuleLabel = formatStandaloneImageRuleLabel
 
 export type ImagePageRuleMatcher = (
   caption: string | undefined,
   path: string | undefined,
 ) => DocFormatImagePageRule | null
 
+export type TablePageRuleMatcher = (
+  caption: string | undefined,
+) => DocFormatImagePageRule | null
+
 export interface SheetSeg<T = unknown> {
   paperSize: 'A4' | 'A3'
   orientation: 'portrait' | 'landscape'
   standaloneImage?: boolean
+  standaloneKind?: 'image' | 'table'
   ruleLabel?: string
   divider: EditablePageBreakBlock | EditableOrientationBlock | null
   items: T[]
 }
 
 /**
- * 检测块序列中是否存在命中独立大图分页规则（`ownPage !== false`）的图片块。
+ * 检测块序列中是否存在命中独立分页规则（`ownPage !== false`）的图片块或表格块。
  */
 export function hasAutoPageRuleImageBlocks(
   blocks: readonly EditableBlock[],
   matchRule?: ImagePageRuleMatcher | null,
+  matchTableRule?: TablePageRuleMatcher | null,
 ): boolean {
-  if (matchRule == null) return false
+  if (matchRule == null && matchTableRule == null) return false
   for (let i = 0; i < blocks.length; i += 1) {
     const blk = blocks[i]
-    if (blk.kind !== 'image') continue
-    const caption = resolveImageBlockCaption(blocks, i)
-    const matched = matchRule(caption, blk.path)
-    if (matched != null && matched.ownPage !== false) return true
+    if (blk.kind === 'image' && matchRule != null) {
+      const caption = resolveImageBlockCaption(blocks, i)
+      const matched = matchRule(caption, blk.path)
+      if (matched != null && matched.ownPage !== false) return true
+    } else if (blk.kind === 'table' && matchTableRule != null) {
+      const caption = resolveTableBlockCaption(blocks, i)
+      const matched = matchTableRule(caption)
+      if (matched != null && matched.ownPage !== false) return true
+    }
   }
   return false
 }
 
+export const hasAutoPageRuleBlocks = hasAutoPageRuleImageBlocks
+
 /**
  * 将块序列拆分为多纸页渲染段（`SheetSeg`）：
  *  - 支持手工 `<!-- pagebreak -->` 与 `<!-- orientation: landscape|portrait -->`；
- *  - 支持格式库 `image.pageRules`（`ownPage !== false`）：命中规则的图片单独拆为对应纸张尺寸与方向的独立大图页
- *    （紧随其后的独立图题注留在同页），并在其后有其他内容块时自动新起一张恢复到先前方向（`curOri`）与 `A4` 尺寸的纸页。
+ *  - 支持格式库 `image.pageRules`（`ownPage !== false`）：命中规则的图片（含紧随其后的独立图题注）或表格（含紧邻前置的 `〖表〗` 题注）
+ *    单独拆为对应纸张尺寸与方向的独立纸页，并在其后有其他内容块时自动新起一张恢复到先前方向（`curOri`）与 `A4` 尺寸的纸页。
  */
 export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   blocks: readonly EditableBlock[],
   options: {
     initialOrientation: 'portrait' | 'landscape'
     matchRule?: ImagePageRuleMatcher | null
+    matchTableRule?: TablePageRuleMatcher | null
     mapItem?: (block: EditableBlock, index: number) => T
   },
 ): SheetSeg<T>[] {
   const mapItem = options.mapItem ?? ((blk: EditableBlock) => blk as unknown as T)
   const matchRule = options.matchRule ?? null
+  const matchTableRule = options.matchTableRule ?? null
   let curOri: 'portrait' | 'landscape' = options.initialOrientation
   const sheets: SheetSeg<T>[] = [{ paperSize: 'A4', orientation: curOri, divider: null, items: [] }]
+
+  const pushStandaloneSheet = (matched: DocFormatImagePageRule, kind: 'image' | 'table', segItems: T[]): void => {
+    const last = sheets[sheets.length - 1]
+    const ruleLabel = formatStandaloneImageRuleLabel(matched)
+    if (last.items.length === 0 && last.standaloneImage !== true) {
+      last.paperSize = matched.size
+      last.orientation = matched.orientation
+      last.standaloneImage = true
+      last.standaloneKind = kind
+      last.ruleLabel = ruleLabel
+      last.items = segItems
+    } else {
+      sheets.push({
+        paperSize: matched.size,
+        orientation: matched.orientation,
+        standaloneImage: true,
+        standaloneKind: kind,
+        ruleLabel,
+        divider: null,
+        items: segItems,
+      })
+    }
+  }
 
   for (let i = 0; i < blocks.length; i += 1) {
     const blk = blocks[i]
@@ -1198,24 +1282,27 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
           segItems.push(mapItem(next, i + 1))
           i += 1
         }
-        const last = sheets[sheets.length - 1]
-        const ruleLabel = formatStandaloneImageRuleLabel(matched)
-        if (last.items.length === 0 && last.standaloneImage !== true) {
-          last.paperSize = matched.size
-          last.orientation = matched.orientation
-          last.standaloneImage = true
-          last.ruleLabel = ruleLabel
-          last.items = segItems
-        } else {
-          sheets.push({
-            paperSize: matched.size,
-            orientation: matched.orientation,
-            standaloneImage: true,
-            ruleLabel,
-            divider: null,
-            items: segItems,
-          })
+        pushStandaloneSheet(matched, 'image', segItems)
+        continue
+      }
+    }
+    if (blk.kind === 'caption' && blk.tag === '表' && matchTableRule != null) {
+      const next = blocks[i + 1]
+      if (next != null && next.kind === 'table') {
+        const caption = resolveTableBlockCaption(blocks, i + 1)
+        const matched = matchTableRule(caption)
+        if (matched != null && matched.ownPage !== false) {
+          pushStandaloneSheet(matched, 'table', [mapItem(blk, i), mapItem(next, i + 1)])
+          i += 1
+          continue
         }
+      }
+    }
+    if (blk.kind === 'table' && matchTableRule != null) {
+      const caption = resolveTableBlockCaption(blocks, i)
+      const matched = matchTableRule(caption)
+      if (matched != null && matched.ownPage !== false) {
+        pushStandaloneSheet(matched, 'table', [mapItem(blk, i)])
         continue
       }
     }

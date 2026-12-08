@@ -3,8 +3,17 @@
  *
  * 供客户端可视化表格编辑器与 Node 单元测试共用。
  */
+import {
+  formatCellCoord,
+  parseFormulaMapJson,
+  recalculateTableGrid,
+  serializeFormulaMapJson,
+  shiftTableFormulas,
+  type FormulaShiftOp,
+  type TableFormulaMap,
+} from '../formula.ts'
 
-export type MdTableAlign = 'left' | 'center' | 'right'
+export type MdTableAlign = 'default' | 'left' | 'center' | 'right'
 export type MdTableStyle = 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
 
 export interface MdTable {
@@ -19,6 +28,8 @@ export interface MdTable {
   colWidths?: number[]
   /** 显式最小行高（pt，null 表示自动） */
   rowHeights?: Array<number | null>
+  /** 单元格公式映射（键为大写 A1 坐标；正文存实值、元数据注释存公式） */
+  formulas?: TableFormulaMap
 }
 
 export interface DetectedMdTable extends MdTable {
@@ -105,19 +116,37 @@ export function splitMdTableRow(line: string): string[] {
   return cells
 }
 
-/** 将单个 Markdown 单元格文本反转义为可编辑纯文本（`\|` 已在拆格时还原；`<br>` 还原为 `\n`） */
-function unescapeCell(raw: string): string {
-  return raw.trim().replace(/<br\s*\/?>/gi, '\n')
+/** 剥离 Markdown 管道语法紧邻的至多 1 个前导空格与至多 1 个尾随空格（保留其余用户显式空格） */
+function stripPipePadding(raw: string): string {
+  let s = raw
+  if (s.startsWith(' ')) s = s.slice(1)
+  if (s.endsWith(' ')) s = s.slice(0, -1)
+  return s
 }
 
-/** 将单个可编辑单元格文本转义为安全 Markdown 单元格（`|` → `\|`，换行 → `<br>`） */
+/** 将首尾显式半角空格编码为 `&nbsp;`（中间连续空格与全角空格原样保留，无首尾空格时结果完全不变） */
+function encodeEdgeSpaces(s: string): string {
+  return s
+    .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
+    .replace(/ +$/, (m) => '&nbsp;'.repeat(m.length))
+}
+
+/** 将单个 Markdown 单元格文本反转义为可编辑纯文本（`\|` 已在拆格时还原；`&nbsp;` 还原为空格；`<br>` 还原为 `\n`） */
+function unescapeCell(raw: string): string {
+  return stripPipePadding(raw)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+}
+
+/** 将单个可编辑单元格文本转义为安全 Markdown 单元格（`|` → `\|`，换行 → `<br>`，首尾显式空格 → `&nbsp;`） */
 export function escapeMdTableCell(raw: string): string {
-  return raw
+  const norm = String(raw ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .trim()
+    .replace(/\u00a0/g, ' ')
     .replace(/\|/g, '\\|')
     .replace(/\n/g, '<br>')
+  return encodeEdgeSpaces(norm)
 }
 
 /** 判断某行是否为合法 Markdown 表格分隔行，并解析各列对齐方式；非法返回 null */
@@ -134,7 +163,8 @@ export function parseSeparatorRow(line: string): MdTableAlign[] | null {
     const right = c.endsWith(':')
     if (left && right) aligns.push('center')
     else if (right) aligns.push('right')
-    else aligns.push('left')
+    else if (left) aligns.push('left')
+    else aligns.push('default')
   }
   return aligns
 }
@@ -227,7 +257,7 @@ export function detectTableAtCursor(text: string, pos: number): DetectedMdTable 
   const aligns: MdTableAlign[] = []
   for (let c = 0; c < colCount; c += 1) {
     headers.push(rawHeaders[c] ?? '')
-    aligns.push(rawAligns[c] ?? 'left')
+    aligns.push(rawAligns[c] ?? 'default')
   }
   const rows = rawRows.map((r) => {
     const padded: string[] = []
@@ -249,6 +279,7 @@ export function detectTableAtCursor(text: string, pos: number): DetectedMdTable 
     ...(metaAbove?.fontSize != null ? { fontSize: metaAbove.fontSize } : {}),
     ...(metaAbove?.colWidths != null ? { colWidths: metaAbove.colWidths } : {}),
     ...(metaAbove?.rowHeights != null ? { rowHeights: metaAbove.rowHeights } : {}),
+    ...(metaAbove?.formulas != null ? { formulas: metaAbove.formulas } : {}),
   }
 }
 
@@ -257,6 +288,7 @@ export interface MdTableMeta {
   fontSize?: number
   colWidths?: number[]
   rowHeights?: Array<number | null>
+  formulas?: TableFormulaMap
 }
 
 const TABLE_STYLE_TO_LABEL: Record<MdTableStyle, string> = {
@@ -285,9 +317,16 @@ function parseMetaLine(line: string): MdTableMeta | null {
   let fontSize: number | undefined
   let colWidths: number[] | undefined
   let rowHeights: Array<number | null> | undefined
+  let formulas: TableFormulaMap | undefined
   for (const part of body.split(/[|｜]/)) {
     const t = part.trim()
     if (t === '') continue
+    const fm = /^(?:公式|formulas?)\s*[=:]\s*(.+)$/i.exec(t)
+    if (fm != null) {
+      const parsedFormulas = parseFormulaMapJson(fm[1])
+      if (parsedFormulas != null) formulas = parsedFormulas
+      continue
+    }
     const st = /^(?:框线|边框|样式|style|tableStyle)\s*[=:]\s*(.+)$/i.exec(t)
     if (st != null) {
       const parsed = parseTableStyleValue(st[1])
@@ -322,28 +361,38 @@ function parseMetaLine(line: string): MdTableMeta | null {
       if (arr.some((x) => x != null)) rowHeights = arr
     }
   }
-  if (tableStyle == null && fontSize == null && colWidths == null && rowHeights == null) return null
+  if (tableStyle == null && fontSize == null && colWidths == null && rowHeights == null && formulas == null) return null
   return {
     ...(tableStyle != null ? { tableStyle } : {}),
     ...(fontSize != null ? { fontSize } : {}),
     ...(colWidths != null ? { colWidths } : {}),
     ...(rowHeights != null ? { rowHeights } : {}),
+    ...(formulas != null ? { formulas } : {}),
   }
 }
 
-/** 将结构化表格序列化为规整的 Markdown 表格字符串（保留 :-- / :--: / --:，可选 `<!-- 表格|... -->` 元数据注释行） */
+/** 将结构化表格序列化为规整的 Markdown 表格字符串（保留 --- / :-- / :--: / --:，可选 `<!-- 表格|... -->` 元数据注释行） */
 export function serializeMdTable(table: MdTable): string {
   let colCount = Math.max(table.headers.length, table.aligns.length, 1)
   for (const r of table.rows) {
     if (r.length > colCount) colCount = r.length
   }
 
+  let effHeaders = Array.from({ length: colCount }, (_, c) => table.headers[c] ?? '')
+  let effRows = table.rows.map((r) => Array.from({ length: colCount }, (_, c) => r[c] ?? ''))
+  const formulaJson = serializeFormulaMapJson(table.formulas)
+  if (formulaJson !== '' && table.formulas != null) {
+    const recalc = recalculateTableGrid([effHeaders, ...effRows], table.formulas)
+    effHeaders = recalc.rows[0] ?? effHeaders
+    effRows = recalc.rows.slice(1)
+  }
+
   const headCells: string[] = []
   const sepCells: string[] = []
   for (let c = 0; c < colCount; c += 1) {
-    headCells.push(escapeMdTableCell(table.headers[c] ?? ''))
-    const a = table.aligns[c] ?? 'left'
-    sepCells.push(a === 'center' ? ':--:' : a === 'right' ? '--:' : ':--')
+    headCells.push(escapeMdTableCell(effHeaders[c] ?? ''))
+    const a = table.aligns[c] ?? 'default'
+    sepCells.push(a === 'center' ? ':--:' : a === 'right' ? '--:' : a === 'left' ? ':--' : '---')
   }
 
   const out: string[] = []
@@ -358,12 +407,15 @@ export function serializeMdTable(table: MdTable): string {
     metaMods.push('列宽=' + table.colWidths.slice(0, colCount).map((w) => String(Math.round(Math.max(0.5, w) * 100) / 100)).join(','))
   }
   if (table.rowHeights != null && table.rowHeights.some((h) => h != null && h > 0)) {
-    const totalR = 1 + table.rows.length
+    const totalR = 1 + effRows.length
     const rhSlice = Array.from({ length: totalR }, (_, i) => {
       const h = table.rowHeights?.[i]
       return h != null && h > 0 ? String(Math.round(h * 10) / 10) : '0'
     })
     metaMods.push('行高=' + rhSlice.join(','))
+  }
+  if (formulaJson !== '') {
+    metaMods.push('公式=' + formulaJson)
   }
   if (metaMods.length > 0) out.push('<!-- 表格|' + metaMods.join('|') + ' -->')
 
@@ -371,7 +423,7 @@ export function serializeMdTable(table: MdTable): string {
     '| ' + headCells.join(' | ') + ' |',
     '| ' + sepCells.join(' | ') + ' |',
   )
-  for (const r of table.rows) {
+  for (const r of effRows) {
     const cells: string[] = []
     for (let c = 0; c < colCount; c += 1) {
       cells.push(escapeMdTableCell(r[c] ?? ''))
@@ -389,7 +441,7 @@ export function createEmptyMdTable(dataRows = 3, cols = 4): MdTable {
   const aligns: MdTableAlign[] = []
   for (let i = 0; i < c; i += 1) {
     headers.push('列' + String(i + 1))
-    aligns.push('left')
+    aligns.push('default')
   }
   const rows: string[][] = []
   for (let i = 0; i < r; i += 1) {
@@ -475,7 +527,7 @@ export function applyTsvPasteToTable(
   const needCols = startCol + pasteCols
   while (nextHeaders.length < needCols) {
     nextHeaders.push('列' + String(nextHeaders.length + 1))
-    nextAligns.push('left')
+    nextAligns.push('default')
     for (const r of nextRows) r.push('')
     if (nextColWidths != null) nextColWidths.push(2.5)
   }
@@ -486,18 +538,27 @@ export function applyTsvPasteToTable(
     if (nextRowHeights != null) nextRowHeights.push(null)
   }
 
+  const nextFormulas: TableFormulaMap | undefined = table.formulas != null ? cloneFormulaMap(table.formulas) : undefined
+  let workingFormulas = nextFormulas
   for (let dr = 0; dr < tsv.length; dr += 1) {
     const tr = startRow + dr
     const srcRow = tsv[dr]
     for (let dc = 0; dc < srcRow.length; dc += 1) {
       const tc = startCol + dc
       const val = (srcRow[dc] ?? '').replace(/\r?\n/g, '<br>')
+      const coord = formatCellCoord(tr, tc)
+      if (val.trim().startsWith('=') && val.trim().length > 1) {
+        if (workingFormulas == null) workingFormulas = {}
+        workingFormulas[coord] = { f: val.trim() }
+      } else if (workingFormulas != null && coord in workingFormulas) {
+        delete workingFormulas[coord]
+      }
       if (tr === 0) nextHeaders[tc] = val
       else nextRows[tr - 1][tc] = val
     }
   }
 
-  return {
+  const outTbl: MdTable = {
     headers: nextHeaders,
     aligns: nextAligns,
     rows: nextRows,
@@ -505,7 +566,14 @@ export function applyTsvPasteToTable(
     ...(table.fontSize != null ? { fontSize: table.fontSize } : {}),
     ...(nextColWidths != null ? { colWidths: nextColWidths } : {}),
     ...(nextRowHeights != null ? { rowHeights: nextRowHeights } : {}),
+    ...(workingFormulas != null && Object.keys(workingFormulas).length > 0 ? { formulas: workingFormulas } : {}),
   }
+  if (outTbl.formulas != null) {
+    const recalc = recalculateTableGrid([outTbl.headers, ...outTbl.rows], outTbl.formulas)
+    outTbl.headers = recalc.rows[0] ?? outTbl.headers
+    outTbl.rows = recalc.rows.slice(1)
+  }
+  return outTbl
 }
 
 /** 纯函数：更新第 `colIndex` 列的宽度（cm，下限 1.2cm） */
@@ -750,10 +818,33 @@ export function isMergeLeftCell(raw: string): boolean {
   return CELL_MERGE_LEFT_RE.test(stripCellInlineMeta(raw))
 }
 
+function cloneFormulaMap(formulas: TableFormulaMap): TableFormulaMap {
+  const out: TableFormulaMap = {}
+  for (const [k, v] of Object.entries(formulas)) {
+    if (v != null && typeof v.f === 'string') {
+      out[k] = v.fmt != null ? { f: v.f, fmt: v.fmt } : { f: v.f }
+    }
+  }
+  return out
+}
+
+function applyFormulaShiftAndRecalc(g: MdTable, op: FormulaShiftOp): void {
+  if (g.formulas == null || Object.keys(g.formulas).length === 0) return
+  const shifted = shiftTableFormulas(g.formulas, op)
+  if (Object.keys(shifted).length === 0) {
+    delete g.formulas
+    return
+  }
+  g.formulas = shifted
+  const recalc = recalculateTableGrid([g.headers, ...g.rows], shifted)
+  g.headers = recalc.rows[0] ?? g.headers
+  g.rows = recalc.rows.slice(1)
+}
+
 function cloneMdTableGrid(table: MdTable): MdTable {
   const cols = Math.max(1, table.headers.length)
   const headers = Array.from({ length: cols }, (_, c) => table.headers[c] ?? '')
-  const aligns = Array.from({ length: cols }, (_, c) => table.aligns[c] ?? 'left')
+  const aligns = Array.from({ length: cols }, (_, c) => table.aligns[c] ?? 'default')
   const rows = table.rows.map((r) => Array.from({ length: cols }, (_, c) => r[c] ?? ''))
   return {
     headers,
@@ -763,6 +854,7 @@ function cloneMdTableGrid(table: MdTable): MdTable {
     ...(table.fontSize != null ? { fontSize: table.fontSize } : {}),
     ...(table.colWidths != null ? { colWidths: [...table.colWidths] } : {}),
     ...(table.rowHeights != null ? { rowHeights: [...table.rowHeights] } : {}),
+    ...(table.formulas != null && Object.keys(table.formulas).length > 0 ? { formulas: cloneFormulaMap(table.formulas) } : {}),
   }
 }
 
@@ -824,6 +916,7 @@ export function insertMdTableRow(
       heights.splice(0, 0, inherited)
       g.rowHeights = heights
     }
+    applyFormulaShiftAndRecalc(g, { kind: 'insertRow', atVisualRow: 0 })
     return { table: g, focusRow: 0 }
   }
   const at = Math.max(0, Math.min(g.rows.length, bodyIdx))
@@ -849,6 +942,7 @@ export function insertMdTableRow(
     heights.splice(insertVisualIdx, 0, inherited)
     g.rowHeights = heights
   }
+  applyFormulaShiftAndRecalc(g, { kind: 'insertRow', atVisualRow: at + 1 })
   return { table: g, focusRow: at + 1 }
 }
 
@@ -896,6 +990,7 @@ export function deleteMdTableRows(
     heights.splice(r0, delCount)
     g.rowHeights = heights
   }
+  applyFormulaShiftAndRecalc(g, { kind: 'deleteRows', minR: r0, maxR: r0 + delCount - 1 })
   return { table: g, focusRow: Math.min(r0, g.rows.length) }
 }
 
@@ -912,7 +1007,7 @@ export function insertMdTableCol(
   const idx = Math.max(0, Math.min(oldCols, at))
   const headInsideMerge = idx > 0 && idx < g.headers.length && isMergeLeftCell(g.headers[idx] ?? '')
   g.headers.splice(idx, 0, headInsideMerge ? '【合并左】' : '新列')
-  g.aligns.splice(idx, 0, 'left')
+  g.aligns.splice(idx, 0, 'default')
   for (const row of g.rows) {
     const insideMerge = idx > 0 && idx < row.length && isMergeLeftCell(row[idx] ?? '')
     row.splice(idx, 0, insideMerge ? '【合并左】' : '')
@@ -925,6 +1020,7 @@ export function insertMdTableCol(
     widths.splice(idx, 0, 2.5)
     g.colWidths = widths
   }
+  applyFormulaShiftAndRecalc(g, { kind: 'insertCol', atCol: idx })
   return { table: g, focusCol: idx }
 }
 
@@ -971,5 +1067,6 @@ export function deleteMdTableCols(
     widths.splice(c0, delCount)
     g.colWidths = widths
   }
+  applyFormulaShiftAndRecalc(g, { kind: 'deleteCols', minC: c0, maxC: c0 + delCount - 1 })
   return { table: g, focusCol: Math.min(c0, g.headers.length - 1) }
 }

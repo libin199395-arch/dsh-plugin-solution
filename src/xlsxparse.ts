@@ -14,6 +14,14 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, join, posix } from 'node:path'
 
 import { parseZip } from './zip.js'
+import {
+  colIndexToLetters,
+  formatCellCoord,
+  parseCellCoord,
+  parseCellNumericValue,
+  recalculateTableGrid,
+  type TableFormulaMap,
+} from './formula.js'
 
 /** 单文件解析体积上限：20 MB */
 export const MAX_XLSX_BYTES = 20 * 1024 * 1024
@@ -377,7 +385,7 @@ function parseWorksheetXml(
   const sdMatch = /<(?:[A-Za-z0-9_]+:)?sheetData\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?sheetData>/.exec(xml)
   if (sdMatch != null) {
     const sheetDataXml = sdMatch[1]
-    const rowRe = /<(?:[A-Za-z0-9_]+:)?row\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>)/g
+    const rowRe = /<(?:[A-Za-z0-9_]+:)?row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?row>)/g
     let implicitRowNum = 0
     let rm: RegExpExecArray | null
     while ((rm = rowRe.exec(sheetDataXml)) != null) {
@@ -390,7 +398,7 @@ function parseWorksheetXml(
       const rowIndex = rowNum - 1
       const cells = new Map<number, XlsxCell>()
       let prevCol = -1
-      const cellRe = /<(?:[A-Za-z0-9_]+:)?c\b([^>]*)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?c>)/g
+      const cellRe = /<(?:[A-Za-z0-9_]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?c>)/g
       let cm: RegExpExecArray | null
       while ((cm = cellRe.exec(body)) != null) {
         const cAttrs = parseXmlAttrs(cm[1])
@@ -815,5 +823,234 @@ export function ensureXlsxSidecar(
       error: e instanceof Error ? e.message : String(e),
     })
     return null
+  }
+}
+
+/* ================================ Prompt 168：.xlsx 导入保留公式 ================================ */
+
+export interface XlsxToMdTableResult {
+  headers: string[]
+  aligns: Array<'left' | 'center' | 'right'>
+  rows: string[][]
+  formulas?: TableFormulaMap
+  importedFormulaCount: number
+  skippedFormulaCount: number
+}
+
+/** 检测公式字符串字面量之外是否含跨工作表引用（如 `Sheet2!A1`、`'现金流'!B2`；排除 `#REF!` / `!=`） */
+function hasCrossSheetBang(formula: string): boolean {
+  let inQuotes = false
+  for (let i = 0; i < formula.length; i += 1) {
+    const ch = formula[i]
+    if (ch === '"') {
+      inQuotes = !inQuotes
+      continue
+    }
+    if (inQuotes) continue
+    if (ch === '!') {
+      // `!=` 是不等号，不是跨表引用
+      if (i + 1 < formula.length && formula[i + 1] === '=') continue
+      // `#REF!` / `#DIV/0!` / `#VALUE!` / `#NUM!` / `#CYCLE!` / `#N/A` 错码不是跨表引用
+      const before = formula.slice(Math.max(0, i - 7), i + 1).toUpperCase()
+      if (/#(?:REF|DIV\/0|VALUE|NUM|CYCLE)!$/.test(before)) continue
+      return true
+    }
+  }
+  return false
+}
+
+/** 裁剪表格原点 `(minR, minC)` 后，将公式内所有单格/区域引用按 `(-minR, -minC)` 平移（保留 `$` 前缀）；若越界返回 `null` */
+function remapFormulaToOrigin(formula: string, dRow: number, dCol: number): string | null {
+  if (dRow === 0 && dCol === 0) return formula
+  let out = ''
+  let i = 0
+  const len = formula.length
+  while (i < len) {
+    const ch = formula[i]
+    if (ch === '"') {
+      out += ch
+      i += 1
+      while (i < len) {
+        out += formula[i]
+        if (formula[i] === '"') {
+          if (i + 1 < len && formula[i + 1] === '"') {
+            out += formula[i + 1]
+            i += 2
+          } else {
+            i += 1
+            break
+          }
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if (ch === '$' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+      const prev = i > 0 ? formula[i - 1] : ''
+      const prevIsIdent = prev === '_' || prev === '$' || (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
+      if (!prevIsIdent) {
+        const rest = formula.slice(i)
+        const refM = /^(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6})(?![A-Za-z0-9_$(\.])/.exec(rest)
+        if (refM != null) {
+          const parsed = parseCellCoord(refM[1])
+          if (parsed != null) {
+            const nr = parsed.row + dRow
+            const nc = parsed.col + dCol
+            if (nr < 0 || nc < 0) return null
+            out += (parsed.absCol ? '$' : '') + colIndexToLetters(nc) + (parsed.absRow ? '$' : '') + String(nr + 1)
+            i += refM[0].length
+            continue
+          }
+        }
+      }
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
+/**
+ * 将解析后的单个 `XlsxSheet` 转为工作台可联动编辑的 `MdTable` 数据：
+ *  - 自动裁剪外围空行列，并将 `merges` 无损转回 `【合并上】`/`【合并左】`；
+ *  - 保留本表内可独立求值的公式并重映射坐标，跳过跨表 `!` 引用（保留原缓存实值）；
+ *  - 经 `recalculateTableGrid` 验算：遇引擎暂未内置函数（`#NAME?`）自动优雅降级保留 Excel 缓存实值。
+ */
+export function xlsxSheetToMdTableData(sheet: XlsxSheet): XlsxToMdTableResult {
+  if (sheet.rows.length === 0 || sheet.maxRow < 0 || sheet.maxCol < 0) {
+    return {
+      headers: ['列1'],
+      aligns: ['left'],
+      rows: [['']],
+      importedFormulaCount: 0,
+      skippedFormulaCount: 0,
+    }
+  }
+
+  let minR = Number.POSITIVE_INFINITY
+  let minC = Number.POSITIVE_INFINITY
+  let maxR = -1
+  let maxC = -1
+  for (const row of sheet.rows) {
+    for (const [c, cell] of row.cells) {
+      if (cell.text === '' && cell.formula == null) continue
+      if (row.r < minR) minR = row.r
+      if (row.r > maxR) maxR = row.r
+      if (c < minC) minC = c
+      if (c > maxC) maxC = c
+    }
+  }
+  for (const m of sheet.merges) {
+    if (m.s.r <= maxR && m.e.r >= minR && m.s.c <= maxC && m.e.c >= minC) {
+      if (m.s.r < minR) minR = m.s.r
+      if (m.e.r > maxR) maxR = m.e.r
+      if (m.s.c < minC) minC = m.s.c
+      if (m.e.c > maxC) maxC = m.e.c
+    }
+  }
+
+  if (!Number.isFinite(minR) || maxR < minR || !Number.isFinite(minC) || maxC < minC) {
+    return {
+      headers: ['列1'],
+      aligns: ['left'],
+      rows: [['']],
+      importedFormulaCount: 0,
+      skippedFormulaCount: 0,
+    }
+  }
+
+  const rowCount = maxR - minR + 1
+  const colCount = maxC - minC + 1
+  const grid: string[][] = Array.from({ length: rowCount }, () => Array.from({ length: colCount }, () => ''))
+  const candidateFormulas: TableFormulaMap = {}
+  let skippedFormulaCount = 0
+
+  for (const row of sheet.rows) {
+    const lr = row.r - minR
+    if (lr < 0 || lr >= rowCount) continue
+    for (const [c, cell] of row.cells) {
+      const lc = c - minC
+      if (lc < 0 || lc >= colCount) continue
+      grid[lr][lc] = cell.text.replace(/\r?\n/g, '<br>')
+      if (cell.formula != null && cell.formula.trim() !== '') {
+        const rawF = cell.formula.trim().startsWith('=') ? cell.formula.trim() : '=' + cell.formula.trim()
+        if (hasCrossSheetBang(rawF)) {
+          skippedFormulaCount += 1
+        } else {
+          const remapped = remapFormulaToOrigin(rawF, -minR, -minC)
+          if (remapped == null) {
+            skippedFormulaCount += 1
+          } else {
+            candidateFormulas[formatCellCoord(lr, lc)] = { f: remapped }
+          }
+        }
+      }
+    }
+  }
+
+  // 还原合并单元格标记（【合并上】/【合并左】）
+  for (const m of sheet.merges) {
+    const r0 = Math.max(0, m.s.r - minR)
+    const r1 = Math.min(rowCount - 1, m.e.r - minR)
+    const c0 = Math.max(0, m.s.c - minC)
+    const c1 = Math.min(colCount - 1, m.e.c - minC)
+    if (r0 > r1 || c0 > c1) continue
+    for (let r = r0; r <= r1; r += 1) {
+      for (let c = c0; c <= c1; c += 1) {
+        if (r === r0 && c === c0) continue
+        delete candidateFormulas[formatCellCoord(r, c)]
+        grid[r][c] = c > c0 ? '【合并左】' : '【合并上】'
+      }
+    }
+  }
+
+  // 经引擎验算：若某条公式因引擎暂未支持的函数报 `#NAME?`，优雅降级保留 Excel 缓存实值
+  const acceptedFormulas: TableFormulaMap = { ...candidateFormulas }
+  if (Object.keys(acceptedFormulas).length > 0) {
+    const check = recalculateTableGrid(grid, acceptedFormulas)
+    let droppedAny = false
+    for (const [coord, res] of Object.entries(check.results)) {
+      if (res.error === '#NAME?') {
+        delete acceptedFormulas[coord]
+        skippedFormulaCount += 1
+        droppedAny = true
+      }
+    }
+    const finalGrid = droppedAny
+      ? (Object.keys(acceptedFormulas).length > 0 ? recalculateTableGrid(grid, acceptedFormulas).rows : grid)
+      : check.rows
+    for (let r = 0; r < rowCount; r += 1) {
+      for (let c = 0; c < colCount; c += 1) {
+        // 仅对保留公式的格采用验算显示值，降级格严格保留原 Excel 缓存实值
+        if (acceptedFormulas[formatCellCoord(r, c)] != null) {
+          grid[r][c] = finalGrid[r][c]
+        }
+      }
+    }
+  }
+
+  const headers = grid[0] ?? Array.from({ length: colCount }, (_, i) => '列' + String(i + 1))
+  const rows = grid.length > 1 ? grid.slice(1) : [Array.from({ length: colCount }, () => '')]
+  const aligns: Array<'left' | 'center' | 'right'> = Array.from({ length: colCount }, (_, c) => {
+    let numCount = 0
+    let nonEmpty = 0
+    for (const r of rows) {
+      const val = r[c] ?? ''
+      if (val === '' || val === '【合并上】' || val === '【合并左】') continue
+      nonEmpty += 1
+      if (parseCellNumericValue(val) != null) numCount += 1
+    }
+    return nonEmpty > 0 && numCount * 2 >= nonEmpty ? 'right' : 'left'
+  })
+
+  const importedFormulaCount = Object.keys(acceptedFormulas).length
+  return {
+    headers,
+    aligns,
+    rows,
+    ...(importedFormulaCount > 0 ? { formulas: acceptedFormulas } : {}),
+    importedFormulaCount,
+    skippedFormulaCount,
   }
 }

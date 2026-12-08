@@ -3,5 +3,8 @@ import { BASE_CSS } from './base.js'
 import { WORK_CSS } from './work.js'
 import { MANAGERS_CSS } from './managers.js'
 import { PREVIEW_CSS } from './preview.js'
+import { IM_CSS } from './im.js'
+import { PPT_CSS } from './ppt.js'
+import { DARK_CSS } from './dark.js'
 
-export const CSS = [BASE_CSS.slice(1, -1), WORK_CSS.slice(1, -1), MANAGERS_CSS.slice(1, -1), PREVIEW_CSS.slice(1, -1)].join('\n')
+export const CSS = [BASE_CSS.slice(1, -1), WORK_CSS.slice(1, -1), MANAGERS_CSS.slice(1, -1), PREVIEW_CSS.slice(1, -1), IM_CSS.slice(1, -1), PPT_CSS.slice(1, -1), DARK_CSS.slice(1, -1)].join('\n')

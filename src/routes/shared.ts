@@ -25,12 +25,25 @@ import type { SpawnFn } from '../spawn.js'
 import type { FetchFn } from '../cloudsync.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import type { UsageEntry } from '../usage.js'
+import { appendBillingRecord, type BillingCategory } from '../billing.js'
 import type { WorkspaceBridge } from '../workspaces.js'
 
 export const ROUTE_PREFIX = '/_dsh/dsh-plugin-solution'
 
-export type Req = { method?: string; url?: string; headers: Record<string, unknown>; socket?: { remoteAddress?: string } }
-export type Res = { writeHead(code: number, headers: Record<string, string>): void; end(body: string | Buffer): void }
+export type Req = {
+  method?: string
+  url?: string
+  headers: Record<string, unknown>
+  socket?: { remoteAddress?: string }
+  on?(event: string, fn: (...args: unknown[]) => void): void
+}
+export type Res = {
+  writeHead(code: number, headers: Record<string, string>): void
+  write?(chunk: string | Buffer): unknown
+  flushHeaders?(): void
+  on?(event: string, fn: (...args: unknown[]) => void): void
+  end(body?: string | Buffer): void
+}
 
 /** 路由组通用处理器（供 src/routes/*.ts 统一复用） */
 export interface RouteHandler {
@@ -276,6 +289,10 @@ export interface RouteDeps {
   cloudFetch?: FetchFn
   /** 后端常驻 OneDrive 自动同步服务（由 index.ts 挂载或由 mountRoutes 兜底创建） */
   cloudDaemon?: CloudSyncDaemon
+  /** 宿主 DSH_HOME 目录（可选：用于全域账单带 mtime/size 缓存直读会话日志） */
+  dshHome?: string
+  /** 读取单个会话的原始 JSONL 事件数组（供 IM 消息中心读取历史对话与指标；单测可注入替身） */
+  readSessionEvents?: (sessionId: string) => unknown[]
   /**
    * 读一个子代理会话的 token 用量（宿主 sessionQuery）；宿主没给就不显示数字，接口照样回 ok。
    * `catalog`：从锚点会话（`wb-run-<runId>`）的日志里读「子会话 → 派工标签」，历史补账用。
@@ -310,6 +327,41 @@ export function dirKey(p: string): string {
 export function assetRootOf(deps: Pick<RouteDeps, 'dataRoot' | 'stateDir'>): string {
   const d = typeof deps.dataRoot === 'string' ? deps.dataRoot.trim() : ''
   return d !== '' ? d : deps.stateDir
+}
+
+/** 轻量异步把独立辅助子代理（润色回退、配套材料 AI 块等）的会话用量补充写入 `ai-billing.jsonl`（失败静默降级） */
+export function recordSubagentBillingAsync(
+  deps: Pick<RouteDeps, 'stateDir' | 'usage'>,
+  meta: { childId?: string; category: BillingCategory; project?: string; projectName?: string; label: string },
+): void {
+  const childId = typeof meta.childId === 'string' ? meta.childId.trim() : ''
+  const read = deps.usage?.read
+  if (childId === '' || typeof read !== 'function' || deps.stateDir.trim() === '') return
+  void Promise.resolve()
+    .then(() => read(childId))
+    .then((entry) => {
+      if (entry == null) return
+      if (entry.total <= 0 && entry.searches <= 0 && entry.fetches <= 0) return
+      const model = entry.models.find((m) => m.toLowerCase().includes('pro')) ?? entry.models[0] ?? ''
+      appendBillingRecord(deps.stateDir, {
+        at: entry.at > 0 ? entry.at : Date.now(),
+        category: meta.category,
+        project: meta.project,
+        projectName: meta.projectName,
+        label: meta.label,
+        model,
+        in: entry.in,
+        cacheRead: entry.cacheRead,
+        cacheWrite: entry.cacheWrite,
+        out: entry.out,
+        total: entry.total,
+        cost: entry.cost,
+        searches: entry.searches,
+        fetches: entry.fetches,
+        toolCost: entry.toolCost,
+      })
+    })
+    .catch(() => { /* 账单补录失败静默降级 */ })
 }
 
 /**
@@ -773,6 +825,122 @@ export function openFileWithSystem(
   return { ok: true }
 }
 
+const OPEN_DIR_TIMEOUT_MS = 5000
+
+async function runSpawnWithTimeout(
+  spawnFn: SpawnFn,
+  cmd: string,
+  args: string[],
+  cwd: string,
+  timeoutMs: number,
+): Promise<{ status: 'ok' } | { status: 'timeout' } | { status: 'fail'; reason: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const p = Promise.resolve(spawnFn(cmd, args, cwd))
+    const race = await Promise.race([
+      p.then((r) => ({ kind: 'done' as const, r })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs)
+        if (typeof timer.unref === 'function') timer.unref()
+      }),
+    ])
+    if (race.kind === 'timeout') {
+      p.catch(() => {})
+      return { status: 'timeout' }
+    }
+    const r = race.r
+    if (r == null || r.code === 0) return { status: 'ok' }
+    const detail = (r.stderr || r.stdout || '').trim()
+    return {
+      status: 'fail',
+      reason: detail !== '' ? 'exit=' + String(r.code) + ': ' + detail.slice(0, 300) : 'exit=' + String(r.code),
+    }
+  } catch (e) {
+    return { status: 'fail', reason: e instanceof Error ? e.message : String(e) }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
+ * 在系统文件管理器中打开目录或高亮选中文件：
+ * - Windows：UTF-8 Base64 + PowerShell Start-Process（失败回退 explorer /select，绝不经 cmd.exe）；
+ * - macOS：`open -R <target>`（select）或 `open <target>`（dir）；
+ * - 其他平台（Linux/平板容器等）：返回 501 友好提示，引导使用界面上传/下载功能。
+ */
+export async function openDirWithSystem(
+  target: string,
+  cwd: string,
+  mode: 'dir' | 'select',
+  deps: { spawn?: SpawnFn; log: (s: string) => void },
+  timeoutMs = OPEN_DIR_TIMEOUT_MS,
+  platform: NodeJS.Platform = process.platform,
+): Promise<{ ok: true } | { ok: false; code: number; error: string }> {
+  if (platform !== 'win32' && platform !== 'darwin') {
+    return { ok: false, code: 501, error: '当前设备不支持直接打开本地文件夹，请使用界面中的「上传 / 下载」功能管理文件' }
+  }
+  if (typeof deps.spawn !== 'function') {
+    return { ok: false, code: 501, error: MATERIAL_HINTS.openDirUnavailable }
+  }
+  const spawnFn = deps.spawn
+  const tag = mode === 'select' ? 'open-dir /select' : 'open-dir'
+  if (platform === 'darwin') {
+    const args = mode === 'select' ? ['-R', target] : [target]
+    const r = await runSpawnWithTimeout(spawnFn, 'open', args, cwd, timeoutMs)
+    if (r.status === 'ok' || r.status === 'timeout') {
+      deps.log(tag + ' ' + target + (r.status === 'timeout' ? ' (timeout fallback ok)' : ''))
+      return { ok: true }
+    }
+    deps.log(tag + ' macOS open failed: ' + r.reason)
+    return { ok: false, code: 500, error: '无法打开访达：' + r.reason }
+  }
+  const b64 = Buffer.from(target, 'utf8').toString('base64')
+  const decodePrefix = "$ErrorActionPreference='Stop';$p=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + b64 + "'));"
+
+  const primary: { cmd: string; args: string[]; label: string } = mode === 'select'
+    ? {
+      cmd: 'powershell.exe',
+      args: ['-NoProfile', '-Command', decodePrefix + "Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,\"' + $p + '\"')"],
+      label: 'powershell Start-Process explorer /select',
+    }
+    : {
+      cmd: 'powershell.exe',
+      args: ['-NoProfile', '-Command', decodePrefix + 'Start-Process -FilePath $p'],
+      label: 'powershell Start-Process dir',
+    }
+
+  const fallback: { cmd: string; args: string[]; label: string } = mode === 'select'
+    ? {
+      cmd: 'explorer.exe',
+      args: ['/select,' + target],
+      label: 'explorer.exe /select',
+    }
+    : {
+      cmd: 'powershell.exe',
+      args: ['-NoProfile', '-Command', decodePrefix + "Start-Process -FilePath 'explorer.exe' -ArgumentList ('\"' + $p + '\"')"],
+      label: 'powershell Start-Process explorer.exe',
+    }
+
+  const r1 = await runSpawnWithTimeout(spawnFn, primary.cmd, primary.args, cwd, timeoutMs)
+  if (r1.status === 'ok' || r1.status === 'timeout') {
+    deps.log(tag + ' ' + target + (r1.status === 'timeout' ? ' (timeout fallback ok)' : ''))
+    return { ok: true }
+  }
+  deps.log(tag + ' primary failed (' + primary.label + ': ' + r1.reason + ')，回退尝试 ' + fallback.label)
+
+  const r2 = await runSpawnWithTimeout(spawnFn, fallback.cmd, fallback.args, cwd, timeoutMs)
+  if (r2.status === 'ok' || r2.status === 'timeout') {
+    deps.log(tag + ' fallback ok (' + fallback.label + ') ' + target)
+    return { ok: true }
+  }
+  deps.log(tag + ' fallback failed (' + fallback.label + ': ' + r2.reason + ')')
+  return {
+    ok: false,
+    code: 500,
+    error: '无法打开资源管理器：' + r1.reason + '（回退也失败：' + r2.reason + '）',
+  }
+}
+
 export interface DeleteOutputFilesResult {
   status: number
   ok: boolean
@@ -793,9 +961,14 @@ export function deleteOutputFiles(opts: {
   outDir: string
   relPrefix: string
   rawFiles: unknown[]
+  allowedExts?: ReadonlyArray<string>
 }): DeleteOutputFilesResult {
   const outDirAbs = resolvePath(opts.outDir)
   const relPrefix = opts.relPrefix.replace(/\\/g, '/').replace(/\/+$/, '')
+  const allowedExtList = opts.allowedExts != null && opts.allowedExts.length > 0
+    ? opts.allowedExts.map((e) => e.toLowerCase())
+    : ['.docx', '.pdf']
+  const allowedExtSet = new Set(allowedExtList)
   const sameDir = (a: string, b: string): boolean => (
     process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
   )
@@ -834,8 +1007,8 @@ export function deleteOutputFiles(opts: {
       continue
     }
     const ext = extname(targetAbs).toLowerCase()
-    if (ext !== '.docx' && ext !== '.pdf') {
-      recordFail(raw, 400, '仅允许删除 .docx / .pdf 成品文件')
+    if (!allowedExtSet.has(ext)) {
+      recordFail(raw, 400, '仅允许删除 ' + allowedExtList.join(' / ') + ' 成品文件')
       continue
     }
     const key = normKey(targetAbs)
