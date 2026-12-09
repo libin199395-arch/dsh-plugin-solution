@@ -829,13 +829,10 @@ export function insertBlockAfter(
   return before + lead + payload + eol + eol + after
 }
 
-/**
- * 在目标块前后成对插入分节/分页指令（例如宽表/大图前切横向、后恢复纵向），
- * 自动规避多余空行与相邻重复指令。
- */
-export function wrapBlockWithDirectives(
+function wrapSliceWithDirectives(
   src: string,
-  block: EditableBlock,
+  start: number,
+  end: number,
   beforeDirective: string,
   afterDirective?: string,
 ): string {
@@ -845,9 +842,9 @@ export function wrapBlockWithDirectives(
   const beforeDir = norm(beforeDirective)
   const afterDir = norm(afterDirective ?? '')
 
-  const rawPrefix = src.slice(0, block.start)
-  const target = src.slice(block.start, block.end)
-  const rawSuffix = src.slice(block.end)
+  const rawPrefix = src.slice(0, start)
+  const target = src.slice(start, end)
+  const rawSuffix = src.slice(end)
 
   let left = rawPrefix
   if (beforeDir !== '' && !rawPrefix.trimEnd().endsWith(beforeDir)) {
@@ -862,6 +859,111 @@ export function wrapBlockWithDirectives(
   }
 
   return left + target + right
+}
+
+/**
+ * 在目标块前后成对插入分节/分页指令（例如宽表/大图前切横向、后恢复纵向），
+ * 自动规避多余空行与相邻重复指令。
+ */
+export function wrapBlockWithDirectives(
+  src: string,
+  block: EditableBlock,
+  beforeDirective: string,
+  afterDirective?: string,
+): string {
+  return wrapSliceWithDirectives(src, block.start, block.end, beforeDirective, afterDirective)
+}
+
+/**
+ * 计算图表与紧邻题注的联动包裹区间，避免分页符/分节符把表注与表格、图注与图片拆散：
+ * - `table` 块前紧邻 `〖表〗` 题注时，将起点前移包含表注；
+ * - `image` 块前/后紧邻 `〖图〗` 题注时，将起止范围扩展包含对应图注。
+ */
+export function resolveCaptionLinkedBlockRange(
+  blocks: readonly EditableBlock[],
+  idx: number,
+): { startIdx: number; endIdx: number } {
+  let startIdx = idx
+  let endIdx = idx
+  const target = blocks[idx]
+  if (target == null) return { startIdx, endIdx }
+  if (target.kind === 'table') {
+    const prev = idx > 0 ? blocks[idx - 1] : null
+    if (prev != null && prev.kind === 'caption' && prev.tag === '表') {
+      startIdx = idx - 1
+    }
+  } else if (target.kind === 'image') {
+    const prev = idx > 0 ? blocks[idx - 1] : null
+    if (prev != null && prev.kind === 'caption' && prev.tag === '图') {
+      startIdx = idx - 1
+    }
+    const next = idx + 1 < blocks.length ? blocks[idx + 1] : null
+    if (next != null && next.kind === 'caption' && next.tag === '图') {
+      endIdx = idx + 1
+    }
+  }
+  return { startIdx, endIdx }
+}
+
+/**
+ * 按块下标闭区间 `[startIdx, endIdx]` 成对包裹分节/分页指令（供图表+题注联动包裹等场景使用）。
+ */
+export function wrapBlockRangeWithDirectives(
+  src: string,
+  blocks: readonly EditableBlock[],
+  startIdx: number,
+  endIdx: number,
+  beforeDirective: string,
+  afterDirective?: string,
+): string {
+  if (startIdx < 0 || endIdx < startIdx || endIdx >= blocks.length) return src
+  return wrapSliceWithDirectives(src, blocks[startIdx].start, blocks[endIdx].end, beforeDirective, afterDirective)
+}
+
+/**
+ * 静态预览右键分节/分页指令的纯函数核心：
+ * - `isNodeHeading === true`：在节点 Markdown 开头插入 `beforeDir`（有 `afterDir` 时末尾补齐），并精确去重；
+ * - 指定有效 `blockIdx`：直接定位 `blocks[blockIdx]` 并联动保护表注/图注，避免误匹配重复文本段落或遗漏表/图块。
+ */
+export function applyStaticBlockDirective(
+  src: string,
+  opts: {
+    beforeDir: string
+    afterDir?: string
+    isNodeHeading?: boolean
+    blockIdx?: number | null
+  },
+): { md: string; changed: boolean } {
+  const eol = detectEol(src)
+  const sep = eol + eol
+  const norm = (s: string): string => (eol === '\r\n' ? s.trim().replace(/\r?\n/g, '\r\n') : s.trim().replace(/\r?\n/g, '\n'))
+
+  if (opts.isNodeHeading === true) {
+    const beforeDir = norm(opts.beforeDir)
+    const afterDir = norm(opts.afterDir ?? '')
+    const trimmed = src.trim()
+    if (trimmed === '') {
+      if (beforeDir === '') return { md: src, changed: false }
+      const nextMd = afterDir !== '' && afterDir !== beforeDir ? beforeDir + sep + afterDir : beforeDir
+      return { md: nextMd, changed: nextMd !== src }
+    }
+    const needBefore = beforeDir !== '' && !trimmed.startsWith(beforeDir)
+    const needAfter = afterDir !== '' && !trimmed.endsWith(afterDir)
+    if (!needBefore && !needAfter) return { md: src, changed: false }
+    const nextMd = (needBefore ? beforeDir + sep : '') + trimmed + (needAfter ? sep + afterDir : '')
+    return { md: nextMd, changed: nextMd !== src }
+  }
+
+  if (opts.blockIdx != null) {
+    const blocks = parseEditableBlocks(src)
+    if (opts.blockIdx >= 0 && opts.blockIdx < blocks.length) {
+      const { startIdx, endIdx } = resolveCaptionLinkedBlockRange(blocks, opts.blockIdx)
+      const nextMd = wrapBlockRangeWithDirectives(src, blocks, startIdx, endIdx, opts.beforeDir, opts.afterDir)
+      return { md: nextMd, changed: nextMd !== src }
+    }
+  }
+
+  return { md: src, changed: false }
 }
 
 /**

@@ -27,6 +27,7 @@ import {
   type BlockImageUploadTarget, type EditableBlock,
 } from './blockeditor.js'
 import {
+  applyStaticBlockDirective,
   computeTableSliceRowIndex,
   estimateParaLines,
   parseEditableBlocks,
@@ -191,6 +192,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     blockText: string
     pageOrientation?: 'portrait' | 'landscape'
     fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
   } | null>(null)
   const [touchedGapPage, setTouchedGapPage] = useState<number | null>(null)
   const ctxMenuRef = useRef<HTMLDivElement | null>(null)
@@ -1792,83 +1795,40 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     props.toast(toastMsg + '（Ctrl+Z 可撤回）')
   }
 
-  const applyStaticCtxDirective = async (
+  /** 解析节点主标题插入分节/分页指令的目标文本节点（纯容器模块自动定位到本章首个可编辑正文节） */
+  const resolveHeadingDirectiveTarget = (
     nodeId: string,
-    selectedText: string,
-    blockText: string,
-    beforeDir: string,
-    afterDir?: string,
-    toastMsg = '已插入分节符',
-  ): Promise<void> => {
-    const d = await ensureNodeDraftLoaded(nodeId)
-    if (d == null) return
-    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
-    const sep = eol + eol
-    const blks = parseEditableBlocks(d.md)
-    const cleanSel = selectedText.trim()
-    let nextMd: string | null = null
-
-    if (cleanSel !== '') {
-      for (const b of blks) {
-        if (b.kind === 'paragraph') {
-          const hit = findPlainMatchRangeInMd(b.text, cleanSel)
-          if (hit != null) {
-            const style: BlockStyleMeta = {
-              font: b.font, size: b.size, align: b.align,
-              firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color,
-            }
-            const splitMd = splitParagraphWithDirectives(
-              style,
-              b.text.slice(0, hit[0]),
-              b.text.slice(hit[0], hit[1]),
-              b.text.slice(hit[1]),
-              beforeDir,
-              afterDir,
-              eol,
-            )
-            nextMd = replaceBlockSlice(d.md, b, splitMd)
-            break
+  ): { targetNodeId: string; redirectedLabel: string } | null => {
+    if (data == null) return null
+    const st = data.nodeStates[nodeId]
+    if (st != null && st.kind === 'task' && st.isText) {
+      return { targetNodeId: nodeId, redirectedLabel: '' }
+    }
+    const toc = data.tocItems
+    const modIdx = toc.findIndex((t) => t.id === nodeId)
+    const modLv = modIdx >= 0 ? toc[modIdx].level : 0
+    if (modIdx >= 0) {
+      for (let k = modIdx + 1; k < toc.length; k += 1) {
+        const t = toc[k]
+        if (t.isSubHeading) continue
+        if (t.level <= modLv) break
+        const cst = data.nodeStates[t.id]
+        if (cst != null && cst.kind === 'task' && cst.isText) {
+          return {
+            targetNodeId: t.id,
+            redirectedLabel: '（已插入至本章首个正文节「' + t.title + '」之前）',
           }
-        } else if ((b.kind === 'heading' || b.kind === 'caption') && findPlainMatchRangeInMd(b.text, cleanSel) != null) {
-          nextMd = wrapBlockWithDirectives(d.md, b, beforeDir, afterDir)
-          break
         }
       }
-    } else if (blockText.trim() !== '') {
-      const rawNeedle = blockText.trim().slice(0, 36)
-      const strippedNeedle = stripLeadingHeadingNumber(blockText.trim()).slice(0, 36)
-      const hit = blks.find((b) =>
-        (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption')
-        && (findPlainMatchRangeInMd(b.text, rawNeedle) != null
-          || (strippedNeedle !== '' && strippedNeedle !== rawNeedle && findPlainMatchRangeInMd(b.text, strippedNeedle) != null)),
-      )
-      if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, beforeDir, afterDir)
     }
-
-    if (nextMd == null) {
-      const trimmed = d.md.trim()
-      nextMd = (trimmed.startsWith(beforeDir) ? '' : beforeDir + sep)
-        + trimmed
-        + (afterDir != null && afterDir !== '' && !trimmed.endsWith(afterDir) ? sep + afterDir : '')
-    }
-    if (nextMd === d.md) return
-    if (activeDraftKey === nodeId) {
-      frozenDraftRef.current = null
-      setActiveEditBlock(null)
-      setActiveDraftKey('')
-    }
-    updateDraftMd(nodeId, nextMd, true)
-    props.toast(toastMsg + '（Ctrl+Z 可撤回）')
+    return null
   }
 
-  /** 在正在编辑节点自身标题时，从顶栏 Ribbon 一键在标题前插入分页符或横/纵向分节符 */
-  const insertDirectiveForEditingTitle = async (
-    directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->',
-    toastMsg: string,
-  ): Promise<void> => {
+  /** 在插入分节/分页指令前安全提交并退出正在进行的标题行内编辑，避免与 onBlur 并发冲突 */
+  const flushEditingTitleBeforeDirective = async (): Promise<boolean> => {
     const cur = editingTitle
-    if (cur == null || cur.saving || data == null) return
-    // 先保存未提交的标题改动（如有）
+    if (cur == null) return true
+    if (cur.saving) return false
     const nextTitle = cur.draft.trim()
     if (nextTitle !== '' && nextTitle !== cur.origTitle.trim() && !titleCommitRef.current) {
       titleCommitRef.current = true
@@ -1892,47 +1852,175 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       }
     }
     setEditingTitle(null)
+    return true
+  }
 
-    const st = data.nodeStates[cur.nodeId]
-    let targetNodeId = cur.nodeId
-    let redirectedLabel = ''
-    if (st == null || st.kind !== 'task' || !st.isText) {
-      // 纯容器模块无独立 .md：自动定位该模块下首个可编辑任务节点
-      const toc = data.tocItems
-      const modIdx = toc.findIndex((t) => t.id === cur.nodeId)
-      const modLv = modIdx >= 0 ? toc[modIdx].level : 0
-      let foundId = ''
-      let foundTitle = ''
-      if (modIdx >= 0) {
-        for (let k = modIdx + 1; k < toc.length; k += 1) {
-          const t = toc[k]
-          if (t.isSubHeading) continue
-          if (t.level <= modLv) break
-          const cst = data.nodeStates[t.id]
-          if (cst != null && cst.kind === 'task' && cst.isText) {
-            foundId = t.id
-            foundTitle = t.title
+  const applyStaticCtxDirective = async (
+    nodeId: string,
+    selectedText: string,
+    blockText: string,
+    beforeDir: string,
+    afterDir?: string,
+    toastMsg = '已插入分节符',
+    targetOpts?: { blockIdx?: number | null; isNodeHeading?: boolean },
+  ): Promise<void> => {
+    if (editingTitle != null) {
+      const flushed = await flushEditingTitleBeforeDirective()
+      if (!flushed) return
+    }
+
+    // 分支 A：节点主标题（含纯容器章节标题自动重定向到首个正文节）
+    if (targetOpts?.isNodeHeading === true) {
+      const resolved = resolveHeadingDirectiveTarget(nodeId)
+      if (resolved == null) {
+        props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
+        return
+      }
+      const { targetNodeId, redirectedLabel } = resolved
+      const d = await ensureNodeDraftLoaded(targetNodeId)
+      if (d == null) return
+      const applied = applyStaticBlockDirective(d.md, {
+        beforeDir,
+        afterDir,
+        isNodeHeading: true,
+      })
+      if (!applied.changed) {
+        props.toast('该标题前已存在相同指令')
+        return
+      }
+      if (activeDraftKey === targetNodeId) {
+        frozenDraftRef.current = null
+        setActiveEditBlock(null)
+        setActiveDraftKey('')
+      }
+      updateDraftMd(targetNodeId, applied.md, true)
+      props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
+      return
+    }
+
+    const d = await ensureNodeDraftLoaded(nodeId)
+    if (d == null) return
+    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
+    const sep = eol + eol
+    const blks = parseEditableBlocks(d.md)
+    const cleanSel = selectedText.trim()
+    const blockIdx = targetOpts?.blockIdx ?? null
+    let nextMd: string | null = null
+
+    const tryApplySelectionOnBlock = (b: EditableBlock): string | null => {
+      if (b.kind === 'paragraph') {
+        const hit = findPlainMatchRangeInMd(b.text, cleanSel)
+        if (hit != null) {
+          const style: BlockStyleMeta = {
+            font: b.font, size: b.size, align: b.align,
+            firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color,
+          }
+          const splitMd = splitParagraphWithDirectives(
+            style,
+            b.text.slice(0, hit[0]),
+            b.text.slice(hit[0], hit[1]),
+            b.text.slice(hit[1]),
+            beforeDir,
+            afterDir,
+            eol,
+          )
+          return replaceBlockSlice(d.md, b, splitMd)
+        }
+      } else if ((b.kind === 'heading' || b.kind === 'caption') && findPlainMatchRangeInMd(b.text, cleanSel) != null) {
+        return wrapBlockWithDirectives(d.md, b, beforeDir, afterDir)
+      }
+      return null
+    }
+
+    // 分支 B：存在正文选区且非节点主标题，优先在 blks[blockIdx] 精准匹配
+    if (cleanSel !== '') {
+      if (blockIdx != null && blks[blockIdx] != null) {
+        nextMd = tryApplySelectionOnBlock(blks[blockIdx])
+      }
+      if (nextMd == null) {
+        for (const b of blks) {
+          const matched = tryApplySelectionOnBlock(b)
+          if (matched != null) {
+            nextMd = matched
             break
           }
         }
       }
-      if (foundId === '') {
-        props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
-        return
-      }
-      targetNodeId = foundId
-      redirectedLabel = '（已插入至本章首个正文节「' + foundTitle + '」之前）'
     }
+
+    // 分支 C：精确 blockIdx 定向包裹（覆盖段落/标题/题注/表格/图片五类块，并保护图表与题注不被拆散）
+    if (nextMd == null && blockIdx != null && blks[blockIdx] != null) {
+      const applied = applyStaticBlockDirective(d.md, {
+        beforeDir,
+        afterDir,
+        blockIdx,
+      })
+      nextMd = applied.md
+    }
+
+    // 分支 D：无 blockIdx 时的文本匹配回落
+    if (nextMd == null && blockText.trim() !== '') {
+      const rawNeedle = blockText.trim().slice(0, 36)
+      const strippedNeedle = stripLeadingHeadingNumber(blockText.trim()).slice(0, 36)
+      const hit = blks.find((b) =>
+        (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption')
+        && (findPlainMatchRangeInMd(b.text, rawNeedle) != null
+          || (strippedNeedle !== '' && strippedNeedle !== rawNeedle && findPlainMatchRangeInMd(b.text, strippedNeedle) != null)),
+      )
+      if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, beforeDir, afterDir)
+    }
+
+    if (nextMd == null) {
+      const trimmed = d.md.trim()
+      const normBefore = beforeDir.trim()
+      const normAfter = (afterDir ?? '').trim()
+      const needBefore = normBefore !== '' && !trimmed.startsWith(normBefore)
+      const needAfter = normAfter !== '' && !trimmed.endsWith(normAfter)
+      if (!needBefore && !needAfter) {
+        nextMd = d.md
+      } else {
+        nextMd = (needBefore ? normBefore + sep : '')
+          + trimmed
+          + (needAfter ? sep + normAfter : '')
+      }
+    }
+    if (nextMd === d.md) {
+      props.toast('该位置已存在相同分节/分页指令')
+      return
+    }
+    if (activeDraftKey === nodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    updateDraftMd(nodeId, nextMd, true)
+    props.toast(toastMsg + '（Ctrl+Z 可撤回）')
+  }
+
+  /** 在正在编辑节点自身标题时，从顶栏 Ribbon 一键在标题前插入分页符或横/纵向分节符 */
+  const insertDirectiveForEditingTitle = async (
+    directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->',
+    toastMsg: string,
+  ): Promise<void> => {
+    const cur = editingTitle
+    if (cur == null || cur.saving || data == null) return
+    const flushed = await flushEditingTitleBeforeDirective()
+    if (!flushed) return
+
+    const resolved = resolveHeadingDirectiveTarget(cur.nodeId)
+    if (resolved == null) {
+      props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
+      return
+    }
+    const { targetNodeId, redirectedLabel } = resolved
 
     const d = await ensureNodeDraftLoaded(targetNodeId)
     if (d == null) return
-    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
-    const sep = eol + eol
-    const trimmed = d.md.trim()
-    const nextMd = trimmed === ''
-      ? directive
-      : (trimmed.startsWith(directive) ? d.md : directive + sep + trimmed)
-    if (nextMd === d.md) {
+    const applied = applyStaticBlockDirective(d.md, {
+      beforeDir: directive,
+      isNodeHeading: true,
+    })
+    if (!applied.changed) {
       props.toast('该标题前已存在相同指令')
       return
     }
@@ -1941,7 +2029,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       setActiveEditBlock(null)
       setActiveDraftKey('')
     }
-    updateDraftMd(targetNodeId, nextMd, true)
+    updateDraftMd(targetNodeId, applied.md, true)
     props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
   }
 
@@ -2654,13 +2742,18 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     blockText = '',
     selectedText?: string,
     pageOrientation: 'portrait' | 'landscape' = 'portrait',
-    opts?: { fromToolbarMore?: boolean },
+    opts?: { fromToolbarMore?: boolean; blockIdx?: number | null; isNodeHeading?: boolean },
   ): void => {
     if (nodeId === '' || polishPanelRef.current != null) return
-    const liveSel = selectedText != null
-      ? selectedText
-      : (typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : '')
-    const sel = resolvePolishTargetText(liveSel, lastSelectionRef.current, nodeId, '').text
+    const isNodeHeading = opts?.isNodeHeading === true
+    const liveSel = isNodeHeading
+      ? ''
+      : (selectedText != null
+        ? selectedText
+        : (typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''))
+    const sel = isNodeHeading
+      ? ''
+      : resolvePolishTargetText(liveSel, lastSelectionRef.current, nodeId, '').text
     const pos = clampCtxMenuPos(clientX, clientY, 220, 300)
     setCtxMenu({
       x: pos.left,
@@ -2670,6 +2763,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       blockText,
       pageOrientation,
       fromToolbarMore: opts?.fromToolbarMore === true,
+      blockIdx: isNodeHeading ? null : (opts?.blockIdx ?? null),
+      isNodeHeading,
     })
   }
 
@@ -2677,13 +2772,28 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const targetEl = e.target as HTMLElement | null
     const host = targetEl?.closest?.('[data-node-id]') as HTMLElement | null
     const nodeId = host?.getAttribute('data-node-id') ?? ''
-    if (nodeId === '') return
+    if (nodeId === '' || host == null) return
     e.preventDefault()
-    const sel = typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''
-    const blockText = (host?.textContent ?? '').trim()
-    const pageEl = host?.closest?.('.sw-ap-page') as HTMLElement | null
+    const blockElHost = targetEl?.closest?.('[data-block-idx]') as HTMLElement | null
+    const rawBlockIdx = blockElHost != null && (host === blockElHost || host.contains(blockElHost))
+      ? blockElHost.getAttribute('data-block-idx')
+      : host.getAttribute('data-block-idx')
+    const parsedBlockIdx = rawBlockIdx != null && /^\d+$/.test(rawBlockIdx) ? Number(rawBlockIdx) : null
+    const isNodeHeading = host.classList.contains('sw-ap-h') && parsedBlockIdx == null
+    const sel = isNodeHeading
+      ? ''
+      : (typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : '')
+    const blockText = isNodeHeading
+      ? (editingTitle?.nodeId === nodeId
+        ? editingTitle.draft
+        : (host.querySelector(':scope > span:not(.sw-ap-h-num):not(.sw-ap-unconf)')?.textContent ?? '')).trim()
+      : (host.textContent ?? '').trim()
+    const pageEl = host.closest?.('.sw-ap-page') as HTMLElement | null
     const pageOri: 'portrait' | 'landscape' = pageEl?.classList.contains('landscape') ? 'landscape' : 'portrait'
-    openContextMenuForNode(nodeId, e.clientX, e.clientY, blockText, sel, pageOri)
+    openContextMenuForNode(nodeId, e.clientX, e.clientY, blockText, sel, pageOri, {
+      blockIdx: isNodeHeading ? null : parsedBlockIdx,
+      isNodeHeading,
+    })
   }
 
   /** 触控/编辑/审阅态章节浮动快捷操作条（✨ 润色 + ⋯ 复用右键菜单） */
@@ -5615,13 +5725,15 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 },
               }, '💬 添加批注')
               : null,
-            ctxNode != null && ctxNode.isText
+            ctxNode != null && (ctxNode.isText || ctxMenu.isNodeHeading === true)
               ? (() => {
                 const isLand = ctxMenu.pageOrientation === 'landscape'
                 const targetOri = isLand ? 'portrait' : 'landscape'
                 const restoreOri = isLand ? 'landscape' : 'portrait'
                 const hasSel = ctxMenu.selectedText.trim() !== ''
-                const { nodeId, selectedText, blockText } = ctxMenu
+                const { nodeId, selectedText, blockText, blockIdx, isNodeHeading } = ctxMenu
+                const targetOpts = { blockIdx, isNodeHeading }
+                const keepFocusOnMouseDown = (e: { preventDefault(): void }): void => { e.preventDefault() }
                 return [
                   ctxMenu.fromToolbarMore !== true || ctxMenu.selectedText !== ''
                     ? h('div', { key: 'sep-ap-sec', className: 'sw-ctxsep', role: 'separator' })
@@ -5631,18 +5743,20 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                       key: 'ap-wrap-sel',
                       type: 'button',
                       className: 'sw-ap-ctx-item',
+                      onMouseDown: keepFocusOnMouseDown,
                       onClick: () => {
                         setCtxMenu(null)
-                        void applyStaticCtxDirective(nodeId, selectedText, blockText, '<!-- pagebreak -->', '<!-- pagebreak -->', '已将选中内容单独一页')
+                        void applyStaticCtxDirective(nodeId, selectedText, blockText, '<!-- pagebreak -->', '<!-- pagebreak -->', '已将选中内容单独一页', targetOpts)
                       },
                     }, '✂ 将选中内容单独一页')
                     : h('button', {
                       key: 'ap-pb',
                       type: 'button',
                       className: 'sw-ap-ctx-item',
+                      onMouseDown: keepFocusOnMouseDown,
                       onClick: () => {
                         setCtxMenu(null)
-                        void applyStaticCtxDirective(nodeId, '', blockText, '<!-- pagebreak -->', undefined, '已插入分页符')
+                        void applyStaticCtxDirective(nodeId, '', blockText, '<!-- pagebreak -->', undefined, '已插入分页符', targetOpts)
                       },
                     }, '⤓ 插入分页符'),
                   !hasSel
@@ -5650,9 +5764,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                       key: 'ap-wrap-blk',
                       type: 'button',
                       className: 'sw-ap-ctx-item',
+                      onMouseDown: keepFocusOnMouseDown,
                       onClick: () => {
                         setCtxMenu(null)
-                        void applyStaticCtxDirective(nodeId, '', blockText, '<!-- pagebreak -->', '<!-- pagebreak -->', '已将本块单独一页')
+                        void applyStaticCtxDirective(nodeId, '', blockText, '<!-- pagebreak -->', '<!-- pagebreak -->', '已将本块单独一页', targetOpts)
                       },
                     }, '✂ 将本块单独一页')
                     : null,
@@ -5660,6 +5775,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                     key: 'ap-ori',
                     type: 'button',
                     className: 'sw-ap-ctx-item',
+                    onMouseDown: keepFocusOnMouseDown,
                     onClick: () => {
                       setCtxMenu(null)
                       void applyStaticCtxDirective(
@@ -5671,6 +5787,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                         hasSel
                           ? (isLand ? '已将选中内容设为独立纵向页' : '已将选中内容设为独立横向页')
                           : (isLand ? '已设为独立纵向页' : '已设为独立横向页'),
+                        targetOpts,
                       )
                     },
                   }, hasSel

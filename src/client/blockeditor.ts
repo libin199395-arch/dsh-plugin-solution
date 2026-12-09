@@ -65,12 +65,14 @@ import {
   parseEditableBlocks,
   removeDirectiveBlockSmart,
   replaceBlockSlice,
+  resolveCaptionLinkedBlockRange,
   resolveImageBlockCaption,
   resolveTableBlockCaption,
   splitEditableBlocksIntoSheets,
   splitParagraphWithDirectives,
   stripInlineFormatMd,
   toggleZhuBold,
+  wrapBlockRangeWithDirectives,
   wrapBlockWithDirectives,
   type BlockStyleMeta,
   type BlockTextAlign,
@@ -1446,7 +1448,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
     const resolvedSel = resolvePolishTargetText(liveSel, lastSelectionRef.current, b.id, '')
     let rangeParts: { beforeMd: string; selectedMd: string; afterMd: string } | null = null
-    if (b.kind === 'paragraph') {
+    if (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption') {
       const richEl = safeActiveIdx === idx ? activeRichRef.current : null
       if (richEl != null && typeof window !== 'undefined' && typeof document !== 'undefined') {
         const sel = window.getSelection?.()
@@ -1473,6 +1475,16 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
               selectedMd: domToInlineMd(selBox as unknown as InlineDomNode),
               afterMd: domToInlineMd(afterBox as unknown as InlineDomNode),
             }
+          }
+        }
+      }
+      if (rangeParts == null && safeActiveIdx === idx) {
+        const cached = lastRichCaretRef.current
+        if (cached != null && cached.blockId === b.id) {
+          rangeParts = {
+            beforeMd: cached.beforeMd,
+            selectedMd: '',
+            afterMd: cached.afterMd,
           }
         }
       }
@@ -1509,9 +1521,17 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     beforeDirective: string,
     afterDirective?: string,
   ): void => {
-    const { block: b, rangeParts } = ctx
+    const { block: b, idx, rangeParts } = ctx
     const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
     clearSelectionTracking()
+    const wrapTargetWithCaptionProtection = (beforeDir: string, afterDir?: string): string => {
+      if (idx >= 0 && idx < blocks.length && blocks[idx]?.id === b.id) {
+        const { startIdx, endIdx } = resolveCaptionLinkedBlockRange(blocks, idx)
+        return wrapBlockRangeWithDirectives(props.value, blocks, startIdx, endIdx, beforeDir, afterDir)
+      }
+      return wrapBlockWithDirectives(props.value, b, beforeDir, afterDir)
+    }
+
     if (b.kind === 'paragraph' && rangeParts != null) {
       const style: BlockStyleMeta = {
         font: b.font,
@@ -1557,11 +1577,29 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       }
     }
     if (afterDirective != null) {
-      props.onChange(wrapBlockWithDirectives(props.value, b, beforeDirective, afterDirective))
+      props.onChange(wrapTargetWithCaptionProtection(beforeDirective, afterDirective))
       selectActiveIdx(null)
       return
     }
-    insertDirectiveAtCaret(b, beforeDirective)
+    if (b.kind === 'heading' || b.kind === 'caption') {
+      if (rangeParts != null) {
+        const built = buildDirectiveInsertionForBlock(
+          b,
+          rangeParts.beforeMd,
+          rangeParts.selectedMd + rangeParts.afterMd,
+          beforeDirective,
+          eol,
+        )
+        props.onChange(replaceBlockSlice(props.value, b, built.replacement))
+        selectActiveIdx(null)
+        return
+      }
+      props.onChange(wrapBlockWithDirectives(props.value, b, beforeDirective))
+      selectActiveIdx(null)
+      return
+    }
+    props.onChange(wrapTargetWithCaptionProtection(beforeDirective))
+    selectActiveIdx(null)
   }
 
   const openBlockContextMenu = (
@@ -3359,6 +3397,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                     type: 'button',
                     role: 'menuitem',
                     className: 'sw-be-ctx-item',
+                    onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
                     onClick: () => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->', '<!-- pagebreak -->')
