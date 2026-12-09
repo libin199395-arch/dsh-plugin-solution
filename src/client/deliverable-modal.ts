@@ -8,6 +8,12 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import {
+  hasDshmFileLocationBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFileLocation,
+  invokeDshmFilePreview,
+} from './dshm-file.js'
+import {
   parseCoverBlocks,
   type CoverPreviewLineLite,
   type ProjectFormCatalogLite,
@@ -314,26 +320,59 @@ export function DeliverableModal(props: {
   }
 
   const openIt = async (sub: string, body: Record<string, unknown>): Promise<void> => {
-    const filePath = sub === '/unit/open-file' && typeof body.path === 'string' ? body.path : ''
+    const isOpenFile = sub === '/unit/open-file'
+    const isOpenDir = sub === '/unit/open-dir'
+    const filePath = isOpenFile && typeof body.path === 'string' ? body.path : ''
     if (filePath !== '' && openingPath === filePath) return
     setOpenErr('')
     const startedAt = Date.now()
+    const clientBridge = isOpenFile
+      ? hasDshmFilePreviewBridge()
+      : (isOpenDir ? hasDshmFileLocationBridge() : false)
     if (filePath !== '') {
       if (openCoolTimerRef.current != null) {
         clearTimeout(openCoolTimerRef.current)
         openCoolTimerRef.current = null
       }
       setOpeningPath(filePath)
-      props.toast('正在调用系统程序打开，请稍候…')
+      props.toast(clientBridge ? '正在调用系统预览，请稍候…' : '正在调用系统程序打开，请稍候…')
     }
     let keepCooldown = false
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string; fallbackRoot?: boolean }>(
+      const j = await apiPost<{
+        ok?: boolean
+        error?: string
+        fallbackRoot?: boolean
+        via?: string
+        path?: string
+      }>(
         API + sub,
-        { dialog: props.dir, ...body },
+        { dialog: props.dir, ...body, ...(clientBridge ? { clientBridge: true } : {}) },
       )
       if (j.ok !== true) {
         setOpenErr(String(j.error ?? '打开失败'))
+      } else if (j.via === 'dshm-bridge') {
+        const bridgePath = typeof j.path === 'string' && j.path !== ''
+          ? j.path
+          : (isOpenFile ? filePath : String(body.select ?? body.dir ?? ''))
+        if (isOpenFile) {
+          const r = invokeDshmFilePreview(bridgePath)
+          if (!r.ok) {
+            setOpenErr(r.error)
+          } else {
+            keepCooldown = filePath !== ''
+            props.toast('已调起系统文档预览')
+          }
+        } else if (isOpenDir) {
+          const r = invokeDshmFileLocation(bridgePath)
+          if (!r.ok) {
+            setOpenErr(r.error)
+          } else if (j.fallbackRoot === true) {
+            props.toast('配套材料成品目录尚未创建，已在系统文件管理中定位项目根目录')
+          } else {
+            props.toast('已在系统文件管理中定位')
+          }
+        }
       } else {
         keepCooldown = filePath !== ''
         if (j.fallbackRoot === true) {
@@ -965,7 +1004,7 @@ export function DeliverableModal(props: {
             fontSize: '12.5px',
             fontWeight: newKind === 'ppt' ? 700 : 500,
             background: newKind === 'ppt' ? '#ffffff' : 'transparent',
-            color: newKind === 'ppt' ? '#1d4ed8' : '#64748b',
+            color: newKind === 'ppt' ? '#0f172a' : '#64748b',
             boxShadow: newKind === 'ppt' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
           },
         }, 'PPT 汇报'),

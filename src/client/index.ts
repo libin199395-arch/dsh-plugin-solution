@@ -843,11 +843,12 @@ function Work(props: {
   const [regen, setRegen] = useState(false)
   /** B2「节点库变更总览」弹层：全板库内容 ↔ 项目覆盖总览 + 批量按节点库重置 */
   const [contentLink, setContentLink] = useState(false)
-  /** Prompt 247：存量项目一键按同名补匹配节点库（0 Token 本地 dryRun 预览 + 确认落盘） */
+  /** Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节 */
   const [matchLibOpen, setMatchLibOpen] = useState(false)
   const [matchLibLoading, setMatchLibLoading] = useState(false)
   const [matchLibApplying, setMatchLibApplying] = useState(false)
   const [matchLibOverwrite, setMatchLibOverwrite] = useState(false)
+  const [matchLibAddPrereqs, setMatchLibAddPrereqs] = useState(true)
   const [matchLibErr, setMatchLibErr] = useState('')
   const [matchLibPreview, setMatchLibPreview] = useState<{
     scanned: number
@@ -855,6 +856,13 @@ function Work(props: {
     willApply: number
     skippedCustom: number
     unmatched: number
+    missingPrereqs?: boolean
+    prereqPreview?: {
+      willAdd: number
+      source: 'scenario' | 'default'
+      scenarioName?: string
+      titles: string[]
+    }
     items: Array<{
       unitId: string
       title: string
@@ -1791,6 +1799,7 @@ function Work(props: {
     }
     if (filter !== '') setFilter('')
     pickSel(uid)
+    if (layoutMode === 'mobile') setMobilePane('detail')
   }
   const appliedStartUnitRef = useRef('')
   useEffect(() => {
@@ -2406,8 +2415,8 @@ function Work(props: {
     + '\n注意：法定节假日按空闲价、未单独扣除；OCR / 语音这条流水线不调用，不计费'
   const costSummaryText = fmtTok(tokenTotal) + ' · ¥' + fmtCny(costTotal + toolTotal)
 
-  const bodyDockStyle = imDockWidth > 0
-    ? { paddingRight: String(imDockWidth) + 'px', boxSizing: 'border-box' as const }
+  const bodyDockStyle: Record<string, string> | undefined = imDockWidth > 0
+    ? { '--sw-im-dock-w': String(imDockWidth) + 'px' }
     : undefined
 
   return h('div', {
@@ -2829,10 +2838,11 @@ function Work(props: {
                     h('button', {
                       className: 'sw-mini',
                       disabled: busy || state == null || all.length === 0 || matchLibLoading,
-                      title: '按章节同名一键匹配节点库写作指令、技能与验收标准（0 Token 本地操作，不影响已有正文与确认状态）',
+                      title: '按章节同名一键匹配节点库写作指令、技能与验收标准（本地直接执行，不影响已有正文与确认状态）',
                       onClick: () => {
                         setMatchLibOpen(true)
                         setMatchLibOverwrite(false)
+                        setMatchLibAddPrereqs(true)
                         setMatchLibErr('')
                         setMatchLibPreview(null)
                         setMatchLibLoading(true)
@@ -2844,6 +2854,13 @@ function Work(props: {
                           willApply?: number
                           skippedCustom?: number
                           unmatched?: number
+                          missingPrereqs?: boolean
+                          prereqPreview?: {
+                            willAdd: number
+                            source: 'scenario' | 'default'
+                            scenarioName?: string
+                            titles: string[]
+                          }
                           items?: Array<{
                             unitId: string
                             title: string
@@ -2854,7 +2871,7 @@ function Work(props: {
                             skillsCount: number
                             acceptanceCount: number
                           }>
-                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: false }).then((b) => {
+                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: false, addPrereqs: true }).then((b) => {
                           setMatchLibLoading(false)
                           if (b?.ok !== true) {
                             setMatchLibErr(String(b?.error ?? '扫描节点库失败'))
@@ -2866,6 +2883,8 @@ function Work(props: {
                             willApply: Number(b.willApply ?? 0),
                             skippedCustom: Number(b.skippedCustom ?? 0),
                             unmatched: Number(b.unmatched ?? 0),
+                            missingPrereqs: b.missingPrereqs === true,
+                            prereqPreview: b.prereqPreview,
                             items: Array.isArray(b.items) ? b.items : [],
                           })
                         }).catch((e: unknown) => {
@@ -2962,52 +2981,69 @@ function Work(props: {
         })
         : null,
     ),
-    // Prompt 247：存量项目一键按同名补匹配节点库确认弹层（0 Token 本地执行，绝不改正文与确认状态）
+    // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
     matchLibOpen
-      ? h(Sheet, {
-        key: 'match-lib',
-        title: '匹配节点库',
-        sub: '按章节同名补齐写作指令、技能与验收标准',
-        wide: true,
-        onClose: () => { if (!matchLibApplying) setMatchLibOpen(false) },
-        footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '0 Token 本地操作，不影响已生成正文与确认状态'),
-          h('span', { className: 'sw-grow' }),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn',
-            disabled: matchLibApplying,
-            onClick: () => setMatchLibOpen(false),
-          }, '取消'),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            disabled: matchLibLoading || matchLibApplying || (matchLibPreview?.willApply ?? 0) === 0,
-            onClick: () => {
-              if (matchLibApplying) return
-              setMatchLibApplying(true)
-              setMatchLibErr('')
-              void apiPost<{ ok?: boolean; error?: string; applied?: number; skippedCustom?: number }>(
-                API + '/project/match-library',
-                { dialog: path, dryRun: false, overwriteCustom: matchLibOverwrite },
-              ).then((b) => {
-                setMatchLibApplying(false)
-                if (b?.ok !== true) {
-                  setMatchLibErr(String(b?.error ?? '写入节点库指令失败'))
-                  return
-                }
-                const applied = Number(b.applied ?? 0)
-                setMatchLibOpen(false)
-                props.toast('已为 ' + String(applied) + ' 个节点补齐同名节点库写作指令与验收标准')
-                void refreshAfterLocalMutation()
-              }).catch((e: unknown) => {
-                setMatchLibApplying(false)
-                setMatchLibErr('写入节点库指令失败：' + (e instanceof Error ? e.message : String(e)))
-              })
-            },
-          }, matchLibApplying ? '写入中…' : ('确认补齐（' + String(matchLibPreview?.willApply ?? 0) + ' 个节点）')),
-        ),
-      },
+      ? (() => {
+        const willApplyCount = matchLibPreview?.willApply ?? 0
+        const willAddPrereqs = matchLibPreview?.missingPrereqs === true && matchLibAddPrereqs && (matchLibPreview?.prereqPreview?.willAdd ?? 0) > 0
+        const canConfirm = !matchLibLoading && !matchLibApplying && (willApplyCount > 0 || willAddPrereqs)
+        const confirmLabel = matchLibApplying
+          ? '写入中…'
+          : (willApplyCount > 0 && willAddPrereqs
+            ? '确认补齐（含前置环节）'
+            : (willApplyCount === 0 && willAddPrereqs
+              ? '确认补齐前置环节'
+              : '确认补齐（' + String(willApplyCount) + ' 个节点）'))
+        return h(Sheet, {
+          key: 'match-lib',
+          title: '匹配节点库',
+          sub: '按章节同名补齐写作指令、技能与验收标准',
+          wide: true,
+          onClose: () => { if (!matchLibApplying) setMatchLibOpen(false) },
+          footer: h('div', { className: 'sw-sheet-f' },
+            h('span', { className: 'sw-footl' }, '本地匹配，不影响已有正文与确认状态'),
+            h('button', {
+              type: 'button',
+              className: 'sw-btn',
+              disabled: matchLibApplying,
+              onClick: () => setMatchLibOpen(false),
+            }, '取消'),
+            h('button', {
+              type: 'button',
+              className: 'sw-btn pri',
+              disabled: !canConfirm,
+              onClick: () => {
+                if (matchLibApplying) return
+                setMatchLibApplying(true)
+                setMatchLibErr('')
+                void apiPost<{ ok?: boolean; error?: string; applied?: number; skippedCustom?: number; prereqsAdded?: number }>(
+                  API + '/project/match-library',
+                  { dialog: path, dryRun: false, overwriteCustom: matchLibOverwrite, addPrereqs: matchLibAddPrereqs },
+                ).then((b) => {
+                  setMatchLibApplying(false)
+                  if (b?.ok !== true) {
+                    setMatchLibErr(String(b?.error ?? '写入节点库指令失败'))
+                    return
+                  }
+                  const applied = Number(b.applied ?? 0)
+                  const prereqsAdded = Number(b.prereqsAdded ?? 0)
+                  setMatchLibOpen(false)
+                  if (applied > 0 && prereqsAdded > 0) {
+                    props.toast(`已为 ${applied} 个节点补齐节点库指令，并补齐前置环节 ${prereqsAdded} 项`)
+                  } else if (prereqsAdded > 0) {
+                    props.toast(`已为当前项目补齐前置环节 ${prereqsAdded} 项（不进正文合稿）`)
+                  } else {
+                    props.toast('已为 ' + String(applied) + ' 个节点补齐同名节点库写作指令与验收标准')
+                  }
+                  void refreshAfterLocalMutation()
+                }).catch((e: unknown) => {
+                  setMatchLibApplying(false)
+                  setMatchLibErr('写入节点库指令失败：' + (e instanceof Error ? e.message : String(e)))
+                })
+              },
+            }, confirmLabel),
+          ),
+        },
         h('div', { className: 'sw-form' },
           matchLibLoading
             ? h('div', { className: 'sw-pi-stats' }, '正在本地扫描项目章节与全局节点库…')
@@ -3019,6 +3055,19 @@ function Work(props: {
                   + '本次将补齐 ' + String(matchLibPreview.willApply) + ' 个'
                   + (matchLibPreview.skippedCustom > 0 ? ' · 跳过自定义指令 ' + String(matchLibPreview.skippedCustom) + ' 个' : ''),
                 ),
+                matchLibPreview.missingPrereqs === true && (matchLibPreview.prereqPreview?.willAdd ?? 0) > 0
+                  ? h('label', { key: 'prereq', className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: matchLibAddPrereqs,
+                      disabled: matchLibApplying,
+                      onChange: (e: { target: { checked: boolean } }) => setMatchLibAddPrereqs(e.target.checked),
+                    }),
+                    '同时补齐前置环节（将新增 ' + String(matchLibPreview.prereqPreview?.willAdd ?? 0) + ' 项：'
+                    + ((matchLibPreview.prereqPreview?.titles ?? []).join('、') || '项目关键信息确认')
+                    + '，不进正文合稿）',
+                  )
+                  : null,
                 matchLibPreview.skippedCustom > 0 || matchLibOverwrite
                   ? h('label', { key: 'ov', className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
                     h('input', {
@@ -3038,6 +3087,13 @@ function Work(props: {
                           willApply?: number
                           skippedCustom?: number
                           unmatched?: number
+                          missingPrereqs?: boolean
+                          prereqPreview?: {
+                            willAdd: number
+                            source: 'scenario' | 'default'
+                            scenarioName?: string
+                            titles: string[]
+                          }
                           items?: Array<{
                             unitId: string
                             title: string
@@ -3048,7 +3104,7 @@ function Work(props: {
                             skillsCount: number
                             acceptanceCount: number
                           }>
-                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: nextOv }).then((b) => {
+                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: nextOv, addPrereqs: matchLibAddPrereqs }).then((b) => {
                           setMatchLibLoading(false)
                           if (b?.ok !== true) {
                             setMatchLibErr(String(b?.error ?? '重新扫描失败'))
@@ -3060,6 +3116,8 @@ function Work(props: {
                             willApply: Number(b.willApply ?? 0),
                             skippedCustom: Number(b.skippedCustom ?? 0),
                             unmatched: Number(b.unmatched ?? 0),
+                            missingPrereqs: b.missingPrereqs === true,
+                            prereqPreview: b.prereqPreview,
                             items: Array.isArray(b.items) ? b.items : [],
                           })
                         }).catch((e: unknown) => {
@@ -3072,7 +3130,11 @@ function Work(props: {
                   )
                   : null,
                 matchLibPreview.items.length === 0
-                  ? h('div', { key: 'empty', className: 'sw-hint' }, '当前项目中未找到与节点库同名的正文章节，无需修改。')
+                  ? h('div', { key: 'empty', className: 'sw-hint' },
+                    willAddPrereqs
+                      ? '当前项目中未找到与节点库同名的正文章节，但可直接点击下方按钮无损补齐缺失的前置环节。'
+                      : '当前项目中未找到与节点库同名的正文章节，无需修改。',
+                  )
                   : h('div', { key: 'list', className: 'sw-ml-list' },
                     ...matchLibPreview.items.map((it) => h('div', { key: it.unitId, className: 'sw-ml-row' + (it.willApply ? '' : ' skip') },
                       h('span', { className: 'sw-pi-pill' }, it.unitId),
@@ -3091,7 +3153,8 @@ function Work(props: {
               : null,
           matchLibErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, matchLibErr),
         ),
-      )
+        )
+      })()
       : null,
     // v0.24.8 批处理：批量确认「待确认」 / 批量重生成「依赖发生变化」
     batching
@@ -4090,7 +4153,29 @@ function Dock(props?: { sessionId?: string }): unknown {
     setImOpen(true)
   }
 
-  /** Prompt 202 / Prompt 245：统一处理「工作台助手」返回的 uiActions 一键跳转（建项目 / 节点定位 / 配套材料 / 视图 / 全局管理弹层） */
+  /** Prompt 253：归一化比较项目目录路径（统一正反斜杠、去末尾斜杠、Windows 盘符大小写无关） */
+  const sameProjDir = (a: string | null | undefined, b: string | null | undefined): boolean => {
+    const norm = (p: string | null | undefined): string => {
+      const raw = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+      return /^[A-Za-z]:\//.test(raw) ? raw.toLowerCase() : raw
+    }
+    const na = norm(a)
+    const nb = norm(b)
+    return na !== '' && na === nb
+  }
+
+  /** Prompt 253：缓存最近一次桌面端右贴边分栏留白，切项目后新 Work 挂载时自动续传，避免助手浮窗遮挡工作台 */
+  const imDockLayoutRef = useRef<ImDockLayoutState>({ active: false, width: 0 })
+  const imOpenRef = useRef(imOpen)
+  imOpenRef.current = imOpen
+  const handleImBridge = (bridge: WorkImBridge | null): void => {
+    setWorkIm(bridge)
+    if (bridge != null && imOpenRef.current && imDockLayoutRef.current.active) {
+      bridge.onDockLayoutChange(imDockLayoutRef.current)
+    }
+  }
+
+  /** Prompt 202 / Prompt 245 / Prompt 253：统一处理「工作台助手」返回的 uiActions 一键跳转（建项目 / 节点定位 / 配套材料 / 视图 / 全局管理弹层） */
   const handleUiAction = (action: ChatUiActionView): void => {
     if (action.kind === 'open_unit') {
       const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
@@ -4098,12 +4183,12 @@ function Dock(props?: { sessionId?: string }): unknown {
       if (projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
-      if (dialogRef.current === projDir) {
+      if (sameProjDir(dialogRef.current, projDir)) {
         activeWorkIm?.onRefreshState()
         if (unitId !== '') activeWorkIm?.onFocusUnit(unitId, true)
         return
       }
-      const matched = allProjects.find((p) => p.dir === projDir)
+      const matched = allProjects.find((p) => sameProjDir(p.dir, projDir))
       const projName = (action.name ?? '').trim() || matched?.name || dialogName(projDir)
       openFromEntry(projDir, projName, unitId !== '' ? { unitId } : undefined)
       return
@@ -4113,7 +4198,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       if (projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
-      const matched = allProjects.find((p) => p.dir === projDir)
+      const matched = allProjects.find((p) => sameProjDir(p.dir, projDir))
       const projName = (action.name ?? '').trim() || matched?.name || dialogName(projDir)
       if (action.kind === 'open_deliverable') {
         openFromEntry(projDir, projName, { deliverableId: action.deliverableId, view: 'deliverables' })
@@ -4196,7 +4281,7 @@ function Dock(props?: { sessionId?: string }): unknown {
           // key = 项目目录：切页签必须整块重挂，否则 Work 的 state 还是上一个项目的
           h(Work, {
             key: dialog, dir: dialog, name: dialogName(dialog), toast, onBack: back, startLib,
-            startDeliverableId, startUnitId, startView, startViewSeq, onOpenIm: openIm, onImBridge: setWorkIm,
+            startDeliverableId, startUnitId, startView, startViewSeq, onOpenIm: openIm, onImBridge: handleImBridge,
             themeMode, themePref, hostDark, onChangeThemePref,
             // v0.24.3：页签条交给 Work 渲染在标题下方（不再压在标题上方）
             tabsbar: h(TabBar, {
@@ -4233,14 +4318,17 @@ function Dock(props?: { sessionId?: string }): unknown {
           openSeq: imOpenSeq,
           toast,
           onClose: () => {
+            imDockLayoutRef.current = { active: false, width: 0 }
             activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
             setImOpen(false)
           },
           onDockLayoutChange: (next) => {
+            imDockLayoutRef.current = next
             activeWorkIm?.onDockLayoutChange(next)
           },
           onFocusUnit: (uid: string, keepOpen?: boolean) => {
             if (keepOpen !== true) {
+              imDockLayoutRef.current = { active: false, width: 0 }
               activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
               setImOpen(false)
             }

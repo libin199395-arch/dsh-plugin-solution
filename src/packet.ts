@@ -456,8 +456,12 @@ function materialsBlockOf(
     const preloaded = u.exists && u.nodeId != null && sharedPrefixNodeIds?.has(u.nodeId) === true
     row('上游', u, !preloaded, preloaded)
   }
+  const noMaterials = spec.must.materials.length === 0 && spec.must.prev == null && spec.must.upstreams.length === 0
   if (lines.length === 0) lines.push('（无）')
   lines.push('可读范围 = 上面这些 + 本节产物 + 本节 `.work/` + 本节技能目录（选了技能才有）；其余会被工具拒绝。')
+  if (noMaterials) {
+    lines.push('当前未关联任何外部素材或上游产物：严禁调用 bash/glob/read 探索项目其他目录，严禁调用跨项目工作台工具；若正文所需口径或数据缺失，请直接按格式要求用【待确认】标注并尽快写出本节正文落盘。')
+  }
   return lines.join('\n')
 }
 

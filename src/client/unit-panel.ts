@@ -1679,7 +1679,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         title: '节点基本信息说明',
         items: [
           '生成类：由 AI 写手按提示词、挂载技能与模型/推理等级撰写正文。',
-          '固定模板：直接用项目变量渲染产出正文，不调用 AI、0 Token 直出。',
+          '固定模板：直接用项目变量渲染产出正文，本地直接生成，不消耗 AI 额度。',
           n.status === 'doing' ? '当前节点正在运行中，如需切换节点类型请先中止本节。' : '修改仅作用于当前项目，不会改动全局节点库。',
         ],
       }),
@@ -1698,7 +1698,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
               type: 'button',
               disabled: n.status === 'doing',
               className: edit.cur.mode === 'fixed' ? 'on' : undefined,
-              title: n.status === 'doing' ? '节点运行中，先中止本节再切换类型' : '直接用项目变量渲染产出正文，0 Token 直出',
+              title: n.status === 'doing' ? '节点运行中，先中止本节再切换类型' : '直接用项目变量渲染产出正文，本地直出',
               onClick: () => setField('mode', 'fixed'),
             }, '固定模板'),
           ),

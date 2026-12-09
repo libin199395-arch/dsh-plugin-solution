@@ -200,7 +200,7 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
 
   const denyText = readOnly
     ? '审稿只读范围外：只允许读「本节产物 / 本节材料」'
-    : '取材范围外：本节只允许读「本节产物 / .work / 本节材料 / 上一版（仅打回）/ 上游依赖产物 / 本节技能目录」'
+    : '取材范围外：本节只允许读「本节产物 / .work / 本节材料 / 上一版（仅打回）/ 上游依赖产物 / 本节技能目录」（请勿继续重试搜索其他路径，直接基于已有信息写作并将缺失项写入【待确认】）'
   return {
     must: { materials, prev, upstreams },
     readRoots,

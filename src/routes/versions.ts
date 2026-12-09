@@ -25,7 +25,7 @@ import { formDraftFile, formOutputRel, readFormFullValues, summaryOf, writeStore
 import { parseInfoList } from '../snippet.js'
 import {
   SAFE_OPEN_EXTS, errText, isUncPath, openFileWithSystem, projectOf, readBody, sameOrigin,
-  sendErr, sendJson, targetOf, type RouteDeps, type RouteHandler,
+  sendErr, sendJson, shouldUseClientBridge, targetOf, type RouteDeps, type RouteHandler,
 } from './shared.js'
 import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
 
@@ -463,7 +463,12 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
               return sendErr(res, 500, '写入版本预览副本失败：' + errText(e))
             }
           }
-          const launched = openFileWithSystem(target.path, project, deps, 'unit-version-open')
+          const platform = deps.platform ?? process.platform
+          if (shouldUseClientBridge(body, platform)) {
+            deps.log('unit-version-open (dshm-bridge) ' + target.path)
+            return sendJson(res, 200, { ok: true, via: 'dshm-bridge', id, n, path: target.path, name: target.name })
+          }
+          const launched = openFileWithSystem(target.path, project, deps, 'unit-version-open', platform)
           if (!launched.ok) return sendErr(res, launched.code, launched.error, { path: target.path })
           return sendJson(res, 200, { ok: true, id, n, path: target.path, name: target.name })
         })

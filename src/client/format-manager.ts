@@ -911,7 +911,7 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
 
   const selectedMeta = items.find((x) => x.id === selectedId) ?? null
   return h(Sheet, {
-    title: '全局合稿格式管理',
+    title: '全局格式管理',
     className: 'sw-covlib-sheet sw-fmt-sheet',
     wrapClassName: 'sw-mgr-fullwrap',
     onClose: handleClose,

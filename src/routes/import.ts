@@ -28,15 +28,17 @@ import { importDocCommentsAsRevisionRound } from '../revisionstore.js'
 import { addUnit } from '../edit.js'
 import { buildBoard } from '../create.js'
 import {
+  buildDefaultPrereqNodes,
   buildImportedBoard,
   extractScenarioPrereqNodes,
   matchSectionsToLibrary,
+  normLibTitle,
   suggestImportTree,
   suggestProjectName,
   type BuildImportedBoardStats,
   type ImportCreateItem,
 } from '../projectimport.js'
-import type { Scenario } from '../scenario.js'
+import { parseScenario, scanScenarioRoots, type Scenario } from '../scenario.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, type WorkspaceBridge } from '../workspaces.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import {
@@ -185,6 +187,121 @@ export interface ProjectImportPreviewSummary {
   matchedPairs: Array<{ sectionIndex: number; sectionTitle: string; nodeId: string; nodeTitle: string }>
 }
 
+export interface PrereqScenarioSummary {
+  name: string
+  count: number
+  titles: string[]
+}
+
+export interface DefaultPrereqResolution {
+  best: { scenario: Scenario; name: string; count: number; titles: string[] } | null
+  candidates: PrereqScenarioSummary[]
+}
+
+/**
+ * Prompt 252：遍历工作台场景根，筛选含 `doc === false` 非 deliverable 前置环节的场景；
+ * 若存在多个，优先选章节标题与当前导入文档同名命中数最高者（平局取首个）；无则返回 `best: null`（触发内置通用前置兜底）。
+ */
+export function resolveDefaultPrereqScenario(opts: {
+  scenarioRoots: string[]
+  sectionTitles?: readonly string[]
+  dirForBuild?: string
+  name?: string
+  nodesDir?: string
+}): DefaultPrereqResolution {
+  const scanned = scanScenarioRoots(opts.scenarioRoots ?? [])
+  const sectionSet = new Set(
+    (opts.sectionTitles ?? [])
+      .map((t) => normLibTitle(String(t ?? '')))
+      .filter((t) => t !== ''),
+  )
+  const dirForBuild = opts.dirForBuild ?? '.'
+  const list: Array<{ scenario: Scenario; name: string; count: number; titles: string[]; hits: number }> = []
+
+  for (const s of scanned.scenarios) {
+    let sc: Scenario
+    try {
+      sc = parseScenario(s.dir)
+    } catch {
+      continue
+    }
+    try {
+      const extracted = extractScenarioPrereqNodes({
+        dir: dirForBuild,
+        name: opts.name || sc.name,
+        scenario: sc,
+        fallbackNodesDir: opts.nodesDir,
+      })
+      if (extracted.nodes.length === 0) continue
+      const taskTitles = extracted.nodes.filter((n) => n.type === 'task').map((n) => n.title)
+      const titles = taskTitles.length > 0 ? taskTitles : extracted.nodes.map((n) => n.title)
+      let hits = 0
+      if (sectionSet.size > 0) {
+        try {
+          const built = buildBoard({ dir: dirForBuild, name: opts.name || sc.name, goal: '', scenario: sc })
+          const seenNorm = new Set<string>()
+          for (const n of built.board.nodes) {
+            if (n.type !== 'task' || n.status === 'canceled' || n.doc === false || isDeliverableNode(built.board.nodes, n)) continue
+            const nt = normLibTitle(n.title)
+            if (nt !== '' && !seenNorm.has(nt) && sectionSet.has(nt)) {
+              seenNorm.add(nt)
+              hits += 1
+            }
+          }
+        } catch { /* 单场景建板失败不影响前置候选 */ }
+      }
+      list.push({
+        scenario: sc,
+        name: sc.name,
+        count: extracted.nodes.length,
+        titles,
+        hits,
+      })
+    } catch { /* 忽略无法提取前置环节的场景 */ }
+  }
+
+  let best: (typeof list)[number] | null = null
+  for (const item of list) {
+    if (best == null || item.hits > best.hits) best = item
+  }
+  return {
+    best: best != null ? { scenario: best.scenario, name: best.name, count: best.count, titles: best.titles } : null,
+    candidates: list.map(({ name, count, titles }) => ({ name, count, titles })),
+  }
+}
+
+/** Prompt 252：汇总默认前置环节预览元数据（场景优先，无则回落内置通用 p0+q20） */
+export function summarizeDefaultPrereqs(opts: {
+  scenarioRoots: string[]
+  sectionTitles?: readonly string[]
+  dirForBuild?: string
+  name?: string
+  nodesDir?: string
+}): {
+  defaultPrereqScenario: string
+  defaultPrereqNodes: number
+  defaultPrereqTitles: string[]
+  prereqScenarios: PrereqScenarioSummary[]
+} {
+  const res = resolveDefaultPrereqScenario(opts)
+  if (res.best != null) {
+    return {
+      defaultPrereqScenario: res.best.name,
+      defaultPrereqNodes: res.best.count,
+      defaultPrereqTitles: res.best.titles,
+      prereqScenarios: res.candidates,
+    }
+  }
+  const fallback = buildDefaultPrereqNodes({ name: opts.name })
+  const taskTitles = fallback.filter((n) => n.type === 'task').map((n) => n.title)
+  return {
+    defaultPrereqScenario: '',
+    defaultPrereqNodes: fallback.length,
+    defaultPrereqTitles: taskTitles.length > 0 ? taskTitles : fallback.map((n) => n.title),
+    prereqScenarios: res.candidates,
+  }
+}
+
 /** 纯 TS 导入建项目预览：绝不写盘，汇总识别章节、自动匹配直标完成节点、待生成节点与未匹配摘要 */
 export function previewImportedProject(opts: {
   parsed: ParsedImport
@@ -284,20 +401,34 @@ export function previewImportedProject(opts: {
     }
   }
   let prereqNodesCount = 0
-  const prereqSc = opts.includePrereqs === true ? (opts.prereqScenario ?? opts.scenario ?? null) : null
-  if (prereqSc != null) {
-    try {
-      const extracted = extractScenarioPrereqNodes({
-        dir: opts.dirForBuild,
-        name,
-        scenario: prereqSc,
-        fallbackNodesDir: opts.nodesDir,
-      })
-      prereqNodesCount = extracted.nodes.length
-      pendingNodes += extracted.nodes.filter((n) => n.type === 'task').length
-    } catch { /* 前置环节预览提取失败不阻断目录预览 */ }
+  let prereqFromScenario = false
+  const wantPrereqs = opts.includePrereqs !== false
+  const prereqSc = wantPrereqs ? (opts.prereqScenario ?? opts.scenario ?? null) : null
+  if (wantPrereqs) {
+    let prereqNodes: Unit[] = []
+    if (prereqSc != null) {
+      try {
+        const extracted = extractScenarioPrereqNodes({
+          dir: opts.dirForBuild,
+          name,
+          scenario: prereqSc,
+          fallbackNodesDir: opts.nodesDir,
+        })
+        prereqNodes = extracted.nodes
+        if (prereqNodes.length > 0) prereqFromScenario = true
+      } catch { /* 前置环节预览提取失败时回退内置通用前置 */ }
+    }
+    if (prereqNodes.length === 0) {
+      prereqNodes = buildDefaultPrereqNodes({ name })
+    }
+    prereqNodesCount = prereqNodes.length
+    pendingNodes += prereqNodes.filter((n) => n.type === 'task').length
   }
-  const prereqHint = prereqNodesCount > 0 ? `，另带入场景前置环节 ${prereqNodesCount} 项（不进正文合稿）` : ''
+  const prereqHint = prereqNodesCount > 0
+    ? (prereqFromScenario
+      ? `，另带入场景前置环节 ${prereqNodesCount} 项（不进正文合稿）`
+      : `，另带入通用前置环节 ${prereqNodesCount} 项（不进正文合稿）`)
+    : ''
   const unmatchedSummary = folded.foldedTotal > 0
     ? `按原文档目录直接建树（共识别 ${opts.parsed.sections.length} 个标题，按第 ${effectiveDepth} 级拆分得到 ${folded.sections.length} 个目录节点，其余 ${folded.foldedTotal} 个深层子标题已完整识别并折入对应上级节点正文不会丢失，其中 ${libMatchedSections} 节匹配到节点库写作提示词${prereqHint}）`
     : `按原文档目录直接建树（保留全部 ${folded.sections.length} 个章节，其中 ${libMatchedSections} 节匹配到节点库写作提示词${prereqHint}）`
@@ -438,7 +569,8 @@ export async function executeImportCreateProject(
             })
           })()
 
-        const prereqScenario = opts.includePrereqs === true
+        const wantPrereqs = opts.includePrereqs !== false
+        const prereqScenario = wantPrereqs
           ? (opts.prereqScenario ?? opts.scenario ?? null)
           : null
         const built = buildImportedBoard({
@@ -449,7 +581,7 @@ export async function executeImportCreateProject(
           nodesDir,
           maxTreeDepth: effectiveDepth,
           importComments,
-          includePrereqs: opts.includePrereqs === true && prereqScenario != null,
+          includePrereqs: wantPrereqs,
           prereqScenario,
         })
         const { errors } = lint(built.board)

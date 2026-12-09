@@ -39,6 +39,7 @@ import {
   getUnitAlert,
   getUnitLiveProgress,
   isImSessionBusy,
+  isStaleRunningReview,
   saveUnitNoteEntry,
   sendImSessionMessage,
   steerRunningUnit,
@@ -95,6 +96,7 @@ import {
   sameOrigin,
   sendErr,
   sendJson,
+  shouldUseClientBridge,
   targetOf,
   withinDir,
   type RouteDeps,
@@ -147,7 +149,7 @@ function collectNotesByUnit(events: readonly Event[]): Map<string, ParsedUnitNot
   return byUnit
 }
 
-function toDiagAlert(alert: LiveProgressAlert): DiagAlert {
+function toDiagAlert(alert: LiveProgressAlert | DiagAlert): DiagAlert {
   const label = alert.label ?? (
     alert.category === 'sandbox'
       ? '[工作台/沙箱]'
@@ -155,11 +157,19 @@ function toDiagAlert(alert: LiveProgressAlert): DiagAlert {
         ? '[取材闸门/配置]'
         : '[模型/网络]'
   )
+  const shouldAbort = alert.shouldAbort ?? alert.category === 'sandbox'
+  const explicitSeverity = 'severity' in alert ? alert.severity : undefined
+  const severity = explicitSeverity
+    ?? (alert.category === 'sandbox'
+      ? (shouldAbort ? 'critical' : 'warning')
+      : alert.category === 'scope_config'
+        ? 'warning'
+        : 'info')
   return {
     category: alert.category,
     label,
-    severity: alert.category === 'sandbox' ? 'critical' : alert.category === 'scope_config' ? 'warning' : 'info',
-    shouldAbort: alert.shouldAbort ?? alert.category === 'sandbox',
+    severity,
+    shouldAbort,
     code: alert.code,
     summary: alert.summary,
     ...(alert.detail != null ? { detail: alert.detail } : {}),
@@ -189,12 +199,33 @@ function latestIso(...vals: Array<string | number | null | undefined>): string {
   return bestStr
 }
 
-function unitImStatus(n: Unit, isInflight: boolean): 'pending' | 'doing' | 'review' | 'done' | 'blocked' {
+function unitImStatus(project: string, n: Unit, isInflight: boolean): 'pending' | 'doing' | 'review' | 'done' | 'blocked' {
   if (isInflight || n.status === 'doing') return 'doing'
-  if (n.review?.state === 'running') return 'review'
+  if (n.review?.state === 'running' && !isStaleRunningReview(project, n)) return 'review'
   if (n.status === 'blocked') return 'blocked'
   if (n.status === 'done') return 'done'
   return 'pending'
+}
+
+/**
+ * Prompt 250：「节点会话」列表准入纯判据。
+ * 过滤导入已有方案、固定模板、未派工且无留言/无告警的空壳节点，避免刷屏空白对话。
+ */
+export function hasUnitThreadActivity(input: {
+  node: Pick<Unit, 'childId' | 'status' | 'note' | 'lastReject'>
+  reviewSid: string
+  isInflight: boolean
+  status: 'pending' | 'doing' | 'review' | 'done' | 'blocked'
+  alert: LiveProgressAlert | null
+  notesCount: number
+}): boolean {
+  const { node, reviewSid, isInflight, status, alert, notesCount } = input
+  if (String(node.childId ?? '').trim() !== '') return true
+  if (reviewSid.trim() !== '') return true
+  if (isInflight || node.status === 'doing' || status === 'review') return true
+  if (alert != null) return true
+  if (notesCount > 0 || (typeof node.note === 'string' && node.note.trim() !== '') || node.lastReject != null) return true
+  return false
 }
 
 function readEventsForSession(deps: RouteDeps, sessionId: string): readonly unknown[] {
@@ -781,17 +812,20 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const taskNodes = board == null ? [] : board.nodes.filter((n) => n.type === 'task' && !isDeliverableNode(board.nodes, n))
         for (const n of taskNodes) {
           const isInf = inflightIds.has(n.id)
-          const status = unitImStatus(n, isInf)
+          const status = unitImStatus(project, n, isInf)
           const reviewSid = typeof n.review?.childId === 'string' ? n.review.childId.trim() : ''
+          const alert = getUnitAlert(project, n.id, status === 'review' && reviewSid !== '' ? reviewSid : n.childId)
+          const notes = notesByUnit.get(n.id) ?? []
+          if (!hasUnitThreadActivity({ node: n, reviewSid, isInflight: isInf, status, alert, notesCount: notes.length })) {
+            continue
+          }
           const lp = status === 'review' && reviewSid !== ''
             ? (getLiveProgress(reviewSid) ?? getUnitLiveProgress(project, n.id, reviewSid))
             : getUnitLiveProgress(project, n.id, n.childId)
-          const alert = getUnitAlert(project, n.id, status === 'review' && reviewSid !== '' ? reviewSid : n.childId)
           const displayStep = lp != null ? Math.max(lp.step, lp.toolCalls ?? 0) : 0
           const livePhase = (status === 'doing' || status === 'review') && lp != null
             ? formatLivePhase(displayStep, lp.phaseText)
             : ''
-          const notes = notesByUnit.get(n.id) ?? []
           const lastNote = notes.length > 0 ? notes[notes.length - 1] : null
           const attachmentsCount = resolveMaterials(project, n).length
           const preview = alert?.summary
@@ -935,7 +969,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         // AI审查会话：review:<unitId>
         if (threadId.startsWith('review:')) {
           const reviewSid = String(node.review?.childId ?? '').trim()
-          const reviewState = String(node.review?.state ?? '')
+          const staleReview = isStaleRunningReview(project, node)
+          const reviewState = staleReview ? 'error' : String(node.review?.state ?? '')
           const status = reviewState === 'running' ? 'review' : 'done'
           const rawEvents = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
           const extracted = extractChatMessagesFromEvents(rawEvents, { projectDir: project })
@@ -985,9 +1020,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
 
         const fullThreadId = 'unit:' + node.id
         const isInf = inflight(project).some((x) => x.id === node.id)
-        const status = unitImStatus(node, isInf)
+        const status = unitImStatus(project, node, isInf)
         const reviewSid = String(node.review?.childId ?? '').trim()
-        const reviewState = String(node.review?.state ?? '')
+        const staleReview = isStaleRunningReview(project, node)
+        const reviewState = staleReview ? 'error' : String(node.review?.state ?? '')
         const lp = status === 'review' && reviewSid !== ''
           ? (getLiveProgress(reviewSid) ?? getUnitLiveProgress(project, node.id, reviewSid))
           : getUnitLiveProgress(project, node.id, node.childId)
@@ -1072,7 +1108,13 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const lastError = sid !== '' ? getImSessionError(sid) : ''
         const effectiveStatus = imBusy ? 'doing' : status
         const metrics = mergeMetrics(extracted.metrics, lp)
-        const rawAlert = memAlert ?? extracted.detectedAlert
+        // Prompt 250：已完成/在审查节点离线回放历史日志时，将高危熔断告警降级为历史提示，避免矛盾红标
+        const downgradedDetectedAlert = memAlert == null
+          && (effectiveStatus === 'done' || effectiveStatus === 'review')
+          && extracted.detectedAlert?.shouldAbort === true
+          ? { ...extracted.detectedAlert, shouldAbort: false, severity: 'warning' as const }
+          : extracted.detectedAlert
+        const rawAlert = memAlert ?? downgradedDetectedAlert
         const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
         const diagCard = rawAlert != null && diagObj != null
           ? {
@@ -1651,11 +1693,25 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (resolved == null) {
           return sendErr(res, 404, '未找到该附件原文件（可能已被移动或删除）')
         }
+        const platform = deps.platform ?? process.platform
         if (rawAction === 'locate') {
-          const opened = await openDirWithSystem(resolved.abs, resolved.root, 'select', deps)
+          if (shouldUseClientBridge(body, platform)) {
+            deps.log('im-attach-locate (dshm-bridge) ' + resolved.abs)
+            return sendJson(res, 200, {
+              ok: true,
+              via: 'dshm-bridge',
+              path: resolved.abs,
+              action: 'locate',
+              name: resolved.name,
+              ref: resolved.ref,
+              bytes: resolved.bytes,
+            })
+          }
+          const opened = await openDirWithSystem(resolved.abs, resolved.root, 'select', deps, undefined, platform)
           if (!opened.ok) return sendErr(res, opened.code, opened.error)
           return sendJson(res, 200, {
             ok: true,
+            path: resolved.abs,
             action: 'locate',
             name: resolved.name,
             ref: resolved.ref,
@@ -1670,10 +1726,23 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             '不支持用系统默认程序直接打开该类型文件（' + (ext === '' ? '无扩展名' : ext) + '），请通过「定位」或「下载」查看',
           )
         }
-        const launched = openFileWithSystem(resolved.abs, resolved.root, deps, 'im-attach-open')
+        if (shouldUseClientBridge(body, platform)) {
+          deps.log('im-attach-open (dshm-bridge) ' + resolved.abs)
+          return sendJson(res, 200, {
+            ok: true,
+            via: 'dshm-bridge',
+            path: resolved.abs,
+            action: 'open',
+            name: resolved.name,
+            ref: resolved.ref,
+            bytes: resolved.bytes,
+          })
+        }
+        const launched = openFileWithSystem(resolved.abs, resolved.root, deps, 'im-attach-open', platform)
         if (!launched.ok) return sendErr(res, launched.code, launched.error)
         return sendJson(res, 200, {
           ok: true,
+          path: resolved.abs,
           action: 'open',
           name: resolved.name,
           ref: resolved.ref,

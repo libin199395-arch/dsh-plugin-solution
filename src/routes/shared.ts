@@ -283,6 +283,8 @@ export interface RouteDeps {
   spawn: SpawnFn
   /** 宿主内置文档转换器桥接（DSHM 的 document_convert 工具 / officeKit 服务） */
   hostConvertPdf?: ExportPdfOpts['hostConvert']
+  /** 平台覆写（可选，默认 process.platform，供单测模拟 HarmonyOS / Linux 移动端） */
+  platform?: NodeJS.Platform
   log: (msg: string) => void
   driver: DriverDeps
   /** 云同步 HTTP 请求注入（单测离线 Mock 用，默认 globalThis.fetch） */
@@ -756,6 +758,18 @@ const recentOpenFiles = new Map<string, number>()
 /** 仅供单测重置进程内打开冷却表 */
 export function resetOpenFileCooldownForTest(): void {
   recentOpenFiles.clear()
+}
+
+/**
+ * 是否命中移动端 DSHM 客户端原生桥握手：
+ * 仅在当前进程平台非 `win32`/`darwin` 且请求显式声明 `clientBridge: true` 时生效，
+ * 桌面端与未声明 `clientBridge: true` 的请求保持既有行为与 501 契约不变。
+ */
+export function shouldUseClientBridge(
+  body: Record<string, unknown>,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return body.clientBridge === true && platform !== 'win32' && platform !== 'darwin'
 }
 
 /**

@@ -49,7 +49,7 @@ import {
 } from '../manifest.js'
 import {
   SAFE_OPEN_EXTS, assetRootOf, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
-  readBody, sameOrigin, sendErr, sendJson, shareMaterialsOf, storeStatus, targetOf, withinDir,
+  readBody, sameOrigin, sendErr, sendJson, shareMaterialsOf, shouldUseClientBridge, storeStatus, targetOf, withinDir,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
 export { openDirWithSystem } from './shared.js'
@@ -374,7 +374,12 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           if (!existsSync(selTarget)) {
             return sendErr(res, 404, '文件或目录不存在：' + selTarget, { path: selTarget })
           }
-          const opened = await openDirWithSystem(selTarget, project, 'select', deps)
+          const platform = deps.platform ?? process.platform
+          if (shouldUseClientBridge(body, platform)) {
+            deps.log('open-dir /select (dshm-bridge) ' + selTarget)
+            return sendJson(res, 200, { ok: true, via: 'dshm-bridge', path: selTarget, selected: true })
+          }
+          const opened = await openDirWithSystem(selTarget, project, 'select', deps, undefined, platform)
           if (!opened.ok) return sendErr(res, opened.code, opened.error, { path: selTarget })
           return sendJson(res, 200, { ok: true, path: selTarget, selected: true })
         }
@@ -414,7 +419,12 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           }
         }
 
-        const opened = await openDirWithSystem(target, project, 'dir', deps)
+        const platform = deps.platform ?? process.platform
+        if (shouldUseClientBridge(body, platform)) {
+          deps.log('open-dir (dshm-bridge) ' + target)
+          return sendJson(res, 200, { ok: true, via: 'dshm-bridge', path: target, ...(fallbackRoot ? { fallbackRoot: true } : {}) })
+        }
+        const opened = await openDirWithSystem(target, project, 'dir', deps, undefined, platform)
         if (!opened.ok) return sendErr(res, opened.code, opened.error, { path: target })
         return sendJson(res, 200, { ok: true, path: target, ...(fallbackRoot ? { fallbackRoot: true } : {}) })
       },
@@ -450,7 +460,12 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         let stat: { isFile(): boolean } | null = null
         try { stat = statSync(target) } catch { stat = null }
         if (stat == null || !stat.isFile()) return sendErr(res, 404, '文件不存在或不是文件：' + target, { path: target })
-        const launched = openFileWithSystem(target, project, deps, 'open-file')
+        const platform = deps.platform ?? process.platform
+        if (shouldUseClientBridge(body, platform)) {
+          deps.log('open-file (dshm-bridge) ' + target)
+          return sendJson(res, 200, { ok: true, via: 'dshm-bridge', path: target })
+        }
+        const launched = openFileWithSystem(target, project, deps, 'open-file', platform)
         if (!launched.ok) return sendErr(res, launched.code, launched.error, { path: target })
         return sendJson(res, 200, { ok: true, path: target })
       },

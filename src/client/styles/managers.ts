@@ -509,8 +509,8 @@ export const MANAGERS_CSS = `
 .sw-covlib-subbar-in{justify-content:space-between;gap:10px}
 .sw-covlib-subbar-l,.sw-covlib-subbar-r{display:flex;align-items:center;gap:var(--sw-bar-gap,6px);flex:none;min-width:0}
 .sw-covlib-subbar-r .sw-nlm-vseg button:disabled{opacity:.45;cursor:not-allowed}
-.sw-btn.sw-btn-ai,.sw-mini.sw-btn-ai{background:#fff;border-color:#93c5fd;color:#1d4ed8}
-.sw-btn.sw-btn-ai:hover:not(:disabled),.sw-mini.sw-btn-ai:hover:not(:disabled){background:#eff6ff;border-color:#60a5fa;color:#1e40af}
+.sw-btn.sw-btn-ai,.sw-mini.sw-btn-ai{background:var(--sw-btn-bg);border-color:var(--sw-btn-bd);color:var(--sw-btn-fg)}
+.sw-btn.sw-btn-ai:hover:not(:disabled),.sw-mini.sw-btn-ai:hover:not(:disabled){background:var(--sw-btn-hov-bg);border-color:var(--sw-btn-hov-bd);color:var(--sw-btn-hov-fg)}
 .sw-deliv-expwrap{position:relative;display:inline-flex;align-items:center}
 .sw-deliv-expmenu{position:fixed;min-width:168px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,.14);padding:4px;z-index:82;display:flex;flex-direction:column;gap:2px}
 .sw-deliv-expitem{display:flex;align-items:center;gap:8px;width:100%;text-align:left;border:none;background:transparent;color:var(--sw-ink);font:inherit;font-size:12.5px;padding:7px 10px;border-radius:6px;cursor:pointer;white-space:nowrap}
@@ -673,7 +673,8 @@ export const MANAGERS_CSS = `
 .sw-footl b{font-weight:650;color:var(--sw-ink)}
 @media(max-width:720px){
   .sw-fgrid{grid-template-columns:1fr}
-  .sw-footl{white-space:normal}
+  .sw-sheet-f{flex-wrap:wrap;justify-content:flex-end}
+  .sw-footl{flex:1 1 100%;white-space:normal;line-height:1.45}
 }
 /* 运行日志：页签 / 摘要 / 列表 / 分页（弹层内，内容自己滚，页脚常驻） */
 .sw-log{--sw-log-gi:16px;height:100%;display:flex;flex-direction:column;min-height:0}
@@ -1667,8 +1668,8 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-mob-backbar{display:flex;align-items:center;gap:8px;height:40px;min-height:40px;padding:0 10px;background:#fff;border-bottom:1px solid #e5e7eb;flex:none;box-sizing:border-box}
 .sw-mob-backbtn{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 9px;border:1px solid #e2e8f0;border-radius:7px;background:#f8fafc;color:#1e293b;font:inherit;font-size:13px;font-weight:600;white-space:nowrap;cursor:pointer;flex:none}
 .sw-mob-backbtn:hover{background:#f1f5f9;border-color:#cbd5e1;color:#0f172a}
-.sw-mob-drawerbtn{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
-.sw-mob-drawerbtn:hover,.sw-mob-drawerbtn.on{background:#dbeafe;border-color:#93c5fd;color:#1e40af}
+.sw-mob-drawerbtn{background:var(--sw-btn-bg);border-color:var(--sw-btn-bd);color:var(--sw-btn-fg)}
+.sw-mob-drawerbtn:hover,.sw-mob-drawerbtn.on{background:var(--sw-btn-hov-bg);border-color:var(--sw-btn-hov-bd);color:var(--sw-btn-hov-fg)}
 .sw-mob-backtitle{flex:1;min-width:0;font-size:13.5px;font-weight:600;color:#0f172a;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-mob-backacts{display:inline-flex;align-items:center;gap:6px;flex:none}
 .sw-fmt-mobtabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:6px 10px;background:#f8fafc;border-bottom:1px solid #e5e7eb;flex:none;box-sizing:border-box}

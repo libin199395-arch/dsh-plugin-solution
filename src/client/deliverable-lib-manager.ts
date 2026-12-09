@@ -602,7 +602,7 @@ export function DeliverableLibraryModal(props: {
               fontSize: '12.5px',
               fontWeight: createKind === 'ppt' ? 700 : 500,
               background: createKind === 'ppt' ? '#ffffff' : 'transparent',
-              color: createKind === 'ppt' ? '#1d4ed8' : '#64748b',
+              color: createKind === 'ppt' ? '#0f172a' : '#64748b',
               boxShadow: createKind === 'ppt' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
             },
           }, 'PPT 汇报'),

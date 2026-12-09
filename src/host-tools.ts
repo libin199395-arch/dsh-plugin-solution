@@ -77,11 +77,11 @@ import { headingNumbersOf, type HeadingNumbers } from './outline.js'
 import { parsePdfFile } from './pdfparse.js'
 import { extractPptxSlidesText } from './pptximport.js'
 import { createDefaultPptDeck, isPptThemeId, type PptThemeId } from './pptschema.js'
-import { matchBoardUnitsToLibrary, suggestProjectName } from './projectimport.js'
+import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary, suggestProjectName } from './projectimport.js'
 import { readScopeOf } from './readscope.js'
 import { rejectUnits } from './review.js'
 import { listDialogs, rememberProject, type DialogEntry } from './routes/dialogs.js'
-import { executeImportCreateProject, previewImportedProject } from './routes/import.js'
+import { executeImportCreateProject, previewImportedProject, resolveDefaultPrereqScenario } from './routes/import.js'
 import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from './routes/shared.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { parseScenario, resolveBoardScenario, resolveFrom, scanScenarioRoots, type Scenario } from './scenario.js'
@@ -2769,6 +2769,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       themeId: { type: 'string', description: '可选：PPT 汇报材料的主题 ID（默认 gov-blue）' },
       view: { type: 'string', enum: ['project', 'deliverables', 'versions', 'assemble'], description: '可选：open_view 时的目标视图' },
       overwriteCustom: { type: 'boolean', description: '可选：match_library 时是否覆盖已有用户手工定制指令（默认 false，跳过已有自定义指令的节点）' },
+      addPrereqs: { type: 'boolean', description: '可选：match_library 时若项目缺失前置环节，是否同步无损补齐前置环节（默认 false，不改动已有正文与确认状态）' },
       confirmed: { type: 'boolean', description: '确认标志：写操作与调度操作须获用户明确同意后传 true；未传或 false 仅返回待确认预览' },
     },
     output: {
@@ -2792,6 +2793,8 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           matchedCount: { type: 'integer' },
           appliedCount: { type: 'integer' },
           skippedCustomCount: { type: 'integer' },
+          missingPrereqs: { type: 'boolean' },
+          prereqsAdded: { type: 'integer' },
           filledFields: { type: 'array', items: { type: 'string' } },
           missingRequiredFields: { type: 'array', items: { type: 'string' } },
           deliverableId: { type: 'string' },
@@ -3043,7 +3046,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      // 3.5) match_library（存量项目一键按同名补匹配节点库，受 confirmed 二次确认门控）
+      // 3.5) match_library（存量项目一键按同名补匹配节点库，受 confirmed 二次确认门控；可选同步补齐缺失前置环节）
       if (action === 'match_library') {
         const sc = resolveBoardScenario(board, deps.scenarioRoots)
         const nodesDir = resolveNodesDir({
@@ -3053,6 +3056,18 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           pluginNodesDir: join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes'),
         })
         const overwriteCustom = args.overwriteCustom === true
+        const addPrereqs = args.addPrereqs === true
+        const resolvePrereqSc = (targetBoard: Board): Scenario | null => (
+          sc
+          ?? resolveDefaultPrereqScenario({
+            scenarioRoots: deps.scenarioRoots,
+            sectionTitles: targetBoard.nodes.filter((n) => n.type === 'task').map((n) => n.title),
+            dirForBuild: projectDir,
+            name: targetBoard.plan?.name,
+            nodesDir,
+          }).best?.scenario
+          ?? null
+        )
 
         if (args.confirmed !== true) {
           const pre = matchBoardUnitsToLibrary({
@@ -3062,26 +3077,42 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             dryRun: true,
             overwriteCustom,
           })
+          const missingPrereqs = !hasBoardPrereqNodes(board)
+          const prereqPre = missingPrereqs
+            ? ensureBoardPrereqNodes({
+              dir: projectDir,
+              board,
+              nodesDir,
+              prereqScenario: resolvePrereqSc(board),
+              dryRun: true,
+            })
+            : null
+          const willAddPrereqs = addPrereqs && missingPrereqs ? (prereqPre?.added ?? 0) : 0
+          const prereqNote = willAddPrereqs > 0
+            ? `，并将同步补齐前置环节 ${willAddPrereqs} 项（${(prereqPre?.titles ?? []).join('、')}，不进正文合稿）`
+            : (missingPrereqs ? '（当前项目缺少前置环节，传 addPrereqs=true 可一并无损补齐）' : '')
           const unitById = new Map(board.nodes.map((n) => [n.id, n]))
           const affectedUnits = pre.items
             .filter((it) => it.willApply)
             .map((it) => unitById.get(it.unitId))
             .filter((u): u is Unit => u != null)
             .map((u) => toUnitCandidate(u))
-          const preview = pre.willApply > 0
-            ? `将为项目《${projectName}》中 ${pre.willApply} 个节点补齐同名节点库写作指令、技能与验收标准（共命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，保护并跳过 ${pre.skippedCustom} 个已有自定义指令的节点` : ''}；绝不改动已有正文与确认状态）`
-            : `项目《${projectName}》当前没有需要补齐节点库指令的节点（扫描 ${pre.scanned} 节，命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}）`
+          const preview = pre.willApply > 0 || willAddPrereqs > 0
+            ? `将为项目《${projectName}》中 ${pre.willApply} 个节点补齐同名节点库写作指令、技能与验收标准（共命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，保护并跳过 ${pre.skippedCustom} 个已有自定义指令的节点` : ''}）${prereqNote}；绝不改动已有正文与确认状态`
+            : `项目《${projectName}》当前没有需要补齐节点库指令的节点（扫描 ${pre.scanned} 节，命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}）${prereqNote}`
           return {
             ok: true,
             action,
             needsConfirmation: true,
             project: projectDir,
             name: projectName,
-            affectedCount: pre.willApply,
+            affectedCount: pre.willApply + willAddPrereqs,
             affectedUnits: affectedUnits.slice(0, 30),
             matchedCount: pre.matched,
             appliedCount: 0,
             skippedCustomCount: pre.skippedCustom,
+            missingPrereqs,
+            prereqsAdded: 0,
             preview,
           }
         }
@@ -3098,42 +3129,62 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             dryRun: false,
             overwriteCustom,
           })
+          const missingPrereqs = !hasBoardPrereqNodes(fresh.board)
+          let prereqsAdded = 0
+          let prereqTitles: string[] = []
+          if (addPrereqs && missingPrereqs) {
+            const pRes = ensureBoardPrereqNodes({
+              dir: projectDir,
+              board: fresh.board,
+              nodesDir,
+              prereqScenario: resolvePrereqSc(fresh.board),
+              dryRun: false,
+            })
+            prereqsAdded = pRes.added
+            prereqTitles = pRes.titles
+          }
           const unitById = new Map(fresh.board.nodes.map((n) => [n.id, n]))
           const affectedUnits = res.items
             .filter((it) => it.willApply)
             .map((it) => unitById.get(it.unitId))
             .filter((u): u is Unit => u != null)
             .map((u) => toUnitCandidate(u))
-          if (res.applied > 0) {
+          if (res.applied > 0 || prereqsAdded > 0) {
             const saved = save(projectDir, fresh.board, { actor: 'chat:tool-match-library' })
             appendEvent(projectDir, {
               kind: 'board_edit',
               mode: 'match_library',
               applied: res.applied,
               skippedCustom: res.skippedCustom,
+              ...(prereqsAdded > 0 ? { prereqsAdded } : {}),
               version: saved.version,
             })
             invalidateStateSnapshot(projectDir)
           }
-          return { ok: true as const, res, affectedUnits }
+          return { ok: true as const, res, affectedUnits, missingPrereqs: !hasBoardPrereqNodes(fresh.board), prereqsAdded, prereqTitles }
         })
         if (!matchedOut.ok) return { ok: false, action, error: matchedOut.error }
-        if (matchedOut.res.applied > 0) {
+        if (matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0) {
           try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
         }
+        const prereqDoneMsg = matchedOut.prereqsAdded > 0
+          ? `，并已补齐前置环节 ${matchedOut.prereqsAdded} 项（${matchedOut.prereqTitles.join('、')}，不进正文合稿）`
+          : ''
         return {
           ok: true,
           action,
           needsConfirmation: false,
           project: projectDir,
           name: projectName,
-          affectedCount: matchedOut.res.applied,
+          affectedCount: matchedOut.res.applied + matchedOut.prereqsAdded,
           affectedUnits: matchedOut.affectedUnits.slice(0, 30),
           matchedCount: matchedOut.res.matched,
           appliedCount: matchedOut.res.applied,
           skippedCustomCount: matchedOut.res.skippedCustom,
-          preview: matchedOut.res.applied > 0
-            ? `已为项目《${projectName}》的 ${matchedOut.res.applied} 个节点补齐同名节点库写作指令、技能与验收标准${matchedOut.res.skippedCustom > 0 ? `（跳过 ${matchedOut.res.skippedCustom} 个已有自定义指令节点）` : ''}，未改动任何正文与确认状态`
+          missingPrereqs: matchedOut.missingPrereqs,
+          prereqsAdded: matchedOut.prereqsAdded,
+          preview: matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0
+            ? `已为项目《${projectName}》的 ${matchedOut.res.applied} 个节点补齐同名节点库写作指令、技能与验收标准${matchedOut.res.skippedCustom > 0 ? `（跳过 ${matchedOut.res.skippedCustom} 个已有自定义指令节点）` : ''}${prereqDoneMsg}，未改动任何正文与确认状态`
             : `项目《${projectName}》没有需要补齐的节点（命中 ${matchedOut.res.matched} 节，跳过自定义指令 ${matchedOut.res.skippedCustom} 节）`,
           uiAction: {
             kind: 'open_project',
@@ -4654,7 +4705,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
       scenario: { type: 'string', description: '目标场景名称（mode=scenario 时必填，支持精确或唯一模糊匹配；mode=original 时可省略）' },
       name: { type: 'string', description: '新方案项目名称（省略时根据原文件名自动推导建议项目名）' },
       mode: { type: 'string', enum: ['scenario', 'original'], description: '导入模式：scenario（默认，按场景匹配）或 original（按原文档目录直接建树）' },
-      includePrereqs: { type: 'boolean', description: '可选（mode=original 且同时传入 scenario 时生效）：是否带入该场景的前置环节（doc=false 表单/过程节点及依赖链，不进正文合稿）' },
+      includePrereqs: { type: 'boolean', description: '可选（mode=original 时生效，默认开启）：优先带入指定或自动匹配的场景前置环节，无场景时自动带入内置通用前置环节（不进正文合稿）；传 false 可关闭' },
       maxTreeDepth: { type: 'integer', description: '可选（mode=original 时生效）：目录树最大拆分深度（1–9，默认 4；传 9 表示全部层级展开）；超出深度的 5–9 级子标题自动无损折入对应上级节点正文' },
       confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意后传 true；未传或 false 时只返回待确认预览' },
     },
@@ -4681,6 +4732,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           pendingNodes: { type: 'integer' },
           libMatchedSections: { type: 'integer' },
           prereqNodesCount: { type: 'integer' },
+          prereqSource: { type: 'string' },
           unmatchedWithBodyCount: { type: 'integer' },
           unmatchedTitles: { type: 'array', items: { type: 'string' } },
           unmatchedSummary: { type: 'string' },
@@ -4712,7 +4764,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             `- 自动匹配将直接标为已完成节点数：${value.matchedDoneNodes ?? 0}`,
             `- 待生成节点数：${value.pendingNodes ?? 0}`,
             ...(value.libMatchedSections != null ? [`- 命中同名节点库提示词章节数：${value.libMatchedSections}`] : []),
-            ...((value.prereqNodesCount ?? 0) > 0 ? [`- 将带入场景前置环节节点数：${value.prereqNodesCount}`] : []),
+            ...((value.prereqNodesCount ?? 0) > 0 ? [`- 将带入前置环节节点数：${value.prereqNodesCount}${value.prereqSource ? `（来源：${value.prereqSource}）` : ''}`] : []),
             `- 未匹配章节处理：${value.unmatchedSummary ?? '无'}`,
             '',
             '请先向用户确认上述导入方案信息，获明确同意后再传 confirmed=true 执行建项目。',
@@ -4725,7 +4777,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           `- 识别章节数：${value.sectionsCount ?? 0}`,
           `- 已写入并标为完成节点：${value.matchedDoneNodes ?? 0} ｜ 待生成节点：${value.pendingNodes ?? 0}`,
           ...(value.mode === 'original' && (value.libMatchedSections ?? 0) > 0 ? [`- 已自动套用同名节点库提示词与元数据：${value.libMatchedSections} 节`] : []),
-          ...((value.prereqNodesCount ?? 0) > 0 ? [`- 已带入场景前置环节节点：${value.prereqNodesCount} 项（不进正文合稿）`] : []),
+          ...((value.prereqNodesCount ?? 0) > 0 ? [`- 已带入前置环节节点：${value.prereqNodesCount} 项${value.prereqSource ? `（来源：${value.prereqSource}，不进正文合稿）` : '（不进正文合稿）'}`] : []),
           `- 项目总节点数：${value.totalNodes ?? 0}${value.imagesCount ? ` ｜ 提取图片：${value.imagesCount}` : ''}${value.commentsCount ? ` ｜ 导入批注：${value.commentsCount}` : ''}`,
         ]
         return textBlock(lines.join('\n'))
@@ -4762,7 +4814,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
         if (scRes.ok) sc = scRes.scenario
       }
 
-      const includePrereqs = mode === 'original' && args.includePrereqs === true && sc != null
+      const includePrereqs = mode === 'original' && args.includePrereqs !== false
       const nodesDir = resolveNodesDir({
         scenario: sc,
         scenarioRoots: deps.scenarioRoots,
@@ -4804,6 +4856,19 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, error: '文档未识别到可导入的正文章节，请检查标题层级后重试' }
         }
 
+        const effectivePrereqSc = includePrereqs
+          ? (sc ?? resolveDefaultPrereqScenario({
+            scenarioRoots: deps.scenarioRoots,
+            sectionTitles: parsed.sections.map((s) => s.title),
+            dirForBuild: dir,
+            name,
+            nodesDir,
+          }).best?.scenario ?? null)
+          : null
+        const prereqSourceLabel = includePrereqs
+          ? (effectivePrereqSc != null ? `场景「${effectivePrereqSc.name}」` : '内置通用前置环节')
+          : ''
+
         if (args.confirmed !== true) {
           const summary = previewImportedProject({
             parsed,
@@ -4811,7 +4876,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             mode,
             scenario: sc,
             includePrereqs,
-            prereqScenario: includePrereqs ? sc : null,
+            prereqScenario: effectivePrereqSc,
             ...(mode === 'original' && args.maxTreeDepth !== undefined ? { maxTreeDepth: args.maxTreeDepth } : {}),
             dirForBuild: dir,
             nodesDir,
@@ -4826,7 +4891,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             ? `，命中 ${summary.libMatchedSections} 节同名节点库提示词`
             : ''
           const prereqHint = (summary.prereqNodesCount ?? 0) > 0
-            ? `，并带入场景前置环节 ${summary.prereqNodesCount} 项`
+            ? `，并带入前置环节 ${summary.prereqNodesCount} 项（${prereqSourceLabel}）`
             : ''
           const preview = mode === 'original'
             ? `将按原文档目录直接导入《${fileName}》并创建项目《${summary.name}》（共识别 ${summary.sectionsCount} 节，直接标为已完成 ${summary.matchedDoneNodes} 节，待生成 ${summary.pendingNodes} 节${libHint}${prereqHint}${foldHint}）`
@@ -4846,7 +4911,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             matchedDoneNodes: summary.matchedDoneNodes,
             pendingNodes: summary.pendingNodes,
             libMatchedSections: summary.libMatchedSections,
-            ...(summary.prereqNodesCount != null && summary.prereqNodesCount > 0 ? { prereqNodesCount: summary.prereqNodesCount } : {}),
+            ...(summary.prereqNodesCount != null && summary.prereqNodesCount > 0 ? { prereqNodesCount: summary.prereqNodesCount, prereqSource: prereqSourceLabel } : {}),
             unmatchedWithBodyCount: summary.unmatchedWithBodyCount,
             unmatchedTitles: summary.unmatchedTitles,
             unmatchedSummary: summary.unmatchedSummary,
@@ -4862,7 +4927,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           mode,
           scenario: sc,
           includePrereqs,
-          prereqScenario: includePrereqs ? sc : null,
+          prereqScenario: effectivePrereqSc,
           ...(mode === 'original' && args.maxTreeDepth !== undefined ? { maxTreeDepth: args.maxTreeDepth } : {}),
           nodesDir,
           mediaSourceDir: ext === 'docx' ? tmpMedia : undefined,
@@ -4896,7 +4961,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           matchedDoneNodes: created.stats.doneTasks,
           pendingNodes: created.stats.plannedTasks,
           libMatchedSections: created.stats.libMatchedTasks,
-          ...(created.stats.prereqNodes > 0 ? { prereqNodesCount: created.stats.prereqNodes } : {}),
+          ...(created.stats.prereqNodes > 0 ? { prereqNodesCount: created.stats.prereqNodes, prereqSource: prereqSourceLabel } : {}),
           unmatchedWithBodyCount: created.unmatchedWithBody,
           totalNodes: created.totalNodes,
           imagesCount: created.stats.images,

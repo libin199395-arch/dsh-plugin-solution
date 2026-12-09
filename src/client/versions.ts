@@ -9,6 +9,13 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import {
+  hasDshmFileLocationBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFileLocation,
+  invokeDshmFilePreview,
+  joinClientPath,
+} from './dshm-file.js'
 import { resolveCompareVersionChange } from './workbench-history.js'
 export { resolveCompareVersionChange } from './workbench-history.js'
 import {
@@ -1120,10 +1127,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     if (openingVer != null) return
     setOpeningVer(n); setErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; name?: string; path?: string; error?: string }>(API + '/unit/version/open', {
-        dialog: props.dir, id: sel, n,
+      const j = await apiPost<{ ok?: boolean; name?: string; path?: string; via?: string; error?: string }>(API + '/unit/version/open', {
+        dialog: props.dir, id: sel, n, clientBridge: hasDshmFilePreviewBridge(),
       })
       if (j.ok !== true) { setErr(String(j.error ?? '打开版本文件失败')); return }
+      if (j.via === 'dshm-bridge') {
+        const r = invokeDshmFilePreview(String(j.path ?? ''))
+        if (!r.ok) { setErr(r.error); return }
+        props.toast('正在打开系统预览 v' + String(n) + (j.name != null && j.name !== '' ? '：' + j.name : ''))
+        return
+      }
       props.toast('已用系统程序打开 v' + String(n) + (j.name != null && j.name !== '' ? '：' + j.name : ''))
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -1316,11 +1329,19 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }
 
   const openOutputDir = async (): Promise<void> => {
+    setMErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string; path?: string }>(API + '/unit/open-dir', {
-        dialog: props.dir, dir: props.dir.replace(/[\\/]+$/, '') + '/成果',
+      const j = await apiPost<{ ok?: boolean; error?: string; path?: string; via?: string }>(API + '/unit/open-dir', {
+        dialog: props.dir,
+        dir: joinClientPath(props.dir, '成果'),
+        clientBridge: hasDshmFileLocationBridge(),
       })
-      if (j.ok !== true) setMErr(String(j.error ?? '打不开成果目录'))
+      if (j.ok !== true) { setMErr(String(j.error ?? '打不开成果目录')); return }
+      if (j.via === 'dshm-bridge') {
+        const r = invokeDshmFileLocation(String(j.path ?? ''))
+        if (!r.ok) { setMErr(r.error); return }
+        props.toast('已在系统文件管理中定位成果目录')
+      }
     } catch (e) { setMErr(e instanceof Error ? e.message : String(e)) }
   }
 

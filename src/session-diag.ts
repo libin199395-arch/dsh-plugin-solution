@@ -128,10 +128,23 @@ export interface ToolAnomalyInput {
 }
 
 const SANDBOX_DENIED_RE = /\bFS_SANDBOX_DENIED\b|\bSANDBOX_ESCALATION_REJECTED\b|\[sandbox:\s*file access denied/i
+const SHELL_TOOL_NAMES = new Set(['bash', 'shell', 'pwsh', 'powershell'])
+const SHELL_CWD_DENIED_RE = /cwd\s*不在授权工作区|不在授权工作区|工具不可用/i
 const READSCOPE_DENIAL_RE = /读范围外|写范围外|只读审稿模式禁止|技能不在本节白名单|必须给\s*path|只许搜本节与上游范围内的目录|readscope/i
 const RATE_LIMIT_RE = /\bRATE_LIMIT\b|\bhttp\s*429\b|status(?:\s*code)?[:=\s]*429|error\s*429|too many requests|rate\s*limit|请求过于频繁|触发限流/i
 const NETWORK_ERR_RE = /\bECONNRESET\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bECONNREFUSED\b|socket hang up|fetch failed|network error|connection reset|网络断连|网络超时/i
 const WEB_TOOL_NAMES = new Set(['web_fetch', 'web_search', 'fetch'])
+
+function isShellTool(toolName: string): boolean {
+  const key = toolName.trim().toLowerCase()
+  if (key === '') return false
+  if (SHELL_TOOL_NAMES.has(key)) return true
+  const sepIdx = Math.max(key.lastIndexOf('/'), key.lastIndexOf(':'), key.lastIndexOf('.'))
+  if (sepIdx >= 0 && sepIdx + 1 < key.length) {
+    return SHELL_TOOL_NAMES.has(key.slice(sepIdx + 1))
+  }
+  return false
+}
 
 function isExternalWebTool(toolName: string): boolean {
   const key = toolName.trim().toLowerCase()
@@ -207,6 +220,22 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
       summary: code === 'SANDBOX_ESCALATION_REJECTED'
         ? '沙箱提权被拒，已自动止损中止以防继续空转'
         : '触发工作台沙箱文件访问拒绝，已自动止损中止',
+      detail: resultText.slice(0, 600),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
+  // Prompt 250：移动端/受限工作区脚本工具被宿主拦截时返回授权目录 cwd，属于宿主安全拦截而非子代理越界读写，不触发熔断
+  if (hasError && isShellTool(toolName) && SHELL_CWD_DENIED_RE.test(combined)) {
+    return {
+      category: 'sandbox',
+      label: '[工作台/沙箱]',
+      severity: 'warning',
+      shouldAbort: false,
+      code: 'SHELL_CWD_DENIED',
+      summary: '脚本工具因工作区限制未执行，已自动跳过',
       detail: resultText.slice(0, 600),
       at,
       ...(toolName !== '' ? { toolName } : {}),

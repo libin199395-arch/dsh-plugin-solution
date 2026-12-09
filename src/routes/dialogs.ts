@@ -20,13 +20,15 @@ import { parseDocx, parseMarkdownFile, type ParsedImport } from '../docimport.js
 import { DEFAULT_IMPORT_MAX_TREE_DEPTH, foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
 import { resolveNodesDir } from '../libview.js'
 import {
+  ensureBoardPrereqNodes,
+  hasBoardPrereqNodes,
   matchBoardUnitsToLibrary,
   matchSectionsToLibrary,
   suggestImportTree,
   suggestProjectName,
   type ImportCreateItem,
 } from '../projectimport.js'
-import { executeImportCreateProject } from './import.js'
+import { executeImportCreateProject, resolveDefaultPrereqScenario, summarizeDefaultPrereqs } from './import.js'
 import { readInstructionText } from '../instruction.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
 import { WorkspaceUnavailableError, type WorkspaceBridge } from '../workspaces.js'
@@ -687,6 +689,13 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         const folded = foldImportSections(parsed.sections, defaultMaxTreeDepth)
         const treeDefaults = suggestImportTree(folded.sections)
         const suggestedName = suggestProjectName(fileName)
+        const prereqDefaults = summarizeDefaultPrereqs({
+          scenarioRoots: deps.scenarioRoots,
+          sectionTitles: parsed.sections.map((s) => s.title),
+          dirForBuild: stagingDir,
+          name: suggestedName,
+          nodesDir,
+        })
         return sendJson(res, 200, {
           ok: true,
           stagingId,
@@ -695,6 +704,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           defaultMaxTreeDepth,
           treeDefaults,
           libMatches,
+          ...prereqDefaults,
         })
       },
     },
@@ -763,13 +773,26 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           ? normalizeImportMaxTreeDepth(Number(body.maxTreeDepth))
           : DEFAULT_IMPORT_MAX_TREE_DEPTH
 
-        const includePrereqs = body.includePrereqs === true
+        const includePrereqs = body.includePrereqs !== false
+        const prereqMode = typeof body.prereqMode === 'string' ? body.prereqMode.trim() : ''
         const rawPrereqSc = typeof body.prereqScenario === 'string'
           ? body.prereqScenario.trim()
           : (typeof body.scenario === 'string' ? body.scenario.trim() : '')
-        const prereqScenario = rawPrereqSc !== '' ? resolveScenarioLoose(deps, rawPrereqSc) : null
-        if (includePrereqs && rawPrereqSc !== '' && prereqScenario == null) {
-          return sendErr(res, 404, '找不到前置环节来源场景：' + rawPrereqSc)
+        let prereqScenario: Scenario | null = null
+        if (includePrereqs && prereqMode !== 'default') {
+          if (rawPrereqSc !== '') {
+            prereqScenario = resolveScenarioLoose(deps, rawPrereqSc)
+            if (prereqScenario == null) {
+              return sendErr(res, 404, '找不到前置环节来源场景：' + rawPrereqSc)
+            }
+          } else {
+            prereqScenario = resolveDefaultPrereqScenario({
+              scenarioRoots: deps.scenarioRoots,
+              sectionTitles: parsed.sections.map((s) => s.title),
+              dirForBuild: stagingDir,
+              name,
+            }).best?.scenario ?? null
+          }
         }
 
         const base = (deps.projectRoot ?? '') !== '' ? resolvePath(deps.projectRoot) : join(assetRootOf(deps), 'projects')
@@ -790,7 +813,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           items,
           maxTreeDepth,
           nodesDir,
-          includePrereqs: includePrereqs && prereqScenario != null,
+          includePrereqs,
           prereqScenario,
           mediaSourceDir: join(stagingDir, 'media'),
           originalFilePath: join(stagingDir, '原文件.' + meta.ext),
@@ -832,6 +855,12 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         }
         const dryRun = body.dryRun === true
         const overwriteCustom = body.overwriteCustom === true
+        const addPrereqs = body.addPrereqs === true
+        const rawPrereqSc = typeof body.prereqScenario === 'string' ? body.prereqScenario.trim() : ''
+        const explicitPrereqSc = rawPrereqSc !== '' ? resolveScenarioLoose(deps, rawPrereqSc) : null
+        if (rawPrereqSc !== '' && explicitPrereqSc == null) {
+          return sendErr(res, 404, '找不到前置环节来源场景：' + rawPrereqSc)
+        }
         const pluginNodesDir = join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes')
 
         const out = await withLock(dialog, () => {
@@ -858,25 +887,71 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             dryRun,
             overwriteCustom,
           })
-          if (!dryRun && result.applied > 0) {
+          const missingPrereqs = !hasBoardPrereqNodes(loaded.board)
+          const prereqSc = missingPrereqs
+            ? (explicitPrereqSc
+              ?? sc
+              ?? resolveDefaultPrereqScenario({
+                scenarioRoots: deps.scenarioRoots,
+                sectionTitles: loaded.board.nodes.filter((n) => n.type === 'task').map((n) => n.title),
+                dirForBuild: dialog,
+                name: loaded.board.plan?.name,
+                nodesDir,
+              }).best?.scenario
+              ?? null)
+            : null
+          const prereqDry = ensureBoardPrereqNodes({
+            dir: dialog,
+            board: loaded.board,
+            nodesDir,
+            prereqScenario: prereqSc,
+            dryRun: true,
+          })
+          const prereqPreview = {
+            willAdd: missingPrereqs ? prereqDry.added : 0,
+            source: (prereqDry.source === 'scenario' ? 'scenario' : 'default') as 'scenario' | 'default',
+            ...(prereqDry.scenarioName != null ? { scenarioName: prereqDry.scenarioName } : {}),
+            titles: prereqDry.titles,
+          }
+          let prereqsAdded = 0
+          if (!dryRun && addPrereqs && missingPrereqs) {
+            const appliedPrereq = ensureBoardPrereqNodes({
+              dir: dialog,
+              board: loaded.board,
+              nodesDir,
+              prereqScenario: prereqSc,
+              dryRun: false,
+            })
+            prereqsAdded = appliedPrereq.added
+          }
+          if (!dryRun && (result.applied > 0 || prereqsAdded > 0)) {
             const saved = save(dialog, loaded.board, { actor: 'solution:match_library' })
             appendEvent(dialog, {
               kind: 'board_edit',
               mode: 'match_library',
               applied: result.applied,
               skippedCustom: result.skippedCustom,
+              ...(prereqsAdded > 0 ? { prereqsAdded } : {}),
               version: saved.version,
             })
             invalidateStateSnapshot(dialog)
           }
-          return { ok: true as const, result }
+          return { ok: true as const, result, missingPrereqs, prereqPreview, prereqsAdded }
         })
         if (!out.ok) return sendErr(res, out.status, out.error)
-        if (!dryRun && out.result.applied > 0) {
+        if (!dryRun && (out.result.applied > 0 || out.prereqsAdded > 0)) {
           try { deps.cloudDaemon?.notifyLocalProjectWrite(dialog) } catch { /* ignore */ }
-          deps.log('project match-library ' + dialog + ' applied=' + String(out.result.applied) + ' skippedCustom=' + String(out.result.skippedCustom))
+          deps.log('project match-library ' + dialog + ' applied=' + String(out.result.applied)
+            + ' skippedCustom=' + String(out.result.skippedCustom)
+            + (out.prereqsAdded > 0 ? ' prereqsAdded=' + String(out.prereqsAdded) : ''))
         }
-        return sendJson(res, 200, { ok: true, ...out.result })
+        return sendJson(res, 200, {
+          ok: true,
+          ...out.result,
+          missingPrereqs: out.missingPrereqs,
+          prereqPreview: out.prereqPreview,
+          prereqsAdded: out.prereqsAdded,
+        })
       },
     },
     /**

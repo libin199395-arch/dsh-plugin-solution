@@ -39,6 +39,9 @@ export const BASE_CSS = `
 }
 .sw-root button,.sw-root input,.sw-root textarea,.sw-root select{font-family:inherit}
 .sw-body{flex:1;min-height:0;display:flex;flex-direction:column;width:100%;min-width:0;container-type:inline-size;container-name:sw-body}
+.sw-body.sw-im-docked>.sw-head{padding-right:calc(16px + var(--sw-im-dock-w,0px))}
+.sw-body.sw-im-docked>.sw-tabbar{padding-right:calc(12px + var(--sw-im-dock-w,0px));box-sizing:border-box}
+.sw-body.sw-im-docked>.sw-mid{padding-right:var(--sw-im-dock-w,0px);box-sizing:border-box}
 .sw-shell{max-width:780px;margin:0 auto;width:100%;height:100%;display:flex;flex-direction:column;min-height:0}
 .sw-mid{position:relative;flex:1;min-height:0;display:flex;flex-direction:row;width:100%;min-width:0}
 .sw-mid.is-swapped{flex-direction:row-reverse}
@@ -126,11 +129,13 @@ export const BASE_CSS = `
 .sw-tabdrop-empty{padding:18px 12px;text-align:center;font-size:12.5px;color:#64748b}
 /* v0.17.1：标题居中、返回靠最右 —— 用三栏 grid（左动作 1fr / 中间 auto / 右返回 1fr），flex 做不到真居中 */
 .sw-h1{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:8px}
-.sw-h1.sw-h1-proj{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:nowrap;min-height:var(--sw-topbtn-h)}
-.sw-h1.sw-h1-proj .sw-h1-acts{gap:4px;flex:0 1 auto;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+.sw-h1.sw-h1-proj{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:nowrap;min-height:var(--sw-topbtn-h);min-width:0}
+.sw-h1.sw-h1-proj .sw-h1-acts{gap:4px;flex:0 1 auto;min-width:0;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
 .sw-h1.sw-h1-proj .sw-h1-acts::-webkit-scrollbar{display:none}
 .sw-h1.sw-h1-proj .sw-h1-out{display:inline-flex;align-items:center;gap:4px;flex:none;margin-left:-8px}
 .sw-h1.sw-h1-proj .sw-h1-mid{flex:none;justify-self:auto;margin-left:auto}
+.sw-body.sw-im-docked .sw-h1.sw-h1-proj .sw-h1-mid{flex:0 1 auto;min-width:0;overflow:hidden}
+.sw-body.sw-im-docked .sw-h1.sw-h1-proj .sw-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-h1.sw-h1-proj .sw-title{font-size:18px;letter-spacing:.4px}
 .sw-h1.sw-h1-proj .sw-h1-sep{display:inline-block;width:1px;height:16px;background:#e2e8f0;margin:0 8px;flex:none}
 .sw-h1.sw-h1-proj .sw-h1-ico{width:var(--sw-topbtn-ico);height:var(--sw-topbtn-ico);flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}

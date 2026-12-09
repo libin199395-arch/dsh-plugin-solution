@@ -11,7 +11,8 @@ import { applyCardModes, displayStage, isDeliverableNode, isScriptedUnit, script
 import { load, readSessions, sessionsFile, tailEvents } from '../store.js'
 import {
   concurrencyOf, dispatchableCount, driverWithRunOptions, getProjectAnomalyCount, getUnitAlert,
-  getUnitLiveProgress, isRunning, liveStampOf, stateDispatchIds, unitTimeoutMsOf, type DriverDeps,
+  getUnitLiveProgress, isRunning, isStaleRunningReview, liveStampOf, recoverStaleReviews,
+  stateDispatchIds, unitTimeoutMsOf, type DriverDeps,
 } from '../driver.js'
 import { formatLivePhase } from '../session-diag.js'
 import { isPauseRequested } from '../control.js'
@@ -181,9 +182,16 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
   const finalsByUnit = new Map(b.nodes.map((n) => [n.id, finalMaterialsOf(project, n.id)]))
   // 老数据兜底：升级前已跑过 AI 审核但板子上未落 review.childId 的节点，读时从 sessions.ndjson 派生最近一条 review 会话 id（不改盘）
   let reviewChildByUnit: Map<string, string> | null = null
+  const nowMs = Date.now()
+  let hasStaleReview = false
   const reviewOf = (n: Unit): Unit['review'] => {
     const rv = n.review ?? null
-    if (rv == null || (rv.childId != null && rv.childId !== '') || rv.state === 'skipped') return rv
+    if (rv == null) return null
+    const stale = isStaleRunningReview(project, n, nowMs)
+    const base = stale
+      ? (hasStaleReview = true, { ...rv, state: 'error' as const, reason: 'stale-recovered' as const })
+      : rv
+    if ((base.childId != null && base.childId !== '') || base.state === 'skipped') return base
     if (reviewChildByUnit == null) {
       reviewChildByUnit = new Map()
       for (const r of readSessions(project)) {
@@ -191,7 +199,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       }
     }
     const cid = reviewChildByUnit.get(n.id) ?? ''
-    return cid !== '' ? { ...rv, childId: cid } : rv
+    return cid !== '' ? { ...base, childId: cid } : base
   }
   const mainNodes = b.nodes.filter((n) => !isDeliverableNode(b.nodes, n))
   const units = mainNodes
@@ -206,7 +214,8 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       leaseAt: n.lease?.at ?? null, childId: n.childId ?? null,
       // Prompt 174：仅在运行中/存在告警时透出轻量 livePhase / liveAlert，不破坏既有 /state 普通节点字段集合
       ...(() => {
-        const lp = (n.status === 'doing' || n.review?.state === 'running')
+        const reviewRunning = n.review?.state === 'running' && !isStaleRunningReview(project, n, nowMs)
+        const lp = (n.status === 'doing' || reviewRunning)
           ? getUnitLiveProgress(project, n.id, n.childId)
           : null
         const alert = getUnitAlert(project, n.id, n.childId)
@@ -324,10 +333,16 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     // 构建标记（v0.16.0）：面板顶部显示 `v<version> · <HH:mm>`，区分"没构建"与"缓存"
     build: readBuildInfo(),
   }
+  // Prompt 250：读到僵尸 running 审稿时，响应已就地降级为 error，同时异步节流落盘自愈
+  if (hasStaleReview) {
+    void recoverStaleReviews(project)
+  }
   // T-24：序列化一次、存快照、直接回（不经过 sendJson，省掉重复序列化）
   const body = JSON.stringify(payload)
   const fwFile = resolveBoardFrameworkFile(b, stateScenario)
-  snapshots.set(cacheKey, { key: snapKey, at: Date.now(), body, fwFile, fwFp: fileFp(fwFile) })
+  if (!hasStaleReview) {
+    snapshots.set(cacheKey, { key: snapKey, at: Date.now(), body, fwFile, fwFp: fileFp(fwFile) })
+  }
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(body)
 }

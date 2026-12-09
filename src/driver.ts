@@ -956,8 +956,8 @@ async function startReview(
     let verdict: AuditVerdict = { ok: false, pass: false, items: [], error: 'AI审核不可用' }
     let rcid = ''
     let act: Activation | null = null
+    const ac = new AbortController()
     try {
-      const ac = new AbortController()
       // F-13：审稿只读范围（清空写范围与技能、禁写与 shell，放行上游产物供核对）在 startActivation 前预构
       const reviewScope = buildReadScope({
         project,
@@ -968,7 +968,8 @@ async function startReview(
         readOnly: true,
       })
       // 初审也带上材料（图能直接看；文件给只读副本句柄），失败同样降级留痕
-      const att = await attachFor(project, u, deps)
+      // Prompt 250：启动阶段增加 30s 超时保护，避免 attachFor / startActivation 挂死永久锁住 running
+      const att = await withTimeout(attachFor(project, u, deps), 30000)
       const auditFields = {
         parent: reviewParent,
         agentPreset: deps.reviewerPreset != null && deps.reviewerPreset !== '' ? deps.reviewerPreset : deps.agentPreset,
@@ -977,7 +978,7 @@ async function startReview(
         prompt: promptOf(packet, att),
         outputSchema: AUDIT_VERDICT_SCHEMA,
       }
-      act = await sub.startActivation({
+      act = await withTimeout(sub.startActivation({
         provider: 'spawn',
         label: 'rv-' + u.id,
         delivery: 'caller',
@@ -985,7 +986,7 @@ async function startReview(
         ...auditFields,
         // 旧宿主兼容（新宿主忽略该键），见派工段同一处注释
         request: auditFields,
-      } as unknown)
+      } as unknown), 30000)
       // F-13：紧接 startActivation 立刻登记只读范围；F-21：登记在飞审稿会话 id
       rcid = String((act as unknown as { childId?: unknown }).childId ?? '')
       if (rcid !== '') {
@@ -1024,6 +1025,7 @@ async function startReview(
       }
       verdict = parseAuditVerdict(structured, audit.checks)
     } catch (e) {
+      try { ac.abort() } catch { /* 忽略 */ }
       verdict = { ok: false, pass: false, items: [], error: e instanceof Error ? e.message : String(e) }
     } finally {
       // F-13：无论前面哪一步抛错，act.dispose() 都在 finally 中保证释放
@@ -1101,32 +1103,71 @@ async function startReview(
   })()
 }
 
+const STALE_REVIEW_NO_CHILD_MS = 2 * 60 * 1000
+const STALE_REVIEW_MAX_MS = 3 * 60 * 1000
+const STALE_REVIEW_RECOVER_THROTTLE_MS = 15 * 1000
+const staleReviewRecoverAt = new Map<string, number>()
+
 /**
- * 重启/崩溃恢复（2026-11-25）：把「盘上是 running、内存里却没有活的审稿协程」的 review 改写成 error。
- *
- * 为什么需要：审稿开始先写盘 `running`，DSH 重启后内存表清空，节点会永久停在「审核中…」，
- * 而 retryReview 又被 running 守卫挡住 —— 除非内容变更，这条节点再也审不了。
- * 判据用 `startedAt` 超过 10 分钟（审稿自身 180s 上限），避免误杀正在跑的审稿。
+ * Prompt 250：统一僵尸 AI 审查判据。
+ * 仅当 `node.review?.state === 'running'` 时参与判定：
+ *  - 若本机内存活跃审稿集合含该节点，或 `review.childId` 在本机内存存在最近 3 分钟内更新过的活跃 `liveProgress`，视为真实运行中（false）；
+ *  - 否则，若 `startedAt` 缺失/非法，或（`review.childId` 为空且已超过 2 分钟），或已超过 3 分钟，即判定为僵尸审查（true）。
  */
-async function recoverStaleReviews(project: string): Promise<void> {
-  const live = reviewSet(project)
+export function isStaleRunningReview(
+  project: string,
+  node: Pick<Unit, 'id' | 'review'>,
+  now: number = Date.now(),
+): boolean {
+  const r = node.review
+  if (r == null || r.state !== 'running') return false
+  if (reviewSet(project).has(node.id)) return false
+  const rcid = typeof r.childId === 'string' ? r.childId.trim() : ''
+  if (rcid !== '') {
+    const lp = liveProgressByChild.get(rcid)
+    if (lp != null && Number.isFinite(lp.updatedAt) && now - lp.updatedAt < STALE_REVIEW_MAX_MS) {
+      return false
+    }
+  }
+  const started = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN
+  if (!Number.isFinite(started)) return true
+  if (rcid === '' && now - started >= STALE_REVIEW_NO_CHILD_MS) return true
+  if (now - started >= STALE_REVIEW_MAX_MS) return true
+  return false
+}
+
+/**
+ * 重启/崩溃/跨端同步恢复（Prompt 250）：按 `isStaleRunningReview` 判据将盘上僵尸 `running` 写回 `error`（`stale-recovered`），
+ * 并清理对应残留实时进度；单项目 15 秒内节流防抖，避免高频 `/state` 轮询重复扫盘写锁。
+ */
+export async function recoverStaleReviews(project: string): Promise<void> {
+  const pk = projectKey(project)
+  const now = Date.now()
+  const last = staleReviewRecoverAt.get(pk) ?? 0
+  if (now - last < STALE_REVIEW_RECOVER_THROTTLE_MS) return
+  staleReviewRecoverAt.set(pk, now)
   try {
     await withLock(project, () => {
       const loaded = load(project)
-      const now = Date.now()
+      const checkNow = Date.now()
       let changed = false
       for (const n of loaded.board.nodes) {
-        const r = n.review
-        if (r == null || r.state !== 'running') continue
-        if (live.has(n.id)) continue
-        const started = typeof r.startedAt === 'string' ? Date.parse(r.startedAt) : NaN
-        if (Number.isFinite(started) && now - started < 10 * 60 * 1000) continue
-        n.review = { ...r, state: 'error', reason: 'error', at: new Date().toISOString() }
+        if (!isStaleRunningReview(project, n, checkNow)) continue
+        const r = n.review!
+        const rcid = typeof r.childId === 'string' ? r.childId.trim() : ''
+        if (rcid !== '') {
+          liveProgressByChild.delete(rcid)
+          activeChildMeta.delete(rcid)
+        }
+        n.review = { ...r, state: 'error', reason: 'stale-recovered', at: new Date(checkNow).toISOString() }
         changed = true
       }
-      if (changed) save(project, loaded.board, { actor: 'solution:review-recover' })
+      if (changed) {
+        save(project, loaded.board, { actor: 'solution:review-recover' })
+        bumpLiveStamp(project)
+      }
     })
-  } catch { /* 恢复失败不影响开工 */ }
+  } catch { /* 恢复失败不影响主流程 */ }
 }
 
 /**
@@ -1142,10 +1183,8 @@ export async function retryReview(project: string, id: string, deps: DriverDeps)
   if (out === '' || !existsSync(out)) return { ok: false, error: '产物不存在，不能审稿' }
   const live = reviewSet(project)
   if (live.has(id)) return { ok: false, error: '正在审稿' }
-  if (node.review?.state === 'running') {
-    const started = typeof node.review.startedAt === 'string' ? Date.parse(node.review.startedAt) : NaN
-    // 10 分钟内算"真的在审"；超过就是重启/崩溃留下的，允许按重试处理（下面会清盘重来）
-    if (!Number.isFinite(started) || Date.now() - started < 10 * 60 * 1000) return { ok: false, error: '正在审稿' }
+  if (node.review?.state === 'running' && !isStaleRunningReview(project, node)) {
+    return { ok: false, error: '正在审稿' }
   }
   // 2026-11-25：节点包链路已删除，审稿以节点配置的「自查清单」（acceptance）为准；
   // 自查清单为空 → 没得逐条回复，不启动审稿（老板口径）。
@@ -2538,7 +2577,11 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       }
       deps.log('job await', { id: job.u.id, remainingMs: wait.remainingMs, elapsedMs: Date.now() - job.t0, timedOut: !wait.ok })
       // F-01：必须先读取单节中止标记再清除，否则 wasAborted 永远拿不到 isUnitAbortRequested=true
-      const wasAborted = abortedByUser || isAbortRequested(project) || isUnitAbortRequested(project, job.u.id)
+      // Prompt 250：同步检查 activeChildMeta.abortedBySentinel（须在 unregisterLiveChild 前读取），避免哨兵异步中止与写手返回竞态导致误结算为 done
+      const wasAborted = abortedByUser
+        || isAbortRequested(project)
+        || isUnitAbortRequested(project, job.u.id)
+        || activeChildMeta.get(job.childId)?.abortedBySentinel === true
       // F-13：超时或中止立刻调 ac.abort() 通知底层中止
       if (!wait.ok || wasAborted) {
         try { job.ac.abort() } catch { /* 忽略 */ }

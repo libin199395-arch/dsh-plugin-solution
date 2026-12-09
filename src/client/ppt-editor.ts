@@ -8,7 +8,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
-import { ConfirmDialog, UiIcon } from './ui-shared.js'
+import { ConfirmDialog, UiIcon, useMobileNarrow } from './ui-shared.js'
 import { PptCanvas } from './ppt-canvas.js'
 import {
   buildTocEntries,
@@ -165,6 +165,8 @@ export function PptEditor(props: PptEditorProps): unknown {
   const isEmbedded = props.embedded === true
   const isTemplateMode = props.templateMode === true
   const projectDir = props.dir ?? ''
+  const isMobile = useMobileNarrow(768)
+  const [mobileTab, setMobileTab] = useState<'nav' | 'canvas' | 'edit'>('canvas')
 
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
@@ -517,7 +519,7 @@ export function PptEditor(props: PptEditorProps): unknown {
     const ro = new ResizeObserver(() => sync())
     ro.observe(el)
     return () => { ro.disconnect() }
-  }, [loading, deck != null, viewMode])
+  }, [loading, deck != null, viewMode, isMobile, mobileTab])
 
   useEffect(() => {
     const colEl = stageColRef.current
@@ -531,7 +533,7 @@ export function PptEditor(props: PptEditorProps): unknown {
     const ro = new ResizeObserver(() => syncCol())
     ro.observe(colEl)
     return () => { ro.disconnect() }
-  }, [loading, deck != null])
+  }, [loading, deck != null, isMobile, mobileTab])
 
   useEffect(() => () => {
     notesDragCleanupRef.current?.()
@@ -1647,7 +1649,7 @@ export function PptEditor(props: PptEditorProps): unknown {
       || (activeSlide.kind === 'content' && isVisualPptLayout(activeSlide.layout))
       || activeSlide.kind === 'toc'
 
-    return h('div', { className: 'sw-ppt-inspector' },
+    return h('div', { className: 'sw-ppt-inspector' + (isMobile ? ' is-mobile' : '') },
       // 0. 目录页配置（仅 kind === 'toc' 展示：自动汇总 / 自定义目录双模式）
       activeSlide.kind === 'toc'
         ? h('div', {
@@ -2186,7 +2188,7 @@ export function PptEditor(props: PptEditorProps): unknown {
                   value: activeSlide.metaLine ?? '',
                   onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, metaLine: e.target.value })),
                 }),
-                h('div', { className: 'sw-dim', style: { fontSize: '11px' } }, '支持 {{项目名称}} / {{建设单位}} / {{编制日期}} 0 Token 自动替换'),
+                h('div', { className: 'sw-dim', style: { fontSize: '11px' } }, '支持 {{项目名称}} / {{建设单位}} / {{编制日期}} 本地自动替换'),
               )
               : null,
           )
@@ -2520,32 +2522,35 @@ export function PptEditor(props: PptEditorProps): unknown {
         }, err)
         : null,
 
+      // 手机/窄屏三段视图切换（对齐全局格式管理 .sw-fmt-mobtabs）
+      isMobile && !loading && deck != null
+        ? h('div', { className: 'sw-ppt-mobtabs', role: 'tablist', 'aria-label': 'PPT 编辑视图切换' },
+          ...([
+            ['nav', '汇报目录（' + String(deck.slides.length) + '）'],
+            ['canvas', '画布预览'],
+            ['edit', '页面编辑'],
+          ] as const).map(([key, label]) =>
+            h('button', {
+              key,
+              type: 'button',
+              role: 'tab',
+              'aria-selected': mobileTab === key,
+              className: 'sw-ppt-mobtab' + (mobileTab === key ? ' on' : ''),
+              onClick: () => setMobileTab(key),
+            }, label),
+          ),
+        )
+        : null,
+
       // 三栏主工作区
       loading || deck == null
         ? h('div', { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: '13px' } },
           loading ? '正在读取 16:9 PPT 汇报数据…' : '无法读取 PPT 数据')
         : h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
           // 左栏：汇报页目录树
-          h('div', {
-            style: {
-              width: '246px',
-              flexShrink: 0,
-              background: '#ffffff',
-              borderRight: '1px solid #e2e8f0',
-              display: 'flex',
-              flexDirection: 'column',
-              overflow: 'hidden',
-            },
-          },
-            h('div', {
-              style: {
-                padding: '10px 10px 8px',
-                borderBottom: '1px solid #f1f5f9',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '6px',
-              },
-            },
+          !isMobile || mobileTab === 'nav'
+            ? h('div', { className: 'sw-ppt-nav' + (isMobile ? ' is-mobile' : '') },
+            h('div', { className: 'sw-ppt-nav-hd' },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' } },
                 h('span', { style: { fontSize: '12px', fontWeight: 700, color: '#334155' } },
                   '汇报页目录（' + String(deck.slides.length) + '）'),
@@ -2576,50 +2581,25 @@ export function PptEditor(props: PptEditorProps): unknown {
                 const displaySectionTitle = resolvePptTemplateText(s.sectionTitle, formVars)
                 return h('div', {
                   key: s.id,
+                  className: 'sw-ppt-nav-item' + (selected ? ' on' : ''),
                   ref: (el: HTMLDivElement | null) => {
                     if (el != null) navItemElsRef.current.set(s.id, el)
                     else navItemElsRef.current.delete(s.id)
                   },
-                  onClick: () => selectSlideById(s.id),
-                  style: {
-                    padding: '7px 8px',
-                    borderRadius: '7px',
-                    border: selected ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                    background: selected ? '#eff6ff' : '#ffffff',
-                    cursor: 'pointer',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '4px',
-                    minWidth: 0,
+                  onClick: () => {
+                    selectSlideById(s.id)
+                    if (isMobile) setMobileTab('canvas')
                   },
                 },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
-                    h('span', { style: { fontSize: '11.5px', fontWeight: 700, color: selected ? '#1d4ed8' : '#64748b', minWidth: '20px', flexShrink: 0, fontVariantNumeric: 'tabular-nums' } },
+                    h('span', { className: 'sw-ppt-nav-idx' },
                       String(idx + 1).padStart(2, '0')),
                     h('span', {
-                      style: {
-                        fontSize: '10.5px',
-                        lineHeight: 1.35,
-                        padding: '1px 6px',
-                        borderRadius: '4px',
-                        background: s.kind === 'content' ? '#f1f5f9' : '#e2e8f0',
-                        color: '#475569',
-                        flexShrink: 0,
-                        whiteSpace: 'nowrap',
-                      },
+                      className: 'sw-ppt-nav-kind' + (s.kind !== 'content' ? ' is-special' : ''),
                     }, KIND_LABELS[s.kind]),
                     h('span', {
                       title: displayTitle,
-                      style: {
-                        flex: 1,
-                        minWidth: 0,
-                        fontSize: '12px',
-                        fontWeight: selected ? 600 : 500,
-                        color: '#0f172a',
-                        whiteSpace: 'nowrap',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                      },
+                      className: 'sw-ppt-nav-title',
                     }, displayTitle),
                     stale
                       ? h('span', {
@@ -2634,7 +2614,7 @@ export function PptEditor(props: PptEditorProps): unknown {
                         : null,
                   ),
                   h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', paddingLeft: '26px', minWidth: 0 } },
-                    h('span', { style: { flex: 1, minWidth: 0, fontSize: '11px', color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                    h('span', { className: 'sw-ppt-nav-sub' },
                       isRunning
                         ? 'AI 生成中…'
                         : (s.kind === 'content'
@@ -2673,11 +2653,13 @@ export function PptEditor(props: PptEditorProps): unknown {
                 )
               }),
             ),
-          ),
+          )
+            : null,
 
           // 中栏：画布上方工具条（一排直点配色主题 + 图示版式/字号 + 单页/连页 + 页面缩放 + 页码）+ 16:9 实时预览画布 + 底部可折叠演讲备注
-          h('div', {
-            ref: stageColRef,
+          !isMobile || mobileTab === 'canvas'
+            ? h('div', {
+              ref: stageColRef,
             style: {
               flex: 1,
               minWidth: 0,
@@ -2728,9 +2710,9 @@ export function PptEditor(props: PptEditorProps): unknown {
                             title: '切换本页图示版式（14 种）',
                             onClick: () => setLayoutMenuOpen((v) => !v),
                           },
-                            h('span', { style: { color: '#64748b', fontWeight: 500 } }, '图示版式'),
-                            h('span', { style: { fontWeight: 700, color: '#0f172a' } }, curLayoutMeta.label),
-                            h('span', { style: { fontSize: '10px', color: '#64748b' } }, '▾'),
+                            h('span', { className: 'sw-ppt-ctl-lbl', style: { fontWeight: 500 } }, '图示版式'),
+                            h('span', { style: { fontWeight: 700 } }, curLayoutMeta.label),
+                            h('span', { className: 'sw-ppt-ctl-lbl', style: { fontSize: '10px' } }, '▾'),
                           ),
                           layoutMenuOpen
                             ? h('div', { className: 'sw-ppt-popover sw-ppt-layout-pop', role: 'menu' },
@@ -2777,7 +2759,7 @@ export function PptEditor(props: PptEditorProps): unknown {
                           key: 'font-ctl',
                           style: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
                         },
-                          h('span', { style: { fontSize: '11.5px', color: '#64748b', whiteSpace: 'nowrap' } }, '字号'),
+                          h('span', { className: 'sw-ppt-ctl-lbl', style: { fontSize: '11.5px', whiteSpace: 'nowrap' } }, '字号'),
                           h('div', { className: 'sw-ppt-fontctl' },
                             h('button', {
                               type: 'button',
@@ -2820,7 +2802,7 @@ export function PptEditor(props: PptEditorProps): unknown {
                             key: 'toc-font-ctl',
                             style: { display: 'inline-flex', alignItems: 'center', gap: '5px' },
                           },
-                            h('span', { style: { fontSize: '11.5px', color: '#64748b', whiteSpace: 'nowrap' } }, '字号'),
+                            h('span', { className: 'sw-ppt-ctl-lbl', style: { fontSize: '11.5px', whiteSpace: 'nowrap' } }, '字号'),
                             h('div', { className: 'sw-ppt-fontctl' },
                               h('button', {
                                 type: 'button',
@@ -2933,20 +2915,7 @@ export function PptEditor(props: PptEditorProps): unknown {
               )
               : null,
             isCurrentStale && activeSlide != null
-              ? h('div', {
-                style: {
-                  background: '#fffbeb',
-                  borderBottom: '1px solid #fde68a',
-                  padding: '7px 16px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '10px',
-                  fontSize: '12px',
-                  color: '#92400e',
-                  flexShrink: 0,
-                },
-              },
+              ? h('div', { className: 'sw-ppt-stalebar' },
                 h('span', null, '绑定的方案来源章节正文已更新，本页内容可能已滞后。'),
                 h('button', {
                   type: 'button',
@@ -3107,10 +3076,11 @@ export function PptEditor(props: PptEditorProps): unknown {
                   : null,
               )
               : null,
-          ),
+            )
+            : null,
 
           // 右栏：属性与 AI 控制面板
-          renderRightInspector(),
+          !isMobile || mobileTab === 'edit' ? renderRightInspector() : null,
         ),
     planModalOpen && deck != null
       ? h('div', {

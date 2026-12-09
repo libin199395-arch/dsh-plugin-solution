@@ -8,6 +8,7 @@
  */
 import { createElement as h, useMemo } from 'react'
 import { API } from './http.js'
+import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
 import {
   cellBorderStylesOf,
   cssFontFamily,
@@ -53,14 +54,24 @@ export function contentMediaUrl(dir: string, rel: string, rev?: number): string 
  * 返回 '' = 成功；非空 = 给人看的原因。
  */
 async function openRelFile(dir: string, rel: string): Promise<string> {
+  const targetPath = joinClientPath(dir, rel)
   try {
     const r = await fetch(API + '/unit/open-file', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ dialog: dir, path: dir.replace(/[\\/]+$/, '') + '\\' + rel.replace(/\//g, '\\') }),
+      body: JSON.stringify({
+        dialog: dir,
+        path: targetPath,
+        clientBridge: hasDshmFilePreviewBridge(),
+      }),
     })
-    const j = await r.json() as { ok?: boolean; error?: string }
-    return j.ok === true ? '' : String(j.error ?? '打开失败')
+    const j = await r.json() as { ok?: boolean; via?: string; path?: string; error?: string }
+    if (j.ok !== true) return String(j.error ?? '打开失败')
+    if (j.via === 'dshm-bridge') {
+      const res = invokeDshmFilePreview(typeof j.path === 'string' && j.path !== '' ? j.path : targetPath)
+      return res.ok ? '' : res.error
+    }
+    return ''
   } catch (e) {
     return '打开失败：' + (e instanceof Error ? e.message : String(e))
   }

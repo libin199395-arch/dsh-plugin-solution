@@ -11,6 +11,7 @@
  *    4. 执行与验收区（按依赖顺序定向修订已选 N 节 + 红线对比 vX→vY 弹窗 + 确认本节 + 标记闭环）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ArtPreview } from './mdview.js'
 import { HScrollBar, InfoHelpButton, UiIcon, useMobileNarrow } from './ui-shared.js'
@@ -62,6 +63,124 @@ interface RoundDetailResp {
   progress?: RevisionRoundProgress
   items?: RevisionItem[]
   applyingIds?: string[]
+}
+
+function roundProgressMeta(r: RoundSummary): { text: string; cls: string } {
+  if (r.parseStatus === 'parsing') return { text: '拆解中…', cls: ' is-parsing' }
+  if (r.parseStatus === 'failed') return { text: '拆解失败', cls: ' is-failed' }
+  const done = r.progress.total > 0 && r.progress.closed >= r.progress.total
+  return {
+    text: String(r.progress.closed) + '/' + String(r.progress.total),
+    cls: done ? ' is-done' : '',
+  }
+}
+
+function RevisionRoundDropdown(props: {
+  rounds: RoundSummary[]
+  value: string
+  onChange: (roundId: string) => void
+}): ReturnType<typeof h> {
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ left: number; top: number; minWidth: number; maxWidth: number } | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const cur = props.rounds.find((r) => r.roundId === props.value) ?? props.rounds[0] ?? null
+
+  useEffect(() => {
+    if (!open) return
+    const updatePos = (): void => {
+      const el = btnRef.current
+      if (el == null) return
+      const rect = el.getBoundingClientRect()
+      const vw = window.innerWidth
+      const maxWidth = Math.min(380, Math.max(220, vw - 16))
+      const minWidth = Math.min(maxWidth, Math.max(240, rect.width))
+      const left = Math.max(8, Math.min(rect.left, vw - minWidth - 8))
+      const top = Math.min(rect.bottom + 4, Math.max(8, window.innerHeight - 120))
+      setPos({ left, top, minWidth, maxWidth })
+    }
+    updatePos()
+    const onDown = (e: MouseEvent): void => {
+      const t = e.target as Node | null
+      if (t != null && (btnRef.current?.contains(t) || menuRef.current?.contains(t))) return
+      setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setOpen(false)
+        btnRef.current?.focus()
+      }
+    }
+    const onRelayout = (): void => updatePos()
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
+    window.addEventListener('resize', onRelayout)
+    window.addEventListener('scroll', onRelayout, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('resize', onRelayout)
+      window.removeEventListener('scroll', onRelayout, true)
+    }
+  }, [open])
+
+  const curMeta = cur != null ? roundProgressMeta(cur) : { text: '', cls: '' }
+  const menuEl = open && pos != null && typeof document !== 'undefined'
+    ? createPortal(
+      h('div', {
+        ref: menuRef,
+        className: 'sw-rev-round-menu',
+        role: 'listbox',
+        'aria-label': '评审轮次列表',
+        style: {
+          left: String(Math.round(pos.left)) + 'px',
+          top: String(Math.round(pos.top)) + 'px',
+          minWidth: String(Math.round(pos.minWidth)) + 'px',
+          maxWidth: String(Math.round(pos.maxWidth)) + 'px',
+        },
+      },
+        ...props.rounds.map((r) => {
+          const on = r.roundId === props.value
+          const meta = roundProgressMeta(r)
+          return h('button', {
+            key: r.roundId,
+            type: 'button',
+            role: 'option',
+            'aria-selected': on,
+            className: 'sw-rev-round-opt' + (on ? ' on' : ''),
+            onClick: () => {
+              props.onChange(r.roundId)
+              setOpen(false)
+            },
+          },
+            h('span', { className: 'sw-rev-round-opt-name', title: r.name }, r.name),
+            h('span', { className: 'sw-rev-round-opt-prog' + meta.cls }, meta.text),
+          )
+        }),
+      ),
+      document.body,
+    )
+    : null
+
+  return h('span', { style: { display: 'inline-flex', minWidth: 0, maxWidth: '100%' } },
+    h('button', {
+      ref: btnRef,
+      type: 'button',
+      className: 'sw-rev-round-btn' + (open ? ' is-open' : ''),
+      'aria-haspopup': 'listbox',
+      'aria-expanded': open,
+      'aria-label': '切换评审轮次',
+      title: cur != null ? (cur.name + '（' + curMeta.text + '）') : '切换评审轮次',
+      onClick: () => setOpen((v) => !v),
+    },
+      h('span', { className: 'sw-rev-round-lbl' }, cur?.name ?? '选择轮次'),
+      curMeta.text !== '' ? h('span', { className: 'sw-rev-round-prog' + curMeta.cls }, curMeta.text) : null,
+      h('span', { className: 'sw-rev-round-caret', 'aria-hidden': 'true' }, '▾'),
+    ),
+    menuEl,
+  )
 }
 
 interface ImportResp {
@@ -212,9 +331,16 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
       const list = Array.isArray(j.rounds) ? j.rounds : []
       setRounds(list)
       props.onOpenCountChange?.(Number(j.openTotal ?? 0))
+      const pickDefaultRoundId = (): string => {
+        const openRound = list.find((r) => r.progress.total > r.progress.closed)
+        if (openRound != null) return openRound.roundId
+        const nonEmptyRound = list.find((r) => r.progress.total > 0)
+        if (nonEmptyRound != null) return nonEmptyRound.roundId
+        return list[0]?.roundId ?? ''
+      }
       const nextId = preferRoundId && list.some((r) => r.roundId === preferRoundId)
         ? preferRoundId
-        : (list.some((r) => r.roundId === roundId) ? roundId : (list[0]?.roundId ?? ''))
+        : (list.some((r) => r.roundId === roundId) ? roundId : pickDefaultRoundId())
       setRoundId(nextId)
       if (nextId === '') {
         setItems([])
@@ -592,25 +718,14 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
           ),
           rounds.length > 0 && mobilePane === 'list'
             ? h('div', { className: 'sw-rev-head-r2' },
-              h('select', {
-                className: 'sw-rev-select',
-                'aria-label': '切换评审轮次',
+              h(RevisionRoundDropdown, {
+                rounds,
                 value: roundId,
-                onChange: (e: { target: { value: string } }) => {
-                  setRoundId(e.target.value)
+                onChange: (rid: string) => {
+                  setRoundId(rid)
                   setMobilePane('list')
                 },
-              },
-                ...rounds.map((r) => h('option', { key: r.roundId, value: r.roundId },
-                  r.name + (
-                    r.parseStatus === 'parsing'
-                      ? '（后台拆解中…）'
-                      : r.parseStatus === 'failed'
-                        ? '（拆解失败）'
-                        : ('（' + String(r.progress.closed) + '/' + String(r.progress.total) + '）')
-                  ),
-                )),
-              ),
+              }),
               statusTabsEl,
             )
             : null,
@@ -619,21 +734,11 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
           h('div', { className: 'sw-rev-head-left' },
             revTitleEl,
             rounds.length > 0
-              ? h('select', {
-                className: 'sw-rev-select',
+              ? h(RevisionRoundDropdown, {
+                rounds,
                 value: roundId,
-                onChange: (e: { target: { value: string } }) => setRoundId(e.target.value),
-              },
-                ...rounds.map((r) => h('option', { key: r.roundId, value: r.roundId },
-                  r.name + (
-                    r.parseStatus === 'parsing'
-                      ? '（后台拆解中…）'
-                      : r.parseStatus === 'failed'
-                        ? '（拆解失败）'
-                        : ('（已闭环 ' + String(r.progress.closed) + '/' + String(r.progress.total) + '）')
-                  ),
-                )),
-              )
+                onChange: (rid: string) => setRoundId(rid),
+              })
               : null,
             revParseHint,
           ),

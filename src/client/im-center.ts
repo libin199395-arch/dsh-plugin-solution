@@ -11,6 +11,12 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
+import {
+  hasDshmFileLocationBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFileLocation,
+  invokeDshmFilePreview,
+} from './dshm-file.js'
 import { ArtPreview } from './mdview.js'
 import { ModelEffortPicker, useAvailableModels } from './node-config-editors.js'
 import { stampName } from './unit-content.js'
@@ -479,6 +485,17 @@ export function isGlobalImThreadId(tid: string): boolean {
   return id === HOME_ASSISTANT_THREAD_ID || id.startsWith('home:')
 }
 
+/** Prompt 253：归一化比较两个项目目录路径（统一正反斜杠、去尾部斜杠、Windows 盘符路径忽略大小写） */
+export function isSameProjectDir(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (p: string | null | undefined): string => {
+    const raw = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+    return /^[A-Za-z]:\//.test(raw) ? raw.toLowerCase() : raw
+  }
+  const na = norm(a)
+  const nb = norm(b)
+  return na !== '' && na === nb
+}
+
 /** Prompt 248：校验 threadId 是否归属于指定作用域（HOME_IM_SCOPE 仅允许 home:*，项目域仅允许非 home:*） */
 export function isThreadInScope(scopeDir: string, threadId: string): boolean {
   const tid = String(threadId ?? '').trim()
@@ -518,12 +535,19 @@ export function pickDefaultActiveThreadId(opts: {
     return false
   }
   const isIdeaId = (id: string): boolean => threads.some((t) => t.id === id && t.kind === 'idea')
+  // Prompt 250：空壳节点已从侧栏过滤，但从工作台按需打开 unit:* / review:* 时须保留当前选中态，避免被列表刷新冲掉
+  const isOnDemandUnitThread = (id: string): boolean => {
+    if (scopeDir === HOME_IM_SCOPE) return false
+    if (id.startsWith('unit:')) return id.slice('unit:'.length).trim() !== ''
+    if (id.startsWith('review:')) return id.slice('review:'.length).trim() !== ''
+    return false
+  }
 
   const cur = String(opts.currentId ?? '').trim()
-  if (cur !== '' && isThreadInScope(scopeDir, cur) && existsInList(cur)) return cur
+  if (cur !== '' && isThreadInScope(scopeDir, cur) && (existsInList(cur) || isOnDemandUnitThread(cur))) return cur
 
   const init = String(opts.initialThreadId ?? '').trim()
-  if (init !== '' && isThreadInScope(scopeDir, init) && existsInList(init)) return init
+  if (init !== '' && isThreadInScope(scopeDir, init) && (existsInList(init) || isOnDemandUnitThread(init))) return init
 
   const saved = String(opts.lastSavedId ?? '').trim()
   if (saved !== '' && isThreadInScope(scopeDir, saved) && existsInList(saved)) {
@@ -991,6 +1015,8 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     pinnedWindow: boolean
     maximized: boolean
   } | null>(null)
+  /** Prompt 253：跨项目/从首页点击 open_unit 触发桌面端右贴边分栏时，保留切域后的贴边状态与留白宽度 */
+  const preserveDockOnNextScopeRef = useRef<{ unitId: string; width: number } | null>(null)
   const onDockLayoutChangeRef = useRef(props.onDockLayoutChange)
   onDockLayoutChangeRef.current = props.onDockLayoutChange
   const onHomeRefreshRef = useRef(props.onHomeRefresh)
@@ -1162,10 +1188,18 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     const prev = prevDirRef.current
     prevDirRef.current = scopeDir
     if (prev === scopeDir) return
-    preDockModalSnapRef.current = null
-    setDockedRight(false)
-    setDockedUnitId('')
-    onDockLayoutChangeRef.current?.({ active: false, width: 0 })
+    const keepDock = preserveDockOnNextScopeRef.current
+    preserveDockOnNextScopeRef.current = null
+    if (keepDock != null && scopeDir !== HOME_IM_SCOPE) {
+      setDockedRight(true)
+      setDockedUnitId(keepDock.unitId)
+      onDockLayoutChangeRef.current?.({ active: true, width: keepDock.width })
+    } else {
+      preDockModalSnapRef.current = null
+      setDockedRight(false)
+      setDockedUnitId('')
+      onDockLayoutChangeRef.current?.({ active: false, width: 0 })
+    }
     setThreads([])
     setCounts({ total: 0, ideas: 0, units: 0, running: 0, alerts: 0 })
     setDetail(null)
@@ -1614,6 +1648,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     const reqDir = scopeDirRef.current
     const curTid = detail?.threadId || activeIdRef.current
     const cleanName = displayAttachFileName(att.name) || att.name
+    const clientBridge = action === 'locate' ? hasDshmFileLocationBridge() : hasDshmFilePreviewBridge()
     try {
       const resp = await fetch(API + '/im/attachment/open', {
         method: 'POST',
@@ -1624,15 +1659,36 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
           name: cleanName,
           ...(att.ref != null && att.ref !== '' ? { ref: att.ref } : {}),
           action,
+          clientBridge,
         }),
       })
-      let data: { ok?: boolean; error?: string } = {}
+      let data: { ok?: boolean; error?: string; via?: string; path?: string } = {}
       try {
-        data = (await resp.json()) as { ok?: boolean; error?: string }
+        data = (await resp.json()) as { ok?: boolean; error?: string; via?: string; path?: string }
       } catch {
         data = { ok: false, error: 'HTTP ' + String(resp.status) }
       }
       if (resp.ok && data.ok === true) {
+        if (data.via === 'dshm-bridge') {
+          const bridgePath = typeof data.path === 'string' ? data.path : ''
+          if (action === 'open') {
+            const r = invokeDshmFilePreview(bridgePath)
+            if (r.ok) {
+              props.toast('正在打开系统预览：' + cleanName)
+            } else {
+              props.toast(r.error + '，已自动开始下载：' + cleanName)
+              triggerImAttachmentDownload(att)
+            }
+            return
+          }
+          const r = invokeDshmFileLocation(bridgePath)
+          if (r.ok) {
+            props.toast('已在系统文件管理中定位：' + cleanName)
+          } else {
+            props.toast(r.error)
+          }
+          return
+        }
         props.toast(
           action === 'locate'
             ? '已在文件夹中定位：' + cleanName
@@ -2061,6 +2117,60 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     setOffset({ x: box.offsetX, y: box.offsetY })
     setMobileView('chat')
     onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+  }
+
+  /**
+   * Prompt 253：统一分发消息气泡内 uiActions 按钮点击：
+   *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（桌面右贴边分栏，移动自动收起）；
+   *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动端自动收起，桌面端进入右贴边分栏并同步右侧留白；
+   *  - open_project / open_deliverable / open_view / open_manager：执行跳转，移动端或未钉住模态态自动收起防遮挡。
+   */
+  const triggerUiAction = (act: ChatUiActionView): void => {
+    if (act.kind === 'open_unit' && (act.unitId ?? '').trim() !== '') {
+      const uid = act.unitId!.trim()
+      const actProj = (act.project ?? '').trim()
+      const sameProject = !props.isHome && (actProj === '' || isSameProjectDir(actProj, props.dir))
+      if (sameProject) {
+        props.onRefreshState()
+        focusAndDockUnit(uid)
+        return
+      }
+      props.onUiAction?.(act)
+      if (!isDesktop) {
+        props.onClose()
+        return
+      }
+      if (!dockedRight && preDockModalSnapRef.current == null) {
+        preDockModalSnapRef.current = {
+          customSize: customSize != null ? { ...customSize } : null,
+          offset: { ...offset },
+          pinnedWindow,
+          maximized,
+        }
+      }
+      const box = computeImDockBox(vp, dockedRight ? effectiveW : undefined)
+      preserveDockOnNextScopeRef.current = { unitId: uid, width: box.workbenchReserveW }
+      setPinnedWindow(true)
+      setMaximized(false)
+      setDockedRight(true)
+      setDockedUnitId(uid)
+      setCustomSize({ w: box.w, h: box.h })
+      setOffset({ x: box.offsetX, y: box.offsetY })
+      setMobileView('chat')
+      onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+      return
+    }
+    props.onUiAction?.(act)
+    if (
+      act.kind === 'open_project'
+      || act.kind === 'open_deliverable'
+      || act.kind === 'open_view'
+      || act.kind === 'open_manager'
+    ) {
+      if (!isDesktop || !pinnedWindow) {
+        props.onClose()
+      }
+    }
   }
 
   const onResizePointerDown = (dir: ImResizeDir) => (e: {
@@ -2575,7 +2685,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                     ]
                     : (tab === 'running'
                       ? (isHomeDir ? '当前没有运行中的日常会话' : '当前没有运行中或告警会话')
-                      : (tab === 'unit' ? '暂无匹配节点会话' : '暂无匹配会话')),
+                      : (tab === 'unit'
+                        ? (search.trim() === '' ? '暂无节点会话（派工生成或从工作台节点打开会话后显示）' : '暂无匹配节点会话')
+                        : '暂无匹配会话')),
             )
             : filteredThreads.map((t) => {
               if (t.kind === 'idea' && confirmDeleteId === t.id) {
@@ -2911,7 +3023,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                     ? '暂无 AI 审查对话记录'
                     : detail.mode === 'pending'
                       ? '本节尚未生成。可在此提前补充要求或关联附件，开工时自动带入。'
-                      : detail.kind === 'idea'
+                      : detail.kind === 'unit' && String(detail.sessionId ?? '').trim() !== ''
+                        ? '本机暂无该节点的历史会话记录（可能由其他设备生成），可直接输入消息继续追问或修订'
+                        : detail.kind === 'idea'
                         ? [
                           h('div', { key: 'hint' }, isHomeDir || isGlobalActive
                             ? '你好，我是工作台助手。可以直接用大白话让我帮你新建项目、查全项目进度，或管理节点、封面、格式与配套材料库。'
@@ -3034,7 +3148,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                           key: act.kind + '-' + String(aIdx),
                           type: 'button',
                           className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' ? ' is-pri' : ''),
-                          onClick: () => { props.onUiAction?.(act) },
+                          onClick: () => { triggerUiAction(act) },
                         }, uiActionLabelOf(act))),
                       )
                     }
@@ -3325,7 +3439,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
               ? h('button', {
                 type: 'button',
                 className: 'sw-im-ctx-btn',
-                title: '当前对话上下文较长，点击新建一条 0 token 干净会话',
+                title: '当前对话上下文较长，点击新建一条干净会话',
                 onClick: () => { void createNewIdea('已新建干净会话') },
               }, '上下文较长 · 新建会话')
               : null,

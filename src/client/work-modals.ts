@@ -3,6 +3,12 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
+import {
+  hasDshmFileLocationBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFileLocation,
+  invokeDshmFilePreview,
+} from './dshm-file.js'
 import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
 export { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
@@ -819,7 +825,7 @@ export function AddUnitModal(props: {
             : null,
           newKind === 'fixed'
             ? h('div', { className: 'sw-block' },
-              h('div', { className: 'sw-block-h' }, '初始固定模板正文（可选，0 Token 直出）'),
+              h('div', { className: 'sw-block-h' }, '初始固定模板正文（可选，本地直出）'),
               h('div', { className: 'sw-block-b' },
                 h(TemplateEditor, {
                   value: templateText,
@@ -1260,23 +1266,56 @@ export function AssembleSheet(props: {
     a.remove()
   }
   const openIt = async (sub: string, body: Record<string, unknown>): Promise<void> => {
-    const filePath = sub === '/unit/open-file' && typeof body.path === 'string' ? body.path : ''
+    const isOpenFile = sub === '/unit/open-file'
+    const isOpenDir = sub === '/unit/open-dir'
+    const filePath = isOpenFile && typeof body.path === 'string' ? body.path : ''
     if (filePath !== '' && openingPath === filePath) return
     setOpenErr('')
     const startedAt = Date.now()
+    const clientBridge = isOpenFile
+      ? hasDshmFilePreviewBridge()
+      : (isOpenDir ? hasDshmFileLocationBridge() : false)
     if (filePath !== '') {
       if (openCoolTimerRef.current != null) {
         clearTimeout(openCoolTimerRef.current)
         openCoolTimerRef.current = null
       }
       setOpeningPath(filePath)
-      props.toast('正在调用系统程序打开，请稍候…')
+      props.toast(clientBridge ? '正在调用系统预览，请稍候…' : '正在调用系统程序打开，请稍候…')
     }
     let keepCooldown = false
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string; fallbackRoot?: boolean }>(API + sub, { dialog: props.dir, ...body })
+      const j = await apiPost<{
+        ok?: boolean
+        error?: string
+        fallbackRoot?: boolean
+        via?: string
+        path?: string
+      }>(API + sub, { dialog: props.dir, ...body, ...(clientBridge ? { clientBridge: true } : {}) })
       if (j.ok !== true) {
         setOpenErr(String(j.error ?? '打开失败'))
+      } else if (j.via === 'dshm-bridge') {
+        const bridgePath = typeof j.path === 'string' && j.path !== ''
+          ? j.path
+          : (isOpenFile ? filePath : String(body.select ?? body.dir ?? ''))
+        if (isOpenFile) {
+          const r = invokeDshmFilePreview(bridgePath)
+          if (!r.ok) {
+            setOpenErr(r.error)
+          } else {
+            keepCooldown = filePath !== ''
+            props.toast('已调起系统文档预览')
+          }
+        } else if (isOpenDir) {
+          const r = invokeDshmFileLocation(bridgePath)
+          if (!r.ok) {
+            setOpenErr(r.error)
+          } else if (j.fallbackRoot === true) {
+            props.toast('成果目录尚未创建，已在系统文件管理中定位项目根目录')
+          } else {
+            props.toast('已在系统文件管理中定位')
+          }
+        }
       } else {
         keepCooldown = filePath !== ''
         if (j.fallbackRoot === true) {
@@ -2494,13 +2533,28 @@ export function PickFilesModal(props: {
     // v0.17.7：不再用 busy 挡着 —— 列表还在读的时候点它也必须能开（以前 disabled/早退 = "点了没反应"）
     setOpenErr(''); setHint('')
     try {
-      const j = await apiPost<{ ok?: boolean; path?: string; error?: string }>(API + '/unit/open-dir', { dialog: props.dir, which: '素材库' })
+      const j = await apiPost<{ ok?: boolean; path?: string; via?: string; error?: string }>(API + '/unit/open-dir', {
+        dialog: props.dir,
+        which: '素材库',
+        clientBridge: hasDshmFileLocationBridge(),
+      })
       const at = String(j.path ?? library)
       if (at !== '') setOpenPath(at)
       if (j.ok !== true) {
         const reason = String(j.error ?? '请求失败')
         setOpenErr(reason)
         props.toast('打不开资源管理器：' + reason + (at === '' ? '' : '（' + at + '）'))
+        return
+      }
+      if (j.via === 'dshm-bridge') {
+        const r = invokeDshmFileLocation(at)
+        if (!r.ok) {
+          setOpenErr(r.error)
+          props.toast(r.error)
+          return
+        }
+        props.toast('已在系统文件管理中定位：' + at)
+        setTimeout(() => { if (!busy) void load() }, 1200)
         return
       }
       props.toast('已在资源管理器打开：' + at)

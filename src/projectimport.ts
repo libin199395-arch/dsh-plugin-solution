@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path'
 import { outputAbs } from './artifact.js'
 import { buildBoard } from './create.js'
 import type { ImportedComment, ImportedSection, ParsedImport } from './docimport.js'
+import { INFO_LIST_REL } from './form.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import {
   DEFAULT_IMPORT_MAX_TREE_DEPTH,
@@ -397,6 +398,111 @@ function isNonDocOrDeliverableNode(nodes: readonly Unit[], node: Unit): boolean 
 }
 
 /** 从指定场景提取前置环节（`doc === false && deliverable !== true` 的模块与下属节点及内部依赖链） */
+/**
+ * Prompt 252：构造最小完备且通过 lint(board) 零报错的内置通用前置环节子树（均标 doc: false）：
+ *  - p0：方案编写前置环节（module）
+ *  - q20：项目关键信息确认（task / mode=human / output=INFO_LIST_REL / form 覆盖 Q20_RESERVED_KEYS）
+ */
+export function buildDefaultPrereqNodes(opts: { name?: string } = {}): Unit[] {
+  const projectNameDefault = String(opts.name ?? '').trim()
+  const p0: Unit = {
+    id: 'p0',
+    type: 'module',
+    parent: null,
+    title: '方案编写前置环节',
+    status: 'planned',
+    doc: false,
+    deps: [],
+    acceptance: [],
+    scope: [],
+  }
+  const q20: Unit = {
+    id: 'q20',
+    type: 'task',
+    parent: 'p0',
+    title: '项目关键信息确认',
+    status: 'planned',
+    mode: 'question',
+    doc: false,
+    output: INFO_LIST_REL,
+    deps: [],
+    acceptance: [],
+    scope: [],
+    form: {
+      title: '项目关键信息确认',
+      intro: '填写并确认项目基本信息；提交后将自动同步至封面变量、固定模板及后续章节重跑引用。',
+      role: 'project-info',
+      exposeVars: true,
+      fields: [
+        {
+          key: 'project.name',
+          label: '项目名称',
+          type: 'text',
+          required: true,
+          group: '项目基本信息',
+          wide: true,
+          system: true,
+          ...(projectNameDefault !== '' ? { default: projectNameDefault } : {}),
+          hint: '用于封面标题与文档页眉',
+        },
+        {
+          key: 'cover.type',
+          label: '封面类型',
+          type: 'select',
+          required: true,
+          group: '封面与文档',
+          options: ['默认封面'],
+          default: '默认封面',
+          system: true,
+          hint: '选择合稿使用的封面样式（自动联动封面库）',
+        },
+        {
+          key: 'project.schemeType',
+          label: '方案类型',
+          type: 'text',
+          group: '项目基本信息',
+          system: true,
+          hint: '如：建设方案 / 可研报告 / 投标技术方案',
+        },
+        {
+          key: 'project.owner',
+          label: '建设单位',
+          type: 'text',
+          group: '项目基本信息',
+          system: true,
+          hint: '甲方或业主单位全称',
+        },
+        {
+          key: 'project.start',
+          label: '开工时间',
+          type: 'month',
+          group: '项目建设与管理',
+          system: true,
+          hint: '计划开工年月（YYYY-MM）',
+        },
+        {
+          key: 'project.accept',
+          label: '验收时间',
+          type: 'month',
+          group: '项目建设与管理',
+          system: true,
+          hint: '计划竣工或验收年月（YYYY-MM）',
+        },
+        {
+          key: 'bid.method',
+          label: '招标方式',
+          type: 'select',
+          group: '项目建设与管理',
+          options: ['公开招标', '邀请招标', '竞争性磋商', '竞争性谈判', '单一来源采购', '其他'],
+          system: true,
+          hint: '项目采购或招投标方式',
+        },
+      ],
+    },
+  }
+  return [p0, q20]
+}
+
 export function extractScenarioPrereqNodes(opts: {
   dir: string
   name: string
@@ -503,22 +609,33 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
   const commentEntries: Array<{ unitId: string; sectionTitle: string; comments: readonly ImportedComment[] }> = []
   const imageKeys = new Set<string>()
 
-  // 可选带入场景前置环节（doc === false && deliverable !== true），整体插入板子头部
-  if (opts.includePrereqs === true && opts.prereqScenario != null) {
-    const extracted = extractScenarioPrereqNodes({
-      dir,
-      name,
-      scenario: opts.prereqScenario,
-      fallbackNodesDir: nodesDir,
-    })
-    for (const pNode of extracted.nodes) {
+  // 可选带入前置环节（doc === false && deliverable !== true），整体插入板子头部：
+  // 优先提取指定场景前置环节；若未指定场景或该场景不含前置环节，则自动降级为内置通用前置环节（p0 + q20）
+  if (opts.includePrereqs === true) {
+    let prereqList: Unit[] = []
+    let prereqInstructions = new Map<string, string>()
+    if (opts.prereqScenario != null) {
+      const extracted = extractScenarioPrereqNodes({
+        dir,
+        name,
+        scenario: opts.prereqScenario,
+        fallbackNodesDir: nodesDir,
+      })
+      prereqList = extracted.nodes
+      prereqInstructions = extracted.instructions
+    }
+    if (prereqList.length === 0) {
+      prereqList = buildDefaultPrereqNodes({ name })
+      prereqInstructions = new Map()
+    }
+    for (const pNode of prereqList) {
       nodes.push(pNode)
       usedIds.add(pNode.id)
       prereqNodes += 1
       if (pNode.type === 'module') prereqModules += 1
       else prereqTasks += 1
     }
-    for (const [uid, text] of extracted.instructions.entries()) {
+    for (const [uid, text] of prereqInstructions.entries()) {
       if (isSafeInstructionId(uid)) {
         writeInstructionText(dir, uid, text)
       }
@@ -896,5 +1013,119 @@ export function matchBoardUnitsToLibrary(opts: MatchBoardUnitsToLibraryOpts): Ma
     skippedCustom,
     unmatched,
     items,
+  }
+}
+
+/** Prompt 252：判定板子是否已存在至少一个未取消且非 deliverable 的前置环节节点（doc === false 或 id === 'p0' 的模块） */
+export function hasBoardPrereqNodes(board: Board): boolean {
+  return board.nodes.some(
+    (n) => n.status !== 'canceled'
+      && !isDeliverableNode(board.nodes, n)
+      && (n.doc === false || (n.type === 'module' && n.id === 'p0')),
+  )
+}
+
+export interface EnsureBoardPrereqNodesOpts {
+  dir: string
+  board: Board
+  nodesDir: string
+  prereqScenario?: Scenario | null
+  dryRun?: boolean
+}
+
+export interface EnsureBoardPrereqNodesResult {
+  added: number
+  source: 'existing' | 'scenario' | 'default'
+  scenarioName?: string
+  titles: string[]
+}
+
+/**
+ * Prompt 252：存量项目一键无损补齐缺失的前置环节（幂等，绝不修改已有正文节点内容、状态、确认态或依赖）。
+ * 优先按指定场景提取前置环节（自动过滤与现有板子 ID/产物路径冲突项），若无则降级补齐内置通用前置环节（p0 + q20）。
+ */
+export function ensureBoardPrereqNodes(opts: EnsureBoardPrereqNodesOpts): EnsureBoardPrereqNodesResult {
+  if (hasBoardPrereqNodes(opts.board)) {
+    return { added: 0, source: 'existing', titles: [] }
+  }
+  const existingIds = new Set(opts.board.nodes.map((n) => n.id))
+  const normOut = (p: string | undefined): string => String(p ?? '').trim().replace(/\\/g, '/').toLowerCase()
+  const existingOutputs = new Set(
+    opts.board.nodes
+      .filter((n) => n.type === 'task' && n.status !== 'canceled')
+      .map((n) => normOut(n.output))
+      .filter((x) => x !== ''),
+  )
+
+  const filterCandidates = (rawNodes: readonly Unit[]): Unit[] => {
+    const kept: Unit[] = []
+    const keptIds = new Set<string>()
+    for (const n of rawNodes) {
+      if (existingIds.has(n.id) || keptIds.has(n.id)) continue
+      if (n.type === 'task') {
+        const outKey = normOut(n.output)
+        if (outKey !== '' && existingOutputs.has(outKey)) continue
+      }
+      const copy = JSON.parse(JSON.stringify(n)) as Unit
+      copy.doc = false
+      kept.push(copy)
+      keptIds.add(copy.id)
+    }
+    for (const n of kept) {
+      if (n.parent != null && !keptIds.has(n.parent)) n.parent = null
+      if (Array.isArray(n.deps)) n.deps = n.deps.filter((d) => keptIds.has(d))
+    }
+    // 至少保留一个 task 才算有效前置补齐，避免只剩孤立空模块
+    return kept.some((n) => n.type === 'task') ? kept : []
+  }
+
+  let toAdd: Unit[] = []
+  let instructions = new Map<string, string>()
+  let source: 'scenario' | 'default' = 'default'
+  let scenarioName: string | undefined
+
+  if (opts.prereqScenario != null) {
+    try {
+      const extracted = extractScenarioPrereqNodes({
+        dir: opts.dir,
+        name: opts.board.plan?.name ?? '',
+        scenario: opts.prereqScenario,
+        fallbackNodesDir: opts.nodesDir,
+      })
+      const filtered = filterCandidates(extracted.nodes)
+      if (filtered.length > 0) {
+        toAdd = filtered
+        instructions = extracted.instructions
+        source = 'scenario'
+        scenarioName = opts.prereqScenario.name
+      }
+    } catch { /* 场景提取异常时安全降级到内置通用前置 */ }
+  }
+
+  if (toAdd.length === 0) {
+    toAdd = filterCandidates(buildDefaultPrereqNodes({ name: opts.board.plan?.name }))
+    instructions = new Map()
+    source = 'default'
+    scenarioName = undefined
+  }
+
+  const taskTitles = toAdd.filter((n) => n.type === 'task').map((n) => n.title)
+  const titles = taskTitles.length > 0 ? taskTitles : toAdd.map((n) => n.title)
+
+  if (opts.dryRun !== true && toAdd.length > 0) {
+    opts.board.nodes.unshift(...toAdd)
+    const addedIds = new Set(toAdd.map((n) => n.id))
+    for (const [uid, text] of instructions.entries()) {
+      if (addedIds.has(uid) && isSafeInstructionId(uid)) {
+        writeInstructionText(opts.dir, uid, text)
+      }
+    }
+  }
+
+  return {
+    added: toAdd.length,
+    source,
+    ...(scenarioName != null ? { scenarioName } : {}),
+    titles,
   }
 }

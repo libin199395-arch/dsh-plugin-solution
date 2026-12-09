@@ -1079,7 +1079,7 @@ export function NodeLibManager(props: {
       ? '表单类节点暂锁定，暂不支持切换为生成类或固定模板。'
       : isBoqSplitLib
         ? '内置技能脚本：boq-split（从投资概算表直出，不耗 AI Token）'
-        : '生成类由 AI 写手按提示词与默认技能撰写正文；固定模板直接用变量渲染 Markdown 产出正文，0 Token 直出。'
+        : '生成类由 AI 写手按提示词与默认技能撰写正文；固定模板直接用变量渲染 Markdown 产出正文，本地直出。'
 
     const dispatchPreviewText = dispatchPreviewOpen
       ? buildNodeDispatchPromptPreview({
@@ -1244,7 +1244,7 @@ export function NodeLibManager(props: {
                 ]
                 : [
                   '生成类：由 AI 写手按提示词、默认技能与模型/推理等级撰写正文。',
-                  '固定模板：直接用项目变量渲染产出正文，不调用 AI、0 Token 直出。',
+                  '固定模板：直接用项目变量渲染产出正文，本地直接生成，不消耗 AI 额度。',
                   '修改保存后影响后续新建项目；已有项目可通过「同步本节点」按需同步。',
                 ],
             }),
@@ -1262,7 +1262,7 @@ export function NodeLibManager(props: {
                   h('button', {
                     type: 'button',
                     className: nodeMode === 'fixed' ? 'on' : undefined,
-                    title: '直接用变量渲染 Markdown 产出正文，0 Token 直出',
+                    title: '直接用变量渲染 Markdown 产出正文，本地直出',
                     onClick: () => setNodeMode('fixed'),
                   }, '固定模板'),
                 ),
@@ -1680,7 +1680,7 @@ export function NodeLibManager(props: {
             newNodeKind === 'form'
               ? '表单类节点创建后自动打开表单设计器编辑字段。'
               : newNodeKind === 'fixed'
-                ? '固定模板节点创建后新建独立模板片段（0 Token 直出）。'
+                ? '固定模板节点创建后新建独立模板片段（本地直出）。'
                 : '生成类节点创建后生成初始提示词文件，立即进入编辑。'),
         )
         : null,

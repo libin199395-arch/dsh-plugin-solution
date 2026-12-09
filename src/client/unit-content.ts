@@ -3,6 +3,7 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
+import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
 import { ArtPreview, contentMediaUrl, localizeInfoList, type HighlightSpec } from './mdview.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { HScrollBar, ImageLightbox, Sheet, UiIcon, sizeText, useMobileNarrow, type Node, type PrimaryAction } from './ui-shared.js'
@@ -142,10 +143,20 @@ export function UnitContent(p: UnitContentProps): unknown {
   /** 用系统默认程序打开产物（原来只挂在标题行，现在文件卡右侧也用同一个动作） */
   const openOutputFile = (): void => {
     if (n.output === '') return
+    const targetPath = joinClientPath(p.dir, n.output)
     void (async () => {
       try {
-        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/open-file', { dialog: p.dir, path: p.dir.replace(/[\\/]+$/, '') + '\\' + n.output.replace(/\//g, '\\') })
-        if (j.ok !== true) p.toast(String(j.error ?? '打开失败'))
+        const j = await apiPost<{ ok?: boolean; via?: string; path?: string; error?: string }>(API + '/unit/open-file', {
+          dialog: p.dir,
+          path: targetPath,
+          clientBridge: hasDshmFilePreviewBridge(),
+        })
+        if (j.ok !== true) { p.toast(String(j.error ?? '打开失败')); return }
+        if (j.via === 'dshm-bridge') {
+          const r = invokeDshmFilePreview(typeof j.path === 'string' && j.path !== '' ? j.path : targetPath)
+          if (!r.ok) { p.toast(r.error); return }
+          p.toast('正在打开系统预览' + (outName !== '' ? '：' + outName : ''))
+        }
       } catch (e) { p.toast('打开失败：' + (e instanceof Error ? e.message : String(e))) }
     })()
   }

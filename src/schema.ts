@@ -64,7 +64,7 @@ export const REVIEW_STATES = ['running', 'passed', 'rejected', 'skipped', 'error
 export type ReviewState = (typeof REVIEW_STATES)[number]
 
 /** 审稿跳过/失败原因（给人看，也决定标签文案） */
-export const REVIEW_REASONS = ['no-points', 'host-full', 'disabled', 'timeout', 'error', 'stale', 'upload'] as const
+export const REVIEW_REASONS = ['no-points', 'host-full', 'disabled', 'timeout', 'error', 'stale', 'stale-recovered', 'upload'] as const
 export type ReviewReason = (typeof REVIEW_REASONS)[number]
 
 /**

@@ -78,7 +78,13 @@ export interface ImportPreviewData {
   }
   treeDefaults: Array<{ i: number; include: boolean; role: 'module' | 'task'; hasLeadBody: boolean }>
   libMatches: Array<{ key: string; title: string; skills?: string[]; acceptanceCount?: number } | null>
+  defaultPrereqScenario?: string
+  defaultPrereqNodes?: number
+  defaultPrereqTitles?: string[]
+  prereqScenarios?: Array<{ name: string; count: number; titles: string[] }>
 }
+
+const DEFAULT_PREREQ_VALUE = '__default__'
 
 const IMPORT_DEPTH_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
   { value: 2, label: '2 级' },
@@ -113,8 +119,8 @@ export function ImportProjectModal(props: {
   const [rows, setRows] = useState<ImportRowState[]>([])
   const [importComments, setImportComments] = useState(true)
   const [availScenarios, setAvailScenarios] = useState<ScenarioView[]>(props.scenarios ?? [])
-  const [prereqScenario, setPrereqScenario] = useState('')
-  const [includePrereqs, setIncludePrereqs] = useState(false)
+  const [prereqScenario, setPrereqScenario] = useState(DEFAULT_PREREQ_VALUE)
+  const [includePrereqs, setIncludePrereqs] = useState(true)
   const [creating, setCreating] = useState(false)
   const [createErr, setCreateErr] = useState('')
   const fileRef = useRef<HTMLInputElement | null>(null)
@@ -202,8 +208,9 @@ export function ImportProjectModal(props: {
       setProjName(data.suggestedName || '')
       setRows(buildRowsForDepth(data, initDepth))
       setImportComments(true)
-      setPrereqScenario('')
-      setIncludePrereqs(false)
+      const recSc = typeof data.defaultPrereqScenario === 'string' ? data.defaultPrereqScenario.trim() : ''
+      setPrereqScenario(recSc !== '' ? recSc : DEFAULT_PREREQ_VALUE)
+      setIncludePrereqs(true)
       setCreateErr('')
       setStep(2)
     } catch (e) {
@@ -237,7 +244,12 @@ export function ImportProjectModal(props: {
           })),
           maxTreeDepth,
           importComments,
-          ...(includePrereqs && prereqScenario !== '' ? { includePrereqs: true, prereqScenario } : {}),
+          includePrereqs,
+          ...(includePrereqs
+            ? (prereqScenario === DEFAULT_PREREQ_VALUE || prereqScenario === ''
+              ? { prereqMode: 'default' }
+              : { prereqScenario })
+            : {}),
         }),
       })
       const txt = await r.text()
@@ -399,36 +411,51 @@ export function ImportProjectModal(props: {
           )
           : null,
         h('div', { className: 'sw-pi-depth-note' }, '1–9 级标题均已识别；超出所选深度的子标题自动作为正文小节并入上级节点，导出 Word 时仍保留原层级目录'),
-        availScenarios.length > 0
-          ? h('div', { className: 'sw-pi-prereq' },
-            h('span', { className: 'sw-pi-depth-lbl' }, '可选前置环节'),
-            h('select', {
-              className: 'sw-pi-prereq-sel',
-              value: prereqScenario,
-              disabled: creating,
-              'aria-label': '选择前置环节来源场景',
-              onChange: (e: { target: { value: string } }) => {
-                const v = e.target.value
-                setPrereqScenario(v)
-                setIncludePrereqs(v !== '')
-              },
-            },
-              h('option', { value: '' }, '不引入场景前置环节（默认）'),
-              ...availScenarios.map((s) => h('option', { key: s.dir, value: s.name }, s.name)),
+        (() => {
+          const prereqScList = Array.isArray(preview?.prereqScenarios) ? preview!.prereqScenarios : []
+          const selectedSc = prereqScList.find((s) => s.name === prereqScenario) ?? null
+          const previewTitles = selectedSc != null
+            ? selectedSc.titles
+            : (prereqScenario === DEFAULT_PREREQ_VALUE || prereqScenario === ''
+              ? ['项目关键信息确认']
+              : (preview?.defaultPrereqTitles ?? ['项目关键信息确认']))
+          const previewSummary = previewTitles.length > 0
+            ? previewTitles.slice(0, 4).join('、') + (previewTitles.length > 4 ? ` 等 ${previewTitles.length} 项` : '')
+            : '项目关键信息确认'
+          return h('div', { className: 'sw-pi-prereq' },
+            h('label', { className: 'sw-pi-lib', title: '默认带入前置环节（doc=false 表单/过程节点），用于封面变量与重跑引用，不进入正文合稿' },
+              h('input', {
+                type: 'checkbox',
+                checked: includePrereqs,
+                disabled: creating,
+                onChange: (e: { target: { checked: boolean } }) => setIncludePrereqs(e.target.checked),
+              }),
+              '带入前置环节（不进正文合稿）',
             ),
-            prereqScenario !== ''
-              ? h('label', { className: 'sw-pi-lib', title: '仅带入该场景的表单/过程前置节点（doc=false），不强绑场景且不进入正文合稿' },
-                h('input', {
-                  type: 'checkbox',
-                  checked: includePrereqs,
-                  disabled: creating,
-                  onChange: (e: { target: { checked: boolean } }) => setIncludePrereqs(e.target.checked),
-                }),
-                '引入该场景前置环节（不进正文合稿）',
-              )
+            includePrereqs
+              ? [
+                prereqScList.length > 0
+                  ? h('select', {
+                    key: 'sel',
+                    className: 'sw-pi-prereq-sel',
+                    value: prereqScenario,
+                    disabled: creating,
+                    'aria-label': '选择前置环节来源',
+                    onChange: (e: { target: { value: string } }) => setPrereqScenario(e.target.value),
+                  },
+                    ...prereqScList.map((s) => h('option', { key: s.name, value: s.name }, `${s.name}（${s.count} 项）`)),
+                    h('option', { key: DEFAULT_PREREQ_VALUE, value: DEFAULT_PREREQ_VALUE }, '内置通用前置环节（项目关键信息确认）'),
+                  )
+                  : null,
+                h('span', { key: 'hint', className: 'sw-pi-depth-lbl' },
+                  prereqScList.length === 0
+                    ? '默认带入：通用前置环节（项目关键信息确认），不进正文合稿'
+                    : `将带入：${previewSummary}`,
+                ),
+              ]
               : null,
           )
-          : null,
+        })(),
         (preview?.parsed.warnings.length ?? 0) > 0
           ? h('div', { className: 'sw-pi-warn', role: 'status' },
             ...(preview?.parsed.warnings ?? []).map((w, wi) => h('div', { key: wi }, '⚠ ' + w)),
