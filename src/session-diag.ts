@@ -8,6 +8,7 @@
  *  4. 会话日志轻量消息流提取（`extractChatMessagesFromEvents`），直接解析 `readSessionLog` 事件数组并输出 `metrics`。
  */
 import { basename, isAbsolute, resolve } from 'node:path'
+import { costOf, isPeak, priceTierOf } from './usage.js'
 
 /* ---------------- 1. 工具动作自然中文映射 ---------------- */
 
@@ -41,6 +42,7 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   solution_project_snapshot: '正在读取项目快照',
   solution_read_unit: '正在读取节点正文',
   solution_edit_unit: '正在修订节点正文',
+  solution_edit_xlsx: '正在编辑 Excel 表格',
   solution_add_unit_note: '正在保存节点补充',
   solution_check_table_formulas: '正在验算表格公式',
   solution_library_query: '正在查询资产库',
@@ -538,8 +540,11 @@ export interface SessionMetrics {
   steps: number
   inputTokens: number
   cachedTokens: number
+  cacheWriteTokens?: number
   outputTokens: number
   totalTokens: number
+  contextTokens?: number
+  cost?: number
   cacheHitPct: number
   tokPerSec: number
   model?: string
@@ -622,7 +627,9 @@ export function extractInternalAttachmentItems(rawText: string): {
     const listLines = m[1].split(/\r?\n/)
     const blockItems: Array<{ name: string; ref?: string }> = []
     for (const line of listLines) {
-      const stripped = line.replace(/^[ \t]*[-*•][ \t]+/, '').trim()
+      const rawStripped = line.replace(/^[ \t]*[-*•][ \t]+/, '').trim()
+      if (rawStripped === '') continue
+      const stripped = rawStripped.replace(/\s*（(?:已随本条消息附带原图[^）]*|未附带原图：[^）]*)）\s*$/, '').trim()
       if (stripped === '') continue
       const base = attachmentBaseName(stripped)
       if (base === '') continue
@@ -697,23 +704,44 @@ export function isSameChatMessage(a: ChatMessageItem, b: ChatMessageItem): boole
 
 const numVal = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
 
-function extractContentParts(content: unknown): { text: string; attachments: Array<{ name: string; bytes?: number }> } {
+export function extractContentParts(content: unknown): { text: string; attachments: Array<{ name: string; bytes?: number }> } {
   if (typeof content === 'string') return { text: content, attachments: [] }
   if (!Array.isArray(content)) return { text: '', attachments: [] }
   const texts: string[] = []
   const attachments: Array<{ name: string; bytes?: number }> = []
+  const byKey = new Map<string, { name: string; bytes?: number }>()
   for (const item of content) {
     if (item == null || typeof item !== 'object') continue
-    const b = item as { type?: unknown; text?: unknown; attachment?: { name?: unknown; bytes?: unknown }; name?: unknown }
+    const b = item as {
+      type?: unknown
+      text?: unknown
+      attachment?: { name?: unknown; bytes?: unknown; mediaType?: unknown }
+      name?: unknown
+    }
     if (b.type === 'text' && typeof b.text === 'string' && b.text !== '') {
       texts.push(b.text)
-    } else if (b.type === 'file') {
-      const name = typeof b.attachment?.name === 'string'
-        ? b.attachment.name
-        : (typeof b.name === 'string' ? b.name : '')
+    } else if (b.type === 'file' || b.type === 'image') {
+      const rawName = typeof b.attachment?.name === 'string' && b.attachment.name.trim() !== ''
+        ? b.attachment.name.trim()
+        : (typeof b.name === 'string' && b.name.trim() !== '' ? b.name.trim() : '')
+      const name = rawName === '' && b.type === 'image'
+        ? (() => {
+          const mt = typeof b.attachment?.mediaType === 'string' ? b.attachment.mediaType.toLowerCase() : ''
+          const ext = mt === 'image/jpeg' ? 'jpg' : mt === 'image/webp' ? 'webp' : mt === 'image/gif' ? 'gif' : 'png'
+          return `image.${ext}`
+        })()
+        : rawName
       if (name !== '') {
         const bytes = typeof b.attachment?.bytes === 'number' && Number.isFinite(b.attachment.bytes) ? b.attachment.bytes : undefined
-        attachments.push(bytes != null ? { name, bytes } : { name })
+        const key = (attachmentBaseName(name) || name).toLowerCase()
+        const existing = byKey.get(key)
+        if (existing != null) {
+          if (existing.bytes == null && bytes != null) existing.bytes = bytes
+        } else {
+          const entry = bytes != null ? { name, bytes } : { name }
+          byKey.set(key, entry)
+          attachments.push(entry)
+        }
       }
     }
   }
@@ -854,6 +882,8 @@ export function extractChatMessagesFromEvents(
   let cacheWriteTokens = 0
   let outputTokens = 0
   let totalTokensSum = 0
+  let contextTokens = 0
+  let costSum = 0
   let totalGenMs = 0
   let totalGenOut = 0
   let lastModel = ''
@@ -1057,6 +1087,13 @@ export function extractChatMessagesFromEvents(
       }
 
       if (type === 'assistant/message') {
+        const msgObj = (data.message != null && typeof data.message === 'object'
+          ? data.message
+          : data) as Record<string, unknown>
+        const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
+          ? String((msgObj.source as { model: string }).model).trim()
+          : ''
+        if (srcModel !== '') lastModel = srcModel
         const u = data.usage as Record<string, unknown> | undefined
         if (u != null && typeof u === 'object') {
           const inp = numVal(u.inputTokens)
@@ -1070,19 +1107,22 @@ export function extractChatMessagesFromEvents(
           outputTokens += out
           if (inp + cr + cw + out === 0 && tot > 0) inputTokens += tot
           totalTokensSum += inp + cr + cw + out > 0 ? (inp + cr + cw + out) : tot
+          const stepCtx = inp + cr + cw
+          if (stepCtx > 0) contextTokens = stepCtx
+          else if (tot > 0) contextTokens = tot
+          const stepModel = srcModel || lastModel || opts?.expectedModel || ''
+          const stepInp = (inp + cr + cw + out === 0 && tot > 0) ? tot : inp
+          costSum += costOf(
+            { input: stepInp, cacheRead: cr, cacheWrite: cw, output: out },
+            priceTierOf(stepModel),
+            isPeak(evTime > 0 ? evTime : undefined),
+          )
           const durMs = estimateStreamDurationMs(ev, lastStepStartTime, evTime)
           if (out > 0 && durMs >= 50) {
             totalGenOut += out
             totalGenMs += durMs
           }
         }
-        const msgObj = (data.message != null && typeof data.message === 'object'
-          ? data.message
-          : data) as Record<string, unknown>
-        const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
-          ? String((msgObj.source as { model: string }).model).trim()
-          : ''
-        if (srcModel !== '') lastModel = srcModel
         const { text } = extractContentParts(msgObj.content ?? data.text)
 
         // 若没有独立 step/start，则按 assistant/message 补计步数
@@ -1151,6 +1191,7 @@ export function extractChatMessagesFromEvents(
   const promptTokens = inputTokens + cachedTokens + cacheWriteTokens
   const cacheHitPct = promptTokens > 0 ? Math.min(100, Math.max(0, Math.round((cachedTokens / promptTokens) * 100))) : 0
   const totalTokens = totalTokensSum > 0 ? totalTokensSum : (inputTokens + cachedTokens + cacheWriteTokens + outputTokens)
+  const cost = costSum > 0 ? Math.round(costSum * 10000) / 10000 : 0
   const tokPerSec = totalGenMs > 0 && totalGenOut > 0
     ? Math.round((totalGenOut * 1000) / totalGenMs)
     : 0
@@ -1162,8 +1203,11 @@ export function extractChatMessagesFromEvents(
       steps,
       inputTokens,
       cachedTokens,
+      ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
       outputTokens,
       totalTokens,
+      ...(contextTokens > 0 ? { contextTokens } : {}),
+      ...(cost > 0 ? { cost } : {}),
       cacheHitPct,
       tokPerSec,
       ...(lastModel !== '' ? { model: lastModel } : {}),

@@ -76,10 +76,33 @@ export interface EditableTableBlock extends EditableBlockBase {
   caption?: string
 }
 
+export type BlockImageRotate = 0 | 90 | 180 | 270
+
+/** 将任意角度值（数字或带 °/度/deg 的字符串）按 90° 取整并归一到 0 | 90 | 180 | 270 */
+export function normalizeImageRotate(raw: unknown): BlockImageRotate {
+  if (raw == null) return 0
+  let n: number
+  if (typeof raw === 'number') {
+    n = raw
+  } else if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/(?:°|度|deg)$/i, '').trim()
+    if (cleaned === '') return 0
+    n = Number(cleaned)
+  } else {
+    return 0
+  }
+  if (!Number.isFinite(n)) return 0
+  const snapped = Math.round(n / 90) * 90
+  const mod = ((snapped % 360) + 360) % 360
+  if (mod === 90 || mod === 180 || mod === 270) return mod
+  return 0
+}
+
 export interface EditableImageBlock extends EditableBlockBase {
   kind: 'image'
   alt: string
   path: string
+  rotate?: BlockImageRotate
 }
 
 export interface EditableCodeBlock extends EditableBlockBase {
@@ -225,7 +248,7 @@ const PENDING_TIP_LINE_RE = /^\s*(?:(?:[-*+>]|\d+[.)])\s*|[（(]?\s*[>*_]*\s*)[�
  * 将 Markdown 原文解析为带精确字符起止偏移 `[start, end]` 的可编辑块列表。
  * 与 `mdview.ts`（parseArtMarkdown）及 `mdtable.ts` 保持一致口径。
  */
-/** 解析段首/标题首的 `<!-- fmt: font=仿宋; size=12; align=center; indent=2; line=1.5; color=#DC2626 -->` 块级样式指令 */
+/** 解析段首/标题首/图片首的 `<!-- fmt: font=仿宋; size=12; align=center; indent=2; line=1.5; color=#DC2626; rotate=90 -->` 块级样式指令 */
 export function parseBlockStyleDirective(raw: string): {
   text: string
   font?: string
@@ -234,6 +257,7 @@ export function parseBlockStyleDirective(raw: string): {
   firstLineIndent?: number
   lineSpacing?: number
   color?: string
+  rotate?: BlockImageRotate
 } {
   const m = /^<!--\s*fmt:\s*([^>]+?)\s*-->\s*/i.exec(raw)
   if (m == null) return { text: raw }
@@ -243,6 +267,7 @@ export function parseBlockStyleDirective(raw: string): {
   let firstLineIndent: number | undefined
   let lineSpacing: number | undefined
   let color: string | undefined
+  let rotate: BlockImageRotate | undefined
   for (const part of m[1].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
@@ -266,6 +291,9 @@ export function parseBlockStyleDirective(raw: string): {
         const h = cm[1]
         color = '#' + (h.length === 3 ? h[0] + h[0] + h[1] + h[1] + h[2] + h[2] : h).toUpperCase()
       }
+    } else if (k === 'rotate' || k === 'rot') {
+      const r = normalizeImageRotate(v)
+      if (r !== 0) rotate = r
     }
   }
   return {
@@ -276,6 +304,7 @@ export function parseBlockStyleDirective(raw: string): {
     ...(firstLineIndent != null ? { firstLineIndent } : {}),
     ...(lineSpacing != null ? { lineSpacing } : {}),
     ...(color != null ? { color } : {}),
+    ...(rotate != null ? { rotate } : {}),
   }
 }
 
@@ -286,13 +315,11 @@ export interface BlockStyleMeta {
   firstLineIndent?: number
   lineSpacing?: number
   color?: string
+  rotate?: BlockImageRotate
 }
 
-/** 序列化块级字体/字号/对齐/首行缩进/行距/颜色指令前缀（均为空时不写任何注释，保持纯净 Markdown） */
-export function formatBlockWithStyle(
-  text: string,
-  style?: BlockStyleMeta,
-): string {
+/** 序列化块级样式指令注释（无有效属性时返回空串，归 0 时不写冗余注释） */
+export function serializeBlockStyleDirective(style?: BlockStyleMeta): string {
   const parts: string[] = []
   const font = (style?.font ?? '').trim()
   const size = style?.size
@@ -300,14 +327,32 @@ export function formatBlockWithStyle(
   const indent = style?.firstLineIndent
   const line = style?.lineSpacing
   const color = (style?.color ?? '').trim()
+  const rotate = normalizeImageRotate(style?.rotate)
   if (font !== '') parts.push('font=' + font)
   if (size != null && Number.isFinite(size) && size >= 6 && size <= 72) parts.push('size=' + String(Math.round(size * 10) / 10))
   if (align != null) parts.push('align=' + align)
   if (indent != null && Number.isFinite(indent) && indent >= 0) parts.push('indent=' + String(Math.round(indent * 100) / 100))
   if (line != null && Number.isFinite(line) && line >= 0.8 && line <= 4) parts.push('line=' + String(Math.round(line * 100) / 100))
   if (/^#[0-9a-fA-F]{6}$/.test(color)) parts.push('color=' + color.toUpperCase())
-  if (parts.length === 0) return text
-  return '<!-- fmt: ' + parts.join('; ') + ' -->' + text
+  if (rotate !== 0) parts.push('rotate=' + String(rotate))
+  if (parts.length === 0) return ''
+  return '<!-- fmt: ' + parts.join('; ') + ' -->'
+}
+
+/** 序列化块级字体/字号/对齐/首行缩进/行距/颜色/旋转指令前缀（均为空时不写任何注释，保持纯净 Markdown） */
+export function formatBlockWithStyle(
+  text: string,
+  style?: BlockStyleMeta,
+): string {
+  const prefix = serializeBlockStyleDirective(style)
+  return prefix === '' ? text : prefix + text
+}
+
+/** 序列化图片块（含可选旋转指令；rotate=0 或缺省时输出纯净 `![alt](path)`） */
+export function formatImageBlock(alt: string, path: string, rotate?: BlockImageRotate): string {
+  const rot = normalizeImageRotate(rotate)
+  const imgMd = '![' + alt + '](' + path + ')'
+  return rot === 0 ? imgMd : serializeBlockStyleDirective({ rotate: rot }) + imgMd
 }
 
 /** 清除行内富文本格式标记（加粗/斜体/下划线/删除线/字体颜色/HTML 标签），保留纯文本与换行 */
@@ -554,8 +599,29 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       continue
     }
 
-    // 3. 独占一行的图片
-    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line)
+    // 3. 独占一行的图片（支持行首 `<!-- fmt: rotate=N -->` 或紧邻前一行独立 `<!-- fmt: rotate=N -->`）
+    const imgFmtParsed = parseBlockStyleDirective(line)
+    if (imgFmtParsed.text.trim() === '' && imgFmtParsed.rotate != null && i + 1 < lines.length) {
+      const nextIm = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(lines[i + 1].text)
+      if (nextIm != null) {
+        flushParagraph()
+        const start = span.start
+        const end = lines[i + 1].end
+        out.push({
+          kind: 'image',
+          id: nextId('img'),
+          start,
+          end,
+          raw: rawText.slice(start, end),
+          alt: nextIm[1],
+          path: nextIm[2],
+          rotate: imgFmtParsed.rotate,
+        })
+        i += 1
+        continue
+      }
+    }
+    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(imgFmtParsed.text)
     if (im != null) {
       flushParagraph()
       out.push({
@@ -566,6 +632,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         raw: rawText.slice(span.start, span.end),
         alt: im[1],
         path: im[2],
+        ...(imgFmtParsed.rotate != null ? { rotate: imgFmtParsed.rotate } : {}),
       })
       continue
     }
@@ -1326,8 +1393,71 @@ export function computeTableSliceRowIndex(localRowIdx: number, sliceRowOffset: n
 }
 
 /**
+ * 计算在段落/标题/题注块的光标处插入分页/分节指令后的替换 Markdown：
+ * - `paragraph`：段中精准拆分（保留样式）、段首插上方、段尾插下方；
+ * - `heading` / `caption`：为避免把标题/题注劈成两半，光标在段首（`beforeMd.trim() === ''` 且正文非空）时插到正上方，
+ *   光标在中间或末尾时插到正下方；同时始终基于最新 DOM 文本序列化，避免丢失未落盘修改。
+ */
+export function buildDirectiveInsertionForBlock(
+  block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock,
+  beforeMd: string,
+  afterMd: string,
+  directive: string,
+  eol = '\n',
+): { replacement: string; splitOrigin?: { beforeTrim: string; afterTrim: string } } {
+  const sep = eol + eol
+  const bTrim = beforeMd.trim()
+  const aTrim = afterMd.trim()
+  if (block.kind === 'paragraph') {
+    const style: BlockStyleMeta = {
+      font: block.font,
+      size: block.size,
+      align: block.align,
+      firstLineIndent: block.firstLineIndent,
+      lineSpacing: block.lineSpacing,
+      color: block.color,
+    }
+    if (bTrim !== '' && aTrim !== '') {
+      return {
+        replacement: formatBlockWithStyle(bTrim, style) + sep + directive + sep + formatBlockWithStyle(aTrim, style),
+        splitOrigin: { beforeTrim: bTrim, afterTrim: aTrim },
+      }
+    }
+    if (bTrim === '' && aTrim !== '') {
+      return { replacement: directive + sep + formatBlockWithStyle(aTrim, style) }
+    }
+    if (bTrim !== '') {
+      return { replacement: formatBlockWithStyle(bTrim, style) + sep + directive }
+    }
+    return { replacement: directive }
+  }
+  if (block.kind === 'heading') {
+    const fullText = (beforeMd + afterMd).replace(/\r?\n/g, ' ').trim()
+    const style: BlockStyleMeta = {
+      font: block.font,
+      size: block.size,
+      align: block.align,
+      lineSpacing: block.lineSpacing,
+      color: block.color,
+    }
+    const serialized = '#'.repeat(block.level) + ' ' + formatBlockWithStyle(fullText !== '' ? fullText : block.text, style)
+    if (bTrim === '' && fullText !== '') {
+      return { replacement: directive + sep + serialized }
+    }
+    return { replacement: serialized + sep + directive }
+  }
+  const fullText = (beforeMd + afterMd).replace(/\r?\n/g, ' ').trim()
+  const serialized = '〖' + block.tag + '〗' + (fullText !== '' ? fullText : block.text) + '〖/' + block.tag + '〗'
+  if (bTrim === '' && fullText !== '') {
+    return { replacement: directive + sep + serialized }
+  }
+  return { replacement: serialized + sep + directive }
+}
+
+/**
  * 将文本节点原始 Markdown 投射为预览块列表，并为每个业务块精确标注 `sourceBlockIdx`（与 `parseEditableBlocks(md)` 0-based 下标 1:1 对齐）。
- * 自动保留原节点首条大纲主标题、`headingNum`、已解析图片路径与 `svgText` 检索索引。
+ * 自动保留原节点首条大纲主标题、`headingNum`、已解析图片路径与 `svgText` 检索索引；
+ * 若节点 Markdown 开头存在连续的前导分页/方向控制块，将其提升到节点自身主标题之前（与 `docgen.buildDocSpec` 口径一致）。
  */
 export function projectNodeMdToPreviewBlocks(
   nid: string,
@@ -1337,10 +1467,11 @@ export function projectNodeMdToPreviewBlocks(
   parseMerges?: (rawRows: string[][]) => { rows: string[][]; cells: TableCellSpec[][] },
 ): DocPreviewBlock[] {
   const out: DocPreviewBlock[] = []
-  const firstOrig = origNodeBlocks[0]
-  const hasNodeHeading = firstOrig != null && firstOrig.kind === 'heading' && firstOrig.anchorId == null
-  if (hasNodeHeading) out.push(firstOrig)
-  const baseLevel = hasNodeHeading ? firstOrig.level : 1
+  const nodeHeading = origNodeBlocks.find(
+    (b): b is Extract<DocPreviewBlock, { kind: 'heading' }> => b.kind === 'heading' && b.anchorId == null,
+  )
+  const hasNodeHeading = nodeHeading != null
+  const baseLevel = hasNodeHeading ? nodeHeading.level : 1
   const origSubHeadings = origNodeBlocks.filter(
     (b): b is Extract<DocPreviewBlock, { kind: 'heading' }> => b.kind === 'heading' && b.anchorId != null,
   )
@@ -1368,8 +1499,28 @@ export function projectNodeMdToPreviewBlocks(
       }
     }
   }
+  // 将节点正文开头连续的 pagebreak/orientation 控制块提升到节点主标题之前
+  let startIdx = 0
+  if (hasNodeHeading) {
+    while (startIdx < parsed.length) {
+      const b = parsed[startIdx]
+      if (b.kind === 'pendingTip') { startIdx += 1; continue }
+      if (b.kind === 'pagebreak') {
+        out.push({ kind: 'pagebreak', sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: startIdx })
+        startIdx += 1
+        continue
+      }
+      if (b.kind === 'orientation') {
+        out.push({ kind: 'orientation', orientation: b.orientation, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: startIdx })
+        startIdx += 1
+        continue
+      }
+      break
+    }
+    out.push(nodeHeading)
+  }
   let hSeq = 1
-  for (let i = 0; i < parsed.length; i += 1) {
+  for (let i = startIdx; i < parsed.length; i += 1) {
     if (consumedCapIdx.has(i)) continue
     const b = parsed[i]
     if (b.kind === 'pendingTip') continue
@@ -1455,6 +1606,7 @@ export function projectNodeMdToPreviewBlocks(
         path: origImg?.path ?? b.path,
         ...(origImg?.svgText != null ? { svgText: origImg.svgText } : {}),
         ...(cap !== '' ? { caption: cap } : {}),
+        ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
         sourceNodeId: nid,
         sourceTitle: title,
         sourceBlockIdx: i,

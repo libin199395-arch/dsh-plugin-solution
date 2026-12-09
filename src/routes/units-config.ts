@@ -1262,6 +1262,11 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           : (typeof rawIn.templateText === 'string' ? rawIn.templateText : '')
         const raw: NewUnit = { ...rawIn }
         delete (raw as unknown as Record<string, unknown>).templateText
+        if (rawIn.doc === false) raw.doc = false
+        else if (rawIn.doc === true) raw.doc = true
+        else delete raw.doc
+        if (rawIn.prepend === true) raw.prepend = true
+        else delete raw.prepend
         if (raw.type !== 'module' && raw.mode === 'fixed' && (raw.cmd == null || String(raw.cmd).trim() === '') && tplRaw.trim() !== '') {
           const safeId = String(raw.id ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '_')
           if (safeId !== '') raw.cmd = 'snippet:' + safeId

@@ -4,8 +4,9 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
 import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
-import { ArtPreview, contentMediaUrl, localizeInfoList, type HighlightSpec } from './mdview.js'
+import { ArtPreview, contentMediaUrl, isWordNativeVectorPath, localizeInfoList, wordVectorFallbackText, type HighlightSpec } from './mdview.js'
 import { ArtifactEditModal } from './artifact-edit.js'
+import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { HScrollBar, ImageLightbox, Sheet, UiIcon, sizeText, useMobileNarrow, type Node, type PrimaryAction } from './ui-shared.js'
 import { pushRecentVersionNote } from './version-note.js'
 import { materialFileKind } from './work-modals.js'
@@ -219,6 +220,9 @@ export function UnitContent(p: UnitContentProps): unknown {
   const [artZoom, setArtZoom] = useState('')
   /** `mediaRev` 是"换过图"的计数 —— 给 `/content/media` 加 `&v=`，避免浏览器缓存老图 */
   const [mediaRev, setMediaRev] = useState(0)
+  /** Prompt 266：.xlsx 产物 0 Token 在线表格编辑弹窗开关 */
+  const [xlsxEditing, setXlsxEditing] = useState(false)
+  useEffect(() => { setXlsxEditing(false) }, [n.id])
 
   const startEdit = (): void => {
     setEditing(true)
@@ -233,6 +237,18 @@ export function UnitContent(p: UnitContentProps): unknown {
       className: 'sw-md-img', src: contentMediaUrl(p.dir, n.output, mediaRev), alt: n.title, loading: 'lazy',
       title: '点一下看原图',
       style: { cursor: 'zoom-in' },
+      onError: isWordNativeVectorPath(n.output)
+        ? (e: { currentTarget: HTMLImageElement }) => {
+          const img = e.currentTarget
+          img.style.display = 'none'
+          const box = img.closest('figure') ?? img.parentElement
+          if (box == null || box.querySelector('.sw-md-img-vector') != null) return
+          const tip = document.createElement('div')
+          tip.className = 'sw-md-img-vector'
+          tip.textContent = wordVectorFallbackText(n.output)
+          box.insertBefore(tip, img.nextSibling)
+        }
+        : undefined,
       onClick: () => setArtZoom(contentMediaUrl(p.dir, n.output, mediaRev)),
     }),
     h('figcaption', { className: 'sw-md-cap' }, n.title))
@@ -348,6 +364,14 @@ export function UnitContent(p: UnitContentProps): unknown {
             h('span', { className: 'sw-artfile-meta' },
               outKind.label + (outExt === '' ? '' : ' · .' + outExt) + (artBytes > 0 ? ' · ' + sizeText(artBytes) : '')),
             h('span', { className: 'sw-grow' }),
+            outExt === 'xlsx'
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                title: '0 Token 本地在线编辑 Excel 表格（保留原样式、公式与合并区）',
+                onClick: () => setXlsxEditing(true),
+              }, '在线编辑表格')
+              : null,
             h('button', {
               className: 'sw-btn pri',
               title: '用系统默认程序打开产物：' + n.output,
@@ -414,6 +438,19 @@ export function UnitContent(p: UnitContentProps): unknown {
           p.onContentChanged()
         },
         onClose: () => setEditing(false),
+      }) : null,
+      // Prompt 266：.xlsx 产物 0 Token 在线多 Sheet 表格编辑弹窗
+      xlsxEditing && outExt === 'xlsx' ? h(XlsxEditorModal, {
+        key: 'xlsx-edit-' + n.id,
+        dir: p.dir,
+        nodeId: n.id,
+        title: n.title,
+        outputRel: n.output,
+        toast: p.toast,
+        onSaved: () => {
+          p.onContentChanged()
+        },
+        onClose: () => setXlsxEditing(false),
       }) : null,
     )
   )

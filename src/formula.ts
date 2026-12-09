@@ -2146,12 +2146,21 @@ export function shiftFormulaByDelta(
       }
       continue
     }
+    if (ch === "'") {
+      const rest = formula.slice(i)
+      const qm = /^'(?:[^']|'')+'!/.exec(rest)
+      if (qm != null) {
+        out += qm[0]
+        i += qm[0].length
+        continue
+      }
+    }
     if (ch === '$' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
       const prev = i > 0 ? formula[i - 1] : ''
       const prevIsIdent = prev === '_' || prev === '$' || (prev >= 'A' && prev <= 'Z') || (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
       if (!prevIsIdent) {
         const rest = formula.slice(i)
-        const rangeM = /^(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6}):(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6})(?![A-Za-z0-9_$(\.])/.exec(rest)
+        const rangeM = /^(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6}):(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6})(?![A-Za-z0-9_$(\.!])/.exec(rest)
         if (rangeM != null) {
           const c1 = parseCellCoord(rangeM[1])
           const c2 = parseCellCoord(rangeM[2])
@@ -2165,7 +2174,7 @@ export function shiftFormulaByDelta(
             continue
           }
         }
-        const singleM = /^(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6})(?![A-Za-z0-9_$(\.])/.exec(rest)
+        const singleM = /^(\$?[A-Za-z]{1,4}\$?[1-9][0-9]{0,6})(?![A-Za-z0-9_$(\.!])/.exec(rest)
         if (singleM != null) {
           const c1 = parseCellCoord(singleM[1])
           if (c1 != null) {

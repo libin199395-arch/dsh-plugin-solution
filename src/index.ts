@@ -11,7 +11,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } 
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { mountRoutes } from './routes.js'
-import { rememberProject } from './routes/dialogs.js'
+import { readProjects, rememberProject } from './routes/dialogs.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
 import { formatDraftLintFeedback, lintWrittenDraft } from './draft-lint.js'
@@ -23,7 +23,7 @@ import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
 import { foldEvents } from './usage.js'
 import { findSessionLog, readCatalog, readSessionLog } from './sessionlog.js'
-import { denialOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
+import { denialOf, imChatGuardDenialOf, imChatGuardOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
 import {
   extractScopeChildId,
   getSharedPrefixForChild,
@@ -663,15 +663,33 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
         log('tools 服务没有 guard()：取材范围闸门未注册（读限制不生效）')
       } else {
         const offGuard = tools.guard((exec) => {
-          const e = exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown } }
+          const e = exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown; cwd?: unknown }; cwd?: unknown }
           const cid = String(e.agent?.id ?? '')
+          const toolName = String(e.name ?? '')
           const scope = readScopeOf(cid)
-          if (scope == null) return undefined
-          const reason = denialOf(scope, { name: String(e.name ?? ''), args: e.arguments })
-          if (reason != null && cid !== '') {
-            try { recordReadscopeDenial(cid, String(e.name ?? ''), reason) } catch { /* 静默降级 */ }
+          if (scope != null) {
+            const reason = denialOf(scope, { name: toolName, args: e.arguments })
+            if (reason != null && cid !== '') {
+              try { recordReadscopeDenial(cid, toolName, reason) } catch { /* 静默降级 */ }
+            }
+            return reason
           }
-          return reason
+          const imGuard = imChatGuardOf(cid)
+          if (imGuard != null) {
+            const rawCwd = typeof e.cwd === 'string' && e.cwd.trim() !== ''
+              ? e.cwd.trim()
+              : (typeof e.agent?.cwd === 'string' ? e.agent.cwd.trim() : '')
+            const reason = imChatGuardDenialOf(imGuard, {
+              name: toolName,
+              args: e.arguments,
+              ...(rawCwd !== '' ? { cwd: rawCwd } : {}),
+            })
+            if (reason != null) {
+              log('im-chat-guard blocked', { sessionId: cid, tool: toolName, reason })
+            }
+            return reason
+          }
+          return undefined
         })
         if (typeof offGuard === 'function') disposers.push(offGuard)
         log('read-scope guard registered（read/glob/grep 按派工范围放行）')
@@ -876,6 +894,15 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       resolveScenario: (board: Board): Scenario | null => {
         return resolveBoardScenario(board, effectiveScenarioRoots)
       },
+      cloudDaemon: {
+        notifyLocalProjectWrite: (projectDir: string) => {
+          cloudDaemonRef?.notifyLocalProjectWrite(projectDir)
+        },
+        notifyLocalAssetsWrite: () => {
+          cloudDaemonRef?.notifyLocalAssetsWrite()
+        },
+      },
+      listProtectedProjects: () => readProjects(stateDir).map((p) => p.path),
     }
     driverDepsRef = hostDriverDeps
     const off = mountRoutes(ws as never, {

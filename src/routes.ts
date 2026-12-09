@@ -50,6 +50,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/unit/version/open',
   '/cover/preview',
   '/deliverable-templates/preview',
+  '/deliverable-templates/export-pptx',
   '/unit/template/preview',
   '/project/import-preview',
   '/project/match-library',
@@ -67,7 +68,10 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/table/export-xlsx',
   '/table/import-xlsx',
   '/im/send',
+  '/im/abort',
+  '/im/attachment/open',
   '/im/alert/clear',
+  '/polish',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -83,7 +87,9 @@ function isAssetsWriteRoute(sub: string): boolean {
   if (sub === '/formats' || (sub.startsWith('/formats/') && sub !== '/formats/sample-docx')) return true
   if (sub.startsWith('/format/')) return true
   if (sub.startsWith('/cover/lib/') || sub === '/cover/import' || sub === '/cover/update' || sub === '/cover/delete' || sub === '/cover/save-from-project') return true
-  if (sub.startsWith('/deliverables/lib/') || (sub.startsWith('/deliverable-templates/') && sub !== '/deliverable-templates/preview')) return true
+  if (sub.startsWith('/deliverables/lib/') || (sub.startsWith('/deliverable-templates/') && sub !== '/deliverable-templates/preview' && sub !== '/deliverable-templates/export-pptx')) return true
+  if (sub === '/ppt-themes/save' || sub === '/ppt-themes/delete' || sub === '/ppt-themes/import-pptx') return true
+  if (sub === '/polish/presets') return true
   if (sub === '/transfer/scenario/import' || sub === '/transfer/format/import' || sub === '/transfer/cover/import' || sub === '/transfer/deliverable/import') return true
   return false
 }
@@ -213,10 +219,10 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
         const u = new URL(req.url ?? '/', 'http://localhost')
         const sub = u.pathname.slice(ROUTE_PREFIX.length) || '/'
 
-        // 对写操作 POST 路由包一层轻量响应监听器：2xx 成功后自动通知后端云同步服务（15s 防抖）
+        // 对写操作 POST/DELETE 路由包一层轻量响应监听器：2xx 成功后自动通知后端云同步服务（15s 防抖）
         let trackedStatus = 0
-        const shouldTrackPost = req.method === 'POST' && !sub.startsWith('/cloud/') && !SKIP_AUTO_SYNC_POST.has(sub)
-        const targetRes: Res = shouldTrackPost
+        const shouldTrackWrite = (req.method === 'POST' || req.method === 'DELETE') && !sub.startsWith('/cloud/') && !SKIP_AUTO_SYNC_POST.has(sub)
+        const targetRes: Res = shouldTrackWrite
           ? {
             writeHead(code, headers) {
               trackedStatus = code

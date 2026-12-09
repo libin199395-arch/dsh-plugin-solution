@@ -536,8 +536,8 @@ export function Tree(props: {
     const isCollapsed = props.collapsed[m.id] === true
     const total = countNodes(m)
     const done = countDone(m)
-    // R19：方案编写前置环节（p0）单独标出来 —— 字号 +2、红色；名字在数据里已改成「方案编写前置环节」
-    const pre = m.id === 'p0' || m.title === '方案编写前置环节'
+    // R19 / Prompt 260：凡 doc: false 或 p0 /「方案编写前置环节」均显示「前置」徽章且不参与正文目录编号
+    const pre = m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节'
     return h('div', { className: 'sw-mod' + (level > 0 ? ' sw-mod-sub' : ''), key: m.id },
       h('div', {
         className: 'sw-mod-h' + (pre ? ' pre' : '') + (overId === m.id && dragId != null ? ' drop' : ''),
@@ -666,15 +666,136 @@ export function Tree(props: {
   return h('div', { className: 'sw-tree', 'data-depth': String(depth) }, ...props.mods.map((m, idx) => renderMod(m, 0, idx)))
 }
 
-/** 手机/窄屏节点详情页左侧滑出目录抽屉：复用大纲树、支持简洁筛选/折叠、当前节点高亮滚动定位，点选即切节并自动收起 */
+/** 逐级折叠树节点结构（最小接口，便于独立单测与 Mod 复用） */
+export interface ModTreeFoldNode {
+  id: string
+  children?: ReadonlyArray<ModTreeFoldNode>
+}
+
+/** 工作台目录树逐级折叠状态快照 */
+export interface ModTreeFoldState {
+  hasAnyCollapsed: boolean
+  hasCollapsedL1: boolean
+  hasExpandedL1Plus: boolean
+  hasExpandedL2Plus: boolean
+  hasL2Plus: boolean
+}
+
+/** 递归统计工作台目录树各层级折叠状态（顶层章 level = 1，二级模块 level = 2，三级及以上 level >= 3） */
+export function computeModTreeFoldState(
+  mods: ReadonlyArray<ModTreeFoldNode>,
+  collapsed: Record<string, boolean>,
+): ModTreeFoldState {
+  let hasAnyCollapsed = false
+  let hasCollapsedL1 = false
+  let hasExpandedL1Plus = false
+  let hasExpandedL2Plus = false
+  let hasL2Plus = false
+
+  const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number, ancestorCollapsed: boolean): void => {
+    for (const m of list) {
+      const isCol = collapsed[m.id] === true
+      if (level >= 2) hasL2Plus = true
+      if (isCol) {
+        hasAnyCollapsed = true
+        if (level === 1) hasCollapsedL1 = true
+      } else if (!ancestorCollapsed) {
+        hasExpandedL1Plus = true
+        if (level >= 2) hasExpandedL2Plus = true
+      }
+      if (m.children != null && m.children.length > 0) {
+        walk(m.children, level + 1, ancestorCollapsed || isCol)
+      }
+    }
+  }
+
+  walk(mods, 1, false)
+  return { hasAnyCollapsed, hasCollapsedL1, hasExpandedL1Plus, hasExpandedL2Plus, hasL2Plus }
+}
+
+/** 逐级收起：若存在可见展开的 level >= 2 模块先收起到二级目录；否则将所有 level >= 1 模块全部折叠 */
+export function stepCollapseModTree(
+  mods: ReadonlyArray<ModTreeFoldNode>,
+  collapsed: Record<string, boolean>,
+): Record<string, boolean> {
+  const state = computeModTreeFoldState(mods, collapsed)
+  if (!state.hasExpandedL1Plus) return { ...collapsed }
+  const minLevel = state.hasExpandedL2Plus ? 2 : 1
+  const next: Record<string, boolean> = { ...collapsed }
+  const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number): void => {
+    for (const m of list) {
+      if (level >= minLevel) next[m.id] = true
+      if (m.children != null && m.children.length > 0) walk(m.children, level + 1)
+    }
+  }
+  walk(mods, 1)
+  return next
+}
+
+/** 逐级展开：若存在折叠的 level === 1 且树中存在 level >= 2 模块，先展开到二级目录；否则清空全部折叠 */
+export function stepExpandModTree(
+  mods: ReadonlyArray<ModTreeFoldNode>,
+  collapsed: Record<string, boolean>,
+): Record<string, boolean> {
+  const state = computeModTreeFoldState(mods, collapsed)
+  if (!state.hasAnyCollapsed) return {}
+  if (state.hasCollapsedL1 && state.hasL2Plus) {
+    const next: Record<string, boolean> = {}
+    const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number): void => {
+      for (const m of list) {
+        if (level >= 2) next[m.id] = true
+        if (m.children != null && m.children.length > 0) walk(m.children, level + 1)
+      }
+    }
+    walk(mods, 1)
+    return next
+  }
+  return {}
+}
+
+/** 计算「展开 / 收起」双按钮的禁用态与悬停提示（工作台工具栏与 OutlineDrawer 共用） */
+export function getModTreeFoldLabels(
+  state: ModTreeFoldState,
+  opts?: { filtering?: boolean; inactiveReason?: string },
+): { expandDisabled: boolean; collapseDisabled: boolean; expandTitle: string; collapseTitle: string } {
+  if (opts?.inactiveReason != null && opts.inactiveReason !== '') {
+    return {
+      expandDisabled: true,
+      collapseDisabled: true,
+      expandTitle: opts.inactiveReason,
+      collapseTitle: opts.inactiveReason,
+    }
+  }
+  if (opts?.filtering === true) {
+    return {
+      expandDisabled: true,
+      collapseDisabled: true,
+      expandTitle: '筛选时自动展开',
+      collapseTitle: '筛选时自动展开',
+    }
+  }
+  const expandDisabled = !state.hasAnyCollapsed
+  const collapseDisabled = !state.hasExpandedL1Plus
+  const expandTitle = !state.hasAnyCollapsed
+    ? '已展开全部层级'
+    : (state.hasCollapsedL1 && state.hasL2Plus ? '展开到二级目录' : '展开全部层级')
+  const collapseTitle = !state.hasExpandedL1Plus
+    ? '已收起到一级章'
+    : (state.hasExpandedL2Plus
+      ? '收起到二级目录'
+      : (state.hasL2Plus ? '继续收起到一级章' : '收起到一级章'))
+  return { expandDisabled, collapseDisabled, expandTitle, collapseTitle }
+}
+
+/** 手机/窄屏节点详情页左侧滑出目录抽屉：复用大纲树、支持简洁筛选/逐级折叠、当前节点高亮滚动定位，点选即切节并自动收起 */
 export function OutlineDrawer(props: {
   mods: Mod[]
   sel: string | null
   collapsed: Record<string, boolean>
   headingNums?: Record<string, string>
   onToggle: (id: string) => void
-  onCollapseAll: () => void
-  onExpandAll: () => void
+  onStepExpand: () => void
+  onStepCollapse: () => void
   onPick: (id: string) => void
   onClose: () => void
 }): unknown {
@@ -734,7 +855,8 @@ export function OutlineDrawer(props: {
 
   const totalCount = useMemo(() => props.mods.reduce((s, m) => s + countNodes(m), 0), [props.mods])
   const doneCount = useMemo(() => props.mods.reduce((s, m) => s + countDone(m), 0), [props.mods])
-  const allExpanded = props.mods.length === 0 || props.mods.every((m) => props.collapsed[m.id] !== true)
+  const foldState = useMemo(() => computeModTreeFoldState(props.mods, props.collapsed), [props.mods, props.collapsed])
+  const foldLabels = getModTreeFoldLabels(foldState, { filtering })
 
   return h('div', {
     className: 'sw-outline-wrap',
@@ -748,13 +870,22 @@ export function OutlineDrawer(props: {
         h('span', { className: 'sw-outline-title' }, '目录'),
         h('span', { className: 'sw-outline-cnt' }, String(doneCount) + '/' + String(totalCount)),
         h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-outline-fold',
-          disabled: filtering,
-          title: filtering ? '筛选时自动展开' : (allExpanded ? '折叠全部章节' : '展开全部章节'),
-          onClick: () => { if (allExpanded) props.onCollapseAll(); else props.onExpandAll() },
-        }, allExpanded ? '折叠' : '展开'),
+        h('div', { className: 'sw-outline-fold-grp', role: 'group', 'aria-label': '目录逐级展开与收起' },
+          h('button', {
+            type: 'button',
+            className: 'sw-outline-fold',
+            disabled: foldLabels.expandDisabled,
+            title: foldLabels.expandTitle,
+            onClick: props.onStepExpand,
+          }, '展开'),
+          h('button', {
+            type: 'button',
+            className: 'sw-outline-fold',
+            disabled: foldLabels.collapseDisabled,
+            title: foldLabels.collapseTitle,
+            onClick: props.onStepCollapse,
+          }, '收起'),
+        ),
         h('button', {
           type: 'button',
           className: 'sw-x',

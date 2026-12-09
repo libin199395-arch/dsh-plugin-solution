@@ -66,6 +66,8 @@ export interface DocFormatBody {
   size: number
   lineSpacing?: number
   lineSpacingRule?: 'auto' | 'exact'
+  linePt?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
   spaceBefore?: number
   spaceAfter?: number
   align?: TextAlign
@@ -82,6 +84,9 @@ export interface DocFormatHeading {
   spaceBefore?: number
   spaceAfter?: number
   lineSpacing?: number
+  linePt?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
+  keepNext?: boolean
   /** 该级标题前强制分页 / 章间分节（1 级标题默认 true） */
   pageBreakBefore?: boolean
 }
@@ -95,6 +100,8 @@ export interface DocFormatTable {
   westFont?: string
   size?: number
   lineSpacing?: number
+  linePt?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
   align?: TextAlign
 }
 
@@ -114,6 +121,7 @@ export interface DocFormatCaption {
   align?: TextAlign
   spaceBefore?: number
   spaceAfter?: number
+  lineSpacing?: number
 }
 
 export interface DocFormatPage {

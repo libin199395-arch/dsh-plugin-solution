@@ -32,9 +32,10 @@ import {
 import { CSS } from './styles/index.js'
 import { Entry, type EntryOpenManagerReq } from './entry.js'
 import {
-  DepView, OutlineDrawer, Stats, TabBar, Tree, clampCtxMenuPos, countSubtree, dialogName,
-  findModById, hasDoingInMod, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning,
-  readTabs, reorderProjTabs, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs,
+  DepView, OutlineDrawer, Stats, TabBar, Tree, clampCtxMenuPos, computeModTreeFoldState,
+  countSubtree, dialogName, findModById, getModTreeFoldLabels, hasDoingInMod,
+  mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs,
+  stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs,
   type CtxMenuState, type FilterKey, type ProjTab, type TabSummary,
 } from './work-tree.js'
 import { ContentLinkSheet, ProjectSearchModal, type ActiveSearch } from './search-modal.js'
@@ -1610,6 +1611,10 @@ function Work(props: {
     if (units.length === 0) return []
     /** 当前基线版本：stats 给了就用 stats，否则取各节点 baseline 的最大值（拿不到 = 0，tooltip 不编数） */
     const curVer = currentBaselineVersion(units, state?.stats ?? null)
+    const nodeDocById = new Map<string, boolean>()
+    for (const n of nodes) {
+      if (n.doc === false) nodeDocById.set(n.id, false)
+    }
     const toNode = (u: RUnit): Node => ({
       id: u.id, title: u.title, stage: stageOf(u), stageText: u.stage !== '' ? u.stage : undefined,
       status: u.status, mode: u.mode, confirmed: u.confirmed,
@@ -1643,6 +1648,7 @@ function Work(props: {
       liveAlert: u.liveAlert ?? null,
       scripted: u.scripted === true,
       deliverable: u.deliverable === true,
+      ...(nodeDocById.get(u.id) === false ? { doc: false } : {}),
       // X10 / X2：待重确认 + 处理方式一律吃服务端字段（老服务端没有 → 按 none / undefined 兜底）
       reconfirm: u.reconfirm ?? 'none',
       handler: u.handler,
@@ -1687,13 +1693,14 @@ function Work(props: {
       else modsByParent.set(p, [m])
     }
     /** 递归建树：模块可以套模块（章 → 节 → 小节），挂错到任务下的节点进"未分组" */
-    const buildMod = (id: string, title: string): Mod => ({
-      id,
-      title,
-      nodes: (tasksByParent.get(id) ?? []).map(toNode),
-      children: (modsByParent.get(id) ?? []).map((m) => buildMod(m.id, m.title)),
+    const buildMod = (m: RNode): Mod => ({
+      id: m.id,
+      title: m.title,
+      ...(m.doc === false ? { doc: false } : {}),
+      nodes: (tasksByParent.get(m.id) ?? []).map(toNode),
+      children: (modsByParent.get(m.id) ?? []).map((c) => buildMod(c)),
     })
-    const out: Mod[] = (modsByParent.get(null) ?? []).map((m) => buildMod(m.id, m.title))
+    const out: Mod[] = (modsByParent.get(null) ?? []).map((m) => buildMod(m))
     // 空模块也保留：节/章是模板的一部分，把唯一一个节点拖走不该让这一级消失
     // （筛选时另算：pruneMod 只留命中的，空模块自然不显示）
     const tidy = out
@@ -2797,28 +2804,30 @@ function Work(props: {
                     h('button', { className: mode === 'dep' ? 'on' : undefined, onClick: () => setMode('dep'), title: '按依赖分层：第 1 层没有上游，同层互不依赖可并行开工' }, '按依赖'),
                   ),
                 ),
-                // 第 2 行（辅助操作行）：右对齐「折叠全部」「+ 添加」「删除」（累计消耗已移至列表首行右对齐节点用量列）
+                // 第 2 行（辅助操作行）：右对齐「展开 / 收起」「+ 添加」「删除」「匹配节点库」（累计消耗已移至列表首行右对齐节点用量列）
                 h('div', { className: 'sw-toolbar-r2' },
                   h('div', { className: 'sw-toolbar-aux' },
                     (() => {
-                      const allExpanded = mods.length === 0 || mods.every((m) => collapsed[m.id] !== true)
-                      return h('button', {
-                        className: 'sw-mini',
-                        disabled: filter !== '',
-                        title: filter !== '' ? '筛选时自动展开，清空筛选后可以折叠' : (allExpanded ? '把所有模块折起来' : '把所有模块展开'),
-                        onClick: () => {
-                          if (allExpanded) {
-                            const next: Record<string, boolean> = {}
-                            for (const m of mods) next[m.id] = true
-                            setCollapsed(next)
-                          } else {
-                            setCollapsed({})
-                          }
-                        },
-                      },
-                        h(UiIcon, { name: allExpanded ? 'chevronDown' : 'chevronRight' }),
-                        h('span', { className: 'sw-tb-fold-full' }, allExpanded ? '折叠全部' : '展开全部'),
-                        h('span', { className: 'sw-tb-fold-short' }, allExpanded ? '折叠' : '展开'),
+                      const foldState = computeModTreeFoldState(mods, collapsed)
+                      const foldLabels = getModTreeFoldLabels(foldState, {
+                        filtering: filter !== '',
+                        inactiveReason: mode !== 'module' ? '仅在「按模块」视图下可用' : undefined,
+                      })
+                      return h('div', { className: 'sw-tb-fold-grp', role: 'group', 'aria-label': '目录逐级展开与收起' },
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini sw-tb-fold-btn',
+                          disabled: foldLabels.expandDisabled,
+                          title: foldLabels.expandTitle,
+                          onClick: () => setCollapsed((cur) => stepExpandModTree(mods, cur)),
+                        }, '展开'),
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini sw-tb-fold-btn',
+                          disabled: foldLabels.collapseDisabled,
+                          title: foldLabels.collapseTitle,
+                          onClick: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
+                        }, '收起'),
                       )
                     })(),
                     h('button', {
@@ -2970,12 +2979,8 @@ function Work(props: {
           collapsed,
           headingNums: state?.headingNums?.tree,
           onToggle: (id: string) => setCollapsed((c) => ({ ...c, [id]: !(c[id] === true) })),
-          onCollapseAll: () => {
-            const next: Record<string, boolean> = {}
-            for (const m of mods) next[m.id] = true
-            setCollapsed(next)
-          },
-          onExpandAll: () => setCollapsed({}),
+          onStepExpand: () => setCollapsed((cur) => stepExpandModTree(mods, cur)),
+          onStepCollapse: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
           onPick: pickSel,
           onClose: () => setOutlineOpen(false),
         })
@@ -3718,6 +3723,7 @@ function Work(props: {
         defaultTrackChanges: asmDefaultTrackChanges,
         previewDrafts: asmPreviewOpen ? asmPreviewDrafts : undefined,
         units,
+        nodes: state?.nodes,
         headingNums: state?.headingNums?.detail,
         retryErr: asmReqErr,
         onClearRetryErr: () => setAsmReqErr(''),

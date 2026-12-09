@@ -26,7 +26,7 @@ import { normTitle } from './impmap.js'
 import { isSafeInstructionId, readInstructionText, writeInstructionText } from './instruction.js'
 import { keyToRelPath } from './nodes.js'
 import { importDocCommentsAsRevisionRound } from './revisionstore.js'
-import type { Scenario } from './scenario.js'
+import { cardDirAbs, type Scenario } from './scenario.js'
 import { resolveFrom } from './scenepath.js'
 import {
   artifactPathOf,
@@ -423,6 +423,7 @@ export function buildDefaultPrereqNodes(opts: { name?: string } = {}): Unit[] {
     title: '项目关键信息确认',
     status: 'planned',
     mode: 'question',
+    waitsHuman: true,
     doc: false,
     output: INFO_LIST_REL,
     deps: [],
@@ -518,9 +519,12 @@ export function extractScenarioPrereqNodes(opts: {
   const scNodes = built.board.nodes
   const byId = new Map(scNodes.map((n) => [n.id, n]))
 
+  const isPrereqRootModule = (node: Unit): boolean =>
+    node.type === 'module' && (node.id === 'p0' || node.title.trim() === '方案编写前置环节')
+
   const hasNonDocFlagInChain = (node: Unit): boolean => {
     if (node.status === 'canceled' || isDeliverableNode(scNodes, node)) return false
-    if (node.doc === false) return true
+    if (node.doc === false || isPrereqRootModule(node)) return true
     const seen = new Set<string>([node.id])
     let cur: Unit | undefined = node
     while (cur?.parent != null) {
@@ -529,7 +533,7 @@ export function extractScenarioPrereqNodes(opts: {
       const p = byId.get(cur.parent)
       if (p == null) break
       if (p.status === 'canceled' || isDeliverableNode(scNodes, p)) return false
-      if (p.doc === false) return true
+      if (p.doc === false || isPrereqRootModule(p)) return true
       cur = p
     }
     return false
@@ -548,6 +552,7 @@ export function extractScenarioPrereqNodes(opts: {
   const byTitle = prereqIdx != null ? buildLibTitleLookup(prereqIdx) : null
   const instructions = new Map<string, string>()
 
+  const scCardDir = cardDirAbs(opts.scenario)
   const cloned: Unit[] = picked.map((orig) => {
     const copy = JSON.parse(JSON.stringify(orig)) as Unit
     copy.doc = false
@@ -557,26 +562,66 @@ export function extractScenarioPrereqNodes(opts: {
     if (Array.isArray(copy.deps)) {
       copy.deps = copy.deps.filter((d) => prereqIds.has(d))
     }
-    if (copy.type === 'task' && prereqIdx != null) {
-      const bindKey = prereqIdx.bindings[copy.id]
-      const titleHit = byTitle != null ? lookupLibByTitle(byTitle, copy.title) : undefined
-      const key = (typeof bindKey === 'string' && bindKey.trim() !== '' ? bindKey.trim() : '')
-        || (titleHit?.key ?? '')
-      if (key !== '') {
-        const bundle = readLibNodeBundle(prereqNodesDir, prereqIdx, key)
-        if (bundle != null) {
-          instructions.set(copy.id, bundle.text)
-          if ((copy.skills == null || copy.skills.length === 0) && bundle.skills.length > 0) {
-            copy.skills = [...bundle.skills]
+    if (copy.type === 'task') {
+      if (prereqIdx != null) {
+        const bindKey = prereqIdx.bindings[copy.id]
+        const titleHit = byTitle != null ? lookupLibByTitle(byTitle, copy.title) : undefined
+        const key = (typeof bindKey === 'string' && bindKey.trim() !== '' ? bindKey.trim() : '')
+          || (titleHit?.key ?? '')
+        if (key !== '') {
+          const bundle = readLibNodeBundle(prereqNodesDir, prereqIdx, key)
+          if (bundle != null) {
+            instructions.set(copy.id, bundle.text)
+            if ((copy.skills == null || copy.skills.length === 0) && bundle.skills.length > 0) {
+              copy.skills = [...bundle.skills]
+            }
+            if ((copy.acceptance == null || copy.acceptance.length === 0) && bundle.acceptance.length > 0) {
+              copy.acceptance = [...bundle.acceptance]
+            }
+            if (copy.role == null && bundle.role != null) copy.role = bundle.role
+            if (copy.action == null && bundle.action != null) copy.action = bundle.action
+            if ((copy.actionText == null || copy.actionText.trim() === '') && bundle.actionText != null) {
+              copy.actionText = bundle.actionText
+            }
           }
-          if ((copy.acceptance == null || copy.acceptance.length === 0) && bundle.acceptance.length > 0) {
-            copy.acceptance = [...bundle.acceptance]
+        }
+      }
+      // 节点库未命中时，兜底读取原场景 cardDir 对应的卡片正文写入项目指令目录
+      if (!instructions.has(copy.id) && scCardDir !== '') {
+        const rawCard = typeof copy.card === 'string' ? copy.card.trim() : ''
+        if (rawCard !== '') {
+          const parts = safeRelParts(rawCard)
+          if (parts != null) {
+            const baseCand = join(scCardDir, ...parts)
+            const cands = rawCard.toLowerCase().endsWith('.md') ? [baseCand] : [baseCand, baseCand + '.md']
+            for (const cand of cands) {
+              try {
+                if (existsSync(cand)) {
+                  const text = readFileSync(cand, 'utf8').replace(/^\uFEFF/, '').trim()
+                  if (text !== '') {
+                    instructions.set(copy.id, text)
+                    break
+                  }
+                }
+              } catch { /* 单卡读取失败不阻断其他前置节点 */ }
+            }
           }
-          if (copy.role == null && bundle.role != null) copy.role = bundle.role
-          if (copy.action == null && bundle.action != null) copy.action = bundle.action
-          if ((copy.actionText == null || copy.actionText.trim() === '') && bundle.actionText != null) {
-            copy.actionText = bundle.actionText
-          }
+        }
+      }
+      // 生成类前置节点在无场景导入项目中必须具备 mode='generated'、waitsHuman=false、非空 output 与 card，且不指向丢失的原场景外部路径
+      const isGenTask = copy.form == null && copy.mode !== 'question' && copy.mode !== 'fixed'
+      if (isGenTask) {
+        if (copy.mode == null || String(copy.mode).trim() === '') {
+          copy.mode = 'generated'
+        }
+        if (copy.waitsHuman === true) {
+          copy.waitsHuman = false
+        }
+        if ((copy.output ?? '').trim() === '') {
+          copy.output = '_源/前置_' + copy.id + '.md'
+        }
+        if ((copy.card ?? '').trim() === '' || instructions.has(copy.id)) {
+          copy.card = '指令/' + copy.id + '.md'
         }
       }
     }
@@ -1021,7 +1066,7 @@ export function hasBoardPrereqNodes(board: Board): boolean {
   return board.nodes.some(
     (n) => n.status !== 'canceled'
       && !isDeliverableNode(board.nodes, n)
-      && (n.doc === false || (n.type === 'module' && n.id === 'p0')),
+      && (n.doc === false || (n.type === 'module' && (n.id === 'p0' || n.title.trim() === '方案编写前置环节'))),
   )
 }
 

@@ -55,6 +55,8 @@ import {
 export { openDirWithSystem } from './shared.js'
 import { importPathsInto } from './materials.js'
 import { invalidateStateSnapshot } from './state.js'
+import { editXlsxFile, XlsxEditError, type XlsxEditOp } from '../xlsxedit.js'
+import { ensureXlsxSidecar, parseXlsxFile, type XlsxWorkbook } from '../xlsxparse.js'
 
 export interface UnitsFormFilesCtx {
   deps: RouteDeps
@@ -1623,6 +1625,186 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
             versions: archivedList,
           })
         })
+      },
+    },
+    /** Prompt 266：在线读取 .xlsx 节点产物结构化网格（严格同级白名单与 realpath 防逃逸校验） */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/xlsx',
+      run: async (_req, res, u) => {
+        const project = projectOf(u)
+        if (project === '') return sendErr(res, 400, '需要 project/dialog（项目目录绝对路径）')
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+        const id = (u.searchParams.get('id') ?? '').trim()
+        if (id === '') return sendErr(res, 400, '需要 id（节点 ID）')
+
+        let loaded
+        try { loaded = load(project) } catch (e) { return sendErr(res, 500, '读取项目板失败：' + errText(e)) }
+        const node = loaded.board.nodes.find((n) => n.id === id)
+        if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+        const rel = String(node.output ?? '').trim().replace(/\\/g, '/')
+        if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
+          return sendErr(res, 400, '该节点产物不是 .xlsx 文件：' + (rel || '（空）'))
+        }
+        const root = resolvePath(project)
+        const abs = resolvePath(outputAbs(project, rel))
+        if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) {
+          return sendErr(res, 403, '路径越界：仅允许读取项目目录内的 .xlsx 产物')
+        }
+        const relFromRoot = relativePath(root, abs).replace(/\\/g, '/')
+        if ((relFromRoot.split('/')[0]?.toLowerCase() ?? '') === '.plan-board') {
+          return sendErr(res, 403, '禁止读取内部状态目录 .plan-board/ 下的文件')
+        }
+        let st: { isFile(): boolean } | null = null
+        try { st = statSync(abs) } catch { st = null }
+        if (st == null || !st.isFile()) return sendErr(res, 404, 'Excel 文件不存在：' + rel)
+        try {
+          const realRoot = realpathSync(root)
+          const realAbs = realpathSync(abs)
+          if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) {
+            return sendErr(res, 403, '路径越界：禁止通过符号链接读取项目外文件')
+          }
+          const realRel = relativePath(realRoot, realAbs).replace(/\\/g, '/')
+          if ((realRel.split('/')[0]?.toLowerCase() ?? '') === '.plan-board') {
+            return sendErr(res, 403, '禁止读取内部状态目录 .plan-board/ 下的文件')
+          }
+        } catch {
+          return sendErr(res, 404, 'Excel 文件无法读取：' + rel)
+        }
+
+        const serializeWb = (wb: XlsxWorkbook) => wb.sheets.map((sh) => ({
+          name: sh.name,
+          rowsCount: Math.max(0, sh.maxRow + 1),
+          colsCount: Math.max(0, sh.maxCol + 1),
+          merges: sh.merges,
+          cells: sh.rows.flatMap((row) =>
+            [...row.cells.values()].map((c) => ({
+              ref: c.ref,
+              r: c.r,
+              c: c.c,
+              t: c.t,
+              raw: c.raw,
+              text: c.text,
+              ...(c.formula != null ? { formula: c.formula } : {}),
+            })),
+          ),
+        }))
+
+        try {
+          const wb = parseXlsxFile(abs)
+          return sendJson(res, 200, {
+            ok: true,
+            id: node.id,
+            title: node.title,
+            outputRel: rel,
+            sheets: serializeWb(wb),
+          })
+        } catch (e) {
+          return sendErr(res, 500, '解析 .xlsx 失败：' + errText(e))
+        }
+      },
+    },
+    /** Prompt 266：工作台 0 Token 原位保真编辑 .xlsx 节点产物（自动备份基线、归档版本、取消确认、刷新侧车并触发云同步） */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/xlsx/edit',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 project/dialog（项目目录绝对路径）')
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (id === '') return sendErr(res, 400, '需要 id（节点 ID）')
+        const operations = Array.isArray(body.operations) ? (body.operations as XlsxEditOp[]) : []
+        if (operations.length === 0) return sendErr(res, 400, 'operations 不能为空')
+        const note = typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim().slice(0, 120) : '工作台在线编辑 Excel'
+
+        const serializeWb = (wb: XlsxWorkbook) => wb.sheets.map((sh) => ({
+          name: sh.name,
+          rowsCount: Math.max(0, sh.maxRow + 1),
+          colsCount: Math.max(0, sh.maxCol + 1),
+          merges: sh.merges,
+          cells: sh.rows.flatMap((row) =>
+            [...row.cells.values()].map((c) => ({
+              ref: c.ref,
+              r: c.r,
+              c: c.c,
+              t: c.t,
+              raw: c.raw,
+              text: c.text,
+              ...(c.formula != null ? { formula: c.formula } : {}),
+            })),
+          ),
+        }))
+
+        try {
+          const out = await withLock(project, () => {
+            const loaded = load(project)
+            const node = loaded.board.nodes.find((n) => n.id === id)
+            if (node == null) return { errCode: 404 as const, error: '节点不存在：' + id }
+            const rel = String(node.output ?? '').trim().replace(/\\/g, '/')
+            if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
+              return { errCode: 400 as const, error: '该节点产物不是 .xlsx 文件：' + (rel || '（空）') }
+            }
+            const root = resolvePath(project)
+            const abs = resolvePath(outputAbs(project, rel))
+            if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) {
+              return { errCode: 403 as const, error: '路径越界：仅允许编辑项目目录内的 .xlsx 产物' }
+            }
+            const relFromRoot = relativePath(root, abs).replace(/\\/g, '/')
+            if ((relFromRoot.split('/')[0]?.toLowerCase() ?? '') === '.plan-board') {
+              return { errCode: 403 as const, error: '禁止编辑内部状态目录 .plan-board/ 下的文件' }
+            }
+            if (!existsSync(abs) || !statSync(abs).isFile()) {
+              return { errCode: 404 as const, error: 'Excel 文件不存在：' + rel }
+            }
+            const realRoot = realpathSync(root)
+            const realAbs = realpathSync(abs)
+            if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) {
+              return { errCode: 403 as const, error: '路径越界：禁止通过符号链接编辑项目外文件' }
+            }
+            const realRel = relativePath(realRoot, realAbs).replace(/\\/g, '/')
+            if ((realRel.split('/')[0]?.toLowerCase() ?? '') === '.plan-board') {
+              return { errCode: 403 as const, error: '禁止编辑内部状态目录 .plan-board/ 下的文件' }
+            }
+
+            ensureFirstVersion(project, node)
+            const edited = editXlsxFile(abs, operations, { dryRun: false })
+            const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note })
+            if (node.confirmed === true) {
+              node.confirmed = false
+              node.updatedAt = new Date().toISOString()
+              save(project, loaded.board, { actor: 'human:edit-xlsx' })
+            }
+            try {
+              ensureXlsxSidecar(project, abs)
+            } catch { /* 侧车刷新失败不阻断保存 */ }
+            return {
+              errCode: null,
+              rel,
+              version: arch.ok ? arch.n : null,
+              edited,
+            }
+          })
+
+          if (out.errCode != null) return sendErr(res, out.errCode, out.error)
+          invalidateStateSnapshot(project)
+          return sendJson(res, 200, {
+            ok: true,
+            id,
+            outputRel: out.rel,
+            version: out.version,
+            modifiedSheets: out.edited.modifiedSheets,
+            changedCells: out.edited.changedCells,
+            recalculatedFormulas: out.edited.recalculatedFormulas,
+            diffs: out.edited.diffs,
+            warnings: out.edited.warnings,
+            sheets: serializeWb(out.edited.workbook),
+          })
+        } catch (e) {
+          const code = e instanceof XlsxEditError ? 400 : 500
+          return sendErr(res, code, errText(e))
+        }
       },
     },
   ]

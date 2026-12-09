@@ -773,6 +773,14 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           ? normalizeImportMaxTreeDepth(Number(body.maxTreeDepth))
           : DEFAULT_IMPORT_MAX_TREE_DEPTH
 
+        const pluginRoot = resolvePluginRootFrom(import.meta.url)
+        const baseNodesDir = resolveNodesDir({
+          scenario: null,
+          scenarioRoots: deps.scenarioRoots,
+          dataRoot: deps.dataRoot,
+          pluginNodesDir: join(pluginRoot, 'library', 'nodes'),
+        })
+
         const includePrereqs = body.includePrereqs !== false
         const prereqMode = typeof body.prereqMode === 'string' ? body.prereqMode.trim() : ''
         const rawPrereqSc = typeof body.prereqScenario === 'string'
@@ -791,19 +799,21 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               sectionTitles: parsed.sections.map((s) => s.title),
               dirForBuild: stagingDir,
               name,
+              nodesDir: baseNodesDir,
             }).best?.scenario ?? null
           }
         }
 
         const base = (deps.projectRoot ?? '') !== '' ? resolvePath(deps.projectRoot) : join(assetRootOf(deps), 'projects')
         const dir = join(base, slug)
-        const pluginRoot = resolvePluginRootFrom(import.meta.url)
-        const nodesDir = resolveNodesDir({
-          scenario: prereqScenario,
-          scenarioRoots: deps.scenarioRoots,
-          dataRoot: deps.dataRoot,
-          pluginNodesDir: join(pluginRoot, 'library', 'nodes'),
-        })
+        const nodesDir = prereqScenario != null
+          ? resolveNodesDir({
+            scenario: prereqScenario,
+            scenarioRoots: deps.scenarioRoots,
+            dataRoot: deps.dataRoot,
+            pluginNodesDir: join(pluginRoot, 'library', 'nodes'),
+          })
+          : baseNodesDir
         const created = await executeImportCreateProject({
           dir,
           baseDir: base,
@@ -951,6 +961,166 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           missingPrereqs: out.missingPrereqs,
           prereqPreview: out.prereqPreview,
           prereqsAdded: out.prereqsAdded,
+        })
+      },
+    },
+    /**
+     * Prompt 260：只读查询项目前置环节预设（是否已有前置环节、推荐场景与可选前置场景套件列表）。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/project/prereq-presets',
+      run: async (_req, res, u) => {
+        const rawDialog = (u.searchParams.get('dialog') ?? u.searchParams.get('project') ?? '').trim()
+        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        const dialog = normDir(rawDialog)
+        if (!existsSync(dialog) || !existsSync(boardFile(dialog))) {
+          return sendErr(res, 404, '项目或节点表不存在：' + dialog)
+        }
+        let loaded
+        try {
+          loaded = load(dialog)
+        } catch (e) {
+          return sendErr(res, 500, '读取项目节点表失败：' + errText(e))
+        }
+        if (loaded.errors.length > 0) {
+          return sendErr(res, 400, '节点表校验未通过：' + loaded.errors.slice(0, 3).join('；'))
+        }
+        const sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+        const pluginNodesDir = join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes')
+        const nodesDir = resolveNodesDir({
+          scenario: sc,
+          scenarioRoots: deps.scenarioRoots,
+          dataRoot: deps.dataRoot,
+          pluginNodesDir,
+        })
+        const summary = summarizeDefaultPrereqs({
+          scenarioRoots: deps.scenarioRoots,
+          sectionTitles: loaded.board.nodes.filter((n) => n.type === 'task').map((n) => n.title),
+          dirForBuild: dialog,
+          name: loaded.board.plan?.name,
+          nodesDir,
+        })
+        return sendJson(res, 200, {
+          ok: true,
+          hasPrereqs: hasBoardPrereqNodes(loaded.board),
+          ...summary,
+        })
+      },
+    },
+    /**
+     * Prompt 260：一键为存量/导入项目无损引入整套前置环节（前置章 + 子节点 + 依赖链 + 写作指令，自动置顶并触发云同步）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/project/add-prereqs',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawDialog = targetOf(body)
+        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
+        const dialog = normDir(rawDialog)
+        if (!existsSync(dialog) || !existsSync(boardFile(dialog))) {
+          return sendErr(res, 404, '项目或节点表不存在：' + dialog)
+        }
+        const prereqMode = typeof body.prereqMode === 'string' ? body.prereqMode.trim() : ''
+        const rawPrereqSc = typeof body.prereqScenario === 'string' ? body.prereqScenario.trim() : ''
+        const explicitPrereqSc = prereqMode !== 'default' && rawPrereqSc !== ''
+          ? resolveScenarioLoose(deps, rawPrereqSc)
+          : null
+        if (prereqMode !== 'default' && rawPrereqSc !== '' && explicitPrereqSc == null) {
+          return sendErr(res, 404, '找不到前置环节来源场景：' + rawPrereqSc)
+        }
+        const pluginNodesDir = join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes')
+
+        const out = await withLock(dialog, () => {
+          let loaded
+          try {
+            loaded = load(dialog)
+          } catch (e) {
+            return { ok: false as const, status: 500, error: '读取项目节点表失败：' + errText(e) }
+          }
+          if (loaded.errors.length > 0) {
+            return { ok: false as const, status: 400, error: '节点表校验未通过：' + loaded.errors.slice(0, 3).join('；') }
+          }
+          if (hasBoardPrereqNodes(loaded.board)) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: '当前项目已包含前置环节，可在该章下继续添加节点或先删除后重新引入',
+            }
+          }
+          const sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
+          const baseNodesDir = resolveNodesDir({
+            scenario: sc,
+            scenarioRoots: deps.scenarioRoots,
+            dataRoot: deps.dataRoot,
+            pluginNodesDir,
+          })
+          const prereqSc = prereqMode === 'default'
+            ? null
+            : (explicitPrereqSc
+              ?? sc
+              ?? resolveDefaultPrereqScenario({
+                scenarioRoots: deps.scenarioRoots,
+                sectionTitles: loaded.board.nodes.filter((n) => n.type === 'task').map((n) => n.title),
+                dirForBuild: dialog,
+                name: loaded.board.plan?.name,
+                nodesDir: baseNodesDir,
+              }).best?.scenario
+              ?? null)
+          const nodesDir = prereqSc != null
+            ? resolveNodesDir({
+              scenario: prereqSc,
+              scenarioRoots: deps.scenarioRoots,
+              dataRoot: deps.dataRoot,
+              pluginNodesDir,
+            })
+            : baseNodesDir
+          const applied = ensureBoardPrereqNodes({
+            dir: dialog,
+            board: loaded.board,
+            nodesDir,
+            prereqScenario: prereqSc,
+            dryRun: false,
+          })
+          if (applied.added <= 0) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: '当前项目已包含前置环节，或未找到可引入的新前置节点',
+            }
+          }
+          const check = lint(loaded.board)
+          if (check.errors.length > 0) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: '引入前置环节后节点表校验未通过：' + check.errors.slice(0, 3).join('；'),
+            }
+          }
+          const saved = save(dialog, loaded.board, { actor: 'human:add_prereqs' })
+          appendEvent(dialog, {
+            kind: 'board_edit',
+            mode: 'add_prereqs',
+            added: applied.added,
+            source: applied.source,
+            ...(applied.scenarioName != null ? { scenarioName: applied.scenarioName } : {}),
+            version: saved.version,
+          })
+          invalidateStateSnapshot(dialog)
+          return { ok: true as const, applied }
+        })
+        if (!out.ok) return sendErr(res, out.status, out.error)
+        try { deps.cloudDaemon?.notifyLocalProjectWrite(dialog) } catch { /* ignore */ }
+        deps.log('project add-prereqs ' + dialog + ' added=' + String(out.applied.added)
+          + ' source=' + out.applied.source
+          + (out.applied.scenarioName != null ? ' scenario=' + out.applied.scenarioName : ''))
+        return sendJson(res, 200, {
+          ok: true,
+          added: out.applied.added,
+          source: out.applied.source,
+          ...(out.applied.scenarioName != null ? { scenarioName: out.applied.scenarioName } : {}),
+          titles: out.applied.titles,
         })
       },
     },

@@ -272,8 +272,10 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
                 : ext === 'bmp' ? 'image/bmp'
                   : ext === 'tif' || ext === 'tiff' ? 'image/tiff'
                     : ext === 'svg' ? 'image/svg+xml'
-                      : ''
-        if (mime === '') return sendErr(res, 400, '只支持图片文件（png/jpg/gif/webp/bmp/tiff/svg）：' + rel)
+                      : ext === 'emf' ? 'image/x-emf'
+                        : ext === 'wmf' ? 'image/x-wmf'
+                          : ''
+        if (mime === '') return sendErr(res, 400, '只支持图片文件（png/jpg/gif/webp/bmp/tiff/svg/emf/wmf）：' + rel)
         try {
           const st = statSync(abs)
           if (!st.isFile()) return sendErr(res, 400, '不是文件：' + rel)

@@ -461,6 +461,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const draggingRef = useRef(false)
   const cellRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const savedCellRangeRef = useRef<{ key: string; range: Range } | null>(null)
+  const savedCellColorRangeRef = useRef<{ key: string; range: Range } | null>(null)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const tableRef = useRef<HTMLTableElement | null>(null)
   const resizeDragRef = useRef<
@@ -882,20 +883,71 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     refreshFmt()
   }
 
+  const saveCellColorSelection = (): void => {
+    const key = cellKey(anchor.r, anchor.c)
+    const el = cellRefs.current.get(key)
+    if (el == null || typeof window === 'undefined') {
+      savedCellColorRangeRef.current = null
+      return
+    }
+    const sel = window.getSelection()
+    if (sel != null && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0)
+      if (el.contains(r.startContainer) && el.contains(r.endContainer)) {
+        savedCellColorRangeRef.current = { key, range: r.cloneRange() }
+        return
+      }
+    }
+    savedCellColorRangeRef.current = null
+  }
+
   const execCellColor = (hex: string | null): void => {
-    const el = cellRefs.current.get(cellKey(anchor.r, anchor.c))
+    const key = cellKey(anchor.r, anchor.c)
+    const el = cellRefs.current.get(key)
     if (el == null) return
     if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
+    if (typeof window !== 'undefined') {
+      const sel = window.getSelection()
+      const hasNonEmptyInside = sel != null && sel.rangeCount > 0 && !sel.isCollapsed
+        && el.contains(sel.getRangeAt(0).startContainer)
+        && el.contains(sel.getRangeAt(0).endContainer)
+      const saved = savedCellColorRangeRef.current
+      if (!hasNonEmptyInside && saved != null && saved.key === key && sel != null
+        && el.contains(saved.range.startContainer) && el.contains(saved.range.endContainer)) {
+        try {
+          sel.removeAllRanges()
+          sel.addRange(saved.range.cloneRange())
+        } catch { /* ignore */ }
+      }
+    }
+    savedCellColorRangeRef.current = null
     try {
       if (hex != null) {
         try { document.execCommand('styleWithCSS', false, 'true') } catch { /* ignore */ }
         document.execCommand('foreColor', false, hex)
       } else {
-        el.querySelectorAll('span, font').forEach((n) => {
-          const he = n as HTMLElement
-          if (he.style) he.style.color = ''
-          if (he.tagName === 'FONT') he.removeAttribute('color')
-        })
+        const sel = typeof window !== 'undefined' ? window.getSelection() : null
+        if (sel != null && sel.rangeCount > 0 && !sel.isCollapsed
+          && el.contains(sel.getRangeAt(0).startContainer) && el.contains(sel.getRangeAt(0).endContainer)) {
+          const range = sel.getRangeAt(0)
+          const frag = range.extractContents()
+          const stripColors = (node: Node): void => {
+            if (node.nodeType === 1) {
+              const he = node as HTMLElement
+              if (he.style) he.style.color = ''
+              if (he.tagName === 'FONT') he.removeAttribute('color')
+            }
+            for (let i = 0; i < node.childNodes.length; i += 1) stripColors(node.childNodes[i])
+          }
+          stripColors(frag)
+          range.insertNode(frag)
+        } else {
+          el.querySelectorAll('span, font').forEach((n) => {
+            const he = n as HTMLElement
+            if (he.style) he.style.color = ''
+            if (he.tagName === 'FONT') he.removeAttribute('color')
+          })
+        }
       }
     } catch { /* ignore */ }
     updateCellText(anchor.r, anchor.c, domToInlineMd(el))
@@ -1898,6 +1950,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       key: 'fcol',
       btnClassName: btnCls,
       title: '单元格文字颜色',
+      onBeforeOpen: saveCellColorSelection,
       onSelectColor: (hex) => execCellColor(hex),
       onClearColor: () => execCellColor(null),
     }),
@@ -2028,6 +2081,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             key: 'ifcol',
             btnClassName: btnCls,
             title: '单元格文字颜色',
+            onBeforeOpen: saveCellColorSelection,
             onSelectColor: (hex) => execCellColor(hex),
             onClearColor: () => execCellColor(null),
           }),
@@ -2097,6 +2151,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             key: 'ifcol',
             btnClassName: btnCls,
             title: '单元格文字颜色',
+            onBeforeOpen: saveCellColorSelection,
             onSelectColor: (hex) => execCellColor(hex),
             onClearColor: () => execCellColor(null),
           }),

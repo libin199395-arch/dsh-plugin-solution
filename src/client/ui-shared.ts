@@ -1,7 +1,7 @@
 /**
  * 客户端共用 UI 基元、通用类型与纯辅助函数（从 src/client/index.ts 抽出，避免管理页与主入口循环依赖）。
  */
-import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS } from '../api.js'
 import { isProjectInfoForm } from '../formschema.js'
@@ -56,6 +56,8 @@ export type Node = {
   figure?: boolean
   /** 独立配套材料节点（doc: false, deliverable: true） */
   deliverable?: boolean
+  /** false = 过程/前置环节节点（不进正文目录与合稿） */
+  doc?: boolean
   /** 服务端 units[].stage 的中文展示态：优先直接显示，STAGE_TEXT 只在服务端没给中文时兜底 */
   stageText?: string
   /** 真实字段：按钮可见性按 status / mode / confirmed 判断 */
@@ -143,7 +145,7 @@ export type MaterialCard = {
 
 export type MaterialSourceView = { nodeId: string; nodeTitle: string; at: string; how: string; originPath: string }
 
-export type Mod = { id: string; title: string; nodes: Node[]; children: Mod[] }
+export type Mod = { id: string; title: string; doc?: boolean; nodes: Node[]; children: Mod[] }
 
 /**
  * 产物路径拆成 目录 / 文件名词 / 扩展名（2026-11-25，老板：产物只支持固定格式编辑）。
@@ -3030,7 +3032,7 @@ export type RUnit = {
   deliverable?: boolean
 }
 
-export type RNode = { id: string; type: string; parent: string | null; title: string; status: string; phase: string | null }
+export type RNode = { id: string; type: string; parent: string | null; title: string; status: string; phase: string | null; doc?: boolean }
 
 export type RState = {
   ok: boolean; project: string; version: number; formatVersion: number
@@ -3755,3 +3757,203 @@ export type {
   EffortTier, EffortValue, InstalledSkill, ModelEffortPickerProps,
   NodeDispatchPreviewInput, ProductRow, PromptSectionsEditorProps,
 } from './node-config-editors.js'
+
+export interface RotatedImageProps {
+  src: string
+  alt: string
+  rotate?: 0 | 90 | 180 | 270
+  className?: string
+  loading?: 'lazy' | 'eager'
+  title?: string
+  style?: Record<string, unknown>
+  onLoad?: (e?: unknown) => void
+  onError?: (e: { currentTarget: HTMLImageElement }) => void
+  onClick?: (e: { stopPropagation(): void }) => void
+  onDoubleClick?: (e: { stopPropagation(): void }) => void
+}
+
+function normalizeRotatedImgDeg(raw: unknown): 0 | 90 | 180 | 270 {
+  if (raw == null) return 0
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim().replace(/(?:°|度|deg)$/i, ''))
+  if (!Number.isFinite(n)) return 0
+  const mod = ((Math.round(n / 90) * 90) % 360 + 360) % 360
+  return mod === 90 || mod === 180 || mod === 270 ? mod : 0
+}
+
+function parseCssLenPx(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val
+  if (typeof val !== 'string') return null
+  const s = val.trim()
+  const cm = /^([\d.]+)cm$/i.exec(s)
+  if (cm != null) {
+    const n = Number(cm[1])
+    return Number.isFinite(n) && n > 0 ? (n * 96) / 2.54 : null
+  }
+  const px = /^([\d.]+)px$/i.exec(s)
+  if (px != null) {
+    const n = Number(px[1])
+    return Number.isFinite(n) && n > 0 ? n : null
+  }
+  return null
+}
+
+/**
+ * 统一旋转图片轻组件（零外包退化）：
+ *  - rotate=0/未设：直接渲染普通 <img>，零额外包裹；
+ *  - rotate=180：直接 transform: rotate(180deg)；
+ *  - rotate=90/270：按原图自然比例换算旋转后视觉包围盒 W×H，绝不重叠、绝不拉伸变形。
+ */
+export function RotatedImage(props: RotatedImageProps): unknown {
+  const rot = normalizeRotatedImgDeg(props.rotate)
+  const isQuarter = rot === 90 || rot === 270
+  const boxRef = useRef<HTMLSpanElement | null>(null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const [natSize, setNatSize] = useState<{ w: number; h: number } | null>(null)
+  const [boxW, setBoxW] = useState<number>(0)
+  const [parentMaxH, setParentMaxH] = useState<number | null>(null)
+  const onLoadRef = useRef(props.onLoad)
+  onLoadRef.current = props.onLoad
+
+  useLayoutEffect(() => {
+    if (!isQuarter) return
+    const img = imgRef.current
+    if (img != null && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setNatSize((prev) => (prev != null && prev.w === img.naturalWidth && prev.h === img.naturalHeight ? prev : { w: img.naturalWidth, h: img.naturalHeight }))
+    }
+    const el = boxRef.current
+    if (el == null) return
+    const maxHStr = typeof props.style?.maxHeight === 'string' ? props.style.maxHeight : ''
+    const hasPctMaxH = maxHStr.includes('%')
+    const measure = (): void => {
+      const w = el.clientWidth || el.getBoundingClientRect().width
+      if (w > 0) setBoxW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev))
+      if (hasPctMaxH && el.parentElement != null) {
+        const ph = el.parentElement.clientHeight
+        if (ph > 0) {
+          const calcSub = /calc\(\s*100%\s*-\s*([\d.]+)px\s*\)/i.exec(maxHStr)
+          const effH = calcSub != null ? Math.max(40, ph - Number(calcSub[1])) : ph
+          setParentMaxH((prev) => (prev != null && Math.abs(prev - effH) <= 0.5 ? prev : effH))
+        }
+      }
+    }
+    measure()
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(measure)
+      ro.observe(el)
+      if (hasPctMaxH && el.parentElement != null) ro.observe(el.parentElement)
+      return () => ro.disconnect()
+    }
+    return undefined
+  }, [isQuarter, props.style?.width, props.style?.maxHeight, props.src])
+
+  useEffect(() => {
+    if (!isQuarter || natSize == null) return
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => onLoadRef.current?.())
+      return () => cancelAnimationFrame(id)
+    }
+    onLoadRef.current?.()
+    return undefined
+  }, [isQuarter, natSize, boxW, rot])
+
+  if (rot === 0) {
+    return h('img', {
+      className: props.className,
+      src: props.src,
+      alt: props.alt,
+      loading: props.loading,
+      title: props.title,
+      style: props.style,
+      onLoad: props.onLoad,
+      onError: props.onError,
+      onClick: props.onClick,
+      onDoubleClick: props.onDoubleClick,
+    })
+  }
+
+  if (rot === 180) {
+    const prevTransform = typeof props.style?.transform === 'string' && props.style.transform.trim() !== ''
+      ? props.style.transform + ' '
+      : ''
+    return h('img', {
+      className: props.className,
+      src: props.src,
+      alt: props.alt,
+      loading: props.loading,
+      title: props.title,
+      style: {
+        ...(props.style ?? {}),
+        transform: prevTransform + 'rotate(180deg)',
+        transformOrigin: 'center center',
+      },
+      onLoad: props.onLoad,
+      onError: props.onError,
+      onClick: props.onClick,
+      onDoubleClick: props.onDoubleClick,
+    })
+  }
+
+  const explicitW = parseCssLenPx(props.style?.width)
+  const fallbackW = explicitW ?? (natSize != null ? Math.min(natSize.h, 480) : 240)
+  const baseW = boxW > 0 ? boxW : fallbackW
+  const natRatio = natSize != null && natSize.h > 0 ? natSize.w / natSize.h : 0.75
+  let targetW = baseW
+  let targetH = targetW * natRatio
+  const maxHPx = parseCssLenPx(props.style?.maxHeight) ?? parentMaxH
+  let clampedByMaxH = false
+  if (maxHPx != null && targetH > maxHPx) {
+    const scale = maxHPx / targetH
+    targetW = targetW * scale
+    targetH = maxHPx
+    clampedByMaxH = true
+  }
+  const wStr = String(Math.round(targetW * 10) / 10) + 'px'
+  const hStr = String(Math.round(targetH * 10) / 10) + 'px'
+  const outerStyle: Record<string, unknown> = {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+    verticalAlign: 'middle',
+    width: clampedByMaxH ? wStr : (props.style?.width ?? wStr),
+    height: hStr,
+    maxWidth: props.style?.maxWidth ?? '100%',
+    ...(props.style?.margin != null ? { margin: props.style.margin } : {}),
+    ...(props.style?.cursor != null ? { cursor: props.style.cursor } : {}),
+  }
+
+  return h('span', {
+    ref: boxRef,
+    className: 'sw-rotimg-box',
+    title: props.title,
+    style: outerStyle,
+    onClick: props.onClick,
+    onDoubleClick: props.onDoubleClick,
+  },
+    h('img', {
+      ref: imgRef,
+      className: props.className,
+      src: props.src,
+      alt: props.alt,
+      loading: props.loading,
+      style: {
+        width: hStr,
+        height: wStr,
+        maxWidth: 'none',
+        maxHeight: 'none',
+        flexShrink: 0,
+        display: 'block',
+        transform: 'rotate(' + String(rot) + 'deg)',
+        transformOrigin: 'center center',
+      },
+      onLoad: (e: { currentTarget: HTMLImageElement }) => {
+        const img = e.currentTarget
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          setNatSize({ w: img.naturalWidth, h: img.naturalHeight })
+        }
+        props.onLoad?.(e)
+      },
+      onError: props.onError,
+    }),
+  )
+}

@@ -126,6 +126,8 @@ export interface ImageSizeSpec {
   maxHeight?: number
   /** 是否保持宽高比（默认 true） */
   keepAspect?: boolean
+  /** 顺时针旋转角度（0/90/180/270；0 或缺省不写 rot） */
+  rotate?: 0 | 90 | 180 | 270
 }
 
 export interface PageMarginsCm {
@@ -238,6 +240,10 @@ export interface OoxmlImageBlock extends ImageSizeSpec {
   path: string
   caption?: string
   align?: 'left' | 'center' | 'right'
+  /** 来源章节节点 ID（用于合稿插图跳过时精确定位） */
+  sourceNodeId?: string
+  /** 来源章节标题（含编号时如 `2.1 建设内容`；封面插图为 `'封面'`） */
+  sourceTitle?: string
 }
 
 export interface OoxmlHeadingBlock {
@@ -346,15 +352,20 @@ export interface OoxmlDocSpec extends Omit<DocSpec, 'blocks' | 'cover' | 'toc' |
   imagePageRules?: DocFormatImagePageRule[]
 }
 
+export interface OoxmlImageSkippedMeta {
+  sourceNodeId?: string
+  sourceTitle?: string
+}
+
 export interface OoxmlBuildOptions {
-  /** 按路径读取图片二进制（PNG / JPEG / GIF / SVG）；返回 null/undefined 时跳过插图 */
+  /** 按路径读取图片二进制（PNG / JPEG / GIF / SVG / EMF / WMF / BMP）；返回 null/undefined 时跳过插图 */
   loadImage?: (src: string) => Uint8Array | null | undefined
   /** 自定义 raw DEFLATE 压缩函数（默认 `node:zlib` 的 `deflateRawSync`） */
   compress?: (data: Uint8Array) => Uint8Array
   /** 可选同步回调：将 SVG 光栅化为高清 PNG 兜底字节；未提供或返回 null 时回退为最小 1×1 PNG */
   rasterizeSvg?: (svgBytes: Uint8Array, widthPx: number, heightPx: number, key: string) => Uint8Array | null
   /** 可选回调：当图片缺失、无法解析或跳过时通知调用方（不再静默吞掉丢图） */
-  onImageSkipped?: (path: string, reason: string) => void
+  onImageSkipped?: (path: string, reason: string, meta?: OoxmlImageSkippedMeta) => void
 }
 
 /* ================================ 常量与换算 ================================ */
@@ -438,7 +449,7 @@ function escXml(s: string): string {
 /* ================================ 图片尺寸解析 ================================ */
 
 export interface ImageInfo {
-  ext: 'png' | 'jpeg' | 'gif' | 'svg'
+  ext: 'png' | 'jpeg' | 'gif' | 'svg' | 'emf' | 'wmf' | 'bmp'
   contentType: string
   widthPx: number
   heightPx: number
@@ -558,7 +569,7 @@ export function getFallback1x1Png(): Uint8Array {
   return total
 }
 
-/** 纯字节解析 PNG / JPEG / GIF / SVG 原始像素宽高 */
+/** 纯字节解析 PNG / JPEG / GIF / BMP / EMF / WMF / SVG 原始像素宽高 */
 export function parseImageInfo(bytes: Uint8Array): ImageInfo | null {
   if (bytes.length < 10) return null
   // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width@16, height@20 (BE)
@@ -588,6 +599,63 @@ export function parseImageInfo(bytes: Uint8Array): ImageInfo | null {
       return { ext: 'gif', contentType: 'image/gif', widthPx, heightPx }
     }
     return null
+  }
+  // BMP: 'BM' (42 4D), width@18 (int32 LE), height@22 (int32 LE, 可负表示 top-down)
+  if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    const widthPx = dv.getInt32(18, true)
+    const heightPx = Math.abs(dv.getInt32(22, true))
+    if (widthPx > 0 && heightPx > 0) {
+      return { ext: 'bmp', contentType: 'image/bmp', widthPx, heightPx }
+    }
+    return null
+  }
+  // EMF (Enhanced Metafile): length>=88, EMR_HEADER(1)@0..3 (uint32 LE), ' EMF'@40..43
+  if (
+    bytes.length >= 88 &&
+    bytes[40] === 0x20 && bytes[41] === 0x45 && bytes[42] === 0x4d && bytes[43] === 0x46
+  ) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (dv.getUint32(0, true) === 1) {
+      // 优先读取 rclFrame (offset 24..39, 0.01 mm 单位) 按 96 DPI 换算
+      const frameW = dv.getInt32(32, true) - dv.getInt32(24, true)
+      const frameH = dv.getInt32(36, true) - dv.getInt32(28, true)
+      let widthPx = 0
+      let heightPx = 0
+      if (frameW > 0 && frameH > 0) {
+        widthPx = Math.max(1, Math.round(((frameW / 100) / 25.4) * 96))
+        heightPx = Math.max(1, Math.round(((frameH / 100) / 25.4) * 96))
+      } else {
+        // 回退读取 rclBounds (offset 8..23, 像素坐标)
+        const boundsW = dv.getInt32(16, true) - dv.getInt32(8, true)
+        const boundsH = dv.getInt32(20, true) - dv.getInt32(12, true)
+        if (boundsW > 0 && boundsH > 0) {
+          widthPx = boundsW
+          heightPx = boundsH
+        } else {
+          widthPx = 800
+          heightPx = 600
+        }
+      }
+      return { ext: 'emf', contentType: 'image/x-emf', widthPx, heightPx }
+    }
+  }
+  // WMF (Aldus Placeable Metafile): length>=22, key=0x9AC6CDD7@0..3 (uint32 LE)
+  if (bytes.length >= 22) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    if (dv.getUint32(0, true) === 0x9ac6cdd7) {
+      const left = dv.getInt16(6, true)
+      const top = dv.getInt16(8, true)
+      const right = dv.getInt16(10, true)
+      const bottom = dv.getInt16(12, true)
+      const rawInch = dv.getUint16(14, true)
+      const inch = rawInch > 0 ? rawInch : 1440
+      const wUnits = Math.abs(right - left)
+      const hUnits = Math.abs(bottom - top)
+      const widthPx = wUnits > 0 && hUnits > 0 ? Math.max(1, Math.round((wUnits / inch) * 96)) : 800
+      const heightPx = wUnits > 0 && hUnits > 0 ? Math.max(1, Math.round((hUnits / inch) * 96)) : 600
+      return { ext: 'wmf', contentType: 'image/x-wmf', widthPx, heightPx }
+    }
   }
   // JPEG: FF D8 ... SOF0..SOF15 (except C4, C8, CC)
   if (bytes[0] === 0xff && bytes[1] === 0xd8) {
@@ -631,7 +699,9 @@ export function resolveImageSizeCm(
   contentWidthCm: number,
   defaultWidthCm = 12,
 ): { widthCm: number; heightCm: number } {
-  const aspect = info.widthPx > 0 && info.heightPx > 0 ? info.heightPx / info.widthPx : 0.75
+  const isQuarter = spec.rotate === 90 || spec.rotate === 270
+  const effInfo = isQuarter ? { widthPx: info.heightPx, heightPx: info.widthPx } : info
+  const aspect = effInfo.widthPx > 0 && effInfo.heightPx > 0 ? effInfo.heightPx / effInfo.widthPx : 0.75
   const keep = spec.keepAspect !== false
   const reqW = spec.widthPct != null && spec.widthPct > 0
     ? contentWidthCm * (spec.widthPct / 100)
@@ -1181,6 +1251,7 @@ function resolveHeadingStyles(given: DocHeadingStyle[] | undefined): DocHeadingS
   return HEADING_FALLBACKS.map((fb) => {
     const g = map.get(fb.level)
     if (g == null) return { ...fb }
+    const gExt = g as DocHeadingStyle & { spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
     return {
       ...fb,
       ...g,
@@ -1188,6 +1259,9 @@ function resolveHeadingStyles(given: DocHeadingStyle[] | undefined): DocHeadingS
       font: g.font ?? fb.font,
       westFont: g.westFont ?? fb.westFont ?? DEFAULT_WEST_FONT,
       size: g.size ?? fb.size,
+      before: g.before ?? gExt.spaceBefore ?? fb.before,
+      after: g.after ?? gExt.spaceAfter ?? fb.after,
+      line: g.line ?? gExt.lineSpacing ?? fb.line,
     }
   })
 }
@@ -1203,10 +1277,18 @@ function tableStyleIdFor(preset: TableStylePreset): string {
 
 function buildTableStylesXml(tableText: DocTableTextStyle | undefined, defaultWest: string): string {
   const tFont = tableText?.font ?? DEFAULT_BODY_FONT
+  const tWest = tableText?.westFont ?? defaultWest
   const tSize = tableText?.size ?? 10.5
   const tLine = tableText?.line ?? 1.15
-  const cellRPr = buildRPrXml({ font: tFont, westFont: defaultWest, size: tSize })
-  const cellPPr = `<w:pPr><w:snapToGrid w:val="0"/>${buildSpacingXml({ before: 0, after: 0, lineSpacing: tLine })}</w:pPr>`
+  const headerFill = normalizeHexColor(tableText?.headerBg) ?? 'F2F2F2'
+  const cellRPr = buildRPrXml({ font: tFont, westFont: tWest, size: tSize })
+  const cellPPr = `<w:pPr><w:snapToGrid w:val="0"/>${buildSpacingXml({
+    before: 0,
+    after: 0,
+    lineSpacing: tableText?.linePt != null ? undefined : tLine,
+    linePt: tableText?.linePt,
+    lineRule: tableText?.lineRule,
+  })}</w:pPr>`
   const stdMar = '<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>'
 
   // 1. 外双内单表（doubleOuter）
@@ -1230,7 +1312,7 @@ function buildTableStylesXml(tableText: DocTableTextStyle | undefined, defaultWe
     `<w:tcPr><w:vAlign w:val="center"/></w:tcPr>` +
     `<w:tblStylePr w:type="firstRow">` +
     `<w:rPr><w:b/><w:bCs/></w:rPr>` +
-    `<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/><w:vAlign w:val="center"/></w:tcPr>` +
+    `<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${headerFill}"/><w:vAlign w:val="center"/></w:tcPr>` +
     `</w:tblStylePr>` +
     `</w:style>`
 
@@ -1255,7 +1337,7 @@ function buildTableStylesXml(tableText: DocTableTextStyle | undefined, defaultWe
     `<w:tcPr><w:vAlign w:val="center"/></w:tcPr>` +
     `<w:tblStylePr w:type="firstRow">` +
     `<w:rPr><w:b/><w:bCs/></w:rPr>` +
-    `<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/><w:vAlign w:val="center"/></w:tcPr>` +
+    `<w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="${headerFill}"/><w:vAlign w:val="center"/></w:tcPr>` +
     `</w:tblStylePr>` +
     `</w:style>`
 
@@ -1320,15 +1402,29 @@ function buildStylesXml(
   header: OoxmlHeaderConfig | undefined,
   footer: OoxmlFooterConfig | undefined,
   tocStylesCfg: OoxmlTocStyles | undefined,
+  figureCaption?: DocCaptionStyle,
+  tableCaption?: DocCaptionStyle,
 ): string {
   const bodyFont = body.font || DEFAULT_BODY_FONT
   const bodyWest = body.westFont || DEFAULT_WEST_FONT
   const bodySize = body.size || 12
   const bodyRPr = buildRPrXml({ font: bodyFont, westFont: bodyWest, size: bodySize })
+  const bodyExt = body as DocStyle & { spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
+  const bodyBefore = body.before ?? bodyExt.spaceBefore ?? 0
+  const bodyAfter = body.after ?? bodyExt.spaceAfter ?? 0
+  const bodyLine = body.line ?? bodyExt.lineSpacing ?? 1.5
   const bodySpacing = buildSpacingXml({
-    before: body.before ?? 0,
-    after: body.after ?? 0,
-    lineSpacing: body.linePt != null ? undefined : (body.line ?? 1.5),
+    before: bodyBefore,
+    after: bodyAfter,
+    lineSpacing: body.linePt != null ? undefined : bodyLine,
+    linePt: body.linePt,
+    lineRule: body.lineRule,
+  })
+  // Normal 保持 before="0" after="0"，避免正文段前/段后污染表格单元格、页眉页脚、目录与空行占位
+  const normalSpacing = buildSpacingXml({
+    before: 0,
+    after: 0,
+    lineSpacing: body.linePt != null ? undefined : bodyLine,
     linePt: body.linePt,
     lineRule: body.lineRule,
   })
@@ -1344,10 +1440,11 @@ function buildStylesXml(
       const hWest = h.westFont || bodyWest
       const hSize = h.size || 12
       const hRPr = buildRPrXml({ font: hFont, westFont: hWest, size: hSize, bold: h.bold !== false })
+      const hExt = h as DocHeadingStyle & { spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
       const hSpacing = buildSpacingXml({
-        before: h.before ?? 6,
-        after: h.after ?? 3,
-        lineSpacing: h.linePt != null ? undefined : (h.line ?? 1.5),
+        before: h.before ?? hExt.spaceBefore ?? 6,
+        after: h.after ?? hExt.spaceAfter ?? 3,
+        lineSpacing: h.linePt != null ? undefined : (h.line ?? hExt.lineSpacing ?? 1.5),
         linePt: h.linePt,
         lineRule: h.lineRule,
       })
@@ -1378,6 +1475,7 @@ function buildStylesXml(
     .join('')
 
   const capFont = caption?.font ?? '黑体'
+  const capWest = caption?.westFont ?? bodyWest
   const capSize = caption?.size ?? 10.5
   const capAlign = mapAlign(caption?.align ?? 'center') ?? 'center'
   const captionStyle =
@@ -1388,24 +1486,47 @@ function buildStylesXml(
     `<w:uiPriority w:val="35"/>` +
     `<w:qFormat/>` +
     `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/><w:spacing w:before="80" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${capAlign}"/></w:pPr>` +
-    buildRPrXml({ font: capFont, westFont: bodyWest, size: capSize }) +
+    buildRPrXml({ font: capFont, westFont: capWest, size: capSize, bold: caption?.bold }) +
     `</w:style>`
 
+  const figFont = figureCaption?.font ?? capFont
+  const figWest = figureCaption?.westFont ?? capWest
+  const figSize = figureCaption?.size ?? capSize
+  const figBold = figureCaption?.bold ?? caption?.bold
+  const figAlign = mapAlign(figureCaption?.align ?? caption?.align ?? 'center') ?? 'center'
+  const figSpacing = buildSpacingXml({
+    before: figureCaption?.spaceBefore ?? figureCaption?.before ?? caption?.spaceBefore ?? caption?.before ?? 4,
+    after: figureCaption?.spaceAfter ?? figureCaption?.after ?? caption?.spaceAfter ?? caption?.after ?? 8,
+    lineSpacing: figureCaption?.lineSpacing ?? figureCaption?.line ?? caption?.lineSpacing ?? caption?.line ?? 1.0,
+  })
   const figureCaptionStyle =
     `<w:style w:type="paragraph" w:styleId="FigureCaption">` +
     `<w:name w:val="Figure Caption"/>` +
     `<w:basedOn w:val="Caption"/>` +
     `<w:next w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:snapToGrid w:val="0"/><w:ind w:firstLine="0"/><w:jc w:val="center"/></w:pPr>` +
+    `<w:pPr><w:snapToGrid w:val="0"/>${figSpacing}<w:ind w:firstLine="0"/><w:jc w:val="${figAlign}"/></w:pPr>` +
+    buildRPrXml({ font: figFont, westFont: figWest, size: figSize, bold: figBold }) +
     `</w:style>`
+
+  const tblCapFont = tableCaption?.font ?? capFont
+  const tblCapWest = tableCaption?.westFont ?? capWest
+  const tblCapSize = tableCaption?.size ?? capSize
+  const tblCapBold = tableCaption?.bold ?? caption?.bold
+  const tblCapAlign = mapAlign(tableCaption?.align ?? caption?.align ?? 'center') ?? 'center'
+  const tblCapSpacing = buildSpacingXml({
+    before: tableCaption?.spaceBefore ?? tableCaption?.before ?? caption?.spaceBefore ?? caption?.before ?? 8,
+    after: tableCaption?.spaceAfter ?? tableCaption?.after ?? caption?.spaceAfter ?? caption?.after ?? 4,
+    lineSpacing: tableCaption?.lineSpacing ?? tableCaption?.line ?? caption?.lineSpacing ?? caption?.line ?? 1.0,
+  })
   const tableCaptionStyle =
     `<w:style w:type="paragraph" w:styleId="TableCaption">` +
     `<w:name w:val="Table Caption"/>` +
     `<w:basedOn w:val="Caption"/>` +
     `<w:next w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/><w:ind w:firstLine="0"/><w:jc w:val="center"/></w:pPr>` +
+    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/>${tblCapSpacing}<w:ind w:firstLine="0"/><w:jc w:val="${tblCapAlign}"/></w:pPr>` +
+    buildRPrXml({ font: tblCapFont, westFont: tblCapWest, size: tblCapSize, bold: tblCapBold }) +
     `</w:style>`
 
   const hdrFont = header?.font ?? '宋体'
@@ -1541,7 +1662,7 @@ function buildStylesXml(
     `<w:style w:type="paragraph" w:default="1" w:styleId="Normal">` +
     `<w:name w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:widowControl w:val="0"/><w:snapToGrid w:val="0"/>${bodySpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
+    `<w:pPr><w:widowControl w:val="0"/><w:snapToGrid w:val="0"/>${normalSpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
     bodyRPr +
     `</w:style>` +
     bodyTextStyle +
@@ -1747,13 +1868,28 @@ function buildBlipXml(rId: string, svgRId?: string): string {
   )
 }
 
-function buildInlineDrawingXml(docPrId: number, rId: string, cxEmu: number, cyEmu: number, name: string, svgRId?: string): string {
+function buildInlineDrawingXml(
+  docPrId: number,
+  rId: string,
+  cxEmu: number,
+  cyEmu: number,
+  name: string,
+  svgRId?: string,
+  rotateDeg?: 0 | 90 | 180 | 270,
+): string {
   const safeName = escXml(name)
+  const rot = rotateDeg === 90 || rotateDeg === 180 || rotateDeg === 270 ? rotateDeg : 0
+  const isQuarter = rot === 90 || rot === 270
+  const extCx = isQuarter ? cyEmu : cxEmu
+  const extCy = isQuarter ? cxEmu : cyEmu
+  const padX = isQuarter ? Math.max(0, Math.round((cxEmu - extCx) / 2)) : 0
+  const padY = isQuarter ? Math.max(0, Math.round((cyEmu - extCy) / 2)) : 0
+  const xfrmOpen = rot !== 0 ? `<a:xfrm rot="${rot * 60_000}">` : `<a:xfrm>`
   return (
     `<w:drawing>` +
     `<wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="${WP_NS}" xmlns:a="${A_NS}" xmlns:pic="${PIC_NS}">` +
-    `<wp:extent cx="${cxEmu}" cy="${cyEmu}"/>` +
-    `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
+    `<wp:extent cx="${extCx}" cy="${extCy}"/>` +
+    `<wp:effectExtent l="${padX}" t="${padY}" r="${padX}" b="${padY}"/>` +
     `<wp:docPr id="${docPrId}" name="${safeName}"/>` +
     `<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
     `<a:graphic>` +
@@ -1762,7 +1898,7 @@ function buildInlineDrawingXml(docPrId: number, rId: string, cxEmu: number, cyEm
     `<pic:nvPicPr><pic:cNvPr id="${docPrId}" name="${safeName}"/><pic:cNvPicPr/></pic:nvPicPr>` +
     `<pic:blipFill>${buildBlipXml(rId, svgRId)}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
     `<pic:spPr>` +
-    `<a:xfrm><a:off x="0" y="0"/><a:ext cx="${cxEmu}" cy="${cyEmu}"/></a:xfrm>` +
+    `${xfrmOpen}<a:off x="0" y="0"/><a:ext cx="${extCx}" cy="${extCy}"/></a:xfrm>` +
     `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
     `</pic:spPr>` +
     `</pic:pic>` +
@@ -1821,7 +1957,7 @@ interface HeaderFooterPart {
 
 interface MediaAsset {
   fileName: string // e.g. media/image1.png
-  ext: 'png' | 'jpeg' | 'gif' | 'svg'
+  ext: ImageInfo['ext']
   contentType: string
   bytes: Uint8Array
   info: ImageInfo
@@ -2139,8 +2275,9 @@ function buildCaptionXml(
   westFont: string,
 ): string {
   const font = captionStyle?.font ?? '黑体'
+  const capWest = captionStyle?.westFont ?? westFont
   const size = captionStyle?.size ?? 10.5
-  const rPr = buildRPrXml({ font, westFont, size })
+  const rPr = buildRPrXml({ font, westFont: capWest, size, bold: captionStyle?.bold })
   const styleId = label === '图' ? 'FigureCaption' : 'TableCaption'
   const keepNext = label === '表' ? '<w:keepNext/>' : ''
   const pPr = `<w:pPr><w:pStyle w:val="${styleId}"/>${keepNext}<w:ind w:firstLine="0" w:firstLineChars="0"/></w:pPr>`
@@ -2405,7 +2542,8 @@ function buildTableXml(
           : (colAlign ?? tbl.align ?? 'left'))
       const rawCellFont = cell.font != null ? cell.font.trim() : ''
       const cellFont = rawCellFont !== '' ? rawCellFont : tFont
-      const cellWestFont = rawCellFont !== '' && /^[A-Za-z0-9 _-]+$/.test(rawCellFont) ? rawCellFont : westFont
+      const tWestFont = tableText?.westFont ?? westFont
+      const cellWestFont = rawCellFont !== '' && /^[A-Za-z0-9 _-]+$/.test(rawCellFont) ? rawCellFont : tWestFont
       const cellSize = cell.fontSize != null && Number.isFinite(cell.fontSize) && cell.fontSize >= 6 && cell.fontSize <= 72
         ? cell.fontSize
         : tSize
@@ -2418,7 +2556,9 @@ function buildTableXml(
         align: effAlign,
         spaceBefore: 0,
         spaceAfter: 0,
-        lineSpacing: tLine,
+        lineSpacing: tableText?.linePt != null ? undefined : tLine,
+        linePt: tableText?.linePt,
+        lineRule: tableText?.lineRule,
         firstLineIndent: 0,
         snapToGrid: false,
         revisions: cell.vmerge === 'continue' ? undefined : cell.revisions,
@@ -2793,15 +2933,15 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       // 背景图 / 页眉图 / 页脚图
       if (line.image != null && line.image.trim() !== '') {
         if (loadImage == null) {
-          onImageSkipped?.(line.image, '未提供图片加载器')
+          onImageSkipped?.(line.image, '未提供图片加载器', { sourceTitle: '封面' })
         } else {
           const imgBytes = loadImage(line.image)
           if (imgBytes == null) {
-            onImageSkipped?.(line.image, '图片文件不存在或读取失败')
+            onImageSkipped?.(line.image, '图片文件不存在或读取失败', { sourceTitle: '封面' })
           } else {
             const asset = pkg.registerImage(line.image, imgBytes, rasterizeSvg)
             if (asset == null) {
-              onImageSkipped?.(line.image, '图片格式不受支持或字节损坏')
+              onImageSkipped?.(line.image, '图片格式不受支持或字节损坏', { sourceTitle: '封面' })
             } else {
               const role = line.imageRole ?? 'body'
               if (role === 'background') {
@@ -2823,21 +2963,21 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
               if (role === 'header') {
                 const rId = addPartImageRel(coverHeaderRels, asset)
                 const svgRId = asset.svgAsset != null ? addPartImageRel(coverHeaderRels, asset.svgAsset) : undefined
-                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverHeaderImg', svgRId)
+                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverHeaderImg', svgRId, line.rotate)
                 coverHeaderParas.push(`<w:p><w:pPr><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
                 continue
               }
               if (role === 'footer') {
                 const rId = addPartImageRel(coverFooterRels, asset)
                 const svgRId = asset.svgAsset != null ? addPartImageRel(coverFooterRels, asset.svgAsset) : undefined
-                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverFooterImg', svgRId)
+                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverFooterImg', svgRId, line.rotate)
                 coverFooterParas.push(`<w:p><w:pPr><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
                 continue
               }
               // body 封面插图
               const rId = pkg.ensureDocImageRel(asset)
               const svgRId = asset.svgAsset != null ? pkg.ensureDocImageRel(asset.svgAsset) : undefined
-              const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverImg', svgRId)
+              const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverImg', svgRId, line.rotate)
               coverElements.push(`<w:p><w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
               continue
             }
@@ -3114,13 +3254,17 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     }
 
     if (block.kind === 'para') {
-      const hasCustomLine = block.linePt != null || block.lineSpacing != null
+      const bodyExt = bodyStyle as DocStyle & { spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
+      const bodyBefore = bodyStyle.before ?? bodyExt.spaceBefore ?? 0
+      const bodyAfter = bodyStyle.after ?? bodyExt.spaceAfter ?? 0
+      const hasCustomLine = block.linePt != null || block.lineSpacing != null || block.lineRule != null
+      const hasCustomSpacing = hasCustomLine || block.spaceBefore != null || block.spaceAfter != null
       const paraRevisions = (block as OoxmlParaBlock).revisions
       const paraLines = paraRevisions == null && /[\r\n]/.test(block.text)
         ? block.text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== '')
         : [block.text]
       const pSize = block.size ?? bodyStyle.size
-      const pLine = block.lineSpacing ?? bodyStyle.line ?? 1.5
+      const pLine = block.lineSpacing ?? bodyStyle.line ?? bodyExt.lineSpacing ?? 1.5
       const charsPerLine = Math.max(12, Math.floor((contentWidthCmOf(currentSec.props) * 28.346) / Math.max(8, pSize)))
       for (let pi = 0; pi < paraLines.length; pi += 1) {
         if (pi === 0 && block.pageBreakBefore === true) startEstNewPage()
@@ -3134,11 +3278,17 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
             italic: block.italic,
             color: block.color,
             align: block.align,
-            spaceBefore: block.spaceBefore,
-            spaceAfter: block.spaceAfter,
-            lineSpacing: hasCustomLine ? block.lineSpacing : undefined,
-            linePt: hasCustomLine ? block.linePt : undefined,
-            lineRule: block.lineRule,
+            spaceBefore: hasCustomSpacing ? (block.spaceBefore ?? bodyBefore) : undefined,
+            spaceAfter: hasCustomSpacing ? (block.spaceAfter ?? bodyAfter) : undefined,
+            lineSpacing: hasCustomSpacing
+              ? (hasCustomLine ? block.lineSpacing : (bodyStyle.linePt != null ? undefined : (bodyStyle.line ?? bodyExt.lineSpacing ?? 1.5)))
+              : undefined,
+            linePt: hasCustomSpacing
+              ? (hasCustomLine ? block.linePt : bodyStyle.linePt)
+              : undefined,
+            lineRule: hasCustomSpacing
+              ? (hasCustomLine ? block.lineRule : bodyStyle.lineRule)
+              : undefined,
             firstLineIndent: block.firstLineIndent,
             snapToGrid: block.snapToGrid ?? false,
             pageBreakBefore: pi === 0 ? block.pageBreakBefore : undefined,
@@ -3150,24 +3300,32 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         )
         const vLen = visualTextWeight(paraLines[pi]) + 2
         const lineCount = Math.max(1, Math.ceil(vLen / charsPerLine))
-        consumeEstHeight(lineCount * pSize * pLine + (block.spaceAfter ?? 4))
+        const effLinePt = block.linePt ?? (block.lineSpacing != null ? pSize * block.lineSpacing : (bodyStyle.linePt ?? pSize * pLine))
+        consumeEstHeight(lineCount * effLinePt + (block.spaceBefore ?? bodyBefore) + (block.spaceAfter ?? bodyAfter))
       }
       continue
     }
 
     if (block.kind === 'image') {
+      const skipMeta: OoxmlImageSkippedMeta | undefined =
+        block.sourceNodeId != null || block.sourceTitle != null
+          ? {
+            ...(block.sourceNodeId != null ? { sourceNodeId: block.sourceNodeId } : {}),
+            ...(block.sourceTitle != null ? { sourceTitle: block.sourceTitle } : {}),
+          }
+          : undefined
       if (loadImage == null) {
-        onImageSkipped?.(block.path, '未提供图片加载器')
+        onImageSkipped?.(block.path, '未提供图片加载器', skipMeta)
         continue
       }
       const imgBytes = loadImage(block.path)
       if (imgBytes == null) {
-        onImageSkipped?.(block.path, '图片文件不存在或读取失败')
+        onImageSkipped?.(block.path, '图片文件不存在或读取失败', skipMeta)
         continue
       }
       const asset = pkg.registerImage(block.path, imgBytes, rasterizeSvg)
       if (asset == null) {
-        onImageSkipped?.(block.path, '图片格式不受支持或字节损坏')
+        onImageSkipped?.(block.path, '图片格式不受支持或字节损坏', skipMeta)
         continue
       }
       const rId = pkg.ensureDocImageRel(asset)
@@ -3210,7 +3368,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         const paperH = ruleOrient === 'landscape' ? paperBaseW : paperBaseH
         const availW = Math.max(8, paperW - ruleMargins.left - ruleMargins.right)
         const availH = Math.max(8, paperH - ruleMargins.top - ruleMargins.bottom - (hasCap ? 2.2 : 1.0))
-        const ratio = asset.info.heightPx > 0 ? asset.info.widthPx / asset.info.heightPx : 4 / 3
+        const isQuarterRule = block.rotate === 90 || block.rotate === 270
+        const effRuleW = isQuarterRule ? asset.info.heightPx : asset.info.widthPx
+        const effRuleH = isQuarterRule ? asset.info.widthPx : asset.info.heightPx
+        const ratio = effRuleH > 0 ? effRuleW / effRuleH : 4 / 3
         let reqW = availW
         let reqH = reqW / Math.max(0.1, ratio)
         if (reqH > availH) {
@@ -3224,6 +3385,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           cmToEmu(reqH),
           `Figure_${pkg.media.length}`,
           svgRId,
+          block.rotate,
         )
         const topSpacePt = Math.max(0, Math.round(((availH - reqH) / 2) * 28.346))
         targetSec.elements.push(
@@ -3232,7 +3394,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         if (hasCap) {
           figCounter += 1
           const capText = block.caption!.trim()
-          let capXml = buildCaptionXml('图', capText, chapterCounter, figCounter, captionNumbering, spec.styles?.caption, westFont)
+          let capXml = buildCaptionXml('图', capText, chapterCounter, figCounter, captionNumbering, spec.styles?.figureCaption ?? spec.styles?.caption, westFont)
           if (tocEnabled && ooxmlSpec.toc?.listOfFigures === true) {
             const bm = allocBookmark('_Lof')
             capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
@@ -3285,6 +3447,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         cmToEmu(reqH),
         `Figure_${pkg.media.length}`,
         svgRId,
+        block.rotate,
       )
       currentSec.elements.push(
         `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:spacing w:before="120" w:after="60" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
@@ -3292,7 +3455,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       if (hasCap) {
         figCounter += 1
         const capText = block.caption!.trim()
-        let capXml = buildCaptionXml('图', capText, chapterCounter, figCounter, captionNumbering, spec.styles?.caption, westFont)
+        let capXml = buildCaptionXml('图', capText, chapterCounter, figCounter, captionNumbering, spec.styles?.figureCaption ?? spec.styles?.caption, westFont)
         if (tocEnabled && ooxmlSpec.toc?.listOfFigures === true) {
           const bm = allocBookmark('_Lof')
           capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
@@ -3344,7 +3507,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         if (hasCap) {
           tblCounter += 1
           const capText = block.caption!.trim()
-          let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.caption, westFont)
+          let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.tableCaption ?? spec.styles?.caption, westFont)
           if (tocEnabled && ooxmlSpec.toc?.listOfTables === true) {
             const bm = allocBookmark('_Lot')
             capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
@@ -3406,7 +3569,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         ensureSpaceOrFlip(56)
         tblCounter += 1
         const capText = block.caption!.trim()
-        let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.caption, westFont)
+        let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.tableCaption ?? spec.styles?.caption, westFont)
         if (tocEnabled && ooxmlSpec.toc?.listOfTables === true) {
           const bm = allocBookmark('_Lot')
           capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
@@ -3562,6 +3725,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     headerCfg,
     footerCfg,
     ooxmlSpec.toc?.styles,
+    spec.styles?.figureCaption,
+    spec.styles?.tableCaption,
   )
   const numberingXml = buildNumberingXml(numberingPreset)
   const settingsXml = buildSettingsXml(ooxmlSpec.trackRevisions === true || revCounter.n > 1)

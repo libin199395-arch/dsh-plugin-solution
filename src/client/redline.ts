@@ -58,7 +58,7 @@ const CAPTION_HEAD = /^(?:表|图)\s*\d+(?:\s*[-‑–—.．]\s*\d+)?\s*[:：�
 const LEADING_FMT_RE = /^[ \t]*<!--\s*fmt:\s*([\s\S]*?)-->[ \t]*/i
 const TRAILING_FMT_RE = /[ \t]*<!--\s*fmt:\s*([\s\S]*?)-->[ \t]*$/i
 
-type BlockFmtKey = 'font' | 'size' | 'align' | 'indent' | 'lineSpacing' | 'color'
+type BlockFmtKey = 'font' | 'size' | 'align' | 'indent' | 'lineSpacing' | 'color' | 'rotate'
 
 interface ParsedBlockFmt {
   body: string
@@ -70,6 +70,7 @@ function normalizeFmtKey(rawKey: string): string {
   const k = rawKey.trim().toLowerCase()
   if (k === 'line' || k === 'linespacing' || k === 'line-spacing') return 'lineSpacing'
   if (k === 'firstlineindent' || k === 'first-line-indent') return 'indent'
+  if (k === 'rot') return 'rotate'
   return k
 }
 
@@ -100,11 +101,19 @@ function normalizeFmtValue(key: string, rawVal: string): string {
     }
     return v
   }
+  if (key === 'rotate') {
+    const num = Number(v.replace(/(?:°|度|deg)$/i, '').trim())
+    if (Number.isFinite(num)) {
+      const mod = ((Math.round(num / 90) * 90) % 360 + 360) % 360
+      return mod === 0 ? '' : String(mod)
+    }
+    return v
+  }
   return v
 }
 
 function isKnownBlockFmtKey(k: string): k is BlockFmtKey {
-  return k === 'font' || k === 'size' || k === 'align' || k === 'indent' || k === 'lineSpacing' || k === 'color'
+  return k === 'font' || k === 'size' || k === 'align' || k === 'indent' || k === 'lineSpacing' || k === 'color' || k === 'rotate'
 }
 
 function parseFmtDirectivePayload(
@@ -177,6 +186,7 @@ function formatBlockFmtValue(key: BlockFmtKey, val: string | undefined): string 
   if (key === 'size') return /^\d+(?:\.\d+)?$/.test(val) ? val + 'pt' : val
   if (key === 'align') return ALIGN_CN[val] ?? val
   if (key === 'indent') return /^\d+(?:\.\d+)?$/.test(val) ? val + '字符' : val
+  if (key === 'rotate') return /^\d+$/.test(val) ? val + '°' : val
   return val
 }
 
@@ -187,6 +197,7 @@ const BLOCK_FMT_FIELDS: ReadonlyArray<{ key: BlockFmtKey; label: string }> = [
   { key: 'indent', label: '首行缩进' },
   { key: 'lineSpacing', label: '行距' },
   { key: 'color', label: '颜色' },
+  { key: 'rotate', label: '旋转' },
 ]
 
 /**

@@ -19,6 +19,7 @@ import {
 } from './ui-shared.js'
 import { MATERIAL_HOWS } from '../api.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
+import { matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
 
 const SHORT_ID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz'
 
@@ -174,6 +175,18 @@ export function AddUnitModal(props: {
   const [modId, setModId] = useState(() => nextUnitId(props.units, hasInitParent ? props.initialParent! : '', 'module'))
   const [modIdTouched, setModIdTouched] = useState(false)
   const [modTitle, setModTitle] = useState('')
+  const [modTitleTouched, setModTitleTouched] = useState(false)
+  const [modAsPrereq, setModAsPrereq] = useState(false)
+
+  // Tab 3：一键引入前置环节预设状态
+  const [prereqLoading, setPrereqLoading] = useState(false)
+  const [prereqLoaded, setPrereqLoaded] = useState(false)
+  const [prereqErr, setPrereqErr] = useState('')
+  const [hasPrereqs, setHasPrereqs] = useState(false)
+  const [prereqScenarios, setPrereqScenarios] = useState<Array<{ name: string; count: number; titles: string[] }>>([])
+  const [defaultPrereqTitles, setDefaultPrereqTitles] = useState<string[]>(['项目关键信息确认'])
+  const [prereqSource, setPrereqSource] = useState<string>('__default__')
+  const [prereqBusy, setPrereqBusy] = useState(false)
 
   // 节点库列表与场景信息
   const [scenarioDir, setScenarioDir] = useState('')
@@ -274,6 +287,52 @@ export function AddUnitModal(props: {
       .finally(() => { if (alive) setLibLoading(false) })
     return () => { alive = false }
   }, [props.dir])
+
+  // Tab 3 切到「添加章」时查询当前项目前置环节预设（只读，不写盘）
+  useEffect(() => {
+    if (tab !== 'module' || prereqLoaded || prereqLoading) return
+    let alive = true
+    setPrereqLoading(true)
+    setPrereqErr('')
+    apiGet<{
+      ok?: boolean
+      hasPrereqs?: boolean
+      defaultPrereqScenario?: string
+      defaultPrereqNodes?: number
+      defaultPrereqTitles?: string[]
+      prereqScenarios?: Array<{ name: string; count: number; titles: string[] }>
+      error?: string
+    }>(API + '/project/prereq-presets?dialog=' + encodeURIComponent(props.dir))
+      .then((j) => {
+        if (!alive) return
+        if (j.ok !== true) {
+          setPrereqErr(String(j.error ?? '读取前置环节预设失败'))
+          return
+        }
+        setHasPrereqs(j.hasPrereqs === true)
+        const list = Array.isArray(j.prereqScenarios) ? j.prereqScenarios : []
+        setPrereqScenarios(list)
+        if (Array.isArray(j.defaultPrereqTitles) && j.defaultPrereqTitles.length > 0 && (!j.defaultPrereqScenario || j.defaultPrereqScenario === '')) {
+          setDefaultPrereqTitles(j.defaultPrereqTitles)
+        }
+        const defSc = typeof j.defaultPrereqScenario === 'string' ? j.defaultPrereqScenario : ''
+        if (defSc !== '' && list.some((s) => s.name === defSc)) {
+          setPrereqSource(defSc)
+        } else if (list.length > 0) {
+          setPrereqSource(list[0].name)
+        } else {
+          setPrereqSource('__default__')
+        }
+        setPrereqLoaded(true)
+      })
+      .catch((e: unknown) => {
+        if (alive) setPrereqErr(e instanceof Error ? e.message : String(e))
+      })
+      .finally(() => {
+        if (alive) setPrereqLoading(false)
+      })
+    return () => { alive = false }
+  }, [tab, prereqLoaded, prereqLoading, props.dir])
 
   // 固定模板变量提示
   useEffect(() => {
@@ -391,7 +450,57 @@ export function AddUnitModal(props: {
 
   const changeModParent = (next: string): void => {
     setModParent(next)
+    if (next !== '' && modAsPrereq) {
+      setModAsPrereq(false)
+      if (!modTitleTouched && modTitle === '方案编写前置环节') setModTitle('')
+    }
     if (!modIdTouched) setModId(nextUnitId(props.units, next, 'module'))
+  }
+
+  const toggleModAsPrereq = (checked: boolean): void => {
+    setModAsPrereq(checked)
+    if (checked) {
+      if (!modIdTouched && !unitIdSet.has('p0')) setModId('p0')
+      if (!modTitleTouched && modTitle.trim() === '') setModTitle('方案编写前置环节')
+    } else {
+      if (!modIdTouched) setModId(nextUnitId(props.units, modParent, 'module'))
+      if (!modTitleTouched && modTitle === '方案编写前置环节') setModTitle('')
+    }
+  }
+
+  const submitAddPrereqs = async (): Promise<void> => {
+    setPrereqBusy(true); setErr('')
+    try {
+      const payload: Record<string, unknown> = {
+        dialog: props.dir,
+        project: props.dir,
+        ...(prereqSource === '__default__'
+          ? { prereqMode: 'default' }
+          : { prereqMode: 'scenario', prereqScenario: prereqSource }),
+      }
+      const j = await apiPost<{
+        ok?: boolean
+        added?: number
+        source?: string
+        scenarioName?: string
+        titles?: string[]
+        error?: string
+      }>(API + '/project/add-prereqs', payload)
+      if (j.ok !== true) {
+        setErr(String(j.error ?? '引入前置环节失败'))
+        return
+      }
+      await props.onDone()
+      const label = j.source === 'scenario' && j.scenarioName != null && j.scenarioName !== ''
+        ? '已从「' + j.scenarioName + '」引入前置环节（共 ' + String(j.added ?? 0) + ' 项，已置顶）'
+        : '已引入内置通用前置环节（共 ' + String(j.added ?? 0) + ' 项，已置顶）'
+      props.toast(label)
+      props.onClose()
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setPrereqBusy(false)
+    }
   }
 
   /** 父模块树状下拉（缩进 + └） */
@@ -533,7 +642,14 @@ export function AddUnitModal(props: {
     if (kt === '') { setErr('章名不能为空'); return }
     setBusy(true); setErr('')
     try {
-      const node = { id: kid, type: 'module', parent: modParent !== '' ? modParent : null, title: kt }
+      const isTopPrereq = modParent === '' && modAsPrereq
+      const node: Record<string, unknown> = {
+        id: kid,
+        type: 'module',
+        parent: modParent !== '' ? modParent : null,
+        title: kt,
+        ...(isTopPrereq ? { doc: false, prepend: true } : {}),
+      }
       const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', {
         dialog: props.dir,
         project: props.dir,
@@ -541,7 +657,7 @@ export function AddUnitModal(props: {
       })
       if (j.ok !== true) { setErr(String(j.error ?? '请求失败')); return }
       await props.onDone()
-      props.toast('已添加章「' + kt + '」')
+      props.toast(isTopPrereq ? ('已添加前置章节「' + kt + '」（已置顶）') : ('已添加章「' + kt + '」'))
       props.onClose()
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -864,6 +980,59 @@ export function AddUnitModal(props: {
       // ---------------- Tab 3：添加章 ----------------
       tab === 'module'
         ? h('div', { className: 'sw-form' },
+          // Prompt 260：一键引入整套前置环节区块（位于手动表单上方）
+          prereqLoading
+            ? h('div', { className: 'sw-prereq-note' }, '正在检查项目前置环节预设…')
+            : prereqErr !== ''
+              ? h('div', { className: 'sw-prereq-note' }, '前置环节预设读取失败：' + prereqErr)
+              : hasPrereqs
+                ? h('div', { className: 'sw-prereq-note' }, '当前项目已包含前置环节，如需补充节点请切到「从节点库添加」并选择对应前置章。')
+                : h('div', { className: 'sw-prereq-box' },
+                  h('div', { className: 'sw-prereq-head' },
+                    h('span', { className: 'sw-prereq-title' }, '快捷引入：方案编写前置环节（不进正文合稿）'),
+                  ),
+                  h('div', { className: 'sw-prereq-picks', role: 'radiogroup', 'aria-label': '选择前置环节来源' },
+                    ...prereqScenarios.map((sc) => h('button', {
+                      key: 'sc-' + sc.name,
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': prereqSource === sc.name,
+                      className: 'sw-prereq-pick' + (prereqSource === sc.name ? ' on' : ''),
+                      disabled: prereqBusy || busy,
+                      onClick: () => setPrereqSource(sc.name),
+                    },
+                      h('span', { className: 'sw-prereq-pick-name' }, sc.name),
+                      h('span', { className: 'sw-prereq-pick-cnt' }, String(sc.count) + ' 项'),
+                    )),
+                    h('button', {
+                      key: 'sc-default',
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': prereqSource === '__default__',
+                      className: 'sw-prereq-pick' + (prereqSource === '__default__' ? ' on' : ''),
+                      disabled: prereqBusy || busy,
+                      onClick: () => setPrereqSource('__default__'),
+                    },
+                      h('span', { className: 'sw-prereq-pick-name' }, '内置通用前置环节'),
+                      h('span', { className: 'sw-prereq-pick-cnt' }, '通用'),
+                    ),
+                  ),
+                  (() => {
+                    const pickedSc = prereqScenarios.find((s) => s.name === prereqSource)
+                    const previewTitles = pickedSc != null ? pickedSc.titles : defaultPrereqTitles
+                    return h('div', { className: 'sw-prereq-preview' },
+                      '将引入并置顶：' + (previewTitles.length > 0 ? previewTitles.join('、') : '项目关键信息确认'),
+                    )
+                  })(),
+                  h('div', { className: 'sw-prereq-foot' },
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-btn',
+                      disabled: prereqBusy || busy,
+                      onClick: () => { void submitAddPrereqs() },
+                    }, prereqBusy ? '正在引入…' : '引入整套前置环节'),
+                  ),
+                ),
           h('div', { className: 'sw-form-2' },
             row('章 id（自动生成，可改）', h('input', {
               className: 'sw-input',
@@ -875,7 +1044,7 @@ export function AddUnitModal(props: {
               className: 'sw-input',
               value: modTitle,
               placeholder: '例如 第五章 运维保障',
-              onInput: (e: { target: { value: string } }) => setModTitle(e.target.value),
+              onInput: (e: { target: { value: string } }) => { setModTitleTouched(true); setModTitle(e.target.value) },
             })),
           ),
           hasInitParent || modParent !== ''
@@ -888,6 +1057,16 @@ export function AddUnitModal(props: {
                 h('option', { key: '', value: '' }, '（顶层：一级章）'),
                 ...moduleTree.map((m) => h('option', { key: m.id, value: m.id, title: m.id }, '　'.repeat(m.depth) + (m.depth > 0 ? '└ ' : '') + m.title)),
               )),
+            )
+            : null,
+          modParent === ''
+            ? h('label', { className: 'sw-asm-opt-card' + (modAsPrereq ? ' checked' : '') },
+              h('input', {
+                type: 'checkbox',
+                checked: modAsPrereq,
+                onChange: (e: { target: { checked: boolean } }) => toggleModAsPrereq(e.target.checked),
+              }),
+              h('span', null, '设为前置章节（不进正文目录与合稿，自动置顶）'),
             )
             : null,
           h('div', { className: 'sw-form-hint' }, '模块不产出正文、不进派工池；建好后可在模块树里拖到别的模块下做子章节。'),
@@ -1048,6 +1227,7 @@ export function AssembleSheet(props: {
   defaultTrackChanges?: boolean
   previewDrafts?: Record<string, string>
   units?: RUnit[]
+  nodes?: Array<{ id: string; title: string }>
   headingNums?: Record<string, string>
   retryErr?: string
   onClearRetryErr?: () => void
@@ -2127,9 +2307,39 @@ export function AssembleSheet(props: {
         : null,
       otherWarnings.length === 0
         ? null
-        : h('div', { className: 'sw-asm-warns' },
-          h('div', { className: 'sw-asm-warns-h' }, '合稿提醒（' + String(otherWarnings.length) + ' 条，不挡出稿）'),
-          h('ul', null, ...otherWarnings.map((w, i) => h('li', { key: 'w' + String(i) }, w)))),
+        : (() => {
+          const warnSummary = summarizeAssembleWarnings(otherWarnings)
+          const sumParts: string[] = []
+          if (warnSummary.missingTable > 0) sumParts.push('缺表注 ' + String(warnSummary.missingTable))
+          if (warnSummary.missingFigure > 0) sumParts.push('缺图注 ' + String(warnSummary.missingFigure))
+          if (sumParts.length > 0 && warnSummary.other > 0) sumParts.push('其他 ' + String(warnSummary.other))
+          const candidatePool = (props.nodes != null && props.nodes.length > 0) ? props.nodes : (props.units ?? [])
+          const warningCandidates = candidatePool.map((u) => ({
+            id: u.id,
+            title: u.title,
+            headingNum: props.headingNums?.[u.id] ?? '',
+          }))
+          return h('div', { className: 'sw-asm-warns' },
+            h('div', { className: 'sw-asm-warns-h' },
+              h('span', null, '合稿提醒（' + String(otherWarnings.length) + ' 条，不挡出稿）'),
+              sumParts.length > 0 ? h('span', { className: 'sw-asm-warns-sum' }, sumParts.join(' · ')) : null,
+            ),
+            h('ul', { className: 'sw-asm-warns-list' }, ...otherWarnings.map((w, i) => {
+              const hit = props.onJumpToNode != null ? matchWarningChapter(w, warningCandidates) : null
+              return h('li', { key: 'w' + String(i), className: 'sw-asm-warn-li' },
+                h('span', { className: 'sw-asm-warn-txt' }, w),
+                hit != null && props.onJumpToNode != null
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-asm-warn-jump',
+                    title: '关闭弹窗并定位到章节：' + (hit.headingNum ? hit.headingNum + ' ' : '') + hit.title,
+                    onClick: () => props.onJumpToNode?.(hit.id),
+                  }, '定位 →')
+                  : null,
+              )
+            })),
+          )
+        })(),
       (asm?.stdout ?? '') === '' && (asm?.stderr ?? '') === ''
         ? null
         : h('details', { className: 'sw-asm-log' },

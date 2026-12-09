@@ -961,6 +961,7 @@ export function coverLinesToOoxml(
         ...(line.widthPct != null ? { widthPct: line.widthPct } : {}),
         ...(line.maxHeight != null ? { maxHeight: line.maxHeight } : {}),
         ...(line.align != null ? { align: line.align } : {}),
+        ...(line.rotate != null && line.rotate !== 0 ? { rotate: line.rotate } : {}),
       })
       continue
     }

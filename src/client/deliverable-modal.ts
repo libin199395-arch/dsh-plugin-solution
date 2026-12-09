@@ -1741,6 +1741,7 @@ export function DeliverableModal(props: {
     title: '配套材料管理',
     entityLabel: '配套材料',
     onClose: props.onClose,
+    onToast: props.toast,
     items: workbenchItems,
     selectedId: selId,
     listLoading: loading,

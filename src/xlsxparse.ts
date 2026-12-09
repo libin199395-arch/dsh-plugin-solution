@@ -20,6 +20,7 @@ import {
   parseCellCoord,
   parseCellNumericValue,
   recalculateTableGrid,
+  shiftFormulaByDelta,
   type TableFormulaMap,
 } from './formula.js'
 
@@ -382,6 +383,8 @@ function parseWorksheetXml(
   const rows: XlsxRow[] = []
   let maxRow = -1
   let maxCol = -1
+  const sharedMasters = new Map<string, { r: number; c: number; formula: string }>()
+  const pendingSharedSlaves: Array<{ cell: XlsxCell; si: string }> = []
   const sdMatch = /<(?:[A-Za-z0-9_]+:)?sheetData\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?sheetData>/.exec(xml)
   if (sdMatch != null) {
     const sheetDataXml = sdMatch[1]
@@ -410,8 +413,30 @@ function parseWorksheetXml(
         const rawType = (cAttrs.t ?? '').trim()
         const styleIdx = cAttrs.s != null && /^\d+$/.test(cAttrs.s) ? Number(cAttrs.s) : -1
 
-        const fMatch = /<(?:[A-Za-z0-9_]+:)?f(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?f>/.exec(cBody)
-        const formula = fMatch != null ? unescapeXml(fMatch[1]) : undefined
+        const fMatch = /<(?:[A-Za-z0-9_]+:)?f\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?f>)/.exec(cBody)
+        let formula: string | undefined
+        let deferredSharedSi: string | undefined
+        if (fMatch != null) {
+          const fAttrs = parseXmlAttrs(fMatch[1] ?? '')
+          const fBody = fMatch[2] != null ? unescapeXml(fMatch[2]) : ''
+          const fType = (fAttrs.t ?? '').trim().toLowerCase()
+          const fSi = (fAttrs.si ?? '').trim()
+          if (fType === 'shared' && fSi !== '') {
+            if (fBody.trim() !== '') {
+              formula = fBody
+              sharedMasters.set(fSi, { r: coord.r, c: coord.c, formula: fBody })
+            } else {
+              const master = sharedMasters.get(fSi)
+              if (master != null) {
+                formula = shiftFormulaByDelta(master.formula, coord.r - master.r, coord.c - master.c)
+              } else {
+                deferredSharedSi = fSi
+              }
+            }
+          } else if (fMatch[2] != null) {
+            formula = fBody
+          }
+        }
         const vMatch = /<(?:[A-Za-z0-9_]+:)?v(?:\s[^>]*)?>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?v>/.exec(cBody)
         const vRaw = vMatch != null ? vMatch[1] : null
 
@@ -479,8 +504,8 @@ function parseWorksheetXml(
           }
         }
 
-        if (t !== 'empty' || formula != null) {
-          cells.set(coord.c, {
+        if (t !== 'empty' || formula != null || deferredSharedSi != null) {
+          const cellObj: XlsxCell = {
             ref,
             r: coord.r,
             c: coord.c,
@@ -488,7 +513,11 @@ function parseWorksheetXml(
             raw,
             text,
             ...(formula != null ? { formula } : {}),
-          })
+          }
+          cells.set(coord.c, cellObj)
+          if (deferredSharedSi != null) {
+            pendingSharedSlaves.push({ cell: cellObj, si: deferredSharedSi })
+          }
           if (coord.r > maxRow) maxRow = coord.r
           if (coord.c > maxCol) maxCol = coord.c
         }
@@ -496,6 +525,15 @@ function parseWorksheetXml(
 
       if (cells.size > 0) {
         rows.push({ rowNum, r: rowIndex, cells })
+      }
+    }
+  }
+
+  if (pendingSharedSlaves.length > 0) {
+    for (const item of pendingSharedSlaves) {
+      const master = sharedMasters.get(item.si)
+      if (master != null) {
+        item.cell.formula = shiftFormulaByDelta(master.formula, item.cell.r - master.r, item.cell.c - master.c)
       }
     }
   }

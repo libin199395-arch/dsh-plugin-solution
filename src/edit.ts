@@ -11,7 +11,7 @@
  * 这里必须在写入前全部拦掉，不能让板子带着 lint 错误离开这个模块。
  */
 import type { Board, Unit, UnitAction, UnitForm, UnitRole } from './schema.js'
-import { EXTENDED_REASONING_EFFORTS, parseModelField, parseReasoningEffort, parseUnitForm, UNIT_ACTIONS, UNIT_ROLES, type ReasoningEffort } from './schema.js'
+import { EXTENDED_REASONING_EFFORTS, isDeliverableNode, parseModelField, parseReasoningEffort, parseUnitForm, UNIT_ACTIONS, UNIT_ROLES, type ReasoningEffort } from './schema.js'
 import { resolveNodeType } from './nodetype.js'
 
 export interface EditSkip { id: string; reason: string }
@@ -79,6 +79,10 @@ export interface NewUnit {
   skills?: string[]
   llmProvider?: string | null
   model?: string | null
+  /** false = 过程/前置章节或前置节点（不进正文目录与合稿） */
+  doc?: boolean
+  /** true = 顶层模块置顶插入（board.nodes.unshift） */
+  prepend?: boolean
 }
 
 const MODES = ['question', 'fixed', 'generated'] as const
@@ -501,11 +505,35 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
   // 与 applyUnitEdit 同一口径：先拼好 node，再按 nodetype 判定决定 waitsHuman
   // （question / fixed 无 cmd = 人工；fixed + cmd = 脚本段；generated = 生成类）。
   if (unit.mode !== undefined) {
-    const type = resolveNodeType(node)
-    node.waitsHuman = type === 'manual' || type === 'form'
+    const resolvedType = resolveNodeType(node)
+    node.waitsHuman = resolvedType === 'manual' || resolvedType === 'form'
   }
 
-  board.nodes.push(node)
+  // Prompt 260：显式 doc: false 或挂在 doc: false 前置章（含祖先链，非 deliverable）下的新节点自动标 doc: false
+  const hasPrereqAncestor = (): boolean => {
+    if (node.parent == null) return false
+    const seen = new Set<string>([id])
+    let curId: string | null | undefined = node.parent
+    while (curId != null && curId !== '') {
+      if (seen.has(curId)) break
+      seen.add(curId)
+      const p = byId.get(curId)
+      if (p == null) break
+      if (p.deliverable === true || isDeliverableNode(board.nodes, p)) return false
+      if (p.doc === false) return true
+      curId = p.parent
+    }
+    return false
+  }
+  if (unit.doc === false || hasPrereqAncestor()) {
+    node.doc = false
+  }
+
+  if (type === 'module' && unit.prepend === true && node.parent == null) {
+    board.nodes.unshift(node)
+  } else {
+    board.nodes.push(node)
+  }
   return { changed: [id], skipped: [], added: [id] }
 }
 

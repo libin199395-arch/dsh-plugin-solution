@@ -281,8 +281,10 @@ export const IM_CSS = `
 .sw-mep-trigger.is-borderless .sw-mep-t-caret{justify-content:center}
 
 /* 输入框正下方极简居中单行状态栏（无数据时自动隐藏不占位） */
-.sw-im-metrics{flex:none;display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;padding:0 14px 9px;margin-top:-4px;font-size:12px;color:#475569;line-height:1.4;font-variant-numeric:tabular-nums}
+.sw-im-metrics{flex:none;display:flex;align-items:center;justify-content:center;gap:4px 14px;flex-wrap:wrap;padding:0 14px 9px;margin-top:-4px;font-size:12px;color:#475569;line-height:1.4;font-variant-numeric:tabular-nums}
 .sw-im-metric{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.sw-im-metric-tok{cursor:default;transition:color .12s ease}
+.sw-im-metric-tok:hover{color:#0f172a}
 .sw-im-metric-btn{border:none;background:transparent;color:#475569;font:inherit;font-size:12px;padding:1px 4px;border-radius:5px;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
 .sw-im-metric-btn:hover{background:#f3f4f6;color:#0f172a}
 /* Prompt 214：日常会话高上下文轻提醒按钮（>=200k tok 时紧随 tok 展示，低干扰无阴影） */
@@ -317,6 +319,8 @@ export const IM_CSS = `
   .sw-im-winctl-desk{display:none}
   .sw-im-stream{padding:12px 14px 8px}
   .sw-im-comp-wrap{padding:6px 10px 8px}
+  .sw-im-metrics{gap:4px 10px;padding:0 10px 8px}
+  .sw-im-metric-tok{white-space:normal;text-align:center}
 }
 
 /* Prompt 203 / Prompt 214：对话内 uiActions 紧凑跳转钮 */

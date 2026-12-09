@@ -11,9 +11,97 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import {
   DEFAULT_FONT_SIZE_LADDER,
+  formatHexWithRgbTitle,
   getFontSizeStepBounds,
+  parseColorInputToHex,
+  pushRecentColor,
   resolveFontSizeStep,
 } from './editor-shortcuts.js'
+
+export { formatHexWithRgbTitle, parseColorInputToHex, pushRecentColor }
+
+const RECENT_COLORS_STORAGE_KEY = 'sw:recent-colors:v1'
+const RECENT_COLORS_CAP = 8
+const recentColorListeners = new Set<(colors: string[]) => void>()
+
+function notifyRecentColors(colors: string[]): void {
+  for (const fn of recentColorListeners) {
+    try { fn(colors) } catch { /* ignore */ }
+  }
+}
+
+/** 读取全站持久化「最近使用颜色」（安全容错 `localStorage` 不可用/坏数据） */
+export function readRecentColors(): string[] {
+  if (typeof localStorage === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(RECENT_COLORS_STORAGE_KEY)
+    if (raw == null || raw === '') return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: string[] = []
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue
+      const norm = parseColorInputToHex(item)
+      if (norm != null && !out.includes(norm)) {
+        out.push(norm)
+        if (out.length >= RECENT_COLORS_CAP) break
+      }
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/** 记录一个最近使用颜色并广播给全站所有取色器实例 */
+export function recordRecentColor(raw: string): string[] {
+  const cur = readRecentColors()
+  const hex = parseColorInputToHex(raw)
+  if (hex == null) return cur
+  const next = pushRecentColor(cur, hex, RECENT_COLORS_CAP)
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(RECENT_COLORS_STORAGE_KEY, JSON.stringify(next))
+    } catch { /* ignore */ }
+  }
+  notifyRecentColors(next)
+  return next
+}
+
+/** 清空全站「最近使用颜色」并通知所有订阅实例 */
+export function clearRecentColors(): void {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(RECENT_COLORS_STORAGE_KEY)
+    } catch { /* ignore */ }
+  }
+  notifyRecentColors([])
+}
+
+/** React Hook：订阅全站「最近使用颜色」（模块内广播 + 跨标签页 `storage` 事件实时同步） */
+export function useRecentColors(): string[] {
+  const [colors, setColors] = useState<string[]>(() => readRecentColors())
+  useEffect(() => {
+    const onUpdate = (next: string[]): void => setColors(next)
+    recentColorListeners.add(onUpdate)
+    setColors(readRecentColors())
+    const onStorage = (e: StorageEvent): void => {
+      if (e.key == null || e.key === RECENT_COLORS_STORAGE_KEY) {
+        setColors(readRecentColors())
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', onStorage)
+    }
+    return () => {
+      recentColorListeners.delete(onUpdate)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', onStorage)
+      }
+    }
+  }, [])
+  return colors
+}
 
 function renderInBodyPortal(node: unknown): unknown {
   if (typeof document !== 'undefined' && document.body != null) {
@@ -431,6 +519,7 @@ export function ColorSwatchDropdown(props: {
   title?: string
   btnClassName?: string
   swatches?: readonly ColorSwatch[]
+  onBeforeOpen?: () => void
   onSelectColor: (hex: string) => void
   onClearColor: () => void
 }): unknown {
@@ -438,10 +527,43 @@ export function ColorSwatchDropdown(props: {
   const [popPos, setPopPos] = useState<{ top: number; left: number } | null>(null)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
+  const prevOpenRef = useRef(false)
+  const dirtyCustomHexRef = useRef<string | null>(null)
+  const recentColors = useRecentColors()
   const rawHex = (props.color ?? '').trim()
-  const normHex = rawHex !== '' ? (rawHex.startsWith('#') ? rawHex.toUpperCase() : '#' + rawHex.toUpperCase()) : ''
+  const normHex = parseColorInputToHex(rawHex) ?? (rawHex !== '' ? (rawHex.startsWith('#') ? rawHex.toUpperCase() : '#' + rawHex.toUpperCase()) : '')
   const displayHex = normHex !== '' ? normHex : (props.mode === 'text' ? '#111827' : 'transparent')
+  const fallbackHex = props.mode === 'text' ? '#111827' : '#F3F4F6'
+  const [draftHex, setDraftHex] = useState<string>(() => parseColorInputToHex(normHex) ?? fallbackHex)
+  const [textVal, setTextVal] = useState<string>(() => parseColorInputToHex(normHex) ?? fallbackHex)
   const swatches = props.swatches ?? (props.mode === 'text' ? FONT_COLOR_SWATCHES : TABLE_SHADING_SWATCHES)
+
+  const flushDirtyRecent = (): void => {
+    if (dirtyCustomHexRef.current != null) {
+      const hex = dirtyCustomHexRef.current
+      dirtyCustomHexRef.current = null
+      recordRecentColor(hex)
+    }
+  }
+
+  const closePopover = (): void => {
+    flushDirtyRecent()
+    setOpen(false)
+  }
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      const initHex = parseColorInputToHex(normHex) ?? fallbackHex
+      setDraftHex(initHex)
+      setTextVal(initHex)
+      dirtyCustomHexRef.current = null
+    } else if (!open && prevOpenRef.current) {
+      flushDirtyRecent()
+    }
+    prevOpenRef.current = open
+  }, [open])
+
+  useEffect(() => () => flushDirtyRecent(), [])
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
@@ -452,8 +574,8 @@ export function ColorSwatchDropdown(props: {
       if (rect.width === 0 && rect.height === 0) return
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
       const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-      const pw = popRef.current != null && popRef.current.offsetWidth > 0 ? popRef.current.offsetWidth : 196
-      const ph = popRef.current != null && popRef.current.offsetHeight > 0 ? popRef.current.offsetHeight : 96
+      const pw = popRef.current != null && popRef.current.offsetWidth > 0 ? popRef.current.offsetWidth : 212
+      const ph = popRef.current != null && popRef.current.offsetHeight > 0 ? popRef.current.offsetHeight : 132
       let top = rect.bottom + 5
       if (top + ph > vh - 8 && rect.top - 5 - ph >= 8) {
         top = Math.max(8, rect.top - 5 - ph)
@@ -469,10 +591,14 @@ export function ColorSwatchDropdown(props: {
     const onDown = (e: MouseEvent): void => {
       const t = e.target as Node | null
       if (t != null && (wrapRef.current?.contains(t) || popRef.current?.contains(t))) return
-      setOpen(false)
+      closePopover()
     }
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        closePopover()
+      }
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', syncPos)
@@ -491,6 +617,38 @@ export function ColorSwatchDropdown(props: {
     }
   }, [open])
 
+  const handleNativeColorChange = (rawVal: string): void => {
+    const hex = parseColorInputToHex(rawVal) ?? rawVal.toUpperCase()
+    setDraftHex(hex)
+    setTextVal(hex)
+    if (props.mode === 'shading') {
+      dirtyCustomHexRef.current = hex
+      props.onSelectColor(hex)
+    }
+  }
+
+  const handleTextChange = (rawVal: string): void => {
+    setTextVal(rawVal)
+    const parsed = parseColorInputToHex(rawVal)
+    if (parsed != null) {
+      setDraftHex(parsed)
+    }
+  }
+
+  const parsedTextHex = parseColorInputToHex(textVal)
+  const resolvedApplyHex = parsedTextHex ?? (textVal.trim() === '' ? parseColorInputToHex(draftHex) : null)
+  const isTextInvalid = textVal.trim() !== '' && parsedTextHex == null
+
+  const applyCustomColor = (): void => {
+    if (resolvedApplyHex == null) return
+    dirtyCustomHexRef.current = null
+    setDraftHex(resolvedApplyHex)
+    setTextVal(resolvedApplyHex)
+    props.onSelectColor(resolvedApplyHex)
+    recordRecentColor(resolvedApplyHex)
+    setOpen(false)
+  }
+
   const cls = (props.btnClassName ?? 'sw-flt-btn') + (open ? ' on' : '')
   return h('div', {
     ref: wrapRef,
@@ -502,7 +660,18 @@ export function ColorSwatchDropdown(props: {
       style: props.mode === 'shading' ? { gap: '4px', padding: '0 6px' } : undefined,
       title: props.title ?? (props.mode === 'text' ? '字体颜色' : '单元格底纹色'),
       onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => setOpen((v) => !v),
+      onClick: () => {
+        if (!open) {
+          props.onBeforeOpen?.()
+          const initHex = parseColorInputToHex(normHex) ?? fallbackHex
+          setDraftHex(initHex)
+          setTextVal(initHex)
+          dirtyCustomHexRef.current = null
+          setOpen(true)
+        } else {
+          closePopover()
+        }
+      },
     },
       props.mode === 'text'
         ? [
@@ -547,32 +716,91 @@ export function ColorSwatchDropdown(props: {
             key: sw.hex,
             type: 'button',
             className: 'sw-flt-swatch' + (normHex === sw.hex ? ' on' : ''),
-            title: sw.label + ' (' + sw.hex + ')',
+            title: sw.label + ' · ' + formatHexWithRgbTitle(sw.hex),
             style: { backgroundColor: sw.hex },
             onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
             onClick: () => {
+              dirtyCustomHexRef.current = null
               props.onSelectColor(sw.hex)
+              recordRecentColor(sw.hex)
               setOpen(false)
             },
           })),
         ),
-        h('div', { className: 'sw-flt-color-ft' },
-          h('label', { className: 'sw-flt-color-custom', title: '自定义颜色' },
+        recentColors.length > 0
+          ? h('div', { className: 'sw-flt-recent-sec' },
+            h('div', { className: 'sw-flt-recent-head' },
+              h('span', { className: 'sw-flt-recent-lbl' }, '最近使用'),
+              h('button', {
+                type: 'button',
+                className: 'sw-flt-recent-clr',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: () => clearRecentColors(),
+              }, '清空'),
+            ),
+            h('div', { className: 'sw-flt-swatches sw-flt-recent-swatches' },
+              ...recentColors.map((hex) => h('button', {
+                key: 'rec-' + hex,
+                type: 'button',
+                className: 'sw-flt-swatch' + (normHex === hex ? ' on' : ''),
+                title: formatHexWithRgbTitle(hex),
+                style: { backgroundColor: hex },
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: () => {
+                  dirtyCustomHexRef.current = null
+                  props.onSelectColor(hex)
+                  recordRecentColor(hex)
+                  setOpen(false)
+                },
+              })),
+            ),
+          )
+          : null,
+        h('div', { className: 'sw-flt-color-custom-row' },
+          h('label', { className: 'sw-flt-color-custom', title: '打开系统取色器' },
             h('input', {
               type: 'color',
-              value: /^#[0-9A-F]{6}$/.test(normHex) ? normHex : (props.mode === 'text' ? '#111827' : '#F3F4F6'),
-              onChange: (e: { target: { value: string } }) => {
-                props.onSelectColor(e.target.value.toUpperCase())
-                setOpen(false)
-              },
+              className: 'sw-flt-color-native',
+              value: draftHex,
+              onInput: (e: { target: { value: string } }) => handleNativeColorChange(e.target.value),
+              onChange: (e: { target: { value: string } }) => handleNativeColorChange(e.target.value),
             }),
-            h('span', null, '自定义'),
           ),
+          h('input', {
+            type: 'text',
+            className: 'sw-flt-color-input' + (isTextInvalid ? ' is-invalid' : ''),
+            placeholder: '#RRGGBB 或 R,G,B',
+            title: '支持 #RRGGBB、#RGB、rgb(r,g,b) 或 r,g,b，回车应用',
+            value: textVal,
+            onInput: (e: { target: { value: string } }) => handleTextChange(e.target.value),
+            onChange: (e: { target: { value: string } }) => handleTextChange(e.target.value),
+            onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                applyCustomColor()
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closePopover()
+              }
+            },
+          }),
+        ),
+        h('div', { className: 'sw-flt-color-ft' },
+          h('button', {
+            type: 'button',
+            className: 'sw-flt-btn pri sw-flt-color-apply',
+            disabled: resolvedApplyHex == null,
+            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+            onClick: applyCustomColor,
+          }, '应用'),
           h('button', {
             type: 'button',
             className: 'sw-flt-btn',
             onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
             onClick: () => {
+              dirtyCustomHexRef.current = null
               props.onClearColor()
               setOpen(false)
             },
@@ -588,6 +816,7 @@ export function FontColorPickerButton(props: {
   color?: string
   title?: string
   btnClassName?: string
+  onBeforeOpen?: () => void
   onSelectColor: (hex: string) => void
   onClearColor: () => void
 }): unknown {

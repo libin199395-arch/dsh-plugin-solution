@@ -74,6 +74,7 @@ export function fallbackCoverLinesFromSpec(specLines: CoverLineSpec[], dir: stri
         role: roleVal,
         width: ln.width,
         align: ln.align,
+        ...(ln.rotate != null && ln.rotate !== 0 ? { rotate: ln.rotate } : {}),
       })
       continue
     }
@@ -586,7 +587,8 @@ export function paginateDocPreview(
   const estimateImageH = (item: Extract<BodyRenderItem, { kind: 'image' }>): number => {
     const imgFmt = resolveFormatImageStyle(format?.image, { landscape: curOrientation === 'landscape' })
     const figW = Math.round(contentW * (imgFmt.widthPct / 100))
-    const imgH = Math.min(imgFmt.maxHeightPx, Math.round(figW * 0.65))
+    const ratio = (item.rotate === 90 || item.rotate === 270) ? (1 / 0.65) : 0.65
+    const imgH = Math.min(imgFmt.maxHeightPx, Math.round(figW * ratio))
     return Math.min(contentH - 20, imgH + (item.captionLabel != null ? 24 : 0) + 20)
   }
 

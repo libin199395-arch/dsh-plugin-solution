@@ -9,6 +9,7 @@
  */
 import type { Board, Unit } from './schema.js'
 import type { ImportedSection, ParsedImport } from './docimport.js'
+import { composeMappedSectionBodies, DEFAULT_IMPORT_MAX_TREE_DEPTH } from './importfold.js'
 
 export type SectionMapStatus = 'auto' | 'unique' | 'unmatched' | 'nested'
 
@@ -340,6 +341,10 @@ export interface SectionCompare {
   /** 导入侧正文归一化后的行数 / 基线行数（界面概览用） */
   importLines: number
   baseLines: number
+  /** 本节自动吸收的内部子标题数量（> 0 时展示徽标） */
+  foldedCount?: number
+  /** 被吸收的内部子标题名称预览（最多 6 个） */
+  foldedTitles?: string[]
 }
 
 export interface CompareInput {
@@ -356,46 +361,113 @@ export interface CompareResult {
   stats: Record<CompareStatus, number>
 }
 
+/**
+ * 解析最终生效的「节序号 → 节点 id」与「节序号 → 可接收正文的 task 节点 id」映射
+ * （合并自动映射与人工映射覆盖，供 `compareImported` 与 `routes/import.ts` 共享单源）。
+ */
+export function resolveMappedTaskNodes(
+  parsed: ParsedImport,
+  board: Board,
+  mapping?: ReadonlyMap<number, string | null>,
+): {
+  plan: MappingPlan
+  nodeIdBySection: Map<number, string | null>
+  mappedTaskNodeByIndex: Map<number, string>
+} {
+  const plan = autoMapping(parsed, board)
+  const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
+  const nodeIdBySection = new Map<number, string | null>()
+  const mappedTaskNodeByIndex = new Map<number, string>()
+  const usedTaskNodes = new Set<string>()
+  for (let idx = 0; idx < parsed.sections.length; idx += 1) {
+    const s = parsed.sections[idx]
+    const auto = plan.sections[idx]
+    let nodeId: string | null = auto?.nodeId ?? null
+    if (mapping != null && mapping.has(s.i)) {
+      nodeId = mapping.get(s.i) ?? null
+    }
+    nodeIdBySection.set(s.i, nodeId)
+    if (nodeId == null) continue
+    const node = nodeById.get(nodeId)
+    if (
+      node != null
+      && node.type === 'task'
+      && node.figure !== true
+      && node.form == null
+      && node.status !== 'canceled'
+      && !usedTaskNodes.has(node.id)
+    ) {
+      mappedTaskNodeByIndex.set(s.i, node.id)
+      usedTaskNodes.add(node.id)
+    }
+  }
+  return { plan, nodeIdBySection, mappedTaskNodeByIndex }
+}
+
 /** 按映射 + 基线算逐节状态（不返回正文，正文由 `/import/diff` 懒加载） */
 export function compareImported(input: CompareInput): CompareResult {
   const { parsed, board } = input
-  const plan = autoMapping(parsed, board)
+  const { plan, nodeIdBySection, mappedTaskNodeByIndex } = resolveMappedTaskNodes(parsed, board, input.mapping)
+  const composed = composeMappedSectionBodies({
+    sections: parsed.sections,
+    mappedTaskNodeByIndex,
+    maxTreeDepth: DEFAULT_IMPORT_MAX_TREE_DEPTH,
+  })
   const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
+  const secByI = new Map(parsed.sections.map((s) => [s.i, s]))
   const status: Record<CompareStatus, number> = {
     same: 0, format: 0, changed: 0, 'only-import': 0, 'only-current': 0,
     'title-changed': 0, unmapped: 0, unsupported: 0, nested: 0,
   }
   const out: SectionCompare[] = []
-  parsed.sections.forEach((s, i) => {
-    const auto = plan.sections[i]
-    let nodeId: string | null = auto.nodeId
-    let mapStatus = auto.status
-    if (input.mapping != null && input.mapping.has(i)) {
-      nodeId = input.mapping.get(i) ?? null
+  parsed.sections.forEach((s, idx) => {
+    const auto = plan.sections[idx]
+    const nodeId: string | null = nodeIdBySection.get(s.i) ?? null
+    let mapStatus = auto?.status ?? 'unmatched'
+    if (input.mapping != null && input.mapping.has(s.i)) {
       mapStatus = nodeId == null ? 'unmatched' : 'auto'
     }
+    const eff = composed.effectiveByIndex.get(s.i) ?? s
+    const foldedMeta = composed.foldedMetaByIndex[s.i]
+    const foldedFields = foldedMeta != null && foldedMeta.count > 0
+      ? { foldedCount: foldedMeta.count, foldedTitles: foldedMeta.titles }
+      : {}
     const node = nodeId == null ? null : nodeById.get(nodeId) ?? null
     const title = s.title
-    const importNorm = normBody(s.bodyMd)
+    const importNorm = normBody(eff.bodyMd)
     const importLines = importNorm === '' ? 0 : importNorm.split('\n').length
+    const absorbedByAnc = composed.absorbedBy.get(s.i)
+    if (absorbedByAnc != null) {
+      const ancNodeId = mappedTaskNodeByIndex.get(absorbedByAnc) ?? null
+      const ancNode = ancNodeId == null ? null : nodeById.get(ancNodeId) ?? null
+      const ancTitle = typeof ancNode?.title === 'string' && ancNode.title !== ''
+        ? ancNode.title
+        : (secByI.get(absorbedByAnc)?.title ?? '')
+      out.push({
+        i: s.i, nodeId: null, sectionTitle: title, nodeTitle: ancTitle,
+        level: s.level, status: 'nested', titleChanged: false, importLines, baseLines: 0,
+      })
+      status.nested += 1
+      return
+    }
     if (nodeId != null && node == null) {
-      out.push({ i, nodeId, sectionTitle: title, nodeTitle: '', level: s.level, status: 'unmapped', titleChanged: false, importLines, baseLines: 0 })
+      out.push({ i: s.i, nodeId, sectionTitle: title, nodeTitle: '', level: s.level, status: 'unmapped', titleChanged: false, importLines, baseLines: 0, ...foldedFields })
       status.unmapped += 1
       return
     }
     if (mapStatus === 'nested') {
-      out.push({ i, nodeId: null, sectionTitle: title, nodeTitle: typeof node?.title === 'string' ? node.title : '', level: s.level, status: 'nested', titleChanged: false, importLines, baseLines: 0 })
+      out.push({ i: s.i, nodeId: null, sectionTitle: title, nodeTitle: typeof node?.title === 'string' ? node.title : '', level: s.level, status: 'nested', titleChanged: false, importLines, baseLines: 0 })
       status.nested += 1
       return
     }
     if (node == null) {
-      out.push({ i, nodeId: null, sectionTitle: title, nodeTitle: '', level: s.level, status: 'unmapped', titleChanged: false, importLines, baseLines: 0 })
+      out.push({ i: s.i, nodeId: null, sectionTitle: title, nodeTitle: '', level: s.level, status: 'unmapped', titleChanged: false, importLines, baseLines: 0, ...foldedFields })
       status.unmapped += 1
       return
     }
     const unsupported = node.figure === true || node.form != null || node.status === 'canceled'
     if (unsupported) {
-      out.push({ i, nodeId: node.id, sectionTitle: title, nodeTitle: node.title, level: s.level, status: 'unsupported', titleChanged: false, importLines, baseLines: 0 })
+      out.push({ i: s.i, nodeId: node.id, sectionTitle: title, nodeTitle: node.title, level: s.level, status: 'unsupported', titleChanged: false, importLines, baseLines: 0 })
       status.unsupported += 1
       return
     }
@@ -405,7 +477,7 @@ export function compareImported(input: CompareInput): CompareResult {
     const titleChanged = normTitle(s.title) !== normTitle(node.title)
     let st: CompareStatus
     if (importNorm === baseNorm) {
-      st = s.bodyMd.replace(/\s+/g, '') === baseRaw.replace(/\s+/g, '') ? 'same' : 'format'
+      st = eff.bodyMd.replace(/\s+/g, '') === baseRaw.replace(/\s+/g, '') ? 'same' : 'format'
     } else if (baseNorm === '') {
       st = 'only-import'
     } else if (importNorm === '') {
@@ -415,7 +487,7 @@ export function compareImported(input: CompareInput): CompareResult {
     }
     // 内容没变、只有标题变了：单独一档，默认不勾"采纳正文"（没有正文可写），但可以改标题
     if (titleChanged && (st === 'same' || st === 'format')) st = 'title-changed'
-    out.push({ i, nodeId: node.id, sectionTitle: title, nodeTitle: node.title, level: s.level, status: st, titleChanged, importLines, baseLines })
+    out.push({ i: s.i, nodeId: node.id, sectionTitle: title, nodeTitle: node.title, level: s.level, status: st, titleChanged, importLines, baseLines, ...foldedFields })
     status[st] += 1
   })
   return { sections: out, stats: status }

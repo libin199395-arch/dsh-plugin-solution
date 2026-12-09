@@ -14,6 +14,7 @@ import { compareTexts, diffSegments } from './redline.js'
 import type { RedlineResult } from './redline.js'
 import { blockText, isTableRow, isTableSep, rowOf, tableRunOf } from './tablediff.js'
 import type { TblCell, TblRow } from './tablediff.js'
+import { extractCellShading } from '../tablemerge.js'
 
 type Status = 'same' | 'format' | 'changed' | 'only-import' | 'only-current' | 'title-changed' | 'unmapped' | 'unsupported' | 'nested'
 
@@ -37,6 +38,10 @@ interface CompareRow {
   baseSha1?: string
   /** 未映射节建议挂到哪个模块（v0.33.0：导入侧上级标题对上的模块；null = 对不上，需手选） */
   suggestParent?: string | null
+  /** 本节自动吸收的内部子标题数量（> 0 时在节点行旁展示徽标） */
+  foldedCount?: number
+  /** 被吸收的内部子标题名称预览 */
+  foldedTitles?: string[]
 }
 interface CompareResp {
   ok?: boolean; error?: string
@@ -75,9 +80,323 @@ const STATUS_TIP: Record<Status, string> = {
   'title-changed': '正文一样，但标题被改了（勾"同时改节点标题"才改标题）',
   unmapped: '板上没有同名节点：先在模块树加节点，或在右列手选一个节点',
   unsupported: '这个节点是图节点/表单节点/已取消，不接收正文',
-  nested: '这节的文字已经包含在上级正文里（导入解析是累计的：父节正文含子节全文），再单独采纳会重复；勾上 = 拆出来单独建节点',
+  nested: '该子标题内容已自动归入上级节点正文，采纳上级时会自动带入；仅当想把它拆成独立子节点时再勾选',
 }
 const CHECKABLE = new Set<Status>(['changed', 'only-import', 'only-current', 'title-changed'])
+const DIFF_STATUS = new Set<Status>(['changed', 'only-import', 'only-current', 'title-changed'])
+const DEFAULT_EXPAND = new Set<Status>(['changed', 'only-import', 'only-current', 'title-changed'])
+
+/** 导入比对目录树节点最小结构（供纯函数单测与组件共用） */
+export interface ImportTreeRowLike {
+  i: number
+  level: number
+  status: Status
+  nodeId?: string | null
+}
+
+export interface ImportTreeGroupLike<T extends ImportTreeRowLike = ImportTreeRowLike> {
+  key: number
+  hasChange: boolean
+  rows: T[]
+}
+
+export interface ImportTreeMeta {
+  parentByI: Map<number, number>
+  childrenByI: Map<number, number[]>
+  hasChildrenSet: Set<number>
+  descendantCountByI: Map<number, number>
+  levelByI: Map<number, number>
+}
+
+/** 基于文档顺序与标题层级（level）构建每个 row.i 的父子关系与后代计数 */
+export function buildImportTreeMeta(rows: ReadonlyArray<{ i: number; level: number }>): ImportTreeMeta {
+  const parentByI = new Map<number, number>()
+  const childrenByI = new Map<number, number[]>()
+  const hasChildrenSet = new Set<number>()
+  const descendantCountByI = new Map<number, number>()
+  const levelByI = new Map<number, number>()
+  const stack: Array<{ i: number; level: number }> = []
+
+  for (const r of rows) {
+    levelByI.set(r.i, r.level)
+    while (stack.length > 0 && stack[stack.length - 1].level >= r.level) {
+      stack.pop()
+    }
+    if (stack.length > 0) {
+      const parent = stack[stack.length - 1]
+      parentByI.set(r.i, parent.i)
+      let kids = childrenByI.get(parent.i)
+      if (kids == null) {
+        kids = []
+        childrenByI.set(parent.i, kids)
+      }
+      kids.push(r.i)
+      hasChildrenSet.add(parent.i)
+    }
+    stack.push({ i: r.i, level: r.level })
+  }
+
+  for (const r of rows) {
+    let cur = parentByI.get(r.i)
+    const seen = new Set<number>()
+    while (cur != null && !seen.has(cur)) {
+      seen.add(cur)
+      descendantCountByI.set(cur, (descendantCountByI.get(cur) ?? 0) + 1)
+      cur = parentByI.get(cur)
+    }
+  }
+
+  return { parentByI, childrenByI, hasChildrenSet, descendantCountByI, levelByI }
+}
+
+/** 判断某行是否被已折叠的 L2+ 祖先分支隐藏（若传入 visibleSet，仅当祖先也在当前可见集合中时生效，避免筛选态死锁） */
+export function isHiddenByImportBranch(
+  i: number,
+  meta: ImportTreeMeta,
+  branchCollapsed: Record<number, boolean>,
+  visibleSet?: ReadonlySet<number>,
+): boolean {
+  let cur = meta.parentByI.get(i)
+  const seen = new Set<number>()
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur)
+    const lv = meta.levelByI.get(cur) ?? 0
+    if (lv <= 1) break
+    if ((visibleSet == null || visibleSet.has(cur)) && branchCollapsed[cur] === true) {
+      return true
+    }
+    cur = meta.parentByI.get(cur)
+  }
+  return false
+}
+
+/** 计算当前可见行集合中，每个 L2+ 分支父节点拥有的可见后代数量 */
+export function getVisibleBranchCounts(
+  visibleRows: ReadonlyArray<{ i: number; level: number }>,
+  meta: ImportTreeMeta,
+): Map<number, number> {
+  const visSet = new Set(visibleRows.map((r) => r.i))
+  const counts = new Map<number, number>()
+  for (const r of visibleRows) {
+    let cur = meta.parentByI.get(r.i)
+    const seen = new Set<number>()
+    while (cur != null && !seen.has(cur)) {
+      seen.add(cur)
+      const lv = meta.levelByI.get(cur) ?? 0
+      if (lv <= 1) break
+      if (visSet.has(cur)) {
+        counts.set(cur, (counts.get(cur) ?? 0) + 1)
+      }
+      cur = meta.parentByI.get(cur)
+    }
+  }
+  return counts
+}
+
+export interface ImportFoldInputState {
+  modToggle: Record<number, boolean>
+  branchCollapsed: Record<number, boolean>
+  expToggle: Record<number, boolean>
+  hasBodies: boolean
+}
+
+export interface ImportFoldState {
+  hasExpandedBody: boolean
+  hasExpandedBranch: boolean
+  hasExpandedGroup: boolean
+  hasCollapsedGroup: boolean
+  hasAnyBranch: boolean
+  hasCollapsedBranch: boolean
+  hasUnexpandedDiffBody: boolean
+  canExpand: boolean
+  canCollapse: boolean
+  expandTitle: string
+  collapseTitle: string
+}
+
+/** 计算「导入方案 · 比对」目录树当前逐级折叠状态及按钮提示 */
+export function computeImportFoldState<T extends ImportTreeRowLike>(
+  visibleGroups: ReadonlyArray<ImportTreeGroupLike<T>>,
+  meta: ImportTreeMeta,
+  st: ImportFoldInputState,
+): ImportFoldState {
+  let hasExpandedBody = false
+  let hasExpandedBranch = false
+  let hasExpandedGroup = false
+  let hasCollapsedGroup = false
+  let hasAnyBranch = false
+  let hasCollapsedBranch = false
+  let hasUnexpandedDiffBody = false
+
+  for (const g of visibleGroups) {
+    if (g.rows.length === 0) continue
+    const open = st.modToggle[g.key] ?? g.hasChange
+    if (open) hasExpandedGroup = true
+    else hasCollapsedGroup = true
+
+    const visSet = new Set(g.rows.map((r) => r.i))
+    const branchCounts = getVisibleBranchCounts(g.rows, meta)
+
+    for (const r of g.rows) {
+      const isBranch = r.level >= 2 && (branchCounts.get(r.i) ?? 0) > 0
+      if (isBranch) {
+        hasAnyBranch = true
+        if (st.branchCollapsed[r.i] === true) hasCollapsedBranch = true
+      }
+      const bodyExp = st.expToggle[r.i] ?? (st.hasBodies && DEFAULT_EXPAND.has(r.status))
+      if (DEFAULT_EXPAND.has(r.status) && !bodyExp) {
+        hasUnexpandedDiffBody = true
+      }
+
+      if (!open) continue
+      if (isHiddenByImportBranch(r.i, meta, st.branchCollapsed, visSet)) continue
+      if (bodyExp) hasExpandedBody = true
+      if (isBranch && st.branchCollapsed[r.i] !== true) hasExpandedBranch = true
+    }
+  }
+
+  const canCollapse = hasExpandedBody || hasExpandedBranch || hasExpandedGroup
+  const canExpand = hasCollapsedGroup || hasCollapsedBranch || hasUnexpandedDiffBody
+  const collapseTitle = !canCollapse
+    ? '已收起到一级章'
+    : (hasExpandedBody
+      ? '收起全部正文'
+      : (hasExpandedBranch ? '收起到二级目录' : '收起到一级章'))
+  const expandTitle = !canExpand
+    ? '已展开全部层级与差异正文'
+    : (hasCollapsedGroup
+      ? (hasAnyBranch ? '展开到二级目录' : '展开全部章节')
+      : (hasCollapsedBranch ? '展开全部目录层级' : '展开全部差异正文'))
+
+  return {
+    hasExpandedBody,
+    hasExpandedBranch,
+    hasExpandedGroup,
+    hasCollapsedGroup,
+    hasAnyBranch,
+    hasCollapsedBranch,
+    hasUnexpandedDiffBody,
+    canExpand,
+    canCollapse,
+    expandTitle,
+    collapseTitle,
+  }
+}
+
+/** 导入比对目录树逐级收起：1. 收起全部正文 → 2. 收起到二级目录 → 3. 收起到一级章（自动跳过不存在的层级） */
+export function stepCollapseImportTree<T extends ImportTreeRowLike>(
+  visibleGroups: ReadonlyArray<ImportTreeGroupLike<T>>,
+  meta: ImportTreeMeta,
+  st: ImportFoldInputState,
+): { modToggle: Record<number, boolean>; branchCollapsed: Record<number, boolean>; expToggle: Record<number, boolean> } {
+  const fold = computeImportFoldState(visibleGroups, meta, st)
+  if (fold.hasExpandedBody) {
+    const nextExp: Record<number, boolean> = { ...st.expToggle }
+    for (const g of visibleGroups) {
+      for (const r of g.rows) nextExp[r.i] = false
+    }
+    return { modToggle: st.modToggle, branchCollapsed: st.branchCollapsed, expToggle: nextExp }
+  }
+  if (fold.hasExpandedBranch) {
+    const nextBranch: Record<number, boolean> = { ...st.branchCollapsed }
+    for (const g of visibleGroups) {
+      const branchCounts = getVisibleBranchCounts(g.rows, meta)
+      for (const r of g.rows) {
+        if (r.level >= 2 && (branchCounts.get(r.i) ?? 0) > 0) nextBranch[r.i] = true
+      }
+    }
+    return { modToggle: st.modToggle, branchCollapsed: nextBranch, expToggle: st.expToggle }
+  }
+  if (fold.hasExpandedGroup) {
+    const nextMod: Record<number, boolean> = { ...st.modToggle }
+    for (const g of visibleGroups) {
+      if (g.rows.length > 0) nextMod[g.key] = false
+    }
+    return { modToggle: nextMod, branchCollapsed: st.branchCollapsed, expToggle: st.expToggle }
+  }
+  return { modToggle: st.modToggle, branchCollapsed: st.branchCollapsed, expToggle: st.expToggle }
+}
+
+/** 导入比对目录树逐级展开：1. 展开到二级目录 → 2. 展开全部目录层级 → 3. 展开全部差异正文（绝不强行炸开未变正文） */
+export function stepExpandImportTree<T extends ImportTreeRowLike>(
+  visibleGroups: ReadonlyArray<ImportTreeGroupLike<T>>,
+  meta: ImportTreeMeta,
+  st: ImportFoldInputState,
+): { modToggle: Record<number, boolean>; branchCollapsed: Record<number, boolean>; expToggle: Record<number, boolean> } {
+  const fold = computeImportFoldState(visibleGroups, meta, st)
+  if (fold.hasCollapsedGroup) {
+    const nextMod: Record<number, boolean> = { ...st.modToggle }
+    const nextBranch: Record<number, boolean> = { ...st.branchCollapsed }
+    const nextExp: Record<number, boolean> = { ...st.expToggle }
+    for (const g of visibleGroups) {
+      if (g.rows.length === 0) continue
+      nextMod[g.key] = true
+      const branchCounts = getVisibleBranchCounts(g.rows, meta)
+      for (const r of g.rows) {
+        if (r.level >= 2 && (branchCounts.get(r.i) ?? 0) > 0) nextBranch[r.i] = true
+        nextExp[r.i] = false
+      }
+    }
+    return { modToggle: nextMod, branchCollapsed: nextBranch, expToggle: nextExp }
+  }
+  if (fold.hasCollapsedBranch) {
+    const nextBranch: Record<number, boolean> = { ...st.branchCollapsed }
+    for (const g of visibleGroups) {
+      for (const r of g.rows) delete nextBranch[r.i]
+    }
+    return { modToggle: st.modToggle, branchCollapsed: nextBranch, expToggle: st.expToggle }
+  }
+  if (fold.hasUnexpandedDiffBody) {
+    const nextExp: Record<number, boolean> = { ...st.expToggle }
+    for (const g of visibleGroups) {
+      for (const r of g.rows) {
+        if (DEFAULT_EXPAND.has(r.status)) nextExp[r.i] = true
+      }
+    }
+    return { modToggle: st.modToggle, branchCollapsed: st.branchCollapsed, expToggle: nextExp }
+  }
+  return { modToggle: st.modToggle, branchCollapsed: st.branchCollapsed, expToggle: st.expToggle }
+}
+
+export const IMPORT_FULLSCREEN_KEY = 'sw-import-fullscreen'
+
+/** 读取「导入方案 · 比对」桌面端全屏偏好（异常静默回退 false） */
+export function readImportFullscreenPref(
+  storage?: { getItem(key: string): string | null } | null,
+): boolean {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    return st?.getItem(IMPORT_FULLSCREEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** 写入「导入方案 · 比对」桌面端全屏偏好（异常静默忽略） */
+export function writeImportFullscreenPref(
+  on: boolean,
+  storage?: { setItem(key: string, value: string): void } | null,
+): void {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    st?.setItem(IMPORT_FULLSCREEN_KEY, on ? '1' : '0')
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
+export type ImportEscapeAction = 'noop' | 'close-place' | 'exit-fullscreen' | 'close-modal'
+
+/** Esc 分层退出判定：先关放置确认子弹窗 → 再退出桌面全屏 → 最后关闭导入弹窗 */
+export function resolveImportEscapeAction(opts: {
+  placeOpen: boolean
+  applying: boolean
+  isDesktopFullscreen: boolean
+}): ImportEscapeAction {
+  if (opts.placeOpen) return opts.applying ? 'noop' : 'close-place'
+  if (opts.isDesktopFullscreen) return 'exit-fullscreen'
+  return 'close-modal'
+}
 
 const fmtBytes = (n: number): string => {
   if (!Number.isFinite(n) || n <= 0) return '0 B'
@@ -130,16 +449,106 @@ function inlineNodes(text: string): unknown[] {
   return out
 }
 
+/** 根据 6 位 hex 底色计算清晰可读的文字对比色 */
+function contrastTextColor(hex6: string): string {
+  const r = parseInt(hex6.slice(0, 2), 16)
+  const g = parseInt(hex6.slice(2, 4), 16)
+  const b = parseInt(hex6.slice(4, 6), 16)
+  const yiq = (r * 299 + g * 587 + b * 114) / 1000
+  return yiq >= 150 ? '#1f2329' : '#ffffff'
+}
+
+/** 渲染底纹变动色块徽标（用于修订模式新增/删除/改色单元格） */
+function shadingChip(hex: string, kind: 'del' | 'ins', prefix: string, key: string): unknown {
+  const isNone = hex === 'none'
+  const label = isNone ? '无底纹' : '#' + hex
+  const cls = 'sw-imp-shd-chip ' + (kind === 'del' ? 'sw-imp-revdel' : 'sw-imp-revins')
+  const tip = (kind === 'del' ? '删除底纹 ' : '新增底纹 ') + label
+  return h('span', { key, className: cls, title: tip },
+    h('span', {
+      className: 'sw-imp-shd-swatch' + (isNone ? ' is-none' : ''),
+      style: isNone ? undefined : { backgroundColor: '#' + hex },
+    }),
+    prefix + label,
+  )
+}
+
 /** 表格行/格模型见 ./tablediff.ts（纯函数，test/tablediff.mjs 直接测）；这里只负责渲染 */
 function cellEl(c: TblCell, key: string, tag: 'th' | 'td'): unknown {
-  const cls = c.kind === 'del' ? 'sw-imp-revdel' : c.kind === 'ins' ? 'sw-imp-revins' : (c.kind === 'replace' ? 'sw-imp-cellrev' : '')
-  const kids: unknown[] = c.segs == null
-    ? inlineNodes(c.text)
-    : c.segs.map((s, k) => h('span', {
+  const renderSegs = (segs: ReadonlyArray<{ text: string; kind: 'same' | 'del' | 'ins' }>): unknown[] =>
+    segs.map((s, k) => h('span', {
       key: 'g' + String(k),
       className: s.kind === 'same' ? '' : (s.kind === 'del' ? 'sw-imp-revdel' : 'sw-imp-revins'),
     }, ...inlineNodes(s.text)))
-  return h(tag, { key, className: cls === '' ? undefined : cls }, ...kids)
+
+  if (c.segs == null) {
+    const { shading, text } = extractCellShading(c.text)
+    if (c.kind === 'same') {
+      if (shading != null && shading !== 'none') {
+        const style = { backgroundColor: '#' + shading, color: contrastTextColor(shading) }
+        const kids: unknown[] = text.trim() === ''
+          ? [h('span', { key: 'shd-empty', className: 'sw-imp-shd-empty' }, '\u00A0')]
+          : inlineNodes(text)
+        return h(tag, { key, style, title: '底纹 #' + shading }, ...kids)
+      }
+      if (shading === 'none') {
+        return h(tag, { key, style: { backgroundColor: 'transparent' } }, ...inlineNodes(text))
+      }
+      return h(tag, { key }, ...inlineNodes(c.text))
+    }
+    const revKind: 'del' | 'ins' = c.kind === 'del' ? 'del' : 'ins'
+    const cls = revKind === 'del' ? 'sw-imp-revdel' : 'sw-imp-revins'
+    if (shading != null) {
+      const chip = shadingChip(shading, revKind, revKind === 'del' ? '−' : '+', 'shd')
+      const kids: unknown[] = text.trim() === ''
+        ? [chip]
+        : [h('span', { key: 'shd-wrap', className: 'sw-imp-shd-diff' }, chip), ...inlineNodes(text)]
+      return h(tag, { key, className: cls }, ...kids)
+    }
+    return h(tag, { key, className: cls }, ...inlineNodes(c.text))
+  }
+
+  const leftRaw = c.segs.filter((s) => s.kind !== 'ins').map((s) => s.text).join('')
+  const rightRaw = c.segs.filter((s) => s.kind !== 'del').map((s) => s.text).join('')
+  const leftShd = extractCellShading(leftRaw)
+  const rightShd = extractCellShading(rightRaw)
+
+  if (leftShd.shading == null && rightShd.shading == null) {
+    return h(tag, { key, className: 'sw-imp-cellrev' }, ...renderSegs(c.segs))
+  }
+
+  if (leftShd.shading === rightShd.shading) {
+    const shd = rightShd.shading
+    const style = shd != null && shd !== 'none'
+      ? { backgroundColor: '#' + shd, color: contrastTextColor(shd) }
+      : (shd === 'none' ? { backgroundColor: 'transparent' } : undefined)
+    const title = shd != null && shd !== 'none' ? '底纹 #' + shd : undefined
+    const textKids = leftShd.text === rightShd.text
+      ? inlineNodes(rightShd.text)
+      : renderSegs(diffSegments(leftShd.text, rightShd.text))
+    return h(tag, { key, className: 'sw-imp-cellrev', style, title }, ...textKids)
+  }
+
+  const diffChips: unknown[] = []
+  if (leftShd.shading == null && rightShd.shading != null) {
+    diffChips.push(shadingChip(rightShd.shading, 'ins', '+', 'shd-ins'))
+  } else if (leftShd.shading != null && rightShd.shading == null) {
+    diffChips.push(shadingChip(leftShd.shading, 'del', '−', 'shd-del'))
+  } else if (leftShd.shading != null && rightShd.shading != null) {
+    diffChips.push(
+      shadingChip(leftShd.shading, 'del', '', 'shd-del'),
+      h('span', { key: 'shd-arr', className: 'sw-imp-shd-arrow' }, '→'),
+      shadingChip(rightShd.shading, 'ins', '', 'shd-ins'),
+    )
+  }
+  const textKids: unknown[] = leftShd.text === rightShd.text
+    ? (rightShd.text.trim() === '' ? [] : inlineNodes(rightShd.text))
+    : renderSegs(diffSegments(leftShd.text, rightShd.text))
+  const kids: unknown[] = [
+    h('span', { key: 'shd-diff', className: 'sw-imp-shd-diff' }, ...diffChips),
+    ...textKids,
+  ]
+  return h(tag, { key, className: 'sw-imp-cellrev' }, ...kids)
 }
 
 /**
@@ -204,6 +613,15 @@ export function ImportPage(props: ImportPageProps): unknown {
   const [sel, setSel] = useState(0)
   const isMobile = useMobileNarrow(768)
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  const [fullscreen, setFullscreenState] = useState<boolean>(() => readImportFullscreenPref())
+  const setFullscreen = (next: boolean | ((prev: boolean) => boolean)): void => {
+    setFullscreenState((prev) => {
+      const v = typeof next === 'function' ? next(prev) : next
+      writeImportFullscreenPref(v)
+      return v
+    })
+  }
+  const isFullscreen = !isMobile && batchId !== '' && fullscreen
   /** 对比返回的左右正文（中间列直接渲染修订模式，不再逐节请求 diff） */
   const [bodies, setBodies] = useState<Array<{ i: number; left: string; right: string }>>([])
   /** 老服务端没返回 bodies 时，点开某一节临时用 /import/diff 补一份 */
@@ -213,9 +631,10 @@ export function ImportPage(props: ImportPageProps): unknown {
   const [onlyDiff, setOnlyDiff] = useState(false)
   /** 右列宽度（%）：默认 10%，可拖 8–30%，本机记住 */
   const [commentPct, setCommentPct] = useState(10)
-  /** 节点/模块展开覆盖：没点过就按默认（有改动展开、未变折叠） */
+  /** 节点/模块/L2+分支展开覆盖：没点过就按默认（有改动展开、未变折叠） */
   const [expToggle, setExpToggle] = useState<Record<number, boolean>>({})
   const [modToggle, setModToggle] = useState<Record<number, boolean>>({})
+  const [branchCollapsed, setBranchCollapsed] = useState<Record<number, boolean>>({})
   const [checked, setChecked] = useState<Record<number, boolean>>({})
   const [applyTitle, setApplyTitle] = useState(false)
   const [commentsToNote, setCommentsToNote] = useState(true)
@@ -253,8 +672,7 @@ export function ImportPage(props: ImportPageProps): unknown {
   const selRow = byI.get(sel) ?? null
   const selSec = secByI.get(sel) ?? null
 
-  const DIFF_STATUS = new Set<Status>(['changed', 'only-import', 'only-current', 'title-changed'])
-  const DEFAULT_EXPAND = new Set<Status>(['changed', 'only-import', 'only-current', 'title-changed'])
+  const treeMeta = useMemo(() => buildImportTreeMeta(rows), [rows])
   const diffByI = useMemo(() => {
     const m = new Map<number, RedlineResult>()
     for (const r of rows) {
@@ -356,6 +774,7 @@ export function ImportPage(props: ImportPageProps): unknown {
       setBaselineLabel(j.baselineLabel ?? '当前产物')
       setExpToggle({})
       setModToggle({})
+      setBranchCollapsed({})
       const next: Record<number, boolean> = {}
       for (const r of cmpRows) if (r.status === 'changed' || r.status === 'only-import') next[r.i] = true
       setChecked(next)
@@ -385,7 +804,7 @@ export function ImportPage(props: ImportPageProps): unknown {
     setOpening(true); setParseErr(''); setCmpErr(''); setApplyErr(''); setApplied([]); setSkipped([])
     setRows([]); setSections([]); setBodies([]); setStats({}); setMeta(null)
     setOneDiffs({}); setOneErr('')
-    setExpToggle({}); setModToggle({})
+    setExpToggle({}); setModToggle({}); setBranchCollapsed({})
     try {
       const info = await apiGet<{
         ok?: boolean; error?: string; hasParsed?: boolean
@@ -418,7 +837,7 @@ export function ImportPage(props: ImportPageProps): unknown {
     setCmpErr(''); setParseErr('')
     setApplied([]); setSkipped([]); setApplyErr('')
     setOneDiffs({}); setOneErr('')
-    setExpToggle({}); setModToggle({})
+    setExpToggle({}); setModToggle({}); setBranchCollapsed({})
   }
 
   // 首次进导入页：恢复上次批次（不重新解析）；没有记录就停在"上传文件"态
@@ -494,6 +913,7 @@ export function ImportPage(props: ImportPageProps): unknown {
       if (j.ok !== true) { setCmpErr(String(j.error ?? '重新解析失败')); return }
       props.toast('已按当前版本重新解析（原有手工映射已清空，请重新核对）')
       setExpToggle({})
+      setBranchCollapsed({})
       await runCompare({ baseline })
     } catch (e) { setCmpErr(e instanceof Error ? e.message : String(e)) } finally { setReparsing(false) }
   }
@@ -627,6 +1047,13 @@ export function ImportPage(props: ImportPageProps): unknown {
   }
   const groupOpen = (g: { key: number; hasChange: boolean }): boolean => modToggle[g.key] ?? g.hasChange
   const toggleGroup = (g: { key: number; hasChange: boolean }): void => setModToggle((m) => ({ ...m, [g.key]: !groupOpen(g) }))
+  const toggleBranch = (i: number): void => setBranchCollapsed((m) => ({ ...m, [i]: !(m[i] === true) }))
+  const hasOwnBody = (r: CompareRow): boolean => {
+    if (r.nodeId != null) return true
+    if (r.importLines > 0 || r.baseLines > 0) return true
+    const b = bodyByI.get(r.i) ?? oneDiffs[r.i]
+    return b != null && (b.left.trim() !== '' || b.right.trim() !== '')
+  }
   const indentPx = (r: CompareRow): string => String(Math.max(0, r.level - 2) * 12) + 'px'
   const titleOf = (r: CompareRow, side: 'left' | 'mid'): string => side === 'left'
     ? (r.nodeTitle !== '' ? r.nodeTitle : r.sectionTitle)
@@ -689,6 +1116,37 @@ export function ImportPage(props: ImportPageProps): unknown {
   const visibleOf = (g: { rows: CompareRow[] }): CompareRow[] => onlyDiff
     ? g.rows.filter((r) => DIFF_STATUS.has(r.status))
     : g.rows
+  const visibleGroups = useMemo(() => groups
+    .map((g) => ({ key: g.key, title: g.title, hasChange: g.hasChange, rows: visibleOf(g) }))
+    .filter((g) => g.rows.length > 0), [groups, onlyDiff])
+  const importFoldState = useMemo(() => computeImportFoldState(visibleGroups, treeMeta, {
+    modToggle,
+    branchCollapsed,
+    expToggle,
+    hasBodies: bodies.length > 0,
+  }), [visibleGroups, treeMeta, modToggle, branchCollapsed, expToggle, bodies.length])
+  const handleImportExpandStep = (): void => {
+    const next = stepExpandImportTree(visibleGroups, treeMeta, {
+      modToggle,
+      branchCollapsed,
+      expToggle,
+      hasBodies: bodies.length > 0,
+    })
+    setModToggle(next.modToggle)
+    setBranchCollapsed(next.branchCollapsed)
+    setExpToggle(next.expToggle)
+  }
+  const handleImportCollapseStep = (): void => {
+    const next = stepCollapseImportTree(visibleGroups, treeMeta, {
+      modToggle,
+      branchCollapsed,
+      expToggle,
+      hasBodies: bodies.length > 0,
+    })
+    setModToggle(next.modToggle)
+    setBranchCollapsed(next.branchCollapsed)
+    setExpToggle(next.expToggle)
+  }
 
   /**
    * 正文 Markdown 渲染（v0.33.4，左列"现有内容"用）。
@@ -833,10 +1291,9 @@ export function ImportPage(props: ImportPageProps): unknown {
       // v0.35.0：没有目标节点 → 勾选后在采纳时弹窗问放哪里；这里把导入终稿整段显示出来
       return h('div', null,
         h('div', { className: 'sw-imp-hintline' },
-          (r.status === 'nested'
-            ? '这一节在已映射节点的子树里（父节正文含它）。'
-            : '板上还没有同名节点。') +
-          '勾选这一节后点「采纳」，会弹窗确认放到哪里（默认按导入侧上级标题推荐模块，可以改成挂到已有节点）。'),
+          r.status === 'nested'
+            ? '该子标题内容已自动归入上级节点正文，采纳上级时会自动带入；仅当想把它拆成独立子节点时再勾选（勾选后点「采纳」会弹窗确认挂在哪个模块下，并自动从上级正文中拆出、不重复写入）。'
+            : '板上还没有同名节点。勾选这一节后点「采纳」，会弹窗确认放到哪里（默认按导入侧上级标题推荐模块，可以改成挂到已有节点）。'),
         plainBody(b?.right ?? ''),
       )
     }
@@ -849,15 +1306,22 @@ export function ImportPage(props: ImportPageProps): unknown {
   /** 这一节能不能勾：有目标的按状态；没有目标的（nested/未映射）也能勾 —— 采纳前弹窗问放哪里 */
   const canCheckOf = (r: CompareRow): boolean =>
     (CHECKABLE.has(r.status) && r.nodeId != null) || r.nodeId == null && (r.status === 'unmapped' || r.status === 'nested')
-  const nodeRow = (r: CompareRow, side: 'left' | 'mid'): unknown => {
+  const nodeRow = (r: CompareRow, side: 'left' | 'mid', branchChildCount: number): unknown => {
     const canCheck = canCheckOf(r)
     const ccount = secByI.get(r.i)?.comments.length ?? 0
+    const isBranch = r.level >= 2 && branchChildCount > 0
+    const isBranchCol = isBranch && branchCollapsed[r.i] === true
+    const ownBody = hasOwnBody(r)
     const exp = isExpanded(r)
     return h('div', { className: 'sw-imp-tn' + (sel === r.i ? ' on' : ''), key: side + String(r.i) },
       h('div', {
-        className: 'sw-imp-tnh',
+        className: 'sw-imp-tnh' + (isBranch ? ' is-branch' : ''),
         style: { paddingLeft: indentPx(r) },
-        onClick: () => setSel(r.i),
+        onClick: () => {
+          setSel(r.i)
+          if (isBranch && !ownBody) toggleBranch(r.i)
+        },
+        onDoubleClick: isBranch ? () => toggleBranch(r.i) : undefined,
       },
         side === 'mid'
           ? h('input', {
@@ -872,19 +1336,52 @@ export function ImportPage(props: ImportPageProps): unknown {
             onChange: () => toggleRow(r, checked[r.i] !== true),
           })
           : null,
-        h('button', {
-          className: 'sw-imp-chev', title: exp ? '收起正文' : '展开正文',
-          onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleExpanded(r) },
-        }, exp ? '▾' : '▸'),
+        isBranch
+          ? h('button', {
+            type: 'button',
+            className: 'sw-imp-chev is-branch',
+            title: isBranchCol
+              ? '展开下级子节（共 ' + String(branchChildCount) + ' 节）'
+              : '收起下级子节（共 ' + String(branchChildCount) + ' 节）',
+            onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleBranch(r.i) },
+          }, isBranchCol ? '▸' : '▾')
+          : h('button', {
+            type: 'button',
+            className: 'sw-imp-chev', title: exp ? '收起正文' : '展开正文',
+            onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleExpanded(r) },
+          }, exp ? '▾' : '▸'),
         h('span', {
           className: 'sw-imp-tnt',
           title: side === 'left' ? (r.nodeTitle || r.sectionTitle) : (r.sectionTitle + (r.nodeTitle !== '' && r.nodeTitle !== r.sectionTitle ? ' → ' + r.nodeTitle : '')),
         }, titleOf(r, side)),
+        isBranch && ownBody
+          ? h('button', {
+            type: 'button',
+            className: 'sw-imp-bodybtn' + (exp ? ' on' : ''),
+            title: exp ? '收起本节自身正文比对' : '展开本节自身正文比对',
+            onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleExpanded(r) },
+          }, exp ? '正文 ▾' : '正文 ▸')
+          : null,
+        isBranch && (isBranchCol || !ownBody)
+          ? h('span', {
+            className: 'sw-imp-tnc sw-imp-branch-cnt' + (isBranchCol ? ' is-folded' : ''),
+            title: isBranchCol
+              ? '已折叠 ' + String(branchChildCount) + ' 个下级子节，点击展开'
+              : '下含 ' + String(branchChildCount) + ' 个子节',
+            onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleBranch(r.i) },
+          }, isBranchCol ? '已折 ' + String(branchChildCount) + ' 节' : String(branchChildCount) + ' 子节')
+          : null,
         h('span', { className: 'sw-imp-badge ' + STATUS_CLS[r.status], title: STATUS_TIP[r.status] }, STATUS_TEXT[r.status]),
+        (r.foldedCount ?? 0) > 0
+          ? h('span', {
+            className: 'sw-imp-tnc',
+            title: '已自动归拢内部子标题：' + ((r.foldedTitles ?? []).join('、') || (String(r.foldedCount) + ' 个')),
+          }, '含 ' + String(r.foldedCount) + ' 个内部子标题')
+          : null,
         ccount > 0 ? h('span', { className: 'sw-imp-tnc', title: '这一节有批注' }, '批 ' + String(ccount)) : null,
         r.titleChanged && side === 'mid' ? h('span', { className: 'sw-imp-badge sw-imp-badge-title' }, '标题') : null,
       ),
-      exp ? h('div', { className: 'sw-imp-tnb', style: { marginLeft: String(22 + Math.max(0, r.level - 2) * 12) + 'px' } },
+      exp && (!isBranch || ownBody) ? h('div', { className: 'sw-imp-tnb', style: { marginLeft: String(22 + Math.max(0, r.level - 2) * 12) + 'px' } },
         h('div', { className: 'sw-imp-tnlbl' }, side === 'left' ? '当前产物' : (r.status === 'only-import' ? '导入终稿（整节新增）' : '修订模式（现有 → 导入）')),
         nodeBody(r, side),
       ) : null,
@@ -897,6 +1394,9 @@ export function ImportPage(props: ImportPageProps): unknown {
       const vis = visibleOf(g)
       if (vis.length === 0) continue
       const open = groupOpen(g)
+      const visSet = new Set(vis.map((r) => r.i))
+      const branchCounts = getVisibleBranchCounts(vis, treeMeta)
+      const shown = open ? vis.filter((r) => !isHiddenByImportBranch(r.i, treeMeta, branchCollapsed, visSet)) : []
       // v0.36.0：大章节表头可勾（整章全选）；已选数量直接写在表头，收起时也看得见
       const pick = pickableOf(g.rows)
       const picked = pick.filter((r) => checked[r.i] === true).length
@@ -920,7 +1420,7 @@ export function ImportPage(props: ImportPageProps): unknown {
             (picked > 0 ? '已选 ' + String(picked) + ' · ' : '') +
             String(vis.length) + ' 节' + (g.hasChange ? ' · 有改动' : ' · 未变')),
         ),
-        open ? h('div', { className: 'sw-imp-modb' }, ...vis.map((r) => nodeRow(r, side))) : null,
+        open ? h('div', { className: 'sw-imp-modb' }, ...shown.map((r) => nodeRow(r, side, branchCounts.get(r.i) ?? 0))) : null,
       ))
     }
     return out
@@ -972,10 +1472,20 @@ export function ImportPage(props: ImportPageProps): unknown {
   }, [])
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') props.onBack() }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      const act = resolveImportEscapeAction({
+        placeOpen,
+        applying,
+        isDesktopFullscreen: isFullscreen,
+      })
+      if (act === 'close-place') setPlaceOpen(false)
+      else if (act === 'exit-fullscreen') setFullscreen(false)
+      else if (act === 'close-modal') props.onBack()
+    }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [])
+  }, [placeOpen, applying, isFullscreen, props.onBack])
 
   useEffect(() => {
     if (!isMobile || batchId === '') setMobilePane('list')
@@ -1037,6 +1547,24 @@ export function ImportPage(props: ImportPageProps): unknown {
         '采纳将写回对应节点正文、归档新版本并取消确认状态，不会自动触发合稿。',
       ],
     }),
+    !isMobile && batchId !== ''
+      ? h('button', {
+        type: 'button',
+        className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+        title: isFullscreen ? '退出全屏 (Esc)' : '全屏比对',
+        'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏比对',
+        'aria-pressed': isFullscreen,
+        onClick: () => setFullscreen((v) => !v),
+      },
+        isFullscreen
+          ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+          )
+          : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+          ),
+      )
+      : null,
     h('button', { type: 'button', className: 'sw-x sw-imp-x', 'aria-label': '关闭', onClick: props.onBack, title: '关闭（Esc）' }, '×'),
   )
 
@@ -1105,12 +1633,29 @@ export function ImportPage(props: ImportPageProps): unknown {
     h('span', { className: 'sw-grow' }),
     // v0.37.1（老板截图）：复选框改成按钮，和「渲染开关」同一套观感 —— 蓝底 = 只看有差异
     h('button', {
+      type: 'button',
       className: 'sw-mini sw-renderbtn' + (onlyDiff ? ' on' : ''),
       title: onlyDiff
         ? '当前只显示有差异的节（蓝 = 已开）。点一下恢复全部显示。'
         : '当前显示全部节。点一下只看有差异（未变的节折叠掉）。',
       onClick: () => setOnlyDiff((v) => !v),
     }, onlyDiff ? '只看有差异' : '全部显示'),
+    h('div', { className: 'sw-ap-toc-hacts sw-imp-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
+      h('button', {
+        type: 'button',
+        className: 'sw-ap-toc-hbtn',
+        disabled: !importFoldState.canExpand,
+        title: importFoldState.expandTitle,
+        onClick: handleImportExpandStep,
+      }, '展开'),
+      h('button', {
+        type: 'button',
+        className: 'sw-ap-toc-hbtn',
+        disabled: !importFoldState.canCollapse,
+        title: importFoldState.collapseTitle,
+        onClick: handleImportCollapseStep,
+      }, '收起'),
+    ),
   )
 
   const leftCol = h('section', { className: 'sw-imp-col' },
@@ -1178,6 +1723,9 @@ export function ImportPage(props: ImportPageProps): unknown {
       const vis = visibleOf(g)
       if (vis.length === 0) continue
       const open = groupOpen(g)
+      const visSet = new Set(vis.map((r) => r.i))
+      const branchCounts = getVisibleBranchCounts(vis, treeMeta)
+      const shown = open ? vis.filter((r) => !isHiddenByImportBranch(r.i, treeMeta, branchCollapsed, visSet)) : []
       const pick = pickableOf(g.rows)
       const picked = pick.filter((r) => checked[r.i] === true).length
       const allOn = pick.length > 0 && picked === pick.length
@@ -1196,12 +1744,16 @@ export function ImportPage(props: ImportPageProps): unknown {
             + String(vis.length) + ' 节' + (g.hasChange ? ' · 有改动' : ' · 未变')),
         ),
         open
-          ? h('div', { className: 'sw-imp-modb' }, ...vis.map((r) => {
+          ? h('div', { className: 'sw-imp-modb' }, ...shown.map((r) => {
             const canCheck = canCheckOf(r)
             const ccount = secByI.get(r.i)?.comments.length ?? 0
+            const bCount = r.level >= 2 ? (branchCounts.get(r.i) ?? 0) : 0
+            const isBranch = bCount > 0
+            const isBranchCol = isBranch && branchCollapsed[r.i] === true
             return h('div', {
               className: 'sw-imp-mobrow' + (sel === r.i ? ' on' : ''),
               key: 'mr:' + String(r.i),
+              style: { paddingLeft: String(8 + Math.max(0, r.level - 2) * 12) + 'px' },
               onClick: () => {
                 setSel(r.i)
                 setMobilePane('detail')
@@ -1213,7 +1765,16 @@ export function ImportPage(props: ImportPageProps): unknown {
                 onClick: (e: { stopPropagation?: () => void }) => e.stopPropagation?.(),
                 onChange: () => toggleRow(r, checked[r.i] !== true),
               }),
+              isBranch
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-imp-chev is-branch',
+                  title: isBranchCol ? '展开下级子节' : '收起下级子节',
+                  onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleBranch(r.i) },
+                }, isBranchCol ? '▸' : '▾')
+                : null,
               h('span', { className: 'sw-imp-tnt' }, titleOf(r, 'mid')),
+              isBranch && isBranchCol ? h('span', { className: 'sw-imp-tnc sw-imp-branch-cnt is-folded' }, '已折 ' + String(bCount)) : null,
               h('span', { className: 'sw-imp-badge ' + STATUS_CLS[r.status] }, STATUS_TEXT[r.status]),
               ccount > 0 ? h('span', { className: 'sw-imp-tnc' }, '批 ' + String(ccount)) : null,
               h('span', { className: 'sw-imp-mobarrow', 'aria-hidden': 'true' }, '›'),
@@ -1427,11 +1988,11 @@ export function ImportPage(props: ImportPageProps): unknown {
   )
 
   return h('div', {
-    className: 'sw-imp-overlay',
+    className: 'sw-imp-overlay' + (isFullscreen ? ' is-fullscreen' : ''),
     onMouseDown: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) props.onBack() },
   },
     h('div', {
-      className: 'sw-imp-modal' + (batchId === '' ? ' pick' : ''),
+      className: 'sw-imp-modal' + (batchId === '' ? ' pick' : '') + (isFullscreen ? ' is-fullscreen' : ''),
       onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
       header,

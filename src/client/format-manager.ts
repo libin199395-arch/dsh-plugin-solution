@@ -7,7 +7,16 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
-import { HeaderFieldInsertMenu, ToolbarSelect, type FormVarMenuField } from './unified-toolbar.js'
+import {
+  HeaderFieldInsertMenu,
+  ToolbarSelect,
+  clearRecentColors,
+  formatHexWithRgbTitle,
+  parseColorInputToHex,
+  recordRecentColor,
+  useRecentColors,
+  type FormVarMenuField,
+} from './unified-toolbar.js'
 import { DOC_PAGE_SAMPLE, DOC_PX_PER_CM, DocPagePreview, notifyFormatChanged } from './doc-render.js'
 import {
   FORMAT_SECTION_KEYS,
@@ -191,6 +200,9 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
   const midRef = useRef<HTMLDivElement | null>(null)
   const prevRef = useRef<HTMLDivElement | null>(null)
   const prevWrapRef = useRef<HTMLDivElement | null>(null)
+  const headerBgPickerRef = useRef<string>('#D9E2F3')
+  const headerBgDirtyRef = useRef<string | null>(null)
+  const recentColors = useRecentColors()
   const [paneWidth, setPaneWidth] = useState(0)
   const [bodyWidth, setBodyWidth] = useState(0)
   const [customMidW, setCustomMidW] = useState<number | null>(() => {
@@ -495,6 +507,13 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
 
   async function onSave() {
     if (!draft) return
+    if (headerBgDirtyRef.current != null) {
+      recordRecentColor(headerBgDirtyRef.current)
+      headerBgDirtyRef.current = null
+    } else {
+      const savedBg = parseColorInputToHex(draft.table.headerBg ?? '')
+      if (savedBg != null) recordRecentColor(savedBg)
+    }
     setBusy(true)
     try {
       const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', draft)
@@ -1320,15 +1339,57 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
                 ),
               ),
               h('label', { style: labelStyle }, '表头底纹',
-                h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
-                  h('input', {
-                    type: 'color',
-                    value: /^#[0-9a-fA-F]{6}$/.test(d.table.headerBg ?? '') ? d.table.headerBg : '#D9E2F3',
-                    onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: (e.target as HTMLInputElement).value.toUpperCase() } })),
-                    style: { width: '32px', height: '30px', padding: '1px', border: '1px solid #d1d5db', borderRadius: '4px', cursor: 'pointer' },
-                  }),
-                  h('input', { style: inputStyle, placeholder: '#D9E2F3', value: d.table.headerBg ?? '', onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: (e.target as HTMLInputElement).value } })) }),
-                ),
+                (() => {
+                  const rawBg = d.table.headerBg ?? ''
+                  const parsedBg = parseColorInputToHex(rawBg)
+                  if (parsedBg != null) headerBgPickerRef.current = parsedBg
+                  const pickerBg = parsedBg ?? headerBgPickerRef.current
+                  const applyPickerBg = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      headerBgDirtyRef.current = hex
+                      patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: hex } }))
+                    }
+                  }
+                  const flushHeaderBgRecent = (): void => {
+                    if (headerBgDirtyRef.current != null) {
+                      const hex = headerBgDirtyRef.current
+                      headerBgDirtyRef.current = null
+                      recordRecentColor(hex)
+                    }
+                  }
+                  const normalizeHeaderBg = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      headerBgDirtyRef.current = null
+                      recordRecentColor(hex)
+                      if (hex !== v) patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: hex } }))
+                    }
+                  }
+                  return h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+                    h('input', {
+                      type: 'color',
+                      value: pickerBg,
+                      onInput: (e: Event) => applyPickerBg((e.target as HTMLInputElement).value),
+                      onChange: (e: Event) => applyPickerBg((e.target as HTMLInputElement).value),
+                      onBlur: flushHeaderBgRecent,
+                      style: { width: '32px', height: '30px', padding: '1px', border: '1px solid #d1d5db', borderRadius: '4px', cursor: 'pointer' },
+                    }),
+                    h('input', {
+                      style: inputStyle,
+                      placeholder: '#D9E2F3 或 R,G,B',
+                      value: rawBg,
+                      onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: (e.target as HTMLInputElement).value } })),
+                      onBlur: (e: Event) => normalizeHeaderBg((e.target as HTMLInputElement).value),
+                      onKeyDown: (e: KeyboardEvent) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          normalizeHeaderBg((e.target as HTMLInputElement).value)
+                        }
+                      },
+                    }),
+                  )
+                })(),
               ),
               h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
                 ...[
@@ -1341,11 +1402,41 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
                   h('button', {
                     key: c.label,
                     type: 'button',
-                    onClick: () => patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: c.val } })),
+                    onClick: () => {
+                      headerBgDirtyRef.current = null
+                      if (c.val !== '') recordRecentColor(c.val)
+                      patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: c.val } }))
+                    },
                     style: { ...btnStyle, padding: '2px 6px', fontSize: '11px', background: (d.table.headerBg ?? '') === c.val ? '#eff6ff' : '#fff' },
                   }, c.label),
                 ),
               ),
+              recentColors.length > 0
+                ? h('div', { className: 'sw-flt-recent-sec sw-flt-recent-inline' },
+                  h('div', { className: 'sw-flt-recent-head' },
+                    h('span', { className: 'sw-flt-recent-lbl' }, '最近使用'),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-flt-recent-clr',
+                      onClick: () => clearRecentColors(),
+                    }, '清空'),
+                  ),
+                  h('div', { className: 'sw-flt-recent-row' },
+                    ...recentColors.map((hex) => h('button', {
+                      key: 'fmt-rec-' + hex,
+                      type: 'button',
+                      className: 'sw-flt-swatch' + (parseColorInputToHex(d.table.headerBg ?? '') === hex ? ' on' : ''),
+                      title: formatHexWithRgbTitle(hex),
+                      style: { width: '18px', height: '18px', backgroundColor: hex },
+                      onClick: () => {
+                        headerBgDirtyRef.current = null
+                        recordRecentColor(hex)
+                        patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: hex } }))
+                      },
+                    })),
+                  ),
+                )
+                : null,
             ), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: '#334155', marginRight: '4px' } },
               h('input', { type: 'checkbox', checked: draft.table.headerBold !== false, onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerBold: (e.target as HTMLInputElement).checked } })) }),
               '表头加粗',

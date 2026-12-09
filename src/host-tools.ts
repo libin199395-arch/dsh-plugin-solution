@@ -11,7 +11,7 @@
  *  7. `solution_create_project`（受控写，需 confirmed=true）：按场景新建方案项目、登记工作区并返回跳转动作；
  *  8. `solution_project_action`（受控项目内操作，写/调度需 confirmed=true）：预填表单、开工/单节/重生成、新建配套材料、打开视图；
  *  9. `solution_library_action`（受控全局资产库操作，写需 confirmed=true）：新建/修改节点、新建封面、新建配套材料模板、打开管理页；
- * 10. `solution_read_attachment`（只读解析附件，纯 TS）：白名单内安全读取 `.docx` / `.xlsx` / `.md` / `.txt` / `.json` / `.csv`；
+ * 10. `solution_read_attachment`（只读解析附件，纯 TS）：白名单内安全读取 `.docx` / `.doc` / `.xlsx` / `.pptx` / `.pdf` / `.md` / `.txt` / `.json` / `.csv` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.gif` / `.svg`；
  * 11. `solution_import_project`（受控导入已有方案建项目，需 confirmed=true）：预览/确认落盘建项目、写正文与提取图片并返回打开项目动作；
  * 12. `solution_edit_unit`（受控正文修订）：精准局部 patch / 整篇 replace / 末尾 append 编辑节点正文，自动备份基线版本、归档新版本、取消确认并重算表格公式。
  *
@@ -20,11 +20,12 @@
  *  - 后台在飞写手/审稿受控子代理（`readScopeOf(exec.agent?.id) != null`）静默禁止调用全部 12 个工具；
  *  - 所有项目读写与附件读取仅允许访问已登记/白名单受控目录，拒绝任意路径穿越。
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs, projectKey, withinDialog } from './artifact.js'
+import { imageMediaTypeOf, limitsFrom, type AttachmentService, type ImageMediaType } from './attach.js'
 import type { CloudSyncDaemon } from './cloudsync-daemon.js'
 import { isAbortRequested } from './control.js'
 import { createCover, ensureCoverLibrary, listCovers } from './coverlib.js'
@@ -73,6 +74,7 @@ import {
 import { resolveNodesDir } from './libview.js'
 import { resolveMaterials } from './materials.js'
 import { loadNodeLibrary } from './nodes.js'
+import { parseImageInfo } from './ooxml.js'
 import { headingNumbersOf, type HeadingNumbers } from './outline.js'
 import { parsePdfFile } from './pdfparse.js'
 import { extractPptxSlidesText } from './pptximport.js'
@@ -90,7 +92,8 @@ import type { ChatUiAction } from './session-diag.js'
 import { appendEvent, boardFile, load, readAllEvents, save, withLock, type Event } from './store.js'
 import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from './versions.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, type WorkspaceBridge } from './workspaces.js'
-import { parseXlsxFile, renderXlsxToMarkdown } from './xlsxparse.js'
+import { editXlsxFile, renderXlsxForEdit, XlsxEditError, type XlsxEditOp } from './xlsxedit.js'
+import { ensureXlsxSidecar, parseXlsxFile, renderXlsxToMarkdown } from './xlsxparse.js'
 
 export interface HostToolsDeps {
   stateDir: string
@@ -122,6 +125,7 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_read_attachment',
   'solution_import_project',
   'solution_edit_unit',
+  'solution_edit_xlsx',
 ] as const
 
 interface ProjectCandidate {
@@ -646,23 +650,384 @@ function collectActiveNotesByUnit(events: readonly Event[]): Map<string, ParsedN
   return out
 }
 
-function readUnitOutputText(projectDir: string, unit: Unit): { rel: string; exists: boolean; text: string } {
+const RASTER_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif'])
+const MAX_SVG_READ_BYTES = 5 * 1024 * 1024
+
+interface ImageMeta {
+  format: string
+  width: number
+  height: number
+  bytes: number
+}
+
+interface NormalizedImageRef {
+  attachmentId: string
+  mediaType: string
+  bytes: number
+  width: number
+  height: number
+  name?: string
+}
+
+const imageAttachmentRefSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    attachmentId: { type: 'string', required: true },
+    mediaType: { type: 'string', required: true },
+    bytes: { type: 'integer', required: true },
+    width: { type: 'integer', required: true },
+    height: { type: 'integer', required: true },
+    name: { type: 'string' },
+  },
+} as const
+
+const imageMetaSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    format: { type: 'string', required: true },
+    width: { type: 'integer', required: true },
+    height: { type: 'integer', required: true },
+    bytes: { type: 'integer', required: true },
+  },
+} as const
+
+/** 纯 TS 解析 WebP（VP8 / VP8L / VP8X）画布像素宽高 */
+function parseWebpDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 25) return null
+  if (
+    bytes[0] !== 0x52 || bytes[1] !== 0x49 || bytes[2] !== 0x46 || bytes[3] !== 0x46 ||
+    bytes[8] !== 0x57 || bytes[9] !== 0x45 || bytes[10] !== 0x42 || bytes[11] !== 0x50
+  ) {
+    return null
+  }
+  const c0 = bytes[12], c1 = bytes[13], c2 = bytes[14], c3 = bytes[15]
+  // 'VP8 ' (lossy)
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20) {
+    if (bytes.length < 30) return null
+    if (bytes[23] !== 0x9d || bytes[24] !== 0x01 || bytes[25] !== 0x2a) return null
+    const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff
+    const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // 'VP8L' (lossless)
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c) {
+    if (bytes.length < 25 || bytes[20] !== 0x2f) return null
+    const b = (bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)) >>> 0
+    const width = (b & 0x3fff) + 1
+    const height = ((b >>> 14) & 0x3fff) + 1
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  // 'VP8X' (extended)
+  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
+    if (bytes.length < 30) return null
+    const width = (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)) + 1
+    const height = (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16)) + 1
+    return width > 0 && height > 0 ? { width, height } : null
+  }
+  return null
+}
+
+function readFileHeadBytes(abs: string, maxLen = 65536): Uint8Array {
+  let fd: number | null = null
+  try {
+    fd = openSync(abs, 'r')
+    const buf = Buffer.allocUnsafe(maxLen)
+    const n = readSync(fd, buf, 0, maxLen, 0)
+    return buf.subarray(0, Math.max(0, n))
+  } finally {
+    if (fd != null) {
+      try { closeSync(fd) } catch { /* ignore */ }
+    }
+  }
+}
+
+function inspectRasterImageMeta(headBytes: Uint8Array, totalBytes: number, extHint: string): ImageMeta {
+  const parsed = parseImageInfo(headBytes)
+  if (parsed != null && parsed.ext !== 'svg') {
+    return {
+      format: parsed.ext,
+      width: parsed.widthPx,
+      height: parsed.heightPx,
+      bytes: totalBytes,
+    }
+  }
+  const webp = parseWebpDimensions(headBytes)
+  if (webp != null) {
+    return {
+      format: 'webp',
+      width: webp.width,
+      height: webp.height,
+      bytes: totalBytes,
+    }
+  }
+  const normFmt = extHint === 'jpg' ? 'jpeg' : (extHint || 'unknown')
+  return {
+    format: normFmt,
+    width: 0,
+    height: 0,
+    bytes: totalBytes,
+  }
+}
+
+async function castImageAttachmentRef(
+  deps: HostToolsDeps,
+  abs: string,
+  fileName: string,
+  mediaType: ImageMediaType,
+  totalBytes: number,
+  meta: ImageMeta,
+): Promise<{ image?: NormalizedImageRef; warning?: string }> {
+  let service: AttachmentService | undefined
+  try {
+    const raw = deps.driver?.resolve?.('attachments') as AttachmentService | undefined
+    if (raw != null && typeof raw === 'object') service = raw
+  } catch {
+    service = undefined
+  }
+  if (service == null || typeof service.saveImage !== 'function') {
+    return {
+      warning: '当前宿主环境未提供图像附件能力（attachments.saveImage），仅返回图片元信息；如需直接看图，请确认宿主与模型支持多模态图像输入。',
+    }
+  }
+  const limits = limitsFrom(service)
+  if (totalBytes > limits.maxImageBytes) {
+    const limitMb = Math.max(1, Math.round(limits.maxImageBytes / (1024 * 1024)))
+    return {
+      warning: `图片体积（${totalBytes} B）超过单图上限 ${limitMb} MiB，未加载原图图像块，仅返回图片元信息。`,
+    }
+  }
+  try {
+    const data = readFileSync(abs)
+    const rawRef = await service.saveImage({ data, mediaType, name: fileName })
+    if (rawRef == null || typeof rawRef !== 'object') {
+      return { warning: '宿主 attachments.saveImage 未返回有效图像引用，仅返回图片元信息。' }
+    }
+    const r = rawRef as Record<string, unknown>
+    const attachmentId = typeof r.attachmentId === 'string' ? r.attachmentId.trim() : ''
+    if (attachmentId === '') {
+      return { warning: '宿主 attachments.saveImage 缺少 attachmentId，仅返回图片元信息。' }
+    }
+    const refMediaType = typeof r.mediaType === 'string' && r.mediaType.trim() !== '' ? r.mediaType.trim() : mediaType
+    const refBytes = typeof r.bytes === 'number' && Number.isFinite(r.bytes) && r.bytes >= 0 ? Math.round(r.bytes) : totalBytes
+    const refWidth = typeof r.width === 'number' && Number.isFinite(r.width) && r.width >= 0 ? Math.round(r.width) : meta.width
+    const refHeight = typeof r.height === 'number' && Number.isFinite(r.height) && r.height >= 0 ? Math.round(r.height) : meta.height
+    const refName = typeof r.name === 'string' && r.name.trim() !== '' ? r.name.trim() : fileName
+    return {
+      image: {
+        attachmentId,
+        mediaType: refMediaType,
+        bytes: refBytes,
+        width: refWidth,
+        height: refHeight,
+        ...(refName !== '' ? { name: refName } : {}),
+      },
+    }
+  } catch (e) {
+    return {
+      warning: `图像块铸造失败（${e instanceof Error ? e.message : String(e)}），当前环境/模型无法直接加载原图，仅返回图片元信息。`,
+    }
+  }
+}
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16)
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10)
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
+    })
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function parseSvgReadableInfo(svgText: string, totalBytes: number): {
+  imageInfo: ImageMeta
+  viewBox?: string
+  readableText: string
+  textsCount: number
+} {
+  const bytes = Buffer.from(svgText, 'utf8')
+  const parsed = parseImageInfo(bytes)
+  const width = parsed?.widthPx ?? 0
+  const height = parsed?.heightPx ?? 0
+
+  const tagMatch = /<svg\b((?:"[^"]*"|'[^']*'|[^'">])*)>/i.exec(svgText)
+  const attrs = tagMatch?.[1] ?? ''
+  const vbMatch = /(?:^|\s)viewBox\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
+  const viewBox = (vbMatch?.[1] ?? vbMatch?.[2] ?? '').trim() || undefined
+
+  const cleaned = svgText
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+
+  const seen = new Set<string>()
+  const titles: string[] = []
+  const descs: string[] = []
+  const textItems: string[] = []
+
+  const pushUnique = (target: string[], raw: string): void => {
+    const norm = decodeXmlEntities(raw).replace(/\s+/g, ' ').trim()
+    if (norm === '') return
+    const key = norm.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    target.push(norm)
+  }
+
+  const elemRe = /<(title|desc|text)\b[^>]*>([\s\S]*?)<\/\1>/gi
+  let m: RegExpExecArray | null
+  while ((m = elemRe.exec(cleaned)) !== null) {
+    const tag = m[1].toLowerCase()
+    const inner = m[2]
+    if (tag === 'title') {
+      pushUnique(titles, inner.replace(/<[^>]+>/g, ' '))
+    } else if (tag === 'desc') {
+      pushUnique(descs, inner.replace(/<[^>]+>/g, ' '))
+    } else {
+      const tspanRe = /<tspan\b[^>]*>([\s\S]*?)<\/tspan>/gi
+      let tm: RegExpExecArray | null
+      let hasTspan = false
+      const parts: string[] = []
+      while ((tm = tspanRe.exec(inner)) !== null) {
+        hasTspan = true
+        const seg = decodeXmlEntities(tm[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
+        if (seg !== '') parts.push(seg)
+      }
+      if (hasTspan) {
+        for (const p of parts) pushUnique(textItems, p)
+        // 若 <text> 内同时有 tspan 之外的裸文本也一并补采
+        const outside = inner.replace(/<tspan\b[^>]*>[\s\S]*?<\/tspan>/gi, ' ').replace(/<[^>]+>/g, ' ')
+        pushUnique(textItems, outside)
+      } else {
+        pushUnique(textItems, inner.replace(/<[^>]+>/g, ' '))
+      }
+    }
+  }
+
+  const lines: string[] = [
+    `[SVG 矢量图摘要]`,
+    `- 画布尺寸：${width > 0 && height > 0 ? `${width} × ${height} px` : '未知'}${viewBox ? `（viewBox="${viewBox}"）` : ''}`,
+    `- 体积：${totalBytes} B ｜ SVG 源码字符数：${svgText.length} 字符`,
+  ]
+  if (titles.length > 0) lines.push(`- 标题（<title>）：${titles.join('；')}`)
+  if (descs.length > 0) lines.push(`- 说明（<desc>）：${descs.join('；')}`)
+  if (textItems.length > 0) {
+    lines.push('', `### 图形可读文字（共 ${textItems.length} 条）`)
+    for (const t of textItems) lines.push(`- ${t}`)
+  } else {
+    lines.push('', '（该 SVG 矢量图未包含可读的 <text>/<tspan> 文字节点）')
+  }
+
+  return {
+    imageInfo: { format: 'svg', width, height, bytes: totalBytes },
+    viewBox,
+    readableText: lines.join('\n'),
+    textsCount: titles.length + descs.length + textItems.length,
+  }
+}
+
+interface UnitOutputReadResult {
+  rel: string
+  abs: string
+  exists: boolean
+  text: string
+  kind: 'text' | 'raster-image' | 'svg'
+  imageInfo?: ImageMeta
+}
+
+function readUnitOutputByAbs(rel: string, abs: string): UnitOutputReadResult {
+  const ext = extname(abs).replace(/^\./, '').toLowerCase()
+  if (ext === 'xlsx') {
+    try {
+      const wb = parseXlsxFile(abs)
+      const sheetLines = wb.sheets.map((sh, idx) =>
+        `- [${idx + 1}] ${sh.name}（${Math.max(0, sh.maxRow + 1)} 行 × ${Math.max(0, sh.maxCol + 1)} 列${sh.merges.length > 0 ? `，合并区 ${sh.merges.length} 处` : ''}）`)
+      const tableMd = renderXlsxForEdit(wb, { maxRowsPerSheet: 150, maxChars: 36000 })
+      const text = [
+        `[Excel 表格产物：${rel}]`,
+        `工作表清单（共 ${wb.sheets.length} 张）：`,
+        ...sheetLines,
+        '',
+        tableMd,
+        '',
+        '> 提示：如需原位修改本 Excel 表格（保留原样式、公式与合并区），请调用 `solution_edit_xlsx` 工具。',
+      ].join('\n')
+      return { rel, abs, exists: true, text, kind: 'text' }
+    } catch (e) {
+      return {
+        rel,
+        abs,
+        exists: true,
+        text: `[Excel 表格产物读取失败：${rel}]\n错误：${e instanceof Error ? e.message : String(e)}`,
+        kind: 'text',
+      }
+    }
+  }
+  if (RASTER_IMAGE_EXTS.has(ext)) {
+    const st = statSync(abs)
+    const head = readFileHeadBytes(abs)
+    const meta = inspectRasterImageMeta(head, st.size, ext)
+    const lines = [
+      '[图片产物]',
+      `- 路径：${rel}`,
+      `- 格式：${meta.format.toUpperCase()}`,
+      `- 尺寸：${meta.width > 0 && meta.height > 0 ? `${meta.width} × ${meta.height} px` : '未知'}`,
+      `- 体积：${st.size} B`,
+    ]
+    return { rel, abs, exists: true, text: lines.join('\n'), kind: 'raster-image', imageInfo: meta }
+  }
+  if (ext === 'svg') {
+    const st = statSync(abs)
+    if (st.size > MAX_SVG_READ_BYTES) {
+      return {
+        rel,
+        abs,
+        exists: true,
+        text: `[SVG 矢量图产物]\n- 路径：${rel}\n- 体积：${st.size} B（超过 5MB 文本提取上限，已跳过源码读取）`,
+        kind: 'svg',
+        imageInfo: { format: 'svg', width: 0, height: 0, bytes: st.size },
+      }
+    }
+    const raw = readFileSync(abs, 'utf8').replace(/^\uFEFF/, '')
+    const parsed = parseSvgReadableInfo(raw, st.size)
+    return {
+      rel,
+      abs,
+      exists: true,
+      text: parsed.readableText,
+      kind: 'svg',
+      imageInfo: parsed.imageInfo,
+    }
+  }
+  return { rel, abs, exists: true, text: readFileSync(abs, 'utf8'), kind: 'text' }
+}
+
+function readUnitOutputText(projectDir: string, unit: Unit): UnitOutputReadResult {
   const rel = (unit.output ?? '').trim().replace(/\\/g, '/')
   const abs = rel !== '' ? outputAbs(projectDir, rel) : ''
   if (abs !== '' && existsSync(abs)) {
     try {
-      return { rel: rel || formOutputRel(unit), exists: true, text: readFileSync(abs, 'utf8') }
+      return readUnitOutputByAbs(rel || formOutputRel(unit), abs)
     } catch { /* fall through */ }
   }
   if (unit.form != null) {
     const fAbs = formOutputAbs(projectDir, unit)
     if (existsSync(fAbs)) {
       try {
-        return { rel: formOutputRel(unit), exists: true, text: readFileSync(fAbs, 'utf8') }
+        return readUnitOutputByAbs(formOutputRel(unit), fAbs)
       } catch { /* fall through */ }
     }
   }
-  return { rel, exists: false, text: '' }
+  return { rel, abs: '', exists: false, text: '', kind: 'text' }
 }
 
 /* ---------------- 表格公式详细解析辅助（复用 formula.ts 纯 TS 引擎） ---------------- */
@@ -1539,6 +1904,8 @@ function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           content: { type: 'string' },
           totalChars: { type: 'integer' },
           truncated: { type: 'boolean' },
+          image: imageAttachmentRefSchema,
+          imageInfo: imageMetaSchema,
           sections: { type: 'array', items: moduleSectionSchema },
           items: { type: 'array', items: batchReadItemSchema },
           materials: {
@@ -1706,6 +2073,10 @@ function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           if (value.truncated === true) {
             lines.push('', `> [已截断] 当前仅显示前 ${body.length} / 共 ${value.totalChars ?? body.length} 字，可增大 maxChars 参数读取更多。`)
           }
+        }
+        if (value.image != null) {
+          lines.push('', '> 已随本次读取结果附带节点原图图像块，可直接审阅图片产物。')
+          return [...textBlock(lines.join('\n')), { type: 'image' as const, attachment: value.image as any }]
         }
         return textBlock(lines.join('\n'))
       },
@@ -1966,9 +2337,27 @@ function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const out = readUnitOutputText(projectDir, target)
-      const totalChars = out.text.length
+      let unitImage: NormalizedImageRef | undefined
+      let extraImageNotice = ''
+      if (out.kind === 'raster-image' && out.exists && out.abs !== '') {
+        const mediaType = imageMediaTypeOf(out.abs)
+        if (mediaType != null && out.imageInfo != null) {
+          const casted = await castImageAttachmentRef(
+            deps,
+            out.abs,
+            basename(out.abs),
+            mediaType,
+            out.imageInfo.bytes,
+            out.imageInfo,
+          )
+          unitImage = casted.image
+          if (casted.warning != null) extraImageNotice = `\n- 图像加载提示：${casted.warning}`
+        }
+      }
+      const fullOutText = extraImageNotice !== '' ? out.text + extraImageNotice : out.text
+      const totalChars = fullOutText.length
       const truncated = totalChars > maxChars
-      const content = truncated ? out.text.slice(0, maxChars) : out.text
+      const content = truncated ? fullOutText.slice(0, maxChars) : fullOutText
 
       const materials = resolveMaterials(projectDir, target).map((m) => ({
         name: m.name,
@@ -1995,6 +2384,8 @@ function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         content,
         totalChars,
         truncated,
+        ...(unitImage != null ? { image: unitImage } : {}),
+        ...(out.imageInfo != null ? { imageInfo: out.imageInfo } : {}),
         materials,
         notes: notes.slice(-30),
       }
@@ -3703,7 +4094,7 @@ interface ResolvedAttachment {
   fileName: string
   ext: string
   bytes: number
-  source: 'home-im-uploads' | 'project-materials'
+  source: 'home-im-uploads' | 'project-materials' | 'project-artifact'
   displayPath: string
 }
 
@@ -3775,32 +4166,42 @@ function resolveWhitelistedAttachment(
   }
 
   const homeUploadsRoot = resolvePath(join(deps.stateDir, 'home-im-uploads'))
+  let projectDirMatched = ''
   let materialsRoot = ''
   const hasExplicitProject = String(projectQuery ?? '').trim() !== ''
   if (hasExplicitProject) {
     const pr = resolveRegisteredProject(deps, projectQuery, fallbackCwd)
     if (!pr.ok) return { ok: false, error: pr.error }
+    projectDirMatched = pr.entry.dir
     materialsRoot = resolvePath(join(pr.entry.dir, '素材库'))
   } else {
     const matched = matchProjectByCwd(listRegisteredProjects(deps), fallbackCwd)
     if (matched != null) {
+      projectDirMatched = matched.dir
       materialsRoot = resolvePath(join(matched.dir, '素材库'))
     }
   }
 
-  const roots: Array<{ dir: string; source: 'home-im-uploads' | 'project-materials'; prefix: string }> = []
+  const roots: Array<{ dir: string; source: 'home-im-uploads' | 'project-materials' | 'project-artifact'; prefix: string }> = []
+  const pushProjectArtifactRoots = (): void => {
+    if (projectDirMatched === '') return
+    roots.push({ dir: resolvePath(join(projectDirMatched, '_源')), source: 'project-artifact', prefix: '_源' })
+    roots.push({ dir: resolvePath(join(projectDirMatched, '成果')), source: 'project-artifact', prefix: '成果' })
+  }
   if (hasExplicitProject && materialsRoot !== '') {
     roots.push({ dir: materialsRoot, source: 'project-materials', prefix: '素材库' })
+    pushProjectArtifactRoots()
     roots.push({ dir: homeUploadsRoot, source: 'home-im-uploads', prefix: 'home-im-uploads' })
   } else {
     roots.push({ dir: homeUploadsRoot, source: 'home-im-uploads', prefix: 'home-im-uploads' })
     if (materialsRoot !== '') {
       roots.push({ dir: materialsRoot, source: 'project-materials', prefix: '素材库' })
+      pushProjectArtifactRoots()
     }
   }
 
   const makeHit = (
-    root: { dir: string; source: 'home-im-uploads' | 'project-materials'; prefix: string },
+    root: { dir: string; source: 'home-im-uploads' | 'project-materials' | 'project-artifact'; prefix: string },
     abs: string,
   ): { ok: true; file: ResolvedAttachment } | null => {
     if (!isStrictlyWithinDir(root.dir, abs)) return null
@@ -3848,6 +4249,12 @@ function resolveWhitelistedAttachment(
       relCand = relCand.slice('素材库/'.length)
     } else if (root.source === 'home-im-uploads' && relCand.startsWith('home-im-uploads/')) {
       relCand = relCand.slice('home-im-uploads/'.length)
+    } else if (root.source === 'project-artifact') {
+      if (relCand.startsWith(root.prefix + '/')) {
+        relCand = relCand.slice(root.prefix.length + 1)
+      } else if (relCand.startsWith('_源/') || relCand.startsWith('成果/')) {
+        continue
+      }
     }
     if (relCand === '' || hasPathTraversalToken(relCand)) continue
 
@@ -4045,7 +4452,7 @@ function parsePageNumberQuery(queryRaw: string): number | null {
 function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_attachment',
-    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与改后缀 .docx 全部变体）、.xlsx（工作表清单与 Markdown 表格）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号匹配与正文关键词智能降级检索。严格限定在 home-im-uploads 与当前项目素材库白名单内。',
+    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与改后缀 .docx 全部变体）、.xlsx（工作表清单与 Markdown 表格）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif（解析格式与像素尺寸，在宿主支持时直接回传多模态原图图像块供看图）与 .svg（解析画布尺寸与可读文字节点）。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号匹配与正文关键词智能降级检索。严格限定在 home-im-uploads 与当前项目素材库白名单内。',
     parameters: {
       file: { type: 'string', required: true, description: '附件文件名、相对路径或上传消息里的路径' },
       project: { type: 'string', description: '关联方案项目名称或路径标识（省略时自动按当前会话目录匹配）' },
@@ -4106,6 +4513,8 @@ function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             },
           },
           content: { type: 'string' },
+          image: imageAttachmentRefSchema,
+          imageInfo: imageMetaSchema,
           warnings: { type: 'array', items: { type: 'string' } },
         },
       },
@@ -4115,6 +4524,12 @@ function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           `# 附件解析：${value.fileName ?? ''}`,
           `- 类型：.${value.ext ?? ''} ｜ 体积：${value.bytes ?? 0} B ｜ 来源：${value.displayPath ?? ''}`,
         ]
+        if (value.imageInfo != null) {
+          const dimText = value.imageInfo.width > 0 && value.imageInfo.height > 0
+            ? `${value.imageInfo.width} × ${value.imageInfo.height} px`
+            : '未知'
+          lines.push(`- 图片信息：格式 ${value.imageInfo.format.toUpperCase()} ｜ 尺寸 ${dimText} ｜ 体积 ${value.imageInfo.bytes} B`)
+        }
         if (value.toc != null && value.toc.length > 0) {
           lines.push('', `## 章节目录（共 ${value.sectionsCount ?? value.toc.length} 节）`)
           for (const item of value.toc.slice(0, 80)) {
@@ -4145,6 +4560,10 @@ function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         if (value.warnings != null && value.warnings.length > 0) {
           lines.push('', '## 解析提示')
           for (const w of value.warnings.slice(0, 6)) lines.push(`- ${w}`)
+        }
+        if (value.image != null) {
+          lines.push('', '> 已随本次工具结果附带原图图像块，可直接查看图片内容。')
+          return [...textBlock(lines.join('\n')), { type: 'image' as const, attachment: value.image as any }]
         }
         return textBlock(lines.join('\n'))
       },
@@ -4553,7 +4972,8 @@ function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             }
             selectedWb = { ...wb, sheets: filtered }
           }
-          const fullMd = renderXlsxToMarkdown(selectedWb, { maxChars: Math.max(offset + maxChars + 2000, 120000), maxRowsPerSheet: 200 })
+          const fullMd = renderXlsxForEdit(selectedWb, { maxChars: Math.max(offset + maxChars + 2000, 120000), maxRowsPerSheet: 200 })
+          void renderXlsxToMarkdown
           const page = sliceWithOffset(fullMd, offset, maxChars)
           return {
             ok: true,
@@ -4687,9 +5107,103 @@ function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      // 7) 光栅图片（.png / .jpg / .jpeg / .webp / .gif）
+      if (RASTER_IMAGE_EXTS.has(ext)) {
+        let headBytes: Uint8Array
+        try {
+          headBytes = readFileHeadBytes(abs)
+        } catch (e) {
+          return { ok: false, error: `读取图片附件失败：${e instanceof Error ? e.message : String(e)}` }
+        }
+        const imageInfo = inspectRasterImageMeta(headBytes, bytes, ext)
+        const mediaType = imageMediaTypeOf(fileName) ?? (ext === 'jpg' ? 'image/jpeg' : `image/${ext}` as ImageMediaType)
+        const casted = await castImageAttachmentRef(deps, abs, fileName, mediaType, bytes, imageInfo)
+        const warnings: string[] = []
+        if (casted.warning != null) warnings.push(casted.warning)
+        const dimText = imageInfo.width > 0 && imageInfo.height > 0
+          ? `${imageInfo.width} × ${imageInfo.height} px`
+          : '未知'
+        const content = casted.image != null
+          ? `图片格式：${imageInfo.format.toUpperCase()}，尺寸：${dimText}，体积：${bytes} B。原图已随工具结果附带，可直接看图分析。`
+          : `图片格式：${imageInfo.format.toUpperCase()}，尺寸：${dimText}，体积：${bytes} B。${casted.warning ?? '当前环境无法直接加载原图图像块。'}`
+        return {
+          ok: true,
+          fileName,
+          ext,
+          source,
+          displayPath,
+          bytes,
+          totalChars: content.length,
+          offset: 0,
+          remainingChars: 0,
+          truncated: false,
+          imageInfo,
+          ...(casted.image != null ? { image: casted.image } : {}),
+          content,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        }
+      }
+
+      // 8) SVG 矢量图（.svg）
+      if (ext === 'svg') {
+        if (bytes > MAX_SVG_READ_BYTES) {
+          return { ok: false, error: 'SVG 文件体积超过 5MB 上限，无法按文本解析' }
+        }
+        let svgText = ''
+        try {
+          svgText = readFileSync(abs, 'utf8').replace(/^\uFEFF/, '')
+        } catch (e) {
+          return { ok: false, error: `读取 .svg 附件失败：${e instanceof Error ? e.message : String(e)}` }
+        }
+        const parsed = parseSvgReadableInfo(svgText, bytes)
+        if (sectionQuery !== '') {
+          const kw = searchParagraphsByKeywords(parsed.readableText, sectionQuery)
+          if (kw.matchedCount > 0) {
+            const page = sliceWithOffset(kw.text, offset, maxChars)
+            return {
+              ok: true,
+              fileName,
+              ext,
+              source,
+              displayPath,
+              bytes,
+              imageInfo: parsed.imageInfo,
+              matchedSections: kw.matchedCount,
+              ...page,
+            }
+          }
+          return {
+            ok: true,
+            fileName,
+            ext,
+            source,
+            displayPath,
+            bytes,
+            imageInfo: parsed.imageInfo,
+            matchedSections: 0,
+            totalChars: 0,
+            offset: 0,
+            remainingChars: 0,
+            truncated: false,
+            content: `未在 SVG 可读文本中找到与「${sectionQuery}」匹配的内容，请调整关键词或省略 sectionQuery 浏览全文。`,
+          }
+        }
+        const page = sliceWithOffset(parsed.readableText, offset, maxChars)
+        return {
+          ok: true,
+          fileName,
+          ext,
+          source,
+          displayPath,
+          bytes,
+          imageInfo: parsed.imageInfo,
+          ...page,
+        }
+      }
+
       return {
         ok: false,
-        error: `暂不支持解析 .${ext || '未知'} 附件；当前支持 .docx / .doc / .xlsx / .pptx / .pdf / .md / .txt / .json / .csv`,
+        error: `暂不支持解析 .${ext || '未知'} 附件；当前支持 .docx / .doc / .xlsx / .pptx / .pdf / .md / .txt / .json / .csv / .png / .jpg / .jpeg / .webp / .gif / .svg`,
       }
     },
   })
@@ -5445,7 +5959,299 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
-/** 构造方案工作台全部 12 个 DSH 原生工具定义 */
+/** Prompt 266 工具 13：纯 TS 外科式原位保真编辑 .xlsx 表格（支持 dryRun、跨表公式重算、版本备份归档与云同步） */
+function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
+  const xlsxOpSchema = {
+    type: 'object',
+    additionalProperties: true,
+    properties: {
+      op: {
+        type: 'string',
+        required: true,
+        enum: ['set_cell', 'set_range', 'insert_rows', 'delete_rows', 'rename_sheet', 'add_sheet'],
+      },
+      sheet: { type: 'string' },
+      cell: { type: 'string' },
+      value: { type: 'json' },
+      formula: { type: 'string' },
+      preserveStyle: { type: 'boolean' },
+      startCell: { type: 'string' },
+      values: { type: 'array', items: { type: 'array', items: { type: 'json' } } },
+      atRow: { type: 'integer' },
+      startRow: { type: 'integer' },
+      count: { type: 'integer' },
+      rows: { type: 'array', items: { type: 'array', items: { type: 'json' } } },
+      copyStyleFromRow: { type: 'integer' },
+      newName: { type: 'string' },
+      name: { type: 'string' },
+    },
+  } as const
+
+  return defineTool({
+    name: 'solution_edit_xlsx',
+    description: '纯 TS 外科式原位保真编辑方案项目中的 .xlsx 表格（100% 纯 TS，无损保留原样式/主题/图表/列宽/行高/合并区，自动重算同表与跨表公式并写入 fullCalcOnLoad="1"）。支持 set_cell / set_range / insert_rows / delete_rows / rename_sheet / add_sheet 六种原子操作；支持 dryRun=true 先预览逐格变更再落盘；若目标为项目板节点产物，落盘前自动备份基线版本、归档新版本、取消已确认、刷新预解析侧车并触发云同步。',
+    parameters: {
+      project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
+      unit: { type: 'string', description: '可选（与 file 二选一）：目标 .xlsx 节点的 unitId、章节编号或标题' },
+      file: { type: 'string', description: '可选（与 unit 二选一）：项目内 _源/... 或 成果/... 相对路径（仅限 .xlsx，严禁越界）' },
+      operations: {
+        type: 'array',
+        required: true,
+        items: xlsxOpSchema,
+        description: '必填：原子编辑操作数组（1–500 条），每项含 op 字段（set_cell / set_range / insert_rows / delete_rows / rename_sheet / add_sheet）',
+      },
+      dryRun: { type: 'boolean', description: '可选：默认 false；为 true 时仅校验与重算公式并返回逐格前后值 diff，绝不落盘' },
+      note: { type: 'string', description: '可选：版本历史备注，默认 "AI 修订 Excel"' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          error: { type: 'string' },
+          projectCandidates: { type: 'array', items: projectCandidateSchema },
+          unitCandidates: { type: 'array', items: unitCandidateSchema },
+          project: { type: 'string' },
+          unitId: { type: 'string' },
+          title: { type: 'string' },
+          fileRel: { type: 'string' },
+          dryRun: { type: 'boolean' },
+          modifiedSheets: { type: 'array', items: { type: 'string' } },
+          changedCells: { type: 'integer' },
+          recalculatedFormulas: { type: 'integer' },
+          version: { type: 'integer' },
+          previousVersion: { type: 'integer' },
+          diffs: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                sheet: { type: 'string', required: true },
+                cell: { type: 'string', required: true },
+                before: { type: 'string', required: true },
+                after: { type: 'string', required: true },
+                beforeFormula: { type: 'string' },
+                afterFormula: { type: 'string' },
+              },
+            },
+          },
+          warnings: { type: 'array', items: { type: 'string' } },
+          uiAction: uiActionSchema,
+        },
+      },
+      render: (_args, value) => {
+        if (!value.ok) {
+          const lines = [`编辑 Excel 失败：${value.error ?? '未知错误'}`]
+          if (value.projectCandidates != null && value.projectCandidates.length > 0) {
+            lines.push('', '可选项目：')
+            for (const c of value.projectCandidates) lines.push(`- ${c.name} | ${c.project}`)
+          }
+          if (value.unitCandidates != null && value.unitCandidates.length > 0) {
+            lines.push('', '可选节点：')
+            for (const u of value.unitCandidates) lines.push(formatUnitCandidateLine(u))
+          }
+          return textBlock(lines.join('\n'))
+        }
+        const tag = value.dryRun === true ? '（预演 dryRun，未落盘）' : '（已原位落盘）'
+        const lines: string[] = [
+          `# Excel 编辑完成${tag}`,
+          `- 文件：${value.fileRel ?? ''}${value.unitId ? `（节点 ${value.unitId}${value.title ? ` · ${value.title}` : ''}）` : ''}`,
+          `- 涉及工作表：${(value.modifiedSheets ?? []).join('、') || '无'} ｜ 变更单元格：${value.changedCells ?? 0} 处 ｜ 重算公式：${value.recalculatedFormulas ?? 0} 个`,
+        ]
+        if (value.version != null && value.version > 0) {
+          lines.push(`- 版本归档：v${value.previousVersion ?? 0} → v${value.version}`)
+        }
+        const diffs = value.diffs ?? []
+        if (diffs.length > 0) {
+          lines.push('', `## 逐格变更对比（前 ${Math.min(diffs.length, 40)} 条）`)
+          for (const d of diffs.slice(0, 40)) {
+            const bPart = d.beforeFormula ? `${d.before} [=${d.beforeFormula}]` : (d.before || '（空）')
+            const aPart = d.afterFormula ? `${d.after} [=${d.afterFormula}]` : (d.after || '（空）')
+            lines.push(`- ${d.sheet}!${d.cell}：${bPart} → ${aPart}`)
+          }
+          if (diffs.length > 40) lines.push(`- … 其余 ${diffs.length - 40} 条已省略`)
+        }
+        const warns = value.warnings ?? []
+        if (warns.length > 0) {
+          lines.push('', '## 提示')
+          for (const w of warns.slice(0, 8)) lines.push(`- ${w}`)
+        }
+        return textBlock(lines.join('\n'))
+      },
+    },
+    isConcurrencySafe: () => false,
+    execute: async (args, exec) => {
+      assertNotScopedSubagent('solution_edit_xlsx', exec)
+      const resolvedProj = resolveRegisteredProject(deps, args.project, agentCwdOf(exec))
+      if (!resolvedProj.ok) {
+        return {
+          ok: false,
+          error: resolvedProj.error,
+          projectCandidates: resolvedProj.candidates,
+        }
+      }
+      const projectDir = resolvedProj.entry.dir
+      const unitQuery = String(args.unit ?? '').trim()
+      const fileQuery = String(args.file ?? '').trim()
+      if (unitQuery === '' && fileQuery === '') {
+        return { ok: false, error: '请提供 unit（目标 .xlsx 节点）或 file（项目内 _源/... 或 成果/... 相对路径）' }
+      }
+      if (!Array.isArray(args.operations) || args.operations.length === 0) {
+        return { ok: false, error: 'operations 必须为非空数组（1–500 条操作）' }
+      }
+      const ops = args.operations as unknown as XlsxEditOp[]
+      const dryRun = args.dryRun === true
+      const note = String(args.note ?? '').trim() || 'AI 修订 Excel'
+
+      let loaded
+      try {
+        loaded = load(projectDir)
+      } catch (e) {
+        return { ok: false, error: '读取项目板失败：' + (e instanceof Error ? e.message : String(e)) }
+      }
+      const board = loaded.board
+      const nums = headingNumbersOf(board)
+
+      let targetNode: Unit | null = null
+      let targetAbs = ''
+      let targetRel = ''
+
+      if (unitQuery !== '') {
+        const hit = resolveNodeOrModuleInBoard(board, unitQuery, nums)
+        if (!hit.ok) {
+          return { ok: false, error: hit.error, unitCandidates: hit.candidates }
+        }
+        if (hit.node.type === 'module') {
+          return { ok: false, error: `「${hit.node.title}」是章节目录而非 .xlsx 任务节点，请指定具体的表格节点` }
+        }
+        targetNode = hit.node
+        const rel = String(hit.node.output ?? '').trim().replace(/\\/g, '/')
+        if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
+          return { ok: false, error: `节点「${hit.node.title}（${hit.node.id}）」的产物（${rel || '空'}）不是 .xlsx 文件` }
+        }
+        const abs = outputAbs(projectDir, rel)
+        if (abs === '' || !existsSync(abs)) {
+          return { ok: false, error: `节点产物文件不存在：${rel}` }
+        }
+        if (!isStrictlyWithinDir(projectDir, abs)) {
+          return { ok: false, error: '节点产物路径越界，已拒绝编辑' }
+        }
+        targetAbs = abs
+        targetRel = rel
+      } else {
+        if (fileQuery.startsWith('\\\\') || fileQuery.startsWith('//') || hasPathTraversalToken(fileQuery)) {
+          return { ok: false, error: '文件路径包含非法穿越或 UNC 前缀，已拒绝访问' }
+        }
+        if (isAbsolute(fileQuery) || /^[A-Za-z]:[\\/]/.test(fileQuery)) {
+          return { ok: false, error: 'file 参数仅支持项目内 _源/... 或 成果/... 相对路径' }
+        }
+        const normRel = fileQuery.replace(/\\/g, '/').replace(/^\.\//, '')
+        if (!normRel.toLowerCase().endsWith('.xlsx')) {
+          return { ok: false, error: `solution_edit_xlsx 仅支持编辑 .xlsx 文件：${normRel}` }
+        }
+        const topSeg = normRel.split('/')[0] ?? ''
+        if (topSeg !== '_源' && topSeg !== '成果') {
+          return { ok: false, error: 'file 参数仅允许编辑项目内 _源/ 或 成果/ 目录下的 .xlsx 文件' }
+        }
+        const allowedRoot = resolvePath(join(projectDir, topSeg))
+        const abs = resolvePath(join(projectDir, normRel))
+        if (!isStrictlyWithinDir(allowedRoot, abs) || !existsSync(abs)) {
+          return { ok: false, error: `目标 .xlsx 文件不存在或不在允许目录内：${normRel}` }
+        }
+        targetAbs = abs
+        targetRel = normRel
+        // 若该文件正好是项目板某个节点的产物，一并关联以执行版本归档
+        const normKey = normRel.toLowerCase()
+        targetNode = board.nodes.find((n) => String(n.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === normKey) ?? null
+      }
+
+      if (dryRun) {
+        try {
+          const res = editXlsxFile(targetAbs, ops, { dryRun: true })
+          return {
+            ok: true,
+            project: projectDir,
+            ...(targetNode != null ? { unitId: targetNode.id, title: targetNode.title } : {}),
+            fileRel: targetRel,
+            dryRun: true,
+            modifiedSheets: res.modifiedSheets,
+            changedCells: res.changedCells,
+            recalculatedFormulas: res.recalculatedFormulas,
+            diffs: res.diffs,
+            warnings: res.warnings,
+          }
+        } catch (e) {
+          const msg = e instanceof XlsxEditError || e instanceof Error ? e.message : String(e)
+          return { ok: false, error: msg }
+        }
+      }
+
+      try {
+        const execResult = await withLock(projectDir, () => {
+          const curBoard = load(projectDir).board
+          const liveNode = targetNode != null
+            ? (curBoard.nodes.find((n) => n.id === targetNode!.id) ?? null)
+            : null
+          let prevVer = 0
+          if (liveNode != null) {
+            const first = ensureFirstVersion(projectDir, liveNode)
+            const curList = listVersions(projectDir, liveNode.id)
+            prevVer = curList.versions.length > 0 ? curList.versions[curList.versions.length - 1].n : (first?.n ?? 0)
+          }
+
+          const edited = editXlsxFile(targetAbs, ops, { dryRun: false })
+          let nextVer = prevVer
+          if (liveNode != null) {
+            const arch = archiveVersion(projectDir, liveNode, 'manual', liveNode.attempts ?? 0, { force: true, note })
+            if (arch != null) nextVer = arch.n
+            if (liveNode.confirmed === true) {
+              liveNode.confirmed = false
+              liveNode.updatedAt = new Date().toISOString()
+              save(projectDir, curBoard, { actor: 'solution:edit-xlsx' })
+            }
+          }
+          try {
+            ensureXlsxSidecar(projectDir, targetAbs)
+          } catch { /* 侧车刷新失败不阻断主流程 */ }
+          return { edited, prevVer, nextVer, liveNode }
+        })
+
+        invalidateStateSnapshot(projectDir)
+        deps.cloudDaemon?.notifyLocalProjectWrite(projectDir)
+
+        const { edited, prevVer, nextVer, liveNode } = execResult
+        return {
+          ok: true,
+          project: projectDir,
+          ...(liveNode != null ? { unitId: liveNode.id, title: liveNode.title } : {}),
+          fileRel: targetRel,
+          dryRun: false,
+          modifiedSheets: edited.modifiedSheets,
+          changedCells: edited.changedCells,
+          recalculatedFormulas: edited.recalculatedFormulas,
+          ...(nextVer > 0 ? { version: nextVer, previousVersion: prevVer } : {}),
+          diffs: edited.diffs,
+          warnings: edited.warnings,
+          ...(liveNode != null ? {
+            uiAction: {
+              kind: 'open_unit' as const,
+              project: projectDir,
+              unitId: liveNode.id,
+              label: `打开节点「${liveNode.title}」`,
+            },
+          } : {}),
+        }
+      } catch (e) {
+        const msg = e instanceof XlsxEditError || e instanceof Error ? e.message : String(e)
+        return { ok: false, error: msg }
+      }
+    },
+  })
+}
+
+/** 构造方案工作台全部 13 个 DSH 原生工具定义 */
 export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   return [
     buildListProjectsTool(deps),
@@ -5460,6 +6266,7 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
     buildReadAttachmentTool(deps),
     buildImportProjectTool(deps),
     buildEditUnitTool(deps),
+    buildEditXlsxTool(deps),
   ]
 }
 

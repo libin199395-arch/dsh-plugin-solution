@@ -26,7 +26,8 @@ import {
   type TableCellSpec,
   type TableColAlign,
 } from '../tablemerge.js'
-import { parseBlockStyleDirective, parseTableMetaLine, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+import { parseBlockStyleDirective, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+import { RotatedImage } from './ui-shared.js'
 
 /* ---------------- v0.30.0：生成内容预览（Markdown 表格 / 图片） ---------------- */
 
@@ -35,7 +36,7 @@ type ArtMdBlock =
   | { kind: 'p'; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
   | { kind: 'code'; text: string }
   | { kind: 'table'; rows: string[][]; cells?: TableCellSpec[][]; colAligns?: TableColAlign[]; tableStyle?: TableMetaLine['tableStyle']; fontSize?: number; colWidths?: number[]; rowHeights?: Array<number | null> }
-  | { kind: 'image'; alt: string; path: string }
+  | { kind: 'image'; alt: string; path: string; rotate?: BlockImageRotate }
   /** v0.48.2：`〖表〗…〖/表〗` / `〖图〗…〖/图〗`（含方括号别名）→ 题注样式，不再把标记露出来 */
   | { kind: 'caption'; tag?: '表' | '图'; text: string }
 
@@ -44,6 +45,18 @@ export function contentMediaUrl(dir: string, rel: string, rev?: number): string 
   // rev：回填后强制换 URL（浏览器对同一 URL 的 <img> 会吃内存缓存；服务端 ETag 管的是 HTTP 缓存）
   const tail = rev != null && rev > 0 ? '&v=' + String(rev) : ''
   return API + '/content/media?dialog=' + encodeURIComponent(dir) + '&rel=' + encodeURIComponent(rel) + tail
+}
+
+/** 是否为浏览器原生不支持直接光栅渲染的 Word 矢量图（.emf / .wmf） */
+export function isWordNativeVectorPath(path: string): boolean {
+  return /\.(?:emf|wmf)(?:[?#].*)?$/i.test(String(path ?? '').trim())
+}
+
+/** 浏览器加载 .emf / .wmf 失败时的友好占位文案 */
+export function wordVectorFallbackText(path: string): string {
+  const clean = String(path ?? '').trim().replace(/\\/g, '/').replace(/[?#].*$/, '')
+  const name = clean.split('/').filter((s) => s !== '').pop() || clean
+  return 'Word 原生矢量图（' + name + '），导出 Word 后正常显示'
 }
 
 /**
@@ -367,6 +380,7 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
     }
   }
   let pendingTblMeta: TableMetaLine | null = null
+  let pendingImageRotate: BlockImageRotate | undefined
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
     if (/^\s{0,3}(`{3,}|~{3,})/.test(line)) {
@@ -376,9 +390,21 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
       continue
     }
     if (inFence) { buf.push(line); continue }
-    if (line.trim() === '') { flush(); continue }
-    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(line)
-    if (im != null) { flush(); out.push({ kind: 'image', alt: im[1], path: im[2] }); continue }
+    if (line.trim() === '') { flush(); pendingImageRotate = undefined; continue }
+    const imgFmt = parseBlockStyleDirective(line)
+    if (imgFmt.text.trim() === '' && imgFmt.rotate != null && i + 1 < lines.length && /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.test(lines[i + 1])) {
+      flush()
+      pendingImageRotate = imgFmt.rotate
+      continue
+    }
+    const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(imgFmt.text)
+    if (im != null) {
+      flush()
+      const rot = imgFmt.rotate ?? pendingImageRotate
+      pendingImageRotate = undefined
+      out.push({ kind: 'image', alt: im[1], path: im[2], ...(rot != null && rot !== 0 ? { rotate: rot } : {}) })
+      continue
+    }
     // v0.48.2：题注标记独占一行（`【表】表名【/表】` / `〖图〗图名〖/图〗`）→ 题注样式，与合稿一致
     const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
     if (cap != null) { flush(); out.push({ kind: 'caption', tag: cap[1] as '表' | '图', text: cap[2].trim() }); continue }
@@ -575,18 +601,24 @@ export function ArtPreview(props: {
         key: 'i' + String(i),
         'data-block-idx': String(i),
       },
-        h('img', {
+        h(RotatedImage, {
           className: 'sw-md-img', src, alt: b.alt, loading: 'lazy',
+          rotate: b.rotate,
           title: '点一下看原图',
           style: { cursor: 'zoom-in' },
           onError: (e: { currentTarget: HTMLImageElement }) => {
             const img = e.currentTarget
             img.style.display = 'none'
-            const box = img.parentElement
+            const box = img.closest('figure') ?? img.parentElement
             if (box == null || box.querySelector('.sw-md-imgerr') != null) return
             const tip = document.createElement('div')
-            tip.className = 'sw-dim sw-md-imgerr'
-            tip.textContent = '图未找到：' + b.path + '（图必须放进对话目录，如 _源/图/xxx.svg，正文只写相对路径）'
+            if (isWordNativeVectorPath(b.path)) {
+              tip.className = 'sw-md-imgerr sw-md-img-vector'
+              tip.textContent = wordVectorFallbackText(b.path)
+            } else {
+              tip.className = 'sw-dim sw-md-imgerr'
+              tip.textContent = '图未找到：' + b.path + '（图必须放进对话目录，如 _源/图/xxx.svg，正文只写相对路径）'
+            }
             box.appendChild(tip)
           },
           onClick: props.onPreview == null ? undefined : () => props.onPreview?.(src),

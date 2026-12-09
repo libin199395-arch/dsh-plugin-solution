@@ -308,7 +308,15 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     },
     units,
     // 全部主方案节点（含模块，已彻底排除独立配套材料节点及其专属模块）：面板用来还原"模块 → 节"的层级
-    nodes: mainNodes.map((n) => ({ id: n.id, type: n.type, parent: n.parent ?? null, title: n.title, status: n.status, phase: n.phase ?? null })),
+    nodes: mainNodes.map((n) => ({
+      id: n.id,
+      type: n.type,
+      parent: n.parent ?? null,
+      title: n.title,
+      status: n.status,
+      phase: n.phase ?? null,
+      ...(n.doc === false ? { doc: false } : {}),
+    })),
     // 按合稿口径自动计算的标题层级编号（纯展示用，基于完整未筛选的 board）
     headingNums: headingNumbersOf(b),
     events: tailEvents(project, 40),

@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node
 import { join } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { writeFileSyncRetry } from './fsretry.js'
+import { setCellShading } from './tablemerge.js'
 
 export interface SpawnLike {
   (command: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }>
@@ -40,6 +41,8 @@ export interface ImportedImage {
   width?: string
   height?: string
   relId?: string
+  /** 顺时针旋转角（0/90/180/270；来自 DrawingML <a:xfrm rot> 或 VML rotation） */
+  rotate?: 0 | 90 | 180 | 270
 }
 
 export interface ImportedComment {
@@ -835,6 +838,19 @@ interface RawXmlPic {
   rId: string
   width?: string
   height?: string
+  rotate?: 0 | 90 | 180 | 270
+}
+
+function normalizeDocImportRotate(deg: number): 0 | 90 | 180 | 270 {
+  if (!Number.isFinite(deg)) return 0
+  const mod = ((Math.round(deg / 90) * 90) % 360 + 360) % 360
+  return mod === 90 || mod === 180 || mod === 270 ? mod : 0
+}
+
+function formatImportedImageMd(alt: string, relPath: string, rotate?: 0 | 90 | 180 | 270): string {
+  const safeAlt = alt.replace(/[[\]]/g, ' ')
+  const prefix = rotate === 90 || rotate === 180 || rotate === 270 ? '<!-- fmt: rotate=' + String(rotate) + ' -->' : ''
+  return prefix + '![' + safeAlt + '](' + relPath + ')'
 }
 
 function extractInlinePictures(xml: string): RawXmlPic[] {
@@ -850,14 +866,24 @@ function extractInlinePictures(xml: string): RawXmlPic[] {
       const ext = /<wp:extent\b([^>]*)\/?>/i.exec(blk)?.[1] ?? ''
       const cx = Number(/\bcx\s*=\s*["'](\d+)["']/i.exec(ext)?.[1] ?? '0')
       const cy = Number(/\bcy\s*=\s*["'](\d+)["']/i.exec(ext)?.[1] ?? '0')
+      const rotRaw = /<a:xfrm\b[^>]*\brot\s*=\s*["'](-?\d+)["']/i.exec(blk)?.[1]
+      const rotate = rotRaw != null ? normalizeDocImportRotate(Number(rotRaw) / 60_000) : 0
+      const visCx = (rotate === 90 || rotate === 270) && cy > 0 ? cy : cx
+      const visCy = (rotate === 90 || rotate === 270) && cx > 0 ? cx : cy
       out.push({
         rId: blip[1],
-        ...(cx > 0 ? { width: String(Math.round((cx / 360_000) * 10) / 10) + 'cm' } : {}),
-        ...(cy > 0 ? { height: String(Math.round((cy / 360_000) * 10) / 10) + 'cm' } : {}),
+        ...(visCx > 0 ? { width: String(Math.round((visCx / 360_000) * 10) / 10) + 'cm' } : {}),
+        ...(visCy > 0 ? { height: String(Math.round((visCy / 360_000) * 10) / 10) + 'cm' } : {}),
+        ...(rotate !== 0 ? { rotate } : {}),
       })
     } else {
       const img = /<v:imagedata\b[^>]*\b(?:r:id|o:relid)\s*=\s*["']([^"']+)["']/i.exec(blk)
-      if (img != null) out.push({ rId: img[1] })
+      if (img != null) {
+        const shapeStyle = /<v:shape\b[^>]*\bstyle\s*=\s*["']([^"']+)["']/i.exec(blk)?.[1] ?? ''
+        const vmlRot = /(?:^|;)\s*rotation\s*:\s*([+-]?\d+(?:\.\d+)?)\s*(?:deg|°|fd)?/i.exec(shapeStyle)?.[1]
+        const rotate = vmlRot != null ? normalizeDocImportRotate(Number(vmlRot)) : 0
+        out.push({ rId: img[1], ...(rotate !== 0 ? { rotate } : {}) })
+      }
     }
   }
   return out
@@ -869,16 +895,51 @@ function countXmlPictures(xml: string): number {
   return matches?.length ?? 0
 }
 
+/**
+ * 从单元格 `<w:tcPr>` 中解析 `<w:shd .../>` 底纹填充色（返回 6 位大写 hex，不含 `#`；无有效底纹返回 null）。
+ *
+ * 口径：
+ *  - `w:val` 为 `nil` 或 `none` 视为无底纹；
+ *  - 优先读取 `w:fill`（合法 6 位 RGB 且非 `auto`、非纯白 `FFFFFF`）；
+ *  - 兼容部分 Word/WPS 实色模式：当 `w:val` 为 `solid` 或 `pct100` 且 `w:fill` 为空/`auto` 时，兜底读取 `w:color`。
+ */
+function parseCellShadingHex(tcPr: string): string | null {
+  const shdM = /<w:shd\b([^>]*)\/?>/i.exec(tcPr)
+  if (shdM == null) return null
+  const attrs = shdM[1]
+  const val = (/\bw:val\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '').trim().toLowerCase()
+  if (val === 'nil' || val === 'none') return null
+  const normHex = (raw: string | undefined): string | null => {
+    const s = (raw ?? '').trim().replace(/^#/, '').toUpperCase()
+    if (s === '' || s === 'AUTO' || s === 'FFFFFF') return null
+    return /^[0-9A-F]{6}$/.test(s) ? s : null
+  }
+  const fillRaw = /\bw:fill\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+  const fillHex = normHex(fillRaw)
+  if (fillHex != null) return fillHex
+  const fillTrim = (fillRaw ?? '').trim().toLowerCase()
+  if ((val === 'solid' || val === 'pct100') && (fillTrim === '' || fillTrim === 'auto')) {
+    const colorRaw = /\bw:color\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    return normHex(colorRaw)
+  }
+  return null
+}
+
 function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: boolean } {
   const inner = innerXmlOf(tblXml)
   const trXmls = extractDirectXmlChildren(inner, 'w:tr')
-  const rows: string[][] = []
+  interface RawCell {
+    text: string
+    isCont: boolean
+    shading: string | null
+  }
+  const rawRows: RawCell[][] = []
   let minCols = Infinity
   let maxCols = 0
   for (let rowIdx = 0; rowIdx < trXmls.length; rowIdx += 1) {
     const trXml = trXmls[rowIdx]
     const tcXmls = extractDirectXmlChildren(innerXmlOf(trXml), 'w:tc')
-    const row: string[] = []
+    const row: RawCell[] = []
     for (const tcXml of tcXmls) {
       const tcInner = innerXmlOf(tcXml)
       const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
@@ -898,9 +959,9 @@ function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: bool
       const isVMergeCont = rowIdx > 0 && vMergeM != null && vMergeVal !== 'restart'
 
       if (isHMergeCont) {
-        row.push('【合并左】')
+        row.push({ text: '【合并左】', isCont: true, shading: null })
       } else if (isVMergeCont) {
-        row.push('【合并上】')
+        row.push({ text: '【合并上】', isCont: true, shading: null })
       } else {
         const pXmls = extractDirectXmlChildren(tcInner, 'w:p')
         const parts: string[] = []
@@ -912,18 +973,49 @@ function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: bool
             parts.push(runs.map((r) => r.text).join(''))
           }
         }
-        row.push(parts.join(' ').trim())
+        row.push({ text: parts.join(' ').trim(), isCont: false, shading: parseCellShadingHex(tcPr) })
       }
       for (let k = 1; k < span; k += 1) {
-        row.push('【合并左】')
+        row.push({ text: '【合并左】', isCont: true, shading: null })
       }
     }
     if (row.length < minCols) minCols = row.length
     if (row.length > maxCols) maxCols = row.length
-    rows.push(row)
+    rawRows.push(row)
   }
+
+  // 统一表头底纹防污染：第 0 行所有非延续格同色（非空）时不写【底纹=...】，
+  // 紧随其后含【合并上】且非延续格同色的连续多行表头同样跳过。
+  const skipHeaderShadingRows = new Set<number>()
+  if (rawRows.length > 0) {
+    const r0NonCont = rawRows[0].filter((c) => !c.isCont)
+    const headerHex = r0NonCont.length > 0 ? r0NonCont[0].shading : null
+    if (headerHex != null && r0NonCont.every((c) => c.shading === headerHex)) {
+      skipHeaderShadingRows.add(0)
+      for (let r = 1; r < rawRows.length; r += 1) {
+        const hasMergeUp = rawRows[r].some((c) => c.isCont && c.text === '【合并上】')
+        if (!hasMergeUp) break
+        const nonCont = rawRows[r].filter((c) => !c.isCont)
+        if (nonCont.every((c) => c.shading === headerHex)) {
+          skipHeaderShadingRows.add(r)
+        } else {
+          break
+        }
+      }
+    }
+  }
+
+  const rows: string[][] = rawRows.map((row, rowIdx) =>
+    row.map((cell) => {
+      if (cell.isCont) return cell.text
+      const cleanText = rowIdx === 0 ? cell.text.replace(/\*\*/g, '') : cell.text
+      if (cell.shading != null && !skipHeaderShadingRows.has(rowIdx)) {
+        return setCellShading(cleanText, cell.shading)
+      }
+      return cleanText
+    }),
+  )
   const suspectedMerge = rows.length > 0 && minCols !== maxCols
-  if (rows.length > 0) rows[0] = rows[0].map((c) => c.replace(/\*\*/g, ''))
   return { rows, suspectedMerge }
 }
 
@@ -1761,7 +1853,12 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         imageCache.set(mediaPath, saved)
       }
       imageCount += 1
-      out.push({ ...saved })
+      out.push({
+        ...saved,
+        ...(rp.width != null ? { width: rp.width } : {}),
+        ...(rp.height != null ? { height: rp.height } : {}),
+        ...(rp.rotate != null && rp.rotate !== 0 ? { rotate: rp.rotate } : {}),
+      })
     }
     return out
   }
@@ -1870,7 +1967,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           if (tblPics.length > 0) {
             for (const p of tblPics) {
               imgs.push(p)
-              body.push('![' + p.alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+              body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate))
             }
             warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
           }
@@ -1908,7 +2005,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         if (tblPics.length > 0) {
           for (const p of tblPics) {
             imgs.push(p)
-            body.push('![' + p.alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+            body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate))
           }
           warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
         }
@@ -1970,7 +2067,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           for (const p of pics) {
             p.alt = alt
             imgs.push(p)
-            body.push('![' + alt.replace(/[[\]]/g, ' ') + '](' + p.relPath + ')')
+            body.push(formatImportedImageMd(alt, p.relPath, p.rotate))
           }
           continue
         }

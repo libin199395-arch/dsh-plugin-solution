@@ -8,7 +8,7 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
-import { contentMediaUrl } from './mdview.js'
+import { contentMediaUrl, isWordNativeVectorPath, wordVectorFallbackText } from './mdview.js'
 import { computeTableWidthPct, createEmptyMdTable, serializeMdTable, type MdTable } from './mdtable.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { SvgEditorModal } from './svg-editor.js'
@@ -44,6 +44,12 @@ import { FORMAT_CHANGED_EVENT, cssFontFamily, formatPageNumByFmt, headingPrefixO
 import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchImagePageRule } from '../imagepagerule.js'
+import {
+  classifyAssembleWarning,
+  matchWarningChapter,
+  summarizeAssembleWarnings,
+  type AssembleWarningKind,
+} from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import {
   COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM,
@@ -56,7 +62,7 @@ import {
   type CoverTableBlock, type CoverTableStyle, type ProjectFormCatalogLite,
 } from './coverblock.js'
 import { ProjectCoverModal } from './cover-manager.js'
-import { ConfirmDialog, HScrollBar, MdTableModal, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { ConfirmDialog, HScrollBar, MdTableModal, RotatedImage, UiIcon, useMobileNarrow } from './ui-shared.js'
 import { replaceAllLiteral } from './search-modal.js'
 import {
   applyHistoryRedo,
@@ -155,6 +161,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [collapsedToc, setCollapsedToc] = useState<Set<string>>(() => new Set())
   const tocCollapseInitRef = useRef(false)
   const [warnOpen, setWarnOpen] = useState(false)
+  const [warnFilter, setWarnFilter] = useState<'all' | AssembleWarningKind>('all')
   const [warnPos, setWarnPos] = useState<{ top: number; left: number }>({ top: 96, left: 160 })
   const [layout, setLayout] = useState<PreviewLayoutMode>('single')
   const [zoom, setZoom] = useState<number>(() => (initViewportW > 0 && initViewportW < 820 ? calcMobileFitZoom(initViewportW) : 1))
@@ -1828,8 +1835,13 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         }
       }
     } else if (blockText.trim() !== '') {
-      const needle = blockText.trim().slice(0, 36)
-      const hit = blks.find((b) => (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption') && findPlainMatchRangeInMd(b.text, needle) != null)
+      const rawNeedle = blockText.trim().slice(0, 36)
+      const strippedNeedle = stripLeadingHeadingNumber(blockText.trim()).slice(0, 36)
+      const hit = blks.find((b) =>
+        (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption')
+        && (findPlainMatchRangeInMd(b.text, rawNeedle) != null
+          || (strippedNeedle !== '' && strippedNeedle !== rawNeedle && findPlainMatchRangeInMd(b.text, strippedNeedle) != null)),
+      )
       if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, beforeDir, afterDir)
     }
 
@@ -1847,6 +1859,90 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
     updateDraftMd(nodeId, nextMd, true)
     props.toast(toastMsg + '（Ctrl+Z 可撤回）')
+  }
+
+  /** 在正在编辑节点自身标题时，从顶栏 Ribbon 一键在标题前插入分页符或横/纵向分节符 */
+  const insertDirectiveForEditingTitle = async (
+    directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->',
+    toastMsg: string,
+  ): Promise<void> => {
+    const cur = editingTitle
+    if (cur == null || cur.saving || data == null) return
+    // 先保存未提交的标题改动（如有）
+    const nextTitle = cur.draft.trim()
+    if (nextTitle !== '' && nextTitle !== cur.origTitle.trim() && !titleCommitRef.current) {
+      titleCommitRef.current = true
+      setEditingTitle((prev) => (prev != null && prev.nodeId === cur.nodeId ? { ...prev, saving: true } : prev))
+      try {
+        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
+          dialog: props.dir,
+          id: cur.nodeId,
+          fields: { title: nextTitle },
+          syncMergedParent: true,
+        })
+        if (j.ok === true) {
+          props.onRefresh?.()
+        } else {
+          props.toast('修改标题失败：' + String(j.error ?? '未知错误'))
+        }
+      } catch (e) {
+        props.toast('修改标题失败：' + (e instanceof Error ? e.message : String(e)))
+      } finally {
+        titleCommitRef.current = false
+      }
+    }
+    setEditingTitle(null)
+
+    const st = data.nodeStates[cur.nodeId]
+    let targetNodeId = cur.nodeId
+    let redirectedLabel = ''
+    if (st == null || st.kind !== 'task' || !st.isText) {
+      // 纯容器模块无独立 .md：自动定位该模块下首个可编辑任务节点
+      const toc = data.tocItems
+      const modIdx = toc.findIndex((t) => t.id === cur.nodeId)
+      const modLv = modIdx >= 0 ? toc[modIdx].level : 0
+      let foundId = ''
+      let foundTitle = ''
+      if (modIdx >= 0) {
+        for (let k = modIdx + 1; k < toc.length; k += 1) {
+          const t = toc[k]
+          if (t.isSubHeading) continue
+          if (t.level <= modLv) break
+          const cst = data.nodeStates[t.id]
+          if (cst != null && cst.kind === 'task' && cst.isText) {
+            foundId = t.id
+            foundTitle = t.title
+            break
+          }
+        }
+      }
+      if (foundId === '') {
+        props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
+        return
+      }
+      targetNodeId = foundId
+      redirectedLabel = '（已插入至本章首个正文节「' + foundTitle + '」之前）'
+    }
+
+    const d = await ensureNodeDraftLoaded(targetNodeId)
+    if (d == null) return
+    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
+    const sep = eol + eol
+    const trimmed = d.md.trim()
+    const nextMd = trimmed === ''
+      ? directive
+      : (trimmed.startsWith(directive) ? d.md : directive + sep + trimmed)
+    if (nextMd === d.md) {
+      props.toast('该标题前已存在相同指令')
+      return
+    }
+    if (activeDraftKey === targetNodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    updateDraftMd(targetNodeId, nextMd, true)
+    props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
   }
 
   const effectiveSpec = useMemo<DocPreviewSpec | null>(() => {
@@ -2547,9 +2643,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const jumpFromWarning = (msg: string): void => {
     setWarnOpen(false)
     if (data == null) return
-    const m = /【([^】]+)】/.exec(msg)
-    const key = m != null ? m[1] : ''
-    const hit = data.tocItems.find((t) => (key !== '' && t.title === key) || msg.includes(t.id) || msg.includes(t.title))
+    const hit = matchWarningChapter(msg, data.tocItems)
     if (hit != null) jumpToNode(hit.id)
   }
 
@@ -2899,10 +2993,11 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       },
         ...bgImages.map((l, i) => (
           l.imageUrl != null && l.imageUrl !== ''
-            ? h('img', {
+            ? h(RotatedImage, {
               key: 'bg-' + String(i),
               src: l.imageUrl,
               alt: '封面背景',
+              rotate: l.rotate,
               className: 'sw-covbg' + (l.width != null && l.width > 0 ? ' wm' : ''),
               style: l.width != null && l.width > 0 ? { width: String(Math.min(l.width, paperWCm)) + 'cm' } : undefined,
             })
@@ -2921,7 +3016,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 style: l.align != null ? { textAlign: l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h('img', { src: l.imageUrl, alt: '封面页眉图片', style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[页眉图] ' + String(l.image ?? ''))),
               )
             }),
@@ -2939,7 +3034,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 style: l.align != null ? { textAlign: l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h('img', { src: l.imageUrl, alt: '封面页脚图片', style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[页脚图] ' + String(l.image ?? ''))),
               )
             }),
@@ -2971,7 +3066,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 style: l.align != null ? { textAlign: l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h('img', { src: l.imageUrl, alt: '封面图片', style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[图片] ' + String(l.image ?? ''))),
               )
             }
@@ -3383,10 +3478,11 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
               },
             }, '编辑 SVG')
             : null,
-          h('img', {
+          h(RotatedImage, {
             className: 'sw-ap-img',
             src: contentMediaUrl(props.dir, it.path, mediaRev),
             alt: it.caption ?? '',
+            rotate: it.rotate,
             loading: 'lazy',
             title: canEditSvgNow ? '双击编辑 SVG' : undefined,
             style: isStandalone
@@ -3407,6 +3503,18 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
               : undefined,
             onDoubleClick: canEditSvgNow
               ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
+              : undefined,
+            onError: isWordNativeVectorPath(it.path)
+              ? (e: { currentTarget: HTMLImageElement }) => {
+                const img = e.currentTarget
+                img.style.display = 'none'
+                const box = img.closest('.sw-ap-fig') ?? img.parentElement
+                if (box == null || box.querySelector('.sw-md-img-vector') != null) return
+                const tip = document.createElement('div')
+                tip.className = 'sw-md-img-vector'
+                tip.textContent = wordVectorFallbackText(it.path)
+                box.insertBefore(tip, img.nextSibling)
+              }
               : undefined,
           }),
           svgHitCount > 0
@@ -4311,14 +4419,46 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                     style: { top: String(warnPos.top) + 'px', left: String(warnPos.left) + 'px' },
                   },
                     warnCount > 0
-                      ? [
-                        h('div', { key: 'wh', className: 'sw-ap-warndrop-h' }, '合稿提醒（' + String(warnCount) + '，点击定位章节）'),
-                        ...data!.warnings.map((w, wi) => h('div', {
-                          key: 'w-' + String(wi),
-                          className: 'sw-ap-warnitem',
-                          onClick: () => jumpFromWarning(w),
-                        }, String(wi + 1) + '. ' + w)),
-                      ]
+                      ? (() => {
+                        const warnSummary = summarizeAssembleWarnings(data!.warnings)
+                        const hasCaptionWarn = warnSummary.missingTable > 0 || warnSummary.missingFigure > 0
+                        const nonZeroKinds = [warnSummary.missingTable, warnSummary.missingFigure, warnSummary.other].filter((n) => n > 0).length
+                        const showWarnFilters = hasCaptionWarn && nonZeroKinds >= 2
+                        const activeFlt: 'all' | AssembleWarningKind = !showWarnFilters
+                          ? 'all'
+                          : (warnFilter === 'missing-table-caption' && warnSummary.missingTable === 0)
+                            || (warnFilter === 'missing-figure-caption' && warnSummary.missingFigure === 0)
+                            || (warnFilter === 'other' && warnSummary.other === 0)
+                            ? 'all'
+                            : warnFilter
+                        const visibleWarns = activeFlt === 'all'
+                          ? data!.warnings
+                          : data!.warnings.filter((w) => classifyAssembleWarning(w) === activeFlt)
+                        const filterTabs: Array<{ key: 'all' | AssembleWarningKind; label: string; count: number }> = [
+                          { key: 'all', label: '全部', count: warnSummary.total },
+                          ...(warnSummary.missingTable > 0 ? [{ key: 'missing-table-caption' as const, label: '缺表注', count: warnSummary.missingTable }] : []),
+                          ...(warnSummary.missingFigure > 0 ? [{ key: 'missing-figure-caption' as const, label: '缺图注', count: warnSummary.missingFigure }] : []),
+                          ...(warnSummary.other > 0 ? [{ key: 'other' as const, label: '其他', count: warnSummary.other }] : []),
+                        ]
+                        return [
+                          h('div', { key: 'wh', className: 'sw-ap-warndrop-h' }, '合稿提醒（' + String(warnCount) + '，点击定位章节）'),
+                          showWarnFilters
+                            ? h('div', { key: 'wf', className: 'sw-ap-warn-filters', role: 'group', 'aria-label': '合稿提醒分类筛选' },
+                              ...filterTabs.map((tab) => h('button', {
+                                key: tab.key,
+                                type: 'button',
+                                className: 'sw-ap-warn-flt' + (activeFlt === tab.key ? ' on' : ''),
+                                onClick: () => setWarnFilter(tab.key),
+                              }, tab.label + ' ' + String(tab.count))),
+                            )
+                            : null,
+                          ...visibleWarns.map((w, wi) => h('div', {
+                            key: 'w-' + activeFlt + '-' + String(wi),
+                            className: 'sw-ap-warnitem',
+                            onClick: () => jumpFromWarning(w),
+                          }, String(wi + 1) + '. ' + w)),
+                        ]
+                      })()
                       : null,
                     unconfCount > 0
                       ? [
@@ -4638,6 +4778,35 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           const hasCoverRibbonHost = !reviewMode && activeDraft != null && activeDraft.kind === 'cover' && !activeDraft.loading
           const hasNodeRibbonHost = activeDraft != null && activeDraft.kind === 'node' && !activeDraft.loading && (isSingleBlockActive || mountedNodeIds.has(activeDraft.nodeId))
           const hasRibbonHost = hasNodeRibbonHost || hasCoverRibbonHost
+          const titleRibbonEl = !hasRibbonHost && editingTitle != null
+            ? h('div', { className: 'sw-ap-title-ribbon', role: 'toolbar', 'aria-label': '标题分页与分节操作' },
+              h('span', { className: 'sw-ap-title-ribbon-lbl' }, '标题前插入'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: editingTitle.saving,
+                title: '在此标题上方插入分页符（标题连同正文移至下一页）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: () => { void insertDirectiveForEditingTitle('<!-- pagebreak -->', '已在标题前插入分页符') },
+              }, '⤓ 插入分页符'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: editingTitle.saving,
+                title: '从此标题起切换为横向页面（标题连同正文进入横向新节）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: landscape -->', '已将此标题切至横向新页') },
+              }, '⇄ 下页切横向'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: editingTitle.saving,
+                title: '从此标题起切换为纵向页面（标题连同正文进入纵向新节）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: portrait -->', '已将此标题切至纵向新页') },
+              }, '⇅ 下页切纵向'),
+            )
+            : null
           return h('div', { className: 'sw-ap-ribbon', role: 'region', 'aria-label': '直编格式与保存功能区' },
             h('div', { className: 'sw-ap-ribbon-track' },
               h('div', {
@@ -4646,7 +4815,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 style: hasRibbonHost ? undefined : { display: 'none' },
               }),
               !hasRibbonHost
-                ? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' })
+                ? (titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' }))
                 : null,
               h('div', { className: 'sw-ap-ribbon-acts' },
                 h('span', { className: 'sw-ribbon-div', 'aria-hidden': 'true' }),

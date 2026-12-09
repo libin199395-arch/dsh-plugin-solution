@@ -392,8 +392,11 @@ interface ImMetricsView {
   steps: number
   inputTokens: number
   cachedTokens: number
+  cacheWriteTokens?: number
   outputTokens: number
   totalTokens: number
+  contextTokens?: number
+  cost?: number
   cacheHitPct: number
   tokPerSec: number
   model?: string
@@ -467,16 +470,21 @@ export type ImTab = 'idea' | 'unit' | 'running'
 export const HOME_IM_SCOPE = '__home__'
 export const HOME_ASSISTANT_THREAD_ID = 'home:assistant'
 
-/** Prompt 214：日常会话高上下文轻提醒阈值（累计 >= 200k tok 提示新建干净会话） */
+/** Prompt 214 / Prompt 269：日常会话高上下文轻提醒阈值（有 contextTokens 时按 60k 窗口 / 400k 累计触发，旧数据回退 200k 累计） */
 export const IM_HIGH_CONTEXT_TOKENS = 200_000
 
 /** 判断当前会话是否应展示「上下文较长 · 新建会话」轻提醒按钮 */
 export function shouldShowHighContextHint(
   detail: Pick<ImMessagesResp, 'kind' | 'metrics'> | null | undefined,
 ): boolean {
-  return detail?.kind === 'idea'
-    && detail.metrics != null
-    && detail.metrics.totalTokens >= IM_HIGH_CONTEXT_TOKENS
+  if (detail?.kind !== 'idea' || detail.metrics == null) return false
+  const ctx = typeof detail.metrics.contextTokens === 'number' && Number.isFinite(detail.metrics.contextTokens)
+    ? detail.metrics.contextTokens
+    : 0
+  if (ctx > 0) {
+    return ctx >= 60_000 || detail.metrics.totalTokens >= 400_000
+  }
+  return detail.metrics.totalTokens >= IM_HIGH_CONTEXT_TOKENS
 }
 
 /** 判断会话 ID 是否属于全局工作台助手域（历史 `home:assistant` 或首页新建 `home:*`） */
@@ -684,6 +692,46 @@ function fmtCompactTok(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M'
   if (n >= 1_000) return String(Math.round(n / 1_000)) + 'K'
   return String(Math.round(n))
+}
+
+function fmtImMetricCost(cost: number): string {
+  if (!Number.isFinite(cost) || cost <= 0) return ''
+  if (cost >= 0.01) return `约 ¥${cost.toFixed(2)}`
+  return '< ¥0.01'
+}
+
+function formatImTokenMetricLabel(m: ImMetricsView): string {
+  const ctx = typeof m.contextTokens === 'number' && Number.isFinite(m.contextTokens) && m.contextTokens > 0
+    ? m.contextTokens
+    : 0
+  const base = ctx > 0
+    ? `上下文 ${fmtCompactTok(ctx)} · 累计 ${fmtCompactTok(m.totalTokens)}` + (m.cacheHitPct > 0 ? `（命中 ${m.cacheHitPct}%）` : '')
+    : `${fmtCompactTok(m.totalTokens)} tok` + (m.cacheHitPct > 0 ? ` · 缓存命中 ${m.cacheHitPct}%` : '')
+  const costText = typeof m.cost === 'number' && Number.isFinite(m.cost) && m.cost > 0
+    ? fmtImMetricCost(m.cost)
+    : ''
+  return costText !== '' ? `${base} · ${costText}` : base
+}
+
+function formatImTokenMetricTitle(m: ImMetricsView): string {
+  const fmtInt = (v: number): string => Math.max(0, Math.round(Number.isFinite(v) ? v : 0)).toLocaleString('zh-CN')
+  const lines: string[] = []
+  const ctx = typeof m.contextTokens === 'number' && Number.isFinite(m.contextTokens) && m.contextTokens > 0
+    ? m.contextTokens
+    : 0
+  if (ctx > 0) {
+    lines.push(`当前上下文（最近一步窗口）：${fmtInt(ctx)} tok`)
+  }
+  lines.push(
+    `累计消耗（各步合计）：${fmtInt(m.totalTokens)} tok` + (m.cacheHitPct > 0 ? `（缓存命中 ${m.cacheHitPct}%）` : ''),
+  )
+  lines.push(
+    `拆解：新输入 ${fmtInt(m.inputTokens)} / 缓存命中 ${fmtInt(m.cachedTokens)} / 缓存写入 ${fmtInt(m.cacheWriteTokens ?? 0)} / 输出 ${fmtInt(m.outputTokens)}`,
+  )
+  if (typeof m.cost === 'number' && Number.isFinite(m.cost) && m.cost > 0) {
+    lines.push(`折算金额：¥${m.cost.toFixed(4)}（按官方价与峰谷时段折算，仅供参考）`)
+  }
+  return lines.join('\n')
 }
 
 export interface ImAttachFileBadge {
@@ -3430,9 +3478,12 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
               )
               : null,
             showTokens
-              ? h('span', { className: 'sw-im-metric' },
+              ? h('span', {
+                className: 'sw-im-metric sw-im-metric-tok',
+                title: formatImTokenMetricTitle(metrics!),
+              },
                 imSvg(['M8 2.5a5.5 5.5 0 1 0 5.5 5.5', 'M8 2.5V8h5.5'], 13),
-                `${fmtCompactTok(metrics!.totalTokens)} tok` + (metrics!.cacheHitPct > 0 ? ` · 缓存命中 ${metrics!.cacheHitPct}%` : ''),
+                formatImTokenMetricLabel(metrics!),
               )
               : null,
             showHighContextHint

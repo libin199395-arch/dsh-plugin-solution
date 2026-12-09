@@ -52,6 +52,12 @@ export const BASE_CSS = `
 .sw-mid.is-swapped>.sw-detail .sw-panel-h-acts-in{justify-content:flex-start}
 .sw-mid.is-swapped>.sw-detail .sw-panel-h-titlewrap{align-items:flex-end;text-align:right}
 .sw-mid.is-swapped>.sw-detail .sw-panel-h-titlewrap .sw-panel-h-top,.sw-mid.is-swapped>.sw-detail .sw-panel-h-titlewrap .sw-hdr-submeta{justify-content:flex-end}
+/* Prompt 258：左目录右详情布局下，桌面端「生成内容」卡片头同步镜像对齐 */
+.sw-mid.is-swapped>.sw-detail .sw-block-art>.sw-block-h{flex-direction:row-reverse}
+.sw-mid.is-swapped>.sw-detail .sw-art-acts-scroll{margin-left:0;margin-right:auto}
+.sw-mid.is-swapped>.sw-detail .sw-art-acts{justify-content:flex-start}
+.sw-mid.is-swapped>.sw-detail .sw-art-titlewrap{align-items:flex-end;text-align:right}
+.sw-mid.is-swapped>.sw-detail .sw-art-titlewrap .sw-art-submeta{justify-content:flex-end}
 .sw-main{position:relative;flex:1;min-height:0;min-width:0;display:flex;flex-direction:column;container-type:inline-size;container-name:sw-main}
 /* 两栏（v0.16.2）：左（节点详情常驻）/ 右（模块树 + 项目，吃满剩余宽度）
    老板原话：「把节点信息页面放到左侧，原来的左侧会话取消」。详情栏现在是"信息栏"，
@@ -293,14 +299,29 @@ export const BASE_CSS = `
 .sw-flt-colorbtn{flex-direction:column;gap:1px;padding:0 6px !important;min-width:26px}
 .sw-flt-color-a{font-weight:700;font-size:12px;line-height:1}
 .sw-flt-color-bar{width:14px;height:3px;border-radius:1px}
-.sw-flt-color-pop{position:absolute;left:50%;transform:translateX(-50%);top:calc(100% + 5px);z-index:45;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,.16);display:flex;flex-direction:column;gap:6px;min-width:154px}
+.sw-flt-color-pop{position:absolute;left:50%;transform:translateX(-50%);top:calc(100% + 5px);z-index:45;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;box-shadow:0 8px 24px rgba(15,23,42,.16);display:flex;flex-direction:column;gap:6px;min-width:196px;box-sizing:border-box}
 .sw-flt-swatches{display:grid;grid-template-columns:repeat(6,20px);gap:5px}
 .sw-flt-swatch{width:20px;height:20px;border-radius:4px;border:1px solid rgba(15,23,42,.2);cursor:pointer;padding:0}
 .sw-flt-swatch:hover{transform:scale(1.12)}
 .sw-flt-swatch.on{outline:2px solid #2563eb;outline-offset:1px}
-.sw-flt-color-ft{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid #e2e8f0}
-.sw-flt-color-custom{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#475569;cursor:pointer}
-.sw-flt-color-custom input[type="color"]{width:20px;height:20px;border:none;padding:0;background:transparent;cursor:pointer}
+.sw-flt-recent-sec{display:flex;flex-direction:column;gap:4px;padding-top:5px;border-top:1px solid #e2e8f0}
+.sw-flt-recent-inline{padding-top:4px;border-top:none}
+.sw-flt-recent-head{display:flex;align-items:center;justify-content:space-between;gap:6px;line-height:1.2}
+.sw-flt-recent-lbl{font-size:11px;font-weight:600;color:#475569}
+.sw-flt-recent-clr{padding:0 2px;border:none;background:transparent;color:#64748b;font:inherit;font-size:11px;line-height:1.2;cursor:pointer}
+.sw-flt-recent-clr:hover{color:#0f172a;text-decoration:underline}
+.sw-flt-recent-swatches{grid-template-columns:repeat(8,18px);gap:4px}
+.sw-flt-recent-swatches .sw-flt-swatch{width:18px;height:18px}
+.sw-flt-recent-row{display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.sw-flt-color-custom-row{display:flex;align-items:center;gap:6px;padding-top:5px;border-top:1px solid #e2e8f0}
+.sw-flt-color-ft{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid #f1f5f9}
+.sw-flt-color-custom{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#475569;cursor:pointer;flex:none}
+.sw-flt-color-custom input[type="color"],.sw-flt-color-native{width:24px;height:24px;border:1px solid #cbd5e1;border-radius:4px;padding:1px;background:transparent;cursor:pointer;box-sizing:border-box;flex:none}
+.sw-flt-color-input{flex:1;min-width:0;height:24px;padding:0 6px;border:1px solid #cbd5e1;border-radius:5px;background:#f8fafc;color:#0f172a;font-family:var(--sw-font-mono);font-size:11.5px;box-sizing:border-box;outline:none}
+.sw-flt-color-input:focus{background:#ffffff;border-color:#2563eb;box-shadow:0 0 0 2px rgba(37,99,235,.14)}
+.sw-flt-color-input.is-invalid{border-color:#dc2626;background:#fef2f2}
+.sw-flt-color-apply{height:24px;padding:0 10px;font-size:11.5px;font-weight:600}
+.sw-svg-color-sec{font-size:11px;font-weight:600;color:#475569;line-height:1.2}
 .sw-flt-btn{height:var(--sw-flt-btn-h);padding:0 7px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--sw-ink);font:inherit;font-size:var(--sw-flt-fs);line-height:1;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box}
 .sw-flt-btn:hover:not(:disabled){background:#f1f5f9;border-color:#e2e8f0}
 .sw-flt-btn:disabled{opacity:.45;cursor:not-allowed}
@@ -480,6 +501,7 @@ export const BASE_CSS = `
     .sw-toolbar .sw-seg{order:3;flex:none;height:var(--sw-ctl-h,32px);min-height:var(--sw-ctl-h,32px)}
     .sw-toolbar-aux{order:4;flex:none}
     .sw-toolbar .sw-mini,.sw-toolbar-r2 .sw-mini,.sw-toolbar.compact .sw-toolbar-r2 .sw-mini{height:var(--sw-ctl-h,32px);min-height:var(--sw-ctl-h,32px)}
+    .sw-mid.is-swapped .sw-main .sw-toolbar-pri{order:5;margin-right:0;margin-left:auto;justify-content:flex-end}
   }
   @container sw-main (min-width:440px) and (max-width:619px){
     .sw-toolbar,.sw-toolbar.compact{gap:5px}
@@ -489,6 +511,10 @@ export const BASE_CSS = `
     .sw-tb-fold-full{display:none}
     .sw-tb-fold-short{display:inline}
   }
+  /* Prompt 259：左目录右详情布局下，桌面端目录侧控制条左右镜像（贴近分隔线放主控，左侧放视图切换与辅助按钮；注意 .sw-mid 与 .sw-main 间有 .sw-left 包装层） */
+  .sw-mid.is-swapped .sw-main .sw-toolbar-r1{flex-direction:row-reverse}
+  .sw-mid.is-swapped .sw-main .sw-toolbar-pri{margin-right:0;margin-left:auto;justify-content:flex-end}
+  .sw-mid.is-swapped .sw-main .sw-toolbar-r2,.sw-mid.is-swapped .sw-main .sw-toolbar.compact .sw-toolbar-r2{justify-content:flex-start}
 }
 /* 2026-11-24（老板：池子配置挪到首页）：首页弹窗里按项目排三槽；旧的工具条内联行已删 */
 .sw-pool-list{display:flex;flex-direction:column;gap:8px}

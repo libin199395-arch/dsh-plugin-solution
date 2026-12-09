@@ -9,6 +9,13 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ConfirmDialog, UiIcon, useMobileNarrow } from './ui-shared.js'
+import {
+  clearRecentColors,
+  formatHexWithRgbTitle,
+  parseColorInputToHex,
+  recordRecentColor,
+  useRecentColors,
+} from './unified-toolbar.js'
 import { PptCanvas } from './ppt-canvas.js'
 import {
   buildTocEntries,
@@ -208,6 +215,11 @@ export function PptEditor(props: PptEditorProps): unknown {
   const [themeName, setThemeName] = useState('')
   const [themePrimary, setThemePrimary] = useState('#c81e2b')
   const [themeAccent, setThemeAccent] = useState('#c81e2b')
+  const themePrimaryPickerRef = useRef('#C81E2B')
+  const themeAccentPickerRef = useRef('#C81E2B')
+  const themePrimaryDirtyRef = useRef<string | null>(null)
+  const themeAccentDirtyRef = useRef<string | null>(null)
+  const recentColors = useRecentColors()
   const [themeCoverStyle, setThemeCoverStyle] = useState<PptCoverStyle>('light')
   const [themeCoverLogoDataUrl, setThemeCoverLogoDataUrl] = useState('')
   const [themeCoverLogoFileName, setThemeCoverLogoFileName] = useState('')
@@ -382,6 +394,20 @@ export function PptEditor(props: PptEditorProps): unknown {
       return
     }
     if (themeBusy) return
+    const normPrimary = parseColorInputToHex(themePrimary)
+    const normAccent = parseColorInputToHex(themeAccent)
+    if (themePrimaryDirtyRef.current != null) {
+      recordRecentColor(themePrimaryDirtyRef.current)
+      themePrimaryDirtyRef.current = null
+    } else if (normPrimary != null) {
+      recordRecentColor(normPrimary)
+    }
+    if (themeAccentDirtyRef.current != null) {
+      recordRecentColor(themeAccentDirtyRef.current)
+      themeAccentDirtyRef.current = null
+    } else if (normAccent != null) {
+      recordRecentColor(normAccent)
+    }
     setThemeBusy(true)
     setThemeErr('')
     try {
@@ -393,8 +419,8 @@ export function PptEditor(props: PptEditorProps): unknown {
       }>(API + '/ppt-themes/save', {
         ...(themeEditId !== '' ? { id: themeEditId } : {}),
         name: cleanName,
-        primary: themePrimary,
-        accent: themeAccent,
+        primary: normPrimary ?? themePrimary,
+        accent: normAccent ?? themeAccent,
         coverStyle: themeCoverStyle,
         logoPlacement: 'cover-ending',
         endingSameAsCover: themeEndingSameAsCover,
@@ -3605,40 +3631,168 @@ export function PptEditor(props: PptEditorProps): unknown {
                 ),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
-                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                  h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '主品牌色'),
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                    h('input', {
-                      type: 'color',
-                      value: /^#[0-9a-fA-F]{6}$/.test(themePrimary) ? themePrimary : '#c81e2b',
-                      onInput: (e: { target: { value: string } }) => setThemePrimary(e.target.value),
-                      style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
-                    }),
-                    h('input', {
-                      className: 'sw-input',
-                      style: { flex: 1, fontSize: '12px' },
-                      value: themePrimary,
-                      onInput: (e: { target: { value: string } }) => setThemePrimary(e.target.value),
-                    }),
-                  ),
-                ),
-                h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                  h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '强调辅色'),
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                    h('input', {
-                      type: 'color',
-                      value: /^#[0-9a-fA-F]{6}$/.test(themeAccent) ? themeAccent : '#c81e2b',
-                      onInput: (e: { target: { value: string } }) => setThemeAccent(e.target.value),
-                      style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
-                    }),
-                    h('input', {
-                      className: 'sw-input',
-                      style: { flex: 1, fontSize: '12px' },
-                      value: themeAccent,
-                      onInput: (e: { target: { value: string } }) => setThemeAccent(e.target.value),
-                    }),
-                  ),
-                ),
+                (() => {
+                  const parsedPrimary = parseColorInputToHex(themePrimary)
+                  if (parsedPrimary != null) themePrimaryPickerRef.current = parsedPrimary
+                  const pickerPrimary = parsedPrimary ?? themePrimaryPickerRef.current
+                  const applyPrimaryPicker = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      themePrimaryDirtyRef.current = hex
+                      setThemePrimary(hex)
+                    }
+                  }
+                  const flushPrimaryRecent = (): void => {
+                    if (themePrimaryDirtyRef.current != null) {
+                      const hex = themePrimaryDirtyRef.current
+                      themePrimaryDirtyRef.current = null
+                      recordRecentColor(hex)
+                    }
+                  }
+                  const normalizePrimary = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      themePrimaryDirtyRef.current = null
+                      recordRecentColor(hex)
+                      if (hex !== v) setThemePrimary(hex)
+                    }
+                  }
+                  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '主品牌色'),
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                      h('input', {
+                        type: 'color',
+                        value: pickerPrimary,
+                        onInput: (e: { target: { value: string } }) => applyPrimaryPicker(e.target.value),
+                        onChange: (e: { target: { value: string } }) => applyPrimaryPicker(e.target.value),
+                        onBlur: flushPrimaryRecent,
+                        style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
+                      }),
+                      h('input', {
+                        className: 'sw-input',
+                        style: { flex: 1, fontSize: '12px' },
+                        placeholder: '#RRGGBB 或 R,G,B',
+                        value: themePrimary,
+                        onInput: (e: { target: { value: string } }) => setThemePrimary(e.target.value),
+                        onChange: (e: { target: { value: string } }) => setThemePrimary(e.target.value),
+                        onBlur: (e: { target: { value: string } }) => normalizePrimary(e.target.value),
+                        onKeyDown: (e: { key: string; preventDefault(): void; target: { value: string } }) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            normalizePrimary(e.target.value)
+                          }
+                        },
+                      }),
+                    ),
+                    recentColors.length > 0
+                      ? h('div', { className: 'sw-flt-recent-sec sw-flt-recent-inline' },
+                        h('div', { className: 'sw-flt-recent-head' },
+                          h('span', { className: 'sw-flt-recent-lbl' }, '最近使用'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-flt-recent-clr',
+                            onClick: () => clearRecentColors(),
+                          }, '清空'),
+                        ),
+                        h('div', { className: 'sw-flt-recent-row' },
+                          ...recentColors.map((hex) => h('button', {
+                            key: 'ppt-p-' + hex,
+                            type: 'button',
+                            className: 'sw-flt-swatch' + (parsedPrimary === hex ? ' on' : ''),
+                            title: formatHexWithRgbTitle(hex),
+                            style: { width: '18px', height: '18px', backgroundColor: hex },
+                            onClick: () => {
+                              themePrimaryDirtyRef.current = null
+                              setThemePrimary(hex)
+                              recordRecentColor(hex)
+                            },
+                          })),
+                        ),
+                      )
+                      : null,
+                  )
+                })(),
+                (() => {
+                  const parsedAccent = parseColorInputToHex(themeAccent)
+                  if (parsedAccent != null) themeAccentPickerRef.current = parsedAccent
+                  const pickerAccent = parsedAccent ?? themeAccentPickerRef.current
+                  const applyAccentPicker = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      themeAccentDirtyRef.current = hex
+                      setThemeAccent(hex)
+                    }
+                  }
+                  const flushAccentRecent = (): void => {
+                    if (themeAccentDirtyRef.current != null) {
+                      const hex = themeAccentDirtyRef.current
+                      themeAccentDirtyRef.current = null
+                      recordRecentColor(hex)
+                    }
+                  }
+                  const normalizeAccent = (v: string): void => {
+                    const hex = parseColorInputToHex(v)
+                    if (hex != null) {
+                      themeAccentDirtyRef.current = null
+                      recordRecentColor(hex)
+                      if (hex !== v) setThemeAccent(hex)
+                    }
+                  }
+                  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                    h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '强调辅色'),
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                      h('input', {
+                        type: 'color',
+                        value: pickerAccent,
+                        onInput: (e: { target: { value: string } }) => applyAccentPicker(e.target.value),
+                        onChange: (e: { target: { value: string } }) => applyAccentPicker(e.target.value),
+                        onBlur: flushAccentRecent,
+                        style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
+                      }),
+                      h('input', {
+                        className: 'sw-input',
+                        style: { flex: 1, fontSize: '12px' },
+                        placeholder: '#RRGGBB 或 R,G,B',
+                        value: themeAccent,
+                        onInput: (e: { target: { value: string } }) => setThemeAccent(e.target.value),
+                        onChange: (e: { target: { value: string } }) => setThemeAccent(e.target.value),
+                        onBlur: (e: { target: { value: string } }) => normalizeAccent(e.target.value),
+                        onKeyDown: (e: { key: string; preventDefault(): void; target: { value: string } }) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            normalizeAccent(e.target.value)
+                          }
+                        },
+                      }),
+                    ),
+                    recentColors.length > 0
+                      ? h('div', { className: 'sw-flt-recent-sec sw-flt-recent-inline' },
+                        h('div', { className: 'sw-flt-recent-head' },
+                          h('span', { className: 'sw-flt-recent-lbl' }, '最近使用'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-flt-recent-clr',
+                            onClick: () => clearRecentColors(),
+                          }, '清空'),
+                        ),
+                        h('div', { className: 'sw-flt-recent-row' },
+                          ...recentColors.map((hex) => h('button', {
+                            key: 'ppt-a-' + hex,
+                            type: 'button',
+                            className: 'sw-flt-swatch' + (parsedAccent === hex ? ' on' : ''),
+                            title: formatHexWithRgbTitle(hex),
+                            style: { width: '18px', height: '18px', backgroundColor: hex },
+                            onClick: () => {
+                              themeAccentDirtyRef.current = null
+                              setThemeAccent(hex)
+                              recordRecentColor(hex)
+                            },
+                          })),
+                        ),
+                      )
+                      : null,
+                  )
+                })(),
               ),
               // 3 处独立 Logo 上传区（全部使用显式 useRef + button onClick，杜绝 label 隐式触发失效）
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },

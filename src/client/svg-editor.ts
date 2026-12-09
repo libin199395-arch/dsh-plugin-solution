@@ -13,7 +13,14 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
 import { contentMediaUrl } from './mdview.js'
-import { COMMON_SIZE_OPTIONS } from './unified-toolbar.js'
+import {
+  COMMON_SIZE_OPTIONS,
+  clearRecentColors,
+  formatHexWithRgbTitle,
+  parseColorInputToHex,
+  recordRecentColor,
+  useRecentColors,
+} from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import {
@@ -218,34 +225,115 @@ function SvgColorDropdown(props: {
   const [popStyle, setPopStyle] = useState<Record<string, string | number>>({})
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const btnRef = useRef<HTMLButtonElement | null>(null)
+  const prevOpenRef = useRef(false)
+  const dirtyCustomHexRef = useRef<string | null>(null)
+  const recentColors = useRecentColors()
   const isNone = props.value === 'none' || props.value === ''
   const norm = isNone ? '' : toHexColor(props.value, '#2563EB')
+  const [draftHex, setDraftHex] = useState<string>(() => (norm !== '' ? norm : '#2563EB'))
+  const [textVal, setTextVal] = useState<string>(() => (norm !== '' ? norm : '#2563EB'))
+
+  const flushDirtyRecent = (): void => {
+    if (dirtyCustomHexRef.current != null) {
+      const hex = dirtyCustomHexRef.current
+      dirtyCustomHexRef.current = null
+      recordRecentColor(hex)
+    }
+  }
+
+  const closePopover = (): void => {
+    flushDirtyRecent()
+    setOpen(false)
+  }
+
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      const initHex = norm !== '' ? norm : '#2563EB'
+      setDraftHex(initHex)
+      setTextVal(initHex)
+      dirtyCustomHexRef.current = null
+    } else if (!open && prevOpenRef.current) {
+      flushDirtyRecent()
+    }
+    prevOpenRef.current = open
+  }, [open])
+
+  useEffect(() => () => flushDirtyRecent(), [])
 
   useEffect(() => {
     if (!open || typeof document === 'undefined') return
     const onDown = (e: PointerEvent): void => {
       const t = e.target as Node | null
       if (t != null && wrapRef.current?.contains(t)) return
-      setOpen(false)
+      closePopover()
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        closePopover()
+      }
     }
     document.addEventListener('pointerdown', onDown, true)
-    return () => document.removeEventListener('pointerdown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
+    }
   }, [open])
 
+  const handleNativeColorChange = (rawVal: string): void => {
+    const hex = parseColorInputToHex(rawVal) ?? rawVal.toUpperCase()
+    setDraftHex(hex)
+    setTextVal(hex)
+    dirtyCustomHexRef.current = hex
+    props.onChange(hex)
+  }
+
+  const handleTextChange = (rawVal: string): void => {
+    setTextVal(rawVal)
+    const parsed = parseColorInputToHex(rawVal)
+    if (parsed != null) {
+      setDraftHex(parsed)
+      dirtyCustomHexRef.current = parsed
+      props.onChange(parsed)
+    }
+  }
+
+  const parsedTextHex = parseColorInputToHex(textVal)
+  const resolvedApplyHex = parsedTextHex ?? (textVal.trim() === '' ? parseColorInputToHex(draftHex) : null)
+  const isTextInvalid = textVal.trim() !== '' && parsedTextHex == null
+
+  const applyCustomAndClose = (): void => {
+    dirtyCustomHexRef.current = null
+    if (resolvedApplyHex != null) {
+      setDraftHex(resolvedApplyHex)
+      setTextVal(resolvedApplyHex)
+      props.onChange(resolvedApplyHex)
+      recordRecentColor(resolvedApplyHex)
+    }
+    setOpen(false)
+  }
+
   const toggleOpen = (): void => {
-    setOpen((v) => {
-      const next = !v
-      if (next && typeof window !== 'undefined' && btnRef.current != null) {
-        const rect = btnRef.current.getBoundingClientRect()
-        const popW = 220
-        const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8))
-        const openUp = rect.bottom + 240 > window.innerHeight && rect.top > 180
-        setPopStyle(openUp
-          ? { position: 'fixed', left: String(Math.round(left)) + 'px', bottom: String(Math.round(window.innerHeight - rect.top + 6)) + 'px', zIndex: 95 }
-          : { position: 'fixed', left: String(Math.round(left)) + 'px', top: String(Math.round(rect.bottom + 4)) + 'px', zIndex: 95 })
-      }
-      return next
-    })
+    if (open) {
+      closePopover()
+      return
+    }
+    const initHex = norm !== '' ? norm : '#2563EB'
+    setDraftHex(initHex)
+    setTextVal(initHex)
+    dirtyCustomHexRef.current = null
+    if (typeof window !== 'undefined' && btnRef.current != null) {
+      const rect = btnRef.current.getBoundingClientRect()
+      const popW = 228
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8))
+      const openUp = rect.bottom + 310 > window.innerHeight && rect.top > 220
+      setPopStyle(openUp
+        ? { position: 'fixed', left: String(Math.round(left)) + 'px', bottom: String(Math.round(window.innerHeight - rect.top + 6)) + 'px', zIndex: 95 }
+        : { position: 'fixed', left: String(Math.round(left)) + 'px', top: String(Math.round(rect.bottom + 4)) + 'px', zIndex: 95 })
+    }
+    setOpen(true)
   }
 
   return h('div', {
@@ -276,84 +364,114 @@ function SvgColorDropdown(props: {
     ),
     open
       ? h('div', {
+        className: 'sw-flt-color-pop sw-svg-color-pop',
         style: {
           position: 'fixed',
+          transform: 'none',
           zIndex: 95,
           ...popStyle,
-          width: '216px',
-          padding: '8px',
-          background: '#fff',
-          border: '1px solid #cbd5e1',
-          borderRadius: '8px',
-          boxShadow: '0 10px 26px rgba(15,23,42,.18)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '7px',
+          width: '224px',
         },
         onPointerDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
       },
         props.palette.length > 0
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-            h('div', { style: { fontSize: '11px', fontWeight: 600, color: '#475569' } }, '本图配色（一键统一风格）'),
+            h('div', { className: 'sw-svg-color-sec' }, '本图配色（一键统一风格）'),
             h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px' } },
               ...props.palette.map((hex) => h('button', {
                 key: 'p-' + hex,
                 type: 'button',
-                title: '本图配色 ' + hex,
-                style: {
-                  width: '20px',
-                  height: '20px',
-                  borderRadius: '4px',
-                  border: norm === hex ? '2px solid #2563eb' : '1px solid #cbd5e1',
-                  backgroundColor: hex,
-                  cursor: 'pointer',
-                  padding: 0,
-                },
-                onClick: () => { props.onChange(hex); setOpen(false) },
+                className: 'sw-flt-swatch' + (norm === hex ? ' on' : ''),
+                title: '本图配色 · ' + formatHexWithRgbTitle(hex),
+                style: { backgroundColor: hex },
+                onClick: () => { dirtyCustomHexRef.current = null; props.onChange(hex); recordRecentColor(hex); setOpen(false) },
               })),
             ),
           )
           : null,
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: { fontSize: '11px', color: '#64748b' } }, '常用色'),
+          h('div', { className: 'sw-svg-color-sec' }, '常用色'),
           h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px' } },
             ...SVG_DEFAULT_SWATCHES.map((hex) => h('button', {
               key: 'd-' + hex,
               type: 'button',
-              title: hex,
-              style: {
-                width: '18px',
-                height: '18px',
-                borderRadius: '4px',
-                border: norm === hex ? '2px solid #2563eb' : '1px solid #cbd5e1',
-                backgroundColor: hex,
-                cursor: 'pointer',
-                padding: 0,
-              },
-              onClick: () => { props.onChange(hex); setOpen(false) },
+              className: 'sw-flt-swatch' + (norm === hex ? ' on' : ''),
+              title: formatHexWithRgbTitle(hex),
+              style: { width: '18px', height: '18px', backgroundColor: hex },
+              onClick: () => { dirtyCustomHexRef.current = null; props.onChange(hex); recordRecentColor(hex); setOpen(false) },
             })),
           ),
         ),
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', paddingTop: '4px', borderTop: '1px solid #f1f5f9' } },
-          h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', cursor: 'pointer' } },
+        recentColors.length > 0
+          ? h('div', { className: 'sw-flt-recent-sec' },
+            h('div', { className: 'sw-flt-recent-head' },
+              h('span', { className: 'sw-flt-recent-lbl' }, '最近使用'),
+              h('button', {
+                type: 'button',
+                className: 'sw-flt-recent-clr',
+                onClick: () => clearRecentColors(),
+              }, '清空'),
+            ),
+            h('div', { className: 'sw-flt-swatches sw-flt-recent-swatches' },
+              ...recentColors.map((hex) => h('button', {
+                key: 'rec-' + hex,
+                type: 'button',
+                className: 'sw-flt-swatch' + (norm === hex ? ' on' : ''),
+                title: formatHexWithRgbTitle(hex),
+                style: { width: '18px', height: '18px', backgroundColor: hex },
+                onClick: () => { dirtyCustomHexRef.current = null; props.onChange(hex); recordRecentColor(hex); setOpen(false) },
+              })),
+            ),
+          )
+          : null,
+        h('div', { className: 'sw-flt-color-custom-row' },
+          h('label', { className: 'sw-flt-color-custom', title: '打开系统取色器' },
             h('input', {
               type: 'color',
-              value: norm !== '' ? norm : '#2563EB',
-              style: { width: '22px', height: '20px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' },
-              onChange: (e: { target: { value: string } }) => {
-                props.onChange(e.target.value.toUpperCase())
-                setOpen(false)
-              },
+              className: 'sw-flt-color-native',
+              value: draftHex,
+              onInput: (e: { target: { value: string } }) => handleNativeColorChange(e.target.value),
+              onChange: (e: { target: { value: string } }) => handleNativeColorChange(e.target.value),
             }),
-            '自定义',
           ),
+          h('input', {
+            type: 'text',
+            className: 'sw-flt-color-input' + (isTextInvalid ? ' is-invalid' : ''),
+            placeholder: '#RRGGBB 或 R,G,B',
+            title: '支持 #RRGGBB、#RGB、rgb(r,g,b) 或 r,g,b，回车应用',
+            value: textVal,
+            onInput: (e: { target: { value: string } }) => handleTextChange(e.target.value),
+            onChange: (e: { target: { value: string } }) => handleTextChange(e.target.value),
+            onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                e.stopPropagation()
+                if (resolvedApplyHex != null) applyCustomAndClose()
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closePopover()
+              }
+            },
+          }),
+        ),
+        h('div', { className: 'sw-flt-color-ft' },
+          h('button', {
+            type: 'button',
+            className: 'sw-flt-btn pri sw-flt-color-apply',
+            onClick: applyCustomAndClose,
+          }, '确定'),
           props.allowNone === true
             ? h('button', {
               type: 'button',
-              className: 'sw-mini',
-              onClick: () => { props.onChange('none'); setOpen(false) },
+              className: 'sw-flt-btn',
+              onClick: () => { dirtyCustomHexRef.current = null; props.onChange('none'); setOpen(false) },
             }, '无色')
-            : null,
+            : h('button', {
+              type: 'button',
+              className: 'sw-flt-btn',
+              onClick: closePopover,
+            }, '关闭'),
         ),
       )
       : null,

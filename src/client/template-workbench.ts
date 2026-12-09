@@ -132,6 +132,7 @@ export interface TemplateDocWorkbenchProps {
   aiGeneratingKeys?: string[]
   onRegenerateAiSlot?: (slot: { key: string; title: string; prompt: string; deps: string[] }) => void
   onUpdateAiSlotValue?: (key: string, value: string) => void
+  onToast?: (msg: string) => void
 
   /* ---- 业务差异扩展插槽 ---- */
   /** 最顶栏右上角主蓝「保存」按钮紧左侧插槽（如「✨ AI 一键生成 (N)」，与「保存」等高 32px，间距 6px） */
@@ -995,6 +996,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                         enableAiBlock: props.enableAiBlock,
                         onRegenerateAiSlot: props.onRegenerateAiSlot,
                         onUpdateAiSlotValue: props.onUpdateAiSlotValue,
+                        onToast: props.onToast,
                         onEditTable: (block) => setTblEdit({
                           block,
                           borderless: block.borderless,

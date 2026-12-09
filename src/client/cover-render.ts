@@ -8,6 +8,7 @@ import type { DocFormatRecord } from '../formatlib.js'
 import type { TableCellBorders } from '../tablemerge.js'
 import { cellBorderStylesOf, cssFontFamily, headingPrefixOf, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
+import { RotatedImage } from './ui-shared.js'
 
 /**
  * 「填写关键信息」弹窗（v0.11.0 起；v0.12.0 重排）。老板的两条原话是"太乱""提示词看不懂"：
@@ -79,6 +80,7 @@ export type CoverPreviewLine = {
   imageUrl?: string
   role?: 'body' | 'header' | 'footer' | 'background'
   width?: number
+  rotate?: 0 | 90 | 180 | 270
   orientation?: 'portrait' | 'landscape'
   margins?: CoverPageMargins
   rows?: string[][]
@@ -335,10 +337,11 @@ export function CoverPageCard(props: {
     },
       ...bgImages.map((l, i) => (
         l.imageUrl != null && l.imageUrl !== ''
-          ? h('img', {
+          ? h(RotatedImage, {
             key: 'bg-' + String(i),
             src: l.imageUrl,
             alt: '封面背景',
+            rotate: l.rotate,
             className: 'sw-covbg' + (l.width != null && l.width > 0 ? ' wm' : ''),
             style: l.width != null && l.width > 0 ? { width: String(Math.min(l.width, paperWCm)) + 'cm' } : undefined,
           })
@@ -357,7 +360,7 @@ export function CoverPageCard(props: {
               style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
             },
               l.imageUrl != null && l.imageUrl !== ''
-                ? h('img', { src: l.imageUrl, alt: '封面页眉图片', style: { width: String(imgW) + 'cm' } })
+                ? h(RotatedImage, { src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                 : h('span', { className: 'sw-dim' }, l.label ?? ('[页眉图] ' + String(l.image ?? ''))),
             )
           }),
@@ -375,7 +378,7 @@ export function CoverPageCard(props: {
               style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
             },
               l.imageUrl != null && l.imageUrl !== ''
-                ? h('img', { src: l.imageUrl, alt: '封面页脚图片', style: { width: String(imgW) + 'cm' } })
+                ? h(RotatedImage, { src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                 : h('span', { className: 'sw-dim' }, l.label ?? ('[页脚图] ' + String(l.image ?? ''))),
             )
           }),
@@ -461,9 +464,10 @@ export function CoverPageCard(props: {
               style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
             },
               l.imageUrl != null && l.imageUrl !== ''
-                ? h('img', {
+                ? h(RotatedImage, {
                   src: l.imageUrl,
                   alt: '封面图片',
+                  rotate: l.rotate,
                   style: { width: String(imgW) + 'cm' },
                   onLoad: measurePage,
                 })

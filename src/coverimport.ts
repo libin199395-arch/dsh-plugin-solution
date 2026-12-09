@@ -20,7 +20,8 @@ import { inflateRawSync } from 'node:zlib'
 import type { SpawnFn } from './spawn.js'
 import {
   alignLabel,
-  type CoverAlign, type CoverOrientation,
+  normalizeImageRotate,
+  type CoverAlign, type CoverOrientation, type ImageRotateDeg,
 } from './covermd.js'
 import { setCellFont } from './tablemerge.js'
 
@@ -241,6 +242,7 @@ interface ExtractedXmlImage {
   heightCm: number
   behindDoc: boolean
   align?: CoverAlign
+  rotate?: ImageRotateDeg
 }
 
 /** 从一段 XML（页眉/页脚/段落）提取 DrawingML (`<w:drawing>`) 与 VML (`<w:pict>`) 插图，跳过 `<mc:Fallback>` 避免重复 */
@@ -268,19 +270,29 @@ function extractXmlImages(xml: string): ExtractedXmlImage[] {
         const extent = /<wp:extent\b([^>]*)\/?>/i.exec(blk)?.[1] ?? ''
         const cx = Number(/\bcx\s*=\s*["'](\d+)["']/i.exec(extent)?.[1] ?? '0')
         const cy = Number(/\bcy\s*=\s*["'](\d+)["']/i.exec(extent)?.[1] ?? '0')
-        const widthCm = cx > 0 ? Math.round((cx / 360_000) * 10) / 10 : 0
-        const heightCm = cy > 0 ? Math.round((cy / 360_000) * 10) / 10 : 0
+        const rawW = cx > 0 ? Math.round((cx / 360_000) * 10) / 10 : 0
+        const rawH = cy > 0 ? Math.round((cy / 360_000) * 10) / 10 : 0
         const posHAlign = parseAlignVal(/<wp:positionH\b[^>]*>[\s\S]*?<wp:align>([^<]+)<\/wp:align>/i.exec(blk)?.[1])
-        out.push({ rId: blip[1], widthCm, heightCm, behindDoc, align: posHAlign ?? paraAlign })
+        const rotAttr = /<a:xfrm\b[^>]*\brot\s*=\s*["'](-?\d+)["']/i.exec(blk)?.[1]
+        const rotate = rotAttr != null ? normalizeImageRotate(Number(rotAttr) / 60_000) : 0
+        const isQuarter = rotate === 90 || rotate === 270
+        const widthCm = isQuarter && rawH > 0 ? rawH : rawW
+        const heightCm = isQuarter && rawW > 0 ? rawW : rawH
+        out.push({ rId: blip[1], widthCm, heightCm, behindDoc, align: posHAlign ?? paraAlign, ...(rotate !== 0 ? { rotate } : {}) })
       } else {
         const imgTag = /<v:imagedata\b[^>]*\b(?:r:id|o:relid)\s*=\s*["']([^"']+)["']/i.exec(blk)
         if (imgTag == null) continue
         const shapeStyle = /<v:shape\b[^>]*\bstyle\s*=\s*["']([^"']+)["']/i.exec(blk)?.[1] ?? ''
-        const widthCm = Math.round(parseVmlLenCm(shapeStyle, 'width') * 10) / 10
-        const heightCm = Math.round(parseVmlLenCm(shapeStyle, 'height') * 10) / 10
+        const rawW = Math.round(parseVmlLenCm(shapeStyle, 'width') * 10) / 10
+        const rawH = Math.round(parseVmlLenCm(shapeStyle, 'height') * 10) / 10
+        const vmlRot = /(?:^|;)\s*rotation\s*:\s*([+-]?\d+(?:\.\d+)?)\s*(?:deg|°|fd)?/i.exec(shapeStyle)?.[1]
+        const rotate = vmlRot != null ? normalizeImageRotate(Number(vmlRot)) : 0
+        const isQuarter = rotate === 90 || rotate === 270
+        const widthCm = isQuarter && rawH > 0 ? rawH : rawW
+        const heightCm = isQuarter && rawW > 0 ? rawW : rawH
         const zMatch = /z-index\s*:\s*(-?\d+)/i.exec(shapeStyle)
         const behindDoc = zMatch != null && Number(zMatch[1]) < 0
-        out.push({ rId: imgTag[1], widthCm, heightCm, behindDoc, align: paraAlign })
+        out.push({ rId: imgTag[1], widthCm, heightCm, behindDoc, align: paraAlign, ...(rotate !== 0 ? { rotate } : {}) })
       }
     }
   }
@@ -1264,7 +1276,10 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
             pChildren.push({
               type: 'picture',
               rId: img.rId,
-              format: { ...(img.widthCm > 0 ? { width: String(img.widthCm) + 'cm' } : {}) },
+              format: {
+                ...(img.widthCm > 0 ? { width: String(img.widthCm) + 'cm' } : {}),
+                ...(img.rotate != null && img.rotate !== 0 ? { rotate: img.rotate } : {}),
+              },
             })
           }
         }
@@ -1363,21 +1378,22 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
           const assetRel = saveZipMedia(mediaPath)
           if (assetRel == null) continue
 
+          const rotMod = img.rotate != null && img.rotate !== 0 ? '|旋转=' + String(img.rotate) : ''
           const isFullPage = img.widthCm >= pageW * 0.78 && img.heightCm >= pageH * 0.72
           const isThinBar = img.heightCm > 0 && img.heightCm <= 3.5
           if (isFullPage) {
-            sec.headerLines.push('【封面背景】' + assetRel)
+            sec.headerLines.push('【封面背景】' + assetRel + rotMod)
           } else if (img.behindDoc && !isThinBar) {
             const w = img.widthCm > 0 ? '|宽=' + String(Math.min(img.widthCm, pageW)) + 'cm' : ''
-            sec.headerLines.push('【封面背景】' + assetRel + w)
+            sec.headerLines.push('【封面背景】' + assetRel + w + rotMod)
           } else if (partKind === 'header') {
             const alignMod = img.align != null && img.align !== 'center' ? '|' + alignLabel(img.align) : ''
             const w = img.widthCm > 0 ? Math.min(img.widthCm, pageW) : 4
-            sec.headerLines.push('【封面页眉图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm')
+            sec.headerLines.push('【封面页眉图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm' + rotMod)
           } else {
             const alignMod = img.align != null && img.align !== 'center' ? '|' + alignLabel(img.align) : ''
             const w = img.widthCm > 0 ? Math.min(img.widthCm, pageW) : 4
-            sec.footerLines.push('【封面页脚图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm')
+            sec.footerLines.push('【封面页脚图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm' + rotMod)
           }
         }
       }
@@ -1403,7 +1419,9 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     if (!assetRel) { warnings.push('第 ' + String(imgNo + 1) + ' 张图片导出失败'); return }
     const width = widthCmOf(asRec(pr.format).width)
     const alignMod = paraAlign != null && paraAlign !== 'center' ? '|' + alignLabel(paraAlign) : ''
-    pushLine('【封面图片' + alignMod + '】' + assetRel + '|宽=' + String(width) + 'cm')
+    const rot = normalizeImageRotate(asRec(pr.format).rotate)
+    const rotMod = rot !== 0 ? '|旋转=' + String(rot) : ''
+    pushLine('【封面图片' + alignMod + '】' + assetRel + '|宽=' + String(width) + 'cm' + rotMod)
   }
 
   for (const child of children) {
@@ -1493,13 +1511,14 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
         if (assetRel == null) continue
         extractedVmlInPara = true
         if (pendingBreak) { pushLine('【封面分页】'); pendingBreak = false }
+        const vmlRotMod = vImg.rotate != null && vImg.rotate !== 0 ? '|旋转=' + String(vImg.rotate) : ''
         if (vImg.behindDoc || (vImg.widthCm >= 16 && vImg.heightCm >= 20)) {
           const isFull = vImg.widthCm >= 16 && vImg.heightCm >= 20
-          curSection().headerLines.push('【封面背景】' + assetRel + (isFull || vImg.widthCm <= 0 ? '' : '|宽=' + String(vImg.widthCm) + 'cm'))
+          curSection().headerLines.push('【封面背景】' + assetRel + (isFull || vImg.widthCm <= 0 ? '' : '|宽=' + String(vImg.widthCm) + 'cm') + vmlRotMod)
         } else {
           const alignMod = (vImg.align ?? paraAlign) != null && (vImg.align ?? paraAlign) !== 'center' ? '|' + alignLabel((vImg.align ?? paraAlign)!) : ''
           const w = vImg.widthCm > 0 ? Math.round(Math.min(vImg.widthCm, 25) * 10) / 10 : 4
-          pushLine('【封面图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm')
+          pushLine('【封面图片' + alignMod + '】' + assetRel + '|宽=' + String(w) + 'cm' + vmlRotMod)
         }
       }
     }
@@ -1565,7 +1584,7 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     const leftM = margins?.left ?? STD_COVER_MARGINS_CM.left
     const rightM = margins?.right ?? STD_COVER_MARGINS_CM.right
     const maxW = Math.max(4, Math.round((paperW - leftM - rightM) * 10) / 10)
-    return line.replace(/\|宽=([\d.]+)cm$/, (m, numStr: string) => {
+    return line.replace(/\|宽=([\d.]+)cm(?=\||$)/, (m, numStr: string) => {
       const n = Number(numStr)
       if (!Number.isFinite(n) || n <= 0) return m
       const clamped = Math.round(Math.min(n, maxW) * 10) / 10

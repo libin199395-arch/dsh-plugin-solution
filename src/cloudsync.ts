@@ -12,13 +12,25 @@ import { createHash } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import * as http from 'node:http'
 import * as https from 'node:https'
-import { hostname } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import * as tls from 'node:tls'
 
 import { safeNamePart } from './cover.js'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
+import {
+  mirrorHomeThreadsToShared,
+  projectImHistoryDir,
+  readImHistorySnapshot,
+  sharedHomeImHistoryDir,
+  sharedHomeImThreadsFile,
+  syncHomeThreadsFromShared,
+  writeImHistorySnapshot,
+} from './imhistory.js'
+import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from './imstore.js'
 import type { Board } from './schema.js'
+import { extractChatMessagesFromEvents } from './session-diag.js'
+import { readSessionLog } from './sessionlog.js'
 import { buildZip, parseZip } from './zip.js'
 
 export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>
@@ -59,7 +71,7 @@ const directHttpAgent = new http.Agent({
   maxSockets: 20,
 })
 
-export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'shared'] as const
+export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'shared'] as const
 
 const OAUTH_SCOPE = 'Files.ReadWrite offline_access User.Read'
 const OAUTH_DEVICE_CODE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode'
@@ -2495,6 +2507,95 @@ export async function renameRemoteProject(opts: {
   }
 }
 
+/** 推送项目前补齐存量本机历史日志到 `.plan-board/im-history/`（失败静默跳过，绝不阻塞同步） */
+function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string): void {
+  try {
+    const home = (dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
+    const historyDir = projectImHistoryDir(projectDir)
+    const candidates: Array<{ threadId: string; sessionId: string }> = []
+
+    for (const t of readIdeaThreads(projectDir)) {
+      if (t.sessionId !== '') candidates.push({ threadId: t.id, sessionId: t.sessionId })
+    }
+
+    const boardPath = join(projectDir, '.plan-board', 'plan.board.json')
+    if (existsSync(boardPath)) {
+      try {
+        const board = JSON.parse(readFileSync(boardPath, 'utf8')) as Partial<Board> | null
+        const nodes = Array.isArray(board?.nodes) ? board.nodes : []
+        for (const n of nodes) {
+          if (n == null || typeof n !== 'object') continue
+          const nid = typeof n.id === 'string' ? n.id.trim() : ''
+          if (nid === '') continue
+          const cid = typeof n.childId === 'string' ? n.childId.trim() : ''
+          if (cid !== '') candidates.push({ threadId: 'unit:' + nid, sessionId: cid })
+          const rcid = typeof n.review?.childId === 'string' ? n.review.childId.trim() : ''
+          if (rcid !== '') candidates.push({ threadId: 'review:' + nid, sessionId: rcid })
+        }
+      } catch { /* 坏板子静默跳过 */ }
+    }
+
+    for (const c of candidates) {
+      try {
+        const evs = readSessionLog(home, c.sessionId)
+        if (evs.length === 0) continue
+        const extracted = extractChatMessagesFromEvents(evs, { projectDir })
+        if (extracted.messages.length === 0) continue
+        const existing = readImHistorySnapshot(historyDir, c.threadId)
+        if (
+          existing == null
+          || existing.sessionId !== c.sessionId
+          || extracted.messages.length > existing.messages.length
+        ) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: c.threadId,
+            sessionId: c.sessionId,
+            messages: extracted.messages,
+            metrics: extracted.metrics,
+          })
+        }
+      } catch { /* 单条补齐失败静默跳过 */ }
+    }
+  } catch { /* 整体失败静默跳过 */ }
+}
+
+/** 推送全局资产库前补齐存量首页会话清单与本机历史日志到 `<dataRoot>/shared/im-home/`（失败静默跳过） */
+function backfillHomeImHistorySnapshots(stateDir: string, dataRoot: string, dshHome?: string): void {
+  try {
+    const sd = String(stateDir ?? '').trim()
+    const dr = String(dataRoot ?? '').trim()
+    if (sd === '' || dr === '') return
+    const threads = readIdeaThreads(HOME_IM_SCOPE, homeImThreadsFile(sd))
+    if (threads.length > 0) {
+      mirrorHomeThreadsToShared(sd, dr)
+    }
+    const home = (dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
+    const historyDir = sharedHomeImHistoryDir(dr)
+    for (const t of threads) {
+      if (t.sessionId === '') continue
+      try {
+        const evs = readSessionLog(home, t.sessionId)
+        if (evs.length === 0) continue
+        const extracted = extractChatMessagesFromEvents(evs)
+        if (extracted.messages.length === 0) continue
+        const existing = readImHistorySnapshot(historyDir, t.id)
+        if (
+          existing == null
+          || existing.sessionId !== t.sessionId
+          || extracted.messages.length > existing.messages.length
+        ) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: t.id,
+            sessionId: t.sessionId,
+            messages: extracted.messages,
+            metrics: extracted.metrics,
+          })
+        }
+      } catch { /* 单条补齐失败静默跳过 */ }
+    }
+  } catch { /* 整体失败静默跳过 */ }
+}
+
 /** 增量推送单个项目到 OneDrive（小文件合包 + 大文件独立增量 + 防覆盖版本闸门 + 最后写 manifest） */
 export async function pushProject(opts: {
   stateDir: string
@@ -2502,6 +2603,7 @@ export async function pushProject(opts: {
   projectName?: string
   force?: boolean
   deviceName?: string
+  dshHome?: string
   fetchFn?: FetchFn
   onProgress?: (p: SyncProgressEvent) => void
   signal?: AbortSignal
@@ -2556,6 +2658,7 @@ export async function pushProject(opts: {
   }
 
   assertNotAborted(opts.signal)
+  backfillProjectImHistorySnapshots(projectDir, opts.dshHome)
   const localFiles = collectProjectFiles(projectDir)
   const pushed = await executeHybridPush({
     token,
@@ -2731,6 +2834,7 @@ export async function pushAssets(opts: {
   dataRoot: string
   force?: boolean
   deviceName?: string
+  dshHome?: string
   fetchFn?: FetchFn
   onProgress?: (p: SyncProgressEvent) => void
   signal?: AbortSignal
@@ -2764,6 +2868,7 @@ export async function pushAssets(opts: {
   }
 
   assertNotAborted(opts.signal)
+  backfillHomeImHistorySnapshots(opts.stateDir, dataRoot, opts.dshHome)
   const localFiles = collectAssetFiles(dataRoot)
   const pushed = await executeHybridPush({
     token,
@@ -2899,6 +3004,9 @@ export async function pullAssets(opts: {
   })
 
   assertNotAborted(opts.signal)
+  if (opts.stateDir.trim() !== '' && existsSync(sharedHomeImThreadsFile(dataRoot))) {
+    try { syncHomeThreadsFromShared(opts.stateDir, dataRoot) } catch { /* 首页会话合并失败不阻塞资产拉取 */ }
+  }
   emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
   const finalFiles = collectAssetFiles(dataRoot)
   writeLocalSyncStateFile(stateFile, {

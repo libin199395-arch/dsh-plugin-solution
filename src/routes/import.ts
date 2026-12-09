@@ -17,8 +17,8 @@ import { outputAbs } from '../packet.js'
 import { archiveVersion, artifactSha1 } from '../versions.js'
 import { findMergeVersion, readMergeNodeSnapshot } from '../mergeversions.js'
 import { parseDocx, parseMarkdownFile, type ImportedComment, type ImportedSection, type ParsedImport } from '../docimport.js'
-import { foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
-import { autoMapping, compareImported, normTitle, parentSuggestions } from '../impmap.js'
+import { composeMappedSectionBodies, foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
+import { autoMapping, compareImported, normTitle, parentSuggestions, resolveMappedTaskNodes } from '../impmap.js'
 import {
   batchDir, batchFile, isSafeBatchId, makeBatchDir, makeBatchId, readImportIndex, readMapping,
   readParsed, readResult, removeBatch, upsertBatch, writeMapping, writeParsed, writeResult,
@@ -120,7 +120,10 @@ async function parseIntoBatch(input: {
 }
 
 /** 构造章节父索引与祖先拆节去重提取器（`/import/apply` 与新建导入项目共用） */
-function createSectionTextExtractor(secs: readonly ImportedSection[]): {
+function createSectionTextExtractor(
+  secs: readonly ImportedSection[],
+  effectiveByIndex?: ReadonlyMap<number, ImportedSection>,
+): {
   writtenSections: Set<number>
   textForSection: (i: number) => string
 } {
@@ -142,7 +145,7 @@ function createSectionTextExtractor(secs: readonly ImportedSection[]): {
   }
   const writtenSections = new Set<number>()
   const textForSection = (i: number): string => {
-    const sec = secs[i]
+    const sec = effectiveByIndex?.get(i) ?? secs[i]
     if (sec == null) return ''
     const full = sec.bodyMd.trim()
     const desc = [...writtenSections].filter((j) => j !== i && isDescendantOf(i, j))
@@ -235,13 +238,14 @@ export function resolveDefaultPrereqScenario(opts: {
       if (extracted.nodes.length === 0) continue
       const taskTitles = extracted.nodes.filter((n) => n.type === 'task').map((n) => n.title)
       const titles = taskTitles.length > 0 ? taskTitles : extracted.nodes.map((n) => n.title)
+      const prereqIds = new Set(extracted.nodes.map((n) => n.id))
       let hits = 0
       if (sectionSet.size > 0) {
         try {
           const built = buildBoard({ dir: dirForBuild, name: opts.name || sc.name, goal: '', scenario: sc })
           const seenNorm = new Set<string>()
           for (const n of built.board.nodes) {
-            if (n.type !== 'task' || n.status === 'canceled' || n.doc === false || isDeliverableNode(built.board.nodes, n)) continue
+            if (n.type !== 'task' || n.status === 'canceled' || n.doc === false || prereqIds.has(n.id) || isDeliverableNode(built.board.nodes, n)) continue
             const nt = normLibTitle(n.title)
             if (nt !== '' && !seenNorm.has(nt) && sectionSet.has(nt)) {
               seenNorm.add(nt)
@@ -321,7 +325,11 @@ export function previewImportedProject(opts: {
 
   if (opts.mode === 'scenario' && opts.scenario != null) {
     const built = buildBoard({ dir: opts.dirForBuild, name, goal: '', scenario: opts.scenario })
-    const plan = autoMapping(opts.parsed, built.board)
+    const { plan, mappedTaskNodeByIndex } = resolveMappedTaskNodes(opts.parsed, built.board)
+    const composed = composeMappedSectionBodies({
+      sections: opts.parsed.sections,
+      mappedTaskNodeByIndex,
+    })
     const nodeById = new Map(built.board.nodes.map((n) => [n.id, n]))
     const matchedNodeIds = new Set<string>()
     const matchedPairs: ProjectImportPreviewSummary['matchedPairs'] = []
@@ -330,7 +338,8 @@ export function previewImportedProject(opts: {
     for (const row of plan.sections) {
       const sec = opts.parsed.sections[row.i]
       if (sec == null) continue
-      const hasBody = sec.bodyMd.trim() !== ''
+      const eff = composed.effectiveByIndex.get(sec.i) ?? sec
+      const hasBody = eff.bodyMd.trim() !== ''
       if (row.nodeId != null) {
         const node = nodeById.get(row.nodeId)
         if (
@@ -351,7 +360,7 @@ export function previewImportedProject(opts: {
             nodeTitle: node.title,
           })
         }
-      } else if (row.status === 'unmatched' && hasBody) {
+      } else if (!composed.absorbedBy.has(sec.i) && row.status === 'unmatched' && hasBody) {
         unmatchedTitles.push(sec.title)
       }
     }
@@ -608,20 +617,30 @@ export async function executeImportCreateProject(
       const sc = opts.scenario!
       const builtScenario = buildBoard({ dir, name, goal: '', scenario: sc })
       const board = builtScenario.board
-      const plan = autoMapping(parsed, board)
+      const { plan, mappedTaskNodeByIndex } = resolveMappedTaskNodes(parsed, board)
+      const composed = composeMappedSectionBodies({
+        sections: parsed.sections,
+        mappedTaskNodeByIndex,
+      })
       const byNode = new Map<string, number>()
       let unmatchedWithBody = 0
       for (const row of plan.sections) {
         const sec = parsed.sections[row.i]
         if (sec == null) continue
+        const eff = composed.effectiveByIndex.get(sec.i) ?? sec
         if (row.nodeId != null && !byNode.has(row.nodeId)) {
           byNode.set(row.nodeId, row.i)
-        } else if (row.nodeId == null && row.status === 'unmatched' && sec.bodyMd.trim() !== '') {
+        } else if (
+          row.nodeId == null
+          && !composed.absorbedBy.has(sec.i)
+          && row.status === 'unmatched'
+          && eff.bodyMd.trim() !== ''
+        ) {
           unmatchedWithBody += 1
         }
       }
 
-      const { writtenSections, textForSection } = createSectionTextExtractor(parsed.sections)
+      const { writtenSections, textForSection } = createSectionTextExtractor(parsed.sections, composed.effectiveByIndex)
       const matchedIds = [...byNode.keys()].sort((a, b) => {
         const ia = byNode.get(a)
         const ib = byNode.get(b)
@@ -641,7 +660,7 @@ export async function executeImportCreateProject(
         if (node.figure === true || node.form != null) continue
         const si = byNode.get(id)
         if (si == null) continue
-        const section = parsed.sections[si]
+        const section = composed.effectiveByIndex.get(si) ?? parsed.sections[si]
         if (section == null || section.bodyMd.trim() === '') continue
         const outAbs = outputAbs(dir, node.output)
         if (outAbs === '') continue
@@ -1060,9 +1079,14 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           if (entry == null) return sendErr(res, 409, '合稿版本 v' + String(baseline) + ' 不存在，先重新选择基线')
         }
         const base = importBaseline(project, loaded.board, baseline)
-        const cmp = compareImported({ parsed, board: loaded.board, mapping: savedMappingOf(project, batchId), baseline: base.texts })
+        const overrides = savedMappingOf(project, batchId)
+        const cmp = compareImported({ parsed, board: loaded.board, mapping: overrides, baseline: base.texts })
+        const { plan: planForSuggest, mappedTaskNodeByIndex } = resolveMappedTaskNodes(parsed, loaded.board, overrides)
+        const composed = composeMappedSectionBodies({
+          sections: parsed.sections,
+          mappedTaskNodeByIndex,
+        })
         // v0.33.0：未映射节给"父模块建议"（导入侧上级标题对上的模块），并带上模块清单供手选
-        const planForSuggest = autoMapping(parsed, loaded.board)
         const parents = parentSuggestions(parsed, loaded.board, planForSuggest)
         const modules = loaded.board.nodes
           .filter((n) => n.type === 'module' && n.status !== 'canceled')
@@ -1091,17 +1115,16 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             ...(r.nodeId == null ? { suggestParent: parents.get(r.i) ?? null } : {}),
           }
         })
-        // 三列弹窗中间列要直接渲染修订模式：把映射上的每一节左右正文一次带回
-        // （只带回有节点的；未映射/包含在上级的不需要正文）。442 节约几 MB，本机够用。
         // 三列弹窗中间列要直接渲染修订模式：把映射上的每一节左右正文一次带回。
         // v0.33.0 起**未映射的节也带 right**（left 为空）：界面要预览"新建节点会写进什么"。
         // v0.34.9：nested 也带正文 —— 界面"拆出来单独采纳"时要预览会写进什么叫什么
+        // Prompt 267：已映射节点与未映射 <=4 级祖先返回归拢后的有效正文；nested 子节保留自身独立子树正文
         const bodies = cmp.sections
           .filter((r) => r.status !== 'unsupported')
           .map((r) => ({
             i: r.i,
             left: r.nodeId == null ? '' : (base.texts.get(r.nodeId) ?? ''),
-            right: parsed.sections[r.i]?.bodyMd ?? '',
+            right: composed.effectiveByIndex.get(r.i)?.bodyMd ?? parsed.sections[r.i]?.bodyMd ?? '',
           }))
         return sendJson(res, 200, {
           ok: true,
@@ -1109,12 +1132,15 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           baseline: baseline ?? null,
           baselineLabel: base.label,
           meta: { fileName: parsed.fileName, sha1: parsed.sha1, bytes: parsed.bytes, parsedAt: parsed.parsedAt, warnings: parsed.warnings, stats: parsed.stats },
-          sections: parsed.sections.map((s) => ({
-            i: s.i, level: s.level, rawTitle: s.rawTitle, title: s.title, path: s.path,
-            startLine: s.startLine, endLine: s.endLine,
-            images: s.images.map((x) => ({ sha8: x.sha8, relPath: x.relPath, alt: x.alt, width: x.width, height: x.height })),
-            comments: s.comments, revisions: s.revisions, warnings: s.warnings,
-          })),
+          sections: parsed.sections.map((s) => {
+            const eff = composed.effectiveByIndex.get(s.i) ?? s
+            return {
+              i: s.i, level: s.level, rawTitle: s.rawTitle, title: s.title, path: s.path,
+              startLine: s.startLine, endLine: s.endLine,
+              images: eff.images.map((x) => ({ sha8: x.sha8, relPath: x.relPath, alt: x.alt, width: x.width, height: x.height })),
+              comments: eff.comments, revisions: eff.revisions, warnings: eff.warnings,
+            }
+          }),
           bodies,
           /** 可选的父模块（导入新建节点用；已排除取消的模块） */
           modules,
@@ -1144,16 +1170,24 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
         const baselineRaw = u.searchParams.get('baseline')
         const baseline = baselineRaw != null && baselineRaw !== '' ? Number(baselineRaw) : saved.baseline
         const base = importBaseline(project, loaded.board, Number.isInteger(baseline) && baseline! >= 1 ? baseline : undefined)
-        const cmp = compareImported({ parsed, board: loaded.board, mapping: savedMappingOf(project, batchId), baseline: base.texts })
+        const overrides = savedMappingOf(project, batchId)
+        const cmp = compareImported({ parsed, board: loaded.board, mapping: overrides, baseline: base.texts })
+        const { mappedTaskNodeByIndex } = resolveMappedTaskNodes(parsed, loaded.board, overrides)
+        const composed = composeMappedSectionBodies({
+          sections: parsed.sections,
+          mappedTaskNodeByIndex,
+        })
+        const eff = composed.effectiveByIndex.get(i) ?? section
         const row = cmp.sections.find((x) => x.i === i) ?? null
         const left = row?.nodeId != null ? (base.texts.get(row.nodeId) ?? '') : ''
         return sendJson(res, 200, {
           ok: true, i, nodeId: row?.nodeId ?? null, status: row?.status ?? 'unmapped',
           titleChanged: row?.titleChanged ?? false,
           sectionTitle: section.title, nodeTitle: row?.nodeTitle ?? '',
-          left, right: section.bodyMd,
-          images: section.images, comments: section.comments, revisions: section.revisions,
-          warnings: section.warnings,
+          left, right: eff.bodyMd,
+          images: eff.images, comments: eff.comments, revisions: eff.revisions,
+          warnings: eff.warnings,
+          ...(row?.foldedCount != null ? { foldedCount: row.foldedCount, foldedTitles: row.foldedTitles } : {}),
         })
       },
     },
@@ -1208,12 +1242,30 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
           }
           if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再采纳：', { errors: loaded.errors })
-          const plan = autoMapping(parsed, loaded.board)
           const overrides = savedMappingOf(project, batchId)
+          const { plan, nodeIdBySection, mappedTaskNodeByIndex } = resolveMappedTaskNodes(parsed, loaded.board, overrides)
           const byNode = new Map<string, number>()
           plan.sections.forEach((s) => {
-            const nodeId = overrides.has(s.i) ? overrides.get(s.i) : s.nodeId
+            const nodeId = nodeIdBySection.get(s.i) ?? null
             if (nodeId != null && !byNode.has(nodeId)) byNode.set(nodeId, s.i)
+          })
+          // 预筛本次显式要求拆出新建独立节点的有效节序号，传入归拢函数避免父节点重复写入
+          const excludeIndices = new Set<number>()
+          for (const c of creates) {
+            const sec = parsed.sections[c.i]
+            if (sec == null) continue
+            const already = nodeIdBySection.get(c.i) ?? null
+            if (already != null) continue
+            const parent = loaded.board.nodes.find((n) => n.id === c.parent)
+            if (parent == null || parent.type !== 'module' || parent.status === 'canceled') continue
+            const newTitle = (c.title !== '' ? c.title : sec.title).trim().slice(0, 200)
+            if (newTitle === '') continue
+            excludeIndices.add(c.i)
+          }
+          const composed = composeMappedSectionBodies({
+            sections: parsed.sections,
+            mappedTaskNodeByIndex,
+            excludeIndices,
           })
           const items: ImportResult['items'] = []
           const skipped: Array<{ id: string; reason: string }> = []
@@ -1261,7 +1313,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           }
 
           const secs = parsed.sections
-          const { writtenSections, textForSection } = createSectionTextExtractor(secs)
+          const { writtenSections, textForSection } = createSectionTextExtractor(secs, composed.effectiveByIndex)
           /** 深层先写：祖先写的时候，被单独采纳的子节已经在盘上、可以剪 */
           const levelOf = (i: number): number => secs[i]?.level ?? 0
           const createsSorted = [...creates].sort((a, b) => levelOf(b.i) - levelOf(a.i))
@@ -1286,7 +1338,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             if (parent.status === 'canceled') { skipped.push({ id: tag, reason: '父模块已取消：' + parent.id }); continue }
             const newTitle = (c.title !== '' ? c.title : section.title).trim().slice(0, 200)
             if (newTitle === '') { skipped.push({ id: tag, reason: '标题为空，不能新建' }); continue }
-            if (section.bodyMd.trim() === '') { skipped.push({ id: tag, reason: '这一节是空的（只有标题，没有正文；子节各自独立采纳）' }); continue }
+            const eff = composed.effectiveByIndex.get(c.i) ?? section
+            if (eff.bodyMd.trim() === '') { skipped.push({ id: tag, reason: '这一节是空的（只有标题，没有正文；子节各自独立采纳）' }); continue }
             const text = textForSection(c.i)
             const newId = nextSectionId()
             const added = addUnit(loaded.board, { id: newId, type: 'task', parent: parent.id, title: newTitle, mode: 'generated' })
@@ -1330,8 +1383,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             placeByDocumentOrder(node, parent.id, c.i)
             createdByI.add(c.i)
             writtenSections.add(c.i)
-            if (importComments && section.comments.length > 0) {
-              commentEntries.push({ unitId: newId, sectionTitle: newTitle, comments: section.comments })
+            if (importComments && eff.comments.length > 0) {
+              commentEntries.push({ unitId: newId, sectionTitle: newTitle, comments: eff.comments })
             }
             created.push({ id: newId, i: c.i, title: newTitle, n: arch.n })
             appendEvent(project, { kind: 'unit_version', id: newId, n: arch.n, outcome: 'manual', via: 'import-new', batchId })
@@ -1351,7 +1404,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
             const si = byNode.get(id)
             if (si == null) { skipped.push({ id, reason: '这个节点没有映射到导入章节' }); continue }
             const section = parsed.sections[si]
-            if (section.bodyMd.trim() === '') { skipped.push({ id, reason: '这一节是空的（只有标题，没有正文；子节各自独立采纳）' }); continue }
+            const eff = composed.effectiveByIndex.get(si) ?? section
+            if (eff.bodyMd.trim() === '') { skipped.push({ id, reason: '这一节是空的（只有标题，没有正文；子节各自独立采纳）' }); continue }
             const text = textForSection(si)
             const outAbs = outputAbs(project, node.output)
             if (outAbs === '') { skipped.push({ id, reason: '节点没有声明产物路径（output）或路径越界' }); continue }
@@ -1386,8 +1440,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
               ]
             }
             node.updatedAt = nowIso
-            if (importComments && section.comments.length > 0) {
-              commentEntries.push({ unitId: id, sectionTitle: node.title, comments: section.comments })
+            if (importComments && eff.comments.length > 0) {
+              commentEntries.push({ unitId: id, sectionTitle: node.title, comments: eff.comments })
             }
             items.push({ id, i: si, n: arch.n, bytes: arch.bytes, titleChanged })
             writtenSections.add(si)

@@ -56,7 +56,7 @@ export interface PptxGenerateOptions {
 
 interface PptxMediaAsset {
   fileName: string // e.g. media/image1.png
-  ext: 'png' | 'jpeg' | 'gif' | 'svg'
+  ext: ImageInfo['ext']
   contentType: string
   bytes: Uint8Array
   info: ImageInfo

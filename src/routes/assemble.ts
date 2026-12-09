@@ -802,8 +802,10 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           const svgCacheDir = join(project, '.plan-board', 'svg-cache')
           const runPromise = Promise.resolve().then(async () => {
             const skippedImages: string[] = []
-            const onImageSkipped = (imgPath: string, reason: string): void => {
-              const msg = `插图跳过（${imgPath}）：${reason}`
+            const onImageSkipped = (imgPath: string, reason: string, meta?: { sourceNodeId?: string; sourceTitle?: string }): void => {
+              const srcTitle = (meta?.sourceTitle ?? '').trim()
+              const prefix = srcTitle !== '' ? `【${srcTitle}】` : ''
+              const msg = `${prefix}插图跳过（${imgPath}）：${reason}`
               if (!skippedImages.includes(msg)) skippedImages.push(msg)
             }
             try {

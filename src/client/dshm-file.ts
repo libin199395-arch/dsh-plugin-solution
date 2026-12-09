@@ -82,9 +82,22 @@ export function invokeDshmFilePreview(absPath: string): DshmBridgeResult {
   }
 }
 
+/** HarmonyOS 公开用户存储目录根路径（系统「文件管理」仅支持定位此目录下路径） */
+const DSHM_PUBLIC_STORAGE_ROOT = '/storage/Users/currentUser'
+
+/**
+ * 判断绝对路径是否位于 HarmonyOS 公开用户存储目录（`/storage/Users/currentUser` 或其子路径）。
+ * 去除首尾空白并合并重复 `/` 后校验；其余应用私有目录（如 `/data/storage/...`）返回 `false`。
+ */
+export function isDshmPublicStoragePath(absPath: string): boolean {
+  if (typeof absPath !== 'string') return false
+  const norm = absPath.trim().replace(/\/+/g, '/')
+  return norm === DSHM_PUBLIC_STORAGE_ROOT || norm.startsWith(DSHM_PUBLIC_STORAGE_ROOT + '/')
+}
+
 /**
  * 调用 HarmonyOS DSHM `openFileLocation(absPath)`（系统文件管理定位公开目录文件）。
- * 仅返回值 `=== 'ok'` 判成功；`nouri` 明确提示应用私有存储边界。
+ * 仅返回值 `=== 'ok'` 判成功；调用桥前先预检公开目录边界，应用私有目录直接拦截不误跳系统报错。
  */
 export function invokeDshmFileLocation(absPath: string): DshmBridgeResult {
   const target = typeof absPath === 'string' ? absPath.trim() : ''
@@ -98,6 +111,13 @@ export function invokeDshmFileLocation(absPath: string): DshmBridgeResult {
       ok: false,
       code: 'unavailable',
       error: '当前设备未提供系统文件管理定位能力',
+    }
+  }
+  if (!isDshmPublicStoragePath(target)) {
+    return {
+      ok: false,
+      code: 'private-storage',
+      error: '该文件位于应用私有存储目录，系统文件管理暂不支持直接定位；请点击「打开」使用系统预览，或点击「下载」保存到本地公开目录后查看',
     }
   }
   let ret: unknown

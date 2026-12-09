@@ -129,12 +129,13 @@ const READ_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'glob', '
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit'])
 /** shell 类：只做路径预检，不做沙箱 */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'shell'])
-/** 跨项目工作台聊天工具（共 12 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
+/** 跨项目工作台聊天工具（共 13 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
 const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_list_projects',
   'solution_project_snapshot',
   'solution_read_unit',
   'solution_edit_unit',
+  'solution_edit_xlsx',
   'solution_add_unit_note',
   'solution_check_table_formulas',
   'solution_library_query',
@@ -235,5 +236,162 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
       }
     }
   }
+  return undefined
+}
+
+/* ---------------- Prompt 268：工作台助手（IM）轻量安全护栏 ---------------- */
+
+export interface ImChatGuard {
+  /** 已登记及当前会话的项目根目录（保护其下 .plan-board/、_源/、成果/） */
+  protectedProjectRoots: string[]
+  /** 全局工作台资产库受保护目录根（如 scenarios/、nodes/、covers/、formats/、deliverables/、ppt-themes/、im-history/） */
+  protectedAssetRoots: string[]
+  /** 会话默认工作目录（解析相对路径用） */
+  sessionCwd?: string
+}
+
+/** sessionId → IM 助手轻护栏；未登记 = 普通对话，完全不拦 */
+const imChatGuards = new Map<string, ImChatGuard>()
+
+export function setImChatGuard(sessionId: string, guard: ImChatGuard): void {
+  const id = String(sessionId ?? '').trim()
+  if (id === '') return
+  imChatGuards.set(id, guard)
+}
+
+export function clearImChatGuard(sessionId: string): void {
+  const id = String(sessionId ?? '').trim()
+  if (id === '') return
+  imChatGuards.delete(id)
+}
+
+export function imChatGuardOf(sessionId: string | undefined | null): ImChatGuard | null {
+  const id = String(sessionId ?? '').trim()
+  return id === '' ? null : (imChatGuards.get(id) ?? null)
+}
+
+function isInsideProtectedDir(absPath: string, rootDir: string): boolean {
+  const p = projectKey(absPath).replace(/\\/g, '/').replace(/\/+$/, '')
+  const r = projectKey(rootDir).replace(/\\/g, '/').replace(/\/+$/, '')
+  if (p === '' || r === '') return false
+  return p === r || p.startsWith(r + '/')
+}
+
+type ProtectedHitKind = 'unit-md' | 'xlsx' | 'source-other' | 'board' | 'output' | 'asset'
+
+function matchProtectedPath(guard: ImChatGuard, absPath: string): { kind: ProtectedHitKind; abs: string } | null {
+  for (const rawProj of guard.protectedProjectRoots) {
+    const proj = String(rawProj ?? '').trim()
+    if (proj === '') continue
+    if (isInsideProtectedDir(absPath, resolve(proj, '.plan-board'))) {
+      return { kind: 'board', abs: absPath }
+    }
+    if (isInsideProtectedDir(absPath, resolve(proj, '_源'))) {
+      if (/\.md$/i.test(absPath)) return { kind: 'unit-md', abs: absPath }
+      if (/\.xlsx$/i.test(absPath)) return { kind: 'xlsx', abs: absPath }
+      return { kind: 'source-other', abs: absPath }
+    }
+    if (isInsideProtectedDir(absPath, resolve(proj, '成果'))) {
+      return { kind: 'output', abs: absPath }
+    }
+  }
+  for (const rawAsset of guard.protectedAssetRoots) {
+    const asset = String(rawAsset ?? '').trim()
+    if (asset === '') continue
+    if (isInsideProtectedDir(absPath, asset)) {
+      return { kind: 'asset', abs: absPath }
+    }
+  }
+  return null
+}
+
+function formatImGuardDenial(hit: { kind: ProtectedHitKind; abs: string }): string {
+  switch (hit.kind) {
+    case 'unit-md':
+      return '工作台安全护栏：禁止绕过工作台直接修改项目节点 Markdown 产物（' + hit.abs + '），请改用 solution_edit_unit（自动留存版本快照、重算表格公式并触发云同步）'
+    case 'xlsx':
+      return '工作台安全护栏：禁止绕过工作台直接修改项目 Excel 产物（' + hit.abs + '），请改用 solution_edit_xlsx（或通过工作台表格编辑接口操作）'
+    case 'source-other':
+      return '工作台安全护栏：禁止绕过工作台直接修改项目 _源/ 数据目录（' + hit.abs + '），请改用 solution_edit_unit / solution_edit_xlsx / solution_project_action 或由用户在工作台界面操作'
+    case 'board':
+      return '工作台安全护栏：禁止直接修改项目板与版本目录 .plan-board/（' + hit.abs + '），请改用 solution_project_action 或由用户在工作台界面操作'
+    case 'output':
+      return '工作台安全护栏：禁止直接修改合稿成品目录 成果/（' + hit.abs + '），请改用 solution_project_action 或由用户在工作台界面操作'
+    case 'asset':
+      return '工作台安全护栏：禁止直接修改全局工作台资产库（' + hit.abs + '），请改用 solution_library_action 或由用户在工作台界面操作'
+  }
+}
+
+/** Shell 破坏性/写入/覆盖特征：仅在与受保护路径同时命中时拦截，纯只读命令放行 */
+const IM_SHELL_WRITE_RE = new RegExp(
+  [
+    '\\b(?:Remove-Item|Move-Item|Rename-Item|Set-Content|Add-Content|Out-File|Copy-Item|Clear-Content|New-Item)\\b',
+    '(?:^|[\\s;&|()])(?:rm|del|erase|rmdir|rd|mv|move|ren|rename|cp|copy|tee|touch|truncate)\\b',
+    '\\bsed\\s+-i\\b',
+    '\\bperl\\s+-[a-z]*i\\b',
+    '\\b(?:python3?|py)\\b',
+    '\\bnode\\s+(?:-e|--eval)\\b',
+    '(?:^|[^-])(?:1|2|\\*)?>>?(?!&)',
+  ].join('|'),
+  'i',
+)
+
+/** 提取命令中的受检路径（复用 shellPathsOf，并补齐相对 .plan-board/_源/成果 片段与 POSIX 绝对路径） */
+function imShellPathsOf(command: string, cwd: string): string[] {
+  const out = shellPathsOf(command, cwd)
+  const add = (p: string): void => {
+    const clean = p.trim().replace(/[),.;"'`]+$/, '')
+    if (clean === '') return
+    out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
+  }
+  for (const m of command.matchAll(/(?:^|[\s"'=(>])((?:\.[\\/])?(?:\.plan-board|_源|成果)(?:[\\/][^\s"'`|&;<>)]*)?)/g)) {
+    add(m[1])
+  }
+  for (const m of command.matchAll(/(?:^|[\s"'=(>])(\/[^\s"'`|&;<>)]+)/g)) {
+    add(m[1])
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * 工作台助手（IM）轻量安全护栏判定：返回拒绝理由；`undefined` = 放行。
+ *
+ * 规则（Prompt 268）：
+ *  1. 完全放行 `solution_*` 工具、只读工具、时间/联网/第三方插件与 MCP 工具，以及非受保护目录内的操作；
+ *  2. 拦截 `write` / `edit` 直写受保护项目目录（`.plan-board/`、`_源/`、`成果/`）及全局资产库；
+ *  3. 拦截 `pwsh` / `bash` / `shell` 同时命中受保护路径与写/删/覆盖特征的命令，只读查看命令放行。
+ */
+export function imChatGuardDenialOf(guard: ImChatGuard, input: DenialInput): string | undefined {
+  const name = String(input.name ?? '').trim()
+  if (name === '' || name.startsWith('solution_') || READ_TOOLS.has(name)) {
+    return undefined
+  }
+  if (!WRITE_TOOLS.has(name) && !SHELL_TOOLS.has(name)) {
+    return undefined
+  }
+
+  const args = input.args != null && typeof input.args === 'object' && !Array.isArray(input.args)
+    ? input.args as Record<string, unknown>
+    : {}
+  const cwd = String(input.cwd ?? '').trim() || String(guard.sessionCwd ?? '').trim()
+
+  if (WRITE_TOOLS.has(name)) {
+    const raw = pickPath(args)
+    if (raw === '') return undefined
+    const abs = isAbsolute(raw) ? raw : (cwd !== '' ? resolve(cwd, raw) : resolve(raw))
+    const hit = matchProtectedPath(guard, abs)
+    return hit != null ? formatImGuardDenial(hit) : undefined
+  }
+
+  if (SHELL_TOOLS.has(name)) {
+    const command = typeof args.command === 'string' ? args.command : ''
+    if (command.trim() === '' || !IM_SHELL_WRITE_RE.test(command)) return undefined
+    const baseCwd = cwd !== '' ? cwd : process.cwd()
+    for (const abs of imShellPathsOf(command, baseCwd)) {
+      const hit = matchProtectedPath(guard, abs)
+      if (hit != null) return formatImGuardDenial(hit)
+    }
+  }
+
   return undefined
 }

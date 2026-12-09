@@ -41,6 +41,7 @@ import {
   type TableCellSpec,
   type TableColAlign,
 } from './tablemerge.js'
+import { formatSectionWarnPrefix } from './warnmatch.js'
 
 export interface DocStyle {
   font: string
@@ -51,7 +52,7 @@ export interface DocStyle {
   /** 预览/母版行距规则（auto=倍行距 / exact=固定值 / atLeast=最小值） */
   lineRule?: 'auto' | 'exact' | 'atLeast'
   firstLineIndent?: number
-  align?: 'left' | 'center' | 'right' | 'justify'
+  align?: 'left' | 'center' | 'right' | 'justify' | 'both'
   before?: number
   after?: number
   bold?: boolean
@@ -67,18 +68,30 @@ export interface DocHeadingStyle extends DocStyle {
   keepNext?: boolean
 }
 
-/** 题注样式（图题/表题）：新建 Word 样式 id 固定为 caption */
+/** 题注样式（图题/表题）：新建 Word 样式 id 固定为 caption / FigureCaption / TableCaption */
 export interface DocCaptionStyle {
   font?: string
+  westFont?: string
   size?: number
-  align?: 'left' | 'center' | 'right'
+  bold?: boolean
+  align?: 'left' | 'center' | 'right' | 'justify' | 'both'
+  spaceBefore?: number
+  spaceAfter?: number
+  lineSpacing?: number
+  before?: number
+  after?: number
+  line?: number
 }
 
 /** 表格单元格文字样式：新建 Word 样式 id 固定为 表格文字 */
 export interface DocTableTextStyle {
   font?: string
+  westFont?: string
   size?: number
   line?: number
+  linePt?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
+  headerBg?: string
 }
 
 /** 页眉：text 必填；align 缺省居中 */
@@ -118,6 +131,8 @@ export interface CoverLineSpec {
   imageRole?: 'body' | 'header' | 'footer' | 'background'
   /** 图片宽（cm）；不给按 4cm，落 Word 时再按版心收敛 */
   width?: number
+  /** 图片旋转角（0/90/180/270，0 不写盘） */
+  rotate?: 0 | 90 | 180 | 270
   /** v0.58.0：这一行另起一页（封面多页时用） */
   pageBreakBefore?: boolean
   /** v0.58.31：纸张方向切换（portrait 纵向 / landscape 横向） */
@@ -189,13 +204,20 @@ export type DocBlock =
     header?: boolean
     caption?: string
   }
-  | { kind: 'image'; path: string; caption?: string; width?: number; svgText?: string }
+  | { kind: 'image'; path: string; caption?: string; width?: number; svgText?: string; rotate?: 0 | 90 | 180 | 270; sourceNodeId?: string; sourceTitle?: string }
   | { kind: 'pagebreak' }
   | { kind: 'orientation'; orientation: 'portrait' | 'landscape' }
 
 export interface DocSpec {
   page: { size: string; margins: { top: number; bottom: number; left: number; right: number } }
-  styles: { body: DocStyle; heading: DocHeadingStyle[]; caption?: DocCaptionStyle; tableText?: DocTableTextStyle }
+  styles: {
+    body: DocStyle
+    heading: DocHeadingStyle[]
+    caption?: DocCaptionStyle
+    figureCaption?: DocCaptionStyle
+    tableCaption?: DocCaptionStyle
+    tableText?: DocTableTextStyle
+  }
   cover: { enabled: boolean; lines: CoverLineSpec[] }
   toc: { enabled: boolean; maxLevel: number; title: string }
   footer: { pageNumber: boolean; text: string }
@@ -474,7 +496,6 @@ function buildDocSpecCore(
   // 与 Word 多级列表一致的 1~9 级标题计数器（覆盖大纲节点标题与正文内解析出的子标题）
   const headingCounters: number[] = []
   const nextHeadingNum = (level: number, _titleText: string): string => {
-    if (!previewMode) return ''
     const lv = Math.max(1, Math.min(MAX_HEADING_LEVEL, level))
     if (headingCounters.length > lv) headingCounters.length = lv
     while (headingCounters.length < lv) headingCounters.push(0)
@@ -519,7 +540,7 @@ function buildDocSpecCore(
           warn(`图「${it.title}」的产物不存在（${safeRel}），已跳过`)
         } else {
           hasOutput = true
-          blocks.push(tagBlock({ kind: 'image', path: safeRel, caption: it.title, width: FIGURE_WIDTH_CM }, it))
+          blocks.push(tagBlock({ kind: 'image', path: safeRel, caption: it.title, width: FIGURE_WIDTH_CM, sourceNodeId: it.id, sourceTitle: it.title }, it))
         }
       }
       if (previewMode) {
@@ -539,6 +560,7 @@ function buildDocSpecCore(
     const nodeLevel = Math.min(MAX_HEADING_LEVEL, Math.max(1, it.level))
     const isLead = it.kind === 'task' && it.lead === true
     let hNum = ''
+    let nodeHeadingIdx = -1
     if (isLead) {
       // 父模块直属导语正文：不占编号、不另起子标题，直接挂在父标题正下方
       hNum = lastModuleNum
@@ -547,6 +569,7 @@ function buildDocSpecCore(
         warn(`节点「${it.title}」在第 ${it.level} 层，超过 9 级上限，已按 9 级标题输出`)
       }
       hNum = nextHeadingNum(nodeLevel, it.title)
+      nodeHeadingIdx = blocks.length
       blocks.push(tagBlock({ kind: 'heading', level: nodeLevel, text: it.title }, it, hNum))
       if (it.kind !== 'task') {
         lastModuleNum = hNum
@@ -608,7 +631,8 @@ function buildDocSpecCore(
       }
     }
     const parsed = parseBodyMarkdown(text, { baseLevel: nodeLevel })
-    for (const w of parsed.warnings) warn(`【${it.title}】${w}`)
+    const sectionPrefix = formatSectionWarnPrefix(it.title, hNum)
+    for (const w of parsed.warnings) warn(`${sectionPrefix}${w}`)
     let nodeBlocks: DocBlock[] = parsed.blocks
     if (ctx.readBaseline != null && !previewMode) {
       const rawBase = ctx.readBaseline(it.id, rel)
@@ -623,8 +647,24 @@ function buildDocSpecCore(
         }
       }
     }
+    // 若非导语任务节点 Markdown 开头存在连续的前导分页/方向控制块，将其提升至该节点自身标题块之前，
+    // 让节点标题连同正文作为一个整体落入新页或横向/纵向分节
+    let leadingCtrlCount = 0
+    if (nodeHeadingIdx >= 0) {
+      while (
+        leadingCtrlCount < nodeBlocks.length
+        && (nodeBlocks[leadingCtrlCount].kind === 'pagebreak' || nodeBlocks[leadingCtrlCount].kind === 'orientation')
+      ) {
+        leadingCtrlCount += 1
+      }
+      if (leadingCtrlCount > 0) {
+        const leadingTagged = nodeBlocks.slice(0, leadingCtrlCount).map((b) => tagBlock(b, it))
+        blocks.splice(nodeHeadingIdx, 0, ...leadingTagged)
+      }
+    }
     let subHeadingIdx = 0
-    for (const b of nodeBlocks) {
+    for (let bi = leadingCtrlCount; bi < nodeBlocks.length; bi += 1) {
+      const b = nodeBlocks[bi]
       if (b.kind === 'heading') {
         if (previewMode) {
           subHeadingIdx += 1
@@ -645,6 +685,7 @@ function buildDocSpecCore(
             parentNodeId: it.id,
           })
         } else {
+          nextHeadingNum(b.level, b.text)
           blocks.push(b)
         }
         continue
@@ -654,10 +695,11 @@ function buildDocSpecCore(
       // 这样 spec 换机器也能用；越界/空路径直接跳过并 warn，不让 ../../ 读到项目外。
       const rel2 = resolveBodyImage(ctx.project, b.path)
       if (rel2 == null) {
-        warn(`【${it.title}】图片路径不在项目目录内或非法，已跳过：${b.path}`)
+        warn(`${sectionPrefix}图片路径不在项目目录内或非法，已跳过：${b.path}`)
         continue
       }
-      blocks.push(tagBlock({ ...b, path: rel2 }, it))
+      const sourceLabel = sectionPrefix.slice(1, -1)
+      blocks.push(tagBlock({ ...b, path: rel2, sourceNodeId: it.id, sourceTitle: sourceLabel }, it))
     }
   }
   const coverEnabled = base.cover.enabled
@@ -765,6 +807,7 @@ function buildDocSpecCore(
           ...(l.role != null && l.role !== 'body' ? { imageRole: l.role } : {}),
           ...(l.width != null ? { width: l.width } : {}),
           ...(l.align != null ? { align: l.align } : {}),
+          ...(l.rotate != null && l.rotate !== 0 ? { rotate: l.rotate } : {}),
         })
         continue
       }
@@ -1115,6 +1158,7 @@ function parseInlineFmtDirective(raw: string): {
   firstLineIndent?: number
   lineSpacing?: number
   color?: string
+  rotate?: 0 | 90 | 180 | 270
 } {
   const m = /^<!--\s*fmt:\s*([^>]+?)\s*-->\s*/i.exec(raw)
   if (m == null) return { text: raw }
@@ -1124,6 +1168,7 @@ function parseInlineFmtDirective(raw: string): {
   let firstLineIndent: number | undefined
   let lineSpacing: number | undefined
   let color: string | undefined
+  let rotate: 0 | 90 | 180 | 270 | undefined
   for (const part of m[1].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
@@ -1147,6 +1192,12 @@ function parseInlineFmtDirective(raw: string): {
         const h = cm[1]
         color = '#' + (h.length === 3 ? h[0] + h[0] + h[1] + h[1] + h[2] + h[2] : h).toUpperCase()
       }
+    } else if (k === 'rotate' || k === 'rot') {
+      const n = Number(v.replace(/(?:°|度|deg)$/i, '').trim())
+      if (Number.isFinite(n)) {
+        const mod = ((Math.round(n / 90) * 90) % 360 + 360) % 360
+        if (mod === 90 || mod === 180 || mod === 270) rotate = mod
+      }
     }
   }
   return {
@@ -1157,6 +1208,86 @@ function parseInlineFmtDirective(raw: string): {
     ...(firstLineIndent != null ? { firstLineIndent } : {}),
     ...(lineSpacing != null ? { lineSpacing } : {}),
     ...(color != null ? { color } : {}),
+    ...(rotate != null ? { rotate } : {}),
+  }
+}
+
+const HANDWRITTEN_FIGURE_CAPTION_RE = new RegExp(
+  `^\\s*附?图\\s*\\d+(?:\\s*[${DASH}]\\s*\\d+)?(?:\\s*[:：、.]|\\s+)\\s*[^。；！？，]{1,60}$`,
+)
+
+const PURE_IMAGE_FILENAME_RE = /^[^/\\:*?"<>|\r\n]+\.(?:png|jpe?g|gif|webp|bmp|svg|emf|wmf|tiff?|ico|avif)$/i
+const PLACEHOLDER_FIGURE_CAPTION_RE = /^(?:图片|插图|示意图|图|image|img|picture|figure)(?:[\s_\-]*\d+)?$/i
+
+/** 判定图片图注是否为空或无效占位文字（纯空白、纯图片文件名、或「图片/插图/图/示意图/image/img/picture/figure + 可选数字」） */
+export function isMissingOrPlaceholderFigureCaption(caption: string | undefined): boolean {
+  const s = String(caption ?? '').trim()
+  if (s === '') return true
+  if (PURE_IMAGE_FILENAME_RE.test(s)) return true
+  if (PLACEHOLDER_FIGURE_CAPTION_RE.test(s)) return true
+  return false
+}
+
+function cleanTableHeaderCell(raw: string): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[【〖](?:合并[左上↑←]?|向上合并|向左合并|纵向合并|横向合并|不合并)[】〗]/g, '')
+    .replace(/[【〖](?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|fontSize|size|框线|边框|borders?)\s*[=:][^】〗]*[】〗]/gi, '')
+    .replace(/〖\/?粗〗/g, '')
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length > 16 ? cleaned.slice(0, 15) + '…' : cleaned
+}
+
+function summarizeTableHeader(rows: readonly (readonly string[])[]): string {
+  const firstRow = rows[0] ?? []
+  const cells = firstRow.slice(0, 3).map((c) => cleanTableHeaderCell(c)).filter((s) => s !== '')
+  if (cells.length === 0) return ''
+  const joined = cells.join(' | ') + (firstRow.length > 3 ? '…' : '')
+  return joined.length > 48 ? joined.slice(0, 47) + '…' : joined
+}
+
+function imageBasename(p: string): string {
+  const norm = String(p ?? '').trim().replace(/\\/g, '/').replace(/[?#].*$/, '')
+  return norm.split('/').filter((s) => s !== '').pop() ?? ''
+}
+
+/** 块解析完成后执行表注/图注完整性巡检（非阻断提醒，不挡出稿） */
+function inspectBlockCaptions(blocks: readonly DocBlock[], warnings: string[]): void {
+  let tableIdx = 0
+  let imgIdx = 0
+  for (let idx = 0; idx < blocks.length; idx += 1) {
+    const b = blocks[idx]
+    if (b.kind === 'table') {
+      if (b.style === 'borderless') continue
+      tableIdx += 1
+      if ((b.caption ?? '').trim() === '') {
+        const hdr = summarizeTableHeader(b.rows)
+        const summary = hdr !== '' ? `（表头：${hdr}）` : ''
+        warnings.push(`第 ${tableIdx} 张表格缺少表注${summary}，建议在表格上方补充 〖表〗表名〖/表〗`)
+      }
+      continue
+    }
+    if (b.kind === 'image') {
+      imgIdx += 1
+      if (isMissingOrPlaceholderFigureCaption(b.caption)) {
+        const base = imageBasename(b.path)
+        const nameTag = base !== '' ? `（${base}）` : ''
+        const next = blocks[idx + 1]
+        if (next != null && next.kind === 'para' && !next.text.includes('\n')) {
+          const rawNext = next.text.trim()
+          if (rawNext.length > 0 && rawNext.length <= 80) {
+            const unwrapped = unwrapCaptionEmphasis(rawNext).trim()
+            if (HANDWRITTEN_FIGURE_CAPTION_RE.test(unwrapped)) {
+              warnings.push(`第 ${imgIdx} 张图片${nameTag}下方存在手写图题「${unwrapped}」，建议改为自动编号标记 〖图〗图名〖/图〗`)
+              continue
+            }
+          }
+        }
+        warnings.push(`第 ${imgIdx} 张图片${nameTag}缺少图注，建议在图片下方补充 〖图〗图名〖/图〗`)
+      }
+    }
   }
 }
 
@@ -1175,6 +1306,10 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
   let pendingTableCaption = ''
   /** `〖图〗…〖/图〗` 写在图之前（少见）时留给下一张图 */
   let pendingFigureCaption = ''
+  /** 上一个落盘的 image 块是否已绑定过 `〖图〗` 标记，防止连续两张图时第二张图的上方 `〖图〗` 误覆盖第一张图 */
+  let lastImageBoundByMark = false
+  /** 独立一行 `<!-- fmt: rotate=N -->` 留给紧随其后的下一张图 */
+  let pendingImageRotate: 0 | 90 | 180 | 270 | undefined
   /** `<!-- 表格|框线=...|字号=...|列宽=...|行高=... -->`（兼容旧 `【表格|...】`）元数据行，等紧随其后的管道表认领 */
   let pendingTableMeta: {
     style?: 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
@@ -1250,9 +1385,10 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         flush()
         const name = fm[1].trim()
         const last = blocks[blocks.length - 1]
-        if (last != null && last.kind === 'image') {
+        if (last != null && last.kind === 'image' && !lastImageBoundByMark) {
           // 图题在图下方：覆盖掉 alt 派生的临时图题，以后面的标记为准
           ;(last as { caption?: string }).caption = name
+          lastImageBoundByMark = true
         } else {
           // 标记写在图之前也兼容：留给下一张图
           pendingFigureCaption = name
@@ -1300,13 +1436,27 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
     // v0.29.0：正文内嵌图片 —— 独占一行的 `![图题](路径)` 落成 image 块（图题由转换器编号）。
     // 只认独占一行：行内图片仍按普通正文处理（Markdown 里一行多图的情况极少，不猜）。
     if (!inFence) {
-      const mi = MD_IMAGE_RE.exec(line)
+      const imgFmt = parseInlineFmtDirective(line)
+      if (imgFmt.text.trim() === '' && imgFmt.rotate != null && i + 1 < lines.length && MD_IMAGE_RE.test(lines[i + 1])) {
+        flush()
+        pendingImageRotate = imgFmt.rotate
+        continue
+      }
+      const mi = MD_IMAGE_RE.exec(imgFmt.text)
       if (mi != null) {
         flush()
         const caption = mi[1].trim()
         const useCaption = pendingFigureCaption !== '' ? pendingFigureCaption : caption
         pendingFigureCaption = ''
-        blocks.push({ kind: 'image', path: mi[2].trim(), ...(useCaption !== '' ? { caption: useCaption } : {}) })
+        const rot = imgFmt.rotate ?? pendingImageRotate
+        pendingImageRotate = undefined
+        blocks.push({
+          kind: 'image',
+          path: mi[2].trim(),
+          ...(useCaption !== '' ? { caption: useCaption } : {}),
+          ...(rot != null && rot !== 0 ? { rotate: rot } : {}),
+        })
+        lastImageBoundByMark = false
         continue
       }
     }
@@ -1454,6 +1604,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
     buf.push(line)
   }
   flush()
+  inspectBlockCaptions(blocks, warnings)
   return { blocks, warnings }
 }
 
@@ -2028,6 +2179,9 @@ export function docSpecToOoxmlSpec(
         widthPct: format.image.widthPct,
         maxHeight: format.image.maxHeight,
         align: format.image.align,
+        ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
+        ...(b.sourceNodeId != null ? { sourceNodeId: b.sourceNodeId } : {}),
+        ...(b.sourceTitle != null ? { sourceTitle: b.sourceTitle } : {}),
       })
       continue
     }
@@ -2111,6 +2265,13 @@ export function docSpecToOoxmlSpec(
     return { ...line, ...eff }
   })
 
+  const bodyLineRule = format.body.lineRule ?? format.body.lineSpacingRule
+  const bodyLinePt = format.body.linePt
+    ?? (bodyLineRule === 'exact' && format.body.lineSpacing != null && format.body.lineSpacing > 0
+      ? format.body.lineSpacing
+      : undefined)
+  const bodyLine = bodyLinePt != null ? undefined : format.body.lineSpacing
+
   return {
     page: {
       size: format.page.size,
@@ -2121,7 +2282,12 @@ export function docSpecToOoxmlSpec(
         font: format.body.font,
         westFont: format.body.westFont,
         size: format.body.size,
-        line: format.body.lineSpacing,
+        ...(bodyLine != null ? { line: bodyLine } : {}),
+        ...(bodyLinePt != null ? { linePt: bodyLinePt } : {}),
+        ...(bodyLineRule != null ? { lineRule: bodyLineRule } : {}),
+        ...(format.body.spaceBefore != null ? { before: format.body.spaceBefore } : {}),
+        ...(format.body.spaceAfter != null ? { after: format.body.spaceAfter } : {}),
+        ...(format.body.align != null ? { align: format.body.align } : {}),
         firstLineIndent: format.body.firstLineIndent,
       },
       heading: format.headings.map((h) => ({
@@ -2130,18 +2296,55 @@ export function docSpecToOoxmlSpec(
         westFont: h.westFont,
         size: h.size,
         bold: h.bold,
-        spaceBefore: h.spaceBefore,
-        spaceAfter: h.spaceAfter,
+        ...(h.align != null ? { align: h.align } : {}),
+        ...(h.spaceBefore != null ? { before: h.spaceBefore } : {}),
+        ...(h.spaceAfter != null ? { after: h.spaceAfter } : {}),
+        ...(h.linePt != null ? { linePt: h.linePt } : h.lineSpacing != null ? { line: h.lineSpacing } : {}),
+        ...(h.lineRule != null ? { lineRule: h.lineRule } : {}),
+        ...(h.keepNext != null ? { keepNext: h.keepNext } : {}),
         ...(h.pageBreakBefore != null ? { pageBreakBefore: h.pageBreakBefore } : {}),
       })),
       caption: {
         font: format.figureCaption.font ?? format.tableCaption.font,
+        ...(format.figureCaption.westFont != null || format.tableCaption.westFont != null
+          ? { westFont: format.figureCaption.westFont ?? format.tableCaption.westFont }
+          : {}),
         size: format.figureCaption.size ?? format.tableCaption.size,
+        ...(format.figureCaption.bold != null || format.tableCaption.bold != null
+          ? { bold: format.figureCaption.bold ?? format.tableCaption.bold }
+          : {}),
+        ...(format.figureCaption.align != null || format.tableCaption.align != null
+          ? { align: format.figureCaption.align ?? format.tableCaption.align }
+          : {}),
+      },
+      figureCaption: {
+        ...(format.figureCaption.font != null ? { font: format.figureCaption.font } : {}),
+        ...(format.figureCaption.westFont != null ? { westFont: format.figureCaption.westFont } : {}),
+        ...(format.figureCaption.size != null ? { size: format.figureCaption.size } : {}),
+        ...(format.figureCaption.bold != null ? { bold: format.figureCaption.bold } : {}),
+        ...(format.figureCaption.align != null ? { align: format.figureCaption.align } : {}),
+        ...(format.figureCaption.spaceBefore != null ? { spaceBefore: format.figureCaption.spaceBefore } : {}),
+        ...(format.figureCaption.spaceAfter != null ? { spaceAfter: format.figureCaption.spaceAfter } : {}),
+        ...(format.figureCaption.lineSpacing != null ? { lineSpacing: format.figureCaption.lineSpacing } : {}),
+      },
+      tableCaption: {
+        ...(format.tableCaption.font != null ? { font: format.tableCaption.font } : {}),
+        ...(format.tableCaption.westFont != null ? { westFont: format.tableCaption.westFont } : {}),
+        ...(format.tableCaption.size != null ? { size: format.tableCaption.size } : {}),
+        ...(format.tableCaption.bold != null ? { bold: format.tableCaption.bold } : {}),
+        ...(format.tableCaption.align != null ? { align: format.tableCaption.align } : {}),
+        ...(format.tableCaption.spaceBefore != null ? { spaceBefore: format.tableCaption.spaceBefore } : {}),
+        ...(format.tableCaption.spaceAfter != null ? { spaceAfter: format.tableCaption.spaceAfter } : {}),
+        ...(format.tableCaption.lineSpacing != null ? { lineSpacing: format.tableCaption.lineSpacing } : {}),
       },
       tableText: {
         font: format.table.font,
+        ...(format.table.westFont != null ? { westFont: format.table.westFont } : {}),
         size: format.table.size,
         line: format.table.lineSpacing,
+        ...(format.table.linePt != null ? { linePt: format.table.linePt } : {}),
+        ...(format.table.lineRule != null ? { lineRule: format.table.lineRule } : {}),
+        ...(format.table.headerBg != null ? { headerBg: format.table.headerBg } : {}),
       },
     },
     cover: {

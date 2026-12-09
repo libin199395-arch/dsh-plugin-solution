@@ -25,7 +25,9 @@ import {
 } from './unified-toolbar.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
 import { computeTableWidthPct } from './mdtable.js'
+import { RotatedImage } from './ui-shared.js'
 import { isImeComposing, isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
+import { clampCtxMenuPos } from './ctxmenu-pos.js'
 import {
   coverAlignLabel,
   createCoverVarResolver,
@@ -34,6 +36,8 @@ import {
   hasLiveCoverValues,
   insertCoverBlockAfter,
   insertCoverBlockBefore,
+  insertCoverDirectiveAround,
+  insertCoverParagraphAround,
   insertTokenAtCaret,
   moveCoverBlock,
   parseAiSlotToken,
@@ -72,6 +76,8 @@ export {
   hasLiveCoverValues,
   insertCoverBlockAfter,
   insertCoverBlockBefore,
+  insertCoverDirectiveAround,
+  insertCoverParagraphAround,
   moveCoverBlock,
   parseAiSlotToken,
   parseCoverBlocks,
@@ -1368,6 +1374,7 @@ function CoverInteractivePage(props: {
   isLiveMode: boolean
   varResolver: CoverVarResolver
   onToast: (msg: string) => void
+  onBlockContextMenu: (e: MouseEvent, block: CoverBlock, pageLandscape: boolean) => void
   onSelect: (id: string | null, initialCaret?: 'start' | 'end' | number, skipEmptyNormalize?: boolean) => void
   onChange: (nextMd: string) => void
   onEditTable: (block: CoverTableBlock) => void
@@ -2161,6 +2168,39 @@ function CoverInteractivePage(props: {
       onMouseDown: (e: MouseEvent) => e.preventDefault(),
       onClick: () => updateBlock(b, { ...b, align: opt.align }),
     }, opt.label)),
+    h('span', { key: 'img-sep-rot', className: 'sw-cov-edsep' }),
+    h('button', {
+      key: 'img-rot-l',
+      type: 'button',
+      className: 'sw-cov-edbtn',
+      title: '逆时针旋转 90°',
+      onMouseDown: (e: MouseEvent) => e.preventDefault(),
+      onClick: () => {
+        const next = (((b.rotate ?? 0) + 270) % 360) as 0 | 90 | 180 | 270
+        updateBlock(b, { ...b, rotate: next === 0 ? undefined : next })
+      },
+    }, '↺ 左旋'),
+    h('button', {
+      key: 'img-rot-r',
+      type: 'button',
+      className: 'sw-cov-edbtn',
+      title: '顺时针旋转 90°',
+      onMouseDown: (e: MouseEvent) => e.preventDefault(),
+      onClick: () => {
+        const next = (((b.rotate ?? 0) + 90) % 360) as 0 | 90 | 180 | 270
+        updateBlock(b, { ...b, rotate: next === 0 ? undefined : next })
+      },
+    }, '↻ 右旋'),
+    (b.rotate ?? 0) !== 0
+      ? h('button', {
+        key: 'img-rot-reset',
+        type: 'button',
+        className: 'sw-cov-edbtn on',
+        title: '点击复位 0°',
+        onMouseDown: (e: MouseEvent) => e.preventDefault(),
+        onClick: () => updateBlock(b, { ...b, rotate: undefined }),
+      }, String(b.rotate) + '°')
+      : null,
     h('span', { key: 'img-sep2', className: 'sw-cov-edsep' }),
     h('button', {
       key: 'img-del',
@@ -2911,9 +2951,10 @@ function CoverInteractivePage(props: {
     },
       active ? renderImageEditorBar(b) : null,
       url !== ''
-        ? h('img', {
+        ? h(RotatedImage, {
           src: url,
           alt: '封面图片',
+          rotate: b.rotate,
           style: { width: String(imgW) + 'cm' },
           onLoad: measurePage,
         })
@@ -3022,10 +3063,11 @@ function CoverInteractivePage(props: {
         ...bgImages.map((b) => {
           const url = resolveImgUrl(b.path)
           return url !== ''
-            ? h('img', {
+            ? h(RotatedImage, {
               key: b.id,
               src: url,
               alt: '封面背景',
+              rotate: b.rotate,
               className: 'sw-covbg' + (b.width != null && b.width > 0 ? ' wm' : ''),
               style: b.width != null && b.width > 0 ? { width: String(Math.min(b.width, paperWCm)) + 'cm' } : undefined,
             })
@@ -3043,10 +3085,11 @@ function CoverInteractivePage(props: {
                 className: 'sw-covhdr-img sw-cov-edblock' + (active ? ' active' : ''),
                 style: b.align != null ? { textAlign: b.align } : undefined,
                 onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(active ? null : b.id) },
+                onContextMenu: (e: MouseEvent) => props.onBlockContextMenu(e, b, landscape),
               },
                 active ? renderImageEditorBar(b) : null,
                 url !== ''
-                  ? h('img', { src: url, alt: '封面页眉图片', style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { src: url, alt: '封面页眉图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, '[页眉图] ' + b.path),
               )
             }),
@@ -3063,10 +3106,11 @@ function CoverInteractivePage(props: {
                 className: 'sw-covftr-img sw-cov-edblock' + (active ? ' active' : ''),
                 style: b.align != null ? { textAlign: b.align } : undefined,
                 onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(active ? null : b.id) },
+                onContextMenu: (e: MouseEvent) => props.onBlockContextMenu(e, b, landscape),
               },
                 active ? renderImageEditorBar(b) : null,
                 url !== ''
-                  ? h('img', { src: url, alt: '封面页脚图片', style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { src: url, alt: '封面页脚图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, '[页脚图] ' + b.path),
               )
             }),
@@ -3090,6 +3134,7 @@ function CoverInteractivePage(props: {
                 key: b.id,
                 draggable: props.activeId !== b.id,
                 style: isDraggingOver ? { outline: '2px dashed #3b82f6', outlineOffset: '2px', borderRadius: '4px' } : undefined,
+                onContextMenu: (e: MouseEvent) => props.onBlockContextMenu(e, b, landscape),
                 onDragStart: (e: DragEvent) => {
                   const tag = (e.target as HTMLElement | null)?.tagName
                   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') {
@@ -3303,8 +3348,19 @@ export function CoverInteractivePreview(props: {
   const initialCaretRef = useRef<'start' | 'end' | number>('end')
   const [deskSize, setDeskSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
   const [activeId, setActiveIdRaw] = useState<string | null>(null)
+  const [blockCtxMenu, setBlockCtxMenu] = useState<{
+    x: number
+    y: number
+    block: CoverBlock
+    pageLandscape: boolean
+    selectedText: string
+  } | null>(null)
+  const blockCtxMenuRef = useRef<HTMLDivElement | null>(null)
   const [localToast, setLocalToast] = useState<string | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const renderInBodyPortal = (node: unknown): unknown => (
+    typeof document !== 'undefined' && document.body != null ? createPortal(node as any, document.body) : node
+  )
   const triggerToast = (msg: string): void => {
     if (props.onToast != null) {
       props.onToast(msg)
@@ -3317,6 +3373,46 @@ export function CoverInteractivePreview(props: {
   useEffect(() => () => {
     if (toastTimerRef.current != null) clearTimeout(toastTimerRef.current)
   }, [])
+  useLayoutEffect(() => {
+    if (blockCtxMenu == null) return
+    const el = blockCtxMenuRef.current
+    if (el == null) return
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
+    const next = clampCtxMenuPos(blockCtxMenu.x, blockCtxMenu.y, Math.ceil(rect.width), Math.ceil(rect.height))
+    if (next.left !== blockCtxMenu.x || next.top !== blockCtxMenu.y) {
+      setBlockCtxMenu((cur) => (cur == null ? null : { ...cur, x: next.left, y: next.top }))
+    }
+  }, [blockCtxMenu])
+  useEffect(() => {
+    if (blockCtxMenu == null || typeof window === 'undefined') return
+    const onDown = (ev: MouseEvent): void => {
+      const t = ev.target as HTMLElement | null
+      if (t?.closest?.('.sw-be-ctx') == null) setBlockCtxMenu(null)
+    }
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') setBlockCtxMenu(null)
+    }
+    const onScroll = (): void => setBlockCtxMenu(null)
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('resize', onScroll)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('resize', onScroll)
+    }
+  }, [blockCtxMenu != null])
+  const handleBlockContextMenu = (e: MouseEvent, block: CoverBlock, pageLandscape: boolean): void => {
+    if (e.defaultPrevented) return
+    e.preventDefault()
+    e.stopPropagation()
+    const sel = typeof window !== 'undefined' ? String(window.getSelection?.()?.toString() ?? '').trim() : ''
+    const pos = clampCtxMenuPos(e.clientX, e.clientY, 224, 360)
+    setBlockCtxMenu({ x: pos.left, y: pos.top, block, pageLandscape, selectedText: sel })
+  }
   const blocks = useMemo(() => parseCoverBlocks(props.md), [props.md])
 
   const setActiveId = (
@@ -3467,7 +3563,16 @@ export function CoverInteractivePreview(props: {
             return
           }
           if (pos === 0 && val.length > 0) {
-            props.onChange(insertCoverBlockBefore(props.md, cur, directive))
+            const eol = props.md.includes('\r\n') ? '\r\n' : '\n'
+            const synced = serializeCoverBlock({ ...cur, text: val })
+            props.onChange(replaceCoverBlockSlice(props.md, cur, directive + eol + synced))
+            setActiveId(null)
+            return
+          }
+          if (val !== cur.text) {
+            const eol = props.md.includes('\r\n') ? '\r\n' : '\n'
+            const synced = serializeCoverBlock({ ...cur, text: val })
+            props.onChange(replaceCoverBlockSlice(props.md, cur, synced + eol + directive))
             setActiveId(null)
             return
           }
@@ -3574,6 +3679,148 @@ export function CoverInteractivePreview(props: {
     ? createPortal(h('div', { className: 'sw-cov-livetoast', role: 'status' }, localToast), document.body)
     : null
 
+  const blockCtxPortal = blockCtxMenu != null
+    ? renderInBodyPortal((() => {
+      const b = blockCtxMenu.block
+      const curIsLand = blockCtxMenu.pageLandscape
+      const selText = blockCtxMenu.selectedText
+      const runDirective = (beforeDir: string | undefined, afterDir: string | undefined, toastMsg: string): void => {
+        setBlockCtxMenu(null)
+        const nextMd = insertCoverDirectiveAround(props.md, b, beforeDir, afterDir)
+        if (nextMd !== props.md) props.onChange(nextMd)
+        triggerToast(toastMsg)
+      }
+      const runInsertPara = (where: 'before' | 'after'): void => {
+        setBlockCtxMenu(null)
+        const res = insertCoverParagraphAround(props.md, b, where)
+        props.onChange(res.md)
+        const inserted = parseCoverBlocks(res.md).find((x) => x.start === res.insertOffset)
+        if (inserted != null) setActiveId(inserted.id, 'start', true)
+      }
+      const runRotateImg = (delta: 90 | 270): void => {
+        setBlockCtxMenu(null)
+        if (b.kind !== 'image') return
+        const nextRot = (((b.rotate ?? 0) + delta) % 360) as 0 | 90 | 180 | 270
+        const nextMd = replaceCoverBlockSlice(props.md, b, serializeCoverBlock({ ...b, rotate: nextRot === 0 ? undefined : nextRot }))
+        props.onChange(nextMd)
+        triggerToast(nextRot === 0 ? '已复位图片方向（0°）' : '已旋转图片至 ' + String(nextRot) + '°')
+      }
+      return h('div', {
+        ref: blockCtxMenuRef,
+        className: 'sw-be-ctx',
+        role: 'menu',
+        style: { left: String(blockCtxMenu.x) + 'px', top: String(blockCtxMenu.y) + 'px' },
+        onMouseDown: (ev: { stopPropagation(): void }) => ev.stopPropagation(),
+      },
+        selText !== ''
+          ? h('button', {
+            key: 'ctx-copy',
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-be-ctx-item',
+            onClick: () => {
+              setBlockCtxMenu(null)
+              if (typeof navigator !== 'undefined' && navigator.clipboard != null) {
+                void navigator.clipboard.writeText(selText).then(() => triggerToast('已复制选中文字'))
+              }
+            },
+          }, '复制选中文字')
+          : null,
+        selText !== '' ? h('div', { key: 'sep-copy', className: 'sw-ctxsep', role: 'separator' }) : null,
+        b.kind === 'image'
+          ? [
+            h('button', {
+              key: 'ctx-rot-l',
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-be-ctx-item',
+              onClick: () => runRotateImg(270),
+            }, '↺ 左旋 90°'),
+            h('button', {
+              key: 'ctx-rot-r',
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-be-ctx-item',
+              onClick: () => runRotateImg(90),
+            }, '↻ 右旋 90°'),
+            h('div', { key: 'sep-rot', className: 'sw-ctxsep', role: 'separator' }),
+          ]
+          : null,
+        h('button', {
+          key: 'ctx-ins-before',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runInsertPara('before'),
+        }, '↑ 在上方插入段落'),
+        h('button', {
+          key: 'ctx-ins-after',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runInsertPara('after'),
+        }, '↓ 在下方插入段落'),
+        h('div', { key: 'sep-sec', className: 'sw-ctxsep', role: 'separator' }),
+        h('button', {
+          key: 'ctx-pb-before',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runDirective('【封面分页】', undefined, '已在此块前插入分页'),
+        }, '⤓ 在此块前插入分页'),
+        h('button', {
+          key: 'ctx-pb-after',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runDirective(undefined, '【封面分页】', '已在此块后插入分页'),
+        }, '⤓ 在此块后插入分页'),
+        h('button', {
+          key: 'ctx-solo',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runDirective('【封面分页】', '【封面分页】', '已将本块设为单独一页'),
+        }, '✂ 将本块单独一页'),
+        h('button', {
+          key: 'ctx-solo-ori',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runDirective(
+            curIsLand ? '【封面分页|纵向】' : '【封面分页|横向】',
+            curIsLand ? '【封面分页|横向】' : '【封面分页|纵向】',
+            curIsLand ? '已将本块设为单独纵向页' : '已将本块设为单独横向页',
+          ),
+        }, curIsLand ? '⇄ 本块单独纵向页' : '⇄ 本块单独横向页'),
+        h('button', {
+          key: 'ctx-switch-ori',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item',
+          onClick: () => runDirective(
+            curIsLand ? '【封面分页|纵向】' : '【封面分页|横向】',
+            undefined,
+            curIsLand ? '已从此处切为纵向页' : '已从此处切为横向页',
+          ),
+        }, curIsLand ? '⇄ 从此处切为纵向页' : '⇄ 从此处切为横向页'),
+        h('div', { key: 'sep-del', className: 'sw-ctxsep', role: 'separator' }),
+        h('button', {
+          key: 'ctx-del',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-be-ctx-item danger',
+          onClick: () => {
+            setBlockCtxMenu(null)
+            props.onChange(deleteCoverBlockSlice(props.md, b))
+            setActiveId(null, 'end', true)
+            triggerToast('已删除本块')
+          },
+        }, '🗑 删除本块'),
+      )
+    })())
+    : null
+
   return h('div', {
     className: 'sw-covdesk',
     ref: deskRef,
@@ -3581,6 +3828,7 @@ export function CoverInteractivePreview(props: {
   },
     placeholderPortal,
     toastPortal,
+    blockCtxPortal,
     ...pages.map((p, idx) => h(CoverInteractivePage, {
       key: idx,
       page: p,
@@ -3602,6 +3850,7 @@ export function CoverInteractivePreview(props: {
       isLiveMode,
       varResolver,
       onToast: triggerToast,
+      onBlockContextMenu: handleBlockContextMenu,
       onSelect: setActiveId,
       onChange: props.onChange,
       onEditTable: props.onEditTable,
@@ -3669,6 +3918,7 @@ export function coverMdToPreviewLines(
         ...(imageUrl != null ? { imageUrl } : {}),
         ...(b.width != null ? { width: b.width } : {}),
         ...(b.align != null ? { align: b.align } : {}),
+        ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
       })
     } else if (b.kind === 'heading') {
       out.push({

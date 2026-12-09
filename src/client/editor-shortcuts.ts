@@ -245,3 +245,63 @@ export function getFontSizeStepBounds(
     canIncrease: inc > base + 1e-6,
   }
 }
+
+/**
+ * 通用颜色文本解析纯函数：
+ * 支持 `#RRGGBB` / `RRGGBB`、`#RGB` / `RGB`、`rgb(r, g, b)`、`r, g, b`、`r，g，b`、`r g b`（三个 0..255 整数），
+ * 统一转为大写 `#RRGGBB`；非法或越界输入返回 `null`。
+ */
+export function parseColorInputToHex(raw: string): string | null {
+  const s = raw.trim()
+  if (s === '') return null
+  const hex6 = /^#?([0-9a-fA-F]{6})$/.exec(s)
+  if (hex6 != null) return '#' + hex6[1].toUpperCase()
+  const hex3 = /^#?([0-9a-fA-F]{3})$/.exec(s)
+  if (hex3 != null) {
+    const h3 = hex3[1].toUpperCase()
+    return '#' + h3[0] + h3[0] + h3[1] + h3[1] + h3[2] + h3[2]
+  }
+  const rgb = /^(?:rgb\s*\(\s*)?(\d{1,3})(?:\s*[,，]\s*|\s+)(\d{1,3})(?:\s*[,，]\s*|\s+)(\d{1,3})(?:\s*\))?$/i.exec(s)
+  if (rgb != null) {
+    const hasOpen = /^rgb\s*\(/i.test(s)
+    const hasClose = /\)$/.test(s)
+    if (hasOpen !== hasClose) return null
+    const r = Number(rgb[1])
+    const g = Number(rgb[2])
+    const b = Number(rgb[3])
+    if (r < 0 || r > 255 || g < 0 || g > 255 || b < 0 || b > 255) return null
+    const ch = (n: number): string => n.toString(16).padStart(2, '0').toUpperCase()
+    return '#' + ch(r) + ch(g) + ch(b)
+  }
+  return null
+}
+
+/**
+ * 将新颜色写入最近使用色列表（LRU 去重置顶，规范化为大写 `#RRGGBB`，上限默认 8 条；非法输入原样返回）。
+ */
+export function pushRecentColor(list: readonly string[], raw: string, cap = 8): string[] {
+  const hex = parseColorInputToHex(raw)
+  if (hex == null) return [...list]
+  const limit = Math.max(1, Math.floor(cap))
+  const next: string[] = [hex]
+  for (const item of list) {
+    const norm = parseColorInputToHex(item)
+    if (norm != null && norm !== hex && !next.includes(norm)) {
+      next.push(norm)
+      if (next.length >= limit) break
+    }
+  }
+  return next.slice(0, limit)
+}
+
+/**
+ * 格式化色块悬浮提示，例如 `#7F1923 (RGB 127, 25, 35)`。
+ */
+export function formatHexWithRgbTitle(hex: string): string {
+  const norm = parseColorInputToHex(hex)
+  if (norm == null) return hex.trim()
+  const r = parseInt(norm.slice(1, 3), 16)
+  const g = parseInt(norm.slice(3, 5), 16)
+  const b = parseInt(norm.slice(5, 7), 16)
+  return `${norm} (RGB ${r}, ${g}, ${b})`
+}

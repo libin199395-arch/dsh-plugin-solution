@@ -30,6 +30,33 @@ export type CoverBlockAlign = 'left' | 'center' | 'right' | 'both'
 export type CoverBlockOrientation = 'portrait' | 'landscape'
 export type CoverBlockImageRole = 'body' | 'header' | 'footer' | 'background'
 export type CoverTableStyle = 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
+export type CoverImageRotate = 0 | 90 | 180 | 270
+
+/** 将任意角度值（数字或带 °/度/deg 的字符串）按 90° 取整并归一到 0 | 90 | 180 | 270 */
+export function normalizeImageRotate(raw: unknown): CoverImageRotate {
+  if (raw == null) return 0
+  let n: number
+  if (typeof raw === 'number') {
+    n = raw
+  } else if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/(?:°|度|deg)$/i, '').trim()
+    if (cleaned === '') return 0
+    n = Number(cleaned)
+  } else {
+    return 0
+  }
+  if (!Number.isFinite(n)) return 0
+  const snapped = Math.round(n / 90) * 90
+  const mod = ((snapped % 360) + 360) % 360
+  if (mod === 90 || mod === 180 || mod === 270) return mod
+  return 0
+}
+
+function parseImageRotateToken(raw: string): CoverImageRotate | undefined {
+  const m = /^(?:旋转|rotate|rot)\s*[=:]\s*([+-]?\d+(?:\.\d+)?)\s*(?:°|度|deg)?$/i.exec(raw.trim())
+  if (m == null) return undefined
+  return normalizeImageRotate(Number(m[1]))
+}
 
 export interface CoverBlockBase {
   id: string
@@ -72,6 +99,7 @@ export interface CoverImageBlock extends CoverBlockBase {
   path: string
   width?: number
   align?: CoverBlockAlign
+  rotate?: CoverImageRotate
   extraModifiers: string[]
 }
 
@@ -1111,10 +1139,13 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
       const imgRole = IMAGE_MARKER_ROLE[markerName]
       if (imgRole != null) {
         let align: CoverBlockAlign | undefined
+        let rotate: CoverImageRotate | undefined
         const extraModifiers: string[] = []
         for (const m of mods) {
           const a = parseAlignToken(m)
           if (a != null) { align = a; continue }
+          const r = parseImageRotateToken(m)
+          if (r != null) { rotate = r; continue }
           extraModifiers.push(m)
         }
         const trimmedBody = bodyRaw.trim()
@@ -1125,6 +1156,8 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
         for (const part of rest.split(/[|｜]/)) {
           const a = parseAlignToken(part)
           if (a != null) align = a
+          const r = parseImageRotateToken(part)
+          if (r != null) rotate = r
         }
         out.push({
           kind: 'image',
@@ -1137,6 +1170,7 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
           path,
           ...(width != null ? { width } : {}),
           ...(align != null ? { align } : {}),
+          ...(rotate != null && rotate !== 0 ? { rotate } : {}),
           extraModifiers,
         })
         continue
@@ -1395,6 +1429,8 @@ export function serializeCoverBlock(b: CoverBlock): string {
     const tail: string[] = [b.path]
     if (b.width != null && b.width > 0) tail.push('宽=' + String(b.width) + 'cm')
     if (b.align != null) tail.push(coverAlignLabel(b.align))
+    const rot = normalizeImageRotate(b.rotate)
+    if (rot !== 0) tail.push('旋转=' + String(rot))
     return head + tail.join('|')
   }
   if (b.kind === 'formTable') {
@@ -1515,6 +1551,110 @@ export function insertCoverBlockBefore(
   if (before === '') return payload + eol + after
   if (/\r?\n$/.test(before)) return before + payload + eol + after
   return before + eol + payload + eol + after
+}
+
+/**
+ * 在目标块上方或下方插入一行标准空白可编辑段落（`【段落】`），
+ * 完整保留原有换行风格与其余块文本，返回新文本与新块起始偏移供编辑器自动聚焦。
+ */
+export function insertCoverParagraphAround(
+  md: string,
+  block: Pick<CoverBlockBase, 'start' | 'end'>,
+  where: 'before' | 'after',
+): { md: string; insertOffset: number } {
+  const eol = detectEol(md)
+  const payload = '【段落】'
+  if (where === 'before') {
+    const before = md.slice(0, block.start)
+    const after = md.slice(block.start)
+    if (before === '') return { md: payload + eol + after, insertOffset: 0 }
+    if (/\r?\n$/.test(before)) return { md: before + payload + eol + after, insertOffset: before.length }
+    return { md: before + eol + payload + eol + after, insertOffset: before.length + eol.length }
+  }
+  const before = md.slice(0, block.end)
+  const after = md.slice(block.end)
+  const insertOffset = before.length + eol.length
+  if (after === '') return { md: before + eol + payload, insertOffset }
+  if (/^\r?\n/.test(after)) return { md: before + eol + payload + after, insertOffset }
+  return { md: before + eol + payload + eol + after, insertOffset }
+}
+
+function isCoverDirectiveKind(kind: CoverBlock['kind']): boolean {
+  return kind === 'pagebreak' || kind === 'orientation' || kind === 'margins'
+}
+
+function directiveOrientationOf(directive: string): CoverBlockOrientation | null {
+  if (/横向/.test(directive)) return 'landscape'
+  if (/纵向/.test(directive)) return 'portrait'
+  return null
+}
+
+/**
+ * 在目标块前/后按需插入分页或方向分节指令（如 `【封面分页】`、`【封面分页|横向】`、`【封面分页|纵向】`）。
+ * 智能防空白页与防重复：
+ *  - 首内容块不插入冗余前分页（若带方向则改用 `【页面方向】横向/纵向`）；
+ *  - 紧邻已有同类 `pagebreak`/`orientation` 指令时不重复叠加，带方向时就地替换；
+ *  - 末内容块不插入冗余尾分页。
+ */
+export function insertCoverDirectiveAround(
+  md: string,
+  block: Pick<CoverBlockBase, 'id' | 'start' | 'end'>,
+  beforeDirective?: string,
+  afterDirective?: string,
+): string {
+  const beforeDir = (beforeDirective ?? '').trim()
+  const afterDir = (afterDirective ?? '').trim()
+  if (beforeDir === '' && afterDir === '') return md
+
+  const blocks = parseCoverBlocks(md)
+  const idx = blocks.findIndex((b) => b.start === block.start && b.end === block.end)
+    >= 0
+    ? blocks.findIndex((b) => b.start === block.start && b.end === block.end)
+    : blocks.findIndex((b) => b.id === block.id)
+  if (idx < 0) return md
+
+  const target = blocks[idx]
+  const prev = blocks[idx - 1]
+  const next = blocks[idx + 1]
+  const hasContentBefore = blocks.slice(0, idx).some((b) => !isCoverDirectiveKind(b.kind))
+  const hasContentAfter = blocks.slice(idx + 1).some((b) => !isCoverDirectiveKind(b.kind))
+
+  let nextMd = md
+
+  // 先处理后置指令，保持 target.start / prev 偏移稳定
+  if (afterDir !== '' && hasContentAfter) {
+    const afterOri = directiveOrientationOf(afterDir)
+    if (next?.kind === 'pagebreak') {
+      if (afterOri != null && next.orientation !== afterOri) {
+        nextMd = replaceCoverBlockSlice(nextMd, next, afterDir)
+      }
+    } else {
+      nextMd = insertCoverBlockAfter(nextMd, target, afterDir)
+    }
+  }
+
+  // 再处理前置指令
+  if (beforeDir !== '') {
+    const beforeOri = directiveOrientationOf(beforeDir)
+    if (!hasContentBefore) {
+      if (beforeOri != null) {
+        const oriLine = '【页面方向】' + (beforeOri === 'landscape' ? '横向' : '纵向')
+        if (prev != null && (prev.kind === 'orientation' || prev.kind === 'pagebreak')) {
+          nextMd = replaceCoverBlockSlice(nextMd, prev, oriLine)
+        } else {
+          nextMd = insertCoverBlockBefore(nextMd, target, oriLine)
+        }
+      }
+    } else if (prev != null && (prev.kind === 'pagebreak' || prev.kind === 'orientation')) {
+      if (beforeOri != null) {
+        nextMd = replaceCoverBlockSlice(nextMd, prev, beforeDir)
+      }
+    } else {
+      nextMd = insertCoverBlockBefore(nextMd, target, beforeDir)
+    }
+  }
+
+  return nextMd
 }
 
 /** 精确删除目标封面块切片，不留多余空行 */

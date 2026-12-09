@@ -59,6 +59,16 @@ import {
   renameIdeaThread,
   type ImIdeaThread,
 } from '../imstore.js'
+import {
+  deleteImHistorySnapshot,
+  fallbackHomeImHistoryDir,
+  mergeImHistoryMessages,
+  mirrorHomeThreadsToShared,
+  projectImHistoryDir,
+  readImHistorySnapshot,
+  sharedHomeImHistoryDir,
+  type ImHistorySnapshot,
+} from '../imhistory.js'
 import { isSafeInstructionId } from '../instruction.js'
 import {
   MATERIAL_ACTION,
@@ -253,21 +263,30 @@ export function mergePendingMessages(persisted: ChatMessageItem[], pending: Chat
   return out
 }
 
-function mergeMetrics(base: SessionMetrics, live: LiveProgressEntry | null): SessionMetrics {
+export function mergeMetrics(base: SessionMetrics, live: LiveProgressEntry | null): SessionMetrics {
   if (live == null) return base
   const inputTokens = Math.max(base.inputTokens, live.inputTokens)
   const cachedTokens = Math.max(base.cachedTokens, live.cachedTokens)
+  const cacheWriteTokens = Math.max(base.cacheWriteTokens ?? 0, live.cacheWriteTokens ?? 0)
   const outputTokens = Math.max(base.outputTokens, live.outputTokens)
-  const totalTokens = Math.max(base.totalTokens, inputTokens + cachedTokens + outputTokens)
-  const promptTotal = inputTokens + cachedTokens
+  const totalTokens = Math.max(base.totalTokens, inputTokens + cachedTokens + cacheWriteTokens + outputTokens)
+  const promptTotal = inputTokens + cachedTokens + cacheWriteTokens
   const cacheHitPct = promptTotal > 0 ? Math.min(100, Math.max(0, Math.round((cachedTokens / promptTotal) * 100))) : base.cacheHitPct
+  const contextTokens = (live.contextTokens ?? 0) > 0
+    ? live.contextTokens!
+    : ((base.contextTokens ?? 0) > 0 ? base.contextTokens! : 0)
+  const costRaw = Math.max(base.cost ?? 0, live.cost ?? 0)
+  const cost = costRaw > 0 ? Math.round(costRaw * 10000) / 10000 : 0
   return {
     turns: Math.max(base.turns, live.turns ?? 0),
     steps: Math.max(base.steps, live.step, live.toolCalls ?? 0),
     inputTokens,
     cachedTokens,
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
     outputTokens,
     totalTokens,
+    ...(contextTokens > 0 ? { contextTokens } : {}),
+    ...(cost > 0 ? { cost } : {}),
     cacheHitPct,
     tokPerSec: live.tokPerSec > 0 ? live.tokPerSec : base.tokPerSec,
     ...(live.model != null && live.model !== '' ? { model: live.model } : (base.model != null ? { model: base.model } : {})),
@@ -305,6 +324,49 @@ function imScopeFromBody(body: Record<string, unknown>): string {
   const raw = a !== '' ? a : b
   if (raw === HOME_IM_SCOPE) return HOME_IM_SCOPE
   return raw !== '' && !isUncPath(raw) && isAbsolute(raw) ? raw : ''
+}
+
+function readThreadHistorySnapshot(
+  deps: RouteDeps,
+  scopeProject: string,
+  isHome: boolean,
+  threadId: string,
+): ImHistorySnapshot | null {
+  if (!isHome) {
+    return readImHistorySnapshot(projectImHistoryDir(scopeProject), threadId)
+  }
+  const sharedSnap = readImHistorySnapshot(sharedHomeImHistoryDir(assetRootOf(deps)), threadId)
+  const fallbackSnap = readImHistorySnapshot(fallbackHomeImHistoryDir(deps.stateDir), threadId)
+  if (sharedSnap != null && fallbackSnap != null) {
+    return {
+      ...sharedSnap,
+      messages: mergeImHistoryMessages(fallbackSnap.messages, sharedSnap.messages),
+      metrics: sharedSnap.metrics ?? fallbackSnap.metrics ?? null,
+    }
+  }
+  return sharedSnap ?? fallbackSnap
+}
+
+export function mergeMetricsWithSnapshot(
+  base: SessionMetrics,
+  live: LiveProgressEntry | null,
+  snapMetrics: SessionMetrics | null | undefined,
+): SessionMetrics {
+  const merged = mergeMetrics(base, live)
+  if (snapMetrics == null) return merged
+  if (merged.steps === 0 && merged.totalTokens === 0) return snapMetrics
+  const contextTokens = (merged.contextTokens ?? 0) > 0
+    ? merged.contextTokens!
+    : ((snapMetrics.contextTokens ?? 0) > 0 ? snapMetrics.contextTokens! : 0)
+  const cacheWriteTokens = Math.max(merged.cacheWriteTokens ?? 0, snapMetrics.cacheWriteTokens ?? 0)
+  const costRaw = Math.max(merged.cost ?? 0, snapMetrics.cost ?? 0)
+  const cost = costRaw > 0 ? Math.round(costRaw * 10000) / 10000 : 0
+  return {
+    ...merged,
+    ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+    ...(contextTokens > 0 ? { contextTokens } : {}),
+    ...(cost > 0 ? { cost } : {}),
+  }
 }
 
 function homeScopeMeta(deps: RouteDeps): { threadsFile: string; uploadsDir: string; agentCwd: string } {
@@ -911,15 +973,17 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             expectedModel: idea.model ?? undefined,
             expectedReasoningEffort: idea.reasoningEffort ?? undefined,
           })
+          const snapshot = readThreadHistorySnapshot(deps, scopeProject, isHome, idea.id)
+          const mergedBase = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
           const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const messages = enrichMessageAttachments(
-            mergePendingMessages(extracted.messages, pending),
+            mergePendingMessages(mergedBase, pending),
             { project: scopeProject, threadId: idea.id, stateDir: deps.stateDir },
           )
           const lp = idea.sessionId !== '' ? getLiveProgress(idea.sessionId) : null
           const busy = isImSessionBusy(idea.sessionId)
           const lastError = idea.sessionId !== '' ? getImSessionError(idea.sessionId) : ''
-          const metrics = mergeMetrics(extracted.metrics, lp)
+          const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
           const rawAlert = lp?.alert ?? extracted.detectedAlert
           const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
           const diagCard = rawAlert != null && diagObj != null
@@ -974,8 +1038,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const status = reviewState === 'running' ? 'review' : 'done'
           const rawEvents = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
           const extracted = extractChatMessagesFromEvents(rawEvents, { projectDir: project })
+          const snapshot = readThreadHistorySnapshot(deps, project, false, 'review:' + node.id)
+          const mergedMessages = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
           const lp = reviewSid !== '' ? getLiveProgress(reviewSid) : null
-          const metrics = mergeMetrics(extracted.metrics, lp)
+          const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
           const rawAlert = lp?.alert ?? extracted.detectedAlert
           const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
           const diagCard = rawAlert != null && diagObj != null
@@ -1006,7 +1072,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             model: metrics.model ?? null,
             llmProvider: null,
             reasoningEffort: metrics.reasoningEffort ?? null,
-            messages: enrichMessageAttachments(extracted.messages, {
+            messages: enrichMessageAttachments(mergedMessages, {
               project,
               threadId: 'review:' + node.id,
               stateDir: deps.stateDir,
@@ -1099,15 +1165,17 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           expectedModel: node.model ?? undefined,
           expectedReasoningEffort: node.reasoningEffort ?? undefined,
         })
+        const snapshot = readThreadHistorySnapshot(deps, project, false, fullThreadId)
+        const mergedBase = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
         const pending = sid !== '' ? getImPendingMessages(sid) : []
         const messages = enrichMessageAttachments(
-          mergePendingMessages(extracted.messages, pending),
+          mergePendingMessages(mergedBase, pending),
           { project, threadId: fullThreadId, stateDir: deps.stateDir },
         )
         const imBusy = sid !== '' && isImSessionBusy(sid)
         const lastError = sid !== '' ? getImSessionError(sid) : ''
         const effectiveStatus = imBusy ? 'doing' : status
-        const metrics = mergeMetrics(extracted.metrics, lp)
+        const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
         // Prompt 250：已完成/在审查节点离线回放历史日志时，将高危熔断告警降级为历史提示，避免矛盾红标
         const downgradedDetectedAlert = memAlert == null
           && (effectiveStatus === 'done' || effectiveStatus === 'review')
@@ -1180,6 +1248,12 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           llmProvider,
           reasoningEffort,
         }, threadsFile))
+        if (isHome) {
+          try { mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps)) } catch { /* ignore */ }
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+        } else {
+          try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
+        }
         emitImEvent(project, { type: 'thread_updated', threadId: thread.id })
         return sendJson(res, 200, { ok: true, thread })
       },
@@ -1203,11 +1277,17 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (!isIdeaOrHomeThreadId(threadId)) {
           return sendErr(res, 400, '节点会话标题随目录节点同步，不可在此重命名')
         }
-        const { scopeProject, homeMeta } = resolveScopeWithMeta(project)
+        const { scopeProject, isHome, homeMeta } = resolveScopeWithMeta(project)
         const threadsFile = homeMeta?.threadsFile
         const lockKey = threadsFile ?? scopeProject
         const thread = await withLock(lockKey, () => renameIdeaThread(scopeProject, threadId, title, threadsFile))
         if (thread == null) return sendErr(res, 404, '日常会话不存在：' + threadId)
+        if (isHome) {
+          try { mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps)) } catch { /* ignore */ }
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+        } else {
+          try { deps.cloudDaemon?.notifyLocalProjectWrite(scopeProject) } catch { /* ignore */ }
+        }
         emitImEvent(scopeProject, { type: 'thread_updated', threadId: thread.id })
         return sendJson(res, 200, { ok: true, thread })
       },
@@ -1230,12 +1310,23 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (!isIdeaOrHomeThreadId(threadId)) {
           return sendErr(res, 403, '节点会话不可删除')
         }
-        const { scopeProject, homeMeta } = resolveScopeWithMeta(project)
+        const { scopeProject, isHome, homeMeta } = resolveScopeWithMeta(project)
         const threadsFile = homeMeta?.threadsFile
         const lockKey = threadsFile ?? scopeProject
         const r = await withLock(lockKey, () => deleteIdeaThread(scopeProject, threadId, threadsFile))
         if (!r.ok) {
           return sendErr(res, r.code === 'FORBIDDEN' ? 403 : 404, r.error)
+        }
+        if (isHome) {
+          try {
+            mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps), threadId)
+            deleteImHistorySnapshot(sharedHomeImHistoryDir(assetRootOf(deps)), threadId)
+            deleteImHistorySnapshot(fallbackHomeImHistoryDir(deps.stateDir), threadId)
+          } catch { /* ignore */ }
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+        } else {
+          try { deleteImHistorySnapshot(projectImHistoryDir(scopeProject), threadId) } catch { /* ignore */ }
+          try { deps.cloudDaemon?.notifyLocalProjectWrite(scopeProject) } catch { /* ignore */ }
         }
         emitImEvent(scopeProject, { type: 'thread_updated', threadId })
         return sendJson(res, 200, { ok: true, threadId })
@@ -1293,6 +1384,11 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             llmProvider: llmProvider !== undefined ? llmProvider : idea.llmProvider,
             reasoningEffort: reasoningEffort !== undefined ? reasoningEffort : idea.reasoningEffort,
             readSessionEvents: (s) => readEventsForSession(deps, s),
+            dataRoot: assetRootOf(deps),
+            onAfterPersist: ({ isHome: h, project: p }) => {
+              if (h) deps.cloudDaemon?.notifyLocalAssetsWrite()
+              else deps.cloudDaemon?.notifyLocalProjectWrite(p)
+            },
           }, ideaDrv)
           if (!r.ok) return sendErr(res, 503, r.error ?? '发起日常会话对话失败')
           if (!isHome && stagedFiles.length > 0) {
@@ -1378,6 +1474,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           llmProvider: llmProvider !== undefined ? llmProvider : (node.llmProvider ?? null),
           reasoningEffort: reasoningEffort !== undefined ? reasoningEffort : (node.reasoningEffort ?? null),
           readSessionEvents: (s) => readEventsForSession(deps, s),
+          dataRoot: assetRootOf(deps),
+          onAfterPersist: ({ project: p }) => {
+            deps.cloudDaemon?.notifyLocalProjectWrite(p)
+          },
         }, deps.driver)
         if (!r.ok) return sendErr(res, 503, r.error ?? '发起节点会话追问失败')
         if (stagedFiles.length > 0) {

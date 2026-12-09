@@ -13,6 +13,7 @@ import { matchStandalonePageRule, type DocFormatImagePageRule } from '../imagepa
 import type { DocFormatRecord } from '../formatlib.js'
 import { API, apiPost } from './http.js'
 import { contentMediaUrl, type HighlightSpec } from './mdview.js'
+import { RotatedImage } from './ui-shared.js'
 import {
   FORMAT_CHANGED_EVENT,
   cellBorderStylesOf,
@@ -49,9 +50,11 @@ import { UnifiedTableGrid } from './table-editor.js'
 import { computeTableWidthPct, serializeMdTable, type MdTable } from './mdtable.js'
 import { parseTableMerges, type TableCellSpec } from '../tablemerge.js'
 import {
+  buildDirectiveInsertionForBlock,
   deleteBlockSlice,
   domToInlineMd,
   formatBlockWithStyle,
+  formatImageBlock,
   formatStandaloneImageRuleLabel,
   formatStandalonePageRuleLabel,
   hasAutoPageRuleBlocks,
@@ -89,6 +92,7 @@ import {
 } from './blockparse.js'
 
 export {
+  buildDirectiveInsertionForBlock,
   deleteBlockSlice,
   domToInlineMd,
   formatBlockWithStyle,
@@ -840,6 +844,9 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const activeTaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeInputRef = useRef<HTMLInputElement | null>(null)
   const activeRichRef = useRef<HTMLDivElement | null>(null)
+  /** 缓存当前富文本块最近一次有效光标前后内容，防止点工具栏瞬间失焦导致段首光标丢失 */
+  const lastRichCaretRef = useRef<{ blockId: string; beforeMd: string; afterMd: string } | null>(null)
+  const savedColorRangeRef = useRef<Range | null>(null)
   const splitOriginRef = useRef<SplitOriginRecord[]>([])
   const pendingCaretOffsetRef = useRef<{ blockIdx: number; offset: number } | null>(null)
   const fltBarRef = useRef<HTMLDivElement | null>(null)
@@ -860,7 +867,35 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const [commentTarget, setCommentTarget] = useState<{ x: number; y: number; selectedText: string } | null>(null)
 
   const refreshFmtState = (): void => {
-    if (typeof document === 'undefined' || typeof document.queryCommandState !== 'function') return
+    if (typeof document === 'undefined') return
+    const richEl = activeRichRef.current
+    const curBlk = safeActiveIdx != null ? blocks[safeActiveIdx] : null
+    if (richEl != null && curBlk != null && (curBlk.kind === 'paragraph' || curBlk.kind === 'heading' || curBlk.kind === 'caption') && typeof window !== 'undefined') {
+      try {
+        const sel = window.getSelection?.()
+        if (sel != null && sel.rangeCount > 0) {
+          const selRange = sel.getRangeAt(0)
+          if (richEl.contains(selRange.startContainer)) {
+            const beforeRange = document.createRange()
+            beforeRange.setStart(richEl, 0)
+            beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
+            const beforeBox = document.createElement('div')
+            beforeBox.appendChild(beforeRange.cloneContents())
+            const afterRange = document.createRange()
+            afterRange.setStart(selRange.startContainer, selRange.startOffset)
+            afterRange.setEnd(richEl, richEl.childNodes.length)
+            const afterBox = document.createElement('div')
+            afterBox.appendChild(afterRange.cloneContents())
+            lastRichCaretRef.current = {
+              blockId: curBlk.id,
+              beforeMd: domToInlineMd(beforeBox as unknown as InlineDomNode),
+              afterMd: domToInlineMd(afterBox as unknown as InlineDomNode),
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    if (typeof document.queryCommandState !== 'function') return
     try {
       const next = {
         bold: document.queryCommandState('bold'),
@@ -1608,7 +1643,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     selectActiveIdx(null)
   }
 
-  /** 光标感知插入分页/页面方向指令：段内中间精准拆分（保行内富文本与块样式），段首插上方，段尾/非段落块插下方 */
+  /** 光标感知插入分页/页面方向指令：段落支持段中拆分、段首插上方、段尾插下方；标题/题注支持段首插上方、段中/段尾插下方并保留 DOM 最新文字 */
   const insertDirectiveAtCaret = (b: EditableBlock | null, directive: string): void => {
     setInsertMenuIdx(null)
     setBarInsOpen(false)
@@ -1618,65 +1653,49 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       selectActiveIdx(null)
       return
     }
-    const richEl = activeRichRef.current
-    if (
-      b.kind === 'paragraph'
-      && richEl != null
-      && typeof window !== 'undefined'
-      && typeof document !== 'undefined'
-    ) {
-      const sel = window.getSelection?.()
-      if (sel != null && sel.rangeCount > 0) {
-        const selRange = sel.getRangeAt(0)
-        if (richEl.contains(selRange.startContainer)) {
-          const beforeRange = document.createRange()
-          beforeRange.setStart(richEl, 0)
-          beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
-          const beforeBox = document.createElement('div')
-          beforeBox.appendChild(beforeRange.cloneContents())
+    if (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption') {
+      const richEl = activeRichRef.current
+      let beforeMd: string | null = null
+      let afterMd: string | null = null
+      if (richEl != null && typeof window !== 'undefined' && typeof document !== 'undefined') {
+        const sel = window.getSelection?.()
+        if (sel != null && sel.rangeCount > 0) {
+          const selRange = sel.getRangeAt(0)
+          if (richEl.contains(selRange.startContainer)) {
+            const beforeRange = document.createRange()
+            beforeRange.setStart(richEl, 0)
+            beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
+            const beforeBox = document.createElement('div')
+            beforeBox.appendChild(beforeRange.cloneContents())
 
-          const afterRange = document.createRange()
-          afterRange.setStart(selRange.startContainer, selRange.startOffset)
-          afterRange.setEnd(richEl, richEl.childNodes.length)
-          const afterBox = document.createElement('div')
-          afterBox.appendChild(afterRange.cloneContents())
+            const afterRange = document.createRange()
+            afterRange.setStart(selRange.startContainer, selRange.startOffset)
+            afterRange.setEnd(richEl, richEl.childNodes.length)
+            const afterBox = document.createElement('div')
+            afterBox.appendChild(afterRange.cloneContents())
 
-          const beforeMd = domToInlineMd(beforeBox as unknown as InlineDomNode).trim()
-          const afterMd = domToInlineMd(afterBox as unknown as InlineDomNode).trim()
-          const style = {
-            font: b.font,
-            size: b.size,
-            align: b.align,
-            firstLineIndent: b.firstLineIndent,
-            lineSpacing: b.lineSpacing,
-            color: b.color,
-          }
-          const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
-          const sep = eol + eol
-
-          if (beforeMd !== '' && afterMd !== '') {
-            splitOriginRef.current.push({ beforeTrim: beforeMd, afterTrim: afterMd })
-            if (splitOriginRef.current.length > 50) splitOriginRef.current.shift()
-            const splitMd = formatBlockWithStyle(beforeMd, style)
-              + sep + directive + sep
-              + formatBlockWithStyle(afterMd, style)
-            props.onChange(replaceBlockSlice(props.value, b, splitMd))
-            selectActiveIdx(null)
-            return
-          }
-          if (beforeMd === '' && afterMd !== '') {
-            const aboveMd = directive + sep + formatBlockWithStyle(afterMd, style)
-            props.onChange(replaceBlockSlice(props.value, b, aboveMd))
-            selectActiveIdx(null)
-            return
-          }
-          if (beforeMd !== '') {
-            const flushed = formatBlockWithStyle(beforeMd, style)
-            props.onChange(replaceBlockSlice(props.value, b, flushed + sep + directive))
-            selectActiveIdx(null)
-            return
+            beforeMd = domToInlineMd(beforeBox as unknown as InlineDomNode)
+            afterMd = domToInlineMd(afterBox as unknown as InlineDomNode)
           }
         }
+      }
+      if (beforeMd == null || afterMd == null) {
+        const cached = lastRichCaretRef.current
+        if (cached != null && cached.blockId === b.id) {
+          beforeMd = cached.beforeMd
+          afterMd = cached.afterMd
+        }
+      }
+      if (beforeMd != null && afterMd != null) {
+        const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
+        const built = buildDirectiveInsertionForBlock(b, beforeMd, afterMd, directive, eol)
+        if (built.splitOrigin != null) {
+          splitOriginRef.current.push(built.splitOrigin)
+          if (splitOriginRef.current.length > 50) splitOriginRef.current.shift()
+        }
+        props.onChange(replaceBlockSlice(props.value, b, built.replacement))
+        selectActiveIdx(null)
+        return
       }
     }
     props.onChange(insertBlockAfter(props.value, b, directive))
@@ -2016,6 +2035,23 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     refreshFmtState()
   }
 
+  const saveRichColorSelection = (): void => {
+    const el = activeRichRef.current
+    if (el == null || typeof window === 'undefined') {
+      savedColorRangeRef.current = null
+      return
+    }
+    const sel = window.getSelection()
+    if (sel != null && sel.rangeCount > 0 && !sel.isCollapsed) {
+      const r = sel.getRangeAt(0)
+      if (el.contains(r.startContainer) && el.contains(r.endContainer)) {
+        savedColorRangeRef.current = r.cloneRange()
+        return
+      }
+    }
+    savedColorRangeRef.current = null
+  }
+
   const applyRichColor = (
     hex: string | null,
     onAfterSync: (nextMd: string) => void,
@@ -2024,6 +2060,20 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const el = activeRichRef.current
     if (el == null) return
     if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
+    if (typeof window !== 'undefined') {
+      const sel = window.getSelection()
+      const hasNonEmptyInside = sel != null && sel.rangeCount > 0 && !sel.isCollapsed
+        && el.contains(sel.getRangeAt(0).startContainer)
+        && el.contains(sel.getRangeAt(0).endContainer)
+      const saved = savedColorRangeRef.current
+      if (!hasNonEmptyInside && saved != null && sel != null && el.contains(saved.startContainer) && el.contains(saved.endContainer)) {
+        try {
+          sel.removeAllRanges()
+          sel.addRange(saved.cloneRange())
+        } catch { /* ignore */ }
+      }
+    }
+    savedColorRangeRef.current = null
     try {
       if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
         if (hex != null) {
@@ -2137,6 +2187,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       key: 'fmt-color',
       btnClassName: 'sw-be-btn',
       title: '选中文字颜色',
+      onBeforeOpen: saveRichColorSelection,
       onSelectColor: (hex) => applyRichColor(hex, onAfterSync, singleLine),
       onClearColor: () => applyRichColor(null, onAfterSync, singleLine),
     }),
@@ -2472,10 +2523,39 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
           placeholder: '图片说明',
           onInput: (e: { target: { value: string } }) => {
             const nextAlt = e.target.value.replace(/[\r\n\]]/g, '')
-            updateBlock(b, '![' + nextAlt + '](' + b.path + ')')
+            updateBlock(b, formatImageBlock(nextAlt, b.path, b.rotate))
           },
           onKeyDown: handleCommonKeyDown,
         }),
+        h('button', {
+          type: 'button',
+          className: 'sw-be-btn',
+          title: '逆时针旋转 90°',
+          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+          onClick: () => {
+            const next = (((b.rotate ?? 0) + 270) % 360) as 0 | 90 | 180 | 270
+            updateBlock(b, formatImageBlock(b.alt, b.path, next))
+          },
+        }, '↺ 左旋'),
+        h('button', {
+          type: 'button',
+          className: 'sw-be-btn',
+          title: '顺时针旋转 90°',
+          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+          onClick: () => {
+            const next = (((b.rotate ?? 0) + 90) % 360) as 0 | 90 | 180 | 270
+            updateBlock(b, formatImageBlock(b.alt, b.path, next))
+          },
+        }, '↻ 右旋'),
+        (b.rotate ?? 0) !== 0
+          ? h('button', {
+            type: 'button',
+            className: 'sw-be-btn on',
+            title: '点击复位 0°',
+            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+            onClick: () => updateBlock(b, formatImageBlock(b.alt, b.path, 0)),
+          }, String(b.rotate) + '°')
+          : null,
         h('button', {
           type: 'button',
           className: 'sw-be-btn pri',
@@ -2724,10 +2804,11 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       return h('div', { className: 'sw-be-item active', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('figure', { className: 'sw-md-fig' },
-          h('img', {
+          h(RotatedImage, {
             className: 'sw-md-img',
             src,
             alt: b.alt,
+            rotate: b.rotate,
             loading: 'lazy',
             title: isSvgEditable ? '双击编辑 SVG' : undefined,
             style: isStandaloneRuleImg
@@ -2902,10 +2983,11 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         && next.text.trim() === b.alt.trim()
       const hasCaption = b.alt !== '' && !altEcho
       content = h('figure', { className: 'sw-md-fig' },
-        h('img', {
+        h(RotatedImage, {
           className: 'sw-md-img',
           src,
           alt: b.alt,
+          rotate: b.rotate,
           loading: 'lazy',
           title: isSvgEditable ? '双击编辑 SVG（单击选中）' : undefined,
           style: isStandaloneRuleImg
@@ -3041,7 +3123,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
             disabled: props.imgBusy === true,
             onClick: () => { setInsertMenuIdx(null); triggerUpload({ mode: 'insertAfter', block: b }) },
           }, '＋ 图片'),
-          h('button', { type: 'button', className: 'sw-be-btn', onClick: () => insertDirectiveAfter(b, '<!-- pagebreak -->') }, '＋ 分页符'),
+          h('button', { type: 'button', className: 'sw-be-btn', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertDirectiveAfter(b, '<!-- pagebreak -->') }, '＋ 分页符'),
           h('button', { type: 'button', className: 'sw-be-btn', onClick: () => insertDirectiveAfter(b, '<!-- orientation: landscape -->') }, '＋ 切横向'),
         )
         : null,
@@ -3287,6 +3369,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                     type: 'button',
                     role: 'menuitem',
                     className: 'sw-be-ctx-item',
+                    onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
                     onClick: () => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->')
@@ -3298,6 +3381,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                     type: 'button',
                     role: 'menuitem',
                     className: 'sw-be-ctx-item',
+                    onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
                     onClick: () => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->', '<!-- pagebreak -->')
@@ -3309,6 +3393,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                   type: 'button',
                   role: 'menuitem',
                   className: 'sw-be-ctx-item',
+                  onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
                   onClick: () => {
                     setCtxMenu(null)
                     applyCtxDirective(curCtx, targetOriDir, restoreOriDir)

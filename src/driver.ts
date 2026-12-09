@@ -6,7 +6,7 @@
  *  2. 必须给 `agentPreset`，否则继承父代理的空组装，子代理只剩 2 个工具；
  *  3. 证据只看最终态（文件），不看子代理自述。
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
 import { writeFileSyncRetry } from './fsretry.js'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,7 @@ import { briefOf, openLibraryWithFallback, type LibraryView } from './briefkit.j
 import type { UnitBriefView } from './api.js'
 import { notesSection, type RenderNote } from './render.js'
 import { clearAbort, clearDialog, clearPause, clearUnitAbort, inflight, isAbortRequested, isPauseRequested, isUnitAbortRequested, requestAbort, requestUnitAbort, trackUnit, untrackUnit } from './control.js'
-import { buildReadScope, clearReadScope, setReadScope } from './readscope.js'
+import { buildReadScope, clearImChatGuard, clearReadScope, setImChatGuard, setReadScope } from './readscope.js'
 import {
   buildSharedPrefixForProject,
   clearSharedPrefixForChild,
@@ -47,14 +47,27 @@ import { acquireLease, reclaimIfExpired } from './lease.js'
 import type { SpawnFn } from './spawn.js'
 import { appendEvent, appendSession, load, readAllEvents, save, withLock, writeRun } from './store.js'
 import { existingMaterials, finalMaterialsOf, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from './materials.js'
-import { attachMaterials, type AttachOutcome } from './attach.js'
+import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate, type AttachOutcome } from './attach.js'
 import { currentBaselineRef } from './manifest.js'
 import { archiveVersion } from './versions.js'
 import {
   attachmentBaseName, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly,
   isReadscopeDenialText, isSameChatMessage, safeRelativeAttachRef, toolPhaseLabel,
-  type ChatMessageItem, type DiagAlert, type DiagCategory,
+  type ChatMessageItem, type DiagAlert, type DiagCategory, type SessionMetrics,
 } from './session-diag.js'
+import { costOf, isPeak, priceTierOf } from './usage.js'
+import {
+  buildCrossDeviceContinuationPrompt,
+  mergeImHistoryMessages,
+  mirrorHomeThreadsToShared,
+  persistSessionHistorySnapshot,
+  projectImHistoryDir,
+  readImHistorySnapshot,
+  resolveImHistoryDir,
+  stripContinuationPromptPrefix,
+  writeImHistorySnapshot,
+  type ImHistorySnapshot,
+} from './imhistory.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
 import {
   HOME_ASSISTANT_THREAD_ID,
@@ -111,6 +124,13 @@ export interface DriverDeps {
   allowScriptedShell?: boolean
   /** Prompt 190：显式覆写是否启用公共底座前置注入（缺省自动探测宿主 systemPrompt 与钩子状态） */
   sharedPrefixEnabled?: boolean
+  /** 可选云同步写通知回调（避免 schedule 层值依赖 adapter 层） */
+  cloudDaemon?: {
+    notifyLocalProjectWrite?: (projectDir: string) => void
+    notifyLocalAssetsWrite?: () => void
+  }
+  /** Prompt 268：读取已登记项目目录列表（用于 IM 助手轻护栏，避免 schedule 层值依赖 adapter 层） */
+  listProtectedProjects?: () => string[]
 }
 
 export interface UnitResult {
@@ -956,6 +976,7 @@ async function startReview(
     let verdict: AuditVerdict = { ok: false, pass: false, items: [], error: 'AI审核不可用' }
     let rcid = ''
     let act: Activation | null = null
+    let memReviewEvents: readonly unknown[] | null = null
     const ac = new AbortController()
     try {
       // F-13：审稿只读范围（清空写范围与技能、禁写与 shell，放行上游产物供核对）在 startActivation 前预构
@@ -1023,6 +1044,9 @@ async function startReview(
         // F-13：审稿超时/异常立刻触发 ac.abort() 通知底层中止；仍按"回执坏"处理，不拦、不重试
         try { ac.abort() } catch { /* 忽略 */ }
       }
+      if (rcid !== '') {
+        try { memReviewEvents = getLiveSessionEvents(rcid, deps) } catch { memReviewEvents = null }
+      }
       verdict = parseAuditVerdict(structured, audit.checks)
     } catch (e) {
       try { ac.abort() } catch { /* 忽略 */ }
@@ -1088,6 +1112,17 @@ async function startReview(
         ...(rcid !== '' ? { childId: rcid } : {}),
         ...(verdict.error !== undefined ? { error: verdict.error } : {}),
       })
+      if (rcid !== '') {
+        try {
+          persistSessionHistorySnapshot(projectImHistoryDir(project), {
+            threadId: 'review:' + u.id,
+            sessionId: rcid,
+            projectDir: project,
+            memoryEvents: memReviewEvents,
+          })
+          deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+        } catch { /* 快照落盘失败不影响审稿主流程 */ }
+      }
       deps.log('review done', { id: u.id, items: verdict.items.length, pass: verdict.pass, state })
     } catch (e) {
       appendEvent(project, { kind: 'review', id: u.id, error: e instanceof Error ? e.message : String(e) })
@@ -2586,6 +2621,10 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       if (!wait.ok || wasAborted) {
         try { job.ac.abort() } catch { /* 忽略 */ }
       }
+      let memJobEvents: readonly unknown[] | null = null
+      if (job.childId !== '') {
+        try { memJobEvents = getLiveSessionEvents(job.childId, deps) } catch { memJobEvents = null }
+      }
       try { await job.act.dispose() } catch { /* 忽略 */ }
       untrackUnit(project, job.u.id)
       clearReadScope(job.childId)
@@ -2729,6 +2768,17 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
         elapsedMs,
       }
       appendEvent(project, { kind: 'settle', id: job.u.id, ok: v.ok, bytes: v.bytes, reasons: wasAborted ? ['已中止'] : v.reasons, runId })
+      if (job.childId !== '') {
+        try {
+          persistSessionHistorySnapshot(projectImHistoryDir(project), {
+            threadId: 'unit:' + job.u.id,
+            sessionId: job.childId,
+            projectDir: project,
+            memoryEvents: memJobEvents,
+          })
+          deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+        } catch { /* 快照落盘失败不影响结算主流程 */ }
+      }
       // 判过就起一次只读 AI审核（不阻塞本轮：写完就返回，意见稍后落到 node.review）
       if (v.ok && !wasAborted) {
         const auditChecks: AuditCheck[] = []
@@ -3006,7 +3056,10 @@ export interface LiveProgressEntry {
   updatedAt: number
   inputTokens: number
   cachedTokens: number
+  cacheWriteTokens?: number
   outputTokens: number
+  contextTokens?: number
+  cost?: number
   tokPerSec: number
   turns?: number
   model?: string
@@ -3110,21 +3163,181 @@ export function getLiveSessionEvents(
   return null
 }
 
-/** 构造符合 DSH `@deepseek-ai/dsh-llm` 契约的不可变标准 `UserMessage` 对象 */
-export function buildDshUserMessage(text: string, kind: 'user' | 'plugin' = 'user'): Readonly<{
+export type DshUserContentBlock =
+  | Readonly<{ type: 'text'; text: string }>
+  | Readonly<{ type: 'image' | 'file'; attachment: unknown }>
+
+/** 构造符合 DSH `@deepseek-ai/dsh-llm` 契约的不可变标准 `UserMessage` 对象（支持可选多模态附件块） */
+export function buildDshUserMessage(
+  text: string,
+  kind: 'user' | 'plugin' = 'user',
+  extraBlocks?: readonly AttachBlock[],
+): Readonly<{
   id: string
   role: 'user'
-  content: readonly Readonly<{ type: 'text'; text: string }>[]
+  content: readonly DshUserContentBlock[]
   source: Readonly<{ kind: 'user' }> | Readonly<{ kind: 'plugin'; plugin: 'dsh-plugin-solution' }>
 }> {
+  const blocks: DshUserContentBlock[] = [Object.freeze({ type: 'text' as const, text })]
+  if (extraBlocks != null && extraBlocks.length > 0) {
+    for (const b of extraBlocks) {
+      if (b != null && (b.type === 'image' || b.type === 'file')) {
+        blocks.push(Object.freeze({ type: b.type, attachment: b.attachment }))
+      }
+    }
+  }
   return Object.freeze({
     id: randomUUID(),
     role: 'user' as const,
-    content: Object.freeze([Object.freeze({ type: 'text' as const, text })]),
+    content: Object.freeze(blocks),
     source: kind === 'plugin'
       ? Object.freeze({ kind: 'plugin' as const, plugin: 'dsh-plugin-solution' as const })
       : Object.freeze({ kind: 'user' as const }),
   })
+}
+
+function hasPathTraversalSegment(raw: string): boolean {
+  if (raw.includes('\0')) return true
+  return raw.split(/[\\/]/).some((seg) => seg === '..')
+}
+
+function isStrictlyWithinRoot(rootDir: string, targetAbs: string): boolean {
+  const rootNorm = resolve(rootDir)
+  const targetNorm = resolve(targetAbs)
+  const rel = relative(rootNorm, targetNorm)
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
+    return false
+  }
+  try {
+    const realRoot = realpathSync(rootNorm)
+    const realTarget = realpathSync(targetNorm)
+    const realRel = relative(realRoot, realTarget)
+    if (realRel === '' || realRel === '.' || realRel === '..' || realRel.startsWith('..' + sep) || realRel.startsWith('../') || realRel.startsWith('..\\') || isAbsolute(realRel)) {
+      return false
+    }
+  } catch {
+    return false
+  }
+  return true
+}
+
+/** 按 IM 作用域安全定位已上传图片附件的真实绝对路径（严格限定在白名单根目录内，防路径穿越与符号链接逃逸） */
+function resolveStagedImImageAbs(
+  raw: string,
+  scope: { isHome: boolean; project: string; uploadsDir?: string },
+): string | null {
+  const trimmed = String(raw ?? '').trim()
+  if (trimmed === '' || trimmed.startsWith('\\\\') || trimmed.startsWith('//') || hasPathTraversalSegment(trimmed)) {
+    return null
+  }
+  const checkFile = (rootDir: string, abs: string): string | null => {
+    if (!existsSync(abs)) return null
+    if (!isStrictlyWithinRoot(rootDir, abs)) return null
+    try {
+      return statSync(abs).isFile() ? abs : null
+    } catch {
+      return null
+    }
+  }
+  if (scope.isHome) {
+    const uploadsRoot = String(scope.uploadsDir ?? '').trim()
+    if (uploadsRoot === '' || !existsSync(uploadsRoot)) return null
+    const rootDir = resolve(uploadsRoot)
+    if (isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+      return checkFile(rootDir, resolve(trimmed))
+    }
+    let rel = trimmed.replace(/\\/g, '/').replace(/^\.\//, '')
+    if (rel.startsWith('home-im-uploads/')) rel = rel.slice('home-im-uploads/'.length)
+    if (rel === '' || hasPathTraversalSegment(rel)) return null
+    return checkFile(rootDir, resolve(rootDir, rel))
+  }
+  const matRoot = resolve(libraryDir(scope.project))
+  if (!existsSync(matRoot)) return null
+  if (isAbsolute(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return checkFile(matRoot, resolve(trimmed))
+  }
+  let rel = trimmed.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (rel.startsWith('素材库/')) rel = rel.slice('素材库/'.length)
+  if (rel === '' || hasPathTraversalSegment(rel)) return null
+  const direct = checkFile(matRoot, resolve(matRoot, rel))
+  if (direct != null) return direct
+  if (!rel.includes('/')) {
+    const imHit = checkFile(matRoot, resolve(matRoot, '_im', rel))
+    if (imHit != null) return imHit
+    try {
+      const subdirs = readdirSync(matRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && d.name !== '_im' && !d.name.startsWith('.'))
+        .sort((a, b) => a.name.localeCompare(b.name))
+      for (const sub of subdirs) {
+        const subHit = checkFile(matRoot, resolve(matRoot, sub.name, rel))
+        if (subHit != null) return subHit
+      }
+    } catch { /* 忽略子目录枚举失败 */ }
+  }
+  return null
+}
+
+/**
+ * 安全探测目标模型是否显式声明不支持图像输入（通过 `llm.resolveModelInfo`）：
+ * 仅当模型元数据显式列出 `inputModalities` 且不含 `'image'`（或 `supportsImages === false` / `vision === false`）时返回 false；
+ * 探测不到、超时、报错或字段缺失时默认返回 true（尝试附带原图）。
+ */
+async function probeModelSupportsImage(deps: DriverDeps, provider: string, model: string): Promise<boolean> {
+  const llm = deps.resolve('llm') as {
+    resolveModelInfo?: (provider: string, model: string) => Promise<unknown> | unknown
+  } | undefined
+  if (llm == null || typeof llm.resolveModelInfo !== 'function') return true
+  let info: unknown
+  try {
+    info = await new Promise<unknown>((resolveP, rejectP) => {
+      let done = false
+      const t = setTimeout(() => {
+        if (!done) { done = true; rejectP(new Error('resolveModelInfo timeout')) }
+      }, 2000)
+      Promise.resolve()
+        .then(() => llm.resolveModelInfo!(provider, model))
+        .then(
+          (v) => { if (!done) { done = true; clearTimeout(t); resolveP(v) } },
+          (e) => { if (!done) { done = true; clearTimeout(t); rejectP(e) } },
+        )
+    })
+  } catch {
+    return true
+  }
+  if (info == null || typeof info !== 'object') return true
+  const rec = info as { inputModalities?: unknown; supportsImages?: unknown; vision?: unknown }
+  if (rec.supportsImages === false || rec.vision === false) return false
+  if (Array.isArray(rec.inputModalities)) {
+    return rec.inputModalities.some((m) => typeof m === 'string' && m.trim().toLowerCase() === 'image')
+  }
+  return true
+}
+
+/** 识别宿主或模型接口因不支持多模态图像块而抛出的错误 */
+function isImageUnsupportedError(err: unknown): boolean {
+  const parts: string[] = []
+  let cur: unknown = err
+  for (let depth = 0; depth < 3 && cur != null; depth += 1) {
+    if (typeof cur === 'string') {
+      parts.push(cur)
+      break
+    }
+    if (typeof cur === 'object') {
+      const rec = cur as { code?: unknown; message?: unknown; cause?: unknown }
+      if (typeof rec.code === 'string') parts.push(rec.code)
+      if (typeof rec.message === 'string') parts.push(rec.message)
+      cur = rec.cause
+    } else {
+      break
+    }
+  }
+  const combined = parts.join(' ').toLowerCase()
+  if (combined === '') return false
+  const mentionsImage = /\b(image|images|vision|multimodal|modalit(?:y|ies)|image_url|input_image)\b/.test(combined)
+    || /图像|图片|视觉|多模态/.test(combined)
+  if (!mentionsImage) return false
+  return /\b(unsupport|not\s+support|does\s+not\s+support|cannot|invalid|reject|disallow|forbid|not\s+allow|only\s+text|text[- ]only)\b/.test(combined)
+    || /不支持|不允许|拒绝|仅支持文本|无法处理/.test(combined)
 }
 
 /** 识别真实 DSH Agent（具备 `session` / `whenIdle` / `inject` 特征），仅对无这些特征的极简单测 stub 回退裸字符串 */
@@ -3641,14 +3854,37 @@ export function recordHostSessionEvent(raw: unknown): void {
       const ext = extractChatMessagesFromEvents([inner])
       if (ext.messages.length > 0) pruneImPendingMessages(cid, ext.messages)
     } catch { /* 静默降级 */ }
+    const msgObj = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
+    const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
+      ? String((msgObj.source as { model: string }).model).trim()
+      : ''
+    if (srcModel !== '') entry.model = srcModel
     const u = data.usage as Record<string, unknown> | undefined
     if (u != null && typeof u === 'object') {
       const inp = typeof u.inputTokens === 'number' && Number.isFinite(u.inputTokens) && u.inputTokens > 0 ? Math.round(u.inputTokens) : 0
       const cr = typeof u.cacheReadTokens === 'number' && Number.isFinite(u.cacheReadTokens) && u.cacheReadTokens > 0 ? Math.round(u.cacheReadTokens) : 0
+      const cw = typeof u.cacheWriteTokens === 'number' && Number.isFinite(u.cacheWriteTokens) && u.cacheWriteTokens > 0 ? Math.round(u.cacheWriteTokens) : 0
       const out = typeof u.outputTokens === 'number' && Number.isFinite(u.outputTokens) && u.outputTokens > 0 ? Math.round(u.outputTokens) : 0
+      const tot = typeof u.totalTokens === 'number' && Number.isFinite(u.totalTokens) && u.totalTokens > 0 ? Math.round(u.totalTokens) : 0
       entry.inputTokens += inp
       entry.cachedTokens += cr
+      if (cw > 0) entry.cacheWriteTokens = (entry.cacheWriteTokens ?? 0) + cw
       entry.outputTokens += out
+      if (inp + cr + cw + out === 0 && tot > 0) entry.inputTokens += tot
+      const stepCtx = inp + cr + cw
+      if (stepCtx > 0) entry.contextTokens = stepCtx
+      else if (tot > 0) entry.contextTokens = tot
+      const evTime = typeof inner.time === 'number' && Number.isFinite(inner.time) && inner.time > 0 ? inner.time : now
+      const stepModel = srcModel || entry.model || meta.expectedModel || ''
+      const stepInp = (inp + cr + cw + out === 0 && tot > 0) ? tot : inp
+      const stepCost = costOf(
+        { input: stepInp, cacheRead: cr, cacheWrite: cw, output: out },
+        priceTierOf(stepModel),
+        isPeak(evTime),
+      )
+      if (stepCost > 0) {
+        entry.cost = Math.round(((entry.cost ?? 0) + stepCost) * 10000) / 10000
+      }
       const dur = Math.max(0, now - meta.lastStepStartMs)
       if (out > 0 && dur >= 50) {
         meta.totalGenOut += out
@@ -3656,7 +3892,6 @@ export function recordHostSessionEvent(raw: unknown): void {
         entry.tokPerSec = Math.round((meta.totalGenOut * 1000) / meta.totalGenMs)
       }
     }
-    const msgObj = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
     const asstText = extractTextFromUnknown(msgObj.content ?? data.text).trim()
     if (asstText !== '' && entry.alert != null && !entry.alert.shouldAbort && entry.alert.category === 'model_network') {
       delete entry.alert
@@ -3846,9 +4081,66 @@ export async function steerRunningUnit(
     ? text.trim()
     : (saved.attachments.length > 0 ? '新增参考附件：' + saved.attachments.map((a) => a.name).join('、') : '')
 
+  const dshSteerAgent = isRealDshAgent(liveAgent)
+  let steerImageBlocks: AttachBlock[] = []
+  let steerPayloadText = steerText
+  if (dshSteerAgent && saved.attachments.length > 0) {
+    const matRoot = resolve(libraryDir(project))
+    const imgCandidates: AttachCandidate[] = []
+    for (const att of saved.attachments) {
+      if (imageMediaTypeOf(att.name) == null) continue
+      const abs = resolve(join(matRoot, att.name))
+      if (!isStrictlyWithinRoot(matRoot, abs)) continue
+      imgCandidates.push({ abs, name: basename(att.name) || att.name })
+    }
+    if (imgCandidates.length > 0) {
+      try {
+        const out = await attachMaterials({
+          materials: imgCandidates,
+          resolve: deps.resolve,
+          onIssue: (info) => {
+            deps.log('steer image attachment degraded', {
+              unitId,
+              childId: item.childId,
+              name: info.name,
+              reason: info.reason,
+              error: info.error === true,
+            })
+          },
+        })
+        steerImageBlocks = out.blocks.filter((b) => b.type === 'image')
+        if (out.degraded.length > 0) {
+          const notes = out.degraded.map((d) => `${d.name}（未附带原图：${d.reason}）`).join('；')
+          steerPayloadText = `${steerText}\n（附注：${notes}）`
+        }
+      } catch (e) {
+        deps.log('steer image attachment failed, falling back to text', {
+          unitId,
+          childId: item.childId,
+          error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
+  }
+
   try {
-    const steerPayload = isRealDshAgent(liveAgent) ? buildDshUserMessage(steerText, 'user') : steerText
-    await liveAgent.steer(steerPayload)
+    const steerPayload = dshSteerAgent ? buildDshUserMessage(steerPayloadText, 'user', steerImageBlocks) : steerText
+    try {
+      await liveAgent.steer(steerPayload)
+    } catch (steerErr) {
+      if (dshSteerAgent && steerImageBlocks.length > 0 && isImageUnsupportedError(steerErr)) {
+        deps.log('steer image blocks rejected by model, retrying text-only', {
+          unitId,
+          childId: item.childId,
+          imageCount: steerImageBlocks.length,
+          error: steerErr instanceof Error ? steerErr.message : String(steerErr),
+        })
+        const fallbackText = steerPayloadText + '\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本纠偏；如需看图请切换支持视觉能力的模型。）'
+        await liveAgent.steer(buildDshUserMessage(fallbackText, 'user'))
+      } else {
+        throw steerErr
+      }
+    }
     pushImPendingMessage(item.childId, {
       id: 'steer-' + Date.now().toString(36),
       role: 'user',
@@ -3907,6 +4199,12 @@ export interface SendImSessionOptions {
   uploadsDir?: string
   /** 可选由路由层注入的会话事件兜底读取器（仅在内存 agent.session.events 不可用时回退） */
   readSessionEvents?: (sessionId: string) => readonly unknown[]
+  /** 可选自定义历史快照目录（缺省自动按项目/首页域推导） */
+  historyDir?: string
+  /** 可选全局数据根目录（首页域用于写入 `<dataRoot>/shared/im-home/history/` 与镜像清单） */
+  dataRoot?: string
+  /** 可选落盘后回调（用于触发防抖自动云同步） */
+  onAfterPersist?: (info: { isHome: boolean; project: string; threadId: string; sessionId: string }) => void
 }
 
 export interface SendImSessionResult {
@@ -4183,8 +4481,42 @@ export async function sendImSessionMessage(
     : null
   const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts)
 
+  const effDataRoot = String(opts.dataRoot ?? deps.dataRoot ?? '').trim()
+  const effStateDir = String(deps.stateDir ?? '').trim()
+    || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
+  const historyDir = String(opts.historyDir ?? '').trim() || resolveImHistoryDir({
+    project: opts.project,
+    isHome,
+    dataRoot: effDataRoot,
+    stateDir: effStateDir,
+  })
+
   let sid = String(opts.sessionId ?? '').trim()
   let agent: Record<string, unknown> | null = null
+  let needsContinuationContext = false
+  let continuationSnapshot: ImHistorySnapshot | null = null
+
+  const canRecreateUnitSession = (): boolean => {
+    if (opts.kind !== 'unit' || typeof agents.create !== 'function') return false
+    const snap = readImHistorySnapshot(historyDir, opts.threadId)
+    if (snap != null && snap.messages.length > 0) {
+      continuationSnapshot = snap
+      return true
+    }
+    try {
+      const targetId = (opts.unitId ?? '').trim()
+      if (targetId !== '') {
+        const cur = load(opts.project).board
+        const node = cur.nodes.find((n) => n.id === targetId)
+        if (node != null) {
+          if (node.status === 'done') return true
+          const outRel = String(node.output ?? '').trim().replace(/\\/g, '/')
+          if (outRel !== '' && existsSync(join(opts.project, outRel))) return true
+        }
+      }
+    } catch { /* 读取板子失败时按无产物处理 */ }
+    return false
+  }
 
   try {
     if (sid !== '') {
@@ -4203,25 +4535,54 @@ export async function sendImSessionMessage(
             imAgentHandles.set(sid, { agent, dispose })
           } else if (opts.kind === 'idea') {
             deps.log('idea session resume returned no agent, recreating', { sessionId: sid })
+            continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+            needsContinuationContext = true
+            sid = ''
+          } else if (canRecreateUnitSession()) {
+            deps.log('unit session resume returned no agent, recreating for cross-device continuation', { sessionId: sid, unitId: opts.unitId })
+            needsContinuationContext = true
             sid = ''
           }
         } catch (e) {
-          if (opts.kind !== 'idea') throw e
-          deps.log('idea session resume failed, recreating', {
-            sessionId: sid,
-            error: e instanceof Error ? e.message : String(e),
-          })
-          sid = ''
+          if (opts.kind === 'idea') {
+            deps.log('idea session resume failed, recreating', {
+              sessionId: sid,
+              error: e instanceof Error ? e.message : String(e),
+            })
+            continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+            needsContinuationContext = true
+            sid = ''
+          } else if (canRecreateUnitSession()) {
+            deps.log('unit session resume failed, recreating for cross-device continuation', {
+              sessionId: sid,
+              unitId: opts.unitId,
+              error: e instanceof Error ? e.message : String(e),
+            })
+            needsContinuationContext = true
+            sid = ''
+          } else {
+            throw e
+          }
         }
+      } else if (opts.kind === 'idea') {
+        continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+        needsContinuationContext = true
+        sid = ''
+      } else if (canRecreateUnitSession()) {
+        needsContinuationContext = true
+        sid = ''
       }
+    } else if (opts.kind === 'unit' && canRecreateUnitSession()) {
+      needsContinuationContext = true
     }
 
-    if (agent == null && opts.kind === 'idea') {
+    if (agent == null && (opts.kind === 'idea' || (opts.kind === 'unit' && needsContinuationContext))) {
       if (typeof agents.create !== 'function') {
         return { ok: false, mode: 'chat', sessionId: sid, error: '宿主未提供 agents.create 能力' }
       }
       const parentAnchorId = isHome ? '' : readProjectAnchorId(opts.project)
-      const proposedId = sid !== '' ? sid : ((isHome ? 'im-home-' : 'im-idea-') + randomUUID().slice(0, 12))
+      const idPrefix = opts.kind === 'unit' ? 'im-unit-' : (isHome ? 'im-home-' : 'im-idea-')
+      const proposedId = sid !== '' ? sid : (idPrefix + randomUUID().slice(0, 12))
       const sessionCwd = isHome
         ? resolve(
           (opts.agentCwd ?? '').trim() !== ''
@@ -4248,19 +4609,32 @@ export async function sendImSessionMessage(
       sid = String(agent.id ?? proposedId)
       const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
       imAgentHandles.set(sid, { agent, dispose })
-      nameIdeaSession(deps, handle, effectiveTitle, isHome)
-      try {
-        await withLock(lockKey, () => {
-          updateIdeaThread(storeProject, opts.threadId, {
-            sessionId: sid,
-            lastPreview: userVisibleText.slice(0, 120),
-            ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
-            model: agentOptions.model,
-            llmProvider: agentOptions.provider,
-            ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
-          }, threadsFile)
-        })
-      } catch { /* 元数据写失败不阻断对话 */ }
+      if (opts.kind === 'idea') {
+        nameIdeaSession(deps, handle, effectiveTitle, isHome)
+        try {
+          await withLock(lockKey, () => {
+            updateIdeaThread(storeProject, opts.threadId, {
+              sessionId: sid,
+              lastPreview: userVisibleText.slice(0, 120),
+              ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+              model: agentOptions.model,
+              llmProvider: agentOptions.provider,
+              ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
+            }, threadsFile)
+          })
+        } catch { /* 元数据写失败不阻断对话 */ }
+      } else if (opts.kind === 'unit' && (opts.unitId ?? '').trim() !== '') {
+        try {
+          await withLock(opts.project, () => {
+            const cur = load(opts.project).board
+            const node = cur.nodes.find((n) => n.id === opts.unitId)
+            if (node != null) {
+              node.childId = sid
+              save(opts.project, cur, { actor: 'solution:im-continue' })
+            }
+          })
+        } catch { /* 节点 childId 回写失败不阻断追问 */ }
+      }
     }
   } catch (e) {
     return {
@@ -4280,11 +4654,95 @@ export async function sendImSessionMessage(
     }
   }
 
-  const attachSuffix = staged.length > 0
-    ? '\n\n【关联附件】\n' + staged.map((f) => (isHome && opts.uploadsDir ? `- ${join(opts.uploadsDir, f)}` : `- 素材库/${f}`)).join('\n')
-    : ''
   const dshAgent = isRealDshAgent(agent)
-  const userPrompt = `${userVisibleText}${attachSuffix}`
+  let imageBlocks: AttachBlock[] = []
+  const attachedImgKeys = new Set<string>()
+  const degradedImgReasons = new Map<string, string>()
+
+  if (dshAgent && staged.length > 0) {
+    const imgEntries: Array<{ raw: string; key: string; name: string; abs: string | null }> = []
+    for (const raw of staged) {
+      const baseName = attachmentBaseName(raw) || raw
+      if (imageMediaTypeOf(baseName) == null) continue
+      const key = raw
+      const abs = resolveStagedImImageAbs(raw, { isHome, project: opts.project, uploadsDir: opts.uploadsDir })
+      imgEntries.push({ raw, key, name: baseName, abs })
+    }
+    if (imgEntries.length > 0) {
+      const supportsImage = await probeModelSupportsImage(deps, agentOptions.provider, agentOptions.model)
+      if (!supportsImage) {
+        const reason = `当前模型（${agentOptions.model}）不支持图片输入，建议切换支持视觉的模型`
+        for (const entry of imgEntries) degradedImgReasons.set(entry.key, reason)
+        deps.log('im send skipped image blocks: model does not support image input', {
+          sessionId: sid,
+          provider: agentOptions.provider,
+          model: agentOptions.model,
+          count: imgEntries.length,
+        })
+      } else {
+        const validCandidates: Array<{ entry: typeof imgEntries[number]; candidate: AttachCandidate }> = []
+        for (const entry of imgEntries) {
+          if (entry.abs == null) {
+            const reason = '图片文件不存在或不在允许的附件目录内'
+            degradedImgReasons.set(entry.key, reason)
+            deps.log('im send image attachment degraded', { sessionId: sid, name: entry.name, reason })
+          } else {
+            validCandidates.push({ entry, candidate: { abs: entry.abs, name: entry.name } })
+          }
+        }
+        if (validCandidates.length > 0) {
+          try {
+            const out = await attachMaterials({
+              materials: validCandidates.map((v) => v.candidate),
+              resolve: deps.resolve,
+              onIssue: (info) => {
+                deps.log('im send image attachment degraded', {
+                  sessionId: sid,
+                  name: info.name,
+                  reason: info.reason,
+                  error: info.error === true,
+                })
+              },
+            })
+            imageBlocks = out.blocks.filter((b) => b.type === 'image')
+            const attachedNames = new Set(out.attached.filter((a) => a.kind === 'image').map((a) => a.name.toLowerCase()))
+            const degradedByAbs = new Map<string, string>()
+            for (const d of out.degraded) degradedByAbs.set(d.abs, d.reason)
+            for (const vc of validCandidates) {
+              const degReason = degradedByAbs.get(vc.candidate.abs)
+              if (degReason != null) {
+                degradedImgReasons.set(vc.entry.key, degReason)
+              } else if (attachedNames.has(vc.entry.name.toLowerCase())) {
+                attachedImgKeys.add(vc.entry.key)
+              }
+            }
+          } catch (e) {
+            const reason = '附件铸造异常：' + (e instanceof Error ? e.message : String(e))
+            for (const vc of validCandidates) degradedImgReasons.set(vc.entry.key, reason)
+            deps.log('im send image attachment failed, falling back to text', {
+              sessionId: sid,
+              error: reason,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  const attachSuffix = staged.length > 0
+    ? '\n\n【关联附件】\n' + staged.map((f) => {
+      const display = isHome && opts.uploadsDir ? join(opts.uploadsDir, f) : `素材库/${f}`
+      if (attachedImgKeys.has(f)) return `- ${display}（已随本条消息附带原图，可直接查看）`
+      const deg = degradedImgReasons.get(f)
+      if (deg != null) return `- ${display}（未附带原图：${deg}）`
+      return `- ${display}`
+    }).join('\n')
+    : ''
+  const baseUserPrompt = `${userVisibleText}${attachSuffix}`
+  const continuationBuilt = needsContinuationContext && continuationSnapshot != null
+    ? buildCrossDeviceContinuationPrompt(continuationSnapshot, baseUserPrompt)
+    : { prompt: baseUserPrompt, injectedTurns: 0 }
+  const modelPrompt = continuationBuilt.prompt
 
   imSessionErrors.delete(sid)
 
@@ -4358,33 +4816,85 @@ export async function sendImSessionMessage(
     const evs = (agent as { session?: { events?: unknown } })?.session?.events
     return Array.isArray(evs) ? evs : null
   }
-  const collectPersistedChatMessages = (): ChatMessageItem[] => {
+  const collectPersistedChat = (): { messages: ChatMessageItem[]; metrics: SessionMetrics | null } => {
+    const cleanMsgs = (msgs: ChatMessageItem[]): ChatMessageItem[] => msgs.map((m) => (
+      m.role === 'user' ? { ...m, text: stripContinuationPromptPrefix(m.text) } : m
+    ))
     const evs = readAgentEvents()
     if (evs != null && evs.length > 0) {
-      return extractChatMessagesFromEvents(evs, {
+      const ex = extractChatMessagesFromEvents(evs, {
         projectDir: isHome ? undefined : opts.project,
         expectedModel: agentOptions.model,
         expectedReasoningEffort: agentOptions.reasoningEffort,
-      }).messages
+      })
+      return {
+        messages: cleanMsgs(ex.messages),
+        metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+      }
     }
     if (typeof opts.readSessionEvents === 'function') {
       try {
         const fallback = opts.readSessionEvents(sid)
         if (Array.isArray(fallback) && fallback.length > 0) {
-          return extractChatMessagesFromEvents(fallback, {
+          const ex = extractChatMessagesFromEvents(fallback, {
             projectDir: isHome ? undefined : opts.project,
             expectedModel: agentOptions.model,
             expectedReasoningEffort: agentOptions.reasoningEffort,
-          }).messages
+          })
+          return {
+            messages: cleanMsgs(ex.messages),
+            metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+          }
         }
       } catch { /* 回退读取失败静默忽略 */ }
     }
-    return []
+    return { messages: [], metrics: null }
   }
+  const collectPersistedChatMessages = (): ChatMessageItem[] => collectPersistedChat().messages
   const prevLen = readAgentEvents()?.length ?? 0
 
   imAbortedSessions.delete(sid)
   imActiveSessions.add(sid)
+  // Prompt 268：为工作台助手（IM）会话登记轻量安全护栏，防止绕过工作台工具直改项目数据与资产库
+  {
+    const projectSet = new Map<string, string>()
+    const addProjectRoot = (raw: string | undefined): void => {
+      const p = String(raw ?? '').trim()
+      if (p === '' || p === HOME_IM_SCOPE) return
+      projectSet.set(projectKey(p), p)
+    }
+    if (typeof deps.listProtectedProjects === 'function') {
+      try {
+        for (const p of deps.listProtectedProjects()) addProjectRoot(p)
+      } catch { /* 读取已登记项目失败不阻断对话 */ }
+    }
+    if (!isHome) addProjectRoot(opts.project)
+
+    const assetRoots: string[] = []
+    if (effDataRoot !== '') {
+      for (const sub of [
+        'scenarios',
+        'nodes',
+        join('library', 'nodes'),
+        'covers',
+        'formats',
+        'deliverables',
+        'ppt-themes',
+        'im-history',
+        join('shared', 'im-history'),
+      ]) {
+        assetRoots.push(join(effDataRoot, sub))
+      }
+    }
+    const sessionCwd = !isHome
+      ? opts.project
+      : (String(deps.anchorCwd ?? '').trim() || effDataRoot || undefined)
+    setImChatGuard(sid, {
+      protectedProjectRoots: [...projectSet.values()],
+      protectedAssetRoots: assetRoots,
+      ...(sessionCwd != null && sessionCwd !== '' ? { sessionCwd } : {}),
+    })
+  }
   registerLiveChild(sid, {
     project: storeProject,
     ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
@@ -4398,10 +4908,30 @@ export async function sendImSessionMessage(
   // Prompt 183 / Prompt 184：对齐 DSH 真实 UserMessage + whenIdle 契约，原样发送纯净用户消息并从内存 session.events 提取 AI 回复
   void Promise.resolve()
     .then(async () => {
-      const payload = dshAgent ? buildDshUserMessage(userPrompt, 'user') : userPrompt
-      const replyRaw = (dshAgent && callFn === agent.followup)
-        ? await callFn.call(agent, payload)
-        : await callFn.call(agent, payload, { agentOptions })
+      const invokeAgent = async (p: unknown): Promise<unknown> => (
+        (dshAgent && callFn === agent.followup)
+          ? await callFn.call(agent, p)
+          : await callFn.call(agent, p, { agentOptions })
+      )
+      const payload = dshAgent ? buildDshUserMessage(modelPrompt, 'user', imageBlocks) : modelPrompt
+      let replyRaw: unknown
+      try {
+        replyRaw = await invokeAgent(payload)
+      } catch (sendErr) {
+        if (dshAgent && imageBlocks.length > 0 && isImageUnsupportedError(sendErr)) {
+          deps.log('im send image blocks rejected by model, retrying text-only', {
+            sessionId: sid,
+            model: agentOptions.model,
+            imageCount: imageBlocks.length,
+            error: sendErr instanceof Error ? sendErr.message : String(sendErr),
+          })
+          const fallbackPrompt = modelPrompt
+            + '\n\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本重试；请在回复中提醒用户切换支持视觉能力的模型。）'
+          replyRaw = await invokeAgent(buildDshUserMessage(fallbackPrompt, 'user'))
+        } else {
+          throw sendErr
+        }
+      }
       if (typeof agent.whenIdle === 'function') {
         await (agent.whenIdle as () => Promise<unknown>).call(agent)
       }
@@ -4438,13 +4968,15 @@ export async function sendImSessionMessage(
         } catch { /* 回退读取失败静默忽略 */ }
       }
 
-      const persistedAfterTurn = collectPersistedChatMessages()
+      const persistedChatAfterTurn = collectPersistedChat()
+      const persistedAfterTurn = persistedChatAfterTurn.messages
       if (persistedAfterTurn.length > 0) {
         pruneImPendingMessages(sid, persistedAfterTurn)
       }
 
+      let assistantMsg: ChatMessageItem | null = null
       if (replyText !== '') {
-        const assistantMsg: ChatMessageItem = {
+        assistantMsg = {
           id: 'im-a-' + Date.now().toString(36),
           role: 'assistant',
           text: replyText,
@@ -4452,7 +4984,7 @@ export async function sendImSessionMessage(
           model: agentOptions.model,
           ...(replyUiActions != null && replyUiActions.length > 0 ? { uiActions: replyUiActions } : {}),
         }
-        if (!persistedAfterTurn.some((m) => isSameChatMessage(m, assistantMsg))) {
+        if (!persistedAfterTurn.some((m) => isSameChatMessage(m, assistantMsg!))) {
           pushImPendingMessage(sid, assistantMsg)
         }
         if (opts.kind === 'idea') {
@@ -4496,6 +5028,30 @@ export async function sendImSessionMessage(
           status: 'done',
         })
       }
+
+      // Prompt 256：将本轮完整对话落盘至跨设备同步快照，并触发防抖云同步
+      try {
+        const turnExtras: ChatMessageItem[] = assistantMsg != null ? [userMsg, assistantMsg] : [userMsg]
+        const snapshotMessages = mergeImHistoryMessages(persistedAfterTurn, turnExtras)
+        if (historyDir !== '' && snapshotMessages.length > 0) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: opts.threadId,
+            sessionId: sid,
+            messages: snapshotMessages,
+            metrics: persistedChatAfterTurn.metrics,
+          })
+        }
+        if (isHome && effStateDir !== '' && effDataRoot !== '') {
+          mirrorHomeThreadsToShared(effStateDir, effDataRoot)
+        }
+        if (typeof opts.onAfterPersist === 'function') {
+          opts.onAfterPersist({ isHome, project: opts.project, threadId: opts.threadId, sessionId: sid })
+        } else if (isHome) {
+          deps.cloudDaemon?.notifyLocalAssetsWrite?.()
+        } else {
+          deps.cloudDaemon?.notifyLocalProjectWrite?.(opts.project)
+        }
+      } catch { /* 快照落盘或云同步通知失败不阻断对话 */ }
     })
     .catch((e) => {
       if (imAbortedSessions.has(sid)) {
@@ -4523,6 +5079,7 @@ export async function sendImSessionMessage(
       } catch { /* 清理 pending 失败不影响收尾 */ }
       imActiveSessions.delete(sid)
       imAbortedSessions.delete(sid)
+      clearImChatGuard(sid)
       unregisterLiveChild(sid)
     })
 

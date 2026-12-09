@@ -40,6 +40,27 @@ export type CoverImageRole = 'body' | 'header' | 'footer' | 'background'
 export type CoverAlign = 'left' | 'center' | 'right' | 'both'
 export type CoverOrientation = 'portrait' | 'landscape'
 export type CoverTableStyle = 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
+export type ImageRotateDeg = 0 | 90 | 180 | 270
+
+/** 将任意角度值（数字或带 °/度/deg 的字符串）按 90° 取整并归一到 0 | 90 | 180 | 270 */
+export function normalizeImageRotate(raw: unknown): ImageRotateDeg {
+  if (raw == null) return 0
+  let n: number
+  if (typeof raw === 'number') {
+    n = raw
+  } else if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/(?:°|度|deg)$/i, '').trim()
+    if (cleaned === '') return 0
+    n = Number(cleaned)
+  } else {
+    return 0
+  }
+  if (!Number.isFinite(n)) return 0
+  const snapped = Math.round(n / 90) * 90
+  const mod = ((snapped % 360) + 360) % 360
+  if (mod === 90 || mod === 180 || mod === 270) return mod
+  return 0
+}
 
 export interface CoverMdLine {
   kind: CoverLineKind
@@ -81,10 +102,11 @@ export interface CoverMdLine {
   italic?: boolean
   color?: string
   firstLineIndent?: number
-  /** image：高 / 宽% / 限高 */
+  /** image：高 / 宽% / 限高 / 旋转角（0/90/180/270，0 不写盘） */
   height?: number
   widthPct?: number
   maxHeight?: number
+  rotate?: ImageRotateDeg
   /** section：四边页边距 (cm) */
   margins?: { top?: number; bottom?: number; left?: number; right?: number }
   /** table / formTable：表格样式预设、字号、表头底纹、列宽、行高 */
@@ -432,8 +454,15 @@ function parseImageWidth(raw: string, defaultWidth: number | undefined): number 
   return Number.isFinite(n) && n > 0 ? Math.min(n, 40) : defaultWidth
 }
 
-/** 图片行：`路径 | 宽=4cm | 左对齐`；路径里允许有空格（中文文件名常见） */
-function parseImageBody(body: string, defaultWidth: number | undefined): { path: string; width?: number; align?: CoverAlign } | null {
+/** 图片旋转角：`旋转=90` / `旋转=90°` / `rotate=90` / `rot=90` */
+function parseImageRotateToken(raw: string): ImageRotateDeg | undefined {
+  const m = /^(?:旋转|rotate|rot)\s*[=:]\s*([+-]?\d+(?:\.\d+)?)\s*(?:°|度|deg)?$/i.exec(raw.trim())
+  if (m == null) return undefined
+  return normalizeImageRotate(Number(m[1]))
+}
+
+/** 图片行：`路径 | 宽=4cm | 左对齐 | 旋转=90`；路径里允许有空格（中文文件名常见） */
+function parseImageBody(body: string, defaultWidth: number | undefined): { path: string; width?: number; align?: CoverAlign; rotate?: ImageRotateDeg } | null {
   const t = body.trim()
   if (t === '') return null
   const bar = t.search(/[|｜]/)
@@ -441,12 +470,20 @@ function parseImageBody(body: string, defaultWidth: number | undefined): { path:
   if (path === '') return null
   const rest = bar < 0 ? '' : t.slice(bar + 1)
   let align: CoverAlign | undefined
+  let rotate: ImageRotateDeg | undefined
   for (const part of rest.split(/[|｜]/)) {
     const a = parseAlignToken(part)
     if (a != null) align = a
+    const r = parseImageRotateToken(part)
+    if (r != null) rotate = r
   }
   const width = parseImageWidth(rest, defaultWidth)
-  return { path, ...(width != null ? { width } : {}), ...(align != null ? { align } : {}) }
+  return {
+    path,
+    ...(width != null ? { width } : {}),
+    ...(align != null ? { align } : {}),
+    ...(rotate != null && rotate !== 0 ? { rotate } : {}),
+  }
 }
 
 /** 剥离 Markdown 管道语法紧邻的至多 1 个前导空格与至多 1 个尾随空格（保留其余用户显式空格） */
@@ -691,6 +728,7 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     let modSpaceAfter: number | undefined
     let modLineSpacing: number | undefined
     let modFirstLineIndent: number | undefined
+    let modRotate: ImageRotateDeg | undefined
     // 先预扫字号，确保 `段前=0.5行` 等行单位按当前行字号折算
     for (const mod of mods) {
       const sz = parseSizeToken(mod)
@@ -721,6 +759,8 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       if (ls != null) { modLineSpacing = ls; continue }
       const ind = parseFirstLineIndentToken(mod)
       if (ind != null) { modFirstLineIndent = ind; continue }
+      const rot = parseImageRotateToken(mod)
+      if (rot != null) { modRotate = rot; continue }
     }
 
     if (spec.kind === 'orientation') {
@@ -767,12 +807,14 @@ export function parseCoverMd(md: string): CoverMdParseResult {
         continue
       }
       const align = modAlign ?? img.align
+      const rotate = img.rotate ?? modRotate
       lines.push({
         kind: 'image',
         image: img.path,
         ...(role !== 'body' ? { role } : {}),
         ...(img.width != null ? { width: img.width } : {}),
         ...(align != null ? { align } : {}),
+        ...(rotate != null && rotate !== 0 ? { rotate } : {}),
       })
       continue
     }
@@ -1051,7 +1093,9 @@ export function serializeCoverMd(lines: CoverMdLine[]): string {
       const roleMarker = l.role === 'background' ? '封面背景' : l.role === 'header' ? '封面页眉图片' : l.role === 'footer' ? '封面页脚图片' : '封面图片'
       const alignMod = l.role !== 'background' && l.align != null && l.align !== 'center' ? '|' + alignLabel(l.align) : ''
       const w = l.width != null && Number.isFinite(l.width) && l.width > 0 ? '|宽=' + String(l.width) + 'cm' : ''
-      out.push('【' + roleMarker + alignMod + '】' + p + w)
+      const rot = normalizeImageRotate(l.rotate)
+      const rotMod = rot !== 0 ? '|旋转=' + String(rot) : ''
+      out.push('【' + roleMarker + alignMod + '】' + p + w + rotMod)
       continue
     }
     if (String(l.text ?? '').trim() === '') {

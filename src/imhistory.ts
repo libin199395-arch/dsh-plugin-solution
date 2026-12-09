@@ -1,0 +1,549 @@
+/**
+ * 轻量工作台助手会话历史快照与首页日常会话双向镜像（project 层）。
+ *
+ * 目录约定：
+ *  - 项目级快照：`<project>/.plan-board/im-history/<safeFileName>.json`（随项目云同步自动增量同步）
+ *  - 首页共享镜像：`<dataRoot>/shared/im-home/threads.json` 与 `<dataRoot>/shared/im-home/history/<safeFileName>.json`
+ *    （位于已有 ASSET_SYNC_DIRS 的 `shared` 目录内，随全局资产库双向增量同步，不破坏 `<stateDir>/home-im-threads.json`）
+ *  - 首页无独立 dataRoot 时的本机兜底：`<stateDir>/home-im-history/<safeFileName>.json`
+ */
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { writeFileSyncRetry } from './fsretry.js'
+import {
+  HOME_IM_SCOPE,
+  homeImThreadsFile,
+  readIdeaThreads,
+  writeIdeaThreads,
+  type ImIdeaThread,
+} from './imstore.js'
+import {
+  attachmentBaseName,
+  extractChatMessagesFromEvents,
+  isSameChatMessage,
+  safeRelativeAttachRef,
+  stripInternalAttachmentBlock,
+  type ChatMessageAttachment,
+  type ChatMessageItem,
+  type SessionMetrics,
+} from './session-diag.js'
+import { readSessionLog } from './sessionlog.js'
+
+export const MAX_IM_HISTORY_MESSAGES = 200
+export const MAX_IM_HISTORY_TEXT_LEN = 32768
+const MAX_CONTINUATION_TURNS = 8
+const MAX_CONTINUATION_CHARS = 4000
+const MAX_CONTINUATION_ITEM_CHARS = 1000
+
+const CONTINUATION_START_MARKER = '【跨设备续聊历史上下文（最近'
+const CONTINUATION_END_MARKER = '【以上为历史记录，请直接回应用户本次最新消息】'
+const CONTINUATION_PREFIX_RE = /^【跨设备续聊历史上下文（最近\s*\d+\s*条对话记录，仅供承接上下文）】[\s\S]*?【以上为历史记录，请直接回应用户本次最新消息】\s*/
+
+export interface ImHistorySnapshot {
+  version: 1
+  threadId: string
+  sessionId: string
+  updatedAt: string
+  messages: ChatMessageItem[]
+  metrics?: SessionMetrics | null
+}
+
+export interface SharedHomeThreadsFile {
+  version: 1
+  updatedAt: string
+  threads: ImIdeaThread[]
+  deletedIds?: Record<string, string>
+}
+
+export const projectImHistoryDir = (project: string): string => join(project, '.plan-board', 'im-history')
+export const sharedHomeImDir = (dataRoot: string): string => join(dataRoot, 'shared', 'im-home')
+export const sharedHomeImThreadsFile = (dataRoot: string): string => join(dataRoot, 'shared', 'im-home', 'threads.json')
+export const sharedHomeImHistoryDir = (dataRoot: string): string => join(dataRoot, 'shared', 'im-home', 'history')
+export const fallbackHomeImHistoryDir = (stateDir: string): string => join(stateDir, 'home-im-history')
+
+/** 按作用域解析会话历史快照落盘目录 */
+export function resolveImHistoryDir(opts: {
+  project: string
+  isHome?: boolean
+  dataRoot?: string
+  stateDir?: string
+}): string {
+  const isHome = opts.isHome === true || opts.project === HOME_IM_SCOPE
+  if (!isHome) {
+    const p = String(opts.project ?? '').trim()
+    return p !== '' ? projectImHistoryDir(p) : ''
+  }
+  const dr = String(opts.dataRoot ?? '').trim()
+  if (dr !== '') return sharedHomeImHistoryDir(dr)
+  const sd = String(opts.stateDir ?? '').trim()
+  return sd !== '' ? fallbackHomeImHistoryDir(sd) : ''
+}
+
+/**
+ * 将 `idea:<id>` / `home:<id>` / `unit:<id>` / `review:<id>` 规整为安全文件名（仅保留 `[a-zA-Z0-9._-]`，
+ * 把 `:` 替换为 `_`，消除 `..` 与首尾 `.` 防路径穿越），后缀 `.json`。
+ */
+export function safeImHistoryFileName(threadId: string): string {
+  const raw = String(threadId ?? '').trim()
+  const replaced = raw
+    .replace(/:/g, '_')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^\.+|\.+$/g, '')
+    .slice(0, 120)
+  const stem = replaced !== '' && !/^_+$/.test(replaced) ? replaced : 'thread'
+  return `${stem}.json`
+}
+
+/** 剥离发给模型时拼接的跨设备续聊历史前缀，确保 UI 气泡与快照只保留纯净用户原话 */
+export function stripContinuationPromptPrefix(text: string): string {
+  const s = String(text ?? '')
+  if (!s.startsWith(CONTINUATION_START_MARKER)) return s
+  return s.replace(CONTINUATION_PREFIX_RE, '')
+}
+
+function sanitizeAttachments(raw: readonly ChatMessageAttachment[] | undefined): ChatMessageAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: ChatMessageAttachment[] = []
+  const seen = new Set<string>()
+  for (const a of raw) {
+    if (a == null || typeof a !== 'object') continue
+    const name = attachmentBaseName(a.name ?? '')
+    if (name === '') continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    const ref = typeof a.ref === 'string' ? safeRelativeAttachRef(a.ref, true) : undefined
+    const bytes = typeof a.bytes === 'number' && Number.isFinite(a.bytes) && a.bytes >= 0
+      ? Math.round(a.bytes)
+      : undefined
+    out.push({
+      name,
+      ...(bytes !== undefined ? { bytes } : {}),
+      ...(ref !== undefined ? { ref } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | null {
+  if (msg == null || typeof msg !== 'object') return null
+  const role = msg.role === 'user' || msg.role === 'assistant' || msg.role === 'system' ? msg.role : null
+  if (role == null) return null
+  let text = typeof msg.text === 'string' ? msg.text : ''
+  if (role === 'user') {
+    text = stripContinuationPromptPrefix(text)
+  }
+  if (text.length > MAX_IM_HISTORY_TEXT_LEN) {
+    text = text.slice(0, MAX_IM_HISTORY_TEXT_LEN)
+  }
+  const attachments = sanitizeAttachments(msg.attachments)
+  if (text.trim() === '' && (attachments == null || attachments.length === 0)) {
+    return null
+  }
+  return {
+    id: typeof msg.id === 'string' ? msg.id : '',
+    role,
+    text,
+    at: typeof msg.at === 'string' ? msg.at : '',
+    ...(typeof msg.turn === 'number' && Number.isFinite(msg.turn) ? { turn: msg.turn } : {}),
+    ...(typeof msg.step === 'number' && Number.isFinite(msg.step) ? { step: msg.step } : {}),
+    ...(attachments != null ? { attachments } : {}),
+    ...(Array.isArray(msg.tools) && msg.tools.length > 0 ? { tools: msg.tools } : {}),
+    ...(Array.isArray(msg.uiActions) && msg.uiActions.length > 0 ? { uiActions: msg.uiActions } : {}),
+    ...(typeof msg.model === 'string' && msg.model.trim() !== '' ? { model: msg.model.trim() } : {}),
+    ...(msg.isNote === true ? { isNote: true } : {}),
+  }
+}
+
+function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageItem): ChatMessageItem {
+  const mergedAttachments = (() => {
+    const a = existing.attachments ?? []
+    const b = incoming.attachments ?? []
+    if (a.length === 0) return b.length > 0 ? b : undefined
+    if (b.length === 0) return a
+    const byKey = new Map<string, ChatMessageAttachment>()
+    for (const item of a) byKey.set(item.name.toLowerCase(), { ...item })
+    for (const item of b) {
+      const k = item.name.toLowerCase()
+      const prev = byKey.get(k)
+      if (prev == null) {
+        byKey.set(k, { ...item })
+      } else {
+        if (prev.ref == null && item.ref != null) prev.ref = item.ref
+        if (prev.bytes == null && item.bytes != null) prev.bytes = item.bytes
+      }
+    }
+    return [...byKey.values()]
+  })()
+  return {
+    ...existing,
+    ...(existing.id === '' && incoming.id !== '' ? { id: incoming.id } : {}),
+    ...(existing.at === '' && incoming.at !== '' ? { at: incoming.at } : {}),
+    ...(existing.model == null && incoming.model != null ? { model: incoming.model } : {}),
+    ...((existing.tools == null || existing.tools.length === 0) && incoming.tools != null && incoming.tools.length > 0
+      ? { tools: incoming.tools }
+      : {}),
+    ...((existing.uiActions == null || existing.uiActions.length === 0) && incoming.uiActions != null && incoming.uiActions.length > 0
+      ? { uiActions: incoming.uiActions }
+      : {}),
+    ...(mergedAttachments != null ? { attachments: mergedAttachments } : {}),
+  }
+}
+
+/**
+ * 复用 `isSameChatMessage` 去重并按出现顺序与时间戳保序合并多端聊天记录，
+ * 自动脱敏附件绝对路径、截断单条超长文本（32768 字符），最多保留最近 200 条消息。
+ */
+export function mergeImHistoryMessages(
+  base: readonly ChatMessageItem[],
+  incoming: readonly ChatMessageItem[],
+): ChatMessageItem[] {
+  const out: ChatMessageItem[] = []
+  const pushOne = (raw: ChatMessageItem): void => {
+    const clean = sanitizeHistoryMessage(raw)
+    if (clean == null) return
+    const idx = out.findIndex((m) => isSameChatMessage(m, clean))
+    if (idx >= 0) {
+      out[idx] = mergeDuplicateMessage(out[idx], clean)
+    } else {
+      out.push(clean)
+    }
+  }
+  for (const m of base) pushOne(m)
+  for (const m of incoming) pushOne(m)
+
+  if (out.length > 1) {
+    const parsed = out.map((m, idx) => ({
+      m,
+      idx,
+      ts: m.at !== '' ? Date.parse(m.at) : NaN,
+    }))
+    if (parsed.every((p) => Number.isFinite(p.ts))) {
+      parsed.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx))
+      for (let i = 0; i < parsed.length; i += 1) out[i] = parsed[i].m
+    }
+  }
+
+  return out.length > MAX_IM_HISTORY_MESSAGES
+    ? out.slice(out.length - MAX_IM_HISTORY_MESSAGES)
+    : out
+}
+
+function hasValidMetrics(m: SessionMetrics | null | undefined): m is SessionMetrics {
+  return m != null && typeof m === 'object' && ((m.steps ?? 0) > 0 || (m.totalTokens ?? 0) > 0)
+}
+
+/** 读取指定会话的历史快照；不存在或损坏时返回 `null` */
+export function readImHistorySnapshot(historyDir: string, threadId: string): ImHistorySnapshot | null {
+  const dir = String(historyDir ?? '').trim()
+  const tid = String(threadId ?? '').trim()
+  if (dir === '' || tid === '') return null
+  const file = join(dir, safeImHistoryFileName(tid))
+  if (!existsSync(file)) return null
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ImHistorySnapshot> | null
+    if (raw == null || typeof raw !== 'object' || raw.version !== 1 || !Array.isArray(raw.messages)) {
+      return null
+    }
+    const messages = mergeImHistoryMessages(raw.messages as ChatMessageItem[], [])
+    return {
+      version: 1,
+      threadId: typeof raw.threadId === 'string' && raw.threadId.trim() !== '' ? raw.threadId.trim() : tid,
+      sessionId: typeof raw.sessionId === 'string' ? raw.sessionId.trim() : '',
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      messages,
+      ...(hasValidMetrics(raw.metrics) ? { metrics: raw.metrics } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 合并写入会话历史快照：先读已有快照并与 `input.messages` 去重保序合并，再通过 `writeFileSyncRetry` 落盘。
+ * 合并后消息为空时不写空壳文件，返回 `null`。
+ */
+export function writeImHistorySnapshot(
+  historyDir: string,
+  input: {
+    threadId: string
+    sessionId: string
+    messages: readonly ChatMessageItem[]
+    metrics?: SessionMetrics | null
+  },
+): ImHistorySnapshot | null {
+  const dir = String(historyDir ?? '').trim()
+  const tid = String(input.threadId ?? '').trim()
+  if (dir === '' || tid === '') return null
+  const existing = readImHistorySnapshot(dir, tid)
+  const merged = mergeImHistoryMessages(existing?.messages ?? [], input.messages ?? [])
+  if (merged.length === 0) return null
+  const nextMetrics = hasValidMetrics(input.metrics)
+    ? input.metrics
+    : (hasValidMetrics(existing?.metrics) ? existing!.metrics : null)
+  const snapshot: ImHistorySnapshot = {
+    version: 1,
+    threadId: tid,
+    sessionId: String(input.sessionId ?? '').trim() || existing?.sessionId || '',
+    updatedAt: new Date().toISOString(),
+    messages: merged,
+    ...(nextMetrics != null ? { metrics: nextMetrics } : {}),
+  }
+  mkdirSync(dir, { recursive: true })
+  const file = join(dir, safeImHistoryFileName(tid))
+  writeFileSyncRetry(file, JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
+  return snapshot
+}
+
+/** 删除指定会话的历史快照文件（文件不存在时静默忽略） */
+export function deleteImHistorySnapshot(historyDir: string, threadId: string): void {
+  const dir = String(historyDir ?? '').trim()
+  const tid = String(threadId ?? '').trim()
+  if (dir === '' || tid === '') return
+  const file = join(dir, safeImHistoryFileName(tid))
+  try {
+    if (existsSync(file)) rmSync(file, { force: true })
+  } catch { /* 清理失败不阻断删除主流程 */ }
+}
+
+/**
+ * 从内存事件或本机宿主会话日志提取聊天消息并落盘快照（供写手/审稿结算等场景复用）。
+ */
+export function persistSessionHistorySnapshot(
+  historyDir: string,
+  opts: {
+    threadId: string
+    sessionId: string
+    projectDir?: string
+    memoryEvents?: readonly unknown[] | null
+    dshHome?: string
+  },
+): ImHistorySnapshot | null {
+  const sid = String(opts.sessionId ?? '').trim()
+  if (sid === '') return null
+  const evs = (opts.memoryEvents != null && opts.memoryEvents.length > 0)
+    ? opts.memoryEvents
+    : readSessionLog((opts.dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh')), sid)
+  if (evs.length === 0) return null
+  const extracted = extractChatMessagesFromEvents(evs, opts.projectDir != null ? { projectDir: opts.projectDir } : {})
+  if (extracted.messages.length === 0) return null
+  return writeImHistorySnapshot(historyDir, {
+    threadId: opts.threadId,
+    sessionId: sid,
+    messages: extracted.messages,
+    metrics: extracted.metrics,
+  })
+}
+
+/**
+ * 跨设备续聊上下文注入：当本机无旧宿主会话需新建会话承接时，从快照末尾提取最近最多 8 条（总字符 <= 4000）
+ * 用户/助手正文拼成简洁历史上下文前缀附于发给模型的 `prompt` 前（绝不污染 UI 气泡与快照用户原文）。
+ */
+export function buildCrossDeviceContinuationPrompt(
+  snapshot: ImHistorySnapshot | null,
+  userPrompt: string,
+): { prompt: string; injectedTurns: number } {
+  if (snapshot == null || !Array.isArray(snapshot.messages) || snapshot.messages.length === 0) {
+    return { prompt: userPrompt, injectedTurns: 0 }
+  }
+  const candidates: Array<{ roleLabel: string; text: string }> = []
+  for (const m of snapshot.messages) {
+    if (m.role !== 'user' && m.role !== 'assistant') continue
+    const clean = stripInternalAttachmentBlock(
+      m.role === 'user' ? stripContinuationPromptPrefix(m.text ?? '') : (m.text ?? ''),
+    ).text.trim()
+    if (clean === '') continue
+    const clipped = clean.length > MAX_CONTINUATION_ITEM_CHARS
+      ? clean.slice(0, MAX_CONTINUATION_ITEM_CHARS) + '…'
+      : clean
+    candidates.push({
+      roleLabel: m.role === 'user' ? '用户' : '助手',
+      text: clipped,
+    })
+  }
+  if (candidates.length === 0) {
+    return { prompt: userPrompt, injectedTurns: 0 }
+  }
+  const recent = candidates.slice(-MAX_CONTINUATION_TURNS)
+  const picked: string[] = []
+  let totalChars = 0
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const line = `${recent[i].roleLabel}：${recent[i].text}`
+    if (picked.length > 0 && totalChars + line.length > MAX_CONTINUATION_CHARS) break
+    picked.unshift(line)
+    totalChars += line.length + 1
+  }
+  if (picked.length === 0) {
+    return { prompt: userPrompt, injectedTurns: 0 }
+  }
+  const prefix = [
+    `${CONTINUATION_START_MARKER} ${picked.length} 条对话记录，仅供承接上下文）】`,
+    ...picked,
+    CONTINUATION_END_MARKER,
+  ].join('\n')
+  return {
+    prompt: `${prefix}\n\n${userPrompt}`,
+    injectedTurns: picked.length,
+  }
+}
+
+function readSharedHomeThreadsFile(dataRoot: string): SharedHomeThreadsFile | null {
+  const file = sharedHomeImThreadsFile(dataRoot)
+  if (!existsSync(file)) return null
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<SharedHomeThreadsFile> | null
+    if (raw == null || typeof raw !== 'object') return null
+    const threads = Array.isArray(raw.threads) ? (raw.threads as ImIdeaThread[]) : []
+    const deletedIds: Record<string, string> = {}
+    if (raw.deletedIds != null && typeof raw.deletedIds === 'object') {
+      for (const [k, v] of Object.entries(raw.deletedIds)) {
+        if (typeof k === 'string' && k.trim() !== '' && typeof v === 'string' && v.trim() !== '') {
+          deletedIds[k.trim()] = v.trim()
+        }
+      }
+    }
+    return {
+      version: 1,
+      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+      threads,
+      ...(Object.keys(deletedIds).length > 0 ? { deletedIds } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+function tsMs(iso: string | undefined): number {
+  if (typeof iso !== 'string' || iso.trim() === '') return 0
+  const n = Date.parse(iso)
+  return Number.isFinite(n) ? n : 0
+}
+
+function isDeletedByTombstone(thread: Pick<ImIdeaThread, 'id' | 'updatedAt'>, deletedIds: Record<string, string>): boolean {
+  const delAt = deletedIds[thread.id]
+  if (delAt == null || delAt === '') return false
+  const dMs = tsMs(delAt)
+  const uMs = tsMs(thread.updatedAt)
+  return dMs === 0 || uMs === 0 || dMs >= uMs
+}
+
+function pickNewerThread(local: ImIdeaThread | undefined, remote: ImIdeaThread | undefined): ImIdeaThread {
+  if (local == null) return remote!
+  if (remote == null) return local
+  const lMs = tsMs(local.updatedAt)
+  const rMs = tsMs(remote.updatedAt)
+  if (rMs > lMs) return remote
+  if (lMs > rMs) return local
+  // 同时间戳优先保留已有 sessionId 或本地版本
+  if (local.sessionId === '' && remote.sessionId !== '') return remote
+  return local
+}
+
+/**
+ * 将本地 `<stateDir>/home-im-threads.json` 镜像合并写入 `<dataRoot>/shared/im-home/threads.json`
+ * （删除时写入 `deletedIds[id] = isoNow` 墓碑，防止旧设备同步拉回复活）。
+ */
+export function mirrorHomeThreadsToShared(stateDir: string, dataRoot: string, deletedId?: string): void {
+  const sd = String(stateDir ?? '').trim()
+  const dr = String(dataRoot ?? '').trim()
+  if (sd === '' || dr === '') return
+  const localFile = homeImThreadsFile(sd)
+  const localThreads = readIdeaThreads(HOME_IM_SCOPE, localFile)
+  const existingShared = readSharedHomeThreadsFile(dr)
+  const deletedIds: Record<string, string> = { ...(existingShared?.deletedIds ?? {}) }
+  const now = new Date().toISOString()
+  const delKey = typeof deletedId === 'string' ? deletedId.trim() : ''
+  if (delKey !== '') {
+    deletedIds[delKey] = now
+  }
+
+  // 若本地和共享均为空且无删除墓碑，不创建多余空文件
+  if (localThreads.length === 0 && existingShared == null && Object.keys(deletedIds).length === 0) {
+    return
+  }
+
+  const localMap = new Map<string, ImIdeaThread>()
+  for (const t of localThreads) localMap.set(t.id, t)
+  const remoteMap = new Map<string, ImIdeaThread>()
+  for (const t of existingShared?.threads ?? []) {
+    if (t != null && typeof t.id === 'string' && t.id.trim() !== '') {
+      remoteMap.set(t.id.trim(), t)
+    }
+  }
+
+  const allIds = new Set<string>([...localMap.keys(), ...remoteMap.keys()])
+  const merged: ImIdeaThread[] = []
+  for (const id of allIds) {
+    if (id === delKey) continue
+    const chosen = pickNewerThread(localMap.get(id), remoteMap.get(id))
+    if (isDeletedByTombstone(chosen, deletedIds)) continue
+    merged.push(chosen)
+  }
+  merged.sort((a, b) => tsMs(b.updatedAt) - tsMs(a.updatedAt))
+
+  const outFile = sharedHomeImThreadsFile(dr)
+  mkdirSync(dirname(outFile), { recursive: true })
+  const payload: SharedHomeThreadsFile = {
+    version: 1,
+    updatedAt: now,
+    threads: merged,
+    ...(Object.keys(deletedIds).length > 0 ? { deletedIds } : {}),
+  }
+  writeFileSyncRetry(outFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+}
+
+/**
+ * 拉取全局资产库后，将 `<dataRoot>/shared/im-home/threads.json` 与本地 `<stateDir>/home-im-threads.json`
+ * 按 `id` + `updatedAt` + `deletedIds` 幂等合并回本地，保证两端首页日常会话列表一致且已删除项不复活。
+ */
+export function syncHomeThreadsFromShared(stateDir: string, dataRoot: string): { merged: number } {
+  const sd = String(stateDir ?? '').trim()
+  const dr = String(dataRoot ?? '').trim()
+  if (sd === '' || dr === '') return { merged: 0 }
+  const shared = readSharedHomeThreadsFile(dr)
+  if (shared == null) return { merged: 0 }
+
+  const localFile = homeImThreadsFile(sd)
+  const localThreads = readIdeaThreads(HOME_IM_SCOPE, localFile)
+  const deletedIds = shared.deletedIds ?? {}
+
+  const localMap = new Map<string, ImIdeaThread>()
+  for (const t of localThreads) localMap.set(t.id, t)
+  const remoteMap = new Map<string, ImIdeaThread>()
+  for (const t of shared.threads) {
+    if (t != null && typeof t.id === 'string' && t.id.trim() !== '') {
+      remoteMap.set(t.id.trim(), t)
+    }
+  }
+
+  const allIds = new Set<string>([...localMap.keys(), ...remoteMap.keys()])
+  const next: ImIdeaThread[] = []
+  let mergedCount = 0
+  let changed = false
+
+  for (const id of allIds) {
+    const loc = localMap.get(id)
+    const rem = remoteMap.get(id)
+    const chosen = pickNewerThread(loc, rem)
+    if (isDeletedByTombstone(chosen, deletedIds)) {
+      if (loc != null) changed = true
+      continue
+    }
+    next.push(chosen)
+    if (loc == null && rem != null) {
+      mergedCount += 1
+      changed = true
+    } else if (loc != null && rem != null && chosen === rem && JSON.stringify(loc) !== JSON.stringify(rem)) {
+      mergedCount += 1
+      changed = true
+    }
+  }
+
+  next.sort((a, b) => tsMs(b.updatedAt) - tsMs(a.updatedAt))
+  if (changed || (next.length !== localThreads.length)) {
+    writeIdeaThreads(HOME_IM_SCOPE, next, localFile)
+  }
+  return { merged: mergedCount }
+}
