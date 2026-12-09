@@ -7,10 +7,10 @@
  *  3. `solution_read_unit`（只读）：读取指定节点已生成正文（支持 maxChars 截断）、关联素材与补充记录；
  *  4. `solution_add_unit_note`（受控写）：仅向指定节点追加补充记录，绝不覆盖正文或确认状态；
  *  5. `solution_check_table_formulas`（只读验算）：纯 TS 校验并重算 Markdown 表格公式，回报错误与精确数值；
- *  6. `solution_library_query`（只读 5 合 1）：统一查询场景库、节点库、封面库、格式库、配套材料模板库；
+ *  6. `solution_library_query`（只读 5 合 1）：统一查询场景库、节点库、封面库、格式库、配套材料模板库（支持传 id 读取单节点/单封面完整安全详情）；
  *  7. `solution_create_project`（受控写，需 confirmed=true）：按场景新建方案项目、登记工作区并返回跳转动作；
  *  8. `solution_project_action`（受控项目内操作，写/调度需 confirmed=true）：预填表单、开工/单节/重生成、新建配套材料、打开视图；
- *  9. `solution_library_action`（受控全局资产库操作，写需 confirmed=true）：新建/修改节点、新建封面、新建配套材料模板、打开管理页；
+ *  9. `solution_library_action`（受控全局资产库操作，写需 confirmed=true）：新建/修改节点、新建/修改/Word 导入封面、新建配套材料模板、打开管理页（严禁删除与高危字段写入）；
  * 10. `solution_read_attachment`（只读解析附件，纯 TS）：白名单内安全读取 `.docx` / `.doc` / `.xlsx` / `.pptx` / `.pdf` / `.md` / `.txt` / `.json` / `.csv` / `.png` / `.jpg` / `.jpeg` / `.webp` / `.gif` / `.svg`；
  * 11. `solution_import_project`（受控导入已有方案建项目，需 confirmed=true）：预览/确认落盘建项目、写正文与提取图片并返回打开项目动作；
  * 12. `solution_edit_unit`（受控正文修订）：精准局部 patch / 整篇 replace / 末尾 append 编辑节点正文，自动备份基线版本、归档新版本、取消确认并重算表格公式。
@@ -21,6 +21,7 @@
  *  - 所有项目读写与附件读取仅允许访问已登记/白名单受控目录，拒绝任意路径穿越。
  */
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -28,11 +29,16 @@ import { outputAbs, projectKey, withinDialog } from './artifact.js'
 import { imageMediaTypeOf, limitsFrom, type AttachmentService, type ImageMediaType } from './attach.js'
 import type { CloudSyncDaemon } from './cloudsync-daemon.js'
 import { isAbortRequested } from './control.js'
-import { createCover, ensureCoverLibrary, listCovers } from './coverlib.js'
+import { importCoverDocx } from './coverimport.js'
+import { createCover, ensureCoverLibrary, listCovers, readCover, updateCover, type CoverEntry } from './coverlib.js'
+import { parseCoverMd } from './covermd.js'
 import { buildBoard } from './create.js'
 import {
   buildStarterTemplate,
   DELIVERABLE_SRC_REL,
+  deliverableKindOf,
+  listDeliverables,
+  readPptDeck,
   writeDeliverableState,
   writePptDeck,
 } from './deliverable.js'
@@ -70,6 +76,7 @@ import {
   createScenarioNode,
   editScenarioNode,
   ensureNodeLibraryBootstrap,
+  readScenarioNodeDetail,
 } from './libraryedit.js'
 import { resolveNodesDir } from './libview.js'
 import { resolveMaterials } from './materials.js'
@@ -78,18 +85,38 @@ import { parseImageInfo } from './ooxml.js'
 import { headingNumbersOf, type HeadingNumbers } from './outline.js'
 import { parsePdfFile } from './pdfparse.js'
 import { extractPptxSlidesText } from './pptximport.js'
-import { createDefaultPptDeck, isPptThemeId, type PptThemeId } from './pptschema.js'
+import {
+  PPT_THEMES,
+  createDefaultPptDeck,
+  isPptThemeId,
+  normalizePptDeck,
+  normalizePptSlide,
+  validatePptDeck,
+  type PptDeck,
+  type PptThemeId,
+} from './pptschema.js'
+import { listCustomPptThemes } from './pptthemelib.js'
 import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary, suggestProjectName } from './projectimport.js'
-import { readScopeOf } from './readscope.js'
+import { imChatGuardOf, imChatTurnOf, readScopeOf } from './readscope.js'
 import { rejectUnits } from './review.js'
 import { listDialogs, rememberProject, type DialogEntry } from './routes/dialogs.js'
 import { executeImportCreateProject, previewImportedProject, resolveDefaultPrereqScenario } from './routes/import.js'
 import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from './routes/shared.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { parseScenario, resolveBoardScenario, resolveFrom, scanScenarioRoots, type Scenario } from './scenario.js'
+import type { FrameworkSlot } from './framework.js'
+import {
+  applySlotDepsUpdates,
+  createBlankScenarioPack,
+  normalizeFrameworkSlotsInput,
+  readScenarioFrameworkStructure,
+  saveScenarioFramework,
+  validateScenarioFrameworkCandidate,
+} from './scenarioedit.js'
 import { isDeliverableNode, isFormUnit, type Board, type Unit } from './schema.js'
 import type { ChatUiAction } from './session-diag.js'
 import { appendEvent, boardFile, load, readAllEvents, save, withLock, type Event } from './store.js'
+import { parseNodeTemplate } from './template.js'
 import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from './versions.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, type WorkspaceBridge } from './workspaces.js'
 import { editXlsxFile, renderXlsxForEdit, XlsxEditError, type XlsxEditOp } from './xlsxedit.js'
@@ -1215,6 +1242,10 @@ const uiActionSchema = {
     nodeKey: { type: 'string' },
     coverId: { type: 'string' },
     templateId: { type: 'string' },
+    confirmToken: { type: 'string' },
+    confirmPreview: { type: 'string' },
+    confirmStatus: { type: 'string' },
+    confirmResult: { type: 'string' },
   },
 } as const
 
@@ -2396,7 +2427,7 @@ function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
 function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_add_unit_note',
-    description: '仅用于向指定或当前项目节点追加补充说明/备忘（支持同时关联项目素材库中的文件）；若用户要求直接修改、替换或删改章节正文，请改用 solution_edit_unit。project 省略时自动按当前会话所在项目目录匹配。严禁且不会修改节点正文或确认状态，仅追加补充记录并同步工作台与云端。',
+    description: '仅用于向指定或当前项目节点追加补充说明/备忘（支持同时关联项目素材库中的文件）；若用户要求直接修改、替换或删改章节正文，请改用 solution_edit_unit。project 省略时自动按当前会话所在项目目录匹配。在 IM 对话中受跨轮 confirmToken 二次确认门控：首次调用返回待确认预览与 confirmToken，须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘。严禁且不会修改节点正文或确认状态。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', required: true, description: '目标节点 unitId 或节点标题（支持模糊匹配）' },
@@ -2406,6 +2437,8 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
         items: { type: 'string' },
         description: '可选：同时关联的项目素材库文件名键列表',
       },
+      confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时返回待确认预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
     },
     output: {
       schema: {
@@ -2413,6 +2446,9 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean', required: true },
+          needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
+          preview: { type: 'string' },
           error: { type: 'string' },
           projectCandidates: { type: 'array', items: projectCandidateSchema },
           unitCandidates: { type: 'array', items: unitCandidateSchema },
@@ -2423,8 +2459,10 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
           note: { type: 'string' },
           version: { type: 'integer' },
           attachmentsCount: { type: 'integer' },
+          uiAction: uiActionSchema,
         },
       },
+      presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
           const lines = [`写入节点补充失败：${value.error ?? '未知错误'}`]
@@ -2435,6 +2473,19 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
           if (value.unitCandidates != null && value.unitCandidates.length > 0) {
             lines.push('', '可选节点：')
             for (const u of value.unitCandidates) lines.push(`- ${u.unitId}：${u.title}（${u.status}）`)
+          }
+          return textBlock(lines.join('\n'))
+        }
+        if (value.needsConfirmation === true) {
+          const lines = [
+            `【待用户确认】${value.preview ?? ''}`,
+            `- 目标节点：${value.title ?? ''}（${value.unitId ?? ''}）`,
+          ]
+          if (value.confirmToken) {
+            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('', '请立刻结束本轮回复，向用户展示以上预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
           }
           return textBlock(lines.join('\n'))
         }
@@ -2477,6 +2528,30 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
       }
       const unit = resolvedUnit.unit
       const files = Array.isArray(args.files) ? args.files : []
+
+      const noteGuard = checkImRequiredConfirmGuard(
+        exec,
+        'solution_add_unit_note',
+        { projectDir, unitId: unit.id, noteText, files },
+        args.confirmed,
+        args.confirmToken,
+      )
+      if (!noteGuard.ok) {
+        const noteSnippet = noteText.length > 60 ? noteText.slice(0, 60) + '…' : noteText
+        const attHint = files.length > 0 ? `，并关联 ${files.length} 个素材文件` : ''
+        return {
+          ok: true,
+          needsConfirmation: true,
+          confirmToken: noteGuard.confirmToken,
+          project: projectDir,
+          unitId: unit.id,
+          title: unit.title,
+          confirmed: unit.confirmed === true,
+          note: noteText,
+          attachmentsCount: files.length,
+          preview: `将向节点「${unit.title}（${unit.id}）」追加补充说明（${noteText.length} 字：「${noteSnippet}」${attHint}），不修改正文与确认状态${confirmBlockSuffix(noteGuard)}`,
+        }
+      }
 
       const saved = await saveUnitNoteEntry(
         projectDir,
@@ -2720,11 +2795,501 @@ function buildCheckTableFormulasTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
-/** Prompt 197 工具 6：只读统一资产查询（场景库 / 节点库 / 封面库 / 格式库 / 配套材料库，5 合 1） */
+const COVER_MD_MAX_BYTES = 200 * 1024
+const COVER_IMPORT_MAX_BYTES = 20 * 1024 * 1024
+const LIBRARY_SHRINK_MIN_BEFORE_CHARS = 300
+const LIBRARY_SHRINK_KEEP_RATIO = 0.3
+const SAFE_COVER_IMPORT_RASTER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.emf', '.wmf'])
+const DANGEROUS_SVG_RE = /<\s*script\b|\bon[a-z]+\s*=|javascript\s*:|<\s*foreignObject\b|<\s*iframe\b|<\s*object\b|<\s*embed\b/i
+
+function clampLibraryMaxChars(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : 12000
+  return Math.min(40000, Math.max(500, n))
+}
+
+function isSafeCoverAssetFileName(name: string): boolean {
+  if (name === '' || name.startsWith('.')) return false
+  if (name.includes('..') || /[\\/:*?"<>|\x00-\x1f]/.test(name)) return false
+  return basename(name) === name
+}
+
+function validateCoverImagePath(rawPath: string): string | null {
+  const trimmed = String(rawPath ?? '').trim()
+  if (trimmed === '') return '封面图片路径不能为空'
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    return `封面图片禁止引用 UNC 路径：${trimmed}`
+  }
+  if (/^[A-Za-z]:/.test(trimmed)) {
+    return `封面图片禁止引用本机盘符绝对路径：${trimmed}`
+  }
+  if (trimmed.startsWith('/')) {
+    return `封面图片禁止引用本机绝对路径：${trimmed}`
+  }
+  if (trimmed.includes('..')) {
+    return `封面图片禁止包含路径穿越（..）：${trimmed}`
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return `封面图片仅允许引用库内 assets/<安全文件名>，禁止外部协议路径：${trimmed}`
+  }
+  if (trimmed.includes('\\')) {
+    return `封面图片路径仅允许使用正斜杠 assets/<安全文件名>：${trimmed}`
+  }
+  if (!trimmed.startsWith('assets/')) {
+    return `封面图片仅允许引用 assets/<安全文件名>：${trimmed}`
+  }
+  const fileName = trimmed.slice('assets/'.length)
+  if (!isSafeCoverAssetFileName(fileName)) {
+    return `封面图片文件名不安全（仅允许 assets/<安全文件名>）：${trimmed}`
+  }
+  return null
+}
+
+function validateCoverMarkdownSafe(md: string): string | null {
+  const bytes = Buffer.byteLength(md, 'utf8')
+  if (bytes > COVER_MD_MAX_BYTES) {
+    return `封面 Markdown 体积超过 200 KB 上限（当前约 ${Math.ceil(bytes / 1024)} KB），请精简后再试`
+  }
+  const parsed = parseCoverMd(md)
+  for (const line of parsed.lines) {
+    if (line.kind === 'image' && line.image != null) {
+      const err = validateCoverImagePath(line.image)
+      if (err != null) return err
+    }
+  }
+  for (const m of md.matchAll(/!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g)) {
+    const err = validateCoverImagePath(m[1] ?? '')
+    if (err != null) return err
+  }
+  for (const m of md.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const srcPath = m[1] ?? m[2] ?? m[3] ?? ''
+    const err = validateCoverImagePath(srcPath)
+    if (err != null) return err
+  }
+  return null
+}
+
+function filterImportedCoverAssets(assetsDir: string): { kept: string[]; rejected: string[] } {
+  const kept: string[] = []
+  const rejected: string[] = []
+  if (!existsSync(assetsDir)) return { kept, rejected }
+  for (const ent of readdirSync(assetsDir, { withFileTypes: true })) {
+    const abs = join(assetsDir, ent.name)
+    if (!ent.isFile() || !isSafeCoverAssetFileName(ent.name)) {
+      try { rmSync(abs, { recursive: true, force: true }) } catch { /* ignore */ }
+      rejected.push(ent.name)
+      continue
+    }
+    const ext = extname(ent.name).toLowerCase()
+    if (SAFE_COVER_IMPORT_RASTER_EXTS.has(ext)) {
+      kept.push(ent.name)
+      continue
+    }
+    if (ext === '.svg') {
+      let svgText = ''
+      try { svgText = readFileSync(abs, 'utf8') } catch { svgText = '' }
+      if (svgText === '' || DANGEROUS_SVG_RE.test(svgText)) {
+        try { rmSync(abs, { force: true }) } catch { /* ignore */ }
+        rejected.push(ent.name)
+        continue
+      }
+      kept.push(ent.name)
+      continue
+    }
+    try { rmSync(abs, { force: true }) } catch { /* ignore */ }
+    rejected.push(ent.name)
+  }
+  kept.sort((a, b) => a.localeCompare(b))
+  return { kept, rejected }
+}
+
+function resolveCoverEntry(assetRoot: string, idOrName: string): CoverEntry | null {
+  ensureCoverLibrary(assetRoot)
+  const want = String(idOrName ?? '').trim()
+  if (want === '') return null
+  const exact = readCover(assetRoot, want)
+  if (exact != null) return exact
+  const qLower = want.toLowerCase()
+  const hit = listCovers(assetRoot).find((c) => c.id.toLowerCase() === qLower || c.name.toLowerCase() === qLower)
+  return hit != null ? readCover(assetRoot, hit.id) : null
+}
+
+function listCoverAssetFileNames(coverDir: string): string[] {
+  const assetsDir = join(coverDir, 'assets')
+  if (!existsSync(assetsDir)) return []
+  try {
+    return readdirSync(assetsDir, { withFileTypes: true })
+      .filter((ent) => ent.isFile() && isSafeCoverAssetFileName(ent.name))
+      .map((ent) => ent.name)
+      .sort((a, b) => a.localeCompare(b))
+  } catch {
+    return []
+  }
+}
+
+function validateNodeSkillsArg(raw: unknown): { ok: true; value?: string[] } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: undefined }
+  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string')) {
+    return { ok: false, error: 'skills 必须是字符串数组' }
+  }
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const s0 of raw as string[]) {
+    const s = s0.trim()
+    if (s === '' || s.startsWith('.') || /[\\/]/.test(s) || s.includes('..') || /[\x00-\x1f]/.test(s)) {
+      return { ok: false, error: `skills 含非法技能标识（不能为空、不能包含路径分隔符或 ..）：${s0}` }
+    }
+    if (seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+  }
+  return { ok: true, value: out }
+}
+
+function validateNodeStringArrayArg(raw: unknown, field: string): { ok: true; value?: string[] } | { ok: false; error: string } {
+  if (raw === undefined) return { ok: true, value: undefined }
+  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string')) {
+    return { ok: false, error: `${field} 必须是字符串数组` }
+  }
+  return { ok: true, value: (raw as string[]).map((s) => s.trim()).filter((s) => s !== '') }
+}
+
+const STANDARD_NODE_PROMPT_H2 = new Set([
+  '产出内容',
+  '表达逻辑',
+  '格式要求',
+  '内容长短',
+  '下游关键信息整理',
+  '其他要求',
+])
+
+function validateNodePromptHeadings(prompt: string): string | null {
+  if (prompt.trim() === '') return null
+  const parsed = parseNodeTemplate(prompt)
+  const bad: string[] = []
+  for (const sec of parsed.sections) {
+    const rawTitle = sec.title.trim()
+    if (rawTitle === '' || rawTitle === '【正文】') continue
+    const norm = rawTitle
+      .replace(/[【】\[\]「」\s\u3000]+/g, '')
+      .replace(/[：:]+$/, '')
+    if (!STANDARD_NODE_PROMPT_H2.has(norm)) {
+      bad.push(`## ${rawTitle}`)
+    }
+  }
+  if (bad.length > 0) {
+    return `节点提示词包含非标准二级标题（${bad.join('、')}），会导致节点管理页分栏错位并掉入「其他要求」。请仅使用以下 6 个标准二级标题：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】；如需细分小节请改用三级标题（###）。`
+  }
+  return null
+}
+
+function checkLargeShrink(beforeText: string, afterText: string, allowLargeShrink: boolean, label: string): string | null {
+  const beforeChars = beforeText.trim().length
+  const afterChars = afterText.trim().length
+  if (!allowLargeShrink && beforeChars > LIBRARY_SHRINK_MIN_BEFORE_CHARS && afterChars < beforeChars * LIBRARY_SHRINK_KEEP_RATIO) {
+    return `本次修改将使${label}从 ${beforeChars} 字大幅缩减至 ${afterChars} 字（低于原内容 30%），疑似漏写或误洗空；请核对是否漏写，若确需大幅精简请显式传 allowLargeShrink=true`
+  }
+  return null
+}
+
+const LIBRARY_CONFIRM_TTL_MS = 10 * 60 * 1000
+const LIBRARY_CONFIRM_MAX_ENTRIES = 200
+const BATCH_CREATE_NODES_MAX = 30
+
+interface PendingConfirmCommitResult {
+  ok: boolean
+  error?: string
+  preview?: string
+  uiAction?: ChatUiAction
+}
+
+interface PendingLibraryConfirm {
+  sessionKey: string
+  fingerprint: string
+  issuedTurn: number
+  expiresAt: number
+  toolName?: string
+  preview?: string
+  running?: boolean
+  commit?: () => unknown
+}
+
+interface ResolvedConfirmRecord {
+  status: 'confirmed' | 'cancelled'
+  message: string
+  uiAction?: ChatUiAction
+  at: number
+}
+
+const RESOLVED_CONFIRM_TTL_MS = 24 * 60 * 60 * 1000
+const RESOLVED_CONFIRM_MAX_ENTRIES = 500
+const pendingLibraryConfirms: { [token: string]: PendingLibraryConfirm | undefined } = Object.create(null)
+const resolvedConfirmRecords: { [token: string]: ResolvedConfirmRecord | undefined } = Object.create(null)
+
+function pruneResolvedConfirmRecords(now = Date.now()): void {
+  const keys = Object.keys(resolvedConfirmRecords)
+  for (const k of keys) {
+    const v = resolvedConfirmRecords[k]
+    if (v == null || now - v.at > RESOLVED_CONFIRM_TTL_MS) delete resolvedConfirmRecords[k]
+  }
+  const remain = Object.keys(resolvedConfirmRecords)
+  while (remain.length > RESOLVED_CONFIRM_MAX_ENTRIES) {
+    const oldest = remain.shift()
+    if (oldest == null) break
+    delete resolvedConfirmRecords[oldest]
+  }
+}
+
+function recordResolvedConfirm(token: string, status: 'confirmed' | 'cancelled', message: string, uiAction?: ChatUiAction): void {
+  const now = Date.now()
+  pruneResolvedConfirmRecords(now)
+  resolvedConfirmRecords[token] = {
+    status,
+    message,
+    ...(uiAction != null ? { uiAction } : {}),
+    at: now,
+  }
+}
+
+export function getPendingConfirmStatus(tokenRaw: string): {
+  status: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  message?: string
+  uiAction?: ChatUiAction
+} {
+  const token = String(tokenRaw ?? '').trim()
+  if (token === '') return { status: 'expired', message: '无效确认令牌' }
+  pruneResolvedConfirmRecords()
+  const resolved = resolvedConfirmRecords[token]
+  if (resolved != null) {
+    return {
+      status: resolved.status,
+      message: resolved.message,
+      ...(resolved.uiAction != null ? { uiAction: resolved.uiAction } : {}),
+    }
+  }
+  pruneExpiredLibraryConfirms()
+  const pending = pendingLibraryConfirms[token]
+  if (pending != null && typeof pending.commit === 'function') {
+    return { status: 'pending' }
+  }
+  return { status: 'expired', message: '该确认操作已过期或服务已重启，请重新发起' }
+}
+
+export async function executePendingConfirmAction(tokenRaw: string): Promise<{
+  ok: boolean
+  status: 'confirmed' | 'cancelled' | 'expired' | 'error'
+  message: string
+  uiAction?: ChatUiAction
+}> {
+  const token = String(tokenRaw ?? '').trim()
+  if (token === '') return { ok: false, status: 'expired', message: '缺少确认令牌' }
+  pruneResolvedConfirmRecords()
+  const resolved = resolvedConfirmRecords[token]
+  if (resolved != null) {
+    return {
+      ok: resolved.status === 'confirmed',
+      status: resolved.status,
+      message: resolved.message,
+      ...(resolved.uiAction != null ? { uiAction: resolved.uiAction } : {}),
+    }
+  }
+  pruneExpiredLibraryConfirms()
+  const entry = pendingLibraryConfirms[token]
+  if (entry == null || typeof entry.commit !== 'function') {
+    return { ok: false, status: 'expired', message: '该确认操作已过期或已失效，请重新让助手生成预览' }
+  }
+  if (entry.running === true) {
+    return { ok: false, status: 'error', message: '该操作正在执行中，请稍候' }
+  }
+  entry.running = true
+  try {
+    const res = (await entry.commit()) as PendingConfirmCommitResult | null | undefined
+    if (res == null || res.ok !== true) {
+      entry.running = false
+      const errMsg = typeof res?.error === 'string' && res.error.trim() !== '' ? res.error.trim() : '执行失败'
+      return { ok: false, status: 'error', message: errMsg }
+    }
+    const followUiAction = res.uiAction != null && res.uiAction.kind !== 'confirm_action' ? res.uiAction : undefined
+    const msg = typeof res.preview === 'string' && res.preview.trim() !== ''
+      ? res.preview.trim()
+      : '已确认并完成落盘'
+    delete pendingLibraryConfirms[token]
+    recordResolvedConfirm(token, 'confirmed', msg, followUiAction)
+    return {
+      ok: true,
+      status: 'confirmed',
+      message: msg,
+      ...(followUiAction != null ? { uiAction: followUiAction } : {}),
+    }
+  } catch (e) {
+    entry.running = false
+    return { ok: false, status: 'error', message: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+export function cancelPendingConfirmAction(tokenRaw: string): {
+  ok: boolean
+  status: 'cancelled' | 'confirmed' | 'expired'
+  message: string
+} {
+  const token = String(tokenRaw ?? '').trim()
+  if (token === '') return { ok: false, status: 'expired', message: '缺少确认令牌' }
+  pruneResolvedConfirmRecords()
+  const resolved = resolvedConfirmRecords[token]
+  if (resolved != null) {
+    return {
+      ok: resolved.status === 'cancelled',
+      status: resolved.status,
+      message: resolved.message,
+    }
+  }
+  pruneExpiredLibraryConfirms()
+  const entry = pendingLibraryConfirms[token]
+  if (entry == null) {
+    return { ok: false, status: 'expired', message: '该确认操作已过期或不存在' }
+  }
+  if (entry.running === true) {
+    return { ok: false, status: 'expired', message: '该操作已在执行中，无法取消' }
+  }
+  delete pendingLibraryConfirms[token]
+  recordResolvedConfirm(token, 'cancelled', '已取消本次操作')
+  return { ok: true, status: 'cancelled', message: '已取消本次操作' }
+}
+
+function execSessionIdOf(exec: unknown): string {
+  const raw = (exec as { agent?: { id?: unknown }; sessionId?: unknown } | null | undefined)
+  const id = typeof raw?.agent?.id === 'string'
+    ? raw.agent.id.trim()
+    : (typeof raw?.sessionId === 'string' ? raw.sessionId.trim() : '')
+  return id
+}
+
+function pruneExpiredLibraryConfirms(now = Date.now()): void {
+  const keys = Object.keys(pendingLibraryConfirms)
+  for (const k of keys) {
+    const v = pendingLibraryConfirms[k]
+    if (v == null || v.expiresAt <= now) delete pendingLibraryConfirms[k]
+  }
+  const remain = Object.keys(pendingLibraryConfirms)
+  while (remain.length > LIBRARY_CONFIRM_MAX_ENTRIES) {
+    const oldest = remain.shift()
+    if (oldest == null) break
+    delete pendingLibraryConfirms[oldest]
+  }
+}
+
+function libraryPayloadFingerprint(action: string, payload: unknown): string {
+  return createHash('sha256')
+    .update(action + '\n' + JSON.stringify(payload))
+    .digest('hex')
+    .slice(0, 24)
+}
+
+function issueLibraryConfirmToken(sessionKey: string, fingerprint: string, issuedTurn: number): string {
+  const now = Date.now()
+  pruneExpiredLibraryConfirms(now)
+  const token = 'lct-' + randomBytes(6).toString('hex')
+  pendingLibraryConfirms[token] = {
+    sessionKey,
+    fingerprint,
+    issuedTurn,
+    expiresAt: now + LIBRARY_CONFIRM_TTL_MS,
+  }
+  return token
+}
+
+function checkLibraryConfirmGuard(
+  exec: unknown,
+  action: string,
+  payload: unknown,
+  confirmed: boolean,
+  tokenRaw: unknown,
+): { ok: true } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
+  const sessionId = execSessionIdOf(exec)
+  const sessionKey = sessionId !== '' ? sessionId : '__global__'
+  const currentTurn = sessionId !== '' ? imChatTurnOf(sessionId) : 0
+  const fingerprint = libraryPayloadFingerprint(action, payload)
+  const token = typeof tokenRaw === 'string' ? tokenRaw.trim() : ''
+
+  if (!confirmed) {
+    return { ok: false, confirmToken: issueLibraryConfirmToken(sessionKey, fingerprint, currentTurn), blockedBypass: false }
+  }
+
+  const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
+  const requiresStrictToken = inImGuard || token !== ''
+  if (!requiresStrictToken) {
+    return { ok: true }
+  }
+
+  pruneExpiredLibraryConfirms()
+  const entry = token !== '' ? pendingLibraryConfirms[token] : undefined
+  if (entry == null || entry.sessionKey !== sessionKey || entry.fingerprint !== fingerprint) {
+    return { ok: false, confirmToken: issueLibraryConfirmToken(sessionKey, fingerprint, currentTurn), blockedBypass: true }
+  }
+  const isDirectUserConfirm = (exec as { __directUserConfirm?: boolean } | null | undefined)?.__directUserConfirm === true
+  // 严格跨轮授权：IM 会话内同一轮刚生成的 confirmToken 禁止当轮自批（仅用户点击前端确认按钮触发的 __directUserConfirm 例外）
+  if (!isDirectUserConfirm && inImGuard && currentTurn > 0 && entry.issuedTurn >= currentTurn) {
+    return { ok: false, confirmToken: token, blockedBypass: true, sameTurnBlocked: true }
+  }
+  delete pendingLibraryConfirms[token]
+  if (!isDirectUserConfirm) {
+    recordResolvedConfirm(token, 'confirmed', '已通过对话确认执行')
+  }
+  return { ok: true }
+}
+
+function checkImRequiredConfirmGuard(
+  exec: unknown,
+  action: string,
+  payload: unknown,
+  confirmedRaw: unknown,
+  tokenRaw: unknown,
+): { ok: true } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
+  const sessionId = execSessionIdOf(exec)
+  const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
+  const token = typeof tokenRaw === 'string' ? tokenRaw.trim() : ''
+  // 兼容旧的非 IM 自动化/单测调用：未进入 IM 守卫且未显式传 confirmed=false/confirmToken 时直接放行
+  if (!inImGuard && confirmedRaw !== false && token === '') {
+    return { ok: true }
+  }
+  return checkLibraryConfirmGuard(exec, action, payload, confirmedRaw === true, tokenRaw)
+}
+
+function confirmBlockSuffix(guard: { blockedBypass: boolean; sameTurnBlocked?: boolean }): string {
+  if (guard.sameTurnBlocked) {
+    return '（已拦截同轮自批：禁止在生成 confirmToken 的同一轮内直接确认执行，请先结束本轮由用户下一轮明确同意后再调用）'
+  }
+  if (guard.blockedBypass) {
+    return '（已拦截未经确认的直接落盘：请先展示以上预览并等待用户下一轮明确同意，再携带 confirmToken 与 confirmed=true 调用）'
+  }
+  return ''
+}
+
+function syncSharedNodesManifests(deps: HostToolsDeps, nodesDir: string, sourceManifestFile: string): void {
+  if (!existsSync(sourceManifestFile)) return
+  let content = ''
+  try { content = readFileSync(sourceManifestFile, 'utf8') } catch { return }
+  const targetDirKey = projectKey(nodesDir)
+  const sourceManifestKey = projectKey(sourceManifestFile)
+  try {
+    const scanned = scanScenarioRoots(deps.scenarioRoots)
+    for (const item of scanned.scenarios) {
+      try {
+        const sc = parseScenario(item.dir)
+        const paths = scenarioLibraryPaths(sc)
+        if (projectKey(paths.nodesDir) !== targetDirKey) continue
+        if (projectKey(paths.manifestFile) === sourceManifestKey) continue
+        if (!existsSync(paths.manifestFile)) continue
+        writeFileAtomic(paths.manifestFile, content)
+      } catch { /* 单个场景解析失败不影响主写入 */ }
+    }
+  } catch { /* 忽略扫描异常 */ }
+}
+
+/** Prompt 197 / Prompt 279 工具 6：只读统一资产查询（支持列表与单条节点/封面安全详情读取） */
 function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_query',
-    description: '统一只读查询方案工作台全局资产库（5 合 1）：scenarios（场景库）、nodes（指定场景节点库）、covers（封面模板库）、formats（合稿格式库）、deliverables（配套材料模板库）。支持 keyword 过滤，返回精简摘要。只读。',
+    description: '统一只读查询方案工作台全局资产库（5 合 1）：scenarios（场景库）、nodes（指定场景节点库）、covers（封面模板库）、formats（合稿格式库）、deliverables（配套材料模板库）。支持 keyword 过滤；当 kind="nodes" 或 kind="covers" 且传入 id 时，返回单条完整安全详情（节点提示词/验收标准/技能/标签，或封面 Markdown 原文与图片文件名列表）。只读。',
     parameters: {
       kind: {
         type: 'string',
@@ -2739,6 +3304,14 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       keyword: {
         type: 'string',
         description: '可选：按名称、标题、简介或标签模糊过滤',
+      },
+      id: {
+        type: 'string',
+        description: '可选：单条详情读取时的目标标识（kind="nodes" 时支持节点 ID / key / 精确标题；kind="covers" 时支持封面 ID / 名称）',
+      },
+      maxChars: {
+        type: 'integer',
+        description: '可选：单条详情读取时的最大返回字符数（默认 12000，范围 500–40000）',
       },
     },
     output: {
@@ -2771,6 +3344,51 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               },
             },
           },
+          detail: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', required: true },
+              key: { type: 'string' },
+              title: { type: 'string' },
+              name: { type: 'string' },
+              kind: { type: 'string' },
+              mode: { type: 'string' },
+              tags: { type: 'array', items: { type: 'string' } },
+              skills: { type: 'array', items: { type: 'string' } },
+              acceptance: { type: 'array', items: { type: 'string' } },
+              prompt: { type: 'string' },
+              sourceName: { type: 'string' },
+              lineCount: { type: 'integer' },
+              updatedAt: { type: 'string' },
+              content: { type: 'string' },
+              assets: { type: 'array', items: { type: 'string' } },
+              frameworkName: { type: 'string' },
+              moduleCount: { type: 'integer' },
+              taskCount: { type: 'integer' },
+              depEdgeCount: { type: 'integer' },
+              slots: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    id: { type: 'string', required: true },
+                    type: { type: 'string', required: true },
+                    parent: { type: 'string' },
+                    title: { type: 'string', required: true },
+                    key: { type: 'string' },
+                    deps: { type: 'array', items: { type: 'string' } },
+                    optional: { type: 'boolean' },
+                    doc: { type: 'boolean' },
+                    deliverable: { type: 'boolean' },
+                  },
+                },
+              },
+              totalChars: { type: 'integer', required: true },
+              truncated: { type: 'boolean', required: true },
+            },
+          },
         },
       },
       render: (_args, value) => {
@@ -2783,6 +3401,77 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           return textBlock(lines.join('\n'))
+        }
+        if (value.detail != null) {
+          const d = value.detail
+          if (value.kind === 'nodes') {
+            const lines = [
+              `# 节点详情：${d.title ?? d.id}（${d.id}）`,
+              '',
+              `- 场景：${value.scenario ?? '-'}`,
+              `- Key：${d.key ?? '-'}`,
+              `- 类型 / 模式：${d.kind ?? '-'} / ${d.mode ?? '-'}`,
+              ...(d.tags != null && d.tags.length > 0 ? [`- 标签：${d.tags.join('、')}`] : []),
+              ...(d.skills != null && d.skills.length > 0 ? [`- 技能白名单：${d.skills.join('、')}`] : []),
+              ...(d.acceptance != null && d.acceptance.length > 0
+                ? ['- 验收标准：', ...d.acceptance.map((a: string) => `  - ${a}`)]
+                : []),
+              '',
+              `## ${d.mode === 'fixed' ? '固定模板正文' : '写作提示词'}`,
+              '',
+              d.prompt ?? '',
+            ]
+            if (d.truncated) {
+              lines.push('', `> [已截断] 共 ${d.totalChars} 字符，可调大 maxChars（上限 40000）读取更多。`)
+            }
+            return textBlock(lines.join('\n'))
+          }
+          if (value.kind === 'scenarios') {
+            const lines = [
+              `# 场景框架结构：${d.name ?? d.id}`,
+              '',
+              `- 框架：${d.frameworkName ?? '默认框架'}`,
+              `- 统计：${d.moduleCount ?? 0} 个章/模块，${d.taskCount ?? 0} 个节/任务，${d.depEdgeCount ?? 0} 条依赖边`,
+              '',
+              '## 目录与依赖树',
+              '',
+            ]
+            const slotList = Array.isArray(d.slots) ? d.slots : []
+            for (const s of slotList) {
+              const tag = s.type === 'module' ? '章' : '节'
+              const parentPart = s.parent ? ` ← parent:${s.parent}` : '（顶层）'
+              const keyPart = s.key ? ` | key:${s.key}` : ''
+              const depsPart = Array.isArray(s.deps) && s.deps.length > 0 ? ` | 依赖:[${s.deps.join(', ')}]` : ''
+              const flags: string[] = []
+              if (s.doc === false) flags.push('前置/不进文档')
+              if (s.optional === true) flags.push('可选')
+              if (s.deliverable === true) flags.push('独立评审材料')
+              const flagPart = flags.length > 0 ? ` | ${flags.join('/')}` : ''
+              lines.push(`- [${tag} ${s.id}] ${s.title}${parentPart}${keyPart}${depsPart}${flagPart}`)
+            }
+            if (d.truncated) {
+              lines.push('', `> [已截断] 共 ${d.totalChars} 项/字符。`)
+            }
+            return textBlock(lines.join('\n'))
+          }
+          if (value.kind === 'covers') {
+            const lines = [
+              `# 封面详情：${d.name ?? d.id}（${d.id}）`,
+              '',
+              `- 块行数：${d.lineCount ?? 0}`,
+              ...(d.sourceName ? [`- 来源文件：${d.sourceName}`] : []),
+              ...(d.updatedAt ? [`- 更新时间：${d.updatedAt}`] : []),
+              `- 已有图片资源（assets/）：${d.assets != null && d.assets.length > 0 ? d.assets.join('、') : '无'}`,
+              '',
+              '## 封面 Markdown 原文',
+              '',
+              d.content ?? '',
+            ]
+            if (d.truncated) {
+              lines.push('', `> [已截断] 共 ${d.totalChars} 字符，可调大 maxChars（上限 40000）读取更多。`)
+            }
+            return textBlock(lines.join('\n'))
+          }
         }
         const kindLabel: Record<string, string> = {
           scenarios: '场景库',
@@ -2813,9 +3502,69 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       assertNotScopedSubagent('solution_library_query', exec)
       const kind = args.kind
       const kw = String(args.keyword ?? '').trim().toLowerCase()
+      const targetId = String(args.id ?? '').trim()
+      const maxChars = clampLibraryMaxChars(args.maxChars)
       const assetRoot = hostAssetRootOf(deps)
 
       if (kind === 'scenarios') {
+        const wantScenario = String(args.scenario ?? '').trim() || targetId
+        if (wantScenario !== '') {
+          const scRes = resolveScenarioByQuery(deps, wantScenario, false)
+          if (!scRes.ok) {
+            return {
+              ok: false,
+              kind,
+              error: scRes.error,
+              scenarioCandidates: scRes.candidates,
+              total: 0,
+              shown: 0,
+              items: [],
+            }
+          }
+          const struct = readScenarioFrameworkStructure(scRes.scenario)
+          if (!struct.ok) {
+            return {
+              ok: false,
+              kind,
+              scenario: scRes.scenario.name,
+              error: struct.error,
+              total: 0,
+              shown: 0,
+              items: [],
+            }
+          }
+          const maxSlots = 200
+          const slicedSlots = struct.slots.slice(0, maxSlots).map((s) => ({
+            id: s.id,
+            type: s.type,
+            ...(s.parent != null && s.parent !== '' ? { parent: s.parent } : {}),
+            title: s.title,
+            ...(s.key != null ? { key: s.key } : {}),
+            deps: s.deps,
+            ...(s.optional !== undefined ? { optional: s.optional } : {}),
+            ...(s.doc !== undefined ? { doc: s.doc } : {}),
+            ...(s.deliverable === true ? { deliverable: true } : {}),
+          }))
+          return {
+            ok: true,
+            kind,
+            scenario: struct.scenario,
+            total: struct.slots.length,
+            shown: slicedSlots.length,
+            items: [],
+            detail: {
+              id: struct.scenario,
+              name: struct.scenario,
+              frameworkName: struct.frameworkName,
+              moduleCount: struct.moduleCount,
+              taskCount: struct.taskCount,
+              depEdgeCount: struct.depEdgeCount,
+              slots: slicedSlots,
+              totalChars: struct.slots.length,
+              truncated: struct.slots.length > maxSlots,
+            },
+          }
+        }
         let list = listScenarioCandidates(deps)
         if (kw !== '') {
           list = list.filter((s) => s.name.toLowerCase().includes(kw) || s.description.toLowerCase().includes(kw))
@@ -2851,6 +3600,17 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         const sc = scRes.scenario
         const { nodesDir } = scenarioLibraryPaths(sc)
         if (!existsSync(nodesDir)) {
+          if (targetId !== '') {
+            return {
+              ok: false,
+              kind,
+              scenario: sc.name,
+              error: `场景《${sc.name}》节点库目录不存在，无法读取节点：${targetId}`,
+              total: 0,
+              shown: 0,
+              items: [],
+            }
+          }
           return {
             ok: true,
             kind,
@@ -2862,6 +3622,51 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         }
         const { depsByKey } = scenarioDefaultInfo(sc)
         const lib = await loadNodeLibrary(nodesDir)
+        if (targetId !== '') {
+          const qLower = targetId.toLowerCase()
+          const hit = lib.defs.find((d) => d.id.toLowerCase() === qLower || d.key.toLowerCase() === qLower)
+            ?? lib.defs.find((d) => d.title.trim().toLowerCase() === qLower)
+          if (hit == null) {
+            const sample = lib.defs.slice(0, 12).map((d) => `${d.id}（${d.title}）`).join('、')
+            return {
+              ok: false,
+              kind,
+              scenario: sc.name,
+              error: `在场景《${sc.name}》节点库中未找到节点「${targetId}」${sample !== '' ? `；可选节点参考：${sample}` : ''}`,
+              total: 0,
+              shown: 0,
+              items: [],
+            }
+          }
+          const full = await readScenarioNodeDetail(nodesDir, hit.key)
+          const rawBody = full.def.mode === 'fixed' && full.prompt.trim() === ''
+            ? full.templateText
+            : full.prompt
+          const truncated = rawBody.length > maxChars
+          const shownBody = truncated ? rawBody.slice(0, maxChars) : rawBody
+          const typeLabel = hit.form != null ? 'form' : (hit.figure === true ? 'figure' : (hit.mode ?? hit.kind ?? 'generated'))
+          return {
+            ok: true,
+            kind,
+            scenario: sc.name,
+            total: 1,
+            shown: 1,
+            items: [{ id: full.def.id, name: full.def.title, type: typeLabel }],
+            detail: {
+              id: full.def.id,
+              key: full.def.key,
+              title: full.def.title,
+              kind: full.def.kind,
+              mode: full.def.mode ?? 'generated',
+              tags: full.def.tags,
+              skills: full.def.skills,
+              acceptance: full.def.acceptance,
+              prompt: shownBody,
+              totalChars: rawBody.length,
+              truncated,
+            },
+          }
+        }
         let defs = [...lib.defs]
         if (kw !== '') {
           defs = defs.filter((d) =>
@@ -2895,6 +3700,47 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
 
       if (kind === 'covers') {
         ensureCoverLibrary(assetRoot)
+        if (targetId !== '') {
+          const entry = resolveCoverEntry(assetRoot, targetId)
+          if (entry == null) {
+            const sample = listCovers(assetRoot).slice(0, 12).map((c) => `${c.id}（${c.name}）`).join('、')
+            return {
+              ok: false,
+              kind,
+              error: `全局封面库中未找到封面「${targetId}」${sample !== '' ? `；可选封面参考：${sample}` : ''}`,
+              total: 0,
+              shown: 0,
+              items: [],
+            }
+          }
+          const rawMd = entry.md
+          const truncated = rawMd.length > maxChars
+          const shownMd = truncated ? rawMd.slice(0, maxChars) : rawMd
+          const assets = listCoverAssetFileNames(entry.dir)
+          return {
+            ok: true,
+            kind,
+            total: 1,
+            shown: 1,
+            items: [{
+              id: entry.id,
+              name: entry.name,
+              summary: `${entry.lineCount} 行封面块`,
+              updatedAt: entry.updatedAt,
+            }],
+            detail: {
+              id: entry.id,
+              name: entry.name,
+              ...(entry.sourceName != null && entry.sourceName !== '' ? { sourceName: entry.sourceName } : {}),
+              lineCount: entry.lineCount,
+              updatedAt: entry.updatedAt,
+              content: shownMd,
+              assets,
+              totalChars: rawMd.length,
+              truncated,
+            },
+          }
+        }
         let covers = listCovers(assetRoot)
         if (kw !== '') {
           covers = covers.filter((c) => c.name.toLowerCase().includes(kw) || c.id.toLowerCase().includes(kw))
@@ -2970,11 +3816,12 @@ function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
 function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_create_project',
-    description: '按指定场景新建方案项目、自动登记工作区并通知云同步。强制二次确认：首次调用省略 confirmed（或传 false）仅校验参数并返回「待确认预览摘要」，绝不落盘；须先向用户确认项目名称与所选场景，获得明确同意后再带 confirmed=true 调用执行创建。',
+    description: '按指定场景新建方案项目、自动登记工作区并通知云同步。强制跨轮二次确认：首次调用省略 confirmed（或传 false）仅校验参数并返回「待确认预览摘要」与 confirmToken，绝不落盘；须先结束本轮等待用户下一轮明确同意，再带 confirmed=true 与 confirmToken 调用执行创建。',
     parameters: {
       name: { type: 'string', required: true, description: '新方案项目名称（1–80 字，不可与已有项目重名）' },
       scenario: { type: 'string', required: true, description: '目标场景名称（支持精确或唯一模糊匹配）' },
       confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意创建后传 true；未传或 false 时只返回待确认预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认创建时原样回传（严禁同轮自批）' },
     },
     output: {
       schema: {
@@ -2983,6 +3830,7 @@ function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         properties: {
           ok: { type: 'boolean', required: true },
           needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
           error: { type: 'string' },
           preview: { type: 'string' },
           scenarioCandidates: { type: 'array', items: scenarioCandidateSchema },
@@ -3020,9 +3868,18 @@ function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           return textBlock(lines.join('\n'))
         }
         if (value.needsConfirmation === true) {
-          return textBlock(
-            `【待用户确认】${value.preview ?? ''}\n- 项目名称：${value.name ?? ''}\n- 所选场景：${value.scenario ?? ''}\n\n请先向用户确认上述项目名称与场景，获明确同意后再传 confirmed=true 执行创建。`,
-          )
+          const lines = [
+            `【待用户确认】${value.preview ?? ''}`,
+            `- 项目名称：${value.name ?? ''}`,
+            `- 所选场景：${value.scenario ?? ''}`,
+          ]
+          if (value.confirmToken) {
+            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('', '请立刻结束本轮回复，向用户确认上述项目名称与场景，待用户下一轮明确同意后再携带此 confirmToken 与 confirmed=true 执行创建（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先向用户确认上述项目名称与场景，获明确同意后再传 confirmed=true 执行创建。')
+          }
+          return textBlock(lines.join('\n'))
         }
         const lines = [
           `✓ 已创建方案项目《${value.name ?? ''}》`,
@@ -3069,15 +3926,23 @@ function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const defaultInfo = scenarioDefaultInfo(sc)
-      if (args.confirmed !== true) {
+      const createGuard = checkLibraryConfirmGuard(
+        exec,
+        'solution_create_project',
+        { name, scenario: sc.name, dir },
+        args.confirmed === true,
+        args.confirmToken,
+      )
+      if (!createGuard.ok) {
         return {
           ok: true,
           needsConfirmation: true,
+          confirmToken: createGuard.confirmToken,
           name,
           scenario: sc.name,
           project: dir,
           nodesCount: defaultInfo.defaultNodes,
-          preview: `将按《${sc.name}》创建方案项目《${name}》${defaultInfo.defaultNodes > 0 ? `（预计初始化 ${defaultInfo.defaultNodes} 个默认节点）` : ''}`,
+          preview: `将按《${sc.name}》创建方案项目《${name}》${defaultInfo.defaultNodes > 0 ? `（预计初始化 ${defaultInfo.defaultNodes} 个默认节点）` : ''}${confirmBlockSuffix(createGuard)}`,
         }
       }
 
@@ -3137,15 +4002,156 @@ function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
 }
 
 /** Prompt 197 工具 8：受控项目内统一动作（填表草稿 / 开工 / 单节 / 重生成 / 新建配套材料 / 打开视图） */
+const pptSlideItemParamSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', required: true },
+    detail: { type: 'string' },
+    metric: { type: 'string' },
+    tag: { type: 'string' },
+    bullets: { type: 'array', items: { type: 'string' } },
+  },
+} as const
+
+const pptSlideTableParamSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    headers: { type: 'array', items: { type: 'string' }, required: true },
+    rows: { type: 'array', items: { type: 'array', items: { type: 'string' } }, required: true },
+  },
+} as const
+
+const pptSlideParamSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'string' },
+    kind: { type: 'string', enum: ['cover', 'toc', 'section', 'content', 'ending'] },
+    sectionTitle: { type: 'string' },
+    title: { type: 'string' },
+    subtitle: { type: 'string' },
+    metaLine: { type: 'string' },
+    takeaway: { type: 'string' },
+    layout: {
+      type: 'string',
+      enum: [
+        'cards', 'kpi', 'process', 'layers', 'compare', 'matrix', 'timeline',
+        'table', 'pillars', 'hub-spoke', 'chart-bar', 'visual-right', 'visual-left', 'visual-full',
+      ],
+    },
+    items: { type: 'array', items: pptSlideItemParamSchema },
+    table: pptSlideTableParamSchema,
+    speakerNotes: { type: 'string' },
+    aiPrompt: { type: 'string' },
+    sourceUnitIds: { type: 'array', items: { type: 'string' } },
+  },
+} as const
+
+function listAvailablePptThemes(assetRoot: string): { id: string; name: string; desc: string; custom: boolean }[] {
+  const out: { id: string; name: string; desc: string; custom: boolean }[] = []
+  const builtInKeys = Object.keys(PPT_THEMES) as (keyof typeof PPT_THEMES)[]
+  for (const k of builtInKeys) {
+    const t = PPT_THEMES[k]
+    out.push({ id: t.id, name: t.name, desc: t.desc, custom: false })
+  }
+  try {
+    for (const ct of listCustomPptThemes(assetRoot)) {
+      out.push({ id: ct.id, name: ct.name, desc: ct.desc, custom: true })
+    }
+  } catch { /* 自定义主题目录不存在时静默忽略 */ }
+  return out
+}
+
+function summarizePptDeck(deliverableId: string, deck: PptDeck): {
+  deliverableId: string
+  title: string
+  themeId: string
+  slideCount: number
+  slides: {
+    index: number
+    id: string
+    kind: string
+    sectionTitle?: string
+    title: string
+    layout?: string
+    takeaway?: string
+    itemCount: number
+    hasTable: boolean
+    hasNotes: boolean
+  }[]
+} {
+  return {
+    deliverableId,
+    title: deck.title,
+    themeId: deck.themeId,
+    slideCount: deck.slides.length,
+    slides: deck.slides.map((s, i) => ({
+      index: i + 1,
+      id: s.id,
+      kind: s.kind,
+      ...(s.sectionTitle ? { sectionTitle: s.sectionTitle } : {}),
+      title: s.title,
+      ...(s.layout ? { layout: s.layout } : {}),
+      ...(s.takeaway ? { takeaway: s.takeaway } : {}),
+      itemCount: Array.isArray(s.items) ? s.items.length : 0,
+      hasTable: s.table != null && s.table.headers.length > 0,
+      hasNotes: typeof s.speakerNotes === 'string' && s.speakerNotes.trim() !== '',
+    })),
+  }
+}
+
+function resolveTargetPptDeliverable(
+  board: Board,
+  projectDir: string,
+  assetRoot: string,
+  deliverableIdRaw: unknown,
+  deliverableTitleRaw: unknown,
+): { ok: true; unit: Unit } | { ok: false; error: string } {
+  const all = listDeliverables(board, projectDir, assetRoot).filter((d) => d.kind === 'ppt')
+  if (all.length === 0) {
+    return { ok: false, error: '该项目尚无 PPT 汇报材料，请先用 create_deliverable（deliverableKind=ppt）新建' }
+  }
+  const wantId = String(deliverableIdRaw ?? '').trim()
+  const wantTitle = String(deliverableTitleRaw ?? '').trim().toLowerCase()
+  if (wantId !== '') {
+    const hit = all.find((d) => d.id === wantId)
+    if (hit == null) {
+      return { ok: false, error: '未找到 ID 为「' + wantId + '」的 PPT 配套材料；现有：' + all.map((d) => d.id + '(' + d.title + ')').join('、') }
+    }
+    const u = board.nodes.find((n) => n.id === hit.id)
+    if (u == null) return { ok: false, error: '节点表中未找到 PPT 节点：' + hit.id }
+    return { ok: true, unit: u }
+  }
+  if (wantTitle !== '') {
+    const exact = all.filter((d) => d.title.trim().toLowerCase() === wantTitle)
+    const fuzzy = exact.length > 0 ? exact : all.filter((d) => d.title.toLowerCase().includes(wantTitle))
+    if (fuzzy.length === 1) {
+      const u = board.nodes.find((n) => n.id === fuzzy[0].id)
+      if (u != null) return { ok: true, unit: u }
+    }
+    if (fuzzy.length > 1) {
+      return { ok: false, error: '匹配到多份 PPT，请指定 deliverableId：' + fuzzy.map((d) => d.id + '(' + d.title + ')').join('、') }
+    }
+    return { ok: false, error: '未找到标题包含「' + wantTitle + '」的 PPT；现有：' + all.map((d) => d.id + '(' + d.title + ')').join('、') }
+  }
+  if (all.length === 1) {
+    const u = board.nodes.find((n) => n.id === all[0].id)
+    if (u != null) return { ok: true, unit: u }
+  }
+  return { ok: false, error: '该项目有多份 PPT 汇报材料，请明确传入 deliverableId 或 deliverableTitle：' + all.map((d) => d.id + '(' + d.title + ')').join('、') }
+}
+
 function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_action',
-    description: '对指定或当前方案项目执行受控操作：fill_form（写入项目信息表单草稿，合并已有字段不锁定确认）、start_run（启动全量自动派工）、run_unit（派工单节）、regen_unit（重生成单节）、create_deliverable（新建 Word 或 PPT 配套材料）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view 外，所有写操作与调度操作均须先向用户确认再传 confirmed=true，未确认时只返回预览摘要。',
+    description: '对指定或当前方案项目执行受控操作：fill_form（写入项目信息表单草稿，合并已有字段不锁定确认）、start_run（启动全量自动派工）、run_unit（派工单节）、regen_unit（重生成单节）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿，避免用户点「确认执行」后只建出默认 10 页空白骨架）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view 与 read_ppt 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['fill_form', 'start_run', 'run_unit', 'regen_unit', 'create_deliverable', 'open_view', 'match_library'],
+        enum: ['fill_form', 'start_run', 'run_unit', 'regen_unit', 'create_deliverable', 'read_ppt', 'edit_ppt', 'open_view', 'match_library'],
         description: '项目内动作类型',
       },
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
@@ -3157,7 +4163,16 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       },
       deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选：create_deliverable 时的材料类型（默认 doc）' },
       deliverableTitle: { type: 'string', description: '可选：create_deliverable 时的配套材料标题' },
-      themeId: { type: 'string', description: '可选：PPT 汇报材料的主题 ID（默认 gov-blue）' },
+      deliverableId: { type: 'string', description: '可选：read_ppt / edit_ppt 的目标 PPT 配套材料 ID（项目仅 1 份 PPT 时可省略）' },
+      themeId: { type: 'string', description: '可选：PPT 汇报材料的主题 ID（内置 gov-blue/tech-slate/biz-emerald/party-red/light-crimson 或自定义主题 ID）' },
+      pptOp: { type: 'string', enum: ['set_theme', 'add_slide', 'update_slide', 'replace_slides'], description: '可选：edit_ppt 的操作类型（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套 1–40 页）' },
+      slideId: { type: 'string', description: '可选：update_slide 时的目标页 id（也可传 1 起始 slideIndex）' },
+      slideIndex: { type: 'integer', description: '可选：update_slide 时的 1 起始页码（如 1 表示第 1 页）' },
+      insertAt: { type: 'integer', description: '可选：add_slide 时的 0 起始插入位置（省略则追加到末尾）' },
+      slide: pptSlideParamSchema,
+      slides: { type: 'array', items: pptSlideParamSchema, description: '可选：create_deliverable（deliverableKind="ppt"）一步成稿或 edit_ppt（replace_slides）时的完整幻灯片数组（1–40 页）' },
+      allowLargeShrink: { type: 'boolean', description: '可选：replace_slides 时若页数锐减超过 70%（原页数 > 5）需显式传 true 放行' },
+      confirmToken: { type: 'string', description: '可选：两阶段硬授权令牌（IM 会话内须原样传回上轮预览返回的 confirmToken）' },
       view: { type: 'string', enum: ['project', 'deliverables', 'versions', 'assemble'], description: '可选：open_view 时的目标视图' },
       overwriteCustom: { type: 'boolean', description: '可选：match_library 时是否覆盖已有用户手工定制指令（默认 false，跳过已有自定义指令的节点）' },
       addPrereqs: { type: 'boolean', description: '可选：match_library 时若项目缺失前置环节，是否同步无损补齐前置环节（默认 false，不改动已有正文与确认状态）' },
@@ -3189,6 +4204,49 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           filledFields: { type: 'array', items: { type: 'string' } },
           missingRequiredFields: { type: 'array', items: { type: 'string' } },
           deliverableId: { type: 'string' },
+          confirmToken: { type: 'string' },
+          pptDeck: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deliverableId: { type: 'string', required: true },
+              title: { type: 'string', required: true },
+              themeId: { type: 'string', required: true },
+              slideCount: { type: 'integer', required: true },
+              slides: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    index: { type: 'integer', required: true },
+                    id: { type: 'string', required: true },
+                    kind: { type: 'string', required: true },
+                    sectionTitle: { type: 'string' },
+                    title: { type: 'string', required: true },
+                    layout: { type: 'string' },
+                    takeaway: { type: 'string' },
+                    itemCount: { type: 'integer', required: true },
+                    hasTable: { type: 'boolean', required: true },
+                    hasNotes: { type: 'boolean', required: true },
+                  },
+                },
+              },
+            },
+          },
+          pptThemes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                name: { type: 'string', required: true },
+                desc: { type: 'string', required: true },
+                custom: { type: 'boolean', required: true },
+              },
+            },
+          },
           uiAction: uiActionSchema,
         },
       },
@@ -3214,7 +4272,12 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
               lines.push(`- [${u.unitId}] ${u.title}（${u.status}）`)
             }
           }
-          lines.push('', '请先征求用户确认，同意后再传 confirmed=true 执行。')
+          if (value.confirmToken) {
+            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('', '请立刻结束本轮回复，向用户展示以上预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 执行。')
+          }
           return textBlock(lines.join('\n'))
         }
         const lines = [`✓ 已完成操作（${value.action}）— 项目《${value.name ?? ''}》`]
@@ -3226,6 +4289,25 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           lines.push(`- 剩余未填必填项：${value.missingRequiredFields.join('、')}`)
         }
         if (value.deliverableId) lines.push(`- 配套材料 ID：${value.deliverableId}`)
+        if (value.pptDeck != null) {
+          lines.push(`- PPT：《${value.pptDeck.title}》（主题：${value.pptDeck.themeId}，共 ${value.pptDeck.slideCount} 页）`)
+          for (const s of (value.pptDeck.slides ?? []).slice(0, 40)) {
+            const parts = [s.kind]
+            if (s.layout) parts.push(s.layout)
+            if (s.itemCount > 0) parts.push(`${s.itemCount}项`)
+            if (s.hasTable) parts.push('含表')
+            if (s.hasNotes) parts.push('含备注')
+            const sec = s.sectionTitle ? `[${s.sectionTitle}] ` : ''
+            const tk = s.takeaway ? ` — ${s.takeaway}` : ''
+            lines.push(`  ${s.index}. [${s.id}] ${sec}${s.title}（${parts.join('/')}）${tk}`)
+          }
+        }
+        if (Array.isArray(value.pptThemes) && value.pptThemes.length > 0) {
+          lines.push(`- 可用主题（${value.pptThemes.length} 套）：${value.pptThemes.map((t: { id: string; name: string }) => `${t.id}(${t.name})`).join('、')}`)
+        }
+        if (value.uiAction != null && value.uiAction.label) {
+          lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转查看。`)
+        }
         if (value.affectedUnits != null && value.affectedUnits.length > 0) {
           const listLabel = value.action === 'match_library' ? '已补匹配节点' : '已派工节点'
           lines.push(`- ${listLabel}（${value.affectedCount ?? value.affectedUnits.length} 项）：${value.affectedUnits.slice(0, 10).map((u) => `${u.unitId}(${u.title})`).join('、')}`)
@@ -3233,7 +4315,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         return textBlock(lines.join('\n'))
       },
     },
-    isConcurrencySafe: (args) => (args as { action?: string })?.action === 'open_view',
+    isConcurrencySafe: (args) => { const a = (args as { action?: string })?.action; return a === 'open_view' || a === 'read_ppt' },
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_project_action', exec)
       const action = args.action
@@ -3319,17 +4401,25 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           .filter((f) => f.required === true && f.type !== 'table' && String(mergedValues[f.key] ?? '').trim() === '')
           .map((f) => f.label)
 
-        if (args.confirmed !== true) {
+        const fillGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:fill_form',
+          { projectDir, unitId: formNode.id, mergedValues },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!fillGuard.ok) {
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: fillGuard.confirmToken,
             project: projectDir,
             name: projectName,
             unitId: formNode.id,
             filledFields: filledLabels,
             missingRequiredFields,
-            preview: `将把 ${filledLabels.length} 个字段（${filledLabels.join('、')}）写入项目《${projectName}》表单「${formNode.title}」草稿（不清空其他字段、不自动锁定确认）`,
+            preview: `将把 ${filledLabels.length} 个字段（${filledLabels.join('、')}）写入项目《${projectName}》表单「${formNode.title}」草稿（不清空其他字段、不自动锁定确认）${confirmBlockSuffix(fillGuard)}`,
           }
         }
 
@@ -3371,14 +4461,45 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         if (title === '') return { ok: false, action, error: 'create_deliverable 需要提供非空的 deliverableTitle（配套材料名称）' }
         const kind = args.deliverableKind === 'ppt' ? 'ppt' : 'doc'
         const themeId: PptThemeId = isPptThemeId(args.themeId) ? args.themeId : 'gov-blue'
-        if (args.confirmed !== true) {
+        let initialPptDeck: PptDeck | null = null
+        if (kind === 'ppt' && Array.isArray(args.slides) && args.slides.length > 0) {
+          if (args.slides.length > 40) {
+            return { ok: false, action, project: projectDir, name: projectName, error: `create_deliverable 单次最多支持 40 页 PPT（当前传入 ${args.slides.length} 页）` }
+          }
+          const builtDeck = normalizePptDeck({
+            schemaVersion: 1,
+            title,
+            themeId,
+            aspect: '16:9',
+            slides: args.slides,
+          }, title)
+          const validation = validatePptDeck(builtDeck)
+          if (!validation.ok) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'PPT 结构校验未通过：' + validation.errors.join('；') }
+          }
+          initialPptDeck = builtDeck
+        }
+        const cdGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:' + action,
+          { projectDir, title, kind, themeId, ...(initialPptDeck != null ? { initialPptDeck } : {}) },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!cdGuard.ok) {
+          const bypassPrefix = cdGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          const previewText = initialPptDeck != null
+            ? `${bypassPrefix}将在项目《${projectName}》中新建 PPT 汇报配套材料《${title}》（共 ${initialPptDeck.slides.length} 页，主题：${themeId}，确认后直接写入全部内容）`
+            : `${bypassPrefix}将在项目《${projectName}》中新建 ${kind === 'ppt' ? 'PPT 汇报' : 'Word 文档'}配套材料《${title}》`
           return {
             ok: true,
             action,
             needsConfirmation: true,
             project: projectDir,
             name: projectName,
-            preview: `将在项目《${projectName}》中新建 ${kind === 'ppt' ? 'PPT 汇报' : 'Word 文档'}配套材料《${title}》`,
+            confirmToken: cdGuard.confirmToken,
+            ...(initialPptDeck != null ? { pptDeck: summarizePptDeck('(待创建)', initialPptDeck) } : {}),
+            preview: previewText,
           }
         }
         const created = await withLock(projectDir, () => {
@@ -3387,6 +4508,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           const b = fresh.board
           const parentId = ensureHostDeliverableModule(b)
           const id = allocDeliverableId(b)
+          let writtenPptDeck: PptDeck | null = null
           if (kind === 'ppt') {
             const output = DELIVERABLE_SRC_REL + '/' + safeDeliverableFilePart(id) + '/deck.json'
             const r = addUnit(b, { id, type: 'task', parent: parentId, title, deps: [], output, mode: 'generated' })
@@ -3397,7 +4519,8 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             unit.deliverableKind = 'ppt'
             unit.deliverableMode = 'template'
             writeDeliverableState(projectDir, id, { kind: 'ppt', mode: 'template' })
-            writePptDeck(projectDir, id, createDefaultPptDeck(title, { themeId, defaultSourceUnitIds: [] }))
+            const deckToWrite = initialPptDeck ?? createDefaultPptDeck(title, { themeId, defaultSourceUnitIds: [] })
+            writtenPptDeck = writePptDeck(projectDir, id, deckToWrite)
             const saved = save(projectDir, b, { actor: 'chat:tool-deliverable-ppt' })
             appendEvent(projectDir, { kind: 'board_edit', id, mode: 'deliverable_create_ppt', version: saved.version })
           } else {
@@ -3415,7 +4538,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             appendEvent(projectDir, { kind: 'board_edit', id, mode: 'deliverable_create', version: saved.version })
           }
           invalidateStateSnapshot(projectDir)
-          return { ok: true as const, id }
+          return { ok: true as const, id, pptDeck: writtenPptDeck }
         })
         if (!created.ok) return { ok: false, action, error: created.error }
         try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
@@ -3426,13 +4549,206 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           project: projectDir,
           name: projectName,
           deliverableId: created.id,
-          preview: `已新建${kind === 'ppt' ? ' PPT ' : ' Word '}配套材料《${title}》`,
+          ...(created.pptDeck != null ? { pptDeck: summarizePptDeck(created.id, created.pptDeck) } : {}),
+          preview: created.pptDeck != null
+            ? `已新建 PPT 配套材料《${title}》（共 ${created.pptDeck.slides.length} 页，主题：${created.pptDeck.themeId}）`
+            : `已新建${kind === 'ppt' ? ' PPT ' : ' Word '}配套材料《${title}》`,
           uiAction: {
             kind: 'open_deliverable',
             label: `打开配套材料「${title}」`,
             project: projectDir,
             name: projectName,
             deliverableId: created.id,
+          },
+        }
+      }
+
+      // 3.2) read_ppt（只读读取项目 PPT 汇报材料的页纲、版式与可用主题列表）
+      if (action === 'read_ppt') {
+        const assetRoot = hostAssetRootOf(deps)
+        const target = resolveTargetPptDeliverable(board, projectDir, assetRoot, args.deliverableId, args.deliverableTitle)
+        if (!target.ok) return { ok: false, action, project: projectDir, name: projectName, error: target.error }
+        const unit = target.unit
+        const deck = readPptDeck(projectDir, unit.id, unit.title)
+        const themes = listAvailablePptThemes(assetRoot)
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          deliverableId: unit.id,
+          pptDeck: summarizePptDeck(unit.id, deck),
+          pptThemes: themes,
+          preview: `已读取 PPT《${deck.title}》（主题：${deck.themeId}，共 ${deck.slides.length} 页）`,
+          uiAction: {
+            kind: 'open_deliverable',
+            label: `在工作台打开 PPT「${deck.title}」`,
+            project: projectDir,
+            name: projectName,
+            deliverableId: unit.id,
+          },
+        }
+      }
+
+      // 3.3) edit_ppt（受控编辑 PPT：set_theme / add_slide / update_slide / replace_slides，强制跨轮硬授权）
+      if (action === 'edit_ppt') {
+        const assetRoot = hostAssetRootOf(deps)
+        const target = resolveTargetPptDeliverable(board, projectDir, assetRoot, args.deliverableId, args.deliverableTitle)
+        if (!target.ok) return { ok: false, action, project: projectDir, name: projectName, error: target.error }
+        const unit = target.unit
+        if (deliverableKindOf(projectDir, unit) !== 'ppt') {
+          return { ok: false, action, project: projectDir, name: projectName, error: `配套材料「${unit.title}」不是 PPT 类型` }
+        }
+        const pptOp = args.pptOp
+        if (pptOp !== 'set_theme' && pptOp !== 'add_slide' && pptOp !== 'update_slide' && pptOp !== 'replace_slides') {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'edit_ppt 必须指定 pptOp（set_theme / add_slide / update_slide / replace_slides）' }
+        }
+
+        const currentDeck = readPptDeck(projectDir, unit.id, unit.title)
+        let nextDeck: PptDeck = currentDeck
+        let opSummary = ''
+
+        if (pptOp === 'set_theme') {
+          const nextTheme = String(args.themeId ?? '').trim()
+          if (nextTheme === '' || !isPptThemeId(nextTheme)) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'set_theme 需要合法的 themeId' }
+          }
+          const avail = listAvailablePptThemes(assetRoot)
+          if (!avail.some((t) => t.id === nextTheme)) {
+            return { ok: false, action, project: projectDir, name: projectName, error: `未知主题「${nextTheme}」；可用：${avail.map((t) => t.id).join('、')}` }
+          }
+          nextDeck = normalizePptDeck({ ...currentDeck, themeId: nextTheme }, unit.title)
+          opSummary = `将 PPT《${currentDeck.title}》主题从「${currentDeck.themeId}」切换为「${nextTheme}」（不改动任何页面内容）`
+        } else if (pptOp === 'add_slide') {
+          if (args.slide == null || typeof args.slide !== 'object') {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'add_slide 必须提供 slide 对象' }
+          }
+          if (currentDeck.slides.length >= 40) {
+            return { ok: false, action, project: projectDir, name: projectName, error: '单份 PPT 最多支持 40 页，当前已达上限' }
+          }
+          const fallbackId = 's-' + randomBytes(4).toString('hex')
+          const normalized = normalizePptSlide(args.slide, fallbackId)
+          if (normalized == null) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'add_slide 的 slide 参数不合法' }
+          }
+          const usedIds: { [id: string]: true | undefined } = Object.create(null)
+          for (const s of currentDeck.slides) usedIds[s.id] = true
+          if (usedIds[normalized.id]) normalized.id = fallbackId
+          const nextSlides = [...currentDeck.slides]
+          const rawPos = typeof args.insertAt === 'number' && Number.isFinite(args.insertAt)
+            ? Math.max(0, Math.min(nextSlides.length, Math.trunc(args.insertAt)))
+            : nextSlides.length
+          nextSlides.splice(rawPos, 0, normalized)
+          nextDeck = normalizePptDeck({ ...currentDeck, slides: nextSlides }, unit.title)
+          opSummary = `在 PPT《${currentDeck.title}》第 ${rawPos + 1} 页位置新增幻灯片「${normalized.title}」（${normalized.kind}${normalized.layout ? '/' + normalized.layout : ''}）`
+        } else if (pptOp === 'update_slide') {
+          if (args.slide == null || typeof args.slide !== 'object') {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'update_slide 必须提供要修改的 slide 字段对象' }
+          }
+          const wantSlideId = String(args.slideId ?? '').trim()
+          const wantIdx = typeof args.slideIndex === 'number' && Number.isFinite(args.slideIndex) ? Math.trunc(args.slideIndex) - 1 : -1
+          const targetIdx = wantSlideId !== ''
+            ? currentDeck.slides.findIndex((s) => s.id === wantSlideId)
+            : (wantIdx >= 0 && wantIdx < currentDeck.slides.length ? wantIdx : -1)
+          if (targetIdx < 0) {
+            return { ok: false, action, project: projectDir, name: projectName, error: '未找到目标幻灯片，请传入正确的 slideId 或 1 起始的 slideIndex' }
+          }
+          const prevSlide = currentDeck.slides[targetIdx]
+          const patchObj = args.slide as { [k: string]: unknown }
+          const mergedRaw: { [k: string]: unknown } = { ...prevSlide }
+          for (const k of Object.keys(patchObj)) {
+            if (patchObj[k] !== undefined) mergedRaw[k] = patchObj[k]
+          }
+          mergedRaw.id = prevSlide.id
+          const updatedSlide = normalizePptSlide(mergedRaw, prevSlide.id)
+          if (updatedSlide == null) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'update_slide 合并后的幻灯片结构不合法' }
+          }
+          const nextSlides = [...currentDeck.slides]
+          nextSlides[targetIdx] = updatedSlide
+          nextDeck = normalizePptDeck({ ...currentDeck, slides: nextSlides }, unit.title)
+          opSummary = `更新 PPT《${currentDeck.title}》第 ${targetIdx + 1} 页「${updatedSlide.title}」（ID：${prevSlide.id}）`
+        } else {
+          // replace_slides
+          if (!Array.isArray(args.slides) || args.slides.length === 0) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'replace_slides 必须提供非空的 slides 数组（1–40 页）' }
+          }
+          if (args.slides.length > 40) {
+            return { ok: false, action, project: projectDir, name: projectName, error: `replace_slides 单次最多支持 40 页（当前传入 ${args.slides.length} 页）` }
+          }
+          if (currentDeck.slides.length > 5 && args.slides.length < Math.ceil(currentDeck.slides.length * 0.3) && args.allowLargeShrink !== true) {
+            return {
+              ok: false,
+              action,
+              project: projectDir,
+              name: projectName,
+              error: `防误删拦截：原 PPT 有 ${currentDeck.slides.length} 页，新大纲仅 ${args.slides.length} 页（缩减超过 70%）；若确需精简请传 allowLargeShrink=true`,
+            }
+          }
+          const nextTheme: PptThemeId = isPptThemeId(args.themeId) ? args.themeId : currentDeck.themeId
+          const nextTitle = typeof args.deliverableTitle === 'string' && args.deliverableTitle.trim() !== ''
+            ? args.deliverableTitle.trim()
+            : currentDeck.title
+          nextDeck = normalizePptDeck({
+            schemaVersion: 1,
+            title: nextTitle,
+            themeId: nextTheme,
+            aspect: '16:9',
+            slides: args.slides,
+          }, nextTitle)
+          opSummary = `重构 PPT《${nextDeck.title}》全套页纲（${currentDeck.slides.length} 页 → ${nextDeck.slides.length} 页，主题：${nextDeck.themeId}）`
+        }
+
+        const validation = validatePptDeck(nextDeck)
+        if (!validation.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'PPT 结构校验未通过：' + validation.errors.join('；') }
+        }
+
+        const guard = checkLibraryConfirmGuard(
+          exec,
+          'project:edit_ppt:' + pptOp,
+          { projectDir, deliverableId: unit.id, nextDeck },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!guard.ok) {
+          const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            project: projectDir,
+            name: projectName,
+            deliverableId: unit.id,
+            confirmToken: guard.confirmToken,
+            pptDeck: summarizePptDeck(unit.id, nextDeck),
+            preview: `${bypassPrefix}${opSummary}`,
+          }
+        }
+
+        const savedDeck = await withLock(projectDir, () => {
+          const written = writePptDeck(projectDir, unit.id, nextDeck)
+          invalidateStateSnapshot(projectDir)
+          return written
+        })
+        try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
+        deps.log?.('host tool ppt edit', { project: projectDir, deliverableId: unit.id, pptOp, slides: savedDeck.slides.length })
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          deliverableId: unit.id,
+          pptDeck: summarizePptDeck(unit.id, savedDeck),
+          preview: `已完成：${opSummary}`,
+          uiAction: {
+            kind: 'open_deliverable',
+            label: `在工作台打开 PPT「${savedDeck.title}」`,
+            project: projectDir,
+            name: projectName,
+            deliverableId: unit.id,
           },
         }
       }
@@ -3460,7 +4776,14 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           ?? null
         )
 
-        if (args.confirmed !== true) {
+        const matchGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:match_library',
+          { projectDir, overwriteCustom, addPrereqs },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!matchGuard.ok) {
           const pre = matchBoardUnitsToLibrary({
             dir: projectDir,
             board,
@@ -3488,13 +4811,15 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             .map((it) => unitById.get(it.unitId))
             .filter((u): u is Unit => u != null)
             .map((u) => toUnitCandidate(u))
-          const preview = pre.willApply > 0 || willAddPrereqs > 0
+          const preview = (pre.willApply > 0 || willAddPrereqs > 0
             ? `将为项目《${projectName}》中 ${pre.willApply} 个节点补齐同名节点库写作指令、技能与验收标准（共命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，保护并跳过 ${pre.skippedCustom} 个已有自定义指令的节点` : ''}）${prereqNote}；绝不改动已有正文与确认状态`
-            : `项目《${projectName}》当前没有需要补齐节点库指令的节点（扫描 ${pre.scanned} 节，命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}）${prereqNote}`
+            : `项目《${projectName}》当前没有需要补齐节点库指令的节点（扫描 ${pre.scanned} 节，命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}）${prereqNote}`)
+            + confirmBlockSuffix(matchGuard)
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: matchGuard.confirmToken,
             project: projectDir,
             name: projectName,
             affectedCount: pre.willApply + willAddPrereqs,
@@ -3604,18 +4929,27 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           .filter((n): n is Unit => n != null)
           .map((u) => toUnitCandidate(u))
 
-        if (args.confirmed !== true) {
+        const startGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:start_run',
+          { projectDir },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!startGuard.ok) {
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: startGuard.confirmToken,
             project: projectDir,
             name: projectName,
             affectedCount: affectedUnits.length,
             affectedUnits: affectedUnits.slice(0, 30),
-            preview: affectedUnits.length > 0
+            preview: (affectedUnits.length > 0
               ? `将启动项目《${projectName}》自动派工，当前就绪可派节点 ${affectedUnits.length} 个`
-              : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单）`,
+              : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单）`)
+              + confirmBlockSuffix(startGuard),
           }
         }
         if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法启动派工' }
@@ -3668,17 +5002,25 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         if (!canRun) {
           return { ok: false, action, error: `节点「${target.title}（${target.id}）」当前不可直接派工（状态：${target.status}；如已完成请使用 regen_unit）` }
         }
-        if (args.confirmed !== true) {
+        const runGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:run_unit',
+          { projectDir, unitId: target.id },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!runGuard.ok) {
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: runGuard.confirmToken,
             project: projectDir,
             name: projectName,
             unitId: target.id,
             affectedCount: 1,
             affectedUnits: [toUnitCandidate(target)],
-            preview: `将在项目《${projectName}》中立即派工生成节点「${target.title}（${target.id}）」`,
+            preview: `将在项目《${projectName}》中立即派工生成节点「${target.title}（${target.id}）」${confirmBlockSuffix(runGuard)}`,
           }
         }
         if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法派工' }
@@ -3708,17 +5050,25 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       // action === 'regen_unit'
-      if (args.confirmed !== true) {
+      const regenGuard = checkLibraryConfirmGuard(
+        exec,
+        'project:regen_unit',
+        { projectDir, unitId: target.id },
+        args.confirmed === true,
+        args.confirmToken,
+      )
+      if (!regenGuard.ok) {
         return {
           ok: true,
           action,
           needsConfirmation: true,
+          confirmToken: regenGuard.confirmToken,
           project: projectDir,
           name: projectName,
           unitId: target.id,
           affectedCount: 1,
           affectedUnits: [toUnitCandidate(target)],
-          preview: `将撤回节点「${target.title}（${target.id}）」的当前完成态${target.confirmed === true ? '（含已确认标记）' : ''}并重新生成`,
+          preview: `将撤回节点「${target.title}（${target.id}）」的当前完成态${target.confirmed === true ? '（含已确认标记）' : ''}并重新生成${confirmBlockSuffix(regenGuard)}`,
         }
       }
       if (isUnitBusy(projectDir, target.id)) {
@@ -3785,17 +5135,29 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
-/** Prompt 197 工具 9：受控全局资产库统一动作（节点管理 / 封面管理 / 配套材料模板库 / 打开管理页） */
+/** Prompt 197 / Prompt 279 工具 9：受控全局资产库统一动作（节点管理 / 封面管理与 Word 导入 / 配套材料模板库 / 打开管理页） */
 function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（向指定场景节点库新建节点）、update_node（修改指定场景节点库节点）、create_cover（新建封面模板）、create_deliverable_template（新建全局配套材料模板）、open_manager（返回管理页跳转动作）。除只读 open_manager 外，所有写操作均须先向用户确认再传 confirmed=true，未确认时只返回预览摘要。',
+    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点）、batch_create_nodes（批量新建 1–30 个节点，按模板拆节点时优先使用）、update_node（修改节点）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树与节点绑定，自动做完整覆盖与 DAG 防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖关系，自动防成环）、create_cover（新建封面）、update_cover（修改封面）、import_cover（从白名单上传 .docx 导入封面）、create_deliverable_template（新建配套材料模板）、open_manager（返回管理页跳转动作）。严禁任何删除操作与高危脚本字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['create_node', 'update_node', 'create_cover', 'create_deliverable_template', 'open_manager'],
-        description: '资产库动作类型',
+        enum: [
+          'create_node',
+          'batch_create_nodes',
+          'update_node',
+          'create_scenario',
+          'update_scenario_framework',
+          'update_scenario_deps',
+          'create_cover',
+          'update_cover',
+          'import_cover',
+          'create_deliverable_template',
+          'open_manager',
+        ],
+        description: '资产库动作类型（不包含任何删除动作）',
       },
       manager: {
         type: 'string',
@@ -3803,12 +5165,73 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         description: '可选：open_manager 时的目标管理页',
       },
       scenario: { type: 'string', description: '可选：节点库操作或打开节点管理时的场景名称' },
-      nodeId: { type: 'string', description: '可选：update_node 时的目标节点 id 或 key' },
+      nodeId: { type: 'string', description: '可选：update_node 时的目标节点 id、key 或精确标题' },
+      coverId: { type: 'string', description: '可选：update_cover 时的目标封面 ID 或名称' },
+      file: { type: 'string', description: '可选：import_cover 时的白名单上传 .docx 附件文件名或相对路径' },
       title: { type: 'string', description: '可选：节点标题 / 封面名称 / 配套材料模板名称' },
-      prompt: { type: 'string', description: '可选：节点写作提示词或配套材料模板简介' },
+      prompt: { type: 'string', description: '可选：节点写作提示词或配套材料模板简介。编写节点提示词时，二级标题（##）必须严格使用工作台标准六栏：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（细分小节用 ###，严禁自创非标准 ## 标题）' },
       deps: { type: 'array', items: { type: 'string' }, description: '可选：节点参考依赖说明列表' },
+      tags: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的自定义标签列表' },
+      skills: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的技能白名单列表' },
+      acceptance: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的验收标准条目列表' },
       content: { type: 'string', description: '可选：封面 Markdown / 配套材料模板正文 / 固定节点正文' },
-      confirmed: { type: 'boolean', description: '确认标志：所有写操作均须获用户明确同意后传 true；未传或 false 仅返回待确认预览' },
+      allowLargeShrink: { type: 'boolean', description: '可选：修改已有节点提示词/正文或已有封面 Markdown 时，新内容低于原内容 30% 的防误删放行开关（默认 false）' },
+      group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」' },
+      nodes: {
+        type: 'array',
+        description: '可选：batch_create_nodes 时的待建节点数组（1–30 个），每项含 title（必填）、group、prompt、content、tags、skills、acceptance',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            title: { type: 'string', required: true },
+            group: { type: 'string' },
+            prompt: { type: 'string' },
+            content: { type: 'string' },
+            tags: { type: 'array', items: { type: 'string' } },
+            skills: { type: 'array', items: { type: 'string' } },
+            acceptance: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+      description: { type: 'string', description: '可选：create_scenario / update_scenario_framework 的场景描述' },
+      docFormatId: { type: 'string', description: '可选：create_scenario / update_scenario_framework 绑定的默认合稿格式 ID' },
+      framework: { type: 'string', description: '可选：update_scenario_framework / update_scenario_deps 的框架名称（缺省为默认框架）' },
+      slots: {
+        type: 'array',
+        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task）',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string' },
+            type: { type: 'string', enum: ['module', 'task'], required: true },
+            parent: { type: 'string' },
+            title: { type: 'string' },
+            key: { type: 'string' },
+            deps: { type: 'array', items: { type: 'string' } },
+            optional: { type: 'boolean' },
+            doc: { type: 'boolean' },
+            deliverable: { type: 'boolean' },
+            formatId: { type: 'string' },
+            deliverableMode: { type: 'string', enum: ['ai', 'template'] },
+          },
+        },
+      },
+      slotDeps: {
+        type: 'array',
+        description: '可选：update_scenario_deps 的增量依赖更新数组，每项含 slotId（节 id 或节点库 key）与 deps（目标前置节 id 或 key 数组，空数组表示清空依赖）',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            slotId: { type: 'string', required: true },
+            deps: { type: 'array', items: { type: 'string' }, required: true },
+          },
+        },
+      },
+      confirmToken: { type: 'string', description: '两阶段硬授权令牌：必须原样传回上一次预览返回的 confirmToken 才能执行 confirmed=true 落盘' },
+      confirmed: { type: 'boolean', description: '确认标志：所有写操作均须先预览、获用户明确同意后携带 confirmToken 与 confirmed=true 落盘' },
     },
     output: {
       schema: {
@@ -3827,6 +5250,20 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           coverId: { type: 'string' },
           templateId: { type: 'string' },
           title: { type: 'string' },
+          confirmToken: { type: 'string' },
+          createdCount: { type: 'integer' },
+          createdNodes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                key: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+              },
+            },
+          },
           changed: { type: 'array', items: { type: 'string' } },
           uiAction: uiActionSchema,
         },
@@ -3842,14 +5279,25 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           return textBlock(lines.join('\n'))
         }
         if (value.needsConfirmation === true) {
-          return textBlock(`【待用户确认】${value.preview ?? ''}\n\n请先向用户确认变更内容，获明确同意后再传 confirmed=true 落盘。`)
+          const tokenHint = value.confirmToken ? `\n- 授权令牌（confirmToken）：${value.confirmToken}` : ''
+          return textBlock(`【待用户确认】${value.preview ?? ''}${tokenHint}\n\n请立刻结束本轮回复，向用户展示以上预览摘要并等待用户明确回复同意；严禁在同一轮内自行调用 confirmed=true（后端会拦截同轮自批）。待用户下一轮确认后，再携带此 confirmToken 与 confirmed=true 落盘。`)
         }
         const lines = [`✓ 已完成资产库操作（${value.action}）`]
         if (value.preview) lines.push(`- ${value.preview}`)
-        if (value.nodeId) lines.push(`- 节点 ID：${value.nodeId}${value.nodeKey ? `（${value.nodeKey}）` : ''}`)
+        if (Array.isArray(value.createdNodes) && value.createdNodes.length > 0) {
+          lines.push(`- 本批新建节点（共 ${value.createdNodes.length} 个）：`)
+          for (const n of value.createdNodes) {
+            lines.push(`  · ${n.title} | ID：${n.id}（${n.key}）`)
+          }
+        } else if (value.nodeId) {
+          lines.push(`- 节点 ID：${value.nodeId}${value.nodeKey ? `（${value.nodeKey}）` : ''}`)
+        }
         if (value.coverId) lines.push(`- 封面 ID：${value.coverId}`)
         if (value.templateId) lines.push(`- 模板 ID：${value.templateId}`)
         if (value.changed != null && value.changed.length > 0) lines.push(`- 已更新字段：${value.changed.join('、')}`)
+        if (value.uiAction != null && value.uiAction.label) {
+          lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转定位查看。`)
+        }
         return textBlock(lines.join('\n'))
       },
     },
@@ -3858,6 +5306,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       assertNotScopedSubagent('solution_library_action', exec)
       const action = args.action
       const assetRoot = hostAssetRootOf(deps)
+      const allowLargeShrink = args.allowLargeShrink === true
 
       if (action === 'open_manager') {
         const manager = args.manager ?? 'scenarios'
@@ -3885,7 +5334,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      if (action === 'create_node' || action === 'update_node') {
+      if (action === 'create_node' || action === 'batch_create_nodes' || action === 'update_node') {
         const scRes = resolveScenarioByQuery(deps, args.scenario, true)
         if (!scRes.ok) {
           return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
@@ -3894,32 +5343,188 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         const { nodesDir, manifestFile } = scenarioLibraryPaths(sc)
         await ensureNodeLibraryBootstrap(nodesDir, manifestFile)
 
-        if (action === 'create_node') {
-          const title = String(args.title ?? '').trim()
-          if (title === '') return { ok: false, action, error: 'create_node 需要提供非空的 title（节点标题）' }
-          const prompt = typeof args.prompt === 'string' ? args.prompt : ''
-          const content = typeof args.content === 'string' ? args.content : ''
-          const nodeKind = content.trim() !== '' && prompt.trim() === '' ? 'fixed' : 'generated'
-          if (args.confirmed !== true) {
+        const tagsRes = validateNodeStringArrayArg(args.tags, 'tags')
+        if (!tagsRes.ok) return { ok: false, action, error: tagsRes.error }
+        const skillsRes = validateNodeSkillsArg(args.skills)
+        if (!skillsRes.ok) return { ok: false, action, error: skillsRes.error }
+        const acceptanceRes = validateNodeStringArrayArg(args.acceptance, 'acceptance')
+        if (!acceptanceRes.ok) return { ok: false, action, error: acceptanceRes.error }
+
+        if (action === 'batch_create_nodes') {
+          const rawNodes = Array.isArray(args.nodes) ? args.nodes : []
+          if (rawNodes.length === 0) {
+            return { ok: false, action, error: 'batch_create_nodes 需要提供非空的 nodes 数组（1–30 个节点）' }
+          }
+          if (rawNodes.length > BATCH_CREATE_NODES_MAX) {
+            return { ok: false, action, error: `单次 batch_create_nodes 最多创建 ${BATCH_CREATE_NODES_MAX} 个节点（当前 ${rawNodes.length} 个），请按章分批调用` }
+          }
+          interface ValidatedBatchNode {
+            title: string
+            group?: string
+            nodeKind: 'generated' | 'fixed'
+            prompt: string
+            content: string
+            tags?: string[]
+            skills?: string[]
+            acceptance?: string[]
+          }
+          const validated: ValidatedBatchNode[] = []
+          for (let i = 0; i < rawNodes.length; i += 1) {
+            const item = rawNodes[i] as { [key: string]: unknown }
+            const idxLabel = `第 ${i + 1} 项`
+            const itemTitle = String(item?.title ?? '').trim()
+            if (itemTitle === '') return { ok: false, action, error: `batch_create_nodes ${idxLabel}缺少非空 title` }
+            const itemGroup = typeof item?.group === 'string' && item.group.trim() !== ''
+              ? item.group.trim()
+              : (typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined)
+            const itemPrompt = typeof item?.prompt === 'string' ? item.prompt : ''
+            const itemContent = typeof item?.content === 'string' ? item.content : ''
+            const headingErr = validateNodePromptHeadings(itemPrompt)
+            if (headingErr != null) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${headingErr}` }
+            const itemTags = validateNodeStringArrayArg(item?.tags !== undefined ? item.tags : args.tags, 'tags')
+            if (!itemTags.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemTags.error}` }
+            const itemSkills = validateNodeSkillsArg(item?.skills !== undefined ? item.skills : args.skills)
+            if (!itemSkills.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemSkills.error}` }
+            const itemAcc = validateNodeStringArrayArg(item?.acceptance !== undefined ? item.acceptance : args.acceptance, 'acceptance')
+            if (!itemAcc.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemAcc.error}` }
+            const itemKind = itemContent.trim() !== '' && itemPrompt.trim() === '' ? 'fixed' : 'generated'
+            validated.push({
+              title: itemTitle,
+              ...(itemGroup !== undefined ? { group: itemGroup } : {}),
+              nodeKind: itemKind,
+              prompt: itemPrompt,
+              content: itemContent,
+              ...(itemTags.value !== undefined ? { tags: itemTags.value } : {}),
+              ...(itemSkills.value !== undefined ? { skills: itemSkills.value } : {}),
+              ...(itemAcc.value !== undefined ? { acceptance: itemAcc.value } : {}),
+            })
+          }
+
+          const batchPayload = {
+            scenario: sc.name,
+            nodes: validated.map((v) => ({ title: v.title, group: v.group ?? '', nodeKind: v.nodeKind, promptLen: v.prompt.length, contentLen: v.content.length })),
+          }
+          const guard = checkLibraryConfirmGuard(exec, action, batchPayload, args.confirmed === true, args.confirmToken)
+          if (!guard.ok) {
+            const sampleTitles = validated.slice(0, 8).map((v) => `${v.group ? `[${v.group}] ` : ''}${v.title}`).join('、')
+            const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
+            const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
             return {
               ok: true,
               action,
               needsConfirmation: true,
+              confirmToken: guard.confirmToken,
+              scenario: sc.name,
+              createdCount: validated.length,
+              preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量新建 ${sampleTitles}${moreText}`,
+            }
+          }
+
+          try {
+            const createdNodes: Array<{ id: string; key: string; title: string }> = []
+            for (const v of validated) {
+              const res = await createScenarioNode({
+                nodesDir,
+                manifestFile,
+                nodeKind: v.nodeKind,
+                title: v.title,
+                ...(v.group !== undefined ? { group: v.group } : {}),
+                ...(v.prompt.trim() !== '' ? { prompt: v.prompt } : {}),
+                ...(v.nodeKind === 'fixed' ? { templateText: v.content } : {}),
+                ...(v.tags !== undefined ? { tags: v.tags } : {}),
+                ...(v.skills !== undefined ? { skills: v.skills } : {}),
+                ...(v.acceptance !== undefined ? { acceptance: v.acceptance } : {}),
+              })
+              createdNodes.push({ id: res.id, key: res.key, title: res.title })
+            }
+            syncSharedNodesManifests(deps, nodesDir, manifestFile)
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+            deps.log?.('host tool library action', {
+              action,
+              scenario: sc.name,
+              createdCount: createdNodes.length,
+              firstNodeId: createdNodes[0]?.id,
+            })
+            const first = createdNodes[0]
+            return {
+              ok: true,
+              action,
+              needsConfirmation: false,
+              scenario: sc.name,
+              ...(first != null ? { nodeId: first.id, nodeKey: first.key, title: first.title } : {}),
+              createdCount: createdNodes.length,
+              createdNodes,
+              preview: `已在场景《${sc.name}》节点库中批量新建 ${createdNodes.length} 个节点`,
+              uiAction: {
+                kind: 'open_manager',
+                label: first != null ? `在节点库定位「${first.title}」` : '打开节点库查看',
+                manager: 'nodes',
+                scenario: sc.name,
+                ...(first != null ? { nodeKey: first.key } : {}),
+              },
+            }
+          } catch (e) {
+            return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
+          }
+        }
+
+        if (action === 'create_node') {
+          const title = String(args.title ?? '').trim()
+          if (title === '') return { ok: false, action, error: 'create_node 需要提供非空的 title（节点标题）' }
+          const prompt = typeof args.prompt === 'string' ? args.prompt : ''
+          const promptHeadingErr = validateNodePromptHeadings(prompt)
+          if (promptHeadingErr != null) return { ok: false, action, error: promptHeadingErr }
+          const content = typeof args.content === 'string' ? args.content : ''
+          const nodeKind = content.trim() !== '' && prompt.trim() === '' ? 'fixed' : 'generated'
+          const nodeGroup = typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined
+          const createGuard = checkLibraryConfirmGuard(
+            exec,
+            action,
+            { scenario: sc.name, title, group: nodeGroup ?? '', nodeKind, prompt, content, tags: tagsRes.value ?? null, skills: skillsRes.value ?? null, acceptance: acceptanceRes.value ?? null },
+            args.confirmed === true,
+            args.confirmToken,
+          )
+          if (!createGuard.ok) {
+            const extras: string[] = []
+            if (nodeGroup !== undefined) extras.push(`分组：${nodeGroup}`)
+            if (tagsRes.value != null && tagsRes.value.length > 0) extras.push(`标签：${tagsRes.value.join('、')}`)
+            if (skillsRes.value != null && skillsRes.value.length > 0) extras.push(`技能白名单：${skillsRes.value.join('、')}`)
+            if (acceptanceRes.value != null && acceptanceRes.value.length > 0) extras.push(`验收标准：${acceptanceRes.value.length} 条`)
+            const extraText = extras.length > 0 ? `（${extras.join('；')}）` : ''
+            const bypassPrefix = createGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+            return {
+              ok: true,
+              action,
+              needsConfirmation: true,
+              confirmToken: createGuard.confirmToken,
               scenario: sc.name,
               title,
-              preview: `将在场景《${sc.name}》节点库中新建${nodeKind === 'fixed' ? '固定模板' : '生成'}节点《${title}》`,
+              preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：新建${nodeKind === 'fixed' ? '固定模板' : '生成'}节点《${title}》${extraText}`,
             }
           }
           try {
+            // 仅透传安全字段，严格禁止 cmd / output / card / form 等结构或执行字段
             const res = await createScenarioNode({
               nodesDir,
               manifestFile,
               nodeKind,
               title,
+              ...(nodeGroup !== undefined ? { group: nodeGroup } : {}),
               ...(prompt.trim() !== '' ? { prompt } : {}),
               ...(nodeKind === 'fixed' ? { templateText: content } : {}),
+              ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
+              ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
+              ...(acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
             })
+            syncSharedNodesManifests(deps, nodesDir, manifestFile)
             try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+            deps.log?.('host tool library action', {
+              action,
+              scenario: sc.name,
+              nodeId: res.id,
+              nodeKey: res.key,
+              nodeKind,
+            })
             return {
               ok: true,
               action,
@@ -3955,28 +5560,71 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         const nextTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
         const nextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
         const nextContent = typeof args.content === 'string' ? args.content : undefined
-        if (nextTitle === undefined && nextPrompt === undefined && nextContent === undefined) {
-          return { ok: false, action, error: 'update_node 至少需要提供 title、prompt 或 content 之一' }
+        if (
+          nextTitle === undefined
+          && nextPrompt === undefined
+          && nextContent === undefined
+          && tagsRes.value === undefined
+          && skillsRes.value === undefined
+          && acceptanceRes.value === undefined
+        ) {
+          return { ok: false, action, error: 'update_node 至少需要提供 title、prompt、content、tags、skills 或 acceptance 之一' }
         }
+
+        if (nextPrompt !== undefined) {
+          const promptHeadingErr = validateNodePromptHeadings(nextPrompt)
+          if (promptHeadingErr != null) return { ok: false, action, error: promptHeadingErr }
+        }
+        const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
+        if (nextPrompt !== undefined) {
+          const shrinkErr = checkLargeShrink(currentDetail.prompt, nextPrompt, allowLargeShrink, '节点提示词')
+          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
+        }
+        if (nextContent !== undefined) {
+          const shrinkErr = checkLargeShrink(currentDetail.templateText, nextContent, allowLargeShrink, '固定模板正文')
+          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
+        }
+
         const willChange = [
           ...(nextTitle !== undefined ? ['标题'] : []),
           ...(nextPrompt !== undefined ? ['提示词'] : []),
           ...(nextContent !== undefined ? ['固定正文'] : []),
+          ...(tagsRes.value !== undefined ? ['标签'] : []),
+          ...(skillsRes.value !== undefined ? ['技能白名单'] : []),
+          ...(acceptanceRes.value !== undefined ? ['验收标准'] : []),
         ]
-        if (args.confirmed !== true) {
+        const updGuard = checkLibraryConfirmGuard(
+          exec,
+          action,
+          { scenario: sc.name, nodeKey: hit.key, nextTitle: nextTitle ?? null, nextPrompt: nextPrompt ?? null, nextContent: nextContent ?? null, tags: tagsRes.value ?? null, skills: skillsRes.value ?? null, acceptance: acceptanceRes.value ?? null },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!updGuard.ok) {
+          const deltas: string[] = []
+          if (nextPrompt !== undefined) {
+            deltas.push(`提示词 ${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字`)
+          }
+          if (nextContent !== undefined) {
+            deltas.push(`固定正文 ${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`)
+          }
+          const deltaText = deltas.length > 0 ? `（${deltas.join('；')}）` : ''
+          const bypassPrefix = updGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: updGuard.confirmToken,
             scenario: sc.name,
             nodeId: hit.id,
             nodeKey: hit.key,
             title: nextTitle ?? hit.title,
             changed: willChange,
-            preview: `将修改场景《${sc.name}》节点「${hit.title}（${hit.id}）」的：${willChange.join('、')}`,
+            preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：修改节点「${hit.title}（${hit.id}）」的${willChange.join('、')}${deltaText}`,
           }
         }
         try {
+          // 仅透传安全字段，严格禁止 cmd / output / card / form 等结构或执行字段
           const res = await editScenarioNode({
             nodesDir,
             manifestFile,
@@ -3984,8 +5632,19 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             ...(nextTitle !== undefined ? { title: nextTitle } : {}),
             ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
             ...(nextContent !== undefined ? { templateText: nextContent } : {}),
+            ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
+            ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
+            ...(acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
           })
+          syncSharedNodesManifests(deps, nodesDir, manifestFile)
           try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          deps.log?.('host tool library action', {
+            action,
+            scenario: sc.name,
+            nodeId: hit.id,
+            nodeKey: hit.key,
+            changed: res.changed,
+          })
           return {
             ok: true,
             action,
@@ -4009,23 +5668,225 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      if (action === 'create_scenario') {
+        const scName = String(args.title ?? args.scenario ?? '').trim()
+        if (scName === '') return { ok: false, action, error: 'create_scenario 必须提供 title（新场景名称）' }
+        const desc = typeof args.description === 'string' ? args.description.trim() : ''
+        const docFormatId = typeof args.docFormatId === 'string' ? args.docFormatId.trim() : ''
+        let initialSlots: FrameworkSlot[] | undefined
+        if (args.slots !== undefined) {
+          try {
+            initialSlots = normalizeFrameworkSlotsInput(args.slots)
+          } catch (e) {
+            return { ok: false, action, error: '初始框架 slots 不合法：' + (e instanceof Error ? e.message : String(e)) }
+          }
+        }
+        const guard = checkLibraryConfirmGuard(
+          exec,
+          action,
+          { scName, desc, docFormatId, initialSlots: initialSlots ?? null },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!guard.ok) {
+          const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          const slotNote = initialSlots != null ? `，并初始化 ${initialSlots.length} 个框架槽位` : '（默认含 1 个起始章「第1章 概述」）'
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            scenario: scName,
+            title: scName,
+            confirmToken: guard.confirmToken,
+            preview: `${bypassPrefix}将在全局场景库中新建空白场景《${scName}》${slotNote}`,
+          }
+        }
+        const created = await createBlankScenarioPack({
+          scenarioRoots: deps.scenarioRoots,
+          dataRoot: deps.dataRoot,
+          name: scName,
+          description: desc,
+          docFormatId,
+          initialSlots,
+        })
+        if (!created.ok) return { ok: false, action, error: created.error }
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+        deps.log?.('host tool library action', { action, scenario: created.name, dir: created.dir })
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          scenario: created.name,
+          title: created.name,
+          preview: `已新建全局场景《${created.name}》（${created.moduleCount} 章 / ${created.taskCount} 节）`,
+          uiAction: {
+            kind: 'open_manager',
+            label: `在场景管理查看「${created.name}」`,
+            manager: 'scenarios',
+            scenario: created.name,
+          },
+        }
+      }
+
+      if (action === 'update_scenario_framework') {
+        const scRes = resolveScenarioByQuery(deps, args.scenario, false)
+        if (!scRes.ok) {
+          return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
+        }
+        const sc = scRes.scenario
+        let nextSlots: FrameworkSlot[]
+        try {
+          nextSlots = normalizeFrameworkSlotsInput(args.slots)
+        } catch (e) {
+          return { ok: false, action, error: 'slots 不合法：' + (e instanceof Error ? e.message : String(e)) }
+        }
+        const fwName = typeof args.framework === 'string' ? args.framework.trim() : ''
+        const validated = validateScenarioFrameworkCandidate(sc, nextSlots, fwName)
+        if (!validated.ok) return { ok: false, action, scenario: sc.name, error: validated.error }
+
+        const hasDescription = args.description !== undefined
+        const hasDocFormatId = args.docFormatId !== undefined
+        const desc = hasDescription ? String(args.description ?? '') : undefined
+        const docFormatId = hasDocFormatId ? String(args.docFormatId ?? '').trim() : undefined
+
+        const guard = checkLibraryConfirmGuard(
+          exec,
+          action,
+          { scenario: sc.name, fwName: validated.refName, slots: nextSlots, hasDescription, desc, hasDocFormatId, docFormatId },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!guard.ok) {
+          const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            scenario: sc.name,
+            confirmToken: guard.confirmToken,
+            preview: `${bypassPrefix}将更新全局场景《${sc.name}》框架「${validated.refName}」（校验通过：${validated.moduleCount} 章 / ${validated.taskCount} 节 / ${validated.depEdgeCount} 条依赖边，无成环）；影响后续新建项目，不直接改动已有项目正文`,
+          }
+        }
+        const saved = await saveScenarioFramework({
+          scenario: sc,
+          frameworkName: validated.refName,
+          slots: nextSlots,
+          hasDescription,
+          description: desc,
+          hasDocFormatId,
+          docFormatId,
+        })
+        if (!saved.ok) return { ok: false, action, scenario: sc.name, error: saved.error }
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+        deps.log?.('host tool library action', { action, scenario: sc.name, framework: saved.frameworkName, modules: saved.moduleCount, tasks: saved.taskCount })
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          scenario: sc.name,
+          changed: ['framework', ...(hasDescription ? ['description'] : []), ...(hasDocFormatId ? ['docFormatId'] : [])],
+          preview: `已保存场景《${sc.name}》框架「${saved.frameworkName}」（${saved.moduleCount} 章 / ${saved.taskCount} 节 / ${saved.depEdgeCount} 条依赖边）`,
+          uiAction: {
+            kind: 'open_manager',
+            label: `在场景管理查看「${sc.name}」`,
+            manager: 'scenarios',
+            scenario: sc.name,
+          },
+        }
+      }
+
+      if (action === 'update_scenario_deps') {
+        const scRes = resolveScenarioByQuery(deps, args.scenario, false)
+        if (!scRes.ok) {
+          return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
+        }
+        const sc = scRes.scenario
+        const rawDeps = args.slotDeps
+        if (!Array.isArray(rawDeps) || rawDeps.length === 0) {
+          return { ok: false, action, scenario: sc.name, error: 'update_scenario_deps 必须提供非空的 slotDeps 数组' }
+        }
+        const fwName = typeof args.framework === 'string' ? args.framework.trim() : ''
+        const updates = rawDeps.map((item) => {
+          const o = item as { slotId?: unknown; deps?: unknown }
+          return {
+            slotId: String(o.slotId ?? '').trim(),
+            deps: Array.isArray(o.deps) ? o.deps.map((d) => String(d ?? '').trim()).filter((d) => d !== '') : [],
+          }
+        })
+        const applied = applySlotDepsUpdates(sc, updates, fwName)
+        if (!applied.ok) return { ok: false, action, scenario: sc.name, error: applied.error }
+
+        const validated = validateScenarioFrameworkCandidate(sc, applied.nextSlots, fwName)
+        if (!validated.ok) return { ok: false, action, scenario: sc.name, error: validated.error }
+
+        const guard = checkLibraryConfirmGuard(
+          exec,
+          action,
+          { scenario: sc.name, fwName: validated.refName, updates },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!guard.ok) {
+          const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            scenario: sc.name,
+            confirmToken: guard.confirmToken,
+            preview: `${bypassPrefix}将更新全局场景《${sc.name}》框架「${validated.refName}」的节点依赖（已通过 DAG 防成环校验）：${applied.changedSummary.join('；')}`,
+          }
+        }
+        const saved = await saveScenarioFramework({
+          scenario: sc,
+          frameworkName: validated.refName,
+          slots: applied.nextSlots,
+        })
+        if (!saved.ok) return { ok: false, action, scenario: sc.name, error: saved.error }
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+        deps.log?.('host tool library action', { action, scenario: sc.name, framework: saved.frameworkName, updatedDeps: updates.length })
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          scenario: sc.name,
+          changed: ['deps'],
+          preview: `已更新场景《${sc.name}》框架「${saved.frameworkName}」的 ${updates.length} 项节点依赖（当前共 ${saved.depEdgeCount} 条依赖边）`,
+          uiAction: {
+            kind: 'open_manager',
+            label: `在场景管理查看「${sc.name}」`,
+            manager: 'scenarios',
+            scenario: sc.name,
+          },
+        }
+      }
+
       if (action === 'create_cover') {
         const name = String(args.title ?? '').trim()
         const md = String(args.content ?? '').trim()
         if (name === '') return { ok: false, action, error: 'create_cover 需要提供非空的 title（封面名称）' }
         if (md === '') return { ok: false, action, error: 'create_cover 需要提供非空的 content（封面 Markdown 内容）' }
-        if (args.confirmed !== true) {
+        const safeErr = validateCoverMarkdownSafe(md)
+        if (safeErr != null) return { ok: false, action, error: safeErr }
+        if (parseCoverMd(md).lines.length === 0) {
+          return { ok: false, action, error: '封面 Markdown 解析不出任何有效块（只有空行或注释不算）' }
+        }
+        const ccGuard = checkLibraryConfirmGuard(exec, action, { name, md }, args.confirmed === true, args.confirmToken)
+        if (!ccGuard.ok) {
+          const bypassPrefix = ccGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
           return {
             ok: true,
             action,
             needsConfirmation: true,
+            confirmToken: ccGuard.confirmToken,
             title: name,
-            preview: `将在全局封面库中新建封面模板《${name}》（${md.split(/\r?\n/).length} 行内容）`,
+            preview: `${bypassPrefix}将在全局封面库中新建封面模板《${name}》（${md.split(/\r?\n/).length} 行内容，影响后续选用该封面的项目）`,
           }
         }
         try {
           const meta = createCover(assetRoot, { name, md })
           try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          deps.log?.('host tool library action', { action, coverId: meta.id, title: meta.name })
           return {
             ok: true,
             action,
@@ -4045,19 +5906,208 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      if (action === 'update_cover') {
+        const ref = String(args.coverId ?? args.title ?? '').trim()
+        if (ref === '') return { ok: false, action, error: 'update_cover 需要提供 coverId（目标封面 ID 或名称）' }
+        const hit = resolveCoverEntry(assetRoot, ref)
+        if (hit == null) return { ok: false, action, error: `全局封面库中未找到封面：${ref}` }
+
+        const hasExplicitCoverId = String(args.coverId ?? '').trim() !== ''
+        const rawTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
+        const nextTitle = rawTitle !== undefined && (hasExplicitCoverId || rawTitle !== hit.name) ? rawTitle : undefined
+        const nextContent = typeof args.content === 'string' ? args.content : undefined
+
+        if (nextTitle === undefined && nextContent === undefined) {
+          return { ok: false, action, error: 'update_cover 至少需要提供 title（改名）或 content（封面 Markdown）之一' }
+        }
+        if (nextTitle !== undefined) {
+          if (nextTitle.length > 60) return { ok: false, action, error: '封面名称最长 60 个字' }
+          if (nextTitle !== hit.name && listCovers(assetRoot).some((c) => c.name === nextTitle)) {
+            return { ok: false, action, error: `全局封面库已存在同名封面：${nextTitle}` }
+          }
+        }
+        let nextLineCount = hit.lineCount
+        if (nextContent !== undefined) {
+          if (nextContent.trim() === '') {
+            return { ok: false, action, error: '封面 Markdown 内容不能为空' }
+          }
+          const safeErr = validateCoverMarkdownSafe(nextContent)
+          if (safeErr != null) return { ok: false, action, error: safeErr }
+          const parsedNext = parseCoverMd(nextContent)
+          if (parsedNext.lines.length === 0) {
+            return { ok: false, action, error: '封面 Markdown 解析不出任何有效块（只有空行或注释不算）' }
+          }
+          nextLineCount = parsedNext.lines.length
+          const shrinkErr = checkLargeShrink(hit.md, nextContent, allowLargeShrink, '封面正文')
+          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
+        }
+
+        const willChange = [
+          ...(nextTitle !== undefined ? ['名称'] : []),
+          ...(nextContent !== undefined ? ['封面 Markdown'] : []),
+        ]
+        const beforeChars = hit.md.trim().length
+        const afterChars = nextContent !== undefined ? nextContent.trim().length : beforeChars
+
+        const ucGuard = checkLibraryConfirmGuard(exec, action, { coverId: hit.id, nextTitle: nextTitle ?? null, nextContent: nextContent ?? null }, args.confirmed === true, args.confirmToken)
+        if (!ucGuard.ok) {
+          const statsPart = nextContent !== undefined
+            ? `（${hit.lineCount} 行 → ${nextLineCount} 行，${beforeChars} 字 → ${afterChars} 字）`
+            : `（名称：${hit.name} → ${nextTitle}）`
+          const bypassPrefix = ucGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            confirmToken: ucGuard.confirmToken,
+            coverId: hit.id,
+            title: nextTitle ?? hit.name,
+            changed: willChange,
+            preview: `${bypassPrefix}将修改全局封面库封面《${hit.name}》（${hit.id}）的${willChange.join('、')}${statsPart}。注意：将修改全局封面库，影响后续使用该封面的项目。`,
+          }
+        }
+
+        try {
+          const meta = updateCover(assetRoot, hit.id, {
+            ...(nextTitle !== undefined ? { name: nextTitle } : {}),
+            ...(nextContent !== undefined ? { md: nextContent } : {}),
+          })
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          deps.log?.('host tool library action', {
+            action,
+            coverId: meta.id,
+            title: meta.name,
+            changed: willChange,
+          })
+          return {
+            ok: true,
+            action,
+            needsConfirmation: false,
+            coverId: meta.id,
+            title: meta.name,
+            changed: willChange,
+            preview: `已更新全局封面库封面《${meta.name}》（${hit.lineCount} 行 → ${meta.lineCount} 行）`,
+            uiAction: {
+              kind: 'open_manager',
+              label: `在封面管理中查看「${meta.name}」`,
+              manager: 'covers',
+              coverId: meta.id,
+            },
+          }
+        } catch (e) {
+          return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
+        }
+      }
+
+      if (action === 'import_cover') {
+        const resolved = resolveWhitelistedAttachment(deps, args.file, undefined, agentCwdOf(exec))
+        if (!resolved.ok) return { ok: false, action, error: resolved.error }
+        if (resolved.file.ext.toLowerCase().replace(/^\./, '') !== 'docx') {
+          return { ok: false, action, error: `import_cover 仅支持 .docx Word 封面模板，当前文件为：${resolved.file.fileName}` }
+        }
+        if (resolved.file.bytes > COVER_IMPORT_MAX_BYTES) {
+          return {
+            ok: false,
+            action,
+            error: `Word 封面文件超过 20 MB 上限（当前 ${(resolved.file.bytes / (1024 * 1024)).toFixed(1)} MB）`,
+          }
+        }
+
+        const rawTitle = typeof args.title === 'string' && args.title.trim() !== ''
+          ? args.title.trim()
+          : basename(resolved.file.fileName, extname(resolved.file.fileName))
+        const name = safeDialogName(rawTitle).slice(0, 60).trim()
+        if (name === '') return { ok: false, action, error: '无法推导有效的封面名称，请通过 title 参数指定' }
+
+        ensureCoverLibrary(assetRoot)
+        if (listCovers(assetRoot).some((c) => c.name === name)) {
+          return { ok: false, action, error: `全局封面库已存在同名封面「${name}」，为避免覆盖请通过 title 参数更换名称` }
+        }
+
+        const tmpAssetsDir = mkdtempSync(join(tmpdir(), 'dsh-cover-import-'))
+        try {
+          const imported = await importCoverDocx({
+            docxPath: resolved.file.abs,
+            assetsDir: tmpAssetsDir,
+          })
+          const assetFilter = filterImportedCoverAssets(tmpAssetsDir)
+          const allWarnings = [
+            ...imported.warnings,
+            ...assetFilter.rejected.map((f) => `已过滤不安全或不支持的图片资源：${f}`),
+          ]
+          const safeErr = validateCoverMarkdownSafe(imported.md)
+          if (safeErr != null) return { ok: false, action, error: safeErr }
+          if (parseCoverMd(imported.md).lines.length === 0) {
+            return { ok: false, action, error: 'Word 封面未解析出任何有效封面块，请确认文件内容不为空' }
+          }
+
+          const summary = `识别段落 ${imported.stats.paragraphs}、空行 ${imported.stats.blanks}、表格 ${imported.stats.tables}、图片 ${assetFilter.kept.length}、分页 ${imported.stats.pagebreaks}、告警 ${allWarnings.length} 条`
+          const icGuard = checkLibraryConfirmGuard(exec, action, { file: resolved.file.fileName, bytes: resolved.file.bytes, name }, args.confirmed === true, args.confirmToken)
+          if (!icGuard.ok) {
+            const bypassPrefix = icGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+            return {
+              ok: true,
+              action,
+              needsConfirmation: true,
+              confirmToken: icGuard.confirmToken,
+              title: name,
+              preview: `${bypassPrefix}将从 Word 文件「${resolved.file.fileName}」导入全局封面《${name}》（${summary}）。注意：将写入全局封面库，供后续所有项目选用。`,
+            }
+          }
+
+          const meta = createCover(assetRoot, {
+            name,
+            md: imported.md,
+            sourceName: resolved.file.fileName,
+            seedAssetsDir: tmpAssetsDir,
+          })
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          deps.log?.('host tool library action', {
+            action,
+            coverId: meta.id,
+            title: meta.name,
+            sourceName: resolved.file.fileName,
+            stats: imported.stats,
+            keptAssets: assetFilter.kept.length,
+            rejectedAssets: assetFilter.rejected.length,
+          })
+          return {
+            ok: true,
+            action,
+            needsConfirmation: false,
+            coverId: meta.id,
+            title: meta.name,
+            preview: `已从「${resolved.file.fileName}」导入全局封面《${meta.name}》（${summary}）`,
+            uiAction: {
+              kind: 'open_manager',
+              label: `在封面管理中查看「${meta.name}」`,
+              manager: 'covers',
+              coverId: meta.id,
+            },
+          }
+        } catch (e) {
+          return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
+        } finally {
+          try { rmSync(tmpAssetsDir, { recursive: true, force: true }) } catch { /* ignore */ }
+        }
+      }
+
       // action === 'create_deliverable_template'
       const name = String(args.title ?? '').trim()
       if (name === '') return { ok: false, action, error: 'create_deliverable_template 需要提供非空的 title（模板名称）' }
       const rawBody = String(args.content ?? '').trim()
       const desc = String(args.prompt ?? '').trim()
       const tplBody = rawBody !== '' ? rawBody : `# ${name}\n\n${desc !== '' ? desc + '\n' : ''}`
-      if (args.confirmed !== true) {
+      const cdGuard = checkLibraryConfirmGuard(exec, action, { name, tplBody, desc }, args.confirmed === true, args.confirmToken)
+      if (!cdGuard.ok) {
+        const bypassPrefix = cdGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
         return {
           ok: true,
           action,
           needsConfirmation: true,
+          confirmToken: cdGuard.confirmToken,
           title: name,
-          preview: `将在全局配套材料库中新建模板《${name}》`,
+          preview: `${bypassPrefix}将在全局配套材料库中新建模板《${name}》`,
         }
       }
       try {
@@ -4067,6 +6117,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           ...(desc !== '' ? { description: desc } : {}),
         })
         try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+        deps.log?.('host tool library action', { action, templateId: entry.id, title: entry.name })
         return {
           ok: true,
           action,
@@ -5222,6 +7273,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
       includePrereqs: { type: 'boolean', description: '可选（mode=original 时生效，默认开启）：优先带入指定或自动匹配的场景前置环节，无场景时自动带入内置通用前置环节（不进正文合稿）；传 false 可关闭' },
       maxTreeDepth: { type: 'integer', description: '可选（mode=original 时生效）：目录树最大拆分深度（1–9，默认 4；传 9 表示全部层级展开）；超出深度的 5–9 级子标题自动无损折入对应上级节点正文' },
       confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意后传 true；未传或 false 时只返回待确认预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认导入时原样回传（严禁同轮自批）' },
     },
     output: {
       schema: {
@@ -5230,6 +7282,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
         properties: {
           ok: { type: 'boolean', required: true },
           needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
           error: { type: 'string' },
           preview: { type: 'string' },
           scenarioCandidates: { type: 'array', items: scenarioCandidateSchema },
@@ -5280,8 +7333,16 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             ...(value.libMatchedSections != null ? [`- 命中同名节点库提示词章节数：${value.libMatchedSections}`] : []),
             ...((value.prereqNodesCount ?? 0) > 0 ? [`- 将带入前置环节节点数：${value.prereqNodesCount}${value.prereqSource ? `（来源：${value.prereqSource}）` : ''}`] : []),
             `- 未匹配章节处理：${value.unmatchedSummary ?? '无'}`,
-            '',
-            '请先向用户确认上述导入方案信息，获明确同意后再传 confirmed=true 执行建项目。',
+            ...(value.confirmToken
+              ? [
+                `- 授权令牌（confirmToken）：${value.confirmToken}`,
+                '',
+                '请立刻结束本轮回复，向用户确认上述导入方案信息，待用户下一轮明确同意后再携带此 confirmToken 与 confirmed=true 执行建项目（严禁同轮自批）。',
+              ]
+              : [
+                '',
+                '请先向用户确认上述导入方案信息，获明确同意后再传 confirmed=true 执行建项目。',
+              ]),
           ]
           return textBlock(lines.join('\n'))
         }
@@ -5383,7 +7444,21 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           ? (effectivePrereqSc != null ? `场景「${effectivePrereqSc.name}」` : '内置通用前置环节')
           : ''
 
-        if (args.confirmed !== true) {
+        const importGuard = checkLibraryConfirmGuard(
+          exec,
+          'solution_import_project',
+          {
+            abs,
+            mode,
+            name,
+            scenario: sc?.name ?? '',
+            includePrereqs,
+            maxTreeDepth: args.maxTreeDepth ?? null,
+          },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!importGuard.ok) {
           const summary = previewImportedProject({
             parsed,
             name,
@@ -5413,6 +7488,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           return {
             ok: true,
             needsConfirmation: true,
+            confirmToken: importGuard.confirmToken,
             mode,
             fileName,
             project: dir,
@@ -5429,7 +7505,7 @@ function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             unmatchedWithBodyCount: summary.unmatchedWithBodyCount,
             unmatchedTitles: summary.unmatchedTitles,
             unmatchedSummary: summary.unmatchedSummary,
-            preview,
+            preview: preview + confirmBlockSuffix(importGuard),
           }
         }
 
@@ -5533,7 +7609,7 @@ function formatMatchContextHints(text: string, indices: readonly number[], needl
 function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
-    description: '直接精准编辑或更新指定方案节点的正文并自动建立版本快照。当用户明确要求修改、替换、删改、清理某节点正文时，先调用 solution_read_unit 读取原文，再直接调用本工具落盘修改（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落），不要再把修改稿塞进 solution_add_unit_note 让用户手工粘贴；仅当记录待讨论备忘或背景资料、不改正文时才使用 solution_add_unit_note。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
+    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号（如 "4.4.3"）或节点标题' },
@@ -5562,6 +7638,14 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         type: 'boolean',
         description: '可选：安全防呆开关；原正文 > 500 字且新正文低于原正文 30% 时默认拦截，确需整篇精简时显式传 true（默认 false）',
       },
+      confirmed: {
+        type: 'boolean',
+        description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时仅返回改动预览与 confirmToken',
+      },
+      confirmToken: {
+        type: 'string',
+        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+      },
     },
     output: {
       schema: {
@@ -5569,6 +7653,9 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean', required: true },
+          needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
+          preview: { type: 'string' },
           error: { type: 'string' },
           projectCandidates: { type: 'array', items: projectCandidateSchema },
           unitCandidates: { type: 'array', items: unitCandidateSchema },
@@ -5615,6 +7702,20 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             + `字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）`
             + `${value.unchanged === true ? '（内容无变化）' : ''}。`,
           )
+        }
+        if (value.needsConfirmation === true) {
+          const lines = [
+            `【待用户确认】${value.preview ?? ''}`,
+            `- 目标节点：${label}`,
+            `- 预计变更：v${value.fromVersion ?? 0} → v${value.toVersion ?? 0}，字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）`,
+          ]
+          if (value.confirmToken) {
+            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('', '请立刻结束本轮回复，向用户展示以上改动预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
+          }
+          return textBlock(lines.join('\n'))
         }
         if (value.unchanged === true) {
           return textBlock(
@@ -5848,6 +7949,49 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           }
         }
 
+        const editGuard = checkImRequiredConfirmGuard(
+          exec,
+          'solution_edit_unit',
+          {
+            projectDir,
+            unitId: node.id,
+            mode,
+            edits: mode === 'patch' ? patchEdits : undefined,
+            content: mode !== 'patch' ? inputContent : undefined,
+            allowLargeShrink,
+          },
+          args.confirmed,
+          args.confirmToken,
+        )
+        if (!editGuard.ok) {
+          const unchanged = hadPrev && nextText === beforeText
+          const fromVersion = existingVer > 0 ? existingVer : (hadPrev ? 1 : 0)
+          const toVersion = unchanged ? fromVersion : fromVersion + 1
+          const deltaTxt = deltaChars >= 0 ? `+${deltaChars}` : String(deltaChars)
+          return {
+            ok: true as const,
+            dryRun: false,
+            needsConfirmation: true,
+            confirmToken: editGuard.confirmToken,
+            unchanged,
+            project: projectDir,
+            name: projectName,
+            unitId: node.id,
+            ...(hNum !== '' ? { headingNum: hNum } : {}),
+            title: node.title,
+            fromVersion,
+            toVersion,
+            beforeChars,
+            afterChars,
+            deltaChars,
+            appliedEdits,
+            wasConfirmed,
+            confirmed: wasConfirmed,
+            formulaFixed,
+            preview: `将修改节点「${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`,
+          }
+        }
+
         const rollbackArtifact = (): void => {
           try {
             if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)
@@ -5939,7 +8083,7 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         }
       })
 
-      if (!lockedRes.ok || lockedRes.dryRun) {
+      if (!lockedRes.ok || lockedRes.dryRun || ('needsConfirmation' in lockedRes && lockedRes.needsConfirmation === true)) {
         return lockedRes
       }
 
@@ -5989,7 +8133,7 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
 
   return defineTool({
     name: 'solution_edit_xlsx',
-    description: '纯 TS 外科式原位保真编辑方案项目中的 .xlsx 表格（100% 纯 TS，无损保留原样式/主题/图表/列宽/行高/合并区，自动重算同表与跨表公式并写入 fullCalcOnLoad="1"）。支持 set_cell / set_range / insert_rows / delete_rows / rename_sheet / add_sheet 六种原子操作；支持 dryRun=true 先预览逐格变更再落盘；若目标为项目板节点产物，落盘前自动备份基线版本、归档新版本、取消已确认、刷新预解析侧车并触发云同步。',
+    description: '纯 TS 外科式原位保真编辑方案项目中的 .xlsx 表格（100% 纯 TS，无损保留原样式/主题/图表/列宽/行高/合并区，自动重算同表与跨表公式并写入 fullCalcOnLoad="1"）。支持 set_cell / set_range / insert_rows / delete_rows / rename_sheet / add_sheet 六种原子操作；在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false）仅返回逐格前后值预览与 confirmToken，绝不落盘，须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。若目标为项目板节点产物，落盘前自动备份基线版本、归档新版本、取消已确认、刷新预解析侧车并触发云同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
       unit: { type: 'string', description: '可选（与 file 二选一）：目标 .xlsx 节点的 unitId、章节编号或标题' },
@@ -6002,6 +8146,8 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
       },
       dryRun: { type: 'boolean', description: '可选：默认 false；为 true 时仅校验与重算公式并返回逐格前后值 diff，绝不落盘' },
       note: { type: 'string', description: '可选：版本历史备注，默认 "AI 修订 Excel"' },
+      confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时仅返回逐格变更预览与 confirmToken' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
     },
     output: {
       schema: {
@@ -6009,6 +8155,9 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
         additionalProperties: false,
         properties: {
           ok: { type: 'boolean', required: true },
+          needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
+          preview: { type: 'string' },
           error: { type: 'string' },
           projectCandidates: { type: 'array', items: projectCandidateSchema },
           unitCandidates: { type: 'array', items: unitCandidateSchema },
@@ -6041,6 +8190,7 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           uiAction: uiActionSchema,
         },
       },
+      presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
           const lines = [`编辑 Excel 失败：${value.error ?? '未知错误'}`]
@@ -6054,9 +8204,11 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           }
           return textBlock(lines.join('\n'))
         }
-        const tag = value.dryRun === true ? '（预演 dryRun，未落盘）' : '（已原位落盘）'
+        const tag = value.needsConfirmation === true
+          ? '（待用户确认，未落盘）'
+          : (value.dryRun === true ? '（预演 dryRun，未落盘）' : '（已原位落盘）')
         const lines: string[] = [
-          `# Excel 编辑完成${tag}`,
+          value.needsConfirmation === true ? `【待用户确认】${value.preview ?? ''}` : `# Excel 编辑完成${tag}`,
           `- 文件：${value.fileRel ?? ''}${value.unitId ? `（节点 ${value.unitId}${value.title ? ` · ${value.title}` : ''}）` : ''}`,
           `- 涉及工作表：${(value.modifiedSheets ?? []).join('、') || '无'} ｜ 变更单元格：${value.changedCells ?? 0} 处 ｜ 重算公式：${value.recalculatedFormulas ?? 0} 个`,
         ]
@@ -6077,6 +8229,14 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
         if (warns.length > 0) {
           lines.push('', '## 提示')
           for (const w of warns.slice(0, 8)) lines.push(`- ${w}`)
+        }
+        if (value.needsConfirmation === true) {
+          if (value.confirmToken) {
+            lines.push('', `- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('请立刻结束本轮回复，向用户展示以上逐格变更预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
+          }
         }
         return textBlock(lines.join('\n'))
       },
@@ -6188,6 +8348,37 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      const xlsxGuard = checkImRequiredConfirmGuard(
+        exec,
+        'solution_edit_xlsx',
+        { projectDir, fileRel: targetRel, operations: ops },
+        args.confirmed,
+        args.confirmToken,
+      )
+      if (!xlsxGuard.ok) {
+        try {
+          const pre = editXlsxFile(targetAbs, ops, { dryRun: true })
+          return {
+            ok: true,
+            needsConfirmation: true,
+            confirmToken: xlsxGuard.confirmToken,
+            project: projectDir,
+            ...(targetNode != null ? { unitId: targetNode.id, title: targetNode.title } : {}),
+            fileRel: targetRel,
+            dryRun: false,
+            modifiedSheets: pre.modifiedSheets,
+            changedCells: pre.changedCells,
+            recalculatedFormulas: pre.recalculatedFormulas,
+            diffs: pre.diffs,
+            warnings: pre.warnings,
+            preview: `将原位修改表格「${targetRel}」（涉及工作表 ${pre.modifiedSheets.join('、') || '无'}，变更 ${pre.changedCells} 处单元格，重算 ${pre.recalculatedFormulas} 个公式）${confirmBlockSuffix(xlsxGuard)}`,
+          }
+        } catch (e) {
+          const msg = e instanceof XlsxEditError || e instanceof Error ? e.message : String(e)
+          return { ok: false, error: msg }
+        }
+      }
+
       try {
         const execResult = await withLock(projectDir, () => {
           const curBoard = load(projectDir).board
@@ -6251,22 +8442,71 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
+/** 为支持二次确认的写工具统一挂接前端「确认执行 / 取消」直调落盘动作 */
+function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
+  const rawExec = tool.execute
+  return {
+    ...tool,
+    execute: async (args: unknown, exec?: unknown) => {
+      const res = await rawExec(args as never, exec as never)
+      if (res != null && typeof res === 'object') {
+        const obj = res as {
+          ok?: unknown
+          needsConfirmation?: unknown
+          confirmToken?: unknown
+          preview?: unknown
+          uiAction?: ChatUiAction
+        }
+        const token = typeof obj.confirmToken === 'string' ? obj.confirmToken.trim() : ''
+        if (obj.ok === true && obj.needsConfirmation === true && token !== '') {
+          const entry = pendingLibraryConfirms[token]
+          const previewText = typeof obj.preview === 'string' ? obj.preview.trim() : ''
+          if (entry != null) {
+            entry.toolName = tool.name
+            entry.preview = previewText
+            entry.commit = async () => {
+              const argsObj = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : {}
+              const execObj = exec != null && typeof exec === 'object' ? (exec as { [k: string]: unknown }) : {}
+              const commitRes = await rawExec(
+                { ...argsObj, confirmed: true, confirmToken: token } as never,
+                { ...execObj, __directUserConfirm: true } as never,
+              )
+              return commitRes as PendingConfirmCommitResult
+            }
+          }
+          if (obj.uiAction == null) {
+            const confirmUiAction: ChatUiAction = {
+              kind: 'confirm_action',
+              label: '确认执行',
+              confirmToken: token,
+              ...(previewText !== '' ? { confirmPreview: previewText.slice(0, 160) } : {}),
+              confirmStatus: 'pending',
+            }
+            return { ...obj, uiAction: confirmUiAction }
+          }
+        }
+      }
+      return res
+    },
+  }
+}
+
 /** 构造方案工作台全部 13 个 DSH 原生工具定义 */
 export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   return [
     buildListProjectsTool(deps),
     buildProjectSnapshotTool(deps),
     buildReadUnitTool(deps),
-    buildAddUnitNoteTool(deps),
+    wrapConfirmableTool(buildAddUnitNoteTool(deps)),
     buildCheckTableFormulasTool(deps),
     buildLibraryQueryTool(deps),
-    buildCreateProjectTool(deps),
-    buildProjectActionTool(deps),
-    buildLibraryActionTool(deps),
+    wrapConfirmableTool(buildCreateProjectTool(deps)),
+    wrapConfirmableTool(buildProjectActionTool(deps)),
+    wrapConfirmableTool(buildLibraryActionTool(deps)),
     buildReadAttachmentTool(deps),
-    buildImportProjectTool(deps),
-    buildEditUnitTool(deps),
-    buildEditXlsxTool(deps),
+    wrapConfirmableTool(buildImportProjectTool(deps)),
+    wrapConfirmableTool(buildEditUnitTool(deps)),
+    wrapConfirmableTool(buildEditXlsxTool(deps)),
   ]
 }
 

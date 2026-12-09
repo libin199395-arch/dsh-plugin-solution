@@ -1431,6 +1431,9 @@ export interface ScenarioNodeCreateInput {
   form?: unknown
   prompt?: unknown
   templateText?: unknown
+  tags?: unknown
+  skills?: unknown
+  acceptance?: unknown
 }
 
 export interface ScenarioNodeCreateResult {
@@ -1767,6 +1770,9 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
 
   const title = parseTitle(input.title)
   if (title === undefined) throw new LibraryEditError(400, '标题不能为空')
+  const tagsReq = parseTagsInput(input.tags, '新建节点')
+  const skillsReq = parseSkills(input.skills)
+  const acceptanceReq = parseAcceptance(input.acceptance)
   const rawGroup = typeof input.group === 'string' && input.group.trim() !== '' ? input.group.trim() : '00-自定义节点'
   const groupSeg = safePathSeg(rawGroup, '00-自定义节点')
   const titleSeg = safePathSeg(title, 'node')
@@ -1792,7 +1798,9 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
       mode: 'fixed',
       cmd: 'snippet:' + snippetWrite.id,
       output,
-      acceptance: [],
+      acceptance: acceptanceReq ?? [],
+      ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+      ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
     }
     const { sha1Before, sha1After } = await writeNewScenarioNode({
       nodesDir: input.nodesDir,
@@ -1819,7 +1827,9 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
     kind: 'section',
     mode: 'generated',
     output,
-    acceptance: [],
+    acceptance: acceptanceReq ?? [],
+    ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+    ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
   }
   const { sha1Before, sha1After } = await writeNewScenarioNode({
     nodesDir: input.nodesDir,

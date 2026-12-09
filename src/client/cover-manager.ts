@@ -20,6 +20,7 @@ export function CoverLibraryModal(props: {
   toast: (s: string) => void
   onChanged?: (covers: CoverEntryView[]) => void
   dir?: string
+  initialCoverId?: string
 }): unknown {
   type GlobalCoverResp = {
     ok?: boolean
@@ -139,7 +140,7 @@ export function CoverLibraryModal(props: {
     }
   }
 
-  useEffect(() => { void loadList() }, [])
+  useEffect(() => { void loadList(props.initialCoverId) }, [])
 
   // 加载项目表单目录（用于变量与动态表单表格插入）
   useEffect(() => {

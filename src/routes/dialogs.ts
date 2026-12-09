@@ -1360,9 +1360,32 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         return await withLock(project, async () => {
           if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板：' + project)
           if (isRunning(project)) return sendErr(res, 409, '这个项目正在跑，先「中止」再删除')
+          const deleteFolder = body.deleteFolder === true
+          if (deleteFolder) {
+            const parentDir = normDir(dirname(project))
+            const parentKey = dirKey(parentDir)
+            const isManaged = (typeof deps.projectRoot === 'string' && deps.projectRoot.trim() !== '' && parentKey === dirKey(deps.projectRoot))
+              || (typeof deps.dialogsRoot === 'string' && deps.dialogsRoot.trim() !== '' && parentKey === dirKey(deps.dialogsRoot))
+            if (!isManaged) {
+              return sendErr(res, 400, '外部目录不支持一并删除本地文件夹，仅支持移出工作台')
+            }
+          }
           const boardDir = join(project, '.plan-board')
           let removed = false
-          if (existsSync(boardDir)) {
+          let deletedFolder = false
+          if (deleteFolder) {
+            try {
+              rmSync(project, { recursive: true, force: true })
+              removed = true
+              deletedFolder = true
+            } catch (e) {
+              const code = (e as { code?: string }).code
+              if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+                return sendErr(res, 409, '项目文件夹正被其他程序占用（如 Word、WPS 或资源管理器），请关闭占用窗口后重试')
+              }
+              return sendErr(res, 500, '删除本地项目文件夹失败：' + errText(e))
+            }
+          } else if (existsSync(boardDir)) {
             try {
               rmSync(boardDir, { recursive: true, force: true })
               removed = true
@@ -1373,8 +1396,8 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           await forgetProject(deps.stateDir, project)
           invalidateStateSnapshot(project)
           deps.cloudDaemon?.markProjectDeletedLocally(baseName(normDir(project)))
-          deps.log('dialog delete ' + project + ' board=' + String(removed))
-          return sendJson(res, 200, { ok: true, dir: project, removed })
+          deps.log('dialog delete ' + project + ' board=' + String(removed) + ' folder=' + String(deletedFolder))
+          return sendJson(res, 200, { ok: true, dir: project, removed, deletedFolder })
         })
       },
     },

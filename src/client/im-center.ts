@@ -62,7 +62,7 @@ export interface ImToolSummaryView {
 }
 
 export interface ChatUiActionView {
-  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager'
+  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
@@ -74,6 +74,10 @@ export interface ChatUiActionView {
   nodeKey?: string
   coverId?: string
   templateId?: string
+  confirmToken?: string
+  confirmPreview?: string
+  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  confirmResult?: string
 }
 
 export interface ImAttachmentView {
@@ -216,7 +220,19 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
     for (const m of run) {
       if (!Array.isArray(m.uiActions)) continue
       for (const a of m.uiActions) {
-        const k = JSON.stringify([a.kind, a.project ?? '', a.unitId ?? '', a.deliverableId ?? '', a.view ?? '', a.manager ?? '', a.scenario ?? ''])
+        const k = JSON.stringify([
+          a.kind,
+          a.project ?? '',
+          a.unitId ?? '',
+          a.deliverableId ?? '',
+          a.view ?? '',
+          a.manager ?? '',
+          a.scenario ?? '',
+          a.nodeKey ?? '',
+          a.coverId ?? '',
+          a.templateId ?? '',
+          a.confirmToken ?? '',
+        ])
         if (actSeen.has(k)) continue
         actSeen.add(k)
         runActions.push(a)
@@ -613,6 +629,7 @@ export const IM_HOME_STARTERS: readonly string[] = [
 /** 将后台返回的 uiAction 转为统一克制中文按钮文案 */
 export function uiActionLabelOf(action: ChatUiActionView): string {
   if (typeof action.label === 'string' && action.label.trim() !== '') return action.label.trim()
+  if (action.kind === 'confirm_action') return '确认执行'
   if (action.kind === 'open_project') return `进入《${action.name || '项目'}》工作台 →`
   if (action.kind === 'open_unit') return '定位到目标节点查看修改 →'
   if (action.kind === 'open_deliverable') return '打开配套材料 →'
@@ -1089,6 +1106,14 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   ))
   const [sending, setSending] = useState(false)
   const [aborting, setAborting] = useState(false)
+  const [confirmBusyMap, setConfirmBusyMap] = useState(() => ({} as { [token: string]: boolean }))
+  const [confirmLocalMap, setConfirmLocalMap] = useState(() => ({} as {
+    [token: string]: {
+      status: 'confirmed' | 'cancelled' | 'expired'
+      message?: string
+      uiAction?: ChatUiActionView
+    } | undefined
+  }))
   const [stagedFiles, setStagedFiles] = useState<string[]>(() => (
     initialTid !== '' ? [...(imStagedByThread.get(imThreadCacheKey(scopeDir, initialTid)) ?? [])] : []
   ))
@@ -2004,6 +2029,55 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       props.toast(e instanceof Error ? e.message : '存入节点补充失败')
     } finally {
       setSavingNote(false)
+    }
+  }
+
+  const handleConfirmUiAction = async (token: string, decision: 'confirm' | 'cancel') => {
+    const cleanToken = token.trim()
+    if (cleanToken === '' || confirmBusyMap[cleanToken]) return
+    setConfirmBusyMap((prev) => ({ ...prev, [cleanToken]: true }))
+    try {
+      const resp = await apiPost(API + '/im/confirm-action', {
+        token: cleanToken,
+        decision,
+        project: scopeDirRef.current,
+        threadId: activeIdRef.current,
+      }) as {
+        ok?: boolean
+        status?: 'confirmed' | 'cancelled' | 'expired' | 'error'
+        message?: string
+        uiAction?: ChatUiActionView
+      }
+      if (resp.status === 'confirmed' || resp.status === 'cancelled' || resp.status === 'expired') {
+        const finalStatus = resp.status
+        setConfirmLocalMap((prev) => ({
+          ...prev,
+          [cleanToken]: {
+            status: finalStatus,
+            ...(typeof resp.message === 'string' ? { message: resp.message } : {}),
+            ...(resp.uiAction != null ? { uiAction: resp.uiAction } : {}),
+          },
+        }))
+        if (finalStatus === 'confirmed') {
+          props.toast(resp.message || '已确认并执行完成')
+          props.onRefreshState()
+          void loadThreads()
+        } else if (finalStatus === 'cancelled') {
+          props.toast('已取消本次操作')
+        } else {
+          props.toast(resp.message || '该确认操作已过期，请重新发起')
+        }
+      } else {
+        props.toast(resp.message || '执行失败，请重试')
+      }
+    } catch (e) {
+      props.toast('确认请求失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setConfirmBusyMap((prev) => {
+        const next = { ...prev }
+        delete next[cleanToken]
+        return next
+      })
     }
   }
 
@@ -3191,14 +3265,86 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                     }
                     const renderUiActions = (acts?: ChatUiActionView[]): unknown => {
                       if (!Array.isArray(acts) || acts.length === 0) return null
-                      return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' },
-                        ...acts.map((act, aIdx) => h('button', {
-                          key: act.kind + '-' + String(aIdx),
-                          type: 'button',
-                          className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' ? ' is-pri' : ''),
-                          onClick: () => { triggerUiAction(act) },
-                        }, uiActionLabelOf(act))),
+                      const actionKeyOf = (a: ChatUiActionView): string => JSON.stringify([
+                        a.kind,
+                        a.project ?? '',
+                        a.unitId ?? '',
+                        a.deliverableId ?? '',
+                        a.view ?? '',
+                        a.manager ?? '',
+                        a.scenario ?? '',
+                        a.nodeKey ?? '',
+                        a.coverId ?? '',
+                        a.templateId ?? '',
+                      ])
+                      const existingActionKeys = new Set(
+                        acts.filter((a) => a.kind !== 'confirm_action').map((a) => actionKeyOf(a)),
                       )
+                      const els: unknown[] = []
+                      acts.forEach((act, aIdx) => {
+                        if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
+                          const tok = act.confirmToken.trim()
+                          const localState = confirmLocalMap[tok]
+                          const status = localState?.status ?? act.confirmStatus ?? 'pending'
+                          const busy = confirmBusyMap[tok] === true
+                          if (status === 'pending') {
+                            els.push(
+                              h('button', {
+                                key: 'confirm-ok-' + tok + '-' + String(aIdx),
+                                type: 'button',
+                                disabled: busy,
+                                className: 'sw-im-uiact is-pri',
+                                onClick: () => { void handleConfirmUiAction(tok, 'confirm') },
+                              }, busy ? '执行中…' : (act.label || '确认执行')),
+                              h('button', {
+                                key: 'confirm-cancel-' + tok + '-' + String(aIdx),
+                                type: 'button',
+                                disabled: busy,
+                                className: 'sw-im-uiact is-cancel',
+                                onClick: () => { void handleConfirmUiAction(tok, 'cancel') },
+                              }, '取消'),
+                            )
+                          } else {
+                            const badgeText = status === 'confirmed'
+                              ? '✓ 已确认执行'
+                              : (status === 'cancelled' ? '已取消' : '已过期，请重新发起')
+                            els.push(
+                              h('span', {
+                                key: 'confirm-badge-' + tok + '-' + String(aIdx),
+                                className: 'sw-im-confirm-badge is-' + status,
+                                title: localState?.message ?? act.confirmResult ?? '',
+                              }, badgeText),
+                            )
+                            const followAct = localState?.uiAction
+                            if (
+                              status === 'confirmed'
+                              && followAct != null
+                              && followAct.kind !== 'confirm_action'
+                              && !existingActionKeys.has(actionKeyOf(followAct))
+                            ) {
+                              existingActionKeys.add(actionKeyOf(followAct))
+                              els.push(
+                                h('button', {
+                                  key: 'confirm-follow-' + tok + '-' + String(aIdx),
+                                  type: 'button',
+                                  className: 'sw-im-uiact' + (followAct.kind === 'open_project' || followAct.kind === 'open_unit' ? ' is-pri' : ''),
+                                  onClick: () => { triggerUiAction(followAct) },
+                                }, uiActionLabelOf(followAct)),
+                              )
+                            }
+                          }
+                          return
+                        }
+                        els.push(
+                          h('button', {
+                            key: act.kind + '-' + String(aIdx),
+                            type: 'button',
+                            className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' ? ' is-pri' : ''),
+                            onClick: () => { triggerUiAction(act) },
+                          }, uiActionLabelOf(act)),
+                        )
+                      })
+                      return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
                     }
                     if (block.kind === 'process_only') {
                       return h('div', { key: block.process.key, className: 'sw-im-msg is-ai' },

@@ -224,6 +224,7 @@ function CompactTagsRow(props: {
 export function NodeLibManager(props: {
   scenarios: ScenarioView[]
   initialDir: string
+  initialNodeKey?: string
   onClose: () => void
   toast: (s: string) => void
 }): unknown {
@@ -415,11 +416,15 @@ export function NodeLibManager(props: {
       setAllTags(Array.isArray(j.allTags) ? j.allTags : [])
       setScenarioTags(Array.isArray(j.scenarioTags) ? j.scenarioTags : [])
       setListIssues(Array.isArray(j.issues) ? j.issues.filter((x) => typeof x === 'string') : [])
-      // 首次加载且尚未选中任何节点时，自动选中上次记忆的节点或第一项（消除大片空白页）
+      // 首次加载且尚未选中任何节点时，优先定位外部跳转指定的节点，其次上次记忆或第一项
       if (selKey === '' && loadedRows.length > 0) {
+        const wantFocus = String(props.initialNodeKey ?? '').trim()
+        const focusHit = wantFocus !== '' ? loadedRows.find((r) => r.key === wantFocus || r.id === wantFocus) : undefined
         let remembered = ''
         try { remembered = localStorage.getItem('sw-nlm-sel:' + dir) ?? '' } catch { remembered = '' }
-        const targetKey = loadedRows.some((r) => r.key === remembered) ? remembered : loadedRows[0].key
+        const targetKey = focusHit != null
+          ? focusHit.key
+          : (loadedRows.some((r) => r.key === remembered) ? remembered : loadedRows[0].key)
         doSelect(targetKey)
       }
     } catch (e: unknown) {

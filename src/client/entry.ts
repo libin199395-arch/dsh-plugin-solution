@@ -579,6 +579,8 @@ export interface EntryOpenManagerReq {
   seq: number
   manager: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
   scenario?: string
+  nodeKey?: string
+  coverId?: string
 }
 
 export function Entry(props: {
@@ -614,6 +616,7 @@ export function Entry(props: {
   const [delDlg, setDelDlg] = useState<DialogView | null>(null)
   const [delBusy, setDelBusy] = useState(false)
   const [delErr, setDelErr] = useState('')
+  const [delFolder, setDelFolder] = useState(false)
   /** Prompt 121-6：项目卡片 ⋯ / 右键操作菜单 + 重命名弹窗 + 切换/解绑场景弹窗 */
   const [cardMenu, setCardMenu] = useState<{ dlg: DialogView; x: number; y: number } | null>(null)
   const cardMenuRef = useRef<HTMLDivElement | null>(null)
@@ -637,8 +640,10 @@ export function Entry(props: {
   const lastScnDirRef = useRef('')
   /** v0.46.0：首页「节点库管理」弹层（场景维度，直接改库） */
   const [libMgr, setLibMgr] = useState(false)
+  const [libMgrFocusKey, setLibMgrFocusKey] = useState('')
   /** 全局封面库管理弹层（跨所有项目共用） */
   const [coverLib, setCoverLib] = useState(false)
+  const [coverLibFocusId, setCoverLibFocusId] = useState('')
   const [formatLib, setFormatLib] = useState(false)
   const [deliverableLib, setDeliverableLib] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
@@ -1010,8 +1015,10 @@ export function Entry(props: {
         const idx = scenarios.findIndex((s) => s.name.trim().toLowerCase() === want || s.name.toLowerCase().includes(want))
         if (idx >= 0) setSel(idx)
       }
+      setLibMgrFocusKey(String(req.nodeKey ?? '').trim())
       setLibMgr(true)
     } else if (req.manager === 'covers') {
+      setCoverLibFocusId(String(req.coverId ?? '').trim())
       setCoverLib(true)
     } else if (req.manager === 'formats') {
       setFormatLib(true)
@@ -1052,12 +1059,21 @@ export function Entry(props: {
   const removeDialog = async (): Promise<void> => {
     const d = delDlg
     if (d == null || delBusy) return
+    const withFolder = delFolder
     setDelBusy(true); setDelErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/dialog/delete', { dialog: d.dir })
+      const j = await apiPost<{ ok?: boolean; error?: string; deletedFolder?: boolean }>(
+        API + '/dialog/delete',
+        { dialog: d.dir, deleteFolder: withFolder },
+      )
       if (j.ok !== true) { setDelErr(String(j.error ?? '请求失败')); return }
       setDelDlg(null)
-      props.toast('已删除项目板：' + d.name + '（目录里的文件与工作区都保留）')
+      setDelFolder(false)
+      props.toast(
+        j.deletedFolder === true
+          ? '已彻底删除项目与本地文件夹：' + d.name
+          : '已删除项目：' + d.name + '（本地文件与素材已保留）',
+      )
       await load()
     } catch (e) {
       setDelErr(e instanceof Error ? e.message : String(e))
@@ -1759,17 +1775,19 @@ export function Entry(props: {
     // v0.46.0：首页节点管理（默认当前选中的场景，可切换）
     libMgr
       ? h(NodeLibManager, {
-        key: 'node-lib:' + (cur?.dir ?? ''),
+        key: 'node-lib:' + (cur?.dir ?? '') + ':' + libMgrFocusKey,
         scenarios,
         initialDir: cur?.dir ?? '',
-        onClose: () => setLibMgr(false),
+        initialNodeKey: libMgrFocusKey,
+        onClose: () => { setLibMgr(false); setLibMgrFocusKey('') },
         toast: props.toast,
       })
       : null,
     coverLib
       ? h(CoverLibraryModal, {
-        key: 'cover-lib',
-        onClose: () => setCoverLib(false),
+        key: 'cover-lib:' + coverLibFocusId,
+        initialCoverId: coverLibFocusId,
+        onClose: () => { setCoverLib(false); setCoverLibFocusId('') },
         toast: props.toast,
       })
       : null,
@@ -1931,6 +1949,7 @@ export function Entry(props: {
             const target = cardMenu.dlg
             setCardMenu(null)
             setDelErr('')
+            setDelFolder(false)
             setDelDlg(target)
           },
         }, '删除项目'),
@@ -2038,23 +2057,46 @@ export function Entry(props: {
       ? null
       : h(Sheet, {
         key: 'del-dlg',
-        title: '删除项目板',
+        title: '删除项目',
         sub: delDlg.name,
-        onClose: () => { if (!delBusy) setDelDlg(null) },
+        onClose: () => { if (!delBusy) { setDelDlg(null); setDelFolder(false) } },
         footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '目录与文件保留'),
+          h('span', { className: 'sw-footl' }, delFolder ? '将彻底删除本地文件夹（不可恢复）' : '本地文件与素材均保留'),
           h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-btn', disabled: delBusy, onClick: () => setDelDlg(null) }, '取消'),
-          h('button', { className: 'sw-btn danger', disabled: delBusy, onClick: () => { void removeDialog() } }, delBusy ? '删除中…' : '确认删除'),
+          h('button', { className: 'sw-btn', disabled: delBusy, onClick: () => { setDelDlg(null); setDelFolder(false) } }, '取消'),
+          h(
+            'button',
+            { className: 'sw-btn danger', disabled: delBusy, onClick: () => { void removeDialog() } },
+            delBusy ? '删除中…' : (delFolder ? '彻底删除项目与文件' : '确认删除'),
+          ),
         ),
       },
         h('div', { className: 'sw-form' },
           h('div', { className: 'sw-form-warn' },
-            '将删除这个项目的 .plan-board（节点表、运行记录、工作区绑定），不可恢复。',
+            delFolder
+              ? '将从工作台移除该项目，并彻底删除下方本地项目文件夹内的全部内容（正文、成品文档、参考素材与进度记录），不可恢复！'
+              : '将从工作台移除该项目并清除编排进度与运行记录，不可恢复。',
             h('br'),
-            '会保留：目录里的交付件与素材、侧栏里的工作区（节点进度不保留）。',
+            delFolder
+              ? '若已开启云同步，云盘备份不会一并删除，也不会被自动拉回。'
+              : '本地文件夹中的正文、成品文档与参考素材都会保留；若已开启云同步，云盘备份不会一并删除，也不会被自动拉回。',
           ),
           h('div', { className: 'sw-hint', style: { wordBreak: 'break-all' } }, delDlg.dir),
+          h(
+            'label',
+            { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: delBusy ? 'default' : 'pointer', fontSize: 13, marginTop: 4 } },
+            h('input', {
+              type: 'checkbox',
+              checked: delFolder,
+              disabled: delBusy,
+              onChange: (e: { target: { checked: boolean } }) => setDelFolder(e.target.checked),
+            }),
+            h(
+              'span',
+              { style: delFolder ? { color: 'var(--sw-danger, #dc2626)', fontWeight: 600 } : undefined },
+              '同时彻底删除本地项目文件夹（含正文、成品与素材，不可恢复）',
+            ),
+          ),
           delErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, delErr),
         ),
       ),

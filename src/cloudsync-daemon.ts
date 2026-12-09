@@ -477,8 +477,19 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         abortedEarly = true
       }
 
-      // 2. 全部项目自动推拉
-      for (const item of overview.projects) {
+      // 2. 全部项目自动推拉（先收集待补改名的旧项目名并优先推送补救，防止旧名被 remote_only 复活拉回）
+      const pendingRenameOldNames = new Set<string>()
+      for (const p of overview.projects) {
+        const from = typeof p.pendingRemoteRenameFrom === 'string' ? p.pendingRemoteRenameFrom.trim() : ''
+        if (from !== '' && nameKey(from) !== nameKey(p.projectName)) {
+          pendingRenameOldNames.add(nameKey(from))
+        }
+      }
+      const orderedProjects = [
+        ...overview.projects.filter((p) => typeof p.pendingRemoteRenameFrom === 'string' && p.pendingRemoteRenameFrom.trim() !== ''),
+        ...overview.projects.filter((p) => typeof p.pendingRemoteRenameFrom !== 'string' || p.pendingRemoteRenameFrom.trim() === ''),
+      ]
+      for (const item of orderedProjects) {
         if (stopped || isManualBusy()) {
           abortedEarly = true
           break
@@ -534,8 +545,8 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         }
 
         if (item.status === 'remote_only') {
-          if (isDeletedName(item.projectName)) {
-            // 防删除复活：本地主动删除的项目绝不自动拉回
+          if (isDeletedName(item.projectName) || pendingRenameOldNames.has(nameKey(item.projectName))) {
+            // 防删除/改名复活：本地主动删除或已被重命名认领的旧项目名绝不自动拉回
             continue
           }
           currentAction = '正在拉取云端新项目：' + item.projectName
@@ -837,7 +848,12 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     if (stopped) return
     removePendingProject(oldDir, oldName)
     removeConflict('project', oldName)
+    const cleanOld = typeof oldName === 'string' ? oldName.trim() : ''
     const cleanNew = typeof newName === 'string' ? newName.trim() : ''
+    if (cleanOld !== '' && nameKey(cleanOld) !== nameKey(cleanNew)) {
+      // 防改名复活：云端改名暂未生效或他端残留旧目录时，绝不把旧项目名当成 remote_only 拉回本地
+      markProjectDeletedLocally(cleanOld)
+    }
     if (cleanNew !== '' && isDeletedName(cleanNew)) {
       clearDeletedProject(cleanNew)
     }

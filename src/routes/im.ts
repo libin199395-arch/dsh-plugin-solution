@@ -26,6 +26,7 @@ import {
   resolve as resolvePath,
 } from 'node:path'
 import { inflight } from '../control.js'
+import { cancelPendingConfirmAction, executePendingConfirmAction, getPendingConfirmStatus } from '../host-tools.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
   abortImSession,
@@ -89,6 +90,7 @@ import {
   safeRelativeAttachRef,
   type ChatMessageAttachment,
   type ChatMessageItem,
+  type ChatUiAction,
   type DiagAlert,
   type SessionMetrics,
 } from '../session-diag.js'
@@ -727,13 +729,79 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
 }
 
 /** 统一补齐消息附件的 `exists`、真实 `bytes` 与安全相对 `ref`（绝不透出本机绝对路径，不修改原消息对象） */
+function enrichConfirmUiActions(acts: readonly ChatUiAction[] | undefined): ChatUiAction[] | undefined {
+  if (!Array.isArray(acts) || acts.length === 0) return undefined
+  let changed = false
+  const out: ChatUiAction[] = []
+  const followUps: ChatUiAction[] = []
+  for (const act of acts) {
+    if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
+      const live = getPendingConfirmStatus(act.confirmToken)
+      if (live.status !== act.confirmStatus || (live.message != null && live.message !== act.confirmResult)) {
+        changed = true
+      }
+      out.push({
+        ...act,
+        confirmStatus: live.status,
+        ...(live.message != null ? { confirmResult: live.message } : {}),
+      })
+      if (live.status === 'confirmed' && live.uiAction != null) {
+        changed = true
+        followUps.push(live.uiAction)
+      }
+    } else {
+      out.push(act)
+    }
+  }
+  if (!changed) return undefined
+  if (followUps.length === 0) return out
+  const seen = new Set(
+    out.map((a) => JSON.stringify([
+      a.kind,
+      a.project ?? '',
+      a.unitId ?? '',
+      a.deliverableId ?? '',
+      a.view ?? '',
+      a.manager ?? '',
+      a.scenario ?? '',
+      a.nodeKey ?? '',
+      a.coverId ?? '',
+      a.templateId ?? '',
+      a.confirmToken ?? '',
+    ])),
+  )
+  const merged = [...out]
+  for (const f of followUps) {
+    const k = JSON.stringify([
+      f.kind,
+      f.project ?? '',
+      f.unitId ?? '',
+      f.deliverableId ?? '',
+      f.view ?? '',
+      f.manager ?? '',
+      f.scenario ?? '',
+      f.nodeKey ?? '',
+      f.coverId ?? '',
+      f.templateId ?? '',
+      f.confirmToken ?? '',
+    ])
+    if (seen.has(k)) continue
+    seen.add(k)
+    merged.push(f)
+  }
+  return merged
+}
+
 export function enrichMessageAttachments(
   messages: readonly ChatMessageItem[],
   opts: { project: string; threadId?: string; stateDir?: string },
 ): ChatMessageItem[] {
   const { isHome } = resolveEffectiveScope(opts.project)
   return messages.map((m) => {
-    if (!Array.isArray(m.attachments) || m.attachments.length === 0) return m
+    const nextUiActions = enrichConfirmUiActions(m.uiActions)
+    if (!Array.isArray(m.attachments) || m.attachments.length === 0) {
+      return nextUiActions != null ? { ...m, uiActions: nextUiActions } : m
+    }
     const enriched: ChatMessageAttachment[] = m.attachments.map((att) => {
       const lookupName = hasUnsafeImAttachInput(att.name) ? attachmentBaseName(att.name) : att.name
       const lookupRef = hasUnsafeImAttachInput(att.ref ?? '') ? undefined : att.ref
@@ -763,7 +831,7 @@ export function enrichMessageAttachments(
         exists: false,
       }
     })
-    return { ...m, attachments: enriched }
+    return { ...m, attachments: enriched, ...(nextUiActions != null ? { uiActions: nextUiActions } : {}) }
   })
 }
 
@@ -1902,6 +1970,45 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         res.writeHead(200, headers)
         res.end(buf)
         return
+      },
+    },
+
+    /* 7.8. POST /im/confirm-action（前端按钮直调执行或取消待确认写操作，零二次 LLM 耗时） */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/im/confirm-action',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const token = String(body.token ?? body.confirmToken ?? '').trim()
+        if (token === '') return sendErr(res, 400, '需要 token')
+        const decision = String(body.decision ?? 'confirm').trim().toLowerCase()
+        const rawProject = String(body.project ?? '').trim()
+        const threadId = String(body.threadId ?? '').trim()
+
+        if (decision === 'cancel') {
+          const canceled = cancelPendingConfirmAction(token)
+          if (rawProject !== '') {
+            const { scopeProject } = resolveEffectiveScope(rawProject)
+            emitImEvent(scopeProject, {
+              type: 'thread_updated',
+              ...(threadId !== '' ? { threadId } : {}),
+            })
+          }
+          return sendJson(res, 200, canceled)
+        }
+
+        const result = await executePendingConfirmAction(token)
+        if (result.ok && rawProject !== '') {
+          const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
+          if (!isHome) invalidateStateSnapshot(scopeProject)
+          emitImEvent(scopeProject, {
+            type: 'thread_updated',
+            ...(threadId !== '' ? { threadId } : {}),
+            boardChanged: true,
+          })
+        }
+        return sendJson(res, 200, result)
       },
     },
 

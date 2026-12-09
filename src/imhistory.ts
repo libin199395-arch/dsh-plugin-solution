@@ -97,10 +97,45 @@ export function safeImHistoryFileName(threadId: string): string {
 }
 
 /** 剥离发给模型时拼接的跨设备续聊历史前缀，确保 UI 气泡与快照只保留纯净用户原话 */
+const WORKBENCH_HANDBOOK_START_MARKER = '【方案工作台全景认知手册 · 系统前置背景】'
+const WORKBENCH_HANDBOOK_END_MARKER = '【认知手册结束，以下为用户本轮消息】'
+const WORKBENCH_HANDBOOK_PREFIX_RE = /^【方案工作台全景认知手册 · 系统前置背景】[\s\S]*?【认知手册结束，以下为用户本轮消息】\s*/
+
+export const WORKBENCH_HANDBOOK_TEXT = [
+  '你是「方案工作台」的专属工作台助手，协助用户以自然语言高效、安全地操控整个工作台。',
+  '',
+  '一、主链路三层模型（核心心智）',
+  '1. 节点库（全局资产）：最小写作单元。从模板拆节点 = 按带实质内容的标题「一节一节点」拆分（扁平存储，用 group 分章、tags 归类）；形态含生成类/固定模板类/表单类/图节点；写作提示词二级标题必须严格使用标准六栏：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（细分小节用 ###）。',
+  '2. 场景库（全局资产）：负责目录层级树（框架）+ 节点绑定 + 前置环节 + 节点依赖顺序（DAG）+ 默认格式/封面配置；多场景可共享同一套节点库。',
+  '3. 项目工作台（单项目实例）：引用场景新建，或导入已有 .docx 拆章节树；支持填前置信息/冻结清单基线、按依赖并行开工或单节生成、AI初审与人工确认、合稿出稿。',
+  '',
+  '二、工作台完整能力版图',
+  '- 正文/表格/素材/版本：支持 Markdown 正文局部/整篇修订与表格公式验算重算、.xlsx 清单受控编辑、素材库与补充记录管理、每次保存自动归档版本快照（支持红线对比与回滚）。',
+  '- 排版/封面/配套材料/PPT/出稿：支持全局与项目封面库（块级 Markdown、变量、Word .docx 一键导入与实值调版）、全局格式库（纸张/字体/1-9级编号/表样式/页眉页脚/横纵分节）、配套评审材料库与 PPT 演示稿（主题/页纲/备注/.pptx 导出）、A4 全文所见即所得预览、原生 SVG 架构图编辑，以及纯 TS 原生合稿 .docx/.pdf。',
+  '- 审阅与运维：意见修订中心（导入 Word 批注逐条修订留痕）、.zip 语义迁移交接、OneDrive 云同步与 AI 用量账单。',
+  '',
+  '三、工具边界与作业纪律',
+  '- 搭体系默认顺序：先拆节点（一节一节点，大批量优先用 batch_create_nodes） → 再用 create_scenario / update_scenario_framework / update_scenario_deps 配场景目录树与 DAG 依赖（先用 solution_library_query(kind=scenarios, scenario=...) 查清现有结构） → 最后建项目；用户未要求建项目时绝不主动建议导入建项目。',
+  '- 项目内 PPT 汇报材料可通过 solution_project_action 闭环操控：create_deliverable（deliverableKind=ppt 新建）→ read_ppt（读页纲与可用主题）→ edit_ppt（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲），完成后给出 open_deliverable 按钮直达 PPT 编辑器。',
+  '- 严禁绕过 solution_* 工具直接用 shell/write 修改项目数据或全局资产库；不支持的破坏性删除或可视化排版操作（如删除资产、A4原位调版、SVG绘图、意见修订逐条采纳、迁移打包）须诚实告知并给出 open_manager / open_view 跳转卡片。',
+  '- 所有写操作必须严格两阶段授权：先调用预览拿到摘要与 confirmToken 展示给用户，获用户明确同意后再携同一个 confirmToken 与 confirmed=true 落盘；若用户切换了目标场景或调整了方案，必须重新预览确认；操作完成后引导用户点击跳转按钮直达定位查看。',
+].join('\n')
+
+export function prependWorkbenchHandbook(prompt: string): string {
+  const body = String(prompt ?? '')
+  if (body.startsWith(WORKBENCH_HANDBOOK_START_MARKER)) return body
+  return `${WORKBENCH_HANDBOOK_START_MARKER}\n${WORKBENCH_HANDBOOK_TEXT}\n${WORKBENCH_HANDBOOK_END_MARKER}\n\n${body}`
+}
+
 export function stripContinuationPromptPrefix(text: string): string {
-  const s = String(text ?? '')
-  if (!s.startsWith(CONTINUATION_START_MARKER)) return s
-  return s.replace(CONTINUATION_PREFIX_RE, '')
+  let s = String(text ?? '')
+  if (s.startsWith(WORKBENCH_HANDBOOK_START_MARKER)) {
+    s = s.replace(WORKBENCH_HANDBOOK_PREFIX_RE, '')
+  }
+  if (s.startsWith(CONTINUATION_START_MARKER)) {
+    s = s.replace(CONTINUATION_PREFIX_RE, '')
+  }
+  return s
 }
 
 function sanitizeAttachments(raw: readonly ChatMessageAttachment[] | undefined): ChatMessageAttachment[] | undefined {

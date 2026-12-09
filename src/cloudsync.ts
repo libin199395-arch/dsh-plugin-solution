@@ -205,6 +205,7 @@ export interface ProjectOverviewItem {
   lastSyncAt: string | null
   remoteUpdatedAt: string | null
   remoteDeviceName: string | null
+  pendingRemoteRenameFrom?: string
 }
 
 export interface AssetsOverview {
@@ -1913,6 +1914,7 @@ export async function getCloudOverview(opts: {
       lastSyncAt: local?.syncState?.lastSyncAt || null,
       remoteUpdatedAt: remote?.updatedAt || null,
       remoteDeviceName: remote?.deviceName || null,
+      ...(local?.syncState?.pendingRemoteRenameFrom ? { pendingRemoteRenameFrom: local.syncState.pendingRemoteRenameFrom } : {}),
     }
   })
 

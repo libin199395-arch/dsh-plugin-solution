@@ -61,6 +61,7 @@ import {
   mergeImHistoryMessages,
   mirrorHomeThreadsToShared,
   persistSessionHistorySnapshot,
+  prependWorkbenchHandbook,
   projectImHistoryDir,
   readImHistorySnapshot,
   resolveImHistoryDir,
@@ -4742,7 +4743,11 @@ export async function sendImSessionMessage(
   const continuationBuilt = needsContinuationContext && continuationSnapshot != null
     ? buildCrossDeviceContinuationPrompt(continuationSnapshot, baseUserPrompt)
     : { prompt: baseUserPrompt, injectedTurns: 0 }
-  const modelPrompt = continuationBuilt.prompt
+  const existingAgentEvents = (agent as { session?: { events?: unknown } })?.session?.events
+  const isFirstAssistantTurn = !Array.isArray(existingAgentEvents) || existingAgentEvents.length === 0
+  const modelPrompt = isFirstAssistantTurn && isHome
+    ? prependWorkbenchHandbook(continuationBuilt.prompt)
+    : continuationBuilt.prompt
 
   imSessionErrors.delete(sid)
 

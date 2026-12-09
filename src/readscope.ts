@@ -252,11 +252,14 @@ export interface ImChatGuard {
 
 /** sessionId → IM 助手轻护栏；未登记 = 普通对话，完全不拦 */
 const imChatGuards = new Map<string, ImChatGuard>()
+/** sessionId → 单调递增的 IM 用户轮次号（每次进入新一轮用户对话时自增，用于禁止同轮自批） */
+const imChatTurns: { [sessionId: string]: number | undefined } = Object.create(null)
 
 export function setImChatGuard(sessionId: string, guard: ImChatGuard): void {
   const id = String(sessionId ?? '').trim()
   if (id === '') return
   imChatGuards.set(id, guard)
+  imChatTurns[id] = (imChatTurns[id] ?? 0) + 1
 }
 
 export function clearImChatGuard(sessionId: string): void {
@@ -268,6 +271,11 @@ export function clearImChatGuard(sessionId: string): void {
 export function imChatGuardOf(sessionId: string | undefined | null): ImChatGuard | null {
   const id = String(sessionId ?? '').trim()
   return id === '' ? null : (imChatGuards.get(id) ?? null)
+}
+
+export function imChatTurnOf(sessionId: string | undefined | null): number {
+  const id = String(sessionId ?? '').trim()
+  return id === '' ? 0 : (imChatTurns[id] ?? 0)
 }
 
 function isInsideProtectedDir(absPath: string, rootDir: string): boolean {

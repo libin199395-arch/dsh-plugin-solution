@@ -329,6 +329,12 @@ export const IM_CSS = `
 .sw-im-uiact:hover{background:#f8fafc;border-color:#94a3b8}
 .sw-im-uiact.is-pri{background:#2563eb;border-color:#2563eb;color:#fff}
 .sw-im-uiact.is-pri:hover{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
+.sw-im-uiact.is-cancel{color:#64748b}
+.sw-im-uiact.is-cancel:hover{background:#fef2f2;border-color:#fecaca;color:#dc2626}
+.sw-im-uiact:disabled{opacity:.55;cursor:not-allowed}
+.sw-im-confirm-badge{display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap}
+.sw-im-confirm-badge.is-confirmed{background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
+.sw-im-confirm-badge.is-cancelled,.sw-im-confirm-badge.is-expired{background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b}
 
 /* Prompt 241：消息中心轻量内置图片预览灯箱 */
 .sw-im-imgbox{position:fixed;inset:0;padding:20px;padding-top:48px;z-index:12000;-webkit-app-region:no-drag;app-region:no-drag;background:rgba(15,23,42,.72);backdrop-filter:blur(4px);display:flex;flex-direction:column;align-items:center;gap:14px;box-sizing:border-box;font-family:var(--sw-font-sans)}

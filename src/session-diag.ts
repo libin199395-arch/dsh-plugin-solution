@@ -500,7 +500,7 @@ export interface ChatToolSummary {
 }
 
 export interface ChatUiAction {
-  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager'
+  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
@@ -512,6 +512,10 @@ export interface ChatUiAction {
   nodeKey?: string
   coverId?: string
   templateId?: string
+  confirmToken?: string
+  confirmPreview?: string
+  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  confirmResult?: string
 }
 
 export interface ChatMessageAttachment {
@@ -748,9 +752,10 @@ export function extractContentParts(content: unknown): { text: string; attachmen
   return { text: texts.join('\n').trim(), attachments }
 }
 
-const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_view', 'open_manager'])
+const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_view', 'open_manager', 'confirm_action'])
 const UI_ACTION_VIEWS = new Set(['project', 'deliverables', 'versions', 'assemble'])
 const UI_ACTION_MANAGERS = new Set(['scenarios', 'nodes', 'covers', 'formats', 'deliverables'])
+const UI_ACTION_CONFIRM_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'expired'])
 
 function strField(obj: Record<string, unknown>, key: string): string | undefined {
   const v = obj[key]
@@ -776,6 +781,10 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   const nodeKey = strField(o, 'nodeKey')
   const coverId = strField(o, 'coverId')
   const templateId = strField(o, 'templateId')
+  const confirmToken = strField(o, 'confirmToken')
+  const confirmPreview = strField(o, 'confirmPreview')
+  const confirmStatus = strField(o, 'confirmStatus')
+  const confirmResult = strField(o, 'confirmResult')
   if (label != null) out.label = label
   if (project != null) out.project = project
   if (name != null) out.name = name
@@ -787,6 +796,12 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   if (nodeKey != null) out.nodeKey = nodeKey
   if (coverId != null) out.coverId = coverId
   if (templateId != null) out.templateId = templateId
+  if (confirmToken != null) out.confirmToken = confirmToken
+  if (confirmPreview != null) out.confirmPreview = confirmPreview
+  if (confirmStatus != null && UI_ACTION_CONFIRM_STATUSES.has(confirmStatus)) {
+    out.confirmStatus = confirmStatus as ChatUiAction['confirmStatus']
+  }
+  if (confirmResult != null) out.confirmResult = confirmResult
   return out
 }
 
@@ -809,6 +824,7 @@ export function mergeUniqueUiActions(
       item.nodeKey ?? '',
       item.coverId ?? '',
       item.templateId ?? '',
+      item.confirmToken ?? '',
     ])
     if (seen.has(key)) return
     seen.add(key)

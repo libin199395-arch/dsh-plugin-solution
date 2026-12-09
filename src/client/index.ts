@@ -4221,6 +4221,8 @@ function Dock(props?: { sessionId?: string }): unknown {
         seq: (prev?.seq ?? 0) + 1,
         manager: action.manager ?? 'scenarios',
         scenario: action.scenario,
+        nodeKey: action.nodeKey,
+        coverId: action.coverId,
       }))
       if (dialogRef.current != null) {
         back()
