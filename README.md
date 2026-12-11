@@ -13,7 +13,7 @@ Solution Workbench is a local-first DSH plugin for structured technical proposal
 ## 一、核心功能 / Core Features
 
 1. **结构化章节编排（Structured Outline Orchestration）**：支持多级章/节树编辑、前置依赖顺序管理、节点自定义标签分类、按 lock 逐项升级，以及基于 DSH 子智能体的并行写作与独立初审。
-2. **所见即所得 A4 全局预览（WYSIWYG A4 Document Preview）**：提供单页/双页/多页仿真 A4 预览与原位块级直编，右侧全局批注侧栏双向定位，全局样式库（纸张/页边距/字体/1–9 级标题编号/表格样式/页眉页脚）实时接管，并内置原生 SVG 架构图编辑器。
+2. **所见即所得 A4 全局预览（WYSIWYG A4 Document Preview）**：提供单页/双页/多页仿真纸张预览与原位块级直编，右侧全局批注侧栏双向定位，全局样式库（纸张/页边距/字体/1–9 级标题编号/表格样式/页眉页脚）实时接管，并内置原生 SVG 架构图编辑器。
 3. **纯 TS `.docx`/`.pdf` 及修订留痕出稿（Native `.docx`/`.pdf` & Redline Export）**：内置纯 TypeScript OOXML 内核直接生成规范 `.docx`（无需 Python 或 `officecli`），支持节点版本对比与修订留痕，并可调用本机 Word/WPS/LibreOffice 导出 PDF。
 4. **封面与配套评审材料实值调版（Cover & Deliverable Layout）**：支持封面模板与独立评审配套材料的表单变量、动态表格（`{{table:key}}`）及「实值调版 / 编辑占位符」一键切换直编。
 5. **Word 方案/批注导入与意见修订闭环（Word Import & Comment Revision Loop）**：支持直接导入已有 `.docx` 方案自动拆解为章节树，提取 Word 批注并完成逐条对照、采纳与修订闭环。
@@ -21,9 +21,9 @@ Solution Workbench is a local-first DSH plugin for structured technical proposal
 
 ### 界面预览 / Screenshots
 
-| 合稿全文 A4 预览与全局批注 | 封面与配套材料实值调版 |
+| 合稿全文仿真预览与全局批注 | 封面与配套材料实值调版 |
 | :---: | :---: |
-| ![合稿全文 A4 预览与全局批注](assets/screenshot-2.png) | ![封面实值调版工作台](assets/screenshot-3.png) |
+| ![合稿全文仿真预览与全局批注](assets/screenshot-2.png) | ![封面实值调版工作台](assets/screenshot-3.png) |
 | 格式管理多页分节预览 | 节点管理与自定义标签筛选 |
 | ![格式管理多页分节预览](assets/screenshot-4.png) | ![节点管理与自定义标签筛选](assets/screenshot-5.png) |
 
@@ -53,8 +53,8 @@ Solution Workbench is a local-first DSH plugin for structured technical proposal
    - **导入已有 Word 方案**：新建项目时选择导入 `.docx`，自动识别标题层级、正文与表格并拆解为章节树；
    - **空白新建**：选择已有场景模板或自由构建章节结构，填写项目信息后即可人工编辑或派工生成；
    - **导入场景/项目资产包**：点击顶栏「迁移与交接」，导入团队分发的 `.scenario.zip` 或 `.project.zip` 快速就绪。
-2. **编辑修订与 A4 预览**：
-   - 在左侧目录点击任意节点进行所见即所得直编，或切换至「全文预览」在 A4 页面中就地调版、审阅 Word 批注、编辑表格/封面/SVG 架构图，并随时在版本中心查看差异或回滚。
+2. **编辑修订与仿真预览**：
+   - 在左侧目录点击任意节点进行所见即所得直编，或切换至「全文预览」在仿真页面中就地调版、审阅 Word 批注、编辑表格/封面/SVG 架构图，并随时在版本中心查看差异或回滚。
 3. **合稿与出稿**：
    - 点击顶栏「合稿」，在本地进程内直接生成 `.docx` 文档，并按需导出 PDF 或配套评审材料。
 
