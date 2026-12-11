@@ -170,7 +170,7 @@ export function serializeFormulaMapJson(formulas: TableFormulaMap | undefined): 
 
 // ── 单元格格式剥离 / 数值清洗 / 格式外衣保留 ──────────────────────────
 
-const CELL_DIRECTIVE_RE = /[【〖](?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:][^】〗]*|不合并)[】〗]/gi
+const CELL_DIRECTIVE_RE = /[【〖]\s*(?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:：＝][^】〗]*|不合并)[】〗]/gi
 const MERGE_PLACEHOLDER_RE = /^[【〖](?:合并|合并上|合并↑|向上合并|纵向合并|合并左|合并←|向左合并|横向合并)[】〗]$/
 
 /** 判断单元格是否为合并占位格（`【合并上】`/`【合并左】` 等） */
@@ -242,16 +242,16 @@ export function preserveCellFormatting(origRaw: string, nextValue: string): stri
   const trailDirs: string[] = []
   let rest = s
 
-  // 提取前置单元格指令（如 `【底纹=F3F4F6】【对齐=right】`）
+  // 提取前置单元格指令（如 `【底纹=D9D9D9】【对齐=right】`）
   while (true) {
-    const m = /^(\s*[【〖](?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:][^】〗]*|不合并)[】〗])/.exec(rest)
+    const m = /^(\s*[【〖]\s*(?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:：＝][^】〗]*|不合并)[】〗])/.exec(rest)
     if (m == null) break
     leadDirs.push(m[1].trim())
     rest = rest.slice(m[1].length)
   }
   // 提取后置单元格指令（如 `【不合并】`）
   while (true) {
-    const m = /([【〖](?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:][^】〗]*|不合并)[】〗]\s*)$/.exec(rest)
+    const m = /([【〖]\s*(?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:：＝][^】〗]*|不合并)[】〗]\s*)$/.exec(rest)
     if (m == null) break
     trailDirs.unshift(m[1].trim())
     rest = rest.slice(0, rest.length - m[1].length)

@@ -39,7 +39,11 @@ import {
 } from './doc-render.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, UiIcon, useMobileNarrow, type Mod } from './ui-shared.js'
-import { displayHeadingNum } from './work-tree.js'
+import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
+import {
+  computeModTreeFoldState, getModTreeFoldLabels, stepCollapseModTree, stepExpandModTree,
+  type ModTreeFoldNode,
+} from './work-tree.js'
 import { pushRecentVersionNote } from './version-note.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { splitPendingTips } from '../pendingtips.js'
@@ -91,6 +95,35 @@ export interface VersionsPageProps {
   onContentChanged?: () => void
   /** 可选：外部透传的当前项目生效格式（缺省自动按 dir 加载并监听格式切换） */
   docFormat?: DocFormatRecord | null
+  /** 可选：桌面端全屏态（与导入方案一致） */
+  fullscreen?: boolean
+  /** 可选：切换桌面端全屏态 */
+  onToggleFullscreen?: () => void
+}
+
+const VERSIONS_FULLSCREEN_KEY = 'sw-versions-fullscreen'
+
+/** 读取版本管理桌面全屏偏好（与导入方案一致） */
+export function readVersionsFullscreenPref(storage?: { getItem(k: string): string | null } | null): boolean {
+  try {
+    const s = storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : storage
+    return s?.getItem(VERSIONS_FULLSCREEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** 写入版本管理桌面全屏偏好 */
+export function writeVersionsFullscreenPref(
+  on: boolean,
+  storage?: { setItem(k: string, v: string): void; removeItem(k: string): void } | null,
+): void {
+  try {
+    const s = storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : storage
+    if (s == null) return
+    if (on) s.setItem(VERSIONS_FULLSCREEN_KEY, '1')
+    else s.removeItem(VERSIONS_FULLSCREEN_KEY)
+  } catch { /* 隐私模式忽略 */ }
 }
 
 const fmtBytes = (n: number): string => {
@@ -151,7 +184,7 @@ export interface RedlineViewProps {
   /** 命令式防呆拦截句柄：供外层弹窗的遮罩点击 / Esc / 版本切换统一走未保存确认 */
   guardRef?: { current: { requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean } | null }
   /** 紧凑单行弹窗标题栏：传入后将标题、差异统计与操作按钮合一，省去独立顶栏 */
-  modalHeader?: { title: unknown; sub?: unknown; onClose: () => void }
+  modalHeader?: { title: unknown; sub?: unknown; onClose: () => void; fullscreen?: boolean; onToggleFullscreen?: () => void }
   /** 嵌入左列列头的自定义控件（如版本选择下拉 + 互换按钮） */
   leftHeadExtra?: unknown
   /** 嵌入右列列头的自定义控件（如版本选择下拉） */
@@ -754,6 +787,24 @@ export function RedlineView(props: RedlineViewProps): unknown {
             '默认采用所见即所得渲染对照；右侧为当前最新版本时，可点右上角「编辑」在统一编辑器中修改并归档新版本。',
           ],
         }),
+        props.modalHeader.onToggleFullscreen != null
+          ? h('button', {
+            type: 'button',
+            className: 'sw-imp-fsbtn' + (props.modalHeader.fullscreen === true ? ' on' : ''),
+            title: props.modalHeader.fullscreen === true ? '退出全屏 (Esc)' : '全屏对比',
+            'aria-label': props.modalHeader.fullscreen === true ? '退出全屏 (Esc)' : '全屏对比',
+            'aria-pressed': props.modalHeader.fullscreen === true,
+            onClick: () => props.modalHeader!.onToggleFullscreen!(),
+          },
+            props.modalHeader.fullscreen === true
+              ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+              )
+              : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+              ),
+          )
+          : null,
         h('button', {
           type: 'button',
           className: 'sw-x',
@@ -836,7 +887,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
       ? h(ArtifactEditModal, {
         dir: props.dir!,
         nodeId: props.nodeId!,
-        title: '编辑生成内容' + (props.nodeTitle != null && props.nodeTitle !== '' ? ' · ' + props.nodeTitle : ''),
+        title: '编辑生成内容',
         sub: (props.nodeTitle != null && props.nodeTitle !== '' ? props.nodeTitle + ' · ' : '') + (props.rightLabel ?? '当前版'),
         initialText: props.right,
         defaultView: 'edit',
@@ -897,6 +948,12 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     setCmpOpen(false)
   }
   const [cmpOpen, setCmpOpen] = useState(false)
+  const [cmpFullscreen, setCmpFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-diff-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-diff-fullscreen', cmpFullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [cmpFullscreen])
   const [cmpA, setCmpA] = useState(0)
   const [cmpB, setCmpB] = useState(0)
   const [cmpText, setCmpText] = useState<{ a: string; b: string } | null>(null)
@@ -990,14 +1047,23 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }, [sel, props.dir])
 
   const nodes = ov?.nodes ?? []
-  const treeNums = props.headingNums?.tree
-  const detailNums = props.headingNums?.detail
+  const fallbackNums = useMemo(
+    () => (Array.isArray(props.mods) && props.mods.length > 0 ? computeTreeHeadingNumbers(props.mods) : null),
+    [props.mods],
+  )
+  const treeNums = props.headingNums?.tree != null && Object.keys(props.headingNums.tree).length > 0
+    ? props.headingNums.tree
+    : fallbackNums?.tree
+  const detailNums = props.headingNums?.detail != null && Object.keys(props.headingNums.detail).length > 0
+    ? props.headingNums.detail
+    : fallbackNums?.detail
   const statById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const hasTree = Array.isArray(props.mods) && props.mods.length > 0
 
   type VcTreeMod = {
     id: string
     title: string
+    doc?: boolean
     leaves: NodeStat[]
     children: VcTreeMod[]
   }
@@ -1014,7 +1080,6 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const filteredTree = useMemo<VcTreeMod[]>(() => {
     if (!hasTree || props.mods == null) return []
     const k = q.trim().toLowerCase()
-    const seen = new Set<string>()
     const matchLeaf = (stat: NodeStat, ancMatch: boolean): boolean => {
       if (only === 'multi' && stat.count < 2) return false
       if (k === '' || ancMatch) return true
@@ -1031,24 +1096,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         for (const tn of m.nodes) {
           const st = statById.get(tn.id)
           if (st == null) continue
-          seen.add(st.id)
           if (matchLeaf(st, mHit)) leaves.push(st)
         }
         const children = walk(m.children, mHit)
         if (leaves.length > 0 || children.length > 0) {
-          out.push({ id: m.id, title: m.title, leaves, children })
+          out.push({ id: m.id, title: m.title, doc: m.doc, leaves, children })
         }
       }
       return out
     }
-    const built = walk(props.mods, false)
-    // 兜底：若 overview 中存在未挂在 mods 树内的散落节点，附到末尾避免遗漏
-    const orphans = shown.filter((n) => !seen.has(n.id))
-    if (orphans.length > 0) {
-      built.push({ id: '__vc_other', title: '其他章节', leaves: orphans, children: [] })
-    }
-    return built
-  }, [hasTree, props.mods, q, only, statById, shown, treeNums, detailNums])
+    return walk(props.mods, false)
+  }, [hasTree, props.mods, q, only, statById, treeNums, detailNums])
 
   const allTreeModIds = useMemo(() => {
     const ids: string[] = []
@@ -1257,20 +1315,23 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   } | null>(null)
   const mergeLoaded = useRef(false)
 
-  // Esc 关闭「节点版本对比」/「合稿版本对比」弹窗（内嵌预览不再弹窗，无需 Esc 关闭）
+  // Esc：优先关闭图片/对比子弹窗 → 退出全屏 → 关闭版本管理弹窗（与导入方案一致）
   useEffect(() => {
-    if (!cmpOpen && mcmp == null && artZoom === '') return
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      const active = document.activeElement as HTMLElement | null
+      if (active != null && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return
       e.preventDefault()
       e.stopPropagation()
       if (artZoom !== '') setArtZoom('')
       else if (cmpOpen) requestCloseCmp()
       else if (mcmp != null) setMcmp(null)
+      else if (!isMobile && props.fullscreen === true && props.onToggleFullscreen != null) props.onToggleFullscreen()
+      else props.onBack()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [cmpOpen, mcmp, artZoom])
+  }, [cmpOpen, mcmp, artZoom, isMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
 
   const loadMerge = async (): Promise<void> => {
     setMergeErr('')
@@ -1548,7 +1609,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const prevVerN = selectedVerN > 0 ? (versions.find((x) => x.n < selectedVerN)?.n ?? 0) : 0
   const selHeadingNum = selStat == null
     ? ''
-    : displayHeadingNum(detailNums?.[selStat.id] ?? treeNums?.[selStat.id], selStat.title, false)
+    : formatTreeHeadingNum(detailNums?.[selStat.id] ?? treeNums?.[selStat.id], selStat.title)
   const selDisplayTitle = selStat == null
     ? ''
     : (selHeadingNum !== '' ? selHeadingNum + ' ' + selStat.title : selStat.title)
@@ -1754,27 +1815,44 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     : null
 
   const filtering = q.trim() !== ''
-  const allCollapsed = allTreeModIds.length > 0 && allTreeModIds.every((id) => collapsed[id] === true)
-  const toggleFoldAll = (): void => {
-    if (allTreeModIds.length === 0) return
-    const nextVal = !allCollapsed
-    const next: Record<string, boolean> = {}
-    for (const id of allTreeModIds) next[id] = nextVal
-    setCollapsed(next)
+  const foldTreeNodes = useMemo<ModTreeFoldNode[]>(() => {
+    const convert = (list: VcTreeMod[]): ModTreeFoldNode[] => {
+      const out: ModTreeFoldNode[] = []
+      for (const m of list) {
+        const isMergedSingle = m.children.length === 0 && m.leaves.length === 1 && m.leaves[0].title.trim() === m.title.trim()
+        if (isMergedSingle) continue
+        out.push({ id: m.id, children: convert(m.children) })
+      }
+      return out
+    }
+    return convert(filteredTree)
+  }, [filteredTree])
+  const treeFoldState = useMemo(() => computeModTreeFoldState(foldTreeNodes, collapsed), [foldTreeNodes, collapsed])
+  const treeFoldLabels = useMemo(() => getModTreeFoldLabels(treeFoldState), [treeFoldState])
+  const handleTreeExpandStep = (): void => {
+    if (filtering) return
+    setCollapsed((prev) => stepExpandModTree(foldTreeNodes, prev))
+  }
+  const handleTreeCollapseStep = (): void => {
+    if (filtering) return
+    setCollapsed((prev) => stepCollapseModTree(foldTreeNodes, prev))
   }
 
   const renderLeafRow = (n: NodeStat, level: number, mergedModId?: string): unknown => {
     const rawNum = mergedModId != null
       ? (treeNums?.[mergedModId] ?? treeNums?.[n.id] ?? detailNums?.[n.id])
       : (treeNums?.[n.id] ?? detailNums?.[n.id])
-    const num = displayHeadingNum(rawNum, n.title, level === 0)
+    const num = formatTreeHeadingNum(rawNum, n.title, level === 0)
+    const isRootLeaf = hasTree && level === 0 && mergedModId != null
     const verCls = n.count >= 2 ? ' is-multi' : (n.count === 1 ? ' is-single' : ' is-empty')
     const verTxt = n.count > 0 ? 'v' + String(n.current) : '—'
-    const padLeft = hasTree ? (mergedModId != null ? level * 12 + 8 : level * 12 + 16) : 8
+    const padLeft = hasTree
+      ? 'calc(6px + var(--sw-tree-indent, 16px) * ' + String(level) + ')'
+      : '8px'
     return h('div', {
       key: n.id,
-      className: 'sw-vc-leaf' + (n.id === sel ? ' on' : ''),
-      style: { paddingLeft: String(padLeft) + 'px' },
+      className: 'sw-vc-leaf' + (n.id === sel ? ' on' : '') + (isRootLeaf ? ' is-root' : ''),
+      style: { paddingLeft: padLeft },
       onClick: () => {
         setSel(n.id)
         if (isMobile) setMobilePane('detail')
@@ -1782,8 +1860,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       title: (num !== '' ? num + ' ' : '') + n.title
         + (n.count > 0 ? ' · 共 ' + String(n.count) + ' 版 · ' + fmtAt(n.lastAt) : ' · 暂无版本'),
     },
+      hasTree ? h('span', { className: 'sw-vc-caret sw-caret-empty', 'aria-hidden': 'true' }) : null,
       h('span', { className: 'sw-vc-leaf-t' },
-        num !== '' ? h('span', { className: 'sw-vc-hnum' }, num) : null,
+        num !== '' ? h('span', { className: 'sw-hnum sw-vc-hnum' }, num) : null,
         n.title,
       ),
       h('span', { className: 'sw-vc-leaf-ver' + verCls }, verTxt),
@@ -1796,11 +1875,12 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       return renderLeafRow(m.leaves[0], level, m.id)
     }
     const isCollapsed = !filtering && collapsed[m.id] === true
-    const mNum = displayHeadingNum(treeNums?.[m.id], m.title, level === 0)
+    const pre = isPreludeHeadingItem(m)
+    const mNum = pre ? '' : formatTreeHeadingNum(treeNums?.[m.id], m.title, level === 0)
     return h('div', { key: 'mod:' + m.id, className: 'sw-vc-tmod' },
       h('div', {
-        className: 'sw-vc-chap' + (level === 0 ? ' is-root' : ''),
-        style: { paddingLeft: String(level * 12 + 6) + 'px' },
+        className: 'sw-vc-chap' + (level === 0 ? ' is-root' : '') + (pre ? ' pre' : ''),
+        style: { paddingLeft: 'calc(6px + var(--sw-tree-indent, 16px) * ' + String(level) + ')' },
         title: (mNum !== '' ? mNum + ' ' : '') + m.title,
         onClick: () => {
           if (filtering) return
@@ -1809,9 +1889,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       },
         h('span', { className: 'sw-vc-caret' }, isCollapsed ? '▸' : '▾'),
         h('span', { className: 'sw-vc-chap-t' },
-          mNum !== '' ? h('span', { className: 'sw-vc-hnum' }, mNum) : null,
+          mNum !== '' ? h('span', { className: 'sw-hnum sw-vc-hnum' }, mNum) : null,
           m.title,
         ),
+        pre ? h('span', { className: 'sw-mod-pre-tag' }, '前置') : null,
       ),
       isCollapsed
         ? null
@@ -1837,35 +1918,21 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               h('button', { type: 'button', className: only === 'multi' ? 'on' : undefined, onClick: () => setOnly('multi') }, '有多版'),
             ),
             hasTree
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini sw-vc-foldbtn',
-                disabled: filtering || allTreeModIds.length === 0,
-                title: filtering ? '搜索时自动展开命中章节' : (allCollapsed ? '展开全部章节' : '折叠全部章节'),
-                'aria-label': allCollapsed ? '展开全部章节' : '折叠全部章节',
-                onClick: toggleFoldAll,
-              },
-                h('svg', {
-                  width: 14,
-                  height: 14,
-                  viewBox: '0 0 16 16',
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  strokeWidth: 1.6,
-                  strokeLinecap: 'round',
-                  strokeLinejoin: 'round',
-                  'aria-hidden': 'true',
-                },
-                  allCollapsed
-                    ? [
-                      h('path', { key: 'a', d: 'M4.5 6L8 3l3.5 3' }),
-                      h('path', { key: 'b', d: 'M4.5 10L8 13l3.5-3' }),
-                    ]
-                    : [
-                      h('path', { key: 'a', d: 'M4.5 3.5L8 6.5l3.5-3' }),
-                      h('path', { key: 'b', d: 'M4.5 12.5L8 9.5l3.5 3' }),
-                    ],
-                ),
+              ? h('div', { className: 'sw-ap-toc-hacts sw-vc-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-ap-toc-hbtn',
+                  disabled: filtering || !treeFoldState.hasAnyCollapsed,
+                  title: filtering ? '搜索时自动展开命中章节' : treeFoldLabels.expandTitle,
+                  onClick: handleTreeExpandStep,
+                }, '展开'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-ap-toc-hbtn',
+                  disabled: filtering || !treeFoldState.hasExpandedL1Plus,
+                  title: filtering ? '搜索时自动展开命中章节' : treeFoldLabels.collapseTitle,
+                  onClick: handleTreeCollapseStep,
+                }, '收起'),
               )
               : null,
           ),
@@ -1912,11 +1979,20 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 : versions.length === 0
                   ? h('div', { className: 'sw-vc-empty' }, '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
                   : detail?.isFile === true
-                    ? h('div', { className: 'sw-vc-toolbar' },
-                      h('span', { className: 'sw-hint' }, '文件类节点不支持正文红字对比，点选版本后可在右侧打开'))
+                    ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
+                      h('span', { className: 'sw-hint' }, '文件类节点不支持正文对比'),
+                      selectedRow != null
+                        ? h('button', {
+                          type: 'button',
+                          className: 'sw-mini',
+                          disabled: noteEditBusy,
+                          title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
+                          onClick: () => toggleNoteEditor(selectedRow),
+                        }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
+                        : null,
+                    )
                     : versions.length >= 2
                       ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
-                        h('span', { className: 'sw-hint' }, '对比'),
                         h('select', {
                           className: 'sw-input sw-vc-sel', 'aria-label': '基准版本', value: String(cmpA),
                           onChange: (e: { target: { value: string } }) => setCmpA(Number(e.target.value)),
@@ -1927,9 +2003,28 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                           onChange: (e: { target: { value: string } }) => setCmpB(Number(e.target.value)),
                         }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
                         h('button', { className: 'sw-mini pri', disabled: cmpBusy, onClick: () => { void runCompare() } }, cmpBusy ? '对比中…' : '对比'),
+                        selectedRow != null
+                          ? h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: noteEditBusy,
+                            title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
+                            onClick: () => toggleNoteEditor(selectedRow),
+                          }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
+                          : null,
                         cmpErr === '' ? null : h('span', { className: 'sw-warn' }, cmpErr),
                       )
-                      : null,
+                      : selectedRow != null
+                        ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: noteEditBusy,
+                            title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
+                            onClick: () => toggleNoteEditor(selectedRow),
+                          }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注'),
+                        )
+                        : null,
             versions.length === 0 ? null : h('div', { className: 'sw-vc-vlist' },
               versions.map((v) => h('div', {
                 className: 'sw-vc-vrow' + (selectedVerN === v.n ? ' on' : ''),
@@ -1966,14 +2061,6 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   h('b', null, 'v' + String(selectedVerN) + ' 文件快照'),
                 ),
                 h('div', { className: 'sw-vc-reader-acts' },
-                  selectedRow != null
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-mini',
-                      disabled: noteEditBusy,
-                      onClick: () => toggleNoteEditor(selectedRow),
-                    }, selectedRow.note != null && selectedRow.note !== '' ? '改备注' : '加备注')
-                    : null,
                   selectedRow != null && selectedRow.n !== currentVerN
                     ? h('button', {
                       type: 'button',
@@ -2003,15 +2090,6 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     h('b', null, 'v' + String(selectedVerN) + (isFormNode ? ' 表单快照' : ' 正文')),
                   ),
                   h('div', { className: 'sw-vc-reader-acts' },
-                    selectedRow != null
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: noteEditBusy,
-                        title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本补充修改备注',
-                        onClick: () => toggleNoteEditor(selectedRow),
-                      }, selectedRow.note != null && selectedRow.note !== '' ? '改备注' : '加备注')
-                      : null,
                     selectedRow != null && selectedRow.n !== currentVerN
                       ? h('button', {
                         type: 'button',
@@ -2020,15 +2098,6 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                         title: '回滚到 v' + String(selectedRow.n) + '（生成新版本）',
                         onClick: () => toggleRestoreConfirm(selectedRow),
                       }, '回滚到此版')
-                      : null,
-                    prevVerN > 0
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: cmpBusy,
-                        title: '与上一版 v' + String(prevVerN) + ' 进行红字对比',
-                        onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
-                      }, cmpBusy ? '对比中…' : '对比上一版')
                       : null,
                   ),
                 ),
@@ -2066,7 +2135,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   return h('div', { className: 'sw-vc' },
     h('div', { className: 'sw-vc-head' },
       h('div', { className: 'sw-hdr-titlewrap' },
-        h('span', { className: 'sw-title sw-hdr-title' }, '内容版本'),
+        h('span', { className: 'sw-title sw-hdr-title' }, '版本管理'),
       ),
       !isMobile || mobilePane === 'list'
         ? h('div', { className: 'sw-seg sw-vc-tabseg', role: 'tablist', 'aria-label': '版本视图' },
@@ -2096,6 +2165,24 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           '每次生成成功、手动保存或回滚都会新建一版；支持任意两版红字对照与一键回滚。',
         ],
       }),
+      !isMobile && props.onToggleFullscreen != null
+        ? h('button', {
+          type: 'button',
+          className: 'sw-imp-fsbtn' + (props.fullscreen === true ? ' on' : ''),
+          title: props.fullscreen === true ? '退出全屏 (Esc)' : '全屏查看',
+          'aria-label': props.fullscreen === true ? '退出全屏 (Esc)' : '全屏查看',
+          'aria-pressed': props.fullscreen === true,
+          onClick: props.onToggleFullscreen,
+        },
+          props.fullscreen === true
+            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+            )
+            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+            ),
+        )
+        : null,
       h('button', { type: 'button', className: 'sw-x', onClick: props.onBack, title: '关闭内容版本', 'aria-label': '关闭弹层' }, '×'),
     ),
     tab === 'nodes' ? nodeTab : mergeTab,
@@ -2103,7 +2190,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     /** 节点版本对比宽弹窗：左右两列渲染态对照 + 右侧当前版直接编辑 */
     cmpOpen && cmpText != null
       ? h('div', {
-        className: 'sw-sheetwrap',
+        className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
         onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
           maskDown.current = e.target === e.currentTarget
         },
@@ -2114,7 +2201,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         },
       },
         h('div', {
-          className: 'sw-sheet wide sw-sheet-cmp',
+          className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           role: 'dialog',
           'aria-modal': 'true',
           'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
@@ -2157,6 +2244,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
                     + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
                   onClose: () => setCmpOpen(false),
+                  fullscreen: !isMobile && cmpFullscreen,
+                  onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                 },
                 dir: props.dir,
                 nodeId: sel,
@@ -2205,7 +2294,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       : (() => {
         const changedNodes = mcmp.nodes.filter((x) => x.changed)
         return h('div', {
-          className: 'sw-sheetwrap',
+          className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
             maskDown.current = e.target === e.currentTarget
           },
@@ -2216,7 +2305,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           },
         },
           h('div', {
-            className: 'sw-sheet wide sw-sheet-cmp',
+            className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': 'v' + String(mcmp.from) + ' → v' + String(mcmp.to) + ' 合稿版本对比',
@@ -2226,6 +2315,24 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               h('span', { className: 'sw-sheet-t' }, 'v' + String(mcmp.from) + ' → v' + String(mcmp.to) + ' 合稿版本对比'),
               h('span', { className: 'sw-sheet-s' }, '左右对照整册正文变化 · ' + String(changedNodes.length) + ' 个组成节点有变化'),
               h('span', { className: 'sw-grow' }),
+              !isMobile
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-imp-fsbtn' + (cmpFullscreen ? ' on' : ''),
+                  title: cmpFullscreen ? '退出全屏 (Esc)' : '全屏对比',
+                  'aria-label': cmpFullscreen ? '退出全屏 (Esc)' : '全屏对比',
+                  'aria-pressed': cmpFullscreen,
+                  onClick: () => setCmpFullscreen((v) => !v),
+                },
+                  cmpFullscreen
+                    ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                      h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+                    )
+                    : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                      h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+                    ),
+                )
+                : null,
               h('button', { className: 'sw-x', title: '关闭', 'aria-label': '关闭', onClick: () => setMcmp(null) }, '×'),
             ),
             h('div', { className: 'sw-sheet-b' },

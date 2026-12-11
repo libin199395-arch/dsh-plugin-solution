@@ -224,7 +224,7 @@ export const PROMPT_CATS: Array<[string, string, string]> = [
 export const DEFAULT_NODE_FORMAT_PROMPT = [
   '1. 禁止写本节大标题：首行直接写正文，不要写 # / ## 标题（章、节标题及编号由合稿与全局样式自动生成）。',
   '2. 节内分层小标题：依次使用「一、」「（一）」「1.」「（1）」四档手工编号（“一、”级整行用 〖粗〗…〖/粗〗 包裹），独占一行且末尾不加标点，正文另起一段；禁止「小标题。正文…」同行写法。',
-  '3. 表题与表格：用标准 Markdown 管道表（单行表头 + 分隔行 + 数据行，表内不换行）；表题独占一行紧贴表上方写 〖表〗表名〖/表〗，只写名称不写编号；同列相邻同值会自动纵向合并，仅横向汇总行写 【合并左】。超过 8 列的宽表可在表前写 <!-- orientation: landscape -->、表后写 <!-- orientation: portrait --> 自动切横向页。',
+  '3. 表题与表格：用标准 Markdown 管道表（单行表头 + 分隔行 + 数据行，表内不换行）；表题独占一行紧贴表上方写 〖表〗表名〖/表〗，只写名称不写编号；同列相邻同值会自动纵向合并，横向跨列写 【合并左】、显式纵向跨行写 【合并上】；单格底纹写 【底纹=#RRGGBB】 或语义别名（浅灰/中灰/深灰/浅蓝/浅绿/浅黄/浅红/无），甘特图进度格优先用 【底纹=#7F7F7F】；按边框线覆盖写 【框线=上:双,下:双,左:无,右:无】。超过 8 列的宽表可在表前写 <!-- orientation: landscape -->、表后写 <!-- orientation: portrait --> 自动切横向页。',
   '4. 图题与插图：先写 ![图名](路径)，下一行独占一行写 〖图〗图名〖/图〗，只写名称不写编号；正文引用写“见下图/见下表”或图/表名，不手写编号。',
   '5. 行内强调：仅对关键词/结论词用 〖粗〗文字〖/粗〗，不要整段加粗；字体、字号、缩进、行距、表头底纹由全局样式统一控制，无需在正文指定。',
   '6. 待确认项：信息缺失或待人工核对的口径，单独成段写 【待确认】具体说明（放本节末尾，合稿时自动剥离不进成品）。',
@@ -3706,7 +3706,7 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
       props.variant === 'home-nav'
         ? h('span', { className: 'sw-home-ic', 'aria-hidden': 'true' }, h(UiIcon, { name: triggerIcon, size: 16 }))
         : h(UiIcon, { name: triggerIcon, size: 16, className: 'sw-h1-ico' }),
-      props.variant === 'home-nav' ? h('span', null, triggerLabel) : null,
+      h('span', { className: props.variant === 'home-nav' ? undefined : 'sw-h1-theme-lbl' }, triggerLabel),
     ),
     open
       ? h('div', {

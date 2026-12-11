@@ -290,6 +290,7 @@ export const MANAGERS_CSS = `
 
 /* 弹层里的表单（新增/删除节点）：不用 window.prompt/confirm（Electron 里 prompt 不可用） */
 .sw-form{display:flex;flex-direction:column;gap:9px;padding:4px 16px 2px}
+.sw-form .sw-form{padding:0}
 .sw-form-row{display:flex;flex-direction:column;gap:4px}
 .sw-form-row>span{font-size:13px;color:var(--sw-mut)}
 .sw-form-2{display:grid;grid-template-columns:1fr 1fr;gap:9px}
@@ -308,6 +309,25 @@ export const MANAGERS_CSS = `
 .sw-prereq-preview{font-size:12px;line-height:1.55;color:#475569}
 .sw-prereq-foot{display:flex;justify-content:flex-end}
 .sw-prereq-note{font-size:12.5px;line-height:1.55;color:#64748b;padding:7px 10px;border:1px solid #e2e8f0;border-radius:7px;background:#f8fafc}
+/* 添加章：级联分栏插入位置选择器（点击一级章右侧展开二级子章，可逐级深入） */
+.sw-cascade-wrap{display:flex;flex-direction:column;border:1px solid #e2e8f0;border-radius:8px;background:#fff;overflow:hidden}
+.sw-cascade-wrap.disabled{opacity:.48;pointer-events:none}
+.sw-cascade-summary{font-size:12px;line-height:1.5;color:#334155;background:#f8fafc;border-bottom:1px solid #e2e8f0;padding:6px 10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-cascade-cols{display:flex;align-items:stretch;overflow-x:auto;min-height:168px;max-height:220px}
+.sw-cascade-col{display:flex;flex-direction:column;min-width:196px;max-width:240px;flex:1 0 196px;border-right:1px solid #e2e8f0;overflow:hidden}
+.sw-cascade-col:last-child{border-right:none}
+.sw-cascade-col-h{font-size:11.5px;font-weight:600;color:#64748b;background:#f8fafc;border-bottom:1px solid #e2e8f0;padding:5px 10px;flex:none}
+.sw-cascade-list{display:flex;flex-direction:column;overflow-y:auto;padding:4px;gap:2px;flex:1}
+.sw-cascade-item{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;text-align:left;padding:5px 8px;border:none;border-radius:6px;background:transparent;color:#1e293b;font:inherit;font-size:12.5px;line-height:1.4;cursor:pointer}
+.sw-cascade-item:hover{background:#f1f5f9}
+.sw-cascade-item.path{background:#f0f6ff;color:#1d4ed8}
+.sw-cascade-item.on{background:#dbeafe;color:#1d4ed8;font-weight:600}
+.sw-cascade-item.slot{color:#475569;font-size:12px}
+.sw-cascade-item.slot.on{color:#1d4ed8}
+.sw-cascade-lbl{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-cascade-badge{flex:none;font-size:11px;color:#94a3b8;font-variant-numeric:tabular-nums}
+.sw-cascade-item.on .sw-cascade-badge,.sw-cascade-item.path .sw-cascade-badge{color:#3b82f6}
+.sw-cascade-sep{height:1px;background:#e2e8f0;margin:3px 4px;flex:none}
 .sw-footdraft{color:var(--sw-mut);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sw-form-warn{font-size:13.5px;line-height:1.7;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px}
 /* 合稿弹窗：状态行 / 紧凑设置卡 / 历史成稿列表 / 提醒 / 转换器输出 */
@@ -512,6 +532,8 @@ export const MANAGERS_CSS = `
 .sw-sheet.sw-covlib-sheet{width:min(1560px,96vw);height:min(900px,calc(100vh - 64px));max-height:calc(100vh - 56px)}
 .sw-sheetwrap.sw-mgr-fullwrap.is-maximized,.sw-sheetwrap.sw-mgr-fullwrap:has(>.sw-sheet.is-maximized){padding:48px 8px 8px;align-items:stretch;justify-content:center;-webkit-app-region:no-drag;app-region:no-drag}
 .sw-sheet.sw-covlib-sheet.is-maximized{width:calc(100vw - 16px);height:calc(100vh - 56px);max-width:none;max-height:none}
+.sw-sheetwrap.sw-mgr-fullwrap.is-fullscreen{padding:44px 0 0;-webkit-app-region:no-drag;app-region:no-drag}
+.sw-sheet.sw-scned-sheet.is-fullscreen,.sw-sheet.sw-nlm-sheet.is-fullscreen{width:100vw;max-width:100vw;height:calc(100vh - 44px);max-height:calc(100vh - 44px);border-radius:0;border-left:none;border-right:none;border-bottom:none}
 .sw-twb-maxbtn{width:var(--sw-bar-h,32px);height:var(--sw-bar-h,32px);min-width:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0;display:inline-flex;align-items:center;justify-content:center;border:1px solid #e2e8f0;background:#fff;color:#475569;border-radius:7px;cursor:pointer;flex-shrink:0;box-sizing:border-box;transition:background-color .12s,border-color .12s,color .12s}
 .sw-twb-maxbtn:hover{background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
 .sw-twb-maxbtn.on{background:#eff6ff;border-color:#93c5fd;color:#1d4ed8}
@@ -1439,22 +1461,25 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-vc-side-top{padding:8px;border-bottom:1px solid var(--sw-line);display:flex;flex-direction:column;gap:6px}
 .sw-vc-search{width:100%;box-sizing:border-box}
 .sw-vc-filters{display:flex;align-items:center;gap:6px}
-.sw-vc-filters .sw-nlm-vseg{flex:1;min-width:0}
-.sw-vc-filters .sw-nlm-vseg button{flex:1}
+.sw-vc-filters .sw-nlm-vseg{flex:1;min-width:0;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);box-sizing:border-box}
+.sw-vc-filters .sw-nlm-vseg button{flex:1;height:100%;min-height:0;padding:0 8px;display:inline-flex;align-items:center;justify-content:center;line-height:1}
+.sw-vc-side-top .sw-vc-filters .sw-mini,.sw-vc-side-top .sw-vc-filters>:not(.sw-nlm-vseg) button,.sw-vc-filters>button{height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;line-height:1;flex:none}
 .sw-vc-foldbtn{width:28px;min-width:28px;height:28px;min-height:28px;padding:0;flex:none;color:#64748b}
 .sw-vc-list{flex:1;overflow:auto;padding:5px 6px 10px;display:flex;flex-direction:column;gap:1px}
 .sw-vc-tmod{display:flex;flex-direction:column}
-.sw-vc-chap{display:flex;align-items:center;gap:4px;min-height:28px;padding:3px 6px;border-radius:6px;cursor:pointer;user-select:none;color:#334155;font-size:12.5px;font-weight:600;line-height:1.35;min-width:0}
-.sw-vc-chap.is-root{color:#0f172a;margin-top:2px}
+.sw-vc-chap{display:flex;align-items:center;gap:6px;min-height:30px;padding:3px 6px;border-radius:6px;cursor:pointer;user-select:none;color:#334155;font-size:13px;font-weight:500;line-height:1.4;min-width:0;box-sizing:border-box}
+.sw-vc-chap.is-root{color:#0f172a;font-size:13.5px;font-weight:600;margin-top:2px}
 .sw-vc-chap:hover{background:var(--sw-soft)}
-.sw-vc-caret{width:12px;flex:none;color:#94a3b8;font-size:11px;text-align:center;line-height:1}
+.sw-vc-caret{width:16px;flex:none;color:var(--sw-mut);font-size:11.5px;display:inline-flex;align-items:center;justify-content:center;line-height:1}
 .sw-vc-chap-t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-vc-tkids{display:flex;flex-direction:column;gap:1px}
-.sw-vc-leaf{display:flex;align-items:center;gap:6px;height:30px;min-height:30px;padding:0 8px;border-radius:6px;cursor:pointer;border:1px solid transparent;box-sizing:border-box;min-width:0;transition:background-color .1s,border-color .1s}
+.sw-vc-leaf{display:flex;align-items:center;gap:6px;min-height:30px;padding:3px 6px;border-radius:6px;cursor:pointer;border:1px solid transparent;box-sizing:border-box;min-width:0;color:var(--sw-ink);transition:background-color .1s,border-color .1s}
 .sw-vc-leaf:hover{background:var(--sw-soft)}
-.sw-vc-leaf.on{background:#eef2ff;border-color:#c7d2fe;color:#1e3a8a;font-weight:500}
-.sw-vc-leaf-t{flex:1;min-width:0;font-size:13px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sw-vc-hnum{color:#64748b;font-size:12px;font-weight:500;margin-right:4px;font-variant-numeric:tabular-nums}
+.sw-vc-leaf.on{background:#eff6ff;border-color:transparent;box-shadow:inset 2px 0 0 var(--sw-accent);color:#1e3a8a;font-weight:500}
+.sw-vc-leaf-t{flex:1;min-width:0;font-size:13px;font-weight:400;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-vc-leaf.is-root .sw-vc-leaf-t{font-size:13.5px;font-weight:600;color:#0f172a}
+.sw-vc-hnum{color:#64748b;font-size:.92em;font-weight:500;margin-right:5px;font-variant-numeric:tabular-nums;flex:none}
+.sw-vc-chap.is-root .sw-vc-hnum,.sw-vc-leaf.is-root .sw-vc-hnum{font-weight:inherit;color:inherit;font-size:1em}
 .sw-vc-leaf.on .sw-vc-hnum{color:#3b82f6}
 .sw-vc-leaf-ver{flex:none;font-size:11.5px;font-variant-numeric:tabular-nums;line-height:1;padding:2px 5px;border-radius:4px;white-space:nowrap}
 .sw-vc-leaf-ver.is-multi{color:#2563eb;background:#eff6ff;font-weight:600}

@@ -15,7 +15,7 @@ import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocFormatImage, DocFormatRecord, DocFormatTable } from '../formatlib.js'
 import type { HeadingNumberingPreset, PageNumberFormat, TableStylePreset, TextAlign } from '../ooxml.js'
-import type { CellBorderValue, TableCellBorders, TableCellSpec, TableColAlign } from '../tablemerge.js'
+import { contrastTextColorForBg, type CellBorderValue, type TableCellBorders, type TableCellSpec, type TableColAlign } from '../tablemerge.js'
 import { API, apiGet } from './http.js'
 
 /* ================================ 常量 ================================ */
@@ -896,6 +896,12 @@ export function DocTableView(props: DocTableViewProps): unknown {
           : (isHeader ? headerAlign : (colWidthAlign ?? bodyAlign ?? 'left'))
         const isNoFill = cell.shading === 'none'
         const shading = isNoFill ? '' : (cell.shading ?? (isHeader ? headerBg : ''))
+        const cellBg = isNoFill
+          ? 'transparent'
+          : (shading !== '' && shading !== 'transparent'
+            ? (/^[0-9a-fA-F]{6}$/.test(shading) ? '#' + shading : shading)
+            : undefined)
+        const cellFg = !isNoFill && cellBg != null ? contrastTextColorForBg(cellBg) : undefined
         const cellFontFamily = cell.font != null && cell.font.trim() !== ''
           ? cssFontFamily(cell.font, cfg?.westFont)
           : undefined
@@ -915,11 +921,8 @@ export function DocTableView(props: DocTableViewProps): unknown {
             ...(cellFontFamily != null ? { fontFamily: cellFontFamily } : {}),
             ...(cellFontSize != null ? { fontSize: cellFontSize } : {}),
             ...(cell.bold === true ? { fontWeight: 700 } : {}),
-            ...(isNoFill
-              ? { backgroundColor: 'transparent' }
-              : (shading !== '' && shading !== 'transparent'
-                ? { background: /^[0-9a-fA-F]{6}$/.test(shading) ? '#' + shading : shading }
-                : {})),
+            ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+            ...(cellFg != null ? { color: cellFg } : {}),
           },
         }
         const explicitRowSpan = Math.max(0, Number(cell.rowspan) || 0)

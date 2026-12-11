@@ -83,6 +83,12 @@ export interface NewUnit {
   doc?: boolean
   /** true = 顶层模块置顶插入（board.nodes.unshift） */
   prepend?: boolean
+  /** 可选插入位置（主要用于一级章）：'start'（正文首章前）| 'end'（默认末尾）| 'before:<id>' | 'after:<id>' */
+  insertPosition?: string
+  /** 可选：插到指定同级单元之前 */
+  insertBefore?: string
+  /** 可选：插到指定同级单元之后 */
+  insertAfter?: string
 }
 
 const MODES = ['question', 'fixed', 'generated'] as const
@@ -529,10 +535,80 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
     node.doc = false
   }
 
+  const isTopPrereqMod = (n: Unit): boolean =>
+    n.type === 'module' && (n.parent ?? null) === null && (n.doc === false || n.id === 'p0' || n.title === '方案编写前置环节')
+
   if (type === 'module' && unit.prepend === true && node.parent == null) {
     board.nodes.unshift(node)
   } else {
-    board.nodes.push(node)
+    let beforeId = typeof unit.insertBefore === 'string' ? unit.insertBefore.trim() : ''
+    let afterId = typeof unit.insertAfter === 'string' ? unit.insertAfter.trim() : ''
+    let posMode: 'start' | 'end' | '' = ''
+    if (beforeId === '' && afterId === '' && typeof unit.insertPosition === 'string') {
+      const pos = unit.insertPosition.trim()
+      if (pos === '' || pos === 'end') {
+        posMode = 'end'
+      } else if (pos === 'start') {
+        posMode = 'start'
+      } else if (pos.startsWith('before:')) {
+        beforeId = pos.slice('before:'.length).trim()
+        if (beforeId === '') return fail(id, '非法的插入位置：' + pos)
+      } else if (pos.startsWith('after:')) {
+        afterId = pos.slice('after:'.length).trim()
+        if (afterId === '') return fail(id, '非法的插入位置：' + pos)
+      } else {
+        return fail(id, '非法的插入位置：' + pos)
+      }
+    }
+
+    if (beforeId !== '' && afterId !== '') {
+      return fail(id, 'insertBefore 与 insertAfter 不能同时指定')
+    }
+
+    if (beforeId !== '') {
+      const targetIdx = board.nodes.findIndex((n) => n.id === beforeId)
+      if (targetIdx < 0) return fail(id, '插入参考章不存在：' + beforeId)
+      const target = board.nodes[targetIdx]
+      if ((target.parent ?? null) !== (node.parent ?? null)) {
+        return fail(id, '插入参考章与新章不在同一层级：' + beforeId)
+      }
+      board.nodes.splice(targetIdx, 0, node)
+    } else if (afterId !== '') {
+      const targetIdx = board.nodes.findIndex((n) => n.id === afterId)
+      if (targetIdx < 0) return fail(id, '插入参考章不存在：' + afterId)
+      const target = board.nodes[targetIdx]
+      if ((target.parent ?? null) !== (node.parent ?? null)) {
+        return fail(id, '插入参考章与新章不在同一层级：' + afterId)
+      }
+      // 插到目标章（及其紧随子项）之后、下一个同级模块之前
+      let insertAt = board.nodes.length
+      for (let i = targetIdx + 1; i < board.nodes.length; i += 1) {
+        const cur = board.nodes[i]
+        if (cur.type === target.type && (cur.parent ?? null) === (target.parent ?? null)) {
+          insertAt = i
+          break
+        }
+      }
+      board.nodes.splice(insertAt, 0, node)
+    } else if (posMode === 'start' && type === 'module') {
+      if (node.parent == null) {
+        // 置于正文开头：排在所有前置章之后、第一个正文一级章之前
+        const firstDocIdx = board.nodes.findIndex((n) => n.type === 'module' && (n.parent ?? null) === null && !isTopPrereqMod(n))
+        if (firstDocIdx >= 0) board.nodes.splice(firstDocIdx, 0, node)
+        else board.nodes.push(node)
+      } else {
+        // 置于该父章下第一个子项之前；若尚无子项则紧贴父章之后
+        const firstChildIdx = board.nodes.findIndex((n) => (n.parent ?? null) === node.parent)
+        if (firstChildIdx >= 0) board.nodes.splice(firstChildIdx, 0, node)
+        else {
+          const parentIdx = board.nodes.findIndex((n) => n.id === node.parent)
+          if (parentIdx >= 0) board.nodes.splice(parentIdx + 1, 0, node)
+          else board.nodes.push(node)
+        }
+      }
+    } else {
+      board.nodes.push(node)
+    }
   }
   return { changed: [id], skipped: [], added: [id] }
 }

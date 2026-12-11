@@ -1842,6 +1842,320 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
   return { key, id, title, output, nodeKind: 'generated', library: { sha1Before, sha1After } }
 }
 
+export interface ScenarioNodeBatchCreateItem {
+  nodeKind?: 'generated' | 'fixed'
+  group?: string
+  title: string
+  prompt?: string
+  templateText?: string
+  tags?: unknown
+  skills?: unknown
+  acceptance?: unknown
+}
+
+export interface ScenarioNodeBatchCreateInput {
+  nodesDir: string
+  manifestFile: string
+  snippetDir?: string
+  items: readonly ScenarioNodeBatchCreateItem[]
+}
+
+export interface ScenarioNodeBatchCreateResult {
+  created: Array<{ key: string; id: string; title: string; output: string; nodeKind: 'generated' | 'fixed'; snippetId?: string }>
+  library: { sha1Before: string; sha1After: string }
+}
+
+/**
+ * 原子批量新建多个生成类/固定模板节点：
+ *  - 整批仅加载与校验一次节点库、一次性写入所有节点文件 + `_index.json` + `nodes.manifest.json`；
+ *  - 任一校验或写盘失败时自动完整回滚全部新旧文件，绝不留半截库。
+ */
+export async function batchCreateScenarioNodes(
+  input: ScenarioNodeBatchCreateInput,
+): Promise<ScenarioNodeBatchCreateResult> {
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new LibraryEditError(400, '批量新建至少需要 1 个节点')
+  }
+  const lib = await loadNodeLibrary(input.nodesDir)
+  if (lib.index === null) throw new LibraryEditError(400, '节点库没有可用的 _index.json，不能新建')
+  const beforeIssueTexts = new Set(lib.issues.map(issueText))
+  const beforeIndexTexts = new Set(checkNodeIndex(lib.index, lib.defs).map(issueText))
+
+  const indexPath = absOf(input.nodesDir, '_index.json')
+  const indexTextBefore = readTextOrThrow(indexPath, '_index.json')
+  const manifestTextBefore = readTextOrThrow(input.manifestFile, '节点库清单')
+
+  let manifestBefore: unknown
+  try {
+    manifestBefore = JSON.parse(manifestTextBefore)
+  } catch (e) {
+    throw new LibraryEditError(400, 'nodes.manifest.json 不是合法 JSON：' + oneLine(e instanceof Error ? e.message : String(e)))
+  }
+  if (!isRecord(manifestBefore) || manifestBefore.schema !== MANIFEST_SCHEMA || !isRecord(manifestBefore.nodes)) {
+    throw new LibraryEditError(400, 'nodes.manifest.json 形状不对')
+  }
+
+  const usedIds = new Set<string>([...lib.defs.map((d) => d.id), ...Object.keys(lib.index.bindings)])
+  const usedKeys = new Set<string>(lib.defs.map((d) => d.key))
+
+  const diskByKey = new Map(lib.defs.map((d) => [d.key, d]))
+  const diskKeys = [...diskByKey.keys()].sort()
+  const beforeLines: string[] = []
+  const diskJsonSha = new Map<string, string>()
+  const diskVersion = new Map<string, string>()
+  for (const k of diskKeys) {
+    const d = diskByKey.get(k) as NodeDef
+    const jSha = sha1Of(readFileSync(absOf(input.nodesDir, keyToRelPath(k))))
+    diskJsonSha.set(k, jSha)
+    diskVersion.set(k, d.version)
+    beforeLines.push(k + '\t' + d.version + '\t' + jSha)
+  }
+  const sha1Before = sha1Of(Buffer.from(beforeLines.join('\n') + '\n', 'utf8'))
+
+  const nextIndexNodes: Record<string, IndexEntryLike> = { ...lib.index.nodes }
+  const nextBindings: Record<string, string> = { ...lib.index.bindings }
+  const nextManifest = JSON.parse(manifestTextBefore) as Record<string, unknown>
+  const nextMNodes = nextManifest.nodes as Record<string, Record<string, unknown>>
+
+  const snapshots: Snapshot[] = [
+    { file: indexPath, before: Buffer.from(indexTextBefore, 'utf8') },
+    { file: input.manifestFile, before: Buffer.from(manifestTextBefore, 'utf8') },
+  ]
+  const writes: Array<{ file: string; data: string }> = []
+  const created: ScenarioNodeBatchCreateResult['created'] = []
+  const createdDefs = new Map<string, NodeDef>()
+  const createdJsonShas = new Map<string, string>()
+  let addedMdCount = 0
+
+  // 固定模板类节点共用同一份片段索引的增量更新（若批次含 fixed 节点）
+  interface BatchSnippetState {
+    dir: string
+    indexFile: string
+    indexBefore: Buffer | null
+    rawIdxObj: Record<string, unknown>
+    snippetsArr: Array<Record<string, unknown>>
+    usedSnippetIds: Set<string>
+  }
+  const snippetBox: { cur: BatchSnippetState | null } = { cur: null }
+
+  const ensureSnippetState = (): BatchSnippetState => {
+    if (snippetBox.cur != null) return snippetBox.cur
+    const sDir = resolveLibSnippetDir(input.nodesDir, input.snippetDir)
+    const sIndexFile = join(sDir, SNIPPET_INDEX_FILE)
+    const sIndexBefore = readBufOrNull(sIndexFile)
+    let rawIdxObj: Record<string, unknown> = { version: 1, snippets: [] }
+    if (sIndexBefore !== null) {
+      try {
+        const parsed = JSON.parse(sIndexBefore.toString('utf8'))
+        if (isRecord(parsed)) rawIdxObj = parsed
+      } catch { /* ignore */ }
+    }
+    const snippetsArr = Array.isArray(rawIdxObj.snippets) ? [...(rawIdxObj.snippets as Array<Record<string, unknown>>)] : []
+    const usedSnippetIds = new Set<string>(snippetsArr.map((x) => String(x?.id ?? '')).filter(Boolean))
+    snapshots.push({ file: sIndexFile, before: sIndexBefore })
+    snippetBox.cur = { dir: sDir, indexFile: sIndexFile, indexBefore: sIndexBefore, rawIdxObj, snippetsArr, usedSnippetIds }
+    return snippetBox.cur
+  }
+
+  for (let i = 0; i < input.items.length; i += 1) {
+    const item = input.items[i]
+    const nodeKind = item.nodeKind === 'fixed' ? 'fixed' : 'generated'
+    const title = parseTitle(item.title)
+    if (title === undefined) throw new LibraryEditError(400, `第 ${i + 1} 项标题不能为空`)
+    const tagsReq = parseTagsInput(item.tags, '新建节点')
+    const skillsReq = parseSkills(item.skills)
+    const acceptanceReq = parseAcceptance(item.acceptance)
+    const rawGroup = typeof item.group === 'string' && item.group.trim() !== '' ? item.group.trim() : '00-自定义节点'
+    const groupSeg = safePathSeg(rawGroup, '00-自定义节点')
+    const titleSeg = safePathSeg(title, 'node')
+
+    const id = allocShortNodeId(usedIds)
+    usedIds.add(id)
+    const key = allocUniqueKey(usedKeys, groupSeg, titleSeg)
+    usedKeys.add(key)
+    const output = '_源/内容源/节/' + id + '_' + titleSeg + '.md'
+
+    let mdText: string | null = null
+    let mdRel = ''
+    let mdSha1 = ''
+    let mdBytes = 0
+    let snippetId: string | undefined
+    const rawDef: Record<string, unknown> = {
+      schema: 'dsh-node/1',
+      key,
+      version: '1.0.0',
+      id,
+      title,
+      kind: 'section',
+      mode: nodeKind,
+      output,
+      acceptance: acceptanceReq ?? [],
+      ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+      ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
+    }
+
+    if (nodeKind === 'fixed') {
+      const st = ensureSnippetState()
+      const rawSafe = safePathSeg(id + '_' + title, id)
+      let targetId = 'custom-' + rawSafe
+      let n = 2
+      while (st.usedSnippetIds.has(targetId)) {
+        targetId = 'custom-' + rawSafe + '-' + String(n)
+        n += 1
+      }
+      st.usedSnippetIds.add(targetId)
+      const relFile = 'custom/' + targetId + '.md'
+      const fileAbs = resolve(st.dir, relFile)
+      const tplRaw = typeof item.templateText === 'string' ? item.templateText : ''
+      const nextTpl = normalizeTemplateText(tplRaw !== '' ? tplRaw : ('# ' + title + '\n\n请在此编写固定模板正文（支持 {{project.name}} 等变量）。\n'))
+      const nextVars = extractTemplateVars(nextTpl)
+      const nextMinBytes = Math.max(SNIPPET_MIN_BYTES, Buffer.byteLength(nextTpl, 'utf8'))
+      st.snippetsArr.push({ id: targetId, title, file: relFile, vars: nextVars, minBytes: nextMinBytes })
+      snapshots.push({ file: fileAbs, before: readBufOrNull(fileAbs) })
+      writes.push({ file: fileAbs, data: nextTpl })
+      rawDef.cmd = 'snippet:' + targetId
+      snippetId = targetId
+    } else {
+      const promptRaw = typeof item.prompt === 'string' && item.prompt.trim() !== ''
+        ? item.prompt
+        : ('# ' + title + '\n\n## 【表达逻辑】\n\n请围绕「' + title + '」展开撰写。\n')
+      mdText = normalizePrompt(promptRaw, title)
+      mdRel = key + '.md'
+      const mdBuf = Buffer.from(mdText, 'utf8')
+      mdSha1 = sha1Of(mdBuf)
+      mdBytes = mdBuf.length
+      rawDef.content = { file: mdRel, sha1: mdSha1, bytes: mdBytes }
+      addedMdCount += 1
+    }
+
+    let nextDef: NodeDef
+    try {
+      nextDef = parseNodeDef(rawDef, '新建节点 ' + key)
+    } catch (e) {
+      throw new LibraryEditError(400, `第 ${i + 1} 项新建节点定义校验不过：` + oneLine(e instanceof Error ? e.message : String(e)))
+    }
+    const jsonAbs = absOf(input.nodesDir, keyToRelPath(key))
+    const jsonText = renderNodeDefJson(nextDef)
+    const jsonSha1 = sha1Of(Buffer.from(jsonText, 'utf8'))
+
+    if (mdText !== null) {
+      const mdAbs = absOf(input.nodesDir, mdRel)
+      snapshots.push({ file: mdAbs, before: readBufOrNull(mdAbs) })
+      writes.push({ file: mdAbs, data: mdText })
+    }
+    snapshots.push({ file: jsonAbs, before: readBufOrNull(jsonAbs) })
+    writes.push({ file: jsonAbs, data: jsonText })
+
+    nextIndexNodes[key] = {
+      version: nextDef.version,
+      title: nextDef.title,
+      kind: nextDef.kind,
+      card: nextDef.card ?? '',
+      mode: nextDef.mode ?? null,
+      md: mdText !== null ? mdRel : '',
+      modeSource: 'board',
+      sha1: mdSha1,
+      bytes: mdBytes,
+    }
+    nextBindings[nextDef.id] = key
+    nextMNodes[key] = {
+      version: nextDef.version,
+      title: nextDef.title,
+      kind: nextDef.kind,
+      card: nextDef.card ?? '',
+      mode: nextDef.mode ?? null,
+      jsonSha1,
+      mdSha1,
+    }
+    createdDefs.set(key, nextDef)
+    createdJsonShas.set(key, jsonSha1)
+    created.push({ key, id, title, output, nodeKind, ...(snippetId != null ? { snippetId } : {}) })
+  }
+
+  if (snippetBox.cur != null) {
+    writes.push({
+      file: snippetBox.cur.indexFile,
+      data: JSON.stringify({ ...snippetBox.cur.rawIdxObj, snippets: snippetBox.cur.snippetsArr }, null, 2) + '\n',
+    })
+  }
+
+  const nextIndexObj: Record<string, unknown> = {
+    schema: lib.index.schema,
+    framework: lib.index.framework,
+    nodes: sortRecordKeys(nextIndexNodes),
+    bindings: sortRecordKeys(nextBindings),
+  }
+  if (lib.index.defects !== undefined) nextIndexObj.defects = lib.index.defects
+  const indexTextAfter = JSON.stringify(nextIndexObj, null, 2) + '\n'
+
+  const afterKeys = Object.keys(nextMNodes).sort()
+  const afterLines = afterKeys.map((k) => {
+    const createdDef = createdDefs.get(k)
+    const ver = createdDef != null ? createdDef.version : String(diskVersion.get(k) ?? '')
+    const sha = createdJsonShas.get(k) ?? String(diskJsonSha.get(k) ?? '')
+    return k + '\t' + ver + '\t' + sha
+  })
+  const sha1AfterExpected = sha1Of(Buffer.from(afterLines.join('\n') + '\n', 'utf8'))
+  nextManifest.librarySha1 = sha1AfterExpected
+
+  const nextCounts = {
+    defs: lib.defs.length + created.length,
+    md: lib.defs.filter((d) => d.content !== undefined).length + addedMdCount,
+  }
+  if (isRecord(nextManifest.counts)) {
+    nextManifest.counts = nextCounts
+    if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+      nextManifest.library.counts = { ...nextCounts }
+    }
+  } else if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+    nextManifest.library.counts = nextCounts
+  }
+  const manifestTextAfter = JSON.stringify(nextManifest, null, 2) + '\n'
+
+  writes.push({ file: indexPath, data: indexTextAfter })
+  writes.push({ file: input.manifestFile, data: manifestTextAfter })
+
+  try {
+    for (let wi = 0; wi < writes.length; wi += 1) {
+      const w = writes[wi]
+      mkdirSync(dirname(w.file), { recursive: true })
+      const tmp = w.file + '.tmp.' + String(process.pid) + '.' + String(Date.now()) + '.' + String(wi)
+      try {
+        writeFileSyncRetry(tmp, w.data, 'utf8')
+        renameSyncRetry(tmp, w.file)
+      } catch (writeErr) {
+        try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
+        throw writeErr
+      }
+    }
+    const verifiedLib = await loadNodeLibrary(input.nodesDir)
+    const newIssues = verifiedLib.issues.filter((iss) => !beforeIssueTexts.has(issueText(iss)))
+    if (newIssues.length > 0) {
+      throw new LibraryEditError(500, '写盘后读库新增 ' + String(newIssues.length) + ' 个问题：' + newIssues.slice(0, 5).map(issueText).join('；'))
+    }
+    if (verifiedLib.index === null) throw new LibraryEditError(500, '写盘后 _index.json 读不出来')
+    const newIndexIssues = checkNodeIndex(verifiedLib.index, verifiedLib.defs).filter((iss) => !beforeIndexTexts.has(issueText(iss)))
+    if (newIndexIssues.length > 0) {
+      throw new LibraryEditError(500, '写盘后 _index.json 与库新增不一致：' + newIndexIssues.slice(0, 5).map(issueText).join('；'))
+    }
+    const verifiedByKey = new Map(verifiedLib.defs.map((d) => [d.key, d]))
+    for (const [k, expDef] of createdDefs) {
+      const def = verifiedByKey.get(k)
+      if (def == null) throw new LibraryEditError(500, '写盘后库里找不到节点：' + k)
+      if (def.title !== expDef.title || def.version !== expDef.version) {
+        throw new LibraryEditError(500, '写盘后节点标题/版本与预期不一致：' + k)
+      }
+    }
+    return { created, library: { sha1Before, sha1After: sha1AfterExpected } }
+  } catch (e) {
+    const why = e instanceof LibraryEditError ? e.message : '写盘失败：' + oneLine(e instanceof Error ? e.message : String(e))
+    const failed = rollback(snapshots)
+    const tail = failed.length === 0 ? '已把原内容写回' : '回滚也有 ' + String(failed.length) + ' 个文件失败：' + failed.join('；')
+    if (e instanceof LibraryEditError) throw new LibraryEditError(e.status, why + '；' + tail)
+    throw new LibraryEditError(500, why + '；' + tail)
+  }
+}
+
 /**
  * 复制节点：完整复制原节点的提示词、技能、自查清单、附加产物、模式/模板或表单结构，
  * 自动分配不冲突的 id 与 key，原子落盘并校验。

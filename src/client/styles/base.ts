@@ -156,7 +156,7 @@ export const BASE_CSS = `
 .sw-h1.sw-h1-proj .sw-h1-cloud-lbl{white-space:nowrap}
 .sw-h1.sw-h1-proj .sw-h1-swap{gap:5px}
 .sw-h1.sw-h1-proj .sw-h1-swap-lbl{white-space:nowrap}
-.sw-h1.sw-h1-proj .sw-h1-theme{width:var(--sw-topbtn-h);min-width:var(--sw-topbtn-h);padding:0;gap:0}
+.sw-h1.sw-h1-proj .sw-h1-theme-lbl{white-space:nowrap}
 .sw-theme-wrap{position:relative;display:inline-flex;align-items:center;flex:none}
 .sw-h1.sw-h1-proj .sw-h1-theme.on,.sw-home-navbtn.sw-theme-trigger.on{background:#f1f5f9;color:#0f172a}
 .sw-theme-menu{position:fixed;z-index:88;min-width:184px;padding:5px;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;box-shadow:0 12px 30px rgba(15,23,42,.16),0 2px 6px rgba(15,23,42,.06);display:flex;flex-direction:column;gap:2px;box-sizing:border-box;font-family:var(--sw-font-sans)}
@@ -214,7 +214,8 @@ export const BASE_CSS = `
   .sw-h1.sw-h1-proj .sw-h1-sep{margin:0 4px}
   .sw-h1.sw-h1-proj .sw-h1-ico{width:14px;height:14px}
   .sw-h1.sw-h1-proj .sw-h1-nav,.sw-h1.sw-h1-proj .sw-h1-tool,.sw-h1.sw-h1-proj .sw-h1-sub{padding:0 8px;font-size:13px;gap:4px}
-  .sw-h1.sw-h1-proj .sw-h1-theme{width:32px;min-width:32px;padding:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme{width:32px;min-width:32px;padding:0;gap:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme-lbl{display:none}
   .sw-h1.sw-h1-proj .sw-h1-pri{padding:0 11px;font-size:13px;gap:4px}
   .sw-h1.sw-h1-proj .sw-h1-sub+.sw-h1-pri{margin-left:2px}
   .sw-h1.sw-h1-proj .sw-h1-mid{display:none}
@@ -231,7 +232,8 @@ export const BASE_CSS = `
   .sw-h1.sw-h1-proj .sw-h1-sep{margin:0 4px}
   .sw-h1.sw-h1-proj .sw-h1-ico{width:14px;height:14px}
   .sw-h1.sw-h1-proj .sw-h1-nav,.sw-h1.sw-h1-proj .sw-h1-tool,.sw-h1.sw-h1-proj .sw-h1-sub{padding:0 8px;font-size:13px;gap:4px}
-  .sw-h1.sw-h1-proj .sw-h1-theme{width:32px;min-width:32px;padding:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme{width:32px;min-width:32px;padding:0;gap:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme-lbl{display:none}
   .sw-h1.sw-h1-proj .sw-h1-pri{padding:0 11px;font-size:13px;gap:4px}
   .sw-h1.sw-h1-proj .sw-h1-sub+.sw-h1-pri{margin-left:2px}
   .sw-h1.sw-h1-proj .sw-h1-mid{display:none}
@@ -545,6 +547,7 @@ export const BASE_CSS = `
 .sw-caret-empty{visibility:hidden}
 .sw-mod-t{font-size:14.5px;font-weight:600;color:#0f172a}
 .sw-hnum{font-variant-numeric:tabular-nums;color:#64748b;font-weight:500;margin-right:5px;flex:none;font-size:.92em}
+.sw-mod-t>.sw-hnum{font-weight:inherit;color:inherit;font-size:1em}
 /* Task K：方案编写前置环节（p0）去掉大红标题，与其他章标题一致深板岩灰 + 精致「前置」小胶囊 */
 .sw-mod-t.pre{font-size:14.5px;font-weight:600;color:#0f172a}
 .sw-caret.pre{color:var(--sw-mut)}
@@ -920,7 +923,8 @@ export const BASE_CSS = `
   .sw-head,.sw-body.sw-mode-mobile .sw-head{padding:5px 10px}
   .sw-h1.sw-h1-proj{min-height:30px}
   .sw-h1.sw-h1-proj .sw-h1-nav,.sw-h1.sw-h1-proj .sw-h1-tool,.sw-h1.sw-h1-proj .sw-h1-sub,.sw-h1.sw-h1-proj .sw-h1-pri{height:30px;min-height:30px}
-  .sw-h1.sw-h1-proj .sw-h1-theme{width:30px;min-width:30px;padding:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme{width:30px;min-width:30px;padding:0;gap:0}
+  .sw-h1.sw-h1-proj .sw-h1-theme-lbl{display:none}
   .sw-tabbar{padding:4px 10px}
   .sw-tabbar-cur,.sw-tabonly{height:27px}
   .sw-stats{margin:5px 8px 2px}

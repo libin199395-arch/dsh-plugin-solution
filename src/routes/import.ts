@@ -1072,7 +1072,10 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
         }
         const saved = readMapping(project, batchId)
-        const baselineRaw = body.baseline !== undefined ? Number(body.baseline) : (saved.baseline ?? NaN)
+        const hasExplicitBaseline = Object.prototype.hasOwnProperty.call(body, 'baseline')
+        const baselineRaw = hasExplicitBaseline
+          ? (body.baseline == null || body.baseline === '' ? NaN : Number(body.baseline))
+          : (saved.baseline ?? NaN)
         const baseline = Number.isInteger(baselineRaw) && baselineRaw >= 1 ? baselineRaw : undefined
         if (baseline != null) {
           const entry = findMergeVersion(project, baseline)

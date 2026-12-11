@@ -26,7 +26,7 @@ import type {
   DocPreviewTocItem,
   DocStyle,
 } from '../docgen.js'
-import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
+import { contrastTextColorForBg, type TableCellSpec, type TableColAlign } from '../tablemerge.js'
 
 export const A4_W = 794
 export const A4_H = 1123
@@ -1283,6 +1283,7 @@ export function renderSimTable(
           : (cell.shading != null && cell.shading !== ''
             ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
             : (isHeader ? headerBg : undefined))
+        const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
         const vAlignCss = cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle'
         const cellFontCss: Record<string, string> = {
           ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, tblFormat?.westFont) } : {}),
@@ -1296,7 +1297,8 @@ export function renderSimTable(
             textAlign: align,
             ...cellFontCss,
             fontWeight: headerBold ? 700 : 400,
-            ...(cellBg != null ? { background: cellBg } : {}),
+            ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+            ...(cellFg != null ? { color: cellFg } : {}),
           }
           : {
             ...borders.td,
@@ -1304,7 +1306,8 @@ export function renderSimTable(
             verticalAlign: vAlignCss,
             textAlign: align,
             ...cellFontCss,
-            ...(cellBg != null ? { background: cellBg } : {}),
+            ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+            ...(cellFg != null ? { color: cellFg } : {}),
           }
         attrs.style = cellStyle
         const cellKey = String(ri) + ':' + String(ci)

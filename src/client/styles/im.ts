@@ -335,6 +335,21 @@ export const IM_CSS = `
 .sw-im-confirm-badge{display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap}
 .sw-im-confirm-badge.is-confirmed{background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
 .sw-im-confirm-badge.is-cancelled,.sw-im-confirm-badge.is-expired{background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b}
+.sw-im-batch-bar{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-bottom:6px;margin-bottom:2px;border-bottom:1px dashed #e2e8f0}
+.sw-im-expired-wrap{flex-basis:100%;display:flex;flex-direction:column;gap:6px;margin-top:2px}
+.sw-im-expired-toggle{align-self:flex-start;display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid #e2e8f0;border-radius:7px;background:#f8fafc;color:#64748b;font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.sw-im-expired-toggle:hover{background:#f1f5f9;border-color:#cbd5e1;color:#334155}
+.sw-im-expired-list{display:flex;flex-wrap:wrap;gap:6px}
+.sw-im-shortcut-list{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:6px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc}
+.sw-im-shortcut-list .sw-im-uiact{justify-content:flex-start;text-align:left;height:auto;min-height:28px;padding:4px 10px;white-space:normal}
+.sw-im-confirm-card{flex-basis:100%;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid #dbeafe;border-radius:9px;background:#f8fafc}
+.sw-im-confirm-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.sw-im-confirm-card-title{font-size:12.5px;font-weight:600;color:#0f172a}
+.sw-im-confirm-card-toggle{border:none;background:transparent;color:#2563eb;font:inherit;font-size:12px;font-weight:500;cursor:pointer;padding:2px 4px;border-radius:5px}
+.sw-im-confirm-card-toggle:hover{background:#eff6ff}
+.sw-im-confirm-card-list{max-height:180px;overflow:auto;padding:6px 8px;border:1px solid #e2e8f0;border-radius:7px;background:#fff;display:flex;flex-direction:column;gap:3px}
+.sw-im-confirm-card-item{font-size:12px;line-height:1.45;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-im-confirm-card-btns{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 
 /* Prompt 241：消息中心轻量内置图片预览灯箱 */
 .sw-im-imgbox{position:fixed;inset:0;padding:20px;padding-top:48px;z-index:12000;-webkit-app-region:no-drag;app-region:no-drag;background:rgba(15,23,42,.72);backdrop-filter:blur(4px);display:flex;flex-direction:column;align-items:center;gap:14px;box-sizing:border-box;font-family:var(--sw-font-sans)}

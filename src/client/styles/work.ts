@@ -505,11 +505,14 @@ label.sw-edit-l{cursor:pointer}
 /* 弹层：运行日志（按钮唤醒，不占项目空间） */
 .sw-sheetwrap{position:fixed;inset:0;background:rgba(16,24,40,.38);display:flex;align-items:center;justify-content:center;padding:24px;z-index:30}
 .sw-sheetwrap.sw-asm-over{z-index:52}
+.sw-sheetwrap.sw-artedit-over{z-index:55}
 .sw-sheetwrap.sw-svge-over{z-index:70}
 [data-sw-editing="1"]{visibility:hidden}
 .sw-sheet{width:min(780px,94vw);max-height:82vh;background:var(--sw-card);border-radius:12px;box-shadow:0 18px 48px rgba(16,24,40,.28);display:flex;flex-direction:column;overflow:hidden}
 .sw-sheet.wide{width:min(1000px,96vw)}
+.sw-sheetwrap.is-fullscreen{padding:44px 0 0;-webkit-app-region:no-drag;app-region:no-drag}
 .sw-sheet.wide.sw-sheet-cmp{width:min(1680px,96vw);height:92vh;max-height:94vh}
+.sw-sheet.wide.sw-sheet-cmp.is-fullscreen{width:100vw;max-width:100vw;height:calc(100vh - 44px);max-height:calc(100vh - 44px);border-radius:0;border-left:none;border-right:none;border-bottom:none}
 .sw-sheet.wide.sw-sheet-cmp>.sw-sheet-b{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:0}
 .sw-sheet.wide.sw-sheet-cmp .sw-cmp-body{flex:1;height:100%;min-height:0}
 /* v0.45.1：场景结构编辑弹窗：接近全屏（编辑器自己的标题行/工具条留在弹窗内） */

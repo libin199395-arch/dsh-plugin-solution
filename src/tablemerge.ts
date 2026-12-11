@@ -69,13 +69,16 @@ export interface TableCellSpec {
   borders?: TableCellBorders
 }
 
-const CELL_SHADING_RE = /[【〖](?:底纹|背景|bg)\s*[=:]\s*#?([0-9a-fA-F]{6}|浅灰|浅蓝|浅黄|浅绿|浅红|无|none|transparent)[】〗]/i
-const SHADING_PRESET_MAP: Record<string, string> = {
-  浅灰: 'F3F4F6',
-  浅蓝: 'DBEAFE',
-  浅黄: 'FEF3C7',
-  浅绿: 'DCFCE7',
-  浅红: 'FEE2E2',
+const CELL_SHADING_RE = /[【〖]\s*(?:底纹|背景|bg)\s*[=:：＝]\s*#?([0-9a-fA-F]{6}|浅灰|中灰|深灰|浅蓝|浅绿|浅黄|浅红|无|none|transparent)\s*[】〗]/i
+const CELL_SHADING_RE_G = /[【〖]\s*(?:底纹|背景|bg)\s*[=:：＝]\s*#?([0-9a-fA-F]{6}|浅灰|中灰|深灰|浅蓝|浅绿|浅黄|浅红|无|none|transparent)\s*[】〗]/gi
+export const SHADING_PRESET_MAP: Readonly<Record<string, string>> = {
+  浅灰: 'D9D9D9',
+  中灰: 'BFBFBF',
+  深灰: '7F7F7F',
+  浅蓝: 'D9E1F2',
+  浅绿: 'E2EFDA',
+  浅黄: 'FFF2CC',
+  浅红: 'FCE4D6',
 }
 
 /** 从单元格原始文本提取底纹色并返回去除标记后的正文 */
@@ -88,21 +91,37 @@ export function extractCellShading(raw: string): { shading?: string; text: strin
   const hex = (low === '无' || low === 'none' || low === 'transparent')
     ? 'none'
     : (SHADING_PRESET_MAP[tok] ?? tok.toUpperCase())
-  const cleaned = s.replace(CELL_SHADING_RE, '')
+  const cleaned = s.replace(CELL_SHADING_RE_G, '')
   return { shading: hex, text: cleaned }
 }
 
-/** 设置或清除单元格文本中的底纹标记（`hex` 为 `'none'`/`'transparent'`/`'无'` 时写入显式无底纹；为空/null 时清除） */
+/** 设置或清除单元格文本中的底纹标记（`hex` 为 `'none'`/`'transparent'`/`'无'` 时写入显式无底纹；为空/null 时清除；支持语义色别名） */
 export function setCellShading(raw: string, hex: string | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_SHADING_RE, '')
+  const cleaned = String(raw ?? '').replace(CELL_SHADING_RE_G, '')
   const trimmed = String(hex ?? '').trim()
   const low = trimmed.toLowerCase()
   if (low === 'none' || low === 'transparent' || low === '无') {
     return '【底纹=无】' + cleaned
   }
+  const preset = SHADING_PRESET_MAP[trimmed]
+  if (preset != null) {
+    return '【底纹=#' + preset + '】' + cleaned
+  }
   const norm = trimmed.replace(/^#/, '').toUpperCase()
   if (!/^[0-9A-F]{6}$/.test(norm)) return cleaned
   return '【底纹=#' + norm + '】' + cleaned
+}
+
+/** 根据 6 位背景色 hex 计算高对比度前景色（深底白字、浅底深字，确保浅色/深色主题下文字可读） */
+export function contrastTextColorForBg(bg: string | null | undefined): '#111827' | '#FFFFFF' | undefined {
+  if (bg == null) return undefined
+  const norm = String(bg).trim().replace(/^#/, '')
+  if (!/^[0-9a-fA-F]{6}$/.test(norm)) return undefined
+  const r = parseInt(norm.slice(0, 2), 16)
+  const g = parseInt(norm.slice(2, 4), 16)
+  const b = parseInt(norm.slice(4, 6), 16)
+  const yiq = (r * 299 + g * 587 + b * 114) / 1000
+  return yiq < 145 ? '#FFFFFF' : '#111827'
 }
 
 const CELL_VALIGN_RE = /[【〖](?:垂直|纵对齐|valign)\s*[=:]\s*(顶|上|中|居中|底|下|top|middle|center|bottom)[】〗]/i
@@ -431,7 +450,8 @@ function autoMergeColumns(cells: TableCellSpec[][]): void {
         continue
       }
       const dash = DASH_LIKE.test(text)
-      const same = runTop >= 0 && text !== '' && text.length <= 30 && (
+      const shadingDiffers = runTop >= 0 && cell.shading !== cells[runTop][c].shading
+      const same = runTop >= 0 && !shadingDiffers && text !== '' && text.length <= 30 && (
         dash
           // 同上：上方那一组是正常文字（不是数字/是/否这类值）才并
           ? runText !== '' && !VALUE_LIKE.test(runText)

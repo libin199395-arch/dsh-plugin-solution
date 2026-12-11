@@ -19,6 +19,15 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { writeFileSyncRetry } from './fsretry.js'
 import { dirname, join } from 'node:path'
 
+/** Markdown 表格单元格标准标记写作规范（供节点指令、提示词模板与助手参考，与 tablemerge.ts 解析口径完全一致） */
+export const TABLE_CELL_MARKUP_SPEC = [
+  'Markdown 表格受支持的单元格标记（渲染预览与 DOCX/PDF 导出时自动解析并干净剥离，不残留到正文）：',
+  '- 横向/纵向合并：`【合并左】`（并入左格）、`【合并上】`（并入上格）；表头加 `【不合并】` 可关闭该列自动纵向合并。',
+  '- 单元格底纹（填充色）：`【底纹=#RRGGBB】`（6 位 hex，不区分大小写）或语义色别名 `浅灰`(#D9D9D9)、`中灰`(#BFBFBF)、`深灰`(#7F7F7F)、`浅蓝`(#D9E1F2)、`浅绿`(#E2EFDA)、`浅黄`(#FFF2CC)、`浅红`(#FCE4D6)、`无`（显式透明）；若与表头默认底纹冲突，以单元格显式底纹优先。',
+  '- 单元格框线与排版：`【框线=上:双,下:双,左:无,右:无】`（边支持 上/下/左/右/全，值支持 单/双/无）、`【对齐=左|中|右】`、`【垂直=顶|中|底】`、`【字体=字体名】`、`【字号=9pt】`。',
+  '- 标准示例（甘特图进度格优先用 `【底纹=#7F7F7F】`）：`| 阶段 | M1 | M2 | M3 |` → `| 需求调研 | 【底纹=#7F7F7F】 | 【底纹=#D9D9D9】 |  |`；汇总行横向合并：`| 【底纹=浅灰】合计 | 【合并左】 | 100 |`。',
+].join('\n')
+
 /** 相对对话目录的指令目录（与正文产物同层：`_源/内容源/`） */
 export const INSTRUCTION_DIR_REL = join('_源', '内容源', '指令')
 

@@ -24,6 +24,31 @@ import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 
 export type ArtifactEditViewMode = 'view' | 'edit'
 
+export const ARTEDIT_FULLSCREEN_KEY = 'sw-artedit-fullscreen'
+
+export function readArtEditFullscreenPref(
+  storage?: { getItem(key: string): string | null } | null,
+): boolean {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    return st?.getItem(ARTEDIT_FULLSCREEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writeArtEditFullscreenPref(
+  on: boolean,
+  storage?: { setItem(key: string, value: string): void } | null,
+): void {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    st?.setItem(ARTEDIT_FULLSCREEN_KEY, on ? '1' : '0')
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
 /** 与合稿预览（assemblepreview.ts）一致的 cm → px 换算比例（96dpi 下 1cm ≈ 37.795px） */
 const CM_PX = 37.795
 
@@ -73,6 +98,9 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
 
   const resolvedDefaultView: ArtifactEditViewMode = props.defaultView === 'view' ? 'view' : 'edit'
   const isMobile = useMobileNarrow(768)
+  const [fullscreen, setFullscreen] = useState<boolean>(() => readArtEditFullscreenPref())
+  useEffect(() => { writeArtEditFullscreenPref(fullscreen) }, [fullscreen])
+  const isFullscreen = !isMobile && fullscreen
   const [vvRect, setVvRect] = useState<{ h: number; top: number; kbOpen: boolean } | null>(null)
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -452,12 +480,17 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   }
 
   const handleEscape = (): void => {
+    if (typeof document !== 'undefined' && document.querySelector('.sw-be-ctx') != null) return
     if (svgEditRel !== '') return
     if (noteModalOpen) { if (!saveBusy) setNoteModalOpen(false); return }
     if (tableModal != null) { setTableModal(null); return }
     if (editFindOpen) {
       setEditFindOpen(false)
       setEditFindRepOpen(false)
+      return
+    }
+    if (isFullscreen) {
+      setFullscreen(false)
       return
     }
     requestClose()
@@ -470,8 +503,10 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       if (noteModalOpen || svgEditRel !== '') return
       const k = shortcutKeyOf(e)
       if (props.variant === 'preview' && k === 'escape') {
+        if (document.querySelector('.sw-be-ctx') != null) return
         e.preventDefault()
         e.stopPropagation()
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation()
         handleEscape()
         return
       }
@@ -534,7 +569,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [editFindQ, editView, draft, editOrig, saveBusy, askCancel, tableModal, editFindOpen, loading, truncated, loadErr, props.variant, noteModalOpen, svgEditRel])
+  }, [editFindQ, editView, draft, editOrig, saveBusy, askCancel, tableModal, editFindOpen, loading, truncated, loadErr, props.variant, noteModalOpen, svgEditRel, isFullscreen])
 
   const toggleFindOnly = (): void => {
     if (editFindOpen && !editFindRepOpen) {
@@ -644,6 +679,22 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         onClick: toggleReplacePanel,
       }, h(UiIcon, { name: 'replace' }), '替换'),
       helpBtnEl,
+      h('button', {
+        type: 'button',
+        className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+        title: isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
+        'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
+        'aria-pressed': isFullscreen,
+        onClick: () => setFullscreen((v) => !v),
+      },
+        isFullscreen
+          ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+          )
+          : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+          ),
+      ),
     )
 
   const editorBody = h('div', { className: 'sw-art-editmodal' },
@@ -897,47 +948,17 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   })()
   const mobileSubMeta = (mobileVerPart !== '' ? mobileVerPart + ' · ' : '') + String(draft.length) + ' 字'
 
-  if (props.variant === 'preview') {
-    return h('div', {
-      className: 'sw-ap-editmask' + (vvKbOpen ? ' is-vv-kb' : ''),
-      style: vvWrapStyle,
-      onClick: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) requestClose() },
-    },
-      h('div', { className: 'sw-ap-editbox', role: 'dialog', 'aria-modal': 'true', onClick: (e: { stopPropagation(): void }) => e.stopPropagation() },
-        h('div', { className: 'sw-ap-edithd' },
-          isMobile
-            ? h('div', { className: 'sw-hdr-titlewrap' },
-              h('div', { className: 'sw-hdr-title', title: mobileTitle }, mobileTitle),
-              h('div', { className: 'sw-hdr-submeta' }, mobileSubMeta),
-            )
-            : h('div', { className: 'sw-ap-edittitle' }, props.title),
-          h('span', { className: 'sw-grow' }),
-          headControls,
-          h('button', { type: 'button', className: 'sw-x', title: '关闭（Esc）', 'aria-label': '关闭', onClick: requestClose }, '×'),
-        ),
-        h('div', { className: 'sw-ap-editbody' }, editorBody),
-        isMobile
-          ? null
-          : h('div', { className: 'sw-ap-editft' },
-            h('span', { className: 'sw-hint' }, footerWordCount),
-            h('span', { className: 'sw-grow' }),
-            saveErr !== '' ? h('span', { className: 'sw-warn', style: { margin: 0, padding: '2px 8px' } }, saveErr) : null,
-            h('button', { type: 'button', className: 'sw-btn', disabled: saveBusy, onClick: requestClose }, '取消'),
-            h('button', { type: 'button', className: 'sw-btn pri', disabled: saveBusy || loading || loadErr !== '', onClick: () => { void saveContent() } },
-              h(UiIcon, { name: 'save' }), saveBusy ? '保存中…' : saveBtnLabel),
-          ),
-      ),
-    )
-  }
-
   return h(Sheet, {
     key: 'art-edit',
     title: isMobile ? mobileTitle : props.title,
     sub: isMobile ? undefined : props.sub,
     subMeta: isMobile ? h('span', null, mobileSubMeta) : undefined,
     wide: true,
-    className: 'sw-sheet-artedit',
-    wrapClassName: 'sw-artedit-fullwrap' + (vvKbOpen ? ' is-vv-kb' : ''),
+    className: 'sw-sheet-artedit' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-artedit-fullwrap'
+      + (props.variant === 'preview' ? ' sw-artedit-over' : '')
+      + (vvKbOpen ? ' is-vv-kb' : '')
+      + (isFullscreen ? ' is-fullscreen' : ''),
     wrapStyle: vvWrapStyle,
     onClose: requestClose,
     onEscape: handleEscape,

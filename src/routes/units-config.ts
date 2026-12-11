@@ -1267,6 +1267,21 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
         else delete raw.doc
         if (rawIn.prepend === true) raw.prepend = true
         else delete raw.prepend
+        const insertPosition = typeof rawIn.insertPosition === 'string'
+          ? rawIn.insertPosition
+          : (typeof body.insertPosition === 'string' ? body.insertPosition : undefined)
+        const insertBefore = typeof rawIn.insertBefore === 'string'
+          ? rawIn.insertBefore
+          : (typeof body.insertBefore === 'string' ? body.insertBefore : undefined)
+        const insertAfter = typeof rawIn.insertAfter === 'string'
+          ? rawIn.insertAfter
+          : (typeof body.insertAfter === 'string' ? body.insertAfter : undefined)
+        if (insertPosition != null && insertPosition.trim() !== '') raw.insertPosition = insertPosition.trim()
+        else delete raw.insertPosition
+        if (insertBefore != null && insertBefore.trim() !== '') raw.insertBefore = insertBefore.trim()
+        else delete raw.insertBefore
+        if (insertAfter != null && insertAfter.trim() !== '') raw.insertAfter = insertAfter.trim()
+        else delete raw.insertAfter
         if (raw.type !== 'module' && raw.mode === 'fixed' && (raw.cmd == null || String(raw.cmd).trim() === '') && tplRaw.trim() !== '') {
           const safeId = String(raw.id ?? '').trim().replace(/[^A-Za-z0-9._-]/g, '_')
           if (safeId !== '') raw.cmd = 'snippet:' + safeId

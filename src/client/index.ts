@@ -11,7 +11,7 @@
  */
 import { Component, createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
-import { VersionsPage } from './versions.js'
+import { VersionsPage, readVersionsFullscreenPref, writeVersionsFullscreenPref } from './versions.js'
 import { ImportPage } from './import.js'
 import { RevisionCenterModal } from './revision.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
@@ -893,6 +893,14 @@ function Work(props: {
   const closedRef = useRef(false)
   /** v0.29.0：整页视图（版本中心 / 导入比对都是整页，不叠 Sheet） */
   const [versionsOpen, setVersionsOpen] = useState(false)
+  const [versionsFullscreen, setVersionsFullscreenState] = useState<boolean>(() => readVersionsFullscreenPref())
+  const toggleVersionsFullscreen = (): void => {
+    setVersionsFullscreenState((prev) => {
+      const next = !prev
+      writeVersionsFullscreenPref(next)
+      return next
+    })
+  }
   useEffect(() => {
     if (props.startView === 'versions') setVersionsOpen(true)
     else if (props.startView === 'assemble') setAsmPreviewOpen(true)
@@ -2088,7 +2096,7 @@ function Work(props: {
   const saveNote = (id: string, note: string, files: string[]): Promise<boolean> => post('/unit/note', { id, note, files })
 
   /** 新增节点：弹层表单（Electron 里 window.prompt 不可用，之前点了没反应就是这个原因） */
-  const allModules = (state?.nodes ?? []).filter((n) => n.type === 'module').map((n) => ({ id: n.id, title: n.title, parent: n.parent ?? null }))
+  const allModules = (state?.nodes ?? []).filter((n) => n.type === 'module').map((n) => ({ id: n.id, title: n.title, parent: n.parent ?? null, doc: n.doc }))
 
   /** 合稿是否在跑（服务端 finishedAt 为空即视为进行中） */
   const assembling = state?.lastAssemble != null && state.lastAssemble.finishedAt == null
@@ -3886,11 +3894,11 @@ function Work(props: {
       : null,
     versionsOpen
       ? h('div', {
-        className: 'sw-imp-overlay sw-vc-overlay',
+        className: 'sw-imp-overlay sw-vc-overlay' + (versionsFullscreen ? ' is-fullscreen' : ''),
         onMouseDown: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) setVersionsOpen(false) },
       },
         h('div', {
-          className: 'sw-vc-modal',
+          className: 'sw-vc-modal' + (versionsFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
         },
           h(VersionsPage, {
@@ -3900,6 +3908,8 @@ function Work(props: {
             mods,
             headingNums: state?.headingNums,
             initialNodeId: versionsInitialNodeId || undefined,
+            fullscreen: versionsFullscreen,
+            onToggleFullscreen: toggleVersionsFullscreen,
             toast: props.toast,
             onContentChanged: () => { void refreshAfterLocalMutation() },
             onBack: () => setVersionsOpen(false),

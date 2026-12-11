@@ -6,6 +6,7 @@ import {
   STAGE_TEXT, elapsed, fmtCny, fmtMin, fmtNum, fmtTok, stageClass,
   type Mod, type Node, type Stage,
 } from './ui-shared.js'
+import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
 export { clampCtxMenuPos } from './ctxmenu-pos.js'
 
 /** 项目筛选键：统计格点击与顶部下拉共用同一套（避免两处各写一份枚举） */
@@ -112,16 +113,11 @@ export function Stats(props: {
 
 /**
  * 防重复标题编号前缀：纯展示判定，绝不改写原始 title。
- * - 一级章若 title 已以「第N章」或同数字前缀开头，返回空串避免重复；
+ * - 一级章若 title 已以「第N章」或同数字前缀开头，返回空串避免重复；否则统一输出「第N章」；
  * - 二级及以下若 title 已以相同编号开头（如手动写了 `1.5.1 `），同样返回空串。
  */
 export function displayHeadingNum(num: string | undefined, title: string, isTopLevel: boolean): string {
-  if (num == null || num === '') return ''
-  const t = title.trimStart()
-  if (isTopLevel && /^第\s*[0-9一二三四五六七八九十百]+\s*章/.test(t)) return ''
-  const escaped = num.replace(/\./g, '\\.')
-  if (new RegExp('^' + escaped + '(?:$|\\s|[、．)）]|\\.(?![0-9]))').test(t)) return ''
-  return num
+  return formatTreeHeadingNum(num, title, isTopLevel)
 }
 
 export function NodeRow(props: {
@@ -531,13 +527,19 @@ export function Tree(props: {
   const [overId, setOverId] = useState<string | null>(null)
   /** 同层拖放的落点提示：id = 悬停在哪一行，where = 插到它上面还是下面 */
   const [place, setPlace] = useState<{ id: string; where: 'before' | 'after' } | null>(null)
+  const effectiveHeadingNums = useMemo(
+    () => (props.headingNums != null && Object.keys(props.headingNums).length > 0
+      ? props.headingNums
+      : computeTreeHeadingNumbers(props.mods).tree),
+    [props.headingNums, props.mods],
+  )
   /** 一个模块 = 标题行 + 自己直属的节点 + 子模块（递归）；层数不限，像 Word 导航窗格 */
   const renderMod = (m: Mod, level: number, modIdx: number): unknown => {
     const isCollapsed = props.collapsed[m.id] === true
     const total = countNodes(m)
     const done = countDone(m)
     // R19 / Prompt 260：凡 doc: false 或 p0 /「方案编写前置环节」均显示「前置」徽章且不参与正文目录编号
-    const pre = m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节'
+    const pre = m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节' || isPreludeHeadingItem(m)
     return h('div', { className: 'sw-mod' + (level > 0 ? ' sw-mod-sub' : ''), key: m.id },
       h('div', {
         className: 'sw-mod-h' + (pre ? ' pre' : '') + (overId === m.id && dragId != null ? ' drop' : ''),
@@ -589,7 +591,7 @@ export function Tree(props: {
             onBlur: () => commitMod(m),
           })
           : (() => {
-            const modNum = displayHeadingNum(props.headingNums?.[m.id], m.title, level === 0)
+            const modNum = pre ? '' : displayHeadingNum(effectiveHeadingNums[m.id], m.title, level === 0)
             return h('span', { className: 'sw-mod-t' + (pre ? ' pre' : '') },
               modNum !== '' ? h('span', { className: 'sw-hnum' }, modNum) : null,
               m.title,
@@ -636,7 +638,7 @@ export function Tree(props: {
         ...m.nodes.map((n, i) => h(NodeRow, {
           key: n.id, n, on: props.sel === n.id, onPick: () => props.onPick(n.id),
           indent: level + 1, dragId,
-          headingNums: props.headingNums,
+          headingNums: effectiveHeadingNums,
           titleOf: props.titleOf,
           showDeps: props.showDeps,
           changedDeps: props.changedUpstreamMap?.[n.id],

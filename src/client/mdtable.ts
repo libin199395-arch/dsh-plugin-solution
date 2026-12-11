@@ -800,7 +800,7 @@ export function computeTableWidthPct(
   return Math.round(Math.max(30, Math.min(100, pct)) * 100) / 100
 }
 
-const CELL_INLINE_META_RE = /[【〖](?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:][^】〗]*[】〗]/gi
+const CELL_INLINE_META_RE = /[【〖]\s*(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:：＝][^】〗]*[】〗]/gi
 const CELL_MERGE_UP_RE = /^[【〖](?:合并|合并上|合并↑|向上合并|纵向合并)[】〗]$/
 const CELL_MERGE_LEFT_RE = /^[【〖](?:合并左|合并←|向左合并|横向合并)[】〗]$/
 

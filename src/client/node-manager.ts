@@ -230,6 +230,13 @@ export function NodeLibManager(props: {
 }): unknown {
   const startDir = props.initialDir !== '' ? props.initialDir : (props.scenarios[0]?.dir ?? '')
   const isMobile = useMobileNarrow(768)
+  const [fullscreen, setFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-nlm-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-nlm-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [fullscreen])
+  const isFullscreen = !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
   const [rows, setRows] = useState<LibRow[]>([])
   const [allTags, setAllTags] = useState<Array<{ name: string; count: number }>>([])
@@ -1509,8 +1516,8 @@ export function NodeLibManager(props: {
   return h(Sheet, {
     key: 'node-lib',
     kind: 'config',
-    className: 'sw-nlm-sheet',
-    wrapClassName: 'sw-mgr-fullwrap',
+    className: 'sw-nlm-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
     title: '节点管理',
     subMeta: [
       props.scenarios.length === 0
@@ -1521,6 +1528,10 @@ export function NodeLibManager(props: {
         : null,
     ],
     onClose: requestClose,
+    onEscape: () => {
+      if (isFullscreen) { setFullscreen(false); return }
+      requestClose()
+    },
     headAction: h('div', { className: 'sw-nlm-headacts' },
       h('button', {
         type: 'button',
@@ -1562,6 +1573,24 @@ export function NodeLibManager(props: {
           '全局节点配置，影响所有新建项目与手动同步的目标项目；已存在的项目覆盖优先。点击右侧顶部节点名称即可原地改名。',
         ],
       }),
+      !isMobile
+        ? h('button', {
+          type: 'button',
+          className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+          title: isFullscreen ? '退出全屏 (Esc)' : '全屏管理',
+          'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏管理',
+          'aria-pressed': isFullscreen,
+          onClick: () => setFullscreen((v) => !v),
+        },
+          isFullscreen
+            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+            )
+            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+            ),
+        )
+        : null,
     ),
     footer: batchMode
       ? h('div', { className: 'sw-sheet-f' },

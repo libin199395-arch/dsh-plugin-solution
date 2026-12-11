@@ -76,8 +76,124 @@ export interface ChatUiActionView {
   templateId?: string
   confirmToken?: string
   confirmPreview?: string
+  confirmSummary?: string
+  confirmDetails?: string[]
   confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
   confirmResult?: string
+}
+
+export interface ConfirmLocalEntry {
+  status: 'confirmed' | 'cancelled' | 'expired'
+  message?: string
+  uiAction?: ChatUiActionView
+}
+
+export interface MessageUiActionsSummary {
+  pendingConfirmTokens: string[]
+  expiredIndices: Set<number>
+  expiredCount: number
+  shortcutCount: number
+  shouldShowBatchBar: boolean
+  shouldCollapseExpired: boolean
+  shouldCollapseShortcuts: boolean
+}
+
+/**
+ * 纯函数：对单条助手消息挂载的 `uiActions` 分类，供消息级批量确认栏与过期/超量按钮折叠共用：
+ *  - 当存在 >= 2 个未过期的 pending 确认动作时显示「全部确认执行（N项）」与「全部取消」；
+ *  - 当按钮总数 > 6 且含过期按钮，或存在 >= 2 个过期按钮时，默认将过期按钮折叠为单行汇总条；
+ *  - 当非确认类的快捷跳转/查看按钮 > 5 个时，默认折叠为单行列表，避免平铺刷屏。
+ */
+export function classifyMessageUiActions(
+  acts: readonly ChatUiActionView[] | undefined,
+  confirmLocalMap: Readonly<Record<string, ConfirmLocalEntry | undefined>> = {},
+): MessageUiActionsSummary {
+  const pendingConfirmTokens: string[] = []
+  const seenPending = new Set<string>()
+  const expiredIndices = new Set<number>()
+  let shortcutCount = 0
+  const list = Array.isArray(acts) ? acts : []
+  for (let i = 0; i < list.length; i += 1) {
+    const act = list[i]
+    if (act.kind !== 'confirm_action') {
+      shortcutCount += 1
+      continue
+    }
+    const tok = typeof act.confirmToken === 'string' ? act.confirmToken.trim() : ''
+    if (tok === '') continue
+    const status = confirmLocalMap[tok]?.status ?? act.confirmStatus ?? 'pending'
+    if (status === 'pending') {
+      if (!seenPending.has(tok)) {
+        seenPending.add(tok)
+        pendingConfirmTokens.push(tok)
+      }
+    } else if (status === 'expired') {
+      expiredIndices.add(i)
+    }
+  }
+  const expiredCount = expiredIndices.size
+  return {
+    pendingConfirmTokens,
+    expiredIndices,
+    expiredCount,
+    shortcutCount,
+    shouldShowBatchBar: pendingConfirmTokens.length >= 2,
+    shouldCollapseExpired: expiredCount >= 2 || (list.length > 6 && expiredCount >= 1),
+    shouldCollapseShortcuts: shortcutCount > 5,
+  }
+}
+
+export type SerialConfirmItemOutcome = 'confirmed' | 'cancelled' | 'expired' | 'error'
+
+export interface SerialConfirmBatchResult {
+  total: number
+  confirmed: number
+  cancelled: number
+  expired: number
+  failed: number
+  results: Array<{ token: string; outcome: SerialConfirmItemOutcome }>
+}
+
+/**
+ * 纯函数：按顺序串行执行多个待确认动作（避免并发写冲突）；
+ * 任一项失败或已过期时记录并继续处理剩余项，不阻断查看其余项结果。
+ */
+export async function runSerialConfirmBatch(
+  tokens: readonly string[],
+  decision: 'confirm' | 'cancel',
+  executeOne: (token: string, decision: 'confirm' | 'cancel') => Promise<SerialConfirmItemOutcome>,
+  onProgress?: (done: number, total: number, token: string, outcome: SerialConfirmItemOutcome) => void,
+): Promise<SerialConfirmBatchResult> {
+  const uniqueTokens: string[] = []
+  const seen = new Set<string>()
+  for (const raw of tokens) {
+    const t = String(raw ?? '').trim()
+    if (t === '' || seen.has(t)) continue
+    seen.add(t)
+    uniqueTokens.push(t)
+  }
+  const total = uniqueTokens.length
+  let confirmed = 0
+  let cancelled = 0
+  let expired = 0
+  let failed = 0
+  const results: Array<{ token: string; outcome: SerialConfirmItemOutcome }> = []
+  for (let i = 0; i < uniqueTokens.length; i += 1) {
+    const token = uniqueTokens[i]
+    let outcome: SerialConfirmItemOutcome
+    try {
+      outcome = await executeOne(token, decision)
+    } catch {
+      outcome = 'error'
+    }
+    if (outcome === 'confirmed') confirmed += 1
+    else if (outcome === 'cancelled') cancelled += 1
+    else if (outcome === 'expired') expired += 1
+    else failed += 1
+    results.push({ token, outcome })
+    onProgress?.(i + 1, total, token, outcome)
+  }
+  return { total, confirmed, cancelled, expired, failed, results }
 }
 
 export interface ImAttachmentView {
@@ -626,12 +742,30 @@ export const IM_HOME_STARTERS: readonly string[] = [
   '我是新手，告诉我怎么从零完成一份方案',
 ]
 
-/** 将后台返回的 uiAction 转为统一克制中文按钮文案 */
+const GENERIC_NODE_ACTION_LABELS = new Set([
+  '在节点库查看修改',
+  '在节点库查看',
+  '定位到目标节点查看修改',
+  '定位到目标节点查看修改 →',
+])
+
+/** 将后台返回的 uiAction 转为统一克制中文按钮文案（通用文案自动补齐节点标识，便于辨识） */
 export function uiActionLabelOf(action: ChatUiActionView): string {
-  if (typeof action.label === 'string' && action.label.trim() !== '') return action.label.trim()
+  const rawLabel = typeof action.label === 'string' ? action.label.trim() : ''
+  const nodeKey = typeof action.nodeKey === 'string' ? action.nodeKey.trim() : ''
+  const unitId = typeof action.unitId === 'string' ? action.unitId.trim() : ''
+  const nodeTag = nodeKey !== ''
+    ? (nodeKey.split('/').pop() || nodeKey).replace(/\.json$/i, '')
+    : unitId
+  if (rawLabel !== '') {
+    if (GENERIC_NODE_ACTION_LABELS.has(rawLabel) && nodeTag !== '') {
+      return `${rawLabel}（${nodeTag}）`
+    }
+    return rawLabel
+  }
   if (action.kind === 'confirm_action') return '确认执行'
   if (action.kind === 'open_project') return `进入《${action.name || '项目'}》工作台 →`
-  if (action.kind === 'open_unit') return '定位到目标节点查看修改 →'
+  if (action.kind === 'open_unit') return nodeTag !== '' ? `定位到节点（${nodeTag}） →` : '定位到目标节点查看修改 →'
   if (action.kind === 'open_deliverable') return '打开配套材料 →'
   if (action.kind === 'open_view') {
     const viewMap: Record<string, string> = {
@@ -1108,12 +1242,14 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [aborting, setAborting] = useState(false)
   const [confirmBusyMap, setConfirmBusyMap] = useState(() => ({} as { [token: string]: boolean }))
   const [confirmLocalMap, setConfirmLocalMap] = useState(() => ({} as {
-    [token: string]: {
-      status: 'confirmed' | 'cancelled' | 'expired'
-      message?: string
-      uiAction?: ChatUiActionView
-    } | undefined
+    [token: string]: ConfirmLocalEntry | undefined
   }))
+  const [batchConfirmState, setBatchConfirmState] = useState(() => ({} as {
+    [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
+  }))
+  const [expandedExpiredMap, setExpandedExpiredMap] = useState<Record<string, boolean>>({})
+  const [expandedShortcutMap, setExpandedShortcutMap] = useState<Record<string, boolean>>({})
+  const [expandedConfirmDetailMap, setExpandedConfirmDetailMap] = useState<Record<string, boolean>>({})
   const [stagedFiles, setStagedFiles] = useState<string[]>(() => (
     initialTid !== '' ? [...(imStagedByThread.get(imThreadCacheKey(scopeDir, initialTid)) ?? [])] : []
   ))
@@ -2032,9 +2168,13 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
   }
 
-  const handleConfirmUiAction = async (token: string, decision: 'confirm' | 'cancel') => {
+  const handleConfirmUiAction = async (
+    token: string,
+    decision: 'confirm' | 'cancel',
+    opts?: { silentToast?: boolean; skipReload?: boolean },
+  ): Promise<SerialConfirmItemOutcome> => {
     const cleanToken = token.trim()
-    if (cleanToken === '' || confirmBusyMap[cleanToken]) return
+    if (cleanToken === '' || confirmBusyMap[cleanToken]) return 'error'
     setConfirmBusyMap((prev) => ({ ...prev, [cleanToken]: true }))
     try {
       const resp = await apiPost(API + '/im/confirm-action', {
@@ -2058,24 +2198,74 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
             ...(resp.uiAction != null ? { uiAction: resp.uiAction } : {}),
           },
         }))
-        if (finalStatus === 'confirmed') {
-          props.toast(resp.message || '已确认并执行完成')
+        if (!opts?.silentToast) {
+          if (finalStatus === 'confirmed') {
+            props.toast(resp.message || '已确认并执行完成')
+          } else if (finalStatus === 'cancelled') {
+            props.toast('已取消本次操作')
+          } else {
+            props.toast(resp.message || '该确认操作已过期，请重新发起')
+          }
+        }
+        if (finalStatus === 'confirmed' && !opts?.skipReload) {
           props.onRefreshState()
           void loadThreads()
-        } else if (finalStatus === 'cancelled') {
-          props.toast('已取消本次操作')
-        } else {
-          props.toast(resp.message || '该确认操作已过期，请重新发起')
         }
-      } else {
-        props.toast(resp.message || '执行失败，请重试')
+        return finalStatus
       }
+      if (!opts?.silentToast) props.toast(resp.message || '执行失败，请重试')
+      return 'error'
     } catch (e) {
-      props.toast('确认请求失败：' + (e instanceof Error ? e.message : String(e)))
+      if (!opts?.silentToast) props.toast('确认请求失败：' + (e instanceof Error ? e.message : String(e)))
+      return 'error'
     } finally {
       setConfirmBusyMap((prev) => {
         const next = { ...prev }
         delete next[cleanToken]
+        return next
+      })
+    }
+  }
+
+  const handleBatchConfirmUiActions = async (
+    msgKey: string,
+    tokens: readonly string[],
+    decision: 'confirm' | 'cancel',
+  ): Promise<void> => {
+    if (tokens.length === 0 || batchConfirmState[msgKey] != null) return
+    setBatchConfirmState((prev) => ({ ...prev, [msgKey]: { decision, done: 0, total: tokens.length } }))
+    try {
+      const summary = await runSerialConfirmBatch(
+        tokens,
+        decision,
+        (tok, dec) => handleConfirmUiAction(tok, dec, { silentToast: true, skipReload: true }),
+        (done, total) => {
+          setBatchConfirmState((prev) => ({ ...prev, [msgKey]: { decision, done, total } }))
+        },
+      )
+      if (decision === 'confirm') {
+        if (summary.confirmed > 0) {
+          props.onRefreshState()
+          void loadThreads()
+        }
+        const failCount = summary.failed + summary.expired
+        if (failCount === 0) {
+          props.toast(`全部确认执行完成（共 ${summary.confirmed} 项）`)
+        } else {
+          props.toast(`批量确认完成：成功 ${summary.confirmed} 项，失败/已过期 ${failCount} 项，请查看各项状态`)
+        }
+      } else {
+        const failCount = summary.failed + summary.expired
+        if (failCount === 0) {
+          props.toast(`已全部取消（共 ${summary.cancelled} 项）`)
+        } else {
+          props.toast(`批量取消完成：已取消 ${summary.cancelled} 项，其余 ${failCount} 项已过期或失败`)
+        }
+      }
+    } finally {
+      setBatchConfirmState((prev) => {
+        const next = { ...prev }
+        delete next[msgKey]
         return next
       })
     }
@@ -3263,7 +3453,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                           : null,
                       )
                     }
-                    const renderUiActions = (acts?: ChatUiActionView[]): unknown => {
+                    const renderUiActions = (acts?: ChatUiActionView[], msgKey = 'msg'): unknown => {
                       if (!Array.isArray(acts) || acts.length === 0) return null
                       const actionKeyOf = (a: ChatUiActionView): string => JSON.stringify([
                         a.kind,
@@ -3280,41 +3470,105 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                       const existingActionKeys = new Set(
                         acts.filter((a) => a.kind !== 'confirm_action').map((a) => actionKeyOf(a)),
                       )
+                      const cls = classifyMessageUiActions(acts, confirmLocalMap)
+                      const batchProg = batchConfirmState[msgKey]
+                      const batchRunning = batchProg != null
+                      const expiredExpanded = expandedExpiredMap[msgKey] === true
+                      const shortcutsExpanded = expandedShortcutMap[msgKey] === true
                       const els: unknown[] = []
+                      const shortcutEls: unknown[] = []
+                      const expiredEls: unknown[] = []
+
+                      if (cls.shouldShowBatchBar) {
+                        const batchOkLabel = batchRunning && batchProg.decision === 'confirm'
+                          ? `正在顺序执行（${batchProg.done}/${batchProg.total}）…`
+                          : `全部确认执行（${cls.pendingConfirmTokens.length}项）`
+                        const batchCancelLabel = batchRunning && batchProg.decision === 'cancel'
+                          ? `正在取消（${batchProg.done}/${batchProg.total}）…`
+                          : '全部取消'
+                        els.push(
+                          h('div', { key: 'batch-bar-' + msgKey, className: 'sw-im-batch-bar' },
+                            h('button', {
+                              type: 'button',
+                              disabled: batchRunning,
+                              className: 'sw-im-uiact is-pri',
+                              onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'confirm') },
+                            }, batchOkLabel),
+                            h('button', {
+                              type: 'button',
+                              disabled: batchRunning,
+                              className: 'sw-im-uiact is-cancel',
+                              onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'cancel') },
+                            }, batchCancelLabel),
+                          ),
+                        )
+                      }
+
                       acts.forEach((act, aIdx) => {
                         if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
                           const tok = act.confirmToken.trim()
                           const localState = confirmLocalMap[tok]
                           const status = localState?.status ?? act.confirmStatus ?? 'pending'
-                          const busy = confirmBusyMap[tok] === true
+                          const busy = confirmBusyMap[tok] === true || batchRunning
+                          const details = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
+                          const summaryText = typeof act.confirmSummary === 'string' ? act.confirmSummary.trim() : ''
+                          const hasDetailCard = summaryText !== '' || details.length > 0
                           if (status === 'pending') {
-                            els.push(
-                              h('button', {
-                                key: 'confirm-ok-' + tok + '-' + String(aIdx),
-                                type: 'button',
-                                disabled: busy,
-                                className: 'sw-im-uiact is-pri',
-                                onClick: () => { void handleConfirmUiAction(tok, 'confirm') },
-                              }, busy ? '执行中…' : (act.label || '确认执行')),
-                              h('button', {
-                                key: 'confirm-cancel-' + tok + '-' + String(aIdx),
-                                type: 'button',
-                                disabled: busy,
-                                className: 'sw-im-uiact is-cancel',
-                                onClick: () => { void handleConfirmUiAction(tok, 'cancel') },
-                              }, '取消'),
-                            )
+                            const okBtn = h('button', {
+                              key: 'confirm-ok-' + tok + '-' + String(aIdx),
+                              type: 'button',
+                              disabled: busy,
+                              className: 'sw-im-uiact is-pri',
+                              title: act.confirmPreview ?? '',
+                              onClick: () => { void handleConfirmUiAction(tok, 'confirm') },
+                            }, confirmBusyMap[tok] === true ? '执行中…' : (act.label || '确认执行'))
+                            const cancelBtn = h('button', {
+                              key: 'confirm-cancel-' + tok + '-' + String(aIdx),
+                              type: 'button',
+                              disabled: busy,
+                              className: 'sw-im-uiact is-cancel',
+                              onClick: () => { void handleConfirmUiAction(tok, 'cancel') },
+                            }, '取消')
+                            if (hasDetailCard) {
+                              const detailKey = msgKey + ':' + tok
+                              const detailOpen = expandedConfirmDetailMap[detailKey] === true
+                              els.push(
+                                h('div', { key: 'confirm-card-' + tok + '-' + String(aIdx), className: 'sw-im-confirm-card' },
+                                  h('div', { className: 'sw-im-confirm-card-head' },
+                                    h('span', { className: 'sw-im-confirm-card-title' }, summaryText || act.confirmPreview || '待确认提案'),
+                                    details.length > 0
+                                      ? h('button', {
+                                        type: 'button',
+                                        className: 'sw-im-confirm-card-toggle',
+                                        onClick: () => setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen })),
+                                      }, detailOpen ? `收起明细（${details.length}项）` : `查看明细（${details.length}项）`)
+                                      : null,
+                                  ),
+                                  detailOpen && details.length > 0
+                                    ? h('div', { className: 'sw-im-confirm-card-list' },
+                                      details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
+                                    )
+                                    : null,
+                                  h('div', { className: 'sw-im-confirm-card-btns' }, okBtn, cancelBtn),
+                                ),
+                              )
+                            } else {
+                              els.push(okBtn, cancelBtn)
+                            }
                           } else {
                             const badgeText = status === 'confirmed'
                               ? '✓ 已确认执行'
                               : (status === 'cancelled' ? '已取消' : '已过期，请重新发起')
-                            els.push(
-                              h('span', {
-                                key: 'confirm-badge-' + tok + '-' + String(aIdx),
-                                className: 'sw-im-confirm-badge is-' + status,
-                                title: localState?.message ?? act.confirmResult ?? '',
-                              }, badgeText),
-                            )
+                            const badgeEl = h('span', {
+                              key: 'confirm-badge-' + tok + '-' + String(aIdx),
+                              className: 'sw-im-confirm-badge is-' + status,
+                              title: localState?.message ?? act.confirmResult ?? act.confirmPreview ?? '',
+                            }, badgeText)
+                            if (status === 'expired' && cls.shouldCollapseExpired) {
+                              expiredEls.push(badgeEl)
+                            } else {
+                              els.push(badgeEl)
+                            }
                             const followAct = localState?.uiAction
                             if (
                               status === 'confirmed'
@@ -3323,7 +3577,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                               && !existingActionKeys.has(actionKeyOf(followAct))
                             ) {
                               existingActionKeys.add(actionKeyOf(followAct))
-                              els.push(
+                              shortcutEls.push(
                                 h('button', {
                                   key: 'confirm-follow-' + tok + '-' + String(aIdx),
                                   type: 'button',
@@ -3335,7 +3589,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                           }
                           return
                         }
-                        els.push(
+                        shortcutEls.push(
                           h('button', {
                             key: act.kind + '-' + String(aIdx),
                             type: 'button',
@@ -3344,12 +3598,48 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                           }, uiActionLabelOf(act)),
                         )
                       })
+
+                      if (shortcutEls.length > 5) {
+                        els.push(
+                          h('div', { key: 'shortcut-wrap-' + msgKey, className: 'sw-im-expired-wrap' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-expired-toggle',
+                              onClick: () => setExpandedShortcutMap((prev) => ({ ...prev, [msgKey]: !shortcutsExpanded })),
+                            }, shortcutsExpanded
+                              ? `快捷查看列表（${shortcutEls.length}项）· 点击收起`
+                              : `快捷查看列表（${shortcutEls.length}项）· 点击展开`),
+                            shortcutsExpanded
+                              ? h('div', { className: 'sw-im-shortcut-list' }, ...shortcutEls)
+                              : null,
+                          ),
+                        )
+                      } else if (shortcutEls.length > 0) {
+                        els.push(...shortcutEls)
+                      }
+
+                      if (cls.shouldCollapseExpired && expiredEls.length > 0) {
+                        els.push(
+                          h('div', { key: 'expired-wrap-' + msgKey, className: 'sw-im-expired-wrap' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-expired-toggle',
+                              onClick: () => setExpandedExpiredMap((prev) => ({ ...prev, [msgKey]: !expiredExpanded })),
+                            }, expiredExpanded
+                              ? `已过期动作（${expiredEls.length}项）· 点击收起`
+                              : `已过期动作（${expiredEls.length}项）· 点击展开`),
+                            expiredExpanded
+                              ? h('div', { className: 'sw-im-expired-list' }, ...expiredEls)
+                              : null,
+                          ),
+                        )
+                      }
                       return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
                     }
                     if (block.kind === 'process_only') {
                       return h('div', { key: block.process.key, className: 'sw-im-msg is-ai' },
                         renderProcessBar(block.process),
-                        renderUiActions(block.uiActions),
+                        renderUiActions(block.uiActions, block.process.key),
                       )
                     }
                     const m = block.msg
@@ -3361,7 +3651,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
                           h(ArtPreview, { text: m.text, dir: isGlobalActive ? '' : props.dir }),
                         )
                         : null,
-                      renderUiActions(m.uiActions),
+                      renderUiActions(m.uiActions, m.id),
                       m.text !== ''
                         ? h('div', { className: 'sw-im-ai-acts' },
                           h('button', {

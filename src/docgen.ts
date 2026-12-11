@@ -1231,7 +1231,7 @@ export function isMissingOrPlaceholderFigureCaption(caption: string | undefined)
 function cleanTableHeaderCell(raw: string): string {
   const cleaned = String(raw ?? '')
     .replace(/[【〖](?:合并[左上↑←]?|向上合并|向左合并|纵向合并|横向合并|不合并)[】〗]/g, '')
-    .replace(/[【〖](?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|fontSize|size|框线|边框|borders?)\s*[=:][^】〗]*[】〗]/gi, '')
+    .replace(/[【〖]\s*(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|fontSize|size|框线|边框|borders?)\s*[=:：＝][^】〗]*[】〗]/gi, '')
     .replace(/〖\/?粗〗/g, '')
     .replace(/\*\*/g, '')
     .replace(/__/g, '')

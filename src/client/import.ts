@@ -15,6 +15,7 @@ import type { RedlineResult } from './redline.js'
 import { blockText, isTableRow, isTableSep, rowOf, tableRunOf } from './tablediff.js'
 import type { TblCell, TblRow } from './tablediff.js'
 import { extractCellShading } from '../tablemerge.js'
+import { computeFlatHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
 
 type Status = 'same' | 'format' | 'changed' | 'only-import' | 'only-current' | 'title-changed' | 'unmapped' | 'unsupported' | 'nested'
 
@@ -673,6 +674,14 @@ export function ImportPage(props: ImportPageProps): unknown {
   const selSec = secByI.get(sel) ?? null
 
   const treeMeta = useMemo(() => buildImportTreeMeta(rows), [rows])
+  const importHeadingNums = useMemo(() => computeFlatHeadingNumbers(
+    rows.map((r) => ({
+      key: r.i,
+      level: r.level,
+      id: r.nodeId ?? undefined,
+      title: r.sectionTitle || r.nodeTitle,
+    })),
+  ), [rows])
   const diffByI = useMemo(() => {
     const m = new Map<number, RedlineResult>()
     for (const r of rows) {
@@ -685,13 +694,17 @@ export function ImportPage(props: ImportPageProps): unknown {
 
   /** 按一级标题分模块；模块下保留原始层级用于缩进 */
   const groups = useMemo(() => {
-    const out: Array<{ key: number; title: string; rows: CompareRow[]; hasChange: boolean }> = []
-    let cur: { key: number; title: string; rows: CompareRow[]; hasChange: boolean } | null = null
+    const out: Array<{ key: number; title: string; leftTitle: string; isSynthetic?: boolean; isPrelude?: boolean; rows: CompareRow[]; hasChange: boolean }> = []
+    let cur: { key: number; title: string; leftTitle: string; isSynthetic?: boolean; isPrelude?: boolean; rows: CompareRow[]; hasChange: boolean } | null = null
     for (const r of rows) {
       if (r.level <= 1) {
+        const title = r.sectionTitle || r.nodeTitle || '（无标题）'
+        const leftTitle = r.nodeTitle || r.sectionTitle || '（无标题）'
         cur = {
           key: r.i,
-          title: r.sectionTitle || r.nodeTitle || '（无标题）',
+          title,
+          leftTitle,
+          isPrelude: isPreludeHeadingItem({ id: r.nodeId ?? undefined, title }),
           // 一级标题若本身映射到可采纳节点（有的项目一章就是一个节点），也放进来，避免丢节
           rows: r.nodeId != null && CHECKABLE.has(r.status) ? [r] : [],
           hasChange: DIFF_STATUS.has(r.status),
@@ -700,7 +713,7 @@ export function ImportPage(props: ImportPageProps): unknown {
         continue
       }
       if (cur == null) {
-        cur = { key: r.i, title: '（未分章）', rows: [], hasChange: false }
+        cur = { key: r.i, title: '（未分章）', leftTitle: '（未分章）', isSynthetic: true, rows: [], hasChange: false }
         out.push(cur)
       }
       cur.rows.push(r)
@@ -757,8 +770,8 @@ export function ImportPage(props: ImportPageProps): unknown {
     setCmpBusy(true); setCmpErr('')
     try {
       const body: Record<string, unknown> = { dialog: props.dir, batchId: b }
-      const base = opts.baseline !== undefined ? opts.baseline : baseline
-      if (base != null) body.baseline = base
+      if (opts.baseline !== undefined) body.baseline = opts.baseline
+      else if (baseline != null) body.baseline = baseline
       const j = await apiPost<CompareResp>(API + '/import/compare', body)
       if (j.ok !== true) { setCmpErr(String(j.error ?? '比对失败')); return }
       const cmpRows = j.compare?.sections ?? []
@@ -923,7 +936,7 @@ export function ImportPage(props: ImportPageProps): unknown {
     setBaseline(n)
     await runCompare({ baseline: n })
     await apiPost(API + '/import/map', {
-      dialog: props.dir, batchId, baseline: n ?? undefined,
+      dialog: props.dir, batchId, baseline: n,
       sections: [...new Map(rows.map((r) => [r.i, r.nodeId])).entries()].map(([k, v]) => ({ i: k, nodeId: v })),
     }).catch(() => { /* 基线记录失败不挡比对 */ })
   }
@@ -1054,7 +1067,7 @@ export function ImportPage(props: ImportPageProps): unknown {
     const b = bodyByI.get(r.i) ?? oneDiffs[r.i]
     return b != null && (b.left.trim() !== '' || b.right.trim() !== '')
   }
-  const indentPx = (r: CompareRow): string => String(Math.max(0, r.level - 2) * 12) + 'px'
+  const indentPx = (r: CompareRow): string => 'calc(6px + var(--sw-tree-indent, 16px) * ' + String(Math.max(1, r.level - 1)) + ')'
   const titleOf = (r: CompareRow, side: 'left' | 'mid'): string => side === 'left'
     ? (r.nodeTitle !== '' ? r.nodeTitle : r.sectionTitle)
     : (r.sectionTitle !== '' ? r.sectionTitle : r.nodeTitle)
@@ -1350,10 +1363,20 @@ export function ImportPage(props: ImportPageProps): unknown {
             className: 'sw-imp-chev', title: exp ? '收起正文' : '展开正文',
             onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleExpanded(r) },
           }, exp ? '▾' : '▸'),
-        h('span', {
-          className: 'sw-imp-tnt',
-          title: side === 'left' ? (r.nodeTitle || r.sectionTitle) : (r.sectionTitle + (r.nodeTitle !== '' && r.nodeTitle !== r.sectionTitle ? ' → ' + r.nodeTitle : '')),
-        }, titleOf(r, side)),
+        (() => {
+          const rowTitle = titleOf(r, side)
+          const rowNum = formatTreeHeadingNum(importHeadingNums.get(r.i), rowTitle, r.level <= 1)
+          const tipTitle = side === 'left'
+            ? ((rowNum !== '' ? rowNum + ' ' : '') + (r.nodeTitle || r.sectionTitle))
+            : ((rowNum !== '' ? rowNum + ' ' : '') + r.sectionTitle + (r.nodeTitle !== '' && r.nodeTitle !== r.sectionTitle ? ' → ' + r.nodeTitle : ''))
+          return h('span', {
+            className: 'sw-imp-tnt',
+            title: tipTitle,
+          },
+            rowNum !== '' ? h('span', { className: 'sw-hnum sw-imp-hnum' }, rowNum) : null,
+            rowTitle,
+          )
+        })(),
         isBranch && ownBody
           ? h('button', {
             type: 'button',
@@ -1381,7 +1404,7 @@ export function ImportPage(props: ImportPageProps): unknown {
         ccount > 0 ? h('span', { className: 'sw-imp-tnc', title: '这一节有批注' }, '批 ' + String(ccount)) : null,
         r.titleChanged && side === 'mid' ? h('span', { className: 'sw-imp-badge sw-imp-badge-title' }, '标题') : null,
       ),
-      exp && (!isBranch || ownBody) ? h('div', { className: 'sw-imp-tnb', style: { marginLeft: String(22 + Math.max(0, r.level - 2) * 12) + 'px' } },
+      exp && (!isBranch || ownBody) ? h('div', { className: 'sw-imp-tnb', style: { marginLeft: 'calc(28px + var(--sw-tree-indent, 16px) * ' + String(Math.max(0, r.level - 2)) + ')' } },
         h('div', { className: 'sw-imp-tnlbl' }, side === 'left' ? '当前产物' : (r.status === 'only-import' ? '导入终稿（整节新增）' : '修订模式（现有 → 导入）')),
         nodeBody(r, side),
       ) : null,
@@ -1415,7 +1438,17 @@ export function ImportPage(props: ImportPageProps): unknown {
             })
             : null,
           h('span', { className: 'sw-imp-modchev' }, open ? '▾' : '▸'),
-          h('span', { className: 'sw-imp-modt' }, g.title),
+          (() => {
+            const gTitle = side === 'left' ? g.leftTitle : g.title
+            const gNum = g.isSynthetic === true || g.isPrelude === true
+              ? ''
+              : formatTreeHeadingNum(importHeadingNums.get(g.key), gTitle, true)
+            return h('span', { className: 'sw-imp-modt', title: (gNum !== '' ? gNum + ' ' : '') + gTitle },
+              gNum !== '' ? h('span', { className: 'sw-hnum sw-imp-hnum' }, gNum) : null,
+              gTitle,
+            )
+          })(),
+          g.isPrelude === true ? h('span', { className: 'sw-mod-pre-tag' }, '前置') : null,
           h('span', { className: 'sw-imp-modc' },
             (picked > 0 ? '已选 ' + String(picked) + ' · ' : '') +
             String(vis.length) + ' 节' + (g.hasChange ? ' · 有改动' : ' · 未变')),
@@ -1491,22 +1524,13 @@ export function ImportPage(props: ImportPageProps): unknown {
     if (!isMobile || batchId === '') setMobilePane('list')
   }, [isMobile, batchId])
 
-  const stepDot = (n: number, label: string, on: boolean, done: boolean): unknown => h('div', {
-    className: 'sw-imp-step' + (on ? ' on' : '') + (done ? ' done' : ''),
-  }, h('span', { className: 'sw-imp-stepdot' }, done ? '✓' : String(n)), label)
-
   const header = h('div', { className: 'sw-imp-mhead' },
-    h('div', { className: 'sw-imp-mico' }, '导'),
     h('div', { className: 'sw-hdr-titlewrap sw-imp-mht' },
-      h('div', { className: 'sw-hdr-title sw-imp-mtitle' }, batchId === '' ? '导入方案' : '导入方案 · 比对'),
+      h('div', { className: 'sw-hdr-title sw-imp-mtitle' }, '导入方案'),
       h('div', { className: 'sw-hdr-submeta sw-imp-msub' },
         batchId === ''
           ? '上传过程稿，解析后进入比对'
-          : (meta == null ? '正在读取比对…' : meta.fileName + ' · ' + fmtBytes(meta.bytes) + ' · ' + String(rows.length) + ' 节')),
-    ),
-    h('div', { className: 'sw-imp-steps' },
-      stepDot(1, '上传', batchId === '', batchId !== ''),
-      stepDot(2, '比对采纳', batchId !== '', false),
+          : (meta == null ? '正在读取比对…' : meta.fileName)),
     ),
     h('span', { className: 'sw-grow' }),
     batchId === ''
@@ -1569,8 +1593,6 @@ export function ImportPage(props: ImportPageProps): unknown {
   )
 
   const pickBox = h('div', { className: 'sw-imp-pick2' },
-    h('div', { className: 'sw-imp-picktitle' }, '导入一份 docx 过程稿'),
-    h('div', { className: 'sw-imp-picksub' }, '保留文字/表格/图片/批注/修订；比对与写回用修订后的终稿。'),
     h('div', {
       className: 'sw-imp-drop',
       onDragOver: (e: { preventDefault(): void }) => e.preventDefault(),
@@ -1623,6 +1645,23 @@ export function ImportPage(props: ImportPageProps): unknown {
       ),
   )
 
+  const renderFoldActs = (): unknown => h('div', { className: 'sw-ap-toc-hacts sw-imp-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
+    h('button', {
+      type: 'button',
+      className: 'sw-ap-toc-hbtn',
+      disabled: !importFoldState.canExpand,
+      title: importFoldState.expandTitle,
+      onClick: handleImportExpandStep,
+    }, '展开'),
+    h('button', {
+      type: 'button',
+      className: 'sw-ap-toc-hbtn',
+      disabled: !importFoldState.canCollapse,
+      title: importFoldState.collapseTitle,
+      onClick: handleImportCollapseStep,
+    }, '收起'),
+  )
+
   const statLine = h('div', { className: 'sw-imp-stats2' },
     h('span', null, '共 ' + String(rows.length) + ' 节'),
     h('span', { className: 'sw-imp-changed', title: STATUS_TIP.changed }, '有改动 ' + String(stats.changed ?? 0)),
@@ -1630,6 +1669,11 @@ export function ImportPage(props: ImportPageProps): unknown {
     h('span', { className: 'sw-imp-del', title: STATUS_TIP['only-current'] }, '导入为空 ' + String(stats['only-current'] ?? 0)),
     h('span', { className: 'sw-imp-format', title: STATUS_TIP.format }, '仅格式 ' + String(stats.format ?? 0)),
     h('span', { className: 'sw-imp-unmapped', title: '映射规则：按标题顺序自动对齐（章/节标题对同名任务，对不上再按同名兜底，模块只作容器）。点开某一节看右列"写回哪个节点"。' }, '未映射 ' + String(stats.unmapped ?? 0)),
+    h('span', { className: 'sw-imp-legend sw-imp-legend-inline sw-imp-legend-bar' },
+      h('span', { className: 'sw-imp-legend-lbl' }, '图示：'),
+      h('span', { className: 'sw-imp-revdel' }, '删除'),
+      h('span', { className: 'sw-imp-revins' }, '新增'),
+    ),
     h('span', { className: 'sw-grow' }),
     // v0.37.1（老板截图）：复选框改成按钮，和「渲染开关」同一套观感 —— 蓝底 = 只看有差异
     h('button', {
@@ -1640,29 +1684,13 @@ export function ImportPage(props: ImportPageProps): unknown {
         : '当前显示全部节。点一下只看有差异（未变的节折叠掉）。',
       onClick: () => setOnlyDiff((v) => !v),
     }, onlyDiff ? '只看有差异' : '全部显示'),
-    h('div', { className: 'sw-ap-toc-hacts sw-imp-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
-      h('button', {
-        type: 'button',
-        className: 'sw-ap-toc-hbtn',
-        disabled: !importFoldState.canExpand,
-        title: importFoldState.expandTitle,
-        onClick: handleImportExpandStep,
-      }, '展开'),
-      h('button', {
-        type: 'button',
-        className: 'sw-ap-toc-hbtn',
-        disabled: !importFoldState.canCollapse,
-        title: importFoldState.collapseTitle,
-        onClick: handleImportCollapseStep,
-      }, '收起'),
-    ),
   )
 
   const leftCol = h('section', { className: 'sw-imp-col' },
     h('div', { className: 'sw-imp-colh' },
       h('span', { className: 'sw-imp-colt' }, '现有内容'),
       h('span', { className: 'sw-grow' }),
-      h('span', { className: 'sw-imp-colc' }, '有改动 ' + String(changedCount)),
+      renderFoldActs(),
     ),
     h('div', { className: 'sw-imp-scroll', onWheel: syncWheel }, ...tree('left')),
   )
@@ -1671,10 +1699,7 @@ export function ImportPage(props: ImportPageProps): unknown {
     h('div', { className: 'sw-imp-colh' },
       h('span', { className: 'sw-imp-colt' }, '导入内容 · 修订模式'),
       h('span', { className: 'sw-grow' }),
-      h('span', { className: 'sw-imp-legend sw-imp-legend-inline' },
-        h('span', { className: 'sw-imp-revdel' }, '删除'),
-        h('span', { className: 'sw-imp-revins' }, '新增'),
-      ),
+      renderFoldActs(),
     ),
     h('div', { className: 'sw-imp-scroll', onWheel: syncWheel }, ...tree('mid')),
   )
@@ -1738,7 +1763,16 @@ export function ImportPage(props: ImportPageProps): unknown {
             onChange: () => toggleGroupCheck(g, !allOn),
           }),
           h('span', { className: 'sw-imp-modchev' }, open ? '▾' : '▸'),
-          h('span', { className: 'sw-imp-modt' }, g.title),
+          (() => {
+            const gNum = g.isSynthetic === true || g.isPrelude === true
+              ? ''
+              : formatTreeHeadingNum(importHeadingNums.get(g.key), g.title, true)
+            return h('span', { className: 'sw-imp-modt' },
+              gNum !== '' ? h('span', { className: 'sw-hnum sw-imp-hnum' }, gNum) : null,
+              g.title,
+            )
+          })(),
+          g.isPrelude === true ? h('span', { className: 'sw-mod-pre-tag' }, '前置') : null,
           h('span', { className: 'sw-imp-modc' },
             (picked > 0 ? '已选 ' + String(picked) + ' · ' : '')
             + String(vis.length) + ' 节' + (g.hasChange ? ' · 有改动' : ' · 未变')),
@@ -1753,7 +1787,7 @@ export function ImportPage(props: ImportPageProps): unknown {
             return h('div', {
               className: 'sw-imp-mobrow' + (sel === r.i ? ' on' : ''),
               key: 'mr:' + String(r.i),
-              style: { paddingLeft: String(8 + Math.max(0, r.level - 2) * 12) + 'px' },
+              style: { paddingLeft: 'calc(6px + var(--sw-tree-indent, 16px) * ' + String(Math.max(1, r.level - 1)) + ')' },
               onClick: () => {
                 setSel(r.i)
                 setMobilePane('detail')
@@ -1773,7 +1807,14 @@ export function ImportPage(props: ImportPageProps): unknown {
                   onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); toggleBranch(r.i) },
                 }, isBranchCol ? '▸' : '▾')
                 : null,
-              h('span', { className: 'sw-imp-tnt' }, titleOf(r, 'mid')),
+              (() => {
+                const rowTitle = titleOf(r, 'mid')
+                const rowNum = formatTreeHeadingNum(importHeadingNums.get(r.i), rowTitle, r.level <= 1)
+                return h('span', { className: 'sw-imp-tnt' },
+                  rowNum !== '' ? h('span', { className: 'sw-hnum sw-imp-hnum' }, rowNum) : null,
+                  rowTitle,
+                )
+              })(),
               isBranch && isBranchCol ? h('span', { className: 'sw-imp-tnc sw-imp-branch-cnt is-folded' }, '已折 ' + String(bCount)) : null,
               h('span', { className: 'sw-imp-badge ' + STATUS_CLS[r.status] }, STATUS_TEXT[r.status]),
               ccount > 0 ? h('span', { className: 'sw-imp-tnc' }, '批 ' + String(ccount)) : null,

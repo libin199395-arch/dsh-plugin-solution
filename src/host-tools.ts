@@ -73,6 +73,7 @@ import { parseFramework } from './framework.js'
 import { writeFileAtomic } from './fsretry.js'
 import { normTitle } from './impmap.js'
 import {
+  batchCreateScenarioNodes,
   createScenarioNode,
   editScenarioNode,
   ensureNodeLibraryBootstrap,
@@ -1244,6 +1245,8 @@ const uiActionSchema = {
     templateId: { type: 'string' },
     confirmToken: { type: 'string' },
     confirmPreview: { type: 'string' },
+    confirmSummary: { type: 'string' },
+    confirmDetails: { type: 'array', items: { type: 'string' } },
     confirmStatus: { type: 'string' },
     confirmResult: { type: 'string' },
   },
@@ -2593,7 +2596,7 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
 function buildCheckTableFormulasTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_check_table_formulas',
-    description: '对传入的 Markdown 带公式表格或指定项目节点正文执行纯 TS 公式重算与验算，检查 #REF! / #DIV/0! / #CYCLE! / #NUM! / #ERROR! 错误并返回精确数值汇总。公式元数据注释须紧贴 Markdown 表格表头上一行，标准 JSON 语法示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（列号为 A/B/C…，1-based 行号对应表头为第 1 行、数据首行为第 2 行）。只读。',
+    description: '对传入的 Markdown 带公式表格或指定项目节点正文执行纯 TS 公式重算与验算，检查 #REF! / #DIV/0! / #CYCLE! / #NUM! / #ERROR! 错误并返回精确数值汇总。公式元数据注释须紧贴 Markdown 表格表头上一行，标准 JSON 语法示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（列号为 A/B/C…，1-based 行号对应表头为第 1 行、数据首行为第 2 行）。重算回写自动保留单元格属性标记（【底纹=#RRGGBB】/【框线=...】/【对齐=...】/【合并左】/【合并上】等）。只读。',
     parameters: {
       markdown: {
         type: 'string',
@@ -2993,7 +2996,7 @@ function checkLargeShrink(beforeText: string, afterText: string, allowLargeShrin
 
 const LIBRARY_CONFIRM_TTL_MS = 10 * 60 * 1000
 const LIBRARY_CONFIRM_MAX_ENTRIES = 200
-const BATCH_CREATE_NODES_MAX = 30
+export const BATCH_CREATE_NODES_MAX = 200
 
 interface PendingConfirmCommitResult {
   ok: boolean
@@ -5139,7 +5142,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
 function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点）、batch_create_nodes（批量新建 1–30 个节点，按模板拆节点时优先使用）、update_node（修改节点）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树与节点绑定，自动做完整覆盖与 DAG 防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖关系，自动防成环）、create_cover（新建封面）、update_cover（修改封面）、import_cover（从白名单上传 .docx 导入封面）、create_deliverable_template（新建配套材料模板）、open_manager（返回管理页跳转动作）。严禁任何删除操作与高危脚本字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
+    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点）、batch_create_nodes（单次原子批量新建 1–200 个节点，按模板拆节点时务必合并为单次调用以生成单个确认提案，禁止拆成多次 create_node）、update_node（修改节点）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树与节点绑定，自动做完整覆盖与 DAG 防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖关系，自动防成环）、create_cover（新建封面）、update_cover（修改封面）、import_cover（从白名单上传 .docx 导入封面）、create_deliverable_template（新建配套材料模板）、open_manager（返回管理页跳转动作）。严禁任何删除操作与高危脚本字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
     parameters: {
       action: {
         type: 'string',
@@ -5179,7 +5182,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」' },
       nodes: {
         type: 'array',
-        description: '可选：batch_create_nodes 时的待建节点数组（1–30 个），每项含 title（必填）、group、prompt、content、tags、skills、acceptance',
+        description: '可选：batch_create_nodes 时的待建节点数组（1–200 个），每项含 title（必填）、group、prompt、content、tags、skills、acceptance',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -5353,7 +5356,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         if (action === 'batch_create_nodes') {
           const rawNodes = Array.isArray(args.nodes) ? args.nodes : []
           if (rawNodes.length === 0) {
-            return { ok: false, action, error: 'batch_create_nodes 需要提供非空的 nodes 数组（1–30 个节点）' }
+            return { ok: false, action, error: `batch_create_nodes 需要提供非空的 nodes 数组（1–${BATCH_CREATE_NODES_MAX} 个节点）` }
           }
           if (rawNodes.length > BATCH_CREATE_NODES_MAX) {
             return { ok: false, action, error: `单次 batch_create_nodes 最多创建 ${BATCH_CREATE_NODES_MAX} 个节点（当前 ${rawNodes.length} 个），请按章分批调用` }
@@ -5409,6 +5412,9 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             const sampleTitles = validated.slice(0, 8).map((v) => `${v.group ? `[${v.group}] ` : ''}${v.title}`).join('、')
             const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
             const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+            const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量新建 ${sampleTitles}${moreText}`
+            const confirmSummary = `共新建 ${validated.length} 个节点（场景：${sc.name}）`
+            const confirmDetails = validated.map((v, idx) => `${idx + 1}. ${v.group ? `[${v.group}] ` : ''}${v.title}`)
             return {
               ok: true,
               action,
@@ -5416,16 +5422,24 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
               confirmToken: guard.confirmToken,
               scenario: sc.name,
               createdCount: validated.length,
-              preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量新建 ${sampleTitles}${moreText}`,
+              preview: previewText,
+              uiAction: {
+                kind: 'confirm_action',
+                label: `确认新建（${validated.length}个节点）`,
+                confirmToken: guard.confirmToken,
+                confirmPreview: previewText.slice(0, 160),
+                confirmSummary,
+                confirmDetails,
+                confirmStatus: 'pending',
+              },
             }
           }
 
           try {
-            const createdNodes: Array<{ id: string; key: string; title: string }> = []
-            for (const v of validated) {
-              const res = await createScenarioNode({
-                nodesDir,
-                manifestFile,
+            const batchRes = await batchCreateScenarioNodes({
+              nodesDir,
+              manifestFile,
+              items: validated.map((v) => ({
                 nodeKind: v.nodeKind,
                 title: v.title,
                 ...(v.group !== undefined ? { group: v.group } : {}),
@@ -5434,9 +5448,9 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
                 ...(v.tags !== undefined ? { tags: v.tags } : {}),
                 ...(v.skills !== undefined ? { skills: v.skills } : {}),
                 ...(v.acceptance !== undefined ? { acceptance: v.acceptance } : {}),
-              })
-              createdNodes.push({ id: res.id, key: res.key, title: res.title })
-            }
+              })),
+            })
+            const createdNodes = batchRes.created.map((r) => ({ id: r.id, key: r.key, title: r.title }))
             syncSharedNodesManifests(deps, nodesDir, manifestFile)
             try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
             deps.log?.('host tool library action', {
@@ -5657,7 +5671,7 @@ function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             preview: `已更新场景《${sc.name}》节点「${nextTitle ?? hit.title}（${hit.id}）」`,
             uiAction: {
               kind: 'open_manager',
-              label: '在节点库查看修改',
+              label: `查看节点：${nextTitle ?? hit.title}（${hit.id}）`,
               manager: 'nodes',
               scenario: sc.name,
               nodeKey: hit.key,
@@ -7609,7 +7623,7 @@ function formatMatchContextHints(text: string, indices: readonly number[], needl
 function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
-    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
+    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行）、【不合并】（表头关闭该列自动纵向合并）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号（如 "4.4.3"）或节点标题' },

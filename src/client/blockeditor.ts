@@ -48,7 +48,7 @@ import {
 import { isModKey, shortcutKeyOf, stepFontSizePt } from './editor-shortcuts.js'
 import { UnifiedTableGrid } from './table-editor.js'
 import { computeTableWidthPct, serializeMdTable, type MdTable } from './mdtable.js'
-import { parseTableMerges, type TableCellSpec } from '../tablemerge.js'
+import { contrastTextColorForBg, parseTableMerges, type TableCellSpec } from '../tablemerge.js'
 import {
   buildDirectiveInsertionForBlock,
   deleteBlockSlice,
@@ -623,6 +623,7 @@ function renderMergedTable(
             : (cell.shading != null && cell.shading !== ''
               ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
               : (isHeader && headerBg != null && headerBg !== '' ? headerBg : undefined))
+          const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
           attrs.style = {
             ...(isHeader ? bdr.th : bdr.td),
             ...cellBorderStylesOf(cell.borders),
@@ -631,6 +632,7 @@ function renderMergedTable(
             ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, fmt?.body.westFont) } : {}),
             ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
             ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+            ...(cellFg != null ? { color: cellFg } : {}),
             ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
           }
           const rawCellText = cell.text ?? ''
@@ -952,18 +954,22 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       el.style.left = String(pos.left) + 'px'
       el.style.top = String(pos.top) + 'px'
     }
-    const onDown = (e: MouseEvent): void => {
+    const onDown = (e: Event): void => {
       const t = e.target as HTMLElement | null
-      if (t?.closest('.sw-be-ctx') == null) setCtxMenu(null)
+      if (t?.closest('.sw-be-ctx') != null) return
+      if (ctxMenu.fromToolbarMore === true && t?.closest('.sw-be-more-btn') != null) return
+      setCtxMenu(null)
     }
     const onKey = (e: KeyboardEvent): void => {
       if (shortcutKeyOf(e) === 'escape') setCtxMenu(null)
     }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('keydown', onKey)
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey, true)
     return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('mousedown', onDown, true)
+      document.removeEventListener('keydown', onKey, true)
     }
   }, [ctxMenu])
 
@@ -1141,7 +1147,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (lastFocusKeyRef.current === key) return
 
     const normCell = (s: string): string => s
-      .replace(/\*\*|〖\/?粗〗|【\/?粗】|〖色:[^〗]*〗|〖\/色〗|【底纹:[^】]*】|<br\s*\/?>/gi, '')
+      .replace(/\*\*|〖\/?粗〗|【\/?粗】|〖色:[^〗]*〗|〖\/色〗|[【〖]\s*(?:底纹|背景|bg)\s*[=:：＝][^】〗]*[】〗]|<br\s*\/?>/gi, '')
       .replace(/\s+/g, '')
 
     // 1. 优先按 focusTableHint 精确锁定目标表格、行号、列号，一步直达对应单元格编辑态
@@ -2434,6 +2440,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
           e.preventDefault()
         },
         onClick: (e: { preventDefault(): void; stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+          if (ctxMenu != null && ctxMenu.fromToolbarMore === true && ctxMenu.block.id === b.id) {
+            e.preventDefault()
+            e.stopPropagation()
+            setCtxMenu(null)
+            return
+          }
           const btn = e.currentTarget as HTMLElement | null
           const r = btn?.getBoundingClientRect?.()
           openBlockContextMenu({

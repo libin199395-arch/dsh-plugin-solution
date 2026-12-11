@@ -21,6 +21,7 @@ import {
   useTableFormulaController,
 } from './table-formula-bar.js'
 import {
+  contrastTextColorForBg,
   extractCellAlign,
   extractCellBorders,
   extractCellFont,
@@ -2303,6 +2304,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   : (isHeader
                     ? (isFreeLayout ? 'transparent' : (headerBg != null && headerBg !== '' ? headerBg : undefined))
                     : undefined))
+              const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
               const rightColIdx = Math.min(totalCols - 1, ci + colSpan - 1)
               const bottomRowIdx = Math.min(totalRows - 1, ri + span - 1)
               const attrs: Record<string, unknown> = {
@@ -2327,6 +2329,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, format?.body.westFont) } : {}),
                   ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
                   ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+                  ...(cellFg != null ? { color: cellFg } : {}),
                   ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
                   position: 'relative',
                 },

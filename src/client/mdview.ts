@@ -20,6 +20,7 @@ import {
 } from './doc-render.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import {
+  contrastTextColorForBg,
   isTableSeparatorCells,
   parseTableColAligns,
   parseTableMerges,
@@ -693,7 +694,10 @@ export function ArtPreview(props: {
               if (cell.shading === 'none') {
                 cellStyle.backgroundColor = 'transparent'
               } else if (cell.shading != null && cell.shading !== '') {
-                cellStyle.background = /^[0-9a-fA-F]{6}$/.test(cell.shading) ? '#' + cell.shading : cell.shading
+                const bg = /^[0-9a-fA-F]{6}$/.test(cell.shading) ? '#' + cell.shading : cell.shading
+                cellStyle.backgroundColor = bg
+                const fg = contrastTextColorForBg(bg)
+                if (fg != null) cellStyle.color = fg
               }
               attrs.style = cellStyle
               const rawCellText = cell.text ?? ''

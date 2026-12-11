@@ -138,6 +138,13 @@ export function ScenarioEditor(props: {
     | { kind: 'create' }
     | { kind: 'delete'; scn: ScenarioView }
   const isMobile = useMobileNarrow(768)
+  const [fullscreen, setFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-scned-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-scned-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [fullscreen])
+  const isFullscreen = props.modal === true && !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'tree' | 'detail'>('tree')
   const [data, setData] = useState<ScenarioStructureResponse | null>(null)
   const [slots, setSlots] = useState<ScenarioSlotView[]>([])
@@ -1390,6 +1397,24 @@ export function ScenarioEditor(props: {
         ...(warnSummary !== '' ? [warnSummary.trim()] : []),
       ],
     }),
+    props.modal === true && !isMobile
+      ? h('button', {
+        type: 'button',
+        className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+        title: isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
+        'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
+        'aria-pressed': isFullscreen,
+        onClick: () => setFullscreen((v) => !v),
+      },
+        isFullscreen
+          ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+          )
+          : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+          ),
+      )
+      : null,
   )
 
   const pendingMsg = pendingAct == null
@@ -2018,8 +2043,8 @@ export function ScenarioEditor(props: {
   if (props.modal !== true) return workbenchEl
   return h(Sheet, {
     title: '场景管理',
-    className: 'sw-scned-sheet',
-    wrapClassName: 'sw-mgr-fullwrap',
+    className: 'sw-scned-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
     subMeta: dirty
       ? h('span', { key: 'dirty', className: 'sw-badge sw-badge-warn sw-scned-dirty', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存')
       : undefined,
@@ -2028,6 +2053,7 @@ export function ScenarioEditor(props: {
     onClose: back,
     onEscape: () => {
       if (scnMenuOpen) { setScnMenuOpen(false); return }
+      if (sheet === '' && isFullscreen) { setFullscreen(false); return }
       if (sheet === '') back()
     },
   }, workbenchEl)

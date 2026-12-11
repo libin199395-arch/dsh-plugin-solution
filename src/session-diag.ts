@@ -514,6 +514,8 @@ export interface ChatUiAction {
   templateId?: string
   confirmToken?: string
   confirmPreview?: string
+  confirmSummary?: string
+  confirmDetails?: string[]
   confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
   confirmResult?: string
 }
@@ -783,8 +785,16 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   const templateId = strField(o, 'templateId')
   const confirmToken = strField(o, 'confirmToken')
   const confirmPreview = strField(o, 'confirmPreview')
+  const confirmSummary = strField(o, 'confirmSummary')
   const confirmStatus = strField(o, 'confirmStatus')
   const confirmResult = strField(o, 'confirmResult')
+  const rawDetails = Array.isArray(o.confirmDetails) ? o.confirmDetails : null
+  const confirmDetails = rawDetails != null
+    ? rawDetails
+      .map((x) => (typeof x === 'string' ? x.trim().slice(0, 160) : ''))
+      .filter((x) => x !== '')
+      .slice(0, 200)
+    : null
   if (label != null) out.label = label
   if (project != null) out.project = project
   if (name != null) out.name = name
@@ -798,6 +808,8 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   if (templateId != null) out.templateId = templateId
   if (confirmToken != null) out.confirmToken = confirmToken
   if (confirmPreview != null) out.confirmPreview = confirmPreview
+  if (confirmSummary != null) out.confirmSummary = confirmSummary
+  if (confirmDetails != null && confirmDetails.length > 0) out.confirmDetails = confirmDetails
   if (confirmStatus != null && UI_ACTION_CONFIRM_STATUSES.has(confirmStatus)) {
     out.confirmStatus = confirmStatus as ChatUiAction['confirmStatus']
   }

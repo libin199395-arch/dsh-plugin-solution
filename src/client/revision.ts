@@ -265,6 +265,13 @@ function extractSuggestedFromDiagnosis(diag: string): string {
 
 export function RevisionCenterModal(props: RevisionModalProps): unknown {
   const isMobile = useMobileNarrow(768)
+  const [revFullscreen, setRevFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-rev-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-rev-fullscreen', revFullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [revFullscreen])
+  const isRevFullscreen = !isMobile && revFullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
   const [rounds, setRounds] = useState<RoundSummary[]>([])
   const [roundId, setRoundId] = useState<string>('')
@@ -298,6 +305,12 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
   const [signingUnitId, setSigningUnitId] = useState('')
 
   // 红线对比弹窗
+  const [diffFullscreen, setDiffFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-diff-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-diff-fullscreen', diffFullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [diffFullscreen])
   const [diffModal, setDiffModal] = useState<{
     unitId: string
     title: string
@@ -308,6 +321,19 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     loading: boolean
     error?: string
   } | null>(null)
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !isRevFullscreen) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      if (diffModal != null || importOpen) return
+      e.preventDefault()
+      e.stopPropagation()
+      setRevFullscreen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [isRevFullscreen, diffModal, importOpen])
 
   const nodeById = useMemo(() => {
     const m = new Map<string, RevisionNodeMeta>()
@@ -328,7 +354,9 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
         setLoading(false)
         return
       }
-      const list = Array.isArray(j.rounds) ? j.rounds : []
+      const rawList = Array.isArray(j.rounds) ? j.rounds : []
+      // 过滤已无任何条目的 0/0 空轮次（如导入批注清空后），仅保留正在解析中或解析失败待查看的轮次
+      const list = rawList.filter((r) => r.progress.total > 0 || r.parseStatus === 'parsing' || r.parseStatus === 'failed')
       setRounds(list)
       props.onOpenCountChange?.(Number(j.openTotal ?? 0))
       const pickDefaultRoundId = (): string => {
@@ -687,13 +715,13 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
   )
 
   return h('div', {
-    className: 'sw-imp-overlay sw-rev-overlay',
+    className: 'sw-imp-overlay sw-rev-overlay' + (isRevFullscreen ? ' is-fullscreen' : ''),
     onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
       if (e.target === e.currentTarget && diffModal == null && !importOpen) props.onClose()
     },
   },
     h('div', {
-      className: 'sw-rev-modal',
+      className: 'sw-rev-modal' + (isRevFullscreen ? ' is-fullscreen' : ''),
       onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
       // 顶部栏：桌面单行等高 32px（主标题+副行来源/进度，操作区纯等高控件）；手机拆为清爽两行
@@ -755,6 +783,22 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
                 '拍板统一口径后按依赖顺序定向修订，并支持红线对比与逐节验收闭环。',
               ],
             }),
+            h('button', {
+              type: 'button',
+              className: 'sw-imp-fsbtn' + (isRevFullscreen ? ' on' : ''),
+              title: isRevFullscreen ? '退出全屏 (Esc)' : '全屏查看',
+              'aria-label': isRevFullscreen ? '退出全屏 (Esc)' : '全屏查看',
+              'aria-pressed': isRevFullscreen,
+              onClick: () => setRevFullscreen((v) => !v),
+            },
+              isRevFullscreen
+                ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+                )
+                : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+                ),
+            ),
             h('button', {
               type: 'button',
               className: 'sw-x',
@@ -1225,19 +1269,37 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     // 红线双栏对比弹窗（复用 RedlineView）
     diffModal != null
       ? h('div', {
-        className: 'sw-rev-suboverlay',
+        className: 'sw-rev-suboverlay' + (!isMobile && diffFullscreen ? ' is-fullscreen' : ''),
         onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
           if (e.target === e.currentTarget) setDiffModal(null)
         },
       },
         h('div', {
-          className: 'sw-rev-diff-box',
+          className: 'sw-rev-diff-box' + (!isMobile && diffFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
         },
           h('div', { className: 'sw-rev-dhead' },
-            h('strong', { style: { fontSize: '15px' } },
+            h('strong', { style: { fontSize: '15px', flex: '1 1 auto', minWidth: 0 } },
               '红线对比 · ' + diffModal.title + '（v' + String(diffModal.fromVer) + ' → v' + String(diffModal.toVer) + '）',
             ),
+            !isMobile
+              ? h('button', {
+                type: 'button',
+                className: 'sw-imp-fsbtn' + (diffFullscreen ? ' on' : ''),
+                title: diffFullscreen ? '退出全屏' : '全屏对比',
+                'aria-label': diffFullscreen ? '退出全屏' : '全屏对比',
+                'aria-pressed': diffFullscreen,
+                onClick: () => setDiffFullscreen((v) => !v),
+              },
+                diffFullscreen
+                  ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                    h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
+                  )
+                  : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                    h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
+                  ),
+              )
+              : null,
             h('button', { type: 'button', className: 'sw-x', title: '关闭（Esc）', 'aria-label': '关闭', onClick: () => setDiffModal(null) }, '×'),
           ),
           diffModal.loading

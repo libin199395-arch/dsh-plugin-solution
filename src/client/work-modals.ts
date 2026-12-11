@@ -20,6 +20,7 @@ import {
 import { MATERIAL_HOWS } from '../api.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
 import { matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
+import { formatDisplayHeadingNum } from '../headingnum.js'
 
 const SHORT_ID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz'
 
@@ -155,7 +156,7 @@ function buildBoardNodeFromDef(
 /** 新增节点/章：统一走节点库资产链路（从节点库添加 | 新建节点（存节点库） | 添加章） */
 export function AddUnitModal(props: {
   dir: string
-  modules: Array<{ id: string; title: string; parent?: string | null }>
+  modules: Array<{ id: string; title: string; parent?: string | null; doc?: boolean }>
   units: Array<{ id: string; parent: string | null; type?: string }>
   /** 2026-11-24：从工具条/右键进来时预选类型（unit 与 task 同义，均为节点） */
   initialKind?: 'task' | 'unit' | 'module'
@@ -173,10 +174,41 @@ export function AddUnitModal(props: {
   const [parent, setParent] = useState(hasInitParent ? props.initialParent! : firstParent)
   const [modParent, setModParent] = useState(hasInitParent ? props.initialParent! : '')
   const [modId, setModId] = useState(() => nextUnitId(props.units, hasInitParent ? props.initialParent! : '', 'module'))
-  const [modIdTouched, setModIdTouched] = useState(false)
   const [modTitle, setModTitle] = useState('')
-  const [modTitleTouched, setModTitleTouched] = useState(false)
   const [modAsPrereq, setModAsPrereq] = useState(false)
+  const [modInsertPos, setModInsertPos] = useState('end')
+  const isPrereqMod = (m: { id: string; title: string; parent?: string | null; doc?: boolean }): boolean =>
+    (m.parent ?? null) === null && (m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节')
+  const modById = new Map(props.modules.map((m) => [m.id, m]))
+  const childrenOfMod = (pid: string | null): Array<{ id: string; title: string; parent?: string | null; doc?: boolean }> =>
+    props.modules.filter((m) => (m.parent ?? null) === pid && !isPrereqMod(m))
+  const modLabelMap = new Map<string, string>()
+  const walkModLabels = (pid: string | null, prefix: string): void => {
+    let idx = 0
+    for (const m of childrenOfMod(pid)) {
+      idx += 1
+      const num = prefix === '' ? String(idx) : prefix + '.' + String(idx)
+      const disp = formatDisplayHeadingNum(num, m.title, prefix === '')
+      modLabelMap.set(m.id, disp !== '' ? disp + ' ' + m.title : m.title)
+      walkModLabels(m.id, num)
+    }
+  }
+  walkModLabels(null, '')
+  const labelOfMod = (id: string): string => modLabelMap.get(id) ?? modById.get(id)?.title ?? id
+  const [cascadePath, setCascadePath] = useState<string[]>(() => {
+    if (!hasInitParent || props.initialParent == null) return []
+    const chain: string[] = []
+    const seen = new Set<string>()
+    let cur: string | null | undefined = props.initialParent
+    while (cur != null && cur !== '' && !seen.has(cur)) {
+      seen.add(cur)
+      const m = props.modules.find((x) => x.id === cur)
+      if (m == null) break
+      chain.unshift(m.id)
+      cur = m.parent ?? null
+    }
+    return chain
+  })
 
   // Tab 3：一键引入前置环节预设状态
   const [prereqLoading, setPrereqLoading] = useState(false)
@@ -290,7 +322,7 @@ export function AddUnitModal(props: {
 
   // Tab 3 切到「添加章」时查询当前项目前置环节预设（只读，不写盘）
   useEffect(() => {
-    if (tab !== 'module' || prereqLoaded || prereqLoading) return
+    if (tab !== 'module' || prereqLoaded) return
     let alive = true
     setPrereqLoading(true)
     setPrereqErr('')
@@ -332,7 +364,7 @@ export function AddUnitModal(props: {
         if (alive) setPrereqLoading(false)
       })
     return () => { alive = false }
-  }, [tab, prereqLoaded, prereqLoading, props.dir])
+  }, [tab, prereqLoaded, props.dir])
 
   // 固定模板变量提示
   useEffect(() => {
@@ -452,19 +484,21 @@ export function AddUnitModal(props: {
     setModParent(next)
     if (next !== '' && modAsPrereq) {
       setModAsPrereq(false)
-      if (!modTitleTouched && modTitle === '方案编写前置环节') setModTitle('')
+      if (modTitle === '方案编写前置环节') setModTitle('')
     }
-    if (!modIdTouched) setModId(nextUnitId(props.units, next, 'module'))
+    setModId(nextUnitId(props.units, next, 'module'))
   }
 
   const toggleModAsPrereq = (checked: boolean): void => {
     setModAsPrereq(checked)
     if (checked) {
-      if (!modIdTouched && !unitIdSet.has('p0')) setModId('p0')
-      if (!modTitleTouched && modTitle.trim() === '') setModTitle('方案编写前置环节')
+      setModParent('')
+      setCascadePath([])
+      setModId(!unitIdSet.has('p0') ? 'p0' : nextUnitId(props.units, '', 'module'))
+      setModTitle('方案编写前置环节')
     } else {
-      if (!modIdTouched) setModId(nextUnitId(props.units, modParent, 'module'))
-      if (!modTitleTouched && modTitle === '方案编写前置环节') setModTitle('')
+      setModId(nextUnitId(props.units, modParent, 'module'))
+      if (modTitle === '方案编写前置环节') setModTitle('')
     }
   }
 
@@ -649,6 +683,7 @@ export function AddUnitModal(props: {
         parent: modParent !== '' ? modParent : null,
         title: kt,
         ...(isTopPrereq ? { doc: false, prepend: true } : {}),
+        ...(!isTopPrereq && modInsertPos !== 'end' ? { insertPosition: modInsertPos } : {}),
       }
       const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', {
         dialog: props.dir,
@@ -1033,33 +1068,7 @@ export function AddUnitModal(props: {
                     }, prereqBusy ? '正在引入…' : '引入整套前置环节'),
                   ),
                 ),
-          h('div', { className: 'sw-form-2' },
-            row('章 id（自动生成，可改）', h('input', {
-              className: 'sw-input',
-              value: modId,
-              placeholder: 'c5',
-              onInput: (e: { target: { value: string } }) => { setModIdTouched(true); setModId(e.target.value) },
-            })),
-            row('章名', h('input', {
-              className: 'sw-input',
-              value: modTitle,
-              placeholder: '例如 第五章 运维保障',
-              onInput: (e: { target: { value: string } }) => { setModTitleTouched(true); setModTitle(e.target.value) },
-            })),
-          ),
-          hasInitParent || modParent !== ''
-            ? h('div', { className: 'sw-form-2' },
-              row('父章', h('select', {
-                className: 'sw-input',
-                value: modParent,
-                onChange: (e: { target: { value: string } }) => changeModParent(e.target.value),
-              },
-                h('option', { key: '', value: '' }, '（顶层：一级章）'),
-                ...moduleTree.map((m) => h('option', { key: m.id, value: m.id, title: m.id }, '　'.repeat(m.depth) + (m.depth > 0 ? '└ ' : '') + m.title)),
-              )),
-            )
-            : null,
-          modParent === ''
+          !(hasPrereqs || props.modules.some(isPrereqMod))
             ? h('label', { className: 'sw-asm-opt-card' + (modAsPrereq ? ' checked' : '') },
               h('input', {
                 type: 'checkbox',
@@ -1069,6 +1078,106 @@ export function AddUnitModal(props: {
               h('span', null, '设为前置章节（不进正文目录与合稿，自动置顶）'),
             )
             : null,
+          h('div', { className: 'sw-form-2' },
+            row('章 id（自动生成）', h('input', {
+              className: 'sw-input',
+              value: modId,
+              disabled: true,
+              readOnly: true,
+            })),
+            row('章名', h('input', {
+              className: 'sw-input',
+              value: modTitle,
+              disabled: modAsPrereq,
+              readOnly: modAsPrereq,
+              placeholder: '例如 运维保障（编号自动生成，无需手写第X章）',
+              onInput: (e: { target: { value: string } }) => { if (!modAsPrereq) setModTitle(e.target.value) },
+            })),
+          ),
+          (() => {
+            const cols: Array<{ depth: number; parentId: string | null; title: string; items: Array<{ id: string; title: string; parent?: string | null; doc?: boolean }> }> = [
+              { depth: 0, parentId: null, title: '一级章', items: childrenOfMod(null) },
+            ]
+            for (let i = 0; i < cascadePath.length; i += 1) {
+              const pid = cascadePath[i]
+              if (!modById.has(pid)) break
+              const levelTitle = i === 0 ? '二级子章' : (i === 1 ? '三级子章' : `第${i + 2}级子章`)
+              cols.push({ depth: i + 1, parentId: pid, title: levelTitle, items: childrenOfMod(pid) })
+            }
+            const summaryText = modAsPrereq
+              ? '已选落点：前置章节（自动置顶，不进正文目录与合稿）'
+              : (() => {
+                const scope = modParent === '' ? '一级章' : '「' + labelOfMod(modParent) + '」下子章'
+                const posLabel = modInsertPos === 'start'
+                  ? '置于开头'
+                  : modInsertPos === 'end'
+                    ? '置于末尾'
+                    : modInsertPos.startsWith('after:')
+                      ? '置于「' + labelOfMod(modInsertPos.slice('after:'.length)) + '」之后'
+                      : modInsertPos
+                return '已选落点：' + scope + ' · ' + posLabel
+              })()
+            return h('div', { className: 'sw-form-row' },
+              h('span', null, '插入位置（点击章可在右侧展开子章并选择插入层级）'),
+              h('div', { className: 'sw-cascade-wrap' + (modAsPrereq ? ' disabled' : ''), role: 'group', 'aria-label': '插入位置' },
+                h('div', { className: 'sw-cascade-summary', title: summaryText }, summaryText),
+                h('div', { className: 'sw-cascade-cols' },
+                  ...cols.map((col) => {
+                    const colParent = col.parentId ?? ''
+                    const isStart = modParent === colParent && modInsertPos === 'start'
+                    const isEnd = modParent === colParent && modInsertPos === 'end'
+                    return h('div', { className: 'sw-cascade-col', key: 'col-' + String(col.depth) + '-' + colParent },
+                      h('div', { className: 'sw-cascade-col-h' }, col.title),
+                      h('div', { className: 'sw-cascade-list' },
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-cascade-item slot' + (isEnd ? ' on' : ''),
+                          disabled: modAsPrereq,
+                          onClick: () => {
+                            changeModParent(colParent)
+                            setModInsertPos('end')
+                            setCascadePath((p) => p.slice(0, col.depth))
+                          },
+                        }, h('span', { className: 'sw-cascade-lbl' }, col.depth === 0 ? '置于末尾（默认）' : '作为子章 · 置于末尾')),
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-cascade-item slot' + (isStart ? ' on' : ''),
+                          disabled: modAsPrereq,
+                          onClick: () => {
+                            changeModParent(colParent)
+                            setModInsertPos('start')
+                            setCascadePath((p) => p.slice(0, col.depth))
+                          },
+                        }, h('span', { className: 'sw-cascade-lbl' }, col.depth === 0 ? '置于开头' : '作为子章 · 置于开头')),
+                        col.items.length > 0 ? h('div', { className: 'sw-cascade-sep' }) : null,
+                        ...col.items.map((m) => {
+                          const kidsCount = childrenOfMod(m.id).length
+                          const isSelectedAfter = modParent === colParent && modInsertPos === 'after:' + m.id
+                          const isInPath = cascadePath[col.depth] === m.id
+                          const lbl = labelOfMod(m.id)
+                          return h('button', {
+                            key: m.id,
+                            type: 'button',
+                            className: 'sw-cascade-item' + (isSelectedAfter ? ' on' : (isInPath ? ' path' : '')),
+                            title: '置于「' + lbl + '」之后（点击同时在右侧展开其子章）',
+                            disabled: modAsPrereq,
+                            onClick: () => {
+                              changeModParent(colParent)
+                              setModInsertPos('after:' + m.id)
+                              setCascadePath((p) => [...p.slice(0, col.depth), m.id])
+                            },
+                          },
+                            h('span', { className: 'sw-cascade-lbl' }, lbl),
+                            h('span', { className: 'sw-cascade-badge' }, (kidsCount > 0 ? String(kidsCount) + ' ' : '') + '▸'),
+                          )
+                        }),
+                      ),
+                    )
+                  }),
+                ),
+              ),
+            )
+          })(),
           h('div', { className: 'sw-form-hint' }, '模块不产出正文、不进派工池；建好后可在模块树里拖到别的模块下做子章节。'),
         )
         : null,

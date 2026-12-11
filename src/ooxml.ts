@@ -2524,11 +2524,17 @@ function buildTableXml(
         }
       }
 
-      const isExplicitNoFill = String(cell.shading ?? '').trim().toLowerCase() === 'none'
+      let effShading = cell.shading
+      if (effShading == null && cell.vmerge === 'continue' && tbl.cells != null) {
+        let headR = r - 1
+        while (headR > 0 && tbl.cells[headR]?.[c]?.vmerge === 'continue') headR -= 1
+        effShading = tbl.cells[headR]?.[c]?.shading
+      }
+      const isExplicitNoFill = String(effShading ?? '').trim().toLowerCase() === 'none'
       if (isExplicitNoFill) {
         tcPrParts.push('<w:shd w:val="clear" w:color="auto" w:fill="auto"/>')
       } else {
-        const cellFill = normalizeHexColor(cell.shading) ?? rowFill ?? (isHeaderRow ? normalizeHexColor(tbl.headerBg) : null)
+        const cellFill = normalizeHexColor(effShading) ?? rowFill ?? (isHeaderRow ? normalizeHexColor(tbl.headerBg) : null)
         if (cellFill != null) {
           tcPrParts.push(`<w:shd w:val="clear" w:color="auto" w:fill="${cellFill}"/>`)
         }
