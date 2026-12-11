@@ -128,6 +128,10 @@ export interface AssemblePreviewModalProps {
   onProceedAssemble: (opts?: { trackChanges?: boolean }) => void
   /** 点「成品文件」：不关闭全文预览，将 AssembleSheet 叠加弹出在预览之上 */
   onOpenFiles?: () => void
+  /** 外部变更序号（如工作台助手修改 SVG/节点内容后自增），触发媒体缓存刷新与无脏稿时的静默重载 */
+  externalRev?: number
+  /** 外部触发的预览内章节定位（如合稿提醒「定位 →」在预览内就地跳转） */
+  jumpTarget?: { nodeId: string; seq: number } | null
   /** 当上层有叠加弹窗（如 AssembleSheet）打开时，暂停本层 Esc 与遮罩点击关闭 */
   suspended?: boolean
   /** 右键「跳转到对应节点」：关闭预览并定位选中节点 */
@@ -318,7 +322,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [saveAllErr, setSaveAllErr] = useState('')
   const [histVer, setHistVer] = useState(0)
   const [svgEditTarget, setSvgEditTarget] = useState<{ rel: string; nodeId?: string } | null>(null)
-  const [mediaRev, setMediaRev] = useState(0)
+  const [mediaRev, setMediaRev] = useState(() => Date.now())
   const [closeGuardOpen, setCloseGuardOpen] = useState(false)
   const [saveNoteModal, setSaveNoteModal] = useState<{ sub: string; closeAfter: boolean } | null>(null)
   const [commentPanel, setCommentPanel] = useState<{ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null>(null)
@@ -559,7 +563,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     setErr('')
     try {
       const j = await apiGet<DocPreviewResult & { ok?: boolean; error?: string; coverPreviewLines?: CoverPreviewLineLite[] }>(
-        API + '/assemble/preview?dialog=' + encodeURIComponent(props.dir),
+        API + '/assemble/preview?dialog=' + encodeURIComponent(props.dir) + '&_t=' + String(Date.now()),
       )
       if (j.ok !== true || j.spec == null) {
         setErr(String(j.error ?? '无法加载合稿全文预览'))
@@ -592,6 +596,18 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   useEffect(() => {
     void loadPreview(false)
   }, [props.dir])
+
+  const prevExternalRevRef = useRef(props.externalRev ?? 0)
+  useEffect(() => {
+    const nextRev = props.externalRev ?? 0
+    if (nextRev === prevExternalRevRef.current) return
+    prevExternalRevRef.current = nextRev
+    setMediaRev((r) => Math.max(r + 1, Date.now()))
+    const hasDirty = Object.values(draftsRef.current).some((d) => !d.loading && d.md !== d.origMd)
+    if (!hasDirty) {
+      void loadPreview(true)
+    }
+  }, [props.externalRev])
 
   // 生效格式与格式列表随项目和格式变更广播即时刷新
   useEffect(() => {
@@ -1599,7 +1615,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         })
         return
       }
-      const alt = file.name.replace(/\.[^.]+$/, '')
+      // 插入图片默认不带文件名图注；替换已有图片时保留原图注
+      const alt = target.mode === 'replace' ? target.block.alt : ''
       const imgMd = '![' + alt + '](' + j.relPath + ')'
       const latest = draftsRef.current[nodeId]
       if (latest?.kind === 'node') {
@@ -2641,6 +2658,33 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     hlTimerRef.current = setTimeout(() => setHlNodeId(''), 2200)
   }
 
+  const lastHandledJumpSeqRef = useRef(0)
+  useEffect(() => {
+    const jt = props.jumpTarget
+    if (jt == null || jt.seq <= 0 || jt.seq === lastHandledJumpSeqRef.current) return
+    if (data == null || pageByNodeId.size === 0) return
+    lastHandledJumpSeqRef.current = jt.seq
+    const targetId = jt.nodeId
+    if (!pageByNodeId.has(targetId)) {
+      props.toast('合稿预览中未找到对应章节')
+      return
+    }
+    jumpToNode(targetId)
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        const host = canvasRef.current
+        if (host == null) return
+        const els = host.querySelectorAll<HTMLElement>('[data-node-id]')
+        for (const el of Array.from(els)) {
+          if (el.getAttribute('data-node-id') === targetId) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            break
+          }
+        }
+      }, 90)
+    }
+  }, [props.jumpTarget?.seq, data, pageByNodeId])
+
   const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const cmtKey = c.roundId + ':' + c.itemId
     setFocusedCommentKey(cmtKey)
@@ -3358,7 +3402,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const threeLine = spec.table?.threeLine === true && spec.isTemplateShell !== true
     const tblStyle = { fontFamily: tblFont, fontSize: String(tblSizePt) + 'pt' }
 
-    const renderBodyItem = (it: BodyRenderItem, idx: number): unknown => {
+    const renderBodyItem = (it: BodyRenderItem, idx: number, captionEditor?: unknown): unknown => {
       const k = 'b-' + String(page.pageNum) + '-' + String(idx)
       const nid = it.sourceNodeId
       const activeQ = findOpen ? findQuery : ''
@@ -3640,15 +3684,17 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
                 : undefined,
             }, '图内命中 ' + String(svgHitCount) + ' 处（双击编辑 SVG）')
             : null,
-          it.captionLabel != null
-            ? h('figcaption', {
-              className: 'sw-ap-cap',
-              'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
-              style: { textAlign: figCapAlign },
-            }, activeQ !== ''
-              ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit?.isSvgText !== true ? activeFindHit.occInBlock : null, k + '-fc')
-              : it.captionLabel)
-            : null,
+          captionEditor != null
+            ? captionEditor
+            : (it.captionLabel != null
+              ? h('figcaption', {
+                className: 'sw-ap-cap',
+                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+                style: { textAlign: figCapAlign },
+              }, activeQ !== ''
+                ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit?.isSvgText !== true ? activeFindHit.occInBlock : null, k + '-fc')
+                : it.captionLabel)
+              : null),
         )
       }
       if (it.kind === 'table') {
@@ -3667,14 +3713,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
           'data-tbl-row-offset': it.sliceRowOffset != null && it.sliceRowOffset > 0 ? String(it.sliceRowOffset) : undefined,
         },
-          it.captionLabel != null
-            ? h('div', {
-              className: 'sw-ap-cap',
-              'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
-            }, activeQ !== ''
-              ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit.cellKey === 'cap' ? activeFindHit.occInBlock : null, k + '-tc')
-              : it.captionLabel)
-            : null,
+          captionEditor != null
+            ? captionEditor
+            : (it.captionLabel != null
+              ? h('div', {
+                className: 'sw-ap-cap',
+                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+              }, activeQ !== ''
+                ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit.cellKey === 'cap' ? activeFindHit.occInBlock : null, k + '-tc')
+                : it.captionLabel)
+              : null),
           // 套壳母版项目：预览保持原有「标准网格表」口径（母版自带表样式，不套格式预设）
           renderSimTable(
             it.rows,
@@ -3850,6 +3898,17 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           insertedSingleBlock = true
           bodyChildren.push(renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape'))
         }
+        continue
+      }
+      if (
+        hostSingleBlock != null
+        && nid === hostSingleBlock.nodeId
+        && (it.kind === 'image' || it.kind === 'table')
+        && it.captionSourceBlockIdx === hostSingleBlock.blockIdx
+        && !insertedSingleBlock
+      ) {
+        insertedSingleBlock = true
+        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape')))
         continue
       }
       if (nid !== '' && hostNodeSet.has(nid)) {
@@ -4068,6 +4127,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       it.sourceNodeId === activeEditBlock.nodeId
       && (
         (it.kind !== 'emptyHint' && it.sourceBlockIdx === activeEditBlock.blockIdx)
+        || ((it.kind === 'image' || it.kind === 'table') && it.captionSourceBlockIdx === activeEditBlock.blockIdx)
         || (it.kind === 'emptyHint' && activeEditBlock.blockIdx === 0)
       )
     )))

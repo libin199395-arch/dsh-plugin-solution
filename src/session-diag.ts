@@ -43,6 +43,8 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   solution_read_unit: '正在读取节点正文',
   solution_edit_unit: '正在修订节点正文',
   solution_edit_xlsx: '正在编辑 Excel 表格',
+  solution_edit_svg: '正在编辑 SVG 矢量图',
+  solution_read_skill: '正在读取技能规范',
   solution_add_unit_note: '正在保存节点补充',
   solution_check_table_formulas: '正在验算表格公式',
   solution_library_query: '正在查询资产库',
@@ -844,7 +846,11 @@ export function mergeUniqueUiActions(
   }
   if (Array.isArray(base)) for (const a of base) push(a)
   for (const a of incoming) push(a)
-  return out.slice(-limit)
+  if (out.length <= limit) return out
+  const confirms = out.filter((a) => a.kind === 'confirm_action')
+  const others = out.filter((a) => a.kind !== 'confirm_action')
+  if (confirms.length >= limit) return confirms.slice(-limit)
+  return [...others.slice(-(limit - confirms.length)), ...confirms]
 }
 
 function extractUiActionsFromToolResult(
@@ -858,11 +864,37 @@ function extractUiActionsFromToolResult(
     if (c.uiAction != null) rawList.push(c.uiAction)
     if (Array.isArray(c.uiActions)) rawList.push(...c.uiActions)
   }
+  const collectFromJsonText = (raw: unknown): void => {
+    if (typeof raw !== 'string') return
+    const s = raw.trim()
+    if (!s.startsWith('{') || (!s.includes('"uiAction"') && !s.includes('"uiActions"'))) return
+    try {
+      const parsed = JSON.parse(s) as unknown
+      collectFromObj(parsed)
+    } catch { /* 非 JSON 文本忽略 */ }
+  }
+  const collectFromContent = (content: unknown): void => {
+    if (typeof content === 'string') {
+      collectFromJsonText(content)
+      return
+    }
+    if (!Array.isArray(content)) return
+    for (const part of content) {
+      if (part != null && typeof part === 'object') {
+        const p = part as Record<string, unknown>
+        collectFromJsonText(p.text)
+        collectFromObj(p)
+      }
+    }
+  }
   collectFromObj(data.meta)
   collectFromObj(data.value)
   collectFromObj(data)
   collectFromObj(msg.meta)
   collectFromObj(msg)
+  collectFromContent(msg.content)
+  collectFromContent(data.content)
+  collectFromJsonText(data.text)
   const out: ChatUiAction[] = []
   for (const item of rawList) {
     const norm = normalizeChatUiAction(item)
@@ -1026,6 +1058,8 @@ export function extractChatMessagesFromEvents(
           ? msgObj.id
           : (typeof data.id === 'string' && data.id !== '' ? data.id : '')
         const id = rawId !== '' ? rawId : `u-${msgSeq}`
+        pendingTools = []
+        pendingUiActions = []
         messages.push({
           id,
           role: 'user',

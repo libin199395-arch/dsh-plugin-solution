@@ -136,6 +136,8 @@ const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_read_unit',
   'solution_edit_unit',
   'solution_edit_xlsx',
+  'solution_edit_svg',
+  'solution_read_skill',
   'solution_add_unit_note',
   'solution_check_table_formulas',
   'solution_library_query',
@@ -248,18 +250,34 @@ export interface ImChatGuard {
   protectedAssetRoots: string[]
   /** 会话默认工作目录（解析相对路径用） */
   sessionCwd?: string
+  /** 当前 IM 会话归属作用域（项目根目录或 '__home__'） */
+  scopeProject?: string
+  /** 当前 IM 会话线程 ID（如 idea:xxx / home:xxx / unit:xxx） */
+  threadId?: string
 }
 
 /** sessionId → IM 助手轻护栏；未登记 = 普通对话，完全不拦 */
 const imChatGuards = new Map<string, ImChatGuard>()
 /** sessionId → 单调递增的 IM 用户轮次号（每次进入新一轮用户对话时自增，用于禁止同轮自批） */
 const imChatTurns: { [sessionId: string]: number | undefined } = Object.create(null)
+/** (scopeProject, threadId) → 单调递增的 IM 线程轮次号（跨新建会话/sessionId 轮换仍可精准失效旧待确认令牌） */
+const imThreadTurns: { [threadKey: string]: number | undefined } = Object.create(null)
+
+function imThreadTurnKey(scopeProject: string | undefined | null, threadId: string | undefined | null): string {
+  const p = String(scopeProject ?? '').trim()
+  const t = String(threadId ?? '').trim()
+  if (p === '' || t === '') return ''
+  const normP = p === '__home__' ? '__home__' : projectKey(p).replace(/\\/g, '/').replace(/\/+$/, '')
+  return normP + '\n' + t
+}
 
 export function setImChatGuard(sessionId: string, guard: ImChatGuard): void {
   const id = String(sessionId ?? '').trim()
   if (id === '') return
   imChatGuards.set(id, guard)
   imChatTurns[id] = (imChatTurns[id] ?? 0) + 1
+  const tk = imThreadTurnKey(guard.scopeProject, guard.threadId)
+  if (tk !== '') imThreadTurns[tk] = (imThreadTurns[tk] ?? 0) + 1
 }
 
 export function clearImChatGuard(sessionId: string): void {
@@ -278,6 +296,11 @@ export function imChatTurnOf(sessionId: string | undefined | null): number {
   return id === '' ? 0 : (imChatTurns[id] ?? 0)
 }
 
+export function imThreadTurnOf(scopeProject: string | undefined | null, threadId: string | undefined | null): number {
+  const tk = imThreadTurnKey(scopeProject, threadId)
+  return tk === '' ? 0 : (imThreadTurns[tk] ?? 0)
+}
+
 function isInsideProtectedDir(absPath: string, rootDir: string): boolean {
   const p = projectKey(absPath).replace(/\\/g, '/').replace(/\/+$/, '')
   const r = projectKey(rootDir).replace(/\\/g, '/').replace(/\/+$/, '')
@@ -285,7 +308,7 @@ function isInsideProtectedDir(absPath: string, rootDir: string): boolean {
   return p === r || p.startsWith(r + '/')
 }
 
-type ProtectedHitKind = 'unit-md' | 'xlsx' | 'source-other' | 'board' | 'output' | 'asset'
+type ProtectedHitKind = 'unit-md' | 'xlsx' | 'svg' | 'source-other' | 'board' | 'output' | 'asset'
 
 function matchProtectedPath(guard: ImChatGuard, absPath: string): { kind: ProtectedHitKind; abs: string } | null {
   for (const rawProj of guard.protectedProjectRoots) {
@@ -297,6 +320,7 @@ function matchProtectedPath(guard: ImChatGuard, absPath: string): { kind: Protec
     if (isInsideProtectedDir(absPath, resolve(proj, '_源'))) {
       if (/\.md$/i.test(absPath)) return { kind: 'unit-md', abs: absPath }
       if (/\.xlsx$/i.test(absPath)) return { kind: 'xlsx', abs: absPath }
+      if (/\.svg$/i.test(absPath)) return { kind: 'svg', abs: absPath }
       return { kind: 'source-other', abs: absPath }
     }
     if (isInsideProtectedDir(absPath, resolve(proj, '成果'))) {
@@ -319,6 +343,8 @@ function formatImGuardDenial(hit: { kind: ProtectedHitKind; abs: string }): stri
       return '工作台安全护栏：禁止绕过工作台直接修改项目节点 Markdown 产物（' + hit.abs + '），请改用 solution_edit_unit（自动留存版本快照、重算表格公式并触发云同步）'
     case 'xlsx':
       return '工作台安全护栏：禁止绕过工作台直接修改项目 Excel 产物（' + hit.abs + '），请改用 solution_edit_xlsx（或通过工作台表格编辑接口操作）'
+    case 'svg':
+      return '工作台安全护栏：禁止绕过工作台直接修改项目 SVG 矢量图（' + hit.abs + '），请改用 solution_edit_svg（支持读取、局部 patch、整图创建/替换与版本归档）'
     case 'source-other':
       return '工作台安全护栏：禁止绕过工作台直接修改项目 _源/ 数据目录（' + hit.abs + '），请改用 solution_edit_unit / solution_edit_xlsx / solution_project_action 或由用户在工作台界面操作'
     case 'board':

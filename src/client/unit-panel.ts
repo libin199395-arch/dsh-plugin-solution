@@ -226,6 +226,8 @@ export type UnitPanelProps = {
    * 让节点正文预览按最终合稿的字体/字号/行距/缩进/表格边框与表头底纹渲染。缺省 = 原阅读样式。
    */
   docFormat?: DocFormatRecord | null
+  /** 外部变更序号（工作台助手改图/改稿后自增，驱动正文内 SVG/图片即时刷新） */
+  externalMediaRev?: number
   /** 全端（>=768px）：详情顶栏收起目录/展开目录（全宽阅读）切换按钮 */
   tabletExpandBtn?: { expanded: boolean; onToggle: () => void }
   /** 手机模式（<768px）：详情顶栏最左侧返回目录树按钮 */
@@ -1946,6 +1948,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         n, primary, isForm, art, artErr, artBinary, artBytes, formLabels,
         dir: props.dir, toast: props.toast,
         docFormat: props.docFormat ?? null,
+        externalMediaRev: props.externalMediaRev,
         activeSearch: props.activeSearch,
         onReopenSearch: props.onReopenSearch,
         onClearSearch: props.onClearSearch,

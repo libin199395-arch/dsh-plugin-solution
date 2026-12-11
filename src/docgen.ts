@@ -1445,8 +1445,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       const mi = MD_IMAGE_RE.exec(imgFmt.text)
       if (mi != null) {
         flush()
-        const caption = mi[1].trim()
-        const useCaption = pendingFigureCaption !== '' ? pendingFigureCaption : caption
+        const useCaption = pendingFigureCaption
         pendingFigureCaption = ''
         const rot = imgFmt.rotate ?? pendingImageRotate
         pendingImageRotate = undefined

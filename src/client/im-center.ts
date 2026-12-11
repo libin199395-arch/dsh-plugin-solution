@@ -594,6 +594,12 @@ export interface ImCenterModalProps {
   onUiAction?: (action: ChatUiActionView) => void
   /** Prompt 202：后台新建项目或调整资产后静默刷新首页项目列表 */
   onHomeRefresh?: () => void
+  /** 可切换的项目列表（用于侧栏顶部下拉直接切换首页全局 / 任意项目） */
+  projects?: Array<{ dir: string; name: string }>
+  /** 侧栏顶部下拉切换作用域（传入 HOME_IM_SCOPE 切首页全局，传入项目 dir 切对应项目） */
+  onSwitchScope?: (nextDir: string, nextName?: string) => void
+  /** 待审批状态变化时通知顶层工作台立即刷新（悬浮窗与项目栏闪动提醒） */
+  onApprovalChange?: () => void
 }
 
 export type ImTab = 'idea' | 'unit' | 'running'
@@ -1192,6 +1198,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const tabRef = useRef<ImTab>(tab)
   tabRef.current = tab
   const [search, setSearch] = useState('')
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false)
+  const [scopeFilter, setScopeFilter] = useState('')
+  const scopeWrapRef = useRef<HTMLDivElement | null>(null)
   const [threads, setThreads] = useState<ImThreadView[]>([])
   const [counts, setCounts] = useState({ total: 0, ideas: 0, units: 0, running: 0, alerts: 0 })
   const [activeId, setActiveId] = useState<string>(() => initialTid)
@@ -1409,6 +1418,8 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       setDockedUnitId('')
       onDockLayoutChangeRef.current?.({ active: false, width: 0 })
     }
+    setScopeMenuOpen(false)
+    setScopeFilter('')
     setThreads([])
     setCounts({ total: 0, ideas: 0, units: 0, running: 0, alerts: 0 })
     setDetail(null)
@@ -1622,10 +1633,31 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     return () => document.removeEventListener('mousedown', onDown)
   }, [confirmDeleteId, deletingThreadId])
 
-  // Esc 关闭浮窗（优先关闭图片灯箱、删除确认态与子浮层；置顶态仅当焦点位于浮窗内才响应 Esc，避免误关）
+  // 侧栏顶部项目切换下拉：点击外部自动收起
+  useEffect(() => {
+    if (!scopeMenuOpen || typeof document === 'undefined') return
+    const onDown = (e: Event): void => {
+      const target = e.target as globalThis.Node | null
+      if (scopeWrapRef.current != null && target != null && scopeWrapRef.current.contains(target)) return
+      setScopeMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('mousedown', onDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('mousedown', onDown, true)
+    }
+  }, [scopeMenuOpen])
+
+  // Esc 关闭浮窗（优先关闭项目切换下拉、图片灯箱、删除确认态与子浮层；置顶态仅当焦点位于浮窗内才响应 Esc，避免误关）
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      if (scopeMenuOpen) {
+        e.stopPropagation()
+        setScopeMenuOpen(false)
+        return
+      }
       if (previewImg != null) {
         e.stopPropagation()
         setPreviewImg(null)
@@ -1646,7 +1678,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, pinnedWindow, vp.w])
+  }, [scopeMenuOpen, previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, pinnedWindow, vp.w])
 
   // 点击外部关闭 + 号浮层 / 附件快选浮层
   useEffect(() => {
@@ -1754,6 +1786,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       imStagedByThread.delete(imThreadCacheKey(reqDir, t.id))
       imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, t.id))
       if (imLastThreadByDir.get(reqDir) === t.id) imLastThreadByDir.delete(reqDir)
+      props.onApprovalChange?.()
       const next = await loadThreads(reqDir)
       if (activeId === t.id) {
         const nextId = next.find((x) => x.kind === 'idea')?.id ?? ''
@@ -2098,6 +2131,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
         props.toast(j.steered === true ? '已实时纠偏并同步记录到本节补充' : (j.reason ?? '已保存为本节补充说明'))
         props.onRefreshState()
       }
+      props.onApprovalChange?.()
       await loadMessages(tid, true, reqDir)
       await loadThreads(reqDir)
       if (j.mode === 'chat') {
@@ -2891,18 +2925,109 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
         : null,
       /* 左侧对话栏（272px，#f8fafc） */
       h('aside', { className: 'sw-im-side' },
-        /* Prompt 248：侧栏顶部极简作用域标识（一眼区分首页全局 vs 具体项目） */
+        /* Prompt 248 + 项目下拉切换：侧栏顶部作用域标识（支持直接下拉切换首页全局或任意项目） */
         (() => {
           const fallbackProj = props.dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '当前项目'
+          const curProjName = (props.projectName ?? '').trim() || fallbackProj
           const label = isHomeDir
             ? '首页 · 全局日常会话'
-            : `项目 · ${(props.projectName ?? '').trim() || fallbackProj}`
-          return h('div', {
-            className: 'sw-im-ctxbar' + (isHomeDir ? ' is-home' : ' is-proj'),
-            title: label,
-          },
-            h('span', { className: 'sw-im-ctxbar-dot', 'aria-hidden': 'true' }),
-            h('span', { className: 'sw-im-ctxbar-txt' }, label),
+            : `项目 · ${curProjName}`
+          const canSwitch = typeof props.onSwitchScope === 'function'
+          if (!canSwitch) {
+            return h('div', {
+              className: 'sw-im-ctxbar' + (isHomeDir ? ' is-home' : ' is-proj'),
+              title: label,
+            },
+              h('span', { className: 'sw-im-ctxbar-txt' }, label),
+            )
+          }
+          const rawList = Array.isArray(props.projects) ? props.projects : []
+          const seen = new Set<string>()
+          const projList: Array<{ dir: string; name: string }> = []
+          for (const item of rawList) {
+            if (!item || typeof item.dir !== 'string' || item.dir === '' || seen.has(item.dir)) continue
+            seen.add(item.dir)
+            projList.push({ dir: item.dir, name: (item.name || '').trim() || item.dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || item.dir })
+          }
+          if (!isHomeDir && props.dir !== '' && !seen.has(props.dir)) {
+            projList.unshift({ dir: props.dir, name: curProjName })
+          }
+          const q = scopeFilter.trim().toLowerCase()
+          const filteredProjs = q === '' ? projList : projList.filter((item) => item.name.toLowerCase().includes(q) || item.dir.toLowerCase().includes(q))
+          const pickScope = (nextDir: string, nextName?: string): void => {
+            setScopeMenuOpen(false)
+            setScopeFilter('')
+            if (nextDir === scopeDir) return
+            props.onSwitchScope?.(nextDir, nextName)
+          }
+          return h('div', { className: 'sw-im-ctxwrap', ref: scopeWrapRef },
+            h('button', {
+              type: 'button',
+              className: 'sw-im-ctxbar is-switchable' + (isHomeDir ? ' is-home' : ' is-proj') + (scopeMenuOpen ? ' is-open' : ''),
+              title: label + '（点击切换项目或首页会话）',
+              'aria-haspopup': 'listbox',
+              'aria-expanded': scopeMenuOpen,
+              onClick: () => {
+                setScopeMenuOpen((v) => {
+                  const next = !v
+                  if (next) setScopeFilter('')
+                  return next
+                })
+              },
+            },
+              h('span', { className: 'sw-im-ctxbar-txt' }, label),
+              h('span', { className: 'sw-im-ctxbar-caret', 'aria-hidden': 'true' }, '▾'),
+            ),
+            scopeMenuOpen
+              ? h('div', { className: 'sw-im-ctxmenu', role: 'listbox', 'aria-label': '切换项目会话' },
+                projList.length >= 6
+                  ? h('div', { className: 'sw-im-ctxsearch-wrap' },
+                    h('input', {
+                      type: 'text',
+                      className: 'sw-im-ctxsearch',
+                      placeholder: '筛选项目名称…',
+                      value: scopeFilter,
+                      autoFocus: true,
+                      onInput: (e: { target: { value: string } }) => setScopeFilter(e.target.value),
+                    }),
+                  )
+                  : null,
+                h('div', { className: 'sw-im-ctxlist' },
+                  q === '' || '首页全局日常会话'.includes(q)
+                    ? h('button', {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': isHomeDir,
+                      className: 'sw-im-ctxopt is-home' + (isHomeDir ? ' on' : ''),
+                      onClick: () => pickScope(HOME_IM_SCOPE),
+                    },
+                      h('span', { className: 'sw-im-ctxopt-name' }, '首页 · 全局日常会话'),
+                      isHomeDir ? h('span', { className: 'sw-im-ctxopt-chk', 'aria-hidden': 'true' }, '✓') : null,
+                    )
+                    : null,
+                  projList.length > 0
+                    ? h('div', { className: 'sw-im-ctxsep' }, `项目（${filteredProjs.length}）`)
+                    : null,
+                  filteredProjs.length === 0 && projList.length > 0
+                    ? h('div', { className: 'sw-im-ctxempty' }, '无匹配项目')
+                    : filteredProjs.map((proj) => {
+                      const active = !isHomeDir && proj.dir === scopeDir
+                      return h('button', {
+                        key: proj.dir,
+                        type: 'button',
+                        role: 'option',
+                        'aria-selected': active,
+                        className: 'sw-im-ctxopt is-proj' + (active ? ' on' : ''),
+                        title: proj.name,
+                        onClick: () => pickScope(proj.dir, proj.name),
+                      },
+                        h('span', { className: 'sw-im-ctxopt-name' }, proj.name),
+                        active ? h('span', { className: 'sw-im-ctxopt-chk', 'aria-hidden': 'true' }, '✓') : null,
+                      )
+                    }),
+                ),
+              )
+              : null,
           )
         })(),
         h('div', { className: 'sw-im-side-top' },
@@ -3980,6 +4105,10 @@ export interface ImFloatingBallProps {
   anomalyCount: number
   /** 运行中节点数（无异常且 >0 时显示呼吸亮绿状态圆点） */
   runningCount: number
+  /** 全工作台待审批动作数（>0 时悬浮球闪动提醒，点击直达最早待审批对话） */
+  pendingApprovalCount?: number
+  /** 全工作台待审批会话数 */
+  pendingApprovalThreads?: number
   /** 消息浮窗打开时隐藏，关闭后优雅显现 */
   hidden?: boolean
   onClick: () => void
@@ -4168,16 +4297,22 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
     setCoords({ left: Math.round(clampedLeft), top: Math.round(clampedTop) })
   }
 
-  const ariaLabel = anomaly > 0
-    ? `工作台助手（${anomaly} 项哨兵异常）`
-    : running > 0
-      ? `工作台助手（${running} 个节点运行中）`
-      : '工作台助手（可自由拖动）'
-  const titleText = anomaly > 0
-    ? `工作台助手 · ${anomaly} 项哨兵异常（点击打开，可自由拖动）`
-    : running > 0
-      ? `工作台助手 · ${running} 个节点运行中（点击打开，可自由拖动）`
-      : '工作台助手（日常会话 / 节点实时进度与纠偏，可自由拖动）'
+  const approval = Math.max(0, Math.floor(props.pendingApprovalCount || 0))
+  const approvalThreads = Math.max(0, Math.floor(props.pendingApprovalThreads || 0))
+  const ariaLabel = approval > 0
+    ? `工作台助手（${approval} 项待审批，点击直达最早待审批对话）`
+    : anomaly > 0
+      ? `工作台助手（${anomaly} 项哨兵异常）`
+      : running > 0
+        ? `工作台助手（${running} 个节点运行中）`
+        : '工作台助手（可自由拖动）'
+  const titleText = approval > 0
+    ? `工作台助手 · ${approval} 项待审批${approvalThreads > 1 ? `（${approvalThreads} 个会话，点击直达最早一条）` : '（点击直达审批对话）'}`
+    : anomaly > 0
+      ? `工作台助手 · ${anomaly} 项哨兵异常（点击打开，可自由拖动）`
+      : running > 0
+        ? `工作台助手 · ${running} 个节点运行中（点击打开，可自由拖动）`
+        : '工作台助手（日常会话 / 节点实时进度与纠偏，可自由拖动）'
 
   const fabStyle = coords != null
     ? { left: String(coords.left) + 'px', top: String(coords.top) + 'px', right: 'auto', bottom: 'auto' }
@@ -4186,7 +4321,7 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
   const ball = h('button', {
     ref: fabRef,
     type: 'button',
-    className: 'sw-im-fab' + (dragging ? ' is-dragging' : '') + (props.hidden === true ? ' is-hidden' : ''),
+    className: 'sw-im-fab' + (dragging ? ' is-dragging' : '') + (approval > 0 ? ' is-approval-pulse' : '') + (props.hidden === true ? ' is-hidden' : ''),
     style: fabStyle,
     title: titleText,
     'aria-label': ariaLabel,
@@ -4218,14 +4353,19 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
       h('path', { d: 'M6.8 11.4h4' }),
     ),
     h('span', { className: 'sw-im-fab-lbl' }, '工作台助手'),
-    anomaly > 0
+    approval > 0
       ? h('span', {
-        className: 'sw-im-fab-badge',
-        'aria-label': `${anomaly} 项哨兵异常`,
-      }, anomaly > 99 ? '99+' : String(anomaly))
-      : (running > 0
-        ? h('span', { className: 'sw-im-fab-dot', 'aria-hidden': 'true' })
-        : null),
+        className: 'sw-im-fab-badge is-approval',
+        'aria-label': `${approval} 项待审批`,
+      }, approval > 99 ? '99+' : String(approval))
+      : anomaly > 0
+        ? h('span', {
+          className: 'sw-im-fab-badge',
+          'aria-label': `${anomaly} 项哨兵异常`,
+        }, anomaly > 99 ? '99+' : String(anomaly))
+        : (running > 0
+          ? h('span', { className: 'sw-im-fab-dot', 'aria-hidden': 'true' })
+          : null),
   )
 
   return typeof document !== 'undefined' && document.body != null

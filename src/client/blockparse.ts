@@ -1315,7 +1315,7 @@ export function resolveImageBlockCaption(blocks: readonly EditableBlock[], idx: 
   if (prev != null && prev.kind === 'caption' && prev.tag === '图' && prevPrev?.kind !== 'image' && prev.text.trim() !== '') {
     return prev.text.trim()
   }
-  return blk.alt.trim()
+  return ''
 }
 
 /**

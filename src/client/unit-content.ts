@@ -97,6 +97,8 @@ export type UnitContentProps = {
    * 表格边框与表头底纹，与格式管理 A4 预览、合稿全文预览同一口径。缺省 = 原默认阅读样式。
    */
   docFormat?: DocFormatRecord | null
+  /** 外部变更序号（工作台助手改图/改稿后自增，驱动媒体缓存刷新） */
+  externalMediaRev?: number
 }
 
 export function UnitContent(p: UnitContentProps): unknown {
@@ -219,7 +221,14 @@ export function UnitContent(p: UnitContentProps): unknown {
   /** v0.35.4：生成内容里的图片点开看原图（空串 = 不显示） */
   const [artZoom, setArtZoom] = useState('')
   /** `mediaRev` 是"换过图"的计数 —— 给 `/content/media` 加 `&v=`，避免浏览器缓存老图 */
-  const [mediaRev, setMediaRev] = useState(0)
+  const [mediaRev, setMediaRev] = useState(() => Date.now())
+  const prevExternalMediaRevRef = useRef(p.externalMediaRev ?? 0)
+  useEffect(() => {
+    const nextRev = p.externalMediaRev ?? 0
+    if (nextRev === prevExternalMediaRevRef.current) return
+    prevExternalMediaRevRef.current = nextRev
+    setMediaRev((r) => Math.max(r + 1, Date.now()))
+  }, [p.externalMediaRev])
   /** Prompt 266：.xlsx 产物 0 Token 在线表格编辑弹窗开关 */
   const [xlsxEditing, setXlsxEditing] = useState(false)
   useEffect(() => { setXlsxEditing(false) }, [n.id])

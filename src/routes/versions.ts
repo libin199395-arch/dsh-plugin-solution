@@ -259,11 +259,38 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
         if (rel === '') return sendErr(res, 400, '需要 rel（项目内图片相对路径）')
         if (isUncPath(rel)) return sendErr(res, 400, 'rel 不允许使用网络共享路径')
-        const abs = isAbsolute(rel) ? resolvePath(rel) : resolvePath(join(project, rel))
         const root = resolvePath(project)
         const norm = (x: string): string => (process.platform === 'win32' ? x.toLowerCase() : x)
-        const inside = norm(abs) === norm(root) || norm(abs).startsWith(norm(root) + pathSep)
-        if (!inside) return sendErr(res, 403, '路径越界：只能读项目目录内的图片', { path: abs })
+        const isInsideRoot = (p: string): boolean => norm(p) === norm(root) || norm(p).startsWith(norm(root) + pathSep)
+        let abs = isAbsolute(rel) ? resolvePath(rel) : resolvePath(join(project, rel))
+        if (!isInsideRoot(abs)) return sendErr(res, 403, '路径越界：只能读项目目录内的图片', { path: abs })
+        if (!existsSync(abs) && rel.includes('%')) {
+          try {
+            const decodedRel = decodeURIComponent(rel)
+            if (!isUncPath(decodedRel)) {
+              const decodedAbs = isAbsolute(decodedRel) ? resolvePath(decodedRel) : resolvePath(join(project, decodedRel))
+              if (isInsideRoot(decodedAbs) && existsSync(decodedAbs)) abs = decodedAbs
+            }
+          } catch { /* ignore malformed percent encoding */ }
+        }
+        if (!existsSync(abs)) {
+          let decodedForBase = rel
+          try { decodedForBase = decodeURIComponent(rel) } catch { /* ignore */ }
+          const base = baseName(decodedForBase.replace(/\\/g, '/'))
+          if (base !== '' && base !== '.' && base !== '..') {
+            for (const cand of [
+              resolvePath(join(project, '_源', '媒体', base)),
+              resolvePath(join(project, '_源', '图', base)),
+              resolvePath(join(project, '素材库', '_im', base)),
+              resolvePath(join(project, '素材库', base)),
+            ]) {
+              if (isInsideRoot(cand) && existsSync(cand)) {
+                abs = cand
+                break
+              }
+            }
+          }
+        }
         const ext = (/\.([a-z0-9]+)$/i.exec(abs)?.[1] ?? '').toLowerCase()
         const mime = ext === 'png' ? 'image/png'
           : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'

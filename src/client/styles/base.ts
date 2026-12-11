@@ -443,7 +443,7 @@ export const BASE_CSS = `
 .sw-toolbar.compact .sw-toolbar-pri{flex:1 1 auto;flex-wrap:nowrap;min-width:0}
 .sw-toolbar.compact .sw-toolbar-r2{min-height:22px;justify-content:flex-end}
 .sw-toolbar.compact .sw-toolbar-r2 .sw-mini{height:26px;min-height:26px}
-.sw-toolbar-r1{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:var(--sw-ctl-h);flex-wrap:wrap}
+.sw-toolbar-r1{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:var(--sw-subbar-h,28px);flex-wrap:wrap}
 .sw-toolbar-pri{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;margin-right:auto}
 .sw-toolbar-r2{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-height:28px;flex-wrap:nowrap}
 .sw-toolbar-aux{display:flex;align-items:center;gap:6px;flex:none}
@@ -473,7 +473,7 @@ export const BASE_CSS = `
 .sw-mini.on:hover{background:var(--sw-btn-on-bg);border-color:var(--sw-btn-on-bd);color:var(--sw-btn-on-fg)}
 /* 工具条里两类控件同高同字号：按钮（含主按钮）、分段切换（按模块/按依赖）。
    只作用在 .sw-toolbar 内，避免影响抽屉/弹层里同名的按钮尺寸。 */
-.sw-toolbar .sw-mini{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:var(--sw-ctl-h);min-height:var(--sw-ctl-h);padding:0 12px;font-size:var(--sw-ctl-fs);line-height:1;white-space:nowrap}
+.sw-toolbar .sw-mini{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0 10px;font-size:12.5px;line-height:1;white-space:nowrap}
 /**
  * 2026-11-24（老板：这种黑色字体、浅灰色边框会不会更好看）：
  * 看板工具条走**中性风** —— 字用墨色、边框浅灰，只有"选中/主操作"才上蓝。
@@ -490,8 +490,8 @@ export const BASE_CSS = `
 .sw-toolbar .sw-mini.sw-tb-del:hover:not(:disabled),.sw-toolbar .sw-mini.danger:hover:not(:disabled),.sw-toolbar .sw-mini.danger.solid:hover:not(:disabled){background:var(--sw-danger-hov);border-color:var(--sw-danger-hov);color:#fff}
 .sw-toolbar .sw-mini.sw-tb-del:disabled,.sw-toolbar .sw-mini.sw-tb-del:disabled:hover,.sw-toolbar .sw-mini.danger:disabled,.sw-toolbar .sw-mini.danger:disabled:hover,.sw-toolbar .sw-mini.danger.solid:disabled,.sw-toolbar .sw-mini.danger.solid:disabled:hover{background:var(--sw-danger-bg);border-color:var(--sw-danger-bg);color:#fff;opacity:.45;cursor:not-allowed;box-shadow:none}
 /* Task K：中性灰槽白卡分段开关（按模块 | 按依赖），去掉蓝字蓝框 */
-.sw-toolbar .sw-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;height:var(--sw-ctl-h);box-sizing:border-box;border:none;border-radius:8px;background:var(--sw-seg-bg,#f1f5f9)}
-.sw-toolbar .sw-seg button{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:100%;padding:0 10px;border:none;border-radius:6px;background:transparent;color:var(--sw-seg-fg,#64748b);font-size:var(--sw-ctl-fs);font-weight:500;line-height:1;white-space:nowrap;transition:background .12s ease,color .12s ease,box-shadow .12s ease}
+.sw-toolbar .sw-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;height:var(--sw-subbar-h,28px);box-sizing:border-box;border:none;border-radius:8px;background:var(--sw-seg-bg,#f1f5f9)}
+.sw-toolbar .sw-seg button{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;height:100%;padding:0 9px;border:none;border-radius:6px;background:transparent;color:var(--sw-seg-fg,#64748b);font-size:12.5px;font-weight:500;line-height:1;white-space:nowrap;transition:background .12s ease,color .12s ease,box-shadow .12s ease}
 .sw-toolbar .sw-seg button:hover{background:rgba(255,255,255,.55);color:#0f172a}
 .sw-toolbar .sw-seg button.on{background:var(--sw-seg-on-bg,#fff);color:var(--sw-seg-on-fg,#0f172a);font-weight:600;box-shadow:var(--sw-seg-on-shadow,0 1px 2px rgba(15,23,42,.08))}
 /* Prompt 130 / Prompt 172：桌面/平板双栏（>=769px 且 .sw-main >= 440px）控制条自动合为单行并统一 32px 等高；440–619px 切换短文案并收紧间距 */
@@ -500,9 +500,9 @@ export const BASE_CSS = `
     .sw-toolbar,.sw-toolbar.compact{flex-direction:row;align-items:center;gap:8px;padding:6px 0}
     .sw-toolbar-r1,.sw-toolbar-r2{display:contents}
     .sw-toolbar-pri{order:1;flex:1 1 auto;min-width:0;flex-wrap:nowrap}
-    .sw-toolbar .sw-seg{order:3;flex:none;height:var(--sw-ctl-h,32px);min-height:var(--sw-ctl-h,32px)}
+    .sw-toolbar .sw-seg{order:3;flex:none;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px)}
     .sw-toolbar-aux{order:4;flex:none}
-    .sw-toolbar .sw-mini,.sw-toolbar-r2 .sw-mini,.sw-toolbar.compact .sw-toolbar-r2 .sw-mini{height:var(--sw-ctl-h,32px);min-height:var(--sw-ctl-h,32px)}
+    .sw-toolbar .sw-mini,.sw-toolbar-r2 .sw-mini,.sw-toolbar.compact .sw-toolbar-r2 .sw-mini{height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px)}
     .sw-mid.is-swapped .sw-main .sw-toolbar-pri{order:5;margin-right:0;margin-left:auto;justify-content:flex-end}
   }
   @container sw-main (min-width:440px) and (max-width:619px){
@@ -580,9 +580,9 @@ export const BASE_CSS = `
 .sw-panel-h-acts .sw-btn{display:inline-flex;align-items:center;justify-content:center;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0 10px;font-size:12.5px;line-height:1;white-space:nowrap;flex-shrink:0;box-sizing:border-box}
 .sw-panel-h-sep{display:inline-block;width:1px;height:16px;background:#e2e8f0;margin:0 2px;flex:none}
 .sw-panel-h-ico{width:14px;height:14px;flex:none;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
-.sw-panel-h-acts .sw-mini{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0 7px;border:none;border-radius:7px;background:transparent;color:#475569;font-size:12.5px;font-weight:400;box-shadow:none;white-space:nowrap;flex-shrink:0;box-sizing:border-box;transition:background-color .12s,color .12s}
-.sw-panel-h-acts .sw-mini:hover:not(:disabled){background:#f1f5f9;border-color:transparent;color:#0f172a}
-.sw-panel-h-acts .sw-mini:disabled{opacity:1;background:transparent;border-color:transparent;color:#cbd5e1;cursor:not-allowed}
+.sw-panel-h-acts .sw-mini{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0 10px;border:1px solid var(--sw-btn-bd);border-radius:7px;background:var(--sw-btn-bg);color:var(--sw-btn-fg);font-size:12.5px;font-weight:500;box-shadow:none;white-space:nowrap;flex-shrink:0;box-sizing:border-box;transition:background-color .12s,border-color .12s,color .12s}
+.sw-panel-h-acts .sw-mini:hover:not(:disabled){background:var(--sw-btn-hov-bg);border-color:var(--sw-btn-hov-bd);color:var(--sw-btn-hov-fg)}
+.sw-panel-h-acts .sw-mini:disabled{opacity:.48;background:var(--sw-btn-off-bg);border-color:var(--sw-btn-off-bd);color:var(--sw-btn-off-fg);cursor:not-allowed}
 .sw-panel-h-lbl{font-size:12.5px;line-height:1;white-space:nowrap}
 /* Prompt 117：流程动作栏 —— 打回用中性白底灰框 .sw-act-sec，重新生成统一为红底白字加粗 .sw-act-danger */
 .sw-btn.sw-act-sec{background:#fff;border:1px solid #e2e8f0;color:#334155;font-weight:500}
@@ -746,9 +746,9 @@ export const BASE_CSS = `
 .sw-panel-tocbtn.on{background:#dbeafe;border-color:#60a5fa;color:#1e40af}
 .sw-panel-back{flex:none;display:inline-flex;align-items:center;justify-content:center;height:28px;min-height:28px;padding:0 9px;font-size:13px;font-weight:600;border-radius:7px;background:#f8fafc;border:1px solid #e2e8f0;color:#1e293b;white-space:nowrap}
 .sw-panel-back:hover{background:#f1f5f9;border-color:#cbd5e1;color:#0f172a}
-.sw-panel-h-acts .sw-panel-expand{width:28px;padding:0;border:none;background:transparent;color:#475569}
-.sw-panel-h-acts .sw-panel-expand:hover:not(:disabled){background:#f1f5f9;color:#0f172a}
-.sw-panel-h-acts .sw-panel-expand.on{background:#eff6ff;color:#1d4ed8}
+.sw-panel-h-acts .sw-panel-expand{width:var(--sw-subbar-h,28px);min-width:var(--sw-subbar-h,28px);height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0;border:1px solid var(--sw-btn-bd);border-radius:7px;background:var(--sw-btn-bg);color:var(--sw-btn-fg)}
+.sw-panel-h-acts .sw-panel-expand:hover:not(:disabled){background:var(--sw-btn-hov-bg);border-color:var(--sw-btn-hov-bd);color:var(--sw-btn-hov-fg)}
+.sw-panel-h-acts .sw-panel-expand.on{background:var(--sw-btn-on-bg);border-color:var(--sw-btn-on-bd);color:var(--sw-btn-on-fg)}
 /* 手机模式项目顶栏：「返回」吸附左侧、「合稿/配套材料」常驻右侧，中间次高频工具平滑横滑不挤压主按钮 */
 .sw-body.sw-mode-mobile .sw-head{padding:8px 10px}
 .sw-body.sw-mode-mobile .sw-h1.sw-h1-proj{gap:4px}
@@ -934,10 +934,10 @@ export const BASE_CSS = `
   .sw-body .sw-toolbar::-webkit-scrollbar{display:none}
   .sw-toolbar-r1,.sw-toolbar-r2,.sw-toolbar-pri,.sw-toolbar-aux{display:contents}
   .sw-toolbar-pri>.sw-mini,.sw-toolbar-pri>.sw-filter-n{order:1;flex:none}
-  .sw-toolbar .sw-seg{order:2;flex:none;height:30px}
+  .sw-toolbar .sw-seg{order:2;flex:none;height:var(--sw-subbar-h,28px)}
   .sw-toolbar .sw-seg button{padding:0 8px;font-size:12.5px}
   .sw-toolbar-aux>.sw-mini{order:3;flex:none}
-  .sw-toolbar .sw-mini,.sw-toolbar.compact .sw-toolbar-r2 .sw-mini,.sw-toolbar-r2 .sw-mini{height:30px;min-height:30px;padding:0 9px;font-size:12.5px;flex:none}
+  .sw-toolbar .sw-mini,.sw-toolbar.compact .sw-toolbar-r2 .sw-mini,.sw-toolbar-r2 .sw-mini{height:var(--sw-subbar-h,28px);min-height:var(--sw-subbar-h,28px);padding:0 9px;font-size:12.5px;flex:none}
   .sw-toolbar .sw-mini.sw-tb-run-idle{padding:0 8px}
   .sw-tb-fold-full{display:none}
   .sw-tb-fold-short{display:inline}

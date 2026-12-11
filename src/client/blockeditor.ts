@@ -1295,7 +1295,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     setActiveIdx(hitIdx)
   }, [props.focusQuery, props.focusTableHint, props.focusSeq, props.scrollOnFocusQuery, blocks])
 
-  // 切换激活块时自动聚焦（统一 preventScroll: true；仅外部检索跳转允许 scrollIntoView，直接点击严禁滚动画布）
+  // 切换激活块或切换块类型（如 正文 → 图注/表注/标题）时自动聚焦（统一 preventScroll: true；仅外部检索跳转允许 scrollIntoView，直接点击严禁滚动画布）
+  const activeBlockKind = safeActiveIdx != null ? (blocks[safeActiveIdx]?.kind ?? '') : ''
   useEffect(() => {
     if (safeActiveIdx == null) return
     const activeBlock = blocks[safeActiveIdx]
@@ -1362,7 +1363,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply)
     else apply()
-  }, [safeActiveIdx, props.focusSeq])
+  }, [safeActiveIdx, activeBlockKind, props.focusSeq])
 
   // 全局 Ctrl+S 兜底（即使焦点不在某个 textarea 内也能保存；仅在传入 props.onSave 时消费）
   useEffect(() => {

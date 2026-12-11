@@ -2422,12 +2422,20 @@ export function AssembleSheet(props: {
           if (warnSummary.missingTable > 0) sumParts.push('缺表注 ' + String(warnSummary.missingTable))
           if (warnSummary.missingFigure > 0) sumParts.push('缺图注 ' + String(warnSummary.missingFigure))
           if (sumParts.length > 0 && warnSummary.other > 0) sumParts.push('其他 ' + String(warnSummary.other))
-          const candidatePool = (props.nodes != null && props.nodes.length > 0) ? props.nodes : (props.units ?? [])
-          const warningCandidates = candidatePool.map((u) => ({
+          const unitCandidates = (props.units ?? []).map((u) => ({
             id: u.id,
             title: u.title,
             headingNum: props.headingNums?.[u.id] ?? '',
           }))
+          const unitIdSet = new Set(unitCandidates.map((u) => u.id))
+          const extraCandidates = (props.nodes ?? [])
+            .filter((u) => !unitIdSet.has(u.id))
+            .map((u) => ({
+              id: u.id,
+              title: u.title,
+              headingNum: props.headingNums?.[u.id] ?? '',
+            }))
+          const warningCandidates = unitCandidates.concat(extraCandidates)
           return h('div', { className: 'sw-asm-warns' },
             h('div', { className: 'sw-asm-warns-h' },
               h('span', null, '合稿提醒（' + String(otherWarnings.length) + ' 条，不挡出稿）'),

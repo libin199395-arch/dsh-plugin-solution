@@ -1228,7 +1228,11 @@ function Work(props: {
     } catch { /* 离线或网络波动时静默跳过 */ }
   }
 
+  const [mediaRevSeq, setMediaRevSeq] = useState(0)
+  const [asmPreviewJumpTarget, setAsmPreviewJumpTarget] = useState<{ nodeId: string; seq: number } | null>(null)
+
   const refreshAfterLocalMutation = (): Promise<void> => {
+    setMediaRevSeq((n) => n + 1)
     void pollCloudAutoState()
     return refresh()
   }
@@ -1791,11 +1795,43 @@ function Work(props: {
       if (layoutMode === 'mobile') setMobilePane('detail')
     }
   }
-  /** 定位到指定节点：自动展开其祖先章节、必要时清空筛选并选中该节点 */
+  /** 若目标 ID 指向章节/模块容器节点，则沿树向下解析到其第一个可选中的叶子节点 */
+  const resolveSelectableUnitId = (targetId: string): string | null => {
+    if (targetId === '') return null
+    if (all.some((n) => n.id === targetId)) return targetId
+    const rawNodes = state?.nodes ?? []
+    if (rawNodes.length === 0) return null
+    const allSet = new Set(all.map((n) => n.id))
+    const childrenByParent = new Map<string, string[]>()
+    for (const n of rawNodes) {
+      const p = n.parent ?? ''
+      if (p === '') continue
+      let list = childrenByParent.get(p)
+      if (list == null) { list = []; childrenByParent.set(p, list) }
+      list.push(n.id)
+    }
+    const queue: string[] = [targetId]
+    const visited = new Set<string>([targetId])
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      const kids = childrenByParent.get(cur)
+      if (kids == null) continue
+      for (const kid of kids) {
+        if (visited.has(kid)) continue
+        visited.add(kid)
+        if (allSet.has(kid)) return kid
+        queue.push(kid)
+      }
+    }
+    return null
+  }
+  /** 定位到指定节点：若为模块容器则落到其首个叶子节点，自动展开祖先章节、清空筛选、选中并滚入视野 */
   const focusUnitInTree = (uid: string): void => {
+    const resolvedId = resolveSelectableUnitId(uid)
+    if (resolvedId == null) return
     const rawById = new Map((state?.nodes ?? []).map((n) => [n.id, n]))
     const ancestors: string[] = []
-    let cur = rawById.get(uid)?.parent ?? null
+    let cur = rawById.get(resolvedId)?.parent ?? null
     const seen = new Set<string>()
     while (cur != null && cur !== '' && !seen.has(cur)) {
       seen.add(cur)
@@ -1813,8 +1849,18 @@ function Work(props: {
       })
     }
     if (filter !== '') setFilter('')
-    pickSel(uid)
+    pickSel(resolvedId)
     if (layoutMode === 'mobile') setMobilePane('detail')
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const el = document.querySelector('.sw-tree .sw-node.on')
+          if (el != null && typeof (el as HTMLElement).scrollIntoView === 'function') {
+            ;(el as HTMLElement).scrollIntoView({ block: 'center', behavior: 'smooth' })
+          }
+        })
+      })
+    }
   }
   const appliedStartUnitRef = useRef('')
   useEffect(() => {
@@ -2409,7 +2455,7 @@ function Work(props: {
     },
       selNode == null
         ? h(DetailEmpty, { nodes: all, last: lastSelId, onPick: pickSel })
-        : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen }),
+        : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen }),
     )
 
   const navIcon = (paths: string[]): unknown => h('svg', {
@@ -2976,7 +3022,7 @@ function Work(props: {
               ),
             ),
             narrow && selNode != null && (layoutMode !== 'mobile' || mobilePane === 'detail')
-              ? h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel })
+              ? h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel })
               : null,
         ),
       ),
@@ -3685,37 +3731,19 @@ function Work(props: {
         key: 'asm-preview',
         dir: path,
         toast: props.toast,
+        externalRev: mediaRevSeq,
+        jumpTarget: asmPreviewJumpTarget,
         suspended: asmOpen,
         onOpenFiles: () => { setAsmDefaultTrackChanges(false); setAsmMode('history'); setAsmOpen(true) },
         onProceedAssemble: (opts) => { setAsmDefaultTrackChanges(opts?.trackChanges === true); setAsmMode('assemble'); setAsmOpen(true) },
         onJumpToNode: (nodeId: string) => {
-          const rawById = new Map((state?.nodes ?? []).map((u) => [u.id, u]))
-          const ancestors: string[] = []
-          let cur = rawById.get(nodeId)?.parent ?? null
-          const seen = new Set<string>()
-          while (cur != null && cur !== '' && !seen.has(cur)) {
-            seen.add(cur)
-            ancestors.push(cur)
-            cur = rawById.get(cur)?.parent ?? null
-          }
-          if (ancestors.length > 0) {
-            setCollapsed((prev) => {
-              const next = { ...prev }
-              let changed = false
-              for (const mid of ancestors) {
-                if (next[mid] === true) { delete next[mid]; changed = true }
-              }
-              return changed ? next : prev
-            })
-          }
-          if (filter !== '') setFilter('')
-          pickSel(nodeId)
+          focusUnitInTree(nodeId)
           setAsmPreviewOpen(false)
         },
         onRefresh: () => { void refreshAfterLocalMutation(); refreshRevisionCount() },
         onRevisionChanged: refreshRevisionCount,
         onDraftsChange: setAsmPreviewDrafts,
-        onClose: () => { setAsmPreviewOpen(false); setAsmPreviewDrafts({}) },
+        onClose: () => { setAsmPreviewOpen(false); setAsmPreviewDrafts({}); setAsmPreviewJumpTarget(null) },
         renderTableModal: (opts) => h(MdTableModal, opts),
       })
       : null,
@@ -3737,30 +3765,15 @@ function Work(props: {
         onClearRetryErr: () => setAsmReqErr(''),
         onRefresh: refresh,
         onJumpToNode: (nodeId: string) => {
-          const rawById = new Map((state?.nodes ?? []).map((u) => [u.id, u]))
-          const ancestors: string[] = []
-          let cur = rawById.get(nodeId)?.parent ?? null
-          const seen = new Set<string>()
-          while (cur != null && cur !== '' && !seen.has(cur)) {
-            seen.add(cur)
-            ancestors.push(cur)
-            cur = rawById.get(cur)?.parent ?? null
+          if (asmPreviewOpen) {
+            setAsmOpen(false)
+            setAsmReqErr('')
+            setAsmPreviewJumpTarget((prev) => ({ nodeId, seq: (prev?.seq ?? 0) + 1 }))
+            return
           }
-          if (ancestors.length > 0) {
-            setCollapsed((prev) => {
-              const next = { ...prev }
-              let changed = false
-              for (const mid of ancestors) {
-                if (next[mid] === true) { delete next[mid]; changed = true }
-              }
-              return changed ? next : prev
-            })
-          }
-          if (filter !== '') setFilter('')
-          pickSel(nodeId)
+          focusUnitInTree(nodeId)
           setAsmOpen(false)
           setAsmReqErr('')
-          setAsmPreviewOpen(false)
         },
         onClose: () => { setAsmOpen(false); setAsmReqErr('') },
         onRetry: (opts) => {
@@ -4023,6 +4036,8 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [imOpen, setImOpen] = useState(false)
   const [imThreadId, setImThreadId] = useState('')
   const [imOpenSeq, setImOpenSeq] = useState(0)
+  const [pendingApprovals, setPendingApprovals] = useState<Array<{ project: string; threadId: string; count: number; earliestAt: number }>>([])
+  const [approvalRefreshSeq, setApprovalRefreshSeq] = useState(0)
   const [workIm, setWorkIm] = useState<WorkImBridge | null>(null)
   const [homeRefreshSeq, setHomeRefreshSeq] = useState(0)
   const [openManagerReq, setOpenManagerReq] = useState<EntryOpenManagerReq | null>(null)
@@ -4169,6 +4184,30 @@ function Dock(props?: { sessionId?: string }): unknown {
     setImOpen(true)
   }
 
+  /** 轮询全工作台待审批会话（按最早待审批时间升序），驱动悬浮窗与项目栏闪动提醒 */
+  useEffect(() => {
+    if (props?.sessionId != null) return
+    let alive = true
+    const loadApprovals = async (): Promise<void> => {
+      try {
+        const j = await apiGet<{ ok?: boolean; items?: Array<{ project: string; threadId: string; count: number; earliestAt: number }> }>(
+          API + '/im/pending-approvals?_t=' + String(Date.now()),
+        )
+        if (!alive || j.ok !== true || !Array.isArray(j.items)) return
+        setPendingApprovals(j.items)
+      } catch { /* ignore */ }
+    }
+    void loadApprovals()
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void loadApprovals()
+    }, 2500)
+    return () => {
+      alive = false
+      clearInterval(timer)
+    }
+  }, [props?.sessionId, approvalRefreshSeq, imOpen])
+
   /** Prompt 253：归一化比较项目目录路径（统一正反斜杠、去末尾斜杠、Windows 盘符大小写无关） */
   const sameProjDir = (a: string | null | undefined, b: string | null | undefined): boolean => {
     const norm = (p: string | null | undefined): string => {
@@ -4314,6 +4353,23 @@ function Dock(props?: { sessionId?: string }): unknown {
               onClose: closeTab,
               onToggleOnly: toggleOnly,
               onReorderTabs: reorderTabs,
+              pendingApprovalByDir: (() => {
+                const m: Record<string, number> = {}
+                for (const t of tabs) {
+                  let cnt = 0
+                  for (const ap of pendingApprovals) {
+                    if (ap.project !== HOME_IM_SCOPE && sameProjDir(ap.project, t.dir)) cnt += ap.count
+                  }
+                  if (cnt > 0) m[t.dir] = cnt
+                }
+                return m
+              })(),
+              onOpenApproval: (dir: string) => {
+                const hit = pendingApprovals.find((ap) => ap.project !== HOME_IM_SCOPE && sameProjDir(ap.project, dir))
+                const proj = allProjects.find((p) => sameProjDir(p.dir, dir))
+                if (proj != null) open(proj.dir, proj.name)
+                openIm(hit?.threadId ?? '')
+              },
             }),
           }),
         ),
@@ -4321,8 +4377,27 @@ function Dock(props?: { sessionId?: string }): unknown {
         ? h(ImFloatingBall, {
           anomalyCount: activeWorkIm?.anomalyCount ?? 0,
           runningCount: activeWorkIm?.runningCount ?? 0,
+          pendingApprovalCount: pendingApprovals.reduce((acc, it) => acc + it.count, 0),
+          pendingApprovalThreads: pendingApprovals.length,
           hidden: imOpen,
-          onClick: () => openIm(''),
+          onClick: () => {
+            const earliest = pendingApprovals[0]
+            if (earliest != null) {
+              if (earliest.project === HOME_IM_SCOPE) {
+                if (dialog != null) {
+                  writeCurrent('')
+                  setDialog(null)
+                }
+                openIm(earliest.threadId)
+                return
+              }
+              const proj = allProjects.find((p) => sameProjDir(p.dir, earliest.project))
+              open(proj?.dir ?? earliest.project, proj?.name || dialogName(earliest.project))
+              openIm(earliest.threadId)
+              return
+            }
+            openIm('')
+          },
         })
         : null,
       isMainWorkbench && imOpen
@@ -4358,11 +4433,28 @@ function Dock(props?: { sessionId?: string }): unknown {
           onRefreshState: () => {
             activeWorkIm?.onRefreshState()
             setHomeRefreshSeq((s) => s + 1)
+            setApprovalRefreshSeq((s) => s + 1)
+          },
+          onApprovalChange: () => {
+            setApprovalRefreshSeq((s) => s + 1)
           },
           onUiAction: handleUiAction,
           onHomeRefresh: () => {
             setHomeRefreshSeq((s) => s + 1)
             void syncDialogsToTabs()
+          },
+          projects: allProjects,
+          onSwitchScope: (nextDir: string, nextName?: string) => {
+            setImThreadId('')
+            if (nextDir === HOME_IM_SCOPE) {
+              if (dialog != null) {
+                writeCurrent('')
+                setDialog(null)
+              }
+              return
+            }
+            const meta = allProjects.find((item) => item.dir === nextDir)
+            open(nextDir, nextName || meta?.name || dialogName(nextDir))
           },
         })
         : null,

@@ -26,7 +26,7 @@ import {
   resolve as resolvePath,
 } from 'node:path'
 import { inflight } from '../control.js'
-import { cancelPendingConfirmAction, executePendingConfirmAction, getPendingConfirmStatus } from '../host-tools.js'
+import { cancelPendingConfirmAction, clearPendingConfirmsForThread, executePendingConfirmAction, getPendingConfirmStatus, listPendingApprovals } from '../host-tools.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
   abortImSession,
@@ -729,7 +729,10 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
 }
 
 /** 统一补齐消息附件的 `exists`、真实 `bytes` 与安全相对 `ref`（绝不透出本机绝对路径，不修改原消息对象） */
-function enrichConfirmUiActions(acts: readonly ChatUiAction[] | undefined): ChatUiAction[] | undefined {
+function enrichConfirmUiActions(
+  acts: readonly ChatUiAction[] | undefined,
+  superseded = false,
+): ChatUiAction[] | undefined {
   if (!Array.isArray(acts) || acts.length === 0) return undefined
   let changed = false
   const out: ChatUiAction[] = []
@@ -737,13 +740,17 @@ function enrichConfirmUiActions(acts: readonly ChatUiAction[] | undefined): Chat
   for (const act of acts) {
     if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
       const live = getPendingConfirmStatus(act.confirmToken)
-      if (live.status !== act.confirmStatus || (live.message != null && live.message !== act.confirmResult)) {
+      const effectiveStatus = live.status === 'pending' && superseded ? 'expired' : live.status
+      const effectiveMessage = live.status === 'pending' && superseded
+        ? '已有新消息，该待确认操作已自动失效'
+        : live.message
+      if (effectiveStatus !== act.confirmStatus || (effectiveMessage != null && effectiveMessage !== act.confirmResult)) {
         changed = true
       }
       out.push({
         ...act,
-        confirmStatus: live.status,
-        ...(live.message != null ? { confirmResult: live.message } : {}),
+        confirmStatus: effectiveStatus,
+        ...(effectiveMessage != null ? { confirmResult: effectiveMessage } : {}),
       })
       if (live.status === 'confirmed' && live.uiAction != null) {
         changed = true
@@ -797,8 +804,48 @@ export function enrichMessageAttachments(
   opts: { project: string; threadId?: string; stateDir?: string },
 ): ChatMessageItem[] {
   const { isHome } = resolveEffectiveScope(opts.project)
-  return messages.map((m) => {
-    const nextUiActions = enrichConfirmUiActions(m.uiActions)
+  let lastUserIdx = -1
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      lastUserIdx = i
+      break
+    }
+  }
+  return messages.map((m, idx) => {
+    const superseded = lastUserIdx >= 0 && idx < lastUserIdx
+    let baseActions = m.uiActions
+    // 兜底补卡：若最新一轮助手回复正文里提到了后端仍处于 pending 的 lct- 令牌，但事件提取漏掉了 confirm_action，自动补回审批按钮
+    if (!superseded && m.role === 'assistant' && typeof m.text === 'string' && m.text.includes('lct-')) {
+      const mentioned = m.text.match(/\blct-[0-9a-f]{12}\b/g)
+      if (mentioned != null && mentioned.length > 0) {
+        const existingTokens = new Set(
+          (baseActions ?? [])
+            .filter((a) => a.kind === 'confirm_action' && typeof a.confirmToken === 'string')
+            .map((a) => a.confirmToken!.trim()),
+        )
+        const extras: ChatUiAction[] = []
+        const seenMention = new Set<string>()
+        for (const tok of mentioned) {
+          if (seenMention.has(tok) || existingTokens.has(tok)) continue
+          seenMention.add(tok)
+          const live = getPendingConfirmStatus(tok)
+          if (live.status === 'pending') {
+            extras.push({
+              kind: 'confirm_action',
+              label: '确认执行',
+              confirmToken: tok,
+              ...(live.preview != null && live.preview !== '' ? { confirmPreview: live.preview.slice(0, 160) } : {}),
+              confirmStatus: 'pending',
+            })
+          }
+        }
+        if (extras.length > 0) {
+          baseActions = [...(baseActions ?? []), ...extras]
+        }
+      }
+    }
+    const enrichedActions = enrichConfirmUiActions(baseActions, superseded)
+    const nextUiActions = enrichedActions ?? (baseActions !== m.uiActions ? baseActions : undefined)
     if (!Array.isArray(m.attachments) || m.attachments.length === 0) {
       return nextUiActions != null ? { ...m, uiActions: nextUiActions } : m
     }
@@ -1385,6 +1432,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (!r.ok) {
           return sendErr(res, r.code === 'FORBIDDEN' ? 403 : 404, r.error)
         }
+        clearPendingConfirmsForThread(scopeProject, threadId)
         if (isHome) {
           try {
             mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps), threadId)
@@ -1667,7 +1715,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
       match: (method, sub) => method === 'POST' && sub === '/im/upload',
       run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
+        const body = await readBody(req, 300 * 1024 * 1024)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = imScopeFromBody(body)
         const rawName = typeof body.name === 'string' ? body.name : ''
@@ -1686,8 +1734,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         let buf: Buffer
         try { buf = Buffer.from(b64, 'base64') } catch { return sendErr(res, 400, 'base64 解码失败') }
         if (buf.length === 0) return sendErr(res, 400, '文件是空的')
-        if (buf.length > 20 * 1024 * 1024) {
-          return sendErr(res, 413, '单个文件超过 20MB，请直接放到「素材库」目录里')
+        if (buf.length > 200 * 1024 * 1024) {
+          return sendErr(res, 413, '单个文件超过 200MB 上限，请直接放到「素材库」目录里')
         }
         const { isHome } = resolveScopeWithMeta(project)
         if (isHome) {
@@ -1970,6 +2018,26 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         res.writeHead(200, headers)
         res.end(buf)
         return
+      },
+    },
+
+    /* 7.75. GET /im/pending-approvals（全工作台待审批会话汇总，按最早待审批时间升序） */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/im/pending-approvals',
+      run: async (_req, res) => {
+        const items = listPendingApprovals()
+        let totalActions = 0
+        for (const it of items) totalActions += it.count
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        })
+        res.end(JSON.stringify({
+          ok: true,
+          totalActions,
+          totalThreads: items.length,
+          items,
+        }))
       },
     },
 

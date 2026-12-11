@@ -117,8 +117,9 @@ export const WORKBENCH_HANDBOOK_TEXT = [
   '三、工具边界与作业纪律',
   '- 搭体系默认顺序：先拆节点（一节一节点，大批量优先用 batch_create_nodes） → 再用 create_scenario / update_scenario_framework / update_scenario_deps 配场景目录树与 DAG 依赖（先用 solution_library_query(kind=scenarios, scenario=...) 查清现有结构） → 最后建项目；用户未要求建项目时绝不主动建议导入建项目。',
   '- 项目内 PPT 汇报材料可通过 solution_project_action 闭环操控：create_deliverable（deliverableKind=ppt 新建）→ read_ppt（读页纲与可用主题）→ edit_ppt（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲），完成后给出 open_deliverable 按钮直达 PPT 编辑器。',
-  '- 严禁绕过 solution_* 工具直接用 shell/write 修改项目数据或全局资产库；不支持的破坏性删除或可视化排版操作（如删除资产、A4原位调版、SVG绘图、意见修订逐条采纳、迁移打包）须诚实告知并给出 open_manager / open_view 跳转卡片。',
-  '- 所有写操作必须严格两阶段授权：先调用预览拿到摘要与 confirmToken 展示给用户，获用户明确同意后再携同一个 confirmToken 与 confirmed=true 落盘；若用户切换了目标场景或调整了方案，必须重新预览确认；操作完成后引导用户点击跳转按钮直达定位查看。',
+  '- 技能规范与 SVG 矢量图：绘制/修改 SVG 矢量图或编写需遵循特定规范的内容前，务必先调用 solution_read_skill（或宿主 skill 工具）查阅已安装的技能规范与附带模板，严格按规范执行；编辑/新建项目内 .svg 文件一律使用 solution_edit_svg（支持 read 读取源码、patch 局部精准修改、replace 整图新建/替换，自动校验与版本归档），如需将新建 SVG 插入章节正文再配合 solution_edit_unit 写入引用。',
+  '- 严禁绕过 solution_* 工具直接用 shell/write 修改项目数据或全局资产库；不支持的破坏性删除或可视化排版操作（如删除资产、A4原位调版、意见修订逐条采纳、迁移打包）须诚实告知并给出 open_manager / open_view 跳转卡片。',
+  '- 所有写操作由工具内置的审批按钮自动保护：只要用户已明确表达修改/新建/执行意图，**本轮直接调用对应写工具（不传 confirmed 或传 false）生成审批卡片**，禁止先用纯文本反问「是否确认修改」再等下一轮才调工具；拿到 needsConfirmation 与 confirmToken 后立刻结束本轮回复，简述改动并提示用户**直接点击下方「确认执行」按钮**（点击按钮零耗时直接落盘，无需让用户打字回复“确认”）；仅当用户选择文字回复确认时，才在下一轮原样携带同一个 confirmToken 与 confirmed=true 落盘。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -220,9 +221,34 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
     ...((existing.tools == null || existing.tools.length === 0) && incoming.tools != null && incoming.tools.length > 0
       ? { tools: incoming.tools }
       : {}),
-    ...((existing.uiActions == null || existing.uiActions.length === 0) && incoming.uiActions != null && incoming.uiActions.length > 0
-      ? { uiActions: incoming.uiActions }
-      : {}),
+    ...((() => {
+      const a = existing.uiActions ?? []
+      const b = incoming.uiActions ?? []
+      if (a.length === 0 && b.length === 0) return {}
+      if (a.length === 0) return { uiActions: b }
+      if (b.length === 0) return { uiActions: a }
+      const out: NonNullable<ChatMessageItem['uiActions']> = []
+      const seen = new Set<string>()
+      for (const item of [...a, ...b]) {
+        const k = JSON.stringify([
+          item.kind,
+          item.project ?? '',
+          item.unitId ?? '',
+          item.deliverableId ?? '',
+          item.view ?? '',
+          item.manager ?? '',
+          item.scenario ?? '',
+          item.nodeKey ?? '',
+          item.coverId ?? '',
+          item.templateId ?? '',
+          item.confirmToken ?? '',
+        ])
+        if (seen.has(k)) continue
+        seen.add(k)
+        out.push(item)
+      }
+      return { uiActions: out }
+    })()),
     ...(mergedAttachments != null ? { attachments: mergedAttachments } : {}),
   }
 }

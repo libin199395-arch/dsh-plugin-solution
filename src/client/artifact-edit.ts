@@ -393,8 +393,8 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         props.toast('插入图片失败：' + String(j.error ?? '未知错误'))
         return null
       }
-      const rawAlt = (file.name || '').replace(/\.[^.]+$/, '').trim()
-      const alt = rawAlt !== '' && rawAlt.toLowerCase() !== 'image' ? rawAlt : '图片说明'
+      // 插入图片默认不自动把文件名（如 1.png / 剪贴板-xxx.png）或占位文案填进图注，需要图注时由用户手动填写
+      const alt = ''
       setLocalMediaRev((x) => x + 1)
       props.onMediaRevChange?.()
       return { relPath: j.relPath, alt }

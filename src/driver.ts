@@ -4745,7 +4745,7 @@ export async function sendImSessionMessage(
     : { prompt: baseUserPrompt, injectedTurns: 0 }
   const existingAgentEvents = (agent as { session?: { events?: unknown } })?.session?.events
   const isFirstAssistantTurn = !Array.isArray(existingAgentEvents) || existingAgentEvents.length === 0
-  const modelPrompt = isFirstAssistantTurn && isHome
+  const modelPrompt = isFirstAssistantTurn && (isHome || opts.kind === 'idea')
     ? prependWorkbenchHandbook(continuationBuilt.prompt)
     : continuationBuilt.prompt
 
@@ -4898,6 +4898,8 @@ export async function sendImSessionMessage(
       protectedProjectRoots: [...projectSet.values()],
       protectedAssetRoots: assetRoots,
       ...(sessionCwd != null && sessionCwd !== '' ? { sessionCwd } : {}),
+      scopeProject: storeProject,
+      threadId: opts.threadId,
     })
   }
   registerLiveChild(sid, {
@@ -4952,9 +4954,16 @@ export async function sendImSessionMessage(
           expectedModel: agentOptions.model,
           expectedReasoningEffort: agentOptions.reasoningEffort,
         })
-        const asstMsgs = delta.messages.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+        const lastUserInDelta = (() => {
+          for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
+            if (delta.messages[i]?.role === 'user') return i
+          }
+          return -1
+        })()
+        const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
+        const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
         if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
-        const collectedActions = delta.messages.flatMap((m) => m.uiActions ?? [])
+        const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
         if (collectedActions.length > 0) replyUiActions = collectedActions
       }
       if (replyText === '' && replyRaw !== undefined) {
@@ -4965,9 +4974,16 @@ export async function sendImSessionMessage(
           const fallbackEvents = opts.readSessionEvents(sid)
           if (fallbackEvents.length > prevLen) {
             const delta = extractChatMessagesFromEvents(fallbackEvents.slice(prevLen), { projectDir: isHome ? undefined : opts.project })
-            const asstMsgs = delta.messages.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+            const lastUserInDelta = (() => {
+              for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
+                if (delta.messages[i]?.role === 'user') return i
+              }
+              return -1
+            })()
+            const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
+            const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
             if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
-            const collectedActions = delta.messages.flatMap((m) => m.uiActions ?? [])
+            const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
             if (collectedActions.length > 0) replyUiActions = collectedActions
           }
         } catch { /* 回退读取失败静默忽略 */ }

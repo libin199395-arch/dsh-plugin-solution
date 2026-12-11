@@ -184,7 +184,7 @@ export function importPathsInto(project: string, node: Board['nodes'][number], r
         continue
       }
       const buf = readFileSync(src)
-      if (buf.length > 20 * 1024 * 1024) { failed.push(src + '（超过 20MB）'); continue }
+      if (buf.length > 200 * 1024 * 1024) { failed.push(src + '（超过 200MB）'); continue }
       const placed = placeInLibrary(project, baseName(src), buf, node.id)
       // 只有"没新建文件 + 索引里本来就记过"才算重复导入；剪贴板位图第一次登记仍是「导入」
       const known = readIndex(project).flow.some((r) => r.file === placed.name && (r.action === MATERIAL_ACTION.import || r.action === MATERIAL_ACTION.duplicate))
@@ -564,7 +564,7 @@ export function createMaterialsHandlers(ctx: MaterialsCtx): MaterialsHandler[] {
       match: (method, sub) => method === 'POST' && sub === '/unit/upload',
       run: async (req, res, u) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
+        const body = await readBody(req, 300 * 1024 * 1024)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id : ''
@@ -579,7 +579,7 @@ export function createMaterialsHandlers(ctx: MaterialsCtx): MaterialsHandler[] {
         let buf: Buffer
         try { buf = Buffer.from(b64, 'base64') } catch { return sendErr(res, 400, 'base64 解码失败') }
         if (buf.length === 0) return sendErr(res, 400, '文件是空的')
-        if (buf.length > 20 * 1024 * 1024) return sendErr(res, 413, '单个文件超过 20MB，请直接放到「素材库」目录里')
+        if (buf.length > 200 * 1024 * 1024) return sendErr(res, 413, '单个文件超过 200MB 上限，请直接放到「素材库」目录里')
         // v0.16.0：`stage=true` / `stageOnly=true` = 只落进素材库、**先不登记到节点**（面板的暂存区，等一次"发送"再绑）
         const stageOnly = body.stage === true || body.stageOnly === true
         return await withLock(project, () => {

@@ -1127,6 +1127,9 @@ export function TabBar(props: {
   onClose: (dir: string) => void
   onToggleOnly: () => void
   onReorderTabs?: (fromDir: string, toDir: string, place: 'before' | 'after') => void
+  /** 各项目目录对应的待审批动作数（>0 时项目页签闪动，点击直达最早待审批对话） */
+  pendingApprovalByDir?: Record<string, number>
+  onOpenApproval?: (dir: string) => void
 }): unknown {
   const listRef = useRef<HTMLDivElement | null>(null)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
@@ -1244,10 +1247,12 @@ export function TabBar(props: {
         const total = s != null ? s.total : (t.total ?? 0)
         const blocked = s?.blocked ?? 0
         const tabName = s != null && s.name !== '' ? s.name : t.name
+        const apprCnt = props.pendingApprovalByDir?.[t.dir] ?? 0
         const tip = tabName + '\n' + t.dir
           + (t.updatedAt != null && t.updatedAt !== '' ? '\n最后修改 ' + fmtMin(t.updatedAt) : '')
           + (total === 0 ? '' : '\n完成 ' + String(done) + '/' + String(total) + (blocked > 0 ? ' · 阻塞 ' + String(blocked) : ''))
           + (run ? '\n这一轮在跑' : '')
+          + (apprCnt > 0 ? '\n有 ' + String(apprCnt) + ' 项待审批（点击直达审批对话）' : '')
         const isDragging = dragDir === t.dir
         const dropCls = dropHint?.dir === t.dir
           ? (dropHint.place === 'before' ? ' drop-before' : ' drop-after')
@@ -1259,7 +1264,7 @@ export function TabBar(props: {
             else tabRefs.current.delete(t.dir)
           },
           draggable: props.onReorderTabs != null,
-          className: 'sw-tab' + (t.dir === props.active ? ' on' : '') + (isDragging ? ' dragging' : '') + dropCls,
+          className: 'sw-tab' + (t.dir === props.active ? ' on' : '') + (apprCnt > 0 ? ' is-approval-pulse' : '') + (isDragging ? ' dragging' : '') + dropCls,
           title: tip,
           onDragStart: (e: DragEvent) => {
             const targetEl = e.target as HTMLElement | null
@@ -1312,11 +1317,18 @@ export function TabBar(props: {
           },
           onClick: () => {
             if (justDraggedRef.current) return
+            if (apprCnt > 0 && props.onOpenApproval != null) {
+              props.onOpenApproval(t.dir)
+              return
+            }
             props.onPick(t)
           },
         },
           run ? h('span', { className: 'sw-tab-run' }) : null,
           h('span', { className: 'sw-tab-n' }, tabName),
+          apprCnt > 0
+            ? h('span', { className: 'sw-tab-appr', title: `${apprCnt} 项待审批` }, '待批 ' + String(apprCnt))
+            : null,
           total === 0
             ? null
             : h('span', { className: 'sw-tab-p' }, String(done) + '/' + String(total)),

@@ -2462,7 +2462,33 @@ function buildTableXml(
       : (tbl.rows[r] ?? []).map((text) => ({ text }))
     const rowFill = normalizeHexColor(tbl.rowShading?.[r])
 
-    const trPrParts = ['<w:cantSplit/>']
+    // 仅对表头行与短行（估算折行 ≤ 8 行）加 <w:cantSplit/>；
+    // 超长参数说明行允许自然跨页断行，避免整行被踢到下一页导致上一页下半张大片留白断层。
+    let maxEstLines = 1
+    if (!isHeaderRow) {
+      for (let c = 0; c < colCount; c += 1) {
+        const cellSpec = rowCells[c]
+        if (cellSpec == null || cellSpec.merged === true) continue
+        const rawText = String(cellSpec.text ?? '')
+        if (rawText === '') continue
+        const span = cellSpec.colspan != null && cellSpec.colspan > 1 ? Math.min(cellSpec.colspan, colCount - c) : 1
+        let cwTwips = 0
+        for (let k = 0; k < span; k += 1) cwTwips += colTwips[c + k] ?? 0
+        const innerPt = Math.max(24, cwTwips / 20 - 12)
+        const cjkPerLine = Math.max(4, innerPt / Math.max(7, tSize * 0.95))
+        let lines = 0
+        for (const seg of rawText.split(/\r?\n/)) {
+          let units = 0
+          for (let si = 0; si < seg.length; si += 1) {
+            units += seg.charCodeAt(si) > 0x7f ? 1 : 0.55
+          }
+          lines += Math.max(1, Math.ceil(units / cjkPerLine))
+        }
+        if (lines > maxEstLines) maxEstLines = lines
+      }
+    }
+    const trPrParts: string[] = []
+    if (isHeaderRow || maxEstLines <= 8) trPrParts.push('<w:cantSplit/>')
     if (isHeaderRow) trPrParts.push('<w:tblHeader/>')
     const rowH = tbl.rowHeights?.[r]
     if (rowH != null && Number.isFinite(rowH) && rowH > 0) {

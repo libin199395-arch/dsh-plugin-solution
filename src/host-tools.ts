@@ -98,7 +98,8 @@ import {
 } from './pptschema.js'
 import { listCustomPptThemes } from './pptthemelib.js'
 import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary, suggestProjectName } from './projectimport.js'
-import { imChatGuardOf, imChatTurnOf, readScopeOf } from './readscope.js'
+import { imChatGuardOf, imChatTurnOf, imThreadTurnOf, readScopeOf } from './readscope.js'
+import { SKILLS_ROOT } from './scope.js'
 import { rejectUnits } from './review.js'
 import { listDialogs, rememberProject, type DialogEntry } from './routes/dialogs.js'
 import { executeImportCreateProject, previewImportedProject, resolveDefaultPrereqScenario } from './routes/import.js'
@@ -154,6 +155,8 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_import_project',
   'solution_edit_unit',
   'solution_edit_xlsx',
+  'solution_edit_svg',
+  'solution_read_skill',
 ] as const
 
 interface ProjectCandidate {
@@ -2486,7 +2489,7 @@ function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
           ]
           if (value.confirmToken) {
             lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '请立刻结束本轮回复，向用户展示以上预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+            lines.push('', '系统已自动在界面弹出「确认执行 / 取消」审批按钮。请立刻结束本轮回复，简要说明以上改动并提示用户直接点击「确认执行」按钮即可落盘（无需让用户打字回复“确认”，严禁同轮自批）。')
           } else {
             lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
           }
@@ -3002,6 +3005,8 @@ interface PendingConfirmCommitResult {
   ok: boolean
   error?: string
   preview?: string
+  needsConfirmation?: boolean
+  dryRun?: boolean
   uiAction?: ChatUiAction
 }
 
@@ -3009,11 +3014,22 @@ interface PendingLibraryConfirm {
   sessionKey: string
   fingerprint: string
   issuedTurn: number
+  issuedThreadTurn?: number
+  createdAt: number
   expiresAt: number
+  scopeProject?: string
+  threadId?: string
   toolName?: string
   preview?: string
   running?: boolean
   commit?: () => unknown
+}
+
+export interface PendingApprovalThreadItem {
+  project: string
+  threadId: string
+  count: number
+  earliestAt: number
 }
 
 interface ResolvedConfirmRecord {
@@ -3056,6 +3072,7 @@ function recordResolvedConfirm(token: string, status: 'confirmed' | 'cancelled',
 export function getPendingConfirmStatus(tokenRaw: string): {
   status: 'pending' | 'confirmed' | 'cancelled' | 'expired'
   message?: string
+  preview?: string
   uiAction?: ChatUiAction
 } {
   const token = String(tokenRaw ?? '').trim()
@@ -3072,7 +3089,13 @@ export function getPendingConfirmStatus(tokenRaw: string): {
   pruneExpiredLibraryConfirms()
   const pending = pendingLibraryConfirms[token]
   if (pending != null && typeof pending.commit === 'function') {
-    return { status: 'pending' }
+    if (isPendingConfirmSuperseded(pending)) {
+      return { status: 'expired', message: '已有新消息，该待确认操作已自动失效' }
+    }
+    return {
+      status: 'pending',
+      ...(pending.preview != null && pending.preview !== '' ? { preview: pending.preview } : {}),
+    }
   }
   return { status: 'expired', message: '该确认操作已过期或服务已重启，请重新发起' }
 }
@@ -3100,15 +3123,23 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   if (entry == null || typeof entry.commit !== 'function') {
     return { ok: false, status: 'expired', message: '该确认操作已过期或已失效，请重新让助手生成预览' }
   }
+  if (isPendingConfirmSuperseded(entry)) {
+    if (entry.running !== true) delete pendingLibraryConfirms[token]
+    return { ok: false, status: 'expired', message: '已有新消息，该待确认操作已自动失效，请按最新回复重新确认' }
+  }
   if (entry.running === true) {
     return { ok: false, status: 'error', message: '该操作正在执行中，请稍候' }
   }
   entry.running = true
   try {
     const res = (await entry.commit()) as PendingConfirmCommitResult | null | undefined
-    if (res == null || res.ok !== true) {
+    if (res == null || res.ok !== true || res.needsConfirmation === true || res.dryRun === true) {
       entry.running = false
-      const errMsg = typeof res?.error === 'string' && res.error.trim() !== '' ? res.error.trim() : '执行失败'
+      const errMsg = typeof res?.error === 'string' && res.error.trim() !== ''
+        ? res.error.trim()
+        : (res?.needsConfirmation === true
+          ? '确认校验未通过，未能实际写入，请重新发起确认'
+          : (res?.dryRun === true ? '本次调用为预演模式未实际写入，请重新发起' : '执行失败'))
       return { ok: false, status: 'error', message: errMsg }
     }
     const followUiAction = res.uiAction != null && res.uiAction.kind !== 'confirm_action' ? res.uiAction : undefined
@@ -3116,6 +3147,22 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
       ? res.preview.trim()
       : '已确认并完成落盘'
     delete pendingLibraryConfirms[token]
+    // 顺带清理同一线程下残留的旧轮次/旧会话未运行令牌，避免悬浮球角标卡住
+    if (entry.scopeProject != null && entry.scopeProject !== '' && entry.threadId != null && entry.threadId !== '') {
+      const targetProjNorm = normConfirmScopeProject(entry.scopeProject)
+      const targetTid = entry.threadId.trim()
+      for (const otherKey of Object.keys(pendingLibraryConfirms)) {
+        const other = pendingLibraryConfirms[otherKey]
+        if (other == null || other.running === true) continue
+        if (normConfirmScopeProject(other.scopeProject) !== targetProjNorm || String(other.threadId ?? '').trim() !== targetTid) continue
+        const olderSession = other.sessionKey !== entry.sessionKey
+        const olderTurn = (entry.issuedThreadTurn ?? 0) > 0 && (other.issuedThreadTurn ?? 0) > 0 && (other.issuedThreadTurn ?? 0) < (entry.issuedThreadTurn ?? 0)
+        const samePayload = other.fingerprint === entry.fingerprint
+        if (olderSession || olderTurn || samePayload) {
+          delete pendingLibraryConfirms[otherKey]
+        }
+      }
+    }
     recordResolvedConfirm(token, 'confirmed', msg, followUiAction)
     return {
       ok: true,
@@ -3150,6 +3197,10 @@ export function cancelPendingConfirmAction(tokenRaw: string): {
   if (entry == null) {
     return { ok: false, status: 'expired', message: '该确认操作已过期或不存在' }
   }
+  if (isPendingConfirmSuperseded(entry)) {
+    if (entry.running !== true) delete pendingLibraryConfirms[token]
+    return { ok: false, status: 'expired', message: '已有新消息，该待确认操作已自动失效' }
+  }
   if (entry.running === true) {
     return { ok: false, status: 'expired', message: '该操作已在执行中，无法取消' }
   }
@@ -3166,11 +3217,58 @@ function execSessionIdOf(exec: unknown): string {
   return id
 }
 
+function normConfirmScopeProject(p: string | undefined | null): string {
+  const raw = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (raw === '' || raw === '__home__') return raw
+  return /^[A-Za-z]:\//.test(raw) ? raw.toLowerCase() : raw
+}
+
+function isPendingConfirmSuperseded(v: PendingLibraryConfirm): boolean {
+  const curTurn = v.sessionKey !== '__global__' ? imChatTurnOf(v.sessionKey) : 0
+  if (curTurn > 0 && v.issuedTurn > 0 && v.issuedTurn < curTurn) return true
+  if (v.scopeProject != null && v.scopeProject !== '' && v.threadId != null && v.threadId !== '') {
+    const curThreadTurn = imThreadTurnOf(v.scopeProject, v.threadId)
+    if (curThreadTurn > 0 && (v.issuedThreadTurn ?? 0) > 0 && (v.issuedThreadTurn ?? 0) < curThreadTurn) return true
+  }
+  return false
+}
+
+/** 删除指定 IM 线程名下全部未运行待确认令牌（删会话时立即清角标） */
+export function clearPendingConfirmsForThread(scopeProject: string, threadId: string): number {
+  const targetProj = normConfirmScopeProject(scopeProject)
+  const targetTid = String(threadId ?? '').trim()
+  if (targetProj === '' || targetTid === '') return 0
+  let removed = 0
+  for (const k of Object.keys(pendingLibraryConfirms)) {
+    const v = pendingLibraryConfirms[k]
+    if (v == null || v.running === true) continue
+    if (normConfirmScopeProject(v.scopeProject) === targetProj && String(v.threadId ?? '').trim() === targetTid) {
+      delete pendingLibraryConfirms[k]
+      removed += 1
+    }
+  }
+  return removed
+}
+
 function pruneExpiredLibraryConfirms(now = Date.now()): void {
   const keys = Object.keys(pendingLibraryConfirms)
   for (const k of keys) {
     const v = pendingLibraryConfirms[k]
-    if (v == null || v.expiresAt <= now) delete pendingLibraryConfirms[k]
+    if (v == null || v.expiresAt <= now) {
+      delete pendingLibraryConfirms[k]
+      continue
+    }
+    const curTurn = v.sessionKey !== '__global__' ? imChatTurnOf(v.sessionKey) : 0
+    if (v.running !== true && curTurn > 0 && v.issuedTurn > 0 && curTurn > v.issuedTurn + 1) {
+      delete pendingLibraryConfirms[k]
+      continue
+    }
+    if (v.running !== true && v.scopeProject != null && v.scopeProject !== '' && v.threadId != null && v.threadId !== '') {
+      const curThreadTurn = imThreadTurnOf(v.scopeProject, v.threadId)
+      if (curThreadTurn > 0 && (v.issuedThreadTurn ?? 0) > 0 && curThreadTurn > (v.issuedThreadTurn ?? 0) + 1) {
+        delete pendingLibraryConfirms[k]
+      }
+    }
   }
   const remain = Object.keys(pendingLibraryConfirms)
   while (remain.length > LIBRARY_CONFIRM_MAX_ENTRIES) {
@@ -3190,14 +3288,53 @@ function libraryPayloadFingerprint(action: string, payload: unknown): string {
 function issueLibraryConfirmToken(sessionKey: string, fingerprint: string, issuedTurn: number): string {
   const now = Date.now()
   pruneExpiredLibraryConfirms(now)
+  const guard = sessionKey !== '__global__' ? imChatGuardOf(sessionKey) : null
+  const issuedThreadTurn = guard?.scopeProject != null && guard.scopeProject !== '' && guard?.threadId != null && guard.threadId !== ''
+    ? imThreadTurnOf(guard.scopeProject, guard.threadId)
+    : 0
+  // 同一会话内重复生成相同载荷的待确认令牌时，替换旧令牌，避免残留幽灵角标
+  for (const k of Object.keys(pendingLibraryConfirms)) {
+    const prev = pendingLibraryConfirms[k]
+    if (prev != null && prev.running !== true && prev.sessionKey === sessionKey && prev.fingerprint === fingerprint) {
+      delete pendingLibraryConfirms[k]
+    }
+  }
   const token = 'lct-' + randomBytes(6).toString('hex')
   pendingLibraryConfirms[token] = {
     sessionKey,
     fingerprint,
     issuedTurn,
+    ...(issuedThreadTurn > 0 ? { issuedThreadTurn } : {}),
+    createdAt: now,
     expiresAt: now + LIBRARY_CONFIRM_TTL_MS,
+    ...(guard?.scopeProject != null && guard.scopeProject !== '' ? { scopeProject: guard.scopeProject } : {}),
+    ...(guard?.threadId != null && guard.threadId !== '' ? { threadId: guard.threadId } : {}),
   }
   return token
+}
+
+/** 汇总所有尚未过期且未被人新消息顶掉的待审批对话，严格按最早产生时间（earliestAt）升序排列 */
+export function listPendingApprovals(): PendingApprovalThreadItem[] {
+  pruneExpiredLibraryConfirms()
+  const byKey = new Map<string, PendingApprovalThreadItem>()
+  for (const k of Object.keys(pendingLibraryConfirms)) {
+    const v = pendingLibraryConfirms[k]
+    if (v == null || typeof v.commit !== 'function' || v.running === true) continue
+    if (isPendingConfirmSuperseded(v)) continue
+    const project = String(v.scopeProject ?? '').trim()
+    const threadId = String(v.threadId ?? '').trim()
+    if (project === '' || threadId === '') continue
+    const mapKey = project + '\n' + threadId
+    const prev = byKey.get(mapKey)
+    const at = typeof v.createdAt === 'number' && v.createdAt > 0 ? v.createdAt : (v.expiresAt - LIBRARY_CONFIRM_TTL_MS)
+    if (prev == null) {
+      byKey.set(mapKey, { project, threadId, count: 1, earliestAt: at })
+    } else {
+      prev.count += 1
+      if (at < prev.earliestAt) prev.earliestAt = at
+    }
+  }
+  return [...byKey.values()].sort((a, b) => a.earliestAt - b.earliestAt)
 }
 
 function checkLibraryConfirmGuard(
@@ -4277,7 +4414,7 @@ function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           }
           if (value.confirmToken) {
             lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '请立刻结束本轮回复，向用户展示以上预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+            lines.push('', '系统已自动在界面弹出「确认执行 / 取消」审批按钮。请立刻结束本轮回复，简要说明以上改动并提示用户直接点击「确认执行」按钮即可落盘（无需让用户打字回复“确认”，严禁同轮自批）。')
           } else {
             lines.push('', '请先征求用户确认，同意后再传 confirmed=true 执行。')
           }
@@ -7620,6 +7757,306 @@ function formatMatchContextHints(text: string, indices: readonly number[], needl
   return parts.join('；')
 }
 
+const EDIT_UNIT_IMAGE_EXTS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'svg', 'emf', 'wmf',
+])
+
+interface PlannedImageCopy {
+  srcAbs: string
+  destAbs: string
+  destRel: string
+}
+
+interface PlanEditUnitImagesResult {
+  ok: true
+  text: string
+  copyOps: PlannedImageCopy[]
+  rewrittenCount: number
+}
+
+function safeDecodeImageUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function splitMarkdownImageInner(innerRaw: string): { rawPath: string; titleSuffix: string; wrapped: boolean } {
+  const s = innerRaw.trim()
+  if (s.startsWith('<')) {
+    const close = s.indexOf('>')
+    if (close > 1) {
+      return {
+        rawPath: s.slice(1, close).trim(),
+        titleSuffix: s.slice(close + 1),
+        wrapped: true,
+      }
+    }
+  }
+  const titleMatch = /(\s+(?:"[^"]*"|'[^']*'))$/.exec(s)
+  if (titleMatch != null) {
+    return {
+      rawPath: s.slice(0, titleMatch.index).trim(),
+      titleSuffix: titleMatch[1],
+      wrapped: false,
+    }
+  }
+  return { rawPath: s, titleSuffix: '', wrapped: false }
+}
+
+function isRemoteOrDataImageTarget(target: string): boolean {
+  return /^(?:https?:|data:|mailto:|#)/i.test(target.trim())
+}
+
+function imageExtOfPath(p: string): string {
+  const clean = p.replace(/[?#].*$/, '')
+  const m = /\.([a-z0-9]+)$/i.exec(clean)
+  return m != null ? m[1].toLowerCase() : ''
+}
+
+function sanitizeMediaFileName(nameRaw: string, fallbackExt: string): string {
+  const base = basename(nameRaw.replace(/\\/g, '/')).trim()
+  const cleaned = base
+    .replace(/\s+/g, '_')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/^\.+/, '')
+  if (cleaned === '') return `img.${fallbackExt}`
+  if (imageExtOfPath(cleaned) === '') return `${cleaned}.${fallbackExt}`
+  return cleaned
+}
+
+function sha1OfFile(abs: string): string {
+  return createHash('sha1').update(readFileSync(abs)).digest('hex')
+}
+
+function collectMarkdownImageTargetKeys(md: string): Set<string> {
+  const set = new Set<string>()
+  let inFence = false
+  let fenceChar = ''
+  for (const line of md.split(/\r?\n/)) {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      if (!inFence) { inFence = true; fenceChar = ch }
+      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
+      continue
+    }
+    if (inFence) continue
+    const re = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(line)) != null) {
+      const { rawPath } = splitMarkdownImageInner(m[2])
+      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) continue
+      set.add(rawPath)
+      set.add(safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, ''))
+    }
+  }
+  return set
+}
+
+function listAvailableImageSamples(deps: HostToolsDeps, projectDir: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const scanDir = (dir: string, prefix: string): void => {
+    if (!existsSync(dir)) return
+    try {
+      const ents = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+      for (const e of ents) {
+        if (e.isFile() && EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(e.name))) {
+          const label = `${prefix}/${e.name}`
+          if (!seen.has(label)) {
+            seen.add(label)
+            out.push(label)
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  scanDir(join(projectDir, '素材库', '_im'), '素材库/_im')
+  scanDir(join(projectDir, '素材库'), '素材库')
+  scanDir(join(projectDir, '_源', '媒体'), '_源/媒体')
+  scanDir(join(projectDir, '_源', '图'), '_源/图')
+  scanDir(join(deps.stateDir, 'home-im-uploads'), 'home-im-uploads')
+  return out.slice(0, 12)
+}
+
+/**
+ * 在 solution_edit_unit 校验/落盘阶段自动解析正文里的 Markdown 本地图片引用：
+ *  - 自动从项目素材库（含 素材库/_im/、素材库/<unitId>/）、_源/媒体/、_源/图/ 与 home-im-uploads/ 定位图片；
+ *  - 需要入库的图片规划复制到 `_源/媒体/`（或显式指定的 `_源/图/`），并把正文路径统一规范为无空格相对路径；
+ *  - 若新引入的图片在白名单与项目内均找不到，直接拦截报错并列出可用图片名，避免写出「图未找到」断链。
+ */
+function planEditUnitImages(
+  deps: HostToolsDeps,
+  projectDir: string,
+  beforeText: string,
+  nextText: string,
+  fallbackCwd?: string,
+): PlanEditUnitImagesResult | { ok: false; error: string } {
+  const beforeTargets = collectMarkdownImageTargetKeys(beforeText)
+  const sourceRoot = resolvePath(join(projectDir, '_源'))
+  const projRoot = resolvePath(projectDir)
+  const copyMap = new Map<string, PlannedImageCopy>()
+  const plannedDestSha = new Map<string, string>()
+  const missing: string[] = []
+  let rewrittenCount = 0
+
+  const resolveExistingImageFile = (abs: string, withinRoot: string): string | null => {
+    if (!isStrictlyWithinDir(withinRoot, abs) || !existsSync(abs)) return null
+    try {
+      const st = statSync(abs)
+      if (!st.isFile()) return null
+    } catch {
+      return null
+    }
+    return EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(abs)) ? abs : null
+  }
+
+  const planCopyToProjectMedia = (srcAbs: string, preferredSubdir: '_源/媒体' | '_源/图'): string => {
+    const ext = imageExtOfPath(srcAbs)
+    const safeName = sanitizeMediaFileName(basename(srcAbs), ext || 'png')
+    const srcSha1 = sha1OfFile(srcAbs)
+    const targetDir = resolvePath(join(projectDir, preferredSubdir))
+    let candidateName = safeName
+    let destAbs = resolvePath(join(targetDir, candidateName))
+
+    const existingSha = (): string | null => {
+      const planned = plannedDestSha.get(destAbs)
+      if (planned != null) return planned
+      if (existsSync(destAbs)) {
+        try {
+          if (statSync(destAbs).isFile()) return sha1OfFile(destAbs)
+        } catch { /* ignore */ }
+      }
+      return null
+    }
+
+    const curSha = existingSha()
+    if (curSha != null && curSha !== srcSha1) {
+      const dot = safeName.lastIndexOf('.')
+      const stem = dot > 0 ? safeName.slice(0, dot) : safeName
+      const extPart = dot > 0 ? safeName.slice(dot) : (ext !== '' ? `.${ext}` : '')
+      candidateName = `${stem}-${srcSha1.slice(0, 8)}${extPart}`
+      destAbs = resolvePath(join(targetDir, candidateName))
+    }
+
+    const destRel = `${preferredSubdir}/${candidateName}`
+    const finalExistingSha = existingSha()
+    if (finalExistingSha !== srcSha1) {
+      plannedDestSha.set(destAbs, srcSha1)
+      copyMap.set(destAbs, { srcAbs, destAbs, destRel })
+    }
+    return destRel
+  }
+
+  const lines = nextText.split('\n')
+  let inFence = false
+  let fenceChar = ''
+  const outLines = lines.map((line) => {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      if (!inFence) { inFence = true; fenceChar = ch }
+      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
+      return line
+    }
+    if (inFence) return line
+
+    return line.replace(/!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g, (full, alt: string, inner: string) => {
+      const { rawPath, titleSuffix } = splitMarkdownImageInner(inner)
+      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) return full
+
+      const decoded = safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
+      const ext = imageExtOfPath(decoded)
+      if (!EDIT_UNIT_IMAGE_EXTS.has(ext)) return full
+
+      const preferredSubdir: '_源/媒体' | '_源/图' = decoded.startsWith('_源/图/') ? '_源/图' : '_源/媒体'
+
+      // 1) 目标路径本身已在项目 _源/ 下存在：直接使用并规范化分隔符与空格
+      if (!isAbsolute(decoded) && !/^[A-Za-z]:\//.test(decoded) && !hasPathTraversalToken(decoded)) {
+        const directAbs = resolvePath(join(projectDir, decoded))
+        const hitInSource = resolveExistingImageFile(directAbs, sourceRoot)
+        if (hitInSource != null) {
+          const relNorm = relative(projRoot, hitInSource).replace(/\\/g, '/')
+          const finalTarget = /\s/.test(relNorm)
+            ? planCopyToProjectMedia(hitInSource, preferredSubdir)
+            : relNorm
+          if (finalTarget !== rawPath) rewrittenCount += 1
+          return `![${alt}](${finalTarget}${titleSuffix})`
+        }
+        // 目标路径已在项目内（如 素材库/_im/...）存在：自动入库到 _源/媒体/
+        const hitInProj = resolveExistingImageFile(directAbs, projRoot)
+        if (hitInProj != null) {
+          const destRel = planCopyToProjectMedia(hitInProj, preferredSubdir)
+          if (destRel !== rawPath) rewrittenCount += 1
+          return `![${alt}](${destRel}${titleSuffix})`
+        }
+      }
+
+      // 2) 通过白名单定位（支持 home-im-uploads/、绝对路径、素材库/、_源/）
+      const wlDirect = resolveWhitelistedAttachment(deps, decoded, projectDir, fallbackCwd)
+      if (wlDirect.ok && EDIT_UNIT_IMAGE_EXTS.has(wlDirect.file.ext)) {
+        const destRel = isStrictlyWithinDir(sourceRoot, wlDirect.file.abs) && !/\s/.test(relative(projRoot, wlDirect.file.abs))
+          ? relative(projRoot, wlDirect.file.abs).replace(/\\/g, '/')
+          : planCopyToProjectMedia(wlDirect.file.abs, preferredSubdir)
+        if (destRel !== rawPath) rewrittenCount += 1
+        return `![${alt}](${destRel}${titleSuffix})`
+      }
+
+      // 3) 按纯文件名在 _源/媒体、_源/图、素材库/_im、素材库/*、home-im-uploads 中兜底定位
+      const base = basename(decoded)
+      if (base !== '' && !hasPathTraversalToken(base)) {
+        const inMedia = resolveExistingImageFile(resolvePath(join(projectDir, '_源', '媒体', base)), sourceRoot)
+        if (inMedia != null) {
+          const relNorm = relative(projRoot, inMedia).replace(/\\/g, '/')
+          const finalTarget = /\s/.test(relNorm) ? planCopyToProjectMedia(inMedia, '_源/媒体') : relNorm
+          if (finalTarget !== rawPath) rewrittenCount += 1
+          return `![${alt}](${finalTarget}${titleSuffix})`
+        }
+        const inFig = resolveExistingImageFile(resolvePath(join(projectDir, '_源', '图', base)), sourceRoot)
+        if (inFig != null) {
+          const relNorm = relative(projRoot, inFig).replace(/\\/g, '/')
+          const finalTarget = /\s/.test(relNorm) ? planCopyToProjectMedia(inFig, '_源/图') : relNorm
+          if (finalTarget !== rawPath) rewrittenCount += 1
+          return `![${alt}](${finalTarget}${titleSuffix})`
+        }
+        const wlBase = resolveWhitelistedAttachment(deps, base, projectDir, fallbackCwd)
+        if (wlBase.ok && EDIT_UNIT_IMAGE_EXTS.has(wlBase.file.ext)) {
+          const destRel = planCopyToProjectMedia(wlBase.file.abs, preferredSubdir)
+          if (destRel !== rawPath) rewrittenCount += 1
+          return `![${alt}](${destRel}${titleSuffix})`
+        }
+      }
+
+      // 4) 找不到：若是原正文里本就存在的旧断链则放行；若是本次新引入的图片引用则拦截报错
+      if (beforeTargets.has(rawPath) || beforeTargets.has(decoded)) {
+        return full
+      }
+      missing.push(rawPath)
+      return full
+    })
+  })
+
+  if (missing.length > 0) {
+    const samples = listAvailableImageSamples(deps, projectDir)
+    const sampleHint = samples.length > 0
+      ? `；当前可用图片：${samples.join('、')}`
+      : '（请先在会话中上传/粘贴图片，或确认图片已放入项目素材库 / _源/媒体）'
+    return {
+      ok: false,
+      error: `正文中新引用的图片未找到：${missing.join('、')}${sampleHint}`,
+    }
+  }
+
+  return {
+    ok: true,
+    text: outLines.join('\n'),
+    copyOps: [...copyMap.values()],
+    rewrittenCount,
+  }
+}
+
 function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
@@ -7913,7 +8350,11 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           appliedEdits = 1
         }
 
-        const recalc = recalculateMarkdownTables(nextRaw)
+        const imgPlan = planEditUnitImages(deps, projectDir, beforeText, nextRaw, agentCwdOf(exec))
+        if (!imgPlan.ok) {
+          return { ok: false as const, error: imgPlan.error }
+        }
+        const recalc = recalculateMarkdownTables(imgPlan.text)
         const nextText = recalc.text
         const formulaFixed = recalc.cellsFixed
         if (nextText.trim() === '') {
@@ -8002,7 +8443,7 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             wasConfirmed,
             confirmed: wasConfirmed,
             formulaFixed,
-            preview: `将修改节点「${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`,
+            preview: `将修改节点「${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${imgPlan.copyOps.length > 0 ? `，自动入库图片 ${imgPlan.copyOps.length} 张` : ''}${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`,
           }
         }
 
@@ -8023,6 +8464,10 @@ function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         const fromVersion = first?.ok ? first.n : (existingVer > 0 ? existingVer : (node.outputVersion?.n ?? 0))
 
         try {
+          for (const cp of imgPlan.copyOps) {
+            mkdirSync(dirname(cp.destAbs), { recursive: true })
+            writeFileAtomic(cp.destAbs, readFileSync(cp.srcAbs))
+          }
           mkdirSync(dirname(outAbs), { recursive: true })
           writeFileAtomic(outAbs, nextText, 'utf8')
         } catch (e) {
@@ -8456,6 +8901,707 @@ function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
+interface InstalledSkillEntry {
+  name: string
+  description: string
+  source: 'workbench' | 'dsh'
+  dir: string
+  mdPath: string
+}
+
+function parseSkillSummaryFromMd(mdText: string): string {
+  const clean = mdText.replace(/^\uFEFF/, '')
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(clean)
+  if (fm != null) {
+    const descLine = /^description\s*:\s*(.+)$/m.exec(fm[1])
+    if (descLine != null) {
+      return descLine[1].trim().replace(/^['"]|['"]$/g, '').slice(0, 260)
+    }
+  }
+  for (const rawLine of clean.split(/\r?\n/)) {
+    const t = rawLine.trim()
+    if (t === '' || t === '---') continue
+    if (t.startsWith('#')) return t.replace(/^#+\s*/, '').trim().slice(0, 200)
+    return t.slice(0, 200)
+  }
+  return ''
+}
+
+function collectInstalledSkills(dataRoot: string | undefined): InstalledSkillEntry[] {
+  const out: InstalledSkillEntry[] = []
+  const seen = new Set<string>()
+  const scanRoot = (rootDir: string, source: 'workbench' | 'dsh'): void => {
+    const r = rootDir.trim()
+    if (r === '' || !existsSync(r)) return
+    let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
+    try {
+      entries = readdirSync(r, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue
+      const name = String(e.name ?? '').trim()
+      if (name === '' || name.startsWith('.') || seen.has(name.toLowerCase())) continue
+      const dir = join(r, name)
+      const mdPath = join(dir, 'SKILL.md')
+      if (!existsSync(mdPath)) continue
+      seen.add(name.toLowerCase())
+      let description = ''
+      try {
+        const head = readFileSync(mdPath, 'utf8').slice(0, 4096)
+        description = parseSkillSummaryFromMd(head)
+      } catch { /* ignore */ }
+      out.push({ name, description, source, dir, mdPath })
+    }
+  }
+  if (dataRoot != null && dataRoot.trim() !== '') {
+    scanRoot(join(dataRoot.trim(), 'skills'), 'workbench')
+  }
+  scanRoot(SKILLS_ROOT, 'dsh')
+  out.sort((a, b) => a.name.localeCompare(b.name))
+  return out
+}
+
+function listSkillBundleFiles(skillDir: string, limit = 60): string[] {
+  const out: string[] = []
+  const skip = new Set(['node_modules', '.git', '__pycache__', '.DS_Store'])
+  const walk = (cur: string): void => {
+    if (out.length >= limit) return
+    let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }>
+    try {
+      entries = readdirSync(cur, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const e of entries) {
+      if (out.length >= limit) return
+      const n = String(e.name ?? '')
+      if (n === '' || n.startsWith('.') || skip.has(n)) continue
+      const abs = join(cur, n)
+      if (e.isDirectory()) {
+        walk(abs)
+      } else if (e.isFile()) {
+        const rel = relative(skillDir, abs).replace(/\\/g, '/')
+        if (rel !== 'SKILL.md') out.push(rel)
+      }
+    }
+  }
+  walk(skillDir)
+  return out
+}
+
+function buildReadSkillTool(deps: HostToolsDeps): ToolDefinition {
+  const skillItemSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      name: { type: 'string', required: true },
+      description: { type: 'string', required: true },
+      source: { type: 'string', required: true },
+      resourceCount: { type: 'integer', required: true },
+    },
+  } as const
+
+  return defineTool({
+    name: 'solution_read_skill',
+    description: '列出或读取工作台已安装的技能规范（兼容工作台私有 skills 与 ~/.dsh/skills 宿主技能）。在绘制/修改 SVG 矢量图、编写专业章节或执行特定规范任务前，应先调用本工具查阅对应技能的 SKILL.md 及附带参考/模板文件，严格按技能规范执行。省略 name 时列出全部可用技能；传入 name 读取该技能完整 SKILL.md 与附带文件清单；同时传入 name 与 file 读取技能目录内的具体参考/模板文件。',
+    parameters: {
+      name: { type: 'string', description: '可选：技能名称（省略时列出全部可用技能）' },
+      query: { type: 'string', description: '可选：列出技能时的关键词过滤（如 "svg" / "拓扑" / "架构"）' },
+      file: { type: 'string', description: '可选：技能目录内的附带文件相对路径（如 "references/style.md"），仅在传入 name 时有效' },
+      offset: { type: 'integer', description: '可选：读取长文件时的字符偏移，默认 0' },
+      maxChars: { type: 'integer', description: '可选：单次最大返回字符数，默认 24000，上限 60000' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          error: { type: 'string' },
+          mode: { type: 'string' },
+          skills: { type: 'array', items: skillItemSchema },
+          name: { type: 'string' },
+          source: { type: 'string' },
+          file: { type: 'string' },
+          content: { type: 'string' },
+          totalChars: { type: 'integer' },
+          offset: { type: 'integer' },
+          truncated: { type: 'boolean' },
+          nextOffset: { type: 'integer' },
+          resources: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render: (_args, value) => {
+        if (!value.ok) return textBlock(`读取技能失败：${value.error ?? '未知错误'}`)
+        if (value.mode === 'list') {
+          const list = value.skills ?? []
+          if (list.length === 0) return textBlock('当前未找到匹配的已安装技能。')
+          const lines = [`# 可用技能列表（共 ${list.length} 个）`]
+          for (const s of list) {
+            lines.push(`- **${s.name}**（${s.source === 'workbench' ? '工作台技能' : 'DSH 技能'}${s.resourceCount > 0 ? ` · 含 ${s.resourceCount} 个附带文件` : ''}）：${s.description || '无简介'}`)
+          }
+          lines.push('', '提示：传入 `name` 调用 `solution_read_skill` 读取完整 SKILL.md 规范。')
+          return textBlock(lines.join('\n'))
+        }
+        const lines = [
+          `# 技能规范：${value.name ?? ''} / ${value.file ?? 'SKILL.md'}`,
+          `（总字符 ${value.totalChars ?? 0}，偏移 ${value.offset ?? 0}${value.truncated ? `，已截断，可传 offset=${value.nextOffset ?? 0} 续读` : ''}）`,
+          '',
+          value.content ?? '',
+        ]
+        if (value.resources != null && value.resources.length > 0) {
+          lines.push('', `## 附带参考/模板文件（共 ${value.resources.length} 个，可传 file 参数读取）`)
+          for (const r of value.resources) lines.push(`- ${r}`)
+        }
+        return textBlock(lines.join('\n'))
+      },
+    },
+    isConcurrencySafe: () => true,
+    execute: async (args, exec) => {
+      assertNotScopedSubagent('solution_read_skill', exec)
+      const allSkills = collectInstalledSkills(deps.dataRoot)
+      const nameQ = String(args.name ?? '').trim()
+      const query = String(args.query ?? '').trim().toLowerCase()
+      const fileQ = String(args.file ?? '').trim()
+      const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0))
+      const maxChars = Math.min(60000, Math.max(500, Math.floor(Number(args.maxChars ?? 24000) || 24000)))
+
+      if (nameQ === '') {
+        const filtered = query === ''
+          ? allSkills
+          : allSkills.filter((s) => s.name.toLowerCase().includes(query) || s.description.toLowerCase().includes(query))
+        return {
+          ok: true,
+          mode: 'list',
+          skills: filtered.map((s) => ({
+            name: s.name,
+            description: s.description,
+            source: s.source,
+            resourceCount: listSkillBundleFiles(s.dir, 60).length,
+          })),
+        }
+      }
+
+      const lower = nameQ.toLowerCase()
+      const hit = allSkills.find((s) => s.name.toLowerCase() === lower)
+        ?? allSkills.find((s) => s.name.toLowerCase().includes(lower))
+      if (hit == null) {
+        return {
+          ok: false,
+          error: `未找到技能「${nameQ}」。当前可用技能：${allSkills.map((s) => s.name).join('、') || '（无）'}`,
+        }
+      }
+
+      let targetAbs = hit.mdPath
+      let targetRel = 'SKILL.md'
+      if (fileQ !== '') {
+        if (fileQ.startsWith('\\\\') || fileQ.startsWith('//') || hasPathTraversalToken(fileQ) || isAbsolute(fileQ) || /^[A-Za-z]:[\\/]/.test(fileQ)) {
+          return { ok: false, error: 'file 参数必须为技能目录内的相对路径，禁止路径穿越' }
+        }
+        const normRel = fileQ.replace(/\\/g, '/').replace(/^\.\//, '')
+        const resolved = resolvePath(join(hit.dir, normRel))
+        if (!isStrictlyWithinDir(hit.dir, resolved) || !existsSync(resolved)) {
+          return { ok: false, error: `技能「${hit.name}」内不存在文件：${normRel}` }
+        }
+        targetAbs = resolved
+        targetRel = normRel
+      }
+
+      try {
+        const st = statSync(targetAbs)
+        if (!st.isFile()) return { ok: false, error: `目标不是文件：${targetRel}` }
+        if (st.size > 512 * 1024) return { ok: false, error: `文件过大（${Math.round(st.size / 1024)} KB），超出单次读取上限 512 KB` }
+        const raw = readFileSync(targetAbs, 'utf8')
+        const slice = raw.slice(offset, offset + maxChars)
+        const truncated = offset + slice.length < raw.length
+        const resources = fileQ === '' ? listSkillBundleFiles(hit.dir, 60) : undefined
+        return {
+          ok: true,
+          mode: 'read',
+          name: hit.name,
+          source: hit.source,
+          file: targetRel,
+          content: slice,
+          totalChars: raw.length,
+          offset,
+          truncated,
+          ...(truncated ? { nextOffset: offset + slice.length } : {}),
+          ...(resources != null ? { resources } : {}),
+        }
+      } catch (e) {
+        return { ok: false, error: `读取技能文件失败：${e instanceof Error ? e.message : String(e)}` }
+      }
+    },
+  })
+}
+
+function inspectSvgMeta(xml: string): { viewBox: string; width: string; height: string; textCount: number; elemCount: number } {
+  const openTag = /<svg\b([^>]*)>/i.exec(xml)?.[1] ?? ''
+  const attr = (k: string): string => {
+    const m = new RegExp(`\\b${k}\\s*=\\s*["']([^"']+)["']`, 'i').exec(openTag)
+    return m?.[1]?.trim() ?? ''
+  }
+  const textCount = (xml.match(/<text\b/gi) ?? []).length
+  const elemCount = (xml.match(/<(?:rect|circle|ellipse|line|polyline|polygon|path|text|g|image)\b/gi) ?? []).length
+  return {
+    viewBox: attr('viewBox'),
+    width: attr('width'),
+    height: attr('height'),
+    textCount,
+    elemCount,
+  }
+}
+
+function validateSvgContent(xml: string): string | null {
+  const trimmed = xml.trim()
+  if (trimmed === '') return 'SVG 内容不能为空'
+  if (!/<svg(?:\s|>)/i.test(trimmed) || !/<\/svg\s*>/i.test(trimmed)) {
+    return 'SVG 内容必须包含完整的 <svg ...> 与 </svg> 根标签'
+  }
+  if (/<script\b/i.test(trimmed) || /javascript\s*:/i.test(trimmed)) {
+    return '出于安全策略，SVG 内容禁止包含 <script> 标签或 javascript: 链接'
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') > 4 * 1024 * 1024) {
+    return 'SVG 文件体积超过 4 MB 上限'
+  }
+  return null
+}
+
+function extractSvgRefsFromMarkdown(md: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const re = /!\[[^\]]*\]\(\s*([^)\s]+\.svg)(?:\s+"[^"]*")?\s*\)/gi
+  let m: RegExpExecArray | null
+  while ((m = re.exec(md)) != null) {
+    const rel = String(m[1] ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    if (rel === '' || /^https?:/i.test(rel) || seen.has(rel.toLowerCase())) continue
+    seen.add(rel.toLowerCase())
+    out.push(rel)
+  }
+  return out
+}
+
+function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
+  const svgPatchEditSchema = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      oldText: { type: 'string', required: true, description: '待替换的原始 SVG 片段（须精确匹配）' },
+      newText: { type: 'string', required: true, description: '替换后的新 SVG 片段' },
+      replaceAll: { type: 'boolean', description: '可选：默认 false（要求唯一命中）；为 true 时替换全部命中' },
+    },
+  } as const
+
+  return defineTool({
+    name: 'solution_edit_svg',
+    description: '安全读取、局部 patch 修改或整图创建/替换方案项目中的 .svg 矢量图（支持独立图节点与章节正文内嵌的 _源/图/*.svg、_源/媒体/*.svg）。绘制或大改 SVG 前，应先调用 solution_read_skill 查阅已安装的绘图技能规范（严格按技能规范画图）。mode="read" 读取完整 SVG 源码；mode="patch" 对已有 SVG 做精准局部替换；mode="replace" 整图新建或覆盖 SVG。在 IM 对话中，patch/replace 强制跨轮 confirmToken 二次确认：首次调用省略 confirmed 仅校验并返回预览、confirmToken 与前端确认按钮，等待用户同意后再落盘。若关联项目板节点，落盘自动备份基线版本、归档新版本、取消已确认并触发工作台实时刷新与云同步。',
+    parameters: {
+      project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
+      unit: { type: 'string', description: '可选（与 file 二选一或合用）：目标图节点或引用该 SVG 的章节节点 unitId / 章节号 / 标题' },
+      file: { type: 'string', description: '可选（与 unit 二选一或合用）：项目内 _源/... 或 素材库/... 相对路径（仅限 .svg，如 "_源/图/网络拓扑图.svg"）' },
+      mode: { type: 'string', required: true, enum: ['read', 'patch', 'replace'], description: '必填：read=读取 SVG 源码；patch=局部精准替换；replace=整图新建或覆盖' },
+      edits: { type: 'array', items: svgPatchEditSchema, description: 'mode="patch" 时必填：局部替换数组（1–100 条）' },
+      content: { type: 'string', description: 'mode="replace" 时必填：完整合法的 <svg ...>...</svg> 源码' },
+      offset: { type: 'integer', description: 'mode="read" 时可选：字符偏移，默认 0' },
+      maxChars: { type: 'integer', description: 'mode="read" 时可选：单次最大返回字符数，默认 24000，上限 60000' },
+      dryRun: { type: 'boolean', description: '可选：默认 false；为 true 时仅校验并返回变更摘要，绝不落盘' },
+      note: { type: 'string', description: '可选：版本历史备注，默认 "AI 修订 SVG"' },
+      confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          needsConfirmation: { type: 'boolean' },
+          confirmToken: { type: 'string' },
+          preview: { type: 'string' },
+          error: { type: 'string' },
+          projectCandidates: { type: 'array', items: projectCandidateSchema },
+          unitCandidates: { type: 'array', items: unitCandidateSchema },
+          project: { type: 'string' },
+          unitId: { type: 'string' },
+          title: { type: 'string' },
+          fileRel: { type: 'string' },
+          mode: { type: 'string' },
+          created: { type: 'boolean' },
+          dryRun: { type: 'boolean' },
+          content: { type: 'string' },
+          totalChars: { type: 'integer' },
+          offset: { type: 'integer' },
+          truncated: { type: 'boolean' },
+          nextOffset: { type: 'integer' },
+          viewBox: { type: 'string' },
+          sizeBefore: { type: 'integer' },
+          sizeAfter: { type: 'integer' },
+          appliedEdits: { type: 'integer' },
+          textCount: { type: 'integer' },
+          elemCount: { type: 'integer' },
+          version: { type: 'integer' },
+          previousVersion: { type: 'integer' },
+          uiAction: uiActionSchema,
+        },
+      },
+      presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
+      render: (_args, value) => {
+        if (!value.ok) {
+          const lines = [`SVG 操作失败：${value.error ?? '未知错误'}`]
+          if (value.projectCandidates != null && value.projectCandidates.length > 0) {
+            lines.push('', '可选项目：')
+            for (const c of value.projectCandidates) lines.push(`- ${c.name} | ${c.project}`)
+          }
+          if (value.unitCandidates != null && value.unitCandidates.length > 0) {
+            lines.push('', '可选节点：')
+            for (const u of value.unitCandidates) lines.push(formatUnitCandidateLine(u))
+          }
+          return textBlock(lines.join('\n'))
+        }
+        if (value.mode === 'read') {
+          const lines = [
+            `# SVG 源码：${value.fileRel ?? ''}${value.unitId ? `（节点 ${value.unitId}${value.title ? ` · ${value.title}` : ''}）` : ''}`,
+            `- viewBox：${value.viewBox || '未声明'} ｜ 文本节点：${value.textCount ?? 0} ｜ 图形元素：${value.elemCount ?? 0} ｜ 总字符：${value.totalChars ?? 0}${value.truncated ? `（已截断，可传 offset=${value.nextOffset ?? 0} 续读）` : ''}`,
+            '',
+            '```xml',
+            value.content ?? '',
+            '```',
+          ]
+          return textBlock(lines.join('\n'))
+        }
+        const tag = value.needsConfirmation === true
+          ? '（待用户确认，未落盘）'
+          : (value.dryRun === true ? '（预演 dryRun，未落盘）' : '（已落盘）')
+        const lines = [
+          value.needsConfirmation === true ? `【待用户确认】${value.preview ?? ''}` : `# SVG ${value.created ? '创建' : '修订'}完成${tag}`,
+          `- 文件：${value.fileRel ?? ''}${value.unitId ? `（节点 ${value.unitId}${value.title ? ` · ${value.title}` : ''}）` : ''}`,
+          `- 画布 viewBox：${value.viewBox || '未声明'} ｜ 文本节点：${value.textCount ?? 0} ｜ 图形元素：${value.elemCount ?? 0} ｜ 体积：${value.sizeBefore ?? 0} → ${value.sizeAfter ?? 0} 字节`,
+        ]
+        if (value.appliedEdits != null && value.appliedEdits > 0) {
+          lines.push(`- 局部替换：命中并应用 ${value.appliedEdits} 处`)
+        }
+        if (value.version != null && value.version > 0) {
+          lines.push(`- 版本归档：v${value.previousVersion ?? 0} → v${value.version}`)
+        }
+        if (value.needsConfirmation === true) {
+          if (value.confirmToken) {
+            lines.push('', `- 授权令牌（confirmToken）：${value.confirmToken}`)
+            lines.push('请立刻结束本轮回复，向用户展示以上 SVG 改动摘要并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
+          } else {
+            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
+          }
+        }
+        return textBlock(lines.join('\n'))
+      },
+    },
+    isConcurrencySafe: (args) => String((args as { mode?: unknown })?.mode ?? '') === 'read',
+    execute: async (args, exec) => {
+      assertNotScopedSubagent('solution_edit_svg', exec)
+      const resolvedProj = resolveRegisteredProject(deps, args.project, agentCwdOf(exec))
+      if (!resolvedProj.ok) {
+        return { ok: false, error: resolvedProj.error, projectCandidates: resolvedProj.candidates }
+      }
+      const projectDir = resolvedProj.entry.dir
+      const mode = String(args.mode ?? '').trim() as 'read' | 'patch' | 'replace'
+      if (mode !== 'read' && mode !== 'patch' && mode !== 'replace') {
+        return { ok: false, error: 'mode 必须为 read / patch / replace 之一' }
+      }
+      const unitQuery = String(args.unit ?? '').trim()
+      const fileQuery = String(args.file ?? '').trim()
+      if (unitQuery === '' && fileQuery === '') {
+        return { ok: false, error: '请提供 unit（图节点或引用该图的章节节点）或 file（项目内 _源/... 或 素材库/... 的 .svg 相对路径）' }
+      }
+
+      let loaded
+      try {
+        loaded = load(projectDir)
+      } catch (e) {
+        return { ok: false, error: '读取项目板失败：' + (e instanceof Error ? e.message : String(e)) }
+      }
+      const board = loaded.board
+      const nums = headingNumbersOf(board)
+
+      let targetNode: Unit | null = null
+      let targetAbs = ''
+      let targetRel = ''
+
+      const resolveRelSvg = (rawRel: string): { ok: true; abs: string; rel: string } | { ok: false; error: string } => {
+        if (rawRel.startsWith('\\\\') || rawRel.startsWith('//') || hasPathTraversalToken(rawRel)) {
+          return { ok: false, error: '文件路径包含非法穿越或 UNC 前缀，已拒绝访问' }
+        }
+        if (isAbsolute(rawRel) || /^[A-Za-z]:[\\/]/.test(rawRel)) {
+          return { ok: false, error: 'file 参数仅支持项目内 _源/... 或 素材库/... 相对路径' }
+        }
+        const normRel = rawRel.replace(/\\/g, '/').replace(/^\.\//, '')
+        if (!normRel.toLowerCase().endsWith('.svg')) {
+          return { ok: false, error: `solution_edit_svg 仅支持 .svg 文件：${normRel}` }
+        }
+        const topSeg = normRel.split('/')[0] ?? ''
+        if (topSeg !== '_源' && topSeg !== '素材库') {
+          return { ok: false, error: 'file 参数仅允许访问项目内 _源/ 或 素材库/ 目录下的 .svg 文件' }
+        }
+        const allowedRoot = resolvePath(join(projectDir, topSeg))
+        const abs = resolvePath(join(projectDir, normRel))
+        if (!isStrictlyWithinDir(allowedRoot, abs)) {
+          return { ok: false, error: `目标 .svg 路径越界：${normRel}` }
+        }
+        return { ok: true, abs, rel: normRel }
+      }
+
+      if (unitQuery !== '') {
+        const hit = resolveNodeOrModuleInBoard(board, unitQuery, nums)
+        if (!hit.ok) {
+          return { ok: false, error: hit.error, unitCandidates: hit.candidates }
+        }
+        if (hit.node.type === 'module') {
+          return { ok: false, error: `「${hit.node.title}」是章节目录而非具体节点，请指定具体图节点或章节节点` }
+        }
+        targetNode = hit.node
+        const nodeOutRel = String(hit.node.output ?? '').trim().replace(/\\/g, '/')
+        if (fileQuery !== '') {
+          const rf = resolveRelSvg(fileQuery)
+          if (!rf.ok) return { ok: false, error: rf.error }
+          targetAbs = rf.abs
+          targetRel = rf.rel
+        } else if (nodeOutRel.toLowerCase().endsWith('.svg')) {
+          const abs = outputAbs(projectDir, nodeOutRel)
+          if (abs === '' || !isStrictlyWithinDir(projectDir, abs)) {
+            return { ok: false, error: `节点 SVG 路径无效或越界：${nodeOutRel}` }
+          }
+          targetAbs = abs
+          targetRel = nodeOutRel
+        } else {
+          // 节点正文是 .md：尝试自动识别其内嵌引用的 .svg
+          const mdAbs = outputAbs(projectDir, nodeOutRel)
+          if (mdAbs === '' || !existsSync(mdAbs)) {
+            return { ok: false, error: `节点「${hit.node.title}」不是独立 .svg 图节点且正文尚未生成，请同时传 file 指定要创建/编辑的 _源/图/xxx.svg 路径` }
+          }
+          const mdText = readFileSync(mdAbs, 'utf8')
+          const refs = extractSvgRefsFromMarkdown(mdText)
+          if (refs.length === 0) {
+            return { ok: false, error: `节点「${hit.node.title}」正文中未引用 .svg 图片；如需新建 SVG 图并插入正文，请传 file="_源/图/xxx.svg" 创建后再用 solution_edit_unit 插入` }
+          }
+          if (refs.length > 1) {
+            return { ok: false, error: `节点「${hit.node.title}」引用了多张 SVG，请通过 file 参数明确指定其中一张：${refs.join('、')}` }
+          }
+          const rf = resolveRelSvg(refs[0])
+          if (!rf.ok) return { ok: false, error: rf.error }
+          targetAbs = rf.abs
+          targetRel = rf.rel
+        }
+      } else {
+        const rf = resolveRelSvg(fileQuery)
+        if (!rf.ok) return { ok: false, error: rf.error }
+        targetAbs = rf.abs
+        targetRel = rf.rel
+        const normKey = targetRel.toLowerCase()
+        targetNode = board.nodes.find((n) => String(n.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === normKey) ?? null
+      }
+
+      if (mode === 'read') {
+        if (!existsSync(targetAbs)) {
+          return { ok: false, error: `SVG 文件不存在：${targetRel}` }
+        }
+        try {
+          const raw = readFileSync(targetAbs, 'utf8')
+          const meta = inspectSvgMeta(raw)
+          const offset = Math.max(0, Math.floor(Number(args.offset ?? 0) || 0))
+          const maxChars = Math.min(60000, Math.max(500, Math.floor(Number(args.maxChars ?? 24000) || 24000)))
+          const slice = raw.slice(offset, offset + maxChars)
+          const truncated = offset + slice.length < raw.length
+          return {
+            ok: true,
+            mode: 'read',
+            project: projectDir,
+            ...(targetNode != null ? { unitId: targetNode.id, title: targetNode.title } : {}),
+            fileRel: targetRel,
+            content: slice,
+            totalChars: raw.length,
+            offset,
+            truncated,
+            ...(truncated ? { nextOffset: offset + slice.length } : {}),
+            viewBox: meta.viewBox,
+            textCount: meta.textCount,
+            elemCount: meta.elemCount,
+          }
+        } catch (e) {
+          return { ok: false, error: `读取 SVG 失败：${e instanceof Error ? e.message : String(e)}` }
+        }
+      }
+
+      const existed = existsSync(targetAbs)
+      const prevText = existed ? readFileSync(targetAbs, 'utf8') : ''
+      const sizeBefore = Buffer.byteLength(prevText, 'utf8')
+      let nextText = ''
+      let appliedEdits = 0
+
+      if (mode === 'patch') {
+        if (!existed) {
+          return { ok: false, error: `SVG 文件不存在，无法 patch：${targetRel}（新建请改用 mode="replace"）` }
+        }
+        const edits = Array.isArray(args.edits) ? (args.edits as Array<{ oldText?: unknown; newText?: unknown; replaceAll?: unknown }>) : []
+        if (edits.length === 0 || edits.length > 100) {
+          return { ok: false, error: 'mode="patch" 时 edits 必须为 1–100 条非空数组' }
+        }
+        let cur = prevText
+        for (let i = 0; i < edits.length; i += 1) {
+          const oldText = String(edits[i]?.oldText ?? '')
+          const newText = String(edits[i]?.newText ?? '')
+          const replaceAll = edits[i]?.replaceAll === true
+          if (oldText === '') return { ok: false, error: `edits[${i}].oldText 不能为空` }
+          const firstIdx = cur.indexOf(oldText)
+          if (firstIdx < 0) {
+            return { ok: false, error: `edits[${i}] 未在 ${targetRel} 中找到匹配片段（请先调用 solution_edit_svg(mode="read") 核对精确 XML 字符）` }
+          }
+          if (replaceAll) {
+            const parts = cur.split(oldText)
+            appliedEdits += parts.length - 1
+            cur = parts.join(newText)
+          } else {
+            const secondIdx = cur.indexOf(oldText, firstIdx + oldText.length)
+            if (secondIdx >= 0) {
+              return { ok: false, error: `edits[${i}] 在 ${targetRel} 中命中多处，请补充更多上下文使其唯一，或传 replaceAll=true` }
+            }
+            cur = cur.slice(0, firstIdx) + newText + cur.slice(firstIdx + oldText.length)
+            appliedEdits += 1
+          }
+        }
+        nextText = cur
+      } else {
+        const rawContent = String(args.content ?? '').trim()
+        if (rawContent === '') {
+          return { ok: false, error: 'mode="replace" 时 content 不能为空' }
+        }
+        nextText = rawContent + '\n'
+      }
+
+      const validErr = validateSvgContent(nextText)
+      if (validErr != null) {
+        return { ok: false, error: validErr }
+      }
+      if (existed && nextText === prevText) {
+        return { ok: false, error: '修改后的 SVG 内容与原文件完全一致，无需写入' }
+      }
+
+      const meta = inspectSvgMeta(nextText)
+      const sizeAfter = Buffer.byteLength(nextText, 'utf8')
+      const dryRun = args.dryRun === true
+      const note = String(args.note ?? '').trim() || 'AI 修订 SVG'
+
+      if (dryRun) {
+        return {
+          ok: true,
+          mode,
+          project: projectDir,
+          ...(targetNode != null ? { unitId: targetNode.id, title: targetNode.title } : {}),
+          fileRel: targetRel,
+          created: !existed,
+          dryRun: true,
+          viewBox: meta.viewBox,
+          sizeBefore,
+          sizeAfter,
+          ...(appliedEdits > 0 ? { appliedEdits } : {}),
+          textCount: meta.textCount,
+          elemCount: meta.elemCount,
+        }
+      }
+
+      const svgGuard = checkImRequiredConfirmGuard(
+        exec,
+        'solution_edit_svg',
+        { projectDir, fileRel: targetRel, mode, sizeAfter, hash: createHash('sha256').update(nextText).digest('hex').slice(0, 16) },
+        args.confirmed,
+        args.confirmToken,
+      )
+      if (!svgGuard.ok) {
+        return {
+          ok: true,
+          needsConfirmation: true,
+          confirmToken: svgGuard.confirmToken,
+          mode,
+          project: projectDir,
+          ...(targetNode != null ? { unitId: targetNode.id, title: targetNode.title } : {}),
+          fileRel: targetRel,
+          created: !existed,
+          dryRun: false,
+          viewBox: meta.viewBox,
+          sizeBefore,
+          sizeAfter,
+          ...(appliedEdits > 0 ? { appliedEdits } : {}),
+          textCount: meta.textCount,
+          elemCount: meta.elemCount,
+          preview: `将${existed ? '修改' : '新建'} SVG 矢量图「${targetRel}」（${meta.viewBox ? `viewBox ${meta.viewBox}，` : ''}${meta.elemCount} 个图形元素，${sizeBefore} → ${sizeAfter} 字节）${confirmBlockSuffix(svgGuard)}`,
+        }
+      }
+
+      try {
+        const execResult = await withLock(projectDir, () => {
+          const curBoard = load(projectDir).board
+          const liveNode = targetNode != null
+            ? (curBoard.nodes.find((n) => n.id === targetNode!.id) ?? null)
+            : null
+          const isDirectSvgNode = liveNode != null
+            && String(liveNode.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === targetRel.toLowerCase()
+          let prevVer = 0
+          if (isDirectSvgNode && liveNode != null && existed) {
+            const first = ensureFirstVersion(projectDir, liveNode)
+            const curList = listVersions(projectDir, liveNode.id)
+            prevVer = curList.versions.length > 0 ? curList.versions[curList.versions.length - 1].n : (first?.n ?? 0)
+          }
+
+          mkdirSync(dirname(targetAbs), { recursive: true })
+          writeFileAtomic(targetAbs, nextText, 'utf8')
+
+          let nextVer = prevVer
+          if (isDirectSvgNode && liveNode != null) {
+            const arch = archiveVersion(projectDir, liveNode, 'manual', liveNode.attempts ?? 0, { force: true, note })
+            if (arch != null) nextVer = arch.n
+            if (liveNode.confirmed === true) {
+              liveNode.confirmed = false
+              liveNode.updatedAt = new Date().toISOString()
+              save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+            }
+          }
+          return { prevVer, nextVer, liveNode }
+        })
+
+        invalidateStateSnapshot(projectDir)
+        deps.cloudDaemon?.notifyLocalProjectWrite(projectDir)
+
+        const { prevVer, nextVer, liveNode } = execResult
+        return {
+          ok: true,
+          mode,
+          project: projectDir,
+          ...(liveNode != null ? { unitId: liveNode.id, title: liveNode.title } : {}),
+          fileRel: targetRel,
+          created: !existed,
+          dryRun: false,
+          viewBox: meta.viewBox,
+          sizeBefore,
+          sizeAfter,
+          ...(appliedEdits > 0 ? { appliedEdits } : {}),
+          textCount: meta.textCount,
+          elemCount: meta.elemCount,
+          ...(nextVer > 0 ? { version: nextVer, previousVersion: prevVer } : {}),
+          ...(liveNode != null ? {
+            uiAction: {
+              kind: 'open_unit' as const,
+              project: projectDir,
+              unitId: liveNode.id,
+              label: `打开节点「${liveNode.title}」`,
+            },
+          } : {}),
+        }
+      } catch (e) {
+        return { ok: false, error: `写入 SVG 失败：${e instanceof Error ? e.message : String(e)}` }
+      }
+    },
+  })
+}
+
 /** 为支持二次确认的写工具统一挂接前端「确认执行 / 取消」直调落盘动作 */
 function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
   const rawExec = tool.execute
@@ -8482,7 +9628,12 @@ function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
               const argsObj = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : {}
               const execObj = exec != null && typeof exec === 'object' ? (exec as { [k: string]: unknown }) : {}
               const commitRes = await rawExec(
-                { ...argsObj, confirmed: true, confirmToken: token } as never,
+                {
+                  ...argsObj,
+                  ...(argsObj.dryRun === true ? { dryRun: false } : {}),
+                  confirmed: true,
+                  confirmToken: token,
+                } as never,
                 { ...execObj, __directUserConfirm: true } as never,
               )
               return commitRes as PendingConfirmCommitResult
@@ -8521,6 +9672,8 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
     wrapConfirmableTool(buildImportProjectTool(deps)),
     wrapConfirmableTool(buildEditUnitTool(deps)),
     wrapConfirmableTool(buildEditXlsxTool(deps)),
+    wrapConfirmableTool(buildEditSvgTool(deps)),
+    buildReadSkillTool(deps),
   ]
 }
 

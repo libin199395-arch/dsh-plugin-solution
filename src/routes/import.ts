@@ -908,8 +908,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
       match: (method, sub) => method === 'POST' && sub === '/import/upload',
       run: async (req, res, u) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req, 45e6)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法或超过 45MB 上限')
+        const body = await readBody(req, 300 * 1024 * 1024)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法或超过 300MB 上限')
         const project = targetOf(body)
         const name = (typeof body.name === 'string' ? body.name : '').trim()
         const rawData = typeof body.data === 'string' ? body.data : ''
@@ -924,7 +924,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           return sendErr(res, 400, 'base64 解码失败：' + errText(e))
         }
         if (buf.length === 0) return sendErr(res, 400, '文件内容为空')
-        if (buf.length > 30 * 1024 * 1024) return sendErr(res, 413, '文件超过 30MB 上限：' + String(buf.length) + ' 字节')
+        if (buf.length > 200 * 1024 * 1024) return sendErr(res, 413, '文件超过 200MB 上限：' + String(buf.length) + ' 字节')
         let loaded
         try { loaded = load(project) } catch (e) {
           const code = (e as { code?: string }).code
