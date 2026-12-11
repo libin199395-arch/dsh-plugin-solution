@@ -2,9 +2,9 @@
 
 > Current release: **v0.63.13** · Source-Available DSH plugin with prebuilt runtime bundles and zero external runtime dependencies.
 
-方案工作台是 DeepSeek Harness (DSH) 的本地优先长文档编写插件，提供结构化方案编排、所见即所得 A4 Word 排版预览、批注与修订闭环，以及纯 TypeScript `.docx` / `.pdf` 出稿能力。
+方案工作台是 DeepSeek Harness (DSH) 的本地优先长文档编写插件，提供结构化方案编排、所见即所得 Word 排版预览、批注与修订闭环，以及纯 TypeScript `.docx` / `.pdf` 出稿能力。
 
-Solution Workbench is a local-first DSH plugin for structured technical proposals and engineering design documents, featuring section orchestration, WYSIWYG A4 Word preview, review comment tracking, and native `.docx`/`.pdf` output.
+Solution Workbench is a local-first DSH plugin for structured technical proposals and engineering design documents, featuring section orchestration, WYSIWYG Word preview, review comment tracking, and native `.docx`/`.pdf` output.
 
 📖 **完整图文操作手册**：请查阅 [《方案工作台用户操作手册》（docs/USER-GUIDE.md）](./docs/USER-GUIDE.md)。
 
