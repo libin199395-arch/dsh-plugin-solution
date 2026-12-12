@@ -1,0 +1,757 @@
+/**
+ * 派工池核算与产物验收（schedule 层）：槽位与派工计划计算、写后磁盘越界审计、产物判分、脚本节点结算与提示词派工包组装。
+ */
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { writeFileSyncRetry } from '../fsretry.js'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
+import { isDeliverableNode, type Board, type Unit } from '../schema.js'
+import { resolveNodeType } from '../nodetype.js'
+import { effectiveRunner, resolveFrom } from '../scenepath.js'
+import type { Scenario } from '../scenario.js'
+import type { ScriptedOutcome } from '../scripted.js'
+import { outputAbs, renderPacket } from '../packet.js'
+import { briefOf, type LibraryView } from '../briefkit.js'
+import type { UnitBriefView } from '../api.js'
+import { notesSection, type RenderNote } from '../render.js'
+import { isSharedPrefixHookActive } from '../shared-prefix.js'
+import { XLSX_CACHE_DIR_REL } from '../xlsxparse.js'
+import { recalculateMarkdownTables } from '../formula.js'
+import { findForeignRefs, type CrossRefReport } from '../crossref.js'
+import { waveCapacity, type PoolSlots } from '../slots.js'
+import { readSlotsConf } from '../slotsconf.js'
+import { upstreamRefsOf } from '../retain.js'
+import { DEFAULT_DISPATCH_PARAMS, type DispatchParams } from '../dispatch.js'
+import { isRegenReasons } from '../gatelogic.js'
+import { planDispatch, poolOfUnit, type DispatchPlan } from '../pools.js'
+import { blocksDownstream, fromUnit, toBoardPatch } from '../statemachine.js'
+import { acquireLease } from '../lease.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { finalMaterialsOf } from '../materials.js'
+import { currentBaselineRef } from '../manifest.js'
+import { archiveVersion } from '../versions.js'
+import { concurrencyOf, type DriverDeps, pushEvidence, reviewing, type UnitResult } from './runtime-state.js'
+
+/** 当前写手池与宿主名额是否仍有空槽可立刻并发派 */
+export function hasWriteCapacity(project: string, deps: DriverDeps): boolean {
+  const slots = slotsOf(project, deps)
+  const conc = concurrencyOf(project, deps)
+  return waveCapacity({ slots, writing: conc.writing, reviewing: conc.reviewing }) > 0
+}
+
+/**
+ * V1.0 写后审计（§4.3）：预检挡不住 pwsh/python 的写，结算前扫一遍项目里本轮新写的文件，
+ * 除了「任一节点的产物 / 它们的 .work / 素材库」之外，一律算越界。
+ */
+export function auditWrites(project: string, board: Board, startMs: number, unit: Unit): string[] {
+  // F-16：win32 下统一小写 resolve，避免盘符/目录大小写差异导致误报越界
+  const norm = (p: string): string => {
+    const r = resolve(p)
+    return process.platform === 'win32' ? r.toLowerCase() : r
+  }
+  const normRel = (r: string): string => {
+    const s = r.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    return process.platform === 'win32' ? s.toLowerCase() : s
+  }
+  const allowed: string[] = []
+  for (const n of board.nodes) {
+    const rel = (n.output ?? '').trim()
+    if (rel === '') continue
+    const abs = norm(join(project, rel.replace(/\\/g, '/')))
+    allowed.push(abs, norm(join(dirname(abs), '.work')))
+    // 附属产物（图等）：与 output 一样算本节产物，不判越界
+    for (const f of n.figures ?? []) {
+      const fr = String(f ?? '').trim()
+      if (fr !== '') allowed.push(norm(join(project, fr.replace(/\\/g, '/'))))
+    }
+    // 附加产物（2026-11-25）：与 output/figures 同权，写这些路径不算越界
+    for (const p of n.products ?? []) {
+      const pr = String(p ?? '').trim()
+      if (pr !== '') allowed.push(norm(join(project, pr.replace(/\\/g, '/'))))
+    }
+  }
+  const isAllowed = (abs: string): boolean => {
+    const nAbs = norm(abs)
+    return allowed.some((a) => nAbs === a || nAbs.startsWith(a + sep))
+  }
+  const skip = (name: string): boolean => name === '.plan-board' || name === '素材库' || name === '.git' || name === 'node_modules' || name === '90_临时' || name === '_已删除' || name === '.versions' || name === '成果'
+  // F-16：插件自管目录/文件在并发请求下可能同时落盘，写后审计必须豁免
+  const skipRelPrefixes = [
+    '素材库',
+    '_源/材料快照',
+    XLSX_CACHE_DIR_REL,
+    '_源/内容源/指令',
+    '_源/建设内容',
+    '_源/导入',
+    '_源/媒体',
+    '_源/封面',
+    '成果',
+  ].map(normRel)
+  const skipRelFiles = ['_源/封面.md', '_源/封面.json'].map(normRel)
+  const isSkippedRel = (rel: string): boolean => {
+    const nr = normRel(rel)
+    if (skipRelFiles.includes(nr)) return true
+    return skipRelPrefixes.some((p) => nr === p || nr.startsWith(p + '/'))
+  }
+  const unitOutNorm = normRel(unit.output ?? '')
+  const out: string[] = []
+  let seen = 0
+  const walk = (dir: string): void => {
+    if (seen > 5000) return
+    let names: string[] = []
+    try { names = readdirSync(dir) } catch { return }
+    for (const name of names) {
+      if (seen > 5000) return
+      if (skip(name)) continue
+      const abs = join(dir, name)
+      const rel = relative(project, abs).replace(/\\/g, '/')
+      if (isSkippedRel(rel)) continue
+      let st
+      try { st = statSync(abs) } catch { continue }
+      seen += 1
+      if (st.isDirectory()) { walk(abs); continue }
+      if (!st.isFile()) continue
+      if (st.mtimeMs < startMs) continue
+      if (isAllowed(abs)) continue
+      if (unitOutNorm !== '' && normRel(rel) === unitOutNorm) continue
+      out.push(rel)
+    }
+  }
+  walk(project)
+  return out
+}
+
+/**
+ * 文本类产物扩展名：按 UTF-8 读出后检查 `trim() !== ''`；
+ * 其余扩展名（如 `.png`/`.jpg`/`.webp`/`.pdf`/`.xlsx`/`.docx` 等二进制文件）只检查 `size > 0`。
+ */
+const TEXT_ARTIFACT_EXTS = new Set([
+  '.md', '.markdown', '.txt', '.svg', '.json', '.jsonl', '.yml', '.yaml',
+  '.csv', '.tsv', '.xml', '.html', '.htm', '.css', '.js', '.mjs', '.cjs',
+  '.ts', '.py', '.sh', '.ps1', '.bat', '.mmd', '.dot', '.tex', '.rst',
+  '.ini', '.conf', '.log',
+])
+
+function isTextArtifact(rel: string): boolean {
+  const ext = extname(rel).toLowerCase()
+  return ext === '' || TEXT_ARTIFACT_EXTS.has(ext)
+}
+
+/**
+ * 产物判据（2026-11-22 老板定调：**只判「存在 + 非空」**；2026-11-26 对齐「配了必检、多写不拦」）。
+ *
+ * 判质量的事一律不在这里做 —— 方案编制例外多，代码判质量必然假阳性，维护成本还随项目数涨。
+ * 所以这里只回答两个机械问题：
+ *  - 主产物 `output` 及已配置的 `products`、`figures` 逐项存在；
+ *  - 均非空文件（文本/svg 检查 `trim() !== ''`，二进制检查 `size > 0`）。
+ * 篇幅/字节下限不参与判定（2026-11-25 老板：只看产物有没有，`minBytes` 已取消）；
+ * 占位词（待填 / TODO / XXX）也不判了（2026-11-22）——
+ * 内容对不对交给技能流程、人审与合稿，代码不替它们做判断。
+ */
+export function judge(project: string, u: Unit): { ok: boolean; reasons: string[]; bytes: number } {
+  const rel = (u.output ?? '').replace(/\\/g, '/')
+  const abs = join(project, rel)
+  if (!existsSync(abs)) return { ok: false, reasons: ['产物不存在: ' + rel], bytes: 0 }
+  const bytes = statSync(abs).size
+  const reasons: string[] = []
+  try {
+    if (isTextArtifact(rel)) {
+      const text = readFileSync(abs, 'utf8')
+      if (text.trim() === '') reasons.push('产物为空')
+    } else if (bytes <= 0) {
+      reasons.push('产物为空')
+    }
+  } catch (e) {
+    reasons.push('无法读取: ' + (e instanceof Error ? e.message : String(e)))
+  }
+  /**
+   * 2026-11-25 / 2026-11-26（配了必检、多写不拦）：
+   * 附加产物 `products` 与附属图产物 `figures` 同样逐项查「存在 + 非空」
+   * （文本/svg 检查 trim 非空，二进制检查 size > 0），去重避免同一路径重复报错。
+   */
+  const seenExtra = new Set<string>([rel.trim().toLowerCase()])
+  const extras = [
+    ...(Array.isArray(u.products) ? u.products : []),
+    ...(Array.isArray(u.figures) ? u.figures : []),
+  ]
+  for (const raw of extras) {
+    const extraRel = String(raw ?? '').trim().replace(/\\/g, '/')
+    if (extraRel === '') continue
+    const key = extraRel.toLowerCase()
+    if (seenExtra.has(key)) continue
+    seenExtra.add(key)
+    const p = join(project, extraRel)
+    if (!existsSync(p)) { reasons.push('产物不存在: ' + extraRel); continue }
+    try {
+      const st = statSync(p)
+      if (!st.isFile()) { reasons.push('产物不存在: ' + extraRel); continue }
+      if (st.size <= 0) { reasons.push('产物为空: ' + extraRel); continue }
+      if (isTextArtifact(extraRel) && readFileSync(p, 'utf8').trim() === '') {
+        reasons.push('产物为空: ' + extraRel)
+      }
+    } catch { reasons.push('无法读取: ' + extraRel) }
+  }
+  const sha = (p: string): string => createHash('sha1').update(readFileSync(p)).digest('hex')
+  // V1.0 动作判据（§5）：copy 必须与唯一一份定稿材料逐字节一致；transform 必须真的加工过。
+  if (u.action === 'copy') {
+    const finals = finalMaterialsOf(project, u.id)
+    if (finals.length === 0) reasons.push('copy 动作需要一份定稿材料，但本节还没标记定稿')
+    else if (finals.length > 1) reasons.push('copy 动作只能指定一份定稿材料（现有 ' + String(finals.length) + ' 份）')
+    else {
+      try {
+        if (sha(abs) !== sha(finals[0])) reasons.push('产物与定稿材料不一致（copy 只做原样复制）')
+      } catch { reasons.push('无法读取定稿材料') }
+    }
+  }
+  if (u.action === 'transform' && u.outputVersion != null) {
+    try {
+      const now = sha(abs)
+      if (now === String(u.outputVersion.sha1 ?? '')) reasons.push('产物未变化：transform 要求在现有产物上真正加工')
+    } catch { /* 读不到已在上面记过 */ }
+  }
+  return { ok: reasons.length === 0, reasons, bytes }
+}
+
+/**
+ * 单单元等待上限的**生效值**：环境值与环境/场景取 min（场景只能收紧），最少 60 秒。
+ * /state 的 limits 也用它 —— 面板不能再报插件配置里的 600s（场景可能已经压到 120s）。
+ */
+export function unitTimeoutMsOf(maxUnitMs: number, scenario: Scenario | null): number {
+  return Math.max(60_000, scenario != null ? effectiveRunner({ maxUnitMs }, scenario).maxUnitMs : maxUnitMs)
+}
+
+function dispatchParamsOf(deps: DriverDeps, unitTimeoutMs: number): DispatchParams {
+  return {
+    ...DEFAULT_DISPATCH_PARAMS,
+    generate: Math.max(1, Math.trunc(deps.slots?.write ?? DEFAULT_DISPATCH_PARAMS.generate)),
+    audit: Math.max(0, Math.trunc(deps.slots?.review ?? DEFAULT_DISPATCH_PARAMS.audit)),
+    unitTimeoutMs,
+    autoRetry: false, // R9：失败只提醒，不自动重试
+  }
+}
+
+/** 四池计划（只读）。V1.0：生成池容量只由 slots.write 与宿主余额决定。 */
+export function planForBoard(board: Board, deps: DriverDeps, now: string): DispatchPlan {
+  return planDispatch({
+    board,
+    params: dispatchParamsOf(deps, deps.maxUnitMs),
+    now,
+  })
+}
+
+/** 并发 = 插件配置 + 项目 `.plan-board/slots.json`（首页「池子」可改，下一波生效）。 */
+export function slotsOf(project: string, deps: DriverDeps): PoolSlots {
+  const base = deps.slots ?? { write: 8, review: 2, host: 16 }
+  return { ...base, ...readSlotsConf(project) }
+}
+
+/** 兼容旧调用名：并发只认 deps.slots（不再读 run.json）。 */
+export function driverWithRunOptions(_project: string, deps: DriverDeps): DriverDeps {
+  return { ...deps, slots: slotsOf(_project, deps) }
+}
+
+/**
+ * R9：/state 的 ready 口径（字段名不变）。
+ * pools = planDispatch().generate；script 一并返回，供 /unit/run 的派工探针使用。
+ */
+export function stateDispatchIds(board: Board, deps: DriverDeps, now: string): { generate: string[]; script: string[] } {
+  const plan = planForBoard(board, deps, now)
+  return { generate: plan.generate, script: plan.script }
+}
+
+/**
+ * F-15：全量可派池（不按 slots.write 截断；供 want 指定单元过滤与 /unit/run、autoRun 使用）。
+ */
+export function allDispatchIds(board: Board, deps: DriverDeps, now: string): { generate: string[]; script: string[] } {
+  const plan = planDispatch({
+    board,
+    params: { ...dispatchParamsOf(deps, deps.maxUnitMs), generate: Number.MAX_SAFE_INTEGER, audit: 0 },
+    now,
+  })
+  return { generate: plan.generate, script: plan.script }
+}
+
+/**
+ * F-15：判断一个 blocked 节点是否允许被指定派工解封（/unit/run 或 wave(onlyIds)）。
+ * 必须同时满足：任务节点、当前为 blocked、有非空 output、属于生成池或脚本池、全部前置依赖已了结。
+ */
+export function canUnblockForDispatch(board: Board, node: Unit): boolean {
+  if (node.type !== 'task' || node.status !== 'blocked') return false
+  if (isDeliverableNode(board.nodes, node)) return false
+  if ((node.output ?? '').trim() === '') return false
+  const pool = poolOfUnit(node, resolveNodeType(node))
+  if (pool !== 'generate' && pool !== 'script') return false
+  const byId = new Map(board.nodes.map((n) => [n.id, n]))
+  for (const dep of node.deps ?? []) {
+    const target = byId.get(dep)
+    if (target == null || blocksDownstream(fromUnit(target))) return false
+  }
+  return true
+}
+
+/**
+ * R12：可派工总数（不按波次、也不按写池并发截断）。
+ *
+ * `stateDispatchIds` 的 generate 是"这一波能派几个"（受 slots.write 限制），
+ * 面板要说"还有多少节能派"就得用这个：只看依赖/暂停/租约/产物路径，不看并发。
+ */
+export function dispatchableCount(board: Board, deps: DriverDeps, now: string): number {
+  return allDispatchIds(board, deps, now).generate.length
+}
+
+/** 占位（短临界区）：脚本段与派工组共用，保证"doing + owner + 租约 + attempts"只有一套写法。 */
+export async function claimUnit(project: string, u: Unit, runId: string, deps: DriverDeps, unitTimeoutMs = deps.maxUnitMs): Promise<boolean> {
+  let claimed = false
+  await withLock(project, () => {
+    const cur = load(project).board
+    const node = cur.nodes.find((n) => n.id === u.id)
+    if (node == null) return
+    // F-16：锁内二次校验状态，防止派工前被取消/确认/人工修改后的节点被重新占位
+    if (node.status !== 'planned' && node.status !== 'ready') return
+    const leaseMs = Math.max(deps.leaseMs, Math.max(60_000, unitTimeoutMs) + 60_000)
+    // to-write --start--> generating；租约只走 lease.acquireLease（已有有效租约拒绝）
+    const got = acquireLease(node, runId + '/' + u.id, new Date().toISOString(), leaseMs)
+    if (!got.ok) return
+    // 认领只改运行态；confirmed/reconfirm 留到结算按"内容是否变了"决定（同字节重跑要保留确认）。
+    const prevConfirmed = node.confirmed
+    const prevConfirmedVersion = node.confirmedVersion
+    const prevReconfirm = node.reconfirm
+    Object.assign(node, toBoardPatch('generating'))
+    node.confirmed = prevConfirmed
+    node.confirmedVersion = prevConfirmedVersion
+    node.reconfirm = prevReconfirm
+    node.attempts = (node.attempts ?? 0) + 1
+    claimed = true
+    save(project, cur, { actor: 'solution:driver' })
+  })
+  return claimed
+}
+
+/**
+ * 结算成功时把「吃的是哪一版清单」抄到节点上（v0.13.0，方案 §5.5）。
+ * 两处 settle（脚本段 / 主流程）共用这一个出口；项目还没有基线就不写 ——
+ * 保持「未登记基线」语义，/state 不会把历史节点误判成 stale。
+ */
+export function copyBaseline(project: string, node: Unit): void {
+  const fp = currentBaselineRef(project)
+  if (fp != null) node.baseline = fp
+}
+
+/**
+ * 脚本段结算（REQ §11 / 契约 §7）：
+ *  - 写完且过 judge → done + `confirmed=true`（脚本是确定性的，不需要人再签一次）+ `reconfirm='none'`；
+ *  - 任何一步不达标 → **B2：还有重试额度就回 planned + phase='rework'（保留 lastReject 理由），
+ *    attempts 用尽才 blocked** —— 旧实现"一次失败永久 blocked"，模板里 6 个片段节失败一次就再也跑不了；
+ *  - evidence 记片段 id / 字节数 / 变量取值哈希，事后能回答"这一节是谁按哪份片段生成的"。
+ * 判据只看内容（存在 / 非空），**不看字节数、不判占位词**（2026-11-16 / 2026-11-22 定调）。
+ *
+ * 导出给测试：`test/freeze.mjs` 用它验"结算成功要抄基线指纹"（不起子代理也能测这一段）。
+ */
+/** 结算归档前对含公式注释的 Markdown 产物自动执行全表公式重算，根治 AI 算术误差 */
+export function recalcArtifactFormulasIfNeeded(
+  project: string,
+  outputRel: string | undefined,
+  deps: DriverDeps,
+  unitId: string,
+): number | null {
+  if (outputRel == null || !outputRel.toLowerCase().endsWith('.md')) return null
+  const abs = outputAbs(project, outputRel)
+  if (abs === '' || !existsSync(abs)) return null
+  try {
+    const raw = readFileSync(abs, 'utf8')
+    if (!raw.includes('公式=') && !/formulas?\s*[=:]/i.test(raw)) return null
+    const recalc = recalculateMarkdownTables(raw)
+    if (recalc.cellsFixed > 0) {
+      writeFileSyncRetry(abs, recalc.text, 'utf8')
+      deps.log('formula recalc applied', {
+        id: unitId,
+        output: outputRel,
+        tablesUpdated: recalc.tablesUpdated,
+        cellsFixed: recalc.cellsFixed,
+        errors: recalc.errors.length,
+      })
+      return Buffer.byteLength(recalc.text, 'utf8')
+    }
+  } catch { /* 容错：重算异常不阻断结算 */ }
+  return null
+}
+
+export async function settleScripted(
+  project: string,
+  u: Unit,
+  runId: string,
+  deps: DriverDeps,
+  outcome: ScriptedOutcome,
+  elapsedMs: number,
+): Promise<UnitResult> {
+  if (outcome.ok) recalcArtifactFormulasIfNeeded(project, u.output, deps, u.id)
+  const judged = outcome.ok
+    ? judge(project, u)
+    : { ok: false, reasons: outcome.reasons, bytes: outcome.bytes }
+  const ok = outcome.ok && judged.ok
+  const reasons = judged.ok ? [] : (judged.reasons.length > 0 ? judged.reasons : ['脚本段未产出合格产物'])
+  const bytes = judged.bytes
+  const at = new Date().toISOString()
+  /** 结算后的状态：ok=done；失败要看 attempts 是否用尽（planned / blocked） */
+  let settled: string = ok ? 'done' : 'blocked'
+  await withLock(project, () => {
+    const cur = load(project).board
+    const node = cur.nodes.find((n) => n.id === u.id)
+    if (node == null) return
+    node.owner = null
+    node.lease = null
+    if (ok) {
+      // R9：脚本段成功仍是"结算即确认"（确定性产出，不需要人再签）；状态用状态机补丁落板。
+      Object.assign(node, toBoardPatch('confirmed'))
+      node.lastReject = null
+      // 生成内容版本（v0.21.0）：脚本段也是"生成出来的内容"，结算成功即归档；
+      // R5：归档前按 node.deps 抄下游这次读到的上游版本（上游没登记就记 n=0/sha1=''）。
+      // 脚本是确定性的，保持原语义「结算即确认」——归档后把确认锁到这一版（而不是当成人待确认）。
+      const upstream = upstreamRefsOf(cur, node.deps ?? [])
+      const arch = archiveVersion(project, node, 'ok', node.attempts ?? 1, upstream)
+      if (!arch.ok) deps.log('scripted version archive failed', { id: node.id, error: arch.error })
+      node.confirmed = true
+      node.confirmedVersion = node.outputVersion?.n
+      node.reconfirm = 'none'
+      // 基线指纹（v0.13.0）：结算成功那一刻把「吃的是哪一版清单」抄到自己身上（方案 §5.5）。
+      copyBaseline(project, node)
+      pushEvidence(node, {
+        check: 'file', path: node.output, ok: true, at,
+        note: 'solution.scripted ' + runId + ' · ' + (outcome.snippet != null ? 'snippet:' + outcome.snippet.id : (outcome.templateSource ?? 'cmd')) + ' · ' + bytes + 'B' + (outcome.reasons.length > 0 ? ' · ' + outcome.reasons.join('；') : ''),
+        bytes,
+        scripted: true,
+        snippet: outcome.snippet?.id ?? null,
+        varsHash: outcome.snippet?.varsHash ?? null,
+      })
+      if (arch.ok) {
+        appendEvent(project, {
+          kind: 'unit_version', id: node.id, n: arch.n, outcome: 'ok', unchanged: arch.unchanged,
+          scripted: true, ...(arch.unchanged ? { reason: '内容未变' } : {}),
+        })
+      }
+    } else {
+      // 脚本段失败 = fail --> to-write + paused（板子 blocked），不按 attempts 自动重试。
+      Object.assign(node, toBoardPatch('to-write', true))
+      settled = 'blocked'
+      node.lastReject = { at, by: 'solution:scripted', level: 'accept', reasons }
+    }
+    save(project, cur, { actor: 'solution:scripted' })
+  })
+  appendEvent(project, {
+    kind: 'settle', id: u.id, ok, bytes, reasons, runId,
+    scripted: true, snippet: outcome.snippet?.id, varsHash: outcome.snippet?.varsHash,
+  })
+  deps.log('scripted settle', { id: u.id, ok, bytes, status: settled, reasons: reasons.slice(0, 2) })
+  return { id: u.id, ok, status: settled, reasons, bytes, elapsedMs }
+}
+
+/**
+ * 派工文本：绑定了场景 → 用场景的 prompt.md 渲染（提示词只来自节点库 md / 项目覆盖）。
+ * 渲染失败（未知占位符 / 读不到模板）不进静默降级：抛出去由 wave 记成派工失败，
+ * 免得子代理拿到半截指令还以为自己领了活。
+ *
+ * v0.23.0（B1b2）：prompt 里的 `{{brief}}` 就是 `briefkit.briefOf` 那一份字节
+ * （与面板 `/unit/brief` 同一口径）。
+ * 2026-11-23（老板：不要再兜底）：给出 `reason` 而不是退回"旧文案 + 节卡"——
+ * 缺提示词的节点由调用方标阻塞并说明原因，不再让写手照一份旧卡去写。
+ * 没绑场景的历史板仍用内置文案（它本来就没有节点库），但那一段里也不再附节卡。
+ */
+export type PacketOutcome = { ok: true; text: string } | { ok: false; reason: string }
+
+export function supportsSharedPrefix(deps: DriverDeps): boolean {
+  if (deps.sharedPrefixEnabled === false) return false
+  if (deps.sharedPrefixEnabled === true) return true
+  return isSharedPrefixHookActive() && deps.resolve('systemPrompt') != null
+}
+
+export function packetText(
+  project: string,
+  board: Board,
+  u: Unit,
+  scenario: Scenario | null,
+  promptTemplate: string,
+  notes: readonly RenderNote[],
+  lib: LibraryView | null,
+  dataRoot?: string,
+  sharedPrefixNodeIds?: ReadonlySet<string>,
+): PacketOutcome {
+  // 2026-11-26：停用派工包自动追加「## 对话背景」（避免把无关的 DSH 主聊天记录串台塞进写手提示词）
+  if (promptTemplate === '') {
+    return { ok: true, text: packet(project, board, u, notes) }
+  }
+  const b = briefOf({ project, board, unit: u, scenario, lib })
+  if (scenario == null) {
+    // 无场景项目：有自定义指令时走内置 shared/prompt.md 渲染；否则（历史无场景板）退回内置文案
+    if (promptMissingReason(b, lib) === '') {
+      return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario: null, promptTemplate, notes, instruction: '', brief: b, dataRoot, sharedPrefixNodeIds }) }
+    }
+    return { ok: true, text: packet(project, board, u, notes) }
+  }
+  const reason = promptMissingReason(b, lib)
+  if (reason !== '') return { ok: false, reason }
+  // instruction 传空串：项目覆盖已经并进总 MD 的「二、提示词」，单独追加会重复一遍
+  return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario, promptTemplate, notes, instruction: '', brief: b, dataRoot, sharedPrefixNodeIds }) }
+}
+
+/**
+ * 这一节能不能派：能用返回空串，不能用返回**原因**（写进节点阻塞理由与 `skip_no_prompt` 事件）。
+ *
+ * 「缺提示词」五种：没配节点库目录、库索引读不到（bindings=null）、节点没绑定 key、
+ * 绑定到的 md 读不到/没有正文、总 MD 为空。
+ * 2026-11-23 起这几种都**不再退回旧文案/节卡**：直接标阻塞，让"哪里出错"看得见。
+ */
+export function promptMissingReason(b: UnitBriefView, lib: LibraryView | null): string {
+  // 项目级自定义指令非空且总 MD 非空时直接放行，不强制要求绑场景与节点库 bindings
+  if (b.content?.source === 'custom' && b.content.text.trim() !== '' && (b.brief ?? '').trim() !== '') {
+    return ''
+  }
+  // F-09：自定义节点写了项目覆盖（custom 且非空）优先放行，不受场景节点库绑定缺失阻拦
+  if (b.promptSource === 'custom' && (b.content?.text ?? b.prompt ?? '').trim() !== '') {
+    if ((b.brief ?? '').trim() === '') return '缺提示词：这一节的总 MD 是空的'
+    return ''
+  }
+  if (lib == null) return '缺提示词：场景没有配置节点库目录（units.nodesDir），这一节没有可用的写作要求'
+  if ((b.brief ?? '').trim() === '') return '缺提示词：这一节的总 MD 是空的'
+  const err = (b.templateError ?? '').trim()
+  if (b.key == null || b.key === '') {
+    return '缺提示词：节点库里没有这个节点的定义（_index.json 的 bindings 找不到它）'
+      + (err !== '' ? '（' + err + '）' : '')
+  }
+  if (b.template == null) return '缺提示词：节点库那条定义的 md 是空的或读不到（' + (err !== '' ? err : b.key) + '）'
+  if ((b.content?.text ?? '').trim() === '') {
+    return '缺提示词：节点库那条定义的 md 只有标题没有正文（' + (err !== '' ? err : b.key) + '）'
+  }
+  return ''
+}
+
+/** 插件内置 6 段派工外壳兜底（当 dataRoot/shared/prompt.md 与仓库 shared/prompt.md 均不存在时使用） */
+export const BUILTIN_PROMPT_TEMPLATE = [
+  '{{header}}',
+  '{{rejectBlock}}',
+  '【产物】',
+  '{{products}}',
+  '',
+  '【过程文件】',
+  '存储路径：{{workDir}}',
+  '',
+  '【可用技能】',
+  '{{skillsBlock}}',
+  '',
+  '【具体要求】',
+  '{{promptSections}}',
+  '',
+  '【素材】',
+  '{{materialsBlock}}',
+  '',
+  '【用户补充交代】（不改变产物及产物路径）',
+  '{{exceptions}}',
+  '',
+].join('\n')
+
+/** 读场景的派工模板；无场景时降级读「数据根/shared/prompt.md」，再退回插件自带 shared/prompt.md，最终退回内置骨架 */
+export function readPromptTemplate(scenario: Scenario | null, sharedRoot = ''): string {
+  if (scenario == null) {
+    const candidates = [
+      sharedRoot !== '' ? join(sharedRoot, 'prompt.md') : '',
+      join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'shared', 'prompt.md'),
+    ].filter((p) => p !== '')
+    for (const p of candidates) {
+      try {
+        return readFileSync(p, 'utf8')
+      } catch { /* 试下一个 */ }
+    }
+    return BUILTIN_PROMPT_TEMPLATE
+  }
+  try {
+    return readFileSync(resolveFrom(scenario.dir, scenario.dispatch.prompt), 'utf8')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 把旧产物**复制**进 `.plan-board/prev/`，返回副本路径（没有旧产物返回 null）。
+ *
+ * 为什么是复制不是改名（调研 §⑨-4）：以前用 rename，打回重做一旦失败，原产物已经不在原位，
+ * 而 `node.output` 指向空文件 → 判据报「产物不存在」、面板上看不到上一版，再打回一次就真丢了。
+ * 现在原件留着，副本只用来「本轮没写成功就不算通过」的判据与"上一版"引用。
+ */
+export function stashPrev(project: string, u: Unit): string | null {
+  const abs = outputAbs(project, u.output)
+  if (abs === '' || !existsSync(abs)) return null
+  try {
+    const dir = join(project, '.plan-board', 'prev')
+    mkdirSync(dir, { recursive: true })
+    // T-25（2026-11-17）：`prev/` 每节恒为**有界**：清理时只留 1 份旧备份（+ `lastReject.prevOutput` 指向的那份），
+    // 紧接着才写入本轮的新备份 —— 稳态下每节 2 份（引用份还在时最多 3 份），不再随轮次增长。
+    // 以前每轮派工都复制一份、从不清理 → 文件数随轮次线性增长（40 节 × 每轮 = 几百个文件）。
+    // 为什么留 2 份而不是 1 份：上一次打回的备份可能正是人要对照的那份（`driver-prev.mjs` 也锁了这条语义）。
+    const keepRef = u.lastReject?.prevOutput != null && u.lastReject.prevOutput !== ''
+      ? basename(u.lastReject.prevOutput)
+      : ''
+    try {
+      const mine = readdirSync(dir).filter((f) => f.startsWith(u.id + '.'))
+      // 文件名里带 Date.now()：按名字倒序即"新 → 旧"
+      const keep = new Set([...mine.sort().reverse().slice(0, 1), ...(keepRef === '' ? [] : [keepRef])])
+      for (const f of mine) {
+        if (keep.has(f)) continue
+        try { unlinkSync(join(dir, f)) } catch { /* 删不掉不影响本轮 */ }
+      }
+    } catch { /* 列不出来就不清，不影响派工 */ }
+    const dest = join(dir, u.id + '.' + Date.now() + '.md')
+    copyFileSync(abs, dest)
+    return dest
+  } catch {
+    return null
+  }
+}
+
+/** 跨对话取材检查：产物里引用了别的对话的路径就拦（所有对话同在一个工作区，靠路径前缀区分） */
+export function crossRefOf(dialog: string, u: Unit, deps: DriverDeps): CrossRefReport {
+  const abs = outputAbs(dialog, u.output)
+  if (abs === '' || deps.dialogsRoot == null || deps.dialogsRoot === '') return { ok: true, refs: [], reasons: [] }
+  let text = ''
+  try { text = readFileSync(abs, 'utf8') } catch { return { ok: true, refs: [], reasons: [] } }
+  let others: string[] = []
+  try {
+    others = readdirSync(deps.dialogsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+  } catch { others = [] }
+  return findForeignRefs({ text, dialog, dialogsRoot: deps.dialogsRoot, otherDialogNames: others })
+}
+
+/**
+ * 派工前就确定跑不了（缺提示词）：不派子代理、不算失败次数，直接把节点标「阻塞」并写清原因。
+ *
+ * 为什么标阻塞而不是静默跳过：面板上「阻塞」带原因、运行日志有 `skip_no_prompt` 事件，
+ * 人才知道是"这一节没有库定义/提示词为空"，而不是"跑了一轮什么都没发生"。
+ */
+export async function blockBeforeDispatch(project: string, id: string, runId: string, reason: string, log: DriverDeps['log'], kind = 'skip_no_prompt'): Promise<void> {
+  const at = new Date().toISOString()
+  try {
+    await withLock(project, () => {
+      const cur = load(project).board
+      const node = cur.nodes.find((n) => n.id === id)
+      if (node == null) return
+      node.status = 'blocked'
+      // F-17：派工前拦截不算一次失败尝试，必须回退 claimUnit 加的 attempts 并清 phase
+      delete node.phase
+      node.owner = null
+      node.lease = null
+      node.attempts = Math.max(0, (node.attempts ?? 1) - 1)
+      node.lastReject = { at, by: 'solution:precheck', level: 'accept', reasons: [reason] }
+      node.updatedAt = at
+      save(project, cur, { actor: 'solution:precheck' })
+    })
+  } catch (e) {
+    log('block-before-dispatch failed', { id, error: e instanceof Error ? e.message : String(e) })
+  }
+  appendEvent(project, { kind, id, runId, reason })
+}
+
+/** 中止：把备份**复制**回原路径（备份留作凭据）；本来没有产物就把半成品删掉（"中止 = 回到中止前"） */
+export function restorePrev(project: string, unitId: string, backup: string | null): void {
+  try {
+    const cur = load(project).board
+    const node = cur.nodes.find((n) => n.id === unitId)
+    const abs = outputAbs(project, node?.output)
+    if (abs === '') return
+    if (backup == null || !existsSync(backup)) {
+      if (existsSync(abs)) unlinkSync(abs)
+      return
+    }
+    mkdirSync(dirname(abs), { recursive: true })
+    copyFileSync(backup, abs)
+  } catch { /* 放不回去也不该让这一轮崩 */ }
+}
+
+export function packet(project: string, board: Board, u: Unit, notes: readonly RenderNote[] = []): string {
+  const facts = join(project, '_源', '项目信息清单.md')
+  const lines: string[] = [
+    '你是初设文档某一节的写手。只做一件事：把这一节的正文写进指定文件，然后停。',
+    '',
+    '【项目】' + (board.plan.name || '（未命名）'),
+    board.plan.goal === '' ? '' : '【项目目标】' + board.plan.goal,
+    '【本节】' + u.id + ' ' + u.title,
+    '',
+  ]
+  // 2026-11-23：旧文案里也不再送节卡（卡路径/卡名都不进指令）。
+  if (existsSync(facts)) lines.push('【事实来源】只能引用它里面的数字与文件名：', facts, '')
+  lines.push('【输出文件】' + join(project, (u.output ?? '').replace(/\\/g, '/')), '')
+  const redo = u.lastReject != null && u.lastReject.by === 'human' && !isRegenReasons(u.lastReject.reasons)
+  if (redo && u.lastReject != null && u.lastReject.reasons.length > 0) {
+    lines.push('【上次被打回的原因，逐条解决】')
+    for (const r of u.lastReject.reasons) lines.push('- ' + r)
+    lines.push('')
+  }
+  // 打回重做必带上一版（旧文案路径也要带，否则"没有场景包"的对话仍然是闭眼重写）
+  if (redo && u.lastReject?.prevOutput != null && u.lastReject.prevOutput !== '') {
+    lines.push('【上一版产物（先读它，再动手改；没被点到的段落不要整篇重写）】', u.lastReject.prevOutput, '')
+  }
+  const prevEvidence = redo ? (u.lastReject?.prevEvidence ?? []).filter((x) => String(x ?? '').trim() !== '') : []
+  if (prevEvidence.length > 0) {
+    lines.push('【上一版为什么不合格，逐条解决】')
+    for (const r of prevEvidence) lines.push('- ' + r)
+    lines.push('')
+  }
+  // 没有场景包的旧板子也要把全部交代带上（与场景模板同一段标题与口径）
+  const notesBlock = notesSection(notes).trim()
+  if (notesBlock !== '') lines.push(notesBlock, '')
+  lines.push(
+    '【硬要求】',
+    '1. 只写上面这一个文件，不创建、不修改任何其它文件；',
+    '2. 文件里只有正文，不要说明性开场白，不要 YAML 头；',
+    '3. 不得出现：待填 / TODO / XXX；',
+    '4. 数字与文件名只能来自事实来源，找不到就留空说明，不要编造。',
+    '',
+    '完成后调用 structured_output：{ "taskId": "' + u.id + '", "summary": "一句话" }',
+  )
+  return lines.join('\n')
+}
+
+export interface Activation {
+  childId: unknown
+  result: Promise<{ stopReason: string; structured?: unknown }>
+  dispose(): Promise<void>
+}
+
+export async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('TIMEOUT ' + ms + 'ms')), ms)
+    p.then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); reject(e) })
+  })
+}
+
+/** 超时原因的统一前缀（`test/timeline.mjs` 按 `TIMEOUT ` 前缀认超时，别改） */
+export const TIMEOUT_PREFIX = 'TIMEOUT '
+
+/**
+ * 等一个**已经派出**的子代理结果：额度以派工时刻 `t0` 为起算点（2026-11-12 修 Bug B）。
+ *
+ * 旧写法 `await withTimeout(job.act.result, unitTimeoutMs)` 的定时器要等到"轮到 await 这一刻"
+ * 才启动，所以第 k 个 job 实际拿到「等前 k-1 个的时间 + unitTimeoutMs」，整轮能拖到 N 倍。
+ * 现在剩余额度 = unitTimeoutMs - (now - t0)；≤ 0 说明排队就把额度吃光了 —— **不 await**、
+ * 不给那个 promise 挂定时器（否则它会一直挂到子代理结束），直接按超时返回，由调用方走
+ * 原有超时结算（dispose + 判据 + `stopReason=` 证据）。
+ */
+export async function awaitDispatched<T>(
+  result: Promise<T>,
+  t0: number,
+  unitTimeoutMs: number,
+): Promise<{ ok: true; r: T; remainingMs: number } | { ok: false; reason: string; remainingMs: number }> {
+  const elapsedMs = Date.now() - t0
+  const remainingMs = unitTimeoutMs - elapsedMs
+  if (remainingMs <= 0) {
+    return {
+      ok: false,
+      remainingMs,
+      reason: TIMEOUT_PREFIX + unitTimeoutMs + 'ms（排队超时：派工后 ' + elapsedMs + 'ms 才轮到结算，剩余 ' + remainingMs + 'ms）',
+    }
+  }
+  try {
+    const r = await withTimeout(result, remainingMs)
+    return { ok: true, r, remainingMs }
+  } catch (e) {
+    return { ok: false, remainingMs, reason: e instanceof Error ? e.message : String(e) }
+  }
+}

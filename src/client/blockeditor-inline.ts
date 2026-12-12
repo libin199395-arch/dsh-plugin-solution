@@ -1,0 +1,550 @@
+/**
+ * 正文块级编辑器行内富文本编辑组件（RichInlineEditable）、合并表格预览与段落样式计算辅助（从 blockeditor.ts 拆出）。
+ */
+import { createElement as h, useEffect, useRef } from 'react'
+import type { DocFormatRecord } from '../formatlib.js'
+import type { HighlightSpec } from './mdview.js'
+import { FORMAT_CHANGED_EVENT, cellBorderStylesOf, cssFontFamily, headingPrefixOf, loadEffectiveFormat, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, resolveFormatImageStyle, tableBorderStylesOf } from './doc-render.js'
+import { isModKey, shortcutKeyOf, stepFontSizePt } from './editor-shortcuts.js'
+import { computeTableWidthPct, type MdTable } from './mdtable.js'
+import { contrastTextColorForBg, parseTableMerges, type TableCellSpec } from '../tablemerge.js'
+import { domToInlineMd, type BlockTextAlign, type EditableBlock, type EditableImageBlock, type EditableTableBlock } from './blockparse.js'
+
+export type BlockImageUploadTarget =
+  | { mode: 'replace'; block: EditableImageBlock }
+  | { mode: 'insertAfter'; block: EditableBlock | null }
+
+export interface FocusTableHint {
+  cellText: string
+  rowTexts: string[]
+  colIdx: number
+  headerTexts: string[]
+}
+
+export interface RenderedBlockEditorProps {
+  value: string
+  onChange: (next: string) => void
+  dir: string
+  rev?: number
+  /** 初始自动聚焦的块序号（如详情栏双击某块进入就地编辑） */
+  initialActiveIndex?: number | null
+  /** 可选：自动定位并选中包含该文字的首个块（兼容忽略 〖粗〗/〖/粗〗/** 标记） */
+  focusQuery?: string
+  /** 可选：点击跨页表格单元格时的精确表/行/列提示，一步直达目标单元格编辑态 */
+  focusTableHint?: FocusTableHint | null
+  /** 可选：触发定位的序号（变化时执行一次，避免重复抢焦点） */
+  focusSeq?: number
+  /** 可选：单块聚焦模式（传入非负下标时仅渲染并编辑 blocks[onlyBlockIndex] 这 1 个块，同时保留整节 onChange、顶栏工具条、右键菜单、AI 润色与插删块能力） */
+  onlyBlockIndex?: number | null
+  /** 可选：进入文本块（paragraph / heading / caption）编辑时精准落光标到指定字符偏移（优先 placeCaretAtTextOffset，兜底落段尾） */
+  focusCaretOffset?: number | null
+  /** 可选：单块模式下进入表格块编辑时的初始单元格坐标 */
+  initialTableCell?: { r: number; c: number } | null
+  /** 可选：单块模式下结构变更（插段、复制、删块、分节、退格合并、Esc 退出、上下跨块）通知外层同步聚焦块下标（null 表示退出聚焦） */
+  onActiveBlockIndexChange?: (nextIdx: number | null) => void
+  /** 可选：点击画布空白区域退出聚焦时的回调 */
+  onBlurOutside?: () => void
+  /** 可选：页内查找高亮（与 ArtPreview 同一 HighlightSpec 口径，直接高亮渲染态文字） */
+  highlight?: HighlightSpec | null
+  /** 可选：仅外部检索跳转时允许 scrollIntoView（默认 true；画布原地点击直编传 false，禁止自动滚动晃动） */
+  scrollOnFocusQuery?: boolean
+  /** 可选：覆盖正文段落排版样式（用于全局预览原地直编与 .sw-ap-p 逐像素对齐） */
+  bodyStyleOverride?: Record<string, string | number>
+  /** 可选：当用户激活内部任意块时通知外层（用于多节点草稿池无缝切换当前激活节点） */
+  onActivate?: () => void
+  /** 触发整体保存（Ctrl+S） */
+  onSave?: () => void
+  /** 点击查看大图 */
+  onPreview?: (src: string) => void
+  /** 打开可视化表格编辑器修改现有表格块 */
+  onEditTable: (table: MdTable, range: { start: number; end: number }) => void
+  /** 在指定块后（或空正文时 `null`）插入新表格 */
+  onInsertTableAfter: (block: EditableBlock | null) => void
+  /** 本地选图上传（替换现有图片块，或在某块下方插图） */
+  onUploadImage: (file: File, target: BlockImageUploadTarget) => void | Promise<void>
+  imgBusy?: boolean
+  /** 可选：正文图片回填 */
+  onBackfill?: (rel: string, file: File | null) => void
+  /** 可选：内置 SVG 架构图编辑器入口（M7） */
+  onEditSvg?: (rel: string) => void
+  /** 可选：外部透传的生效格式库记录（缺省自动按 dir 加载并监听格式库切换；传 null 表示保持工作台 UI 无衬线字体） */
+  format?: DocFormatRecord | null
+  /** 可选：当前所在页面是否为横向纸页（用于图片限高与 A4/A3 横向版心一致） */
+  landscape?: boolean
+  /** 可选：顶部停靠工具栏模式（用于版本对比等窄双栏场景，固定吸顶在编辑区顶部，不浮在正文上遮挡小标题） */
+  dockedToolbar?: boolean
+  /** 可选：外部单行固定顶部功能区挂载槽（传入非空 HTMLElement 时，工具条通过 createPortal 挂至顶栏并启用安静纸面） */
+  toolbarPortalTarget?: HTMLElement | null
+  /** 可选：当前节所属章号（用于图注/表注实时算号，如 '4.2' -> 图 4-1 / 表 4-1，仅作视觉前缀，不污染源 Markdown） */
+  chapterNum?: number | string
+  /** 可选：当前节点 ID 与节标题（用于右键「添加批注」写入意见修订中心） */
+  nodeId?: string
+  sectionTitle?: string
+  /** 可选：供外层「全部保存」在保存前同步刷新当前聚焦块未失焦内容的句柄 */
+  flushRef?: { current: (() => void) | null }
+  /** 可选：外部强制失活序号（变化时收起当前激活块与悬浮工具栏，如外部进入标题原地改名） */
+  deactivateSeq?: number
+  /** 可选：轻量提示回调（用于右键 AI 润色反馈） */
+  toast?: (s: string) => void
+  /** 可选：编辑态纸面实时分页与横/纵向视觉渲染（合稿预览就地直编 / 独立正文编辑弹窗传入） */
+  paperVisual?: {
+    enabled: boolean
+    initialOrientation: 'portrait' | 'landscape'
+    /** 为 true 时即使正文无分页/方向指令也渲染标准 A4 纸面（默认 false，合稿预览内嵌仅含指令时拆纸） */
+    alwaysSheet?: boolean
+    /** 独立弹窗纸面模式（附加 .standalone 类名，按标准 A4 纵向 794px / 横向 1123px 展示） */
+    standalone?: boolean
+    padStyle?: Record<string, string | number>
+  }
+}
+
+export function findNormalizedMatchRange(raw: string, query: string): [number, number] | null {
+  const q = query.trim()
+  if (q === '' || raw === '') return null
+  const direct = raw.indexOf(q)
+  if (direct >= 0) return [direct, direct + q.length]
+  const directLower = raw.toLowerCase().indexOf(q.toLowerCase())
+  if (directLower >= 0) return [directLower, directLower + q.length]
+
+  const stripToMap = (src: string): { clean: string; map: number[] } => {
+    let clean = ''
+    const map: number[] = []
+    let i = 0
+    while (i < src.length) {
+      if (src.startsWith('〖粗〗', i) || src.startsWith('【粗】', i)) { i += 3; continue }
+      if (src.startsWith('〖/粗〗', i) || src.startsWith('【/粗】', i)) { i += 4; continue }
+      if (src.startsWith('**', i)) { i += 2; continue }
+      clean += src[i]
+      map.push(i)
+      i += 1
+    }
+    return { clean, map }
+  }
+
+  const cleanQ = stripToMap(q).clean.trim()
+  if (cleanQ === '') return null
+  const { clean, map } = stripToMap(raw)
+  let cIdx = clean.indexOf(cleanQ)
+  if (cIdx < 0) cIdx = clean.toLowerCase().indexOf(cleanQ.toLowerCase())
+  if (cIdx < 0) return null
+  const startRaw = map[cIdx]
+  const endRaw = map[cIdx + cleanQ.length - 1] + 1
+  return [startRaw, endRaw]
+}
+
+export function autoResizeTextarea(el: HTMLTextAreaElement | null): void {
+  if (el == null) return
+  el.style.height = 'auto'
+  el.style.height = String(Math.max(28, el.scrollHeight)) + 'px'
+}
+
+export function escapeHtmlText(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+function inlineMdToHtml(md: string): string {
+  if (md === '') return ''
+  const normalized = md.replace(/<br\s*\/?>/gi, '\n')
+  const runs = parseInlineRichRuns(normalized)
+  let html = ''
+  for (const r of runs) {
+    if (r.text === '') continue
+    let chunk = escapeHtmlText(r.text).replace(/\r?\n/g, '<br>')
+    if (r.strike === true) chunk = '<s>' + chunk + '</s>'
+    if (r.underline === true) chunk = '<u>' + chunk + '</u>'
+    if (r.italic === true) chunk = '<em>' + chunk + '</em>'
+    if (r.bold === true) chunk = '<strong>' + chunk + '</strong>'
+    if (r.color != null && r.color !== '') chunk = '<span style="color:' + r.color + '">' + chunk + '</span>'
+    html += chunk
+  }
+  return html
+}
+
+export function placeCaretAtEnd(el: HTMLElement): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const sel = window.getSelection()
+  if (sel == null) return
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  range.collapse(false)
+  sel.removeAllRanges()
+  sel.addRange(range)
+}
+
+export function placeCaretAtTextOffset(el: HTMLElement, offset: number): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return
+  const sel = window.getSelection()
+  if (sel == null) return
+  const target = Math.max(0, offset)
+  if (target === 0) {
+    const range = document.createRange()
+    range.setStart(el, 0)
+    range.collapse(true)
+    sel.removeAllRanges()
+    sel.addRange(range)
+    return
+  }
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let pos = 0
+  let cur = walker.nextNode()
+  while (cur != null) {
+    const len = (cur.textContent ?? '').length
+    if (target >= pos && target <= pos + len) {
+      const range = document.createRange()
+      range.setStart(cur, target - pos)
+      range.collapse(true)
+      sel.removeAllRanges()
+      sel.addRange(range)
+      return
+    }
+    pos += len
+    cur = walker.nextNode()
+  }
+  placeCaretAtEnd(el)
+}
+
+export function selectQueryInElement(el: HTMLElement, query: string): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false
+  const q = query.trim()
+  if (q === '') return false
+  const full = el.textContent ?? ''
+  let idx = full.indexOf(q)
+  if (idx < 0) idx = full.toLowerCase().indexOf(q.toLowerCase())
+  if (idx < 0) return false
+  const endIdx = idx + q.length
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT)
+  let pos = 0
+  let startNode: Node | null = null
+  let startOff = 0
+  let endNode: Node | null = null
+  let endOff = 0
+  let cur = walker.nextNode()
+  while (cur != null) {
+    const len = (cur.textContent ?? '').length
+    if (startNode == null && idx >= pos && idx <= pos + len) {
+      startNode = cur
+      startOff = idx - pos
+    }
+    if (endIdx >= pos && endIdx <= pos + len) {
+      endNode = cur
+      endOff = endIdx - pos
+      break
+    }
+    pos += len
+    cur = walker.nextNode()
+  }
+  if (startNode == null || endNode == null) return false
+  const sel = window.getSelection()
+  if (sel == null) return false
+  const range = document.createRange()
+  range.setStart(startNode, startOff)
+  range.setEnd(endNode, endOff)
+  sel.removeAllRanges()
+  sel.addRange(range)
+  return true
+}
+
+export function RichInlineEditable(props: {
+  blockKey: string
+  initialMd: string
+  singleLine?: boolean
+  className?: string
+  style?: Record<string, string | number>
+  placeholder?: string
+  editorRef: (el: HTMLDivElement | null) => void
+  onChangeMd: (nextMd: string) => void
+  onKeyDown: (e: {
+    key: string
+    code?: string
+    ctrlKey: boolean
+    metaKey: boolean
+    altKey: boolean
+    shiftKey: boolean
+    preventDefault(): void
+    stopPropagation(): void
+  }) => void
+  onSelectionSync?: () => void
+  onClearFormat?: () => void
+  onSetAlign?: (align: BlockTextAlign) => void
+  onStepFontSize?: (delta: 1 | -1) => void
+}): unknown {
+  const elRef = useRef<HTMLDivElement | null>(null)
+  const lastMdRef = useRef<string>('\u0000__init__')
+  const lastKeyRef = useRef<string>('')
+
+  const readMd = (el: HTMLDivElement): string => {
+    const raw = domToInlineMd(el)
+    return props.singleLine === true ? raw.replace(/\r?\n/g, ' ') : raw
+  }
+
+  useEffect(() => {
+    const el = elRef.current
+    if (el == null) return
+    if (lastKeyRef.current !== props.blockKey || lastMdRef.current !== props.initialMd) {
+      el.innerHTML = inlineMdToHtml(props.initialMd)
+      lastKeyRef.current = props.blockKey
+      lastMdRef.current = props.initialMd
+    }
+  }, [props.blockKey, props.initialMd])
+
+  const emit = (): void => {
+    const el = elRef.current
+    if (el == null) return
+    const next = readMd(el)
+    if (next !== lastMdRef.current) {
+      lastMdRef.current = next
+      props.onChangeMd(next)
+    }
+  }
+
+  return h('div', {
+    ref: (el: HTMLDivElement | null) => {
+      elRef.current = el
+      props.editorRef(el)
+    },
+    className: props.className,
+    style: props.style,
+    contentEditable: true,
+    suppressContentEditableWarning: true,
+    'data-placeholder': props.placeholder ?? '',
+    onInput: () => {
+      emit()
+      props.onSelectionSync?.()
+    },
+    onBlur: () => {
+      emit()
+    },
+    onKeyUp: () => {
+      props.onSelectionSync?.()
+    },
+    onMouseUp: () => {
+      props.onSelectionSync?.()
+    },
+    onPaste: (e: { preventDefault(): void; clipboardData?: DataTransfer | null }) => {
+      e.preventDefault()
+      const raw = e.clipboardData?.getData('text/plain') ?? ''
+      const clean = props.singleLine === true ? raw.replace(/\r?\n/g, ' ') : raw
+      if (clean === '') return
+      let ok = false
+      try {
+        if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+          ok = document.execCommand('insertText', false, clean)
+        }
+      } catch { ok = false }
+      if (!ok && typeof window !== 'undefined' && typeof document !== 'undefined') {
+        const sel = window.getSelection()
+        if (sel != null && sel.rangeCount > 0) {
+          const range = sel.getRangeAt(0)
+          range.deleteContents()
+          const tn = document.createTextNode(clean)
+          range.insertNode(tn)
+          range.setStartAfter(tn)
+          range.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(range)
+        }
+      }
+      emit()
+    },
+    onKeyDown: (e: {
+      key: string
+      code?: string
+      ctrlKey: boolean
+      metaKey: boolean
+      altKey: boolean
+      shiftKey: boolean
+      preventDefault(): void
+      stopPropagation(): void
+    }) => {
+      const k = shortcutKeyOf(e)
+      if (props.singleLine === true && k === 'enter') {
+        e.preventDefault()
+        return
+      }
+      if (isModKey(e)) {
+        if (!e.shiftKey && (k === 'b' || k === 'i' || k === 'u')) {
+          e.preventDefault()
+          e.stopPropagation()
+          const cmd = k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'underline'
+          try { document.execCommand(cmd, false) } catch { /* ignore */ }
+          emit()
+          props.onSelectionSync?.()
+          return
+        }
+        if (e.shiftKey && k === 'x') {
+          e.preventDefault()
+          e.stopPropagation()
+          try { document.execCommand('strikeThrough', false) } catch { /* ignore */ }
+          emit()
+          props.onSelectionSync?.()
+          return
+        }
+        if (!e.shiftKey && k === '\\') {
+          e.preventDefault()
+          e.stopPropagation()
+          if (props.onClearFormat != null) {
+            props.onClearFormat()
+          } else {
+            try { document.execCommand('removeFormat', false) } catch { /* ignore */ }
+            emit()
+            props.onSelectionSync?.()
+          }
+          return
+        }
+        if (!e.shiftKey && props.onSetAlign != null) {
+          if (k === 'l') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('left'); return }
+          if (k === 'e') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('center'); return }
+          if (k === 'r') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('right'); return }
+          if (k === 'j') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('justify'); return }
+        }
+        if (!e.shiftKey && props.onStepFontSize != null) {
+          if (k === ']') { e.preventDefault(); e.stopPropagation(); props.onStepFontSize(1); return }
+          if (k === '[') { e.preventDefault(); e.stopPropagation(); props.onStepFontSize(-1); return }
+        }
+      }
+      props.onKeyDown(e)
+    },
+  })
+}
+
+export function renderMergedTable(
+  b: EditableTableBlock,
+  keyPrefix: string,
+  fmt?: DocFormatRecord | null,
+  onCellClick?: (r: number, c: number) => void,
+  landscape = false,
+  hl?: HighlightSpec | null,
+  hlCounter?: { n: number },
+): unknown {
+  const merged = parseTableMerges(b.rawRows)
+  const cells: TableCellSpec[][] = merged.cells
+  const effStyle = b.tableStyle ?? fmt?.table.style ?? 'grid'
+  const bdr = tableBorderStylesOf(effStyle)
+  const headerBg = fmt?.table.headerBg
+  const headerBold = fmt?.table.headerBold ?? true
+  const tblFont = fmt != null ? cssFontFamily(fmt.table.font, fmt.body.westFont) : undefined
+  const tblSize = b.fontSize != null ? String(b.fontSize) + 'pt' : (fmt != null ? String(fmt.table.size) + 'pt' : undefined)
+  const tblLine = fmt?.table.lineSpacing
+  const rowSpanOf = (r: number, c: number): number => {
+    if (cells[r]?.[c]?.vmerge !== 'restart') return 1
+    let n = 1
+    while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
+    return n
+  }
+  const colWidths = b.colWidths != null && b.colWidths.length >= b.headers.length ? b.colWidths.slice(0, b.headers.length) : null
+  const colSum = colWidths != null ? colWidths.reduce((a, c) => a + Math.max(0.5, c), 0) : 0
+  const colPcts = colWidths != null && colSum > 0
+    ? colWidths.map((w) => ((Math.max(0.5, w) / colSum) * 100).toFixed(2) + '%')
+    : null
+  const wPct = computeTableWidthPct(colWidths, landscape ? 24.0 : 14.6)
+  return h('div', { className: 'sw-md-tblwrap' },
+    h('table', {
+      className: 'sw-md-table',
+      style: {
+        ...bdr.table,
+        ...(tblFont != null ? { fontFamily: tblFont } : {}),
+        ...(tblSize != null ? { fontSize: tblSize } : {}),
+        ...(tblLine != null ? { lineHeight: tblLine } : {}),
+        ...(colPcts != null ? { tableLayout: 'fixed' } : {}),
+        ...(wPct != null && wPct < 100 ? { width: String(wPct) + '%', marginLeft: 'auto', marginRight: 'auto' } : {}),
+      },
+    },
+      colPcts != null
+        ? h('colgroup', null, ...colPcts.map((pct, ci) => h('col', { key: keyPrefix + '-col-' + String(ci), style: { width: pct } })))
+        : null,
+      h('tbody', null, cells.map((row, ri) => {
+        const rh = b.rowHeights?.[ri]
+        return h('tr', { key: keyPrefix + '-r' + String(ri), ...(rh != null && rh > 0 ? { style: { height: String(rh) + 'pt' } } : {}) },
+        row.map((cell, ci) => {
+          if (cell.merged === true || cell.vmerge === 'continue') return null
+          const span = rowSpanOf(ri, ci)
+          const colSpan = Math.max(1, Number(cell.colspan) || 1)
+          const isHeader = ri === 0
+          const tag = isHeader ? 'th' : 'td'
+          const attrs: Record<string, unknown> = {
+            key: keyPrefix + '-c' + String(ci),
+            ...(onCellClick != null ? {
+              onClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                onCellClick(ri, ci)
+              },
+            } : {}),
+          }
+          if (span > 1) attrs.rowSpan = span
+          if (colSpan > 1) attrs.colSpan = colSpan
+          const align = cell.align ?? b.colAligns?.[ci] ?? (isHeader ? fmt?.table.headerAlign : fmt?.table.align)
+          const cellBg = cell.shading === 'none'
+            ? 'transparent'
+            : (cell.shading != null && cell.shading !== ''
+              ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
+              : (isHeader && headerBg != null && headerBg !== '' ? headerBg : undefined))
+          const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
+          attrs.style = {
+            ...(isHeader ? bdr.th : bdr.td),
+            ...cellBorderStylesOf(cell.borders),
+            verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
+            ...(align != null ? { textAlign: align } : {}),
+            ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, fmt?.body.westFont) } : {}),
+            ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
+            ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+            ...(cellFg != null ? { color: cellFg } : {}),
+            ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
+          }
+          const rawCellText = cell.text ?? ''
+          const displayCellText = rawCellText.endsWith('\n') ? rawCellText + '\u00a0' : rawCellText
+          return h(tag, attrs, rawCellText === '' ? '\u00a0'
+            : (hl != null && hl.query !== '' && hlCounter != null
+              ? renderInlineRichHighlighted(displayCellText, hl, hlCounter, keyPrefix + '-c' + String(ri) + '-' + String(ci))
+              : renderInlineRich(displayCellText)))
+        }),
+      )
+      })),
+    ),
+  )
+}
+
+export function bodyParaStyleOf(fmt: DocFormatRecord | null): Record<string, string | number> | undefined {
+  if (fmt == null) return undefined
+  const b = fmt.body
+  const indent = b.firstLineIndent != null && Number.isFinite(b.firstLineIndent) ? Math.max(0, b.firstLineIndent) : 0
+  return {
+    fontFamily: cssFontFamily(b.font, b.westFont),
+    fontSize: String(b.size) + 'pt',
+    lineHeight: b.lineSpacing ?? 1.5,
+    marginTop: String(b.spaceBefore ?? 0) + 'pt',
+    marginBottom: String(b.spaceAfter ?? 0) + 'pt',
+    textIndent: indent > 0 ? String(indent) + 'em' : '0',
+    ...(b.align != null ? { textAlign: b.align === 'both' ? 'justify' : b.align } : {}),
+  }
+}
+
+export function headingStyleOf(fmt: DocFormatRecord | null, level: number): Record<string, string | number> | undefined {
+  if (fmt == null) return undefined
+  const lv = Math.max(1, Math.min(9, level))
+  const hs = fmt.headings[lv]
+  if (hs == null) return undefined
+  return {
+    fontFamily: cssFontFamily(hs.font, hs.westFont ?? fmt.body.westFont),
+    fontSize: String(hs.size) + 'pt',
+    fontWeight: hs.bold === false ? 400 : 700,
+    lineHeight: hs.lineSpacing ?? 1.35,
+    marginTop: String(hs.spaceBefore ?? 10) + 'pt',
+    marginBottom: String(hs.spaceAfter ?? 6) + 'pt',
+    ...(hs.align != null ? { textAlign: hs.align === 'both' ? 'justify' : hs.align } : {}),
+  }
+}
+
+export function captionStyleOf(fmt: DocFormatRecord | null, tag: '图' | '表'): Record<string, string | number> | undefined {
+  if (fmt == null) return undefined
+  const c = tag === '图' ? fmt.figureCaption : fmt.tableCaption
+  return {
+    fontFamily: cssFontFamily(c.font, fmt.body.westFont),
+    fontSize: String(c.size) + 'pt',
+    fontWeight: c.bold ? 700 : 400,
+    ...(c.align != null ? { textAlign: c.align === 'both' ? 'justify' : c.align } : {}),
+  }
+}

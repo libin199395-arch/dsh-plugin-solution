@@ -1,0 +1,1203 @@
+/**
+ * Hybrid-ZIP 混合增量推拉引擎、项目云端五态巡检、远端项目改名与全局资产库同步（adapter 层）。
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { safeNamePart } from '../cover.js'
+import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { mirrorHomeThreadsToShared, projectImHistoryDir, readImHistorySnapshot, sharedHomeImHistoryDir, sharedHomeImThreadsFile, syncHomeThreadsFromShared, writeImHistorySnapshot } from '../imhistory.js'
+import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from '../imstore.js'
+import type { Board } from '../schema.js'
+import { extractChatMessagesFromEvents } from '../session-diag.js'
+import { readSessionLog } from '../sessionlog.js'
+import { buildZip, parseZip } from '../zip.js'
+import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_CONCURRENCY, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+
+/** 汇总本地项目、云端项目与全局资产库的同步状态总览 */
+export async function getCloudOverview(opts: {
+  stateDir: string
+  dataRoot: string
+  projectRoot: string
+  fetchFn?: FetchFn
+}): Promise<CloudOverviewResult> {
+  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn)
+  const cfg = readAuthConfig(opts.stateDir)
+  const remoteRoot = cfg.remoteRoot
+  const proxyUrl = cfg.proxyUrl
+
+  // 1. 扫描本地 projectRoot 下的项目目录
+  const localMap = new Map<string, {
+    projectName: string
+    displayName: string
+    projectDir: string
+    version: number
+    syncState: LocalSyncState | null
+  }>()
+  if (opts.projectRoot !== '' && existsSync(opts.projectRoot)) {
+    for (const ent of readdirSync(opts.projectRoot, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue
+      if (PROJECT_SKIP_DIR_NAMES.has(ent.name)) continue
+      const dir = join(opts.projectRoot, ent.name)
+      const info = readBoardVersionOf(dir)
+      if (!info.hasBoard) continue
+      localMap.set(ent.name, {
+        projectName: ent.name,
+        displayName: info.displayName,
+        projectDir: resolve(dir),
+        version: info.version,
+        syncState: readLocalSyncStateFile(projectSyncStatePath(dir)),
+      })
+    }
+  }
+
+  // 2. 扫描远端 <remoteRoot>/projects 子目录并并发拉取各项目 manifest
+  const remoteProjectsDir = `${remoteRoot}/projects`
+  const remoteEntries = await listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl)
+  const remoteFolderNames = (remoteEntries ?? []).filter((e) => e.isFolder).map((e) => e.name)
+  const remoteMap = new Map<string, SyncManifest>()
+  await runWithConcurrency(remoteFolderNames, SYNC_CONCURRENCY, async (name) => {
+    const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl)
+    if (manifest != null) remoteMap.set(name, manifest)
+  })
+
+  // 3. 合并计算项目状态
+  const allNames = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  const projects: ProjectOverviewItem[] = allNames.map((projectName) => {
+    const local = localMap.get(projectName) ?? null
+    const remote = remoteMap.get(projectName) ?? null
+    const status = computeProjectSyncStatus(
+      local != null,
+      remote != null,
+      local?.version ?? 0,
+      remote,
+      local?.syncState ?? null,
+    )
+    return {
+      projectName,
+      displayName: local?.displayName ?? remote?.displayName ?? projectName,
+      projectDir: local?.projectDir ?? null,
+      status,
+      localVersion: local != null ? local.version : null,
+      remoteVersion: remote != null ? remote.boardVersion : null,
+      baseVersion: local?.syncState?.baseBoardVersion ?? null,
+      lastSyncAt: local?.syncState?.lastSyncAt || null,
+      remoteUpdatedAt: remote?.updatedAt || null,
+      remoteDeviceName: remote?.deviceName || null,
+      ...(local?.syncState?.pendingRemoteRenameFrom ? { pendingRemoteRenameFrom: local.syncState.pendingRemoteRenameFrom } : {}),
+    }
+  })
+
+  // 4. 汇总全局资产库状态
+  const localAssetFiles = collectAssetFiles(opts.dataRoot)
+  const localAssetCount = Object.keys(localAssetFiles).length
+  const localAssetsHash = hashManifestFiles(localAssetFiles)
+  const assetsState = readLocalSyncStateFile(assetsSyncStatePath(opts.stateDir))
+  const remoteAssetsManifest = await fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl)
+
+  let assetsStatus: SyncStatus
+  if (remoteAssetsManifest == null) {
+    assetsStatus = localAssetCount > 0 ? 'local_only' : 'synced'
+  } else if (assetsState == null) {
+    if (localAssetCount === 0) assetsStatus = 'remote_only'
+    else if (localAssetsHash === hashManifestFiles(remoteAssetsManifest.files)) assetsStatus = 'synced'
+    else assetsStatus = 'conflict'
+  } else {
+    const localChanged = assetsState.filesHash != null && localAssetsHash !== assetsState.filesHash
+    const remoteChanged = remoteAssetsManifest.boardVersion > assetsState.baseBoardVersion
+      || (remoteAssetsManifest.updatedAt !== '' && remoteAssetsManifest.updatedAt !== assetsState.remoteUpdatedAt)
+    if (localChanged && remoteChanged) assetsStatus = 'conflict'
+    else if (localChanged) assetsStatus = 'local_ahead'
+    else if (remoteChanged) assetsStatus = 'remote_ahead'
+    else assetsStatus = 'synced'
+  }
+
+  return {
+    remoteRoot,
+    projects,
+    assets: {
+      status: assetsStatus,
+      localFileCount: localAssetCount,
+      remoteFileCount: remoteAssetsManifest != null ? Object.keys(remoteAssetsManifest.files).length : 0,
+      localVersion: assetsState?.baseBoardVersion ?? null,
+      remoteVersion: remoteAssetsManifest?.boardVersion ?? null,
+      lastSyncAt: assetsState?.lastSyncAt || null,
+      remoteUpdatedAt: remoteAssetsManifest?.updatedAt || null,
+      remoteDeviceName: remoteAssetsManifest?.deviceName || null,
+    },
+  }
+}
+
+export interface HybridPushPlanResult {
+  manifestFiles: Record<string, SyncFileEntry>
+  bundleSha256?: string
+  bundleSize: number
+  bundleFileCount: number
+  uploadedFiles: string[]
+  deletedFiles: string[]
+  skipped: number
+}
+
+async function executeHybridPush(opts: {
+  token: string
+  scopeRemotePath: string
+  baseDir: string
+  localFiles: Record<string, SyncFileEntry>
+  remoteManifest: SyncManifest | null
+  fetchFn?: FetchFn
+  proxyUrl?: string
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<HybridPushPlanResult> {
+  const { token, scopeRemotePath, baseDir, localFiles, remoteManifest, fetchFn, proxyUrl, onProgress, signal } = opts
+  assertNotAborted(signal)
+
+  const remoteFiles = remoteManifest?.files ?? {}
+  const isRemoteHybrid = remoteManifest?.mode === 'hybrid-zip'
+
+  // 1. 按 256 KiB 阈值拆分小文件（bundle）与大文件（blob），并统计真实业务文件变更数
+  const smallFiles: Record<string, SyncFileEntry> = {}
+  const largeFiles: Record<string, SyncFileEntry> = {}
+  const manifestFiles: Record<string, SyncFileEntry> = {}
+  const uploadedFiles: string[] = []
+  let skipped = 0
+
+  for (const [rel, entry] of Object.entries(localFiles)) {
+    const storage: SyncFileStorage = entry.size < SMALL_FILE_THRESHOLD ? 'bundle' : 'blob'
+    const tagged: SyncFileEntry = { size: entry.size, sha256: entry.sha256, storage }
+    manifestFiles[rel] = tagged
+    if (storage === 'bundle') smallFiles[rel] = tagged
+    else largeFiles[rel] = tagged
+
+    const remoteEntry = remoteFiles[rel]
+    if (remoteEntry != null && remoteEntry.sha256 === entry.sha256) {
+      skipped += 1
+    } else {
+      uploadedFiles.push(rel)
+    }
+  }
+  uploadedFiles.sort()
+
+  const deletedFiles = Object.keys(remoteFiles)
+    .filter((rel) => !Object.prototype.hasOwnProperty.call(localFiles, rel))
+    .sort()
+
+  // 2. 对比 smallFiles 与远端 storage === 'bundle' 集合，决定是否需要打包并上传 small-bundle.zip
+  const smallKeys = Object.keys(smallFiles).sort()
+  const remoteBundleMap: Record<string, SyncFileEntry> = {}
+  const remoteBlobMap: Record<string, SyncFileEntry> = {}
+  if (isRemoteHybrid) {
+    for (const [rel, entry] of Object.entries(remoteFiles)) {
+      if (entry.storage === 'bundle') remoteBundleMap[rel] = entry
+      else if (entry.storage === 'blob') remoteBlobMap[rel] = entry
+    }
+  }
+  const remoteBundleKeys = Object.keys(remoteBundleMap)
+
+  let needsBundleUpload = false
+  let needDeleteOldBundle = false
+  let bundleBuf: Buffer | null = null
+  let bundleSha256: string | undefined
+  let bundleSize = 0
+
+  if (smallKeys.length === 0) {
+    needDeleteOldBundle = isRemoteHybrid && ((remoteManifest?.bundleFileCount ?? 0) > 0 || Boolean(remoteManifest?.bundleSha256))
+  } else {
+    const smallChanged = !isRemoteHybrid
+      || !remoteManifest?.bundleSha256
+      || remoteBundleKeys.length !== smallKeys.length
+      || smallKeys.some((rel) => remoteBundleMap[rel]?.sha256 !== smallFiles[rel].sha256)
+
+    if (smallChanged) {
+      needsBundleUpload = true
+      emitProgress(onProgress, {
+        phase: 'packing',
+        done: 0,
+        total: smallKeys.length,
+        detail: `正在打包 ${smallKeys.length} 个小文件…`,
+      })
+      const zipEntries: Array<{ name: string; data: Buffer }> = []
+      for (let i = 0; i < smallKeys.length; i += 1) {
+        assertNotAborted(signal)
+        const rel = smallKeys[i]
+        const full = join(baseDir, ...rel.split('/'))
+        zipEntries.push({ name: rel, data: readFileSync(full) })
+      }
+      assertNotAborted(signal)
+      bundleBuf = buildZip(zipEntries)
+      bundleSha256 = sha256OfBuffer(bundleBuf)
+      bundleSize = bundleBuf.length
+      emitProgress(onProgress, {
+        phase: 'packing',
+        done: smallKeys.length,
+        total: smallKeys.length,
+        detail: `已打包 ${smallKeys.length} 个小文件`,
+      })
+    } else {
+      bundleSha256 = remoteManifest?.bundleSha256
+      bundleSize = remoteManifest?.bundleSize ?? 0
+    }
+  }
+
+  // 3. 对比 largeFiles 与远端 storage === 'blob' 集合
+  const largeKeys = Object.keys(largeFiles).sort()
+  const largeToUpload = largeKeys.filter((rel) => remoteBlobMap[rel]?.sha256 !== largeFiles[rel].sha256)
+  const largeToDelete = Object.keys(remoteBlobMap)
+    .filter((rel) => !Object.prototype.hasOwnProperty.call(largeFiles, rel))
+    .sort()
+
+  // 4. 执行传输：先传小文件合包（单次请求），再并发传大文件并清理远端移除的大文件
+  const totalTasks = (needsBundleUpload ? 1 : 0)
+    + largeToUpload.length
+    + largeToDelete.length
+    + (needDeleteOldBundle ? 1 : 0)
+  const bytesTotal = (needsBundleUpload && bundleBuf != null ? bundleBuf.length : 0)
+    + largeToUpload.reduce((sum, rel) => sum + largeFiles[rel].size, 0)
+  let doneTasks = 0
+  let bytesDone = 0
+
+  if (totalTasks > 0) {
+    emitProgress(onProgress, {
+      phase: 'transferring',
+      done: 0,
+      total: totalTasks,
+      detail: needsBundleUpload ? SMALL_BUNDLE_NAME : (largeToUpload[0] ?? largeToDelete[0] ?? ''),
+      bytesDone: 0,
+      bytesTotal,
+    })
+  }
+
+  if (needsBundleUpload && bundleBuf != null) {
+    assertNotAborted(signal)
+    await uploadFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, bundleBuf, fetchFn, proxyUrl, undefined, signal)
+    doneTasks += 1
+    bytesDone += bundleBuf.length
+    emitProgress(onProgress, {
+      phase: 'transferring',
+      done: doneTasks,
+      total: totalTasks,
+      detail: SMALL_BUNDLE_NAME,
+      bytesDone,
+      bytesTotal,
+    })
+  }
+
+  await runWithConcurrency(largeToUpload, SYNC_UPLOAD_CONCURRENCY, async (rel) => {
+    assertNotAborted(signal)
+    const full = join(baseDir, ...rel.split('/'))
+    const buf = readFileSync(full)
+    await uploadFile(token, `${scopeRemotePath}/files/${rel}`, buf, fetchFn, proxyUrl, undefined, signal)
+    doneTasks += 1
+    bytesDone += buf.length
+    emitProgress(onProgress, {
+      phase: 'transferring',
+      done: doneTasks,
+      total: totalTasks,
+      detail: rel,
+      bytesDone,
+      bytesTotal,
+    })
+  }, signal)
+
+  await runWithConcurrency(largeToDelete, SYNC_UPLOAD_CONCURRENCY, async (rel) => {
+    assertNotAborted(signal)
+    await deleteRemoteFile(token, `${scopeRemotePath}/files/${rel}`, fetchFn, proxyUrl, undefined, signal)
+    doneTasks += 1
+    emitProgress(onProgress, {
+      phase: 'transferring',
+      done: doneTasks,
+      total: totalTasks,
+      detail: `清理 ${rel}`,
+      bytesDone,
+      bytesTotal,
+    })
+  }, signal)
+
+  if (needDeleteOldBundle) {
+    assertNotAborted(signal)
+    await deleteRemoteFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, proxyUrl, undefined, signal)
+    doneTasks += 1
+    emitProgress(onProgress, {
+      phase: 'transferring',
+      done: doneTasks,
+      total: totalTasks,
+      detail: `清理 ${SMALL_BUNDLE_NAME}`,
+      bytesDone,
+      bytesTotal,
+    })
+  }
+
+  return {
+    manifestFiles,
+    ...(bundleSha256 ? { bundleSha256 } : {}),
+    bundleSize,
+    bundleFileCount: smallKeys.length,
+    uploadedFiles,
+    deletedFiles,
+    skipped,
+  }
+}
+
+export interface HybridPullResult {
+  downloadedFiles: string[]
+  deletedFiles: string[]
+  skipped: number
+}
+
+async function executeHybridPull(opts: {
+  token: string
+  scopeRemotePath: string
+  baseDir: string
+  localFiles: Record<string, SyncFileEntry>
+  remoteManifest: SyncManifest
+  shouldSkipFile: (relPosix: string, isDir: boolean) => boolean
+  missingLabel: string
+  fetchFn?: FetchFn
+  proxyUrl?: string
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<HybridPullResult> {
+  const {
+    token,
+    scopeRemotePath,
+    baseDir,
+    localFiles,
+    remoteManifest,
+    shouldSkipFile,
+    missingLabel,
+    fetchFn,
+    proxyUrl,
+    onProgress,
+    signal,
+  } = opts
+  assertNotAborted(signal)
+
+  // 过滤远端清单中的安全且可同步条目（绝不覆盖 workbench.json / workspace.json / sync-state.json 等）
+  const validRemoteFiles: Record<string, SyncFileEntry> = {}
+  const toDownload: string[] = []
+  let skipped = 0
+
+  for (const [rawRel, entry] of Object.entries(remoteManifest.files)) {
+    const parts = validateSafeScopeRelPath(rawRel)
+    if (parts == null) continue
+    const rel = parts.join('/')
+    if (shouldSkipFile(rel, false)) continue
+    const destAbs = resolve(baseDir, ...parts)
+    if (!isInsideDir(baseDir, destAbs)) continue
+    validRemoteFiles[rel] = entry
+    const localEntry = localFiles[rel]
+    if (localEntry != null && localEntry.sha256 === entry.sha256) {
+      skipped += 1
+    } else {
+      toDownload.push(rel)
+    }
+  }
+  toDownload.sort()
+
+  const toDelete = Object.keys(localFiles)
+    .filter((rel) => !Object.prototype.hasOwnProperty.call(validRemoteFiles, rel))
+    .sort()
+
+  if (remoteManifest.mode === 'hybrid-zip') {
+    const bundleToApply = toDownload.filter((rel) => validRemoteFiles[rel].storage === 'bundle')
+    const blobsToDownload = toDownload.filter((rel) => validRemoteFiles[rel].storage !== 'bundle')
+    const needsBundleDownload = bundleToApply.length > 0
+
+    const totalTasks = (needsBundleDownload ? 1 : 0) + blobsToDownload.length
+    const bytesTotal = (needsBundleDownload ? (remoteManifest.bundleSize ?? 0) : 0)
+      + blobsToDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
+    let doneTasks = 0
+    let bytesDone = 0
+
+    if (totalTasks > 0) {
+      emitProgress(onProgress, {
+        phase: 'transferring',
+        done: 0,
+        total: totalTasks,
+        detail: needsBundleDownload ? SMALL_BUNDLE_NAME : (blobsToDownload[0] ?? ''),
+        bytesDone: 0,
+        bytesTotal,
+      })
+    }
+
+    let bundleBuf: Buffer | null = null
+    if (needsBundleDownload) {
+      assertNotAborted(signal)
+      bundleBuf = await downloadFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, proxyUrl, undefined, signal)
+      if (bundleBuf == null) {
+        throw new CloudSyncError(`云端缺少小文件合包：${SMALL_BUNDLE_NAME}`, 'REMOTE_FILE_MISSING', 502)
+      }
+      doneTasks += 1
+      bytesDone += bundleBuf.length
+      emitProgress(onProgress, {
+        phase: 'transferring',
+        done: doneTasks,
+        total: totalTasks,
+        detail: SMALL_BUNDLE_NAME,
+        bytesDone,
+        bytesTotal: Math.max(bytesTotal, bytesDone),
+      })
+    }
+
+    await runWithConcurrency(blobsToDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
+      assertNotAborted(signal)
+      const parts = rel.split('/')
+      const destAbs = resolve(baseDir, ...parts)
+      if (!isInsideDir(baseDir, destAbs)) {
+        throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+      }
+      const remoteObjPath = validRemoteFiles[rel].storage === 'blob'
+        ? `${scopeRemotePath}/files/${rel}`
+        : `${scopeRemotePath}/${rel}`
+      const buf = await downloadFile(token, remoteObjPath, fetchFn, proxyUrl, undefined, signal)
+      if (buf == null) {
+        throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
+      }
+      mkdirSync(dirname(destAbs), { recursive: true })
+      writeFileAtomic(destAbs, buf)
+      doneTasks += 1
+      bytesDone += buf.length
+      emitProgress(onProgress, {
+        phase: 'transferring',
+        done: doneTasks,
+        total: totalTasks,
+        detail: rel,
+        bytesDone,
+        bytesTotal: Math.max(bytesTotal, bytesDone),
+      })
+    }, signal)
+
+    if (needsBundleDownload && bundleBuf != null) {
+      assertNotAborted(signal)
+      emitProgress(onProgress, {
+        phase: 'extracting',
+        done: 0,
+        total: bundleToApply.length,
+        detail: `正在解包 ${bundleToApply.length} 个小文件…`,
+      })
+      const zipMap = parseZip(bundleBuf)
+      for (let i = 0; i < bundleToApply.length; i += 1) {
+        assertNotAborted(signal)
+        const rel = bundleToApply[i]
+        const parts = validateSafeScopeRelPath(rel)
+        if (parts == null || shouldSkipFile(rel, false)) continue
+        const destAbs = resolve(baseDir, ...parts)
+        if (!isInsideDir(baseDir, destAbs)) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+        }
+        const buf = zipMap.get(rel)
+        if (buf == null) {
+          throw new CloudSyncError(`小文件合包缺少清单声明的文件：${rel}`, 'REMOTE_FILE_MISSING', 502)
+        }
+        mkdirSync(dirname(destAbs), { recursive: true })
+        writeFileAtomic(destAbs, buf)
+        if ((i + 1) % 25 === 0 || i + 1 === bundleToApply.length) {
+          emitProgress(onProgress, {
+            phase: 'extracting',
+            done: i + 1,
+            total: bundleToApply.length,
+            detail: rel,
+          })
+        }
+      }
+    }
+  } else {
+    // 兼容旧版逐文件远端 manifest
+    const totalTasks = toDownload.length
+    const bytesTotal = toDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
+    let doneTasks = 0
+    let bytesDone = 0
+    if (totalTasks > 0) {
+      emitProgress(onProgress, {
+        phase: 'transferring',
+        done: 0,
+        total: totalTasks,
+        detail: toDownload[0] ?? '',
+        bytesDone: 0,
+        bytesTotal,
+      })
+    }
+    await runWithConcurrency(toDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
+      assertNotAborted(signal)
+      const parts = rel.split('/')
+      const destAbs = resolve(baseDir, ...parts)
+      if (!isInsideDir(baseDir, destAbs)) {
+        throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+      }
+      const buf = await downloadFile(token, `${scopeRemotePath}/${rel}`, fetchFn, proxyUrl, undefined, signal)
+      if (buf == null) {
+        throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
+      }
+      mkdirSync(dirname(destAbs), { recursive: true })
+      writeFileAtomic(destAbs, buf)
+      doneTasks += 1
+      bytesDone += buf.length
+      emitProgress(onProgress, {
+        phase: 'transferring',
+        done: doneTasks,
+        total: totalTasks,
+        detail: rel,
+        bytesDone,
+        bytesTotal: Math.max(bytesTotal, bytesDone),
+      })
+    }, signal)
+  }
+
+  for (const rel of toDelete) {
+    assertNotAborted(signal)
+    if (shouldSkipFile(rel, false)) continue
+    const abs = resolve(baseDir, ...rel.split('/'))
+    if (!isInsideDir(baseDir, abs)) continue
+    try { rmSync(abs, { force: true }) } catch { /* ignore */ }
+  }
+
+  return {
+    downloadedFiles: toDownload,
+    deletedFiles: toDelete,
+    skipped,
+  }
+}
+
+/**
+ * 轻量同步重命名 OneDrive 云盘上的单个项目目录（单次 Graph `PATCH`，零文件重传）：
+ *  - 未连接 OneDrive：静默跳过；
+ *  - 新旧安全名一致：静默跳过；
+ *  - 200 OK：清除本地 `sync-state.json` 中的 `pendingRemoteRenameFrom`（如有）；
+ *  - 404 Not Found：云盘尚无旧目录（`local_only`），清除残留 `pendingRemoteRenameFrom` 并静默跳过；
+ *  - 409 Conflict：云盘已存在同名目标目录，返回冲突告警（绝不覆盖）；
+ *  - 网络/服务异常：若传入 `projectDir` 且本地已有 `sync-state.json`，写入 `pendingRemoteRenameFrom` 待下次推送自动补救。
+ */
+export async function renameRemoteProject(opts: {
+  stateDir: string
+  oldProjectName: string
+  newProjectName: string
+  projectDir?: string
+  fetchFn?: FetchFn
+  signal?: AbortSignal
+}): Promise<{
+  ok: boolean
+  renamed?: boolean
+  skipped?: boolean
+  reason?: 'not_connected' | 'same_name' | 'remote_not_found'
+  conflict?: boolean
+  error?: string
+}> {
+  if (getCloudStatus(opts.stateDir).connected !== true) {
+    return { ok: true, skipped: true, reason: 'not_connected' }
+  }
+
+  let oldSafe: string
+  let newSafe: string
+  try {
+    const oldRaw = String(opts.oldProjectName ?? '').trim()
+    const newRaw = String(opts.newProjectName ?? '').trim()
+    oldSafe = validateProjectName(safeNamePart(oldRaw) || oldRaw)
+    newSafe = validateProjectName(safeNamePart(newRaw) || newRaw)
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+
+  if (oldSafe === newSafe) {
+    return { ok: true, skipped: true, reason: 'same_name' }
+  }
+
+  const clearPendingFlag = (): void => {
+    if (opts.projectDir == null || opts.projectDir.trim() === '') return
+    try {
+      const syncFile = projectSyncStatePath(resolve(opts.projectDir))
+      const existing = readLocalSyncStateFile(syncFile)
+      if (existing != null && existing.pendingRemoteRenameFrom != null) {
+        const { pendingRemoteRenameFrom: _drop, ...rest } = existing
+        writeLocalSyncStateFile(syncFile, rest)
+      }
+    } catch { /* 清理离线标记失败不阻断 */ }
+  }
+
+  const markPendingFlag = (): void => {
+    if (opts.projectDir == null || opts.projectDir.trim() === '') return
+    try {
+      const syncFile = projectSyncStatePath(resolve(opts.projectDir))
+      const existing = readLocalSyncStateFile(syncFile)
+      if (existing == null) return
+      const originOld = existing.pendingRemoteRenameFrom || oldSafe
+      if (originOld === newSafe) {
+        const { pendingRemoteRenameFrom: _drop, ...rest } = existing
+        writeLocalSyncStateFile(syncFile, rest)
+      } else {
+        writeLocalSyncStateFile(syncFile, { ...existing, pendingRemoteRenameFrom: originOld })
+      }
+    } catch { /* 写离线标记失败不阻断 */ }
+  }
+
+  try {
+    assertNotAborted(opts.signal)
+    const token = await ensureValidAccessToken(
+      opts.stateDir,
+      opts.fetchFn,
+      opts.fetchFn != null ? 0 : undefined,
+      opts.signal,
+    )
+    const cfg = readAuthConfig(opts.stateDir)
+    const oldRemotePath = `${cfg.remoteRoot}/projects/${oldSafe}`
+    const encodedOldRemotePath = encodeGraphPath(oldRemotePath)
+    const url = `${GRAPH_BASE}/me/drive/root:/${encodedOldRemotePath}`
+    const res = await requestWithRetry(
+      url,
+      {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ name: newSafe }),
+      },
+      opts.fetchFn,
+      opts.fetchFn != null ? 0 : undefined,
+      cfg.proxyUrl,
+      opts.signal,
+    )
+    if (res.status === 200 || res.ok) {
+      clearPendingFlag()
+      return { ok: true, renamed: true }
+    }
+    if (res.status === 404) {
+      clearPendingFlag()
+      return { ok: true, skipped: true, reason: 'remote_not_found' }
+    }
+    if (res.status === 409) {
+      return { ok: false, conflict: true, error: '云盘中已存在同名目录，请前往云同步检查' }
+    }
+    const err = await formatGraphError(res, '云盘目录重命名')
+    markPendingFlag()
+    return { ok: false, error: err.message }
+  } catch (e) {
+    markPendingFlag()
+    const msg = e instanceof CloudSyncError
+      ? e.message
+      : (e instanceof Error ? formatNetworkError(e) : String(e))
+    return { ok: false, error: msg }
+  }
+}
+
+/** 推送项目前补齐存量本机历史日志到 `.plan-board/im-history/`（失败静默跳过，绝不阻塞同步） */
+function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string): void {
+  try {
+    const home = (dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
+    const historyDir = projectImHistoryDir(projectDir)
+    const candidates: Array<{ threadId: string; sessionId: string }> = []
+
+    for (const t of readIdeaThreads(projectDir)) {
+      if (t.sessionId !== '') candidates.push({ threadId: t.id, sessionId: t.sessionId })
+    }
+
+    const boardPath = join(projectDir, '.plan-board', 'plan.board.json')
+    if (existsSync(boardPath)) {
+      try {
+        const board = JSON.parse(readFileSync(boardPath, 'utf8')) as Partial<Board> | null
+        const nodes = Array.isArray(board?.nodes) ? board.nodes : []
+        for (const n of nodes) {
+          if (n == null || typeof n !== 'object') continue
+          const nid = typeof n.id === 'string' ? n.id.trim() : ''
+          if (nid === '') continue
+          const cid = typeof n.childId === 'string' ? n.childId.trim() : ''
+          if (cid !== '') candidates.push({ threadId: 'unit:' + nid, sessionId: cid })
+          const rcid = typeof n.review?.childId === 'string' ? n.review.childId.trim() : ''
+          if (rcid !== '') candidates.push({ threadId: 'review:' + nid, sessionId: rcid })
+        }
+      } catch { /* 坏板子静默跳过 */ }
+    }
+
+    for (const c of candidates) {
+      try {
+        const evs = readSessionLog(home, c.sessionId)
+        if (evs.length === 0) continue
+        const extracted = extractChatMessagesFromEvents(evs, { projectDir })
+        if (extracted.messages.length === 0) continue
+        const existing = readImHistorySnapshot(historyDir, c.threadId)
+        if (
+          existing == null
+          || existing.sessionId !== c.sessionId
+          || extracted.messages.length > existing.messages.length
+        ) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: c.threadId,
+            sessionId: c.sessionId,
+            messages: extracted.messages,
+            metrics: extracted.metrics,
+          })
+        }
+      } catch { /* 单条补齐失败静默跳过 */ }
+    }
+  } catch { /* 整体失败静默跳过 */ }
+}
+
+/** 推送全局资产库前补齐存量首页会话清单与本机历史日志到 `<dataRoot>/shared/im-home/`（失败静默跳过） */
+function backfillHomeImHistorySnapshots(stateDir: string, dataRoot: string, dshHome?: string): void {
+  try {
+    const sd = String(stateDir ?? '').trim()
+    const dr = String(dataRoot ?? '').trim()
+    if (sd === '' || dr === '') return
+    const threads = readIdeaThreads(HOME_IM_SCOPE, homeImThreadsFile(sd))
+    if (threads.length > 0) {
+      mirrorHomeThreadsToShared(sd, dr)
+    }
+    const home = (dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
+    const historyDir = sharedHomeImHistoryDir(dr)
+    for (const t of threads) {
+      if (t.sessionId === '') continue
+      try {
+        const evs = readSessionLog(home, t.sessionId)
+        if (evs.length === 0) continue
+        const extracted = extractChatMessagesFromEvents(evs)
+        if (extracted.messages.length === 0) continue
+        const existing = readImHistorySnapshot(historyDir, t.id)
+        if (
+          existing == null
+          || existing.sessionId !== t.sessionId
+          || extracted.messages.length > existing.messages.length
+        ) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: t.id,
+            sessionId: t.sessionId,
+            messages: extracted.messages,
+            metrics: extracted.metrics,
+          })
+        }
+      } catch { /* 单条补齐失败静默跳过 */ }
+    }
+  } catch { /* 整体失败静默跳过 */ }
+}
+
+/** 增量推送单个项目到 OneDrive（小文件合包 + 大文件独立增量 + 防覆盖版本闸门 + 最后写 manifest） */
+export async function pushProject(opts: {
+  stateDir: string
+  projectDir: string
+  projectName?: string
+  force?: boolean
+  deviceName?: string
+  dshHome?: string
+  fetchFn?: FetchFn
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<PushProjectResult> {
+  assertNotAborted(opts.signal)
+  const projectDir = resolve(opts.projectDir)
+  if (!existsSync(projectDir) || !statSync(projectDir).isDirectory()) {
+    throw new CloudSyncError('找不到本地项目目录：' + projectDir, 'PROJECT_NOT_FOUND', 404)
+  }
+  const rawName = (opts.projectName ?? '').trim() || basename(projectDir)
+  const projectName = validateProjectName(safeNamePart(rawName) || rawName)
+
+  emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
+  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const cfg = readAuthConfig(opts.stateDir)
+  const remoteRoot = cfg.remoteRoot
+  const proxyUrl = cfg.proxyUrl
+  const scopeRemotePath = `${remoteRoot}/projects/${projectName}`
+
+  const { version: localVersion, displayName: localDisplayName } = readBoardVersionOf(projectDir)
+  let localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+  const pendingFrom = localState?.pendingRemoteRenameFrom?.trim() ?? ''
+  if (pendingFrom !== '' && pendingFrom !== projectName) {
+    const renameRes = await renameRemoteProject({
+      stateDir: opts.stateDir,
+      oldProjectName: pendingFrom,
+      newProjectName: projectName,
+      projectDir,
+      fetchFn: opts.fetchFn,
+      signal: opts.signal,
+    })
+    assertNotAborted(opts.signal)
+    if (renameRes.ok) {
+      localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+    }
+  }
+  const baseVersion = localState?.baseBoardVersion ?? 0
+  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+
+  if (!opts.force && remoteManifest != null) {
+    const remoteUpdatedChanged = localState == null || localState.remoteUpdatedAt !== remoteManifest.updatedAt
+    if (remoteManifest.boardVersion > baseVersion && remoteUpdatedChanged) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'remote_newer',
+        localVersion,
+        remoteVersion: remoteManifest.boardVersion,
+        baseVersion,
+      }
+    }
+  }
+
+  assertNotAborted(opts.signal)
+  backfillProjectImHistorySnapshots(projectDir, opts.dshHome)
+  const localFiles = collectProjectFiles(projectDir)
+  const pushed = await executeHybridPush({
+    token,
+    scopeRemotePath,
+    baseDir: projectDir,
+    localFiles,
+    remoteManifest,
+    fetchFn: opts.fetchFn,
+    proxyUrl,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  })
+
+  // 最后一步才上传 .sync-manifest.json，确保半截中断或取消不破坏远端一致性
+  assertNotAborted(opts.signal)
+  emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
+  const updatedAt = new Date().toISOString()
+  const manifest: SyncManifest = {
+    schema: SYNC_MANIFEST_SCHEMA,
+    mode: 'hybrid-zip',
+    ...(localDisplayName !== '' ? { displayName: localDisplayName } : {}),
+    boardVersion: localVersion,
+    updatedAt,
+    deviceName: opts.deviceName?.trim() || defaultDeviceName(),
+    ...(pushed.bundleSha256 ? { bundleSha256: pushed.bundleSha256 } : {}),
+    bundleSize: pushed.bundleSize,
+    bundleFileCount: pushed.bundleFileCount,
+    files: pushed.manifestFiles,
+  }
+  await uploadFile(
+    token,
+    `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
+    Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
+    opts.fetchFn,
+    proxyUrl,
+    undefined,
+    opts.signal,
+  )
+
+  writeLocalSyncStateFile(projectSyncStatePath(projectDir), {
+    schema: LOCAL_SYNC_STATE_SCHEMA,
+    baseBoardVersion: localVersion,
+    remoteUpdatedAt: updatedAt,
+    lastSyncAt: updatedAt,
+    remoteRoot,
+    filesHash: hashManifestFiles(pushed.manifestFiles),
+  })
+
+  emitProgress(opts.onProgress, { phase: 'done', done: 1, total: 1, detail: '同步完成' })
+  return {
+    ok: true,
+    projectDir,
+    projectName,
+    uploaded: pushed.uploadedFiles.length,
+    deleted: pushed.deletedFiles.length,
+    skipped: pushed.skipped,
+    uploadedFiles: pushed.uploadedFiles,
+    deletedFiles: pushed.deletedFiles,
+    boardVersion: localVersion,
+    updatedAt,
+  }
+}
+
+/** 增量拉取单个云端项目到 `<projectRoot>/<projectName>`（hybrid-zip 极速解包 + 旧版兼容 + 版本闸门 + 路径穿越校验 + 清理跨机 scenario.dir） */
+export async function pullProject(opts: {
+  stateDir: string
+  projectRoot: string
+  projectName: string
+  projectDir?: string
+  force?: boolean
+  fetchFn?: FetchFn
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<PullProjectResult> {
+  assertNotAborted(opts.signal)
+  const projectName = validateProjectName(opts.projectName)
+  const projectRoot = resolve(opts.projectRoot)
+  const targetDir = opts.projectDir != null && opts.projectDir.trim() !== ''
+    ? resolve(opts.projectDir)
+    : resolve(projectRoot, projectName)
+
+  if (opts.projectDir == null && !isInsideDir(projectRoot, targetDir)) {
+    throw new CloudSyncError('目标项目目录越界：' + projectName, 'PATH_TRAVERSAL', 400)
+  }
+
+  emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
+  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const cfg = readAuthConfig(opts.stateDir)
+  const remoteRoot = cfg.remoteRoot
+  const proxyUrl = cfg.proxyUrl
+  const scopeRemotePath = `${remoteRoot}/projects/${projectName}`
+
+  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  if (remoteManifest == null) {
+    throw new CloudSyncError(`云端找不到项目「${projectName}」的同步清单`, 'REMOTE_NOT_FOUND', 404)
+  }
+
+  const localExists = existsSync(targetDir) && statSync(targetDir).isDirectory()
+  if (localExists && !opts.force) {
+    const { version: localVersion, hasBoard } = readBoardVersionOf(targetDir)
+    const localState = readLocalSyncStateFile(projectSyncStatePath(targetDir))
+    const baseVersion = localState?.baseBoardVersion ?? 0
+    if (hasBoard && localVersion > baseVersion) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'local_newer',
+        localVersion,
+        remoteVersion: remoteManifest.boardVersion,
+        baseVersion,
+      }
+    }
+  }
+
+  assertNotAborted(opts.signal)
+  mkdirSync(targetDir, { recursive: true })
+  const localFiles = collectProjectFiles(targetDir)
+
+  const pulled = await executeHybridPull({
+    token,
+    scopeRemotePath,
+    baseDir: targetDir,
+    localFiles,
+    remoteManifest,
+    shouldSkipFile: shouldSkipProjectEntry,
+    missingLabel: '云端缺少清单声明的文件',
+    fetchFn: opts.fetchFn,
+    proxyUrl,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  })
+
+  // 清理拉取下来的 plan.board.json 中的跨机绝对路径 scenario.dir（保留 scenario.id 与 scenario.name）
+  assertNotAborted(opts.signal)
+  emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
+  const boardHit = readBoardJsonOf(targetDir)
+  if (boardHit != null && boardHit.board.scenario != null && 'dir' in boardHit.board.scenario) {
+    delete boardHit.board.scenario.dir
+    writeFileSyncRetry(boardHit.path, JSON.stringify(boardHit.board, null, 2), 'utf8')
+  }
+
+  const finalBoardVersion = boardHit != null && typeof boardHit.board.version === 'number'
+    ? boardHit.board.version
+    : remoteManifest.boardVersion
+
+  const finalFiles = collectProjectFiles(targetDir)
+  writeLocalSyncStateFile(projectSyncStatePath(targetDir), {
+    schema: LOCAL_SYNC_STATE_SCHEMA,
+    baseBoardVersion: finalBoardVersion,
+    remoteUpdatedAt: remoteManifest.updatedAt,
+    lastSyncAt: new Date().toISOString(),
+    remoteRoot,
+    filesHash: hashManifestFiles(finalFiles),
+  })
+
+  emitProgress(opts.onProgress, { phase: 'done', done: 1, total: 1, detail: '同步完成' })
+  return {
+    ok: true,
+    projectDir: targetDir,
+    projectName,
+    downloaded: pulled.downloadedFiles.length,
+    deleted: pulled.deletedFiles.length,
+    skipped: pulled.skipped,
+    downloadedFiles: pulled.downloadedFiles,
+    deletedFiles: pulled.deletedFiles,
+    boardVersion: finalBoardVersion,
+  }
+}
+
+/** 增量推送全局资产库（scenarios / library / formats / covers / deliverables / shared） */
+export async function pushAssets(opts: {
+  stateDir: string
+  dataRoot: string
+  force?: boolean
+  deviceName?: string
+  dshHome?: string
+  fetchFn?: FetchFn
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<PushAssetsResult> {
+  assertNotAborted(opts.signal)
+  const dataRoot = resolve(opts.dataRoot)
+  emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
+  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const cfg = readAuthConfig(opts.stateDir)
+  const remoteRoot = cfg.remoteRoot
+  const proxyUrl = cfg.proxyUrl
+  const scopeRemotePath = `${remoteRoot}/assets`
+
+  const stateFile = assetsSyncStatePath(opts.stateDir)
+  const localState = readLocalSyncStateFile(stateFile)
+  const baseVersion = localState?.baseBoardVersion ?? 0
+  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+
+  if (!opts.force && remoteManifest != null) {
+    const remoteUpdatedChanged = localState == null || localState.remoteUpdatedAt !== remoteManifest.updatedAt
+    if (remoteManifest.boardVersion > baseVersion && remoteUpdatedChanged) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'remote_newer',
+        localVersion: baseVersion,
+        remoteVersion: remoteManifest.boardVersion,
+        baseVersion,
+      }
+    }
+  }
+
+  assertNotAborted(opts.signal)
+  backfillHomeImHistorySnapshots(opts.stateDir, dataRoot, opts.dshHome)
+  const localFiles = collectAssetFiles(dataRoot)
+  const pushed = await executeHybridPush({
+    token,
+    scopeRemotePath,
+    baseDir: dataRoot,
+    localFiles,
+    remoteManifest,
+    fetchFn: opts.fetchFn,
+    proxyUrl,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  })
+
+  assertNotAborted(opts.signal)
+  emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
+  const changed = pushed.uploadedFiles.length > 0 || pushed.deletedFiles.length > 0 || remoteManifest == null
+  const nextVersion = changed
+    ? Math.max(remoteManifest?.boardVersion ?? 0, baseVersion) + 1
+    : (remoteManifest?.boardVersion ?? baseVersion)
+  const updatedAt = new Date().toISOString()
+
+  const manifest: SyncManifest = {
+    schema: SYNC_MANIFEST_SCHEMA,
+    mode: 'hybrid-zip',
+    boardVersion: nextVersion,
+    updatedAt,
+    deviceName: opts.deviceName?.trim() || defaultDeviceName(),
+    ...(pushed.bundleSha256 ? { bundleSha256: pushed.bundleSha256 } : {}),
+    bundleSize: pushed.bundleSize,
+    bundleFileCount: pushed.bundleFileCount,
+    files: pushed.manifestFiles,
+  }
+  await uploadFile(
+    token,
+    `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
+    Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
+    opts.fetchFn,
+    proxyUrl,
+    undefined,
+    opts.signal,
+  )
+
+  writeLocalSyncStateFile(stateFile, {
+    schema: LOCAL_SYNC_STATE_SCHEMA,
+    baseBoardVersion: nextVersion,
+    remoteUpdatedAt: updatedAt,
+    lastSyncAt: updatedAt,
+    remoteRoot,
+    filesHash: hashManifestFiles(pushed.manifestFiles),
+  })
+
+  emitProgress(opts.onProgress, { phase: 'done', done: 1, total: 1, detail: '同步完成' })
+  return {
+    ok: true,
+    uploaded: pushed.uploadedFiles.length,
+    deleted: pushed.deletedFiles.length,
+    skipped: pushed.skipped,
+    uploadedFiles: pushed.uploadedFiles,
+    deletedFiles: pushed.deletedFiles,
+    boardVersion: nextVersion,
+    updatedAt,
+  }
+}
+
+/** 增量拉取全局资产库到 `<dataRoot>` */
+export async function pullAssets(opts: {
+  stateDir: string
+  dataRoot: string
+  force?: boolean
+  fetchFn?: FetchFn
+  onProgress?: (p: SyncProgressEvent) => void
+  signal?: AbortSignal
+}): Promise<PullAssetsResult> {
+  assertNotAborted(opts.signal)
+  const dataRoot = resolve(opts.dataRoot)
+  emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
+  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const cfg = readAuthConfig(opts.stateDir)
+  const remoteRoot = cfg.remoteRoot
+  const proxyUrl = cfg.proxyUrl
+  const scopeRemotePath = `${remoteRoot}/assets`
+
+  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  if (remoteManifest == null) {
+    throw new CloudSyncError('云端尚无全局资产库同步清单', 'REMOTE_NOT_FOUND', 404)
+  }
+
+  const stateFile = assetsSyncStatePath(opts.stateDir)
+  const localState = readLocalSyncStateFile(stateFile)
+  const localFiles = collectAssetFiles(dataRoot)
+  const localHash = hashManifestFiles(localFiles)
+
+  if (!opts.force) {
+    if (localState != null) {
+      const localChanged = localState.filesHash != null && localHash !== localState.filesHash
+      if (localChanged) {
+        return {
+          ok: false,
+          conflict: true,
+          reason: 'local_newer',
+          localVersion: localState.baseBoardVersion,
+          remoteVersion: remoteManifest.boardVersion,
+          baseVersion: localState.baseBoardVersion,
+        }
+      }
+    } else if (Object.keys(localFiles).length > 0 && localHash !== hashManifestFiles(remoteManifest.files)) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'local_newer',
+        localVersion: 1,
+        remoteVersion: remoteManifest.boardVersion,
+        baseVersion: 0,
+      }
+    }
+  }
+
+  assertNotAborted(opts.signal)
+  mkdirSync(dataRoot, { recursive: true })
+
+  const pulled = await executeHybridPull({
+    token,
+    scopeRemotePath,
+    baseDir: dataRoot,
+    localFiles,
+    remoteManifest,
+    shouldSkipFile: shouldSkipAssetEntry,
+    missingLabel: '云端缺少资产文件',
+    fetchFn: opts.fetchFn,
+    proxyUrl,
+    onProgress: opts.onProgress,
+    signal: opts.signal,
+  })
+
+  assertNotAborted(opts.signal)
+  if (opts.stateDir.trim() !== '' && existsSync(sharedHomeImThreadsFile(dataRoot))) {
+    try { syncHomeThreadsFromShared(opts.stateDir, dataRoot) } catch { /* 首页会话合并失败不阻塞资产拉取 */ }
+  }
+  emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
+  const finalFiles = collectAssetFiles(dataRoot)
+  writeLocalSyncStateFile(stateFile, {
+    schema: LOCAL_SYNC_STATE_SCHEMA,
+    baseBoardVersion: remoteManifest.boardVersion,
+    remoteUpdatedAt: remoteManifest.updatedAt,
+    lastSyncAt: new Date().toISOString(),
+    remoteRoot,
+    filesHash: hashManifestFiles(finalFiles),
+  })
+
+  emitProgress(opts.onProgress, { phase: 'done', done: 1, total: 1, detail: '同步完成' })
+  return {
+    ok: true,
+    downloaded: pulled.downloadedFiles.length,
+    deleted: pulled.deletedFiles.length,
+    skipped: pulled.skipped,
+    downloadedFiles: pulled.downloadedFiles,
+    deletedFiles: pulled.deletedFiles,
+    boardVersion: remoteManifest.boardVersion,
+  }
+}

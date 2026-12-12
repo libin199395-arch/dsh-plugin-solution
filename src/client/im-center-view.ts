@@ -1,0 +1,1211 @@
+/**
+ * 工作台助手（IM 会话浮窗）主对话浮窗视图层纯渲染函数（零 Hook，从 ImCenterModal 拆出）。
+ */
+import { createElement as h } from 'react'
+import { ArtPreview } from './mdview.js'
+import { ModelEffortPicker } from './node-config-editors.js'
+import type { ChatUiActionView, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
+
+export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeThread: any; batchConfirmState: {
+    [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
+  }; canDesktopResize: any; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
+    [token: string]: ConfirmLocalEntry | undefined
+  }; copiedTranscript: boolean; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; getAttachFileBadge: any; getIdeaStarterPrompts: any; groupImMessagesForRender: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel') => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
+    pointerId: number
+    pointerType?: string
+    button?: number
+    clientX: number
+    clientY: number
+    target: unknown
+    currentTarget: HTMLElement
+  }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate') => Promise<void>; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean }): any {
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading } = ctx
+  return h('div', {
+    className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : ''),
+    onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
+      maskDownRef.current = !isPinnedActive && !interacting && e.target === e.currentTarget
+    },
+    onClick: (e: { target: unknown; currentTarget: unknown }) => {
+      const hit = !isPinnedActive && !interacting && maskDownRef.current && e.target === e.currentTarget
+      maskDownRef.current = false
+      if (hit) handleModalClose()
+    },
+  },
+    h('div', {
+      ref: modalRef,
+      className: 'sw-im-modal'
+        + (maximized ? ' is-max' : '')
+        + (interacting ? ' is-interacting' : '')
+        + (isNarrowModal ? ' is-narrow' : '')
+        + (isCompactDock ? ' is-compact-dock' : '')
+        + (mobileView === 'chat' ? ' is-chat' : ''),
+      style: modalInlineStyle,
+      role: 'dialog',
+      'aria-modal': !isPinnedActive,
+      'aria-label': '工作台助手',
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      /* 桌面/平板非最大化态 8 向隐形缩放热区 */
+      canDesktopResize
+        ? IM_RESIZE_DIRS.map((dir) => h('div', {
+          key: 'rz-' + dir,
+          className: 'sw-im-rz sw-im-rz-' + dir,
+          'aria-hidden': 'true',
+          onPointerDown: onResizePointerDown(dir),
+          onPointerMove: onResizePointerMove,
+          onPointerUp: onResizePointerUp,
+          onPointerCancel: onResizePointerUp,
+        }))
+        : null,
+      /* 左侧对话栏（272px，#f8fafc） */
+      h('aside', { className: 'sw-im-side' },
+        /* Prompt 248 + 项目下拉切换：侧栏顶部作用域标识（支持直接下拉切换首页全局或任意项目） */
+        (() => {
+          const fallbackProj = props.dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '当前项目'
+          const curProjName = (props.projectName ?? '').trim() || fallbackProj
+          const label = isHomeDir
+            ? '首页 · 全局日常会话'
+            : `项目 · ${curProjName}`
+          const canSwitch = typeof props.onSwitchScope === 'function'
+          if (!canSwitch) {
+            return h('div', {
+              className: 'sw-im-ctxbar' + (isHomeDir ? ' is-home' : ' is-proj'),
+              title: label,
+            },
+              h('span', { className: 'sw-im-ctxbar-txt' }, label),
+            )
+          }
+          const rawList = Array.isArray(props.projects) ? props.projects : []
+          const seen = new Set<string>()
+          const projList: Array<{ dir: string; name: string }> = []
+          for (const item of rawList) {
+            if (!item || typeof item.dir !== 'string' || item.dir === '' || seen.has(item.dir)) continue
+            seen.add(item.dir)
+            projList.push({ dir: item.dir, name: (item.name || '').trim() || item.dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || item.dir })
+          }
+          if (!isHomeDir && props.dir !== '' && !seen.has(props.dir)) {
+            projList.unshift({ dir: props.dir, name: curProjName })
+          }
+          const q = scopeFilter.trim().toLowerCase()
+          const filteredProjs = q === '' ? projList : projList.filter((item) => item.name.toLowerCase().includes(q) || item.dir.toLowerCase().includes(q))
+          const pickScope = (nextDir: string, nextName?: string): void => {
+            setScopeMenuOpen(false)
+            setScopeFilter('')
+            if (nextDir === scopeDir) return
+            props.onSwitchScope?.(nextDir, nextName)
+          }
+          return h('div', { className: 'sw-im-ctxwrap', ref: scopeWrapRef },
+            h('button', {
+              type: 'button',
+              className: 'sw-im-ctxbar is-switchable' + (isHomeDir ? ' is-home' : ' is-proj') + (scopeMenuOpen ? ' is-open' : ''),
+              title: label + '（点击切换项目或首页会话）',
+              'aria-haspopup': 'listbox',
+              'aria-expanded': scopeMenuOpen,
+              onClick: () => {
+                setScopeMenuOpen((v) => {
+                  const next = !v
+                  if (next) setScopeFilter('')
+                  return next
+                })
+              },
+            },
+              h('span', { className: 'sw-im-ctxbar-txt' }, label),
+              h('span', { className: 'sw-im-ctxbar-caret', 'aria-hidden': 'true' }, '▾'),
+            ),
+            scopeMenuOpen
+              ? h('div', { className: 'sw-im-ctxmenu', role: 'listbox', 'aria-label': '切换工作台项目' },
+                projList.length >= 6
+                  ? h('div', { className: 'sw-im-ctxsearch-wrap' },
+                    h('input', {
+                      type: 'text',
+                      className: 'sw-im-ctxsearch',
+                      placeholder: '筛选项目名称…',
+                      value: scopeFilter,
+                      autoFocus: true,
+                      onInput: (e: { target: { value: string } }) => setScopeFilter(e.target.value),
+                    }),
+                  )
+                  : null,
+                h('div', { className: 'sw-im-ctxlist' },
+                  q === '' || '首页全局日常会话'.includes(q)
+                    ? h('button', {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': isHomeDir,
+                      className: 'sw-im-ctxopt is-home' + (isHomeDir ? ' on' : ''),
+                      onClick: () => pickScope(HOME_IM_SCOPE),
+                    },
+                      h('span', { className: 'sw-im-ctxopt-name' }, '首页 · 全局日常会话'),
+                      isHomeDir ? h('span', { className: 'sw-im-ctxopt-chk', 'aria-hidden': 'true' }, '✓') : null,
+                    )
+                    : null,
+                  projList.length > 0
+                    ? h('div', { className: 'sw-im-ctxsep' }, `项目（${filteredProjs.length}）`)
+                    : null,
+                  filteredProjs.length === 0 && projList.length > 0
+                    ? h('div', { className: 'sw-im-ctxempty' }, '无匹配项目')
+                    : filteredProjs.map((proj) => {
+                      const active = !isHomeDir && proj.dir === scopeDir
+                      return h('button', {
+                        key: proj.dir,
+                        type: 'button',
+                        role: 'option',
+                        'aria-selected': active,
+                        className: 'sw-im-ctxopt is-proj' + (active ? ' on' : ''),
+                        title: proj.name,
+                        onClick: () => pickScope(proj.dir, proj.name),
+                      },
+                        h('span', { className: 'sw-im-ctxopt-name' }, proj.name),
+                        active ? h('span', { className: 'sw-im-ctxopt-chk', 'aria-hidden': 'true' }, '✓') : null,
+                      )
+                    }),
+                ),
+              )
+              : null,
+          )
+        })(),
+        h('div', { className: 'sw-im-side-top' },
+          h('div', { className: 'sw-im-search-wrap' },
+            h('span', { className: 'sw-im-search-ico' },
+              imSvg(['M7.2 12a4.8 4.8 0 1 1 0-9.6 4.8 4.8 0 0 1 0 9.6z', 'M13.5 13.5l-2.9-2.9'], 13),
+            ),
+            h('input', {
+              className: 'sw-im-search',
+              value: search,
+              placeholder: isHomeDir ? '搜索日常会话' : (tab === 'unit' ? '搜索节点会话' : '搜索日常会话'),
+              'aria-label': isHomeDir ? '搜索日常会话' : '搜索当前分类会话',
+              onInput: (e: { target: { value: string } }) => setSearch(e.target.value),
+            }),
+          ),
+          h('button', {
+            type: 'button',
+            className: 'sw-im-newbtn',
+            title: '新建日常会话',
+            'aria-label': '新建日常会话',
+            onClick: () => { void createNewIdea() },
+          }, '+'),
+        ),
+        h('div', { className: 'sw-im-seg-wrap' },
+          h('div', {
+            className: 'sw-im-seg' + (isHomeDir ? ' is-two' : ''),
+            role: 'tablist',
+            'aria-label': '会话分类',
+          },
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': tab === 'idea',
+              className: tab === 'idea' ? 'on' : '',
+              onClick: () => setTab('idea'),
+            }, '日常会话'),
+            !isHomeDir
+              ? h('button', {
+                type: 'button',
+                role: 'tab',
+                'aria-selected': tab === 'unit',
+                className: tab === 'unit' ? 'on' : '',
+                onClick: () => setTab('unit'),
+              }, '节点会话')
+              : null,
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': tab === 'running',
+              className: tab === 'running' ? 'on' : '',
+              onClick: () => setTab('running'),
+            },
+              '运行中',
+              counts.running > 0
+                ? h('span', { className: 'sw-im-seg-cnt' + (hasCriticalAlert ? ' is-alert' : '') }, String(counts.running))
+                : null,
+            ),
+          ),
+        ),
+        h('div', { className: 'sw-im-list', role: 'listbox', 'aria-label': '会话列表' },
+          filteredThreads.length === 0
+            ? h('div', { className: 'sw-im-empty' },
+              tab === 'idea' && search.trim() === ''
+                ? [
+                  h('span', { key: 't' }, '暂无日常会话'),
+                  h('button', {
+                    key: 'b',
+                    type: 'button',
+                    className: 'sw-im-empty-btn',
+                    onClick: () => { void createNewIdea() },
+                  }, '+ 新建日常会话'),
+                ]
+                : filteredResult.otherUnitHits > 0
+                  ? [
+                    h('span', { key: 't' }, '当前分类无匹配结果'),
+                    h('button', {
+                      key: 'sw-u',
+                      type: 'button',
+                      className: 'sw-im-empty-btn',
+                      onClick: () => setTab('unit'),
+                    }, `节点会话中有 ${filteredResult.otherUnitHits} 条匹配，点击切换查看`),
+                  ]
+                  : filteredResult.otherIdeaHits > 0
+                    ? [
+                      h('span', { key: 't' }, '当前分类无匹配结果'),
+                      h('button', {
+                        key: 'sw-i',
+                        type: 'button',
+                        className: 'sw-im-empty-btn',
+                        onClick: () => setTab('idea'),
+                      }, `日常会话中有 ${filteredResult.otherIdeaHits} 条匹配，点击切换查看`),
+                    ]
+                    : (tab === 'running'
+                      ? (isHomeDir ? '当前没有运行中的日常会话' : '当前没有运行中或告警会话')
+                      : (tab === 'unit'
+                        ? (search.trim() === '' ? '暂无节点会话（派工生成或从工作台节点打开会话后显示）' : '暂无匹配节点会话')
+                        : '暂无匹配会话')),
+            )
+            : filteredThreads.map((t) => {
+              if (t.kind === 'idea' && confirmDeleteId === t.id) {
+                const isDeleting = deletingThreadId === t.id
+                return h('div', {
+                  key: t.id,
+                  ref: confirmDelRef,
+                  role: 'alertdialog',
+                  'aria-label': '确认删除此对话',
+                  className: 'sw-im-item is-confirm-del',
+                  onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                },
+                  h('span', { className: 'sw-im-delconf-txt' }, '删除此对话？'),
+                  h('div', { className: 'sw-im-delconf-acts' },
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-im-delconf-cancel',
+                      disabled: isDeleting,
+                      onClick: (e: { stopPropagation(): void }) => {
+                        e.stopPropagation()
+                        setConfirmDeleteId('')
+                      },
+                    }, '取消'),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-im-delconf-ok',
+                      disabled: isDeleting,
+                      onClick: (e: { stopPropagation(): void }) => {
+                        e.stopPropagation()
+                        void deleteIdea(t)
+                      },
+                    }, isDeleting ? '删除中…' : '确认删除'),
+                  ),
+                )
+              }
+              const isSelected = activeId === t.id || (t.unitId != null && activeId === 'review:' + t.unitId)
+              const dotCls = t.alert != null && t.alert.shouldAbort === true
+                ? 'is-alert'
+                : (t.status === 'doing' || t.status === 'review')
+                  ? 'is-run'
+                  : (t.notesCount > 0 || t.lastPreview !== '')
+                    ? 'is-unread'
+                    : 'is-idle'
+              const subText = t.alert != null && t.alert.shouldAbort === true
+                ? t.alert.summary
+                : (t.livePhase !== ''
+                  ? t.livePhase
+                  : (t.lastPreview !== ''
+                    ? t.lastPreview
+                    : (t.kind === 'idea' ? '点击开始日常会话' : (t.status === 'pending' ? '待生成 · 可提前补充要求' : '点击查看会话'))))
+              return h('div', {
+                key: t.id,
+                role: 'option',
+                tabIndex: 0,
+                'aria-selected': isSelected,
+                className: 'sw-im-item' + (isSelected ? ' on' : ''),
+                onClick: () => {
+                  setConfirmDeleteId('')
+                  setActiveId(t.id)
+                  setStreamError('')
+                  setMobileView('chat')
+                },
+                onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    setConfirmDeleteId('')
+                    setActiveId(t.id)
+                    setStreamError('')
+                    setMobileView('chat')
+                  }
+                },
+              },
+                h('span', { className: 'sw-im-dot ' + dotCls, 'aria-hidden': 'true' }),
+                h('div', { className: 'sw-im-item-body' },
+                  h('div', { className: 'sw-im-item-r1' },
+                    h('span', { className: 'sw-im-item-t', title: t.title }, t.title),
+                    t.updatedAt !== '' ? h('span', { className: 'sw-im-item-time' }, fmtShortTime(t.updatedAt)) : null,
+                  ),
+                  h('div', { className: 'sw-im-item-sub' + (t.alert?.shouldAbort === true ? ' is-alert' : ''), title: subText },
+                    tab === 'running' && !isHomeDir
+                      ? h('span', { className: 'sw-im-kindtag' }, t.kind === 'idea' ? '日常' : '节点')
+                      : null,
+                    subText,
+                  ),
+                ),
+                t.kind === 'idea'
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-im-item-del',
+                    title: '删除这条日常会话',
+                    'aria-label': '删除这条日常会话',
+                    onClick: (e: { stopPropagation(): void }) => {
+                      e.stopPropagation()
+                      setConfirmDeleteId(t.id)
+                    },
+                  }, '×')
+                  : null,
+              )
+            }),
+        ),
+      ),
+
+      /* 右侧聊天区（纯白 #fff） */
+      h('section', { className: 'sw-im-main' },
+        /* 超精简 40px 顶栏（桌面空白区支持拖拽移动，双击切换放大/还原） */
+        h('header', {
+          className: 'sw-im-hd',
+          onPointerDown: onHeaderPointerDown,
+          onPointerMove: onHeaderPointerMove,
+          onPointerUp: onHeaderPointerUp,
+          onPointerCancel: onHeaderPointerUp,
+          onDoubleClick: onHeaderDoubleClick,
+        },
+          h('button', {
+            type: 'button',
+            className: 'sw-im-back',
+            onClick: () => setMobileView('list'),
+          }, '‹ 返回'),
+          editingTitle && canRenameActive
+            ? h('input', {
+              className: 'sw-im-hd-edit',
+              value: titleDraft,
+              autoFocus: true,
+              maxLength: 120,
+              'aria-label': '重命名日常会话标题',
+              onInput: (e: { target: { value: string } }) => setTitleDraft(e.target.value),
+              onBlur: () => { void commitRenameIdea() },
+              onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  void commitRenameIdea()
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setEditingTitle(false)
+                }
+              },
+            })
+            : [
+              h('span', {
+                key: 'hd-t',
+                className: 'sw-im-hd-t' + (canRenameActive ? ' is-editable' : ''),
+                title: canRenameActive ? `${detail!.title}（双击重命名）` : (detail?.title ?? activeThread?.title ?? ''),
+                onDoubleClick: canRenameActive
+                  ? (e: { stopPropagation(): void }) => { e.stopPropagation(); startRenameIdea() }
+                  : undefined,
+              }, detail?.title ?? activeThread?.title ?? '工作台助手'),
+              canRenameActive
+                ? h('button', {
+                  key: 'hd-ren',
+                  type: 'button',
+                  className: 'sw-im-hd-renbtn',
+                  title: '重命名主题',
+                  'aria-label': '重命名主题',
+                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); startRenameIdea() },
+                }, imSvg(['M11.3 2.7l2 2-7.8 7.8-2.6.6.6-2.6 7.8-7.8z'], 12))
+                : null,
+            ],
+          statusText.text !== ''
+            ? h('span', { className: 'sw-im-hd-st ' + statusText.cls }, statusText.text)
+            : null,
+          h('span', { className: 'sw-im-hd-grow' }),
+          !isHomeDir && (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null && (detail.reviewSessionId != null && detail.reviewSessionId !== '')
+            ? h('div', { className: 'sw-im-mode-sw', role: 'group', 'aria-label': '切换写作与审查会话' },
+              h('button', {
+                type: 'button',
+                className: detail.kind === 'unit' ? 'on' : '',
+                onClick: () => setActiveId('unit:' + detail.unitId!),
+              }, '写作'),
+              h('button', {
+                type: 'button',
+                className: detail.kind === 'review' ? 'on' : '',
+                onClick: () => setActiveId('review:' + detail.unitId!),
+              }, '审查'),
+            )
+            : null,
+          (() => {
+            const items: unknown[] = []
+            if (!isHomeDir) {
+              const isUnitThread = (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null
+              const curUnitId = isUnitThread ? detail.unitId! : ''
+              if (isDesktop && dockedRight) {
+                const isSameUnit = isUnitThread && (curUnitId === dockedUnitId || (dockedUnitId === '' && curUnitId === props.selectedUnitId))
+                if (isUnitThread && !isSameUnit) {
+                  items.push(h('button', {
+                    key: 'dock-switch',
+                    type: 'button',
+                    className: 'sw-im-hd-link',
+                    title: '切换左侧工作台到当前章节正文',
+                    onClick: () => focusAndDockUnit(curUnitId),
+                  }, '定位此节'))
+                }
+                items.push(h('button', {
+                  key: 'dock-exit',
+                  type: 'button',
+                  className: 'sw-im-hd-link is-active',
+                  'aria-pressed': true,
+                  title: '退出并排对照，恢复浮窗原尺寸与工作台原布局',
+                  onClick: () => exitDockMode({ restoreModal: true }),
+                }, '退出定位'))
+              } else if (isUnitThread) {
+                items.push(h('button', {
+                  key: 'dock-enter',
+                  type: 'button',
+                  className: 'sw-im-hd-link',
+                  title: '定位工作台主界面至本节正文，并在桌面端自动开启右侧并排对照',
+                  onClick: () => focusAndDockUnit(curUnitId),
+                }, '定位节点'))
+              }
+            }
+            const canCopyTranscript = detail != null && (detail.messages.length > 0 || streamError !== '')
+            if (canCopyTranscript) {
+              items.push(h('button', {
+                key: 'hd-copy-transcript',
+                type: 'button',
+                className: 'sw-im-hd-link sw-im-hd-copy' + (copiedTranscript ? ' is-copied' : ''),
+                title: copiedTranscript ? '已复制完整会话记录' : '复制整段会话记录（Markdown）',
+                'aria-label': '复制整段会话记录',
+                onDoubleClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+                onClick: (e: { stopPropagation(): void }) => {
+                  e.stopPropagation()
+                  const runningNow = sending || detail.status === 'doing' || detail.status === 'review'
+                  const md = formatImTranscriptMarkdown({
+                    title: detail.title || activeThread?.title || '工作台助手',
+                    kind: detail.kind,
+                    model: detail.model ?? activeThread?.model ?? selModel,
+                    reasoningEffort: detail.reasoningEffort ?? selEffort,
+                    messages: detail.messages,
+                    metrics: detail.metrics,
+                    diagnosis: detail.diagCard,
+                    streamError: streamError || detail.lastError || '',
+                    isRunning: runningNow,
+                  })
+                  if (md === '') return
+                  const visibleCount = groupImMessagesForRender(detail.messages, runningNow).length
+                  const count = visibleCount > 0 ? visibleCount : detail.messages.length
+                  void copyPlainText(md).then((ok) => {
+                    if (!ok) {
+                      props.toast('复制失败')
+                      return
+                    }
+                    props.toast(`已复制完整会话记录（共 ${count} 条）`)
+                    setCopiedTranscript(true)
+                    if (copiedTranscriptTimerRef.current != null) clearTimeout(copiedTranscriptTimerRef.current)
+                    copiedTranscriptTimerRef.current = setTimeout(() => {
+                      copiedTranscriptTimerRef.current = null
+                      setCopiedTranscript(false)
+                    }, 1600)
+                  })
+                },
+              },
+                copiedTranscript
+                  ? h('span', { className: 'sw-im-hd-copy-chk', 'aria-hidden': 'true' }, '✓')
+                  : imSvg([
+                    'M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z',
+                    'M3.5 10.5h-1a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v1',
+                  ], 12),
+                h('span', { className: 'sw-im-hd-copy-lbl' }, copiedTranscript ? '已复制' : '复制记录'),
+              ))
+            }
+            if (items.length === 0) return null
+            items.push(h('span', { key: 'dock-sep', className: 'sw-im-hd-sep', 'aria-hidden': 'true' }))
+            return items
+          })(),
+          /* Prompt 185：微信桌面端同款 4 键无字线性窗口控制（置顶 / 最小化 / 最大化 / 关闭） */
+          h('div', { className: 'sw-im-winctls', role: 'group', 'aria-label': '窗口控制' },
+            h('button', {
+              type: 'button',
+              className: 'sw-im-winctl sw-im-winctl-desk sw-im-winctl-pin' + (pinnedWindow ? ' is-on' : ''),
+              title: pinnedWindow ? '取消置顶（恢复普通弹窗）' : '置顶浮窗（悬浮上方，可直接操作底层正文与目录树）',
+              'aria-label': pinnedWindow ? '取消置顶' : '置顶浮窗',
+              'aria-pressed': pinnedWindow,
+              onClick: togglePinnedWindow,
+            }, imSvg(['M9.5 2.2L13.8 6.5', 'M10.4 3.1L6.6 6.9', 'M12.9 5.6L9.1 9.4', 'M5.2 6.6L9.4 10.8', 'M7.3 8.7L2.5 13.5'], 13)),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-winctl sw-im-winctl-desk sw-im-winctl-min',
+              title: '最小化到工作台助手胶囊（保留当前会话与草稿）',
+              'aria-label': '最小化',
+              onClick: handleModalClose,
+            }, imSvg(['M3 8h10'], 13)),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-winctl sw-im-winctl-desk sw-im-winctl-max',
+              title: maximized ? '还原窗口尺寸' : '最大化窗口',
+              'aria-label': maximized ? '还原窗口' : '最大化窗口',
+              onClick: toggleMaximized,
+            }, maximized
+              ? imSvg(['M5.2 5.2h7.6v7.6H5.2z', 'M3.2 10.8V3.2h7.6'], 13)
+              : imSvg(['M3.2 3.2h9.6v9.6H3.2z'], 13)),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-winctl sw-im-winctl-close',
+              title: '关闭（Esc）',
+              'aria-label': '关闭工作台助手',
+              onClick: handleModalClose,
+            }, imSvg(['M3.8 3.8l8.4 8.4', 'M12.2 3.8l-8.4 8.4'], 13)),
+          ),
+        ),
+
+        /* 纯净消息流（零顶部多余横条、零中插横幅） */
+        h('div', { className: 'sw-im-stream', ref: streamRef },
+          loadingMsgs && detail == null
+            ? h('div', { className: 'sw-im-stream-empty' }, '正在加载会话…')
+            : detail == null
+              ? (() => {
+                const useHomeStarters = isHomeDir || isGlobalActive
+                const starters = useHomeStarters ? IM_HOME_STARTERS : getIdeaStarterPrompts(props.nodes)
+                return [
+                  h('div', { key: 'blank-welcome', className: 'sw-im-stream-empty' },
+                    h('div', { key: 'hint' }, useHomeStarters
+                      ? '你好，我是工作台助手。可以直接用大白话让我帮你新建项目、查全项目进度，或管理节点、封面、格式与配套材料库。'
+                      : '可随时与 AI 讨论方案、梳理要点或核对进度，直接发送即可自动新建日常会话。'),
+                    h('div', { key: 'starters', className: 'sw-im-starters', role: 'group', 'aria-label': '快速开始提问' },
+                      ...starters.map((promptText, idx) => h('button', {
+                        key: 'st-' + String(idx),
+                        type: 'button',
+                        className: 'sw-im-starter',
+                        disabled: sending,
+                        onClick: () => { void handleSend(promptText) },
+                      }, promptText)),
+                    ),
+                  ),
+                  streamError !== ''
+                    ? h('div', { key: 'im-err-empty', className: 'sw-im-err', role: 'alert' }, '回复失败：' + streamError)
+                    : null,
+                ]
+              })()
+              : detail.messages.length === 0 && detail.diagCard == null && detail.status !== 'doing' && detail.status !== 'review' && ((detail.lastError ?? '') === '' && streamError === '')
+                ? h('div', { className: 'sw-im-stream-empty' },
+                  detail.kind === 'review'
+                    ? '暂无 AI 审查对话记录'
+                    : detail.mode === 'pending'
+                      ? '本节尚未生成。可在此提前补充要求或关联附件，开工时自动带入。'
+                      : detail.kind === 'unit' && String(detail.sessionId ?? '').trim() !== ''
+                        ? '本机暂无该节点的历史会话记录（可能由其他设备生成），可直接输入消息继续追问或修订'
+                        : detail.kind === 'idea'
+                        ? [
+                          h('div', { key: 'hint' }, isHomeDir || isGlobalActive
+                            ? '你好，我是工作台助手。可以直接用大白话让我帮你新建项目、查全项目进度，或管理节点、封面、格式与配套材料库。'
+                            : '可随时与 AI 讨论方案、梳理要点或核对进度，有用结论可一键存入节点补充。'),
+                          h('div', { key: 'starters', className: 'sw-im-starters', role: 'group', 'aria-label': '快速开始提问' },
+                            ...(isHomeDir || isGlobalActive ? IM_HOME_STARTERS : getIdeaStarterPrompts(props.nodes)).map((promptText, idx) => h('button', {
+                              key: 'st-' + String(idx),
+                              type: 'button',
+                              className: 'sw-im-starter',
+                              disabled: sending,
+                              onClick: () => { void handleSend(promptText) },
+                            }, promptText)),
+                          ),
+                        ]
+                        : '暂无消息记录',
+                )
+                : [
+                  ...groupImMessagesForRender(detail.messages, detail.status === 'doing' || detail.status === 'review').map((block) => {
+                    if (block.kind === 'user') {
+                      const m = block.msg
+                      return h('div', { key: m.id, className: 'sw-im-msg is-user' },
+                        h('div', { className: 'sw-im-ububble' },
+                          m.text !== '' ? h('div', null, m.text) : null,
+                          Array.isArray(m.attachments) && m.attachments.length > 0
+                            ? h('div', { className: 'sw-im-ufiles' },
+                              ...m.attachments.map((a, idx) => {
+                                const displayName = displayAttachFileName(a.name) || a.name
+                                const badge = getAttachFileBadge(displayName)
+                                const isImg = isPreviewableImageExt(displayName)
+                                const isMissing = a.exists === false
+                                const sizeStr = fmtAttachBytes(a.bytes)
+                                const metaText = isMissing
+                                  ? '原文件已不在目录'
+                                  : isImg
+                                    ? (sizeStr !== '' ? `${sizeStr} · 点击预览` : '点击预览')
+                                    : (sizeStr !== '' ? `${sizeStr} · 点击打开` : '点击打开')
+                                const cardTitle = `${displayName}${sizeStr !== '' ? `（${sizeStr}）` : ''} · ${metaText}`
+                                return h('div', {
+                                  key: (a.ref ?? a.name) + '-' + String(idx),
+                                  className: 'sw-im-ufile' + (isMissing ? ' is-missing' : ''),
+                                  title: cardTitle,
+                                },
+                                  h('button', {
+                                    type: 'button',
+                                    className: 'sw-im-ufile-main',
+                                    disabled: isMissing,
+                                    title: cardTitle,
+                                    onClick: () => handleAttachmentPrimaryClick(a),
+                                  },
+                                    h('span', { className: 'sw-im-fbadge ' + badge.cls, 'aria-hidden': 'true' }, badge.label),
+                                    h('span', { className: 'sw-im-ufile-info' },
+                                      h('span', { className: 'sw-im-ufile-name' }, displayName),
+                                      h('span', { className: 'sw-im-ufile-meta' }, metaText),
+                                    ),
+                                  ),
+                                  !isMissing
+                                    ? h('button', {
+                                      type: 'button',
+                                      className: 'sw-im-ufile-loc',
+                                      title: '在文件夹中定位',
+                                      'aria-label': '在文件夹中定位 ' + displayName,
+                                      onClick: (e: { stopPropagation?: () => void }) => {
+                                        e.stopPropagation?.()
+                                        void openOrLocateImAttachment(a, 'locate')
+                                      },
+                                    }, imSvg(['M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z'], 13))
+                                    : null,
+                                )
+                              }),
+                            )
+                            : null,
+                        ),
+                      )
+                    }
+                    const renderProcessBar = (proc: ImProcessGroupView): unknown => {
+                      const expanded = expandedProcKeys[proc.key] === true
+                      return h('div', { key: proc.key, className: 'sw-im-proc' },
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-im-proc-hd',
+                          'aria-expanded': expanded,
+                          onClick: () => setExpandedProcKeys((prev) => ({ ...prev, [proc.key]: !prev[proc.key] })),
+                        },
+                          h('span', { className: 'sw-im-proc-dot' + (proc.hasError ? ' is-err' : ''), 'aria-hidden': 'true' }),
+                          h('span', { className: 'sw-im-proc-sum', title: proc.summaryText }, proc.summaryText),
+                          h('span', { className: 'sw-im-proc-tog' }, expanded ? '收起 ▴' : '展开 ▾'),
+                        ),
+                        expanded
+                          ? h('div', { className: 'sw-im-proc-body' },
+                            ...proc.steps.map((st, sIdx) => h('div', { key: st.id + '-' + String(sIdx), className: 'sw-im-proc-step' },
+                              st.text !== ''
+                                ? h('div', { className: 'sw-im-proc-txt' }, st.text)
+                                : null,
+                              st.tools.length > 0
+                                ? h('div', { className: 'sw-im-proc-tools' },
+                                  ...st.tools.map((t, tIdx) => {
+                                    const lbl = doneLabelOfImTool(t)
+                                    const isErr = t.ok === false
+                                    return h('span', {
+                                      key: (t.name || 'tool') + '-' + String(tIdx),
+                                      className: 'sw-im-proc-tool' + (isErr ? ' is-err' : ''),
+                                      title: isErr && t.brief ? `${lbl}（失败：${t.brief}）` : `${lbl}（${isErr ? '失败' : '成功'}）`,
+                                    },
+                                      h('span', { className: 'sw-im-proc-mark', 'aria-hidden': 'true' }, isErr ? '✗' : '✓'),
+                                      h('span', null, lbl),
+                                      isErr && t.brief ? h('span', { className: 'sw-im-proc-brief' }, t.brief) : null,
+                                    )
+                                  }),
+                                )
+                                : null,
+                            )),
+                          )
+                          : null,
+                      )
+                    }
+                    const renderUiActions = (acts?: ChatUiActionView[], msgKey = 'msg'): unknown => {
+                      if (!Array.isArray(acts) || acts.length === 0) return null
+                      const actionKeyOf = (a: ChatUiActionView): string => JSON.stringify([
+                        a.kind,
+                        a.project ?? '',
+                        a.unitId ?? '',
+                        a.deliverableId ?? '',
+                        a.view ?? '',
+                        a.manager ?? '',
+                        a.scenario ?? '',
+                        a.nodeKey ?? '',
+                        a.coverId ?? '',
+                        a.templateId ?? '',
+                      ])
+                      const existingActionKeys = new Set(
+                        acts.filter((a) => a.kind !== 'confirm_action').map((a) => actionKeyOf(a)),
+                      )
+                      const cls = classifyMessageUiActions(acts, confirmLocalMap)
+                      const batchProg = batchConfirmState[msgKey]
+                      const batchRunning = batchProg != null
+                      const expiredExpanded = expandedExpiredMap[msgKey] === true
+                      const shortcutsExpanded = expandedShortcutMap[msgKey] === true
+                      const els: unknown[] = []
+                      const shortcutEls: unknown[] = []
+                      const expiredEls: unknown[] = []
+
+                      if (cls.shouldShowBatchBar) {
+                        const batchOkLabel = batchRunning && batchProg.decision === 'confirm'
+                          ? `正在顺序执行（${batchProg.done}/${batchProg.total}）…`
+                          : `全部确认执行（${cls.pendingConfirmTokens.length}项）`
+                        const batchCancelLabel = batchRunning && batchProg.decision === 'cancel'
+                          ? `正在取消（${batchProg.done}/${batchProg.total}）…`
+                          : '全部取消'
+                        els.push(
+                          h('div', { key: 'batch-bar-' + msgKey, className: 'sw-im-batch-bar' },
+                            h('button', {
+                              type: 'button',
+                              disabled: batchRunning,
+                              className: 'sw-im-uiact is-pri',
+                              onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'confirm') },
+                            }, batchOkLabel),
+                            h('button', {
+                              type: 'button',
+                              disabled: batchRunning,
+                              className: 'sw-im-uiact is-cancel',
+                              onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'cancel') },
+                            }, batchCancelLabel),
+                          ),
+                        )
+                      }
+
+                      acts.forEach((act, aIdx) => {
+                        if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
+                          const tok = act.confirmToken.trim()
+                          const localState = confirmLocalMap[tok]
+                          const status = localState?.status ?? act.confirmStatus ?? 'pending'
+                          const busy = confirmBusyMap[tok] === true || batchRunning
+                          const details = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
+                          const summaryText = typeof act.confirmSummary === 'string' ? act.confirmSummary.trim() : ''
+                          const hasDetailCard = summaryText !== '' || details.length > 0
+                          if (status === 'pending') {
+                            const okBtn = h('button', {
+                              key: 'confirm-ok-' + tok + '-' + String(aIdx),
+                              type: 'button',
+                              disabled: busy,
+                              className: 'sw-im-uiact is-pri',
+                              title: act.confirmPreview ?? '',
+                              onClick: () => { void handleConfirmUiAction(tok, 'confirm') },
+                            }, confirmBusyMap[tok] === true ? '执行中…' : (act.label || '确认执行'))
+                            const cancelBtn = h('button', {
+                              key: 'confirm-cancel-' + tok + '-' + String(aIdx),
+                              type: 'button',
+                              disabled: busy,
+                              className: 'sw-im-uiact is-cancel',
+                              onClick: () => { void handleConfirmUiAction(tok, 'cancel') },
+                            }, '取消')
+                            if (hasDetailCard) {
+                              const detailKey = msgKey + ':' + tok
+                              const detailOpen = expandedConfirmDetailMap[detailKey] === true
+                              els.push(
+                                h('div', { key: 'confirm-card-' + tok + '-' + String(aIdx), className: 'sw-im-confirm-card' },
+                                  h('div', { className: 'sw-im-confirm-card-head' },
+                                    h('span', { className: 'sw-im-confirm-card-title' }, summaryText || act.confirmPreview || '待确认提案'),
+                                    details.length > 0
+                                      ? h('button', {
+                                        type: 'button',
+                                        className: 'sw-im-confirm-card-toggle',
+                                        onClick: () => setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen })),
+                                      }, detailOpen ? `收起明细（${details.length}项）` : `查看明细（${details.length}项）`)
+                                      : null,
+                                  ),
+                                  detailOpen && details.length > 0
+                                    ? h('div', { className: 'sw-im-confirm-card-list' },
+                                      details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
+                                    )
+                                    : null,
+                                  h('div', { className: 'sw-im-confirm-card-btns' }, okBtn, cancelBtn),
+                                ),
+                              )
+                            } else {
+                              els.push(okBtn, cancelBtn)
+                            }
+                          } else {
+                            const badgeText = status === 'confirmed'
+                              ? '✓ 已确认执行'
+                              : (status === 'cancelled' ? '已取消' : '已过期，请重新发起')
+                            const badgeEl = h('span', {
+                              key: 'confirm-badge-' + tok + '-' + String(aIdx),
+                              className: 'sw-im-confirm-badge is-' + status,
+                              title: localState?.message ?? act.confirmResult ?? act.confirmPreview ?? '',
+                            }, badgeText)
+                            if (status === 'expired' && cls.shouldCollapseExpired) {
+                              expiredEls.push(badgeEl)
+                            } else {
+                              els.push(badgeEl)
+                            }
+                            const followAct = localState?.uiAction
+                            if (
+                              status === 'confirmed'
+                              && followAct != null
+                              && followAct.kind !== 'confirm_action'
+                              && !existingActionKeys.has(actionKeyOf(followAct))
+                            ) {
+                              existingActionKeys.add(actionKeyOf(followAct))
+                              shortcutEls.push(
+                                h('button', {
+                                  key: 'confirm-follow-' + tok + '-' + String(aIdx),
+                                  type: 'button',
+                                  className: 'sw-im-uiact' + (followAct.kind === 'open_project' || followAct.kind === 'open_unit' ? ' is-pri' : ''),
+                                  onClick: () => { triggerUiAction(followAct) },
+                                }, uiActionLabelOf(followAct)),
+                              )
+                            }
+                          }
+                          return
+                        }
+                        shortcutEls.push(
+                          h('button', {
+                            key: act.kind + '-' + String(aIdx),
+                            type: 'button',
+                            className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' ? ' is-pri' : ''),
+                            onClick: () => { triggerUiAction(act) },
+                          }, uiActionLabelOf(act)),
+                        )
+                      })
+
+                      if (shortcutEls.length > 5) {
+                        els.push(
+                          h('div', { key: 'shortcut-wrap-' + msgKey, className: 'sw-im-expired-wrap' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-expired-toggle',
+                              onClick: () => setExpandedShortcutMap((prev) => ({ ...prev, [msgKey]: !shortcutsExpanded })),
+                            }, shortcutsExpanded
+                              ? `快捷查看列表（${shortcutEls.length}项）· 点击收起`
+                              : `快捷查看列表（${shortcutEls.length}项）· 点击展开`),
+                            shortcutsExpanded
+                              ? h('div', { className: 'sw-im-shortcut-list' }, ...shortcutEls)
+                              : null,
+                          ),
+                        )
+                      } else if (shortcutEls.length > 0) {
+                        els.push(...shortcutEls)
+                      }
+
+                      if (cls.shouldCollapseExpired && expiredEls.length > 0) {
+                        els.push(
+                          h('div', { key: 'expired-wrap-' + msgKey, className: 'sw-im-expired-wrap' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-expired-toggle',
+                              onClick: () => setExpandedExpiredMap((prev) => ({ ...prev, [msgKey]: !expiredExpanded })),
+                            }, expiredExpanded
+                              ? `已过期动作（${expiredEls.length}项）· 点击收起`
+                              : `已过期动作（${expiredEls.length}项）· 点击展开`),
+                            expiredExpanded
+                              ? h('div', { className: 'sw-im-expired-list' }, ...expiredEls)
+                              : null,
+                          ),
+                        )
+                      }
+                      return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
+                    }
+                    if (block.kind === 'process_only') {
+                      return h('div', { key: block.process.key, className: 'sw-im-msg is-ai' },
+                        renderProcessBar(block.process),
+                        renderUiActions(block.uiActions, block.process.key),
+                      )
+                    }
+                    const m = block.msg
+                    const showSavePicker = !isHomeDir && saveTargetMsgId === m.id
+                    return h('div', { key: m.id, className: 'sw-im-msg is-ai' },
+                      block.process != null ? renderProcessBar(block.process) : null,
+                      m.text !== ''
+                        ? h('div', { className: 'sw-im-aibody' },
+                          h(ArtPreview, { text: m.text, dir: isGlobalActive ? '' : props.dir }),
+                        )
+                        : null,
+                      renderUiActions(m.uiActions, m.id),
+                      m.text !== ''
+                        ? h('div', { className: 'sw-im-ai-acts' },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-im-ai-act',
+                            onClick: () => {
+                              void copyPlainText(m.text).then((ok) => props.toast(ok ? '已复制回复' : '复制失败'))
+                            },
+                          }, '复制'),
+                          !isHomeDir && props.nodes.length > 0
+                            ? h('button', {
+                              type: 'button',
+                              className: 'sw-im-ai-act',
+                              onClick: () => {
+                                if (detail.kind === 'unit' && detail.unitId != null) {
+                                  void saveReplyToUnitNote(detail.unitId, m.text)
+                                } else {
+                                  setSaveTargetUnitId((cur) => cur || props.selectedUnitId || (props.nodes[0]?.id ?? ''))
+                                  setSaveTargetMsgId((cur) => (cur === m.id ? '' : m.id))
+                                }
+                              },
+                            }, '存入节点补充')
+                            : null,
+                        )
+                        : null,
+                      showSavePicker
+                        ? h('div', { className: 'sw-im-savepop' },
+                          h('span', null, '目标节点'),
+                          h('select', {
+                            value: saveTargetUnitId,
+                            onChange: (e: { target: { value: string } }) => setSaveTargetUnitId(e.target.value),
+                          }, ...props.nodes.map((node) => h('option', { key: node.id, value: node.id }, node.title))),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-im-savepop-btn',
+                            disabled: savingNote || saveTargetUnitId === '',
+                            onClick: () => { void saveReplyToUnitNote(saveTargetUnitId, m.text) },
+                          }, savingNote ? '写入中…' : '确认存入'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-im-savepop-cancel',
+                            onClick: () => setSaveTargetMsgId(''),
+                          }, '取消'),
+                        )
+                        : null,
+                    )
+                  }),
+                  detail.diagCard != null
+                    ? (() => {
+                      const dc = detail.diagCard!
+                      const isCrit = dc.severity === 'critical' || dc.shouldAbort === true || dc.category === 'sandbox'
+                      const isWarn = !isCrit && (dc.severity === 'warning' || dc.category === 'scope_config')
+                      const toneCls = isCrit ? ' is-crit' : (isWarn ? ' is-warn' : ' is-info')
+                      const showRerun = detail.kind === 'unit' && detail.unitId != null && (isCrit || detail.status === 'blocked')
+                      return h('div', { key: 'diag-' + dc.code, className: 'sw-im-alertbar' + toneCls },
+                        h('div', { className: 'sw-im-alert-hd' },
+                          h('span', { className: 'sw-im-alert-dot', 'aria-hidden': 'true' }),
+                          h('span', { className: 'sw-im-alert-sum', title: dc.oneLine || dc.summary }, dc.summary || dc.oneLine),
+                          h('div', { className: 'sw-im-alert-acts' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-alert-btn',
+                              'aria-expanded': diagExpanded,
+                              onClick: () => setDiagExpanded((v) => !v),
+                            }, diagExpanded ? '收起 ▴' : '详情 ▾'),
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-alert-btn',
+                              onClick: () => {
+                                void copyPlainText(dc.markdown).then((ok) => props.toast(ok ? '已复制脱敏诊断摘要' : '复制失败'))
+                              },
+                            }, '复制'),
+                            showRerun
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-im-alert-btn is-danger',
+                                onClick: () => { void clearAlertAndRerun(detail.unitId!) },
+                              }, '重跑')
+                              : null,
+                          ),
+                        ),
+                        diagExpanded
+                          ? h('div', { className: 'sw-im-alert-body' },
+                            h('div', { className: 'sw-im-aibody' },
+                              h(ArtPreview, { text: dc.markdown, dir: props.dir }),
+                            ),
+                          )
+                          : null,
+                      )
+                    })()
+                    : null,
+                  (detail.status === 'doing' || detail.status === 'review')
+                    ? h('div', { key: 'im-thinking', className: 'sw-im-thinking', role: 'status', 'aria-live': 'polite' },
+                      h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
+                      h('span', null, detail.livePhase != null && detail.livePhase !== ''
+                        ? detail.livePhase
+                        : (detail.status === 'review' ? '正在执行 AI 审查…' : '正在思考…')),
+                    )
+                    : null,
+                  ((detail.lastError != null && detail.lastError !== '') || streamError !== '')
+                    ? h('div', { key: 'im-err', className: 'sw-im-err', role: 'alert' },
+                      '回复失败：' + (detail.lastError != null && detail.lastError !== '' ? detail.lastError : streamError),
+                    )
+                    : null,
+                ],
+        ),
+
+        /* DSH 原生同款一体化圆角输入区 */
+        h('div', { className: 'sw-im-comp-wrap' },
+          h('div', {
+            className: 'sw-im-comp' + (dragOver ? ' is-dragover' : ''),
+            onDragOver: isReviewView ? undefined : handleCompDragOver,
+            onDragLeave: isReviewView ? undefined : handleCompDragLeave,
+            onDrop: isReviewView ? undefined : handleCompDrop,
+          },
+            stagedFiles.length > 0
+              ? h('div', { className: 'sw-im-staged' },
+                ...stagedFiles.map((fname) => {
+                  const cleanName = displayAttachFileName(fname) || fname
+                  const badge = getAttachFileBadge(cleanName)
+                  const isImg = isPreviewableImageExt(cleanName)
+                  const bytes = stagedBytesRef.current.get(fname)
+                  const sizeStr = fmtAttachBytes(bytes)
+                  const pillTitle = `${cleanName}${sizeStr !== '' ? `（${sizeStr}）` : ''} · ${isImg ? '点击预览图片' : '点击打开核对'}`
+                  return h('span', { key: fname, className: 'sw-im-pill', title: pillTitle },
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-im-pill-body',
+                      title: pillTitle,
+                      onClick: () => handleAttachmentPrimaryClick({
+                        name: cleanName,
+                        ...(isHomeDir || isGlobalActive ? {} : { ref: fname }),
+                        ...(bytes != null && bytes > 0 ? { bytes } : {}),
+                      }),
+                    },
+                      h('span', { className: 'sw-im-fbadge is-mini ' + badge.cls, 'aria-hidden': 'true' }, badge.label),
+                      h('span', { className: 'sw-im-pill-n' }, cleanName),
+                    ),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-im-pill-x',
+                      title: '移除附件',
+                      'aria-label': '移除附件 ' + cleanName,
+                      onClick: (e: { stopPropagation?: () => void }) => {
+                        e.stopPropagation?.()
+                        removeStagedFile(fname)
+                      },
+                    }, '×'),
+                  )
+                }),
+              )
+              : null,
+            h('textarea', {
+              ref: taRef,
+              className: 'sw-im-ta',
+              rows: 1,
+              value: draft,
+              disabled: isReviewView || sending,
+              placeholder: isReviewView
+                ? '当前正在查看 AI 审查记录，点击右上角「写作」可切换至本节对话'
+                : (isHomeDir || isGlobalActive)
+                  ? '输入想法或指令，例如「帮我新建一个方案项目」（Enter 发送，Shift+Enter 换行）'
+                  : detail?.mode === 'doing'
+                    ? '输入实时纠偏指令（Enter 发送，Shift+Enter 换行，支持粘贴或拖拽附件）'
+                    : detail?.mode === 'pending'
+                      ? '输入本节补充要求或粘贴/拖拽附件（仅存补充，不自动开工）'
+                      : '输入消息（Enter 发送，Shift+Enter 换行，支持粘贴或拖拽附件）',
+              onPaste: handlePaste,
+              onInput: (e: { target: { value: string; style: { height: string }; scrollHeight?: number } }) => {
+                setDraft(e.target.value)
+                const el = e.target
+                el.style.height = 'auto'
+                el.style.height = String(Math.min(el.scrollHeight ?? 24, 140)) + 'px'
+              },
+              onKeyDown: (e: { key: string; shiftKey?: boolean; isComposing?: boolean; preventDefault?: () => void }) => {
+                if (e.key === 'Enter' && !e.shiftKey && e.isComposing !== true) {
+                  e.preventDefault?.()
+                  if (!showStopBtn) void handleSend()
+                }
+              },
+            }),
+            h('div', { className: 'sw-im-comp-bar' },
+              h('div', { className: 'sw-im-comp-l' },
+                !isHomeDir && !isGlobalActive
+                  ? h('button', {
+                    ref: plusBtnRef,
+                    type: 'button',
+                    className: 'sw-im-plus',
+                    title: '更多操作（关联项目附件 / 上传文件）',
+                    'aria-label': '更多输入操作',
+                    'aria-haspopup': 'menu',
+                    'aria-expanded': plusOpen,
+                    disabled: isReviewView || uploading,
+                    onClick: togglePlusMenu,
+                  }, '+')
+                  : null,
+                h('button', {
+                  type: 'button',
+                  className: 'sw-im-attach',
+                  title: '上传本地附件',
+                  'aria-label': '上传本地附件',
+                  disabled: isReviewView || uploading,
+                  onClick: () => fileInputRef.current?.click(),
+                }, imSvg(['M13 7.5L7.3 13.2a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3L6.2 11.3a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4'], 13)),
+                h('input', {
+                  ref: fileInputRef,
+                  type: 'file',
+                  multiple: true,
+                  style: { display: 'none' },
+                  onChange: (e: { target: { files?: FileList | null; value: string } }) => {
+                    const list = e.target.files != null ? Array.from(e.target.files) : []
+                    e.target.value = ''
+                    if (list.length > 0) void stageUploadFiles(list)
+                  },
+                }),
+                h(ModelEffortPicker, {
+                  provider: selProvider,
+                  model: selModel,
+                  effort: selEffort,
+                  catalog: modelCatalog,
+                  loading: modelCatalogLoading,
+                  borderless: true,
+                  disabled: isReviewView || sending,
+                  ariaLabel: '会话模型与推理等级',
+                  onChange: (next) => {
+                    setSelProvider(next.provider)
+                    setSelModel(next.model)
+                    setSelEffort(next.effort)
+                  },
+                }),
+              ),
+              showStopBtn
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-im-stop',
+                  disabled: aborting,
+                  title: aborting ? '正在停止…' : '停止生成',
+                  'aria-label': '停止生成',
+                  onClick: () => { void handleAbort() },
+                }, '■')
+                : h('button', {
+                  type: 'button',
+                  className: 'sw-im-send',
+                  disabled: !canSend,
+                  title: sending ? '发送中…' : `${sendActionLabel}（Enter）`,
+                  'aria-label': sendActionLabel,
+                  onClick: () => { void handleSend() },
+                }, '↑'),
+            ),
+          ),
+        ),
+
+        /* 输入框正下方极简居中单行状态栏（无数据时自动隐藏不占位） */
+        hasAnyMetric
+          ? h('div', { className: 'sw-im-metrics' },
+            showTurnStep
+              ? h('span', { className: 'sw-im-metric' },
+                imSvg(['M2.5 8h2.5l1.8-4.5 2.4 9 1.8-4.5h2.5'], 13),
+                `${metrics!.turns} 轮 ${metrics!.steps} 步` + (metrics!.tokPerSec > 0 ? ` · ${metrics!.tokPerSec} tok/s` : ''),
+              )
+              : null,
+            showTokens
+              ? h('span', {
+                className: 'sw-im-metric sw-im-metric-tok',
+                title: formatImTokenMetricTitle(metrics!),
+              },
+                imSvg(['M8 2.5a5.5 5.5 0 1 0 5.5 5.5', 'M8 2.5V8h5.5'], 13),
+                formatImTokenMetricLabel(metrics!),
+              )
+              : null,
+            showHighContextHint
+              ? h('button', {
+                type: 'button',
+                className: 'sw-im-ctx-btn',
+                title: '当前对话上下文较长，点击新建一条干净会话',
+                onClick: () => { void createNewIdea('已新建干净会话') },
+              }, '上下文较长 · 新建会话')
+              : null,
+            showUnitMat && detail?.unitId != null
+              ? h('button', {
+                type: 'button',
+                className: 'sw-im-metric-btn',
+                title: '点击关联项目素材',
+                onClick: () => { void openLibraryQuickPicker() },
+              },
+                imSvg(['M13 7.5L7.3 13.2a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3L6.2 11.3a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4'], 13),
+                `素材 ${detail.attachmentsCount ?? 0} · 补充 ${detail.notesCount ?? 0}`,
+              )
+              : null,
+          )
+          : null,
+      ),
+    ),
+    plusPortal,
+    libPortal,
+    imgLightboxPortal,
+  )
+}

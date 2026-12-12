@@ -14,7 +14,6 @@ export interface TableFormulaEntry {
   /** 可选数值显示格式，如 `#,##0.00`、`0.00`、`0.00%`、`0` */
   fmt?: string
 }
-
 /** 键为标准大写 A1 坐标（如 `'D10'`） */
 export type TableFormulaMap = Record<string, TableFormulaEntry>
 
@@ -31,12 +30,10 @@ export interface FormulaCellResult {
   formatted: string
   error?: FormulaErrorCode
 }
-
 export interface RecalcTableResult {
   rows: string[][]
   results: Record<string, FormulaCellResult>
 }
-
 export interface ParsedCellCoord {
   /** 0-based 视觉行索引（0 = 表头行 = Excel 第 1 行） */
   row: number
@@ -45,15 +42,12 @@ export interface ParsedCellCoord {
   absCol: boolean
   absRow: boolean
 }
-
 export type FormulaShiftOp =
   | { kind: 'insertRow'; atVisualRow: number }
   | { kind: 'deleteRows'; minR: number; maxR: number }
   | { kind: 'insertCol'; atCol: number }
   | { kind: 'deleteCols'; minC: number; maxC: number }
-
 // ── 坐标换算工具 ──────────────────────────────────────────────
-
 /** 0-based 列索引转 Excel 列字母（0 → `'A'`, 25 → `'Z'`, 26 → `'AA'`） */
 export function colIndexToLetters(col: number): string {
   if (!Number.isInteger(col) || col < 0) return ''
@@ -66,7 +60,6 @@ export function colIndexToLetters(col: number): string {
   }
   return out
 }
-
 /** Excel 列字母转 0-based 列索引（`'A'` → 0, `'AA'` → 26；非法返回 -1） */
 export function lettersToColIndex(letters: string): number {
   const s = letters.trim().toUpperCase()
@@ -77,14 +70,12 @@ export function lettersToColIndex(letters: string): number {
   }
   return col - 1
 }
-
 /** 0-based `(row, col)` 转标准大写 A1 坐标（`(0, 0)` → `'A1'`，`(1, 3)` → `'D2'`） */
 export function formatCellCoord(row: number, col: number): string {
   const letters = colIndexToLetters(col)
   if (letters === '' || !Number.isInteger(row) || row < 0) return ''
   return letters + String(row + 1)
 }
-
 const CELL_COORD_RE = /^(\$)?([A-Za-z]{1,4})(\$)?([1-9][0-9]{0,6})$/
 
 /** 解析单元格坐标（支持 `$A$1` / `$A1` / `A$1` / `a1`），非法返回 `null` */
@@ -101,13 +92,10 @@ export function parseCellCoord(ref: string): ParsedCellCoord | null {
     absRow: m[3] === '$',
   }
 }
-
 function formatRefWithAbs(row: number, col: number, absCol: boolean, absRow: boolean): string {
   return (absCol ? '$' : '') + colIndexToLetters(col) + (absRow ? '$' : '') + String(row + 1)
 }
-
 // ── 元数据 JSON 读写辅助（供 mdtable / blockparse / coverparse 共用） ────
-
 /** 安全解析表格元数据中的公式 JSON 字符串，过滤非法键或非 `=` 开头项 */
 export function parseFormulaMapJson(raw: string): TableFormulaMap | undefined {
   const trimmed = raw.trim()
@@ -141,7 +129,6 @@ export function parseFormulaMapJson(raw: string): TableFormulaMap | undefined {
   }
   return count > 0 ? out : undefined
 }
-
 /**
  * 将公式映射序列化为可安全嵌入 `<!-- 表格|...|公式=<JSON> -->` 的单行 JSON：
  * 转义 `|` / `｜` / `>` / `<` 为 Unicode 转义序列，确保不被 `|` 分隔或闭合 HTML 注释。
@@ -167,9 +154,7 @@ export function serializeFormulaMapJson(formulas: TableFormulaMap | undefined): 
     .replace(/>/g, '\\u003e')
     .replace(/</g, '\\u003c')
 }
-
 // ── 单元格格式剥离 / 数值清洗 / 格式外衣保留 ──────────────────────────
-
 const CELL_DIRECTIVE_RE = /[【〖]\s*(?:(?:底纹|背景|bg|垂直|纵对齐|valign|对齐|水平|横对齐|align|字体|font|字号|size|框线|边框|borders?)\s*[=:：＝][^】〗]*|不合并)[】〗]/gi
 const MERGE_PLACEHOLDER_RE = /^[【〖](?:合并|合并上|合并↑|向上合并|纵向合并|合并左|合并←|向左合并|横向合并)[】〗]$/
 
@@ -178,7 +163,6 @@ export function isMergePlaceholderCell(raw: string): boolean {
   const cleaned = String(raw ?? '').replace(CELL_DIRECTIVE_RE, '').trim()
   return MERGE_PLACEHOLDER_RE.test(cleaned)
 }
-
 /** 剥离单元格中的仓内样式标记与 Markdown/HTML 行内格式，得到纯文本 */
 export function stripCellInlineMarkers(raw: string): string {
   let s = String(raw ?? '')
@@ -192,7 +176,6 @@ export function stripCellInlineMarkers(raw: string): string {
   s = s.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '$1')
   return s.trim()
 }
-
 const STRICT_NUM_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/
 
 /**
@@ -220,7 +203,6 @@ export function parseCellNumericValue(raw: string): number | null {
   if (!Number.isFinite(n)) return null
   return pct ? n / 100 : n
 }
-
 const INLINE_WRAPPERS: Array<{ open: RegExp; close: RegExp; openStr?: string; closeStr?: string }> = [
   { open: /^〖粗〗/, close: /〖\/粗〗$/ },
   { open: /^\*\*/, close: /\*\*$/ },
@@ -287,9 +269,7 @@ export function preserveCellFormatting(origRaw: string, nextValue: string): stri
   }
   return leadDirs.join('') + out + trailDirs.join('')
 }
-
 // ── 词法分析器与递归下降语法解析器 ───────────────────────────────────
-
 type TokenKind =
   | 'num'
   | 'str'
@@ -309,7 +289,6 @@ interface Token {
   text: string
   pos: number
 }
-
 const ERROR_CODES: readonly FormulaErrorCode[] = [
   '#DIV/0!',
   '#VALUE!',
@@ -461,9 +440,7 @@ function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
   tokens.push({ kind: 'eof', text: '', pos: len })
   return tokens
 }
-
 // ── AST 节点定义 ──────────────────────────────────────────────
-
 type ExprNode =
   | { kind: 'num'; value: number }
   | { kind: 'str'; value: string }
@@ -487,7 +464,6 @@ function parseFormulaAst(formula: string): ExprNode {
     if (pos < toks.length) pos += 1
     return t
   }
-
   const parseComparison = (): ExprNode => {
     let left = parseConcat()
     while (peek().kind === 'op' && ['=', '<>', '!=', '<', '<=', '>', '>='].includes(peek().text)) {
@@ -497,7 +473,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return left
   }
-
   const parseConcat = (): ExprNode => {
     let left = parseAddSub()
     while (peek().kind === 'op' && peek().text === '&') {
@@ -507,7 +482,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return left
   }
-
   const parseAddSub = (): ExprNode => {
     let left = parseMulDiv()
     while (peek().kind === 'op' && (peek().text === '+' || peek().text === '-')) {
@@ -517,7 +491,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return left
   }
-
   const parseMulDiv = (): ExprNode => {
     let left = parseUnary()
     while (peek().kind === 'op' && (peek().text === '*' || peek().text === '/')) {
@@ -527,7 +500,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return left
   }
-
   const parseUnary = (): ExprNode => {
     if (peek().kind === 'op' && (peek().text === '+' || peek().text === '-')) {
       const op = next().text as '+' | '-'
@@ -536,7 +508,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return parsePower()
   }
-
   const parsePower = (): ExprNode => {
     let left = parsePostfix()
     while (peek().kind === 'op' && peek().text === '^') {
@@ -546,7 +517,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return left
   }
-
   const parsePostfix = (): ExprNode => {
     let node = parsePrimary()
     while (peek().kind === 'percent') {
@@ -555,7 +525,6 @@ function parseFormulaAst(formula: string): ExprNode {
     }
     return node
   }
-
   const parsePrimary = (): ExprNode => {
     const t = peek()
     if (t.kind === 'num') {
@@ -628,9 +597,7 @@ function parseFormulaAst(formula: string): ExprNode {
   if (peek().kind !== 'eof') return { kind: 'err', code: '#VALUE!' }
   return root
 }
-
 // ── 运行时值模型 ──────────────────────────────────────────────
-
 type ScalarValue =
   | number
   | string
@@ -641,11 +608,9 @@ type ScalarValue =
 function makeErr(code: FormulaErrorCode): { kind: 'error'; code: FormulaErrorCode } {
   return { kind: 'error', code }
 }
-
 function isErr(v: ScalarValue): v is { kind: 'error'; code: FormulaErrorCode } {
   return v != null && typeof v === 'object' && v.kind === 'error'
 }
-
 function toNumber(v: ScalarValue): number | { kind: 'error'; code: FormulaErrorCode } {
   if (isErr(v)) return v
   if (v === null) return 0
@@ -654,7 +619,6 @@ function toNumber(v: ScalarValue): number | { kind: 'error'; code: FormulaErrorC
   const n = parseCellNumericValue(v)
   return n != null ? n : makeErr('#VALUE!')
 }
-
 function toBool(v: ScalarValue): boolean | { kind: 'error'; code: FormulaErrorCode } {
   if (isErr(v)) return v
   if (v === null) return false
@@ -665,7 +629,6 @@ function toBool(v: ScalarValue): boolean | { kind: 'error'; code: FormulaErrorCo
   if (up === 'FALSE') return false
   return makeErr('#VALUE!')
 }
-
 function toDisplayStr(v: ScalarValue): string {
   if (v === null) return ''
   if (isErr(v)) return v.code
@@ -673,7 +636,6 @@ function toDisplayStr(v: ScalarValue): string {
   if (typeof v === 'number') return String(cleanFloat(v))
   return v
 }
-
 /** 消除 JS 浮点尾噪（如 `0.1 + 0.2` → `0.3`、`-0` → `0`） */
 export function cleanFloat(n: number): number {
   if (!Number.isFinite(n)) return n
@@ -681,7 +643,6 @@ export function cleanFloat(n: number): number {
   const cleaned = Number(n.toPrecision(12))
   return Object.is(cleaned, -0) ? 0 : cleaned
 }
-
 /** 按指定格式或默认规则渲染数值/文本/布尔/错误 */
 export function formatFormulaValue(
   value: number | string | boolean,
@@ -702,7 +663,6 @@ export function formatFormulaValue(
   const c = cleanFloat(value)
   return String(c)
 }
-
 function formatNumberWithPattern(num: number, pattern: string): string {
   const isPct = pattern.includes('%')
   const scaled = cleanFloat(isPct ? num * 100 : num)
@@ -723,9 +683,7 @@ function formatNumberWithPattern(num: number, pattern: string): string {
   const body = decPart != null ? groupedInt + '.' + decPart : groupedInt
   return (neg ? '-' : '') + prefix + body + (isPct ? '%' : '')
 }
-
 // ── 条件匹配（SUMIF / COUNTIF / VLOOKUP / MATCH 共用） ───────────────
-
 function wildcardToRegex(pattern: string): RegExp {
   let re = '^'
   for (let i = 0; i < pattern.length; i += 1) {
@@ -744,7 +702,6 @@ function wildcardToRegex(pattern: string): RegExp {
   re += '$'
   return new RegExp(re, 'i')
 }
-
 function hasWildcard(s: string): boolean {
   for (let i = 0; i < s.length; i += 1) {
     if (s[i] === '~') { i += 1; continue }
@@ -752,7 +709,6 @@ function hasWildcard(s: string): boolean {
   }
   return false
 }
-
 function compareEqualValues(a: ScalarValue, b: ScalarValue, allowWildcard = false): boolean {
   if (isErr(a) || isErr(b)) return false
   if (a === null && b === null) return true
@@ -767,7 +723,6 @@ function compareEqualValues(a: ScalarValue, b: ScalarValue, allowWildcard = fals
   }
   return sa.toLowerCase() === sb.toLowerCase()
 }
-
 function matchCriteria(cellVal: ScalarValue, criteria: ScalarValue): boolean {
   if (isErr(cellVal) || isErr(criteria)) return false
   if (criteria === null) return cellVal === null || cellVal === ''
@@ -816,9 +771,7 @@ function matchCriteria(cellVal: ScalarValue, criteria: ScalarValue): boolean {
   }
   return compareEqualValues(cellVal, s, true)
 }
-
 // ── 财务函数（NPV / IRR） ─────────────────────────────────────
-
 function computeNpv(rate: number, flows: number[]): number | { kind: 'error'; code: FormulaErrorCode } {
   if (!Number.isFinite(rate) || rate <= -1) return makeErr('#DIV/0!')
   let sum = 0
@@ -828,7 +781,6 @@ function computeNpv(rate: number, flows: number[]): number | { kind: 'error'; co
   }
   return Number.isFinite(sum) ? sum : makeErr('#NUM!')
 }
-
 function computeIrr(flows: number[], guess = 0.1): number | { kind: 'error'; code: FormulaErrorCode } {
   if (flows.length < 2) return makeErr('#NUM!')
   let hasPos = false
@@ -927,9 +879,7 @@ function computeIrr(flows: number[], guess = 0.1): number | { kind: 'error'; cod
   const fAns = npvAt(ans)
   return Number.isFinite(ans) && ans > -1 && Math.abs(fAns) < 1e-4 ? ans : makeErr('#NUM!')
 }
-
 // ── 精度舍入辅助 ──────────────────────────────────────────────
-
 function roundHalfAwayFromZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
@@ -940,7 +890,6 @@ function roundHalfAwayFromZero(num: number, digits: number): number {
   }
   return sign * Math.floor(abs / factor + 0.5 + 1e-12) * factor
 }
-
 function roundUpAwayFromZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
@@ -951,7 +900,6 @@ function roundUpAwayFromZero(num: number, digits: number): number {
   }
   return sign * Math.ceil(abs / factor - 1e-12) * factor
 }
-
 function roundDownTowardZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
@@ -962,9 +910,7 @@ function roundDownTowardZero(num: number, digits: number): number {
   }
   return sign * Math.floor(abs / factor + 1e-12) * factor
 }
-
 // ── 依赖提取与 AST 检查 ───────────────────────────────────────
-
 function astContainsSubtotal(node: ExprNode): boolean {
   switch (node.kind) {
     case 'call':
@@ -979,7 +925,6 @@ function astContainsSubtotal(node: ExprNode): boolean {
       return false
   }
 }
-
 function collectAstDeps(
   node: ExprNode,
   maxRow: number,
@@ -1020,23 +965,19 @@ function collectAstDeps(
       return
   }
 }
-
 // ── 求值上下文 ────────────────────────────────────────────────
-
 interface EvalContext {
   readCell: (row: number, col: number) => ScalarValue
   subtotalCells: ReadonlySet<string>
   maxRow: number
   maxCol: number
 }
-
 interface RangeBounds {
   r0: number
   r1: number
   c0: number
   c1: number
 }
-
 function rangeBoundsOf(node: ExprNode): RangeBounds | null {
   if (node.kind === 'range') {
     return {
@@ -1051,7 +992,6 @@ function rangeBoundsOf(node: ExprNode): RangeBounds | null {
   }
   return null
 }
-
 function evalNode(node: ExprNode, ctx: EvalContext): ScalarValue {
   switch (node.kind) {
     case 'num':
@@ -1083,7 +1023,6 @@ function evalNode(node: ExprNode, ctx: EvalContext): ScalarValue {
       return evalCall(node.name, node.args, ctx)
   }
 }
-
 function evalBinary(op: string, leftNode: ExprNode, rightNode: ExprNode, ctx: EvalContext): ScalarValue {
   const lv = evalNode(leftNode, ctx)
   if (isErr(lv)) return lv
@@ -1102,7 +1041,6 @@ function evalBinary(op: string, leftNode: ExprNode, rightNode: ExprNode, ctx: Ev
     if (op === '>') return cmp > 0
     return cmp >= 0
   }
-
   const a = toNumber(lv)
   if (typeof a !== 'number') return a
   const b = toNumber(rv)
@@ -1123,7 +1061,6 @@ function evalBinary(op: string, leftNode: ExprNode, rightNode: ExprNode, ctx: Ev
   }
   return Number.isFinite(res) ? res : makeErr('#NUM!')
 }
-
 function compareScalars(a: ScalarValue, b: ScalarValue): number {
   const normA = a === null ? (typeof b === 'string' ? '' : typeof b === 'boolean' ? false : 0) : a
   const normB = b === null ? (typeof a === 'string' ? '' : typeof a === 'boolean' ? false : 0) : b
@@ -1143,7 +1080,6 @@ function compareScalars(a: ScalarValue, b: ScalarValue): number {
   const rank = (x: unknown): number => (typeof x === 'number' ? 0 : typeof x === 'string' ? 1 : 2)
   return rank(normA) - rank(normB)
 }
-
 /** 收集用于聚合函数的数值列表；`skipSubtotals` 为 true 时自动跳过同由 SUBTOTAL 计算的单元格 */
 function collectNumbersFromArgs(
   args: ExprNode[],
@@ -1182,7 +1118,6 @@ function collectNumbersFromArgs(
   }
   return nums
 }
-
 function collectNonEmptyCountFromArgs(
   args: ExprNode[],
   ctx: EvalContext,
@@ -1213,7 +1148,6 @@ function collectNonEmptyCountFromArgs(
   }
   return count
 }
-
 function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue {
   switch (name) {
     // ── 汇总统计 ──
@@ -1278,7 +1212,6 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       if (normCode === 9) return nums.reduce((a, b) => a + b, 0)
       return makeErr('#VALUE!')
     }
-
     // ── 条件汇总 ──
     case 'SUMIF': {
       if (args.length < 2 || args.length > 3) return makeErr('#VALUE!')
@@ -1379,7 +1312,6 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       }
       return count
     }
-
     // ── 财务评价 ──
     case 'NPV': {
       if (args.length < 2) return makeErr('#VALUE!')
@@ -1401,7 +1333,6 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       }
       return computeIrr(flows, guess)
     }
-
     // ── 逻辑与容错 ──
     case 'IF': {
       if (args.length < 2 || args.length > 3) return makeErr('#VALUE!')
@@ -1491,7 +1422,6 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       const v = evalNode(args[0], ctx)
       return typeof v === 'number' && Number.isFinite(v)
     }
-
     // ── 数学精度 ──
     case 'ROUND': {
       if (args.length !== 2) return makeErr('#VALUE!')
@@ -1555,7 +1485,6 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       if (num < 0) return makeErr('#NUM!')
       return Math.sqrt(num)
     }
-
     // ── 查找引用 ──
     case 'VLOOKUP': {
       if (args.length < 3 || args.length > 4) return makeErr('#VALUE!')
@@ -1662,9 +1591,7 @@ function evalCall(name: string, args: ExprNode[], ctx: EvalContext): ScalarValue
       return makeErr('#NAME?')
   }
 }
-
 // ── 拓扑重算与循环引用检测 ─────────────────────────────────────
-
 function parseRawCellAsScalar(raw: string): ScalarValue {
   if (isMergePlaceholderCell(raw)) return null
   const stripped = stripCellInlineMarkers(raw)
@@ -1679,7 +1606,6 @@ function parseRawCellAsScalar(raw: string): ScalarValue {
   }
   return stripped
 }
-
 /**
  * 按依赖拓扑顺序重算整张表格公式：
  *  - 使用 DFS 三色标记检测循环引用，环内单元格返回 `#CYCLE!`；
@@ -1709,7 +1635,6 @@ export function recalculateTableGrid(
     deps: Set<string>
     isTopLevelIrr: boolean
   }
-
   const compiled = new Map<string, CompiledFormula>()
   const subtotalCells = new Set<string>()
 
@@ -1779,7 +1704,6 @@ export function recalculateTableGrid(
   for (const cycKey of cyclic) {
     evalCache.set(cycKey, makeErr('#CYCLE!'))
   }
-
   const ctx: EvalContext = {
     subtotalCells,
     maxRow,
@@ -1827,9 +1751,7 @@ export function recalculateTableGrid(
 
   return { rows: nextRows, results }
 }
-
 // ── 行列增删自动重写公式坐标 ───────────────────────────────────
-
 function shiftSingleCoord(
   coord: ParsedCellCoord,
   op: FormulaShiftOp,
@@ -1855,7 +1777,6 @@ function shiftSingleCoord(
   if (!absCol && col > op.maxC) col -= count
   return { row, col, absCol, absRow }
 }
-
 function shiftRangeCoords(
   a: ParsedCellCoord,
   b: ParsedCellCoord,
@@ -1916,7 +1837,6 @@ function shiftRangeCoords(
 
   return formatRefWithAbs(aRow, aCol, a.absCol, a.absRow) + ':' + formatRefWithAbs(bRow, bCol, b.absCol, b.absRow)
 }
-
 function rewriteFormulaRefs(formula: string, op: FormulaShiftOp): string {
   let out = ''
   let i = 0
@@ -1978,7 +1898,6 @@ function rewriteFormulaRefs(formula: string, op: FormulaShiftOp): string {
   }
   return out
 }
-
 /**
  * 行列增删时同步迁移公式映射键坐标并改写所有公式内部的单格与区域引用：
  *  - 映射键本身随行列增删移动，落入被删区间的公式直接移除；
@@ -2008,16 +1927,13 @@ export function shiftTableFormulas(
       if (col >= op.minC && col <= op.maxC) continue
       if (col > op.maxC) col -= op.maxC - op.minC + 1
     }
-
     const nextKey = formatCellCoord(row, col)
     const nextF = rewriteFormulaRefs(entry.f, op)
     next[nextKey] = entry.fmt != null ? { f: nextF, fmt: entry.fmt } : { f: nextF }
   }
   return next
 }
-
 // ── Phase 2：引用区间提取、填充柄偏移、自动求和嗅探、数值格式与函数目录 ──
-
 export interface FormulaRefSpan {
   /** 公式原文中的引用片段（如 `D2`、`B2:D9`、`$E$1`） */
   raw: string
@@ -2030,7 +1946,6 @@ export interface FormulaRefSpan {
   /** 在原公式字符串中的结束字符索引（不含） */
   end: number
 }
-
 /** 提取公式中全部单格与区域引用及其字符区间（跳过字符串字面量与函数名，供彩色高亮渲染） */
 export function extractFormulaRefs(formula: string): FormulaRefSpan[] {
   const out: FormulaRefSpan[] = []
@@ -2096,7 +2011,6 @@ export function extractFormulaRefs(formula: string): FormulaRefSpan[] {
   }
   return out
 }
-
 function shiftCoordByDelta(
   coord: ParsedCellCoord,
   dRow: number,
@@ -2108,7 +2022,6 @@ function shiftCoordByDelta(
   if (row < 0 || col < 0) return null
   return { row, col, absCol: coord.absCol, absRow: coord.absRow }
 }
-
 /**
  * 偏移改写公式内单元格坐标：按 `(dRow, dCol)` 平移引用。
  * 默认尊重 `$` 绝对引用锁定（填充柄语义）；传入 `{ shiftAbsolute: true }` 时连同 `$` 锁定引用一并平移（整表纵向拼接搬移语义）。
@@ -2191,14 +2104,12 @@ export function shiftFormulaByDelta(
   }
   return out
 }
-
 function classifyFormulaSubtotalKind(f: string | undefined): 'subtotal' | 'sum' | null {
   if (f == null) return null
   const m = /^\s*=\s*(SUBTOTAL|SUM)\s*\(/i.exec(f)
   if (m == null) return null
   return m[1].toUpperCase() === 'SUBTOTAL' ? 'subtotal' : 'sum'
 }
-
 /**
  * 自动求和范围嗅探：
  *  1. 优先向上扫描紧邻连续数值格（跳过合并占位格）；若区间内已含 `SUBTOTAL(...)` 小计行则输出 `=SUBTOTAL(9, ...)` 防重复累加；
@@ -2221,7 +2132,6 @@ export function suggestAutoSumFormula(
       }
     }
   }
-
   const scanLine = (
     coords: Array<{ r: number; c: number }>,
   ): string | null => {
@@ -2272,7 +2182,6 @@ export function suggestAutoSumFormula(
     }
     return '=SUM(' + rangeExpr + ')'
   }
-
   const upCoords: Array<{ r: number; c: number }> = []
   for (let r = targetRow - 1; r >= 0; r -= 1) upCoords.push({ r, c: targetCol })
   const up = scanLine(upCoords)
@@ -2282,7 +2191,6 @@ export function suggestAutoSumFormula(
   for (let c = targetCol - 1; c >= 0; c -= 1) leftCoords.push({ r: targetRow, c })
   return scanLine(leftCoords)
 }
-
 /** 数值格式增减小数位（支持 `0`/`0.00`、`#,##0`/`#,##0.00`、`0%`/`0.00%` 及货币前缀，小数位范围 `0..6`） */
 export function stepNumberFormat(fmt: string | undefined, delta: 1 | -1): string {
   const raw = fmt?.trim() ?? ''
@@ -2300,14 +2208,12 @@ export function stepNumberFormat(fmt: string | undefined, delta: 1 | -1): string
   const decPart = nextDec > 0 ? '.' + '0'.repeat(nextDec) : ''
   return prefix + intPart + decPart + (isPct ? '%' : '')
 }
-
 export interface FormulaFunctionDoc {
   name: string
   signature: string
   summary: string
   category: 'stats' | 'finance' | 'logic' | 'math' | 'lookup'
 }
-
 /** 全量已实现内置函数目录（供公式栏自动补全浮层消费） */
 export const FORMULA_FUNCTION_CATALOG: ReadonlyArray<FormulaFunctionDoc> = [
   // 汇总统计
@@ -2348,22 +2254,18 @@ export const FORMULA_FUNCTION_CATALOG: ReadonlyArray<FormulaFunctionDoc> = [
   { name: 'INDEX', signature: 'INDEX(array, rowNum, [colNum])', summary: '按行列序号提取区域内指定单元格值', category: 'lookup' },
   { name: 'MATCH', signature: 'MATCH(key, array, [matchType])', summary: '在一维区域内查找目标并返回 1-based 位置', category: 'lookup' },
 ]
-
 // ── Phase 3：Markdown 全表公式自动重算（防 AI 算错） ────────────
-
 export interface MarkdownFormulaRecalcError {
   tableIndex: number
   coord: string
   error: FormulaErrorCode
 }
-
 export interface MarkdownFormulaRecalcResult {
   text: string
   tablesUpdated: number
   cellsFixed: number
   errors: MarkdownFormulaRecalcError[]
 }
-
 function splitUnescapedPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
@@ -2391,7 +2293,6 @@ function splitUnescapedPipeRow(line: string): string[] {
   cells.push(cur.trim())
   return cells
 }
-
 function escapePipeCellText(raw: string): string {
   return String(raw ?? '')
     .replace(/\r\n/g, '\n')
@@ -2400,14 +2301,12 @@ function escapePipeCellText(raw: string): string {
     .replace(/\|/g, '\\|')
     .replace(/\n/g, '<br>')
 }
-
 function isMdTableSepLine(line: string): boolean {
   const t = line.trim()
   if (t === '' || !t.includes('|')) return false
   const cells = splitUnescapedPipeRow(t)
   return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c))
 }
-
 function extractFormulasFromMetaCommentLine(line: string): TableFormulaMap | null {
   const trimmed = line.trim()
   const cm = /^<!--\s*表格\s*[|｜](.+?)\s*-->$/.exec(trimmed)
@@ -2424,7 +2323,6 @@ function extractFormulasFromMetaCommentLine(line: string): TableFormulaMap | nul
   }
   return null
 }
-
 /**
  * 扫描整篇 Markdown 正文，自动按 `<!-- 表格|...|公式=... -->` 重算每张含公式表格的单元格实值：
  *  - 快速短路：不含 `公式=` / `formulas=` 时零开销原样返回；

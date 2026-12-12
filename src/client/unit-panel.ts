@@ -1945,6 +1945,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       // ② 生成内容 + 版本历史（Prompt 233：正文区极简净化，移除补充材料折叠条，右上角仅留「编辑」「版本管理」）
       h(UnitContent, {
         key: 'content-' + n.id,
+        artifactBtn: null,
         n, primary, isForm, art, artErr, artBinary, artBytes, formLabels,
         dir: props.dir, toast: props.toast,
         docFormat: props.docFormat ?? null,
@@ -1955,7 +1956,6 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         onInlineDirtyChange: props.onInlineDirtyChange,
         onOpenVersions: props.onOpenVersions != null ? () => props.onOpenVersions?.(n.id) : undefined,
         onContentChanged: () => { setArtSeq((x) => x + 1); props.onDone?.() },
-        artifactBtn: null,
       }),
     ),
     // 图片大图预览（节点配置中参考素材附件缩略图点开走这里）

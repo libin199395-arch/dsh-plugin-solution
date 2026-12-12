@@ -1,0 +1,1557 @@
+/**
+ * 合稿全文预览 A4 纸面单页内容渲染器、内联编辑器挂载与批注定位辅助（零 Hook，从 AssemblePreviewModal 拆出）。
+ */
+import { createElement as h } from 'react'
+import { API, apiPost } from './http.js'
+import { contentMediaUrl, isWordNativeVectorPath, wordVectorFallbackText } from './mdview.js'
+import { computeTableWidthPct } from './mdtable.js'
+import { commentSourceKey, deleteProjectComment, updateProjectCommentStatus, type CommentSourceFilter, type ProjectCommentView } from './comments-shared.js'
+import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
+import { compareTexts, diffSegments } from './redline.js'
+import { RenderedBlockEditor, type BlockImageUploadTarget } from './blockeditor.js'
+import { parseEditableBlocks } from './blockparse.js'
+import { HeaderFieldInsertMenu, type FormVarMenuField } from './unified-toolbar.js'
+import { FORMAT_CHANGED_EVENT, cssFontFamily, formatPageNumByFmt, headingPrefixOf, loadEffectiveFormat, notifyFormatChanged, renderInlineRich, resolveFormatImageStyle, tableBorderStylesOf, cellBorderStylesOf } from './doc-render.js'
+import { resolveCoverTextStyle } from '../covermd.js'
+import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { matchWarningChapter } from '../warnmatch.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM, COVER_A4_MAX_IMG_CM, COVER_A4_W_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
+import { RotatedImage } from './ui-shared.js'
+import { countLiteralOccurrences } from './preview-find-replace.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import type { DocHeadingStyle, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
+import { effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
+import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
+
+export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; activeStaticNodeId: string; canvasRef: { current: HTMLDivElement | null }; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtPulseTimerRef: any; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; commentsDrawerMode: boolean; ctxMenu: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; docFormat: DocFormatRecord | null; drafts: Record<string, InlineDraft>; draftsRef: { current: Record<string, InlineDraft> }; editingTitle: {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null; editorDeactivateSeq: number; ensureHeaderFormFields: () => void; exitActiveBlockEdit: () => void; findCase: boolean; findOpen: boolean; findQuery: string; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; handleInlineUploadImage: (nodeId: string, file: File, target: BlockImageUploadTarget) => Promise<void>; hasHeaderOverride: boolean; headerFormFields: FormVarMenuField[]; hfSaving: boolean; hlNodeId: string; inlineHdrInputRef: { current: HTMLInputElement | null }; inlineHeaderEdit: { pageNum: number; text: string } | null; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; mediaRev: any; openCommentsByNode: any; openPolishPanel: any; openReqSeqRef: { current: number }; pageByNodeId: any; pages: any; polishBusy: boolean; polishPanel: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    isPartial?: boolean
+  } | null; polishPanelRef: any; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; pulseCommentKey: string; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resetInlineHeaderToFormat: () => void; resolvedHeaderText: string | null; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveInlineHeaderText: (nextText: string) => void; selBar: { nodeId: string; text: string } | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCmtBusyKey: (value: (string) | ((prev: string) => string)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null) | ((prev: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null) => {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null)) => void; setData: (value: ((DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null) | ((prev: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null) => (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditingTitle: (value: ({
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null) | ((prev: {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null) => {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null)) => void; setEditorDeactivateSeq: (value: (number) | ((prev: number) => number)) => void; setFocusedCommentKey: (value: (string) | ((prev: string) => string)) => void; setHfEdit: (value: (| null
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) | ((prev: | null
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) => | null
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; titleCommitRef: { current: boolean }; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
+  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushPendingDraftSync, frozenDraftRef, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleCommitRef, titleInputRef, updateDraftMd, viewMode } = ctx
+const locateCommentInCanvas = (c: ProjectCommentView): void => {
+    const cmtKey = c.roundId + ':' + c.itemId
+    setFocusedCommentKey(cmtKey)
+    const targetNodeId = c.unitIds.find((uid) => pageByNodeId.has(uid)) ?? c.unitIds[0] ?? ''
+    if (targetNodeId === '' || !pageByNodeId.has(targetNodeId)) {
+      props.toast('该批注未关联可定位的正文章节')
+      return
+    }
+    jumpToNode(targetNodeId)
+    setPulseCommentKey(cmtKey)
+    if (cmtPulseTimerRef.current != null) clearTimeout(cmtPulseTimerRef.current)
+    cmtPulseTimerRef.current = setTimeout(() => setPulseCommentKey(''), 1800)
+    if (commentsDrawerMode) setCommentsOpen(false)
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        const host = canvasRef.current
+        if (host == null) return
+        const marks = host.querySelectorAll<HTMLElement>('[data-cmt-id]')
+        for (const el of Array.from(marks)) {
+          if (el.getAttribute('data-cmt-id') === cmtKey) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            break
+          }
+        }
+      }, 90)
+    }
+  }
+
+  const focusCommentsForNode = (nodeId: string, specificKey?: string): void => {
+    setCommentsOpen(true)
+    const nodeList = openCommentsByNode.get(nodeId) ?? projectComments.filter((c) => c.unitIds.includes(nodeId))
+    const target = specificKey != null
+      ? projectComments.find((c) => (c.roundId + ':' + c.itemId) === specificKey)
+      : nodeList[0]
+    if (target == null) return
+    const key = target.roundId + ':' + target.itemId
+    if (cmtStatusFilter === 'open' && target.status === 'closed') setCmtStatusFilter('all')
+    if (cmtStatusFilter === 'closed' && target.status !== 'closed') setCmtStatusFilter('all')
+    if (cmtSourceFilter !== 'all' && commentSourceKey(target) !== cmtSourceFilter) setCmtSourceFilter('all')
+    if (cmtQuery !== '') setCmtQuery('')
+    setFocusedCommentKey(key)
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const card = cmtCardRefs.current.get(key)
+          card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        })
+      })
+    }
+  }
+
+  const toggleProjectCommentStatus = async (c: ProjectCommentView): Promise<void> => {
+    if (cmtBusyKey !== '') return
+    const key = c.roundId + ':' + c.itemId
+    const nextStatus: 'open' | 'closed' = c.status === 'closed' ? 'open' : 'closed'
+    setCmtBusyKey(key)
+    try {
+      await updateProjectCommentStatus(props.dir, c.roundId, c.itemId, nextStatus)
+      setProjectComments((prev) => prev.map((x) => (
+        x.roundId === c.roundId && x.itemId === c.itemId ? { ...x, status: nextStatus } : x
+      )))
+      props.onRevisionChanged?.()
+      props.toast(nextStatus === 'closed' ? '已标为已处理' : '已重新打开批注')
+    } catch (e) {
+      props.toast('更新批注失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setCmtBusyKey('')
+    }
+  }
+
+  const deleteProjectCommentItem = async (c: ProjectCommentView): Promise<void> => {
+    if (cmtBusyKey !== '') return
+    const key = c.roundId + ':' + c.itemId
+    setCmtBusyKey(key)
+    try {
+      await deleteProjectComment(props.dir, c.roundId, c.itemId)
+      setProjectComments((prev) => prev.filter((x) => !(x.roundId === c.roundId && x.itemId === c.itemId)))
+      setCmtDelConfirmKey('')
+      props.onRevisionChanged?.()
+      props.toast('已删除批注')
+    } catch (e) {
+      props.toast('删除批注失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setCmtBusyKey('')
+    }
+  }
+
+  const jumpFromWarning = (msg: string): void => {
+    setWarnOpen(false)
+    if (data == null) return
+    const hit = matchWarningChapter(msg, data.tocItems)
+    if (hit != null) jumpToNode(hit.id)
+  }
+
+  const openContextMenuForNode = (
+    nodeId: string,
+    clientX: number,
+    clientY: number,
+    blockText = '',
+    selectedText?: string,
+    pageOrientation: 'portrait' | 'landscape' = 'portrait',
+    opts?: { fromToolbarMore?: boolean; blockIdx?: number | null; isNodeHeading?: boolean },
+  ): void => {
+    if (nodeId === '' || polishPanelRef.current != null) return
+    const isNodeHeading = opts?.isNodeHeading === true
+    const liveSel = isNodeHeading
+      ? ''
+      : (selectedText != null
+        ? selectedText
+        : (typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''))
+    const sel = isNodeHeading
+      ? ''
+      : resolvePolishTargetText(liveSel, lastSelectionRef.current, nodeId, '').text
+    const pos = clampCtxMenuPos(clientX, clientY, 220, 300)
+    setCtxMenu({
+      x: pos.left,
+      y: pos.top,
+      nodeId,
+      selectedText: sel,
+      blockText,
+      pageOrientation,
+      fromToolbarMore: opts?.fromToolbarMore === true,
+      blockIdx: isNodeHeading ? null : (opts?.blockIdx ?? null),
+      isNodeHeading,
+    })
+  }
+
+  const handleContextMenu = (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }): void => {
+    const targetEl = e.target as HTMLElement | null
+    const host = targetEl?.closest?.('[data-node-id]') as HTMLElement | null
+    const nodeId = host?.getAttribute('data-node-id') ?? ''
+    if (nodeId === '' || host == null) return
+    e.preventDefault()
+    const blockElHost = targetEl?.closest?.('[data-block-idx]') as HTMLElement | null
+    const rawBlockIdx = blockElHost != null && (host === blockElHost || host.contains(blockElHost))
+      ? blockElHost.getAttribute('data-block-idx')
+      : host.getAttribute('data-block-idx')
+    const parsedBlockIdx = rawBlockIdx != null && /^\d+$/.test(rawBlockIdx) ? Number(rawBlockIdx) : null
+    const isNodeHeading = host.classList.contains('sw-ap-h') && parsedBlockIdx == null
+    const sel = isNodeHeading
+      ? ''
+      : (typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : '')
+    const blockText = isNodeHeading
+      ? (editingTitle?.nodeId === nodeId
+        ? editingTitle.draft
+        : (host.querySelector(':scope > span:not(.sw-ap-h-num):not(.sw-ap-unconf)')?.textContent ?? '')).trim()
+      : (host.textContent ?? '').trim()
+    const pageEl = host.closest?.('.sw-ap-page') as HTMLElement | null
+    const pageOri: 'portrait' | 'landscape' = pageEl?.classList.contains('landscape') ? 'landscape' : 'portrait'
+    openContextMenuForNode(nodeId, e.clientX, e.clientY, blockText, sel, pageOri, {
+      blockIdx: isNodeHeading ? null : parsedBlockIdx,
+      isNodeHeading,
+    })
+  }
+
+  /** 触控/编辑/审阅态章节浮动快捷操作条（✨ 润色 + ⋯ 复用右键菜单） */
+  const renderPreviewNodeBar = (nodeId: string, fallbackText: string): unknown => {
+    if (nodeId === '' || (!reviewMode && viewMode !== 'edit')) return null
+    const st = data?.nodeStates[nodeId]
+    const canPolish = st != null && st.isText
+    const hasPartialSel = canPolish
+      && selBar != null
+      && selBar.nodeId === nodeId
+      && selBar.text.trim() !== ''
+      && selBar.text.trim() !== fallbackText.trim()
+    return h('div', {
+      className: 'sw-ap-node-bar',
+      role: 'toolbar',
+      'aria-label': '章节快捷操作',
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      canPolish
+        ? h('button', {
+          type: 'button',
+          className: 'sw-mini pri sw-ap-node-act',
+          title: hasPartialSel
+            ? 'AI 润色选中文字（' + String(selBar!.text.trim().length) + ' 字）'
+            : 'AI 润色当前整节',
+          onMouseDown: (e: { preventDefault(): void }) => {
+            e.preventDefault()
+            snapshotSelectionForNode(nodeId)
+          },
+          onTouchStart: () => {
+            snapshotSelectionForNode(nodeId)
+          },
+          onPointerDown: (e: { preventDefault(): void }) => {
+            snapshotSelectionForNode(nodeId)
+            e.preventDefault()
+          },
+          onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+            e.stopPropagation()
+            const liveSel = typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''
+            const resolved = resolvePolishTargetText(liveSel, lastSelectionRef.current, nodeId, fallbackText)
+            if (resolved.text === '') {
+              props.toast('当前章节暂无可润色正文')
+              return
+            }
+            const btn = e.currentTarget as HTMLElement | null
+            const r = btn?.getBoundingClientRect?.()
+            const x = r != null ? Math.round(r.left) : (e.clientX ?? 120)
+            const y = r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120)
+            openPolishPanel(x, y, nodeId, resolved.text, resolved.isPartial)
+          },
+        }, '✨ AI 润色')
+        : null,
+      h('button', {
+        type: 'button',
+        className: 'sw-mini sw-ap-node-act',
+        'aria-label': '章节更多操作',
+        title: '章节更多操作（确认本节、分页/独立页、编辑本节、跳转节点）',
+        onMouseDown: (e: { preventDefault(): void }) => {
+          e.preventDefault()
+          snapshotSelectionForNode(nodeId)
+        },
+        onTouchStart: () => {
+          snapshotSelectionForNode(nodeId)
+        },
+        onPointerDown: (e: { preventDefault(): void }) => {
+          snapshotSelectionForNode(nodeId)
+          e.preventDefault()
+        },
+        onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+          e.stopPropagation()
+          const btn = e.currentTarget as HTMLElement | null
+          const r = btn?.getBoundingClientRect?.()
+          const x = r != null ? Math.round(r.right) : (e.clientX ?? 120)
+          const y = r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 120)
+          openContextMenuForNode(nodeId, x, y, fallbackText.trim(), undefined, 'portrait', { fromToolbarMore: true })
+        },
+      }, '更多选项'),
+    )
+  }
+
+  const signNodeInPlace = async (nodeId: string): Promise<void> => {
+    if (signingId !== '' || data == null) return
+    const st = data.nodeStates[nodeId]
+    if (st == null) return
+    setSigningId(nodeId)
+    try {
+      const j = await apiPost<{ ok?: boolean; signed?: string[]; skipped?: Array<{ id: string; reason: string }>; error?: string }>(API + '/unit/sign', {
+        dialog: props.dir,
+        ids: [nodeId],
+      })
+      if (j.ok !== true) {
+        props.toast('确认失败：' + String(j.error ?? '未知错误'))
+        return
+      }
+      const signed = Array.isArray(j.signed) ? j.signed : []
+      const skip = Array.isArray(j.skipped) ? j.skipped.find((x) => x.id === nodeId) : undefined
+      if (signed.length === 0 && skip != null && skip.reason !== '已经签过') {
+        props.toast('无法确认：' + skip.reason)
+        return
+      }
+      setData((prev) => {
+        if (prev == null) return prev
+        const curSt = prev.nodeStates[nodeId]
+        const wasUnconfirmed = curSt != null && (!curSt.confirmed || (curSt.reconfirm !== '' && curSt.reconfirm !== 'none'))
+        const nextStates = curSt == null
+          ? prev.nodeStates
+          : { ...prev.nodeStates, [nodeId]: { ...curSt, confirmed: true, reconfirm: 'none' } }
+        const nextToc = prev.tocItems.map((t) => (t.id === nodeId ? { ...t, confirmed: true, reconfirm: 'none' } : t))
+        return {
+          ...prev,
+          nodeStates: nextStates,
+          tocItems: nextToc,
+          unconfirmedCount: wasUnconfirmed ? Math.max(0, prev.unconfirmedCount - 1) : prev.unconfirmedCount,
+        }
+      })
+      props.toast('已确认：' + st.title)
+      props.onRefresh()
+    } catch (e) {
+      props.toast('确认失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSigningId('')
+    }
+  }
+
+  const copySelection = (text: string): void => {
+    if (text === '') return
+    if (typeof navigator !== 'undefined' && navigator.clipboard != null) {
+      void navigator.clipboard.writeText(text).then(() => props.toast('已复制选中文字')).catch(() => {})
+    }
+  }
+
+  const renderInlineNodeEditor = (
+    nodeId: string,
+    paraStyle?: Record<string, string | number>,
+    landscape = false,
+  ): unknown => {
+    const d = drafts[nodeId]
+    if (d == null || d.kind !== 'node') return null
+    const isAct = activeDraftKey === nodeId
+    return h('div', {
+      key: 'inline-node-' + d.nodeId,
+      'data-inline-node-id': d.nodeId,
+      className: 'sw-ap-inline-node' + (isAct ? ' active' : ''),
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      onContextMenu: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      d.loading
+        ? h('div', { className: 'sw-dim', style: { padding: '16px 0', textAlign: 'center' } }, '正在加载源文档…')
+        : h(RenderedBlockEditor, {
+          value: d.md,
+          onChange: (nextMd) => updateDraftMd(nodeId, nextMd),
+          dir: props.dir,
+          rev: mediaRev,
+          format: docFormat,
+          chapterNum: d.headingNum,
+          nodeId: d.nodeId,
+          sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
+          flushRef: isAct ? activeEditorFlushRef : undefined,
+          deactivateSeq: editorDeactivateSeq,
+          toolbarPortalTarget: isAct ? ribbonSlotEl : null,
+          toast: props.toast,
+          focusQuery: isAct ? d.focusQuery : '',
+          focusTableHint: isAct ? (d.focusTableHint ?? null) : null,
+          focusSeq: isAct ? d.focusSeq : 0,
+          scrollOnFocusQuery: false,
+          bodyStyleOverride: paraStyle,
+          landscape,
+          paperVisual: {
+            enabled: false,
+            initialOrientation: landscape ? 'landscape' : 'portrait',
+          },
+          imgBusy: d.imgBusy,
+          onActivate: () => { setViewMode('edit'); setActiveDraftKey(nodeId) },
+          onSave: () => { requestSaveAllDrafts() },
+          onEditTable: (table, range) => {
+            setActiveDraftKey(nodeId)
+            setDrafts((prev) => {
+              const c = prev[nodeId]
+              return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, tblEdit: { table, range } } } : prev
+            })
+          },
+          onInsertTableAfter: (block) => {
+            setActiveDraftKey(nodeId)
+            setDrafts((prev) => {
+              const c = prev[nodeId]
+              return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, insertTableTarget: { block } } } : prev
+            })
+          },
+          onUploadImage: (file, target) => handleInlineUploadImage(nodeId, file, target),
+          onEditSvg: (rel) => setSvgEditTarget({ rel, nodeId }),
+        }),
+    )
+  }
+
+  const renderInlineBlockEditor = (
+    target: ActiveEditBlockState,
+    paraStyle?: Record<string, string | number>,
+    landscape = false,
+  ): unknown => {
+    const d = drafts[target.nodeId]
+    if (d == null || d.kind !== 'node') return null
+    return h('div', {
+      key: 'inline-blk-' + d.nodeId + '-' + String(target.blockIdx),
+      'data-inline-node-id': d.nodeId,
+      'data-inline-block-idx': String(target.blockIdx),
+      className: 'sw-ap-inline-node sw-ap-inline-blk active',
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      onContextMenu: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      h(RenderedBlockEditor, {
+        value: d.md,
+        onChange: (nextMd) => updateDraftMd(target.nodeId, nextMd, true, true),
+        dir: props.dir,
+        rev: mediaRev,
+        format: docFormat,
+        chapterNum: d.headingNum,
+        nodeId: d.nodeId,
+        sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
+        flushRef: activeEditorFlushRef,
+        deactivateSeq: editorDeactivateSeq,
+        toolbarPortalTarget: ribbonSlotEl,
+        toast: props.toast,
+        onlyBlockIndex: target.blockIdx,
+        focusCaretOffset: target.caretOffset,
+        initialTableCell: target.tableCell,
+        focusSeq: target.seq,
+        scrollOnFocusQuery: false,
+        bodyStyleOverride: paraStyle,
+        landscape,
+        paperVisual: {
+          enabled: false,
+          initialOrientation: landscape ? 'landscape' : 'portrait',
+        },
+        imgBusy: d.imgBusy,
+        onActivate: () => { setViewMode('edit'); setActiveDraftKey(target.nodeId) },
+        onActiveBlockIndexChange: (nextIdx) => {
+          if (nextIdx == null) {
+            exitActiveBlockEdit()
+            return
+          }
+          activeEditorFlushRef.current?.()
+          flushPendingDraftSync()
+          const latest = draftsRef.current[target.nodeId]
+          const latestMd = latest?.kind === 'node' ? latest.md : d.md
+          frozenDraftRef.current = {
+            nodeId: target.nodeId,
+            blockIdx: nextIdx,
+            md: latestMd,
+            blockCount: parseEditableBlocks(latestMd).length,
+          }
+          const nextSeq = (openReqSeqRef.current += 1)
+          setActiveEditBlock({
+            nodeId: target.nodeId,
+            blockIdx: nextIdx,
+            caretOffset: null,
+            tableCell: null,
+            seq: nextSeq,
+          })
+        },
+        onBlurOutside: () => { exitActiveBlockEdit() },
+        onSave: () => { requestSaveAllDrafts() },
+        onEditTable: (table, range) => {
+          setActiveDraftKey(target.nodeId)
+          setDrafts((prev) => {
+            const c = prev[target.nodeId]
+            return c?.kind === 'node' ? { ...prev, [target.nodeId]: { ...c, tblEdit: { table, range } } } : prev
+          })
+        },
+        onInsertTableAfter: (block) => {
+          setActiveDraftKey(target.nodeId)
+          setDrafts((prev) => {
+            const c = prev[target.nodeId]
+            return c?.kind === 'node' ? { ...prev, [target.nodeId]: { ...c, insertTableTarget: { block } } } : prev
+          })
+        },
+        onUploadImage: (file, upTarget) => handleInlineUploadImage(target.nodeId, file, upTarget),
+        onEditSvg: (rel) => setSvgEditTarget({ rel, nodeId: target.nodeId }),
+      }),
+    )
+  }
+
+  const renderPageContent = (
+    page: SimPage,
+    spec: DocPreviewSpec,
+    hostNodeSet: Set<string> = new Set(),
+    activeFindHit: PreviewFindHit | null = null,
+    hostSingleBlock: ActiveEditBlockState | null = null,
+  ): unknown => {
+    const { mTop, mBot, mLeft, mRight } = resolveBodyMargins(spec)
+    const padStyle = { padding: `${mTop}px ${mRight}px ${mBot}px ${mLeft}px` }
+
+    if (page.kind === 'cover') {
+      const landscape = page.orientation === 'landscape'
+      const paperWCm = landscape ? COVER_A4_H_CM : COVER_A4_W_CM
+      const maxImgCm = landscape ? COVER_A4_LANDSCAPE_MAX_IMG_CM : COVER_A4_MAX_IMG_CM
+      const bgImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'background')
+      const hdrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'header')
+      const ftrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'footer')
+      const bodyLines = page.lines.filter((l) => !(l.kind === 'image' && (l.role === 'background' || l.role === 'header' || l.role === 'footer')))
+
+      return h('div', {
+        className: 'sw-covpage' + (landscape ? ' landscape' : ''),
+        'data-node-id': '__cover__',
+      },
+        ...bgImages.map((l, i) => (
+          l.imageUrl != null && l.imageUrl !== ''
+            ? h(RotatedImage, {
+              key: 'bg-' + String(i),
+              src: l.imageUrl,
+              alt: '封面背景',
+              rotate: l.rotate,
+              className: 'sw-covbg' + (l.width != null && l.width > 0 ? ' wm' : ''),
+              style: l.width != null && l.width > 0 ? { width: String(Math.min(l.width, paperWCm)) + 'cm' } : undefined,
+            })
+            : null
+        )),
+        hdrImages.length === 0
+          ? null
+          : h('div', { className: 'sw-covhdr' },
+            ...hdrImages.map((l, i) => {
+              const imgW = typeof l.width === 'number' && Number.isFinite(l.width) && l.width > 0
+                ? Math.min(l.width, paperWCm)
+                : COVER_A4_DEFAULT_IMG_CM
+              return h('div', {
+                key: 'hdr-' + String(i),
+                className: 'sw-covhdr-img',
+                style: l.align != null ? { textAlign: l.align } : undefined,
+              },
+                l.imageUrl != null && l.imageUrl !== ''
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  : h('span', { className: 'sw-dim' }, l.label ?? ('[页眉图] ' + String(l.image ?? ''))),
+              )
+            }),
+          ),
+        ftrImages.length === 0
+          ? null
+          : h('div', { className: 'sw-covftr' },
+            ...ftrImages.map((l, i) => {
+              const imgW = typeof l.width === 'number' && Number.isFinite(l.width) && l.width > 0
+                ? Math.min(l.width, paperWCm)
+                : COVER_A4_DEFAULT_IMG_CM
+              return h('div', {
+                key: 'ftr-' + String(i),
+                className: 'sw-covftr-img',
+                style: l.align != null ? { textAlign: l.align } : undefined,
+              },
+                l.imageUrl != null && l.imageUrl !== ''
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  : h('span', { className: 'sw-dim' }, l.label ?? ('[页脚图] ' + String(l.image ?? ''))),
+              )
+            }),
+          ),
+        h('div', { className: 'sw-covbody' },
+          ...bodyLines.map((l, i) => {
+            if (l.kind === 'blank') {
+              const blankSt = resolveCoverTextStyle(l, docFormat?.body)
+              return h('div', {
+                key: 'cb-' + String(i),
+                className: 'sw-covblank',
+                style: {
+                  fontFamily: cssFontFamily(blankSt.font, blankSt.westFont),
+                  fontSize: String(blankSt.size) + 'pt',
+                  lineHeight: coverWordLineHeight(blankSt.lineSpacing),
+                  marginTop: String(blankSt.spaceBefore) + 'pt',
+                  marginBottom: String(blankSt.spaceAfter) + 'pt',
+                },
+              }, '\u00a0')
+            }
+            if (l.kind === 'table') return renderCoverSimTable(l, i, undefined, landscape)
+            if (l.kind === 'image') {
+              const imgW = typeof l.width === 'number' && Number.isFinite(l.width) && l.width > 0
+                ? Math.min(l.width, maxImgCm)
+                : COVER_A4_DEFAULT_IMG_CM
+              return h('div', {
+                key: 'ci-' + String(i),
+                className: 'sw-covimg',
+                style: l.align != null ? { textAlign: l.align } : undefined,
+              },
+                l.imageUrl != null && l.imageUrl !== ''
+                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  : h('span', { className: 'sw-dim' }, l.label ?? ('[图片] ' + String(l.image ?? ''))),
+              )
+            }
+            const st = resolveCoverTextStyle(l, docFormat?.body)
+            const explicitIndent = typeof (l as { firstLineIndent?: number }).firstLineIndent === 'number'
+              && Number.isFinite((l as { firstLineIndent?: number }).firstLineIndent)
+              && ((l as { firstLineIndent?: number }).firstLineIndent as number) > 0
+              ? ((l as { firstLineIndent?: number }).firstLineIndent as number)
+              : 0
+            const rawText = String(l.text ?? '')
+            const hasVisibleSpaces = /[ \u00a0\u3000]/.test(rawText)
+            const needsMinHeight = rawText === '' || rawText.trim() === ''
+            const displayText = rawText === ''
+              ? '\u00a0'
+              : rawText.endsWith('\n')
+                ? rawText + '\u00a0'
+                : (rawText.trim() === '' && !hasVisibleSpaces ? '\u00a0' : rawText)
+            return h('div', {
+              key: 'cl-' + String(i),
+              className: 'sw-covline',
+              style: {
+                fontFamily: cssFontFamily(st.font, st.westFont),
+                fontSize: String(st.size) + 'pt',
+                fontWeight: st.bold ? 700 : 400,
+                ...(st.italic ? { fontStyle: 'italic' } : {}),
+                ...(st.color != null ? { color: st.color } : {}),
+                ...(explicitIndent > 0 ? { textIndent: String(explicitIndent) + 'em' } : {}),
+                ...(needsMinHeight ? { minHeight: '1em' } : {}),
+                textAlign: st.align,
+                lineHeight: coverWordLineHeight(st.lineSpacing),
+                marginTop: String(st.spaceBefore) + 'pt',
+                marginBottom: String(st.spaceAfter) + 'pt',
+              },
+            }, displayText)
+          }),
+        ),
+      )
+    }
+
+    const effHdrEnabled = docFormat != null
+      ? docFormat.header?.enabled !== false
+      : (spec.header != null && spec.header.text !== '')
+    const effHdrRawText = docFormat?.header?.text ?? spec.header?.text ?? ''
+    const effHdrText = resolvedHeaderText != null
+      ? resolvedHeaderText
+      : ((spec.header?.text != null && spec.header.text !== '' && (effHdrRawText === '' || effHdrRawText.includes('{{')))
+        ? spec.header.text
+        : effHdrRawText)
+    const effHdrAlign = (docFormat?.header?.align ?? spec.header?.align ?? 'center') as 'left' | 'center' | 'right'
+    const effHdrUnderline = docFormat?.header?.underline !== false
+    const effHdrFontFamily = docFormat?.header?.font != null && docFormat.header.font !== ''
+      ? cssFontFamily(docFormat.header.font, docFormat.header.westFont)
+      : undefined
+    const effHdrFontSize = docFormat?.header?.size != null ? String(docFormat.header.size) + 'pt' : undefined
+
+    if (page.kind === 'toc') {
+      const isFigOrTblToc = page.tocKind === 'lof' || page.tocKind === 'lot'
+      const tocCfg = docFormat?.toc
+      const tocLevels = tocCfg?.styles?.levels
+      const tocHeadingStyle = tocCfg?.styles?.heading
+      const tocFigTblStyle = tocCfg?.styles?.figureTable
+      const tocPageNumStyle = tocCfg?.styles?.pageNumber
+      const showTocPageNums = tocCfg?.showPageNumbers !== false
+      const tocLeader = tocCfg?.tabLeader ?? 'dot'
+      const tocLeaderBorder = tocLeader === 'hyphen'
+        ? '1px dashed #94a3b8'
+        : tocLeader === 'underscore'
+          ? '1px solid #94a3b8'
+          : tocLeader === 'none'
+            ? 'none'
+            : '1px dotted #94a3b8'
+      const showTocHeader = docFormat?.header?.showOnToc === true && effHdrEnabled && effHdrText !== ''
+      const tocOwnPgFmt = tocCfg?.pageNumber ?? 'lowerRoman'
+      const tocOwnPgStart = tocCfg?.pageNumberStart ?? 1
+      const tocOwnPgText = formatPageNumByFmt(tocOwnPgStart + (page.tocSecIdx ?? 0), tocOwnPgFmt)
+      const tocFtrCfg = tocCfg?.footer
+      const tocFtrAlign = (tocFtrCfg?.align ?? docFormat?.footer?.align ?? 'center') as 'left' | 'center' | 'right'
+      const tocFtrFont = tocFtrCfg?.font ?? docFormat?.footer?.font
+      const tocFtrWestFont = tocFtrCfg?.westFont ?? docFormat?.footer?.westFont
+      const tocFtrSize = tocFtrCfg?.size ?? docFormat?.footer?.size
+
+      return h('div', { className: 'sw-ap-page-in', style: padStyle },
+        showTocHeader
+          ? h('div', {
+            className: 'sw-ap-hdr',
+            style: {
+              textAlign: effHdrAlign,
+              borderBottom: effHdrUnderline ? '1px solid #cbd5e1' : 'none',
+              ...(effHdrFontFamily != null ? { fontFamily: effHdrFontFamily } : {}),
+              ...(effHdrFontSize != null ? { fontSize: effHdrFontSize } : {}),
+            },
+          }, effHdrText)
+          : null,
+        page.isFirst
+          ? h('div', {
+            className: 'sw-ap-toctitle',
+            style: {
+              ...(tocHeadingStyle?.font ? { fontFamily: cssFontFamily(tocHeadingStyle.font, tocHeadingStyle.westFont) } : {}),
+              ...(tocHeadingStyle?.size != null ? { fontSize: String(tocHeadingStyle.size) + 'pt' } : {}),
+              ...(tocHeadingStyle?.bold != null ? { fontWeight: tocHeadingStyle.bold ? 700 : 400 } : {}),
+              ...(tocHeadingStyle?.align != null ? { textAlign: tocHeadingStyle.align === 'both' ? 'justify' : tocHeadingStyle.align } : {}),
+              ...(tocHeadingStyle?.lineSpacing != null ? { lineHeight: String(tocHeadingStyle.lineSpacing) } : {}),
+            },
+          }, page.title)
+          : null,
+        h('div', { className: 'sw-ap-toclist' },
+          page.entries.map((ent, idx) => {
+            const levelStyle = !isFigOrTblToc && Array.isArray(tocLevels)
+              ? (tocLevels.find((lv, li) => (lv.level ?? li + 1) === ent.level) ?? tocLevels[ent.level - 1])
+              : undefined
+            const rowCfg = isFigOrTblToc ? tocFigTblStyle : levelStyle
+            const isBold = isFigOrTblToc
+              ? (tocFigTblStyle?.bold === true)
+              : (levelStyle?.bold != null ? levelStyle.bold === true : ent.level === 1)
+            const rowClass = isFigOrTblToc
+              ? 'sw-ap-tocrow sw-ap-tocrow-sub'
+              : 'sw-ap-tocrow lv' + String(Math.min(4, ent.level))
+            const leftPad = rowCfg?.leftIndentCm != null
+              ? String(Math.round(rowCfg.leftIndentCm * 37.795)) + 'px'
+              : (isFigOrTblToc ? '0px' : String((ent.level - 1) * 18) + 'px')
+            return h('div', {
+              key: 'te-' + ent.id + '-' + String(idx),
+              className: rowClass,
+              style: {
+                paddingLeft: leftPad,
+                fontWeight: isBold ? 700 : 400,
+                ...(rowCfg?.font ? { fontFamily: cssFontFamily(rowCfg.font, rowCfg.westFont) } : {}),
+                ...(rowCfg?.size != null ? { fontSize: String(rowCfg.size) + 'pt' } : {}),
+                ...(rowCfg?.lineSpacing != null ? { lineHeight: String(rowCfg.lineSpacing) } : {}),
+              },
+              title: ent.targetPage != null ? '点击跳转到第 ' + String(ent.pageNum) + ' 页' : '点击跳转到该章节',
+              onClick: () => {
+                if (ent.targetPage != null) jumpToPage(ent.targetPage)
+                else jumpToNode(ent.id)
+              },
+            },
+              h('span', { className: 'sw-ap-toctxt' }, (() => {
+                if (isFigOrTblToc) return ent.title
+                const p = headingPrefixFor(docFormat, ent.level, ent.headingNum)
+                return p !== '' ? p + stripLeadingHeadingNumber(ent.title) : ent.title
+              })()),
+              showTocPageNums
+                ? h('span', { className: 'sw-ap-tocdots', style: { borderBottom: tocLeaderBorder } })
+                : null,
+              showTocPageNums
+                ? h('span', {
+                  className: 'sw-ap-tocpg',
+                  style: {
+                    ...(tocPageNumStyle?.font ? { fontFamily: cssFontFamily(tocPageNumStyle.font, tocPageNumStyle.westFont) } : {}),
+                    ...(tocPageNumStyle?.size != null ? { fontSize: String(tocPageNumStyle.size) + 'pt' } : {}),
+                    ...(tocPageNumStyle?.bold != null ? { fontWeight: tocPageNumStyle.bold ? 700 : 400 } : {}),
+                  },
+                }, String(ent.pageNum))
+                : null,
+            )
+          }),
+        ),
+        tocOwnPgText !== ''
+          ? h('div', {
+            className: 'sw-ap-ftr',
+            style: {
+              textAlign: tocFtrAlign,
+              ...(tocFtrFont ? { fontFamily: cssFontFamily(tocFtrFont, tocFtrWestFont) } : {}),
+              ...(tocFtrSize != null ? { fontSize: String(tocFtrSize) + 'pt' } : {}),
+            },
+          }, tocOwnPgText)
+          : null,
+      )
+    }
+
+    // Body page
+    const headingMap = new Map<number, DocHeadingStyle>()
+    for (const hs of spec.styles.heading) headingMap.set(hs.level, hs)
+    const effectiveBody = effectiveBodyStyleOf(spec.styles.body, docFormat)
+    const bodyFont = cssFontFamily(effectiveBody.font, effectiveBody.westFont)
+    const bodyMetrics = resolveBodyLineMetrics(effectiveBody)
+    const tblFont = cssFontFamily(spec.styles.tableText?.font, spec.styles.body.westFont)
+    const tblSizePt = spec.styles.tableText?.size ?? 10
+    const threeLine = spec.table?.threeLine === true && spec.isTemplateShell !== true
+    const tblStyle = { fontFamily: tblFont, fontSize: String(tblSizePt) + 'pt' }
+
+    const renderBodyItem = (it: BodyRenderItem, idx: number, captionEditor?: unknown): unknown => {
+      const k = 'b-' + String(page.pageNum) + '-' + String(idx)
+      const nid = it.sourceNodeId
+      const activeQ = findOpen ? findQuery : ''
+      const isActiveHitBlock = activeFindHit != null && activeFindHit.pageNum === page.pageNum && activeFindHit.blockIdx === idx
+      if (it.kind === 'heading') {
+        const hs = headingMap.get(it.level)
+        const st = nid != null ? data?.nodeStates[nid] : undefined
+        const showUnconfirmed = it.isNodeHeading === true && st != null && st.kind !== 'module'
+          && (!st.confirmed || (st.reconfirm !== '' && st.reconfirm !== 'none'))
+        const targetKey = it.anchorId ?? (it.isNodeHeading === true ? nid : undefined)
+        const isHl = targetKey != null && targetKey === hlNodeId
+        const p = headingPrefixFor(docFormat, it.level, it.headingNum)
+        const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
+        const canEditTitle = viewMode === 'edit' && it.isNodeHeading === true && nid != null && nid !== ''
+        const isEditingThisTitle = canEditTitle && editingTitle != null && editingTitle.nodeId === nid
+        const hAlign = it.align ?? hs?.align ?? (it.level === 1 ? 'center' : 'left')
+        const commitTitle = async (cur: { nodeId: string; origTitle: string; draft: string; saving: boolean }): Promise<void> => {
+          if (cur.saving || titleCommitRef.current) return
+          const nextTitle = cur.draft.trim()
+          if (nextTitle === '' || nextTitle === cur.origTitle.trim()) {
+            setEditingTitle(null)
+            return
+          }
+          titleCommitRef.current = true
+          setEditingTitle((prev) => (prev != null && prev.nodeId === cur.nodeId ? { ...prev, saving: true } : prev))
+          try {
+            const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
+              dialog: props.dir,
+              id: cur.nodeId,
+              fields: { title: nextTitle },
+              syncMergedParent: true,
+            })
+            if (j.ok !== true) {
+              props.toast('修改标题失败：' + String(j.error ?? '未知错误'))
+              setEditingTitle(null)
+              return
+            }
+            setEditingTitle(null)
+            await loadPreview(true)
+            props.onRefresh?.()
+            props.toast('已更新标题')
+          } catch (e) {
+            props.toast('修改标题失败：' + (e instanceof Error ? e.message : String(e)))
+            setEditingTitle(null)
+          } finally {
+            titleCommitRef.current = false
+          }
+        }
+        return h('div', {
+          key: k,
+          className: 'sw-ap-h sw-ap-h' + String(Math.min(6, it.level)) + (isHl ? ' hl' : '') + (canEditTitle && !isEditingThisTitle ? ' sw-ap-h-editable' : '') + (isEditingThisTitle ? ' sw-ap-h-editing' : ''),
+          'data-node-id': nid,
+          'data-block-idx': it.isNodeHeading !== true && it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          title: canEditTitle && !isEditingThisTitle ? '点击原地修改标题名称' : undefined,
+          onClick: canEditTitle && !isEditingThisTitle
+            ? (e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              activeEditorFlushRef.current?.()
+              if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur()
+              }
+              setEditorDeactivateSeq((n) => n + 1)
+              frozenDraftRef.current = null
+              if (activeEditBlock != null) setActiveEditBlock(null)
+              if (activeDraftKey !== '') setActiveDraftKey('')
+              titleCommitRef.current = false
+              setEditingTitle({ nodeId: nid, origTitle: txt, draft: txt, saving: false })
+              if (typeof requestAnimationFrame === 'function') {
+                requestAnimationFrame(() => { titleInputRef.current?.focus(); titleInputRef.current?.select() })
+              }
+            }
+            : (isEditingThisTitle ? (e: { stopPropagation(): void }) => e.stopPropagation() : undefined),
+          onDoubleClick: canEditTitle ? (e: { stopPropagation(): void }) => e.stopPropagation() : undefined,
+          style: {
+            fontFamily: it.font != null && it.font !== '' ? cssFontFamily(it.font, hs?.westFont) : cssFontFamily(hs?.font, hs?.westFont),
+            fontSize: String(it.size ?? hs?.size ?? 12) + 'pt',
+            textAlign: hAlign,
+            fontWeight: hs?.bold === false ? 400 : 700,
+            ...(it.lineSpacing != null ? { lineHeight: String(it.lineSpacing) } : {}),
+            ...(it.color != null ? { color: it.color } : {}),
+            marginTop: String(hs?.before ?? 8) + 'pt',
+            marginBottom: String(hs?.after ?? 4) + 'pt',
+          },
+        },
+          p !== '' ? h('span', { key: 'hp', className: 'sw-ap-h-num' }, p) : null,
+          isEditingThisTitle
+            ? h('input', {
+              key: 'ht-in',
+              ref: titleInputRef,
+              type: 'text',
+              className: 'sw-ap-h-input',
+              value: editingTitle.draft,
+              disabled: editingTitle.saving,
+              'aria-label': '修改标题名称',
+              style: { textAlign: hAlign },
+              onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+              onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+              onInput: (e: { target: { value: string } }) => {
+                const v = e.target.value
+                setEditingTitle((prev) => (prev != null && prev.nodeId === nid ? { ...prev, draft: v } : prev))
+              },
+              onBlur: () => { void commitTitle(editingTitle) },
+              onKeyDown: (e: KeyboardEvent) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  void commitTitle(editingTitle)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  if (!editingTitle.saving) setEditingTitle(null)
+                }
+              },
+            })
+            : h('span', { key: 'ht' }, (() => {
+              const renderSeg = (t: string): unknown => (activeQ !== ''
+                ? renderRichWithFindMarks(t, activeQ, findCase, isActiveHitBlock ? activeFindHit.occInBlock : null, k + '-ht')
+                : renderInlineRich(t))
+              return polishPanel != null && nid === polishPanel.nodeId
+                ? renderRichWithPolishLock(txt, polishPanel.selectedText, polishBusy, k + '-hpl', renderSeg)
+                : renderSeg(txt)
+            })()),
+          showUnconfirmed ? h('span', { className: 'sw-ap-unconf' }, '未确认') : null,
+          viewMode !== 'edit' && it.isNodeHeading === true && nid != null && (openCommentsByNode.get(nid)?.length ?? 0) > 0
+            ? h('button', {
+              type: 'button',
+              className: 'sw-ap-cmt-chip',
+              title: '查看本节 ' + String(openCommentsByNode.get(nid)?.length ?? 0) + ' 条未处理批注',
+              onClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                focusCommentsForNode(nid)
+              },
+            }, '批注 ' + String(openCommentsByNode.get(nid)?.length ?? 0))
+            : null,
+          !isEditingThisTitle && activeStaticNodeId === nid && nid !== '' && activeDraftKey !== nid
+            ? renderPreviewNodeBar(nid, txt)
+            : null,
+        )
+      }
+      if (it.kind === 'emptyHint') {
+        return h('div', { key: k, className: 'sw-ap-emptysec', 'data-node-id': nid, 'data-block-idx': '0' }, '（本节暂无正文）')
+      }
+      if (it.kind === 'para') {
+        const nodeOpenCmts = viewMode !== 'edit' && nid != null ? (openCommentsByNode.get(nid) ?? []) : []
+        const renderParaText = (t: string): unknown => {
+          if (activeQ !== '') {
+            return renderRichWithFindMarks(t, activeQ, findCase, isActiveHitBlock ? activeFindHit.occInBlock : null, k + '-p')
+          }
+          if (viewMode !== 'edit' && nid != null && nodeOpenCmts.length > 0) {
+            return renderRichWithCommentAnchors(t, nid, nodeOpenCmts, pulseCommentKey, k + '-ca', focusCommentsForNode)
+          }
+          return renderInlineRich(t)
+        }
+        return h('div', {
+          key: k,
+          className: 'sw-ap-p',
+          'data-node-id': nid,
+          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-para-offset': it.paraCharOffset != null && it.paraCharOffset > 0 ? String(it.paraCharOffset) : undefined,
+          style: {
+            fontFamily: it.font != null && it.font !== '' ? cssFontFamily(it.font, spec.styles.body.westFont) : bodyFont,
+            fontSize: String(it.size ?? bodyMetrics.fontSizePt) + 'pt',
+            lineHeight: it.lineSpacing != null ? String(it.lineSpacing) : bodyMetrics.lineHeightCss,
+            ...(it.color != null ? { color: it.color } : {}),
+            marginTop: it.continued === true ? '0' : String(bodyMetrics.beforePt) + 'pt',
+            marginBottom: it.splitBottom === true ? '0' : String(bodyMetrics.afterPt) + 'pt',
+            textIndent: it.continued === true
+              ? '0'
+              : (it.firstLineIndent != null
+                ? (it.firstLineIndent > 0 ? String(it.firstLineIndent) + 'em' : '0')
+                : (bodyMetrics.firstIndentChars > 0 ? String(bodyMetrics.firstIndentChars) + 'em' : '0')),
+            textAlign: it.align ?? effectiveBody.align ?? 'justify',
+          },
+        }, polishPanel != null && nid === polishPanel.nodeId
+          ? renderRichWithPolishLock(
+            it.text,
+            polishPanel.selectedText,
+            polishBusy,
+            k + '-ppl',
+            renderParaText,
+          )
+          : (activeQ !== ''
+            ? renderRichWithFindMarks(it.text, activeQ, findCase, isActiveHitBlock ? activeFindHit.occInBlock : null, k + '-p')
+            : (viewMode !== 'edit' && nid != null && nodeOpenCmts.length > 0
+              ? renderRichWithCommentAnchors(it.text, nid, nodeOpenCmts, pulseCommentKey, k + '-ca', focusCommentsForNode)
+              : renderInlineRich(it.text))))
+      }
+      if (it.kind === 'image') {
+        const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
+        const isStandalone = page.standaloneImage === true
+        const imgFmt = !isStandalone
+          ? resolveFormatImageStyle(docFormat?.image, { landscape: page.orientation === 'landscape' })
+          : null
+        const figCapAlign = docFormat?.figureCaption?.align === 'justify' ? 'center' : (docFormat?.figureCaption?.align ?? 'center')
+        const svgHitCount = activeQ !== '' && it.svgText != null && it.svgText !== ''
+          ? countLiteralOccurrences(it.svgText, activeQ, findCase)
+          : 0
+        const isActiveSvgHit = isActiveHitBlock && activeFindHit?.isSvgText === true
+        return h('figure', {
+          key: k,
+          className: 'sw-ap-fig' + (canEditSvgNow ? ' sw-ap-fig-editable' : ''),
+          'data-node-id': nid,
+          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          style: isStandalone
+            ? {
+              margin: 0,
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px',
+            }
+            : { textAlign: imgFmt?.align ?? 'center' },
+        },
+          canEditSvgNow
+            ? h('button', {
+              type: 'button',
+              className: 'sw-ap-svgedit-btn',
+              title: '编辑 SVG',
+              onClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined })
+              },
+              onDoubleClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+              },
+            }, '编辑 SVG')
+            : null,
+          h(RotatedImage, {
+            className: 'sw-ap-img',
+            src: contentMediaUrl(props.dir, it.path, mediaRev),
+            alt: it.caption ?? '',
+            rotate: it.rotate,
+            loading: 'lazy',
+            title: canEditSvgNow ? '双击编辑 SVG' : undefined,
+            style: isStandalone
+              ? {
+                width: '100%',
+                maxWidth: '100%',
+                height: 'auto',
+                maxHeight: 'calc(100% - 34px)',
+                objectFit: 'contain',
+                ...(canEditSvgNow ? { cursor: 'pointer' } : {}),
+              }
+              : {
+                ...(imgFmt?.imgStyle ?? {}),
+                ...(canEditSvgNow ? { cursor: 'pointer' } : {}),
+              },
+            onClick: canEditSvgNow
+              ? (e: { stopPropagation(): void }) => { e.stopPropagation() }
+              : undefined,
+            onDoubleClick: canEditSvgNow
+              ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
+              : undefined,
+            onError: isWordNativeVectorPath(it.path)
+              ? (e: { currentTarget: HTMLImageElement }) => {
+                const img = e.currentTarget
+                img.style.display = 'none'
+                const box = img.closest('.sw-ap-fig') ?? img.parentElement
+                if (box == null || box.querySelector('.sw-md-img-vector') != null) return
+                const tip = document.createElement('div')
+                tip.className = 'sw-md-img-vector'
+                tip.textContent = wordVectorFallbackText(it.path)
+                box.insertBefore(tip, img.nextSibling)
+              }
+              : undefined,
+          }),
+          svgHitCount > 0
+            ? h('div', {
+              className: 'sw-ap-svghit' + (isActiveSvgHit ? ' cur sw-ap-mark' : ''),
+              title: canEditSvgNow ? '双击编辑 SVG' : '切到编辑模式后双击图片可编辑 SVG',
+              style: canEditSvgNow ? { cursor: 'pointer' } : undefined,
+              onClick: canEditSvgNow
+                ? (e: { stopPropagation(): void }) => { e.stopPropagation() }
+                : undefined,
+              onDoubleClick: canEditSvgNow
+                ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
+                : undefined,
+            }, '图内命中 ' + String(svgHitCount) + ' 处（双击编辑 SVG）')
+            : null,
+          captionEditor != null
+            ? captionEditor
+            : (it.captionLabel != null
+              ? h('figcaption', {
+                className: 'sw-ap-cap',
+                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+                style: { textAlign: figCapAlign },
+              }, activeQ !== ''
+                ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit?.isSvgText !== true ? activeFindHit.occInBlock : null, k + '-fc')
+                : it.captionLabel)
+              : null),
+        )
+      }
+      if (it.kind === 'table') {
+        const tblFindHl = activeQ !== ''
+          ? {
+            query: activeQ,
+            caseSensitive: findCase,
+            activeCellKey: isActiveHitBlock ? (activeFindHit.cellKey ?? null) : null,
+            activeOcc: isActiveHitBlock ? activeFindHit.occInBlock : null,
+          }
+          : null
+        return h('div', {
+          key: k,
+          className: 'sw-ap-tblbox',
+          'data-node-id': nid,
+          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-tbl-row-offset': it.sliceRowOffset != null && it.sliceRowOffset > 0 ? String(it.sliceRowOffset) : undefined,
+        },
+          captionEditor != null
+            ? captionEditor
+            : (it.captionLabel != null
+              ? h('div', {
+                className: 'sw-ap-cap',
+                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+              }, activeQ !== ''
+                ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit.cellKey === 'cap' ? activeFindHit.occInBlock : null, k + '-tc')
+                : it.captionLabel)
+              : null),
+          // 套壳母版项目：预览保持原有「标准网格表」口径（母版自带表样式，不套格式预设）
+          renderSimTable(
+            it.rows,
+            it.cells,
+            it.colAligns,
+            false,
+            k,
+            threeLine,
+            tblStyle,
+            it.colWidthPcts,
+            spec.isTemplateShell === true ? null : (docFormat?.table ?? null),
+            it.rowHeights,
+            tblFindHl,
+            computeTableWidthPct(it.colWidths, page.orientation === 'landscape' ? 24.0 : 14.6),
+          ),
+        )
+      }
+      return null
+    }
+
+    const inlineParaStyle: Record<string, string | number> = {
+      fontFamily: bodyFont,
+      fontSize: String(bodyMetrics.fontSizePt) + 'pt',
+      lineHeight: bodyMetrics.lineHeightCss,
+      marginTop: String(bodyMetrics.beforePt) + 'pt',
+      marginBottom: String(bodyMetrics.afterPt) + 'pt',
+      textIndent: bodyMetrics.firstIndentChars > 0 ? String(bodyMetrics.firstIndentChars) + 'em' : '0',
+      textAlign: effectiveBody.align ?? 'justify',
+    }
+
+    const renderReviewMarkupNode = (nid: string): unknown => {
+      const d = drafts[nid]
+      if (d == null || d.kind !== 'node') return null
+      const diffRes = compareTexts(d.origMd, d.md)
+      return h('div', {
+        key: 'rev-node-' + nid,
+        className: 'sw-ap-rev-node',
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        h('div', { className: 'sw-ap-rev-node-hd' },
+          h('strong', null, '审阅修订 · ' + (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            onClick: () => { setViewMode('edit'); setActiveDraftKey(nid) },
+          }, '继续编辑'),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini pri',
+            title: selBar != null && selBar.nodeId === nid && selBar.text.trim() !== '' && selBar.text.trim() !== d.md.trim()
+              ? 'AI 润色选中文字（' + String(selBar.text.trim().length) + ' 字）'
+              : 'AI 润色当前整节',
+            onMouseDown: (e: { preventDefault(): void }) => {
+              e.preventDefault()
+              snapshotSelectionForNode(nid)
+            },
+            onTouchStart: () => {
+              snapshotSelectionForNode(nid)
+            },
+            onPointerDown: (e: { preventDefault(): void }) => {
+              snapshotSelectionForNode(nid)
+              e.preventDefault()
+            },
+            onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+              e.stopPropagation()
+              const liveSel = typeof window !== 'undefined' ? (window.getSelection()?.toString() ?? '').trim() : ''
+              const resolved = resolvePolishTargetText(liveSel, lastSelectionRef.current, nid, d.md)
+              if (resolved.text === '') return
+              const btn = e.currentTarget as HTMLElement | null
+              const r = btn?.getBoundingClientRect?.()
+              openPolishPanel(r != null ? Math.round(r.left) : (e.clientX ?? 120), r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120), nid, resolved.text, resolved.isPartial)
+            },
+          }, '✨ AI 润色'),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            'aria-label': '章节更多操作',
+            title: '章节更多操作（确认本节、分页/独立页、编辑本节、跳转节点）',
+            onMouseDown: (e: { preventDefault(): void }) => {
+              e.preventDefault()
+              snapshotSelectionForNode(nid)
+            },
+            onTouchStart: () => {
+              snapshotSelectionForNode(nid)
+            },
+            onPointerDown: (e: { preventDefault(): void }) => {
+              snapshotSelectionForNode(nid)
+              e.preventDefault()
+            },
+            onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+              e.stopPropagation()
+              const btn = e.currentTarget as HTMLElement | null
+              const r = btn?.getBoundingClientRect?.()
+              openContextMenuForNode(nid, r != null ? Math.round(r.right) : (e.clientX ?? 120), r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 120), d.md.trim(), undefined, 'portrait', { fromToolbarMore: true })
+            },
+          }, '更多选项'),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini pri',
+            title: '将当前修改确认为本节新基线',
+            onClick: () => {
+              const cur = draftsRef.current[nid]
+              if (cur?.kind !== 'node') return
+              const accepted = { ...cur, origMd: cur.md }
+              draftsRef.current = { ...draftsRef.current, [nid]: accepted }
+              setDrafts((prev) => ({ ...prev, [nid]: accepted }))
+              props.toast('已接受本节全部修改')
+            },
+          }, '接受本节全部修改'),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini danger',
+            title: '撤销本节所有未保存改动，恢复至基线',
+            onClick: () => {
+              const cur = draftsRef.current[nid]
+              if (cur?.kind !== 'node') return
+              const reverted = { ...cur, md: cur.origMd }
+              draftsRef.current = { ...draftsRef.current, [nid]: reverted }
+              setDrafts((prev) => ({ ...prev, [nid]: reverted }))
+              props.toast('已撤销本节修改')
+            },
+          }, '撤销本节修改'),
+        ),
+        ...diffRes.blocks.map((blk, bi) => {
+          if (blk.kind === 'same') {
+            return h('div', { key: 'rb-s-' + String(bi), className: 'sw-ap-p', style: inlineParaStyle }, blk.left.join('\n'))
+          }
+          if (blk.kind === 'del') {
+            return h('div', { key: 'rb-d-' + String(bi), className: 'sw-ap-p', style: inlineParaStyle },
+              h('del', { className: 'sw-ap-rev-del' }, blk.left.join('\n')),
+            )
+          }
+          if (blk.kind === 'ins') {
+            return h('div', { key: 'rb-i-' + String(bi), className: 'sw-ap-p', style: inlineParaStyle },
+              h('ins', { className: 'sw-ap-rev-ins' }, blk.right.join('\n')),
+            )
+          }
+          const lText = blk.left.join('\n')
+          const rText = blk.right.join('\n')
+          const segs = diffSegments(lText, rText)
+          const fmtOnly = lText.replace(/<!--\s*fmt:[^>]*-->/g, '') === rText.replace(/<!--\s*fmt:[^>]*-->/g, '')
+          return h('div', { key: 'rb-r-' + String(bi), className: 'sw-ap-p', style: inlineParaStyle },
+            fmtOnly
+              ? h('span', { className: 'sw-ap-rev-fmt', title: '格式变更' }, rText.replace(/<!--\s*fmt:[^>]*-->/g, ''))
+              : segs.map((seg, si) => (
+                seg.kind === 'del'
+                  ? h('del', { key: 'd-' + String(si), className: 'sw-ap-rev-del' }, seg.text)
+                  : seg.kind === 'ins'
+                    ? h('ins', { key: 'i-' + String(si), className: 'sw-ap-rev-ins' }, seg.text)
+                    : h('span', { key: 's-' + String(si) }, seg.text)
+              )),
+          )
+        }),
+      )
+    }
+
+    const bodyChildren: unknown[] = []
+    const insertedNodeIds = new Set<string>()
+    let insertedSingleBlock = false
+    for (let idx = 0; idx < page.items.length; idx += 1) {
+      const it = page.items[idx]
+      const nid = it.sourceNodeId ?? ''
+      if (
+        hostSingleBlock != null
+        && nid === hostSingleBlock.nodeId
+        && (
+          (it.kind !== 'emptyHint' && it.sourceBlockIdx === hostSingleBlock.blockIdx)
+          || (it.kind === 'emptyHint' && hostSingleBlock.blockIdx === 0)
+        )
+      ) {
+        if (!insertedSingleBlock) {
+          insertedSingleBlock = true
+          bodyChildren.push(renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape'))
+        }
+        continue
+      }
+      if (
+        hostSingleBlock != null
+        && nid === hostSingleBlock.nodeId
+        && (it.kind === 'image' || it.kind === 'table')
+        && it.captionSourceBlockIdx === hostSingleBlock.blockIdx
+        && !insertedSingleBlock
+      ) {
+        insertedSingleBlock = true
+        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape')))
+        continue
+      }
+      if (nid !== '' && hostNodeSet.has(nid)) {
+        if (!insertedNodeIds.has(nid)) {
+          insertedNodeIds.add(nid)
+          if (it.kind === 'heading' && it.isNodeHeading === true) {
+            bodyChildren.push(renderBodyItem(it, idx))
+          }
+          const draftItem = drafts[nid]
+          const showMarkup = reviewMode && reviewDisplay === 'markup' && activeDraftKey !== nid && draftItem?.kind === 'node' && draftItem.md !== draftItem.origMd
+          bodyChildren.push(showMarkup
+            ? renderReviewMarkupNode(nid)
+            : renderInlineNodeEditor(nid, inlineParaStyle, page.orientation === 'landscape'))
+        }
+        continue
+      }
+      bodyChildren.push(renderBodyItem(it, idx))
+    }
+
+    const effFtrText = docFormat?.footer?.text ?? spec.footer.text ?? ''
+    const effFtrPageNum = docFormat?.footer?.pageNumber ?? spec.footer.pageNumber
+    const effFtrAlign = (docFormat?.footer?.align ?? 'center') as 'left' | 'center' | 'right'
+    const effFtrFontFamily = docFormat?.footer?.font != null && docFormat.footer.font !== ''
+      ? cssFontFamily(docFormat.footer.font, docFormat.footer.westFont)
+      : undefined
+    const effFtrFontSize = docFormat?.footer?.size != null ? String(docFormat.footer.size) + 'pt' : undefined
+
+    const insertTokenIntoInlineHeader = (token: string): void => {
+      const el = inlineHdrInputRef.current
+      setInlineHeaderEdit((prev) => {
+        if (prev == null) return null
+        if (el != null && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+          const s = el.selectionStart
+          const e = el.selectionEnd
+          const next = prev.text.slice(0, s) + token + prev.text.slice(e)
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => {
+              el.focus({ preventScroll: true })
+              el.setSelectionRange(s + token.length, s + token.length)
+            })
+          }
+          return { ...prev, text: next }
+        }
+        return { ...prev, text: prev.text + token }
+      })
+    }
+
+    return h('div', { className: 'sw-ap-page-in', style: padStyle },
+      page.standaloneImage === true || page.standaloneTable === true
+        ? h('div', { className: 'sw-ap-pagebadge' },
+          (page.paperSize === 'A3' ? 'A3' : 'A4')
+          + ' '
+          + (page.orientation === 'landscape' ? '横向' : '纵向')
+          + ' · 独立分页',
+        )
+        : null,
+      effHdrEnabled && (effHdrText !== '' || viewMode === 'edit')
+        ? (viewMode === 'edit' && inlineHeaderEdit != null && inlineHeaderEdit.pageNum === page.pageNum
+          ? h('div', {
+            className: 'sw-ap-hdr',
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              overflow: 'visible',
+              borderBottom: effHdrUnderline ? '1px solid #cbd5e1' : 'none',
+            },
+            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+            onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          },
+            h('input', {
+              ref: inlineHdrInputRef,
+              type: 'text',
+              disabled: hfSaving,
+              value: inlineHeaderEdit.text,
+              placeholder: '输入页眉文字（留空默认用项目名，支持 {{project.name}}）',
+              style: {
+                flex: 1,
+                minWidth: 0,
+                border: '1px solid #60a5fa',
+                borderRadius: '4px',
+                padding: '1px 6px',
+                font: 'inherit',
+                fontSize: '10pt',
+                textAlign: effHdrAlign,
+                background: '#fff',
+                color: '#111827',
+                outline: 'none',
+              },
+              onInput: (e: { target: { value: string } }) => setInlineHeaderEdit((prev) => (prev != null ? { ...prev, text: e.target.value } : null)),
+              onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  saveInlineHeaderText(inlineHeaderEdit.text)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setInlineHeaderEdit(null)
+                }
+              },
+            }),
+            h(HeaderFieldInsertMenu, {
+              disabled: hfSaving,
+              formFields: headerFormFields,
+              onInsert: insertTokenIntoInlineHeader,
+            }),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini',
+              disabled: hfSaving,
+              title: hasHeaderOverride ? '清除本项目独立页眉覆盖，恢复跟随当前格式配置' : '当前已跟随格式配置（点击重新同步）',
+              onClick: () => resetInlineHeaderToFormat(),
+            }, '恢复跟随格式'),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini pri',
+              disabled: hfSaving,
+              onClick: () => saveInlineHeaderText(inlineHeaderEdit.text),
+            }, hfSaving ? '保存中…' : '确认'),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini',
+              disabled: hfSaving,
+              onClick: () => setInlineHeaderEdit(null),
+            }, '取消'),
+          )
+          : h('div', {
+            className: 'sw-ap-hdr' + (viewMode === 'edit' ? ' sw-ap-hf-editable' : ''),
+            style: {
+              textAlign: effHdrAlign,
+              borderBottom: effHdrUnderline ? '1px solid #cbd5e1' : 'none',
+              color: effHdrText !== '' ? '#4b5563' : '#94a3b8',
+              ...(effHdrFontFamily != null ? { fontFamily: effHdrFontFamily } : {}),
+              ...(effHdrFontSize != null ? { fontSize: effHdrFontSize } : {}),
+            },
+            title: viewMode === 'edit' ? '点击就地修改页眉文字（样式/开关请在样式管理中配置）' : undefined,
+            onClick: viewMode === 'edit'
+              ? (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                setHfEdit(null)
+                ensureHeaderFormFields()
+                setInlineHeaderEdit({ pageNum: page.pageNum, text: effHdrRawText })
+                if (typeof requestAnimationFrame === 'function') {
+                  requestAnimationFrame(() => inlineHdrInputRef.current?.focus({ preventScroll: true }))
+                }
+              }
+              : undefined,
+          }, effHdrText !== '' ? effHdrText : '点击输入页眉文字…'))
+        : null,
+      h('div', { className: 'sw-ap-body' }, bodyChildren),
+      effFtrPageNum || effFtrText !== '' || viewMode === 'edit'
+        ? h('div', {
+          className: 'sw-ap-ftr' + (viewMode === 'edit' ? ' sw-ap-hf-editable' : ''),
+          style: {
+            textAlign: effFtrAlign,
+            ...(effFtrFontFamily != null ? { fontFamily: effFtrFontFamily } : {}),
+            ...(effFtrFontSize != null ? { fontSize: effFtrFontSize } : {}),
+          },
+          title: viewMode === 'edit' ? '点击就地编辑页脚与页码（写入本项目 _源/格式.json）' : undefined,
+          onClick: viewMode === 'edit'
+            ? (e: { stopPropagation(): void; clientX: number; clientY: number }) => {
+              e.stopPropagation()
+              setHfEdit({
+                kind: 'footer',
+                x: e.clientX,
+                y: e.clientY,
+                text: effFtrText,
+                pageNumber: effFtrPageNum,
+                align: effFtrAlign,
+              })
+            }
+            : undefined,
+        },
+          effFtrText !== '' ? h('span', null, effFtrText + '  ') : null,
+          effFtrPageNum ? h('span', null, String(page.bodyPageNum)) : null,
+          !effFtrPageNum && effFtrText === '' ? h('span', { style: { color: '#94a3b8' } }, '点击编辑页脚…') : null,
+        )
+        : null,
+    )
+  }
+
+  const ctxNode = ctxMenu != null && data != null && ctxMenu.nodeId !== '__cover__'
+    ? data.nodeStates[ctxMenu.nodeId] ?? null
+    : null
+  const ctxCanConfirm = ctxNode != null && ctxNode.kind !== 'module'
+    && ctxNode.status !== 'doing' && ctxNode.status !== 'canceled'
+    && (!ctxNode.confirmed || (ctxNode.reconfirm !== '' && ctxNode.reconfirm !== 'none'))
+
+  const warnCount = data?.warnings.length ?? 0
+  const unconfCount = data?.unconfirmedCount ?? 0
+  const firstCoverPage = pages.find((p) => p.kind === 'cover')?.pageNum ?? null
+  const firstCoverIdx = pages.findIndex((p) => p.kind === 'cover')
+  const firstTocPage = pages.find((p) => p.kind === 'toc' && (p.tocKind == null || p.tocKind === 'main'))?.pageNum ?? null
+  const firstLofPage = pages.find((p) => p.kind === 'toc' && p.tocKind === 'lof')?.pageNum ?? null
+  const firstLotPage = pages.find((p) => p.kind === 'toc' && p.tocKind === 'lot')?.pageNum ?? null
+  const coverDraft = drafts.__cover__?.kind === 'cover' ? drafts.__cover__ : null
+  const mountCoverEditor = coverDraft != null && (activeDraftKey === '__cover__' || (!coverDraft.loading && coverDraft.md !== coverDraft.origMd))
+  const mountedNodeIds = new Set<string>()
+  for (const d of Object.values(drafts)) {
+    if (d.kind === 'node' && (
+      (activeDraftKey === d.key && activeEditBlock == null)
+      || (reviewMode && reviewDisplay === 'markup' && !d.loading && d.md !== d.origMd)
+    )) {
+      mountedNodeIds.add(d.nodeId)
+    }
+  }
+  const firstPageIdxByNodeId = new Map<string, number>()
+  for (const nid of mountedNodeIds) {
+    const pIdx = pages.findIndex((p) => p.kind === 'body' && p.items.some((it) => it.sourceNodeId === nid))
+    if (pIdx >= 0) firstPageIdxByNodeId.set(nid, pIdx)
+  }
+  const isSingleBlockActive = activeEditBlock != null && !(reviewMode && reviewDisplay === 'markup')
+  const activeBlockHostPageIdx = isSingleBlockActive
+    ? pages.findIndex((p) => p.kind === 'body' && p.items.some((it) => (
+      it.sourceNodeId === activeEditBlock.nodeId
+      && (
+        (it.kind !== 'emptyHint' && it.sourceBlockIdx === activeEditBlock.blockIdx)
+        || ((it.kind === 'image' || it.kind === 'table') && it.captionSourceBlockIdx === activeEditBlock.blockIdx)
+        || (it.kind === 'emptyHint' && activeEditBlock.blockIdx === 0)
+      )
+    )))
+    : -1
+  const editingPageNums: number[] = []
+  for (const pIdx of firstPageIdxByNodeId.values()) {
+    const p = pages[pIdx]
+    if (p != null) editingPageNums.push(p.pageNum)
+  }
+  if (isSingleBlockActive && activeBlockHostPageIdx >= 0) {
+    const p = pages[activeBlockHostPageIdx]
+    if (p != null && !editingPageNums.includes(p.pageNum)) editingPageNums.push(p.pageNum)
+  }
+  editingPageNums.sort((a, b) => a - b)
+  const editingPageKey = editingPageNums.join(',')
+  return { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount }
+}

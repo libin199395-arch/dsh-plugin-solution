@@ -46,7 +46,7 @@ export const IM_CSS = `
 .sw-im-ctxsearch{width:100%;height:26px;padding:0 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f8fafc;color:#0f172a;font:inherit;font-size:12px;outline:none;box-sizing:border-box}
 .sw-im-ctxsearch:focus{border-color:#2563eb;background:#fff}
 .sw-im-ctxlist{overflow-y:auto;padding:4px;display:flex;flex-direction:column;gap:2px}
-.sw-im-ctxsep{padding:5px 8px 3px;font-size:11px;font-weight:600;color:#64748b;user-select:none}
+.sw-im-ctxsep{padding:5px 8px 3px;font-size:12px;font-weight:600;color:#64748b;user-select:none}
 .sw-im-ctxempty{padding:10px 8px;text-align:center;font-size:12px;color:#64748b}
 .sw-im-ctxopt{width:100%;border:none;background:transparent;border-radius:7px;padding:6px 8px;display:flex;align-items:center;gap:7px;font:inherit;font-size:12.5px;color:#334155;cursor:pointer;text-align:left;transition:background .12s ease}
 .sw-im-ctxopt:hover{background:#f1f5f9;color:#0f172a}

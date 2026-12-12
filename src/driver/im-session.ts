@@ -1,0 +1,1297 @@
+/**
+ * 工作台助手多轮对话桥接（schedule 层）：会话流消息收发、多模态图片附件封装、跨设备续聊快照、运行中节点 steer 纠偏与标题提炼。
+ */
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { randomUUID, createHash } from 'node:crypto'
+import { projectKey } from '../artifact.js'
+import type { Unit, ReasoningEffort } from '../schema.js'
+import { inflight } from '../control.js'
+import { clearImChatGuard, setImChatGuard } from '../readscope.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, shareLibraryInputs } from '../materials.js'
+import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
+import { attachmentBaseName, extractChatMessagesFromEvents, isSameChatMessage, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
+import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
+import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
+import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
+import { activeChildMeta, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, unregisterLiveChild } from './runtime-state.js'
+import { extractSubagentText } from './wave-runner.js'
+
+export interface SaveUnitNoteResult {
+  ok: true
+  note: string
+  version: number
+  attachments: Array<{ name: string; bytes: number; sha1: string }>
+  shared: string[]
+  inputs: string[]
+}
+
+/** 在项目写锁内保存节点补充说明与关联附件（供 `steerRunningUnit` 与 `/im/send` 复用） */
+export async function saveUnitNoteEntry(
+  project: string,
+  unitId: string,
+  text: string,
+  files: readonly string[],
+  deps: Pick<DriverDeps, 'resolveScenario'>,
+  actor = 'human:note',
+  extraEvent: Record<string, unknown> = {},
+): Promise<SaveUnitNoteResult | { ok: false; code: 'BOARD_INVALID' | 'NOT_FOUND' | 'INVALID'; error: string; missing?: string[] }> {
+  const cleanFiles = [...new Set(files.map((x) => String(x ?? '').trim()).filter((x) => x !== ''))].slice(0, 30)
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 'BOARD_INVALID' as const, error: '节点表校验未通过：' + loaded.errors.join('；') }
+    }
+    const node = loaded.board.nodes.find((n) => n.id === unitId)
+    if (node == null) return { ok: false as const, code: 'NOT_FOUND' as const, error: '节点不存在：' + unitId }
+
+    const attachments: Array<{ name: string; bytes: number; sha1: string }> = []
+    const missing: string[] = []
+    for (const raw of cleanFiles) {
+      const name = resolveLibraryKey(project, raw)
+      if (name == null) { missing.push(raw + '（不是素材库里的文件名）'); continue }
+      if (name === LIB_INDEX_FILE || name === LIB_TRASH) { missing.push(name + '（不是素材）'); continue }
+      const abs = join(libraryDir(project), name)
+      let exists = false
+      let bytes = 0
+      try { const st = statSync(abs); exists = st.isFile(); bytes = st.size } catch { exists = false }
+      if (!exists) { missing.push(name + '（素材库里没有这个文件）'); continue }
+      let sha1 = ''
+      try { sha1 = createHash('sha1').update(readFileSync(abs)).digest('hex') } catch { sha1 = '' }
+      attachments.push({ name, bytes, sha1 })
+    }
+    if (missing.length > 0) {
+      return { ok: false as const, code: 'INVALID' as const, error: '这些附件没法挂上：' + missing.join('；'), missing }
+    }
+
+    for (const a of attachments) {
+      const rel = join('素材库', a.name)
+      const inputs = Array.isArray(node.inputs) ? node.inputs : []
+      if (!inputs.includes(rel)) node.inputs = [...inputs, rel]
+    }
+    const now = new Date().toISOString()
+    const sc = deps.resolveScenario?.(loaded.board) ?? null
+    const rule = sc?.materials
+    const shared = rule != null && rule.from === unitId
+      ? shareLibraryInputs(loaded.board, unitId, rule.to, now)
+      : []
+
+    const trimmed = text.trim()
+    if (trimmed !== '') node.note = trimmed.slice(0, 4000)
+    node.updatedAt = now
+    const saved = save(project, loaded.board, { actor })
+    appendEvent(project, {
+      kind: 'unit_note',
+      id: unitId,
+      text: trimmed !== '' ? trimmed.slice(0, 4000) : '',
+      attachments,
+      shared,
+      version: saved.version,
+      ...extraEvent,
+    })
+    return {
+      ok: true as const,
+      note: node.note ?? '',
+      version: saved.version,
+      attachments,
+      shared,
+      inputs: Array.isArray(node.inputs) ? node.inputs : [],
+    }
+  })
+}
+
+export interface SteerUnitResult {
+  ok: boolean
+  steered: boolean
+  savedAsNote: boolean
+  childId?: string
+  note?: string
+  attachments?: Array<{ name: string; bytes: number; sha1: string }>
+  reason?: string
+}
+
+/**
+ * 对运行中的写手子代理发送实时纠偏（`agent.steer`），同时照常落盘节点补充记录以保证重跑继承。
+ * 若子代理恰好已结束或宿主不支持 `steer`，优雅降级为普通补充记录，绝不报错崩断。
+ */
+export async function steerRunningUnit(
+  project: string,
+  unitId: string,
+  text: string,
+  deps: DriverDeps,
+  opts?: { files?: readonly string[] },
+): Promise<SteerUnitResult> {
+  const files = opts?.files ?? []
+  const saved = await saveUnitNoteEntry(project, unitId, text, files, deps, 'human:steer')
+  if (!saved.ok) {
+    return { ok: false, steered: false, savedAsNote: false, reason: saved.error }
+  }
+
+  const item = inflight(project).find((x) => x.id === unitId)
+  if (item == null || item.childId === '') {
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason: '该节点已结束或未处于实时运行态，已保存为补充记录',
+    }
+  }
+
+  const agents = deps.resolve('agents') as { get?(id: string): unknown } | undefined
+  let liveAgent: { steer?: (msg: unknown) => Promise<unknown> | unknown } | null = null
+  try {
+    const raw = agents?.get?.(item.childId)
+    const unwrapped = raw != null && typeof raw === 'object' ? (agentOfHandle(raw) ?? raw) : null
+    if (unwrapped != null && typeof unwrapped === 'object') {
+      liveAgent = unwrapped as { steer?: (msg: unknown) => Promise<unknown> | unknown }
+    }
+  } catch {
+    liveAgent = null
+  }
+
+  if (liveAgent == null || typeof liveAgent.steer !== 'function') {
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason: '当前宿主未提供 steer 实时纠偏能力，已保存为补充记录',
+    }
+  }
+
+  const steerText = text.trim() !== ''
+    ? text.trim()
+    : (saved.attachments.length > 0 ? '新增参考附件：' + saved.attachments.map((a) => a.name).join('、') : '')
+
+  const dshSteerAgent = isRealDshAgent(liveAgent)
+  let steerImageBlocks: AttachBlock[] = []
+  let steerPayloadText = steerText
+  if (dshSteerAgent && saved.attachments.length > 0) {
+    const matRoot = resolve(libraryDir(project))
+    const imgCandidates: AttachCandidate[] = []
+    for (const att of saved.attachments) {
+      if (imageMediaTypeOf(att.name) == null) continue
+      const abs = resolve(join(matRoot, att.name))
+      if (!isStrictlyWithinRoot(matRoot, abs)) continue
+      imgCandidates.push({ abs, name: basename(att.name) || att.name })
+    }
+    if (imgCandidates.length > 0) {
+      try {
+        const out = await attachMaterials({
+          materials: imgCandidates,
+          resolve: deps.resolve,
+          onIssue: (info) => {
+            deps.log('steer image attachment degraded', {
+              unitId,
+              childId: item.childId,
+              name: info.name,
+              reason: info.reason,
+              error: info.error === true,
+            })
+          },
+        })
+        steerImageBlocks = out.blocks.filter((b) => b.type === 'image')
+        if (out.degraded.length > 0) {
+          const notes = out.degraded.map((d) => `${d.name}（未附带原图：${d.reason}）`).join('；')
+          steerPayloadText = `${steerText}\n（附注：${notes}）`
+        }
+      } catch (e) {
+        deps.log('steer image attachment failed, falling back to text', {
+          unitId,
+          childId: item.childId,
+          error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
+  }
+
+  try {
+    const steerPayload = dshSteerAgent ? buildDshUserMessage(steerPayloadText, 'user', steerImageBlocks) : steerText
+    try {
+      await liveAgent.steer(steerPayload)
+    } catch (steerErr) {
+      if (dshSteerAgent && steerImageBlocks.length > 0 && isImageUnsupportedError(steerErr)) {
+        deps.log('steer image blocks rejected by model, retrying text-only', {
+          unitId,
+          childId: item.childId,
+          imageCount: steerImageBlocks.length,
+          error: steerErr instanceof Error ? steerErr.message : String(steerErr),
+        })
+        const fallbackText = steerPayloadText + '\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本纠偏；如需看图请切换支持视觉能力的模型。）'
+        await liveAgent.steer(buildDshUserMessage(fallbackText, 'user'))
+      } else {
+        throw steerErr
+      }
+    }
+    pushImPendingMessage(item.childId, {
+      id: 'steer-' + Date.now().toString(36),
+      role: 'user',
+      text: steerText,
+      at: new Date().toISOString(),
+      ...(saved.attachments.length > 0 ? { attachments: saved.attachments.map((a) => ({ name: a.name, bytes: a.bytes })) } : {}),
+    })
+    emitImEvent(project, {
+      type: 'message',
+      threadId: 'unit:' + unitId,
+      unitId,
+      childId: item.childId,
+      sessionId: item.childId,
+      status: 'done',
+    })
+    deps.log('steer delivered to running unit', { unitId, childId: item.childId })
+    return {
+      ok: true,
+      steered: true,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+    }
+  } catch (e) {
+    const reason = '实时纠偏投递失败，已降级保存为补充记录：' + (e instanceof Error ? e.message : String(e))
+    deps.log('steer fallback to note', { unitId, childId: item.childId, error: reason })
+    return {
+      ok: true,
+      steered: false,
+      savedAsNote: true,
+      childId: item.childId,
+      note: saved.note,
+      attachments: saved.attachments,
+      reason,
+    }
+  }
+}
+
+export interface SendImSessionOptions {
+  project: string
+  threadId: string
+  kind: 'idea' | 'unit'
+  text: string
+  sessionId?: string
+  title?: string
+  unitId?: string
+  stagedFiles?: readonly string[]
+  llmProvider?: string | null
+  model?: string | null
+  reasoningEffort?: ReasoningEffort | null
+  /** Prompt 197：首页全局助手（__home__）专用自定义清单文件路径、工作目录与上传目录 */
+  isHome?: boolean
+  threadsFile?: string
+  agentCwd?: string
+  uploadsDir?: string
+  /** 可选由路由层注入的会话事件兜底读取器（仅在内存 agent.session.events 不可用时回退） */
+  readSessionEvents?: (sessionId: string) => readonly unknown[]
+  /** 可选自定义历史快照目录（缺省自动按项目/首页域推导） */
+  historyDir?: string
+  /** 可选全局数据根目录（首页域用于写入 `<dataRoot>/shared/im-home/history/` 与镜像清单） */
+  dataRoot?: string
+  /** 可选落盘后回调（用于触发防抖自动云同步） */
+  onAfterPersist?: (info: { isHome: boolean; project: string; threadId: string; sessionId: string }) => void
+}
+
+export interface SendImSessionResult {
+  ok: boolean
+  mode: 'chat'
+  sessionId: string
+  error?: string
+}
+
+/** 读取项目当前父锚点会话 ID（优先内存中活跃锚点，其次 `.plan-board/workbench.json`） */
+function readProjectAnchorId(project: string): string {
+  const mem = agentOfHandle(anchors.get(projectKey(project))?.handle ?? null) as { id?: unknown } | null
+  if (typeof mem?.id === 'string' && mem.id.trim() !== '') return mem.id.trim()
+  try {
+    const wbFile = join(project, '.plan-board', 'workbench.json')
+    const st = JSON.parse(readFileSync(wbFile, 'utf8')) as { anchorSessionId?: unknown }
+    if (typeof st?.anchorSessionId === 'string' && st.anchorSessionId.trim() !== '') {
+      return st.anchorSessionId.trim()
+    }
+  } catch { /* 尚无 workbench.json 或坏文件时静默忽略 */ }
+  return ''
+}
+
+/** 给日常会话/工作台助手子会话写入可读标题，确保宿主会话视图不会显示「未命名」（失败静默跳过） */
+function nameIdeaSession(deps: DriverDeps, handle: unknown, title?: string, isHome = false): void {
+  try {
+    const titles = deps.resolve('sessionTitle') as { rename?: (session: unknown, title: string) => unknown } | undefined
+    if (titles == null || typeof titles.rename !== 'function') return
+    const ag = (agentOfHandle(handle) ?? handle) as { session?: unknown } | null
+    const session = ag?.session
+    if (session == null) return
+    const fallback = isHome ? '主对话' : '新日常会话'
+    const prefix = isHome ? '工作台助手 · ' : '日常会话 · '
+    const raw = (title ?? '').trim()
+    const cleanTitle = raw !== '' && !(isHome && raw === HOME_ASSISTANT_THREAD_TITLE) ? raw : fallback
+    titles.rename(session, prefix + cleanTitle)
+  } catch (e) {
+    deps.log('idea session rename skipped', { error: e instanceof Error ? e.message : String(e) })
+  }
+}
+
+const IDEA_PREFIX_RE = /^(?:(?:你好|您好|嗨|哈喽)[，,、!！\s]*|请帮我|麻烦帮我|麻烦你帮我|麻烦你|麻烦|帮我|请帮忙|帮忙|请问一下|请问|请|能否帮我|能不能帮我|可以帮我|想让你帮我|我想让你|我想|我需要|想要|给我|帮咱)+/
+const IDEA_EDGE_PUNCT_RE = /^[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+|[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+$/g
+
+/** 阶段 1（0ms 兜底）：从首条用户输入或首附件提炼 4–16 字可读主题 */
+export function deriveFallbackIdeaTitle(text: string, stagedFiles?: readonly string[]): string {
+  const stripMd = (raw: string): string => raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, '')
+    .replace(/[*_~]+/g, '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  const base = stripMd(String(text ?? ''))
+  if (base !== '') {
+    let cleaned = base.replace(IDEA_EDGE_PUNCT_RE, '')
+    const withoutPrefix = cleaned.replace(IDEA_PREFIX_RE, '').replace(IDEA_EDGE_PUNCT_RE, '')
+    if (withoutPrefix.length >= 2) cleaned = withoutPrefix
+    if (cleaned.length > 16) {
+      cleaned = cleaned.slice(0, 16).replace(IDEA_EDGE_PUNCT_RE, '')
+    }
+    if (cleaned !== '') return cleaned
+  }
+
+  if (Array.isArray(stagedFiles) && stagedFiles.length > 0) {
+    const first = String(stagedFiles[0] ?? '').replace(/\\/g, '/').trim()
+    const fileBase = first.split('/').pop() ?? ''
+    const dot = fileBase.lastIndexOf('.')
+    const stem = (dot > 0 ? fileBase.slice(0, dot) : fileBase).replace(IDEA_EDGE_PUNCT_RE, '').trim()
+    if (stem !== '') return stem.slice(0, 16)
+  }
+  return ''
+}
+
+/** 清洗阶段 2 LLM 生成的主题标题（2–24 字，去引号/前缀/末尾标点） */
+export function cleanGeneratedIdeaTitle(raw: string): string {
+  const firstLine = String(raw ?? '')
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .find((s) => s !== '') ?? ''
+  if (firstLine === '') return ''
+  let s = firstLine
+    .replace(/^(?:主题|标题|题目|摘要)\s*[：:]\s*/, '')
+    .replace(/[。.！!？?：:；;,，]+$/g, '')
+    .replace(/^[「『《【"'“‘(\[\s]+|[」』》】"'”’)\]\s]+$/g, '')
+    .replace(/[。.！!？?：:；;,，]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (s.length > 24) s = s.slice(0, 24).trim()
+  return s.length >= 2 ? s : ''
+}
+
+/** 阶段 2（非阻塞异步精炼）：首轮回复完成后通过宿主原生 llm.prepareCall + stream 生成 6–14 字中文主题 */
+async function refineIdeaTitleWithLlm(params: {
+  project: string
+  threadId: string
+  threadsFile?: string
+  isHome?: boolean
+  userText: string
+  replyText: string
+  stagedFiles: readonly string[]
+  agent: unknown
+  agentOptions: { provider: string; model: string; reasoningEffort?: ReasoningEffort }
+  deps: DriverDeps
+}): Promise<void> {
+  const { project, threadId, threadsFile, isHome, userText, replyText, stagedFiles, agent, agentOptions, deps } = params
+  const llm = deps.resolve('llm') as {
+    prepareCall?: (
+      config: { provider: string; model: string; maxTokens: number; reasoningEffort?: string },
+      signal?: AbortSignal,
+    ) => Promise<{
+      config: Record<string, unknown>
+      stream: (options: Record<string, unknown>) => AsyncIterable<unknown>
+    }>
+  } | undefined
+  if (llm == null || typeof llm.prepareCall !== 'function') return
+
+  const ac = new AbortController()
+  const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, 10_000)
+  if (typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref()
+  }
+
+  try {
+    const effort = agentOptions.reasoningEffort
+    const prepared = await llm.prepareCall(
+      {
+        provider: agentOptions.provider,
+        model: agentOptions.model,
+        maxTokens: 48,
+        ...(effort != null ? { reasoningEffort: effort } : {}),
+      },
+      ac.signal,
+    )
+    if (prepared == null || typeof prepared.stream !== 'function') return
+
+    const system = '你是对话主题总结助手。请根据用户首条消息和助手首轮回复，总结一个 6-14 字的中文简洁主题标题。要求：仅输出标题文本本身，不要引号、书名号、句号、序号或任何前缀说明。'
+    const fileNote = stagedFiles.length > 0 ? `\n关联附件：${stagedFiles.slice(0, 5).join('、')}` : ''
+    const promptBody = `用户消息：${userText.slice(0, 400) || '（仅发送附件）'}${fileNote}\n\n助手回复：${replyText.slice(0, 600)}`
+    const messages = [buildDshUserMessage(promptBody, 'user')]
+
+    let collected = ''
+    let blockFallback = ''
+    let usageIn = 0
+    let usageCacheRead = 0
+    let usageCacheWrite = 0
+    let usageOut = 0
+    let sawUsage = false
+    const accTitleUsage = (raw: unknown): void => {
+      const u = normalizeTokenUsage(raw)
+      if (u == null) return
+      usageIn += u.in
+      usageCacheRead += u.cacheRead
+      usageCacheWrite += u.cacheWrite
+      usageOut += u.out
+      sawUsage = true
+    }
+    const stream = prepared.stream({
+      ...prepared.config,
+      system,
+      messages,
+      purpose: 'session-title',
+      signal: ac.signal,
+    })
+    for await (const rawChunk of stream) {
+      if (ac.signal.aborted) break
+      if (rawChunk == null || typeof rawChunk !== 'object') continue
+      const c = rawChunk as { type?: unknown; text?: unknown; usage?: unknown; block?: { type?: unknown; text?: unknown } }
+      if (c.type === 'usage') {
+        accTitleUsage(c.usage)
+      } else if (c.type === 'finish' && !sawUsage && c.usage != null) {
+        accTitleUsage(c.usage)
+      } else if (c.type === 'text-delta' && typeof c.text === 'string') {
+        collected += c.text
+      } else if (c.type === 'block-end' && c.block?.type === 'text' && typeof c.block.text === 'string') {
+        blockFallback += c.block.text
+      }
+    }
+
+    if (sawUsage) {
+      const effStateDir = String(deps.stateDir ?? '').trim() || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
+      if (effStateDir !== '') {
+        let projName = isHome === true ? HOME_BILLING_PROJECT_NAME : ''
+        if (!isHome && project !== '' && project !== HOME_IM_SCOPE) {
+          try { projName = load(project).board.plan.name || basename(project) } catch { projName = basename(project) }
+        }
+        appendBillingRecord(effStateDir, {
+          category: 'title',
+          project: isHome === true ? HOME_BILLING_PROJECT : project,
+          projectName: projName,
+          label: '自动总结对话主题',
+          model: agentOptions.model,
+          in: usageIn,
+          cacheRead: usageCacheRead,
+          cacheWrite: usageCacheWrite,
+          out: usageOut,
+        })
+      }
+    }
+
+    const refined = cleanGeneratedIdeaTitle(collected.trim() !== '' ? collected : blockFallback)
+    if (refined === '') return
+
+    let applied = false
+    const lockKey = threadsFile != null && threadsFile !== '' ? threadsFile : project
+    await withLock(lockKey, () => {
+      const cur = readIdeaThreads(project, threadsFile).find((t) => t.id === threadId)
+      if (cur == null || cur.id === HOME_ASSISTANT_THREAD_ID || cur.titleLocked === true) return
+      updateIdeaThread(project, threadId, { title: refined, titleAuto: false }, threadsFile)
+      applied = true
+    })
+    if (applied) {
+      nameIdeaSession(deps, agent, refined, isHome === true)
+      emitImEvent(project, { type: 'thread_updated', threadId })
+    }
+  } catch (e) {
+    deps.log('idea title llm refine skipped', { threadId, error: e instanceof Error ? e.message : String(e) })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * IM 对话发送桥接：
+ *  - 「项目会话」：首次发送懒创建项目级子 Agent（`origin: 'subagent'` 不污染左侧未分组、不强行注入背景，100% 纯净自然对话），已有 sessionId 则 get/resume（失败兜底新建）+ followup；
+ *  - 「已完成节点追问」：通过 agents.get / agents.resume 恢复节点会话并发起 followup，支持按次切换模型与推理等级。
+ */
+export async function sendImSessionMessage(
+  opts: SendImSessionOptions,
+  deps: DriverDeps,
+): Promise<SendImSessionResult> {
+  const agents = deps.resolve('agents') as {
+    create?(o: unknown): Promise<{ agent?: unknown; dispose?: () => Promise<void> } | unknown>
+    resume?(o: unknown): Promise<{ agent?: unknown; dispose?: () => Promise<void> } | unknown>
+    get?(id: string): unknown
+  } | undefined
+  if (agents == null) {
+    return { ok: false, mode: 'chat', sessionId: opts.sessionId ?? '', error: '宿主未提供 agents 服务，无法发起对话' }
+  }
+
+  const isHome = opts.isHome === true || opts.project === HOME_IM_SCOPE || isGlobalImThreadId(opts.threadId)
+  const storeProject = isHome ? HOME_IM_SCOPE : opts.project
+  const threadsFile = opts.threadsFile
+  const lockKey = threadsFile != null && threadsFile !== '' ? threadsFile : storeProject
+  const staged = (opts.stagedFiles ?? []).map((s) => String(s ?? '').trim()).filter(Boolean)
+  const userVisibleText = opts.text.trim()
+  const existingIdea = opts.kind === 'idea'
+    ? (readIdeaThreads(storeProject, threadsFile).find((t) => t.id === opts.threadId) ?? null)
+    : null
+  const shouldAutoTitle = existingIdea != null
+    && opts.threadId !== HOME_ASSISTANT_THREAD_ID
+    && isIdeaTitleAutoCandidate(existingIdea)
+  const stage1Title = shouldAutoTitle ? deriveFallbackIdeaTitle(userVisibleText, staged) : ''
+  const effectiveTitle = stage1Title !== '' ? stage1Title : (opts.title ?? existingIdea?.title ?? '')
+
+  const fakeUnitForOpts: Unit | null = (opts.llmProvider != null || opts.model != null || opts.reasoningEffort != null)
+    ? {
+      id: opts.unitId ?? opts.threadId,
+      type: 'task',
+      parent: null,
+      title: effectiveTitle,
+      status: 'planned',
+      deps: [],
+      acceptance: [],
+      scope: [],
+      ...(opts.llmProvider != null ? { llmProvider: opts.llmProvider } : {}),
+      ...(opts.model != null ? { model: opts.model } : {}),
+      ...(opts.reasoningEffort != null ? { reasoningEffort: opts.reasoningEffort } : {}),
+    }
+    : null
+  const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts)
+
+  const effDataRoot = String(opts.dataRoot ?? deps.dataRoot ?? '').trim()
+  const effStateDir = String(deps.stateDir ?? '').trim()
+    || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
+  const historyDir = String(opts.historyDir ?? '').trim() || resolveImHistoryDir({
+    project: opts.project,
+    isHome,
+    dataRoot: effDataRoot,
+    stateDir: effStateDir,
+  })
+
+  let sid = String(opts.sessionId ?? '').trim()
+  let agent: Record<string, unknown> | null = null
+  let needsContinuationContext = false
+  let continuationSnapshot: ImHistorySnapshot | null = null
+
+  const canRecreateUnitSession = (): boolean => {
+    if (opts.kind !== 'unit' || typeof agents.create !== 'function') return false
+    const snap = readImHistorySnapshot(historyDir, opts.threadId)
+    if (snap != null && snap.messages.length > 0) {
+      continuationSnapshot = snap
+      return true
+    }
+    try {
+      const targetId = (opts.unitId ?? '').trim()
+      if (targetId !== '') {
+        const cur = load(opts.project).board
+        const node = cur.nodes.find((n) => n.id === targetId)
+        if (node != null) {
+          if (node.status === 'done') return true
+          const outRel = String(node.output ?? '').trim().replace(/\\/g, '/')
+          if (outRel !== '' && existsSync(join(opts.project, outRel))) return true
+        }
+      }
+    } catch { /* 读取板子失败时按无产物处理 */ }
+    return false
+  }
+
+  try {
+    if (sid !== '') {
+      const live = typeof agents.get === 'function' ? agents.get(sid) : null
+      if (live != null && typeof live === 'object') {
+        agent = (agentOfHandle(live) ?? live) as Record<string, unknown>
+      } else if (imAgentHandles.has(sid)) {
+        agent = imAgentHandles.get(sid)!.agent as Record<string, unknown>
+      } else if (typeof agents.resume === 'function') {
+        try {
+          const handle = await agents.resume({ resumeSessionId: sid, agentOptions })
+          const extracted = agentOfHandle(handle)
+          if (extracted != null) {
+            agent = extracted as Record<string, unknown>
+            const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
+            imAgentHandles.set(sid, { agent, dispose })
+          } else if (opts.kind === 'idea') {
+            deps.log('idea session resume returned no agent, recreating', { sessionId: sid })
+            continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+            needsContinuationContext = true
+            sid = ''
+          } else if (canRecreateUnitSession()) {
+            deps.log('unit session resume returned no agent, recreating for cross-device continuation', { sessionId: sid, unitId: opts.unitId })
+            needsContinuationContext = true
+            sid = ''
+          }
+        } catch (e) {
+          if (opts.kind === 'idea') {
+            deps.log('idea session resume failed, recreating', {
+              sessionId: sid,
+              error: e instanceof Error ? e.message : String(e),
+            })
+            continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+            needsContinuationContext = true
+            sid = ''
+          } else if (canRecreateUnitSession()) {
+            deps.log('unit session resume failed, recreating for cross-device continuation', {
+              sessionId: sid,
+              unitId: opts.unitId,
+              error: e instanceof Error ? e.message : String(e),
+            })
+            needsContinuationContext = true
+            sid = ''
+          } else {
+            throw e
+          }
+        }
+      } else if (opts.kind === 'idea') {
+        continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+        needsContinuationContext = true
+        sid = ''
+      } else if (canRecreateUnitSession()) {
+        needsContinuationContext = true
+        sid = ''
+      }
+    } else if (opts.kind === 'unit' && canRecreateUnitSession()) {
+      needsContinuationContext = true
+    }
+
+    if (agent == null && (opts.kind === 'idea' || (opts.kind === 'unit' && needsContinuationContext))) {
+      if (typeof agents.create !== 'function') {
+        return { ok: false, mode: 'chat', sessionId: sid, error: '宿主未提供 agents.create 能力' }
+      }
+      const parentAnchorId = isHome ? '' : readProjectAnchorId(opts.project)
+      const idPrefix = opts.kind === 'unit' ? 'im-unit-' : (isHome ? 'im-home-' : 'im-idea-')
+      const proposedId = sid !== '' ? sid : (idPrefix + randomUUID().slice(0, 12))
+      const sessionCwd = isHome
+        ? resolve(
+          (opts.agentCwd ?? '').trim() !== ''
+            ? opts.agentCwd!.trim()
+            : (deps.anchorCwd || deps.dataRoot || process.cwd()),
+        )
+        : resolve(opts.project)
+      const handle = await agents.create({
+        sessionId: proposedId,
+        meta: {
+          cwd: sessionCwd,
+          agentPreset: deps.agentPreset,
+          origin: 'subagent',
+          delegationDepth: 1,
+          ...(parentAnchorId !== '' ? { parentSession: parentAnchorId } : {}),
+        },
+        agentOptions,
+      })
+      const extracted = agentOfHandle(handle)
+      if (extracted == null) {
+        return { ok: false, mode: 'chat', sessionId: '', error: '创建项目会话失败：宿主未返回有效 agent' }
+      }
+      agent = extracted as Record<string, unknown>
+      sid = String(agent.id ?? proposedId)
+      const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
+      imAgentHandles.set(sid, { agent, dispose })
+      if (opts.kind === 'idea') {
+        nameIdeaSession(deps, handle, effectiveTitle, isHome)
+        try {
+          await withLock(lockKey, () => {
+            updateIdeaThread(storeProject, opts.threadId, {
+              sessionId: sid,
+              lastPreview: userVisibleText.slice(0, 120),
+              ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+              model: agentOptions.model,
+              llmProvider: agentOptions.provider,
+              ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
+            }, threadsFile)
+          })
+        } catch { /* 元数据写失败不阻断对话 */ }
+      } else if (opts.kind === 'unit' && (opts.unitId ?? '').trim() !== '') {
+        try {
+          await withLock(opts.project, () => {
+            const cur = load(opts.project).board
+            const node = cur.nodes.find((n) => n.id === opts.unitId)
+            if (node != null) {
+              node.childId = sid
+              save(opts.project, cur, { actor: 'solution:im-continue' })
+            }
+          })
+        } catch { /* 节点 childId 回写失败不阻断追问 */ }
+      }
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      mode: 'chat',
+      sessionId: sid,
+      error: '准备对话会话失败：' + (e instanceof Error ? e.message : String(e)),
+    }
+  }
+
+  if (agent == null) {
+    return {
+      ok: false,
+      mode: 'chat',
+      sessionId: sid,
+      error: '无法恢复历史节点会话（会话不在内存且宿主未提供 resume）',
+    }
+  }
+
+  const dshAgent = isRealDshAgent(agent)
+  let imageBlocks: AttachBlock[] = []
+  const attachedImgKeys = new Set<string>()
+  const degradedImgReasons = new Map<string, string>()
+
+  if (dshAgent && staged.length > 0) {
+    const imgEntries: Array<{ raw: string; key: string; name: string; abs: string | null }> = []
+    for (const raw of staged) {
+      const baseName = attachmentBaseName(raw) || raw
+      if (imageMediaTypeOf(baseName) == null) continue
+      const key = raw
+      const abs = resolveStagedImImageAbs(raw, { isHome, project: opts.project, uploadsDir: opts.uploadsDir })
+      imgEntries.push({ raw, key, name: baseName, abs })
+    }
+    if (imgEntries.length > 0) {
+      const supportsImage = await probeModelSupportsImage(deps, agentOptions.provider, agentOptions.model)
+      if (!supportsImage) {
+        const reason = `当前模型（${agentOptions.model}）不支持图片输入，建议切换支持视觉的模型`
+        for (const entry of imgEntries) degradedImgReasons.set(entry.key, reason)
+        deps.log('im send skipped image blocks: model does not support image input', {
+          sessionId: sid,
+          provider: agentOptions.provider,
+          model: agentOptions.model,
+          count: imgEntries.length,
+        })
+      } else {
+        const validCandidates: Array<{ entry: typeof imgEntries[number]; candidate: AttachCandidate }> = []
+        for (const entry of imgEntries) {
+          if (entry.abs == null) {
+            const reason = '图片文件不存在或不在允许的附件目录内'
+            degradedImgReasons.set(entry.key, reason)
+            deps.log('im send image attachment degraded', { sessionId: sid, name: entry.name, reason })
+          } else {
+            validCandidates.push({ entry, candidate: { abs: entry.abs, name: entry.name } })
+          }
+        }
+        if (validCandidates.length > 0) {
+          try {
+            const out = await attachMaterials({
+              materials: validCandidates.map((v) => v.candidate),
+              resolve: deps.resolve,
+              onIssue: (info) => {
+                deps.log('im send image attachment degraded', {
+                  sessionId: sid,
+                  name: info.name,
+                  reason: info.reason,
+                  error: info.error === true,
+                })
+              },
+            })
+            imageBlocks = out.blocks.filter((b) => b.type === 'image')
+            const attachedNames = new Set(out.attached.filter((a) => a.kind === 'image').map((a) => a.name.toLowerCase()))
+            const degradedByAbs = new Map<string, string>()
+            for (const d of out.degraded) degradedByAbs.set(d.abs, d.reason)
+            for (const vc of validCandidates) {
+              const degReason = degradedByAbs.get(vc.candidate.abs)
+              if (degReason != null) {
+                degradedImgReasons.set(vc.entry.key, degReason)
+              } else if (attachedNames.has(vc.entry.name.toLowerCase())) {
+                attachedImgKeys.add(vc.entry.key)
+              }
+            }
+          } catch (e) {
+            const reason = '附件铸造异常：' + (e instanceof Error ? e.message : String(e))
+            for (const vc of validCandidates) degradedImgReasons.set(vc.entry.key, reason)
+            deps.log('im send image attachment failed, falling back to text', {
+              sessionId: sid,
+              error: reason,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  const attachSuffix = staged.length > 0
+    ? '\n\n【关联附件】\n' + staged.map((f) => {
+      const display = isHome && opts.uploadsDir ? join(opts.uploadsDir, f) : `素材库/${f}`
+      if (attachedImgKeys.has(f)) return `- ${display}（已随本条消息附带原图，可直接查看）`
+      const deg = degradedImgReasons.get(f)
+      if (deg != null) return `- ${display}（未附带原图：${deg}）`
+      return `- ${display}`
+    }).join('\n')
+    : ''
+  const baseUserPrompt = `${userVisibleText}${attachSuffix}`
+  const continuationBuilt = needsContinuationContext && continuationSnapshot != null
+    ? buildCrossDeviceContinuationPrompt(continuationSnapshot, baseUserPrompt)
+    : { prompt: baseUserPrompt, injectedTurns: 0 }
+  const existingAgentEvents = (agent as { session?: { events?: unknown } })?.session?.events
+  const isFirstAssistantTurn = !Array.isArray(existingAgentEvents) || existingAgentEvents.length === 0
+  const modelPrompt = isFirstAssistantTurn && (isHome || opts.kind === 'idea')
+    ? prependWorkbenchHandbook(continuationBuilt.prompt)
+    : continuationBuilt.prompt
+
+  imSessionErrors.delete(sid)
+
+  const cleanPendingAttachments = (() => {
+    const out: Array<{ name: string; ref?: string }> = []
+    const seen = new Set<string>()
+    for (const rawName of staged) {
+      const base = attachmentBaseName(rawName) || rawName
+      const k = base.toLowerCase()
+      if (seen.has(k)) continue
+      seen.add(k)
+      if (isHome) {
+        out.push({ name: base })
+      } else {
+        const relRef = safeRelativeAttachRef(rawName, true)
+        out.push(relRef != null ? { name: base, ref: relRef } : { name: base })
+      }
+    }
+    return out
+  })()
+
+  const userMsg: ChatMessageItem = {
+    id: 'im-u-' + Date.now().toString(36),
+    role: 'user',
+    text: userVisibleText,
+    at: new Date().toISOString(),
+    ...(cleanPendingAttachments.length > 0 ? { attachments: cleanPendingAttachments } : {}),
+  }
+  pushImPendingMessage(sid, userMsg)
+  emitImEvent(storeProject, {
+    type: 'message',
+    threadId: opts.threadId,
+    ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+    sessionId: sid,
+    status: 'sending',
+    message: userMsg,
+  })
+
+  if (opts.kind === 'idea') {
+    try {
+      await withLock(lockKey, () => {
+        updateIdeaThread(storeProject, opts.threadId, {
+          sessionId: sid,
+          lastPreview: userVisibleText.slice(0, 120),
+          ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+          ...(opts.model !== undefined ? { model: opts.model } : {}),
+          ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
+          ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
+        }, threadsFile)
+      })
+    } catch { /* ignore */ }
+    if (stage1Title !== '') {
+      nameIdeaSession(deps, agent, stage1Title, isHome)
+      emitImEvent(storeProject, { type: 'thread_updated', threadId: opts.threadId })
+    }
+  }
+
+  const callFn = (
+    typeof agent.followup === 'function' ? agent.followup
+      : typeof agent.prompt === 'function' ? agent.prompt
+        : typeof agent.send === 'function' ? agent.send
+          : typeof agent.run === 'function' ? agent.run
+            : null
+  ) as ((input: unknown, options?: unknown) => Promise<unknown> | unknown) | null
+
+  if (callFn == null) {
+    return { ok: false, mode: 'chat', sessionId: sid, error: '当前宿主会话对象不支持 followup / prompt 调用' }
+  }
+
+  const readAgentEvents = (): readonly unknown[] | null => {
+    const evs = (agent as { session?: { events?: unknown } })?.session?.events
+    return Array.isArray(evs) ? evs : null
+  }
+  const collectPersistedChat = (): { messages: ChatMessageItem[]; metrics: SessionMetrics | null } => {
+    const cleanMsgs = (msgs: ChatMessageItem[]): ChatMessageItem[] => msgs.map((m) => (
+      m.role === 'user' ? { ...m, text: stripContinuationPromptPrefix(m.text) } : m
+    ))
+    const evs = readAgentEvents()
+    if (evs != null && evs.length > 0) {
+      const ex = extractChatMessagesFromEvents(evs, {
+        projectDir: isHome ? undefined : opts.project,
+        expectedModel: agentOptions.model,
+        expectedReasoningEffort: agentOptions.reasoningEffort,
+      })
+      return {
+        messages: cleanMsgs(ex.messages),
+        metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+      }
+    }
+    if (typeof opts.readSessionEvents === 'function') {
+      try {
+        const fallback = opts.readSessionEvents(sid)
+        if (Array.isArray(fallback) && fallback.length > 0) {
+          const ex = extractChatMessagesFromEvents(fallback, {
+            projectDir: isHome ? undefined : opts.project,
+            expectedModel: agentOptions.model,
+            expectedReasoningEffort: agentOptions.reasoningEffort,
+          })
+          return {
+            messages: cleanMsgs(ex.messages),
+            metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+          }
+        }
+      } catch { /* 回退读取失败静默忽略 */ }
+    }
+    return { messages: [], metrics: null }
+  }
+  const collectPersistedChatMessages = (): ChatMessageItem[] => collectPersistedChat().messages
+  const prevLen = readAgentEvents()?.length ?? 0
+
+  imAbortedSessions.delete(sid)
+  imActiveSessions.add(sid)
+  // Prompt 268：为工作台助手（IM）会话登记轻量安全护栏，防止绕过工作台工具直改项目数据与资产库
+  {
+    const projectSet = new Map<string, string>()
+    const addProjectRoot = (raw: string | undefined): void => {
+      const p = String(raw ?? '').trim()
+      if (p === '' || p === HOME_IM_SCOPE) return
+      projectSet.set(projectKey(p), p)
+    }
+    if (typeof deps.listProtectedProjects === 'function') {
+      try {
+        for (const p of deps.listProtectedProjects()) addProjectRoot(p)
+      } catch { /* 读取已登记项目失败不阻断对话 */ }
+    }
+    if (!isHome) addProjectRoot(opts.project)
+
+    const assetRoots: string[] = []
+    if (effDataRoot !== '') {
+      for (const sub of [
+        'scenarios',
+        'nodes',
+        join('library', 'nodes'),
+        'covers',
+        'formats',
+        'deliverables',
+        'ppt-themes',
+        'im-history',
+        join('shared', 'im-history'),
+      ]) {
+        assetRoots.push(join(effDataRoot, sub))
+      }
+    }
+    const sessionCwd = !isHome
+      ? opts.project
+      : (String(deps.anchorCwd ?? '').trim() || effDataRoot || undefined)
+    setImChatGuard(sid, {
+      protectedProjectRoots: [...projectSet.values()],
+      protectedAssetRoots: assetRoots,
+      ...(sessionCwd != null && sessionCwd !== '' ? { sessionCwd } : {}),
+      scopeProject: storeProject,
+      threadId: opts.threadId,
+    })
+  }
+  registerLiveChild(sid, {
+    project: storeProject,
+    ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+    threadId: opts.threadId,
+    role: opts.kind === 'idea' ? 'idea' : 'write',
+    expectedModel: agentOptions.model,
+    expectedReasoningEffort: agentOptions.reasoningEffort,
+    deps,
+  })
+
+  // Prompt 183 / Prompt 184：对齐 DSH 真实 UserMessage + whenIdle 契约，原样发送纯净用户消息并从内存 session.events 提取 AI 回复
+  void Promise.resolve()
+    .then(async () => {
+      const invokeAgent = async (p: unknown): Promise<unknown> => (
+        (dshAgent && callFn === agent.followup)
+          ? await callFn.call(agent, p)
+          : await callFn.call(agent, p, { agentOptions })
+      )
+      const payload = dshAgent ? buildDshUserMessage(modelPrompt, 'user', imageBlocks) : modelPrompt
+      let replyRaw: unknown
+      try {
+        replyRaw = await invokeAgent(payload)
+      } catch (sendErr) {
+        if (dshAgent && imageBlocks.length > 0 && isImageUnsupportedError(sendErr)) {
+          deps.log('im send image blocks rejected by model, retrying text-only', {
+            sessionId: sid,
+            model: agentOptions.model,
+            imageCount: imageBlocks.length,
+            error: sendErr instanceof Error ? sendErr.message : String(sendErr),
+          })
+          const fallbackPrompt = modelPrompt
+            + '\n\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本重试；请在回复中提醒用户切换支持视觉能力的模型。）'
+          replyRaw = await invokeAgent(buildDshUserMessage(fallbackPrompt, 'user'))
+        } else {
+          throw sendErr
+        }
+      }
+      if (typeof agent.whenIdle === 'function') {
+        await (agent.whenIdle as () => Promise<unknown>).call(agent)
+      }
+      if (imAbortedSessions.has(sid)) return
+
+      // 优先从内存 agent.session.events 新增区间提取 AI 回复与 uiActions（零磁盘刷盘延迟）
+      let replyText = ''
+      let replyUiActions: ChatMessageItem['uiActions']
+      const curEvents = readAgentEvents()
+      if (curEvents != null && curEvents.length > prevLen) {
+        const delta = extractChatMessagesFromEvents(curEvents.slice(prevLen), {
+          projectDir: isHome ? undefined : opts.project,
+          expectedModel: agentOptions.model,
+          expectedReasoningEffort: agentOptions.reasoningEffort,
+        })
+        const lastUserInDelta = (() => {
+          for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
+            if (delta.messages[i]?.role === 'user') return i
+          }
+          return -1
+        })()
+        const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
+        const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+        if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
+        const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
+        if (collectedActions.length > 0) replyUiActions = collectedActions
+      }
+      if (replyText === '' && replyRaw !== undefined) {
+        replyText = (extractSubagentText(replyRaw) ?? extractTextFromUnknown(replyRaw)).trim()
+      }
+      if (replyText === '' && curEvents == null && typeof opts.readSessionEvents === 'function') {
+        try {
+          const fallbackEvents = opts.readSessionEvents(sid)
+          if (fallbackEvents.length > prevLen) {
+            const delta = extractChatMessagesFromEvents(fallbackEvents.slice(prevLen), { projectDir: isHome ? undefined : opts.project })
+            const lastUserInDelta = (() => {
+              for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
+                if (delta.messages[i]?.role === 'user') return i
+              }
+              return -1
+            })()
+            const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
+            const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
+            if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
+            const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
+            if (collectedActions.length > 0) replyUiActions = collectedActions
+          }
+        } catch { /* 回退读取失败静默忽略 */ }
+      }
+
+      const persistedChatAfterTurn = collectPersistedChat()
+      const persistedAfterTurn = persistedChatAfterTurn.messages
+      if (persistedAfterTurn.length > 0) {
+        pruneImPendingMessages(sid, persistedAfterTurn)
+      }
+
+      let assistantMsg: ChatMessageItem | null = null
+      if (replyText !== '') {
+        assistantMsg = {
+          id: 'im-a-' + Date.now().toString(36),
+          role: 'assistant',
+          text: replyText,
+          at: new Date().toISOString(),
+          model: agentOptions.model,
+          ...(replyUiActions != null && replyUiActions.length > 0 ? { uiActions: replyUiActions } : {}),
+        }
+        if (!persistedAfterTurn.some((m) => isSameChatMessage(m, assistantMsg!))) {
+          pushImPendingMessage(sid, assistantMsg)
+        }
+        if (opts.kind === 'idea') {
+          try {
+            await withLock(lockKey, () => {
+              updateIdeaThread(storeProject, opts.threadId, {
+                sessionId: sid,
+                lastPreview: replyText.replace(/\s+/g, ' ').slice(0, 120),
+              }, threadsFile)
+            })
+          } catch { /* ignore */ }
+        }
+        emitImEvent(storeProject, {
+          type: 'message',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'done',
+          message: assistantMsg,
+        })
+        if (opts.kind === 'idea' && shouldAutoTitle) {
+          void refineIdeaTitleWithLlm({
+            project: storeProject,
+            threadId: opts.threadId,
+            threadsFile,
+            isHome,
+            userText: userVisibleText,
+            replyText,
+            stagedFiles: staged,
+            agent,
+            agentOptions,
+            deps,
+          })
+        }
+      } else {
+        emitImEvent(storeProject, {
+          type: 'message',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'done',
+        })
+      }
+
+      // Prompt 256：将本轮完整对话落盘至跨设备同步快照，并触发防抖云同步
+      try {
+        const turnExtras: ChatMessageItem[] = assistantMsg != null ? [userMsg, assistantMsg] : [userMsg]
+        const snapshotMessages = mergeImHistoryMessages(persistedAfterTurn, turnExtras)
+        if (historyDir !== '' && snapshotMessages.length > 0) {
+          writeImHistorySnapshot(historyDir, {
+            threadId: opts.threadId,
+            sessionId: sid,
+            messages: snapshotMessages,
+            metrics: persistedChatAfterTurn.metrics,
+          })
+        }
+        if (isHome && effStateDir !== '' && effDataRoot !== '') {
+          mirrorHomeThreadsToShared(effStateDir, effDataRoot)
+        }
+        if (typeof opts.onAfterPersist === 'function') {
+          opts.onAfterPersist({ isHome, project: opts.project, threadId: opts.threadId, sessionId: sid })
+        } else if (isHome) {
+          deps.cloudDaemon?.notifyLocalAssetsWrite?.()
+        } else {
+          deps.cloudDaemon?.notifyLocalProjectWrite?.(opts.project)
+        }
+      } catch { /* 快照落盘或云同步通知失败不阻断对话 */ }
+    })
+    .catch((e) => {
+      if (imAbortedSessions.has(sid)) {
+        deps.log('im session followup aborted by user', { threadId: opts.threadId, sessionId: sid })
+        return
+      }
+      const errMsg = e instanceof Error ? e.message : String(e)
+      imSessionErrors.set(sid, errMsg)
+      deps.log('im session followup failed', { threadId: opts.threadId, sessionId: sid, error: errMsg })
+      emitImEvent(storeProject, {
+        type: 'message',
+        threadId: opts.threadId,
+        ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+        sessionId: sid,
+        status: 'error',
+        error: errMsg,
+      })
+    })
+    .finally(() => {
+      try {
+        const finalPersisted = collectPersistedChatMessages()
+        if (finalPersisted.length > 0) {
+          pruneImPendingMessages(sid, finalPersisted)
+        }
+      } catch { /* 清理 pending 失败不影响收尾 */ }
+      imActiveSessions.delete(sid)
+      imAbortedSessions.delete(sid)
+      clearImChatGuard(sid)
+      unregisterLiveChild(sid)
+    })
+
+  return { ok: true, mode: 'chat', sessionId: sid }
+}
+
+export interface ImAbortResult {
+  ok: boolean
+  aborted: boolean
+  wasBusy: boolean
+  sessionId: string
+  error?: string
+}
+
+/**
+ * 协作式中止 IM 日常会话 / 节点追问会话（Prompt 209）：
+ *  - 依次尝试 subagents.interrupt 与内存/宿主代理上的 interrupt / abort / cancel（捕获异常不抛错）；
+ *  - 立即移出 imActiveSessions、清理 liveProgressByChild 与 activeChildMeta，并推送 done(aborted:true) 事件。
+ */
+export async function abortImSession(
+  opts: { project: string; threadId: string; sessionId: string },
+  deps: DriverDeps,
+): Promise<ImAbortResult> {
+  const storeProject = opts.project.trim()
+  const threadId = opts.threadId.trim()
+  const sid = opts.sessionId.trim()
+  if (sid === '') {
+    return { ok: false, aborted: false, wasBusy: false, sessionId: '', error: '当前会话尚未建立有效 sessionId' }
+  }
+  const wasBusy = imActiveSessions.has(sid) || activeChildMeta.has(sid) || liveProgressByChild.has(sid)
+  imAbortedSessions.add(sid)
+  imSessionErrors.delete(sid)
+
+  let signaled = false
+  try {
+    const sub = deps.resolve('subagents') as { interrupt?: (id: string, authority?: unknown) => unknown } | undefined
+    if (typeof sub?.interrupt === 'function') {
+      const anchorAgent = agentOfHandle(anchors.get(projectKey(storeProject))?.handle ?? null)
+      if (anchorAgent != null) {
+        await Promise.resolve(sub.interrupt(sid, { kind: 'ancestor', agent: anchorAgent }))
+      } else {
+        await Promise.resolve(sub.interrupt(sid))
+      }
+      signaled = true
+    }
+  } catch (e) {
+    deps.log('abort im session: subagents.interrupt failed', {
+      threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+    })
+  }
+
+  const trySignalAgent = async (ag: unknown): Promise<void> => {
+    if (ag == null || typeof ag !== 'object') return
+    const obj = ag as Record<string, unknown>
+    for (const fnName of ['interrupt', 'abort', 'cancel'] as const) {
+      if (typeof obj[fnName] !== 'function') continue
+      try {
+        await Promise.resolve((obj[fnName] as () => unknown).call(obj))
+        signaled = true
+        return
+      } catch (e) {
+        deps.log(`abort im session: agent.${fnName} failed`, {
+          threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+        })
+      }
+    }
+  }
+
+  const handle = imAgentHandles.get(sid)
+  if (handle?.agent != null) {
+    await trySignalAgent(handle.agent)
+  }
+  if (!signaled) {
+    try {
+      const agents = deps.resolve('agents') as { get?: (id: string) => unknown } | undefined
+      if (typeof agents?.get === 'function') {
+        const liveAgent = await Promise.resolve(agents.get(sid))
+        await trySignalAgent(liveAgent)
+      }
+    } catch (e) {
+      deps.log('abort im session: agents.get failed', {
+        threadId, sessionId: sid, error: e instanceof Error ? e.message : String(e),
+      })
+    }
+  }
+
+  const meta = activeChildMeta.get(sid)
+  imActiveSessions.delete(sid)
+  activeChildMeta.delete(sid)
+  liveProgressByChild.delete(sid)
+  bumpLiveStamp(storeProject)
+  emitImEvent(storeProject, {
+    type: 'done',
+    threadId,
+    ...(meta?.unitId != null ? { unitId: meta.unitId } : {}),
+    sessionId: sid,
+    status: 'done',
+    aborted: true,
+  })
+  emitImEvent(storeProject, {
+    type: 'thread_updated',
+    threadId,
+    ...(meta?.unitId != null ? { unitId: meta.unitId } : {}),
+    sessionId: sid,
+  })
+  deps.log('abort im session completed', { threadId, sessionId: sid, wasBusy, signaled })
+  return { ok: true, aborted: true, wasBusy, sessionId: sid }
+}

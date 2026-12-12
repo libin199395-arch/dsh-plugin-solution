@@ -1,0 +1,1151 @@
+/**
+ * 合稿全文预览基础类型、内联草稿加载保存、AI 润色与分节分页指令处理模块（零 Hook，从 assemblepreview.ts 拆出）。
+ */
+import { API, apiGet, apiPost } from './http.js'
+import type { MdTable } from './mdtable.js'
+import type { CachedTextSelection } from './ctxmenu-pos.js'
+import { insertBlockAfter, replaceBlockSlice, type FocusTableHint, type BlockImageUploadTarget, type EditableBlock } from './blockeditor.js'
+import { applyStaticBlockDirective, parseEditableBlocks, removeDirectiveBlockSmart, splitParagraphWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta } from './blockparse.js'
+import type { FormVarMenuField } from './unified-toolbar.js'
+import { FORMAT_CHANGED_EVENT, cssFontFamily, formatPageNumByFmt, headingPrefixOf, loadEffectiveFormat, notifyFormatChanged, renderInlineRich, resolveFormatImageStyle, tableBorderStylesOf, cellBorderStylesOf } from './doc-render.js'
+import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { renderCoverTable, type CoverPreviewLineLite } from './cover-render.js'
+import type { CoverTableBlock, CoverTableStyle, ProjectFormCatalogLite } from './coverblock.js'
+import type { HistoryEntry } from './preview-find-replace.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import type { DocPreviewResult } from '../docgen.js'
+import type { BodyPage } from './assemblepreview-paginate.js'
+
+export const ZOOM_STEPS = [0.35, 0.5, 0.65, 0.75, 0.9, 1, 1.25, 1.5, 1.75, 2]
+
+export interface AssemblePreviewModalProps {
+  dir: string
+  toast: (s: string) => void
+  /** 点「确认合稿」：叠加或进入现有 AssembleSheet（审阅模式下自动勾选修订留痕版） */
+  onProceedAssemble: (opts?: { trackChanges?: boolean }) => void
+  /** 点「成品文件」：不关闭全文预览，将 AssembleSheet 叠加弹出在预览之上 */
+  onOpenFiles?: () => void
+  /** 外部变更序号（如工作台助手修改 SVG/节点内容后自增），触发媒体缓存刷新与无脏稿时的静默重载 */
+  externalRev?: number
+  /** 外部触发的预览内章节定位（如合稿提醒「定位 →」在预览内就地跳转） */
+  jumpTarget?: { nodeId: string; seq: number } | null
+  /** 当上层有叠加弹窗（如 AssembleSheet）打开时，暂停本层 Esc 与遮罩点击关闭 */
+  suspended?: boolean
+  /** 右键「跳转到对应节点」：关闭预览并定位选中节点 */
+  onJumpToNode: (nodeId: string) => void
+  /** 可选：旧版外部封面编辑回调（现已在预览上层内置封面编辑器，不再强制需要） */
+  onEditCover?: () => void
+  /** 就地保存或确认节点后通知主工作台刷新 */
+  onRefresh: () => void
+  /** 批注增删/状态切换后通知主工作台刷新顶栏「意见修订」未闭环计数 */
+  onRevisionChanged?: () => void
+  /** 将预览态未保存的章节草稿同步给外层（供「合稿 → 表格合集」导出时叠加最新改动） */
+  onDraftsChange?: (drafts: Record<string, string>) => void
+  onClose: () => void
+  /** 复用主界面已有的可视化表格编辑器弹窗 */
+  renderTableModal?: (opts: { initial: MdTable; isEdit: boolean; onApply: (t: MdTable) => void; onClose: () => void }) => unknown
+}
+
+/** 渲染封面表格（直接复用 cover-render.ts 的 renderCoverTable） */
+export const renderCoverSimTable = renderCoverTable
+
+export type NodeDraft = {
+    kind: 'node'
+    key: string
+    nodeId: string
+    title: string
+    headingNum: string
+    md: string
+    origMd: string
+    note: string
+    focusQuery: string
+    focusTableHint?: FocusTableHint | null
+    focusSeq: number
+    loading: boolean
+    err: string
+    imgBusy: boolean
+    tblEdit: { table: MdTable; range: { start: number; end: number } } | null
+    insertTableTarget: { block: EditableBlock | null } | null
+  }
+
+export type CoverDraft = {
+    kind: 'cover'
+    key: '__cover__'
+    md: string
+    origMd: string
+    coverType: string
+    lines: CoverPreviewLineLite[]
+    renderMode: 'values' | 'placeholder'
+    formCatalog: ProjectFormCatalogLite | null
+    loading: boolean
+    err: string
+    tblEdit: { block: CoverTableBlock; borderless: boolean; tableStyle?: CoverTableStyle } | null
+  }
+
+export type InlineDraft = NodeDraft | CoverDraft
+
+export type ActiveEditBlockState = {
+    nodeId: string
+    blockIdx: number
+    caretOffset: number | null
+    tableCell: { r: number; c: number } | null
+    seq: number
+  }
+
+export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; activeEditBlockRef: { current: ActiveEditBlockState | null }; activeEditorFlushRef: { current: (() => void) | null }; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; headerFormLoadedRef: { current: boolean }; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; openReqSeqRef: { current: number }; pendingDraftSyncKeysRef: { current: Set<string> }; pendingDraftSyncTimerRef: any; pendingInlineScrollRef: { current: {
+    nodeId: string
+    scrollTop: number
+    origClientY: number
+    query: string
+    tableHint?: FocusTableHint | null
+  } | null }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: ({ nodeId: string; text: string } | null) | ((prev: { nodeId: string; text: string } | null) => { nodeId: string; text: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] } }) {
+  const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setSaveAllErr, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef } = ctx
+const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
+    const existing = draftsRef.current[nodeId]
+    if (existing != null && existing.kind === 'node' && !existing.loading) return existing
+    const st = dataRef.current?.nodeStates[nodeId]
+    if (st == null || !st.isText) return null
+    const preloaded = dataRef.current?.nodeSources?.[nodeId]
+    const rawMd = typeof preloaded === 'string'
+      ? preloaded
+      : (!st.hasOutput ? '' : null)
+    if (rawMd == null) return null
+    const ready: NodeDraft = {
+      kind: 'node',
+      key: nodeId,
+      nodeId,
+      title: st.title,
+      headingNum: st.headingNum,
+      md: rawMd,
+      origMd: rawMd,
+      note: '',
+      focusQuery: '',
+      focusTableHint: null,
+      focusSeq: 0,
+      loading: false,
+      err: '',
+      imgBusy: false,
+      tblEdit: null,
+      insertTableTarget: null,
+    }
+    draftsRef.current = { ...draftsRef.current, [nodeId]: ready }
+    setDrafts((prev) => (prev[nodeId] != null ? prev : { ...prev, [nodeId]: ready }))
+    return ready
+  }
+
+  /** 真 Word 单块原地激活：0ms 就地激活目标块并落精确光标/单元格，整节其余块与后续页保持静态纸面 */
+  const activateSingleBlock = (
+    nodeId: string,
+    blockIdx: number,
+    caretOffset: number | null,
+    tableCell: { r: number; c: number } | null,
+    anchorEl?: HTMLElement | null,
+    clientY?: number,
+  ): boolean => {
+    const d = ensureNodeDraftSync(nodeId)
+    if (d == null) return false
+    const curActive = activeEditBlockRef.current
+    if (curActive != null && (curActive.nodeId !== nodeId || curActive.blockIdx !== blockIdx)) {
+      activeEditorFlushRef.current?.()
+      flushPendingDraftSync()
+    }
+    const canvas = canvasRef.current
+    if (canvas != null) {
+      const origClientY = anchorEl != null && anchorEl.isConnected
+        ? anchorEl.getBoundingClientRect().top
+        : (clientY ?? (canvas.getBoundingClientRect().top + 120))
+      pendingInlineScrollRef.current = {
+        nodeId,
+        scrollTop: canvas.scrollTop,
+        origClientY,
+        query: '',
+        tableHint: tableCell != null ? { cellText: '', rowTexts: [], colIdx: tableCell.c, headerTexts: [] } : null,
+      }
+    }
+    const latestDraft = draftsRef.current[nodeId]
+    const latestMd = latestDraft?.kind === 'node' ? latestDraft.md : d.md
+    frozenDraftRef.current = {
+      nodeId,
+      blockIdx,
+      md: latestMd,
+      blockCount: parseEditableBlocks(latestMd).length,
+    }
+    const nextSeq = (openReqSeqRef.current += 1)
+    setLoadingInlineNodeId('')
+    setViewMode('edit')
+    setActiveDraftKey(nodeId)
+    setActiveEditBlock({ nodeId, blockIdx, caretOffset, tableCell, seq: nextSeq })
+    return true
+  }
+
+  const openInlineNode = async (
+    nodeId: string,
+    query = '',
+    anchorEl?: HTMLElement | null,
+    clientY?: number,
+    tableHint: FocusTableHint | null = null,
+  ): Promise<void> => {
+    const st = data?.nodeStates[nodeId]
+    if (st == null || !st.isText) return
+    const reqSeq = (openReqSeqRef.current += 1)
+    const captureAnchor = (): { scrollTop: number; origClientY: number } | null => {
+      const canvas = canvasRef.current
+      if (canvas == null) return null
+      const origClientY = anchorEl != null && anchorEl.isConnected
+        ? anchorEl.getBoundingClientRect().top
+        : (clientY ?? (canvas.getBoundingClientRect().top + 120))
+      return { scrollTop: canvas.scrollTop, origClientY }
+    }
+    const existing = draftsRef.current[nodeId]
+    if (existing != null && existing.kind === 'node') {
+      const snap = captureAnchor()
+      if (snap != null) {
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+      }
+      setLoadingInlineNodeId('')
+      setViewMode('edit')
+      setActiveDraftKey(nodeId)
+      if (query !== '' || tableHint != null) {
+        setDrafts((prev) => {
+          const cur = prev[nodeId]
+          if (cur == null || cur.kind !== 'node') return prev
+          return { ...prev, [nodeId]: { ...cur, focusQuery: query, focusTableHint: tableHint, focusSeq: cur.focusSeq + 1 } }
+        })
+      }
+      return
+    }
+    // 空章节（无产物）直接以空串初始化，避免请求 /artifact 报「产物不存在」
+    if (!st.hasOutput) {
+      const snap = captureAnchor()
+      if (snap != null) {
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+      }
+      const readyDraft: NodeDraft = {
+        kind: 'node',
+        key: nodeId,
+        nodeId,
+        title: st.title,
+        headingNum: st.headingNum,
+        md: '',
+        origMd: '',
+        note: '',
+        focusQuery: query,
+        focusTableHint: tableHint,
+        focusSeq: query !== '' || tableHint != null ? 1 : 0,
+        loading: false,
+        err: '',
+        imgBusy: false,
+        tblEdit: null,
+        insertTableTarget: null,
+      }
+      draftsRef.current = { ...draftsRef.current, [nodeId]: readyDraft }
+      setLoadingInlineNodeId('')
+      setViewMode('edit')
+      setActiveDraftKey(nodeId)
+      setDrafts((prev) => ({ ...prev, [nodeId]: readyDraft }))
+      return
+    }
+    // 静默拉取 /artifact，绝不提前写入加载占位草稿，避免纸页先塌缩再拉长
+    setLoadingInlineNodeId(nodeId)
+    try {
+      const j = await apiGet<{ ok?: boolean; text?: string; error?: string }>(
+        API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(nodeId) + '&full=1',
+      )
+      if (openReqSeqRef.current !== reqSeq) return
+      setLoadingInlineNodeId((cur) => (cur === nodeId ? '' : cur))
+      if (j.ok !== true || typeof j.text !== 'string') {
+        props.toast('读取节点内容失败：' + String(j.error ?? '未知错误'))
+        return
+      }
+      const txt = j.text
+      // 返回后再重采样一次原点击元素 clientY，抵消请求期间微滚偏差
+      const snap = captureAnchor()
+      if (snap != null) {
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+      }
+      const readyDraft: NodeDraft = {
+        kind: 'node',
+        key: nodeId,
+        nodeId,
+        title: st.title,
+        headingNum: st.headingNum,
+        md: txt,
+        origMd: txt,
+        note: '',
+        focusQuery: query,
+        focusTableHint: tableHint,
+        focusSeq: query !== '' || tableHint != null ? 1 : 0,
+        loading: false,
+        err: '',
+        imgBusy: false,
+        tblEdit: null,
+        insertTableTarget: null,
+      }
+      // 同一渲染批次原子切换 DOM，由 useLayoutEffect 同步对齐滚动位置
+      setViewMode('edit')
+      setActiveDraftKey(nodeId)
+      setDrafts((prev) => ({ ...prev, [nodeId]: readyDraft }))
+    } catch (e) {
+      if (openReqSeqRef.current !== reqSeq) return
+      setLoadingInlineNodeId((cur) => (cur === nodeId ? '' : cur))
+      props.toast('读取节点内容失败：' + (e instanceof Error ? e.message : String(e)))
+    }
+  }
+
+  const openInlineCover = async (): Promise<void> => {
+    setViewMode('edit')
+    setActiveDraftKey('__cover__')
+    if (draftsRef.current.__cover__ != null) return
+    const initCover: CoverDraft = {
+      kind: 'cover',
+      key: '__cover__',
+      md: '',
+      origMd: '',
+      coverType: '',
+      lines: [],
+      renderMode: 'values',
+      formCatalog: null,
+      loading: true,
+      err: '',
+      tblEdit: null,
+    }
+    setDrafts((prev) => ({ ...prev, __cover__: initCover }))
+    try {
+      const [cj, catJ] = await Promise.all([
+        apiGet<{ ok?: boolean; md?: string; type?: string; id?: string; lines?: CoverPreviewLineLite[]; error?: string }>(
+          API + '/cover?dialog=' + encodeURIComponent(props.dir),
+        ),
+        apiGet<{ ok?: boolean; fields?: ProjectFormCatalogLite['fields']; tables?: ProjectFormCatalogLite['tables'] }>(
+          API + '/cover/form-catalog?dialog=' + encodeURIComponent(props.dir),
+        ).catch(() => ({ ok: false as const })),
+      ])
+      if (cj.ok !== true) {
+        setDrafts((prev) => {
+          const cur = prev.__cover__
+          if (cur == null || cur.kind !== 'cover') return prev
+          return { ...prev, __cover__: { ...cur, loading: false, err: String(cj.error ?? '读取封面失败') } }
+        })
+        return
+      }
+      const md = String(cj.md ?? '')
+      const catalog: ProjectFormCatalogLite | null = catJ.ok === true
+        ? {
+            fields: Array.isArray((catJ as { fields?: ProjectFormCatalogLite['fields'] }).fields) ? (catJ as { fields: ProjectFormCatalogLite['fields'] }).fields : [],
+            tables: Array.isArray((catJ as { tables?: ProjectFormCatalogLite['tables'] }).tables) ? (catJ as { tables: ProjectFormCatalogLite['tables'] }).tables : [],
+          }
+        : null
+      if (catalog != null && catalog.fields.length > 0) {
+        headerFormLoadedRef.current = true
+        setHeaderFormFields(catalog.fields)
+      }
+      setDrafts((prev) => {
+        const cur = prev.__cover__
+        if (cur == null || cur.kind !== 'cover') return prev
+        return {
+          ...prev,
+          __cover__: {
+            ...cur,
+            loading: false,
+            md,
+            origMd: md,
+            coverType: String(cj.id ?? cj.type ?? ''),
+            lines: Array.isArray(cj.lines) ? cj.lines : [],
+            formCatalog: catalog,
+          },
+        }
+      })
+    } catch (e) {
+      setDrafts((prev) => {
+        const cur = prev.__cover__
+        if (cur == null || cur.kind !== 'cover') return prev
+        return { ...prev, __cover__: { ...cur, loading: false, err: e instanceof Error ? e.message : String(e) } }
+      })
+    }
+  }
+
+  const executeSaveAllDrafts = async (noteOverride = ''): Promise<boolean> => {
+    if (savingAll) return false
+    // 先把当前激活编辑块尚未失焦/尚未同步的 DOM 输入刷入 draftsRef.current，彻底消除竞态丢改动
+    activeEditorFlushRef.current?.()
+    flushPendingDraftSync()
+    const targets = Object.values(draftsRef.current).filter((d) => !d.loading && d.md !== d.origMd)
+    if (targets.length === 0) {
+      props.toast('暂无需要保存的改动')
+      return true
+    }
+    setSavingAll(true)
+    setSaveAllErr('')
+    let savedCount = 0
+    const failedKeys = new Set<string>()
+    const errors: string[] = []
+    const sharedNote = noteOverride.trim()
+    for (const d of targets) {
+      if (d.md.trim() === '') {
+        failedKeys.add(d.key)
+        errors.push((d.kind === 'cover' ? '封面' : d.title) + '：内容为空')
+        continue
+      }
+      try {
+        if (d.kind === 'cover') {
+          const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/cover', {
+            dialog: props.dir,
+            type: d.coverType,
+            md: d.md,
+          })
+          if (j.ok !== true) {
+            failedKeys.add(d.key)
+            errors.push('封面：' + String(j.error ?? '保存失败'))
+            continue
+          }
+          savedCount += 1
+        } else {
+          const trimmedNote = sharedNote !== '' ? sharedNote : d.note.trim()
+          const j = await apiPost<{ ok?: boolean; unchanged?: boolean; n?: number; error?: string }>(API + '/unit/artifact', {
+            dialog: props.dir,
+            id: d.nodeId,
+            text: d.md,
+            ...(trimmedNote !== '' ? { note: trimmedNote } : {}),
+          })
+          if (j.ok !== true) {
+            failedKeys.add(d.key)
+            errors.push(d.title + '：' + String(j.error ?? '保存失败'))
+            continue
+          }
+          savedCount += 1
+        }
+      } catch (e) {
+        failedKeys.add(d.key)
+        errors.push((d.kind === 'cover' ? '封面' : d.title) + '：' + (e instanceof Error ? e.message : String(e)))
+      }
+    }
+    if (failedKeys.size === 0) {
+      captureExitAnchor(activeDraftKey)
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setDrafts({})
+      setActiveDraftKey('')
+      undoStackRef.current = []
+      redoStackRef.current = []
+      setHistVer((v) => v + 1)
+      props.toast('已全部保存 ' + String(savedCount) + ' 处修改并刷新预览')
+    } else {
+      setDrafts((prev) => {
+        const next: Record<string, InlineDraft> = {}
+        for (const [k, v] of Object.entries(prev)) {
+          if (failedKeys.has(k)) next[k] = v
+        }
+        return next
+      })
+      setSaveAllErr(errors.join('；'))
+      if (savedCount > 0) props.toast('已保存 ' + String(savedCount) + ' 处，另有 ' + String(failedKeys.size) + ' 处保存失败')
+    }
+    setSavingAll(false)
+    if (savedCount > 0) {
+      await loadPreview(true)
+      props.onRefresh()
+    }
+    return failedKeys.size === 0
+  }
+
+  /**
+   * 统一保存入口（草稿条「保存修改」、Ctrl+S、关闭确认「保存并关闭」共用）：
+   * - 先同步刷出当前激活块的未提交输入；
+   * - 若包含正文节点改动，弹出全站统一的 VersionNoteModal 填写/确认版本备注后再保存；
+   * - 若仅修改封面无正文节点变动，直接保存无需弹备注框。
+   */
+  const requestSaveAllDrafts = (opts?: { closeAfter?: boolean }): void => {
+    if (savingAll) return
+    activeEditorFlushRef.current?.()
+    flushPendingDraftSync()
+    const targets = Object.values(draftsRef.current).filter((d) => !d.loading && d.md !== d.origMd)
+    if (targets.length === 0) {
+      if (opts?.closeAfter === true) {
+        setCloseGuardOpen(false)
+        props.onClose()
+      } else {
+        props.toast('暂无需要保存的改动')
+      }
+      return
+    }
+    const hasNodeChanges = targets.some((d) => d.kind === 'node')
+    if (hasNodeChanges) {
+      const sub = targets
+        .map((d) => (d.kind === 'cover' ? '封面' : ((d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title)))
+        .join('、')
+      setCloseGuardOpen(false)
+      setSaveNoteModal({ sub, closeAfter: opts?.closeAfter === true })
+      return
+    }
+    void executeSaveAllDrafts('').then((ok) => {
+      if (ok && opts?.closeAfter === true) {
+        setCloseGuardOpen(false)
+        props.onClose()
+      }
+    })
+  }
+
+  const discardAllDrafts = (): void => {
+    if (savingAll) return
+    if (pendingDraftSyncTimerRef.current != null) {
+      clearTimeout(pendingDraftSyncTimerRef.current)
+      pendingDraftSyncTimerRef.current = null
+    }
+    pendingDraftSyncKeysRef.current.clear()
+    captureExitAnchor(activeDraftKey)
+    frozenDraftRef.current = null
+    setActiveEditBlock(null)
+    setDrafts({})
+    setActiveDraftKey('')
+    setSaveAllErr('')
+    undoStackRef.current = []
+    redoStackRef.current = []
+    setHistVer((v) => v + 1)
+  }
+
+  const clearSelectionTracking = (): void => {
+    if (selHideTimerRef.current != null) {
+      clearTimeout(selHideTimerRef.current)
+      selHideTimerRef.current = null
+    }
+    lastSelectionRef.current = null
+    setSelBar(null)
+  }
+
+  const snapshotSelectionForNode = (nodeId: string): void => {
+    if (typeof window === 'undefined' || nodeId === '') return
+    const live = (window.getSelection?.()?.toString() ?? '').trim()
+    if (live !== '') {
+      lastSelectionRef.current = { text: live, scopeId: nodeId, at: Date.now() }
+    }
+  }
+  return { activateSingleBlock, clearSelectionTracking, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, openInlineCover, openInlineNode, requestSaveAllDrafts, snapshotSelectionForNode }
+}
+
+export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; activeEditorFlushRef: { current: (() => void) | null }; clearSelectionTracking: () => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitle: {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null; ensureNodeDraftSync: (nodeId: string) => NodeDraft | null; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; polishPanel: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    isPartial?: boolean
+  } | null; props: AssemblePreviewModalProps; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCtxMenu: (value: ({
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null) | ((prev: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null) => {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    blockText: string
+    pageOrientation?: 'portrait' | 'landscape'
+    fromToolbarMore?: boolean
+    blockIdx?: number | null
+    isNodeHeading?: boolean
+  } | null)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditingTitle: (value: ({
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null) | ((prev: {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null) => {
+    nodeId: string
+    origTitle: string
+    draft: string
+    saving: boolean
+  } | null)) => void; setPolishPanel: (value: ({
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    isPartial?: boolean
+  } | null) | ((prev: {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    isPartial?: boolean
+  } | null) => {
+    x: number
+    y: number
+    nodeId: string
+    selectedText: string
+    isPartial?: boolean
+  } | null)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; titleCommitRef: { current: boolean }; updateDraftMd: any }) {
+  const { activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, draftsRef, editingTitle, ensureNodeDraftSync, flushPendingDraftSync, frozenDraftRef, polishPanel, props, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setEditingTitle, setPolishPanel, setTouchedGapPage, setViewMode, titleCommitRef, updateDraftMd } = ctx
+const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: string, isPartial = false): void => {
+    activeEditorFlushRef.current?.()
+    flushPendingDraftSync()
+    const clean = selectedText.trim()
+    if (clean === '') return
+    setCtxMenu(null)
+    clearSelectionTracking()
+    setPolishPanel({ x, y, nodeId, selectedText: clean, isPartial })
+  }
+
+  const replaceNormalizedInMd = (rawMd: string, needle: string, replacement: string): string | null => {
+    const directIdx = rawMd.indexOf(needle)
+    if (directIdx >= 0) return rawMd.slice(0, directIdx) + replacement + rawMd.slice(directIdx + needle.length)
+    // 忽略 ** / 〖粗〗 / * / <u> / ~~ 等行内标记映射回原文区间
+    let clean = ''
+    const map: number[] = []
+    let i = 0
+    while (i < rawMd.length) {
+      if (rawMd.startsWith('〖粗〗', i) || rawMd.startsWith('【粗】', i)) { i += 3; continue }
+      if (rawMd.startsWith('〖/粗〗', i) || rawMd.startsWith('【/粗】', i)) { i += 4; continue }
+      if (rawMd.startsWith('**', i) || rawMd.startsWith('~~', i) || rawMd.startsWith('__', i)) { i += 2; continue }
+      if (rawMd.startsWith('<u>', i)) { i += 3; continue }
+      if (rawMd.startsWith('</u>', i)) { i += 4; continue }
+      if (rawMd[i] === '*') { i += 1; continue }
+      clean += rawMd[i]
+      map.push(i)
+      i += 1
+    }
+    const cleanNeedle = needle.replace(/\s+/g, ' ').trim()
+    let hit = clean.indexOf(needle)
+    let hitLen = needle.length
+    if (hit < 0 && cleanNeedle !== '') {
+      hit = clean.indexOf(cleanNeedle)
+      hitLen = cleanNeedle.length
+    }
+    if (hit < 0 || hit + hitLen - 1 >= map.length) return null
+    const startRaw = map[hit]
+    const endRaw = map[hit + hitLen - 1] + 1
+    return rawMd.slice(0, startRaw) + replacement + rawMd.slice(endRaw)
+  }
+
+  const applyPolishResult = async (resultText: string): Promise<void> => {
+    if (polishPanel == null) return
+    const { nodeId, selectedText } = polishPanel
+    const st = data?.nodeStates[nodeId]
+    if (st == null || !st.isText) return
+    let baseMd = ''
+    const existing = draftsRef.current[nodeId]
+    if (existing != null && existing.kind === 'node' && !existing.loading) {
+      baseMd = existing.md
+    } else {
+      const j = await apiGet<{ ok?: boolean; text?: string; error?: string }>(
+        API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(nodeId) + '&full=1',
+      )
+      if (j.ok !== true || typeof j.text !== 'string') {
+        throw new Error(String(j.error ?? '读取节点原文失败'))
+      }
+      baseMd = j.text
+      const initDraft: NodeDraft = {
+        kind: 'node',
+        key: nodeId,
+        nodeId,
+        title: st.title,
+        headingNum: st.headingNum,
+        md: baseMd,
+        origMd: baseMd,
+        note: '',
+        focusQuery: '',
+        focusSeq: 0,
+        loading: false,
+        err: '',
+        imgBusy: false,
+        tblEdit: null,
+        insertTableTarget: null,
+      }
+      draftsRef.current = { ...draftsRef.current, [nodeId]: initDraft }
+      setDrafts((prev) => ({ ...prev, [nodeId]: initDraft }))
+    }
+    const nextMd = replaceNormalizedInMd(baseMd, selectedText, resultText)
+    if (nextMd == null) {
+      throw new Error('未能在源文档中精确定位选中片段，请尝试框选连续正文后重试')
+    }
+    setViewMode('edit')
+    setActiveDraftKey(nodeId)
+    updateDraftMd(nodeId, nextMd, true)
+    setPolishPanel(null)
+    props.toast('已采纳润色结果到草稿池（可 Ctrl+Z 撤回或点「全部保存」）')
+  }
+
+  const handleInlineUploadImage = async (nodeId: string, file: File, target: BlockImageUploadTarget): Promise<void> => {
+    const curDraft = draftsRef.current[nodeId]
+    if (curDraft == null || curDraft.kind !== 'node') return
+    setDrafts((prev) => {
+      const c = prev[nodeId]
+      return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: true, err: '' } } : prev
+    })
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(String(reader.result ?? ''))
+        reader.onerror = () => reject(new Error('读取图片失败'))
+        reader.readAsDataURL(file)
+      })
+      const j = await apiPost<{ ok?: boolean; relPath?: string; error?: string }>(API + '/unit/editor-image', {
+        dialog: props.dir,
+        id: nodeId,
+        data: dataUrl,
+        name: file.name,
+      })
+      if (j.ok !== true || !j.relPath) {
+        setDrafts((prev) => {
+          const c = prev[nodeId]
+          return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false, err: String(j.error ?? '上传图片失败') } } : prev
+        })
+        return
+      }
+      // 插入图片默认不带文件名图注；替换已有图片时保留原图注
+      const alt = target.mode === 'replace' ? target.block.alt : ''
+      const imgMd = '![' + alt + '](' + j.relPath + ')'
+      const latest = draftsRef.current[nodeId]
+      if (latest?.kind === 'node') {
+        const nextMd = target.mode === 'replace'
+          ? replaceBlockSlice(latest.md, target.block, imgMd)
+          : insertBlockAfter(latest.md, target.block, imgMd)
+        updateDraftMd(nodeId, nextMd)
+      }
+      setDrafts((prev) => {
+        const c = prev[nodeId]
+        return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false } } : prev
+      })
+    } catch (e) {
+      setDrafts((prev) => {
+        const c = prev[nodeId]
+        return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false, err: e instanceof Error ? e.message : String(e) } } : prev
+      })
+    }
+  }
+
+  const ensureNodeDraftLoaded = async (nodeId: string): Promise<NodeDraft | null> => {
+    const syncDraft = ensureNodeDraftSync(nodeId)
+    if (syncDraft != null) return syncDraft
+    const existing = draftsRef.current[nodeId]
+    if (existing != null && existing.kind === 'node' && !existing.loading) return existing
+    const st = dataRef.current?.nodeStates[nodeId]
+    if (st == null || !st.isText) return null
+    try {
+      const j = await apiGet<{ ok?: boolean; text?: string; error?: string }>(
+        API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(nodeId) + '&full=1',
+      )
+      if (j.ok !== true || typeof j.text !== 'string') {
+        props.toast('读取节点正文失败：' + String(j.error ?? '未知错误'))
+        return null
+      }
+      const created: NodeDraft = {
+        kind: 'node',
+        key: nodeId,
+        nodeId,
+        title: st.title,
+        headingNum: st.headingNum,
+        md: j.text,
+        origMd: j.text,
+        note: '',
+        focusQuery: '',
+        focusSeq: 0,
+        loading: false,
+        err: '',
+        imgBusy: false,
+        tblEdit: null,
+        insertTableTarget: null,
+      }
+      draftsRef.current = { ...draftsRef.current, [nodeId]: created }
+      setDrafts((prev) => ({ ...prev, [nodeId]: created }))
+      return created
+    } catch (e) {
+      props.toast('读取节点正文失败：' + (e instanceof Error ? e.message : String(e)))
+      return null
+    }
+  }
+
+  const findPlainMatchRangeInMd = (raw: string, needle: string): [number, number] | null => {
+    const cleanNeedle = needle.trim()
+    if (cleanNeedle === '') return null
+    const direct = raw.indexOf(cleanNeedle)
+    if (direct >= 0) return [direct, direct + cleanNeedle.length]
+    let clean = ''
+    const map: number[] = []
+    let i = 0
+    while (i < raw.length) {
+      if (raw.startsWith('〖粗〗', i) || raw.startsWith('【粗】', i)) { i += 3; continue }
+      if (raw.startsWith('〖/粗〗', i) || raw.startsWith('【/粗】', i)) { i += 4; continue }
+      if (raw.startsWith('**', i) || raw.startsWith('~~', i) || raw.startsWith('__', i)) { i += 2; continue }
+      if (raw.startsWith('<u>', i)) { i += 3; continue }
+      if (raw.startsWith('</u>', i)) { i += 4; continue }
+      if (raw[i] === '*') { i += 1; continue }
+      clean += raw[i]
+      map.push(i)
+      i += 1
+    }
+    const hit = clean.indexOf(cleanNeedle)
+    if (hit < 0 || hit + cleanNeedle.length - 1 >= map.length) return null
+    return [map[hit], map[hit + cleanNeedle.length - 1] + 1]
+  }
+
+  const modifyPageBreakDirective = async (
+    nodeId: string,
+    ordinal: number,
+    action: 'delete' | 'landscape' | 'portrait',
+  ): Promise<void> => {
+    if (nodeId === '') return
+    const d = await ensureNodeDraftLoaded(nodeId)
+    if (d == null) return
+    const blks = parseEditableBlocks(d.md)
+    let seen = 0
+    let targetIdx = -1
+    for (let i = 0; i < blks.length; i += 1) {
+      if (blks[i].kind === 'pagebreak' || blks[i].kind === 'orientation') {
+        if (seen === ordinal) { targetIdx = i; break }
+        seen += 1
+      }
+    }
+    if (targetIdx < 0) {
+      props.toast('未定位到对应分节指令，请直接进入该节编辑')
+      return
+    }
+    const targetBlk = blks[targetIdx]
+    const nextMd = action === 'delete'
+      ? removeDirectiveBlockSmart(d.md, blks, targetIdx).next
+      : replaceBlockSlice(d.md, targetBlk, '<!-- orientation: ' + action + ' -->')
+    if (nextMd === d.md) return
+    if (activeDraftKey === nodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    updateDraftMd(nodeId, nextMd, true)
+    props.toast(
+      action === 'delete'
+        ? '已删除该处分节/分页符（Ctrl+Z 可撤回）'
+        : (action === 'landscape' ? '已切换下页为横向 (A4 横)（Ctrl+Z 可撤回）' : '已切换下页为纵向 (A4 纵)（Ctrl+Z 可撤回）'),
+    )
+  }
+
+  const insertPageGapDirective = async (
+    nextPg: BodyPage,
+    directive: string,
+    toastMsg: string,
+  ): Promise<void> => {
+    const firstWithNode = nextPg.items.find((it) => it.sourceNodeId != null && it.sourceNodeId !== '')
+    const targetNodeId = firstWithNode?.sourceNodeId ?? ''
+    if (targetNodeId === '') {
+      props.toast('当前页未关联可编辑节点')
+      return
+    }
+    const d = await ensureNodeDraftLoaded(targetNodeId)
+    if (d == null) return
+    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
+    const sep = eol + eol
+    const blks = parseEditableBlocks(d.md)
+    let nextMd: string | null = null
+
+    const anchorItem = nextPg.items.find((it) => it.sourceNodeId === targetNodeId && !(it.kind === 'para' && it.continued === true))
+    if (anchorItem != null) {
+      if (anchorItem.kind === 'heading' && anchorItem.isNodeHeading === true) {
+        nextMd = d.md.trimStart().startsWith(directive) ? d.md : (directive + sep + d.md.replace(/^(?:\r?\n)+/, ''))
+      } else if (anchorItem.kind === 'para' || anchorItem.kind === 'heading') {
+        const needle = anchorItem.text.trim().slice(0, 36)
+        const hit = blks.find((b) => (b.kind === 'paragraph' || b.kind === 'heading') && findPlainMatchRangeInMd(b.text, needle) != null)
+        if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, directive)
+      } else if (anchorItem.kind === 'image') {
+        const hit = blks.find((b) => b.kind === 'image' && b.path === anchorItem.path)
+        if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, directive)
+      } else if (anchorItem.kind === 'table') {
+        const firstCell = (anchorItem.rows[0]?.[0] ?? anchorItem.rows[1]?.[0] ?? '').trim().slice(0, 24)
+        const hit = blks.find((b) => b.kind === 'table' && (firstCell === '' || b.headers.some((c) => c.includes(firstCell)) || b.rows.some((r) => r.some((c) => c.includes(firstCell)))))
+        if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, directive)
+      }
+    } else {
+      const contPara = nextPg.items.find((it) => it.sourceNodeId === targetNodeId && it.kind === 'para' && it.continued === true)
+      if (contPara != null && contPara.kind === 'para') {
+        const needle = contPara.text.trim().slice(0, 28)
+        for (const b of blks) {
+          if (b.kind !== 'paragraph') continue
+          const range = findPlainMatchRangeInMd(b.text, needle)
+          if (range != null) {
+            if (range[0] > 0) {
+              const style: BlockStyleMeta = {
+                font: b.font, size: b.size, align: b.align,
+                firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color,
+              }
+              const splitMd = splitParagraphWithDirectives(style, b.text.slice(0, range[0]), '', b.text.slice(range[0]), directive, undefined, eol)
+              nextMd = replaceBlockSlice(d.md, b, splitMd)
+            } else {
+              nextMd = wrapBlockWithDirectives(d.md, b, directive)
+            }
+            break
+          }
+        }
+      }
+    }
+    if (nextMd == null) {
+      nextMd = d.md.trimStart().startsWith(directive) ? d.md : (directive + sep + d.md.replace(/^(?:\r?\n)+/, ''))
+    }
+    if (nextMd === d.md) return
+    if (activeDraftKey === targetNodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    setTouchedGapPage(null)
+    updateDraftMd(targetNodeId, nextMd, true)
+    props.toast(toastMsg + '（Ctrl+Z 可撤回）')
+  }
+
+  /** 解析节点主标题插入分节/分页指令的目标文本节点（纯容器模块自动定位到本章首个可编辑正文节） */
+  const resolveHeadingDirectiveTarget = (
+    nodeId: string,
+  ): { targetNodeId: string; redirectedLabel: string } | null => {
+    if (data == null) return null
+    const st = data.nodeStates[nodeId]
+    if (st != null && st.kind === 'task' && st.isText) {
+      return { targetNodeId: nodeId, redirectedLabel: '' }
+    }
+    const toc = data.tocItems
+    const modIdx = toc.findIndex((t) => t.id === nodeId)
+    const modLv = modIdx >= 0 ? toc[modIdx].level : 0
+    if (modIdx >= 0) {
+      for (let k = modIdx + 1; k < toc.length; k += 1) {
+        const t = toc[k]
+        if (t.isSubHeading) continue
+        if (t.level <= modLv) break
+        const cst = data.nodeStates[t.id]
+        if (cst != null && cst.kind === 'task' && cst.isText) {
+          return {
+            targetNodeId: t.id,
+            redirectedLabel: '（已插入至本章首个正文节「' + t.title + '」之前）',
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  /** 在插入分节/分页指令前安全提交并退出正在进行的标题行内编辑，避免与 onBlur 并发冲突 */
+  const flushEditingTitleBeforeDirective = async (): Promise<boolean> => {
+    const cur = editingTitle
+    if (cur == null) return true
+    if (cur.saving) return false
+    const nextTitle = cur.draft.trim()
+    if (nextTitle !== '' && nextTitle !== cur.origTitle.trim() && !titleCommitRef.current) {
+      titleCommitRef.current = true
+      setEditingTitle((prev) => (prev != null && prev.nodeId === cur.nodeId ? { ...prev, saving: true } : prev))
+      try {
+        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
+          dialog: props.dir,
+          id: cur.nodeId,
+          fields: { title: nextTitle },
+          syncMergedParent: true,
+        })
+        if (j.ok === true) {
+          props.onRefresh?.()
+        } else {
+          props.toast('修改标题失败：' + String(j.error ?? '未知错误'))
+        }
+      } catch (e) {
+        props.toast('修改标题失败：' + (e instanceof Error ? e.message : String(e)))
+      } finally {
+        titleCommitRef.current = false
+      }
+    }
+    setEditingTitle(null)
+    return true
+  }
+
+  const applyStaticCtxDirective = async (
+    nodeId: string,
+    selectedText: string,
+    blockText: string,
+    beforeDir: string,
+    afterDir?: string,
+    toastMsg = '已插入分节符',
+    targetOpts?: { blockIdx?: number | null; isNodeHeading?: boolean },
+  ): Promise<void> => {
+    if (editingTitle != null) {
+      const flushed = await flushEditingTitleBeforeDirective()
+      if (!flushed) return
+    }
+
+    // 分支 A：节点主标题（含纯容器章节标题自动重定向到首个正文节）
+    if (targetOpts?.isNodeHeading === true) {
+      const resolved = resolveHeadingDirectiveTarget(nodeId)
+      if (resolved == null) {
+        props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
+        return
+      }
+      const { targetNodeId, redirectedLabel } = resolved
+      const d = await ensureNodeDraftLoaded(targetNodeId)
+      if (d == null) return
+      const applied = applyStaticBlockDirective(d.md, {
+        beforeDir,
+        afterDir,
+        isNodeHeading: true,
+      })
+      if (!applied.changed) {
+        props.toast('该标题前已存在相同指令')
+        return
+      }
+      if (activeDraftKey === targetNodeId) {
+        frozenDraftRef.current = null
+        setActiveEditBlock(null)
+        setActiveDraftKey('')
+      }
+      updateDraftMd(targetNodeId, applied.md, true)
+      props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
+      return
+    }
+
+    const d = await ensureNodeDraftLoaded(nodeId)
+    if (d == null) return
+    const eol = d.md.includes('\r\n') ? '\r\n' : '\n'
+    const sep = eol + eol
+    const blks = parseEditableBlocks(d.md)
+    const cleanSel = selectedText.trim()
+    const blockIdx = targetOpts?.blockIdx ?? null
+    let nextMd: string | null = null
+
+    const tryApplySelectionOnBlock = (b: EditableBlock): string | null => {
+      if (b.kind === 'paragraph') {
+        const hit = findPlainMatchRangeInMd(b.text, cleanSel)
+        if (hit != null) {
+          const style: BlockStyleMeta = {
+            font: b.font, size: b.size, align: b.align,
+            firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color,
+          }
+          const splitMd = splitParagraphWithDirectives(
+            style,
+            b.text.slice(0, hit[0]),
+            b.text.slice(hit[0], hit[1]),
+            b.text.slice(hit[1]),
+            beforeDir,
+            afterDir,
+            eol,
+          )
+          return replaceBlockSlice(d.md, b, splitMd)
+        }
+      } else if ((b.kind === 'heading' || b.kind === 'caption') && findPlainMatchRangeInMd(b.text, cleanSel) != null) {
+        return wrapBlockWithDirectives(d.md, b, beforeDir, afterDir)
+      }
+      return null
+    }
+
+    // 分支 B：存在正文选区且非节点主标题，优先在 blks[blockIdx] 精准匹配
+    if (cleanSel !== '') {
+      if (blockIdx != null && blks[blockIdx] != null) {
+        nextMd = tryApplySelectionOnBlock(blks[blockIdx])
+      }
+      if (nextMd == null) {
+        for (const b of blks) {
+          const matched = tryApplySelectionOnBlock(b)
+          if (matched != null) {
+            nextMd = matched
+            break
+          }
+        }
+      }
+    }
+
+    // 分支 C：精确 blockIdx 定向包裹（覆盖段落/标题/题注/表格/图片五类块，并保护图表与题注不被拆散）
+    if (nextMd == null && blockIdx != null && blks[blockIdx] != null) {
+      const applied = applyStaticBlockDirective(d.md, {
+        beforeDir,
+        afterDir,
+        blockIdx,
+      })
+      nextMd = applied.md
+    }
+
+    // 分支 D：无 blockIdx 时的文本匹配回落
+    if (nextMd == null && blockText.trim() !== '') {
+      const rawNeedle = blockText.trim().slice(0, 36)
+      const strippedNeedle = stripLeadingHeadingNumber(blockText.trim()).slice(0, 36)
+      const hit = blks.find((b) =>
+        (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption')
+        && (findPlainMatchRangeInMd(b.text, rawNeedle) != null
+          || (strippedNeedle !== '' && strippedNeedle !== rawNeedle && findPlainMatchRangeInMd(b.text, strippedNeedle) != null)),
+      )
+      if (hit != null) nextMd = wrapBlockWithDirectives(d.md, hit, beforeDir, afterDir)
+    }
+
+    if (nextMd == null) {
+      const trimmed = d.md.trim()
+      const normBefore = beforeDir.trim()
+      const normAfter = (afterDir ?? '').trim()
+      const needBefore = normBefore !== '' && !trimmed.startsWith(normBefore)
+      const needAfter = normAfter !== '' && !trimmed.endsWith(normAfter)
+      if (!needBefore && !needAfter) {
+        nextMd = d.md
+      } else {
+        nextMd = (needBefore ? normBefore + sep : '')
+          + trimmed
+          + (needAfter ? sep + normAfter : '')
+      }
+    }
+    if (nextMd === d.md) {
+      props.toast('该位置已存在相同分节/分页指令')
+      return
+    }
+    if (activeDraftKey === nodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    updateDraftMd(nodeId, nextMd, true)
+    props.toast(toastMsg + '（Ctrl+Z 可撤回）')
+  }
+
+  /** 在正在编辑节点自身标题时，从顶栏 Ribbon 一键在标题前插入分页符或横/纵向分节符 */
+  const insertDirectiveForEditingTitle = async (
+    directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->',
+    toastMsg: string,
+  ): Promise<void> => {
+    const cur = editingTitle
+    if (cur == null || cur.saving || data == null) return
+    const flushed = await flushEditingTitleBeforeDirective()
+    if (!flushed) return
+
+    const resolved = resolveHeadingDirectiveTarget(cur.nodeId)
+    if (resolved == null) {
+      props.toast('当前章节下暂无可编辑正文节，无法插入分节/分页符')
+      return
+    }
+    const { targetNodeId, redirectedLabel } = resolved
+
+    const d = await ensureNodeDraftLoaded(targetNodeId)
+    if (d == null) return
+    const applied = applyStaticBlockDirective(d.md, {
+      beforeDir: directive,
+      isNodeHeading: true,
+    })
+    if (!applied.changed) {
+      props.toast('该标题前已存在相同指令')
+      return
+    }
+    if (activeDraftKey === targetNodeId) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    updateDraftMd(targetNodeId, applied.md, true)
+    props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
+  }
+  return { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel }
+}
