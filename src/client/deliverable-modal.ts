@@ -8,10 +8,13 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import {
+  DSHM_SHARE_SUCCESS_TOAST,
   hasDshmFileLocationBridge,
   hasDshmFilePreviewBridge,
   invokeDshmFileLocation,
   invokeDshmFilePreview,
+  invokeDshmFileShare,
+  isMobileOrTabletShareEnv,
 } from './dshm-file.js'
 import {
   parseCoverBlocks,
@@ -319,8 +322,10 @@ export function DeliverableModal(props: {
     }
   }
 
+  const isShareEnv = isMobileOrTabletShareEnv()
   const openIt = async (sub: string, body: Record<string, unknown>): Promise<void> => {
     const isOpenFile = sub === '/unit/open-file'
+    const isShare = isOpenFile && body.share === true
     const isOpenDir = sub === '/unit/open-dir'
     const filePath = isOpenFile && typeof body.path === 'string' ? body.path : ''
     if (filePath !== '' && openingPath === filePath) return
@@ -329,13 +334,22 @@ export function DeliverableModal(props: {
     const clientBridge = isOpenFile
       ? hasDshmFilePreviewBridge()
       : (isOpenDir ? hasDshmFileLocationBridge() : false)
+    if (isShare && !clientBridge) {
+      const r = invokeDshmFileShare(filePath)
+      if (!r.ok) setOpenErr(r.error)
+      return
+    }
     if (filePath !== '') {
       if (openCoolTimerRef.current != null) {
         clearTimeout(openCoolTimerRef.current)
         openCoolTimerRef.current = null
       }
       setOpeningPath(filePath)
-      props.toast(clientBridge ? '正在调用系统预览，请稍候…' : '正在调用系统程序打开，请稍候…')
+      props.toast(
+        clientBridge
+          ? (isShare ? '正在打开系统预览以供分享，请稍候…' : '正在调用系统预览，请稍候…')
+          : '正在调用系统程序打开，请稍候…',
+      )
     }
     let keepCooldown = false
     try {
@@ -350,18 +364,18 @@ export function DeliverableModal(props: {
         { dialog: props.dir, ...body, ...(clientBridge ? { clientBridge: true } : {}) },
       )
       if (j.ok !== true) {
-        setOpenErr(String(j.error ?? '打开失败'))
+        setOpenErr(String(j.error ?? (isShare ? '分享失败' : '打开失败')))
       } else if (j.via === 'dshm-bridge') {
         const bridgePath = typeof j.path === 'string' && j.path !== ''
           ? j.path
           : (isOpenFile ? filePath : String(body.select ?? body.dir ?? ''))
         if (isOpenFile) {
-          const r = invokeDshmFilePreview(bridgePath)
+          const r = isShare ? invokeDshmFileShare(bridgePath) : invokeDshmFilePreview(bridgePath)
           if (!r.ok) {
             setOpenErr(r.error)
           } else {
             keepCooldown = filePath !== ''
-            props.toast('已调起系统文档预览')
+            props.toast(isShare ? DSHM_SHARE_SUCCESS_TOAST : '已调起系统文档预览')
           }
         } else if (isOpenDir) {
           const r = invokeDshmFileLocation(bridgePath)
@@ -1454,12 +1468,14 @@ export function DeliverableModal(props: {
       h('div', { className: 'sw-asm-head' },
         h('label', null, '导出成品（' + String(files.length) + '）'),
         h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          title: dirExists ? '打开配套材料成品目录：' + filesDir : '成品目录尚未创建，点击将打开项目根目录：' + filesDir,
-          onClick: () => { void openIt('/unit/open-dir', { dir: filesDir, fallbackRoot: true }) },
-        }, '打开目录'),
+        isShareEnv
+          ? null
+          : h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            title: dirExists ? '打开配套材料成品目录：' + filesDir : '成品目录尚未创建，点击将打开项目根目录：' + filesDir,
+            onClick: () => { void openIt('/unit/open-dir', { dir: filesDir, fallbackRoot: true }) },
+          }, '打开目录'),
         files.length > 1
           ? h('button', {
             type: 'button',
@@ -1578,9 +1594,18 @@ export function DeliverableModal(props: {
                   h('button', {
                     type: 'button',
                     className: 'sw-mini',
-                    title: '在文件夹中显示',
-                    onClick: () => { void openIt('/unit/open-dir', { select: f.abs }) },
-                  }, '定位'),
+                    disabled: isShareEnv && openingPath === f.abs,
+                    ...(isShareEnv
+                      ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
+                      : { title: '在文件夹中显示' }),
+                    onClick: () => {
+                      if (isShareEnv) {
+                        void openIt('/unit/open-file', { path: f.abs, share: true })
+                      } else {
+                        void openIt('/unit/open-dir', { select: f.abs })
+                      }
+                    },
+                  }, isShareEnv ? '分享' : '定位'),
                   h('button', {
                     type: 'button',
                     className: 'sw-mini sw-asm-del',

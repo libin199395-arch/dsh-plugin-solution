@@ -14,6 +14,7 @@ import {
   hasDshmFilePreviewBridge,
   invokeDshmFileLocation,
   invokeDshmFilePreview,
+  isMobileOrTabletShareEnv,
   joinClientPath,
 } from './dshm-file.js'
 import { resolveCompareVersionChange } from './workbench-history.js'
@@ -1513,7 +1514,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
         h('div', { className: 'sw-vc-hero-t' }, '合稿版本'),
         h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flex: 'none' } },
-          h('button', { type: 'button', className: 'sw-mini', onClick: () => { void openOutputDir() } }, '打开成果目录'),
+          isMobileOrTabletShareEnv() ? null : h('button', { type: 'button', className: 'sw-mini', onClick: () => { void openOutputDir() } }, '打开成果目录'),
           h(InfoHelpButton, {
             compact: true,
             title: '合稿版本说明',

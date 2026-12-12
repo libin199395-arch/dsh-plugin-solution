@@ -49,7 +49,7 @@ import {
 } from '../manifest.js'
 import {
   SAFE_OPEN_EXTS, assetRootOf, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
-  readBody, sameOrigin, sendErr, sendJson, shareMaterialsOf, shouldUseClientBridge, storeStatus, targetOf, withinDir,
+  readBody, resolveDshmBridgeFilePath, sameOrigin, sendErr, sendJson, shareMaterialsOf, shouldUseClientBridge, storeStatus, targetOf, withinDir,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
 export { openDirWithSystem } from './shared.js'
@@ -463,9 +463,16 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         try { stat = statSync(target) } catch { stat = null }
         if (stat == null || !stat.isFile()) return sendErr(res, 404, '文件不存在或不是文件：' + target, { path: target })
         const platform = deps.platform ?? process.platform
+        const forShare = body.share === true
         if (shouldUseClientBridge(body, platform)) {
-          deps.log('open-file (dshm-bridge) ' + target)
-          return sendJson(res, 200, { ok: true, via: 'dshm-bridge', path: target })
+          const staged = resolveDshmBridgeFilePath(target, { forShare, log: deps.log })
+          deps.log((forShare ? 'share-file' : 'open-file') + ' (dshm-bridge) ' + staged.path)
+          return sendJson(res, 200, {
+            ok: true,
+            via: 'dshm-bridge',
+            path: staged.path,
+            ...(forShare ? { share: true, published: staged.published } : {}),
+          })
         }
         const launched = openFileWithSystem(target, project, deps, 'open-file', platform)
         if (!launched.ok) return sendErr(res, launched.code, launched.error, { path: target })

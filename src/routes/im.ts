@@ -108,6 +108,7 @@ import {
   sameOrigin,
   sendErr,
   sendJson,
+  resolveDshmBridgeFilePath,
   shouldUseClientBridge,
   targetOf,
   withinDir,
@@ -1893,7 +1894,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const scopeErr = checkStrictScopeMismatch(project, threadId)
         if (scopeErr != null) return sendErr(res, 400, scopeErr)
         if (name === '' && ref === '') return sendErr(res, 400, '需要附件名称 name 或 ref')
-        if (rawAction !== 'open' && rawAction !== 'locate') {
+        if (rawAction !== 'open' && rawAction !== 'locate' && rawAction !== 'share') {
           return sendErr(res, 400, '不支持的操作类型：' + rawAction)
         }
         if (hasUnsafeImAttachInput(name) || hasUnsafeImAttachInput(ref)) {
@@ -1942,13 +1943,16 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             '不支持用系统默认程序直接打开该类型文件（' + (ext === '' ? '无扩展名' : ext) + '），请通过「定位」或「下载」查看',
           )
         }
+        const forShare = rawAction === 'share'
         if (shouldUseClientBridge(body, platform)) {
-          deps.log('im-attach-open (dshm-bridge) ' + resolved.abs)
+          const staged = resolveDshmBridgeFilePath(resolved.abs, { forShare, log: deps.log })
+          deps.log((forShare ? 'im-attach-share' : 'im-attach-open') + ' (dshm-bridge) ' + staged.path)
           return sendJson(res, 200, {
             ok: true,
             via: 'dshm-bridge',
-            path: resolved.abs,
-            action: 'open',
+            path: staged.path,
+            action: forShare ? 'share' : 'open',
+            ...(forShare ? { published: staged.published } : {}),
             name: resolved.name,
             ref: resolved.ref,
             bytes: resolved.bytes,

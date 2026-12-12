@@ -4,7 +4,7 @@
 import { createElement as h } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
-import { hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview } from './dshm-file.js'
+import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
 import type { ChatUiActionView, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
 
@@ -262,12 +262,18 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
   const openOrLocateImAttachment = async (
     att: { name: string; ref?: string; bytes?: number },
-    action: 'open' | 'locate',
+    action: 'open' | 'locate' | 'share',
   ): Promise<void> => {
     const reqDir = scopeDirRef.current
     const curTid = detail?.threadId || activeIdRef.current
     const cleanName = displayAttachFileName(att.name) || att.name
     const clientBridge = action === 'locate' ? hasDshmFileLocationBridge() : hasDshmFilePreviewBridge()
+    if (action === 'share' && !clientBridge) {
+      props.toast('当前环境未提供系统预览分享桥，已开始下载以便分享：' + cleanName)
+      triggerImAttachmentDownload(att)
+      return
+    }
+    const failFallback = action === 'share' ? '分享附件失败' : (action === 'locate' ? '定位附件失败' : '打开附件失败')
     try {
       const resp = await fetch(API + '/im/attachment/open', {
         method: 'POST',
@@ -290,6 +296,16 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       if (resp.ok && data.ok === true) {
         if (data.via === 'dshm-bridge') {
           const bridgePath = typeof data.path === 'string' ? data.path : ''
+          if (action === 'share') {
+            const r = invokeDshmFileShare(bridgePath)
+            if (r.ok) {
+              props.toast(DSHM_SHARE_SUCCESS_TOAST)
+            } else {
+              props.toast(r.error + '，已自动开始下载：' + cleanName)
+              triggerImAttachmentDownload(att)
+            }
+            return
+          }
           if (action === 'open') {
             const r = invokeDshmFilePreview(bridgePath)
             if (r.ok) {
@@ -315,14 +331,18 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
         )
         return
       }
-      if (action === 'open' && resp.status === 501) {
-        props.toast('当前设备不支持系统程序打开，已开始下载：' + cleanName)
+      if ((action === 'open' || action === 'share') && resp.status === 501) {
+        props.toast(
+          (action === 'share'
+            ? '当前设备不支持调起系统预览窗，已开始下载以便分享：'
+            : '当前设备不支持系统程序打开，已开始下载：') + cleanName,
+        )
         triggerImAttachmentDownload(att)
         return
       }
-      props.toast(data.error ?? (action === 'locate' ? '定位附件失败' : '打开附件失败'))
+      props.toast(data.error ?? failFallback)
     } catch (e) {
-      props.toast(e instanceof Error ? e.message : (action === 'locate' ? '定位附件失败' : '打开附件失败'))
+      props.toast(e instanceof Error ? e.message : failFallback)
     }
   }
 
@@ -1112,7 +1132,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
   return { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
 }
 
-export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; fmtAttachBytes: any; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate') => Promise<void>; plusPos: { bottom: number; left: number } | null; previewImg: {
+export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; fmtAttachBytes: any; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; plusPos: { bottom: number; left: number } | null; previewImg: {
     name: string
     ref?: string
     bytes?: number
@@ -1213,11 +1233,15 @@ const libPortal = libPopOpen && plusPos != null && typeof document !== 'undefine
               className: 'sw-im-imgbox-btn',
               onClick: () => { void openOrLocateImAttachment(previewImg, 'open') },
             }, '系统打开'),
-            h('button', {
-              type: 'button',
-              className: 'sw-im-imgbox-btn',
-              onClick: () => { void openOrLocateImAttachment(previewImg, 'locate') },
-            }, '定位'),
+            (() => {
+              const shareEnv = isMobileOrTabletShareEnv()
+              return h('button', {
+                type: 'button',
+                className: 'sw-im-imgbox-btn',
+                title: shareEnv ? '调起系统预览窗并分享' : '在文件夹中定位',
+                onClick: () => { void openOrLocateImAttachment(previewImg, shareEnv ? 'share' : 'locate') },
+              }, shareEnv ? '分享' : '定位')
+            })(),
             h('button', {
               type: 'button',
               className: 'sw-im-imgbox-btn',

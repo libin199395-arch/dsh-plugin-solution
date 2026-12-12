@@ -1,9 +1,11 @@
 /**
- * HarmonyOS DSHM 原生文件预览 / 定位桥封装与跨平台路径拼接工具。
+ * HarmonyOS DSHM 原生文件预览 / 分享 / 定位桥封装与跨平台路径拼接工具。
  *
  * 纪律：
  *  - 每次调用现取 `globalThis.__DSHM_BRIDGES__`，绝不缓存引用（避免壳层重载/重注入后失效）；
  *  - 严格仅返回值 `=== 'ok'` 判成功，任何其他状态码或异常均映射清晰中文原因，绝不伪装成功；
+ *  - 移动端/平板端分享走系统预览窗链路：把真实文件绝对路径（绝不传 `file://` URI）交给
+ *    `openFilePreview(absPath)`，由 HarmonyOS Preview Kit 系统预览窗左下角自带「分享」拉起 Share Kit；
  *  - `joinClientPath` 按基准目录风格自动选 `/`（POSIX / HarmonyOS / macOS）或 `\`（Windows），
  *    消除移动端混合反斜杠路径 Bug。
  */
@@ -16,6 +18,9 @@ export interface DshmBridges {
 export type DshmBridgeResult =
   | { ok: true }
   | { ok: false; code: string; error: string }
+
+/** 系统预览窗拉起成功后的分享引导提示 */
+export const DSHM_SHARE_SUCCESS_TOAST = '已打开系统预览，点预览窗左下角「分享」即可发送'
 
 /** 每次调用实时读取壳层注入的 `__DSHM_BRIDGES__`，不缓存引用 */
 export function getDshmBridges(): DshmBridges | undefined {
@@ -32,6 +37,34 @@ export function hasDshmFilePreviewBridge(): boolean {
 /** 实时检测当前 WebView 是否存在 DSHM 原生文件位置定位桥 */
 export function hasDshmFileLocationBridge(): boolean {
   return typeof getDshmBridges()?.openFileLocation === 'function'
+}
+
+/**
+ * 实时判定当前运行环境是否为移动端（手机）或平板端（HarmonyOS MatePad / iPad / Android 平板）：
+ *  1. 只要宿主壳层注入了 `__DSHM_BRIDGES__`（含鸿蒙手机与鸿蒙平板横屏/外接键鼠模式），一律返回 `true`；
+ *  2. Windows 桌面端（`Windows NT`，含触屏笔记本或窄窗口）一律返回 `false`，严格保留 PC 端「定位」；
+ *  3. 其余按 User-Agent 识别 HarmonyOS / OpenHarmony / ArkWeb / Android / iPhone / iPad / iPod，
+ *     并兼容 iPadOS 桌面级 UA（`Macintosh` + `maxTouchPoints > 1`）。
+ */
+export function isMobileOrTabletShareEnv(opts?: {
+  userAgent?: string
+  maxTouchPoints?: number
+}): boolean {
+  if (hasDshmFilePreviewBridge() || getDshmBridges() != null) return true
+  const nav = typeof navigator !== 'undefined' ? navigator : undefined
+  const ua = typeof opts?.userAgent === 'string'
+    ? opts.userAgent
+    : (typeof nav?.userAgent === 'string' ? nav.userAgent : '')
+  if (ua === '') return false
+  if (/Windows NT/i.test(ua)) return false
+  if (/\b(?:OpenHarmony|HarmonyOS|ArkWeb|Android|iPhone|iPad|iPod|Mobile)\b/i.test(ua)) {
+    return true
+  }
+  const mtp = typeof opts?.maxTouchPoints === 'number'
+    ? opts.maxTouchPoints
+    : (typeof nav?.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0)
+  if (/Macintosh/i.test(ua) && mtp > 1) return true
+  return false
 }
 
 /**
@@ -79,6 +112,63 @@ export function invokeDshmFilePreview(absPath: string): DshmBridgeResult {
     ok: false,
     code,
     error: '系统文件预览打开失败（' + code + '），建议点击「下载」后查看',
+  }
+}
+
+/**
+ * 移动端 / 平板端文件分享入口：
+ * 将文件系统绝对路径（禁止传 `file://` URI）交给 `globalThis.__DSHM_BRIDGES__.openFilePreview(absPath)`，
+ * 拉起 HarmonyOS Preview Kit 系统预览窗，由预览窗左下角系统自带「分享」按钮调起 Share Kit。
+ * 注意：`openFilePreview` 仅反馈预览窗受理状态（`'ok'` / `'empty'` / `'nouri'`），不返回用户在系统面板中的最终分享结果。
+ */
+export function invokeDshmFileShare(absPath: string): DshmBridgeResult {
+  const target = typeof absPath === 'string' ? absPath.trim() : ''
+  if (target === '') {
+    return { ok: false, code: 'empty', error: '文件路径为空' }
+  }
+  if (/^file:\/\//i.test(target)) {
+    return {
+      ok: false,
+      code: 'invalid-uri',
+      error: '分享参数必须为文件系统绝对路径，不能直接传入 file:// URI',
+    }
+  }
+  const bridges = getDshmBridges()
+  const fn = bridges?.openFilePreview
+  if (typeof fn !== 'function') {
+    return {
+      ok: false,
+      code: 'unavailable',
+      error: '当前环境未注入系统预览分享桥（openFilePreview），建议点击「下载」保存到本地后分享',
+    }
+  }
+  let ret: unknown
+  try {
+    ret = fn.call(bridges, target)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return {
+      ok: false,
+      code: 'exception',
+      error: '调用系统预览分享异常：' + (msg !== '' ? msg : '未知错误'),
+    }
+  }
+  if (ret === 'ok') return { ok: true }
+  const code = typeof ret === 'string' && ret !== '' ? ret : String(ret ?? 'unknown')
+  if (code === 'empty') {
+    return { ok: false, code, error: '文件路径为空' }
+  }
+  if (code === 'nouri') {
+    return {
+      ok: false,
+      code,
+      error: '系统无法将该路径转为可分享 URI，建议点击「下载」保存到本地后分享',
+    }
+  }
+  return {
+    ok: false,
+    code,
+    error: '打开系统预览分享窗失败（' + code + '），建议点击「下载」保存到本地后分享',
   }
 }
 

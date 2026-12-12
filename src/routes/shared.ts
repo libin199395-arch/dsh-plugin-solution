@@ -6,7 +6,7 @@
  * layer-audit 只扫 src/*.ts 顶层，不把它们单列为一层）。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shareLibraryInputs } from '../materials.js'
@@ -770,6 +770,60 @@ export function shouldUseClientBridge(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   return body.clientBridge === true && platform !== 'win32' && platform !== 'darwin'
+}
+
+/**
+ * HarmonyOS DSHM 预览/分享路径解析与公开目录自动转存：
+ *  - 若目标文件已位于公开存储目录（`/storage/Users/currentUser/...`），原样返回；
+ *  - 若 `forShare === true` 且宿主配置了 `DSHM_PUBLIC_DOWNLOAD`（如 `/storage/Users/currentUser/Download/<包名>`），
+ *    自动将沙箱私有文件复制到 `<DSHM_PUBLIC_DOWNLOAD>/方案工作台/<文件名>` 并返回该公开绝对路径，避免 PreviewKit/ShareKit 因沙箱路径报 `nouri`；
+ *  - 未配置 `DSHM_PUBLIC_DOWNLOAD` 或复制异常时优雅回退原绝对路径，不影响既有预览桥契约。
+ */
+export function resolveDshmBridgeFilePath(
+  absPath: string,
+  opts?: { forShare?: boolean; publicDownloadDir?: string; log?: (s: string) => void },
+): { path: string; published: boolean } {
+  const normPosix = absPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (normPosix === '/storage/Users/currentUser' || normPosix.startsWith('/storage/Users/currentUser/')) {
+    return { path: absPath, published: false }
+  }
+  if (opts?.forShare !== true) {
+    return { path: absPath, published: false }
+  }
+  const pubRaw = typeof opts?.publicDownloadDir === 'string'
+    ? opts.publicDownloadDir.trim()
+    : String(process.env.DSHM_PUBLIC_DOWNLOAD ?? '').trim()
+  if (pubRaw === '' || isUncPath(pubRaw) || !isAbsolute(pubRaw)) {
+    return { path: absPath, published: false }
+  }
+  const fileName = basename(absPath).trim()
+  if (fileName === '' || fileName === '.' || fileName === '..') {
+    return { path: absPath, published: false }
+  }
+  try {
+    const pubRoot = resolvePath(pubRaw)
+    const destDir = resolvePath(join(pubRoot, '方案工作台'))
+    const destAbs = resolvePath(join(destDir, fileName))
+    const normCmp = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p)
+    if (!normCmp(destAbs).startsWith(normCmp(pubRoot) + pathSep)) {
+      return { path: absPath, published: false }
+    }
+    mkdirSync(destDir, { recursive: true })
+    try {
+      copyFileSync(absPath, destAbs)
+      return { path: destAbs, published: true }
+    } catch (copyErr) {
+      const ext = extname(fileName)
+      const stem = ext !== '' ? fileName.slice(0, -ext.length) : fileName
+      const altAbs = resolvePath(join(destDir, stem + '_' + Date.now().toString(36) + ext))
+      if (!normCmp(altAbs).startsWith(normCmp(pubRoot) + pathSep)) throw copyErr
+      copyFileSync(absPath, altAbs)
+      return { path: altAbs, published: true }
+    }
+  } catch (e) {
+    opts?.log?.('dshm-share stage to DSHM_PUBLIC_DOWNLOAD failed: ' + (e instanceof Error ? e.message : String(e)))
+    return { path: absPath, published: false }
+  }
 }
 
 /**
