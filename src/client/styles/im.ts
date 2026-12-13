@@ -317,14 +317,14 @@ export const IM_CSS = `
 .sw-im-ctx-btn:hover{color:#2563eb;border-color:#93c5fd;background:#eff6ff}
 
 /* Prompt 178 / Prompt 182 / Prompt 202 / Prompt 216：蓝底白字全视口自由拖动「工作台助手」悬浮胶囊（符合全站主蓝 #2563eb，默认左下角） */
-.sw-im-fab{position:fixed;left:20px;bottom:calc(24px + env(safe-area-inset-bottom, 0px));height:40px;padding:0 14px;border-radius:999px;background:#2563eb;border:1px solid #2563eb;box-shadow:0 6px 20px rgba(37,99,235,.28);color:#fff;font-family:var(--sw-font-sans);font-size:13px;font-weight:600;line-height:1;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none;z-index:48;box-sizing:border-box}
+.sw-im-fab{position:fixed;left:20px;bottom:calc(24px + env(safe-area-inset-bottom, 0px));height:48px;min-width:148px;padding:0 22px;border-radius:999px;background:#2563eb;border:1px solid #2563eb;box-shadow:0 8px 24px rgba(37,99,235,.32),0 2px 6px rgba(15,23,42,.10);color:#fff;font-family:var(--sw-font-sans);font-size:15.5px;font-weight:600;line-height:1;display:inline-flex;align-items:center;justify-content:center;gap:8px;white-space:nowrap;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none;z-index:48;box-sizing:border-box}
 .sw-im-fab:not(.is-dragging){transition:background-color .15s ease,border-color .15s ease,box-shadow .15s ease,opacity .18s ease,transform .18s ease}
 .sw-im-fab:hover:not(.is-dragging){background:#1d4ed8;border-color:#1d4ed8;box-shadow:0 8px 24px rgba(29,78,216,.34);color:#fff}
 .sw-im-fab.is-dragging{cursor:grabbing;background:#1d4ed8;border-color:#1d4ed8;box-shadow:0 10px 28px rgba(29,78,216,.38);transition:none}
 .sw-im-fab.is-hidden{opacity:0;transform:scale(.86);pointer-events:none}
-.sw-im-fab-lbl{font-size:13px;font-weight:600;line-height:1;letter-spacing:.1px}
-.sw-im-fab-badge{position:absolute;top:-5px;right:-4px;min-width:17px;height:17px;padding:0 5px;border-radius:999px;background:#dc2626;color:#fff;border:1.5px solid #fff;font-size:10.5px;font-weight:600;line-height:14px;display:inline-flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums;box-sizing:border-box;pointer-events:none}
-.sw-im-fab-dot{width:7px;height:7px;border-radius:999px;background:#4ade80;box-shadow:0 0 0 2px rgba(74,222,128,.28);flex:none;box-sizing:border-box;pointer-events:none;animation:sw-im-pulse 1.6s ease-in-out infinite}
+.sw-im-fab-lbl{font-size:15.5px;font-weight:600;line-height:1;letter-spacing:.2px}
+.sw-im-fab-badge{position:absolute;top:-5px;right:-4px;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:#dc2626;color:#fff;border:1.5px solid #fff;font-size:12px;font-weight:600;line-height:17px;display:inline-flex;align-items:center;justify-content:center;font-variant-numeric:tabular-nums;box-sizing:border-box;pointer-events:none}
+.sw-im-fab-dot{width:8px;height:8px;border-radius:999px;background:#4ade80;box-shadow:0 0 0 2px rgba(74,222,128,.28);flex:none;box-sizing:border-box;pointer-events:none;animation:sw-im-pulse 1.6s ease-in-out infinite}
 .sw-im-fab.is-approval-pulse:not(.is-dragging):not(.is-hidden){background:#d97706;border-color:#d97706;animation:sw-im-appr-bounce 1.35s ease-in-out infinite}
 .sw-im-fab.is-approval-pulse:hover:not(.is-dragging){background:#b45309;border-color:#b45309}
 .sw-im-fab-badge.is-approval{background:#dc2626;color:#fff}

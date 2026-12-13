@@ -3,12 +3,246 @@
  * - TagManagerModal：全库自定义标签的重命名/合并与移除；
  * - SyncToProjectsModal：节点库配置差异预览、字段勾选与一键同步到项目。
  */
-import { createElement as h, useEffect, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import type {
   LibrarySyncProjectView, LibrarySyncResponse, LibrarySyncResultView, LibrarySyncTargetsResponse,
 } from '../api.js'
 import { Sheet } from './ui-shared.js'
+
+export const UNTAGGED_NODE_GROUP = '未设置标签'
+export const UNTAGGED_FILTER_KEY = '__untagged__'
+export const AZ_INDEX_LETTERS: readonly string[] = [
+  'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+  'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z', '#',
+]
+
+const ZH_PINYIN_COLLATOR: Intl.Collator = (() => {
+  try { return new Intl.Collator('zh-Hans-CN-u-co-pinyin') } catch { return new Intl.Collator('zh-CN') }
+})()
+
+const PINYIN_INITIAL_ANCHORS: ReadonlyArray<readonly [string, string]> = [
+  ['A', '阿'], ['B', '丷'], ['C', '嚓'], ['D', '咑'], ['E', '妸'],
+  ['F', '发'], ['G', '旮'], ['H', '哈'], ['J', '丌'], ['K', '咔'],
+  ['L', '垃'], ['M', '呣'], ['N', '嗯'], ['O', '喔'], ['P', '妑'],
+  ['Q', '七'], ['R', '呥'], ['S', '仨'], ['T', '他'], ['W', '屲'],
+  ['X', '夕'], ['Y', '丫'], ['Z', '帀'],
+]
+
+const POLYPHONE_PREFIX_INITIALS: ReadonlyArray<readonly [string, string]> = [
+  ['行业', 'H'], ['调优', 'T'], ['调研', 'T'], ['调整', 'T'], ['调试', 'T'],
+  ['长期', 'C'], ['长远', 'C'], ['长度', 'C'], ['长效', 'C'],
+  ['重复', 'C'], ['重新', 'C'], ['重构', 'C'], ['重庆', 'C'],
+  ['会计', 'K'], ['厦门', 'X'],
+]
+
+function stripLeadingDecor(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  const stripped = trimmed.replace(/^[\s([{（【《「『"'“‘·•\-—_]+/, '')
+  return stripped !== '' ? stripped : trimmed
+}
+
+function singleCharPinyinInitial(ch: string): string {
+  if (/^[A-Za-z]$/.test(ch)) return ch.toUpperCase()
+  const cp = ch.codePointAt(0) ?? 0
+  if (cp >= 0xff21 && cp <= 0xff3a) return String.fromCharCode(cp - 0xff21 + 65)
+  if (cp >= 0xff41 && cp <= 0xff5a) return String.fromCharCode(cp - 0xff41 + 65)
+  if (!/\p{Script=Han}/u.test(ch)) return '#'
+  if (ZH_PINYIN_COLLATOR.compare(ch, '阿') < 0 || ZH_PINYIN_COLLATOR.compare(ch, '咗') > 0) return '#'
+  let letter = 'A'
+  for (const [L, anchor] of PINYIN_INITIAL_ANCHORS) {
+    if (ZH_PINYIN_COLLATOR.compare(ch, anchor) >= 0) letter = L
+    else break
+  }
+  return letter
+}
+
+/** 提取标题或标签的拼音首字母（A-Z，非中英文字符归入 #） */
+export function pinyinInitialOf(text: string): string {
+  const clean = stripLeadingDecor(text)
+  if (clean === '') return '#'
+  for (const [prefix, letter] of POLYPHONE_PREFIX_INITIALS) {
+    if (clean.startsWith(prefix)) return letter
+  }
+  return singleCharPinyinInitial(clean[0])
+}
+
+/** 提取整串的连续拼音首字母缩写（供搜索框输入如 xmztz 快速命中「项目总投资估算」） */
+export function pinyinInitialsSequenceOf(text: string): string {
+  const clean = text.trim()
+  if (clean === '') return ''
+  let out = ''
+  let i = 0
+  while (i < clean.length) {
+    let matched = false
+    for (const [prefix, letter] of POLYPHONE_PREFIX_INITIALS) {
+      if (clean.startsWith(prefix, i)) {
+        out += letter
+        const second = singleCharPinyinInitial(prefix[1])
+        if (second !== '#') out += second
+        i += prefix.length
+        matched = true
+        break
+      }
+    }
+    if (matched) continue
+    const ch = clean[i]
+    const init = singleCharPinyinInitial(ch)
+    if (init !== '#') out += init
+    else if (/^[0-9]$/.test(ch)) out += ch
+    i += 1
+  }
+  return out.toLowerCase()
+}
+
+function azLetterRank(letter: string): number {
+  if (letter.length === 1 && letter >= 'A' && letter <= 'Z') return letter.charCodeAt(0) - 65
+  return 26
+}
+
+/** 按拼音首字母桶（A-Z 在前、# 置底）+ 同桶拼音字典序比较文本 */
+export function compareTextByPinyin(a: string, b: string): number {
+  const la = pinyinInitialOf(a)
+  const lb = pinyinInitialOf(b)
+  const ra = azLetterRank(la)
+  const rb = azLetterRank(lb)
+  if (ra !== rb) return ra - rb
+  const ca = stripLeadingDecor(a)
+  const cb = stripLeadingDecor(b)
+  const cmp = ZH_PINYIN_COLLATOR.compare(ca, cb)
+  return cmp !== 0 ? cmp : a.localeCompare(b, 'zh-Hans-CN')
+}
+
+export function compareNodeRowsByPinyin<T extends { title: string; key: string }>(a: T, b: T): number {
+  const cmp = compareTextByPinyin(a.title, b.title)
+  return cmp !== 0 ? cmp : a.key.localeCompare(b.key)
+}
+
+/** 规范化提取节点标签列表（去空白与重复；无标签返回空数组） */
+export function tagsOfNodeRow(r: { tags?: readonly string[] | null }): string[] {
+  if (!Array.isArray(r.tags)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of r.tags) {
+    const t = typeof raw === 'string' ? raw.trim() : ''
+    if (t !== '' && !seen.has(t)) {
+      seen.add(t)
+      out.push(t)
+    }
+  }
+  return out
+}
+
+/** 节点管理专用 · 紧凑标签编辑行（回车新增 + 纯白可滚动联想复用全库已有标签 + 与只读所属场景徽标分层） */
+export function CompactTagsRow(props: {
+  value: string[]
+  onChange: (next: string[]) => void
+  allTags: Array<{ name: string; count: number }>
+  scenarios?: string[]
+  resetKey?: string
+}): unknown {
+  const [input, setInput] = useState('')
+  const [open, setOpen] = useState(false)
+  const boxRef = useRef<HTMLDivElement | null>(null)
+  const prevReset = useRef(props.resetKey)
+  if (prevReset.current !== props.resetKey) {
+    prevReset.current = props.resetKey
+    if (input !== '') setInput('')
+    if (open) setOpen(false)
+  }
+
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    const onDown = (e: MouseEvent): void => {
+      if (boxRef.current != null && !boxRef.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    return () => document.removeEventListener('mousedown', onDown)
+  }, [open])
+
+  const commitTag = (raw: string): void => {
+    const t = raw.trim()
+    if (t === '' || t.length > 20 || /[\r\n]/.test(t)) return
+    if (!props.value.includes(t)) props.onChange([...props.value, t])
+    setInput('')
+    setOpen(false)
+  }
+
+  const q = input.trim().toLowerCase()
+  const suggestions = props.allTags.filter((x) => !props.value.includes(x.name) && (q === '' || x.name.toLowerCase().includes(q)))
+  const scenarios = Array.isArray(props.scenarios) ? props.scenarios : []
+
+  return h('div', { className: 'sw-nlm-infrow' },
+    h('span', {
+      className: 'sw-nlm-infk',
+      title: '自定义标签仅用于节点库内区分同名节点、筛选与归类，不会写入 Word 标题或派工提示词',
+    }, '标签'),
+    h('div', { className: 'sw-nlm-infv' },
+      ...props.value.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit' },
+        t,
+        h('button', {
+          type: 'button',
+          className: 'sw-nlm-tagx',
+          title: '移除标签「' + t + '」',
+          'aria-label': '移除标签 ' + t,
+          onClick: () => props.onChange(props.value.filter((x) => x !== t)),
+        }, '×'),
+      )),
+      h('div', { className: 'sw-nlm-tagbox', ref: boxRef },
+        h('input', {
+          type: 'text',
+          className: 'sw-nlm-tagin',
+          value: input,
+          maxLength: 20,
+          placeholder: '+ 添加标签（回车确认）',
+          'aria-label': '添加自定义标签',
+          onFocus: () => setOpen(true),
+          onInput: (e: { target: { value: string } }) => { setInput(e.target.value); setOpen(true) },
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              commitTag(input)
+            } else if (e.key === 'Escape') {
+              setOpen(false)
+            }
+          },
+        }),
+        open && (suggestions.length > 0 || (input.trim() !== '' && !props.value.includes(input.trim())))
+          ? h('div', { className: 'sw-nlm-tagdrop', role: 'listbox', 'aria-label': '可选已有标签' },
+            input.trim() !== '' && !props.value.includes(input.trim()) && !suggestions.some((s) => s.name === input.trim())
+              ? h('button', {
+                type: 'button',
+                className: 'sw-nlm-tagopt',
+                onMouseDown: (e: MouseEvent) => e.preventDefault(),
+                onClick: () => commitTag(input),
+              },
+                h('span', null, '新增标签「' + input.trim() + '」'),
+                h('span', { className: 'sw-nlm-tagopt-cnt' }, '回车'),
+              )
+              : null,
+            ...suggestions.map((s) => h('button', {
+              key: 'sug-' + s.name,
+              type: 'button',
+              className: 'sw-nlm-tagopt',
+              onMouseDown: (e: MouseEvent) => e.preventDefault(),
+              onClick: () => commitTag(s.name),
+            },
+              h('span', null, s.name),
+              h('span', { className: 'sw-nlm-tagopt-cnt' }, String(s.count) + ' 个节点'),
+            )),
+          )
+          : null,
+      ),
+      scenarios.length > 0
+        ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '6px', borderLeft: '1px solid #e2e8f0' } },
+          h('span', { className: 'sw-dim', style: { fontSize: '11px' } }, '所属场景：'),
+          ...scenarios.map((sc) => h('span', { key: 'scb-' + sc, className: 'sw-nlm-belong', title: '只读：由场景框架自动归属' }, sc)),
+        )
+        : null,
+    ),
+  )
+}
 
 export type LibSyncFieldKey =
   | 'prompt' | 'figures' | 'skills' | 'acceptance' | 'title'

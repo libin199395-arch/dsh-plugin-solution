@@ -130,6 +130,7 @@ export interface HomeDialogFilterInput {
   catFilter: string
   searchQ: string
   sortBy: HomeSortMode
+  todoDirs?: ReadonlySet<string>
 }
 
 function progressRatioOf(d: { nodes: number; tasks: number; done?: number }): number {
@@ -193,6 +194,9 @@ export function filterAndSortHomeDialogs<T extends {
     const cat = normalizeHomeCategory(d.category)
     if (opts.catFilter === '__starred__') {
       if (d.starred !== true) return false
+    } else if (opts.catFilter === '__has_todo__') {
+      const dDir = typeof (d as { dir?: unknown }).dir === 'string' ? String((d as { dir?: string }).dir) : ''
+      if (!opts.todoDirs?.has(dDir)) return false
     } else if (opts.catFilter === '__uncategorized__') {
       if (cat !== '') return false
     } else if (opts.catFilter !== '__all__') {

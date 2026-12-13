@@ -1345,7 +1345,7 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
       const rect = btn.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return
       const menu = menuRef.current
-      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 220
+      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 228
       const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 272
       setPos(computeInfoHelpPopoverPos(rect, 'right', Math.max(320, window.innerWidth - getActiveImDockWidth()), window.innerHeight, menuW, menuH))
     }
@@ -1444,7 +1444,7 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
               h('span', { className: 'sw-theme-item-lbl' }, opt.label),
               opt.sub != null ? h('span', { className: 'sw-theme-item-sub' }, opt.sub) : null,
             ),
-            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? '✓' : ''),
+            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
           )
         }),
         h('div', { className: 'sw-theme-sep', role: 'separator' }),
@@ -1474,7 +1474,7 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
               h('span', { className: 'sw-theme-item-lbl' }, pal.label),
               h('span', { className: 'sw-theme-item-sub' }, pal.sub),
             ),
-            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? '✓' : ''),
+            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
           )
         }),
       )

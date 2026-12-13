@@ -1981,9 +1981,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
 
 export const IM_FAB_STORAGE_KEY = 'sw-im-fab-pos'
 
-const IM_FAB_FALLBACK_W = 104
+const IM_FAB_FALLBACK_W = 152
 
-const IM_FAB_FALLBACK_H = 40
+const IM_FAB_FALLBACK_H = 48
 
 const IM_FAB_MARGIN = 12
 
@@ -2236,8 +2236,8 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
     },
   },
     h('svg', {
-      width: 15,
-      height: 15,
+      width: 18,
+      height: 18,
       viewBox: '0 0 20 20',
       fill: 'none',
       stroke: 'currentColor',

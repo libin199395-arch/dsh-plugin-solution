@@ -579,7 +579,7 @@ label.sw-edit-l{cursor:pointer}
 .sw-nlm{display:flex;flex-direction:column;flex:1;min-height:0;height:100%}
 .sw-nlm-headacts{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .sw-nlm-body{display:flex;flex:1;min-height:0}
-.sw-nlm-left{flex:0 0 330px;min-width:260px;display:flex;flex-direction:column;min-height:0;background:#f8fafc;border-right:1px solid #e5e7eb}
+.sw-nlm-left{flex:0 0 346px;min-width:268px;display:flex;flex-direction:column;min-height:0;background:#f8fafc;border-right:1px solid #e5e7eb}
 .sw-nlm-lsearch{height:var(--sw-pane-hd-h,48px);min-height:var(--sw-pane-hd-h,48px);box-sizing:border-box;display:flex;align-items:center;gap:6px;padding:0 12px;border-bottom:1px solid var(--sw-line);background:#fff;flex:none}
 .sw-nlm-q{flex:1 1 0;min-width:0;height:30px;background:#fff;border-radius:7px;font-size:13px;box-sizing:border-box}
 .sw-nlm-promptpill{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:30px;padding:0 10px;border:1px solid #d1d5db;border-radius:7px;background:#fff;color:#475569;font:inherit;font-size:12px;font-weight:500;cursor:pointer;flex:none;white-space:nowrap;user-select:none;box-sizing:border-box;transition:border-color .12s,background-color .12s,color .12s}

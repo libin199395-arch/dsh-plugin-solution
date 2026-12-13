@@ -388,6 +388,8 @@ export interface RenderHomeCategorySectionsContext {
   dropTargetCatKey: string
   starBusyMap: Readonly<Record<string, boolean>>
   cardMenuDir: string
+  todoCountByDir?: ReadonlyMap<string, number>
+  onQuickAddTodo?: (dlg: DialogView) => void
   busy: boolean
   hasFilter: boolean
   props: {
@@ -460,6 +462,20 @@ function renderHomeDialogCard(
     h('div', { className: 'sw-dlg-top' },
       h('span', { className: 'sw-dlg-n', title: d.dir }, d.name),
       h('div', { className: 'sw-dlg-acts' },
+        ctx.onQuickAddTodo != null
+          ? h('button', {
+            type: 'button',
+            className: 'sw-dlg-todo-add',
+            title: '为此项目快速记一条首页待办',
+            onClick: (e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              ctx.onQuickAddTodo?.(d)
+            },
+            onKeyDown: (e: { key: string; stopPropagation(): void }) => {
+              if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
+            },
+          }, '+ 记待办')
+          : null,
         h('button', {
           type: 'button',
           className: 'sw-dlg-star' + (isStarred ? ' on' : ''),
@@ -530,6 +546,12 @@ function renderHomeDialogCard(
           : d.scenario === ''
             ? h('span', { className: 'sw-badge sw-badge-muted' }, '独立项目')
             : h('span', { className: 'sw-badge' }, d.scenario),
+        (ctx.todoCountByDir?.get(d.dir) ?? 0) > 0
+          ? h('span', {
+            className: 'sw-dlg-todo-badge',
+            title: `该项目关联了 ${ctx.todoCountByDir?.get(d.dir) ?? 0} 项进行中待办`,
+          }, '待办 ' + String(ctx.todoCountByDir?.get(d.dir) ?? 0))
+          : null,
         cardCat === ''
           ? h('button', {
             type: 'button',
@@ -621,7 +643,7 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
             onClick: () => ctx.onToggleCollapse(grp.key),
           },
             h('span', { className: 'sw-home-catsec-chev' + (collapsed ? ' is-folded' : ''), 'aria-hidden': true },
-              h('svg', { width: 12, height: 12, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+              h('svg', { width: 13.5, height: 13.5, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
                 h('path', { d: 'M2.5 4.25L6 7.75l3.5-3.5' }),
               ),
             ),

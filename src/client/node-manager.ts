@@ -25,9 +25,18 @@ import {
   BatchEditNodesModal, aggregateBatchPreviewSummaries,
   type BatchPreviewRes, type BatchPreviewSkipped, type BatchPreviewUpdated,
 } from './node-manager-batch.js'
-import { SyncToProjectsModal, TagManagerModal } from './node-manager-dialogs.js'
+import {
+  AZ_INDEX_LETTERS, CompactTagsRow, SyncToProjectsModal, TagManagerModal,
+  UNTAGGED_FILTER_KEY, UNTAGGED_NODE_GROUP,
+  compareNodeRowsByPinyin, compareTextByPinyin, pinyinInitialOf, pinyinInitialsSequenceOf, tagsOfNodeRow,
+} from './node-manager-dialogs.js'
 
-export { BatchEditNodesModal, aggregateBatchPreviewSummaries, SyncToProjectsModal, TagManagerModal }
+export {
+  AZ_INDEX_LETTERS, BatchEditNodesModal, CompactTagsRow, SyncToProjectsModal, TagManagerModal,
+  UNTAGGED_FILTER_KEY, UNTAGGED_NODE_GROUP,
+  aggregateBatchPreviewSummaries, compareNodeRowsByPinyin, compareTextByPinyin,
+  pinyinInitialOf, pinyinInitialsSequenceOf, tagsOfNodeRow,
+}
 export type { BatchPreviewRes, BatchPreviewSkipped, BatchPreviewUpdated }
 
 export type NodeLibKind = 'all' | 'text' | 'script' | 'form' | 'skill'
@@ -95,7 +104,8 @@ export function matchesNodeSearchTerms(
   const figLabel = r.figure === true ? '图件' : ''
   const tagStr = Array.isArray(r.tags) ? r.tags.join(' ') : ''
   const skillStr = Array.isArray(r.skills) ? r.skills.join(' ') : ''
-  const hay = [r.title, tagStr, r.id, r.key, grp, skillStr, kLabel, figLabel]
+  const pyInit = typeof pinyinInitialsSequenceOf === 'function' ? pinyinInitialsSequenceOf(r.title) : ''
+  const hay = [r.title, pyInit, tagStr, r.id, r.key, grp, skillStr, kLabel, figLabel]
     .filter((s) => s !== '')
     .join(' ')
     .toLowerCase()
@@ -110,116 +120,6 @@ export function countHiddenSearchMatches(
 ): number {
   if (!hasQuery) return 0
   return Math.max(0, queryMatchedCount - filteredCount)
-}
-
-/** 节点管理专用 · 紧凑标签编辑行（回车新增 + 纯白可滚动联想复用全库已有标签 + 与只读所属场景徽标分层） */
-function CompactTagsRow(props: {
-  value: string[]
-  onChange: (next: string[]) => void
-  allTags: Array<{ name: string; count: number }>
-  scenarios?: string[]
-  resetKey?: string
-}): unknown {
-  const [input, setInput] = useState('')
-  const [open, setOpen] = useState(false)
-  const boxRef = useRef<HTMLDivElement | null>(null)
-  const prevReset = useRef(props.resetKey)
-  if (prevReset.current !== props.resetKey) {
-    prevReset.current = props.resetKey
-    if (input !== '') setInput('')
-    if (open) setOpen(false)
-  }
-
-  useEffect(() => {
-    if (!open || typeof document === 'undefined') return
-    const onDown = (e: MouseEvent): void => {
-      if (boxRef.current != null && !boxRef.current.contains(e.target as Node)) setOpen(false)
-    }
-    document.addEventListener('mousedown', onDown)
-    return () => document.removeEventListener('mousedown', onDown)
-  }, [open])
-
-  const commitTag = (raw: string): void => {
-    const t = raw.trim()
-    if (t === '' || t.length > 20 || /[\r\n]/.test(t)) return
-    if (!props.value.includes(t)) props.onChange([...props.value, t])
-    setInput('')
-    setOpen(false)
-  }
-
-  const q = input.trim().toLowerCase()
-  const suggestions = props.allTags.filter((x) => !props.value.includes(x.name) && (q === '' || x.name.toLowerCase().includes(q)))
-  const scenarios = Array.isArray(props.scenarios) ? props.scenarios : []
-
-  return h('div', { className: 'sw-nlm-infrow' },
-    h('span', {
-      className: 'sw-nlm-infk',
-      title: '自定义标签仅用于节点库内区分同名节点、筛选与归类，不会写入 Word 标题或派工提示词',
-    }, '标签'),
-    h('div', { className: 'sw-nlm-infv' },
-      ...props.value.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit' },
-        t,
-        h('button', {
-          type: 'button',
-          className: 'sw-nlm-tagx',
-          title: '移除标签「' + t + '」',
-          'aria-label': '移除标签 ' + t,
-          onClick: () => props.onChange(props.value.filter((x) => x !== t)),
-        }, '×'),
-      )),
-      h('div', { className: 'sw-nlm-tagbox', ref: boxRef },
-        h('input', {
-          type: 'text',
-          className: 'sw-nlm-tagin',
-          value: input,
-          maxLength: 20,
-          placeholder: '+ 添加标签（回车确认）',
-          'aria-label': '添加自定义标签',
-          onFocus: () => setOpen(true),
-          onInput: (e: { target: { value: string } }) => { setInput(e.target.value); setOpen(true) },
-          onKeyDown: (e: KeyboardEvent) => {
-            if (e.key === 'Enter') {
-              e.preventDefault()
-              commitTag(input)
-            } else if (e.key === 'Escape') {
-              setOpen(false)
-            }
-          },
-        }),
-        open && (suggestions.length > 0 || (input.trim() !== '' && !props.value.includes(input.trim())))
-          ? h('div', { className: 'sw-nlm-tagdrop', role: 'listbox', 'aria-label': '可选已有标签' },
-            input.trim() !== '' && !props.value.includes(input.trim()) && !suggestions.some((s) => s.name === input.trim())
-              ? h('button', {
-                type: 'button',
-                className: 'sw-nlm-tagopt',
-                onMouseDown: (e: MouseEvent) => e.preventDefault(),
-                onClick: () => commitTag(input),
-              },
-                h('span', null, '新增标签「' + input.trim() + '」'),
-                h('span', { className: 'sw-nlm-tagopt-cnt' }, '回车'),
-              )
-              : null,
-            ...suggestions.map((s) => h('button', {
-              key: 'sug-' + s.name,
-              type: 'button',
-              className: 'sw-nlm-tagopt',
-              onMouseDown: (e: MouseEvent) => e.preventDefault(),
-              onClick: () => commitTag(s.name),
-            },
-              h('span', null, s.name),
-              h('span', { className: 'sw-nlm-tagopt-cnt' }, String(s.count) + ' 个节点'),
-            )),
-          )
-          : null,
-      ),
-      scenarios.length > 0
-        ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '6px', borderLeft: '1px solid #e2e8f0' } },
-          h('span', { className: 'sw-dim', style: { fontSize: '11px' } }, '所属场景：'),
-          ...scenarios.map((sc) => h('span', { key: 'scb-' + sc, className: 'sw-nlm-belong', title: '只读：由场景框架自动归属' }, sc)),
-        )
-        : null,
-    ),
-  )
 }
 
 export function NodeLibManager(props: {
@@ -299,14 +199,20 @@ export function NodeLibManager(props: {
   const [newFormTitle, setNewFormTitle] = useState('')
   const [newFormBusy, setNewFormBusy] = useState(false)
   const [newFormErr, setNewFormErr] = useState('')
-  /** 左列分组/平铺视图 + 折叠状态 + 提示词全文搜索 */
-  const [viewMode, setViewMode] = useState<'group' | 'flat'>('group')
+  /** 左列通讯录首字母/标签折叠视图 + 折叠状态 + A-Z 索引条状态 + 提示词全文搜索 */
+  const [viewMode, setViewMode] = useState<'group' | 'flat'>('flat')
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
     try {
-      const raw = localStorage.getItem('sw-nlm-groups:' + startDir)
+      const raw = localStorage.getItem('sw-nlm-tag-groups:' + startDir)
       return raw != null ? (JSON.parse(raw) as Record<string, boolean>) : {}
     } catch { return {} }
   })
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const azRailRef = useRef<HTMLDivElement | null>(null)
+  const azScrubbingRef = useRef(false)
+  const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [activeAzLetter, setActiveAzLetter] = useState('')
+  const [azHudLetter, setAzHudLetter] = useState('')
   const [searchPrompt, setSearchPrompt] = useState(false)
   const [promptMatches, setPromptMatches] = useState<Record<string, string>>({})
   const [promptSearching, setPromptSearching] = useState(false)
@@ -433,7 +339,7 @@ export function NodeLibManager(props: {
         const targetKey = focusHit != null
           ? focusHit.key
           : (loadedRows.some((r) => r.key === remembered) ? remembered : loadedRows[0].key)
-        doSelect(targetKey)
+        doSelect(targetKey, loadedRows)
       }
     } catch (e: unknown) {
       if (my !== listSeq.current) return
@@ -523,7 +429,7 @@ export function NodeLibManager(props: {
   }
 
   /** 真正切节点（不再问脏） */
-  const doSelect = (key: string): void => {
+  const doSelect = (key: string, sourceRows?: readonly LibRow[]): void => {
     setPending(null)
     setAskClose(null)
     setFormDesignerOpen(false)
@@ -535,12 +441,20 @@ export function NodeLibManager(props: {
     setDispatchPreviewOpen(false)
     setSelKey(key)
     try { localStorage.setItem('sw-nlm-sel:' + startDir, key) } catch { /* ignore */ }
-    // 自动展开选中节点所属分组
-    const grp = groupOfNodeKey(key)
+    const pool = sourceRows ?? rows
+    const hitRow = pool.find((r) => r.key === key)
+    if (hitRow != null) setActiveAzLetter(pinyinInitialOf(hitRow.title))
+    // 自动展开选中节点所属标签分组
+    const rowTagGrps = hitRow != null ? tagsOfNodeRow(hitRow) : []
+    const targetGrps = rowTagGrps.length > 0 ? rowTagGrps : [UNTAGGED_NODE_GROUP]
     setOpenGroups((prev) => {
-      if (prev[grp] === true) return prev
-      const next = { ...prev, [grp]: true }
-      try { localStorage.setItem('sw-nlm-groups:' + startDir, JSON.stringify(next)) } catch { /* ignore */ }
+      let changed = false
+      const next = { ...prev }
+      for (const g of targetGrps) {
+        if (next[g] !== true) { next[g] = true; changed = true }
+      }
+      if (!changed) return prev
+      try { localStorage.setItem('sw-nlm-tag-groups:' + startDir, JSON.stringify(next)) } catch { /* ignore */ }
       return next
     })
     void loadDetail(key)
@@ -834,10 +748,7 @@ export function NodeLibManager(props: {
     form: queryMatchedRows.filter((r) => nodeLibKindOf(r) === 'form').length,
     skill: queryMatchedRows.filter(isSkillOrScriptRow).length,
   }
-  const filtered = queryMatchedRows.filter((r) => {
-    if (tagFilter !== '' && !(Array.isArray(r.tags) && r.tags.includes(tagFilter))) {
-      return false
-    }
+  const preTagFilteredRows = queryMatchedRows.filter((r) => {
     if (scenarioTagFilter !== '' && !(Array.isArray(r.scenarios) && r.scenarios.includes(scenarioTagFilter))) {
       return false
     }
@@ -845,8 +756,15 @@ export function NodeLibManager(props: {
     if (kind === 'skill') return isSkillOrScriptRow(r)
     return nodeLibKindOf(r) === kind
   })
+  const filtered = preTagFilteredRows.filter((r) => {
+    if (tagFilter === '') return true
+    const rTags = tagsOfNodeRow(r)
+    if (tagFilter === UNTAGGED_FILTER_KEY) return rTags.length === 0
+    return rTags.includes(tagFilter)
+  })
   const hiddenMatchCount = countHiddenSearchMatches(queryMatchedRows.length, filtered.length, hasQuery)
-  const activeFilterCount = (kind !== 'all' ? 1 : 0) + (scenarioTagFilter !== '' ? 1 : 0) + (tagFilter !== '' ? 1 : 0)
+  const secondaryFilterCount = (kind !== 'all' ? 1 : 0) + (scenarioTagFilter !== '' ? 1 : 0)
+  const activeFilterCount = secondaryFilterCount + (tagFilter !== '' ? 1 : 0)
   const resetListFilters = (): void => {
     setKind('all')
     setScenarioTagFilter('')
@@ -895,41 +813,212 @@ export function NodeLibManager(props: {
     if (isMobile && mobilePane === 'detail') setFilterPopOpen(false)
   }, [isMobile, mobilePane])
 
-  // 全部可用章节分组（供新建节点下拉复用）
-  const allGroupNames = useMemo(() => {
+  // 全库可用标签名（按拼音首字母 A-Z 排序，供分类胶囊栏与新建节点下拉复用）
+  const sortedAllTagNames = useMemo(() => {
     const seen = new Set<string>()
-    const out: string[] = []
+    for (const t of allTags) {
+      const n = t.name.trim()
+      if (n !== '') seen.add(n)
+    }
     for (const r of rows) {
-      const g = groupOfNodeKey(r.key)
-      if (!seen.has(g)) { seen.add(g); out.push(g) }
+      for (const tg of tagsOfNodeRow(r)) seen.add(tg)
+    }
+    return [...seen].sort(compareTextByPinyin)
+  }, [allTags, rows])
+
+  // 顶部标签分类栏统计（基于当前搜索/类型/场景筛选口径实时计数，A-Z 排序，未设置标签置后）
+  const tagCategoryPills = useMemo(() => {
+    const counts = new Map<string, number>()
+    let untaggedPreCount = 0
+    for (const r of preTagFilteredRows) {
+      const rTags = tagsOfNodeRow(r)
+      if (rTags.length === 0) untaggedPreCount += 1
+      else for (const tg of rTags) counts.set(tg, (counts.get(tg) ?? 0) + 1)
+    }
+    let totalUntaggedInLib = 0
+    for (const r of rows) {
+      if (tagsOfNodeRow(r).length === 0) totalUntaggedInLib += 1
+    }
+    const items: Array<{ key: string; label: string; count: number }> = []
+    for (const tg of sortedAllTagNames) {
+      const c = counts.get(tg) ?? 0
+      if (c === 0 && (hasQuery || secondaryFilterCount > 0) && tagFilter !== tg) continue
+      items.push({ key: tg, label: tg, count: c })
+    }
+    if (totalUntaggedInLib > 0 || tagFilter === UNTAGGED_FILTER_KEY) {
+      if (untaggedPreCount > 0 || (!hasQuery && secondaryFilterCount === 0) || tagFilter === UNTAGGED_FILTER_KEY) {
+        items.push({ key: UNTAGGED_FILTER_KEY, label: UNTAGGED_NODE_GROUP, count: untaggedPreCount })
+      }
+    }
+    return items
+  }, [preTagFilteredRows, rows, sortedAllTagNames, hasQuery, secondaryFilterCount, tagFilter])
+
+  // 按拼音首字母排序后的当前节点列表 + 通讯录 A-Z 分段
+  const sortedFiltered = useMemo(
+    () => [...filtered].sort(compareNodeRowsByPinyin),
+    [filtered],
+  )
+  const azSections = useMemo(() => {
+    const map = new Map<string, LibRow[]>()
+    for (const r of sortedFiltered) {
+      const L = pinyinInitialOf(r.title)
+      const arr = map.get(L)
+      if (arr != null) arr.push(r)
+      else map.set(L, [r])
+    }
+    const out: Array<[string, LibRow[]]> = []
+    for (const L of AZ_INDEX_LETTERS) {
+      const arr = map.get(L)
+      if (arr != null && arr.length > 0) out.push([L, arr])
     }
     return out
-  }, [rows])
+  }, [sortedFiltered])
 
-  // 按章节目录分组
+  // 按标签分组（标签名按拼音首字母 A-Z 排序，未设置标签置底；每个标签组内节点同样按首字母 A-Z 排序）
   const groupedFiltered = useMemo(() => {
     const map = new Map<string, LibRow[]>()
-    for (const r of filtered) {
-      const g = groupOfNodeKey(r.key)
-      const arr = map.get(g)
-      if (arr != null) arr.push(r)
-      else map.set(g, [r])
+    for (const r of sortedFiltered) {
+      const rTags = tagsOfNodeRow(r)
+      const groups = tagFilter === UNTAGGED_FILTER_KEY
+        ? [UNTAGGED_NODE_GROUP]
+        : (tagFilter !== '' && rTags.includes(tagFilter))
+          ? [tagFilter]
+          : (rTags.length > 0 ? rTags : [UNTAGGED_NODE_GROUP])
+      for (const g of groups) {
+        const arr = map.get(g)
+        if (arr != null) arr.push(r)
+        else map.set(g, [r])
+      }
     }
-    return [...map.entries()]
-  }, [filtered])
+    const entries = [...map.entries()]
+    entries.sort(([a], [b]) => {
+      if (a === UNTAGGED_NODE_GROUP && b !== UNTAGGED_NODE_GROUP) return 1
+      if (b === UNTAGGED_NODE_GROUP && a !== UNTAGGED_NODE_GROUP) return -1
+      return compareTextByPinyin(a, b)
+    })
+    return entries
+  }, [sortedFiltered, tagFilter])
+
+  const availableAzSet = useMemo(() => {
+    const s = new Set<string>()
+    for (const r of sortedFiltered) s.add(pinyinInitialOf(r.title))
+    return s
+  }, [sortedFiltered])
 
   const isGroupOpen = (g: string): boolean => {
     if (query !== '') return true
     if (openGroups[g] !== undefined) return openGroups[g]
-    return true // 初次打开默认展开所有分组
+    return true
   }
   const toggleGroup = (g: string): void => {
     const nextVal = !isGroupOpen(g)
     setOpenGroups((prev) => {
       const next = { ...prev, [g]: nextVal }
-      try { localStorage.setItem('sw-nlm-groups:' + startDir, JSON.stringify(next)) } catch { /* ignore */ }
+      try { localStorage.setItem('sw-nlm-tag-groups:' + startDir, JSON.stringify(next)) } catch { /* ignore */ }
       return next
     })
+  }
+
+  const flashAzHud = (letter: string, hold: boolean): void => {
+    setAzHudLetter(letter)
+    if (azHudTimerRef.current != null) {
+      clearTimeout(azHudTimerRef.current)
+      azHudTimerRef.current = null
+    }
+    if (!hold) {
+      azHudTimerRef.current = setTimeout(() => {
+        setAzHudLetter('')
+        azHudTimerRef.current = null
+      }, 420)
+    }
+  }
+  useEffect(() => () => {
+    if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
+  }, [])
+
+  const scrollListToLetter = (letter: string, holdHud: boolean, allowCycle: boolean): void => {
+    const listEl = listRef.current
+    if (listEl == null) return
+    const scrollToTarget = (target: HTMLElement): void => {
+      const listRect = listEl.getBoundingClientRect()
+      const targetRect = target.getBoundingClientRect()
+      listEl.scrollTop = Math.max(0, listEl.scrollTop + (targetRect.top - listRect.top) - 4)
+      setActiveAzLetter(letter)
+      flashAzHud(letter, holdHud)
+    }
+    const matches = Array.from(listEl.querySelectorAll<HTMLElement>('[data-nlm-az="' + letter + '"]'))
+    if (matches.length > 0) {
+      let chosen = matches[0]
+      if (matches.length > 1 && allowCycle) {
+        const listTop = listEl.getBoundingClientRect().top
+        const afterCur = matches.find((el) => el.getBoundingClientRect().top - listTop > 18)
+        chosen = afterCur ?? matches[0]
+      }
+      scrollToTarget(chosen)
+      return
+    }
+    if (viewMode === 'group') {
+      const hitGrp = groupedFiltered.find(([, gRows]) => gRows.some((r) => pinyinInitialOf(r.title) === letter))
+      if (hitGrp != null) {
+        const gName = hitGrp[0]
+        setOpenGroups((prev) => {
+          const next = { ...prev, [gName]: true }
+          try { localStorage.setItem('sw-nlm-tag-groups:' + startDir, JSON.stringify(next)) } catch { /* ignore */ }
+          return next
+        })
+        setActiveAzLetter(letter)
+        flashAzHud(letter, holdHud)
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            const el = listRef.current?.querySelector<HTMLElement>('[data-nlm-az="' + letter + '"]')
+            if (el != null && listRef.current != null) {
+              const lr = listRef.current.getBoundingClientRect()
+              const tr = el.getBoundingClientRect()
+              listRef.current.scrollTop = Math.max(0, listRef.current.scrollTop + (tr.top - lr.top) - 4)
+            }
+          })
+        }
+      }
+    }
+  }
+
+  const resolveNearestAvailableLetter = (idx: number): string => {
+    const direct = AZ_INDEX_LETTERS[idx]
+    if (direct != null && availableAzSet.has(direct)) return direct
+    for (let dist = 1; dist < AZ_INDEX_LETTERS.length; dist += 1) {
+      const prev = idx - dist >= 0 ? AZ_INDEX_LETTERS[idx - dist] : undefined
+      if (prev != null && availableAzSet.has(prev)) return prev
+      const next = idx + dist < AZ_INDEX_LETTERS.length ? AZ_INDEX_LETTERS[idx + dist] : undefined
+      if (next != null && availableAzSet.has(next)) return next
+    }
+    return ''
+  }
+
+  const scrubAzAtClientY = (clientY: number, holdHud: boolean): void => {
+    const rail = azRailRef.current
+    if (rail == null || availableAzSet.size === 0) return
+    const rect = rail.getBoundingClientRect()
+    if (rect.height <= 0) return
+    const ratio = Math.max(0, Math.min(0.9999, (clientY - rect.top) / rect.height))
+    const idx = Math.floor(ratio * AZ_INDEX_LETTERS.length)
+    const target = resolveNearestAvailableLetter(idx)
+    if (target !== '') scrollListToLetter(target, holdHud, false)
+  }
+
+  const syncActiveAzFromScroll = (): void => {
+    if (azScrubbingRef.current) return
+    const listEl = listRef.current
+    if (listEl == null) return
+    const anchors = listEl.querySelectorAll<HTMLElement>('[data-nlm-az]')
+    if (anchors.length === 0) return
+    const listTop = listEl.getBoundingClientRect().top
+    let current = anchors[0].getAttribute('data-nlm-az') ?? ''
+    for (let i = 0; i < anchors.length; i += 1) {
+      const top = anchors[i].getBoundingClientRect().top - listTop
+      if (top <= 24) current = anchors[i].getAttribute('data-nlm-az') ?? current
+      else break
+    }
+    if (current !== '') setActiveAzLetter((prev) => (prev === current ? prev : current))
   }
 
   const batchSelectedRows = useMemo(
@@ -996,9 +1085,12 @@ export function NodeLibManager(props: {
     }
   }, [moreMenuOpen])
 
-  const rowOf = (r: LibRow): unknown => {
+  const rowOf = (r: LibRow, opts?: { hideTag?: string; reactKey?: string; azAnchor?: string }): unknown => {
     const rowSkills = Array.isArray(r.skills) ? r.skills : []
-    const rowTags = Array.isArray(r.tags) ? r.tags : []
+    const rowTags = tagsOfNodeRow(r)
+    const visibleTags = opts?.hideTag != null && opts.hideTag !== ''
+      ? rowTags.filter((tg) => tg !== opts.hideTag)
+      : rowTags
     const rowScenarios = Array.isArray(r.scenarios) ? r.scenarios : []
     const isDupTitle = dupTitleSet.has(r.title.trim())
     const excerpt = searchPrompt && query !== '' ? (promptMatches[r.key] ?? '') : ''
@@ -1014,6 +1106,7 @@ export function NodeLibManager(props: {
     const rowModelLabel = resolveModelDisplayName(availableModels.catalog, r.llmProvider, r.model)
     const tipParts = [r.title]
     if (rowTags.length > 0) tipParts.push('标签：' + rowTags.join('、'))
+    else tipParts.push('标签：' + UNTAGGED_NODE_GROUP)
     if (rowSkills.length > 0) tipParts.push('技能：' + rowSkills.join('、'))
     if (r.model != null && r.model !== '') {
       tipParts.push('模型：' + (r.llmProvider != null && r.llmProvider !== '' ? r.llmProvider + '/' + r.model : r.model))
@@ -1022,13 +1115,15 @@ export function NodeLibManager(props: {
     if (rowScenarios.length > 0) tipParts.push('所属场景：' + rowScenarios.join('、'))
     const showModelTag = rowKind === 'text' && r.model != null && r.model !== ''
     const showEffortTag = rowKind === 'text' && r.reasoningEffort != null && r.reasoningEffort !== 'low'
-    const hasSubTags = rowTags.length > 0 || (isDupTitle && rowScenarios.length > 0)
+    const showInlineSingleTag = visibleTags.length === 1 && !showModelTag && !(isDupTitle && rowTags.length === 0)
+    const showWrapTagRow = (!showInlineSingleTag && visibleTags.length > 0) || (isDupTitle && rowTags.length === 0 && rowScenarios.length > 0)
     return h('button', {
-      key: r.key,
+      key: opts?.reactKey ?? r.key,
       type: 'button',
+      'data-nlm-az': opts?.azAnchor,
       className: 'sw-nlm-row' + (!batchMode && r.key === selKey ? ' on' : '') + (batchMode && checked ? ' on' : ''),
       title: tipParts.join('\n'),
-      style: (excerpt !== '' || hasSubTags) ? { flexWrap: 'wrap' } : undefined,
+      style: (excerpt !== '' || showWrapTagRow) ? { flexWrap: 'wrap' } : undefined,
       onClick: () => { if (batchMode) toggleBatchKey(r.key); else pickNode(r.key) },
     },
       batchMode
@@ -1065,11 +1160,16 @@ export function NodeLibManager(props: {
       kindTag != null
         ? h('span', { className: 'sw-nlm-kindtag ' + kindTag.cls }, kindTag.label)
         : null,
-      hasSubTags
+      showInlineSingleTag
+        ? h('span', {
+          className: 'sw-nlm-tag is-inline',
+        }, visibleTags[0])
+        : null,
+      showWrapTagRow
         ? h('div', { className: 'sw-nlm-tagrow' },
-          ...rowTags.map((tg) => h('span', {
+          ...visibleTags.map((tg) => h('span', {
             key: 'rt-' + tg,
-            className: 'sw-nlm-tag' + (isDupTitle ? ' is-dup' : ''),
+            className: 'sw-nlm-tag',
           }, tg)),
           isDupTitle && rowTags.length === 0
             ? rowScenarios.slice(0, 2).map((sc) => h('span', {
@@ -1173,7 +1273,7 @@ export function NodeLibManager(props: {
           h('div', {
             className: 'sw-hdr-submeta sw-nlm-sticky-path',
           },
-            h('span', null, groupOfNodeKey(d.key)),
+            h('span', null, tags.length > 0 ? tags.join(' · ') : UNTAGGED_NODE_GROUP),
             h('span', {
               className: saving ? 'sw-badge' : (curDirty ? 'sw-badge sw-badge-warn' : 'sw-badge sw-badge-ok'),
             }, saving ? '保存中…' : (curDirty ? '未保存' : '已保存')),
@@ -1231,7 +1331,7 @@ export function NodeLibManager(props: {
             items: [
               { label: '节点编号', value: d.id },
               { label: '完整路径', value: d.key },
-              { label: '所属章节', value: groupOfNodeKey(d.key) },
+              { label: '存储目录', value: groupOfNodeKey(d.key) },
               { label: '定义版本', value: 'v' + String(d.version) },
               '修改保存后影响后续新建项目；已有项目可点击「同步本节点」按需覆盖同步。',
             ],
@@ -1506,13 +1606,22 @@ export function NodeLibManager(props: {
                   'aria-pressed': tagFilter === '',
                   onClick: () => setTagFilter(''),
                 }, '全部标签'),
-                ...allTags.map((t) => h('button', {
+                ...[...allTags].sort((a, b) => compareTextByPinyin(a.name, b.name)).map((t) => h('button', {
                   key: 'fp-tg-' + t.name,
                   type: 'button',
                   className: 'sw-nlm-fltpill' + (tagFilter === t.name ? ' on' : ''),
                   'aria-pressed': tagFilter === t.name,
                   onClick: () => setTagFilter(tagFilter === t.name ? '' : t.name),
                 }, t.name + ' (' + String(t.count) + ')')),
+                rows.some((r) => tagsOfNodeRow(r).length === 0)
+                  ? h('button', {
+                    key: 'fp-tg-untagged',
+                    type: 'button',
+                    className: 'sw-nlm-fltpill' + (tagFilter === UNTAGGED_FILTER_KEY ? ' on' : ''),
+                    'aria-pressed': tagFilter === UNTAGGED_FILTER_KEY,
+                    onClick: () => setTagFilter(tagFilter === UNTAGGED_FILTER_KEY ? '' : UNTAGGED_FILTER_KEY),
+                  }, UNTAGGED_NODE_GROUP + ' (' + String(rows.filter((r) => tagsOfNodeRow(r).length === 0).length) + ')')
+                  : null,
               ),
           ),
           activeFilterCount > 0
@@ -1566,7 +1675,7 @@ export function NodeLibManager(props: {
           setNewFormErr('')
           setNewFormTitle('')
           setNewNodeKind('generated')
-          setNewNodeGroup(allGroupNames[0] ?? '00-自定义节点')
+          setNewNodeGroup(tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : (sortedAllTagNames[0] ?? ''))
           setNewNodeCustomGroup('')
           setNewFormOpen((v) => !v)
         },
@@ -1637,11 +1746,7 @@ export function NodeLibManager(props: {
                 key: nk,
                 type: 'button',
                 className: 'sw-edseg-b' + (newNodeKind === nk ? ' on' : ''),
-                onClick: () => {
-                  setNewNodeKind(nk)
-                  if (nk === 'form') setNewNodeGroup('00-自定义表单')
-                  else if (newNodeGroup === '00-自定义表单' && allGroupNames.length > 0) setNewNodeGroup(allGroupNames[0])
-                },
+                onClick: () => setNewNodeKind(nk),
               }, nk === 'generated' ? '生成类' : nk === 'fixed' ? '固定模板' : '表单类')),
             ),
             h('span', { className: 'sw-grow' }),
@@ -1651,21 +1756,20 @@ export function NodeLibManager(props: {
             h('select', {
               className: 'sw-input',
               style: { flex: '0 1 200px', minWidth: '140px' },
-              'aria-label': '目标章节分组',
+              'aria-label': '所属标签',
               value: newNodeGroup,
               onChange: (e: { target: { value: string } }) => setNewNodeGroup(e.target.value),
             },
-              allGroupNames.map((g) => h('option', { key: g, value: g }, g)),
-              !allGroupNames.includes('00-自定义表单') ? h('option', { value: '00-自定义表单' }, '00-自定义表单') : null,
-              !allGroupNames.includes('00-自定义节点') ? h('option', { value: '00-自定义节点' }, '00-自定义节点') : null,
-              h('option', { value: '__custom__' }, '+ 自定义分组…'),
+              h('option', { value: '' }, '暂不设标签'),
+              sortedAllTagNames.map((tg) => h('option', { key: tg, value: tg }, '标签：' + tg)),
+              h('option', { value: '__custom__' }, '+ 新建标签…'),
             ),
             newNodeGroup === '__custom__'
               ? h('input', {
                 className: 'sw-input',
                 style: { flex: '0 1 180px', minWidth: '120px' },
                 value: newNodeCustomGroup,
-                placeholder: '输入分组目录名',
+                placeholder: '输入新标签名称',
                 onInput: (e: { target: { value: string } }) => setNewNodeCustomGroup(e.target.value),
               })
               : null,
@@ -1689,9 +1793,8 @@ export function NodeLibManager(props: {
                   setNewFormBusy(true); setNewFormErr('')
                   try {
                     const t = newFormTitle.trim()
-                    const grp = newNodeGroup === '__custom__'
-                      ? (newNodeCustomGroup.trim() || (newNodeKind === 'form' ? '00-自定义表单' : '00-自定义节点'))
-                      : (newNodeGroup || (newNodeKind === 'form' ? '00-自定义表单' : '00-自定义节点'))
+                    const chosenTag = newNodeGroup === '__custom__' ? newNodeCustomGroup.trim() : newNodeGroup.trim()
+                    const grp = newNodeKind === 'form' ? '00-自定义表单' : '00-自定义节点'
                     const payload: Record<string, unknown> = {
                       dir: startDir,
                       nodeKind: newNodeKind,
@@ -1710,6 +1813,9 @@ export function NodeLibManager(props: {
                     }
                     const j = await apiPost<{ ok?: boolean; key?: string; id?: string; error?: string }>(API + '/library/node/create', payload)
                     if (j.ok !== true || j.key == null) { setNewFormErr(String(j.error ?? '创建失败')); return }
+                    if (chosenTag !== '') {
+                      await apiPost(API + '/library/scenario-node', { dir: startDir, key: j.key, tags: [chosenTag] }).catch(() => null)
+                    }
                     setNewFormOpen(false)
                     setNewFormTitle('')
                     props.toast('已新建节点「' + t + '」')
@@ -1792,7 +1898,7 @@ export function NodeLibManager(props: {
               h('input', {
                 className: 'sw-input sw-nlm-q',
                 value: q,
-                placeholder: '搜索名称 / 标签 / 章节 / 技能…',
+                placeholder: '搜索名称 / 标签 / 首字母 / 技能…',
                 'aria-label': '搜索节点',
                 onChange: (e: { target: { value: string } }) => setQ(e.target.value),
               }),
@@ -1837,19 +1943,45 @@ export function NodeLibManager(props: {
             h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '列表视图' },
               h('button', {
                 type: 'button',
-                className: viewMode === 'group' ? 'on' : undefined,
-                title: '按章节目录分组折叠',
-                onClick: () => setViewMode('group'),
-              }, '分组'),
+                className: viewMode === 'flat' ? 'on' : undefined,
+                title: '按标签切换 + 通讯录首字母 A-Z 视图',
+                onClick: () => setViewMode('flat'),
+              }, '首字母'),
               h('button', {
                 type: 'button',
-                className: viewMode === 'flat' ? 'on' : undefined,
-                title: '平铺全部节点列表',
-                onClick: () => setViewMode('flat'),
-              }, '平铺'),
+                className: viewMode === 'group' ? 'on' : undefined,
+                title: '按标签分组折叠视图（组内按首字母 A-Z 排序）',
+                onClick: () => setViewMode('group'),
+              }, '标签组'),
             ),
           ),
-          activeFilterCount > 0
+          rows.length > 0 && tagCategoryPills.length > 0
+            ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按标签分类' },
+              h('button', {
+                key: 'tc-all',
+                type: 'button',
+                role: 'tab',
+                'aria-selected': tagFilter === '',
+                className: 'sw-nlm-tagcat' + (tagFilter === '' ? ' on' : ''),
+                onClick: () => setTagFilter(''),
+              },
+                h('span', { className: 'sw-nlm-tagcat-t' }, '全部'),
+                h('span', { className: 'sw-nlm-tagcat-c' }, String(preTagFilteredRows.length)),
+              ),
+              ...tagCategoryPills.map((tc) => h('button', {
+                key: 'tc-' + tc.key,
+                type: 'button',
+                role: 'tab',
+                'aria-selected': tagFilter === tc.key,
+                className: 'sw-nlm-tagcat' + (tagFilter === tc.key ? ' on' : '') + (tc.key === UNTAGGED_FILTER_KEY ? ' is-untagged' : ''),
+                onClick: () => setTagFilter(tagFilter === tc.key ? '' : tc.key),
+              },
+                h('span', { className: 'sw-nlm-tagcat-t' }, tc.label),
+                h('span', { className: 'sw-nlm-tagcat-c' }, String(tc.count)),
+              )),
+            )
+            : null,
+          (secondaryFilterCount > 0 || (tagFilter !== '' && tagCategoryPills.length === 0))
             ? h('div', { className: 'sw-nlm-fltbar', role: 'region', 'aria-label': '已生效筛选条件' },
               h('div', { className: 'sw-nlm-fltchips' },
                 kind !== 'all'
@@ -1874,9 +2006,9 @@ export function NodeLibManager(props: {
                     }, '×'),
                   )
                   : null,
-                tagFilter !== ''
+                tagFilter !== '' && tagCategoryPills.length === 0
                   ? h('span', { key: 'fc-tag', className: 'sw-nlm-fltchip' },
-                    '标签：' + tagFilter,
+                    '标签：' + (tagFilter === UNTAGGED_FILTER_KEY ? UNTAGGED_NODE_GROUP : tagFilter),
                     h('button', {
                       type: 'button',
                       className: 'sw-nlm-fltchip-x',
@@ -1911,62 +2043,168 @@ export function NodeLibManager(props: {
               }, '重置筛选查看全部'),
             )
             : null,
-          h('div', { className: 'sw-nlm-list' },
-            listErr !== ''
-              ? h('div', { className: 'sw-nlm-empty' }, '读取节点库失败：' + listErr)
-              : listBusy
-                ? h('div', { className: 'sw-nlm-empty' }, '正在读节点库…')
-                : rows.length === 0
-                  ? h('div', { className: 'sw-nlm-empty' },
-                    startDir === ''
-                      ? '全局节点库暂无节点，点击右上角「+ 新建节点」即可开始创建。'
-                      : '这个场景没有可浏览的节点。',
-                    h('br'),
-                    startDir === ''
-                      ? '创建完成后可前往「场景管理」新建空白场景并将节点加入章节。'
-                      : '检查场景的 units.nodesDir 是否指向节点库目录、库里是否有 `<key>.json` 与 `_index.json`。')
-                  : filtered.length === 0
-                    ? (hiddenMatchCount > 0
-                      ? h('div', { className: 'sw-nlm-empty' },
-                        h('div', null, `当前筛选隐藏了 ${hiddenMatchCount} 个匹配节点`),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini pri',
-                          style: { marginTop: '10px' },
-                          onClick: resetListFilters,
-                        }, '重置筛选查看全部'),
-                      )
-                      : h('div', { className: 'sw-nlm-empty' }, '没有匹配的节点：换个关键词或点「全部」'))
-                    : viewMode === 'flat'
-                      ? filtered.map(rowOf)
-                      : groupedFiltered.map(([gName, gRows]) => {
-                        const opened = isGroupOpen(gName)
-                        const hasSelected = selKey !== '' && gRows.some((r) => r.key === selKey)
-                        const selInGrp = batchMode ? gRows.filter((r) => batchSel[r.key] === true).length : 0
-                        const allGrp = batchMode && gRows.length > 0 && selInGrp === gRows.length
-                        const someGrp = batchMode && selInGrp > 0 && selInGrp < gRows.length
-                        return h('div', { key: 'grp-' + gName, className: 'sw-nlm-grp' },
-                          h('div', {
-                            className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
-                            onClick: () => toggleGroup(gName),
-                          },
-                            batchMode
-                              ? h('input', {
-                                type: 'checkbox',
-                                checked: allGrp,
-                                ref: (el: HTMLInputElement | null) => { if (el != null) el.indeterminate = someGrp },
-                                title: allGrp ? '取消勾选整章' : '全选该整章',
-                                onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                                onChange: () => toggleBatchGroup(gRows),
-                              })
-                              : null,
-                            h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
-                            h('span', { className: 'sw-nlm-grp-t' }, gName),
-                            h('span', { className: 'sw-nlm-grp-cnt' }, String(gRows.length)),
-                          ),
-                          opened ? h('div', { className: 'sw-nlm-grp-kids' }, gRows.map(rowOf)) : null,
+          h('div', { className: 'sw-nlm-listwrap' },
+            h('div', {
+              ref: listRef,
+              className: 'sw-nlm-list',
+              onScroll: syncActiveAzFromScroll,
+            },
+              listErr !== ''
+                ? h('div', { className: 'sw-nlm-empty' }, '读取节点库失败：' + listErr)
+                : listBusy
+                  ? h('div', { className: 'sw-nlm-empty' }, '正在读节点库…')
+                  : rows.length === 0
+                    ? h('div', { className: 'sw-nlm-empty' },
+                      startDir === ''
+                        ? '全局节点库暂无节点，点击右上角「+ 新建节点」即可开始创建。'
+                        : '这个场景没有可浏览的节点。',
+                      h('br'),
+                      startDir === ''
+                        ? '创建完成后可前往「场景管理」新建空白场景并将节点加入章节。'
+                        : '检查场景的 units.nodesDir 是否指向节点库目录、库里是否有 `<key>.json` 与 `_index.json`。')
+                    : filtered.length === 0
+                      ? (hiddenMatchCount > 0
+                        ? h('div', { className: 'sw-nlm-empty' },
+                          h('div', null, `当前筛选隐藏了 ${hiddenMatchCount} 个匹配节点`),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini pri',
+                            style: { marginTop: '10px' },
+                            onClick: resetListFilters,
+                          }, '重置筛选查看全部'),
                         )
-                      })),
+                        : tagFilter !== ''
+                          ? h('div', { className: 'sw-nlm-empty' },
+                            h('div', null, '当前标签下暂无匹配节点'),
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-mini pri',
+                              style: { marginTop: '10px' },
+                              onClick: () => setTagFilter(''),
+                            }, '查看全部节点'),
+                          )
+                          : h('div', { className: 'sw-nlm-empty' }, '没有匹配的节点：换个关键词或点「全部」'))
+                      : viewMode === 'flat'
+                        ? azSections.map(([letter, secRows]) => {
+                          const hideTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : undefined
+                          const allSecChecked = batchMode && secRows.length > 0 && secRows.every((r) => batchSel[r.key] === true)
+                          return h('div', { key: 'az-' + letter, className: 'sw-nlm-azsec' },
+                            h('div', {
+                              className: 'sw-nlm-azsec-h',
+                              'data-nlm-az': letter,
+                            },
+                              h('span', { className: 'sw-nlm-azsec-l' }, letter),
+                              h('span', { className: 'sw-nlm-azsec-c' }, String(secRows.length)),
+                              batchMode
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'sw-nlm-azsec-sel',
+                                  onClick: () => toggleBatchGroup(secRows),
+                                }, allSecChecked ? '取消本组' : '全选')
+                                : null,
+                            ),
+                            ...secRows.map((r) => rowOf(r, { hideTag })),
+                          )
+                        })
+                        : groupedFiltered.map(([gName, gRows]) => {
+                          const opened = isGroupOpen(gName)
+                          const hasSelected = selKey !== '' && gRows.some((r) => r.key === selKey)
+                          const selInGrp = batchMode ? gRows.filter((r) => batchSel[r.key] === true).length : 0
+                          const allGrp = batchMode && gRows.length > 0 && selInGrp === gRows.length
+                          const someGrp = batchMode && selInGrp > 0 && selInGrp < gRows.length
+                          const seenAz = new Set<string>()
+                          return h('div', { key: 'grp-' + gName, className: 'sw-nlm-grp' },
+                            h('div', {
+                              className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
+                              onClick: () => toggleGroup(gName),
+                            },
+                              batchMode
+                                ? h('input', {
+                                  type: 'checkbox',
+                                  checked: allGrp,
+                                  ref: (el: HTMLInputElement | null) => { if (el != null) el.indeterminate = someGrp },
+                                  title: allGrp ? '取消勾选该标签下节点' : '全选该标签下节点',
+                                  onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                                  onChange: () => toggleBatchGroup(gRows),
+                                })
+                                : null,
+                              h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
+                              h('span', { className: 'sw-nlm-grp-t' }, gName),
+                              h('span', { className: 'sw-nlm-grp-cnt' }, String(gRows.length)),
+                            ),
+                            opened
+                              ? h('div', { className: 'sw-nlm-grp-kids' },
+                                gRows.map((r) => {
+                                  const L = pinyinInitialOf(r.title)
+                                  let azAnchor: string | undefined
+                                  if (!seenAz.has(L)) { seenAz.add(L); azAnchor = L }
+                                  return rowOf(r, {
+                                    hideTag: gName === UNTAGGED_NODE_GROUP ? undefined : gName,
+                                    reactKey: gName + '::' + r.key,
+                                    azAnchor,
+                                  })
+                                }),
+                              )
+                              : null,
+                          )
+                        }),
+            ),
+            filtered.length > 0 && listErr === '' && !listBusy
+              ? h('nav', {
+                ref: azRailRef,
+                className: 'sw-nlm-azrail',
+                'aria-label': '首字母快速索引',
+                onPointerDown: (e: PointerEvent & { currentTarget: HTMLElement; target: EventTarget | null }) => {
+                  const btn = (e.target as HTMLElement | null)?.closest?.('[data-az-btn]') as HTMLElement | null
+                  const directLetter = btn?.getAttribute('data-az-btn') ?? ''
+                  azScrubbingRef.current = true
+                  try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
+                  if (directLetter !== '' && availableAzSet.has(directLetter)) {
+                    scrollListToLetter(directLetter, true, true)
+                  } else {
+                    scrubAzAtClientY(e.clientY, true)
+                  }
+                },
+                onPointerMove: (e: PointerEvent) => {
+                  if (!azScrubbingRef.current) return
+                  scrubAzAtClientY(e.clientY, true)
+                },
+                onPointerUp: (e: PointerEvent & { currentTarget: HTMLElement }) => {
+                  if (!azScrubbingRef.current) return
+                  azScrubbingRef.current = false
+                  try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+                  if (azHudLetter !== '') flashAzHud(azHudLetter, false)
+                },
+                onPointerCancel: () => {
+                  azScrubbingRef.current = false
+                  if (azHudLetter !== '') flashAzHud(azHudLetter, false)
+                },
+              },
+                ...AZ_INDEX_LETTERS.map((L) => {
+                  const hasHit = availableAzSet.has(L)
+                  const isCur = hasHit && activeAzLetter === L
+                  return h('button', {
+                    key: 'azb-' + L,
+                    type: 'button',
+                    tabIndex: hasHit ? 0 : -1,
+                    'data-az-btn': L,
+                    'aria-disabled': !hasHit,
+                    className: 'sw-nlm-azbtn' + (hasHit ? '' : ' is-empty') + (isCur ? ' on' : ''),
+                    title: hasHit ? ('跳转至 ' + L) : undefined,
+                    onKeyDown: (e: KeyboardEvent) => {
+                      if (hasHit && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault()
+                        scrollListToLetter(L, false, true)
+                      }
+                    },
+                  }, L)
+                }),
+              )
+              : null,
+            azHudLetter !== ''
+              ? h('div', { className: 'sw-nlm-azhud', 'aria-hidden': 'true' }, azHudLetter)
+              : null,
+          ),
           filterPopover)
           : null,
         !isMobile || mobilePane === 'detail'

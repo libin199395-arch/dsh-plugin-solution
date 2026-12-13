@@ -24,6 +24,7 @@ import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
 import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, type HomeSortMode } from './home-filter.js'
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
+import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, fmtMin, type RState, type ThemePref } from './ui-shared.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
 import type {
@@ -218,6 +219,8 @@ export function Entry(props: {
   const [build, setBuild] = useState<RState['build']>(undefined)
   /** Prompt 202：接收来自顶层「工作台助手」uiActions 的受控刷新与管理弹层直达请求 */
   const lastRefreshSeqRef = useRef(props.refreshSeq ?? 0)
+  const homeMainRef = useRef<HTMLElement | null>(null)
+  const todoCtrl = useHomeTodosController({ dialogs, homeMainRef, toast: props.toast })
   const lastHandledMgrSeqRef = useRef(0)
 
   /**
@@ -248,7 +251,7 @@ export function Entry(props: {
         fetch(API + '/build'),
       ])
       // v0.26.0：工作区列表拿不到不影响建项目（旧服务端没有这条路由）
-      await loadWorkspaces()
+      await Promise.all([loadWorkspaces(), todoCtrl.loadTodos()])
       // /build 失败不影响入口屏（老服务端没有这条路由 → 只是不显示版本号，不弹错）
       try {
         const jb = await bodyOf<{ ok?: boolean; build?: RState['build'] }>(rb)
@@ -948,8 +951,8 @@ export function Entry(props: {
   }, [scnMenuOpen, catMenuOpen, sortMenuOpen])
   const qNorm = searchQ.trim().toLowerCase()
   const filteredDialogs = useMemo(
-    () => filterAndSortHomeDialogs(dialogs, { scnFilter, catFilter, searchQ, sortBy }),
-    [dialogs, scnFilter, catFilter, searchQ, sortBy],
+    () => filterAndSortHomeDialogs(dialogs, { scnFilter, catFilter, searchQ, sortBy, todoDirs: todoCtrl.todoDirsSet }),
+    [dialogs, scnFilter, catFilter, searchQ, sortBy, todoCtrl.todoDirsSet],
   )
   const hasSearchOrScnFilter = qNorm !== '' || scnFilter !== '__all__'
   const hasFilter = hasSearchOrScnFilter || catFilter !== '__all__'
@@ -986,7 +989,9 @@ export function Entry(props: {
     ? '全部分类'
     : catFilter === '__starred__'
       ? '星标项目'
-      : catFilter === '__uncategorized__'
+      : catFilter === '__has_todo__'
+        ? '有关联待办'
+        : catFilter === '__uncategorized__'
         ? '未分类'
         : catFilter
   const sortLabelMap: Record<HomeSortMode, string> = {
@@ -1129,8 +1134,8 @@ export function Entry(props: {
       ),
     ),
     // 主工作区（浅灰画布 + 2 列项目卡片网格）
-    h('main', { className: 'sw-home-main' },
-      h('div', { className: 'sw-home-main-in' },
+    h('main', { ref: homeMainRef, className: 'sw-home-main' },
+      h('div', { className: 'sw-home-main-in' + (!todoCtrl.todoCollapsed ? ' has-todo-side' : '') },
         cloudAuto.connected && cloudAuto.conflicts.length > 0 && cloudConflictDismissSig !== conflictSignatureOf(cloudAuto.conflicts)
           ? h('div', { className: 'sw-cs-conflict-bar', role: 'status', style: { marginTop: 0, marginBottom: '12px' } },
             h('span', { className: 'sw-cs-conflict-bar-txt' }, formatConflictSummary(cloudAuto.conflicts)),
@@ -1150,16 +1155,15 @@ export function Entry(props: {
             ),
           )
           : null,
+        h('div', { className: 'sw-home-grid' + (todoCtrl.todoCollapsed ? ' is-todo-collapsed' : '') + (todoCtrl.todoSide === 'left' ? ' is-todo-left' : '') },
+          h('div', { className: 'sw-home-proj-col' },
         h('div', { className: 'sw-home-head' },
           h('div', { className: 'sw-home-head-l' },
             h('h1', { className: 'sw-home-h1' }, '我的项目'),
-            h('span', { className: 'sw-home-stat' },
-              '共 ' + String(dialogs.length) + ' 个项目'
-              + (catSummary.starredCount > 0 ? ' · 星标 ' + String(catSummary.starredCount) : '')
-              + (catSummary.categories.length > 0 ? ' · ' + String(catSummary.categories.length) + ' 个分类' : ''),
-            ),
+            h('span', { className: 'sw-home-stat' }, '共 ' + String(dialogs.length) + ' 个项目'),
           ),
           h('div', { className: 'sw-home-acts' },
+            renderHomeTodoRestoreBtn(todoCtrl),
             h('button', {
               type: 'button',
               className: 'sw-btn',
@@ -1183,34 +1187,43 @@ export function Entry(props: {
         dialogs.length === 0
           ? null
           : h('div', { className: 'sw-home-filterbar' },
-            showScenarioFilter
-              ? h('div', { ref: scnWrapRef, className: 'sw-home-scn-wrap' },
+            /* 场景 + 分类/星标 合并单一下拉筛选 */
+            (() => {
+              const hasDropFilter = scnFilter !== '__all__' || catFilter !== '__all__'
+              const scnTxt = scnFilter === '__all__'
+                ? ''
+                : (activeScnOpt?.label ?? (scnFilter === '__standalone__' ? '独立导入' : scnFilter))
+              const catTxt = catFilter === '__all__' ? '' : activeCatLabel
+              const triggerTxt = !hasDropFilter
+                ? '筛选：全部'
+                : '筛选：' + [catTxt, scnTxt].filter((x) => x !== '').join(' · ')
+              const chkEl = h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, h(UiIcon, { name: 'check', size: 13.5 }))
+              return h('div', { ref: scnWrapRef, className: 'sw-home-scn-wrap' },
                 h('button', {
                   type: 'button',
-                  className: 'sw-home-scn-trigger' + (scnFilter !== '__all__' ? ' active' : '') + (scnMenuOpen ? ' open' : ''),
+                  className: 'sw-home-scn-trigger' + (hasDropFilter ? ' active' : '') + (scnMenuOpen ? ' open' : ''),
                   'aria-expanded': scnMenuOpen,
                   'aria-haspopup': 'listbox',
-                  title: scnFilter === '__all__'
-                    ? '按场景筛选项目'
-                    : '当前筛选：' + (activeScnOpt?.label ?? (scnFilter === '__standalone__' ? '独立导入' : scnFilter)),
-                  onClick: () => setScnMenuOpen((v) => !v),
+                  title: hasDropFilter ? '当前' + triggerTxt : '按分类、星标或编制场景筛选项目',
+                  onClick: () => { setScnMenuOpen((v) => !v); setCatMenuOpen(false); setSortMenuOpen(false) },
                 },
-                  h('span', { className: 'sw-home-scn-lbl' },
-                    scnFilter === '__all__'
-                      ? '全部场景'
-                      : (activeScnOpt?.label ?? (scnFilter === '__standalone__' ? '独立导入' : scnFilter)),
-                  ),
-                  scnFilter === '__all__'
-                    ? h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true }, '▾')
+                  h('span', { className: 'sw-home-scn-lbl' }, triggerTxt),
+                  !hasDropFilter
+                    ? h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true },
+                      h('svg', { width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                        h('path', { d: 'M2.75 4.5L6 7.75 9.25 4.5' }),
+                      ),
+                    )
                     : h('span', {
                       role: 'button',
                       tabIndex: 0,
                       className: 'sw-home-scn-clr',
-                      'aria-label': '重置场景筛选',
-                      title: '重置为全部场景',
+                      'aria-label': '重置筛选',
+                      title: '重置为全部项目',
                       onClick: (e: { stopPropagation(): void }) => {
                         e.stopPropagation()
                         setScnFilter('__all__')
+                        setCatFilter('__all__')
                         setScnMenuOpen(false)
                       },
                       onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
@@ -1218,163 +1231,127 @@ export function Entry(props: {
                           e.preventDefault()
                           e.stopPropagation()
                           setScnFilter('__all__')
+                          setCatFilter('__all__')
                           setScnMenuOpen(false)
                         }
                       },
                     }, '×'),
                 ),
                 scnMenuOpen
-                  ? h('div', { className: 'sw-home-scn-menu', role: 'listbox', 'aria-label': '按场景筛选项目' },
+                  ? h('div', { className: 'sw-home-scn-menu sw-home-unified-menu', role: 'listbox', 'aria-label': '筛选项目' },
                     h('button', {
                       type: 'button',
                       role: 'option',
-                      'aria-selected': scnFilter === '__all__',
-                      className: 'sw-home-scn-opt' + (scnFilter === '__all__' ? ' on' : ''),
-                      onClick: () => { setScnFilter('__all__'); setScnMenuOpen(false) },
+                      'aria-selected': !hasDropFilter,
+                      className: 'sw-home-scn-opt' + (!hasDropFilter ? ' on' : ''),
+                      onClick: () => { setScnFilter('__all__'); setCatFilter('__all__'); setScnMenuOpen(false) },
                     },
-                      h('span', { className: 'sw-home-scn-opt-l' },
-                        h('span', { className: 'sw-home-scn-opt-name' }, '全部场景'),
-                      ),
+                      h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '全部项目')),
                       h('span', { className: 'sw-home-scn-opt-r' },
                         h('span', { className: 'sw-home-scn-opt-cnt' }, String(dialogs.length)),
-                        scnFilter === '__all__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                        !hasDropFilter ? chkEl : null,
                       ),
                     ),
-                    ...scenarioFilterOpts.map((opt) => {
-                      const selected = scnFilter === opt.value
+                    h('div', { className: 'sw-home-menu-sep', role: 'separator' }),
+                    h('div', { className: 'sw-home-menu-grp' }, '按分类'),
+                    h('button', {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': catFilter === '__starred__',
+                      className: 'sw-home-scn-opt' + (catFilter === '__starred__' ? ' on' : '') + (catSummary.starredCount === 0 ? ' zero' : ''),
+                      onClick: () => {
+                        setCatFilter(catFilter === '__starred__' ? '__all__' : '__starred__')
+                        setScnMenuOpen(false)
+                      },
+                    },
+                      h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '星标项目')),
+                      h('span', { className: 'sw-home-scn-opt-r' },
+                        h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.starredCount)),
+                        catFilter === '__starred__' ? chkEl : null,
+                      ),
+                    ),
+                    h('button', {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': catFilter === '__has_todo__',
+                      className: 'sw-home-scn-opt' + (catFilter === '__has_todo__' ? ' on' : '') + (todoCtrl.todoDirsSet.size === 0 ? ' zero' : ''),
+                      onClick: () => { setCatFilter(catFilter === '__has_todo__' ? '__all__' : '__has_todo__'); setScnMenuOpen(false) },
+                    },
+                      h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '有关联待办')),
+                      h('span', { className: 'sw-home-scn-opt-r' }, h('span', { className: 'sw-home-scn-opt-cnt' }, String(todoCtrl.todoDirsSet.size)), catFilter === '__has_todo__' ? chkEl : null),
+                    ),
+                    ...catSummary.categories.map((opt) => {
+                      const selected = catFilter === opt.value
                       return h('button', {
-                        key: 'sf-' + opt.value,
+                        key: 'cf-' + opt.value,
                         type: 'button',
                         role: 'option',
                         'aria-selected': selected,
-                        className: 'sw-home-scn-opt' + (selected ? ' on' : '') + (opt.count === 0 ? ' zero' : ''),
-                        title: opt.historical ? '该场景包已不在当前场景库中，仅按项目历史记录筛选' : undefined,
-                        onClick: () => { setScnFilter(opt.value); setScnMenuOpen(false) },
+                        className: 'sw-home-scn-opt' + (selected ? ' on' : ''),
+                        onClick: () => {
+                          setCatFilter(selected ? '__all__' : opt.value)
+                          setScnMenuOpen(false)
+                        },
                       },
-                        h('span', { className: 'sw-home-scn-opt-l' },
-                          h('span', { className: 'sw-home-scn-opt-name' }, opt.label),
-                          opt.historical ? h('span', { className: 'sw-home-scn-hist' }, '历史') : null,
-                        ),
+                        h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, opt.label)),
                         h('span', { className: 'sw-home-scn-opt-r' },
                           h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
-                          selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                          selected ? chkEl : null,
                         ),
                       )
                     }),
+                    catSummary.categories.length > 0 && catSummary.uncategorizedCount > 0
+                      ? h('button', {
+                        type: 'button',
+                        role: 'option',
+                        'aria-selected': catFilter === '__uncategorized__',
+                        className: 'sw-home-scn-opt' + (catFilter === '__uncategorized__' ? ' on' : ''),
+                        onClick: () => {
+                          setCatFilter(catFilter === '__uncategorized__' ? '__all__' : '__uncategorized__')
+                          setScnMenuOpen(false)
+                        },
+                      },
+                        h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '未分类')),
+                        h('span', { className: 'sw-home-scn-opt-r' },
+                          h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.uncategorizedCount)),
+                          catFilter === '__uncategorized__' ? chkEl : null,
+                        ),
+                      )
+                      : null,
+                    ...(showScenarioFilter
+                      ? [
+                        h('div', { key: 'sep-scn', className: 'sw-home-menu-sep', role: 'separator' }),
+                        h('div', { key: 'grp-scn', className: 'sw-home-menu-grp' }, '按场景'),
+                        ...scenarioFilterOpts.map((opt) => {
+                          const selected = scnFilter === opt.value
+                          return h('button', {
+                            key: 'sf-' + opt.value,
+                            type: 'button',
+                            role: 'option',
+                            'aria-selected': selected,
+                            className: 'sw-home-scn-opt' + (selected ? ' on' : '') + (opt.count === 0 ? ' zero' : ''),
+                            title: opt.historical ? '该场景包已不在当前场景库中，仅按项目历史记录筛选' : undefined,
+                            onClick: () => {
+                              setScnFilter(selected ? '__all__' : opt.value)
+                              setScnMenuOpen(false)
+                            },
+                          },
+                            h('span', { className: 'sw-home-scn-opt-l' },
+                              h('span', { className: 'sw-home-scn-opt-name' }, opt.label),
+                              opt.historical ? h('span', { className: 'sw-home-scn-hist' }, '历史') : null,
+                            ),
+                            h('span', { className: 'sw-home-scn-opt-r' },
+                              h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
+                              selected ? chkEl : null,
+                            ),
+                          )
+                        }),
+                      ]
+                      : []),
                   )
                   : null,
               )
-              : null,
-            /* 自定义分类与星标筛选下拉 */
-            h('div', { ref: catWrapRef, className: 'sw-home-scn-wrap' },
-              h('button', {
-                type: 'button',
-                className: 'sw-home-scn-trigger' + (catFilter !== '__all__' ? ' active' : '') + (catMenuOpen ? ' open' : ''),
-                'aria-expanded': catMenuOpen,
-                'aria-haspopup': 'listbox',
-                title: catFilter === '__all__' ? '按项目分类或星标筛选' : '当前分类筛选：' + activeCatLabel,
-                onClick: () => { setCatMenuOpen((v) => !v); setScnMenuOpen(false); setSortMenuOpen(false) },
-              },
-                catFilter === '__starred__'
-                  ? h('span', { className: 'sw-home-star-ic', 'aria-hidden': true }, '★')
-                  : null,
-                h('span', { className: 'sw-home-scn-lbl' }, activeCatLabel),
-                catFilter === '__all__'
-                  ? h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true }, '▾')
-                  : h('span', {
-                    role: 'button',
-                    tabIndex: 0,
-                    className: 'sw-home-scn-clr',
-                    'aria-label': '重置分类筛选',
-                    title: '重置为全部分类',
-                    onClick: (e: { stopPropagation(): void }) => {
-                      e.stopPropagation()
-                      setCatFilter('__all__')
-                      setCatMenuOpen(false)
-                    },
-                    onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        e.stopPropagation()
-                        setCatFilter('__all__')
-                        setCatMenuOpen(false)
-                      }
-                    },
-                  }, '×'),
-              ),
-              catMenuOpen
-                ? h('div', { className: 'sw-home-scn-menu', role: 'listbox', 'aria-label': '按项目分类筛选' },
-                  h('button', {
-                    type: 'button',
-                    role: 'option',
-                    'aria-selected': catFilter === '__all__',
-                    className: 'sw-home-scn-opt' + (catFilter === '__all__' ? ' on' : ''),
-                    onClick: () => { setCatFilter('__all__'); setCatMenuOpen(false) },
-                  },
-                    h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '全部分类')),
-                    h('span', { className: 'sw-home-scn-opt-r' },
-                      h('span', { className: 'sw-home-scn-opt-cnt' }, String(dialogs.length)),
-                      catFilter === '__all__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
-                    ),
-                  ),
-                  h('button', {
-                    type: 'button',
-                    role: 'option',
-                    'aria-selected': catFilter === '__starred__',
-                    className: 'sw-home-scn-opt' + (catFilter === '__starred__' ? ' on' : '') + (catSummary.starredCount === 0 ? ' zero' : ''),
-                    onClick: () => { setCatFilter('__starred__'); setCatMenuOpen(false) },
-                  },
-                    h('span', { className: 'sw-home-scn-opt-l' },
-                      h('span', { className: 'sw-home-star-ic', 'aria-hidden': true }, '★'),
-                      h('span', { className: 'sw-home-scn-opt-name' }, '星标项目'),
-                    ),
-                    h('span', { className: 'sw-home-scn-opt-r' },
-                      h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.starredCount)),
-                      catFilter === '__starred__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
-                    ),
-                  ),
-                  ...catSummary.categories.map((opt) => {
-                    const selected = catFilter === opt.value
-                    return h('button', {
-                      key: 'cf-' + opt.value,
-                      type: 'button',
-                      role: 'option',
-                      'aria-selected': selected,
-                      className: 'sw-home-scn-opt' + (selected ? ' on' : ''),
-                      onClick: () => { setCatFilter(opt.value); setCatMenuOpen(false) },
-                    },
-                      h('span', { className: 'sw-home-scn-opt-l' },
-                        h('span', { className: 'sw-home-scn-opt-name' }, opt.label),
-                      ),
-                      h('span', { className: 'sw-home-scn-opt-r' },
-                        h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
-                        selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
-                      ),
-                    )
-                  }),
-                  catSummary.categories.length > 0 && catSummary.uncategorizedCount > 0
-                    ? h('button', {
-                      type: 'button',
-                      role: 'option',
-                      'aria-selected': catFilter === '__uncategorized__',
-                      className: 'sw-home-scn-opt' + (catFilter === '__uncategorized__' ? ' on' : ''),
-                      onClick: () => { setCatFilter('__uncategorized__'); setCatMenuOpen(false) },
-                    },
-                      h('span', { className: 'sw-home-scn-opt-l' },
-                        h('span', { className: 'sw-home-scn-opt-name' }, '未分类'),
-                      ),
-                      h('span', { className: 'sw-home-scn-opt-r' },
-                        h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.uncategorizedCount)),
-                        catFilter === '__uncategorized__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
-                      ),
-                    )
-                    : null,
-                  catSummary.categories.length === 0
-                    ? h('div', { className: 'sw-home-menu-tip' }, '提示：点击任意项目卡片右上角「⋯ → 设置项目分类」即可创建分类')
-                    : null,
-                )
-                : null,
-            ),
+            })(),
             h('div', { className: 'sw-home-combosearch' },
               h('div', { className: 'sw-home-combo-in' },
                 h('span', { className: 'sw-home-combo-ic', 'aria-hidden': true },
@@ -1402,17 +1379,7 @@ export function Entry(props: {
                   }, '×'),
               ),
             ),
-            h('button', {
-              type: 'button',
-              className: 'sw-home-scn-trigger sw-home-newcat-btn',
-              disabled: busy,
-              title: '新建独立分类分栏（支持一键勾选项目归类或拖拽卡片归入）',
-              onClick: () => setCatMgrModal({ mode: 'create' }),
-            },
-              h(UiIcon, { name: 'plus' }),
-              h('span', null, '新建分类'),
-            ),
-            /* 排序方式下拉（默认星标优先） */
+            /* 排序方式下拉（默认星标优先，自动靠右对齐） */
             h('div', { ref: sortWrapRef, className: 'sw-home-scn-wrap sw-home-sort-wrap' },
               h('button', {
                 type: 'button',
@@ -1423,7 +1390,11 @@ export function Entry(props: {
                 onClick: () => { setSortMenuOpen((v) => !v); setScnMenuOpen(false); setCatMenuOpen(false) },
               },
                 h('span', { className: 'sw-home-scn-lbl' }, '排序：' + sortLabelMap[sortBy]),
-                h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true }, '▾'),
+                h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true },
+                  h('svg', { width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                    h('path', { d: 'M2.75 4.5L6 7.75 9.25 4.5' }),
+                  ),
+                ),
               ),
               sortMenuOpen
                 ? h('div', { className: 'sw-home-scn-menu sw-home-sort-menu', role: 'listbox', 'aria-label': '项目排序方式' },
@@ -1443,7 +1414,7 @@ export function Entry(props: {
                       onClick: () => changeSortBy(mode),
                     },
                       h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, label)),
-                      selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                      selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, h(UiIcon, { name: 'check', size: 13.5 })) : null,
                     )
                   }),
                 )
@@ -1514,6 +1485,8 @@ export function Entry(props: {
               dropTargetCatKey,
               starBusyMap,
               cardMenuDir: cardMenu?.dlg.dir ?? '',
+              todoCountByDir: todoCtrl.todoCountByDir,
+              onQuickAddTodo: todoCtrl.triggerQuickAddForDialog,
               busy,
               hasFilter,
               props,
@@ -1566,7 +1539,11 @@ export function Entry(props: {
                 void assignDialogCategoryQuick(hit, targetCat)
               },
             }),
+          ),
+          renderHomeTodoSideMount(todoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm)),
+        ),
       ),
+      renderHomeTodoDrawerMount(todoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm)),
     ),
     // 「新建项目」独立弹窗（Prompt 121-7 对齐全局 UI 规范：说明收拢至 InfoHelpButton，主按钮统一 sw-btn pri + UiIcon）
     createOpen
@@ -1829,6 +1806,12 @@ export function Entry(props: {
           className: 'sw-ctxitem',
           onClick: () => openCategoryDialog(cardMenu.dlg),
         }, normalizeHomeCategory(cardMenu.dlg.category) !== '' ? '修改项目分类…' : '设置项目分类…'),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-ctxitem',
+          onClick: () => { const dlg = cardMenu.dlg; setCardMenu(null); todoCtrl.triggerQuickAddForDialog(dlg) },
+        }, '+ 记一条关联待办'),
         h('div', { className: 'sw-ctxsep', role: 'separator' }),
         h('button', {
           type: 'button',

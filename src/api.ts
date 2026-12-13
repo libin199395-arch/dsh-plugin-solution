@@ -1636,3 +1636,30 @@ export interface ProjectImportCreateResponse {
   }
 }
 
+/** 首页全局待办事项（落盘于 <dataRoot>/shared/todos.json，支持关联项目、截止日期与具体时刻） */
+export interface HomeTodoItem {
+  id: string
+  text: string
+  /** 关联项目目录路径（跨设备同步时可结合末段目录名与 projectName 自动兜底匹配） */
+  projectDir?: string
+  /** 关联项目显示名称 */
+  projectName?: string
+  /** 截止日期 YYYY-MM-DD（未设置时省略或为空串） */
+  dueDate?: string
+  /** 具体时刻 HH:MM（全天或不限时刻时省略或为空串） */
+  dueTime?: string
+  /** 是否置顶于进行中列表首部 */
+  pinned?: boolean
+  /** 是否已完成 */
+  done: boolean
+  createdAt: string
+  updatedAt: string
+  completedAt?: string
+}
+
+/** GET /todos 响应 */
+export interface HomeTodosResponse {
+  ok: true
+  items: HomeTodoItem[]
+  file: string
+}

@@ -26,6 +26,7 @@ import { createTransferHandlers } from './routes/transfer.js'
 import { createCloudSyncHandlers } from './routes/cloudsync.js'
 import { createFormatsHandlers } from './routes/formats.js'
 import { createPolishHandlers } from './routes/polish.js'
+import { createTodosHandlers } from './routes/todos.js'
 import { createLibraryHandlers } from './routes/library.js'
 import { createImportHandlers } from './routes/import.js'
 import { createVersionsHandlers } from './routes/versions.js'
@@ -89,7 +90,7 @@ function isAssetsWriteRoute(sub: string): boolean {
   if (sub.startsWith('/cover/lib/') || sub === '/cover/import' || sub === '/cover/update' || sub === '/cover/delete' || sub === '/cover/save-from-project') return true
   if (sub.startsWith('/deliverables/lib/') || (sub.startsWith('/deliverable-templates/') && sub !== '/deliverable-templates/preview' && sub !== '/deliverable-templates/export-pptx')) return true
   if (sub === '/ppt-themes/save' || sub === '/ppt-themes/delete' || sub === '/ppt-themes/import-pptx') return true
-  if (sub === '/polish/presets') return true
+  if (sub === '/polish/presets' || sub === '/todos' || sub.startsWith('/todos/')) return true
   if (sub === '/transfer/scenario/import' || sub === '/transfer/format/import' || sub === '/transfer/cover/import' || sub === '/transfer/deliverable/import') return true
   return false
 }
@@ -200,6 +201,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createCloudSyncHandlers(effDeps),
     ...createFormatsHandlers(effDeps),
     ...createPolishHandlers(effDeps),
+    ...createTodosHandlers(effDeps),
     ...createLibraryHandlers({ deps: effDeps }),
     ...createUnitsFormFilesHandlers({ deps: effDeps }),
     ...createSearchHandlers({ deps: effDeps }),

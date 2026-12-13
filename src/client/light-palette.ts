@@ -16,9 +16,9 @@ export interface LightPaletteOption {
 }
 
 export const LIGHT_PALETTE_OPTIONS: ReadonlyArray<LightPaletteOption> = [
-  { id: 'soft-print', label: '柔和印刷', sub: '纸白 · 炭墨柔字', paper: '#fcfcfd', ink: '#2b3037' },
-  { id: 'warm-print', label: '暖白纸墨', sub: '暖纸 · 护眼书墨', paper: '#faf9f6', ink: '#2e2d2a' },
-  { id: 'crisp-slate', label: '清爽钢灰', sub: '飞书 / GitHub 风', paper: '#ebeef3', ink: '#0f172a' },
+  { id: 'soft-print', label: '柔和印刷', sub: '标准白底', paper: '#fcfcfd', ink: '#2b3037' },
+  { id: 'warm-print', label: '暖白纸墨', sub: '微暖护眼', paper: '#faf9f6', ink: '#2e2d2a' },
+  { id: 'crisp-slate', label: '清爽钢灰', sub: '冷灰边框', paper: '#ebeef3', ink: '#0f172a' },
 ]
 
 export function isSwLightPalette(v: unknown): v is SwLightPalette {
