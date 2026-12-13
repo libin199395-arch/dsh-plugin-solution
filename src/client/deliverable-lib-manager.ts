@@ -6,6 +6,7 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type { ProjectFormCatalogLite } from './coverblock.js'
 import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared.js'
@@ -215,6 +216,17 @@ export function DeliverableLibraryModal(props: {
   }
 
   useEffect(() => { void loadList() }, [])
+  const delivLibLiveRef = useRef({ dirty: false, saving: false, selId: '' })
+  delivLibLiveRef.current = { dirty, saving, selId }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (delivLibLiveRef.current.dirty || delivLibLiveRef.current.saving) return
+      void loadList(delivLibLiveRef.current.selId)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [])
 
   // 加载项目表单目录（用于变量与动态表单表格插入）
   useEffect(() => {

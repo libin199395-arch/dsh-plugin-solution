@@ -19,6 +19,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 import {
   CloudSyncError,
   checkProjectCloudStatus,
+  deleteRemoteProject,
   disconnectOneDrive,
   formatNetworkError,
   getCloudOverview,
@@ -470,6 +471,61 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           return sendJson(res, 200, result)
         } catch (e) {
           return sendCloudError(res, e, '从 OneDrive 拉取项目失败')
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/cloud/project/delete',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawProject = typeof body.project === 'string' && body.project.trim() !== ''
+          ? body.project.trim()
+          : (typeof body.dialog === 'string' && body.dialog.trim() !== '' ? body.dialog.trim() : '')
+        const rawName = typeof body.projectName === 'string' ? body.projectName.trim() : ''
+
+        let projectDir = ''
+        let projectName = rawName
+        if (rawProject !== '') {
+          if (isUncPath(rawProject) || !isAbsolute(rawProject)) {
+            return sendErr(res, 400, 'project 必须是本地绝对路径')
+          }
+          projectDir = resolve(rawProject)
+          if (projectName === '') projectName = basename(projectDir)
+        }
+        if (projectName === '') {
+          return sendErr(res, 400, '需要 projectName 或 project')
+        }
+        if (projectName === '.' || projectName === '..' || projectName.includes('..') || /[\\/]/.test(projectName)) {
+          return sendErr(res, 400, '项目名称非法：' + projectName)
+        }
+        if (projectDir === '') {
+          const root = resolve(projectRootOf())
+          const candidate = resolve(root, projectName)
+          if (isInsideDir(root, candidate)) projectDir = candidate
+        }
+
+        daemon?.beginManualSync()
+        try {
+          const result = await deleteRemoteProject({
+            stateDir: deps.stateDir,
+            projectName,
+            ...(projectDir !== '' ? { projectDir } : {}),
+            fetchFn,
+          })
+          daemon?.onManualSyncResult({
+            scope: 'project',
+            action: 'delete_remote',
+            name: result.projectName,
+            ...(projectDir !== '' ? { projectDir } : {}),
+          })
+          deps.log('cloud project delete ' + result.remotePath + ' deleted=' + String(result.deleted))
+          return sendJson(res, 200, result)
+        } catch (e) {
+          return sendCloudError(res, e, '删除 OneDrive 云端项目失败')
+        } finally {
+          daemon?.endManualSync()
         }
       },
     },

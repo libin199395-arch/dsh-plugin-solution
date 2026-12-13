@@ -823,11 +823,9 @@ const isDesktop = vp.w > IM_MOBILE_BP
   const isNarrowModal = isDesktop && !maximized && effectiveW < IM_MODAL_NARROW_W
   const canDesktopResize = isDesktop && !maximized
 
-  const focusAndDockUnit = (uid: string): void => {
-    if (!isDesktop) {
-      props.onFocusUnit(uid, false)
-      return
-    }
+  /** 通用桌面端右贴边并排停靠（供节点定位、全局日常会话、封面/节点/格式/场景/配套材料管理与全文预览共用） */
+  const enterRightDock = (unitId = '', preserveScopeSwitch = false): void => {
+    if (!isDesktop) return
     if (!dockedRight && preDockModalSnapRef.current == null) {
       preDockModalSnapRef.current = {
         customSize: customSize != null ? { ...customSize } : null,
@@ -836,23 +834,34 @@ const isDesktop = vp.w > IM_MOBILE_BP
         maximized,
       }
     }
-    props.onFocusUnit(uid, true)
     const box = computeImDockBox(vp, dockedRight ? effectiveW : undefined)
+    if (preserveScopeSwitch) {
+      preserveDockOnNextScopeRef.current = { unitId, width: box.workbenchReserveW }
+    }
     setPinnedWindow(true)
     setMaximized(false)
     setDockedRight(true)
-    setDockedUnitId(uid)
+    setDockedUnitId(unitId)
     setCustomSize({ w: box.w, h: box.h })
     setOffset({ x: box.offsetX, y: box.offsetY })
     setMobileView('chat')
     onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
   }
 
+  const focusAndDockUnit = (uid: string): void => {
+    if (!isDesktop) {
+      props.onFocusUnit(uid, false)
+      return
+    }
+    props.onFocusUnit(uid, true)
+    enterRightDock(uid, false)
+  }
+
   /**
-   * Prompt 253：统一分发消息气泡内 uiActions 按钮点击：
+   * Prompt 253 + 全场景并排升级：统一分发消息气泡内 uiActions 按钮点击：
    *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（桌面右贴边分栏，移动自动收起）；
    *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动端自动收起，桌面端进入右贴边分栏并同步右侧留白；
-   *  - open_project / open_deliverable / open_view / open_manager：执行跳转，移动端或未钉住模态态自动收起防遮挡。
+   *  - open_manager / open_deliverable / open_view / open_project：桌面端自动进入右贴边并排分屏（左侧展示对应管理页/预览页，右侧保留对话），移动端自动收起防遮挡。
    */
   const triggerUiAction = (act: ChatUiActionView): void => {
     if (act.kind === 'open_unit' && (act.unitId ?? '').trim() !== '') {
@@ -891,11 +900,15 @@ const isDesktop = vp.w > IM_MOBILE_BP
     }
     props.onUiAction?.(act)
     if (
-      act.kind === 'open_project'
+      act.kind === 'open_manager'
+      || act.kind === 'open_project'
       || act.kind === 'open_deliverable'
       || act.kind === 'open_view'
-      || act.kind === 'open_manager'
     ) {
+      if (isDesktop) {
+        enterRightDock('', true)
+        return
+      }
       if (!isDesktop || !pinnedWindow) {
         props.onClose()
       }
@@ -918,7 +931,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
     e.stopPropagation()
     maskDownRef.current = false
     const rect = modalRef.current?.getBoundingClientRect()
-    const startW = Math.round(rect?.width ?? effectiveW)
+    const startW = dockedRight ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW)
     const startH = Math.round(rect?.height ?? effectiveH)
     try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* 静默兼容 */ }
     resizeStateRef.current = {
@@ -1022,7 +1035,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       startY: e.clientY,
       startOx: clampedOffset.x,
       startOy: clampedOffset.y,
-      curW: Math.round(rect?.width ?? effectiveW),
+      curW: dockedRight ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW),
       curH: Math.round(rect?.height ?? effectiveH),
       moved: false,
     }
@@ -1039,6 +1052,12 @@ const isDesktop = vp.w > IM_MOBILE_BP
       setInteracting(true)
     }
     const curVp = getImViewport()
+    if (dockedRight && Math.abs(dx) > 24) {
+      preDockModalSnapRef.current = null
+      setDockedRight(false)
+      setDockedUnitId('')
+      onDockLayoutChangeRef.current?.({ active: false, width: 0 })
+    }
     setOffset(clampImModalOffset({ x: st.startOx + dx, y: st.startOy + dy }, st.curW, st.curH, curVp.w, curVp.h))
   }
 
@@ -1129,7 +1148,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       document.body,
     )
     : null
-  return { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
+  return { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
 }
 
 export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; fmtAttachBytes: any; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; plusPos: { bottom: number; left: number } | null; previewImg: {

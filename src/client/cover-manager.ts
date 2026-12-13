@@ -7,6 +7,7 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type { ProjectFormCatalogLite } from './coverblock.js'
 import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared.js'
@@ -141,6 +142,17 @@ export function CoverLibraryModal(props: {
   }
 
   useEffect(() => { void loadList(props.initialCoverId) }, [])
+  const coverLibLiveRef = useRef({ dirty: false, saving: false, selId: '' })
+  coverLibLiveRef.current = { dirty, saving, selId }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (coverLibLiveRef.current.dirty || coverLibLiveRef.current.saving) return
+      void loadList(coverLibLiveRef.current.selId)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [])
 
   // 加载项目表单目录（用于变量与动态表单表格插入）
   useEffect(() => {
@@ -592,6 +604,17 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   }
 
   useEffect(() => { void loadInitial() }, [props.dir, props.initialType])
+  const projCoverLiveRef = useRef({ dirty: false, saving: false })
+  projCoverLiveRef.current = { dirty, saving }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (projCoverLiveRef.current.dirty || projCoverLiveRef.current.saving) return
+      void loadInitial()
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [props.dir, props.initialType])
 
   // 加载项目表单目录（实值态渲染、+ 插入表单字段变量与动态表单表格）
   useEffect(() => {

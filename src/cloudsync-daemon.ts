@@ -83,7 +83,7 @@ export interface CloudSyncDaemonOpts {
 
 export interface ManualSyncClearInfo {
   scope: 'project' | 'assets'
-  action: 'push' | 'pull'
+  action: 'push' | 'pull' | 'delete_remote'
   name?: string
   projectDir?: string
 }
@@ -579,6 +579,8 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         }
 
         if (item.status === 'local_ahead' || item.status === 'local_only') {
+          // 若用户主动删除了云端备份且本机尚未发生新改动/手动重推，避免后台巡检立即静默重新上传
+          if (item.status === 'local_only' && isDeletedName(item.projectName)) continue
           if (item.projectDir == null || !existsSync(item.projectDir)) continue
           currentAction = '正在推送项目：' + item.projectName
           try {
@@ -935,7 +937,9 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
       const targetName = (info.name ?? (info.projectDir ? basename(normDir(info.projectDir)) : '')).trim()
       removePendingProject(info.projectDir, targetName)
       removeConflict('project', targetName)
-      if (info.action === 'pull' && targetName !== '') {
+      if (info.action === 'delete_remote' && targetName !== '') {
+        markProjectDeletedLocally(targetName)
+      } else if ((info.action === 'pull' || info.action === 'push') && targetName !== '') {
         clearDeletedProject(targetName)
       }
     }

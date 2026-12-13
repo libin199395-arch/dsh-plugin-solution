@@ -5,13 +5,14 @@ import { createElement as h } from 'react'
 import { isMobileOrTabletShareEnv } from './dshm-file.js'
 import { ArtPreview } from './mdview.js'
 import { ModelEffortPicker } from './node-config-editors.js'
+import { imRenderBlockKey, splitImHighlightSegments } from './im-search.js'
 import type { ChatUiActionView, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
 
 export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeThread: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }; canDesktopResize: any; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
     [token: string]: ConfirmLocalEntry | undefined
-  }; copiedTranscript: boolean; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; getAttachFileBadge: any; getIdeaStarterPrompts: any; groupImMessagesForRender: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel') => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
+  }; copiedTranscript: boolean; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; getAttachFileBadge: any; getIdeaStarterPrompts: any; groupImMessagesForRender: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel') => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
     pointerId: number
     pointerType?: string
     button?: number
@@ -20,9 +21,10 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     target: unknown
     currentTarget: HTMLElement
   }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean }): any {
-  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading } = ctx
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading } = ctx
+  const isDockedDesktop = dockedRight && isDesktop
   return h('div', {
-    className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : ''),
+    className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : '') + (isDockedDesktop ? ' is-docked' : ''),
     onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
       maskDownRef.current = !isPinnedActive && !interacting && e.target === e.currentTarget
     },
@@ -35,6 +37,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     h('div', {
       ref: modalRef,
       className: 'sw-im-modal'
+        + (isDockedDesktop ? ' is-docked' : '')
         + (maximized ? ' is-max' : '')
         + (interacting ? ' is-interacting' : '')
         + (isNarrowModal ? ' is-narrow' : '')
@@ -46,9 +49,9 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
       'aria-label': '工作台助手',
       onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
-      /* 桌面/平板非最大化态 8 向隐形缩放热区 */
+      /* 桌面/平板非最大化态缩放热区（并排停靠态仅保留左边界列宽分隔拖拽条） */
       canDesktopResize
-        ? IM_RESIZE_DIRS.map((dir) => h('div', {
+        ? (isDockedDesktop ? (['w'] as const) : IM_RESIZE_DIRS).map((dir: string) => h('div', {
           key: 'rz-' + dir,
           className: 'sw-im-rz sw-im-rz-' + dir,
           'aria-hidden': 'true',
@@ -67,13 +70,44 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
           const label = isHomeDir
             ? '首页 · 全局日常会话'
             : `项目 · ${curProjName}`
+          const showSideWindowControls = (isCompactDock || !isDesktop) && mobileView !== 'chat'
+          const renderSideWindowControls = (): unknown => {
+            if (!showSideWindowControls) return null
+            return h('div', { className: 'sw-im-side-ctls', role: 'group', 'aria-label': '并排与窗口控制' },
+              isDesktop && dockedRight
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-im-side-undock',
+                  title: '退出右侧并排，恢复浮窗尺寸与左侧全宽界面',
+                  onClick: () => exitDockMode({ restoreModal: true }),
+                }, dockedUnitId !== '' ? '退出定位' : '退出并排')
+                : null,
+              h('button', {
+                type: 'button',
+                className: 'sw-im-winctl sw-im-winctl-desk sw-im-winctl-min',
+                title: '最小化到工作台助手胶囊（保留当前会话与草稿）',
+                'aria-label': '最小化',
+                onClick: handleModalClose,
+              }, imSvg(['M3 8h10'], 13)),
+              h('button', {
+                type: 'button',
+                className: 'sw-im-winctl sw-im-winctl-close',
+                title: '关闭（Esc）',
+                'aria-label': '关闭工作台助手',
+                onClick: handleModalClose,
+              }, imSvg(['M3.8 3.8l8.4 8.4', 'M12.2 3.8l-8.4 8.4'], 13)),
+            )
+          }
           const canSwitch = typeof props.onSwitchScope === 'function'
           if (!canSwitch) {
-            return h('div', {
-              className: 'sw-im-ctxbar' + (isHomeDir ? ' is-home' : ' is-proj'),
-              title: label,
-            },
-              h('span', { className: 'sw-im-ctxbar-txt' }, label),
+            return h('div', { className: 'sw-im-ctxwrap' },
+              h('div', {
+                className: 'sw-im-ctxbar' + (isHomeDir ? ' is-home' : ' is-proj'),
+                title: label,
+              },
+                h('span', { className: 'sw-im-ctxbar-txt' }, label),
+              ),
+              renderSideWindowControls(),
             )
           }
           const rawList = Array.isArray(props.projects) ? props.projects : []
@@ -111,8 +145,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
               },
             },
               h('span', { className: 'sw-im-ctxbar-txt' }, label),
-              h('span', { className: 'sw-im-ctxbar-caret', 'aria-hidden': 'true' }, '▾'),
+              h('span', { className: 'sw-im-ctxbar-caret', 'aria-hidden': 'true' },
+                imSvg(['M4 6l4 4 4-4'], 12),
+              ),
             ),
+            renderSideWindowControls(),
             scopeMenuOpen
               ? h('div', { className: 'sw-im-ctxmenu', role: 'listbox', 'aria-label': '切换工作台项目' },
                 projList.length >= 6
@@ -171,12 +208,27 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
               imSvg(['M7.2 12a4.8 4.8 0 1 1 0-9.6 4.8 4.8 0 0 1 0 9.6z', 'M13.5 13.5l-2.9-2.9'], 13),
             ),
             h('input', {
-              className: 'sw-im-search',
+              className: 'sw-im-search' + (search !== '' ? ' has-val' : ''),
               value: search,
-              placeholder: isHomeDir ? '搜索日常会话' : (tab === 'unit' ? '搜索节点会话' : '搜索日常会话'),
-              'aria-label': isHomeDir ? '搜索日常会话' : '搜索当前分类会话',
+              placeholder: isHomeDir ? '搜索会话标题或聊天内容…' : '搜索标题或历史消息内容…',
+              'aria-label': isHomeDir ? '搜索日常会话标题或聊天内容' : '搜索当前分类会话标题或消息内容',
               onInput: (e: { target: { value: string } }) => setSearch(e.target.value),
+              onKeyDown: (e: { key: string; stopPropagation(): void }) => {
+                if (e.key === 'Escape' && search !== '') {
+                  e.stopPropagation()
+                  setSearch('')
+                }
+              },
             }),
+            search !== ''
+              ? h('button', {
+                type: 'button',
+                className: 'sw-im-search-clr',
+                title: '清空搜索',
+                'aria-label': '清空搜索',
+                onClick: () => setSearch(''),
+              }, '×')
+              : null,
           ),
           h('button', {
             type: 'button',
@@ -259,7 +311,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                       ? (isHomeDir ? '当前没有运行中的日常会话' : '当前没有运行中或告警会话')
                       : (tab === 'unit'
                         ? (search.trim() === '' ? '暂无节点会话（派工生成或从工作台节点打开会话后显示）' : '暂无匹配节点会话')
-                        : '暂无匹配会话')),
+                        : (imSearch.remoteSearching ? '正在检索历史会话内容…' : '暂无匹配会话'))),
             )
             : filteredThreads.map((t) => {
               if (t.kind === 'idea' && confirmDeleteId === t.id) {
@@ -303,13 +355,23 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   : (t.notesCount > 0 || t.lastPreview !== '')
                     ? 'is-unread'
                     : 'is-idle'
-              const subText = t.alert != null && t.alert.shouldAbort === true
-                ? t.alert.summary
-                : (t.livePhase !== ''
-                  ? t.livePhase
-                  : (t.lastPreview !== ''
-                    ? t.lastPreview
-                    : (t.kind === 'idea' ? '点击开始日常会话' : (t.status === 'pending' ? '待生成 · 可提前补充要求' : '点击查看会话'))))
+              const remoteHit = search.trim() !== '' ? imSearch.remoteSearchHits[t.id] : undefined
+              const subText = remoteHit != null && remoteHit.snippet !== ''
+                ? remoteHit.snippet
+                : (t.alert != null && t.alert.shouldAbort === true
+                  ? t.alert.summary
+                  : (t.livePhase !== ''
+                    ? t.livePhase
+                    : (t.lastPreview !== ''
+                      ? t.lastPreview
+                      : (t.kind === 'idea' ? '点击开始日常会话' : (t.status === 'pending' ? '待生成 · 可提前补充要求' : '点击查看会话')))))
+              const qTrim = search.trim()
+              const renderHighlightedLine = (line: string): unknown => {
+                if (qTrim === '') return line
+                return splitImHighlightSegments(line, qTrim).map((seg, si) => (
+                  seg.hit ? h('mark', { key: si, className: 'sw-im-side-hl' }, seg.text) : seg.text
+                ))
+              }
               return h('div', {
                 key: t.id,
                 role: 'option',
@@ -318,7 +380,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 className: 'sw-im-item' + (isSelected ? ' on' : ''),
                 onClick: () => {
                   setConfirmDeleteId('')
-                  setActiveId(t.id)
+                  imSearch.openThreadFromSearch(t.id)
                   setStreamError('')
                   setMobileView('chat')
                 },
@@ -326,7 +388,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
                     setConfirmDeleteId('')
-                    setActiveId(t.id)
+                    imSearch.openThreadFromSearch(t.id)
                     setStreamError('')
                     setMobileView('chat')
                   }
@@ -335,14 +397,16 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 h('span', { className: 'sw-im-dot ' + dotCls, 'aria-hidden': 'true' }),
                 h('div', { className: 'sw-im-item-body' },
                   h('div', { className: 'sw-im-item-r1' },
-                    h('span', { className: 'sw-im-item-t', title: t.title }, t.title),
-                    t.updatedAt !== '' ? h('span', { className: 'sw-im-item-time' }, fmtShortTime(t.updatedAt)) : null,
+                    h('span', { className: 'sw-im-item-t', title: t.title }, renderHighlightedLine(t.title)),
+                    remoteHit != null && remoteHit.hitCount > 0
+                      ? h('span', { className: 'sw-im-hitbadge', title: `共匹配 ${remoteHit.hitCount} 处` }, `${remoteHit.hitCount} 处`)
+                      : (t.updatedAt !== '' ? h('span', { className: 'sw-im-item-time' }, fmtShortTime(t.updatedAt)) : null),
                   ),
-                  h('div', { className: 'sw-im-item-sub' + (t.alert?.shouldAbort === true ? ' is-alert' : ''), title: subText },
+                  h('div', { className: 'sw-im-item-sub' + (t.alert?.shouldAbort === true && remoteHit == null ? ' is-alert' : ''), title: subText },
                     tab === 'running' && !isHomeDir
                       ? h('span', { className: 'sw-im-kindtag' }, t.kind === 'idea' ? '日常' : '节点')
                       : null,
-                    subText,
+                    renderHighlightedLine(subText),
                   ),
                 ),
                 t.kind === 'idea'
@@ -439,12 +503,12 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
             : null,
           (() => {
             const items: unknown[] = []
-            if (!isHomeDir) {
-              const isUnitThread = (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null
-              const curUnitId = isUnitThread ? detail.unitId! : ''
+            const isUnitThread = !isHomeDir && (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null
+            const curUnitId = isUnitThread ? detail.unitId! : ''
+            if (isUnitThread) {
               if (isDesktop && dockedRight) {
-                const isSameUnit = isUnitThread && (curUnitId === dockedUnitId || (dockedUnitId === '' && curUnitId === props.selectedUnitId))
-                if (isUnitThread && !isSameUnit) {
+                const isSameUnit = curUnitId === dockedUnitId || (dockedUnitId === '' && curUnitId === props.selectedUnitId)
+                if (!isSameUnit) {
                   items.push(h('button', {
                     key: 'dock-switch',
                     type: 'button',
@@ -461,7 +525,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   title: '退出并排对照，恢复浮窗原尺寸与工作台原布局',
                   onClick: () => exitDockMode({ restoreModal: true }),
                 }, '退出定位'))
-              } else if (isUnitThread) {
+              } else {
                 items.push(h('button', {
                   key: 'dock-enter',
                   type: 'button',
@@ -470,6 +534,44 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   onClick: () => focusAndDockUnit(curUnitId),
                 }, '定位节点'))
               }
+            } else if (isDesktop) {
+              if (dockedRight) {
+                items.push(h('button', {
+                  key: 'dock-exit-generic',
+                  type: 'button',
+                  className: 'sw-im-hd-link is-active',
+                  'aria-pressed': true,
+                  title: '退出右侧并排，恢复浮窗尺寸与左侧全宽界面',
+                  onClick: () => exitDockMode({ restoreModal: true }),
+                }, dockedUnitId !== '' ? '退出定位' : '退出并排'))
+              } else {
+                items.push(h('button', {
+                  key: 'dock-enter-generic',
+                  type: 'button',
+                  className: 'sw-im-hd-link',
+                  title: '将工作台助手贴靠在右侧，左侧可并排操作封面管理、节点管理、格式管理或方案页面',
+                  onClick: () => enterRightDock('', false),
+                }, '右侧并排'))
+              }
+            }
+            const canSearchChat = detail != null && detail.messages.length > 0
+            if (canSearchChat || imSearch.chatSearchOpen) {
+              items.push(h('button', {
+                key: 'hd-find-chat',
+                type: 'button',
+                className: 'sw-im-hd-link sw-im-hd-find' + (imSearch.chatSearchOpen ? ' is-active' : ''),
+                'aria-pressed': imSearch.chatSearchOpen,
+                title: imSearch.chatSearchOpen ? '收起会话内查找（Esc）' : '查找当前会话内容（Ctrl+F）',
+                'aria-label': '查找当前会话内容',
+                onDoubleClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+                onClick: (e: { stopPropagation(): void }) => {
+                  e.stopPropagation()
+                  imSearch.toggleChatSearch()
+                },
+              },
+                imSvg(['M7.2 12a4.8 4.8 0 1 1 0-9.6 4.8 4.8 0 0 1 0 9.6z', 'M13.5 13.5l-2.9-2.9'], 12),
+                h('span', { className: 'sw-im-hd-copy-lbl' }, '查找'),
+              ))
             }
             const canCopyTranscript = detail != null && (detail.messages.length > 0 || streamError !== '')
             if (canCopyTranscript) {
@@ -561,6 +663,63 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
           ),
         ),
 
+        imSearch.chatSearchOpen
+          ? h('div', { className: 'sw-im-findbar', role: 'search', 'aria-label': '当前会话内查找' },
+            h('span', { className: 'sw-im-find-ico', 'aria-hidden': 'true' },
+              imSvg(['M7.2 12a4.8 4.8 0 1 1 0-9.6 4.8 4.8 0 0 1 0 9.6z', 'M13.5 13.5l-2.9-2.9'], 13),
+            ),
+            h('input', {
+              ref: imSearch.chatSearchInputRef,
+              className: 'sw-im-find-in',
+              value: imSearch.chatSearchQ,
+              placeholder: '在当前对话中查找（Enter 下一处，Shift+Enter 上一处）…',
+              'aria-label': '在当前对话中查找',
+              onInput: (e: { target: { value: string } }) => imSearch.onChangeChatSearchQ(e.target.value),
+              onKeyDown: (e: { key: string; shiftKey?: boolean; preventDefault(): void; stopPropagation(): void }) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  imSearch.stepChatSearch(e.shiftKey ? -1 : 1)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  imSearch.closeChatSearch()
+                }
+              },
+            }),
+            imSearch.chatSearchQ.trim() !== ''
+              ? h('span', { className: 'sw-im-find-cnt' + (imSearch.totalChatMatches === 0 ? ' is-zero' : '') },
+                imSearch.totalChatMatches > 0
+                  ? `${imSearch.safeChatMatchIdx + 1} / ${imSearch.totalChatMatches}`
+                  : '无匹配',
+              )
+              : null,
+            h('button', {
+              type: 'button',
+              className: 'sw-im-find-nav',
+              disabled: imSearch.totalChatMatches <= 0,
+              title: '上一处（Shift+Enter）',
+              'aria-label': '上一处匹配',
+              onClick: () => imSearch.stepChatSearch(-1),
+            }, '↑'),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-find-nav',
+              disabled: imSearch.totalChatMatches <= 0,
+              title: '下一处（Enter）',
+              'aria-label': '下一处匹配',
+              onClick: () => imSearch.stepChatSearch(1),
+            }, '↓'),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-find-x',
+              title: '关闭查找（Esc）',
+              'aria-label': '关闭会话内查找',
+              onClick: () => imSearch.closeChatSearch(),
+            }, '×'),
+          )
+          : null,
+
         /* 纯净消息流（零顶部多余横条、零中插横幅） */
         h('div', { className: 'sw-im-stream', ref: streamRef },
           loadingMsgs && detail == null
@@ -616,9 +775,13 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 )
                 : [
                   ...groupImMessagesForRender(detail.messages, detail.status === 'doing' || detail.status === 'review').map((block) => {
+                    const bKey = imRenderBlockKey(block)
+                    const isBlockHit = (imSearch.blockHitCounts[bKey] ?? 0) > 0
+                    const isBlockActive = isBlockHit && imSearch.activeBlockKey === bKey
+                    const searchHitCls = isBlockActive ? ' is-search-active' : (isBlockHit ? ' is-search-hit' : '')
                     if (block.kind === 'user') {
                       const m = block.msg
-                      return h('div', { key: m.id, className: 'sw-im-msg is-user' },
+                      return h('div', { key: m.id, 'data-im-block-key': bKey, className: 'sw-im-msg is-user' + searchHitCls },
                         h('div', { className: 'sw-im-ububble' },
                           m.text !== '' ? h('div', null, m.text) : null,
                           Array.isArray(m.attachments) && m.attachments.length > 0
@@ -902,14 +1065,14 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                       return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
                     }
                     if (block.kind === 'process_only') {
-                      return h('div', { key: block.process.key, className: 'sw-im-msg is-ai' },
+                      return h('div', { key: block.process.key, 'data-im-block-key': bKey, className: 'sw-im-msg is-ai' + searchHitCls },
                         renderProcessBar(block.process),
                         renderUiActions(block.uiActions, block.process.key),
                       )
                     }
                     const m = block.msg
                     const showSavePicker = !isHomeDir && saveTargetMsgId === m.id
-                    return h('div', { key: m.id, className: 'sw-im-msg is-ai' },
+                    return h('div', { key: m.id, 'data-im-block-key': bKey, className: 'sw-im-msg is-ai' + searchHitCls },
                       block.process != null ? renderProcessBar(block.process) : null,
                       m.text !== ''
                         ? h('div', { className: 'sw-im-aibody' },

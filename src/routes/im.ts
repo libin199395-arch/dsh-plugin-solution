@@ -116,6 +116,7 @@ import {
   type RouteHandler,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
+import { createImSearchHandlers } from './im-search.js'
 
 export interface ImRouteCtx {
   deps: RouteDeps
@@ -899,6 +900,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
   }
 
   return [
+    ...createImSearchHandlers({ deps, readEventsForSession, readThreadHistorySnapshot, collectNotesByUnit }),
     /* 1. GET /im/threads?project=<dir|__home__> */
     {
       match: (method, sub) => method === 'GET' && sub === '/im/threads',

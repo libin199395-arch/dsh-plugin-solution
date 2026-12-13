@@ -4,6 +4,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
 import type {
   ScenarioNodeDefView, ScenarioNodeLibraryResponse, ScenarioNodeResponse, ScenarioNodeSaveResponse,
   ScenarioView, TemplateVarView, UnitForm,
@@ -547,6 +548,22 @@ export function NodeLibManager(props: {
 
   // 挂载（或默认加载目录变化）时拉节点库列表
   useEffect(() => { void loadList(startDir) }, [startDir])
+  const nlmLiveRef = useRef<{ isDirty: () => boolean; saving: boolean; selKey: string }>({
+    isDirty: () => false,
+    saving: false,
+    selKey: '',
+  })
+  nlmLiveRef.current = { isDirty: () => dirtyFields().length > 0, saving, selKey }
+  useEffect(() => {
+    if (typeof window === 'undefined' || startDir === '') return
+    const onMutated = (): void => {
+      if (nlmLiveRef.current.saving || nlmLiveRef.current.isDirty()) return
+      void loadList(startDir)
+      if (nlmLiveRef.current.selKey !== '') void loadDetail(nlmLiveRef.current.selKey)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [startDir])
 
   // 勾选「搜提示词」时，防抖 300ms 调用 GET /library/scenario-search
   useEffect(() => {
@@ -839,7 +856,7 @@ export function NodeLibManager(props: {
     const el = filterBtnRef.current
     if (el == null || typeof window === 'undefined') return null
     const rect = el.getBoundingClientRect()
-    const vw = window.innerWidth
+    const vw = Math.max(320, window.innerWidth - getActiveImDockWidth())
     const vh = window.innerHeight
     const width = Math.min(312, Math.max(248, vw - 16))
     const left = Math.max(8, Math.min(rect.left, vw - width - 8))

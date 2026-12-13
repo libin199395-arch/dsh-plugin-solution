@@ -58,6 +58,11 @@ export {
   splitProductPath,
   stageClass,
   uploadFormMaterial,
+  SW_IM_DOCK_CHANGE_EVENT,
+  SW_LIBRARY_MUTATED_EVENT,
+  getActiveImDockWidth,
+  notifyLibraryMutated,
+  syncDocumentImDock,
   useMobileNarrow,
 } from './ui-shared-base.js'
 export type {

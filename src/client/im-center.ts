@@ -10,7 +10,11 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { API } from './http.js'
+import { API, apiGet } from './http.js'
+import { clearImStreamDomHighlights, collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments, syncImStreamDomHighlights, type ImRemoteThreadHit } from './im-search.js'
+export { collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments }
+import { hasActiveWorkspaceModalOverlay } from './im-dock-state.js'
+export { hasActiveWorkspaceModalOverlay }
 import { hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview } from './dshm-file.js'
 import { useAvailableModels } from './node-config-editors.js'
 import type { Node } from './ui-shared.js'
@@ -710,12 +714,15 @@ export function filterImThreadsForTab(
   tab: ImTab,
   search: string,
   isHomeDir: boolean,
+  contentHits?: Readonly<Record<string, { hitCount: number; snippet?: string }>>,
 ): { items: ImThreadView[]; otherUnitHits: number; otherIdeaHits: number } {
   const q = search.trim().toLowerCase()
   const matchQ = (t: ImThreadView): boolean => {
     if (q === '') return true
     const hay = (t.title + ' ' + t.lastPreview + ' ' + (t.unitId ?? '')).toLowerCase()
-    return hay.includes(q)
+    if (hay.includes(q)) return true
+    const hit = contentHits?.[t.id]
+    return hit != null && hit.hitCount > 0
   }
   const items = threads.filter((t) => {
     if (tab === 'idea' && t.kind !== 'idea') return false
@@ -1288,6 +1295,15 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [savingNote, setSavingNote] = useState(false)
 
   // Prompt 246：顶栏「复制记录」短暂已复制态与定时器清理
+  // 双层搜索状态：左栏跨会话全文命中表 + 右栏当前对话内查找
+  const [remoteSearchHits, setRemoteSearchHits] = useState<Record<string, ImRemoteThreadHit>>({})
+  const [remoteSearching, setRemoteSearching] = useState(false)
+  const [chatSearchOpen, setChatSearchOpen] = useState(false)
+  const [chatSearchQ, setChatSearchQ] = useState('')
+  const [chatSearchIdx, setChatSearchIdx] = useState(0)
+  const chatSearchInputRef = useRef<HTMLInputElement | null>(null)
+  const chatSearchScrollSeqRef = useRef(0)
+
   const [copiedTranscript, setCopiedTranscript] = useState(false)
   const copiedTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
@@ -1345,10 +1361,14 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     if (prev === scopeDir) return
     const keepDock = preserveDockOnNextScopeRef.current
     preserveDockOnNextScopeRef.current = null
-    if (keepDock != null && scopeDir !== HOME_IM_SCOPE) {
+    if (keepDock != null) {
       setDockedRight(true)
-      setDockedUnitId(keepDock.unitId)
+      setDockedUnitId(scopeDir !== HOME_IM_SCOPE ? keepDock.unitId : '')
       onDockLayoutChangeRef.current?.({ active: true, width: keepDock.width })
+    } else if (dockedRight && vp.w > IM_MOBILE_BP) {
+      const box = computeImDockBox(vp, customSize?.w)
+      setDockedUnitId('')
+      onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
     } else {
       preDockModalSnapRef.current = null
       setDockedRight(false)
@@ -1539,18 +1559,100 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     setSelEffort(detail.reasoningEffort ?? '')
   }, [detail?.threadId])
 
-  // 消息流自动滚到底部
+  // 消息流自动滚到底部（会话内查找开启且有关键词时不抢夺滚动条）
   useEffect(() => {
+    if (chatSearchOpen && chatSearchQ.trim() !== '') return
     const el = streamRef.current
     if (el == null) return
     el.scrollTop = el.scrollHeight
   }, [detail?.threadId, detail?.messages.length, detail?.diagCard?.code])
 
-  // 卸载时无条件通知工作台退出并排定位并恢复原布局
+  // 桌面端若在管理弹窗/预览窗已打开时呼出工作台助手，自动进入右侧并排停靠，杜绝遮挡下层工作台
+  useEffect(() => {
+    const curVp = getImViewport()
+    if (curVp.w <= IM_MOBILE_BP) return
+    if (dockedRight || !hasActiveWorkspaceModalOverlay()) return
+    if (preDockModalSnapRef.current == null) {
+      preDockModalSnapRef.current = {
+        customSize: customSize != null ? { ...customSize } : null,
+        offset: { ...offset },
+        pinnedWindow,
+        maximized,
+      }
+    }
+    const box = computeImDockBox(curVp)
+    setPinnedWindow(true)
+    setMaximized(false)
+    setDockedRight(true)
+    setDockedUnitId('')
+    setCustomSize({ w: box.w, h: box.h })
+    setOffset({ x: box.offsetX, y: box.offsetY })
+    setMobileView('chat')
+    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+  }, [props.openSeq])
+
+  // 卸载时无条件清理搜索高亮并通知工作台退出并排定位
   useEffect(() => () => {
+    clearImStreamDomHighlights()
     preDockModalSnapRef.current = null
     onDockLayoutChangeRef.current?.({ active: false, width: 0 })
   }, [])
+
+  // 左栏跨会话全文检索（160ms 防抖请求 GET /im/search）
+  useEffect(() => {
+    const q = search.trim()
+    if (q === '') {
+      setRemoteSearchHits({})
+      setRemoteSearching(false)
+      return
+    }
+    let alive = true
+    setRemoteSearching(true)
+    const timer = setTimeout(() => {
+      void apiGet<{ ok?: boolean; query?: string; hits?: ImRemoteThreadHit[] }>(
+        API + '/im/search?project=' + encodeURIComponent(scopeDir) + '&q=' + encodeURIComponent(q),
+      ).then((j) => {
+        if (!alive) return
+        if (j.ok === true && Array.isArray(j.hits)) {
+          const nextMap: Record<string, ImRemoteThreadHit> = {}
+          for (const hItem of j.hits) {
+            if (hItem != null && typeof hItem.threadId === 'string' && hItem.hitCount > 0) {
+              nextMap[hItem.threadId] = hItem
+            }
+          }
+          setRemoteSearchHits(nextMap)
+        }
+      }).catch(() => { /* 离线或网络抖动退回标题/摘要匹配 */ }).finally(() => {
+        if (alive) setRemoteSearching(false)
+      })
+    }, 160)
+    return () => {
+      alive = false
+      clearTimeout(timer)
+    }
+  }, [scopeDir, search])
+
+  // Ctrl+F / Cmd+F 呼出当前会话内查找
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onFindShortcut = (e: KeyboardEvent): void => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return
+      if (e.key.toLowerCase() !== 'f') return
+      const target = (e.target as globalThis.Node | null) ?? (typeof document !== 'undefined' ? document.activeElement : null)
+      const insideModal = target != null && modalRef.current != null && modalRef.current.contains(target)
+      if (!insideModal && pinnedWindow && vp.w > IM_MOBILE_BP) return
+      e.preventDefault()
+      e.stopPropagation()
+      setMobileView('chat')
+      setChatSearchOpen(true)
+      setTimeout(() => {
+        chatSearchInputRef.current?.focus()
+        chatSearchInputRef.current?.select()
+      }, 0)
+    }
+    window.addEventListener('keydown', onFindShortcut, true)
+    return () => window.removeEventListener('keydown', onFindShortcut, true)
+  }, [pinnedWindow, vp.w])
 
   // 切换会话 / 切换 Tab / 切换域时自动退出删除二次确认态
   useEffect(() => {
@@ -1607,6 +1709,15 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       }
       if (libPopOpen) { e.stopPropagation(); setLibPopOpen(false); return }
       if (plusOpen) { e.stopPropagation(); setPlusOpen(false); return }
+      if (chatSearchOpen) {
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+        if (!pinnedWindow || vp.w <= IM_MOBILE_BP || (activeEl != null && modalRef.current?.contains(activeEl))) {
+          e.stopPropagation()
+          setChatSearchOpen(false)
+          clearImStreamDomHighlights()
+          return
+        }
+      }
       if (pinnedWindow && vp.w > IM_MOBILE_BP) {
         const activeEl = typeof document !== 'undefined' ? document.activeElement : null
         if (activeEl == null || modalRef.current == null || !modalRef.current.contains(activeEl)) return
@@ -1639,9 +1750,128 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   )
 
   const filteredResult = useMemo(
-    () => filterImThreadsForTab(threads, tab, search, isHomeDir),
-    [threads, tab, search, isHomeDir],
+    () => filterImThreadsForTab(threads, tab, search, isHomeDir, remoteSearchHits),
+    [threads, tab, search, isHomeDir, remoteSearchHits],
   )
+
+  const activeRenderBlocks = useMemo(
+    () => (detail != null ? groupImMessagesForRender(detail.messages, detail.status === 'doing' || detail.status === 'review') : []),
+    [detail?.messages, detail?.status],
+  )
+  const chatSearchResult = useMemo(
+    () => (chatSearchOpen && chatSearchQ.trim() !== ''
+      ? collectImBlockMatches(activeRenderBlocks, chatSearchQ, { displayAttachFileName, doneLabelOfImTool })
+      : { occurrences: [], blockHitCounts: {}, procHitKeys: {} }),
+    [activeRenderBlocks, chatSearchOpen, chatSearchQ],
+  )
+  const totalChatMatches = chatSearchResult.occurrences.length
+  const safeChatMatchIdx = totalChatMatches > 0
+    ? ((chatSearchIdx % totalChatMatches) + totalChatMatches) % totalChatMatches
+    : 0
+  const activeChatOccurrence = totalChatMatches > 0 ? chatSearchResult.occurrences[safeChatMatchIdx] : null
+
+  // 跳到位于折叠「执行过程」内的命中项时，自动展开该过程条以便直接看到高亮文本
+  useEffect(() => {
+    const pk = activeChatOccurrence?.procKey
+    if (pk != null && pk !== '' && expandedProcKeys[pk] !== true) {
+      setExpandedProcKeys((prev) => ({ ...prev, [pk]: true }))
+    }
+  }, [activeChatOccurrence?.procKey])
+
+  const prevScrollKeyRef = useRef('')
+  useEffect(() => {
+    if (!chatSearchOpen || chatSearchQ.trim() === '') {
+      prevScrollKeyRef.current = ''
+      clearImStreamDomHighlights()
+      return
+    }
+    const scrollKey = `${detail?.threadId ?? ''}::${chatSearchQ.trim()}::${safeChatMatchIdx}::${chatSearchScrollSeqRef.current}`
+    const shouldScroll = scrollKey !== prevScrollKeyRef.current
+    prevScrollKeyRef.current = scrollKey
+    const raf = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => {
+        syncImStreamDomHighlights(
+          streamRef.current,
+          chatSearchQ,
+          safeChatMatchIdx,
+          activeChatOccurrence?.blockKey,
+          shouldScroll,
+        )
+      })
+      : setTimeout(() => {
+        syncImStreamDomHighlights(
+          streamRef.current,
+          chatSearchQ,
+          safeChatMatchIdx,
+          activeChatOccurrence?.blockKey,
+          shouldScroll,
+        )
+      }, 0)
+    return () => {
+      if (typeof cancelAnimationFrame === 'function' && typeof raf === 'number') cancelAnimationFrame(raf)
+      else clearTimeout(raf as ReturnType<typeof setTimeout>)
+    }
+  }, [chatSearchOpen, chatSearchQ, safeChatMatchIdx, activeChatOccurrence?.blockKey, detail?.threadId, detail?.messages.length, expandedProcKeys])
+
+  const imSearch = {
+    remoteSearchHits,
+    remoteSearching,
+    chatSearchOpen,
+    chatSearchQ,
+    totalChatMatches,
+    safeChatMatchIdx,
+    activeBlockKey: activeChatOccurrence?.blockKey ?? '',
+    blockHitCounts: chatSearchResult.blockHitCounts,
+    chatSearchInputRef,
+    toggleChatSearch: () => {
+      setChatSearchOpen((prev) => {
+        const next = !prev
+        if (next) {
+          if (chatSearchQ.trim() === '' && search.trim() !== '') {
+            setChatSearchQ(search.trim())
+            setChatSearchIdx(0)
+          }
+          setTimeout(() => {
+            chatSearchInputRef.current?.focus()
+            chatSearchInputRef.current?.select()
+          }, 0)
+        } else {
+          clearImStreamDomHighlights()
+        }
+        return next
+      })
+    },
+    closeChatSearch: () => {
+      setChatSearchOpen(false)
+      clearImStreamDomHighlights()
+    },
+    onChangeChatSearchQ: (val: string) => {
+      chatSearchScrollSeqRef.current += 1
+      setChatSearchQ(val)
+      setChatSearchIdx(0)
+    },
+    stepChatSearch: (delta: number) => {
+      if (totalChatMatches <= 0) return
+      chatSearchScrollSeqRef.current += 1
+      setChatSearchIdx((cur) => ((cur + delta) % totalChatMatches + totalChatMatches) % totalChatMatches)
+    },
+    openThreadFromSearch: (tid: string) => {
+      const q = search.trim()
+      if (q !== '') {
+        const hit = remoteSearchHits[tid]
+        const targetTid = hit?.matchedIn === 'review' && tid.startsWith('unit:')
+          ? 'review:' + tid.slice('unit:'.length)
+          : tid
+        setActiveId(targetTid)
+        chatSearchScrollSeqRef.current += 1
+        setChatSearchQ(q)
+        setChatSearchIdx(0)
+        setChatSearchOpen(true)
+      } else {
+        setActiveId(tid)
+      }
+    },
+  }
   const filteredThreads = filteredResult.items
 
   const hasCriticalAlert = useMemo(
@@ -1715,7 +1945,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
   }, [customSize, dockedRight])
 
-  const { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp })
+  const { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp })
 
   const filteredLibFiles = useMemo(() => {
     const q = libSearch.trim().toLowerCase()
@@ -1727,6 +1957,10 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
 
   const modalInlineStyle = useMemo((): Record<string, string> | undefined => {
     if (!isDesktop || maximized) return undefined
+    if (dockedRight) {
+      const dockPaneW = clampedCustom != null ? clampedCustom.w + 16 : 536
+      return { width: `${dockPaneW}px` }
+    }
     const s: Record<string, string> = {}
     if (clampedCustom != null) {
       s.width = `${clampedCustom.w}px`
@@ -1736,9 +1970,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       s.transform = `translate3d(${clampedOffset.x}px, ${clampedOffset.y}px, 0)`
     }
     return Object.keys(s).length > 0 ? s : undefined
-  }, [isDesktop, maximized, clampedCustom, clampedOffset])
+  }, [isDesktop, maximized, dockedRight, clampedCustom, clampedOffset])
 
-  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading })
+  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading })
 
   return typeof document !== 'undefined' && document.body != null
     ? createPortal(modalNode, document.body)

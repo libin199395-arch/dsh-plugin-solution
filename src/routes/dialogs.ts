@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
-import { renameRemoteProject } from '../cloudsync.js'
+import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../cloudsync.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { isRunning, isSameOrAncestorDir } from '../driver.js'
@@ -207,6 +207,12 @@ export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): 
 }
 
 /** 一个项目目录的列表摘要：读板子（场景 / 节点数 / 更新时间）并带上绑定的工作区；读不到返回 null */
+/** 清洗项目自定义分类名（去首尾空白与控制字符，合并多空格，最长 32 字符；空串表示未分类） */
+export function normalizeProjectCategory(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\x00-\x1f\x7f]/g, '').trim().replace(/\s+/g, ' ').slice(0, 32)
+}
+
 export interface DialogEntry {
   name: string
   dir: string
@@ -217,6 +223,9 @@ export interface DialogEntry {
   scenarioDir: string
   /** 传入 scenarioRoots 时，项目记录了场景但当前场景库中已找不到有效场景包 */
   scenarioMissing?: boolean
+  category?: string
+  starred?: boolean
+  starredAt?: string
   nodes: number
   tasks: number
   done: number
@@ -228,16 +237,25 @@ export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: Wo
   const f = boardFile(dir)
   if (!existsSync(f)) return null
   try {
-    const b = JSON.parse(readFileSync(f, 'utf8')) as { plan?: { name?: string }; nodes?: unknown[]; scenario?: { id?: string; name?: string; dir?: string } }
+    const b = JSON.parse(readFileSync(f, 'utf8')) as {
+      plan?: { name?: string; category?: unknown; starred?: unknown; starredAt?: unknown }
+      nodes?: unknown[]
+      scenario?: { id?: string; name?: string; dir?: string }
+    }
     const rawNodes = Array.isArray(b.nodes) ? (b.nodes as Array<Pick<Unit, 'id' | 'parent' | 'deliverable'> & { type?: string; status?: string }>) : []
     const mainNodes = rawNodes.filter((n) => !isDeliverableNode(rawNodes, n))
     const taskNodes = mainNodes.filter((x) => x.type === 'task' && x.status !== 'canceled')
+    const category = normalizeProjectCategory(b.plan?.category)
+    const starred = b.plan?.starred === true
+    const starredAt = typeof b.plan?.starredAt === 'string' && b.plan.starredAt.trim() !== '' ? b.plan.starredAt.trim() : undefined
     return {
       name: b.plan?.name ?? fallbackName,
       dir,
       scenario: b.scenario?.name ?? '',
       scenarioId: b.scenario?.id ?? '',
       scenarioDir: b.scenario?.dir ?? '',
+      ...(category !== '' ? { category } : {}),
+      ...(starred ? { starred: true, ...(starredAt != null ? { starredAt } : {}) } : {}),
       nodes: mainNodes.length,
       tasks: taskNodes.length,
       done: taskNodes.filter((x) => x.status === 'done').length,
@@ -283,7 +301,12 @@ export function listDialogs(
     const entry = dialogEntryOf(p.path, p.name, workspaces)
     if (entry != null) out.set(key, entry)
   }
-  const list = [...out.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+  const list = [...out.values()].sort((a, b) => {
+    const sa = a.starred === true ? 1 : 0
+    const sb = b.starred === true ? 1 : 0
+    if (sa !== sb) return sb - sa
+    return a.updatedAt < b.updatedAt ? 1 : -1
+  })
   if (scenarioRoots == null || scenarioRoots.length === 0) return list
   const liveById = new Map<string, string>()
   const liveByDir = new Map<string, string>()
@@ -579,6 +602,10 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             return sendErr(res, 400, e instanceof Error ? e.message : String(e))
           }
           try { mkdirSync(join(dir, '.plan-board'), { recursive: true }) } catch { /* 已存在 */ }
+          const initCat = normalizeProjectCategory(body.category)
+          if (initCat !== '') {
+            built.board.plan = { ...built.board.plan, category: initCat }
+          }
           const saved = save(dir, built.board, { backupFrom: 2, actor: 'solution:dialog_create' })
           rememberProject(deps.stateDir, dir, name)
           if (workspace != null) {
@@ -1141,14 +1168,22 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         const hasNameArg = body.name !== undefined
         const nextName = typeof body.name === 'string' ? body.name.trim() : ''
         const hasScenarioArg = body.scenarioId !== undefined
-        if (hasNameArg && nextName === '' && !hasScenarioArg) {
+        const hasStarredArg = body.starred !== undefined
+        const hasCategoryArg = body.category !== undefined
+        if (hasNameArg && nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
           return sendErr(res, 400, '项目名称不能为空')
         }
         if (hasScenarioArg && typeof body.scenarioId !== 'string') {
           return sendErr(res, 400, 'scenarioId 必须是字符串')
         }
-        if (nextName === '' && !hasScenarioArg) {
-          return sendErr(res, 400, '需要传入非空 name 或 scenarioId')
+        if (hasStarredArg && typeof body.starred !== 'boolean') {
+          return sendErr(res, 400, 'starred 必须是布尔值')
+        }
+        if (hasCategoryArg && body.category !== null && typeof body.category !== 'string') {
+          return sendErr(res, 400, 'category 必须是字符串或 null')
+        }
+        if (nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
+          return sendErr(res, 400, '需要传入 name、scenarioId、starred 或 category')
         }
         return await withLock(dialog, async () => {
           if (!existsSync(boardFile(dialog))) return sendErr(res, 404, '这个目录里没有项目板：' + dialog)
@@ -1234,11 +1269,41 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           if (nextName !== '') {
             board.plan = { ...board.plan, name: nextName }
           }
+          if (hasCategoryArg) {
+            const normCat = normalizeProjectCategory(body.category)
+            const nextPlan = { ...board.plan }
+            if (normCat !== '') nextPlan.category = normCat
+            else delete nextPlan.category
+            board.plan = nextPlan
+          }
+          if (hasStarredArg) {
+            const nextPlan = { ...board.plan }
+            if (body.starred === true) {
+              nextPlan.starred = true
+              nextPlan.starredAt = new Date().toISOString()
+            } else {
+              delete nextPlan.starred
+              delete nextPlan.starredAt
+            }
+            board.plan = nextPlan
+          }
           if (nextScenario !== null) {
             if (nextScenario === undefined) delete board.scenario
             else board.scenario = nextScenario
           }
+          const isLightMetaOnly = nextName === '' && nextScenario === null && (hasStarredArg || hasCategoryArg)
+          let prevMtime: Date | null = null
+          if (isLightMetaOnly) {
+            try { prevMtime = statSync(boardFile(effectiveDir)).mtime } catch { prevMtime = null }
+          }
           save(effectiveDir, board, { actor: 'solution:dialog_meta' })
+          if (prevMtime != null) {
+            // 仅切换星标或分类时保留原项目更新时间，取消星标后不打乱原有时间顺序
+            try {
+              const { utimesSync } = await import('node:fs')
+              utimesSync(boardFile(effectiveDir), prevMtime, prevMtime)
+            } catch { /* ignore */ }
+          }
 
           if (renamedDir) {
             await forgetProject(deps.stateDir, dialog)
@@ -1319,6 +1384,8 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               cloudRenameWarning = cloudRes.error || '云盘目录重命名失败，将在下次云同步时自动重试'
             }
             deps.cloudDaemon?.onProjectRenamedLocally(dialog, oldFolderName, effectiveDir, targetFolderName)
+          } else {
+            try { deps.cloudDaemon?.notifyLocalProjectWrite(effectiveDir) } catch { /* ignore */ }
           }
 
           deps.log('dialog meta ' + effectiveDir
@@ -1339,6 +1406,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             scenario: board.scenario?.name ?? '',
             scenarioId: board.scenario?.id ?? '',
             scenarioMissing: false,
+            category: normalizeProjectCategory(board.plan.category),
+            starred: board.plan.starred === true,
+            ...(board.plan.starred === true && typeof board.plan.starredAt === 'string' ? { starredAt: board.plan.starredAt } : {}),
           })
         })
       },
@@ -1393,11 +1463,48 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               return sendErr(res, 500, '删项目板失败：' + errText(e))
             }
           }
+          const folderName = baseName(normDir(project))
+          const deleteCloud = body.deleteCloud === true
           await forgetProject(deps.stateDir, project)
           invalidateStateSnapshot(project)
-          deps.cloudDaemon?.markProjectDeletedLocally(baseName(normDir(project)))
-          deps.log('dialog delete ' + project + ' board=' + String(removed) + ' folder=' + String(deletedFolder))
-          return sendJson(res, 200, { ok: true, dir: project, removed, deletedFolder })
+          deps.cloudDaemon?.markProjectDeletedLocally(folderName)
+          let deletedCloud = false
+          let cloudDeleteWarning: string | undefined
+          if (deleteCloud) {
+            try {
+              if (getCloudStatus(deps.stateDir).connected) {
+                deps.cloudDaemon?.beginManualSync()
+                try {
+                  const cloudRes = await deleteRemoteProject({
+                    stateDir: deps.stateDir,
+                    projectName: folderName,
+                    fetchFn: deps.cloudFetch,
+                  })
+                  deletedCloud = cloudRes.deleted
+                  deps.cloudDaemon?.onManualSyncResult({
+                    scope: 'project',
+                    action: 'delete_remote',
+                    name: cloudRes.projectName,
+                    projectDir: project,
+                  })
+                } finally {
+                  deps.cloudDaemon?.endManualSync()
+                }
+              }
+            } catch (e) {
+              cloudDeleteWarning = '本地已删除，但清理 OneDrive 云端备份失败（可稍后在「云同步」中手动删除）：' + errText(e)
+            }
+          }
+          deps.log('dialog delete ' + project + ' board=' + String(removed) + ' folder=' + String(deletedFolder)
+            + (deleteCloud ? ' cloud=' + String(deletedCloud) : ''))
+          return sendJson(res, 200, {
+            ok: true,
+            dir: project,
+            removed,
+            deletedFolder,
+            ...(deleteCloud ? { deletedCloud } : {}),
+            ...(cloudDeleteWarning ? { cloudDeleteWarning } : {}),
+          })
         })
       },
     },

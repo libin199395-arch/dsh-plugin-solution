@@ -361,7 +361,7 @@ export interface Board {
   formatVersion: number
   version: number
   digest?: string
-  plan: { name: string; goal: string }
+  plan: { name: string; goal: string; category?: string; starred?: boolean; starredAt?: string }
   nodes: Unit[]
   /** 建板时绑定的场景包；历史板没有这个字段 = 未绑定场景（只读看板，等绑定） */
   scenario?: ScenarioRef

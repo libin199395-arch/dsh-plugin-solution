@@ -3,6 +3,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type {
   ScenarioLibraryNodeView, ScenarioSlotView, ScenarioStructureResponse,
   ScenarioStructureSaveResponse, ScenarioSyncProjectView, ScenarioSyncResponse,
@@ -224,6 +225,17 @@ export function ScenarioEditor(props: {
   }
 
   useEffect(() => { void load() }, [props.scn.dir])
+  const scnLiveRef = useRef({ dirty: false, busy: false })
+  scnLiveRef.current = { dirty, busy }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (scnLiveRef.current.dirty || scnLiveRef.current.busy) return
+      void load()
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [props.scn.dir])
 
   useEffect(() => {
     let alive = true
@@ -1733,34 +1745,23 @@ export function ScenarioEditor(props: {
                 h('div', {
                   role: 'listbox',
                   'aria-label': '可选节点列表',
-                  style: {
-                    maxHeight: '220px',
-                    overflowY: 'auto',
-                    border: '1px solid var(--sw-line)',
-                    borderRadius: '8px',
-                    background: '#fff',
-                    padding: '4px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '2px',
-                  },
+                  className: 'sw-scned-picklist',
                 },
                   matchedUnused.length === 0
-                    ? h('div', { className: 'sw-dim', style: { padding: '12px', textAlign: 'center', fontSize: '12.5px' } }, '没有匹配的未使用节点')
+                    ? h('div', { className: 'sw-dim', style: { padding: '14px 12px', textAlign: 'center', fontSize: '12.5px' } }, '没有匹配的未使用节点')
                     : matchedUnused.map((n) => h('button', {
                       key: n.key,
                       type: 'button',
                       role: 'option',
                       'aria-selected': addKey === n.key,
-                      className: 'sw-nlm-row' + (addKey === n.key ? ' on' : ''),
-                      style: { width: '100%', textAlign: 'left', flexWrap: 'wrap' },
+                      className: 'sw-nlm-row sw-scned-pickrow' + (addKey === n.key ? ' on' : ''),
                       onClick: () => setAddKey(n.key),
                     },
                       h('span', { className: 'sw-nlm-rowmain' },
-                        h('span', { className: 'sw-nlm-rowt' }, n.title),
+                        h('span', { className: 'sw-nlm-rowt', title: n.title }, n.title),
                       ),
                       Array.isArray(n.tags) && n.tags.length > 0
-                        ? h('div', { className: 'sw-nlm-tagrow' },
+                        ? h('span', { className: 'sw-scned-picktags' },
                           ...n.tags.map((tg) => h('span', { key: 'snt-' + tg, className: 'sw-nlm-tag' }, tg)),
                         )
                         : null,

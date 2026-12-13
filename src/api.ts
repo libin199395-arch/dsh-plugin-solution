@@ -677,6 +677,12 @@ export interface DialogView {
   scenarioDir?: string
   /** 项目记录了场景但当前场景库已找不到对应场景包 */
   scenarioMissing?: boolean
+  /** 首页自定义项目分类标签（存 plan.board.json，随云同步自动跨端同步） */
+  category?: string
+  /** 是否在首页星标置顶 */
+  starred?: boolean
+  /** 最近一次设为星标的 ISO 时间戳 */
+  starredAt?: string
   /** 项目绑定的工作区（v0.26.0 起新建项目默认绑定；老项目没有这个字段） */
   workspace?: WorkspaceSummary | null
 }

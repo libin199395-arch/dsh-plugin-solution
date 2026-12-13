@@ -230,6 +230,18 @@ export function syncDocumentTheme(
   } catch { /* 忽略 */ }
 }
 
+export {
+  LIGHT_PALETTE_OPTIONS,
+  SW_LIGHT_PALETTE_KEY,
+  SW_PALETTE_CHANGE_EVENT,
+  isSwLightPalette,
+  readStoredLightPalette,
+  syncDocumentLightPalette,
+  writeLightPalette,
+  type LightPaletteOption,
+  type SwLightPalette,
+} from './light-palette.js'
+
 /** 渲染兜底：崩了就把错误画出来，别白屏。 */
 export class Boundary extends Component<{ children?: unknown }, { err: string }> {
   constructor(props: { children?: unknown }) {

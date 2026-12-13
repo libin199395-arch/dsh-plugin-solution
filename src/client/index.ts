@@ -16,7 +16,7 @@ import { AssemblePreviewModal } from './assemblepreview.js'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { CSS } from './styles/index.js'
-import { Entry, type EntryOpenManagerReq } from './entry.js'
+import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './entry.js'
 import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -26,11 +26,11 @@ import { stampName } from './unit-content.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
-import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
+import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, notifyLibraryMutated, syncDocumentImDock, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
-import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, readStoredThemePref, respId, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_THEME_CHANGE_EVENT, type SwThemeMode, type SwThemePref, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
+import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, respId, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_LIGHT_PALETTE_KEY, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeLightPalette, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
@@ -56,21 +56,28 @@ export {
   stampName,
 }
 export {
+  SW_LIGHT_PALETTE_KEY,
+  SW_PALETTE_CHANGE_EVENT,
   SW_THEME_STORAGE_KEY,
   applyImDockWorkbenchTransition,
   detectHostDarkTheme,
   inject,
+  isSwLightPalette,
+  readStoredLightPalette,
   readStoredThemeMode,
   readStoredThemePref,
   readThemeMode,
   saveThemeMode,
+  syncDocumentLightPalette,
   syncDocumentTheme,
   tryCollapseHostLeftSidebar,
+  writeLightPalette,
   writeThemePref,
 } from './index-theme-host.js'
 export type {
   HostThemeDetectEnv,
   ImDockWorkbenchSnapshot,
+  SwLightPalette,
   SwThemeMode,
   SwThemePref,
 } from './index-theme-host.js'
@@ -485,6 +492,9 @@ function Work(props: {
       }
       if (!e.shiftKey && (k === 'f' || k === 'h')) {
         const el = (e.target as HTMLElement | null) ?? (document.activeElement as HTMLElement | null)
+        // 焦点位于工作台助手浮窗内，或工作台助手处于非置顶模态遮罩态时，交由工作台助手自身的会话内查找处理
+        const inImModal = el != null && typeof el.closest === 'function' && el.closest('.sw-im-modal') != null
+        if (inImModal || document.querySelector('.sw-im-mask:not(.is-pinned)') != null) return
         const inSearchModal = el != null && typeof el.closest === 'function' && el.closest('.sw-search-wrap') != null
         const tag = el?.tagName?.toUpperCase() ?? ''
         const isEditable = tag === 'INPUT' || tag === 'TEXTAREA' || el?.isContentEditable === true
@@ -1607,6 +1617,7 @@ function Work(props: {
 function Dock(props?: { sessionId?: string }): unknown {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const [themePref, setThemePref] = useState<SwThemePref>(() => readStoredThemePref())
+  const [lightPalette, setLightPalette] = useState<SwLightPalette>(() => readStoredLightPalette())
   const [hostDark, setHostDark] = useState<boolean>(() => detectHostDarkTheme())
   const themeMode: SwThemeMode = themePref === 'auto' ? (hostDark ? 'dark' : 'light') : themePref
   useEffect(() => {
@@ -1618,7 +1629,14 @@ function Dock(props?: { sessionId?: string }): unknown {
         if (detail === 'auto') setHostDark(detectHostDarkTheme())
       }
     }
-    if (typeof window !== 'undefined') window.addEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
+    const onExternalPalette = (ev: Event): void => {
+      const detail = (ev as CustomEvent<SwLightPalette>).detail
+      if (isSwLightPalette(detail)) setLightPalette(detail)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
+      window.addEventListener(SW_PALETTE_CHANGE_EVENT, onExternalPalette)
+    }
     const syncHost = (): void => {
       setHostDark(detectHostDarkTheme())
     }
@@ -1642,16 +1660,25 @@ function Dock(props?: { sessionId?: string }): unknown {
       }
     } catch { /* 忽略 */ }
     return () => {
-      if (typeof window !== 'undefined') window.removeEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
+        window.removeEventListener(SW_PALETTE_CHANGE_EVENT, onExternalPalette)
+      }
       try { hostObs?.disconnect() } catch { /* 忽略 */ }
       try { mediaQuery?.removeEventListener?.('change', syncHost) } catch { /* 忽略 */ }
       mountedThemeDockCount = Math.max(0, mountedThemeDockCount - 1)
-      if (mountedThemeDockCount === 0) syncDocumentTheme('light')
+      if (mountedThemeDockCount === 0) {
+        syncDocumentTheme('light')
+        syncDocumentLightPalette(null)
+      }
     }
   }, [])
   useEffect(() => {
     syncDocumentTheme(themeMode)
   }, [themeMode])
+  useEffect(() => {
+    syncDocumentLightPalette(lightPalette)
+  }, [lightPalette])
   // Prompt 187 / Prompt 193：仅在主列 main 槽位（props?.sessionId == null）首次挂载时尝试收起宿主左侧对话栏，右侧停靠栏绝不触发
   useEffect(() => {
     if (props?.sessionId != null) return
@@ -1889,8 +1916,19 @@ function Dock(props?: { sessionId?: string }): unknown {
     return na !== '' && na === nb
   }
 
-  /** Prompt 253：缓存最近一次桌面端右贴边分栏留白，切项目后新 Work 挂载时自动续传，避免助手浮窗遮挡工作台 */
+  /** Prompt 253 + 全场景并排升级：顶层统一维护右贴边分栏宽度，同步驱动 .sw-root、首页、全站 Sheet 与 Portal 顶层弹层 */
   const imDockLayoutRef = useRef<ImDockLayoutState>({ active: false, width: 0 })
+  const [projManagerReq, setProjManagerReq] = useState<EntryOpenManagerReq | null>(null)
+  const applyRootDockLayout = (next: ImDockLayoutState): void => {
+    const normalized: ImDockLayoutState = next.active && next.width > 0
+      ? { active: true, width: Math.round(next.width) }
+      : { active: false, width: 0 }
+    imDockLayoutRef.current = normalized
+    syncDocumentImDock(normalized)
+  }
+  useEffect(() => () => {
+    syncDocumentImDock({ active: false, width: 0 })
+  }, [])
   const imOpenRef = useRef(imOpen)
   imOpenRef.current = imOpen
   const handleImBridge = (bridge: WorkImBridge | null): void => {
@@ -1900,9 +1938,10 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
   }
 
-  /** Prompt 202 / Prompt 245 / Prompt 253：统一处理「工作台助手」返回的 uiActions 一键跳转（建项目 / 节点定位 / 配套材料 / 视图 / 全局管理弹层） */
+  /** Prompt 202 / Prompt 245 / Prompt 253 + 全场景并排：统一处理「工作台助手」返回的 uiActions 一键跳转 */
   const handleUiAction = (action: ChatUiActionView): void => {
     if (action.kind === 'open_unit') {
+      setProjManagerReq(null)
       const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
       const unitId = (action.unitId ?? '').trim()
       if (projDir === '') return
@@ -1919,7 +1958,8 @@ function Dock(props?: { sessionId?: string }): unknown {
       return
     }
     if (action.kind === 'open_project' || action.kind === 'open_deliverable' || action.kind === 'open_view') {
-      const projDir = (action.project ?? '').trim()
+      setProjManagerReq(null)
+      const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
       if (projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
@@ -1936,15 +1976,18 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
     if (action.kind === 'open_manager') {
       setHomeRefreshSeq((s) => s + 1)
-      setOpenManagerReq((prev) => ({
-        seq: (prev?.seq ?? 0) + 1,
+      notifyLibraryMutated()
+      const nextReq: EntryOpenManagerReq = {
+        seq: ((dialogRef.current != null ? projManagerReq?.seq : openManagerReq?.seq) ?? 0) + 1 + Math.floor(Date.now() % 1000),
         manager: action.manager ?? 'scenarios',
         scenario: action.scenario,
         nodeKey: action.nodeKey,
         coverId: action.coverId,
-      }))
+      }
       if (dialogRef.current != null) {
-        back()
+        setProjManagerReq(nextReq)
+      } else {
+        setOpenManagerReq(nextReq)
       }
     }
   }
@@ -2000,6 +2043,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     className: 'sw-root' + (themeMode === 'dark' ? ' sw-dark' : ''),
     'data-sw-theme': themeMode,
     ref: rootRef,
+    'data-sw-palette': lightPalette,
   },
     h('div', { className: 'sw-rel' },
       dialog == null
@@ -2042,6 +2086,18 @@ function Dock(props?: { sessionId?: string }): unknown {
               },
             }),
           }),
+          projManagerReq != null
+            ? h(GlobalManagerOverlayHost, {
+              req: projManagerReq,
+              projectDir: dialog,
+              toast,
+              onClose: () => setProjManagerReq(null),
+              onMutated: () => {
+                activeWorkIm?.onRefreshState()
+                notifyLibraryMutated()
+              },
+            })
+            : null,
         ),
       isMainWorkbench
         ? h(ImFloatingBall, {
@@ -2081,17 +2137,17 @@ function Dock(props?: { sessionId?: string }): unknown {
           openSeq: imOpenSeq,
           toast,
           onClose: () => {
-            imDockLayoutRef.current = { active: false, width: 0 }
+            applyRootDockLayout({ active: false, width: 0 })
             activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
             setImOpen(false)
           },
           onDockLayoutChange: (next) => {
-            imDockLayoutRef.current = next
+            applyRootDockLayout(next)
             activeWorkIm?.onDockLayoutChange(next)
           },
           onFocusUnit: (uid: string, keepOpen?: boolean) => {
             if (keepOpen !== true) {
-              imDockLayoutRef.current = { active: false, width: 0 }
+              applyRootDockLayout({ active: false, width: 0 })
               activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
               setImOpen(false)
             }
@@ -2104,6 +2160,7 @@ function Dock(props?: { sessionId?: string }): unknown {
             activeWorkIm?.onRefreshState()
             setHomeRefreshSeq((s) => s + 1)
             setApprovalRefreshSeq((s) => s + 1)
+            notifyLibraryMutated()
           },
           onApprovalChange: () => {
             setApprovalRefreshSeq((s) => s + 1)
@@ -2112,6 +2169,7 @@ function Dock(props?: { sessionId?: string }): unknown {
           onHomeRefresh: () => {
             setHomeRefreshSeq((s) => s + 1)
             void syncDialogsToTabs()
+            notifyLibraryMutated()
           },
           projects: allProjects,
           onSwitchScope: (nextDir: string, nextName?: string) => {

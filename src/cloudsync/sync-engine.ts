@@ -679,6 +679,59 @@ export async function renameRemoteProject(opts: {
   }
 }
 
+export interface DeleteRemoteProjectResult {
+  ok: true
+  projectName: string
+  remotePath: string
+  deleted: boolean
+  clearedLocalSyncState: boolean
+}
+
+/** 删除 OneDrive 云端单个项目备份目录（Graph DELETE 移入 OneDrive 回收站；404 视为已删除），并清理本地云同步基线 */
+export async function deleteRemoteProject(opts: {
+  stateDir: string
+  projectName: string
+  projectDir?: string
+  fetchFn?: FetchFn
+  signal?: AbortSignal
+}): Promise<DeleteRemoteProjectResult> {
+  assertNotAborted(opts.signal)
+  const safeName = validateProjectName(opts.projectName)
+  const token = await ensureValidAccessToken(
+    opts.stateDir,
+    opts.fetchFn,
+    opts.fetchFn != null ? 0 : undefined,
+    opts.signal,
+  )
+  const cfg = readAuthConfig(opts.stateDir)
+  const remotePath = `${cfg.remoteRoot}/projects/${safeName}`
+  const deleted = await deleteRemoteFile(
+    token,
+    remotePath,
+    opts.fetchFn,
+    cfg.proxyUrl,
+    opts.fetchFn != null ? 0 : undefined,
+    opts.signal,
+  )
+  let clearedLocalSyncState = false
+  if (typeof opts.projectDir === 'string' && opts.projectDir.trim() !== '') {
+    try {
+      const syncFile = projectSyncStatePath(resolve(opts.projectDir))
+      if (existsSync(syncFile)) {
+        rmSync(syncFile, { force: true })
+        clearedLocalSyncState = true
+      }
+    } catch { /* 本地同步状态文件清理失败不阻断云端删除结果 */ }
+  }
+  return {
+    ok: true,
+    projectName: safeName,
+    remotePath,
+    deleted,
+    clearedLocalSyncState,
+  }
+}
+
 /** 推送项目前补齐存量本机历史日志到 `.plan-board/im-history/`（失败静默跳过，绝不阻塞同步） */
 function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string): void {
   try {

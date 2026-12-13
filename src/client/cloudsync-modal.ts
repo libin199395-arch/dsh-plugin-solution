@@ -143,7 +143,7 @@ export interface CloudSyncModalProps {
   /** 工作台内打开时传入当前项目名 */
   currentProjectName?: string
   /** 推送/拉取成功回调 */
-  onSynced?: (info: { kind: 'project' | 'assets'; action: 'push' | 'pull'; projectName?: string; projectDir?: string; boardVersion?: number }) => void
+  onSynced?: (info: { kind: 'project' | 'assets'; action: 'push' | 'pull' | 'delete_remote'; projectName?: string; projectDir?: string; boardVersion?: number }) => void
   /** 连接状态变化回调（同步首页/工作台顶栏绿点） */
   onStatusChange?: (connected: boolean) => void
   /** 自动同步开关变化回调 */
@@ -343,6 +343,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
   /** 行级或资产库同步中标识：`proj:<name>:push` / `proj:<name>:pull` / `assets:push` / `assets:pull` */
   const [busyKey, setBusyKey] = useState('')
   const [conflict, setConflict] = useState<PendingConflict | null>(null)
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState<ProjectOverviewItem | null>(null)
   const [syncProgress, setSyncProgress] = useState<CloudProgressActive | null>(null)
   const [cancellingSync, setCancellingSync] = useState(false)
 
@@ -794,6 +795,44 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     }
   }
 
+  const runDeleteRemoteProject = async (item: ProjectOverviewItem): Promise<void> => {
+    const key = `proj:${item.projectName}:delete`
+    setBusyKey(key)
+    setErr('')
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string; deleted?: boolean; projectName?: string }>(
+        API + '/cloud/project/delete',
+        {
+          projectName: item.projectName,
+          ...(item.projectDir ? { project: item.projectDir } : {}),
+        },
+      )
+      if (unmountedRef.current) return
+      if (j.ok !== true) {
+        setErr(String(j.error ?? '删除云端项目备份失败'))
+        return
+      }
+      setConfirmDeleteItem(null)
+      const title = item.displayName || item.projectName
+      props.toast(
+        j.deleted === false
+          ? `云端已无「${title}」备份，列表已刷新`
+          : `已删除云端项目备份：「${title}」（可在 OneDrive 回收站找回）`,
+      )
+      props.onSynced?.({
+        kind: 'project',
+        action: 'delete_remote',
+        projectName: j.projectName ?? item.projectName,
+        ...(item.projectDir ? { projectDir: item.projectDir } : {}),
+      })
+      void loadOverview()
+    } catch (e) {
+      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (!unmountedRef.current) setBusyKey('')
+    }
+  }
+
   const curDirKey = props.currentProjectDir ? normPathKey(props.currentProjectDir) : ''
   const curNameTrim = (props.currentProjectName ?? '').trim()
 
@@ -970,8 +1009,10 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     const cur = isCurrentProject(item)
     const pushing = busyKey === `proj:${item.projectName}:push`
     const pulling = busyKey === `proj:${item.projectName}:pull`
+    const deleting = busyKey === `proj:${item.projectName}:delete`
     const canPush = item.projectDir != null
     const canPull = item.remoteVersion != null
+    const canDeleteRemote = item.remoteVersion != null || item.status === 'remote_only'
     const verText =
       (item.localVersion != null ? `本机 v${item.localVersion}` : '本机暂无')
       + ' · '
@@ -1012,6 +1053,17 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           title: canPull ? '从 OneDrive 增量拉取最新内容到本机' : '云端尚无该项目',
           onClick: () => { void runProjectSync(item, 'pull', false) },
         }, pulling ? '拉取中…' : '拉取 ↓'),
+        canDeleteRemote
+          ? h('button', {
+            type: 'button',
+            className: 'sw-btn sw-cs-actbtn sw-cs-delbtn',
+            disabled: anyBusy,
+            title: item.projectDir != null
+              ? '仅删除 OneDrive 云端备份（移入 OneDrive 回收站），不影响本机项目文件'
+              : '删除 OneDrive 上残留的云端项目备份（移入 OneDrive 回收站）',
+            onClick: () => { setErr(''); setConfirmDeleteItem(item) },
+          }, deleting ? '删除中…' : '删除云端')
+          : null,
       ),
     )
   }
@@ -1188,6 +1240,28 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
               h('span', { className: 'sw-cs-cf-l' }, '上次同步基线'),
               h('strong', { className: 'sw-cs-cf-v' }, 'v' + String(conflict.baseVersion)),
             ),
+          ),
+        ),
+      })
+      : null,
+
+    // 删除云端项目备份二次确认弹窗
+    confirmDeleteItem != null
+      ? h(ConfirmDialog, {
+        title: '删除云端项目备份',
+        sub: (confirmDeleteItem.displayName || confirmDeleteItem.projectName)
+          + (confirmDeleteItem.remoteVersion != null ? ' · 云端 v' + String(confirmDeleteItem.remoteVersion) : ''),
+        tone: 'danger',
+        busy: busyKey === `proj:${confirmDeleteItem.projectName}:delete`,
+        cancelLabel: '取消',
+        confirmLabel: '确认删除云端备份',
+        onCancel: () => { if (!anyBusy) setConfirmDeleteItem(null) },
+        onConfirm: () => { void runDeleteRemoteProject(confirmDeleteItem) },
+        body: h('div', { className: 'sw-cs-conflict-body' },
+          h('p', { className: 'sw-cs-conflict-desc' },
+            confirmDeleteItem.projectDir != null
+              ? `将从 OneDrive 云盘（OneDrive / ${remoteRoot}/projects/${confirmDeleteItem.projectName}）移除该项目的云端备份（移入 OneDrive 回收站）。本机项目文件与编排进度均完整保留，不受影响。`
+              : `该项目当前仅保存在 OneDrive 云端（OneDrive / ${remoteRoot}/projects/${confirmDeleteItem.projectName}）。确认后将从云盘移除该备份（移入 OneDrive 回收站，如误删可在 OneDrive 回收站恢复）。`,
           ),
         ),
       })

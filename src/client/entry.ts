@@ -22,15 +22,10 @@ import {
 } from './cloudsync-auto.js'
 import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
-import { buildScenarioFilterOptions } from './home-filter.js'
-import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fileDataUrl, fmtLocalFull, fmtMin, type RState, type ThemePref } from './ui-shared.js'
+import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, type HomeSortMode } from './home-filter.js'
+import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
+import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, fmtMin, type RState, type ThemePref } from './ui-shared.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
-import {
-  DEFAULT_IMPORT_MAX_TREE_DEPTH,
-  foldImportSections,
-  normalizeImportMaxTreeDepth,
-  suggestImportTreeForSections,
-} from '../importfold.js'
 import type {
   DialogCreateResponse, DialogListResponse, DialogView,
   ScenarioListResponse, ScenarioView, WorkspaceListResponse, WorkspaceSummary,
@@ -53,520 +48,8 @@ export function buildMark(b?: { version: string; at: string; clientAt: string })
   }
 }
 
-export interface ImportPreviewSection {
-  i: number
-  level: number
-  rawTitle: string
-  title: string
-  bodyMd: string
-  children: number[]
-  images: Array<{ relPath: string }>
-  comments: Array<{ text: string }>
-  warnings: string[]
-}
-
-export interface ImportPreviewData {
-  stagingId: string
-  suggestedName: string
-  defaultMaxTreeDepth?: number
-  parsed: {
-    fileName: string
-    sections: ImportPreviewSection[]
-    warnings: string[]
-    inferredHeadings?: boolean
-    stats: { headings: number; elements: number; tables: number; images: number; comments: number; revisions: number }
-  }
-  treeDefaults: Array<{ i: number; include: boolean; role: 'module' | 'task'; hasLeadBody: boolean }>
-  libMatches: Array<{ key: string; title: string; skills?: string[]; acceptanceCount?: number } | null>
-  defaultPrereqScenario?: string
-  defaultPrereqNodes?: number
-  defaultPrereqTitles?: string[]
-  prereqScenarios?: Array<{ name: string; count: number; titles: string[] }>
-}
-
-const DEFAULT_PREREQ_VALUE = '__default__'
-
-const IMPORT_DEPTH_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
-  { value: 2, label: '2 级' },
-  { value: 3, label: '3 级' },
-  { value: 4, label: '4 级（推荐）' },
-  { value: 9, label: '全部层级' },
-]
-
-export interface ImportRowState {
-  i: number
-  include: boolean
-  role: 'module' | 'task'
-  title: string
-  useLibPrompt: boolean
-  libKey: string
-}
-
-/** 首页「导入已有方案」两步弹窗：选文件预解析 → 核对目录树与告警 → 直接建无场景项目 */
-export function ImportProjectModal(props: {
-  scenarios?: ScenarioView[]
-  onClose: () => void
-  onCreated: (dir: string, name: string, stats: { doneTasks: number; plannedTasks: number; libMatchedTasks?: number; prereqNodes?: number }) => void
-  toast: (s: string) => void
-}): unknown {
-  const [step, setStep] = useState<1 | 2>(1)
-  const [dragOver, setDragOver] = useState(false)
-  const [parsing, setParsing] = useState(false)
-  const [parseErr, setParseErr] = useState('')
-  const [preview, setPreview] = useState<ImportPreviewData | null>(null)
-  const [maxTreeDepth, setMaxTreeDepth] = useState<number>(DEFAULT_IMPORT_MAX_TREE_DEPTH)
-  const [projName, setProjName] = useState('')
-  const [rows, setRows] = useState<ImportRowState[]>([])
-  const [importComments, setImportComments] = useState(true)
-  const [availScenarios, setAvailScenarios] = useState<ScenarioView[]>(props.scenarios ?? [])
-  const [prereqScenario, setPrereqScenario] = useState(DEFAULT_PREREQ_VALUE)
-  const [includePrereqs, setIncludePrereqs] = useState(true)
-  const [creating, setCreating] = useState(false)
-  const [createErr, setCreateErr] = useState('')
-  const fileRef = useRef<HTMLInputElement | null>(null)
-
-  useEffect(() => {
-    if (props.scenarios != null && props.scenarios.length > 0) {
-      setAvailScenarios(props.scenarios)
-      return
-    }
-    let alive = true
-    void apiGet<ScenarioListResponse>(API + '/scenarios').then((b) => {
-      if (!alive) return
-      if (b != null && Array.isArray(b.scenarios)) setAvailScenarios(b.scenarios)
-    }).catch(() => { /* 忽略场景列表拉取失败 */ })
-    return () => { alive = false }
-  }, [props.scenarios])
-
-  const foldedView = useMemo(
-    () => (preview == null ? null : foldImportSections(preview.parsed.sections, maxTreeDepth)),
-    [preview, maxTreeDepth],
-  )
-
-  const buildRowsForDepth = (data: ImportPreviewData, depth: number): ImportRowState[] => {
-    const folded = foldImportSections(data.parsed.sections, depth)
-    const defaults = suggestImportTreeForSections(folded.sections)
-    return folded.sections.map((sec, idx) => {
-      const def = defaults[idx]
-      const hit = data.libMatches[sec.i] ?? null
-      return {
-        i: sec.i,
-        include: def?.include ?? true,
-        role: def?.role ?? 'module',
-        title: sec.title,
-        useLibPrompt: hit != null,
-        libKey: hit?.key ?? '',
-      }
-    })
-  }
-
-  const switchTreeDepth = (nextDepth: number): void => {
-    const norm = normalizeImportMaxTreeDepth(nextDepth)
-    setMaxTreeDepth(norm)
-    if (preview != null) {
-      setRows(buildRowsForDepth(preview, norm))
-    }
-  }
-
-  const handleFile = async (f: File): Promise<void> => {
-    if (parsing) return
-    if (!/\.(docx|md|txt)$/i.test(f.name)) {
-      setParseErr('只支持 .docx / .md / .txt（.doc / .wps 请先在 Word 中另存为 .docx）')
-      return
-    }
-    if (f.size > 30 * 1024 * 1024) {
-      setParseErr('文件超过 30MB 上限，请精简后再导入')
-      return
-    }
-    setParsing(true)
-    setParseErr('')
-    try {
-      const dataUrl = await fileDataUrl(f)
-      if (dataUrl === '') {
-        setParseErr('读取本地文件失败，请重试')
-        return
-      }
-      const r = await fetch(API + '/project/import-preview', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: f.name, data: dataUrl }),
-      })
-      const txt = await r.text()
-      let j: Partial<ImportPreviewData> & { ok?: boolean; error?: string } = {}
-      try { j = JSON.parse(txt) as typeof j } catch {
-        setParseErr('解析响应异常（HTTP ' + String(r.status) + '）：' + txt.slice(0, 140))
-        return
-      }
-      if (!r.ok || j.ok !== true || j.parsed == null || typeof j.stagingId !== 'string') {
-        setParseErr(String(j.error ?? ('解析失败（HTTP ' + String(r.status) + '）')))
-        return
-      }
-      const data = j as ImportPreviewData
-      const initDepth = normalizeImportMaxTreeDepth(data.defaultMaxTreeDepth)
-      setPreview(data)
-      setMaxTreeDepth(initDepth)
-      setProjName(data.suggestedName || '')
-      setRows(buildRowsForDepth(data, initDepth))
-      setImportComments(true)
-      const recSc = typeof data.defaultPrereqScenario === 'string' ? data.defaultPrereqScenario.trim() : ''
-      setPrereqScenario(recSc !== '' ? recSc : DEFAULT_PREREQ_VALUE)
-      setIncludePrereqs(true)
-      setCreateErr('')
-      setStep(2)
-    } catch (e) {
-      setParseErr('上传或解析失败：' + (e instanceof Error ? e.message : String(e)))
-    } finally {
-      setParsing(false)
-    }
-  }
-
-  const submitCreate = async (): Promise<void> => {
-    if (preview == null || creating) return
-    const nm = projName.trim()
-    if (nm === '') { setCreateErr('请填写项目名称'); return }
-    if (!rows.some((x) => x.include)) { setCreateErr('请至少勾选一个章节'); return }
-    setCreating(true)
-    setCreateErr('')
-    try {
-      const r = await fetch(API + '/project/import-create', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          stagingId: preview.stagingId,
-          name: nm,
-          items: rows.map((x) => ({
-            i: x.i,
-            include: x.include,
-            role: x.role,
-            title: x.title.trim(),
-            useLibPrompt: x.useLibPrompt,
-            ...(x.libKey !== '' ? { libKey: x.libKey } : {}),
-          })),
-          maxTreeDepth,
-          importComments,
-          includePrereqs,
-          ...(includePrereqs
-            ? (prereqScenario === DEFAULT_PREREQ_VALUE || prereqScenario === ''
-              ? { prereqMode: 'default' }
-              : { prereqScenario })
-            : {}),
-        }),
-      })
-      const txt = await r.text()
-      let j: { ok?: boolean; error?: string; dir?: string; name?: string; stats?: { doneTasks?: number; plannedTasks?: number; libMatchedTasks?: number; prereqNodes?: number } } = {}
-      try { j = JSON.parse(txt) as typeof j } catch {
-        setCreateErr('创建响应异常（HTTP ' + String(r.status) + '）')
-        return
-      }
-      if (!r.ok || j.ok !== true || typeof j.dir !== 'string') {
-        setCreateErr(String(j.error ?? ('创建项目失败（HTTP ' + String(r.status) + '）')))
-        return
-      }
-      props.onCreated(j.dir, j.name ?? nm, {
-        doneTasks: Number(j.stats?.doneTasks ?? 0),
-        plannedTasks: Number(j.stats?.plannedTasks ?? 0),
-        libMatchedTasks: Number(j.stats?.libMatchedTasks ?? 0),
-        prereqNodes: Number(j.stats?.prereqNodes ?? 0),
-      })
-    } catch (e) {
-      setCreateErr('创建项目失败：' + (e instanceof Error ? e.message : String(e)))
-    } finally {
-      setCreating(false)
-    }
-  }
-
-  const sections = foldedView?.sections ?? []
-  const foldedMetaByIndex = foldedView?.foldedMetaByIndex ?? {}
-  const foldedTotal = foldedView?.foldedTotal ?? 0
-  const libMatches = preview?.libMatches ?? []
-  const libMatchedCount = rows.filter((r) => libMatches[r.i] != null).length
-  const libCheckedCount = rows.filter((r) => libMatches[r.i] != null && r.useLibPrompt).length
-  const hasLibMatches = libMatchedCount > 0
-  const allLibChecked = hasLibMatches && rows.every((r) => libMatches[r.i] == null || r.useLibPrompt)
-
-  let chapCount = 0
-  let secCount = 0
-  let withBodyCount = 0
-  let blankCount = 0
-  rows.forEach((r, idx) => {
-    if (!r.include) return
-    const sec = sections[idx]
-    if (sec == null) return
-    const hasBody = sec.bodyMd.trim() !== ''
-    if (r.role === 'module') {
-      chapCount += 1
-      if (hasBody) { secCount += 1; withBodyCount += 1 }
-    } else {
-      secCount += 1
-      if (hasBody) withBodyCount += 1
-      else blankCount += 1
-    }
-  })
-
-  return h(Sheet, {
-    title: '导入已有方案',
-    subMeta: step === 2 && preview?.parsed.fileName
-      ? h('span', { className: 'sw-badge' }, preview.parsed.fileName)
-      : undefined,
-    headAction: h(InfoHelpButton, {
-      title: '导入已有方案说明',
-      items: [
-        '支持 .docx / .md / .txt，单文件上限 30MB；不绑定场景，按原文档目录结构直接创建项目。',
-        '旧版 .doc / .wps 文档请先在 Word 中另存为 .docx 后再导入。',
-        '自动识别标题层级、正文加粗、表格、图片与批注；Word 自绘流程图 / SmartArt 建议先截图插图，复杂合并表格导入后请核对。',
-      ],
-    }),
-    wide: true,
-    onClose: () => { if (!parsing && !creating) props.onClose() },
-    footer: step === 1
-      ? h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-grow' }),
-        h('button', { type: 'button', className: 'sw-btn', disabled: parsing, onClick: props.onClose }, '取消'),
-      )
-      : h('div', { className: 'sw-sheet-f' },
-        h('label', { className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
-          h('input', {
-            type: 'checkbox',
-            checked: importComments,
-            disabled: creating,
-            onChange: (e: { target: { checked: boolean } }) => setImportComments(e.target.checked),
-          }),
-          '导入 Word 批注到批注区' + ((preview?.parsed.stats.comments ?? 0) > 0 ? '（' + String(preview?.parsed.stats.comments) + ' 条）' : ''),
-        ),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn',
-          disabled: creating,
-          onClick: () => { setStep(1); setParseErr(''); setCreateErr('') },
-        }, h(UiIcon, { name: 'refresh' }), '重新选文件'),
-        h('button', { type: 'button', className: 'sw-btn', disabled: creating, onClick: props.onClose }, '取消'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: creating || projName.trim() === '' || !rows.some((x) => x.include),
-          onClick: () => { void submitCreate() },
-        }, h(UiIcon, { name: 'upload' }), creating ? '正在创建项目…' : '导入并创建项目'),
-      ),
-  },
-    step === 1
-      ? h('div', { className: 'sw-form' },
-        h('input', {
-          ref: fileRef,
-          type: 'file',
-          accept: '.docx,.md,.txt',
-          style: { display: 'none' },
-          onChange: (e: { target: { files?: FileList | null; value: string } }) => {
-            const f = e.target.files?.[0]
-            e.target.value = ''
-            if (f != null) void handleFile(f)
-          },
-        }),
-        h('div', {
-          className: 'sw-pi-drop' + (dragOver ? ' over' : ''),
-          role: 'button',
-          tabIndex: 0,
-          onClick: () => { if (!parsing) fileRef.current?.click() },
-          onKeyDown: (e: { key: string; preventDefault(): void }) => {
-            if ((e.key === 'Enter' || e.key === ' ') && !parsing) { e.preventDefault(); fileRef.current?.click() }
-          },
-          onDragOver: (e: { preventDefault(): void }) => { e.preventDefault(); if (!parsing) setDragOver(true) },
-          onDragLeave: () => setDragOver(false),
-          onDrop: (e: { preventDefault(): void; dataTransfer?: { files?: FileList | null } }) => {
-            e.preventDefault()
-            setDragOver(false)
-            const f = e.dataTransfer?.files?.[0]
-            if (f != null) void handleFile(f)
-          },
-        },
-          h('div', { className: 'sw-pi-drop-t' }, parsing ? '正在解析文档结构、表格与图片，大文档约需 10–40 秒…' : '点击选择文件，或将方案文档拖拽到这里'),
-          h('div', { className: 'sw-pi-drop-s' }, parsing ? '请稍候，解析完成后将进入目录确认页' : '支持 .docx / .md / .txt，单文件上限 30MB'),
-        ),
-        parseErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, parseErr),
-      )
-      : h('div', { className: 'sw-form' },
-        h('div', { className: 'sw-newrow' },
-          h('span', { style: { fontSize: '13px', fontWeight: 600, flex: 'none' } }, '项目名称'),
-          h('input', {
-            className: 'sw-input',
-            value: projName,
-            disabled: creating,
-            placeholder: '输入项目名称',
-            onInput: (e: { target: { value: string } }) => setProjName(e.target.value),
-          }),
-        ),
-        h('div', { className: 'sw-pi-stats' },
-          '识别 ' + String(chapCount) + ' 章 ' + String(secCount) + ' 节'
-          + (foldedTotal > 0 ? '（已将 ' + String(foldedTotal) + ' 个深层子标题折入正文）' : '') + ' · '
-          + '有正文 ' + String(withBodyCount) + ' 节（直接导入） / 空白 ' + String(blankCount) + ' 节（待生成） · '
-          + '图片 ' + String(preview?.parsed.stats.images ?? 0) + ' 张 · '
-          + '表格 ' + String(preview?.parsed.stats.tables ?? 0) + ' 张 · '
-          + '批注 ' + String(preview?.parsed.stats.comments ?? 0) + ' 条',
-        ),
-        hasLibMatches
-          ? h('div', { className: 'sw-pi-lib-banner', role: 'status' },
-            '已自动匹配到 ' + String(libMatchedCount) + ' 节同名节点库提示词（默认套用'
-            + (libCheckedCount !== libMatchedCount ? '，当前已勾选 ' + String(libCheckedCount) + ' 节' : '')
-            + '）',
-          )
-          : null,
-        h('div', { className: 'sw-pi-depth-note' }, '1–9 级标题均已识别；超出所选深度的子标题自动作为正文小节并入上级节点，导出 Word 时仍保留原层级目录'),
-        (() => {
-          const prereqScList = Array.isArray(preview?.prereqScenarios) ? preview!.prereqScenarios : []
-          const selectedSc = prereqScList.find((s) => s.name === prereqScenario) ?? null
-          const previewTitles = selectedSc != null
-            ? selectedSc.titles
-            : (prereqScenario === DEFAULT_PREREQ_VALUE || prereqScenario === ''
-              ? ['项目关键信息确认']
-              : (preview?.defaultPrereqTitles ?? ['项目关键信息确认']))
-          const previewSummary = previewTitles.length > 0
-            ? previewTitles.slice(0, 4).join('、') + (previewTitles.length > 4 ? ` 等 ${previewTitles.length} 项` : '')
-            : '项目关键信息确认'
-          return h('div', { className: 'sw-pi-prereq' },
-            h('label', { className: 'sw-pi-lib', title: '默认带入前置环节（doc=false 表单/过程节点），用于封面变量与重跑引用，不进入正文合稿' },
-              h('input', {
-                type: 'checkbox',
-                checked: includePrereqs,
-                disabled: creating,
-                onChange: (e: { target: { checked: boolean } }) => setIncludePrereqs(e.target.checked),
-              }),
-              '带入前置环节（不进正文合稿）',
-            ),
-            includePrereqs
-              ? [
-                prereqScList.length > 0
-                  ? h('select', {
-                    key: 'sel',
-                    className: 'sw-pi-prereq-sel',
-                    value: prereqScenario,
-                    disabled: creating,
-                    'aria-label': '选择前置环节来源',
-                    onChange: (e: { target: { value: string } }) => setPrereqScenario(e.target.value),
-                  },
-                    ...prereqScList.map((s) => h('option', { key: s.name, value: s.name }, `${s.name}（${s.count} 项）`)),
-                    h('option', { key: DEFAULT_PREREQ_VALUE, value: DEFAULT_PREREQ_VALUE }, '内置通用前置环节（项目关键信息确认）'),
-                  )
-                  : null,
-                h('span', { key: 'hint', className: 'sw-pi-depth-lbl' },
-                  prereqScList.length === 0
-                    ? '默认带入：通用前置环节（项目关键信息确认），不进正文合稿'
-                    : `将带入：${previewSummary}`,
-                ),
-              ]
-              : null,
-          )
-        })(),
-        (preview?.parsed.warnings.length ?? 0) > 0
-          ? h('div', { className: 'sw-pi-warn', role: 'status' },
-            ...(preview?.parsed.warnings ?? []).map((w, wi) => h('div', { key: wi }, '⚠ ' + w)),
-          )
-          : null,
-        h('div', { className: 'sw-pi-tools' },
-          h('div', { className: 'sw-pi-depth-wrap' },
-            h('span', { className: 'sw-pi-depth-lbl' }, '目录拆分深度'),
-            h('div', { className: 'sw-pi-depth-seg', role: 'group', 'aria-label': '目录拆分深度' },
-              ...IMPORT_DEPTH_OPTIONS.map((opt) => h('button', {
-                key: String(opt.value),
-                type: 'button',
-                className: 'sw-pi-depth-btn' + (maxTreeDepth === opt.value ? ' on' : ''),
-                disabled: creating,
-                'aria-pressed': maxTreeDepth === opt.value,
-                onClick: () => switchTreeDepth(opt.value),
-              }, opt.label)),
-            ),
-          ),
-          h('button', {
-            className: 'sw-mini',
-            disabled: creating,
-            onClick: () => setRows((prev) => prev.map((r) => ({ ...r, include: true }))),
-          }, '全选'),
-          h('button', {
-            className: 'sw-mini',
-            disabled: creating,
-            onClick: () => setRows((prev) => prev.map((r) => ({ ...r, include: !r.include }))),
-          }, '反选'),
-          hasLibMatches
-            ? h('button', {
-              className: 'sw-mini',
-              disabled: creating,
-              onClick: () => setRows((prev) => prev.map((r) => (libMatches[r.i] != null ? { ...r, useLibPrompt: !allLibChecked } : r))),
-            }, allLibChecked ? '取消批量复用节点库提示词' : '批量复用命中节点库提示词')
-            : null,
-        ),
-        h('div', { className: 'sw-pi-tree' },
-          ...rows.map((r, idx) => {
-            const sec = sections[idx]
-            if (sec == null) return null
-            const hasBody = sec.bodyMd.trim() !== ''
-            const match = libMatches[sec.i] ?? null
-            const foldedMeta = foldedMetaByIndex[sec.i]
-            const indent = Math.max(0, Math.min(5, sec.level - 1)) * 16
-            return h('div', { key: r.i, className: 'sw-pi-row' + (r.include ? '' : ' off') },
-              h('input', {
-                type: 'checkbox',
-                checked: r.include,
-                disabled: creating,
-                onChange: (e: { target: { checked: boolean } }) => {
-                  const checked = e.target.checked
-                  setRows((prev) => prev.map((x, k) => (k === idx ? { ...x, include: checked } : x)))
-                },
-              }),
-              h('input', {
-                className: 'sw-pi-title',
-                style: { marginLeft: String(indent) + 'px' },
-                value: r.title,
-                disabled: creating,
-                onInput: (e: { target: { value: string } }) => {
-                  const val = e.target.value
-                  setRows((prev) => prev.map((x, k) => (k === idx ? { ...x, title: val } : x)))
-                },
-              }),
-              h('button', {
-                type: 'button',
-                className: 'sw-pi-pill' + (r.role === 'module' ? ' mod' : ''),
-                disabled: creating,
-                title: '点击切换「章（分组模块）」与「节（正文任务）」',
-                onClick: () => setRows((prev) => prev.map((x, k) => (k === idx ? { ...x, role: x.role === 'module' ? 'task' : 'module' } : x))),
-              }, r.role === 'module' ? '章' : '节'),
-              r.role === 'module' && hasBody
-                ? h('span', { className: 'sw-pi-tag lead', title: '保留为目录树，并在下方自动创建同名正文节点；合稿导出不产生重复标题' }, '含正文')
-                : r.role === 'module'
-                  ? h('span', { className: 'sw-pi-tag blank', title: '仅保留为目录树分组，不自动创建空正文节点' }, '纯目录')
-                  : hasBody
-                    ? h('span', { className: 'sw-pi-tag ok' }, '有正文')
-                    : h('span', { className: 'sw-pi-tag blank' }, '空白·待生成'),
-              foldedMeta != null && foldedMeta.count > 0
-                ? h('span', {
-                  className: 'sw-pi-tag sub',
-                  title: '已折入正文的深层子标题：' + foldedMeta.titles.join('、') + (foldedMeta.count > foldedMeta.titles.length ? ' 等' : ''),
-                }, '含 ' + String(foldedMeta.count) + ' 个子标题')
-                : null,
-              match != null
-                ? h('label', {
-                  className: 'sw-pi-lib',
-                  title: '命中节点库：' + match.key
-                    + (match.skills != null && match.skills.length > 0 ? ' · 技能：' + match.skills.join('、') : '')
-                    + (match.acceptanceCount != null && match.acceptanceCount > 0 ? ' · 验收 ' + String(match.acceptanceCount) + ' 条' : ''),
-                },
-                  h('input', {
-                    type: 'checkbox',
-                    checked: r.useLibPrompt,
-                    disabled: creating,
-                    onChange: (e: { target: { checked: boolean } }) => {
-                      const checked = e.target.checked
-                      setRows((prev) => prev.map((x, k) => (k === idx ? { ...x, useLibPrompt: checked } : x)))
-                    },
-                  }),
-                  '复用库提示词',
-                )
-                : null,
-            )
-          }),
-        ),
-        createErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, createErr),
-      ),
-  )
-}
+export { ImportProjectModal, type ImportPreviewData, type ImportPreviewSection, type ImportRowState } from './entry-import.js'
+import { ImportProjectModal } from './entry-import.js'
 
 /** 入口屏：选场景 → 建项目；或打开已有项目。没有当前项目时显示。 */
 export interface OpenProjectOpts {
@@ -611,12 +94,69 @@ export function Entry(props: {
   const [scnFilter, setScnFilter] = useState<string>('__all__')
   const [scnMenuOpen, setScnMenuOpen] = useState(false)
   const scnWrapRef = useRef<HTMLDivElement | null>(null)
+  const [catFilter, setCatFilter] = useState<string>('__all__')
+  const [catMenuOpen, setCatMenuOpen] = useState(false)
+  const catWrapRef = useRef<HTMLDivElement | null>(null)
+  const [sortBy, setSortBy] = useState<HomeSortMode>(() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('sw-home-sort') : null
+      if (saved === 'recent' || saved === 'name' || saved === 'progress' || saved === 'starred_recent') return saved
+    } catch { /* ignore */ }
+    return 'starred_recent'
+  })
+  const [sortMenuOpen, setSortMenuOpen] = useState(false)
+  const sortWrapRef = useRef<HTMLDivElement | null>(null)
+  const [createCategory, setCreateCategory] = useState('')
+  const [catDlg, setCatDlg] = useState<DialogView | null>(null)
+  const [catVal, setCatVal] = useState('')
+  const [catBusy, setCatBusy] = useState(false)
+  const [catErr, setCatErr] = useState('')
+  const catInputRef = useRef<HTMLInputElement | null>(null)
+  const [starBusyMap, setStarBusyMap] = useState<Record<string, boolean>>({})
+  const [customCats, setCustomCats] = useState<string[]>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('sw-home-custom-cats') : null
+      if (raw != null && raw !== '') {
+        const arr = JSON.parse(raw)
+        if (Array.isArray(arr)) {
+          return [...new Set(arr.map((x) => normalizeHomeCategory(x)).filter((x) => x !== ''))]
+        }
+      }
+    } catch { /* ignore */ }
+    return []
+  })
+  const [catOrder, setCatOrder] = useState<string[]>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('sw-home-cat-order') : null
+      if (raw != null && raw !== '') {
+        const arr = JSON.parse(raw)
+        if (Array.isArray(arr)) {
+          return [...new Set(arr.map((x) => normalizeHomeCategory(x)).filter((x) => x !== ''))]
+        }
+      }
+    } catch { /* ignore */ }
+    return []
+  })
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('sw-home-collapsed-cats') : null
+      if (raw != null && raw !== '') {
+        const obj = JSON.parse(raw)
+        if (obj != null && typeof obj === 'object') return obj as Record<string, boolean>
+      }
+    } catch { /* ignore */ }
+    return {}
+  })
+  const [catMgrModal, setCatMgrModal] = useState<HomeCategoryModalState | null>(null)
+  const [draggingDlgDir, setDraggingDlgDir] = useState('')
+  const [dropTargetCatKey, setDropTargetCatKey] = useState('')
   // v0.26.2：项目 ↔ 工作区一对一。主按钮「新建项目」= 建目录 + 注册工作区 + 建板一步到位；
   /** v0.26.3：待删除的项目（确认弹层）+ 进行中/失败原因 */
   const [delDlg, setDelDlg] = useState<DialogView | null>(null)
   const [delBusy, setDelBusy] = useState(false)
   const [delErr, setDelErr] = useState('')
   const [delFolder, setDelFolder] = useState(false)
+  const [delCloud, setDelCloud] = useState(false)
   /** Prompt 121-6：项目卡片 ⋯ / 右键操作菜单 + 重命名弹窗 + 切换/解绑场景弹窗 */
   const [cardMenu, setCardMenu] = useState<{ dlg: DialogView; x: number; y: number } | null>(null)
   const cardMenuRef = useRef<HTMLDivElement | null>(null)
@@ -834,9 +374,17 @@ export function Entry(props: {
       return false
     })
   }
+  useEffect(() => {
+    if (catDlg == null) return
+    const t = setTimeout(() => {
+      catInputRef.current?.focus()
+      catInputRef.current?.select()
+    }, 0)
+    return () => clearTimeout(t)
+  }, [catDlg])
   const openCardMenu = (dlg: DialogView, rawX: number, rawY: number, alignRight = false): void => {
-    const menuW = 196
-    const menuH = 188
+    const menuW = 204
+    const menuH = 252
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
     const vh = typeof window !== 'undefined' ? window.innerHeight : 800
     const baseX = alignRight ? rawX - menuW : rawX
@@ -969,9 +517,151 @@ export function Entry(props: {
     } finally { setRebindBusy(false) }
   }
 
-  const openCreate = (): void => {
+  const changeSortBy = (next: HomeSortMode): void => {
+    setSortBy(next)
+    setSortMenuOpen(false)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('sw-home-sort', next)
+    } catch { /* ignore */ }
+  }
+  const toggleDialogStar = async (dlg: DialogView): Promise<void> => {
+    setCardMenu(null)
+    if (starBusyMap[dlg.dir]) return
+    const nextStarred = dlg.starred !== true
+    const optimisticAt = nextStarred ? new Date().toISOString() : undefined
+    setStarBusyMap((prev) => ({ ...prev, [dlg.dir]: true }))
+    setDialogs((prev) => prev.map((item) => (
+      item.dir === dlg.dir
+        ? { ...item, starred: nextStarred, ...(optimisticAt != null ? { starredAt: optimisticAt } : { starredAt: undefined }) }
+        : item
+    )))
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string; starred?: boolean; starredAt?: string }>(API + '/dialog/meta', {
+        dialog: dlg.dir,
+        starred: nextStarred,
+      })
+      if (j.ok !== true) {
+        setDialogs((prev) => prev.map((item) => (item.dir === dlg.dir ? { ...item, starred: dlg.starred, starredAt: dlg.starredAt } : item)))
+        props.toast(String(j.error ?? '更新星标状态失败'))
+        return
+      }
+      props.toast(nextStarred ? '★ 已设为星标置顶：' + dlg.name : '已取消星标：' + dlg.name)
+    } catch (e) {
+      setDialogs((prev) => prev.map((item) => (item.dir === dlg.dir ? { ...item, starred: dlg.starred, starredAt: dlg.starredAt } : item)))
+      props.toast('更新星标失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setStarBusyMap((prev) => {
+        const next = { ...prev }
+        delete next[dlg.dir]
+        return next
+      })
+    }
+  }
+  const openCategoryDialog = (dlg: DialogView): void => {
+    setCardMenu(null)
+    setCatErr('')
+    setCatVal(normalizeHomeCategory(dlg.category))
+    setCatDlg(dlg)
+  }
+  const submitCategory = async (overrideVal?: string): Promise<void> => {
+    const d = catDlg
+    if (d == null || catBusy) return
+    const norm = normalizeHomeCategory(overrideVal !== undefined ? overrideVal : catVal)
+    if (norm === normalizeHomeCategory(d.category)) {
+      setCatDlg(null)
+      return
+    }
+    setCatBusy(true)
+    setCatErr('')
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string; category?: string }>(API + '/dialog/meta', {
+        dialog: d.dir,
+        category: norm,
+      })
+      if (j.ok !== true) {
+        setCatErr(String(j.error ?? '保存项目分类失败'))
+        return
+      }
+      const savedCat = normalizeHomeCategory(j.category ?? norm)
+      setDialogs((prev) => prev.map((item) => (
+        item.dir === d.dir ? { ...item, ...(savedCat !== '' ? { category: savedCat } : { category: undefined }) } : item
+      )))
+      if (catFilter !== '__all__' && catFilter !== '__starred__' && catFilter !== '__uncategorized__' && catFilter !== savedCat) {
+        const remaining = dialogs.filter((item) => item.dir !== d.dir && normalizeHomeCategory(item.category) === catFilter).length
+        if (remaining === 0) setCatFilter('__all__')
+      }
+      setCatDlg(null)
+      props.toast(savedCat !== '' ? `已将「${d.name}」归入分类「${savedCat}」` : `已清除「${d.name}」的项目分类`)
+    } catch (e) {
+      setCatErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setCatBusy(false)
+    }
+  }
+
+  const saveCustomCats = (next: string[]): void => {
+    const clean = [...new Set(next.map((x) => normalizeHomeCategory(x)).filter((x) => x !== ''))]
+    setCustomCats(clean)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('sw-home-custom-cats', JSON.stringify(clean))
+    } catch { /* ignore */ }
+  }
+  const saveCatOrder = (next: string[]): void => {
+    const clean = [...new Set(next.map((x) => normalizeHomeCategory(x)).filter((x) => x !== ''))]
+    setCatOrder(clean)
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('sw-home-cat-order', JSON.stringify(clean))
+    } catch { /* ignore */ }
+  }
+  const toggleCollapseCat = (catKey: string): void => {
+    setCollapsedCats((prev) => {
+      const next = { ...prev, [catKey]: !prev[catKey] }
+      if (!next[catKey]) delete next[catKey]
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem('sw-home-collapsed-cats', JSON.stringify(next))
+      } catch { /* ignore */ }
+      return next
+    })
+  }
+  const assignDialogCategoryQuick = async (dlg: DialogView, targetCatRaw: string): Promise<void> => {
+    const norm = normalizeHomeCategory(targetCatRaw)
+    const prevCat = normalizeHomeCategory(dlg.category)
+    if (norm === prevCat) return
+    setDialogs((prev) => prev.map((item) => (
+      item.dir === dlg.dir ? { ...item, ...(norm !== '' ? { category: norm } : { category: undefined }) } : item
+    )))
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string; category?: string }>(API + '/dialog/meta', {
+        dialog: dlg.dir,
+        category: norm,
+      })
+      if (j.ok !== true) {
+        setDialogs((prev) => prev.map((item) => (
+          item.dir === dlg.dir ? { ...item, ...(prevCat !== '' ? { category: prevCat } : { category: undefined }) } : item
+        )))
+        props.toast(String(j.error ?? '更新项目分类失败'))
+        return
+      }
+      props.toast(norm !== '' ? `已将「${dlg.name}」移入「${norm}」分栏` : `已将「${dlg.name}」移回未分类`)
+    } catch (e) {
+      setDialogs((prev) => prev.map((item) => (
+        item.dir === dlg.dir ? { ...item, ...(prevCat !== '' ? { category: prevCat } : { category: undefined }) } : item
+      )))
+      props.toast('更新项目分类失败：' + (e instanceof Error ? e.message : String(e)))
+    }
+  }
+  const openCreateWithCategory = (prefillCat?: string): void => {
     setCreateErr('')
+    const explicit = prefillCat !== undefined ? normalizeHomeCategory(prefillCat) : undefined
+    setCreateCategory(
+      explicit !== undefined
+        ? explicit
+        : (catFilter !== '__all__' && catFilter !== '__starred__' && catFilter !== '__uncategorized__' ? catFilter : ''),
+    )
     setCreateOpen(true)
+  }
+  const openCreate = (): void => {
+    openCreateWithCategory()
   }
 
   const cur: ScenarioView | null = scenarios.length === 0 ? null : (scenarios[Math.min(sel, scenarios.length - 1)] ?? null)
@@ -1042,7 +732,7 @@ export function Entry(props: {
       const r = await fetch(API + '/dialog/create', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: effective, scenario: cur.name, workspaceMode: 'new' }),
+        body: JSON.stringify({ name: effective, scenario: cur.name, workspaceMode: 'new', ...(normalizeHomeCategory(createCategory) !== '' ? { category: normalizeHomeCategory(createCategory) } : {}) }),
       })
       const j = await bodyOf<DialogCreateResponse & { error?: string }>(r)
       if (!r.ok || j.ok !== true) { setCreateErr(j.error ?? ('HTTP ' + String(r.status))); return }
@@ -1060,19 +750,30 @@ export function Entry(props: {
     const d = delDlg
     if (d == null || delBusy) return
     const withFolder = delFolder
+    const withCloud = delCloud && cloudAuto.connected
     setDelBusy(true); setDelErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; error?: string; deletedFolder?: boolean }>(
+      const j = await apiPost<{
+        ok?: boolean
+        error?: string
+        deletedFolder?: boolean
+        deletedCloud?: boolean
+        cloudDeleteWarning?: string
+      }>(
         API + '/dialog/delete',
-        { dialog: d.dir, deleteFolder: withFolder },
+        { dialog: d.dir, deleteFolder: withFolder, ...(withCloud ? { deleteCloud: true } : {}) },
       )
       if (j.ok !== true) { setDelErr(String(j.error ?? '请求失败')); return }
       setDelDlg(null)
       setDelFolder(false)
+      setDelCloud(false)
+      const cloudNote = j.cloudDeleteWarning
+        ? '（' + j.cloudDeleteWarning + '）'
+        : (withCloud ? (j.deletedCloud ? '（已同步移除 OneDrive 云端备份）' : '（云端无对应备份）') : '')
       props.toast(
-        j.deletedFolder === true
+        (j.deletedFolder === true
           ? '已彻底删除项目与本地文件夹：' + d.name
-          : '已删除项目：' + d.name + '（本地文件与素材已保留）',
+          : '已删除项目：' + d.name + '（本地文件与素材已保留）') + cloudNote,
       )
       await load()
     } catch (e) {
@@ -1222,15 +923,21 @@ export function Entry(props: {
     ? null
     : (scenarioFilterOpts.find((o) => o.value === scnFilter) ?? null)
 
+  const catSummary = useMemo(() => buildCategoryFilterSummary(dialogs, customCats), [dialogs, customCats])
   useEffect(() => {
-    if (!scnMenuOpen || typeof document === 'undefined') return
+    if ((!scnMenuOpen && !catMenuOpen && !sortMenuOpen) || typeof document === 'undefined') return
     const onDown = (e: MouseEvent): void => {
       const t = e.target as Node | null
-      if (t != null && scnWrapRef.current?.contains(t)) return
-      setScnMenuOpen(false)
+      if (scnMenuOpen && !(t != null && scnWrapRef.current?.contains(t))) setScnMenuOpen(false)
+      if (catMenuOpen && !(t != null && catWrapRef.current?.contains(t))) setCatMenuOpen(false)
+      if (sortMenuOpen && !(t != null && sortWrapRef.current?.contains(t))) setSortMenuOpen(false)
     }
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setScnMenuOpen(false)
+      if (e.key === 'Escape') {
+        setScnMenuOpen(false)
+        setCatMenuOpen(false)
+        setSortMenuOpen(false)
+      }
     }
     document.addEventListener('mousedown', onDown, true)
     document.addEventListener('keydown', onKey, true)
@@ -1238,19 +945,56 @@ export function Entry(props: {
       document.removeEventListener('mousedown', onDown, true)
       document.removeEventListener('keydown', onKey, true)
     }
-  }, [scnMenuOpen])
+  }, [scnMenuOpen, catMenuOpen, sortMenuOpen])
   const qNorm = searchQ.trim().toLowerCase()
-  const filteredDialogs = useMemo(() => dialogs.filter((d) => {
-    if (scnFilter === '__standalone__') {
-      if (d.scenario !== '') return false
-    } else if (scnFilter !== '__all__') {
-      if (d.scenario !== scnFilter) return false
+  const filteredDialogs = useMemo(
+    () => filterAndSortHomeDialogs(dialogs, { scnFilter, catFilter, searchQ, sortBy }),
+    [dialogs, scnFilter, catFilter, searchQ, sortBy],
+  )
+  const hasSearchOrScnFilter = qNorm !== '' || scnFilter !== '__all__'
+  const hasFilter = hasSearchOrScnFilter || catFilter !== '__all__'
+  const categoryGroups = useMemo(
+    () => groupHomeDialogsByCategory(filteredDialogs, {
+      sortBy,
+      customCategories: customCats,
+      categoryOrder: catOrder,
+      catFilter,
+      hasActiveSearchOrScenario: hasSearchOrScnFilter,
+    }),
+    [filteredDialogs, sortBy, customCats, catOrder, catFilter, hasSearchOrScnFilter],
+  )
+  const namedGroupKeys = useMemo(
+    () => categoryGroups.filter((g) => !g.isUncategorized).map((g) => g.key),
+    [categoryGroups],
+  )
+  const moveCategoryOrder = (catName: string, delta: -1 | 1): void => {
+    const base = [...namedGroupKeys]
+    for (const c of catSummary.categories) {
+      if (!base.includes(c.value)) base.push(c.value)
     }
-    if (qNorm !== '' && !d.name.toLowerCase().includes(qNorm)) return false
-    return true
-  }), [dialogs, scnFilter, qNorm])
-  const hasFilter = qNorm !== '' || scnFilter !== '__all__'
-  const clearFilter = (): void => { setSearchQ(''); setScnFilter('__all__') }
+    const idx = base.indexOf(catName)
+    const targetIdx = idx + delta
+    if (idx < 0 || targetIdx < 0 || targetIdx >= base.length) return
+    const swapped = [...base]
+    const tmp = swapped[idx]
+    swapped[idx] = swapped[targetIdx]
+    swapped[targetIdx] = tmp
+    saveCatOrder(swapped)
+  }
+  const clearFilter = (): void => { setSearchQ(''); setScnFilter('__all__'); setCatFilter('__all__') }
+  const activeCatLabel = catFilter === '__all__'
+    ? '全部分类'
+    : catFilter === '__starred__'
+      ? '星标项目'
+      : catFilter === '__uncategorized__'
+        ? '未分类'
+        : catFilter
+  const sortLabelMap: Record<HomeSortMode, string> = {
+    starred_recent: '星标优先',
+    recent: '最近更新',
+    name: '项目名称',
+    progress: '完成进度',
+  }
 
   // 简洁单色 16px 导航图标
   const navIcon = (pathD: string): unknown => h('span', { className: 'sw-home-ic', 'aria-hidden': true },
@@ -1409,7 +1153,11 @@ export function Entry(props: {
         h('div', { className: 'sw-home-head' },
           h('div', { className: 'sw-home-head-l' },
             h('h1', { className: 'sw-home-h1' }, '我的项目'),
-            h('span', { className: 'sw-home-stat' }, '共 ' + String(dialogs.length) + ' 个项目'),
+            h('span', { className: 'sw-home-stat' },
+              '共 ' + String(dialogs.length) + ' 个项目'
+              + (catSummary.starredCount > 0 ? ' · 星标 ' + String(catSummary.starredCount) : '')
+              + (catSummary.categories.length > 0 ? ' · ' + String(catSummary.categories.length) + ' 个分类' : ''),
+            ),
           ),
           h('div', { className: 'sw-home-acts' },
             h('button', {
@@ -1517,6 +1265,116 @@ export function Entry(props: {
                   : null,
               )
               : null,
+            /* 自定义分类与星标筛选下拉 */
+            h('div', { ref: catWrapRef, className: 'sw-home-scn-wrap' },
+              h('button', {
+                type: 'button',
+                className: 'sw-home-scn-trigger' + (catFilter !== '__all__' ? ' active' : '') + (catMenuOpen ? ' open' : ''),
+                'aria-expanded': catMenuOpen,
+                'aria-haspopup': 'listbox',
+                title: catFilter === '__all__' ? '按项目分类或星标筛选' : '当前分类筛选：' + activeCatLabel,
+                onClick: () => { setCatMenuOpen((v) => !v); setScnMenuOpen(false); setSortMenuOpen(false) },
+              },
+                catFilter === '__starred__'
+                  ? h('span', { className: 'sw-home-star-ic', 'aria-hidden': true }, '★')
+                  : null,
+                h('span', { className: 'sw-home-scn-lbl' }, activeCatLabel),
+                catFilter === '__all__'
+                  ? h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true }, '▾')
+                  : h('span', {
+                    role: 'button',
+                    tabIndex: 0,
+                    className: 'sw-home-scn-clr',
+                    'aria-label': '重置分类筛选',
+                    title: '重置为全部分类',
+                    onClick: (e: { stopPropagation(): void }) => {
+                      e.stopPropagation()
+                      setCatFilter('__all__')
+                      setCatMenuOpen(false)
+                    },
+                    onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        setCatFilter('__all__')
+                        setCatMenuOpen(false)
+                      }
+                    },
+                  }, '×'),
+              ),
+              catMenuOpen
+                ? h('div', { className: 'sw-home-scn-menu', role: 'listbox', 'aria-label': '按项目分类筛选' },
+                  h('button', {
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': catFilter === '__all__',
+                    className: 'sw-home-scn-opt' + (catFilter === '__all__' ? ' on' : ''),
+                    onClick: () => { setCatFilter('__all__'); setCatMenuOpen(false) },
+                  },
+                    h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '全部分类')),
+                    h('span', { className: 'sw-home-scn-opt-r' },
+                      h('span', { className: 'sw-home-scn-opt-cnt' }, String(dialogs.length)),
+                      catFilter === '__all__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                    ),
+                  ),
+                  h('button', {
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': catFilter === '__starred__',
+                    className: 'sw-home-scn-opt' + (catFilter === '__starred__' ? ' on' : '') + (catSummary.starredCount === 0 ? ' zero' : ''),
+                    onClick: () => { setCatFilter('__starred__'); setCatMenuOpen(false) },
+                  },
+                    h('span', { className: 'sw-home-scn-opt-l' },
+                      h('span', { className: 'sw-home-star-ic', 'aria-hidden': true }, '★'),
+                      h('span', { className: 'sw-home-scn-opt-name' }, '星标项目'),
+                    ),
+                    h('span', { className: 'sw-home-scn-opt-r' },
+                      h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.starredCount)),
+                      catFilter === '__starred__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                    ),
+                  ),
+                  ...catSummary.categories.map((opt) => {
+                    const selected = catFilter === opt.value
+                    return h('button', {
+                      key: 'cf-' + opt.value,
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': selected,
+                      className: 'sw-home-scn-opt' + (selected ? ' on' : ''),
+                      onClick: () => { setCatFilter(opt.value); setCatMenuOpen(false) },
+                    },
+                      h('span', { className: 'sw-home-scn-opt-l' },
+                        h('span', { className: 'sw-home-scn-opt-name' }, opt.label),
+                      ),
+                      h('span', { className: 'sw-home-scn-opt-r' },
+                        h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
+                        selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                      ),
+                    )
+                  }),
+                  catSummary.categories.length > 0 && catSummary.uncategorizedCount > 0
+                    ? h('button', {
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': catFilter === '__uncategorized__',
+                      className: 'sw-home-scn-opt' + (catFilter === '__uncategorized__' ? ' on' : ''),
+                      onClick: () => { setCatFilter('__uncategorized__'); setCatMenuOpen(false) },
+                    },
+                      h('span', { className: 'sw-home-scn-opt-l' },
+                        h('span', { className: 'sw-home-scn-opt-name' }, '未分类'),
+                      ),
+                      h('span', { className: 'sw-home-scn-opt-r' },
+                        h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.uncategorizedCount)),
+                        catFilter === '__uncategorized__' ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                      ),
+                    )
+                    : null,
+                  catSummary.categories.length === 0
+                    ? h('div', { className: 'sw-home-menu-tip' }, '提示：点击任意项目卡片右上角「⋯ → 设置项目分类」即可创建分类')
+                    : null,
+                )
+                : null,
+            ),
             h('div', { className: 'sw-home-combosearch' },
               h('div', { className: 'sw-home-combo-in' },
                 h('span', { className: 'sw-home-combo-ic', 'aria-hidden': true },
@@ -1529,7 +1387,8 @@ export function Entry(props: {
                   className: 'sw-home-combo-input',
                   value: searchQ,
                   placeholder: '搜索项目名称…',
-                  'aria-label': '搜索项目名称',
+                  title: '支持按项目名称、自定义分类或场景关键词搜索',
+                  'aria-label': '搜索项目名称或分类',
                   onInput: (e: { target: { value: string } }) => setSearchQ(e.target.value),
                 }),
                 searchQ === ''
@@ -1542,6 +1401,53 @@ export function Entry(props: {
                     onClick: () => setSearchQ(''),
                   }, '×'),
               ),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'sw-home-scn-trigger sw-home-newcat-btn',
+              disabled: busy,
+              title: '新建独立分类分栏（支持一键勾选项目归类或拖拽卡片归入）',
+              onClick: () => setCatMgrModal({ mode: 'create' }),
+            },
+              h(UiIcon, { name: 'plus' }),
+              h('span', null, '新建分类'),
+            ),
+            /* 排序方式下拉（默认星标优先） */
+            h('div', { ref: sortWrapRef, className: 'sw-home-scn-wrap sw-home-sort-wrap' },
+              h('button', {
+                type: 'button',
+                className: 'sw-home-scn-trigger' + (sortBy !== 'starred_recent' ? ' active' : '') + (sortMenuOpen ? ' open' : ''),
+                'aria-expanded': sortMenuOpen,
+                'aria-haspopup': 'listbox',
+                title: '分栏内项目卡片排序方式：' + sortLabelMap[sortBy],
+                onClick: () => { setSortMenuOpen((v) => !v); setScnMenuOpen(false); setCatMenuOpen(false) },
+              },
+                h('span', { className: 'sw-home-scn-lbl' }, '排序：' + sortLabelMap[sortBy]),
+                h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true }, '▾'),
+              ),
+              sortMenuOpen
+                ? h('div', { className: 'sw-home-scn-menu sw-home-sort-menu', role: 'listbox', 'aria-label': '项目排序方式' },
+                  ...([
+                    ['starred_recent', '星标置顶 · 最近更新'],
+                    ['recent', '仅按最近更新'],
+                    ['name', '按项目名称'],
+                    ['progress', '按完成进度'],
+                  ] as ReadonlyArray<[HomeSortMode, string]>).map(([mode, label]) => {
+                    const selected = sortBy === mode
+                    return h('button', {
+                      key: 'sort-' + mode,
+                      type: 'button',
+                      role: 'option',
+                      'aria-selected': selected,
+                      className: 'sw-home-scn-opt' + (selected ? ' on' : ''),
+                      onClick: () => changeSortBy(mode),
+                    },
+                      h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, label)),
+                      selected ? h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, '✓') : null,
+                    )
+                  }),
+                )
+                : null,
             ),
           ),
         dialogs.length === 0
@@ -1590,7 +1496,7 @@ export function Entry(props: {
                   }, h(UiIcon, { name: 'upload' }), '导入已有方案'),
                 ),
             ))
-          : filteredDialogs.length === 0
+          : categoryGroups.length === 0
             ? h('div', { className: 'sw-home-empty' },
               h('div', { className: 'sw-home-empty-t' }, '没有匹配的项目'),
               h('div', { className: 'sw-home-empty-d' }, '当前筛选条件下未找到匹配项目，可更换关键词或切换场景筛选'),
@@ -1600,99 +1506,66 @@ export function Entry(props: {
                 )
                 : null,
             )
-            : h('div', { className: 'sw-dlgs' },
-              ...filteredDialogs.map((d) => {
-                const totalTasks = d.tasks > 0 ? d.tasks : d.nodes
-                const doneTasks = Math.min(totalTasks, d.done ?? 0)
-                const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
-                return h('div', {
-                  className: 'sw-dlg',
-                  key: d.dir,
-                  /**
-                   * 2026-11-24（老板：除了点击打开，点击整个项目框也能跳转）：
-                   * 整块卡片可点；键盘可达（role/tabIndex + Enter/Space）；右键或点右上角 ⋯ 打开项目操作菜单。
-                   */
-                  role: 'button',
-                  tabIndex: 0,
-                  title: '打开项目：' + d.dir,
-                  onClick: () => props.onOpen(d.dir, d.name),
-                  onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    openCardMenu(d, e.clientX, e.clientY, false)
-                  },
-                  onKeyDown: (e: { key: string; preventDefault(): void }) => {
-                    if (e.key !== 'Enter' && e.key !== ' ') return
-                    e.preventDefault()
-                    props.onOpen(d.dir, d.name)
-                  },
-                },
-                  // 第 1 段：项目标题（最多 2 行）+ 右上角紧凑 ⋯ 菜单按钮
-                  h('div', { className: 'sw-dlg-top' },
-                    h('span', { className: 'sw-dlg-n', title: d.dir }, d.name),
-                    h('button', {
-                      type: 'button',
-                      className: 'sw-dlg-more' + (cardMenu?.dlg.dir === d.dir ? ' open' : ''),
-                      title: '项目操作（重命名、切换/解绑场景、导出交接包、删除）',
-                      'aria-label': '项目操作：' + d.name,
-                      'aria-haspopup': 'menu',
-                      'aria-expanded': cardMenu?.dlg.dir === d.dir,
-                      onClick: (e: { stopPropagation(): void; currentTarget: HTMLElement }) => {
-                        e.stopPropagation()
-                        if (cardMenu?.dlg.dir === d.dir) { setCardMenu(null); return }
-                        const rect = e.currentTarget.getBoundingClientRect()
-                        openCardMenu(d, rect.right, rect.bottom + 4, true)
-                      },
-                      onKeyDown: (e: { key: string; stopPropagation(): void }) => {
-                        if (e.key === 'Enter' || e.key === ' ') e.stopPropagation()
-                      },
-                    }, '⋯'),
-                  ),
-                  // 第 2 段：场景胶囊（失效场景可一键点击重绑/解绑）+ 更新时间
-                  h('div', { className: 'sw-dlg-meta' },
-                    d.scenarioMissing === true
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-badge warn',
-                        title: '原场景已不存在，点击重绑到现有场景或解绑为独立项目',
-                        onClick: (e: { stopPropagation(): void }) => {
-                          e.stopPropagation()
-                          openRebindDialog(d)
-                        },
-                        onKeyDown: (e: { key: string; preventDefault(): void; stopPropagation(): void }) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            openRebindDialog(d)
-                          }
-                        },
-                      }, '场景已失效（' + (d.scenario || d.scenarioId || '未知') + '）')
-                      : d.scenario === ''
-                        ? h('span', { className: 'sw-badge sw-badge-muted' }, '独立项目')
-                        : h('span', { className: 'sw-badge' }, d.scenario),
-                    h('span', { className: 'sw-dlg-m', title: d.updatedAt }, fmtMin(d.updatedAt)),
-                  ),
-                  // 第 3 段：4px 圆角进度条 + 节数与完成百分比
-                  h('div', { className: 'sw-dlg-foot' },
-                    totalTasks > 0
-                      ? h('div', { className: 'sw-dlg-prog', title: '已完成 ' + String(doneTasks) + ' / ' + String(totalTasks) + ' 节（' + String(pct) + '%）' },
-                        h('div', {
-                          className: 'sw-dlg-prog-bar' + (pct >= 100 ? ' full' : ''),
-                          style: { width: String(pct) + '%' },
-                        }),
-                      )
-                      : null,
-                    h('div', { className: 'sw-dlg-sub' },
-                      h('span', { className: 'sw-dlg-m' },
-                        d.done != null ? String(doneTasks) + ' / ' + String(totalTasks) + ' 节' : String(d.nodes) + ' 节点'),
-                      totalTasks > 0
-                        ? h('span', { className: 'sw-dlg-pct' + (pct >= 100 ? ' full' : '') }, String(pct) + '%')
-                        : null,
-                    ),
-                  ),
-                )
+            : renderHomeCategorySections({
+              groups: categoryGroups,
+              namedGroupKeys,
+              collapsedCats,
+              draggingDlgDir,
+              dropTargetCatKey,
+              starBusyMap,
+              cardMenuDir: cardMenu?.dlg.dir ?? '',
+              busy,
+              hasFilter,
+              props,
+              onToggleCollapse: toggleCollapseCat,
+              onMoveCategoryOrder: moveCategoryOrder,
+              onOpenCreateInCategory: (catName) => openCreateWithCategory(catName),
+              onOpenManageCategory: (catName) => setCatMgrModal({ mode: 'manage', category: catName }),
+              onOpenRenameCategory: (catName) => setCatMgrModal({ mode: 'rename', category: catName }),
+              onRemoveOrDissolveCategory: (grp) => {
+                if (grp.dialogs.length === 0) {
+                  saveCustomCats(customCats.filter((x) => x !== grp.key))
+                  saveCatOrder(catOrder.filter((x) => x !== grp.key))
+                  if (catFilter === grp.key) setCatFilter('__all__')
+                  props.toast(`已移除空分类分栏「${grp.label}」`)
+                } else {
+                  setCatMgrModal({ mode: 'dissolve', category: grp.key })
+                }
+              },
+              onOpenCreateCategoryModal: (preselectedDirs) => setCatMgrModal({ mode: 'create', preselectedDirs }),
+              onOpenBatchClassifyUncat: () => setCatMgrModal({
+                mode: 'create',
+                initialName: catSummary.categories[0]?.value ?? '',
               }),
-            ),
+              onOpenCardMenu: (dlg, rawX, rawY, alignRight) => {
+                if (alignRight && cardMenu?.dlg.dir === dlg.dir) {
+                  setCardMenu(null)
+                  return
+                }
+                openCardMenu(dlg, rawX, rawY, alignRight)
+              },
+              onToggleDialogStar: toggleDialogStar,
+              onOpenRebindDialog: openRebindDialog,
+              onOpenCategoryDialog: openCategoryDialog,
+              onCardDragStart: (dir) => setDraggingDlgDir(dir),
+              onCardDragEnd: () => {
+                setDraggingDlgDir('')
+                setDropTargetCatKey('')
+              },
+              onSectionDragOver: (catKey) => setDropTargetCatKey(catKey),
+              onSectionDragLeave: (catKey) => setDropTargetCatKey((cur) => (cur === catKey ? '' : cur)),
+              onSectionDrop: (catKey, draggedDir) => {
+                setDraggingDlgDir('')
+                setDropTargetCatKey('')
+                const hit = dialogs.find((x) => x.dir === draggedDir)
+                if (hit == null) return
+                const targetCat = catKey === HOME_UNCATEGORIZED_KEY ? '' : catKey
+                if (targetCat !== '' && !customCats.includes(targetCat)) {
+                  saveCustomCats([...customCats, targetCat])
+                }
+                void assignDialogCategoryQuick(hit, targetCat)
+              },
+            }),
       ),
     ),
     // 「新建项目」独立弹窗（Prompt 121-7 对齐全局 UI 规范：说明收拢至 InfoHelpButton，主按钮统一 sw-btn pri + UiIcon）
@@ -1767,6 +1640,28 @@ export function Entry(props: {
               onInput: (e: { target: { value: string } }) => setName(e.target.value),
               onKeyDown: (e: { key: string }) => { if (e.key === 'Enter' && !busy) void create() },
             }),
+          ),
+          h('div', { className: 'sw-field' },
+            h('label', null, '项目分类（选填）'),
+            h('input', {
+              className: 'sw-input',
+              value: createCategory,
+              maxLength: 32,
+              placeholder: '例如：数联网专项、数据治理、2026重点项目…',
+              'aria-label': '项目分类（选填）',
+              onInput: (e: { target: { value: string } }) => setCreateCategory(e.target.value),
+              onKeyDown: (e: { key: string }) => { if (e.key === 'Enter' && !busy) void create() },
+            }),
+            catSummary.categories.length > 0
+              ? h('div', { className: 'sw-cat-picks' },
+                ...catSummary.categories.slice(0, 10).map((c) => h('button', {
+                  key: 'cc-' + c.value,
+                  type: 'button',
+                  className: 'sw-cat-pick' + (normalizeHomeCategory(createCategory) === c.value ? ' on' : ''),
+                  onClick: () => setCreateCategory((cur) => (normalizeHomeCategory(cur) === c.value ? '' : c.value)),
+                }, c.label)),
+              )
+              : null,
           ),
           createErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, createErr),
         ),
@@ -1926,6 +1821,19 @@ export function Entry(props: {
           type: 'button',
           role: 'menuitem',
           className: 'sw-ctxitem',
+          onClick: () => { void toggleDialogStar(cardMenu.dlg) },
+        }, cardMenu.dlg.starred === true ? '取消星标置顶' : '★ 设为星标置顶'),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-ctxitem',
+          onClick: () => openCategoryDialog(cardMenu.dlg),
+        }, normalizeHomeCategory(cardMenu.dlg.category) !== '' ? '修改项目分类…' : '设置项目分类…'),
+        h('div', { className: 'sw-ctxsep', role: 'separator' }),
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-ctxitem',
           onClick: () => openRenameDialog(cardMenu.dlg),
         }, '重命名项目'),
         h('button', {
@@ -1950,10 +1858,123 @@ export function Entry(props: {
             setCardMenu(null)
             setDelErr('')
             setDelFolder(false)
+            setDelCloud(false)
             setDelDlg(target)
           },
         }, '删除项目'),
       ),
+    // 项目自定义分类设置弹窗
+    catDlg == null
+      ? null
+      : h(Sheet, {
+        key: 'cat-dlg',
+        title: '设置项目分类',
+        sub: catDlg.name,
+        onClose: () => { if (!catBusy) setCatDlg(null) },
+        footer: h('div', { className: 'sw-sheet-f' },
+          normalizeHomeCategory(catDlg.category) !== ''
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn',
+              disabled: catBusy,
+              onClick: () => { void submitCategory('') },
+            }, '清除分类')
+            : h('span', { className: 'sw-footl' }, '同一分类的项目可在首页一键筛选归组，并随云同步保存'),
+          h('span', { className: 'sw-grow' }),
+          h('button', { type: 'button', className: 'sw-btn', disabled: catBusy, onClick: () => setCatDlg(null) }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: catBusy,
+            onClick: () => { void submitCategory() },
+          }, catBusy ? '保存中…' : '保存分类'),
+        ),
+      },
+        h('div', { className: 'sw-form' },
+          h('div', { className: 'sw-field' },
+            h('label', null, '分类名称'),
+            h('input', {
+              ref: catInputRef,
+              className: 'sw-input',
+              value: catVal,
+              maxLength: 32,
+              placeholder: '输入分类名称（如：数联网专项、数据治理…），留空即未分类',
+              disabled: catBusy,
+              onInput: (e: { target: { value: string } }) => setCatVal(e.target.value),
+              onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                if (e.key === 'Enter') { e.preventDefault(); void submitCategory() }
+              },
+            }),
+          ),
+          catSummary.categories.length > 0
+            ? h('div', { className: 'sw-field' },
+              h('label', null, '选择已有分类'),
+              h('div', { className: 'sw-cat-picks' },
+                ...catSummary.categories.map((c) => h('button', {
+                  key: 'pick-' + c.value,
+                  type: 'button',
+                  disabled: catBusy,
+                  className: 'sw-cat-pick' + (normalizeHomeCategory(catVal) === c.value ? ' on' : ''),
+                  onClick: () => setCatVal(c.value),
+                }, c.label + ' (' + String(c.count) + ')')),
+              ),
+            )
+            : null,
+          catErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, catErr),
+        ),
+      ),
+    h(HomeCategoryManageModal, {
+      key: 'home-cat-manage-modal',
+      modal: catMgrModal,
+      dialogs,
+      existingCategories: catSummary.categories,
+      onClose: () => setCatMgrModal(null),
+      onApplied: (res) => {
+        if (Object.keys(res.updatedMap).length > 0) {
+          setDialogs((prev) => prev.map((d) => {
+            if (!Object.prototype.hasOwnProperty.call(res.updatedMap, d.dir)) return d
+            const nextCat = res.updatedMap[d.dir]
+            return { ...d, ...(nextCat !== '' ? { category: nextCat } : { category: undefined }) }
+          }))
+        }
+        if (res.addedCustomCategory != null && res.addedCustomCategory !== '') {
+          if (!customCats.includes(res.addedCustomCategory)) {
+            saveCustomCats([...customCats, res.addedCustomCategory])
+          }
+          if (collapsedCats[res.addedCustomCategory]) {
+            toggleCollapseCat(res.addedCustomCategory)
+          }
+        }
+        if (res.removedCustomCategory != null && res.removedCustomCategory !== '') {
+          saveCustomCats(customCats.filter((x) => x !== res.removedCustomCategory))
+          saveCatOrder(catOrder.filter((x) => x !== res.removedCustomCategory))
+          if (catFilter === res.removedCustomCategory) setCatFilter('__all__')
+        }
+        if (res.renamedFrom != null && res.renamedTo != null) {
+          const fromCat = res.renamedFrom
+          const toCat = res.renamedTo
+          if (customCats.includes(fromCat)) {
+            saveCustomCats(customCats.map((x) => (x === fromCat ? toCat : x)))
+          }
+          if (catOrder.includes(fromCat)) {
+            saveCatOrder(catOrder.map((x) => (x === fromCat ? toCat : x)))
+          }
+          if (collapsedCats[fromCat]) {
+            setCollapsedCats((prev) => {
+              const next = { ...prev, [toCat]: true }
+              delete next[fromCat]
+              try {
+                if (typeof localStorage !== 'undefined') localStorage.setItem('sw-home-collapsed-cats', JSON.stringify(next))
+              } catch { /* ignore */ }
+              return next
+            })
+          }
+          if (catFilter === fromCat) setCatFilter(toCat)
+        }
+        setCatMgrModal(null)
+        props.toast(res.toastText)
+      },
+    }),
     // Prompt 121-6：重命名项目轻量弹窗
     renameDlg == null
       ? null
@@ -2059,11 +2080,14 @@ export function Entry(props: {
         key: 'del-dlg',
         title: '删除项目',
         sub: delDlg.name,
-        onClose: () => { if (!delBusy) { setDelDlg(null); setDelFolder(false) } },
+        onClose: () => { if (!delBusy) { setDelDlg(null); setDelFolder(false); setDelCloud(false) } },
         footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, delFolder ? '将彻底删除本地文件夹（不可恢复）' : '本地文件与素材均保留'),
+          h('span', { className: 'sw-footl' },
+            (delFolder ? '彻底删除本地文件夹' : '本地文件与素材保留')
+            + (delCloud && cloudAuto.connected ? ' · 同步移除云盘备份' : ''),
+          ),
           h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-btn', disabled: delBusy, onClick: () => { setDelDlg(null); setDelFolder(false) } }, '取消'),
+          h('button', { className: 'sw-btn', disabled: delBusy, onClick: () => { setDelDlg(null); setDelFolder(false); setDelCloud(false) } }, '取消'),
           h(
             'button',
             { className: 'sw-btn danger', disabled: delBusy, onClick: () => { void removeDialog() } },
@@ -2077,9 +2101,11 @@ export function Entry(props: {
               ? '将从工作台移除该项目，并彻底删除下方本地项目文件夹内的全部内容（正文、成品文档、参考素材与进度记录），不可恢复！'
               : '将从工作台移除该项目并清除编排进度与运行记录，不可恢复。',
             h('br'),
-            delFolder
-              ? '若已开启云同步，云盘备份不会一并删除，也不会被自动拉回。'
-              : '本地文件夹中的正文、成品文档与参考素材都会保留；若已开启云同步，云盘备份不会一并删除，也不会被自动拉回。',
+            delCloud && cloudAuto.connected
+              ? '将同时移除 OneDrive 云盘中的同名项目备份（移入 OneDrive 回收站）。'
+              : (delFolder
+                ? '未勾选删除云端备份时，OneDrive 云盘备份会保留且不会自动拉回（后续也可在「云同步」中随时删除）。'
+                : '本地文件夹中的正文、成品文档与参考素材都会保留；未勾选删除云端备份时，云盘备份会保留且不会自动拉回。'),
           ),
           h('div', { className: 'sw-hint', style: { wordBreak: 'break-all' } }, delDlg.dir),
           h(
@@ -2097,6 +2123,23 @@ export function Entry(props: {
               '同时彻底删除本地项目文件夹（含正文、成品与素材，不可恢复）',
             ),
           ),
+          cloudAuto.connected
+            ? h(
+              'label',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: delBusy ? 'default' : 'pointer', fontSize: 13, marginTop: 4 } },
+              h('input', {
+                type: 'checkbox',
+                checked: delCloud,
+                disabled: delBusy,
+                onChange: (e: { target: { checked: boolean } }) => setDelCloud(e.target.checked),
+              }),
+              h(
+                'span',
+                { style: delCloud ? { color: 'var(--sw-danger, #dc2626)', fontWeight: 600 } : undefined },
+                '同时删除 OneDrive 云端项目备份（移入 OneDrive 回收站）',
+              ),
+            )
+            : null,
           delErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, delErr),
         ),
       ),
@@ -2179,4 +2222,142 @@ export function Entry(props: {
         )
       })(),
   )
+}
+
+/**
+ * 顶层全局管理器覆盖宿主（供项目工作台内触发 open_manager 时就地在左半屏弹出，
+ * 无需 back() 退回首页卸载当前项目，也不打断右侧并排的项目会话）。
+ */
+export function GlobalManagerOverlayHost(props: {
+  req: EntryOpenManagerReq | null
+  projectDir?: string
+  toast: (s: string) => void
+  onClose: () => void
+  onMutated?: () => void
+}): unknown {
+  const [scenarios, setScenarios] = useState<ScenarioView[]>([])
+  const [loaded, setLoaded] = useState(false)
+  const [editingScn, setEditingScn] = useState<ScenarioView | null>(null)
+  const [newScn, setNewScn] = useState(false)
+
+  const fetchOverlayScnList = async (): Promise<ScenarioView[]> => {
+    try {
+      const r = await apiGet<ScenarioListResponse>(API + '/scenarios')
+      const list = Array.isArray(r.scenarios) ? r.scenarios : []
+      setScenarios(list)
+      setLoaded(true)
+      return list
+    } catch {
+      setLoaded(true)
+      return []
+    }
+  }
+
+  useEffect(() => {
+    if (props.req == null) {
+      setEditingScn(null)
+      setNewScn(false)
+      return
+    }
+    void fetchOverlayScnList().then((list) => {
+      if (props.req?.manager === 'scenarios') {
+        if (list.length === 0) {
+          setNewScn(true)
+          setEditingScn(null)
+          return
+        }
+        const want = String(props.req.scenario ?? '').trim().toLowerCase()
+        const hit = want !== ''
+          ? list.find((s) => s.name.trim().toLowerCase() === want || s.name.toLowerCase().includes(want))
+          : undefined
+        setEditingScn(hit ?? list[0] ?? null)
+      } else {
+        setEditingScn(null)
+      }
+    })
+  }, [props.req?.seq])
+
+  const req = props.req
+  if (req == null) return null
+
+  if (req.manager === 'covers') {
+    return h(CoverLibraryModal, {
+      key: 'proj-cover-lib:' + String(req.seq) + ':' + String(req.coverId ?? ''),
+      dir: props.projectDir,
+      initialCoverId: String(req.coverId ?? '').trim(),
+      onClose: props.onClose,
+      onChanged: () => { props.onMutated?.() },
+      toast: props.toast,
+    })
+  }
+  if (req.manager === 'formats') {
+    return h(FormatLibraryModal, {
+      key: 'proj-format-lib:' + String(req.seq),
+      projectDir: props.projectDir,
+      onClose: props.onClose,
+    })
+  }
+  if (req.manager === 'deliverables') {
+    return h(DeliverableLibraryModal, {
+      key: 'proj-deliv-lib:' + String(req.seq),
+      dir: props.projectDir,
+      onClose: props.onClose,
+      toast: props.toast,
+    })
+  }
+  if (req.manager === 'nodes') {
+    if (!loaded) return null
+    const want = String(req.scenario ?? '').trim().toLowerCase()
+    const matchedScn = want !== ''
+      ? scenarios.find((s) => s.name.trim().toLowerCase() === want || s.name.toLowerCase().includes(want))
+      : undefined
+    const initDir = (matchedScn ?? scenarios[0])?.dir ?? ''
+    return h(NodeLibManager, {
+      key: 'proj-node-lib:' + String(req.seq) + ':' + initDir + ':' + String(req.nodeKey ?? ''),
+      scenarios,
+      initialDir: initDir,
+      initialNodeKey: String(req.nodeKey ?? '').trim(),
+      onClose: props.onClose,
+      toast: props.toast,
+    })
+  }
+  if (req.manager === 'scenarios') {
+    if (!loaded) return null
+    return h('div', { key: 'proj-scn-mgr:' + String(req.seq) },
+      editingScn != null
+        ? h(ScenarioEditor, {
+          key: 'proj-scn-ed:' + editingScn.dir,
+          scn: scenarios.find((x) => x.dir === editingScn.dir) ?? editingScn,
+          scenarios,
+          modal: true,
+          toast: props.toast,
+          onSelectScenario: (s) => setEditingScn(s),
+          onCreateScenario: () => setNewScn(true),
+          onBack: props.onClose,
+          onSaved: () => {
+            void fetchOverlayScnList()
+            props.onMutated?.()
+          },
+        })
+        : null,
+      newScn
+        ? h(NewScenarioModal, {
+          key: 'proj-new-scn',
+          scenarios,
+          onClose: () => {
+            setNewScn(false)
+            if (editingScn == null) props.onClose()
+          },
+          onCreated: async (dir) => {
+            setNewScn(false)
+            const list = await fetchOverlayScnList()
+            const created = list.find((s) => s.dir === dir) ?? list[0] ?? null
+            setEditingScn(created)
+            props.onMutated?.()
+          },
+        })
+        : null,
+    )
+  }
+  return null
 }

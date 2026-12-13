@@ -1220,4 +1220,32 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 @media (prefers-reduced-motion:reduce){
   .sw-ap-cmt-mask,.sw-ap-comments.is-drawer,.sw-ap-cmt-anchor.pulse{animation:none}
 }
+
+/* 全场景右侧并排：合稿全文预览、内容版本中心、意见修订中心与导入方案弹层贴合左半屏且对齐宿主顶栏下沿 */
+[data-sw-im-dock="1"] .sw-ap-mask,
+[data-sw-im-dock="1"] .sw-imp-overlay,
+[data-sw-im-dock="1"] .sw-rev-suboverlay,
+[data-sw-im-dock="1"] .sw-ap-editmask{top:var(--sw-im-dock-top,0px);left:var(--sw-im-dock-left,0px);right:var(--sw-im-dock-w,0px);bottom:0;width:auto;height:auto;padding:16px;box-sizing:border-box;container-type:inline-size;container-name:sw-leftpane}
+[data-sw-im-dock="1"] .sw-ap-mask,
+[data-sw-im-dock="1"] .sw-ap-mask.is-fullscreen,
+[data-sw-im-dock="1"] .sw-imp-overlay.is-fullscreen,
+[data-sw-im-dock="1"] .sw-rev-suboverlay.is-fullscreen,
+[data-sw-im-dock="1"] .sw-ap-editmask.is-fullscreen{padding:0;background:var(--sw-bg,#ffffff)}
+[data-sw-im-dock="1"] .sw-ap-mask>.sw-ap-box,
+[data-sw-im-dock="1"] .sw-imp-overlay.is-fullscreen>.sw-vc-modal,
+[data-sw-im-dock="1"] .sw-imp-overlay.is-fullscreen>.sw-imp-modal,
+[data-sw-im-dock="1"] .sw-imp-overlay.is-fullscreen>.sw-rev-modal,
+[data-sw-im-dock="1"] .sw-ap-editmask.is-fullscreen>.sw-ap-editbox{width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0;border:none;box-shadow:none}
+[data-sw-im-dock="1"] .sw-imp-overlay:not(.is-fullscreen)>.sw-vc-modal,
+[data-sw-im-dock="1"] .sw-imp-overlay:not(.is-fullscreen)>.sw-imp-modal,
+[data-sw-im-dock="1"] .sw-imp-overlay:not(.is-fullscreen)>.sw-rev-modal{width:100%;max-width:100%;height:100%;max-height:100%}
+[data-sw-im-dock="1"] .sw-ap-head{min-height:var(--sw-topbar-h,52px);box-sizing:border-box}
+@container sw-leftpane (max-width:1080px){
+  .sw-vc-side{flex:0 0 184px;min-width:160px}
+  .sw-vc-mid{flex:0 0 252px;min-width:210px;max-width:290px}
+}
+@container sw-leftpane (max-width:820px){
+  .sw-vc-body,.sw-rev-body{flex-direction:column}
+  .sw-vc-side,.sw-vc-mid,.sw-rev-left{flex:0 0 auto;width:100%;max-width:none;max-height:30vh;border-right:none;border-bottom:1px solid var(--sw-line)}
+}
 `

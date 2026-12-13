@@ -91,6 +91,8 @@ export {
   writeLocalSyncStateFile,
 } from './cloudsync/auth-transport.js'
 export {
+  deleteRemoteProject,
+  type DeleteRemoteProjectResult,
   getCloudOverview,
   type HybridPullResult,
   type HybridPushPlanResult,

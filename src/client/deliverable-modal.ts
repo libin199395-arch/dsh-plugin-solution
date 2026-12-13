@@ -7,6 +7,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
   hasDshmFileLocationBridge,
@@ -144,7 +145,7 @@ export function DeliverableModal(props: {
       if (wrap == null) return
       const rect = wrap.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const vw = typeof window !== 'undefined' ? Math.max(320, window.innerWidth - getActiveImDockWidth()) : 1280
       const vh = typeof window !== 'undefined' ? window.innerHeight : 800
       const top = Math.max(8, Math.min(rect.bottom + 4, Math.max(8, vh - 110)))
       const right = Math.max(8, Math.min(vw - rect.right, Math.max(8, vw - 180)))
@@ -556,6 +557,19 @@ export function DeliverableModal(props: {
     void loadFiles()
     void loadGlobalTemplates()
   }, [props.dir, props.initialId])
+  const delivModLiveRef = useRef({ dirty: false, saving: false, selId: '' })
+  delivModLiveRef.current = { dirty, saving, selId }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (delivModLiveRef.current.dirty || delivModLiveRef.current.saving) return
+      void loadList(delivModLiveRef.current.selId)
+      void loadFiles()
+      void loadGlobalTemplates()
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [props.dir])
 
   const openCreateForm = (): void => {
     setErr('')

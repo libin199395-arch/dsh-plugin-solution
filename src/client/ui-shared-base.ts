@@ -2,11 +2,14 @@
  * 客户端共用基础类型、格式化工具、弹层容器（Sheet/SideDrawer/ConfirmDialog）与通用原子组件（从 ui-shared.ts 拆出）。
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock } from './im-dock-state.js'
+export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock }
 import { API } from './http.js'
 import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
 import { PROMPT_SECTION_TITLES } from '../template.js'
 import type { NodeHandler } from '../gatelogic.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { LIGHT_PALETTE_OPTIONS, SW_LIGHT_PALETTE_KEY, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
 
 export type LibRow = ScenarioNodeRowView
 
@@ -338,27 +341,39 @@ export async function uploadFormMaterial(dir: string, id: string, name: string, 
 
 export function useMobileNarrow(maxWidth = 768): boolean {
   const query = '(max-width: ' + String(maxWidth) + 'px)'
-  const [narrow, setNarrow] = useState<boolean>(() => {
+  const evalNarrow = (): boolean => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    if (maxWidth > 768) {
+      const dockW = getActiveImDockWidth()
+      if (dockW > 0 && typeof window.innerWidth === 'number' && window.innerWidth > 0) {
+        return (window.innerWidth - dockW) <= maxWidth
+      }
+    }
     try { return window.matchMedia(query).matches } catch { return false }
-  })
+  }
+  const [narrow, setNarrow] = useState<boolean>(evalNarrow)
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
-    let mq: MediaQueryList
-    try { mq = window.matchMedia(query) } catch { return }
-    setNarrow(mq.matches)
-    const onChange = (e: MediaQueryListEvent): void => setNarrow(e.matches)
-    if (typeof mq.addEventListener === 'function') {
-      mq.addEventListener('change', onChange)
-      return () => { mq.removeEventListener('change', onChange) }
+    const sync = (): void => setNarrow(evalNarrow())
+    sync()
+    window.addEventListener('resize', sync)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, sync)
+    let mq: MediaQueryList | null = null
+    try { mq = window.matchMedia(query) } catch { mq = null }
+    const onChange = (): void => sync()
+    if (mq != null) {
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onChange)
+      else (mq as unknown as { addListener?: (fn: () => void) => void }).addListener?.(onChange)
     }
-    const legacy = mq as unknown as {
-      addListener?: (fn: (e: MediaQueryListEvent) => void) => void
-      removeListener?: (fn: (e: MediaQueryListEvent) => void) => void
+    return () => {
+      window.removeEventListener('resize', sync)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, sync)
+      if (mq != null) {
+        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', onChange)
+        else (mq as unknown as { removeListener?: (fn: () => void) => void }).removeListener?.(onChange)
+      }
     }
-    legacy.addListener?.(onChange)
-    return () => { legacy.removeListener?.(onChange) }
-  }, [query])
+  }, [query, maxWidth])
   return narrow
 }
 
@@ -529,6 +544,8 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
    */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      const evtTarget = e.target as HTMLElement | null
+      if (evtTarget != null && typeof evtTarget.closest === 'function' && evtTarget.closest('.sw-im-modal,.sw-im-portal,.sw-im-libpop,.sw-im-imgbox') != null) return
       if (e.key === 'Escape') { e.preventDefault(); (props.onEscape ?? props.onClose)(); return }
       if (e.key !== 'Tab') return
       const box = boxRef.current
@@ -1201,7 +1218,7 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
       const pop = popRef.current
       const popW = pop != null && pop.offsetWidth > 0 ? pop.offsetWidth : 280
       const popH = pop != null && pop.offsetHeight > 0 ? pop.offsetHeight : 180
-      setPos(computeInfoHelpPopoverPos(rect, align, window.innerWidth, window.innerHeight, popW, popH))
+      setPos(computeInfoHelpPopoverPos(rect, align, Math.max(320, window.innerWidth - getActiveImDockWidth()), window.innerHeight, popW, popH))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -1284,6 +1301,7 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
 }
 
 export type ThemePref = 'auto' | 'light' | 'dark'
+export type { SwLightPalette }
 
 export interface ThemeModePickerProps {
   pref: ThemePref
@@ -1301,10 +1319,23 @@ const THEME_PREF_LABELS: Readonly<Record<ThemePref, { short: string; full: strin
 
 export function ThemeModePicker(props: ThemeModePickerProps): unknown {
   const [open, setOpen] = useState(false)
+  const [palette, setPalette] = useState<SwLightPalette>(() => readStoredLightPalette())
   const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null)
   const wrapRef = useRef<HTMLSpanElement | null>(null)
   const btnRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onSync = (ev: Event): void => {
+      const detail = (ev as CustomEvent<SwLightPalette>).detail
+      if (isSwLightPalette(detail)) {
+        setPalette(detail)
+      }
+    }
+    window.addEventListener(SW_PALETTE_CHANGE_EVENT, onSync)
+    return () => window.removeEventListener(SW_PALETTE_CHANGE_EVENT, onSync)
+  }, [])
 
   useEffect(() => {
     if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
@@ -1314,9 +1345,9 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
       const rect = btn.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return
       const menu = menuRef.current
-      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 188
-      const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 132
-      setPos(computeInfoHelpPopoverPos(rect, 'right', window.innerWidth, window.innerHeight, menuW, menuH))
+      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 220
+      const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 272
+      setPos(computeInfoHelpPopoverPos(rect, 'right', Math.max(320, window.innerWidth - getActiveImDockWidth()), window.innerHeight, menuW, menuH))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -1349,9 +1380,10 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
   const triggerIcon: UiIconName = isEffectiveDark ? 'moon' : 'sun'
   const triggerLabel = isEffectiveDark ? '深色模式' : '浅色模式'
   const curLbl = THEME_PREF_LABELS[props.pref] ?? THEME_PREF_LABELS.auto
-  const titleText = props.pref === 'auto'
+  const curPal = LIGHT_PALETTE_OPTIONS.find((x) => x.id === palette) ?? LIGHT_PALETTE_OPTIONS[0]
+  const titleText = (props.pref === 'auto'
     ? '外观：跟随 DSH（当前' + (hostIsDark ? '深色' : '浅色') + '）'
-    : '外观：' + curLbl.full
+    : '外观：' + curLbl.full) + (isEffectiveDark ? '' : ' · ' + curPal.label)
   const btnCls = props.variant === 'home-nav'
     ? 'sw-home-navbtn sw-theme-trigger' + (open ? ' on' : '')
     : 'sw-btn sw-h1-tool sw-h1-theme sw-theme-trigger' + (open ? ' on' : '')
@@ -1411,6 +1443,36 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
             h('span', { className: 'sw-theme-item-body' },
               h('span', { className: 'sw-theme-item-lbl' }, opt.label),
               opt.sub != null ? h('span', { className: 'sw-theme-item-sub' }, opt.sub) : null,
+            ),
+            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? '✓' : ''),
+          )
+        }),
+        h('div', { className: 'sw-theme-sep', role: 'separator' }),
+        h('div', { className: 'sw-theme-grp-hd' }, '浅色配色风格'),
+        ...LIGHT_PALETTE_OPTIONS.map((pal) => {
+          const active = palette === pal.id
+          return h('button', {
+            key: 'pal-' + pal.id,
+            type: 'button',
+            role: 'menuitemradio',
+            'aria-checked': active,
+            className: 'sw-theme-item sw-theme-pal-item' + (active && !isEffectiveDark ? ' on' : ''),
+            onClick: () => {
+              setPalette(pal.id)
+              writeLightPalette(pal.id)
+              syncDocumentLightPalette(pal.id)
+              try { window.dispatchEvent(new CustomEvent(SW_PALETTE_CHANGE_EVENT, { detail: pal.id })) } catch { /* ignore */ }
+              if (isEffectiveDark) props.onChange('light')
+              setOpen(false)
+            },
+          },
+            h('span', { className: 'sw-theme-swatch', 'aria-hidden': 'true' },
+              h('span', { className: 'sw-theme-sw-paper', style: { background: pal.paper } }),
+              h('span', { className: 'sw-theme-sw-ink', style: { background: pal.ink } }),
+            ),
+            h('span', { className: 'sw-theme-item-body' },
+              h('span', { className: 'sw-theme-item-lbl' }, pal.label),
+              h('span', { className: 'sw-theme-item-sub' }, pal.sub),
             ),
             h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? '✓' : ''),
           )

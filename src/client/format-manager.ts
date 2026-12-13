@@ -6,6 +6,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import {
   HeaderFieldInsertMenu,
@@ -156,6 +157,7 @@ interface ExtractedDocxDraft {
 }
 
 const FMT_MID_WIDTH_KEY = 'sw-fmt-mid-width'
+const FMT_FULLSCREEN_KEY = 'sw-fmt-fullscreen'
 const FMT_MID_MIN = 360
 const FMT_PREV_MIN = 180
 const FMT_DRAG_W = 6
@@ -171,6 +173,22 @@ export function clampFormatMidWidth(rawWidth: number, bodyWidth: number, leftWid
 
 export function FormatLibraryModal(props: { onClose: () => void; projectDir?: string }) {
   const isMobile = useMobileNarrow(768)
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(FMT_FULLSCREEN_KEY) === '1'
+    } catch {
+      return false
+    }
+  })
+  const toggleFullscreen = (): void => {
+    setIsFullscreen((prev) => {
+      const next = !prev
+      try {
+        if (typeof localStorage !== 'undefined') localStorage.setItem(FMT_FULLSCREEN_KEY, next ? '1' : '0')
+      } catch { /* ignore */ }
+      return next
+    })
+  }
   const headerInputRef = useRef<HTMLInputElement | null>(null)
   const headerSelRef = useRef<{ start: number; end: number } | null>(null)
   const [headerFormFields, setHeaderFormFields] = useState<FormVarMenuField[]>([])
@@ -286,6 +304,17 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
   useEffect(() => {
     void loadList()
   }, [])
+  const fmtLiveRef = useRef({ dirty: false, busy: false, selectedId: '' })
+  fmtLiveRef.current = { dirty, busy, selectedId }
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onMutated = (): void => {
+      if (fmtLiveRef.current.dirty || fmtLiveRef.current.busy) return
+      void loadList(fmtLiveRef.current.selectedId)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+  }, [])
 
   useEffect(() => {
     const el = prevRef.current
@@ -342,6 +371,8 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const evtTarget = e.target as HTMLElement | null
+      if (evtTarget != null && typeof evtTarget.closest === 'function' && evtTarget.closest('.sw-im-modal,.sw-im-portal,.sw-im-libpop,.sw-im-imgbox') != null) return
       if (e.key === 'Escape') {
         if (creatorOpen) { setCreatorOpen(false); return }
         handleClose()
@@ -929,10 +960,11 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
   )
 
   const selectedMeta = items.find((x) => x.id === selectedId) ?? null
+  const fsCls = !isMobile && isFullscreen ? ' is-fullscreen' : ''
   return h(Sheet, {
     title: '全局格式管理',
-    className: 'sw-covlib-sheet sw-fmt-sheet',
-    wrapClassName: 'sw-mgr-fullwrap',
+    className: 'sw-covlib-sheet sw-fmt-sheet' + fsCls,
+    wrapClassName: 'sw-mgr-fullwrap' + fsCls,
     onClose: handleClose,
     subMeta: [
       dirty
@@ -946,6 +978,10 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
           ? h('span', { key: 'bi', className: 'sw-badge' }, '内置')
           : null,
     ],
+    onEscape: () => {
+      if (!isMobile && isFullscreen) { toggleFullscreen(); return }
+      handleClose()
+    },
     headAction: h('div', { className: 'sw-covlib-headr' },
       h('button', { type: 'button', className: 'sw-btn pri', disabled: busy || !draft, onClick: () => void onSave() }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : '保存'),
       h(InfoHelpButton, {
@@ -957,6 +993,30 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
           '独立分页规则：按图注/图片文件名或表注为大图或宽表拆出独立 A3/A4 纸页（逗号、竖线或分号分隔，首条命中生效）。支持 * / XXX / ? 占位符做前缀、后缀或中间精准匹配（如 XXX系统功能架构图 或 *系统功能架构图 匹配所有以「系统功能架构图」结尾的题注）；不带占位符则按包含匹配。',
         ],
       }),
+      !isMobile
+        ? h('button', {
+          type: 'button',
+          className: 'sw-twb-maxbtn' + (isFullscreen ? ' on' : ''),
+          title: isFullscreen ? '还原窗口大小' : '全屏放大',
+          'aria-label': isFullscreen ? '还原窗口大小' : '全屏放大',
+          'aria-pressed': isFullscreen,
+          onClick: toggleFullscreen,
+        },
+          isFullscreen
+            ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M6 2.5V6H2.5' }),
+              h('path', { d: 'M10 13.5V10h3.5' }),
+              h('path', { d: 'M13.5 6H10V2.5' }),
+              h('path', { d: 'M2.5 10H6v3.5' }),
+            )
+            : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+              h('path', { d: 'M2.5 6V2.5H6' }),
+              h('path', { d: 'M13.5 10v3.5H10' }),
+              h('path', { d: 'M10 2.5h3.5V6' }),
+              h('path', { d: 'M6 13.5H2.5V10' }),
+            ),
+        )
+        : null,
     ),
   },
     isMobile
