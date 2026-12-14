@@ -9,7 +9,7 @@
  * 这样任何场景只要给个 doc 块就能合稿，不用再写 assemble 脚本。
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
 import { buildDocVars, cnDate, sanitizeOutputRel, shortDate, type DocVars } from './cover.js'
@@ -471,8 +471,6 @@ export function buildDocPreviewSpec(
 ): DocPreviewResult {
   return buildDocSpecCore(board, profile, read, ctx, true)
 }
-
-const CHAPTER_PREFIX_RE = /^\s*第[0-9一二三四五六七八九十百]+章/
 
 function buildDocSpecCore(
   board: Board,
@@ -1725,10 +1723,6 @@ function resolveBodyImage(project: string | undefined, raw: string): string | nu
 }
 
 const lastSegment = (dir: string): string => dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? dir
-
-function joinDir(...parts: string[]): string {
-  return parts.join('/').replace(/\/+/g, '/')
-}
 
 export interface ConverterResult { ok: boolean; code: number; stdout: string; stderr: string; error?: string }
 

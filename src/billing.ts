@@ -35,6 +35,7 @@ export type BillingCategory =
   | 'ppt'
   | 'deliverable'
   | 'title'
+  | 'asr'
 
 export type BillingRange = 'today' | '7d' | 'month' | 'all'
 
@@ -46,6 +47,7 @@ export const BILLING_CATEGORIES: readonly BillingCategory[] = [
   'ppt',
   'deliverable',
   'title',
+  'asr',
 ] as const
 
 export const BILLING_CATEGORY_LABELS: Readonly<Record<BillingCategory, string>> = {
@@ -56,6 +58,15 @@ export const BILLING_CATEGORY_LABELS: Readonly<Record<BillingCategory, string>> 
   ppt: 'PPT 生成与拆页',
   deliverable: '配套材料 AI 块',
   title: '主题总结等后台',
+  asr: '语音转文字 (ASR)',
+}
+
+/** DeepSeek ASR 参考折算单价（元/分钟，按音频时长折算进 toolCost，实际扣费以官方账单为准） */
+export const ASR_PRICE_PER_MINUTE = 0.03
+
+export function asrCostOf(durationMs: number): number {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs <= 0) return 0
+  return roundMoney((durationMs / 60_000) * ASR_PRICE_PER_MINUTE)
 }
 
 export const HOME_BILLING_PROJECT = HOME_IM_SCOPE
@@ -87,6 +98,8 @@ export interface BillingRecord {
   searches: number
   fetches: number
   toolCost: number
+  /** 语音转文字（ASR）音频时长（毫秒，非语音记录省略或为 0） */
+  audioMs?: number
 }
 
 export interface AppendBillingInput {
@@ -106,6 +119,7 @@ export interface AppendBillingInput {
   searches?: number
   fetches?: number
   toolCost?: number
+  audioMs?: number
 }
 
 export interface BillingTotals {
@@ -113,7 +127,7 @@ export interface BillingTotals {
   totalCost: number
   /** 模型 Token 折算费用（元） */
   tokenCost: number
-  /** 联网搜索与网页抓取工具费（元） */
+  /** 联网搜索、网页抓取及语音转写工具费（元） */
   toolCost: number
   in: number
   cacheRead: number
@@ -127,6 +141,7 @@ export interface BillingTotals {
   searches: number
   fetches: number
   calls: number
+  audioMs?: number
 }
 
 export interface BillingCategoryRow {
@@ -144,6 +159,7 @@ export interface BillingCategoryRow {
   searches: number
   fetches: number
   calls: number
+  audioMs?: number
   /** 占总费用百分比（0–100） */
   share: number
 }
@@ -199,6 +215,7 @@ export interface BillingRecentItem {
   savedByCache: number
   searches: number
   fetches: number
+  audioMs?: number
   source: 'usage' | 'im' | 'home-im' | 'direct'
 }
 
@@ -348,7 +365,9 @@ export function appendBillingRecord(stateDir: string, input: AppendBillingInput)
   const total = inTok + cacheRead + cacheWrite + out
   const searches = posInt(input.searches)
   const fetches = posInt(input.fetches)
-  if (total === 0 && searches === 0 && fetches === 0) return null
+  const audioMs = posInt(input.audioMs)
+  const hasExplicitToolCost = typeof input.toolCost === 'number' && Number.isFinite(input.toolCost) && input.toolCost > 0
+  if (total === 0 && searches === 0 && fetches === 0 && audioMs === 0 && !hasExplicitToolCost) return null
 
   const tier = priceTierOf(model)
   const peak = isPeak(at)
@@ -360,7 +379,7 @@ export function appendBillingRecord(stateDir: string, input: AppendBillingInput)
     : roundMoney(savedByCacheOf(cacheRead, tier, peak))
   const toolCost = typeof input.toolCost === 'number' && Number.isFinite(input.toolCost) && input.toolCost >= 0
     ? roundMoney(input.toolCost)
-    : roundMoney(searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch)
+    : roundMoney(searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0))
 
   const record: BillingRecord = {
     at,
@@ -379,6 +398,7 @@ export function appendBillingRecord(stateDir: string, input: AppendBillingInput)
     searches,
     fetches,
     toolCost,
+    ...(audioMs > 0 ? { audioMs } : {}),
   }
   try {
     const file = billingFileOf(dir)
@@ -441,7 +461,9 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
         const total = inTok + cacheRead + cacheWrite + outTok
         const searches = posInt(o.searches)
         const fetches = posInt(o.fetches)
-        if (total === 0 && searches === 0 && fetches === 0) continue
+        const audioMs = posInt(o.audioMs)
+        const hasToolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost > 0
+        if (total === 0 && searches === 0 && fetches === 0 && audioMs === 0 && !hasToolCost) continue
         const tier = priceTierOf(model)
         const peak = isPeak(at)
         const cost = typeof o.cost === 'number' && Number.isFinite(o.cost) && o.cost >= 0
@@ -452,7 +474,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
           : savedByCacheOf(cacheRead, tier, peak)
         const toolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost >= 0
           ? o.toolCost
-          : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch
+          : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0)
         out.push({
           at,
           category,
@@ -470,6 +492,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
           searches,
           fetches,
           toolCost,
+          ...(audioMs > 0 ? { audioMs } : {}),
         })
       } catch { /* 坏行跳过 */ }
     }
@@ -727,6 +750,7 @@ interface CatAcc {
   searches: number
   fetches: number
   calls: number
+  audioMs: number
 }
 
 interface ProjAcc {
@@ -815,7 +839,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     catMap.set(c, {
       cost: 0, tokenCost: 0, toolCost: 0, total: 0,
       in: 0, cacheRead: 0, cacheWrite: 0, out: 0,
-      savedByCache: 0, searches: 0, fetches: 0, calls: 0,
+      savedByCache: 0, searches: 0, fetches: 0, calls: 0, audioMs: 0,
     })
   }
   const projMap = new Map<string, ProjAcc>()
@@ -891,6 +915,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     c.searches += item.searches
     c.fetches += item.fetches
     c.calls += callWeight
+    c.audioMs += posInt(item.audioMs)
 
     const p = getProjAcc(item.project, item.projectName, item.isHome)
     p.tokenCost += item.cost
@@ -1107,6 +1132,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
       savedByCache: rec.savedByCache,
       searches: rec.searches,
       fetches: rec.fetches,
+      ...(posInt(rec.audioMs) > 0 ? { audioMs: posInt(rec.audioMs) } : {}),
       source: 'direct',
     })
   }
@@ -1114,7 +1140,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
   // 汇总 Totals
   let tokenCost = 0; let toolCost = 0
   let inTok = 0; let cacheRead = 0; let cacheWrite = 0; let outTok = 0; let total = 0
-  let savedByCache = 0; let searches = 0; let fetches = 0; let calls = 0
+  let savedByCache = 0; let searches = 0; let fetches = 0; let calls = 0; let audioMs = 0
   for (const c of catMap.values()) {
     tokenCost += c.tokenCost
     toolCost += c.toolCost
@@ -1127,6 +1153,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     searches += c.searches
     fetches += c.fetches
     calls += c.calls
+    audioMs += c.audioMs
   }
   const totalCost = tokenCost + toolCost
   const promptTotal = inTok + cacheRead + cacheWrite
@@ -1152,9 +1179,10 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
       searches: c.searches,
       fetches: c.fetches,
       calls: c.calls,
+      ...(c.audioMs > 0 ? { audioMs: c.audioMs } : {}),
       share,
     }
-  }).sort((a, b) => (b.cost !== a.cost ? b.cost - a.cost : b.total - a.total))
+  }).sort((a, b) => (b.cost !== a.cost ? b.cost - a.cost : (b.total !== a.total ? b.total - a.total : b.calls - a.calls)))
 
   const byProject: BillingProjectRow[] = [...projMap.values()]
     .map((p) => {
@@ -1204,6 +1232,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
       searches,
       fetches,
       calls,
+      ...(audioMs > 0 ? { audioMs } : {}),
     },
     byCategory,
     byProject,

@@ -289,6 +289,8 @@ export interface RouteDeps {
   driver: DriverDeps
   /** 云同步 HTTP 请求注入（单测离线 Mock 用，默认 globalThis.fetch） */
   cloudFetch?: FetchFn
+  /** DeepSeek ASR HTTP 请求注入（单测离线 Mock 用，默认 globalThis.fetch） */
+  asrFetch?: (input: string, init?: RequestInit) => Promise<Response>
   /** 后端常驻 OneDrive 自动同步服务（由 index.ts 挂载或由 mountRoutes 兜底创建） */
   cloudDaemon?: CloudSyncDaemon
   /** 宿主 DSH_HOME 目录（可选：用于全域账单带 mtime/size 缓存直读会话日志） */

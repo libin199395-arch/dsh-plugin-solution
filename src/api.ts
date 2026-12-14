@@ -1663,3 +1663,120 @@ export interface HomeTodosResponse {
   items: HomeTodoItem[]
   file: string
 }
+
+/** 首页备忘便签实体纸面配色（5 套低饱和纸色） */
+export type MemoColor = 'butter' | 'mint' | 'sky' | 'peach' | 'paper'
+
+/** 首页全局备忘便签（落盘于 <dataRoot>/shared/memos.json，语音文件落盘于 <dataRoot>/shared/memo-audio/） */
+export interface HomeMemoItem {
+  id: string
+  title?: string
+  content: string
+  color: MemoColor
+  pinned?: boolean
+  projectDir?: string
+  projectName?: string
+  source?: 'text' | 'voice'
+  audioFile?: string
+  audioDurationSec?: number
+  transcribeError?: string
+  createdAt: string
+  updatedAt: string
+}
+
+/** GET /memos 响应 */
+export interface HomeMemosResponse {
+  ok: true
+  items: HomeMemoItem[]
+  file: string
+}
+
+/** 知识库条目来源类型：手工编写 / 文档上传解析 / 项目章节沉淀 */
+export type KnowledgeSourceType = 'manual' | 'upload' | 'deposit'
+
+/** 全局知识库条目索引元数据（落盘于 <dataRoot>/knowledge/_index.json） */
+export interface KnowledgeItemMeta {
+  id: string
+  title: string
+  tags: string[]
+  summary: string
+  sourceType: KnowledgeSourceType
+  /** 上传解析时的原始文件名（归档于 items/<id>/raw/<rawFileName>） */
+  rawFileName?: string
+  rawBytes?: number
+  /** 项目章节沉淀来源记录 */
+  sourceProjectName?: string
+  sourceUnitId?: string
+  sourceUnitTitle?: string
+  /** 当前 content.md 的 UTF-8 内容 sha1（40 位小写十六进制） */
+  sha1: string
+  chars: number
+  createdAt: string
+  updatedAt: string
+}
+
+/** 知识库条目章节大纲项（供编辑器插入片段时按小节精准截取） */
+export interface KnowledgeHeadingSection {
+  index: number
+  level: number
+  title: string
+  markdown: string
+  chars: number
+}
+
+/** 单条知识库完整详情 */
+export interface KnowledgeItemDetail {
+  meta: KnowledgeItemMeta
+  content: string
+  assets: string[]
+  rawFiles: Array<{ name: string; bytes: number }>
+  sections: KnowledgeHeadingSection[]
+}
+
+/** 项目内（项目级基准 / 节点级 kb:<id>）引用的绑定指纹快照（落盘于 <project>/_源/知识绑定.json） */
+export interface KnowledgeRefBinding {
+  id: string
+  title: string
+  boundSha1: string
+  boundAt: string
+  tags?: string[]
+}
+
+/** 项目知识绑定持久化配置 */
+export interface ProjectKnowledgeConfig {
+  schemaVersion: 1
+  /** 模式 1：项目级基准知识绑定（自动注入 shared-prefix KV 缓存） */
+  baseline: KnowledgeRefBinding[]
+  /** 模式 2：节点级只读引用指纹表（unitId -> KnowledgeRefBinding[]，与 unit.inputs 中的 kb:<id> 对应） */
+  unitRefs: Record<string, KnowledgeRefBinding[]>
+  updatedAt: string
+}
+
+/** 单条知识引用在当前项目中的版本状态（基于 sha1 与行级 diff） */
+export interface KnowledgeRefStatusView {
+  id: string
+  title: string
+  tags: string[]
+  boundSha1: string
+  currentSha1: string
+  boundAt: string
+  updatedAt: string
+  chars: number
+  /** up-to-date=一致；revised=全局知识库已修订；snapshot-only=全局已删但本地有离线快照；missing=缺失 */
+  status: 'up-to-date' | 'revised' | 'snapshot-only' | 'missing'
+  diffStats?: {
+    added: number
+    removed: number
+    replaced: number
+    hunks: number
+  }
+}
+
+/** 项目知识绑定聚合状态响应（GET /knowledge/project-status） */
+export interface ProjectKnowledgeStatusResponse {
+  ok: true
+  baseline: KnowledgeRefStatusView[]
+  unitRefs: Record<string, KnowledgeRefStatusView[]>
+  revisedCount: number
+  baselineTotalChars: number
+}

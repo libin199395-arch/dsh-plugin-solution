@@ -1276,7 +1276,6 @@ export async function createScenarioFormNode(
   const jsonText = renderNodeDefJson(nextDef)
   const jsonSha1 = sha1Of(Buffer.from(jsonText, 'utf8'))
 
-  const mNodesBefore = manifestBefore.nodes
   const diskByKey = new Map(lib.defs.map((d) => [d.key, d]))
   const diskKeys = [...diskByKey.keys()].sort()
   const beforeLines: string[] = []

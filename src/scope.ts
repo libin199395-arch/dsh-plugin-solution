@@ -21,6 +21,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
 import { INFO_LIST_REL } from './form.js'
+import { extractKnowledgeIdFromMaterialPath, knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import type { Unit } from './schema.js'
 import { resolveXlsxSidecarPath } from './xlsxparse.js'
 
@@ -123,7 +124,16 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
   const materials: ScopeEntry[] = (input.materials ?? [])
     .map((x) => String(x ?? '').trim())
     .filter((x) => x !== '')
-    .map((abs) => ({ label: '素材', abs: isAbsolute(abs) ? abs : resolve(project, abs), exists: existsSync(abs) }))
+    .map((raw) => {
+      const abs = isAbsolute(raw) ? raw : resolve(project, raw)
+      const kbId = extractKnowledgeIdFromMaterialPath(abs)
+      return {
+        label: kbId != null ? '知识库' : '素材',
+        abs,
+        exists: existsSync(abs),
+        ...(kbId != null ? { nodeId: 'kb:' + kbId } : {}),
+      }
+    })
 
   const prevPath = input.redo === true ? String(input.unit.lastReject?.prevOutput ?? '').trim() : ''
   const prev: ScopeEntry | undefined = prevPath === ''
@@ -189,7 +199,12 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
   const snapshotRoot = !readOnly && input.unit.lastReject != null && uid !== '' && !/[\\/]/.test(uid) && !uid.includes('..')
     ? join(project, '_源', '材料快照', uid)
     : ''
-  const readRoots = readOnly ? [] : [work, snapshotRoot, ...skillDirs].filter((x) => x !== '')
+  const kbAssetDirs = materials
+    .map((m) => knowledgeAssetsDirOfMaterialPath(m.abs))
+    .filter((d): d is string => d != null)
+  const readRoots = readOnly
+    ? [...kbAssetDirs]
+    : [work, snapshotRoot, ...skillDirs, ...kbAssetDirs].filter((x) => x !== '')
   // 2026-11-26（配了必检、多写不拦）：写手在项目目录内均可写，仅禁止写出项目目录外及 .plan-board/、素材库/；审稿保持只读
   const projectRoot = String(project ?? '').trim() === '' ? '' : resolve(project)
   const writeFiles: string[] = []

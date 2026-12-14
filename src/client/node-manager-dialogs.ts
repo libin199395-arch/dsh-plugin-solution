@@ -164,13 +164,15 @@ export function CompactTagsRow(props: {
   const commitTag = (raw: string): void => {
     const t = raw.trim()
     if (t === '' || t.length > 20 || /[\r\n]/.test(t)) return
-    if (!props.value.includes(t)) props.onChange([...props.value, t])
+    if (!curVal.includes(t)) props.onChange([...curVal, t])
     setInput('')
     setOpen(false)
   }
 
   const q = input.trim().toLowerCase()
-  const suggestions = props.allTags.filter((x) => !props.value.includes(x.name) && (q === '' || x.name.toLowerCase().includes(q)))
+  const curVal = Array.isArray(props.value) ? props.value : []
+  const allTagList = Array.isArray(props.allTags) ? props.allTags : []
+  const suggestions = allTagList.filter((x) => !curVal.includes(x.name) && (q === '' || x.name.toLowerCase().includes(q)))
   const scenarios = Array.isArray(props.scenarios) ? props.scenarios : []
 
   return h('div', { className: 'sw-nlm-infrow' },
@@ -179,14 +181,14 @@ export function CompactTagsRow(props: {
       title: '自定义标签仅用于节点库内区分同名节点、筛选与归类，不会写入 Word 标题或派工提示词',
     }, '标签'),
     h('div', { className: 'sw-nlm-infv' },
-      ...props.value.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit' },
+      ...curVal.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit' },
         t,
         h('button', {
           type: 'button',
           className: 'sw-nlm-tagx',
           title: '移除标签「' + t + '」',
           'aria-label': '移除标签 ' + t,
-          onClick: () => props.onChange(props.value.filter((x) => x !== t)),
+          onClick: () => props.onChange(curVal.filter((x) => x !== t)),
         }, '×'),
       )),
       h('div', { className: 'sw-nlm-tagbox', ref: boxRef },

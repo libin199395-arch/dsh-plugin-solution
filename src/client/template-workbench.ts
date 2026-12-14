@@ -33,9 +33,9 @@ import {
 } from './coverparse.js'
 import { DocInsertToolbar } from './unified-toolbar.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared.js'
+import { MdTableModal } from './md-table-modal.js'
+import { HScrollBar, InfoHelpButton, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared-base.js'
 import {
-  TEMPLATE_UNDO_LIMIT,
   createTemplateHistory,
   pushTemplateHistory,
   redoTemplateHistory,

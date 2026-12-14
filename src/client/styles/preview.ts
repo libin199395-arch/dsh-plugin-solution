@@ -727,6 +727,10 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-be-sheets.from-landscape .sw-be-sheet.a3.landscape{width:calc(100% * 1.35);max-width:min(1400px,calc(100vw - 80px))}
 .sw-be-sheets.standalone{align-items:stretch}
 .sw-be-sheets.standalone .sw-be-sheet{width:min(794px,100%);max-width:min(794px,calc(100vw - 32px));min-height:420px;margin:0 auto}
+.sw-md.sw-md-paper{gap:0;color:#111}
+.sw-md.sw-md-paper .sw-md-tblwrap,.sw-be-sheet .sw-md-tblwrap{width:100%}
+.sw-md.sw-md-paper .sw-md-table,.sw-be-sheet .sw-md-table{width:100%}
+.sw-be-sheet .sw-md-p,.sw-be-sheet .sw-md-h,.sw-be-sheet .sw-md-cap{color:#111}
 .sw-be-sheets.standalone .sw-be-sheet.landscape{width:min(1123px,calc(100% - 16px));max-width:min(1123px,calc(100vw - 32px));margin:0 auto}
 .sw-be-sheets.standalone .sw-be-sheet.a3{width:min(1123px,calc(100% - 16px));max-width:min(1123px,calc(100vw - 32px));margin:0 auto}
 .sw-be-sheets.standalone .sw-be-sheet.a3.landscape{width:min(1400px,calc(100% - 16px));max-width:min(1400px,calc(100vw - 32px));margin:0 auto}

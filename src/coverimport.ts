@@ -545,12 +545,6 @@ function parseStylePropsMap(stylesXml: string | null): Map<string, ExtractedStyl
   return map
 }
 
-/** 提取 `word/document.xml` 里 `<w:body>` 直接子级的 `<w:p>`（跳过表格等嵌套段落） */
-function extractBodyParagraphXmls(docXml: string): string[] {
-  const bodyXml = bodyInnerXmlOf(docXml)
-  return bodyXml == null ? [] : extractDirectXmlChildren(bodyXml, 'w:p')
-}
-
 /** 提取 `word/document.xml` 里 `<w:body>` 直接子级的 `<w:tbl>` 与末尾 `<w:sectPr>`（含 `<w:sdt>` 解包） */
 function extractBodyTableAndSectXmls(docXml: string): { tables: string[]; bodySectPr: string | null } {
   const bodyXml = bodyInnerXmlOf(docXml)

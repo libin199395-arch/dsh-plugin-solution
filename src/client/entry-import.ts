@@ -1,8 +1,8 @@
 /**
  * 首页「导入已有方案」两步弹窗（从 entry.ts 独立拆出，保持模块体积低于 2,500 行门禁）。
  */
-import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
-import { API, apiGet } from './http.js'
+import { createElement as h, useMemo, useRef, useState } from 'react'
+import { API } from './http.js'
 import { InfoHelpButton, Sheet, UiIcon, fileDataUrl } from './ui-shared.js'
 import {
   DEFAULT_IMPORT_MAX_TREE_DEPTH,
@@ -10,7 +10,7 @@ import {
   normalizeImportMaxTreeDepth,
   suggestImportTreeForSections,
 } from '../importfold.js'
-import type { ScenarioListResponse, ScenarioView } from '../api.js'
+import type { ScenarioView } from '../api.js'
 
 export interface ImportPreviewSection {
   i: number
@@ -77,25 +77,11 @@ export function ImportProjectModal(props: {
   const [projName, setProjName] = useState('')
   const [rows, setRows] = useState<ImportRowState[]>([])
   const [importComments, setImportComments] = useState(true)
-  const [availScenarios, setAvailScenarios] = useState<ScenarioView[]>(props.scenarios ?? [])
   const [prereqScenario, setPrereqScenario] = useState(DEFAULT_PREREQ_VALUE)
   const [includePrereqs, setIncludePrereqs] = useState(true)
   const [creating, setCreating] = useState(false)
   const [createErr, setCreateErr] = useState('')
   const fileRef = useRef<HTMLInputElement | null>(null)
-
-  useEffect(() => {
-    if (props.scenarios != null && props.scenarios.length > 0) {
-      setAvailScenarios(props.scenarios)
-      return
-    }
-    let alive = true
-    void apiGet<ScenarioListResponse>(API + '/scenarios').then((b) => {
-      if (!alive) return
-      if (b != null && Array.isArray(b.scenarios)) setAvailScenarios(b.scenarios)
-    }).catch(() => { /* 忽略场景列表拉取失败 */ })
-    return () => { alive = false }
-  }, [props.scenarios])
 
   const foldedView = useMemo(
     () => (preview == null ? null : foldImportSections(preview.parsed.sections, maxTreeDepth)),

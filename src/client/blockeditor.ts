@@ -10,10 +10,10 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { matchStandalonePageRule, type DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { FORMAT_CHANGED_EVENT, cellBorderStylesOf, cssFontFamily, headingPrefixOf, loadEffectiveFormat, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, resolveFormatImageStyle, tableBorderStylesOf } from './doc-render.js'
+import { FORMAT_CHANGED_EVENT, headingPrefixOf, loadEffectiveFormat } from './doc-render.js'
 import { DocInsertToolbar, RibbonPlaceholderBar, useFloatingBarClamp } from './unified-toolbar.js'
 import { LONG_PRESS_DELAY_MS, clampCtxMenuPos, isLongPressMoveExceeded, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
-import { isModKey, shortcutKeyOf, stepFontSizePt } from './editor-shortcuts.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, splitEditableBlocksIntoSheets, splitParagraphWithDirectives, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
@@ -90,11 +90,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return init
   })
   const [insertMenuIdx, setInsertMenuIdx] = useState<number | null>(null)
-  const [barInsOpen, setBarInsOpen] = useState(false)
-  const [barPageOpen, setBarPageOpen] = useState(false)
   const [barFlipBelow, setBarFlipBelow] = useState(false)
-  const [barAlignRight, setBarAlignRight] = useState(false)
-  const [hlTableId, setHlTableId] = useState<string>('')
+  const [hlTableId] = useState<string>('')
   const [pendingTableCell, setPendingTableCell] = useState<{ r: number; c: number } | null>(null)
   const [autoFormat, setAutoFormat] = useState<DocFormatRecord | null>(null)
   const [ctxMenu, setCtxMenu] = useState<{
@@ -242,7 +239,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const pendingSelectRef = useRef<{ blockIdx: number; start: number; end: number; query?: string } | null>(null)
   const lastFocusKeyRef = useRef<string>('')
   const lastAppliedCaretKeyRef = useRef<string>('')
-  const hlTableTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const appliedInitRef = useRef(false)
   const [fmtState, setFmtState] = useState<{ bold: boolean; italic: boolean; underline: boolean; strike: boolean }>({
     bold: false,
@@ -322,8 +318,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (props.deactivateSeq == null || props.deactivateSeq === 0) return
     setActiveIdx(null)
     setInsertMenuIdx(null)
-    setBarInsOpen(false)
-    setBarPageOpen(false)
   }, [props.deactivateSeq])
 
   // 右键上下文菜单：真实尺寸防溢出夹紧 + 点外部或 Esc 自动关闭
@@ -467,12 +461,10 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     }
   }, [selBar != null])
 
-  // 悬浮工具栏自动防遮挡：激活块距滚动容器顶部不足、紧贴上一行短标题、或贴近右边缘时自动翻转/右对齐
+  // 悬浮工具栏自动防遮挡：激活块距滚动容器顶部不足、或紧贴上一行短标题时自动翻转至下方
   useEffect(() => {
-    setBarInsOpen(false)
-    setBarPageOpen(false)
     clearSelectionTracking()
-    if (safeActiveIdx == null) { setBarFlipBelow(false); setBarAlignRight(false); return }
+    if (safeActiveIdx == null) { setBarFlipBelow(false); return }
     const b = blocks[safeActiveIdx]
     if (b == null) return
     const checkPos = (): void => {
@@ -483,21 +475,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       const hostRect = scrollHost != null ? scrollHost.getBoundingClientRect() : null
       const hostTop = hostRect != null ? hostRect.top : 0
       const nearTop = rect.top - hostTop < 72
-      const overflowRight = hostRect != null && rect.left + 440 > hostRect.right
       const prevIsHeading = (safeActiveIdx > 0 && blocks[safeActiveIdx - 1]?.kind === 'heading')
         || (safeActiveIdx === 0 && el.closest('.sw-ap-inline-node') != null)
-      if (nearTop) {
+      if (nearTop || (prevIsHeading && rect.height <= 220)) {
         setBarFlipBelow(true)
-        setBarAlignRight(overflowRight)
-      } else if (prevIsHeading && rect.height <= 220) {
-        setBarFlipBelow(true)
-        setBarAlignRight(overflowRight)
-      } else if (prevIsHeading || overflowRight) {
-        setBarFlipBelow(false)
-        setBarAlignRight(true)
       } else {
         setBarFlipBelow(false)
-        setBarAlignRight(false)
       }
     }
     checkPos()
@@ -1064,8 +1047,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
 
   const insertDirectiveAfter = (block: EditableBlock | null, rawDirective: string): void => {
     setInsertMenuIdx(null)
-    setBarInsOpen(false)
-    setBarPageOpen(false)
     props.onChange(insertBlockAfter(props.value, block, rawDirective))
     selectActiveIdx(null)
   }
@@ -1073,8 +1054,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   /** 光标感知插入分页/页面方向指令：段落支持段中拆分、段首插上方、段尾插下方；标题/题注支持段首插上方、段中/段尾插下方并保留 DOM 最新文字 */
   const insertDirectiveAtCaret = (b: EditableBlock | null, directive: string): void => {
     setInsertMenuIdx(null)
-    setBarInsOpen(false)
-    setBarPageOpen(false)
     if (b == null) {
       props.onChange(insertBlockAfter(props.value, null, directive))
       selectActiveIdx(null)

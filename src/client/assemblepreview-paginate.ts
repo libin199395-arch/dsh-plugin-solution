@@ -3,17 +3,12 @@
  */
 import { createElement as h } from 'react'
 import { contentMediaUrl } from './mdview.js'
-import { computeTableWidthPct } from './mdtable.js'
 import type { ProjectCommentView } from './comments-shared.js'
 import { estimateParaLines, splitParaAtLines, stripInlineFormatMd } from './blockparse.js'
 import { cssFontFamily, headingPrefixOf, renderInlineRich, resolveFormatImageStyle, tableBorderStylesOf, cellBorderStylesOf } from './doc-render.js'
-import { resolveCoverTextStyle } from '../covermd.js'
-import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import {
-  COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM,
-  COVER_A4_MAX_IMG_CM, COVER_A4_W_CM,
   coverWordLineHeight, splitCoverPages,
   type CoverPreviewCellLite, type CoverPreviewLineLite,
 } from './cover-render.js'

@@ -8,7 +8,7 @@ import type { DocFormatRecord } from '../formatlib.js'
 import type { TableCellBorders } from '../tablemerge.js'
 import { cellBorderStylesOf, cssFontFamily, headingPrefixOf, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
-import { RotatedImage } from './ui-shared.js'
+import { RotatedImage } from './ui-shared-base.js'
 
 /**
  * 「填写关键信息」弹窗（v0.11.0 起；v0.12.0 重排）。老板的两条原话是"太乱""提示词看不懂"：

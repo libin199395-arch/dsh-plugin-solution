@@ -2,8 +2,6 @@
  * 客户端宿主侧栏折叠、亮暗色主题同步、分栏宽度持久化与工作台属性类型辅助（从 index.ts 拆出）。
  */
 import { Component, createElement as h, useEffect, useRef, useState } from 'react'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { parseInlineRichRuns, FORMAT_CHANGED_EVENT, invalidateEffectiveFormatCache, loadEffectiveFormat } from './doc-render.js'
 import type { ImDockLayoutState } from './im-center.js'
 import type { Node, RUnit, Stage } from './ui-shared.js'
 import type { UpgradePlanView } from '../api.js'
@@ -95,7 +93,6 @@ export type SwThemeMode = 'light' | 'dark'
 export type SwThemePref = 'auto' | 'light' | 'dark'
 export const SW_THEME_STORAGE_KEY = 'sw-theme-mode'
 export const SW_THEME_CHANGE_EVENT = 'sw-theme-change'
-let mountedThemeDockCount = 0
 
 function parseCssColorLuminance(raw: string | null | undefined): number | null {
   if (typeof raw !== 'string') return null
@@ -394,18 +391,6 @@ export function IconSolution(props: { size?: number; active?: boolean }): unknow
     h('path', { d: 'M9.2 3.5v17M9.2 12h11.8' }),
   )
 }
-
-/** 由 apply 里 ctx.inject(['uiWorkspace']) 填上；拿不到就为 null（不阻塞插件加载）。 */
-let openSessionApi: ((sessionId: string) => void) | null = null
-/**
- * 宿主目录能力（调研 §4.3：这三个方法真实存在，以前是我们自己没赋值）：
- *  · pickDirectory()  —— native 后端才有的真 Windows 文件夹对话框（browse 后端会拒绝）
- *  · listDirectory()  —— browse 后端的逐层浏览（**只给子目录**，文件清单由 /unit/dir 给）
- *  · createDirectory()—— 建子目录（选目录时顺手新建）
- */
-let pickDirApi: (() => Promise<string | null>) | null = null
-let listDirApi: ((path: string) => Promise<{ entries?: Array<Record<string, unknown>>; path?: string; parent?: string }>) | null = null
-let createDirApi: ((path: string, name: string) => Promise<string>) | null = null
 
 /* ---------------- 全项目节点内容搜索（仅当前版本） ---------------- */
 

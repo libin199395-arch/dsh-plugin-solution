@@ -37,6 +37,16 @@ const CATEGORY_COLORS: Readonly<Record<BillingCategory, string>> = {
   ppt: '#f59e0b',
   deliverable: '#64748b',
   title: '#94a3b8',
+  asr: '#0891b2',
+}
+
+function formatAudioDurationMs(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '0.0s'
+  const sec = ms / 1000
+  if (sec < 60) return `${sec.toFixed(1)}s`
+  const m = Math.floor(sec / 60)
+  const r = Math.round(sec % 60)
+  return `${m}m ${r}s`
 }
 
 const DEFAULT_DISCLAIMER = '按模型官方高低峰单价逐次折算的参考值（法定节假日未单独扣减），实际扣费以官方账单为准'
@@ -374,8 +384,8 @@ export function BillingModal(props: BillingModalProps): unknown {
             h('div', { className: 'sw-bill-kpi-v' }, totals != null ? formatBillingCost(totals.totalCost) : (loading ? '…' : '¥0.00')),
             h('div', { className: 'sw-bill-kpi-sub' },
               totals != null
-                ? `模型 ${formatBillingCost(totals.tokenCost)} · 检索抓取 ${formatBillingCost(totals.toolCost)}`
-                : '模型费 + 搜索抓取工具费',
+                ? `模型 ${formatBillingCost(totals.tokenCost)} · 工具/ASR ${formatBillingCost(totals.toolCost)}`
+                : '模型费 + 搜索抓取与语音工具费',
             ),
           ),
           h('div', { className: 'sw-bill-kpi' },
@@ -415,13 +425,14 @@ export function BillingModal(props: BillingModalProps): unknown {
           h('div', { className: 'sw-bill-card' },
             h('div', { className: 'sw-bill-card-h' },
               h('span', { className: 'sw-bill-card-t' }, '按功能场景占比'),
-              h('span', { className: 'sw-bill-card-sub' }, '7 类全链路场景'),
+              h('span', { className: 'sw-bill-card-sub' }, `${categories.length || 8} 类全链路场景`),
             ),
             h('div', { className: 'sw-bill-catlist' },
               ...categories.map((row) => {
                 const color = CATEGORY_COLORS[row.category] ?? '#64748b'
                 const pct = Math.max(0, Math.min(100, row.share))
-                const dim = row.cost <= 0 && row.total <= 0
+                const dim = row.cost <= 0 && row.total <= 0 && row.calls <= 0
+                const isAudioRow = row.category === 'asr' || ((row.audioMs ?? 0) > 0 && row.total === 0)
                 return h('div', {
                   key: row.category,
                   className: 'sw-bill-catrow' + (dim ? ' dim' : ''),
@@ -443,7 +454,9 @@ export function BillingModal(props: BillingModalProps): unknown {
                     }),
                   ),
                   h('div', { className: 'sw-bill-catrow-meta' },
-                    `${formatBillingTokens(row.total)} Token · ${row.calls} 次`,
+                    isAudioRow
+                      ? `语音 ${formatAudioDurationMs(row.audioMs)} · ${row.calls} 次`
+                      : `${formatBillingTokens(row.total)} Token · ${row.calls} 次`,
                     row.savedByCache > 0 ? ` · 省 ${formatBillingCost(row.savedByCache)}` : '',
                   ),
                 )
@@ -561,7 +574,9 @@ export function BillingModal(props: BillingModalProps): unknown {
                       ),
                       h('td', { className: 'sw-bill-clip', title: item.label }, item.label),
                       h('td', { className: 'mono nowrap sw-bill-muted' }, item.model || 'default'),
-                      h('td', { className: 'num', title: `输入 ${item.in} · 缓存命中 ${item.cacheRead} · 缓存写 ${item.cacheWrite} · 输出 ${item.out}` }, formatBillingTokens(item.total)),
+                      (item.category === 'asr' || ((item.audioMs ?? 0) > 0 && item.total === 0))
+                        ? h('td', { className: 'num nowrap', title: `语音转写音频时长 ${formatAudioDurationMs(item.audioMs)}` }, `音频 ${formatAudioDurationMs(item.audioMs)}`)
+                        : h('td', { className: 'num', title: `输入 ${item.in} · 缓存命中 ${item.cacheRead} · 缓存写 ${item.cacheWrite} · 输出 ${item.out}` }, formatBillingTokens(item.total)),
                       h('td', { className: 'num strong' }, formatBillingCost(item.totalCost)),
                     )),
                   ),

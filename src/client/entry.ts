@@ -22,14 +22,16 @@ import {
 } from './cloudsync-auto.js'
 import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
+import { KnowledgeBaseModal } from './knowledge-manager.js'
 import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, type HomeSortMode } from './home-filter.js'
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
-import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, fmtMin, type RState, type ThemePref } from './ui-shared.js'
+import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
+import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
 import type {
   DialogCreateResponse, DialogListResponse, DialogView,
-  ScenarioListResponse, ScenarioView, WorkspaceListResponse, WorkspaceSummary,
+  ScenarioListResponse, ScenarioView, WorkspaceListResponse,
 } from '../api.js'
 
 /** 构建标记：胶囊只显示紧凑版本号 `v0.62.x`，完整构建时间放 title tooltip */
@@ -170,10 +172,7 @@ export function Entry(props: {
   const [rebindSid, setRebindSid] = useState('')
   const [rebindBusy, setRebindBusy] = useState(false)
   const [rebindErr, setRebindErr] = useState('')
-  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([])
-  const [wsId, setWsId] = useState('')
   const [projectRoot, setProjectRoot] = useState('')
-  const [wsErr, setWsErr] = useState('')
   // P3：新建场景弹层
   const [newScn, setNewScn] = useState(false)
   /** 场景管理工作台（一键直达，不再经过中间列表弹窗）；记住上次编辑的场景目录 */
@@ -181,6 +180,7 @@ export function Entry(props: {
   const lastScnDirRef = useRef('')
   /** v0.46.0：首页「节点库管理」弹层（场景维度，直接改库） */
   const [libMgr, setLibMgr] = useState(false)
+  const [kbLibOpen, setKbLibOpen] = useState(false)
   const [libMgrFocusKey, setLibMgrFocusKey] = useState('')
   /** 全局封面库管理弹层（跨所有项目共用） */
   const [coverLib, setCoverLib] = useState(false)
@@ -221,6 +221,7 @@ export function Entry(props: {
   const lastRefreshSeqRef = useRef(props.refreshSeq ?? 0)
   const homeMainRef = useRef<HTMLElement | null>(null)
   const todoCtrl = useHomeTodosController({ dialogs, homeMainRef, toast: props.toast })
+  const memoCtrl = useHomeMemosController({ homeMainRef, memoSide: todoCtrl.memoSide, toast: props.toast, onTodosUpdated: todoCtrl.syncTodos })
   const lastHandledMgrSeqRef = useRef(0)
 
   /**
@@ -231,14 +232,9 @@ export function Entry(props: {
     try {
       const jw = await apiGet<Partial<WorkspaceListResponse> & { error?: string }>(API + '/workspaces')
       if (jw.ok === true) {
-        const list = Array.isArray(jw.workspaces) ? jw.workspaces : []
-        setWorkspaces(list)
         setProjectRoot(typeof jw.projectRoot === 'string' ? jw.projectRoot : '')
-        setWsErr('')
-        // 选中项失效（工作区被删）时回落到第一个，避免提交一个不存在的 id
-        setWsId((cur) => (list.some((w) => w.id === cur) ? cur : (list[0]?.id ?? '')))
-      } else setWsErr(jw.error ?? '请求失败')
-    } catch { setWsErr('工作区列表读取失败') }
+      }
+    } catch { /* 工作区列表读取失败不阻塞首页 */ }
   }
 
   /** 拉场景 + 项目列表；返回这次读到的场景数组（新建场景后要按 dir 选中它） */
@@ -251,7 +247,7 @@ export function Entry(props: {
         fetch(API + '/build'),
       ])
       // v0.26.0：工作区列表拿不到不影响建项目（旧服务端没有这条路由）
-      await Promise.all([loadWorkspaces(), todoCtrl.loadTodos()])
+      await Promise.all([loadWorkspaces(), todoCtrl.loadTodos(), memoCtrl.loadMemos()])
       // /build 失败不影响入口屏（老服务端没有这条路由 → 只是不显示版本号，不弹错）
       try {
         const jb = await bodyOf<{ ok?: boolean; build?: RState['build'] }>(rb)
@@ -1047,6 +1043,15 @@ export function Entry(props: {
         h('button', {
           type: 'button',
           className: 'sw-home-navbtn',
+          title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）',
+          onClick: () => setKbLibOpen(true),
+        },
+          navIcon('M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5'),
+          h('span', null, '知识库'),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'sw-home-navbtn',
           title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）',
           onClick: () => setCoverLib(true),
         },
@@ -1133,30 +1138,43 @@ export function Entry(props: {
           : null,
       ),
     ),
-    // 主工作区（浅灰画布 + 2 列项目卡片网格）
+    // 主工作区（左待办 · 中项目 · 右便签独立三栏布局，支持左右互换与各自独立收起/抽屉）
     h('main', { ref: homeMainRef, className: 'sw-home-main' },
-      h('div', { className: 'sw-home-main-in' + (!todoCtrl.todoCollapsed ? ' has-todo-side' : '') },
-        cloudAuto.connected && cloudAuto.conflicts.length > 0 && cloudConflictDismissSig !== conflictSignatureOf(cloudAuto.conflicts)
-          ? h('div', { className: 'sw-cs-conflict-bar', role: 'status', style: { marginTop: 0, marginBottom: '12px' } },
-            h('span', { className: 'sw-cs-conflict-bar-txt' }, formatConflictSummary(cloudAuto.conflicts)),
-            h('div', { className: 'sw-cs-conflict-bar-acts' },
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                onClick: () => { cloudPulledRef.current = false; setCloudOpen(true) },
-              }, '打开云同步处理'),
-              h('button', {
-                type: 'button',
-                className: 'sw-cs-conflict-bar-x',
-                title: '暂时收起提醒（自动同步遇到冲突已自动跳过）',
-                'aria-label': '关闭提醒',
-                onClick: () => setCloudConflictDismissSig(conflictSignatureOf(cloudAuto.conflicts)),
-              }, '×'),
-            ),
-          )
-          : null,
-        h('div', { className: 'sw-home-grid' + (todoCtrl.todoCollapsed ? ' is-todo-collapsed' : '') + (todoCtrl.todoSide === 'left' ? ' is-todo-left' : '') },
-          h('div', { className: 'sw-home-proj-col' },
+      (() => {
+        const leftOpen = todoCtrl.todoSide === 'left' ? !todoCtrl.todoCollapsed : !memoCtrl.memoCollapsed
+        const rightOpen = todoCtrl.todoSide === 'left' ? !memoCtrl.memoCollapsed : !todoCtrl.todoCollapsed
+        const mainWidthCls = leftOpen && rightOpen ? ' has-both-sides' : (leftOpen || rightOpen ? ' has-one-side' : '')
+        const gridCls = 'sw-home-grid' + (leftOpen ? ' has-left-col' : '') + (rightOpen ? ' has-right-col' : '')
+        const openProj = (dir: string, nm: string): void => props.onOpen(dir, nm)
+        const leftMount = todoCtrl.todoSide === 'left'
+          ? renderHomeTodoSideMount(todoCtrl, dialogs, openProj, memoCtrl.handleSaveTodoAsMemo)
+          : renderHomeMemoSideMount(memoCtrl, dialogs, openProj, todoCtrl.toggleTodoSide)
+        const rightMount = todoCtrl.todoSide === 'left'
+          ? renderHomeMemoSideMount(memoCtrl, dialogs, openProj, todoCtrl.toggleTodoSide)
+          : renderHomeTodoSideMount(todoCtrl, dialogs, openProj, memoCtrl.handleSaveTodoAsMemo)
+        return h('div', { className: 'sw-home-main-in' + mainWidthCls },
+          cloudAuto.connected && cloudAuto.conflicts.length > 0 && cloudConflictDismissSig !== conflictSignatureOf(cloudAuto.conflicts)
+            ? h('div', { className: 'sw-cs-conflict-bar', role: 'status', style: { marginTop: 0, marginBottom: '12px' } },
+              h('span', { className: 'sw-cs-conflict-bar-txt' }, formatConflictSummary(cloudAuto.conflicts)),
+              h('div', { className: 'sw-cs-conflict-bar-acts' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  onClick: () => { cloudPulledRef.current = false; setCloudOpen(true) },
+                }, '打开云同步处理'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-cs-conflict-bar-x',
+                  title: '暂时收起提醒（自动同步遇到冲突已自动跳过）',
+                  'aria-label': '关闭提醒',
+                  onClick: () => setCloudConflictDismissSig(conflictSignatureOf(cloudAuto.conflicts)),
+                }, '×'),
+              ),
+            )
+            : null,
+          h('div', { className: gridCls },
+            leftMount,
+            h('div', { className: 'sw-home-proj-col' },
         h('div', { className: 'sw-home-head' },
           h('div', { className: 'sw-home-head-l' },
             h('h1', { className: 'sw-home-h1' }, '我的项目'),
@@ -1164,6 +1182,7 @@ export function Entry(props: {
           ),
           h('div', { className: 'sw-home-acts' },
             renderHomeTodoRestoreBtn(todoCtrl),
+            renderHomeMemoRestoreBtn(memoCtrl),
             h('button', {
               type: 'button',
               className: 'sw-btn',
@@ -1540,10 +1559,12 @@ export function Entry(props: {
               },
             }),
           ),
-          renderHomeTodoSideMount(todoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm)),
-        ),
-      ),
-      renderHomeTodoDrawerMount(todoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm)),
+            rightMount,
+          ),
+        )
+      })(),
+      renderHomeTodoDrawerMount(todoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm), memoCtrl.handleSaveTodoAsMemo),
+      renderHomeMemoDrawerMount(memoCtrl, dialogs, (dir, nm) => props.onOpen(dir, nm), todoCtrl.toggleTodoSide),
     ),
     // 「新建项目」独立弹窗（Prompt 121-7 对齐全局 UI 规范：说明收拢至 InfoHelpButton，主按钮统一 sw-btn pri + UiIcon）
     createOpen
@@ -1645,6 +1666,13 @@ export function Entry(props: {
       )
       : null,
     // v0.46.0：首页节点管理（默认当前选中的场景，可切换）
+    kbLibOpen
+      ? h(KnowledgeBaseModal, {
+        key: 'home-kb-modal',
+        onClose: () => setKbLibOpen(false),
+        toast: props.toast,
+      })
+      : null,
     libMgr
       ? h(NodeLibManager, {
         key: 'node-lib:' + (cur?.dir ?? '') + ':' + libMgrFocusKey,

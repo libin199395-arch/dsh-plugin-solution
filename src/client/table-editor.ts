@@ -13,7 +13,7 @@ import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../for
 import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
 import { contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
-import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, tableBorderStylesOf } from './doc-render.js'
+import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
 import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
 import { computeCellRectRange, stepRangeSelection } from './touch-gestures.js'
 import { isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'

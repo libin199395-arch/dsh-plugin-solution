@@ -6,12 +6,10 @@ import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { parseCloudAutoState, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { dialogName, writeCurrent, type FilterKey } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { DetailEmpty, UnitPanel } from './unit-panel.js'
-import { parseInlineRichRuns, FORMAT_CHANGED_EVENT, invalidateEffectiveFormatCache, loadEffectiveFormat } from './doc-render.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type MaterialCard, type Mod, type Node, type RState, type TokUsage, type UploadResult } from './ui-shared.js'
+import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
 import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
 import { depsActionOf, freezeHint, freezeKind, idList, parseFreeze, REGEN_REASON_MANUAL, splitAffected, type FreezeSummary } from '../gatelogic.js'
@@ -695,30 +693,8 @@ const selNode = all.find((n) => n.id === sel) ?? null
   /** 保存编辑：fields 已经是「只含改过字段」的差集；返回值决定编辑区收不收 */
   const editUnit = (id: string, fields: UnitPatch): Promise<boolean> => post('/unit/edit', { id, fields })
 
-  /**
-   * 上传补充内容（文件）文件（data 为 data URL）→ 落素材库，**先进暂存区**（stage=true），
-   * 等一次"发送"才和文字一起登记到节点（v0.16.0 的聊天软件形态）。
-   * 失败把服务端原因原样交回调用方。
-   */
-  const uploadFile = async (id: string, name: string, data: string): Promise<UploadResult> => {
-    try {
-      const r = await fetch(API + '/unit/upload', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ dialog: path, project: path, id, name, data, stage: true }),
-      })
-      const txt = await r.text()
-      let j: { ok?: boolean; error?: string; name?: string; bytes?: number; sha1?: string } = {}
-      try { j = JSON.parse(txt) as typeof j } catch { return { error: 'HTTP ' + r.status + '：' + txt.slice(0, 120) } }
-      if (!r.ok || j.ok !== true) return { error: String(j.error ?? ('HTTP ' + r.status)) }
-      return { name: String(j.name ?? name), bytes: Number(j.bytes ?? 0), sha1: String(j.sha1 ?? '') }
-    } catch (e) {
-      return { error: e instanceof Error ? e.message : String(e) }
-    }
-  }
   /** 移除补充内容（文件）：V1.0 材料在「素材库」，由调用处从 m.rel 提取真实相对键直接传，兼容根目录 / <unitId>/<file> / 跨节点共享 */
   const removeInput = (libKey: string): Promise<boolean> => post('/unit/material/delete', { name: libKey })
-  /** 保存一条补充内容（说明）（文字 + 附件文件名一起提交；附件会登记进节点补充内容（文件）） */
-  const saveNote = (id: string, note: string, files: string[]): Promise<boolean> => post('/unit/note', { id, note, files })
 
   /** 新增节点：弹层表单（Electron 里 window.prompt 不可用，之前点了没反应就是这个原因） */
   const allModules = (state?.nodes ?? []).filter((n) => n.type === 'module').map((n) => ({ id: n.id, title: n.title, parent: n.parent ?? null, doc: n.doc }))

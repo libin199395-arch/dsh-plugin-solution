@@ -8,7 +8,6 @@
  */
 import { createElement as h, useMemo } from 'react'
 import { API } from './http.js'
-import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
 import {
   cellBorderStylesOf,
   cssFontFamily,
@@ -43,9 +42,25 @@ type ArtMdBlock =
 
 /** 项目内图片预览地址（只读、服务端限项目目录与图片扩展名） */
 export function contentMediaUrl(dir: string, rel: string, rev?: number): string {
+  const raw = String(rel ?? '').trim()
+  const low = raw.toLowerCase()
+  if (
+    raw.startsWith('/')
+    || low.startsWith('http://')
+    || low.startsWith('https://')
+    || low.startsWith('data:')
+    || low.startsWith('blob:')
+  ) return raw
   // rev：回填后强制换 URL（浏览器对同一 URL 的 <img> 会吃内存缓存；服务端 ETag 管的是 HTTP 缓存）
   const tail = rev != null && rev > 0 ? '&v=' + String(rev) : ''
-  return API + '/content/media?dialog=' + encodeURIComponent(dir) + '&rel=' + encodeURIComponent(rel) + tail
+  if (dir.startsWith('kb:')) {
+    const kbId = dir.slice(3).trim()
+    const cleanFile = raw.startsWith('./assets/')
+      ? raw.slice(9)
+      : (raw.startsWith('assets/') ? raw.slice(7) : raw)
+    return API + '/knowledge/asset?id=' + encodeURIComponent(kbId) + '&file=' + encodeURIComponent(cleanFile) + tail
+  }
+  return API + '/content/media?dialog=' + encodeURIComponent(dir) + '&rel=' + encodeURIComponent(raw) + tail
 }
 
 /** 是否为浏览器原生不支持直接光栅渲染的 Word 矢量图（.emf / .wmf） */
@@ -58,37 +73,6 @@ export function wordVectorFallbackText(path: string): string {
   const clean = String(path ?? '').trim().replace(/\\/g, '/').replace(/[?#].*$/, '')
   const name = clean.split('/').filter((s) => s !== '').pop() || clean
   return 'Word 原生矢量图（' + name + '），导出 Word 后正常显示'
-}
-
-/**
- * 用系统默认程序打开正文里引用的图片（2026-11-24，老板：正文里的图也要能像文件卡那样打开去编辑）。
- *
- * 与「生成内容」文件卡的「打开文件」走同一个口（`POST /unit/open-file`，服务端校验路径必须在对话目录内），
- * 所以相对路径直接拼到项目根下；服务端越界会回 403，这里把原因原样带回去显示。
- * 返回 '' = 成功；非空 = 给人看的原因。
- */
-async function openRelFile(dir: string, rel: string): Promise<string> {
-  const targetPath = joinClientPath(dir, rel)
-  try {
-    const r = await fetch(API + '/unit/open-file', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        dialog: dir,
-        path: targetPath,
-        clientBridge: hasDshmFilePreviewBridge(),
-      }),
-    })
-    const j = await r.json() as { ok?: boolean; via?: string; path?: string; error?: string }
-    if (j.ok !== true) return String(j.error ?? '打开失败')
-    if (j.via === 'dshm-bridge') {
-      const res = invokeDshmFilePreview(typeof j.path === 'string' && j.path !== '' ? j.path : targetPath)
-      return res.ok ? '' : res.error
-    }
-    return ''
-  } catch (e) {
-    return '打开失败：' + (e instanceof Error ? e.message : String(e))
-  }
 }
 
 export interface HighlightSpec {
@@ -203,10 +187,11 @@ export function inlineBold(
  */
 export const ART_DOC_SCALE = 0.9
 
-export type ArtDensity = 'normal' | 'sidebar'
+export type ArtDensity = 'normal' | 'sidebar' | 'paper'
 
 function artEffectiveBodyPx(fmt: DocFormatRecord, density: ArtDensity): number {
   const raw = Math.max(8, Number(fmt.body.size) || 12) * DOC_PT_TO_PX
+  if (density === 'paper') return raw
   if (density === 'sidebar') {
     // 窄侧栏舒适阅读区间：下限 15px 避免仿宋发虚，上限 16.5px 避免三号字在窄栏里过挤
     return Math.max(15, Math.min(16.5, raw * 0.92))
@@ -215,6 +200,7 @@ function artEffectiveBodyPx(fmt: DocFormatRecord, density: ArtDensity): number {
 }
 
 function artEffectiveScale(fmt: DocFormatRecord, density: ArtDensity): number {
+  if (density === 'paper') return 1
   const raw = Math.max(8, Number(fmt.body.size) || 12) * DOC_PT_TO_PX
   return artEffectiveBodyPx(fmt, density) / raw
 }
@@ -246,9 +232,17 @@ function artInline(
   }, counter, keyPrefix)
 }
 
-/** 按密度计算正文容器样式：保留格式字体栈，窄侧栏微调字号与行距防发虚 */
+/** 按密度计算正文容器样式：'paper' 为 1:1 真实 A4 纸面（正黑文字、严格遵循 docFormat 行距字号）；其余保留屏幕阅读缩放 */
 export function artBodyStyleFor(fmt: DocFormatRecord, density: ArtDensity = 'normal'): Record<string, string> {
   const bodyPx = artEffectiveBodyPx(fmt, density)
+  if (density === 'paper') {
+    return {
+      fontFamily: cssFontFamily(fmt.body.font, fmt.body.westFont),
+      fontSize: bodyPx.toFixed(2) + 'px',
+      lineHeight: String(fmt.body.lineSpacing ?? 1.5),
+      color: '#111',
+    }
+  }
   const minLine = density === 'sidebar' ? 1.72 : 1.65
   const lineH = Math.max(fmt.body.lineSpacing ?? 1.5, minLine)
   return {
@@ -267,6 +261,19 @@ export function artBodyStyle(fmt: DocFormatRecord): Record<string, string> {
 export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density: ArtDensity = 'normal'): Record<string, string | number> {
   const hd = fmt.headings.find((x) => x.level === level) ?? fmt.headings[0]
   if (hd == null) return {}
+  if (density === 'paper') {
+    const headPx = (Number(hd.size) || fmt.body.size) * DOC_PT_TO_PX
+    return {
+      fontFamily: cssFontFamily(hd.font, hd.westFont ?? fmt.body.westFont),
+      fontSize: headPx.toFixed(2) + 'px',
+      fontWeight: hd.bold !== false ? 700 : 400,
+      lineHeight: hd.lineSpacing ?? 1.35,
+      textAlign: artAlign(hd.align) ?? (level === 1 ? 'center' : 'left'),
+      marginTop: artPtPx(hd.spaceBefore ?? 10, 1),
+      marginBottom: artPtPx(hd.spaceAfter ?? 6, 1),
+      color: '#111',
+    }
+  }
   const bodyPx = artEffectiveBodyPx(fmt, density)
   const scale = artEffectiveScale(fmt, density)
   const maxHeadPx = density === 'sidebar' ? 21 : 26
@@ -295,7 +302,7 @@ export function artParaStyleFor(fmt: DocFormatRecord, density: ArtDensity = 'nor
     textIndent: indent > 0 ? String(indent) + 'em' : '0',
     textAlign: artAlign(fmt.body.align) ?? 'justify',
     marginTop: artPtPx(fmt.body.spaceBefore ?? 0, scale),
-    marginBottom: artPtPx(fmt.body.spaceAfter ?? 4, scale),
+    marginBottom: artPtPx(fmt.body.spaceAfter ?? (density === 'paper' ? 0 : 4), scale),
   }
 }
 
@@ -307,6 +314,16 @@ export function artParaStyle(fmt: DocFormatRecord): Record<string, string | numb
 /** 题注样式（表注 / 图注）：字体/字号/加粗/对齐与生效格式一致 */
 export function artCaptionStyle(fmt: DocFormatRecord, tag?: '表' | '图', density: ArtDensity = 'normal'): Record<string, string | number> {
   const cap = tag === '图' ? fmt.figureCaption : fmt.tableCaption
+  if (density === 'paper') {
+    const capPx = (Number(cap.size) || 10.5) * DOC_PT_TO_PX
+    return {
+      fontFamily: cssFontFamily(cap.font, fmt.body.westFont),
+      fontSize: capPx.toFixed(2) + 'px',
+      fontWeight: cap.bold ? 700 : 400,
+      textAlign: artAlign(cap.align) ?? 'center',
+      color: '#111',
+    }
+  }
   const scale = artEffectiveScale(fmt, density)
   const capPx = Math.max(12.5, Math.min(16, (Number(cap.size) || 10.5) * DOC_PT_TO_PX * scale))
   return {
@@ -545,7 +562,7 @@ export function ArtPreview(props: {
   const hl = props.highlight != null && props.highlight.query !== '' ? props.highlight : null
   const fmt = props.docFormat ?? null
   const density: ArtDensity = props.density ?? 'normal'
-  const tblScale = fmt != null ? artEffectiveScale(fmt, density) : ART_DOC_SCALE
+  const tblScale = density === 'paper' ? 1 : (fmt != null ? artEffectiveScale(fmt, density) : ART_DOC_SCALE)
   const counter = { n: 0 }
   const rawChap = props.chapterNum != null ? String(props.chapterNum).trim() : ''
   const chapMatch = /^(\d+)/.exec(rawChap)
@@ -553,8 +570,8 @@ export function ArtPreview(props: {
   let capFigSeq = 0
   let capTblSeq = 0
   return h('div', {
-    className: 'sw-md' + (density === 'sidebar' ? ' sw-md-sidebar' : ''),
-    style: fmt != null ? artBodyStyleFor(fmt, density) : undefined,
+    className: 'sw-md' + (density === 'sidebar' ? ' sw-md-sidebar' : density === 'paper' ? ' sw-md-paper' : ''),
+    style: fmt != null ? artBodyStyleFor(fmt, density) : (density === 'paper' ? { color: '#111' } : undefined),
   }, blocks.map((b, i) => {
     const bIdx = String(i)
     if (b.kind === 'h') {
@@ -652,14 +669,14 @@ export function ArtPreview(props: {
         return h('div', {
           className: 'sw-md-tblwrap',
           // 有格式或显式框线时去掉面板默认的外框/圆角：三线表/无边框要一眼看出来，不能被一个灰框包住
-          style: { border: 'none', borderRadius: 0, overflow: 'auto' },
+          style: { border: 'none', borderRadius: 0, overflow: 'auto', ...(density === 'paper' ? { width: '100%' } : {}) },
           key: 't' + String(i),
           'data-block-idx': String(i),
         },
           DocTableView({
             data,
             table: fmt?.table ?? null,
-            scale: fmt != null ? tblScale : 1,
+            scale: density === 'paper' ? 1 : (fmt != null ? tblScale : 1),
             className: 'sw-md-table',
             keyPrefix: 't' + String(i),
             renderText: (text: string, key: string) => (text.trim() === '' ? '\u00a0' : artInline(text, hl, counter, key)),

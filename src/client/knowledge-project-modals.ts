@@ -1,0 +1,725 @@
+/**
+ * 项目侧知识库衔接组件集（全面统一到标准双态纸面规范与直白业务语言）：
+ *  1. ProjectKnowledgeModal：项目顶栏「知识库」入口，直接打开统一的全局知识库双态纸面工作台（内置「设为本项目通用参考」与「本项目已用」筛选，告别割裂的第二套界面）；
+ *  2. DepositToKnowledgeModal：从项目已写好章节右上角一键「存入知识库」；
+ *  3. UnitKnowledgeRefsSection：章节「节点配置 → 本地文件」内按需关联单章节参考知识；
+ *  4. KnowledgeInsertModal：章节正文编辑器「引用知识库」弹窗（默认渲染态预览 + 按小节摘录直插或 AI 结合当前项目改写后插入）。
+ */
+import { createElement as h, useEffect, useMemo, useState } from 'react'
+import type {
+  KnowledgeItemDetail,
+  KnowledgeItemMeta,
+  KnowledgeRefStatusView,
+  ProjectKnowledgeStatusResponse,
+} from '../api.js'
+import { API, apiGet, apiPost } from './http.js'
+import {
+  KNOWLEDGE_PRESET_TAGS,
+  KnowledgeBaseModal,
+  KnowledgeDiffModal,
+  compareKnowledgeItemsByPinyin,
+  matchesKnowledgeSearchTerms,
+  splitKnowledgeSearchTerms,
+} from './knowledge-manager.js'
+export { KnowledgeDiffModal }
+import { ArtPreview } from './mdview.js'
+import {
+  CompactTagsRow,
+  compareTextByPinyin,
+} from './node-manager-dialogs.js'
+import {
+  SW_LIBRARY_MUTATED_EVENT,
+  Sheet,
+  type MaterialCard,
+  type Node as BoardNode,
+} from './ui-shared.js'
+
+/* ---------------- 1. 项目顶栏「知识库」：直接复用统一的双态纸面知识库工作台 ---------------- */
+
+export function ProjectKnowledgeModal(props: {
+  dir: string
+  projectName: string
+  nodes: BoardNode[]
+  toast: (s: string) => void
+  onRefreshState: () => void
+  onJumpUnit: (unitId: string) => void
+  onClose: () => void
+}): unknown {
+  return h(KnowledgeBaseModal, {
+    projectDir: props.dir,
+    projectName: props.projectName,
+    projectNodes: props.nodes,
+    onProjectBindingChanged: props.onRefreshState,
+    onJumpUnit: props.onJumpUnit,
+    toast: props.toast,
+    onClose: props.onClose,
+  })
+}
+
+/* ---------------- 2. 已完成章节右上角一键「存入知识库」弹窗 ---------------- */
+
+export function DepositToKnowledgeModal(props: {
+  dir: string
+  unitId: string
+  unitTitle: string
+  onClose: () => void
+  toast: (s: string) => void
+}): unknown {
+  const [existingItems, setExistingItems] = useState<KnowledgeItemMeta[]>([])
+  const [knownTags, setKnownTags] = useState<string[]>([...KNOWLEDGE_PRESET_TAGS])
+  const [mode, setMode] = useState<'create' | 'update'>('create')
+  const [targetKbId, setTargetKbId] = useState('')
+  const [title, setTitle] = useState(props.unitTitle)
+  const [tags, setTags] = useState<string[]>(['政务云现状'])
+  const [stripPending, setStripPending] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    void apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[]; tags?: string[]; tagSuggestions?: string[] }>(
+      API + '/knowledge/list',
+    ).then((j) => {
+      if (j.ok === true && Array.isArray(j.items)) {
+        setExistingItems(j.items)
+        if (j.items.length > 0) setTargetKbId(j.items[0].id)
+        const pool = new Set<string>([...KNOWLEDGE_PRESET_TAGS, ...(j.tagSuggestions ?? []), ...(j.tags ?? [])])
+        setKnownTags([...pool])
+      }
+    }).catch(() => null)
+  }, [])
+
+  const knownTagEntries = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const it of existingItems) {
+      for (const tg of it.tags ?? []) counts.set(tg, (counts.get(tg) ?? 0) + 1)
+    }
+    for (const tg of knownTags) {
+      if (!counts.has(tg)) counts.set(tg, 0)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => compareTextByPinyin(a[0], b[0]))
+      .map(([name, count]) => ({ name, count }))
+  }, [existingItems, knownTags])
+
+  const submit = async (): Promise<void> => {
+    if (mode === 'create' && title.trim() === '') {
+      setErr('请填写存入后的知识标题')
+      return
+    }
+    if (mode === 'update' && targetKbId === '') {
+      setErr('请选择要更新的已有知识资料')
+      return
+    }
+    setBusy(true); setErr('')
+    try {
+      const targetMeta = existingItems.find((x) => x.id === targetKbId)
+      const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(
+        API + '/knowledge/deposit-unit',
+        {
+          dialog: props.dir,
+          unitId: props.unitId,
+          ...(mode === 'update' ? { targetKbId } : {}),
+          title: mode === 'update' && title.trim() === props.unitTitle && targetMeta != null ? targetMeta.title : title.trim(),
+          tags,
+          stripPending,
+        },
+      )
+      if (j.ok !== true || j.item == null) {
+        setErr(String(j.error ?? '存入失败'))
+        return
+      }
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(SW_LIBRARY_MUTATED_EVENT))
+      props.toast(`已将本节内容存入全局知识库「${j.item.meta.title}」`)
+      props.onClose()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return h(Sheet, {
+    title: '存入全局知识库',
+    sub: `来源章节：${props.unitTitle} · 自动提取正文、表格与配图，供后续其他项目直接复用`,
+    wrapClassName: 'sw-asm-over',
+    onClose: props.onClose,
+    footer: h('div', { className: 'sw-sheet-f' },
+      h('span', { className: 'sw-grow' }),
+      h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),
+      h('button', { type: 'button', className: 'sw-btn pri', disabled: busy, onClick: () => { void submit() } },
+        busy ? '正在存入…' : (mode === 'update' ? '覆盖更新该知识' : '存入知识库')),
+    ),
+  },
+    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '12px' } },
+      err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
+      existingItems.length > 0
+        ? h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
+          h('span', { style: { fontSize: '13px', fontWeight: 600 } }, '存入方式：'),
+          h('div', { className: 'sw-edseg' },
+            h('button', {
+              type: 'button',
+              className: 'sw-edseg-b' + (mode === 'create' ? ' on' : ''),
+              onClick: () => setMode('create'),
+            }, '存为新知识'),
+            h('button', {
+              type: 'button',
+              className: 'sw-edseg-b' + (mode === 'update' ? ' on' : ''),
+              onClick: () => {
+                setMode('update')
+                const hit = existingItems.find((x) => x.id === targetKbId) ?? existingItems[0]
+                if (hit != null) {
+                  setTargetKbId(hit.id)
+                  setTitle(hit.title)
+                  setTags(hit.tags ?? [])
+                }
+              },
+            }, '更新已有知识'),
+          ),
+        )
+        : null,
+      mode === 'update' && existingItems.length > 0
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+          h('label', { style: { fontSize: '13px', fontWeight: 600 } }, '选择要更新的知识资料'),
+          h('select', {
+            className: 'sw-input',
+            value: targetKbId,
+            onChange: (e: { target: { value: string } }) => {
+              const id = e.target.value
+              setTargetKbId(id)
+              const hit = existingItems.find((x) => x.id === id)
+              if (hit != null) {
+                setTitle(hit.title)
+                setTags(hit.tags ?? [])
+              }
+            },
+          },
+            ...existingItems.map((it) => h('option', { key: it.id, value: it.id },
+              it.title + ((it.tags ?? []).length > 0 ? ' [' + (it.tags ?? []).join('/') + ']' : ''))),
+          ),
+        )
+        : null,
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+        h('label', { style: { fontSize: '13px', fontWeight: 600 } }, '知识标题'),
+        h('input', {
+          className: 'sw-input',
+          value: title,
+          placeholder: '如：福州市政务云平台建设与资源现状',
+          onChange: (e: { target: { value: string } }) => setTitle(e.target.value),
+        }),
+      ),
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        h(CompactTagsRow, {
+          value: tags,
+          allTags: knownTagEntries,
+          onChange: setTags,
+          resetKey: mode === 'update' ? targetKbId : 'create',
+        }),
+        h('div', { className: 'sw-kb-quicktags' },
+          h('span', null, '快捷点选：'),
+          ...KNOWLEDGE_PRESET_TAGS.map((tg) => {
+            const on = tags.includes(tg)
+            return h('button', {
+              key: 'dtg-' + tg,
+              type: 'button',
+              className: 'sw-kb-qtag' + (on ? ' on' : ''),
+              onClick: () => setTags((prev) => (prev.includes(tg) ? prev.filter((x) => x !== tg) : [...prev, tg])),
+            }, (on ? '✓ ' : '+ ') + tg)
+          }),
+        ),
+      ),
+      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: 'pointer' } },
+        h('input', {
+          type: 'checkbox',
+          checked: stripPending,
+          onChange: (e: { target: { checked: boolean } }) => setStripPending(e.target.checked),
+        }),
+        '存入时自动剔除正文中尚未核实的【待确认】提示行',
+      ),
+    ),
+  )
+}
+
+/* ---------------- 3. 节点配置面板内「关联全局知识库资料（仅本节参考）」 ---------------- */
+
+export function UnitKnowledgeRefsSection(props: {
+  dir: string
+  unitId: string
+  inputs?: string[]
+  mats: MaterialCard[]
+  toast: (s: string) => void
+  onChanged: () => void
+}): unknown {
+  const boundIds = useMemo(() => {
+    const fromInputs = (props.inputs ?? [])
+      .filter((x) => typeof x === 'string' && x.startsWith('kb:'))
+      .map((x) => x.slice(3).trim())
+      .filter((x) => x !== '')
+    if (fromInputs.length > 0) return fromInputs
+    return (props.mats ?? [])
+      .filter((m) => (m.rel ?? '').startsWith('kb:'))
+      .map((m) => m.rel.slice(3).trim())
+      .filter((x) => x !== '')
+  }, [props.inputs, props.mats])
+
+  const [statusList, setStatusList] = useState<KnowledgeRefStatusView[]>([])
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [allItems, setAllItems] = useState<KnowledgeItemMeta[]>([])
+  const [draftIds, setDraftIds] = useState<string[]>([])
+  const [q, setQ] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [diffKbId, setDiffKbId] = useState<string | null>(null)
+
+  const refreshStatus = async (): Promise<void> => {
+    if (props.dir === '' || boundIds.length === 0) {
+      setStatusList([])
+      return
+    }
+    try {
+      const j = await apiGet<ProjectKnowledgeStatusResponse>(
+        `${API}/knowledge/project-status?dialog=${encodeURIComponent(props.dir)}`,
+      )
+      if (j.ok === true) {
+        setStatusList(j.unitRefs[props.unitId] ?? [])
+      }
+    } catch { /* ignore */ }
+  }
+
+  useEffect(() => { void refreshStatus() }, [props.dir, props.unitId, boundIds.join(',')])
+
+  const openPicker = async (): Promise<void> => {
+    setDraftIds([...boundIds])
+    setQ('')
+    setPickerOpen(true)
+    try {
+      const j = await apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[] }>(API + '/knowledge/list')
+      if (j.ok === true && Array.isArray(j.items)) setAllItems(j.items)
+    } catch { /* ignore */ }
+  }
+
+  const applyRefs = async (nextIds: string[]): Promise<void> => {
+    setSaving(true)
+    try {
+      const j = await apiPost<ProjectKnowledgeStatusResponse & { error?: string }>(
+        API + '/knowledge/unit-refs',
+        { dialog: props.dir, unitId: props.unitId, ids: nextIds },
+      )
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '更新知识库关联失败'))
+        return
+      }
+      setStatusList(j.unitRefs[props.unitId] ?? [])
+      setPickerOpen(false)
+      props.onChanged()
+      props.toast(nextIds.length > 0 ? `本节已关联 ${String(nextIds.length)} 条知识资料` : '已清空本节专属知识关联')
+    } catch (e) {
+      props.toast('更新失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const statusById = new Map(statusList.map((s) => [s.id, s]))
+  const terms = splitKnowledgeSearchTerms(q)
+  const filteredPickerItems = allItems
+    .filter((it) => matchesKnowledgeSearchTerms(it, terms))
+    .sort(compareKnowledgeItemsByPinyin)
+
+  return h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
+    h('div', { className: 'sw-cfg-lf-row' },
+      h('div', { className: 'sw-cfg-lf-meta' },
+        h('div', { className: 'sw-cfg-lf-title' },
+          '关联全局知识库资料',
+          boundIds.length > 0
+            ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(boundIds.length) + ' 条')
+            : null,
+        ),
+        h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
+          '勾选仅需提供给本章节参考的知识库资料（不复制文件）；若某份资料全项目所有章节都要参考，直接在工作台顶栏点「知识库 → 设为本项目通用参考」即可。'),
+      ),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn',
+        disabled: saving,
+        onClick: () => { void openPicker() },
+      }, '选择知识库资料'),
+    ),
+
+    boundIds.length > 0
+      ? h('div', { className: 'sw-kb-unit-list' },
+        ...boundIds.map((id) => {
+          const st = statusById.get(id)
+          const mat = (props.mats ?? []).find((m) => m.rel === 'kb:' + id)
+          const title = st?.title ?? mat?.name?.replace(/^【知识库】/, '') ?? id
+          const revised = st?.status === 'revised'
+          return h('div', {
+            key: 'ukb-' + id,
+            className: 'sw-kb-ref-row' + (revised ? ' is-revised' : ''),
+          },
+            h('span', { className: 'sw-kb-ref-title' }, title),
+            st != null && st.chars > 0 ? h('span', { className: 'sw-dim' }, `${String(st.chars)} 字`) : null,
+            st?.status === 'snapshot-only' ? h('span', { className: 'sw-nlm-belong' }, '项目快照') : null,
+            revised
+              ? h('button', {
+                type: 'button',
+                className: 'sw-kb-rev-pill',
+                onClick: () => setDiffKbId(id),
+              }, '知识库有更新 · 查看对比')
+              : null,
+            h('span', { className: 'sw-grow' }),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini',
+              disabled: saving,
+              title: '取消本节对该知识资料的关联',
+              onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
+            }, '取消关联'),
+          )
+        }),
+      )
+      : null,
+
+    pickerOpen
+      ? h(Sheet, {
+        title: '选择本章节参考的知识库资料',
+        sub: '勾选后在 AI 生成本章节时自动提供参考，不复制任何冗余文件',
+        wrapClassName: 'sw-asm-over',
+        onClose: () => setPickerOpen(false),
+        footer: h('div', { className: 'sw-sheet-f' },
+          h('span', { className: 'sw-hint' }, `已选 ${String(draftIds.length)} 条知识资料`),
+          h('span', { className: 'sw-grow' }),
+          h('button', { type: 'button', className: 'sw-btn', onClick: () => setPickerOpen(false) }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: saving,
+            onClick: () => { void applyRefs(draftIds) },
+          }, saving ? '保存中…' : '确认关联'),
+        ),
+      },
+        h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '66vh', overflow: 'auto' } },
+          h('input', {
+            className: 'sw-input',
+            value: q,
+            placeholder: '搜索知识标题 / 标签 / 拼音首字母…',
+            onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+          }),
+          filteredPickerItems.length === 0
+            ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } },
+              allItems.length === 0 ? '全局知识库暂无资料，请先从顶栏「知识库」导入或新建。' : '没有匹配的知识资料')
+            : filteredPickerItems.map((it) => {
+              const on = draftIds.includes(it.id)
+              return h('div', {
+                key: 'upk-' + it.id,
+                className: 'sw-kb-pickcard' + (on ? ' on' : ''),
+                onClick: () => setDraftIds((prev) => (prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id])),
+              },
+                h('div', { className: 'sw-kb-pickcard-h' },
+                  h('input', { type: 'checkbox', checked: on, onChange: () => {} }),
+                  h('span', { style: { flex: 1 } }, it.title),
+                  h('span', { className: 'sw-dim' }, `${String(it.chars)} 字`),
+                ),
+                it.summary ? h('div', { className: 'sw-kb-pickcard-sum' }, it.summary) : null,
+                (it.tags?.length ?? 0) > 0
+                  ? h('div', { className: 'sw-kb-pickcard-meta' }, ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag' }, tg)))
+                  : null,
+              )
+            }),
+        ),
+      )
+      : null,
+
+    diffKbId != null
+      ? h(KnowledgeDiffModal, {
+        dir: props.dir,
+        kbId: diffKbId,
+        unitId: props.unitId,
+        toast: props.toast,
+        onSynced: () => { void refreshStatus(); props.onChanged() },
+        onClose: () => setDiffKbId(null),
+      })
+      : null,
+  )
+}
+
+/* ---------------- 4. 正文编辑器内「引用知识库（排版预览直插 / AI 按本项目改写）」弹窗 ---------------- */
+
+export function KnowledgeInsertModal(props: {
+  dir: string
+  unitId: string
+  unitTitle?: string
+  onInsert: (markdown: string) => void
+  onClose: () => void
+  toast: (s: string) => void
+}): unknown {
+  const [items, setItems] = useState<KnowledgeItemMeta[]>([])
+  const [loading, setLoading] = useState(true)
+  const [q, setQ] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
+  const [selId, setSelId] = useState('')
+  const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
+  const [secIdx, setSecIdx] = useState<number>(-1) // -1 = 整篇
+  const [snippet, setSnippet] = useState('')
+  const [snippetMode, setSnippetMode] = useState<'view' | 'edit'>('view')
+
+  const [instruction, setInstruction] = useState('结合当前项目的名称、业主单位与建设目标，将这段知识资料自然改写为贴合本项目的方案表述，完整保留真实数据与表格')
+  const [rewriting, setRewriting] = useState(false)
+  const [rewrittenText, setRewrittenText] = useState('')
+  const [rewriteViewMode, setRewriteViewMode] = useState<'view' | 'edit'>('view')
+  const [rewriteErr, setRewriteErr] = useState('')
+
+  useEffect(() => {
+    setLoading(true)
+    void apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[] }>(API + '/knowledge/list')
+      .then((j) => {
+        if (j.ok === true && Array.isArray(j.items)) {
+          const sorted = [...j.items].sort(compareKnowledgeItemsByPinyin)
+          setItems(sorted)
+          if (sorted.length > 0) setSelId(sorted[0].id)
+        }
+      })
+      .finally(() => setLoading(false))
+  }, [])
+
+  useEffect(() => {
+    if (selId === '') { setDetail(null); setSnippet(''); return }
+    void apiGet<{ ok?: boolean; item?: KnowledgeItemDetail }>(
+      API + '/knowledge/item?id=' + encodeURIComponent(selId),
+    ).then((j) => {
+      if (j.ok === true && j.item != null) {
+        setDetail(j.item)
+        setSecIdx(-1)
+        setSnippet(j.item.content)
+        setSnippetMode('view')
+        setRewrittenText('')
+        setRewriteErr('')
+      }
+    }).catch(() => null)
+  }, [selId])
+
+  const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
+  const filtered = useMemo(() => {
+    return items.filter((it) => {
+      if (!matchesKnowledgeSearchTerms(it, terms)) return false
+      if (tagFilter !== '' && !(it.tags ?? []).includes(tagFilter)) return false
+      return true
+    })
+  }, [items, terms, tagFilter])
+
+  const allTags = useMemo(() => {
+    const s = new Set<string>()
+    for (const it of items) for (const t of it.tags ?? []) s.add(t)
+    return [...s].sort(compareTextByPinyin)
+  }, [items])
+
+  const runAiRewrite = async (): Promise<void> => {
+    const clean = snippet.trim()
+    if (clean === '') { props.toast('请先选择要引用的知识内容'); return }
+    setRewriting(true); setRewriteErr('')
+    try {
+      const j = await apiPost<{ ok?: boolean; text?: string; error?: string }>(API + '/knowledge/rewrite', {
+        dialog: props.dir,
+        unitId: props.unitId,
+        kbTitle: detail?.meta.title ?? '',
+        snippet: clean,
+        instruction: instruction.trim(),
+      })
+      if (j.ok !== true || typeof j.text !== 'string' || j.text.trim() === '') {
+        setRewriteErr(String(j.error ?? 'AI 改写未返回有效内容'))
+        return
+      }
+      setRewrittenText(j.text.trim())
+      setRewriteViewMode('view')
+    } catch (e) {
+      setRewriteErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setRewriting(false)
+    }
+  }
+
+  return h(Sheet, {
+    title: '从知识库引用内容',
+    sub: (props.unitTitle ? `当前章节：${props.unitTitle} · ` : '') + '可按小节直接插入本节末尾，或由 AI 按当前项目信息自动改写后插入',
+    wide: true,
+    className: 'sw-kb-ins-sheet',
+    wrapClassName: 'sw-artedit-over',
+    onClose: props.onClose,
+    footer: h('div', { className: 'sw-sheet-f' },
+      h('span', { className: 'sw-hint' }, '插入后可在编辑器内随时按 Ctrl+Z 撤销'),
+      h('span', { className: 'sw-grow' }),
+      h('button', { type: 'button', className: 'sw-btn', onClick: props.onClose }, '取消'),
+      h('button', {
+        type: 'button',
+        className: rewrittenText.trim() !== '' ? 'sw-btn' : 'sw-btn pri',
+        disabled: snippet.trim() === '',
+        onClick: () => {
+          props.onInsert(snippet.trim())
+          props.onClose()
+        },
+      }, '直接插入原文段落'),
+      rewrittenText.trim() !== ''
+        ? h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          onClick: () => {
+            props.onInsert(rewrittenText.trim())
+            props.onClose()
+          },
+        }, '采用并插入 AI 改写稿')
+        : null,
+    ),
+  },
+    h('div', { className: 'sw-kb-ins-grid' },
+      h('div', { className: 'sw-kb-ins-left' },
+        h('div', { style: { padding: '10px 10px 6px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('input', {
+            className: 'sw-input',
+            value: q,
+            placeholder: '搜索标题 / 标签 / 拼音首字母…',
+            onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+          }),
+          allTags.length > 0
+            ? h('div', { className: 'sw-nlm-tagcats', style: { padding: 0 } },
+              h('button', {
+                type: 'button',
+                className: 'sw-nlm-tagcat' + (tagFilter === '' ? ' on' : ''),
+                onClick: () => setTagFilter(''),
+              }, h('span', { className: 'sw-nlm-tagcat-t' }, '全部')),
+              ...allTags.map((tg) => h('button', {
+                key: 'itg-' + tg,
+                type: 'button',
+                className: 'sw-nlm-tagcat' + (tagFilter === tg ? ' on' : ''),
+                onClick: () => setTagFilter(tagFilter === tg ? '' : tg),
+              }, h('span', { className: 'sw-nlm-tagcat-t' }, tg))),
+            )
+            : null,
+        ),
+        h('div', { className: 'sw-kb-ins-list' },
+          loading
+            ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取知识库…')
+            : filtered.length === 0
+              ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '暂无匹配的知识资料')
+              : filtered.map((it) => h('button', {
+                key: 'insi-' + it.id,
+                type: 'button',
+                className: 'sw-nlm-row' + (selId === it.id ? ' on' : ''),
+                onClick: () => setSelId(it.id),
+              },
+                h('span', { className: 'sw-nlm-rowmain' },
+                  h('span', { className: 'sw-nlm-rowt' }, it.title),
+                ),
+                (it.tags ?? []).length > 0
+                  ? h('span', { className: 'sw-nlm-tag' }, it.tags[0])
+                  : null,
+              )),
+        ),
+      ),
+
+      h('div', { className: 'sw-kb-ins-right' },
+        detail == null
+          ? h('div', { className: 'sw-nlm-empty' }, '从左侧选择一条知识库资料，可按小节截取或由 AI 按当前项目改写后插入')
+          : [
+            (detail.sections ?? []).length > 1
+              ? h('div', { key: 'secs', className: 'sw-kb-sec-pills' },
+                h('span', { style: { fontSize: '12.5px', fontWeight: 600 } }, '选择小节：'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-kb-sec-pill' + (secIdx === -1 ? ' on' : ''),
+                  onClick: () => { setSecIdx(-1); setSnippet(detail.content) },
+                }, `整篇 (${String(detail.content.length)} 字)`),
+                ...(detail.sections ?? []).map((s) => h('button', {
+                  key: 'sec-' + String(s.index),
+                  type: 'button',
+                  className: 'sw-kb-sec-pill' + (secIdx === s.index ? ' on' : ''),
+                  title: s.title,
+                  onClick: () => { setSecIdx(s.index); setSnippet(s.markdown) },
+                }, s.title)),
+              )
+              : null,
+
+            h('div', { key: 'sniplbl', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+              h('span', { style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--sw-ink2,#334155)' } },
+                `已选内容（${String(snippet.length)} 字）`),
+              h('div', { className: 'sw-edseg' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-edseg-b' + (snippetMode === 'view' ? ' on' : ''),
+                  onClick: () => setSnippetMode('view'),
+                }, '浏览'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-edseg-b' + (snippetMode === 'edit' ? ' on' : ''),
+                  onClick: () => setSnippetMode('edit'),
+                }, '微调文字'),
+              ),
+            ),
+
+            snippetMode === 'view'
+              ? h('div', { key: 'snipprev', className: 'sw-kb-ins-prev' },
+                h(ArtPreview, {
+                  text: snippet,
+                  dir: 'kb:' + detail.meta.id,
+                }),
+              )
+              : h('textarea', {
+                key: 'snipbox',
+                className: 'sw-kb-snippet-box',
+                value: snippet,
+                onChange: (e: { target: { value: string } }) => setSnippet(e.target.value),
+              }),
+
+            h('div', { key: 'aibox', className: 'sw-kb-ai-box' },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                h('b', { style: { fontSize: '13px', color: '#1d4ed8' } }, 'AI 按本项目自动改写（可选）'),
+                h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '读取本项目名称、目标章节标题与《项目信息清单》融合改写，不改动全局知识库原稿'),
+              ),
+              h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                h('input', {
+                  className: 'sw-input',
+                  style: { flex: '1 1 300px' },
+                  value: instruction,
+                  placeholder: '输入针对本项目的改写要求…',
+                  onChange: (e: { target: { value: string } }) => setInstruction(e.target.value),
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: rewriting || snippet.trim() === '',
+                  onClick: () => { void runAiRewrite() },
+                }, rewriting ? '正在改写…' : (rewrittenText !== '' ? '重新生成改写稿' : '生成本项目改写稿')),
+              ),
+              rewriteErr !== '' ? h('div', { className: 'sw-err' }, rewriteErr) : null,
+              rewrittenText !== ''
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                    h('span', { style: { fontSize: '12.5px', fontWeight: 600, color: '#15803d' } }, 'AI 改写结果（点右下角「采用并插入 AI 改写稿」即可写入本节）：'),
+                    h('div', { className: 'sw-edseg' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-edseg-b' + (rewriteViewMode === 'view' ? ' on' : ''),
+                        onClick: () => setRewriteViewMode('view'),
+                      }, '浏览'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-edseg-b' + (rewriteViewMode === 'edit' ? ' on' : ''),
+                        onClick: () => setRewriteViewMode('edit'),
+                      }, '编辑'),
+                    ),
+                  ),
+                  rewriteViewMode === 'view'
+                    ? h('div', { className: 'sw-kb-ins-prev', style: { borderColor: '#86efac' } },
+                      h(ArtPreview, { text: rewrittenText, dir: props.dir }),
+                    )
+                    : h('textarea', {
+                      className: 'sw-kb-snippet-box',
+                      style: { borderColor: '#86efac' },
+                      value: rewrittenText,
+                      onChange: (e: { target: { value: string } }) => setRewrittenText(e.target.value),
+                    }),
+                )
+                : null,
+            ),
+          ],
+      ),
+    ),
+  )
+}

@@ -8,8 +8,7 @@ import { API } from './http.js'
 import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
 import { PROMPT_SECTION_TITLES } from '../template.js'
 import type { NodeHandler } from '../gatelogic.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { LIGHT_PALETTE_OPTIONS, SW_LIGHT_PALETTE_KEY, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
+import { LIGHT_PALETTE_OPTIONS, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
 
 export type LibRow = ScenarioNodeRowView
 

@@ -1,0 +1,1829 @@
+/**
+ * 全局知识库工作台（KnowledgeBaseModal）与修订对比弹窗（KnowledgeDiffModal）：
+ *  - 首页与项目内统一界面规范：
+ *      · 左栏完全对齐「节点管理」（.sw-nlm-row / .sw-nlm-tagcats 顶部多标签条 / .sw-nlm-azrail 拼音 A-Z # 索引条）；
+ *      · 右栏完全对齐「全局预览 / 编辑生成内容」（严格采用 `[浏览 | 编辑]` 双态 + .sw-ed-ribbon 格式工具栏 + .sw-be-sheets / .sw-be-sheet A4 所见即所得纸面，彻底摒弃源码分栏）；
+ *  - 直观的跨项目使用链路（零技术黑话）：
+ *      · 项目内打开时：一键切换「设为本项目通用参考」（全项目 AI 写各章节自动参考）与「仅看本项目已用」筛选；
+ *      · 首页打开时：内置清晰的三步存用引导卡与原件归档下载。
+ */
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  KnowledgeItemDetail,
+  KnowledgeItemMeta,
+  KnowledgeRefStatusView,
+  ProjectKnowledgeStatusResponse,
+} from '../api.js'
+import type { LineDiff } from '../contentlink.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import {
+  RenderedBlockEditor,
+  insertBlockAfter,
+  replaceBlockSlice,
+  type BlockImageUploadTarget,
+  type EditableBlock,
+} from './blockeditor.js'
+import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { API, apiGet, apiPost } from './http.js'
+import {
+  KNOWLEDGE_PRESET_TAGS,
+  compareKnowledgeItemsByPinyin,
+  matchesKnowledgeSearchTerms,
+  splitKnowledgeSearchTerms,
+} from './knowledge-logic.js'
+export {
+  KNOWLEDGE_PRESET_TAGS,
+  compareKnowledgeItemsByPinyin,
+  matchesKnowledgeSearchTerms,
+  splitKnowledgeSearchTerms,
+}
+import { createEmptyMdTable, serializeMdTable, type MdTable } from './mdtable.js'
+import { ArtPreview } from './mdview.js'
+import {
+  AZ_INDEX_LETTERS,
+  CompactTagsRow,
+  UNTAGGED_FILTER_KEY,
+  UNTAGGED_NODE_GROUP,
+  compareTextByPinyin,
+  pinyinInitialOf,
+} from './node-manager-dialogs.js'
+import {
+  ImageLightbox,
+  InfoHelpButton,
+  MdTableModal,
+  SW_LIBRARY_MUTATED_EVENT,
+  Sheet,
+  UiIcon,
+  sameList,
+  useMobileNarrow,
+  type Node as BoardNode,
+} from './ui-shared.js'
+
+const CM_PX = 96 / 2.54
+
+export function kbReadFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : ''
+      const comma = res.indexOf(',')
+      resolve(comma >= 0 ? res.slice(comma + 1) : res)
+    }
+    reader.onerror = () => reject(new Error('读取本地文件失败：' + file.name))
+    reader.readAsDataURL(file)
+  })
+}
+
+function kbBroadcastMutated(): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(SW_LIBRARY_MUTATED_EVENT))
+    }
+  } catch { /* ignore */ }
+}
+
+function kbProvenanceTextOf(meta: KnowledgeItemMeta, charCount: number): string {
+  const words = `${String(charCount)} 字`
+  if (meta.sourceType === 'upload') {
+    return (meta.rawFileName ? `导入自 ${meta.rawFileName}` : '文档导入') + ' · ' + words
+  }
+  if (meta.sourceType === 'deposit') {
+    const from = [meta.sourceProjectName, meta.sourceUnitTitle].filter((x) => x != null && x !== '').join(' · ')
+    return (from !== '' ? `沉淀自「${from}」` : '从项目章节存入') + ' · ' + words
+  }
+  return '手工编写 · ' + words
+}
+
+/* ---------------- 1. 知识条目修订后的非破坏性对比弹窗 ---------------- */
+
+interface KnowledgeDiffPayload {
+  ok: true
+  id: string
+  title: string
+  boundSha1: string
+  currentSha1: string
+  boundText: string
+  currentText: string
+  hasSnapshotBaseline: boolean
+  diff: LineDiff
+}
+
+export function KnowledgeDiffModal(props: {
+  dir: string
+  kbId: string
+  unitId?: string
+  toast: (s: string) => void
+  onSynced: () => void
+  onClose: () => void
+}): unknown {
+  const [data, setData] = useState<KnowledgeDiffPayload | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [syncing, setSyncing] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true); setErr('')
+    void apiGet<KnowledgeDiffPayload & { error?: string }>(
+      `${API}/knowledge/diff?dialog=${encodeURIComponent(props.dir)}&id=${encodeURIComponent(props.kbId)}`,
+    ).then((j) => {
+      if (!alive) return
+      if (j.ok !== true) { setErr(String(j.error ?? '读取修订对比失败')); return }
+      setData(j)
+    }).catch((e) => {
+      if (alive) setErr(e instanceof Error ? e.message : String(e))
+    }).finally(() => {
+      if (alive) setLoading(false)
+    })
+    return () => { alive = false }
+  }, [props.dir, props.kbId])
+
+  const doSyncVersion = async (): Promise<void> => {
+    setSyncing(true)
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/knowledge/sync-ref', {
+        dialog: props.dir,
+        id: props.kbId,
+        ...(props.unitId != null ? { unitId: props.unitId } : {}),
+      })
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '更新失败'))
+        return
+      }
+      kbBroadcastMutated()
+      props.toast('已更新本项目引用的知识内容版本')
+      props.onSynced()
+      props.onClose()
+    } catch (e) {
+      props.toast('更新失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  return h(Sheet, {
+    title: '知识库内容更新对比' + (data != null ? ' · ' + data.title : ''),
+    sub: data != null
+      ? `全局知识库中该资料有新修改（新增 ${String(data.diff.stats.added)} 行 / 删减 ${String(data.diff.stats.removed)} 行）`
+      : '正在读取全局知识库更新内容…',
+    className: 'sw-kb-diff-sheet',
+    wrapClassName: 'sw-artedit-over',
+    onClose: props.onClose,
+    footer: h('div', { className: 'sw-sheet-f' },
+      h('span', { className: 'sw-hint' }, '说明：确认采用新版只会更新本项目关联的参考资料，不会覆盖你已写好的章节正文。'),
+      h('span', { className: 'sw-grow' }),
+      h('button', { type: 'button', className: 'sw-btn', onClick: props.onClose }, '稍后处理'),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        disabled: syncing || loading || data == null,
+        onClick: () => { void doSyncVersion() },
+      }, syncing ? '更新中…' : '采用最新知识内容'),
+    ),
+  },
+    h('div', { className: 'sw-kb-diff-wrap' },
+      loading
+        ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在对比新旧内容差异…')
+        : err !== ''
+          ? h('div', { className: 'sw-err', role: 'alert' }, err)
+          : data == null || data.diff.hunks.length === 0
+            ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '当前内容与本项目引用版本一致，无差异行。')
+            : data.diff.hunks.map((hk, idx) => h('div', { key: 'hk-' + String(idx), className: 'sw-kb-diff-hunk' },
+              h('div', { className: 'sw-kb-diff-hh' },
+                `变更段落 #${String(idx + 1)}（原第 ${String(hk.mineStart)} 行 → 新第 ${String(hk.libStart)} 行）`),
+              ...[
+                ...hk.before.map((text) => ({ op: 'ctx' as const, text })),
+                ...hk.mine.map((text) => ({ op: 'del' as const, text })),
+                ...hk.lib.map((text) => ({ op: 'add' as const, text })),
+                ...hk.after.map((text) => ({ op: 'ctx' as const, text })),
+              ].map((ln, li) => h('div', {
+                key: 'ln-' + String(li),
+                className: 'sw-kb-diff-ln ' + (ln.op === 'add' ? 'add' : ln.op === 'del' ? 'del' : 'ctx'),
+              }, (ln.op === 'add' ? '+ ' : ln.op === 'del' ? '- ' : '  ') + ln.text)),
+            )),
+    ),
+  )
+}
+
+/* ---------------- 2. 标签管理弹窗 ---------------- */
+
+function KnowledgeTagManagerModal(props: {
+  items: KnowledgeItemMeta[]
+  onClose: () => void
+  onDone: (opts?: { renamedFrom?: string; renamedTo?: string; deletedTag?: string }) => Promise<void>
+  toast: (s: string) => void
+}): unknown {
+  const counts = useMemo(() => {
+    const m = new Map<string, number>()
+    for (const it of props.items) {
+      for (const tg of it.tags ?? []) {
+        m.set(tg, (m.get(tg) ?? 0) + 1)
+      }
+    }
+    return [...m.entries()].sort((a, b) => compareTextByPinyin(a[0], b[0]))
+  }, [props.items])
+
+  const [renamingTag, setRenamingTag] = useState('')
+  const [renameVal, setRenameVal] = useState('')
+  const [confirmDeleteTag, setConfirmDeleteTag] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  const runManage = async (action: 'rename' | 'delete', fromTag: string, toTag?: string): Promise<void> => {
+    setBusy(true); setErr('')
+    try {
+      const j = await apiPost<{ ok?: boolean; updatedCount?: number; error?: string }>(API + '/knowledge/tags/manage', {
+        action,
+        fromTag,
+        ...(toTag != null ? { toTag } : {}),
+      })
+      if (j.ok !== true) {
+        setErr(String(j.error ?? '操作失败'))
+        return
+      }
+      setRenamingTag('')
+      setRenameVal('')
+      setConfirmDeleteTag('')
+      kbBroadcastMutated()
+      props.toast(action === 'delete'
+        ? `已移除标签「${fromTag}」（共更新 ${String(j.updatedCount ?? 0)} 条知识）`
+        : `已将标签「${fromTag}」重命名为「${toTag}」`)
+      await props.onDone(action === 'delete'
+        ? { deletedTag: fromTag }
+        : { renamedFrom: fromTag, renamedTo: toTag })
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return h(Sheet, {
+    title: '知识库分类标签管理',
+    sub: `共 ${String(counts.length)} 个标签 · 重命名已有同名标签时自动合并`,
+    wrapClassName: 'sw-asm-over',
+    onClose: props.onClose,
+    footer: h('div', { className: 'sw-sheet-f' },
+      h('span', { className: 'sw-grow' }),
+      h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onClose }, '完成'),
+    ),
+  },
+    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '62vh', overflow: 'auto' } },
+      err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
+      counts.length === 0
+        ? h('div', { className: 'sw-dim', style: { padding: '18px 0', textAlign: 'center' } }, '当前知识库尚未设置任何分类标签')
+        : counts.map(([tag, cnt]) => h('div', {
+          key: 'tm-' + tag,
+          className: 'sw-nlm-tmgr-row',
+        },
+          renamingTag === tag
+            ? [
+              h('input', {
+                key: 'in',
+                className: 'sw-input',
+                style: { flex: '1 1 180px' },
+                value: renameVal,
+                autoFocus: true,
+                placeholder: '输入新标签名（若与现有标签同名则自动合并）',
+                onChange: (e: { target: { value: string } }) => setRenameVal(e.target.value),
+                onKeyDown: (e: { key: string }) => {
+                  if (e.key === 'Enter' && renameVal.trim() !== '') void runManage('rename', tag, renameVal.trim())
+                  if (e.key === 'Escape') setRenamingTag('')
+                },
+              }),
+              h('button', {
+                key: 'ok',
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: busy || renameVal.trim() === '' || renameVal.trim() === tag,
+                onClick: () => { void runManage('rename', tag, renameVal.trim()) },
+              }, '确认'),
+              h('button', {
+                key: 'cancel',
+                type: 'button',
+                className: 'sw-btn',
+                disabled: busy,
+                onClick: () => setRenamingTag(''),
+              }, '取消'),
+            ]
+            : confirmDeleteTag === tag
+              ? [
+                h('span', { key: 'ask', style: { flex: 1, fontSize: '13px', color: '#b91c1c', fontWeight: 600 } },
+                  `确定从 ${String(cnt)} 条知识中移除标签「${tag}」？（知识正文保留）`),
+                h('button', {
+                  key: 'yes',
+                  type: 'button',
+                  className: 'sw-btn pri',
+                  disabled: busy,
+                  onClick: () => { void runManage('delete', tag) },
+                }, '确认移除'),
+                h('button', {
+                  key: 'no',
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: busy,
+                  onClick: () => setConfirmDeleteTag(''),
+                }, '取消'),
+              ]
+              : [
+                h('span', { key: 'nm', style: { fontWeight: 600, fontSize: '13.5px', flex: 1 } }, tag),
+                h('span', { key: 'cnt', className: 'sw-dim', style: { fontSize: '12.5px' } }, `${String(cnt)} 条知识`),
+                h('button', {
+                  key: 'rn',
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: busy,
+                  onClick: () => { setConfirmDeleteTag(''); setRenamingTag(tag); setRenameVal(tag) },
+                }, '重命名 / 合并'),
+                h('button', {
+                  key: 'del',
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: busy,
+                  onClick: () => { setRenamingTag(''); setConfirmDeleteTag(tag) },
+                }, '移除标签'),
+              ],
+        )),
+    ),
+  )
+}
+
+/* ---------------- 3. 统一全局知识库工作台（支持首页独立管理 + 项目内一键启用通用参考） ---------------- */
+
+export function KnowledgeBaseModal(props: {
+  initialKbId?: string
+  overSheet?: boolean
+  /** 从项目工作台打开时传入当前项目路径与名称，直接在同一界面提供「设为本项目通用参考」与「仅看本项目已用」 */
+  projectDir?: string
+  projectName?: string
+  projectNodes?: BoardNode[]
+  onProjectBindingChanged?: () => void
+  onJumpUnit?: (unitId: string) => void
+  onClose: () => void
+  toast: (s: string) => void
+}): unknown {
+  const isMobile = useMobileNarrow(768)
+  const projDir = (props.projectDir ?? '').trim()
+  const inProject = projDir !== ''
+
+  const [fullscreen, setFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-kb-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-kb-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [fullscreen])
+  const isFullscreen = !isMobile && fullscreen
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+
+  // 全局/项目 Word 排版格式（与全局预览、单节点编辑保持同一套 A4 纸面边距与字体）
+  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  useEffect(() => {
+    let alive = true
+    const loadFmt = async (force = false): Promise<void> => {
+      if (projDir !== '') {
+        const f = await loadEffectiveFormat(projDir, force)
+        if (alive) setDocFormat(f)
+        return
+      }
+      try {
+        const r = await apiGet<{ ok?: boolean; defaultId?: string; items?: Array<{ id: string; isDefault?: boolean }> }>(API + '/formats')
+        const list = Array.isArray(r.items) ? r.items : []
+        const defId = (typeof r.defaultId === 'string' && r.defaultId !== '')
+          ? r.defaultId
+          : (list.find((x) => x.isDefault)?.id ?? list[0]?.id ?? '')
+        if (defId === '') return
+        const detailRes = await apiGet<{ ok?: boolean; item?: DocFormatRecord }>(`${API}/formats/item?id=${encodeURIComponent(defId)}`)
+        if (alive && detailRes.item != null) setDocFormat(detailRes.item)
+      } catch { /* ignore */ }
+    }
+    void loadFmt(false)
+    const onChanged = (): void => { void loadFmt(true) }
+    if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    return () => {
+      alive = false
+      if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    }
+  }, [projDir])
+
+  const padStyle = useMemo<Record<string, string | number>>(() => {
+    const m = docFormat?.page?.margins
+    const mTop = Math.round((m?.top ?? 2.54) * CM_PX)
+    const mBot = Math.round((m?.bottom ?? 2.54) * CM_PX)
+    const mLeft = Math.round((m?.left ?? 3.17) * CM_PX)
+    const mRight = Math.round((m?.right ?? 3.17) * CM_PX)
+    return { padding: `${mTop}px ${mRight}px ${mBot}px ${mLeft}px` }
+  }, [docFormat])
+
+  // 列表与项目绑定状态
+  const [items, setItems] = useState<KnowledgeItemMeta[]>([])
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([...KNOWLEDGE_PRESET_TAGS])
+  const [projStatus, setProjStatus] = useState<ProjectKnowledgeStatusResponse | null>(null)
+  const [projBindBusy, setProjBindBusy] = useState(false)
+  const [onlyProjUsed, setOnlyProjUsed] = useState(false)
+  const [diffTarget, setDiffTarget] = useState<{ kbId: string; unitId?: string } | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [listErr, setListErr] = useState('')
+
+  // 搜索、标签与拼音 A-Z 索引状态
+  const [q, setQ] = useState('')
+  const [searchFullText, setSearchFullText] = useState(true)
+  const [fullTextHits, setFullTextHits] = useState<Record<string, boolean>>({})
+  const [ftSearching, setFtSearching] = useState(false)
+  const [tagFilter, setTagFilter] = useState('')
+  const [viewMode, setViewMode] = useState<'flat' | 'group'>('flat')
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  const [activeLetter, setActiveLetter] = useState('')
+  const [azHudLetter, setAzHudLetter] = useState('')
+  const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const azScrubbingRef = useRef(false)
+  const listRef = useRef<HTMLDivElement | null>(null)
+
+  // 新建知识内联栏状态（先填真实名称与分类标签再创建，避免产生无名“新建知识条目”）
+  const [createBarOpen, setCreateBarOpen] = useState(false)
+  const [createTitle, setCreateTitle] = useState('')
+  const [createTag, setCreateTag] = useState<string>('政务云现状')
+  const [createCustomTag, setCreateCustomTag] = useState('')
+  const createTitleInRef = useRef<HTMLInputElement | null>(null)
+
+  // 右栏当前条目、严格 [浏览 | 编辑] 双态与撤销栈
+  const [selId, setSelId] = useState<string>(props.initialKbId ?? '')
+  const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
+  const [detailBusy, setDetailBusy] = useState(false)
+  const [editView, setEditView] = useState<'view' | 'edit'>('view')
+  const [editingTitle, setEditingTitle] = useState(false)
+  const titleBeforeRef = useRef('')
+  const [tagDrawerOpen, setTagDrawerOpen] = useState(false)
+
+  const [editTitle, setEditTitle] = useState('')
+  const [editTags, setEditTags] = useState<string[]>([])
+  const [editContent, setEditContent] = useState('')
+  const draftRef = useRef('')
+  draftRef.current = editContent
+  const undoStackRef = useRef<string[]>([])
+  const redoStackRef = useRef<string[]>([])
+  const [, setHistTick] = useState(0)
+  const editorFlushRef = useRef<(() => void) | null>(null)
+  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
+
+  const [saving, setSaving] = useState(false)
+  const [uploadingDoc, setUploadingDoc] = useState(false)
+  const [uploadingImg, setUploadingImg] = useState(false)
+  const [assetRev, setAssetRev] = useState(() => Date.now())
+  const [zoomSrc, setZoomSrc] = useState('')
+  const [tableModal, setTableModal] = useState<{
+    initial: MdTable
+    range: { start: number; end: number } | null
+    insertAfterBlock?: EditableBlock | null
+  } | null>(null)
+  const [tagMgrOpen, setTagMgrOpen] = useState(false)
+  const [askDelete, setAskDelete] = useState(false)
+  const [pendingSelectId, setPendingSelectId] = useState<string | null>(null)
+  const [askClose, setAskClose] = useState(false)
+
+  const docInputRef = useRef<HTMLInputElement | null>(null)
+  const nextAutoEditIdRef = useRef('')
+
+  const loadProjectStatus = async (): Promise<void> => {
+    if (!inProject) return
+    try {
+      const st = await apiGet<ProjectKnowledgeStatusResponse & { error?: string }>(
+        `${API}/knowledge/project-status?dialog=${encodeURIComponent(projDir)}`,
+      )
+      if (st.ok === true) setProjStatus(st)
+    } catch { /* ignore */ }
+  }
+
+  const loadList = async (keepSelectionId?: string): Promise<KnowledgeItemMeta[]> => {
+    setLoading(true); setListErr('')
+    try {
+      const [j] = await Promise.all([
+        apiGet<{
+          ok?: boolean
+          items?: KnowledgeItemMeta[]
+          tagSuggestions?: string[]
+          error?: string
+        }>(API + '/knowledge/list'),
+        loadProjectStatus(),
+      ])
+      if (j.ok !== true || !Array.isArray(j.items)) {
+        setListErr(String(j.error ?? '读取知识库失败'))
+        return []
+      }
+      setItems(j.items)
+      if (Array.isArray(j.tagSuggestions) && j.tagSuggestions.length > 0) {
+        setTagSuggestions(j.tagSuggestions)
+      }
+      const wantId = keepSelectionId ?? selId
+      if (wantId !== '' && j.items.some((x) => x.id === wantId)) {
+        setSelId(wantId)
+      } else if (j.items.length > 0) {
+        const sortedFirst = [...j.items].sort(compareKnowledgeItemsByPinyin)[0]
+        setSelId(sortedFirst.id)
+      } else {
+        setSelId('')
+        setDetail(null)
+      }
+      return j.items
+    } catch (e) {
+      setListErr(e instanceof Error ? e.message : String(e))
+      return []
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => { void loadList(props.initialKbId) }, [projDir])
+
+  const loadDetail = async (id: string): Promise<void> => {
+    if (id === '') {
+      setDetail(null)
+      return
+    }
+    setDetailBusy(true)
+    try {
+      const j = await apiGet<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(
+        API + '/knowledge/item?id=' + encodeURIComponent(id),
+      )
+      if (j.ok === true && j.item != null) {
+        setDetail(j.item)
+        setEditTitle(j.item.meta.title)
+        setEditTags(j.item.meta.tags ?? [])
+        setEditContent(j.item.content)
+        draftRef.current = j.item.content
+        undoStackRef.current = []
+        redoStackRef.current = []
+        setHistTick((t) => t + 1)
+        setAskDelete(false)
+        setEditingTitle(false)
+        if (nextAutoEditIdRef.current === id) {
+          nextAutoEditIdRef.current = ''
+          setEditView('edit')
+        } else {
+          setEditView('view')
+        }
+      }
+    } catch (e) {
+      props.toast('读取知识详情失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setDetailBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (selId !== '') void loadDetail(selId)
+  }, [selId])
+
+  useEffect(() => {
+    if (createBarOpen) {
+      const t = setTimeout(() => { createTitleInRef.current?.focus() }, 20)
+      return () => clearTimeout(t)
+    }
+  }, [createBarOpen])
+
+  // 全文防抖检索
+  useEffect(() => {
+    const trimmed = q.trim()
+    if (!searchFullText || trimmed === '') {
+      setFullTextHits({})
+      setFtSearching(false)
+      return
+    }
+    let alive = true
+    setFtSearching(true)
+    const timer = setTimeout(() => {
+      void apiGet<{ ok?: boolean; fullTextHitIds?: string[] }>(
+        API + '/knowledge/list?q=' + encodeURIComponent(trimmed),
+      ).then((j) => {
+        if (!alive) return
+        const next: Record<string, boolean> = {}
+        for (const id of j.fullTextHitIds ?? []) next[id] = true
+        setFullTextHits(next)
+      }).catch(() => {
+        if (alive) setFullTextHits({})
+      }).finally(() => {
+        if (alive) setFtSearching(false)
+      })
+    }, 240)
+    return () => { alive = false; clearTimeout(timer) }
+  }, [q, searchFullText])
+
+  const isDirty = useMemo(() => {
+    if (detail == null) return false
+    if (editTitle.trim() !== detail.meta.title.trim()) return true
+    if (!sameList(editTags, detail.meta.tags ?? [])) return true
+    if (editContent.replace(/\r\n?/g, '\n').trim() !== detail.content.replace(/\r\n?/g, '\n').trim()) return true
+    return false
+  }, [detail, editTitle, editTags, editContent])
+
+  // 撤销与重做（与 ArtifactEditModal 同口径）
+  const applyContentEdit = (nextText: string): void => {
+    const cur = draftRef.current
+    if (nextText === cur) return
+    const stack = undoStackRef.current
+    if (stack[stack.length - 1] !== cur) {
+      stack.push(cur)
+      if (stack.length > 80) stack.shift()
+    }
+    redoStackRef.current = []
+    draftRef.current = nextText
+    setEditContent(nextText)
+    setHistTick((t) => t + 1)
+  }
+
+  const undoEdit = (): void => {
+    editorFlushRef.current?.()
+    const stack = undoStackRef.current
+    if (stack.length === 0) return
+    const prev = stack.pop()!
+    redoStackRef.current.push(draftRef.current)
+    draftRef.current = prev
+    setEditContent(prev)
+    setHistTick((t) => t + 1)
+  }
+
+  const redoEdit = (): void => {
+    editorFlushRef.current?.()
+    const stack = redoStackRef.current
+    if (stack.length === 0) return
+    const next = stack.pop()!
+    undoStackRef.current.push(draftRef.current)
+    draftRef.current = next
+    setEditContent(next)
+    setHistTick((t) => t + 1)
+  }
+
+  // 项目绑定关系速查表
+  const baselineById = useMemo(() => {
+    const m = new Map<string, KnowledgeRefStatusView>()
+    for (const b of projStatus?.baseline ?? []) m.set(b.id, b)
+    return m
+  }, [projStatus])
+
+  const unitRefsByKbId = useMemo(() => {
+    const m = new Map<string, Array<{ unitId: string; status: KnowledgeRefStatusView }>>()
+    for (const [uid, list] of Object.entries(projStatus?.unitRefs ?? {})) {
+      for (const r of list) {
+        const arr = m.get(r.id) ?? []
+        arr.push({ unitId: uid, status: r })
+        m.set(r.id, arr)
+      }
+    }
+    return m
+  }, [projStatus])
+
+  const projUsedIdSet = useMemo(() => {
+    const s = new Set<string>()
+    for (const id of baselineById.keys()) s.add(id)
+    for (const id of unitRefsByKbId.keys()) s.add(id)
+    return s
+  }, [baselineById, unitRefsByKbId])
+
+  const unitTitleById = useMemo(
+    () => new Map((props.projectNodes ?? []).map((n) => [n.id, n.title])),
+    [props.projectNodes],
+  )
+
+  // 标签统计
+  const allTagNames = useMemo(() => {
+    const s = new Set<string>()
+    for (const it of items) {
+      for (const tg of it.tags ?? []) s.add(tg)
+    }
+    return [...s].sort(compareTextByPinyin)
+  }, [items])
+
+  const suggestedTagPool = useMemo(() => {
+    const s = new Set<string>([...tagSuggestions, ...allTagNames])
+    return [...s]
+  }, [tagSuggestions, allTagNames])
+
+  const suggestedTagEntries = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const it of items) {
+      for (const tg of it.tags ?? []) counts.set(tg, (counts.get(tg) ?? 0) + 1)
+    }
+    for (const tg of suggestedTagPool) {
+      if (!counts.has(tg)) counts.set(tg, 0)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => compareTextByPinyin(a[0], b[0]))
+      .map(([name, count]) => ({ name, count }))
+  }, [items, suggestedTagPool])
+
+  const searchTerms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
+  const preTagFiltered = useMemo(() => {
+    return items.filter((it) => {
+      if (inProject && onlyProjUsed && !projUsedIdSet.has(it.id)) return false
+      return matchesKnowledgeSearchTerms(it, searchTerms, searchFullText && fullTextHits[it.id] === true)
+    })
+  }, [items, inProject, onlyProjUsed, projUsedIdSet, searchTerms, searchFullText, fullTextHits])
+
+  const tagCategoryPills = useMemo(() => {
+    const counts = new Map<string, number>()
+    let untagged = 0
+    for (const it of preTagFiltered) {
+      if (!Array.isArray(it.tags) || it.tags.length === 0) untagged += 1
+      else {
+        for (const tg of it.tags) counts.set(tg, (counts.get(tg) ?? 0) + 1)
+      }
+    }
+    const pills = [...counts.entries()]
+      .sort((a, b) => compareTextByPinyin(a[0], b[0]))
+      .map(([tag, count]) => ({ key: tag, label: tag, count }))
+    if (untagged > 0) {
+      pills.push({ key: UNTAGGED_FILTER_KEY, label: UNTAGGED_NODE_GROUP, count: untagged })
+    }
+    return pills
+  }, [preTagFiltered])
+
+  const filtered = useMemo(() => {
+    const base = preTagFiltered.filter((it) => {
+      if (tagFilter === '') return true
+      if (tagFilter === UNTAGGED_FILTER_KEY) return (it.tags?.length ?? 0) === 0
+      return (it.tags ?? []).includes(tagFilter)
+    })
+    return [...base].sort(compareKnowledgeItemsByPinyin)
+  }, [preTagFiltered, tagFilter])
+
+  const letterBuckets = useMemo(() => {
+    const map = new Map<string, KnowledgeItemMeta[]>()
+    for (const it of filtered) {
+      const L = pinyinInitialOf(it.title)
+      const list = map.get(L) ?? []
+      list.push(it)
+      map.set(L, list)
+    }
+    return AZ_INDEX_LETTERS
+      .filter((L) => (map.get(L)?.length ?? 0) > 0)
+      .map((L) => ({ letter: L, items: map.get(L)! }))
+  }, [filtered])
+
+  const availableLetterSet = useMemo(() => new Set(letterBuckets.map((b) => b.letter)), [letterBuckets])
+
+  const tagGroups = useMemo(() => {
+    const map = new Map<string, KnowledgeItemMeta[]>()
+    const untagged: KnowledgeItemMeta[] = []
+    for (const it of filtered) {
+      if (!it.tags || it.tags.length === 0) {
+        untagged.push(it)
+      } else {
+        for (const tg of it.tags) {
+          const arr = map.get(tg) ?? []
+          arr.push(it)
+          map.set(tg, arr)
+        }
+      }
+    }
+    const sorted = [...map.entries()]
+      .sort((a, b) => compareTextByPinyin(a[0], b[0]))
+      .map(([name, list]) => ({ key: name, label: name, items: [...list].sort(compareKnowledgeItemsByPinyin) }))
+    if (untagged.length > 0) {
+      sorted.push({ key: UNTAGGED_FILTER_KEY, label: UNTAGGED_NODE_GROUP, items: untagged.sort(compareKnowledgeItemsByPinyin) })
+    }
+    return sorted
+  }, [filtered])
+
+  const jumpToLetter = (letter: string, showHud = false): void => {
+    if (!availableLetterSet.has(letter)) return
+    setActiveLetter(letter)
+    if (showHud) {
+      setAzHudLetter(letter)
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
+      azHudTimerRef.current = setTimeout(() => setAzHudLetter(''), 520)
+    }
+    const container = listRef.current
+    if (container == null) return
+    const sec = container.querySelector(`[data-kb-az="${letter}"]`) as HTMLElement | null
+    if (sec != null) container.scrollTop = sec.offsetTop
+  }
+
+  const doSave = async (): Promise<boolean> => {
+    if (detail == null) return false
+    editorFlushRef.current?.()
+    const t = editTitle.trim()
+    if (t === '') { props.toast('知识标题不能为空'); return false }
+    const latestContent = draftRef.current
+    setSaving(true)
+    try {
+      const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(API + '/knowledge/save', {
+        id: detail.meta.id,
+        title: t,
+        tags: editTags,
+        content: latestContent,
+      })
+      if (j.ok !== true || j.item == null) {
+        props.toast(String(j.error ?? '保存失败'))
+        return false
+      }
+      setDetail(j.item)
+      setEditTitle(j.item.meta.title)
+      setEditTags(j.item.meta.tags ?? [])
+      setEditContent(j.item.content)
+      draftRef.current = j.item.content
+      await loadList(j.item.meta.id)
+      kbBroadcastMutated()
+      props.toast('已保存「' + j.item.meta.title + '」')
+      return true
+    } catch (e) {
+      props.toast('保存失败：' + (e instanceof Error ? e.message : String(e)))
+      return false
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // 键盘快捷键：Ctrl+S 保存，编辑态下 Ctrl+Z / Ctrl+Y 撤销重做
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onKey = (e: KeyboardEvent): void => {
+      if (tableModal != null || tagMgrOpen || diffTarget != null) return
+      if (!isModKey(e)) return
+      const k = shortcutKeyOf(e)
+      if (!e.shiftKey && k === 's') {
+        if (detail != null && (editView === 'edit' || isDirty)) {
+          e.preventDefault()
+          e.stopPropagation()
+          void doSave()
+        }
+        return
+      }
+      if (editView !== 'edit') return
+      const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (!e.shiftKey && k === 'z' && undoStackRef.current.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        undoEdit()
+      } else if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoStackRef.current.length > 0) {
+        e.preventDefault()
+        e.stopPropagation()
+        redoEdit()
+      }
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  })
+
+  const openCreateBar = (): void => {
+    const defaultTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : '政务云现状'
+    setCreateTag(defaultTag)
+    setCreateCustomTag('')
+    setCreateTitle('')
+    setCreateBarOpen(true)
+  }
+
+  const submitCreateManual = async (): Promise<void> => {
+    const t = createTitle.trim()
+    if (t === '' || saving) return
+    const chosenTag = createTag === '__custom__' ? createCustomTag.trim() : createTag.trim()
+    setSaving(true)
+    try {
+      const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(API + '/knowledge/save', {
+        title: t,
+        tags: chosenTag !== '' ? [chosenTag] : [],
+        content: `## 一、现状与背景概述\n\n在此直接点击段落编写可跨项目复用的现状事实、单位职责或政策依据。\n\n## 二、关键指标与台账\n\n| 序号 | 系统或事项名称 | 关键现状指标 | 说明 |\n| --- | --- | --- | --- |\n| 1 | 示例条目 | 运行正常 | 点击表格可直接可视化增删行列 |\n`,
+      })
+      if (j.ok !== true || j.item == null) {
+        props.toast(String(j.error ?? '创建失败'))
+        return
+      }
+      const createdId = j.item.meta.id
+      setCreateBarOpen(false)
+      setCreateTitle('')
+      nextAutoEditIdRef.current = createdId
+      await loadList(createdId)
+      setSelId(createdId)
+      setEditView('edit')
+      if (isMobile) setMobilePane('detail')
+      kbBroadcastMutated()
+      props.toast(`已创建「${j.item.meta.title}」，已进入所见即所得编辑态`)
+    } catch (e) {
+      props.toast('创建失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const onUploadDocuments = async (files: FileList | null): Promise<void> => {
+    if (files == null || files.length === 0) return
+    const fileArr = Array.from(files)
+    setUploadingDoc(true)
+    let lastCreatedId = ''
+    let okCount = 0
+    const defaultTags = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? [tagFilter] : []
+    try {
+      for (const f of fileArr) {
+        const b64 = await kbReadFileAsBase64(f)
+        const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; warnings?: string[]; error?: string }>(
+          API + '/knowledge/import-file',
+          {
+            name: f.name,
+            data: b64,
+            tags: defaultTags,
+          },
+        )
+        if (j.ok === true && j.item != null) {
+          okCount += 1
+          lastCreatedId = j.item.meta.id
+        } else {
+          props.toast(`导入「${f.name}」失败：${String(j.error ?? '解析错误')}`)
+        }
+      }
+      if (okCount > 0) {
+        setCreateBarOpen(false)
+        await loadList(lastCreatedId)
+        if (lastCreatedId !== '') setSelId(lastCreatedId)
+        setEditView('view')
+        if (isMobile) setMobilePane('detail')
+        kbBroadcastMutated()
+        props.toast(`已导入 ${String(okCount)} 份文档（原件已自动归档）`)
+      }
+    } catch (e) {
+      props.toast('导入解析失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setUploadingDoc(false)
+      if (docInputRef.current != null) docInputRef.current.value = ''
+    }
+  }
+
+  const applyTableModal = (tbl: MdTable): void => {
+    const md = serializeMdTable(tbl)
+    const cur = tableModal
+    setTableModal(null)
+    if (cur == null) return
+    const base = draftRef.current
+    if (cur.range != null) {
+      applyContentEdit(base.slice(0, cur.range.start) + md + base.slice(cur.range.end))
+      return
+    }
+    if (cur.insertAfterBlock !== undefined) {
+      applyContentEdit(insertBlockAfter(base, cur.insertAfterBlock, md))
+    }
+  }
+
+  const uploadBlockImage = async (file: File, target: BlockImageUploadTarget): Promise<void> => {
+    if (uploadingImg || detail == null) return
+    if (file.size > 15 * 1024 * 1024) {
+      props.toast('图片超过 15MB 上限，请压缩后再插入')
+      return
+    }
+    setUploadingImg(true)
+    try {
+      const b64 = await kbReadFileAsBase64(file)
+      const j = await apiPost<{ ok?: boolean; fileName?: string; error?: string }>(
+        API + '/knowledge/upload-asset',
+        { id: detail.meta.id, name: file.name, data: b64 },
+      )
+      if (j.ok !== true || !j.fileName) {
+        props.toast(String(j.error ?? '上传图片失败'))
+        return
+      }
+      const relPath = 'assets/' + j.fileName
+      setAssetRev(Date.now())
+      if (target.mode === 'replace') {
+        const nextAlt = target.block.alt !== '' ? target.block.alt : ''
+        applyContentEdit(replaceBlockSlice(draftRef.current, target.block, `![${nextAlt}](${relPath})`))
+        props.toast('已替换图片')
+      } else {
+        applyContentEdit(insertBlockAfter(draftRef.current, target.block, `![](${relPath})`))
+        props.toast('已插入图片')
+      }
+    } catch (e) {
+      props.toast('上传图片失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setUploadingImg(false)
+    }
+  }
+
+  const toggleCurrentProjectBaseline = async (kbId: string, kbTitle: string): Promise<void> => {
+    if (!inProject || projBindBusy) return
+    const curIds = (projStatus?.baseline ?? []).map((b) => b.id)
+    const already = curIds.includes(kbId)
+    const nextIds = already ? curIds.filter((id) => id !== kbId) : [...curIds, kbId]
+    setProjBindBusy(true)
+    try {
+      const j = await apiPost<ProjectKnowledgeStatusResponse & { error?: string }>(
+        API + '/knowledge/project-baseline',
+        { dialog: projDir, ids: nextIds },
+      )
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '设置失败'))
+        return
+      }
+      setProjStatus(j)
+      kbBroadcastMutated()
+      props.onProjectBindingChanged?.()
+      props.toast(already
+        ? `已取消「${kbTitle}」的本项目通用参考`
+        : `已将「${kbTitle}」设为本项目通用参考，AI 编写各章节时将自动引用`)
+    } catch (e) {
+      props.toast('操作失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setProjBindBusy(false)
+    }
+  }
+
+  const doDeleteCurrent = async (): Promise<void> => {
+    if (detail == null) return
+    setSaving(true)
+    try {
+      const victimTitle = detail.meta.title
+      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/knowledge/delete', { id: detail.meta.id })
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '删除失败'))
+        return
+      }
+      setAskDelete(false)
+      await loadList('')
+      kbBroadcastMutated()
+      props.toast('已删除知识「' + victimTitle + '」')
+    } catch (e) {
+      props.toast('删除失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const requestSelect = (nextId: string): void => {
+    editorFlushRef.current?.()
+    if (nextId === selId) {
+      if (isMobile) setMobilePane('detail')
+      return
+    }
+    if (isDirty) {
+      setPendingSelectId(nextId)
+      return
+    }
+    setSelId(nextId)
+    if (isMobile) setMobilePane('detail')
+  }
+
+  const requestClose = (): void => {
+    editorFlushRef.current?.()
+    if (isDirty) {
+      setAskClose(true)
+      return
+    }
+    props.onClose()
+  }
+
+  // 左栏标准列表行（完全对齐 NodeLibManager .sw-nlm-row）
+  const renderRow = (it: KnowledgeItemMeta, opts?: { hideTag?: string; reactKey?: string; azAnchor?: string }): unknown => {
+    const active = it.id === selId
+    const baseRef = inProject ? baselineById.get(it.id) : undefined
+    const uRefs = inProject ? (unitRefsByKbId.get(it.id) ?? []) : []
+    const hasRevised = baseRef?.status === 'revised' || uRefs.some((r) => r.status.status === 'revised')
+    const visibleTags = (it.tags ?? []).filter((t) => t !== opts?.hideTag)
+
+    let rightBadge: unknown = null
+    if (inProject && hasRevised) {
+      rightBadge = h('span', { className: 'sw-kb-row-badge is-rev', title: '全局知识库有新修订，点击右侧可查看对比' }, '有更新')
+    } else if (inProject && baseRef != null) {
+      rightBadge = h('span', { className: 'sw-kb-row-badge is-proj', title: '已设为本项目通用参考（全项目章节自动引用）' }, '通用参考')
+    } else if (inProject && uRefs.length > 0) {
+      rightBadge = h('span', { className: 'sw-kb-row-badge is-unit', title: `已关联到本项目 ${String(uRefs.length)} 个章节` }, `${String(uRefs.length)}节关联`)
+    } else if (visibleTags.length > 0) {
+      rightBadge = h('span', { className: 'sw-nlm-tag', title: visibleTags.join('、') }, visibleTags[0])
+    }
+
+    const tipLines = [
+      it.title,
+      (it.tags ?? []).length > 0 ? '分类标签：' + it.tags.join('、') : '分类标签：未设置标签',
+      kbProvenanceTextOf(it, it.chars),
+    ]
+    if (it.summary) tipLines.push('摘要：' + it.summary)
+
+    return h('button', {
+      key: opts?.reactKey ?? ('kbr-' + it.id),
+      type: 'button',
+      'data-kb-az': opts?.azAnchor,
+      className: 'sw-nlm-row' + (active ? ' on' : ''),
+      title: tipLines.join('\n'),
+      onClick: () => requestSelect(it.id),
+    },
+      h('span', { className: 'sw-nlm-rowmain' },
+        h('span', { className: 'sw-nlm-rowt' }, it.title),
+      ),
+      rightBadge,
+    )
+  }
+
+  // 引导卡片（空态默认展示，让存用逻辑一眼看懂）
+  const renderOnboardingCard = (): unknown => h('div', { className: 'sw-kb-onboard' },
+    h('div', { className: 'sw-kb-onboard-hd' },
+      h('div', { className: 'sw-kb-onboard-t' }, '全局知识库：一次沉淀，所有方案项目随取随用'),
+      h('div', { className: 'sw-kb-onboard-sub' },
+        '把常写的业主单位概况、政务云现状、网络架构、政策法规或系统台账放在这里，后续写新项目方案时不用再到处翻旧文档、也不用给每个章节重复传附件。'),
+    ),
+    h('div', { className: 'sw-kb-onboard-sec' },
+      h('div', { className: 'sw-kb-onboard-sect' }, '第一步：怎么把资料放进来？（3 种方式）'),
+      h('div', { className: 'sw-kb-onboard-grid' },
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '1. 导入既有文档'),
+          h('span', null, '点右上角「导入文档」，上传已有的 Word、PDF 或 Excel 台账，自动转成可编辑的纸面正文与表格，并保留原件。'),
+        ),
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '2. 直接新建编写'),
+          h('span', null, '点右上角「+ 新建知识」，在标准 A4 纸面上像全局预览一样所见即所得编写标题、段落、表格与图片。'),
+        ),
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '3. 从项目章节存入'),
+          h('span', null, '在任意项目已写好的章节右上角点「存入知识库」，一键把成熟章节沉淀下来供下个项目复用。'),
+        ),
+      ),
+    ),
+    h('div', { className: 'sw-kb-onboard-sec' },
+      h('div', { className: 'sw-kb-onboard-sect' }, '第二步：在项目里怎么使用？（3 个场景按需选用）'),
+      h('div', { className: 'sw-kb-onboard-grid' },
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '场景 A · 全项目通用参考'),
+          h('span', null, '进入具体项目后点顶部「知识库」，把该项目的共用背景点一下「设为本项目通用参考」，AI 写所有章节时都会自动参考。'),
+        ),
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '场景 B · 单章节专属参考'),
+          h('span', null, '某份资料只给某一节看？打开该章节的「节点配置 → 本地文件」，关联对应知识条目即可，零文件拷贝。'),
+        ),
+        h('div', { className: 'sw-kb-onboard-card' },
+          h('b', null, '场景 C · 写正文时引用或改写'),
+          h('span', null, '在章节正文「编辑」窗口点顶栏「引用知识库」，挑选现成小节直接插入，或让 AI 结合新项目名称改写后插入。'),
+        ),
+      ),
+    ),
+    h('div', { className: 'sw-kb-onboard-acts' },
+      h('button', { type: 'button', className: 'sw-btn pri', onClick: openCreateBar }, '+ 新建第一条知识'),
+      h('button', { type: 'button', className: 'sw-btn', onClick: () => docInputRef.current?.click() }, '导入 Word / PDF / Excel 文档'),
+    ),
+  )
+
+  const curBaseRef = detail != null && inProject ? baselineById.get(detail.meta.id) : undefined
+  const curUnitRefs = detail != null && inProject ? (unitRefsByKbId.get(detail.meta.id) ?? []) : []
+  const curIsBaseline = curBaseRef != null
+  const curRevisedUnitId = curBaseRef?.status === 'revised'
+    ? '__baseline__'
+    : curUnitRefs.find((u) => u.status.status === 'revised')?.unitId
+
+  return h(Sheet, {
+    title: inProject ? '知识库' : '全局知识库',
+    sub: inProject
+      ? `当前项目：${props.projectName || '当前方案'} · 已启用 ${String(projStatus?.baseline.length ?? 0)} 条通用参考资料`
+      : `共 ${String(items.length)} 条跨项目共享资料 · 支持 Word/PDF/Excel 导入与自动云同步`,
+    wide: true,
+    className: 'sw-nlm-sheet sw-kb-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + (props.overSheet === true ? ' sw-asm-over' : '') + (isFullscreen ? ' is-fullscreen' : ''),
+    onClose: requestClose,
+    headAction: h('div', { className: 'sw-nlm-hacts', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+      h('input', {
+        ref: docInputRef,
+        type: 'file',
+        multiple: true,
+        accept: '.docx,.doc,.pdf,.xlsx,.md,.markdown,.txt,.csv',
+        style: { display: 'none' },
+        onChange: (e: { target: { files: FileList | null } }) => { void onUploadDocuments(e.target.files) },
+      }),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn',
+        disabled: uploadingDoc,
+        title: '导入已有的 Word (.docx/.doc)、PDF、Excel (.xlsx) 或文本文件，自动识别为可编辑纸面正文与表格并保留原件',
+        onClick: () => docInputRef.current?.click(),
+      }, uploadingDoc ? '导入解析中…' : '导入文档'),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        disabled: saving,
+        title: '新建一条空白知识资料，进入所见即所得纸面编辑',
+        onClick: openCreateBar,
+      }, '+ 新建知识'),
+      h(InfoHelpButton, {
+        title: '知识库怎么存、怎么用？',
+        items: [
+          { label: '1. 导入或新建', value: '支持上传 Word / PDF / Excel 自动转成纸面正文与表格，也可直接在纸面新建编写，或在项目写好的章节右上角点「存入知识库」。' },
+          { label: '2. 全项目共用', value: '在项目内打开「知识库」，点击右上角「设为本项目通用参考」，该项目生成所有章节时 AI 都会自动参考这份资料。' },
+          { label: '3. 单章节/写稿引用', value: '也可在某节「节点配置 → 本地文件」里单独关联给某一节；或在正文编辑器点「引用知识库」截取段落直插 / AI 按本项目改写后插入。' },
+        ],
+      }),
+      !isMobile
+        ? h('button', {
+          type: 'button',
+          className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+          title: isFullscreen ? '退出全屏' : '全屏展开',
+          onClick: () => setFullscreen((v) => !v),
+        },
+          isFullscreen
+            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
+            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
+        )
+        : null,
+    ),
+  },
+    h('div', { className: 'sw-nlm' },
+      listErr !== '' ? h('div', { className: 'sw-err', style: { margin: '8px 14px' } }, listErr) : null,
+
+      // 内联新建条（与节点管理新建节点一致：先填真实标题与分类标签，回车即创建并进入编辑态）
+      createBarOpen
+        ? h('div', { className: 'sw-fdes-sub', style: { margin: '10px 14px 4px' } },
+          h('div', { className: 'sw-fdes-row', style: { flexWrap: 'wrap' } },
+            h('b', { style: { fontSize: '13.5px' } }, '新建知识资料'),
+            h('select', {
+              className: 'sw-input',
+              style: { flex: '0 1 180px', minWidth: '140px' },
+              'aria-label': '选择分类标签',
+              value: createTag,
+              onChange: (e: { target: { value: string } }) => setCreateTag(e.target.value),
+            },
+              h('option', { value: '' }, '暂不设分类标签'),
+              ...suggestedTagPool.map((tg) => h('option', { key: tg, value: tg }, '分类：' + tg)),
+              h('option', { value: '__custom__' }, '+ 自定义新分类…'),
+            ),
+            createTag === '__custom__'
+              ? h('input', {
+                className: 'sw-input',
+                style: { flex: '0 1 160px', minWidth: '120px' },
+                value: createCustomTag,
+                placeholder: '输入新分类名称',
+                onChange: (e: { target: { value: string } }) => setCreateCustomTag(e.target.value),
+              })
+              : null,
+            h('input', {
+              ref: createTitleInRef,
+              className: 'sw-input',
+              style: { flex: '1 1 240px', minWidth: '180px' },
+              value: createTitle,
+              placeholder: '输入知识标题（如：福州市政务云资源现状、市大数据委单位职责）',
+              onChange: (e: { target: { value: string } }) => setCreateTitle(e.target.value),
+              onKeyDown: (e: { key: string }) => {
+                if (e.key === 'Enter' && createTitle.trim() !== '') void submitCreateManual()
+                if (e.key === 'Escape') setCreateBarOpen(false)
+              },
+            }),
+            h('button', {
+              type: 'button',
+              className: 'sw-btn pri',
+              disabled: saving || createTitle.trim() === '',
+              onClick: () => { void submitCreateManual() },
+            }, saving ? '创建中…' : '创建并开始编辑'),
+            h('button', {
+              type: 'button',
+              className: 'sw-btn',
+              disabled: saving,
+              onClick: () => setCreateBarOpen(false),
+            }, '取消'),
+          ),
+        )
+        : null,
+
+      askClose
+        ? h('div', { className: 'sw-closeguard', role: 'alert' },
+          h('span', null, '当前知识内容有未保存的修改，是否保存后再关闭？'),
+          h('span', { className: 'sw-grow' }),
+          h('button', { type: 'button', className: 'sw-btn pri', disabled: saving, onClick: () => { void doSave().then((ok) => { if (ok) props.onClose() }) } }, '保存并关闭'),
+          h('button', { type: 'button', className: 'sw-btn', onClick: () => { setAskClose(false); props.onClose() } }, '放弃修改'),
+          h('button', { type: 'button', className: 'sw-btn', onClick: () => setAskClose(false) }, '取消'),
+        )
+        : null,
+
+      pendingSelectId != null
+        ? h('div', { className: 'sw-closeguard', role: 'alert' },
+          h('span', null, '当前知识内容有改动尚未保存，切换条目将丢失未保存修改。'),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: saving,
+            onClick: () => {
+              const target = pendingSelectId
+              void doSave().then((ok) => {
+                if (ok && target != null) {
+                  setPendingSelectId(null)
+                  setSelId(target)
+                  if (isMobile) setMobilePane('detail')
+                }
+              })
+            },
+          }, '保存并切换'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            onClick: () => {
+              const target = pendingSelectId
+              setPendingSelectId(null)
+              if (target != null) {
+                setSelId(target)
+                if (isMobile) setMobilePane('detail')
+              }
+            },
+          }, '放弃并切换'),
+          h('button', { type: 'button', className: 'sw-btn', onClick: () => setPendingSelectId(null) }, '取消'),
+        )
+        : null,
+
+      h('div', { className: 'sw-nlm-body' + (isMobile ? ' sw-mob-single' : '') },
+        /* ---- 左栏：完全对齐节点管理（搜索 + 标签管理 + 多标签分类条 + A-Z 列表与索引条） ---- */
+        !isMobile || mobilePane === 'list'
+          ? h('div', { className: 'sw-nlm-left' },
+            h('div', { className: 'sw-nlm-lsearch' },
+              h('div', { className: 'sw-nlm-qwrap' },
+                h('input', {
+                  className: 'sw-input sw-nlm-q',
+                  value: q,
+                  placeholder: '搜索标题 / 标签 / 拼音首字母…',
+                  'aria-label': '搜索知识库',
+                  onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+                }),
+                q !== ''
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-nlm-qclr',
+                    title: '清空搜索词',
+                    onClick: () => setQ(''),
+                  }, '×')
+                  : null,
+              ),
+              h('button', {
+                type: 'button',
+                className: 'sw-nlm-promptpill' + (searchFullText ? ' on' : ''),
+                'aria-pressed': searchFullText,
+                title: '开启后同步检索所有知识条目的正文与表格文字',
+                onClick: () => setSearchFullText((v) => !v),
+              }, ftSearching ? '检索中…' : '含正文'),
+            ),
+            h('div', { className: 'sw-nlm-lfilters', role: 'group', 'aria-label': '筛选与视图切换' },
+              h('button', {
+                type: 'button',
+                className: 'sw-nlm-tmgrbtn',
+                title: '重命名、合并或移除知识分类标签',
+                onClick: () => setTagMgrOpen(true),
+              }, '标签管理'),
+              inProject
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-nlm-fltbtn' + (onlyProjUsed ? ' on' : ''),
+                  title: '只看当前项目已启用或章节已关联的知识资料',
+                  onClick: () => setOnlyProjUsed((v) => !v),
+                }, `本项目已用 (${String(projUsedIdSet.size)})`)
+                : null,
+              h('span', { className: 'sw-grow' }),
+              h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '列表排序分组' },
+                h('button', {
+                  type: 'button',
+                  className: viewMode === 'flat' ? 'on' : undefined,
+                  onClick: () => setViewMode('flat'),
+                }, '首字母'),
+                h('button', {
+                  type: 'button',
+                  className: viewMode === 'group' ? 'on' : undefined,
+                  onClick: () => setViewMode('group'),
+                }, '标签组'),
+              ),
+            ),
+            items.length > 0 && tagCategoryPills.length > 0
+              ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按分类标签筛选' },
+                h('button', {
+                  key: 'kbtc-all',
+                  type: 'button',
+                  role: 'tab',
+                  'aria-selected': tagFilter === '',
+                  className: 'sw-nlm-tagcat' + (tagFilter === '' ? ' on' : ''),
+                  onClick: () => setTagFilter(''),
+                },
+                  h('span', { className: 'sw-nlm-tagcat-t' }, '全部'),
+                  h('span', { className: 'sw-nlm-tagcat-c' }, String(preTagFiltered.length)),
+                ),
+                ...tagCategoryPills.map((tc) => h('button', {
+                  key: 'kbtc-' + tc.key,
+                  type: 'button',
+                  role: 'tab',
+                  'aria-selected': tagFilter === tc.key,
+                  className: 'sw-nlm-tagcat' + (tagFilter === tc.key ? ' on' : '') + (tc.key === UNTAGGED_FILTER_KEY ? ' is-untagged' : ''),
+                  onClick: () => setTagFilter(tagFilter === tc.key ? '' : tc.key),
+                },
+                  h('span', { className: 'sw-nlm-tagcat-t' }, tc.label),
+                  h('span', { className: 'sw-nlm-tagcat-c' }, String(tc.count)),
+                )),
+              )
+              : null,
+            h('div', { className: 'sw-nlm-listwrap' },
+              h('div', {
+                ref: listRef,
+                className: 'sw-nlm-list',
+              },
+                loading
+                  ? h('div', { className: 'sw-nlm-empty' }, '正在读取知识库…')
+                  : items.length === 0
+                    ? h('div', { className: 'sw-nlm-empty' },
+                      '知识库暂无资料',
+                      h('br'),
+                      '点击右上角「导入文档」或「+ 新建知识」即可沉淀常用资料。',
+                    )
+                    : filtered.length === 0
+                      ? h('div', { className: 'sw-nlm-empty' },
+                        h('div', null, onlyProjUsed ? '本项目尚未启用任何知识资料' : '没有匹配当前筛选条件的知识'),
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini pri',
+                          style: { marginTop: '10px' },
+                          onClick: () => { setQ(''); setTagFilter(''); setOnlyProjUsed(false) },
+                        }, '查看全部知识'),
+                      )
+                      : viewMode === 'flat'
+                        ? letterBuckets.map((b) => {
+                          const hideTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : undefined
+                          return h('div', { key: 'kbaz-' + b.letter, className: 'sw-nlm-azsec' },
+                            h('div', { className: 'sw-nlm-azsec-h', 'data-kb-az': b.letter },
+                              h('span', { className: 'sw-nlm-azsec-l' }, b.letter),
+                              h('span', { className: 'sw-nlm-azsec-c' }, String(b.items.length)),
+                            ),
+                            ...b.items.map((it) => renderRow(it, { hideTag })),
+                          )
+                        })
+                        : tagGroups.map((grp) => {
+                          const opened = collapsedGroups[grp.key] !== true
+                          const hasSelected = selId !== '' && grp.items.some((x) => x.id === selId)
+                          const hideTag = grp.key === UNTAGGED_FILTER_KEY ? undefined : grp.key
+                          return h('div', { key: 'kbgrp-' + grp.key, className: 'sw-nlm-grp' },
+                            h('div', {
+                              className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
+                              onClick: () => setCollapsedGroups((prev) => ({ ...prev, [grp.key]: opened })),
+                            },
+                              h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
+                              h('span', { className: 'sw-nlm-grp-t' }, grp.label),
+                              h('span', { className: 'sw-nlm-grp-cnt' }, String(grp.items.length)),
+                            ),
+                            opened
+                              ? h('div', { className: 'sw-nlm-grp-kids' },
+                                ...grp.items.map((it) => renderRow(it, {
+                                  hideTag,
+                                  reactKey: grp.key + '::' + it.id,
+                                })),
+                              )
+                              : null,
+                          )
+                        }),
+              ),
+              filtered.length > 0 && !loading
+                ? h('nav', {
+                  className: 'sw-nlm-azrail',
+                  'aria-label': '首字母快速索引',
+                  onPointerDown: (e: PointerEvent & { currentTarget: HTMLElement; target: EventTarget | null }) => {
+                    const btn = (e.target as HTMLElement | null)?.closest?.('[data-az-btn]') as HTMLElement | null
+                    const L = btn?.getAttribute('data-az-btn') ?? ''
+                    azScrubbingRef.current = true
+                    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
+                    if (L !== '') jumpToLetter(L, true)
+                  },
+                  onPointerMove: (e: PointerEvent) => {
+                    if (!azScrubbingRef.current || typeof document === 'undefined') return
+                    const hit = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
+                    const L = hit?.getAttribute?.('data-az-btn') ?? ''
+                    if (L !== '') jumpToLetter(L, true)
+                  },
+                  onPointerUp: (e: PointerEvent & { currentTarget: HTMLElement }) => {
+                    azScrubbingRef.current = false
+                    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
+                  },
+                  onPointerCancel: () => { azScrubbingRef.current = false },
+                },
+                  ...AZ_INDEX_LETTERS.map((L) => {
+                    const has = availableLetterSet.has(L)
+                    return h('button', {
+                      key: 'az-' + L,
+                      type: 'button',
+                      tabIndex: has ? 0 : -1,
+                      'data-az-btn': L,
+                      'aria-disabled': !has,
+                      className: 'sw-nlm-azbtn' + (has ? '' : ' is-empty') + (has && activeLetter === L ? ' on' : ''),
+                      onClick: () => jumpToLetter(L, true),
+                    }, L)
+                  }),
+                )
+                : null,
+              azHudLetter !== '' ? h('div', { className: 'sw-nlm-azhud', 'aria-hidden': 'true' }, azHudLetter) : null,
+            ),
+          )
+          : null,
+
+        /* ---- 右栏：严格 [浏览 | 编辑] 双态 + Word 格式工具栏 + A4 白纸所见即所得画布 ---- */
+        !isMobile || mobilePane === 'detail'
+          ? h('div', { className: 'sw-nlm-edit' },
+            isMobile
+              ? h('div', { className: 'sw-mob-backbar' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mob-backbtn',
+                  onClick: () => setMobilePane('list'),
+                }, '‹ 知识列表'),
+                h('span', { className: 'sw-mob-backtitle' }, editTitle || detail?.meta.title || '知识详情'),
+              )
+              : null,
+
+            detail == null
+              ? h('div', { style: { flex: 1, overflow: 'auto', padding: '12px 18px' } },
+                detailBusy
+                  ? h('div', { className: 'sw-nlm-empty' }, '正在加载知识内容…')
+                  : renderOnboardingCard(),
+              )
+              : [
+                /* 1. 48px 水平对齐吸顶标题栏（点击标题就地改名 + 清晰项目动作 + [浏览 | 编辑] 双态切换） */
+                h('div', { key: 'sticky', className: 'sw-nlm-sticky' },
+                  h('div', { className: 'sw-hdr-titlewrap sw-nlm-sticky-l' },
+                    h('div', { className: 'sw-nlm-sticky-top' },
+                      editingTitle
+                        ? h('input', {
+                          className: 'sw-input sw-nlm-title-in',
+                          value: editTitle,
+                          autoFocus: true,
+                          'aria-label': '知识标题',
+                          placeholder: '输入知识标题',
+                          onInput: (e: { target: { value: string } }) => setEditTitle(e.target.value),
+                          onBlur: () => {
+                            if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
+                            setEditingTitle(false)
+                          },
+                          onKeyDown: (e: KeyboardEvent) => {
+                            e.stopPropagation()
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
+                              setEditingTitle(false)
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault()
+                              setEditTitle(titleBeforeRef.current)
+                              setEditingTitle(false)
+                            }
+                          },
+                        })
+                        : h('button', {
+                          type: 'button',
+                          className: 'sw-nlm-title-btn',
+                          title: '点击修改知识标题',
+                          onClick: () => {
+                            titleBeforeRef.current = editTitle
+                            setEditingTitle(true)
+                          },
+                        }, editTitle.trim() || detail.meta.title),
+                      ...editTags.slice(0, 3).map((tg) => h('span', { key: 'htg-' + tg, className: 'sw-nlm-tag' }, tg)),
+                      editTags.length > 3
+                        ? h('span', { className: 'sw-nlm-belong' }, `+${String(editTags.length - 3)}`)
+                        : null,
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini' + (tagDrawerOpen ? ' on' : ''),
+                        title: '设置或调整该知识的分类标签',
+                        onClick: () => setTagDrawerOpen((v) => !v),
+                      }, editTags.length === 0 ? '+ 设标签' : '标签'),
+                    ),
+                    h('div', { className: 'sw-nlm-sticky-path', style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                      h('span', null, kbProvenanceTextOf(detail.meta, editContent.length)),
+                      detail.rawFiles.map((rf) => h('a', {
+                        key: 'raw-' + rf.name,
+                        href: `${API}/knowledge/raw?id=${encodeURIComponent(detail.meta.id)}&file=${encodeURIComponent(rf.name)}`,
+                        target: '_blank',
+                        rel: 'noreferrer',
+                        style: { color: '#2563eb', textDecoration: 'none', fontWeight: 500 },
+                      }, `下载原件 (${rf.name})`)),
+                      inProject && curUnitRefs.length > 0
+                        ? h('span', { style: { color: '#1d4ed8' } },
+                          '章节单独关联：' + curUnitRefs.map((u) => unitTitleById.get(u.unitId) ?? u.unitId).join('、'))
+                        : null,
+                    ),
+                  ),
+
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+                    // 项目内：直接一键「设为本项目通用参考」+ 修订对比按钮
+                    inProject && curRevisedUnitId != null
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-kb-rev-pill',
+                        title: '全局知识库中这篇资料有新修改，点击查看新增/删减对比',
+                        onClick: () => setDiffTarget({ kbId: detail.meta.id, unitId: curRevisedUnitId }),
+                      }, '查看更新对比')
+                      : null,
+                    inProject
+                      ? h('button', {
+                        type: 'button',
+                        disabled: projBindBusy,
+                        className: 'sw-kb-proj-toggle' + (curIsBaseline ? ' is-on' : ''),
+                        title: curIsBaseline
+                          ? '当前已作为本项目通用参考（AI 写各章节时自动参考），点击可取消'
+                          : '开启后，本项目生成所有章节时 AI 都会自动参考这篇资料，无需逐节传附件',
+                        onClick: () => { void toggleCurrentProjectBaseline(detail.meta.id, editTitle.trim() || detail.meta.title) },
+                      }, curIsBaseline ? '✓ 已设为本项目通用参考' : '+ 设为本项目通用参考')
+                      : null,
+
+                    // 标准 [浏览 | 编辑] 双态分段切换（与全局预览、编辑生成内容完全一致）
+                    h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '视图模式' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
+                        title: '纯净 A4 纸面浏览态',
+                        onClick: () => {
+                          editorFlushRef.current?.()
+                          setEditView('view')
+                        },
+                      }, '浏览'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-edseg-b' + (editView === 'edit' ? ' on' : ''),
+                        title: '在 A4 纸面上直接点击标题、段落、表格与图片进行所见即所得编辑',
+                        onClick: () => setEditView('edit'),
+                      }, '编辑'),
+                    ),
+
+                    (editView === 'edit' || isDirty)
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-btn pri',
+                        disabled: saving || !isDirty,
+                        title: '保存对当前知识资料的修改（Ctrl+S）',
+                        onClick: () => { void doSave() },
+                      },
+                        h(UiIcon, { name: 'save' }),
+                        saving ? '保存中…' : (isDirty ? '保存' : '已保存'),
+                      )
+                      : null,
+
+                    !askDelete
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: saving,
+                        title: '从全局知识库删除该资料',
+                        onClick: () => setAskDelete(true),
+                      }, h(UiIcon, { name: 'trash' }), '删除')
+                      : h('span', { className: 'sw-inline-confirm', role: 'alert' },
+                        h('span', { className: 'sw-inline-txt' }, '确认删除？'),
+                        h('button', { type: 'button', className: 'sw-mini pri', disabled: saving, onClick: () => { void doDeleteCurrent() } }, '确认'),
+                        h('button', { type: 'button', className: 'sw-mini', onClick: () => setAskDelete(false) }, '取消'),
+                      ),
+                  ),
+                ),
+
+                /* 2. 按需展开的紧凑分类标签抽屉（平时收起不占阅读视野） */
+                tagDrawerOpen
+                  ? h('div', { key: 'tagdrawer', className: 'sw-kb-tagdrawer' },
+                    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                      h(CompactTagsRow, {
+                        value: editTags,
+                        allTags: suggestedTagEntries,
+                        onChange: setEditTags,
+                        resetKey: detail.meta.id,
+                      }),
+                      h('button', { type: 'button', className: 'sw-mini', onClick: () => setTagDrawerOpen(false) }, '收起'),
+                    ),
+                    h('div', { className: 'sw-kb-quicktags' },
+                      h('span', null, '快捷点选分类：'),
+                      ...KNOWLEDGE_PRESET_TAGS.map((preset) => {
+                        const has = editTags.includes(preset)
+                        return h('button', {
+                          key: 'preset-' + preset,
+                          type: 'button',
+                          className: 'sw-kb-qtag' + (has ? ' on' : ''),
+                          onClick: () => {
+                            setEditTags((prev) => (prev.includes(preset) ? prev.filter((x) => x !== preset) : [...prev, preset]))
+                          },
+                        }, (has ? '✓ ' : '+ ') + preset)
+                      }),
+                    ),
+                  )
+                  : null,
+
+                /* 3. 编辑态专属：标准 Word 丝带格式工具栏（与全局预览 / 编辑生成内容同款） */
+                editView === 'edit'
+                  ? h('div', { key: 'ribbon', className: 'sw-ed-ribbon', role: 'region', 'aria-label': '正文与表格格式工具栏' },
+                    h('div', { className: 'sw-ribbon-slot', ref: setRibbonSlotEl }),
+                    h('span', { className: 'sw-ribbon-div' }),
+                    h('div', { className: 'sw-ribbon-fixed-r' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: undoStackRef.current.length === 0,
+                        title: '撤销上一步编辑（Ctrl+Z）',
+                        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                        onClick: undoEdit,
+                      }, '↶ 撤销'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: redoStackRef.current.length === 0,
+                        title: '重做（Ctrl+Y）',
+                        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                        onClick: redoEdit,
+                      }, '↷ 重做'),
+                    ),
+                  )
+                  : null,
+
+                /* 5. 标准 A4 纸面工作区：浏览态 ArtPreview / 编辑态 RenderedBlockEditor 所见即所得 */
+                h('div', { key: 'work', className: 'sw-edwork' },
+                  editView === 'edit'
+                    ? h('div', { className: 'sw-edpane-prev is-paper-canvas' },
+                      h(RenderedBlockEditor, {
+                        value: editContent,
+                        onChange: applyContentEdit,
+                        flushRef: editorFlushRef,
+                        dir: 'kb:' + detail.meta.id,
+                        rev: assetRev,
+                        format: docFormat,
+                        toolbarPortalTarget: ribbonSlotEl,
+                        ...(isMobile
+                          ? {}
+                          : {
+                            paperVisual: {
+                              enabled: true,
+                              initialOrientation: 'portrait',
+                              alwaysSheet: true,
+                              standalone: true,
+                              padStyle,
+                            },
+                          }),
+                        toast: props.toast,
+                        onSave: () => { void doSave() },
+                        onPreview: setZoomSrc,
+                        onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
+                          setTableModal({ initial: tbl, range })
+                        },
+                        onInsertTableAfter: (block: EditableBlock | null) => {
+                          setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
+                        },
+                        onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
+                        imgBusy: uploadingImg,
+                      }),
+                    )
+                    : h('div', {
+                      className: 'sw-edpane-prev' + (isMobile ? '' : ' is-paper-canvas'),
+                      onDoubleClick: () => setEditView('edit'),
+                      title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
+                    },
+                      editContent.trim() === ''
+                        ? h('div', { className: 'sw-edpane-prev-empty' }, '当前知识内容为空，点击右上角「编辑」开始撰写')
+                        : isMobile
+                          ? h(ArtPreview, {
+                            text: editContent,
+                            dir: 'kb:' + detail.meta.id,
+                            rev: assetRev,
+                            docFormat,
+                            onPreview: setZoomSrc,
+                          })
+                          : h('div', { className: 'sw-be-sheets standalone' },
+                            h('div', { className: 'sw-be-sheet', style: padStyle },
+                              h(ArtPreview, {
+                                text: editContent,
+                                dir: 'kb:' + detail.meta.id,
+                                rev: assetRev,
+                                docFormat,
+                                density: 'paper',
+                                onPreview: setZoomSrc,
+                              }),
+                            ),
+                          ),
+                    ),
+                ),
+              ],
+          )
+          : null,
+      ),
+    ),
+
+    h(ImageLightbox, { src: zoomSrc, onClose: () => setZoomSrc('') }),
+
+    tableModal != null
+      ? h(MdTableModal, {
+        initial: tableModal.initial,
+        isEdit: tableModal.range != null,
+        onApply: applyTableModal,
+        onClose: () => setTableModal(null),
+      })
+      : null,
+
+    tagMgrOpen
+      ? h(KnowledgeTagManagerModal, {
+        items,
+        toast: props.toast,
+        onDone: async (chg) => {
+          if (chg?.deletedTag && tagFilter === chg.deletedTag) setTagFilter('')
+          if (chg?.renamedFrom && chg.renamedTo && tagFilter === chg.renamedFrom) setTagFilter(chg.renamedTo)
+          await loadList(selId)
+          if (selId !== '') await loadDetail(selId)
+        },
+        onClose: () => setTagMgrOpen(false),
+      })
+      : null,
+
+    diffTarget != null && inProject
+      ? h(KnowledgeDiffModal, {
+        dir: projDir,
+        kbId: diffTarget.kbId,
+        unitId: diffTarget.unitId,
+        toast: props.toast,
+        onSynced: () => {
+          void loadProjectStatus()
+          props.onProjectBindingChanged?.()
+        },
+        onClose: () => setDiffTarget(null),
+      })
+      : null,
+  )
+}

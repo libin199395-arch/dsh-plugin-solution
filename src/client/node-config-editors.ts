@@ -11,7 +11,7 @@ import type {
 import {
   InfoHelpButton, PROMPT_CATS, acceptanceItems, promptRows, safeFileBase, splitProductPath,
   type PromptParts,
-} from './ui-shared.js'
+} from './ui-shared-base.js'
 
 export type InstalledSkill = { name: string; title?: string; source?: 'asset' | 'host' | 'both' }
 

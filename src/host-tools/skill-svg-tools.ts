@@ -278,6 +278,12 @@ function validateSvgContent(xml: string): string | null {
   if (/<script\b/i.test(trimmed) || /javascript\s*:/i.test(trimmed)) {
     return '出于安全策略，SVG 内容禁止包含 <script> 标签或 javascript: 链接'
   }
+  if (/\bon[a-z]{2,}\s*=/i.test(trimmed)) {
+    return '出于安全策略，SVG 内容禁止包含内联事件处理器属性（如 onload / onclick）'
+  }
+  if (/<foreignObject\b/i.test(trimmed)) {
+    return '出于安全策略，SVG 内容禁止包含 <foreignObject> 标签'
+  }
   if (Buffer.byteLength(trimmed, 'utf8') > 4 * 1024 * 1024) {
     return 'SVG 文件体积超过 4 MB 上限'
   }

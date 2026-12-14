@@ -5,7 +5,7 @@
  * /project/import-preview、/project/import-create、/dialog/delete、/preset/refresh、/projects。
  */
 import { randomBytes } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../cloudsync.js'

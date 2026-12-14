@@ -3,8 +3,8 @@
  */
 import { createElement as h, useEffect, useRef } from 'react'
 import { domToInlineMd } from './blockparse.js'
-import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, tableBorderStylesOf } from './doc-render.js'
-import { isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
+import { parseInlineRichRuns } from './doc-render.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { parseTsvClipboard, type MdTableStyle } from './mdtable.js'
 
 export const DEFAULT_TABLE_WIDTH_CM = 14.6

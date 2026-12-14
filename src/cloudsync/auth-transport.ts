@@ -50,7 +50,7 @@ const directHttpAgent = new http.Agent({
   maxSockets: 20,
 })
 
-export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'shared'] as const
+export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'knowledge', 'shared'] as const
 
 const OAUTH_SCOPE = 'Files.ReadWrite offline_access User.Read'
 const OAUTH_DEVICE_CODE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode'

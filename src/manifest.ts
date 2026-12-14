@@ -88,14 +88,8 @@ const SKIP_ROLES: ReadonlyArray<ColumnRole> = ['hao', 'base', 'seq', 'source', '
 const EMPTY_CELLS = ['', '-', '—', '–', '－', '/', '／']
 
 /** 空白口径：与 Python 的 STRIP_CHARS 逐字符一致（不用 String.prototype.trim 的全集） */
-const STRIP_CHARS = ' \t\r\n\f\v\u3000'
 const STRIP_RE = /^[ \t\r\n\f\v\u3000]+|[ \t\r\n\f\v\u3000]+$/g
 
-/** 编号四形态（与 Python 的正则同义；完工校验不再判，保留给调用方） */
-const RE_CN = /^[一二三四五六七八九十百]+$/
-const RE_PAREN = /^（([一二三四五六七八九十百]+|\d+)）$/
-const RE_DOTTED = /^\d+(?:\.\d+)+$/
-const RE_INT = /^\d+$/
 const RE_SEP = /^:?-+:?$/
 const RE_NUMBER = /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)$/
 

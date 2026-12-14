@@ -6,11 +6,11 @@ import { createPortal } from 'react-dom'
 import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { cellBorderStylesOf, cssFontFamily, headingPrefixOf, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
+import { cssFontFamily, headingPrefixOf, renderInlineRich } from './doc-render.js'
 import { FirstLineIndentSelect, FontColorPickerButton, FontSizeSelect, LineSpacingSelect, ToolbarDropdown, ToolbarSelect, useFloatingBarClamp } from './unified-toolbar.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
-import { RotatedImage } from './ui-shared.js'
-import { isImeComposing, isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
+import { RotatedImage } from './ui-shared-base.js'
+import { stepFontSizePt } from './editor-shortcuts.js'
 import { deleteCoverBlockSlice, expandCoverVarToPlainText, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, serializeCoverBlock, tokenizeCoverLiveText, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
 import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_FALLBACK_H_PX, COVER_A4_FALLBACK_W_PX, COVER_A4_H_CM, COVER_A4_W_CM, COVER_OVERFLOW_TOL_PX, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
 import { ALIGN_OPTIONS, clampMarginCm, COVER_FONT_OPTIONS, COVER_SIZE_OPTIONS, CoverAutoTextarea, type CoverChapterOptionLite, CoverLiveEditable, type CoverLiveEditableHandle, type CoverVarResolver, formatMarginsDirective, type InteractivePage, marginsSame, PAGE_MARGIN_PRESETS, type ProjectFormCatalogLite, renderInteractiveTable, renderLiveRichDisplay, type ResolvedPageMargins, STD_PAGE_MARGINS, TABLE_STYLE_LABELS, TEXT_ALIGN_OPTIONS } from './coverblock-live.js'
@@ -248,11 +248,6 @@ export function CoverInteractivePage(props: {
     deleteDirectiveBlock(props.page.pageBreakBlock)
   }
 
-  const appendToPage = (lineMd: string): void => {
-    const last = props.page.blocks[props.page.blocks.length - 1] ?? props.page.pageBreakBlock ?? null
-    props.onChange(insertCoverBlockAfter(props.md, last, lineMd))
-  }
-
   const bgImages = props.page.blocks.filter((b): b is CoverImageBlock => b.kind === 'image' && b.role === 'background')
   const hdrImages = props.page.blocks.filter((b): b is CoverImageBlock => b.kind === 'image' && b.role === 'header')
   const ftrImages = props.page.blocks.filter((b): b is CoverImageBlock => b.kind === 'image' && b.role === 'footer')
@@ -313,19 +308,6 @@ export function CoverInteractivePage(props: {
       onClick: (e: MouseEvent) => e.stopPropagation(),
       onMouseDown: (e: MouseEvent) => e.stopPropagation(),
     }, ...children)
-  }
-
-  const nextAiBlockKey = (): string => {
-    const used = new Set(
-      parseCoverBlocks(props.md)
-        .filter((x): x is CoverAiBlock => x.kind === 'ai')
-        .map((x) => x.aiKey),
-    )
-    for (let i = 1; i < 1000; i += 1) {
-      const k = 'AI块' + String(i)
-      if (!used.has(k)) return k
-    }
-    return 'AI块' + String(Date.now()).slice(-4)
   }
 
   type ParaFormatFields = {

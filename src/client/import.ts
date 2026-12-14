@@ -891,26 +891,6 @@ export function ImportPage(props: ImportPageProps): unknown {
     } finally { setUploading(false) }
   }
 
-  /** 改映射：把当前有效映射整份提交（含 null），服务器会挡重复挂同一节点 */
-  const changeMap = async (i: number, nodeId: string | null): Promise<void> => {
-    if (batchId === '') return
-    const next = new Map<number, string | null>()
-    for (const r of rows) next.set(r.i, r.nodeId)
-    next.set(i, nodeId)
-    if (nodeId != null) {
-      for (const [k, v] of next) if (k !== i && v === nodeId) next.set(k, null)
-    }
-    setCmpBusy(true); setCmpErr('')
-    try {
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/import/map', {
-        dialog: props.dir, batchId, baseline: baseline ?? undefined,
-        sections: [...next.entries()].map(([k, v]) => ({ i: k, nodeId: v })),
-      })
-      if (j.ok !== true) { setCmpErr(String(j.error ?? '保存映射失败')); return }
-      await runCompare({ baseline })
-    } catch (e) { setCmpErr(e instanceof Error ? e.message : String(e)) } finally { setCmpBusy(false) }
-  }
-
   /**
    * 重新解析（v0.32.2）：解析器/映射口径升级后，旧批次不会自己变。
    * 用批次里的原文件重跑一遍（服务端清掉人工映射，章节序号会变）。
@@ -1071,7 +1051,6 @@ export function ImportPage(props: ImportPageProps): unknown {
   const titleOf = (r: CompareRow, side: 'left' | 'mid'): string => side === 'left'
     ? (r.nodeTitle !== '' ? r.nodeTitle : r.sectionTitle)
     : (r.sectionTitle !== '' ? r.sectionTitle : r.nodeTitle)
-  const changedCount = rows.filter((r) => r.status === 'changed').length
   const checkedCount = rows.filter((r) => checked[r.i] === true).length
   /**
    * v0.36.0 勾选级联（老板："勾选最上级的，下级也一起勾选"）：

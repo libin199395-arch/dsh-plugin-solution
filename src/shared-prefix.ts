@@ -16,6 +16,7 @@ import { extname, relative } from 'node:path'
 
 import { outputAbs, projectKey } from './artifact.js'
 import { INFO_LIST_REL } from './form.js'
+import { resolveProjectBaselineForSharedPrefix } from './knowledge.js'
 import { activeUnits, type Board, type Unit } from './schema.js'
 
 /** 注入 `assembly.sections` 的固定段名（全局唯一，满足 dsh-system-prompt/invariant 契约） */
@@ -199,7 +200,8 @@ export function buildSharedPrefixForProject(
   const maxTotalChars = Math.max(1, Math.floor(opts.maxTotalChars ?? SHARED_PREFIX_MAX_TOTAL_CHARS))
 
   const actives = activeUnits(board)
-  if (actives.length < minDependents) return null
+  const baselineKbList = actives.length > 0 ? resolveProjectBaselineForSharedPrefix(project) : []
+  if (actives.length < minDependents && baselineKbList.length === 0) return null
 
   const byId = new Map<string, Unit>()
   for (const node of board.nodes) byId.set(node.id, node)
@@ -260,8 +262,28 @@ export function buildSharedPrefixForProject(
     }
   }
 
-  // 过滤出被 >= minDependents 个活跃任务节点共同依赖的文件
-  const eligible = [...candidatesByFile.values()].filter((c) => c.dependentUnits.size >= minDependents)
+  // 注入项目级基准知识库条目（全项目活跃章节共享，免重复 read，享受 KV 缓存命中）
+  const activeIdSet = new Set(actives.map((u) => u.id))
+  for (const kb of baselineKbList) {
+    if (kb.content === '' || kb.content.length > maxFileChars) continue
+    const fileKey = projectKey(kb.absPath)
+    if (candidatesByFile.has(fileKey)) continue
+    candidatesByFile.set(fileKey, {
+      nodeId: kb.nodeId,
+      nodeIds: [kb.nodeId],
+      title: kb.title,
+      relPath: kb.relPath,
+      absPath: kb.absPath,
+      isForm: true,
+      dependentUnits: new Set(activeIdSet),
+      content: kb.content,
+    })
+  }
+
+  // 过滤出被 >= minDependents 个活跃任务节点共同依赖的文件（项目显式绑定的基准知识条目直接放行）
+  const eligible = [...candidatesByFile.values()].filter(
+    (c) => c.nodeId.startsWith('kb:') || c.dependentUnits.size >= minDependents,
+  )
   if (eligible.length === 0) return null
 
   // 择优纳入顺序：表单/项目信息清单优先 → 被依赖活跃节点数降序 → nodeId 字典序
@@ -336,6 +358,9 @@ export function unitUsesSharedPrefix(
   bundle: Pick<SharedPrefixBundle, 'includedNodeIds'> | null | undefined,
 ): boolean {
   if (bundle == null || bundle.includedNodeIds.size === 0) return false
+  for (const id of bundle.includedNodeIds) {
+    if (id.startsWith('kb:')) return true
+  }
   for (const depId of unit.deps ?? []) {
     if (bundle.includedNodeIds.has(depId)) return true
   }

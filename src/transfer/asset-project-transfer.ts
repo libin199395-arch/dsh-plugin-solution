@@ -10,6 +10,7 @@ import { deliverablesRoot, isSafeTemplateId, listDeliverableTemplates, newDelive
 import { resolveEffectiveFormat } from '../docgen.js'
 import { ensureFormatLibrary, formatsRoot, listFormats, readFormat, readProjectFormatOverrides, type DocFormatRecord } from '../formatlib.js'
 import { writeFileSyncRetry } from '../fsretry.js'
+import { bundleProjectKnowledgeSnapshots } from '../knowledge.js'
 import { parseScenario, scenarioIdOf } from '../scenario.js'
 import { isDeliverableNode, type Board } from '../schema.js'
 import { buildZip, parseZip, type ZipEntryInput } from '../zip.js'
@@ -157,6 +158,11 @@ export function exportProjectZip(
       }
     }
   }
+
+  // 2.5 纯内存固化项目引用的全局知识库条目快照至 project/_源/知识快照/<id>/（保障跨机离线打开 100% 自包含）
+  try {
+    bundleProjectKnowledgeSnapshots(dataRoot, root, activeNodes, entryMap)
+  } catch { /* ignore if dataRoot empty/unreadable */ }
 
   // 3. 仅运行时技能兜底：扫描 board.json 节点实际用到的 skills 与 cmd: skill:<name>
   const skillSet = new Set<string>()

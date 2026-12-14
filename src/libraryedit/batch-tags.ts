@@ -2,7 +2,7 @@
  * 节点库多节点批量预演/原子事务写盘回滚引擎与全局标签重命名/合并/清理治理（project 层）。
  */
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { NODE_EXTENDED_REASONING_EFFORTS, checkNodeIndex, keyToRelPath, loadNodeLibrary, renderNodeDefJson, type NodeDef, type NodeReasoningEffort } from '../nodes.js'
 import { parseModelField } from '../schema.js'

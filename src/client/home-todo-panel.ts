@@ -14,8 +14,10 @@ import {
   countActiveTodosByDialog,
   dueToneOf,
   formatDueBadge,
+  isHomeSideAutoCompacted,
   matchTodoDialog,
   normalizeTodoSide,
+  oppositeHomeSide,
   parseDismissedSuggestDirs,
   parseLocalIsoDate,
   shortProjectLabel,
@@ -23,6 +25,7 @@ import {
   type HomeTodoSide,
 } from './home-todo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
+import { SW_TODO_MUTATED_EVENT } from './voice-memo-hud.js'
 
 export * from './home-todo-logic.js'
 
@@ -45,18 +48,17 @@ export function writeSavedTodoCollapsed(collapsed: boolean): void {
 
 export function readSavedTodoSide(): HomeTodoSide {
   try {
-    if (typeof localStorage === 'undefined') return 'right'
+    if (typeof localStorage === 'undefined') return 'left'
     return normalizeTodoSide(localStorage.getItem(HOME_TODO_SIDE_KEY))
   } catch {
-    return 'right'
+    return 'left'
   }
 }
 
 export function writeSavedTodoSide(side: HomeTodoSide): void {
   try {
     if (typeof localStorage === 'undefined') return
-    if (side === 'left') localStorage.setItem(HOME_TODO_SIDE_KEY, 'left')
-    else localStorage.removeItem(HOME_TODO_SIDE_KEY)
+    localStorage.setItem(HOME_TODO_SIDE_KEY, side)
   } catch { /* ignore */ }
 }
 
@@ -68,6 +70,7 @@ export interface QuickLinkTodoRequest {
 export interface HomeTodosController {
   todos: HomeTodoItem[]
   todoSide: HomeTodoSide
+  memoSide: HomeTodoSide
   todoCollapsed: boolean
   todoDrawerOpen: boolean
   quickTodoReq: QuickLinkTodoRequest | null
@@ -75,6 +78,7 @@ export interface HomeTodosController {
   todoCountByDir: Map<string, number>
   todoDirsSet: Set<string>
   loadTodos: () => Promise<void>
+  syncTodos: (items: HomeTodoItem[]) => void
   handleAddTodo: (input: {
     text: string
     projectDir?: string
@@ -111,6 +115,17 @@ export function useHomeTodosController(opts: {
   const [todoCollapsed, setTodoCollapsed] = useState<boolean>(() => readSavedTodoCollapsed())
   const [todoDrawerOpen, setTodoDrawerOpen] = useState(false)
   const [quickTodoReq, setQuickTodoReq] = useState<QuickLinkTodoRequest | null>(null)
+
+  const syncTodos = (items: HomeTodoItem[]): void => {
+    setTodos(items)
+  }
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onTodoMut = (): void => { void loadTodos() }
+    window.addEventListener(SW_TODO_MUTATED_EVENT, onTodoMut)
+    return () => window.removeEventListener(SW_TODO_MUTATED_EVENT, onTodoMut)
+  }, [])
 
   const loadTodos = async (): Promise<void> => {
     try {
@@ -215,13 +230,13 @@ export function useHomeTodosController(opts: {
     }
   }
 
-  const isNarrowHomeContainer = (): boolean => {
-    const w = opts.homeMainRef.current?.clientWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1280)
-    return w <= 1040
+  const isAutoCompactedTodo = (): boolean => {
+    const w = opts.homeMainRef.current?.clientWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1440)
+    return isHomeSideAutoCompacted(todoSide, w)
   }
 
   const toggleOrOpenTodoPanel = (): void => {
-    if (isNarrowHomeContainer()) {
+    if (isAutoCompactedTodo()) {
       setTodoDrawerOpen((v) => !v)
       return
     }
@@ -233,7 +248,7 @@ export function useHomeTodosController(opts: {
   }
 
   const triggerQuickAddForDialog = (dlg: DialogView): void => {
-    if (isNarrowHomeContainer()) {
+    if (isAutoCompactedTodo()) {
       setTodoDrawerOpen(true)
     } else if (todoCollapsed) {
       setTodoCollapsed(false)
@@ -243,10 +258,10 @@ export function useHomeTodosController(opts: {
   }
 
   const toggleTodoSide = (): void => {
-    const next: HomeTodoSide = todoSide === 'left' ? 'right' : 'left'
+    const next: HomeTodoSide = oppositeHomeSide(todoSide)
     setTodoSide(next)
     writeSavedTodoSide(next)
-    opts.toast(next === 'left' ? '已切换为：左待办 · 右项目' : '已切换为：左项目 · 右待办')
+    opts.toast(next === 'left' ? '已互换：左待办 · 中项目 · 右便签' : '已互换：左便签 · 中项目 · 右待办')
   }
 
   const collapseSideTodo = (): void => {
@@ -263,6 +278,7 @@ export function useHomeTodosController(opts: {
   return {
     todos,
     todoSide,
+    memoSide: oppositeHomeSide(todoSide),
     todoCollapsed,
     todoDrawerOpen,
     quickTodoReq,
@@ -270,6 +286,7 @@ export function useHomeTodosController(opts: {
     todoCountByDir,
     todoDirsSet,
     loadTodos,
+    syncTodos,
     handleAddTodo,
     handleUpdateTodo,
     handleDeleteTodo,
@@ -364,6 +381,23 @@ function linkProjIconSvg(): unknown {
     h('path', { d: 'M6.6 9.4l2.8-2.8' }),
     h('path', { d: 'M8.8 4.6l1.3-1.3a2.3 2.3 0 0 1 3.2 3.2L12 7.8' }),
     h('path', { d: 'M7.2 11.4l-1.3 1.3a2.3 2.3 0 0 1-3.2-3.2L4 8.2' }),
+  )
+}
+
+function stickyNoteIconSvg(): unknown {
+  return h('svg', {
+    width: 12,
+    height: 12,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  },
+    h('path', { d: 'M3 2.5h10v7.8L10.3 13H3z' }),
+    h('path', { d: 'M10 13v-2.7h2.8' }),
   )
 }
 
@@ -501,6 +535,7 @@ function DateTimePickerPopover(props: DateTimePickerPopoverProps): unknown {
 export interface HomeTodoColumnProps {
   mode: 'side' | 'drawer'
   todoSide: HomeTodoSide
+  onSaveTodoAsMemo?: (todo: HomeTodoItem) => Promise<boolean>
   todos: readonly HomeTodoItem[]
   dialogs: readonly DialogView[]
   quickLinkReq?: QuickLinkTodoRequest | null
@@ -669,8 +704,8 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
   const visibleList = showingDone ? doneTodos : activeTodos
   const draftDueLabel = formatDueBadge(draftDueDate, draftDueTime, todayIso)
   const statLabel = activeTodos.length > 0
-    ? `共 ${activeTodos.length} 项待办`
-    : (doneTodos.length > 0 ? '全部已清零' : '暂无待办')
+    ? `${activeTodos.length} 项`
+    : (doneTodos.length > 0 ? '已清零' : '暂无')
 
   return h('div', { ref: rootRef, className: 'sw-todo-col-in' },
     h('div', { className: 'sw-home-head sw-todo-head' },
@@ -682,14 +717,12 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
         h('button', {
           type: 'button',
           className: 'sw-todo-swap-btn',
-          title: props.todoSide === 'left'
-            ? '当前：左待办 · 右项目（点击将待办事项移至右侧）'
-            : '当前：左项目 · 右待办（点击将待办事项移至左侧）',
-          'aria-label': props.todoSide === 'left' ? '将待办事项移至右侧' : '将待办事项移至左侧',
+          title: '与备忘便签互换左右位置',
+          'aria-label': '与备忘便签互换左右位置',
           onClick: props.onToggleSide,
         },
           swapSideIconSvg(),
-          h('span', null, props.todoSide === 'left' ? '移至右侧' : '移至左侧'),
+          h('span', null, '互换'),
         ),
         h('button', {
           type: 'button',
@@ -939,6 +972,15 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
                       onClick: () => { void props.onUpdateTodo(item.id, { pinned: item.pinned !== true }) },
                     }, pinIconSvg())
                     : null,
+                  props.onSaveTodoAsMemo != null
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-todo-icbtn',
+                      title: '存为便签',
+                      'aria-label': '存为便签',
+                      onClick: () => { void props.onSaveTodoAsMemo?.(item) },
+                    }, stickyNoteIconSvg())
+                    : null,
                   h('button', {
                     type: 'button',
                     className: 'sw-todo-icbtn is-del',
@@ -1067,12 +1109,14 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
   )
 }
 
-/** 折叠态 / 窄容器态下的项目标题栏「待办事项」展开按钮 */
+/** 折叠态 / 窄容器自动收纳态下的项目标题栏独立「待办事项」恢复按钮 */
 export function renderHomeTodoRestoreBtn(ctrl: HomeTodosController): unknown {
+  const sideLabel = ctrl.todoSide === 'left' ? '左侧' : '右侧'
+  const autoCls = ctrl.todoSide === 'right' ? ' is-auto-compact-right' : ' is-auto-compact-left'
   return h('button', {
     type: 'button',
-    className: 'sw-btn sw-home-todo-restore' + (ctrl.todoCollapsed ? ' is-vis' : ' is-auto-compact'),
-    title: `展开${ctrl.todoSide === 'left' ? '左侧' : '右侧'}待办事项面板`,
+    className: 'sw-btn sw-home-todo-restore' + (ctrl.todoCollapsed ? ' is-vis' : autoCls),
+    title: `展开${sideLabel}待办事项面板`,
     onClick: ctrl.toggleOrOpenTodoPanel,
   },
     h('span', null, '待办事项'),
@@ -1082,17 +1126,23 @@ export function renderHomeTodoRestoreBtn(ctrl: HomeTodosController): unknown {
   )
 }
 
-/** 常驻待办栏挂载点（支持左/右双栏无损切换） */
+/** 独立待办栏挂载点（与便签栏分居「我的项目」两侧，支持一键左右互换） */
 export function renderHomeTodoSideMount(
   ctrl: HomeTodosController,
   dialogs: readonly DialogView[],
   onOpenProject: (dir: string, name: string) => void,
+  onSaveTodoAsMemo?: (todo: HomeTodoItem) => Promise<boolean>,
 ): unknown {
   if (ctrl.todoCollapsed) return null
-  return h('aside', { className: 'sw-home-todo-col', 'aria-label': '首页待办事项' },
+  const sideCls = ctrl.todoSide === 'left' ? 'sw-home-side-left' : 'sw-home-side-right'
+  return h('aside', {
+    className: `sw-home-todo-col ${sideCls}`,
+    'aria-label': '首页待办事项',
+  },
     h(HomeTodoColumn, {
       mode: 'side',
       todoSide: ctrl.todoSide,
+      onSaveTodoAsMemo,
       todos: ctrl.todos,
       dialogs,
       quickLinkReq: ctrl.quickTodoReq,
@@ -1107,13 +1157,18 @@ export function renderHomeTodoSideMount(
   )
 }
 
-/** 窄容器滑出式待办抽屉挂载点（跟随用户所选左/右停靠方向滑出） */
+/** 窄容器滑出式独立待办抽屉挂载点（滑出方向严格匹配 todoSide） */
 export function renderHomeTodoDrawerMount(
   ctrl: HomeTodosController,
   dialogs: readonly DialogView[],
   onOpenProject: (dir: string, name: string) => void,
+  onSaveTodoAsMemo?: (todo: HomeTodoItem) => Promise<boolean>,
 ): unknown {
   if (!ctrl.todoDrawerOpen) return null
+  const openProjAndClose = (dir: string, nm: string): void => {
+    ctrl.closeTodoDrawer()
+    onOpenProject(dir, nm)
+  }
   return h('div', {
     className: 'sw-todo-drawer-mask' + (ctrl.todoSide === 'left' ? ' is-left' : ''),
     onClick: ctrl.closeTodoDrawer,
@@ -1126,6 +1181,7 @@ export function renderHomeTodoDrawerMount(
       h(HomeTodoColumn, {
         mode: 'drawer',
         todoSide: ctrl.todoSide,
+        onSaveTodoAsMemo,
         todos: ctrl.todos,
         dialogs,
         quickLinkReq: ctrl.quickTodoReq,
@@ -1133,10 +1189,7 @@ export function renderHomeTodoDrawerMount(
         onUpdateTodo: ctrl.handleUpdateTodo,
         onDeleteTodo: ctrl.handleDeleteTodo,
         onClearDone: ctrl.handleClearDoneTodos,
-        onOpenProject: (dir, nm) => {
-          ctrl.closeTodoDrawer()
-          onOpenProject(dir, nm)
-        },
+        onOpenProject: openProjAndClose,
         onToggleSide: ctrl.toggleTodoSide,
         onCollapseOrClose: ctrl.closeTodoDrawer,
       }),

@@ -31,7 +31,7 @@ import { cardDirAbs, figureCardDirAbs, outputAbs } from '../packet.js'
 import { openLibrary } from '../briefkit.js'
 import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from '../versions.js'
 import { inflight } from '../control.js'
-import { MATERIAL_HINTS, type FormTables } from '../api.js'
+import type { FormTables } from '../api.js'
 import {
   LIB_INDEX_FILE, LIB_TRASH, MATERIAL_HOW, libraryDir, resolveLibraryKey, resolveMaterials,
 } from '../materials.js'

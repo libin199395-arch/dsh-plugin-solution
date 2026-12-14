@@ -2,7 +2,7 @@
  * 工作台助手项目检视与批注验算工具：项目列表、目录树快照、节点/章正文读取、节点补充记录追加与表格公式纯 TS 验算。
  */
 import { existsSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { imageMediaTypeOf } from '../attach.js'

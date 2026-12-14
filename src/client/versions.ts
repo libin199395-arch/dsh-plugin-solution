@@ -1109,19 +1109,6 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     return walk(props.mods, false)
   }, [hasTree, props.mods, q, only, statById, treeNums, detailNums])
 
-  const allTreeModIds = useMemo(() => {
-    const ids: string[] = []
-    const collect = (list: VcTreeMod[]): void => {
-      for (const m of list) {
-        const isMergedSingle = m.children.length === 0 && m.leaves.length === 1 && m.leaves[0].title.trim() === m.title.trim()
-        if (!isMergedSingle) ids.push(m.id)
-        collect(m.children)
-      }
-    }
-    collect(filteredTree)
-    return ids
-  }, [filteredTree])
-
   // 选中节点变更时确保其祖先章节处于展开状态
   useEffect(() => {
     if (!hasTree || sel === '' || props.mods == null) return

@@ -19,6 +19,7 @@ import { displayHeadingNum } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { attCard, versionOfName } from './work-modals.js'
 import { ArtifactUpload, UnitContent } from './unit-content.js'
+import { UnitKnowledgeRefsSection } from './knowledge-project-modals.js'
 import type { ContentDiffResponse, InstructionView, UnitForm, UnitPatch, UnitTemplateResponse } from '../api.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { confirmActionOf, depsActionOf } from '../gatelogic.js'
@@ -696,6 +697,7 @@ function UnitLocalFilesBlock(props: {
   onArtifactUploaded: () => void
 }): unknown {
   const n = props.n
+  const localFileMats = (props.mats ?? []).filter((m) => !(m.rel ?? '').startsWith('kb:'))
   const showArtifactUpload = !props.isForm && n.output !== ''
   const matTip = (m: MaterialCard): string => {
     const lines = [m.name, '大小：' + sizeText(m.bytes ?? 0), '版本：v' + String(m.version ?? versionOfName(m.name))]
@@ -720,12 +722,12 @@ function UnitLocalFilesBlock(props: {
           h('div', { className: 'sw-cfg-lf-meta' },
             h('div', { className: 'sw-cfg-lf-title' },
               '参考素材附件',
-              props.mats.length > 0
-                ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(props.mats.length) + ' 个')
+              localFileMats.length > 0
+                ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(localFileMats.length) + ' 个')
                 : null,
             ),
             h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
-              props.mats.length > 0
+              localFileMats.length > 0
                 ? '点击图片可预览大图，点击 × 解除本节关联（保留项目素材库原文件），不消耗 AI 费用。'
                 : '暂未关联参考素材；可 0 费用上传本地文件或从项目素材库勾选绑定到本节。'),
           ),
@@ -736,9 +738,9 @@ function UnitLocalFilesBlock(props: {
             onClick: () => props.onPickFiles(),
           }, '管理 / 上传参考素材'),
         ),
-        props.mats.length > 0
+        localFileMats.length > 0
           ? h('div', { className: 'sw-atts sw-cfg-lf-mats' },
-            ...props.mats.map((m) => {
+            ...localFileMats.map((m) => {
               const src = (m.sources ?? [])[0]
               const libKey = materialLibKey(m)
               return attCard({
@@ -757,6 +759,14 @@ function UnitLocalFilesBlock(props: {
           )
           : null,
       ),
+      h(UnitKnowledgeRefsSection, {
+        dir: props.dir,
+        unitId: n.id,
+        inputs: n.inputs,
+        mats: props.mats,
+        toast: props.toast,
+        onChanged: props.onArtifactUploaded,
+      }),
       showArtifactUpload
         ? h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
           h('div', { className: 'sw-cfg-lf-row' },

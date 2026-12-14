@@ -22,7 +22,7 @@ import { outputAbs } from './artifact.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import { COVER_REL, DEFAULT_COVER_SEED } from './covers.js'
 import { collectProjectFormCatalog, expandFormTablesInCoverLines } from './cover.js'
-import { parseCoverMd, renderCoverLines, type CoverLineKind, type CoverMdLine } from './covermd.js'
+import { parseCoverMd, renderCoverLines, type CoverMdLine } from './covermd.js'
 
 /** 项目封面 MD（相对项目根） */
 export const COVER_MD_REL = '_源/封面.md'

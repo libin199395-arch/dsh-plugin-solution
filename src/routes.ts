@@ -27,6 +27,8 @@ import { createCloudSyncHandlers } from './routes/cloudsync.js'
 import { createFormatsHandlers } from './routes/formats.js'
 import { createPolishHandlers } from './routes/polish.js'
 import { createTodosHandlers } from './routes/todos.js'
+import { createMemosHandlers } from './routes/memos.js'
+import { createKnowledgeHandlers } from './routes/knowledge.js'
 import { createLibraryHandlers } from './routes/library.js'
 import { createImportHandlers } from './routes/import.js'
 import { createVersionsHandlers } from './routes/versions.js'
@@ -73,6 +75,8 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/im/attachment/open',
   '/im/alert/clear',
   '/polish',
+  '/knowledge/rewrite',
+  '/memos/asr-config',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -91,6 +95,15 @@ function isAssetsWriteRoute(sub: string): boolean {
   if (sub.startsWith('/deliverables/lib/') || (sub.startsWith('/deliverable-templates/') && sub !== '/deliverable-templates/preview' && sub !== '/deliverable-templates/export-pptx')) return true
   if (sub === '/ppt-themes/save' || sub === '/ppt-themes/delete' || sub === '/ppt-themes/import-pptx') return true
   if (sub === '/polish/presets' || sub === '/todos' || sub.startsWith('/todos/')) return true
+  if (sub === '/memos' || (sub.startsWith('/memos/') && sub !== '/memos/audio' && sub !== '/memos/asr-config')) return true
+  if (
+    sub === '/knowledge/save'
+    || sub === '/knowledge/upload-asset'
+    || sub === '/knowledge/delete'
+    || sub === '/knowledge/tags/manage'
+    || sub === '/knowledge/import-file'
+    || sub === '/knowledge/deposit-unit'
+  ) return true
   if (sub === '/transfer/scenario/import' || sub === '/transfer/format/import' || sub === '/transfer/cover/import' || sub === '/transfer/deliverable/import') return true
   return false
 }
@@ -202,6 +215,8 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createFormatsHandlers(effDeps),
     ...createPolishHandlers(effDeps),
     ...createTodosHandlers(effDeps),
+    ...createMemosHandlers(effDeps),
+    ...createKnowledgeHandlers(effDeps),
     ...createLibraryHandlers({ deps: effDeps }),
     ...createUnitsFormFilesHandlers({ deps: effDeps }),
     ...createSearchHandlers({ deps: effDeps }),

@@ -2,7 +2,7 @@
  * DAG 波次并发调度与审稿执行器（schedule 层）：自动波次推进主循环、待派队列排空、独立只读审稿生命周期与受控子代理执行。
  */
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { projectKey } from '../artifact.js'
 import { activeUnits, applyCardModes, type Board, type Unit, type ReviewReason, type ReviewState } from '../schema.js'
@@ -25,8 +25,8 @@ import { appendEvent, appendSession, load, save, withLock, writeRun } from '../s
 import { existingMaterials, resolveMaterials } from '../materials.js'
 import { archiveVersion } from '../versions.js'
 import { persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
-import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, concurrencyOf, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewing, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
-import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, driverWithRunOptions, judge, packet, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
+import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, concurrencyOf, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
+import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, driverWithRunOptions, judge, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
 
 /** 将因满槽暂未并发起飞的指定单元记入项目级待派队列 */
 export function enqueuePendingUnits(project: string, ids: string[], deps: DriverDeps): string[] {
@@ -579,8 +579,6 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
   const scenario = deps.resolveScenario?.(loaded.board) ?? null
   const cardDir = scenario != null ? cardDirAbs(scenario) : deps.cardDir
   const figureCardDir = scenario != null ? figureCardDirAbs(scenario) : ''
-  /** 按单元选卡目录：图节点用图卡目录，其余用正文节卡目录（与 packet.ts 同一口径） */
-  const cardDirOf = (u: Unit): string => (u.figure === true && figureCardDir !== '' ? figureCardDir : cardDir)
   const promptTemplate = readPromptTemplate(scenario, deps.sharedRoot ?? '')
   // 节点库：**每波一次**（sync，按 `_index.json` 的 mtime 缓存），不进单元循环
   // （148 json + 146 md 的读盘不能按单元重复做；设计 §7「性能」；场景缺失时自动回落全局节点库）

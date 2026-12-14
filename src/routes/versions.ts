@@ -11,7 +11,7 @@ import { writeFileSyncRetry } from '../fsretry.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import {
-  archiveVersion, artifactSha1, ensureFirstVersion, isFileArtifactOutput, isSafeVersionId,
+  ensureFirstVersion, isFileArtifactOutput, isSafeVersionId,
   listVersions, readVersionBytes, rollbackVersion, updateVersionNote, versionsDir, versionsOverview,
 } from '../versions.js'
 import {

@@ -44,7 +44,6 @@ const libKeyDir = (s: string): string => {
   const parts = libKeyParts(s)
   return parts.length > 1 ? parts[0] : ''
 }
-const libKeyBase = (s: string): string => libKeyParts(s).slice(-1)[0] ?? ''
 const joinLibKey = (dir: string, base: string): string => (dir === '' ? base : dir + '/' + base)
 
 /**

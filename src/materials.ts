@@ -15,10 +15,11 @@
  * （打回重做时会另做一份 `_源/材料快照/<id>/<ts>/`，那是 packet.ts 的事，不影响原文件。）
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { renameSyncRetry, writeFileSyncRetry } from './fsretry.js'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { writeFileSyncRetry } from './fsretry.js'
 import { basename, isAbsolute, join } from 'node:path'
 import { MATERIAL_ACTIONS, MATERIAL_HOWS } from './api.js'
+import { parseKbInputId, resolveKnowledgeMaterialEntry } from './knowledge.js'
 import type { Unit } from './schema.js'
 
 /**
@@ -114,7 +115,18 @@ export function resolveMaterials(dialog: string, unit: Pick<Unit, 'id' | 'inputs
     } catch { exists = false }
     out.push({ abs, rel: abs.startsWith(dialog) ? abs.slice(dialog.length).replace(/^[\\/]/, '') : abs, name: basename(abs), exists, bytes, mtime })
   }
-  for (const p of unit.inputs ?? []) push(toAbs(dialog, String(p)))
+  for (const p of unit.inputs ?? []) {
+    const kbId = parseKbInputId(String(p))
+    if (kbId != null) {
+      const kbMat = resolveKnowledgeMaterialEntry(dialog, kbId)
+      if (kbMat != null && !seen.has(kbMat.abs)) {
+        seen.add(kbMat.abs)
+        out.push(kbMat)
+      }
+      continue
+    }
+    push(toAbs(dialog, String(p)))
+  }
   const dir = materialsDir(dialog, unit.id)
   if (existsSync(dir)) {
     try {

@@ -24,7 +24,7 @@ import { finalMaterialsOf, libraryMeta, resolveMaterials, versionOf } from '../m
 import { isStale, readStoredBaseline } from '../manifest.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
 import { headingNumbersOf } from '../outline.js'
-import { projectOf, resolveBoardFrameworkFile, sendErr, sendJson, stampDocHidden, type AssembleState, type Res, type RunState } from './shared.js'
+import { projectOf, resolveBoardFrameworkFile, sendErr, stampDocHidden, type AssembleState, type Res, type RunState } from './shared.js'
 
 export interface StateCtx {
   stateDir: string

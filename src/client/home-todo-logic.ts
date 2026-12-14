@@ -9,8 +9,19 @@ export const HOME_TODO_SUGGEST_DISMISS_KEY = 'sw-home-todo-suggest-dismiss'
 
 export type HomeTodoSide = 'right' | 'left'
 
+/** 规范化待办栏停靠侧：未设置偏好时默认位于左侧（左待办 · 中项目 · 右便签） */
 export function normalizeTodoSide(raw: unknown): HomeTodoSide {
-  return raw === 'left' ? 'left' : 'right'
+  return raw === 'right' ? 'right' : 'left'
+}
+
+/** 返回对侧停靠方向（待办与便签互为对侧） */
+export function oppositeHomeSide(side: HomeTodoSide): HomeTodoSide {
+  return side === 'left' ? 'right' : 'left'
+}
+
+/** 分级响应式自动收纳判定：右侧栏 <=1360px 退入抽屉，左侧栏 <=1020px 退入抽屉 */
+export function isHomeSideAutoCompacted(side: HomeTodoSide, containerWidth: number): boolean {
+  return side === 'right' ? containerWidth <= 1360 : containerWidth <= 1020
 }
 
 /** 解析已忽略收尾提醒的项目路径集合（兼容旧版单字符串与新版 JSON 数组） */

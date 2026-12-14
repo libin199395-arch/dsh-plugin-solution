@@ -13,10 +13,12 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { readVersionsFullscreenPref, writeVersionsFullscreenPref } from './versions.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
+import { ProjectKnowledgeModal } from './knowledge-project-modals.js'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { CSS } from './styles/index.js'
 import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './entry.js'
+import { VoiceMemoOverlay, requestFocusMemo, useVoiceMemoController } from './voice-memo-hud.js'
 import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -26,11 +28,11 @@ import { stampName } from './unit-content.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
-import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, notifyLibraryMutated, syncDocumentImDock, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
+import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
-import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, respId, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_LIGHT_PALETTE_KEY, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeLightPalette, writeThemePref } from './index-theme-host.js'
+import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, respId, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
@@ -84,9 +86,6 @@ export type {
 
 let mountedThemeDockCount = 0
 let openSessionApi: ((sessionId: string) => void) | null = null
-let pickDirApi: (() => Promise<string | null>) | null = null
-let listDirApi: ((path: string) => Promise<{ entries?: Array<Record<string, unknown>>; path?: string; parent?: string }>) | null = null
-let createDirApi: ((path: string, name: string) => Promise<string>) | null = null
 
 function Work(props: {
   dir: string
@@ -398,6 +397,20 @@ function Work(props: {
   }
   /** v0.32.0：导入方案改成弹窗，不再整页替换工作台 */
   const [importOpen, setImportOpen] = useState(false)
+  const [kbProjOpen, setKbProjOpen] = useState(false)
+  const [kbRevisedCount, setKbRevisedCount] = useState(0)
+  const refreshKbRevisedCount = (): void => {
+    if (path === '') return
+    void apiGet<{ ok?: boolean; revisedCount?: number }>(API + '/knowledge/project-status?dialog=' + encodeURIComponent(path))
+      .then((j) => { if (j.ok === true && typeof j.revisedCount === 'number') setKbRevisedCount(j.revisedCount) })
+      .catch(() => null)
+  }
+  useEffect(() => {
+    refreshKbRevisedCount()
+    const onMut = (): void => refreshKbRevisedCount()
+    if (typeof window !== 'undefined') window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMut)
+    return () => { if (typeof window !== 'undefined') window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMut) }
+  }, [path])
   /** 意见修订中心（MVP）：弹窗开关 + 未闭环意见数角标 */
   const [revisionOpen, setRevisionOpen] = useState(false)
   const [revisionOpenCount, setRevisionOpenCount] = useState(0)
@@ -1104,6 +1117,15 @@ function Work(props: {
           }, navIcon(['M8 3.5v4.5l3 1.8', 'M3.2 8a4.8 4.8 0 1 0 1.2-3.2', 'M3.2 2.8v2.2h2.2']), '版本管理'),
           h('button', {
             className: 'sw-btn sw-h1-tool sw-h1-desktool',
+            title: '知识库：绑定本项目基准知识（自动前置 KV 缓存）、查看章节引用修订差异或打开全局知识库',
+            onClick: () => setKbProjOpen(true),
+          },
+            navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
+            '知识库',
+            kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot', title: `有 ${String(kbRevisedCount)} 处关联知识条目已修订` }, String(kbRevisedCount)) : null,
+          ),
+          h('button', {
+            className: 'sw-btn sw-h1-tool sw-h1-desktool',
             title: '导入方案：解析 docx 过程稿，与当前内容/某版合稿比对后逐节点采纳',
             onClick: () => setImportOpen(true),
           }, navIcon(['M8 2.5v7.2', 'M5.2 7l2.8 2.8L10.8 7', 'M3 11.5v1.8h10v-1.8']), '导入方案'),
@@ -1167,6 +1189,16 @@ function Work(props: {
                 },
                   navIcon(['M8 3.5v4.5l3 1.8', 'M3.2 8a4.8 4.8 0 1 0 1.2-3.2', 'M3.2 2.8v2.2h2.2']),
                   h('span', { className: 'sw-h1-more-item-lbl' }, '版本管理'),
+                ),
+                h('button', {
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-h1-more-item',
+                  onClick: () => { setHeadMoreOpen(false); setKbProjOpen(true) },
+                },
+                  navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
+                  h('span', { className: 'sw-h1-more-item-lbl' }, '知识库'),
+                  kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot' }, String(kbRevisedCount)) : null,
                 ),
                 h('button', {
                   type: 'button',
@@ -1610,6 +1642,18 @@ function Work(props: {
       })
       : null,
     ...renderWorkOverlaysPart2({ closedRef, docFormat, importOpen, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setImportOpen, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
+    kbProjOpen
+      ? h(ProjectKnowledgeModal, {
+        key: 'proj-kb-modal',
+        dir: path,
+        projectName: state?.plan?.name ?? '',
+        nodes: units,
+        toast: props.toast,
+        onRefreshState: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
+        onJumpUnit: (uid: string) => { setKbProjOpen(false); setSel(uid) },
+        onClose: () => { setKbProjOpen(false); refreshKbRevisedCount() },
+      })
+      : null,
   )
 }
 
@@ -1733,6 +1777,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [imOpen, setImOpen] = useState(false)
   const [imThreadId, setImThreadId] = useState('')
   const [imOpenSeq, setImOpenSeq] = useState(0)
+  const [imDraftReq, setImDraftReq] = useState<{ seq: number; text: string } | null>(null)
   const [pendingApprovals, setPendingApprovals] = useState<Array<{ project: string; threadId: string; count: number; earliestAt: number }>>([])
   const [approvalRefreshSeq, setApprovalRefreshSeq] = useState(0)
   const [workIm, setWorkIm] = useState<WorkImBridge | null>(null)
@@ -1746,6 +1791,15 @@ function Dock(props?: { sessionId?: string }): unknown {
     if (timer.current != null) clearTimeout(timer.current)
     timer.current = setTimeout(() => setToastMsg(''), 2600)
   }
+
+  const activeProjNameForVoice = dialog != null
+    ? (allProjects.find((p) => p.dir === dialog)?.name || dialogName(dialog))
+    : ''
+  const voiceCtrl = useVoiceMemoController({
+    projectDir: dialog,
+    projectName: activeProjNameForVoice,
+    toast,
+  })
 
   const onChangeThemePref = (next: SwThemePref): void => {
     setThemePref(next)
@@ -2106,6 +2160,10 @@ function Dock(props?: { sessionId?: string }): unknown {
           pendingApprovalCount: pendingApprovals.reduce((acc, it) => acc + it.count, 0),
           pendingApprovalThreads: pendingApprovals.length,
           hidden: imOpen,
+          voiceRecording: voiceCtrl.recording,
+          onVoicePressStart: voiceCtrl.startVoicePress,
+          onVoiceSlideCancelChange: voiceCtrl.setSlideCancel,
+          onVoicePressEnd: voiceCtrl.endVoicePress,
           onClick: () => {
             const earliest = pendingApprovals[0]
             if (earliest != null) {
@@ -2135,6 +2193,7 @@ function Dock(props?: { sessionId?: string }): unknown {
           selectedUnitId: activeWorkIm?.selectedUnitId ?? '',
           initialThreadId: imThreadId,
           openSeq: imOpenSeq,
+          initialDraftReq: imDraftReq,
           toast,
           onClose: () => {
             applyRootDockLayout({ active: false, width: 0 })
@@ -2186,6 +2245,27 @@ function Dock(props?: { sessionId?: string }): unknown {
           },
         })
         : null,
+      isMainWorkbench
+        ? h(VoiceMemoOverlay, {
+          ctrl: voiceCtrl,
+          toast,
+          onViewMemo: (memoId: string) => {
+            if (dialog != null) {
+              back()
+              setTimeout(() => requestFocusMemo(memoId), 90)
+            } else {
+              requestFocusMemo(memoId)
+            }
+          },
+          onSendToAssistant: (text: string) => {
+            const clean = text.trim()
+            if (clean !== '') {
+              setImDraftReq((prev) => ({ seq: (prev?.seq ?? 0) + 1, text: clean }))
+            }
+            openIm('')
+          },
+        })
+        : null,
       toastMsg === '' ? null : h('div', { className: 'sw-toast' }, toastMsg),
     ),
   )
@@ -2233,11 +2313,7 @@ export function apply(ctx: SlotsCtx): void {
       }).uiWorkspace
       // SessionTarget = SessionId | SubagentAddress：直接传 id 字符串，不要包对象
       openSessionApi = svc?.openSession != null ? (id: string) => { svc.openSession?.(id as never) } : null
-      // 目录能力：宿主没暴露就保持 null，弹层自动重新生成"列目录 + 手输路径"（绝不报"不支持"就完事）
-      pickDirApi = svc?.pickDirectory != null ? () => svc.pickDirectory!() : null
-      listDirApi = svc?.listDirectory != null ? (p: string) => svc.listDirectory!(p) : null
-      createDirApi = svc?.createDirectory != null ? (p: string, name: string) => svc.createDirectory!(p, name) : null
-      return () => { openSessionApi = null; pickDirApi = null; listDirApi = null; createDirApi = null }
+      return () => { openSessionApi = null }
     })
   } catch { /* 旧 version 无 inject 时忽略 */ }
 

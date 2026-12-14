@@ -3,7 +3,6 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
-import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { Sheet, TemplateEditor, buildDefaultGeneratedNodePrompt } from './ui-shared.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
 import { formatDisplayHeadingNum } from '../headingnum.js'

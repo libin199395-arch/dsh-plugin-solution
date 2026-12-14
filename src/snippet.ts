@@ -21,7 +21,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 
 import { writeFileSyncRetry } from './fsretry.js'
-import { isProjectInfoForm } from './formschema.js'
+import { isBlankInfoValue, isProjectInfoForm, parseInfoList } from './formschema.js'
 import { formOutputRel, readStoredFormData, renderTableMarkdown } from './form.js'
 import type { Board, Unit } from './schema.js'
 import type { Scenario } from './scenario.js'
@@ -80,8 +80,6 @@ export interface SnippetIndex {
   entries: SnippetEntry[]
   byId: Map<string, SnippetEntry>
 }
-
-const KEY_RE = /^[A-Za-z][A-Za-z0-9_.-]*$/
 
 /**
  * 加载并校验片段索引。任何一条不合格都累积后一次性抛 SnippetError —— 不静默跳过。
@@ -256,45 +254,7 @@ export function renderSnippet(entry: SnippetEntry, vars: VarTable): { text: stri
   return { text: r.text, used: r.used, hash: varsHash(vars, r.used) }
 }
 
-/** "没填"的占位值：这些值等于没来源，不能当作正文写出去（写了也会被 judge 的禁用词拦下）。 */
-const BLANK_VALUE_RE = /^(?:[（(]\s*(?:待填|缺失|无)\s*[)）]|待填|缺失|无|—+|--+|-|N\/A|n\/a|\/)$/
-
-/**
- * 值算不算"没填"（全仓唯一口径）：parseInfoList 与表单提交校验共用 ——
- * 表单如果收下"无"这类值，写进清单后 parseInfoList 又当没填，下游会报"变量无来源"，
- * 写→读闭环就断了。所以表单侧必须在提交时就用同一把尺子拦掉。
- */
-export const isBlankInfoValue = (v: string): boolean => v.trim() === '' || BLANK_VALUE_RE.test(v.trim())
-
-/**
- * 解析 `_源/项目信息清单.md`：认两种写法 ——
- *  1. 表格行 `| key | value | 来源 | 状态 |`（清单的真实格式）；
- *  2. `key: value` / `- key: value` / `key = value` 行。
- * 键必须是 ASCII 点号键（与片段占位符同一套写法），"（待填）/—/N/A" 这类值按无来源跳过。
- */
-export function parseInfoList(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (line === '') continue
-    if (line.startsWith('|')) {
-      const cells = line.split('|').slice(1)
-      if (cells.length > 0 && cells[cells.length - 1].trim() === '') cells.pop()
-      const key = (cells[0] ?? '').trim()
-      const val = (cells[1] ?? '').trim()
-      if (key === '' || key === '键' || /^:?-+:?$/.test(key)) continue
-      if (!KEY_RE.test(key) || isBlankInfoValue(val)) continue
-      out[key] = val
-      continue
-    }
-    const m = /^(?:[-*+]\s+)?([A-Za-z][A-Za-z0-9_.-]*)\s*[:：=]\s*(.+)$/.exec(line)
-    if (m != null) {
-      const val = m[2].trim()
-      if (!isBlankInfoValue(val)) out[m[1]] = val
-    }
-  }
-  return out
-}
+export { isBlankInfoValue, parseInfoList }
 
 export interface BuildVarsInput {
   project: string

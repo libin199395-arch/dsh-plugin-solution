@@ -15,7 +15,6 @@ import { clearImStreamDomHighlights, collectImBlockMatches, imRenderBlockKey, sp
 export { collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments }
 import { hasActiveWorkspaceModalOverlay } from './im-dock-state.js'
 export { hasActiveWorkspaceModalOverlay }
-import { hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview } from './dshm-file.js'
 import { useAvailableModels } from './node-config-editors.js'
 import type { Node } from './ui-shared.js'
 import { buildImCenterActionsBlock1, buildImCenterActionsBlock2, buildImCenterActionsBlock3, buildImCenterActionsBlock4, buildImCenterActionsBlock5 } from './im-center-actions.js'
@@ -581,6 +580,8 @@ export interface ImCenterModalProps {
   selectedUnitId: string
   initialThreadId?: string
   openSeq?: number
+  /** Prompt 283：语音便签「发给助手」预填草稿请求（按 seq 递增单次消费） */
+  initialDraftReq?: { seq: number; text: string } | null
   toast: (msg: string) => void
   onClose: () => void
   onFocusUnit: (unitId: string, keepOpen?: boolean) => void
@@ -1249,6 +1250,15 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [draft, setDraft] = useState<string>(() => (
     initialTid !== '' ? (imDraftByThread.get(imThreadCacheKey(scopeDir, initialTid)) ?? '') : ''
   ))
+  const lastDraftReqSeqRef = useRef(0)
+  useEffect(() => {
+    const req = props.initialDraftReq
+    if (req == null || req.seq <= lastDraftReqSeqRef.current) return
+    lastDraftReqSeqRef.current = req.seq
+    const txt = req.text.trim()
+    if (txt === '') return
+    setDraft((prev) => (prev.trim() === '' ? txt : `${prev.trim()}\n${txt}`))
+  }, [props.initialDraftReq?.seq])
   const [sending, setSending] = useState(false)
   const [aborting, setAborting] = useState(false)
   const [confirmBusyMap, setConfirmBusyMap] = useState(() => ({} as { [token: string]: boolean }))
@@ -1988,6 +1998,9 @@ const IM_FAB_FALLBACK_H = 48
 const IM_FAB_MARGIN = 12
 
 const IM_FAB_DRAG_THRESHOLD = 5
+const IM_FAB_LONG_PRESS_MOVE_PX = Math.max(IM_FAB_DRAG_THRESHOLD, 6)
+const IM_FAB_LONG_PRESS_MS = 380
+const IM_FAB_SLIDE_CANCEL_PX = 48
 
 export interface ImFabSavedPos {
   xRatio: number
@@ -2010,6 +2023,14 @@ export interface ImFloatingBallProps {
   pendingApprovalThreads?: number
   /** 消息浮窗打开时隐藏，关闭后优雅显现 */
   hidden?: boolean
+  /** 是否正处于长按语音录音态 */
+  voiceRecording?: boolean
+  /** 原地长按 >=380ms 启动语音记录 */
+  onVoicePressStart?: () => void
+  /** 长按期间上滑超过 48px 切换取消态 */
+  onVoiceSlideCancelChange?: (cancel: boolean) => void
+  /** 长按松手/中断结束语音记录 */
+  onVoicePressEnd?: (cancelled: boolean) => void
   onClick: () => void
 }
 
@@ -2096,8 +2117,20 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
     boxW: number
     boxH: number
     moved: boolean
+    longPressed: boolean
+    slideCancel: boolean
   } | null>(null)
+  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const suppressClickRef = useRef(false)
+
+  const clearLongPressTimer = (): void => {
+    if (longPressTimerRef.current != null) {
+      clearTimeout(longPressTimerRef.current)
+      longPressTimerRef.current = null
+    }
+  }
+
+  useEffect(() => () => clearLongPressTimer(), [])
 
   const anomaly = Math.max(0, Math.floor(props.anomalyCount || 0))
   const running = Math.max(0, Math.floor(props.runningCount || 0))
@@ -2130,10 +2163,11 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
   }): void => {
     if (props.hidden === true) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    clearLongPressTimer()
     const rect = e.currentTarget.getBoundingClientRect()
     const box = measureFabBox(fabRef.current ?? e.currentTarget)
     try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* 兼容不支持 capture 的环境 */ }
-    dragRef.current = {
+    const state = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
@@ -2144,6 +2178,23 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
       boxW: box.w,
       boxH: box.h,
       moved: false,
+      longPressed: false,
+      slideCancel: false,
+    }
+    dragRef.current = state
+    if (props.onVoicePressStart != null) {
+      longPressTimerRef.current = setTimeout(() => {
+        longPressTimerRef.current = null
+        const cur = dragRef.current
+        if (cur == null || cur.pointerId !== state.pointerId || cur.moved) return
+        cur.longPressed = true
+        try {
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            navigator.vibrate(18)
+          }
+        } catch { /* ignore */ }
+        props.onVoicePressStart?.()
+      }, IM_FAB_LONG_PRESS_MS)
     }
   }
 
@@ -2152,8 +2203,18 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
     if (d == null || d.pointerId !== e.pointerId) return
     const dx = e.clientX - d.startX
     const dy = e.clientY - d.startY
+    // 长按录音态与拖动严格互斥：进入语音态后仅监听上滑取消，绝不拖动胶囊
+    if (d.longPressed) {
+      const nextCancel = dy < -IM_FAB_SLIDE_CANCEL_PX
+      if (nextCancel !== d.slideCancel) {
+        d.slideCancel = nextCancel
+        props.onVoiceSlideCancelChange?.(nextCancel)
+      }
+      return
+    }
     if (!d.moved) {
-      if (Math.hypot(dx, dy) < IM_FAB_DRAG_THRESHOLD) return
+      if (Math.hypot(dx, dy) < IM_FAB_LONG_PRESS_MOVE_PX) return
+      clearLongPressTimer()
       d.moved = true
       setDragging(true)
     }
@@ -2168,11 +2229,18 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
     setCoords({ left: Math.round(nextLeft), top: Math.round(nextTop) })
   }
 
-  const finishDrag = (e: { pointerId: number; currentTarget: HTMLElement }): void => {
+  const finishDrag = (e: { pointerId: number; currentTarget: HTMLElement }, isCancel = false): void => {
+    clearLongPressTimer()
     const d = dragRef.current
     if (d == null || d.pointerId !== e.pointerId) return
     dragRef.current = null
     try { e.currentTarget.releasePointerCapture?.(e.pointerId) } catch { /* ignore */ }
+    if (d.longPressed) {
+      suppressClickRef.current = true
+      setTimeout(() => { suppressClickRef.current = false }, 0)
+      props.onVoicePressEnd?.(isCancel || d.slideCancel)
+      return
+    }
     if (!d.moved) return
 
     suppressClickRef.current = true
@@ -2220,16 +2288,23 @@ export function ImFloatingBall(props: ImFloatingBallProps): unknown {
   const ball = h('button', {
     ref: fabRef,
     type: 'button',
-    className: 'sw-im-fab' + (dragging ? ' is-dragging' : '') + (approval > 0 ? ' is-approval-pulse' : '') + (props.hidden === true ? ' is-hidden' : ''),
+    className: 'sw-im-fab'
+      + (dragging ? ' is-dragging' : '')
+      + (props.voiceRecording === true ? ' is-voice-recording' : '')
+      + (approval > 0 ? ' is-approval-pulse' : '')
+      + (props.hidden === true ? ' is-hidden' : ''),
     style: fabStyle,
-    title: titleText,
+    title: titleText + ' · 长按可语音记录便签',
     'aria-label': ariaLabel,
     'aria-hidden': props.hidden === true,
     tabIndex: props.hidden === true ? -1 : 0,
     onPointerDown,
     onPointerMove,
-    onPointerUp: finishDrag,
-    onPointerCancel: finishDrag,
+    onPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => finishDrag(e, false),
+    onPointerCancel: (e: { pointerId: number; currentTarget: HTMLElement }) => finishDrag(e, true),
+    onContextMenu: (e: { preventDefault(): void }) => {
+      if (props.onVoicePressStart != null) e.preventDefault()
+    },
     onClick: () => {
       if (suppressClickRef.current || props.hidden === true) return
       props.onClick()

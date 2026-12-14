@@ -38,7 +38,7 @@ import { normalizeInputs, resolveMaterials } from '../materials.js'
 import { parseLock, type Lock } from '../lock.js'
 import { INFO_LIST_REL } from '../form.js'
 import {
-  assetRootOf, errText, projectOf, readBody, safeScenario, sameOrigin, scenarioEditTarget,
+  assetRootOf, errText, projectOf, readBody, sameOrigin, scenarioEditTarget,
   scenarioNodesDir, scenarioTemplateVarsOf, sendErr, sendJson, shareMaterialsOf, snippetDirFor, targetOf,
   type RouteDeps, type RouteHandler,
 } from './shared.js'

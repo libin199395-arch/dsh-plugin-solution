@@ -4,7 +4,6 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
 import {
-  HOME_UNCATEGORIZED_KEY,
   normalizeHomeCategory,
   type CategoryFilterOption,
   type HomeCategoryGroup,

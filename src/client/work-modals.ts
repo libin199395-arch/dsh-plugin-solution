@@ -3,8 +3,7 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
-import { hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview } from './dshm-file.js'
-import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
+import { hasDshmFileLocationBridge, invokeDshmFileLocation } from './dshm-file.js'
 import { Sheet, sizeText, type MaterialCard, type MatsItem, type RUnit } from './ui-shared.js'
 import { MATERIAL_HOWS } from '../api.js'
 import { highlightTokens, LIB_KIND_CLS, LIB_KIND_LABEL, type LibNodeKind } from './work-modals-add.js'

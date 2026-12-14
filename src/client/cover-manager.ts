@@ -10,7 +10,7 @@ import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type { ProjectFormCatalogLite } from './coverblock.js'
 import type { CoverPreviewLine } from './cover-render.js'
-import { fileDataUrl } from './ui-shared.js'
+import { fileDataUrl } from './ui-shared-base.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 
 export type CoverEntryView = { id: string; name: string; lineCount?: number; updatedAt?: string; sourceName?: string }

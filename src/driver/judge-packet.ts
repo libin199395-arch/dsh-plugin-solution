@@ -31,7 +31,7 @@ import { appendEvent, load, save, withLock } from '../store.js'
 import { finalMaterialsOf } from '../materials.js'
 import { currentBaselineRef } from '../manifest.js'
 import { archiveVersion } from '../versions.js'
-import { concurrencyOf, type DriverDeps, pushEvidence, reviewing, type UnitResult } from './runtime-state.js'
+import { concurrencyOf, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
 
 /** 当前写手池与宿主名额是否仍有空槽可立刻并发派 */
 export function hasWriteCapacity(project: string, deps: DriverDeps): boolean {

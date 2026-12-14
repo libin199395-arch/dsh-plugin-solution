@@ -5,7 +5,7 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type {
-  ScenarioLibraryNodeView, ScenarioSlotView, ScenarioStructureResponse,
+  ScenarioSlotView, ScenarioStructureResponse,
   ScenarioStructureSaveResponse, ScenarioSyncProjectView, ScenarioSyncResponse,
   ScenarioSyncResultView, ScenarioSyncTargetsResponse, ScenarioView,
 } from '../api.js'

@@ -1,0 +1,449 @@
+/**
+ * 首页备忘便签（Memo）HTTP 路由：
+ *  - `GET /memos`：读取 `<dataRoot>/shared/memos.json` 全部便签；
+ *  - `POST /memos`：执行新增（add）、修改/配色/置顶（update）、删除（delete）与一键转为待办（to-todo）；
+ *  - `GET /memos/audio?file=<name>`：安全读取 `<dataRoot>/shared/memo-audio/<name>`（严格防穿越 + nosniff）。
+ */
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { extname } from 'node:path'
+import {
+  detectAsrAudioFormat,
+  readAsrConfigStatus,
+  resolveAsrCredentials,
+  saveAsrConfig,
+  transcribeWithDeepSeekAsr,
+} from '../asr.js'
+import {
+  addHomeMemo,
+  deleteHomeMemo,
+  homeMemosFile,
+  isSafeMemoAudioFileName,
+  readHomeMemos,
+  resolveMemoAudioPath,
+  saveMemoAudioFile,
+  updateHomeMemo,
+  withMemoWriteLock,
+} from '../memos.js'
+import {
+  HOME_BILLING_PROJECT,
+  HOME_BILLING_PROJECT_NAME,
+  appendBillingRecord,
+  asrCostOf,
+} from '../billing.js'
+import { addHomeTodo, homeTodosFile } from '../todos.js'
+import {
+  assetRootOf,
+  errText,
+  readBody,
+  sameOrigin,
+  sendErr,
+  sendJson,
+  targetOf,
+  type RouteDeps,
+  type RouteHandler,
+} from './shared.js'
+
+const MAX_VOICE_JSON_BYTES = 12 * 1024 * 1024
+const VOICE_PENDING_TEXT = '语音便签（待转写）'
+
+function recordAsrBilling(
+  stateDir: string,
+  meta: { projectDir?: string; projectName?: string; audioMs: number },
+): void {
+  const safeMs = Math.max(100, Math.round(meta.audioMs))
+  const secText = (safeMs / 1000).toFixed(1)
+  const pDir = typeof meta.projectDir === 'string' ? meta.projectDir.trim() : ''
+  const pName = typeof meta.projectName === 'string' ? meta.projectName.trim() : ''
+  appendBillingRecord(stateDir, {
+    category: 'asr',
+    project: pDir !== '' ? pDir : HOME_BILLING_PROJECT,
+    projectName: pDir !== '' ? (pName || undefined) : HOME_BILLING_PROJECT_NAME,
+    model: 'deepseek-asr',
+    label: `语音便签转写（${secText}s）`,
+    audioMs: safeMs,
+    toolCost: asrCostOf(safeMs),
+  })
+}
+
+function decodeAudioBase64(raw: unknown): Buffer {
+  if (typeof raw !== 'string') throw new Error('缺少录音音频数据')
+  const trimmed = raw.trim()
+  if (trimmed === '') throw new Error('录音音频数据为空')
+  const comma = trimmed.startsWith('data:') ? trimmed.indexOf(',') : -1
+  const b64 = comma >= 0 ? trimmed.slice(comma + 1).trim() : trimmed
+  if (b64 === '') throw new Error('录音音频数据为空')
+  return Buffer.from(b64, 'base64')
+}
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+}
+
+function deriveTodoTextFromMemo(title?: string, content?: string): string {
+  const cleanTitle = typeof title === 'string' ? title.replace(/[\r\n\t]+/g, ' ').trim() : ''
+  if (cleanTitle !== '') return cleanTitle
+  const lines = String(content ?? '').replace(/\r\n?/g, '\n').split('\n')
+  for (const line of lines) {
+    const cleaned = line
+      .replace(/^\s*(?:(?:#{1,6}\s+|[-*•·]\s+|(?:\d+[.)、])\s+|\[[ xX]?\]\s+))+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (cleaned !== '') return cleaned
+  }
+  return ''
+}
+
+export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
+  const assetRoot = assetRootOf(deps)
+  return [
+    {
+      match: (method, sub) => method === 'GET' && sub === '/memos',
+      run: async (_req, res) => {
+        try {
+          const items = readHomeMemos(assetRoot)
+          sendJson(res, 200, { ok: true, items, file: homeMemosFile(assetRoot) })
+        } catch (e) {
+          sendErr(res, 500, '读取备忘便签失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/memos/audio',
+      run: async (_req, res, u) => {
+        const rawFile = (u.searchParams.get('file') ?? '').trim()
+        if (!isSafeMemoAudioFileName(rawFile)) {
+          return sendErr(res, 400, '非法的音频文件名（仅允许安全 .wav / .ogg 文件）')
+        }
+        const target = resolveMemoAudioPath(assetRoot, rawFile)
+        if (target == null) {
+          return sendErr(res, 400, '非法的音频文件路径')
+        }
+        if (!existsSync(target)) {
+          return sendErr(res, 404, '便签音频文件不存在')
+        }
+        try {
+          const buf = readFileSync(target)
+          const ext = extname(target).toLowerCase()
+          const mime = AUDIO_MIME_BY_EXT[ext] ?? 'application/octet-stream'
+          res.writeHead(200, {
+            'Content-Type': mime,
+            'Content-Length': String(buf.byteLength),
+            'Cache-Control': 'private, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
+          })
+          res.end(buf)
+        } catch (e) {
+          sendErr(res, 500, '读取便签音频失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/memos/asr-config',
+      run: async (_req, res) => {
+        try {
+          const status = readAsrConfigStatus(deps.stateDir)
+          sendJson(res, 200, { ok: true, ...status })
+        } catch (e) {
+          sendErr(res, 500, '读取语音转写配置失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/memos/asr-config',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        try {
+          const status = saveAsrConfig(deps.stateDir, {
+            ...(body.apiKey === null || typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
+            ...(body.clearKey === true ? { clearKey: true } : {}),
+            ...(body.endpoint === null || typeof body.endpoint === 'string' ? { endpoint: body.endpoint } : {}),
+          })
+          return sendJson(res, 200, { ok: true, ...status })
+        } catch (e) {
+          return sendErr(res, 400, errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/memos/voice',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        let body: Record<string, unknown> | null
+        try {
+          body = await readBody(req, MAX_VOICE_JSON_BYTES)
+        } catch (e) {
+          const code = (e as { code?: string }).code
+          if (code === 'BODY_TOO_LARGE') return sendErr(res, 413, '录音请求体积超过 12 MiB 上限')
+          return sendErr(res, 400, errText(e))
+        }
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const file = homeMemosFile(assetRoot)
+        try {
+          const audioBuf = decodeAudioBase64(body.audioBase64)
+          const fmt = detectAsrAudioFormat(audioBuf)
+          const audioFileName = `vm_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}${fmt.ext}`
+          const safeProjDir = targetOf({
+            dialog: typeof body.dialog === 'string' ? body.dialog : '',
+            project: typeof body.projectDir === 'string'
+              ? body.projectDir
+              : (typeof body.project === 'string' ? body.project : ''),
+          })
+          const projectName = safeProjDir !== '' && typeof body.projectName === 'string'
+            ? body.projectName.trim().slice(0, 160)
+            : ''
+          const rawDuration = typeof body.durationSec === 'number' && Number.isFinite(body.durationSec) && body.durationSec >= 0
+            ? Math.round(body.durationSec * 10) / 10
+            : undefined
+          const color = typeof body.color === 'string' ? body.color : 'paper'
+
+          // 先落盘音频并创建语音便签保底，绝不丢录音
+          const created = await withMemoWriteLock(assetRoot, () => {
+            saveMemoAudioFile(assetRoot, audioFileName, audioBuf)
+            return addHomeMemo(assetRoot, {
+              content: VOICE_PENDING_TEXT,
+              color,
+              ...(safeProjDir !== '' ? { projectDir: safeProjDir } : {}),
+              ...(projectName !== '' ? { projectName } : {}),
+              source: 'voice',
+              audioFile: audioFileName,
+              ...(rawDuration !== undefined ? { audioDurationSec: rawDuration } : {}),
+            })
+          })
+
+          const creds = resolveAsrCredentials(deps.stateDir)
+          if (creds.apiKey === '') {
+            return sendJson(res, 200, {
+              ok: true,
+              item: created.item,
+              items: created.items,
+              transcribed: false,
+              needConfig: true,
+              file,
+            })
+          }
+
+          try {
+            const asr = await transcribeWithDeepSeekAsr({
+              audio: audioBuf,
+              apiKey: creds.apiKey,
+              endpoint: creds.endpoint,
+              fetchImpl: deps.asrFetch,
+            })
+            const finalText = asr.text !== '' ? asr.text : '（未识别到清晰语音内容）'
+            const finalDur = asr.durationMs != null
+              ? Math.round((asr.durationMs / 1000) * 10) / 10
+              : rawDuration
+            const billAudioMs = asr.durationMs != null && asr.durationMs > 0
+              ? asr.durationMs
+              : Math.max(500, Math.round((rawDuration ?? 1) * 1000))
+            recordAsrBilling(deps.stateDir, {
+              projectDir: safeProjDir,
+              projectName,
+              audioMs: billAudioMs,
+            })
+            const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, created.item.id, {
+              content: finalText,
+              ...(finalDur !== undefined ? { audioDurationSec: finalDur } : {}),
+              transcribeError: '',
+            }))
+            return sendJson(res, 200, {
+              ok: true,
+              item: updated.item,
+              items: updated.items,
+              transcribed: true,
+              file,
+            })
+          } catch (asrErr) {
+            const msg = errText(asrErr)
+            const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, created.item.id, {
+              content: VOICE_PENDING_TEXT,
+              transcribeError: msg,
+            }))
+            return sendJson(res, 200, {
+              ok: true,
+              item: updated.item,
+              items: updated.items,
+              transcribed: false,
+              transcribeError: msg,
+              file,
+            })
+          }
+        } catch (e) {
+          const msg = errText(e)
+          const status = msg.includes('8 MiB') ? 413 : 400
+          return sendErr(res, status, msg)
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/memos/transcribe',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const memoId = typeof body.memoId === 'string'
+          ? body.memoId.trim()
+          : (typeof body.id === 'string' ? body.id.trim() : '')
+        if (memoId === '') return sendErr(res, 400, '缺少便签 ID')
+        const file = homeMemosFile(assetRoot)
+        const memos = readHomeMemos(assetRoot)
+        const targetMemo = memos.find((m) => m.id === memoId)
+        if (targetMemo == null) return sendErr(res, 404, '未找到对应的便签')
+        if (!targetMemo.audioFile || !isSafeMemoAudioFileName(targetMemo.audioFile)) {
+          return sendErr(res, 400, '该便签没有可转写的关联录音')
+        }
+        const audioPath = resolveMemoAudioPath(assetRoot, targetMemo.audioFile)
+        if (audioPath == null || !existsSync(audioPath)) {
+          return sendErr(res, 404, '关联录音文件不存在')
+        }
+        const creds = resolveAsrCredentials(deps.stateDir)
+        if (creds.apiKey === '') {
+          return sendErr(res, 400, '尚未配置 DeepSeek 语音转文字 API Key', { needConfig: true })
+        }
+        try {
+          const audioBuf = readFileSync(audioPath)
+          const asr = await transcribeWithDeepSeekAsr({
+            audio: audioBuf,
+            apiKey: creds.apiKey,
+            endpoint: creds.endpoint,
+            fetchImpl: deps.asrFetch,
+          })
+          const finalText = asr.text !== '' ? asr.text : '（未识别到清晰语音内容）'
+          const finalDur = asr.durationMs != null
+            ? Math.round((asr.durationMs / 1000) * 10) / 10
+            : targetMemo.audioDurationSec
+          const billAudioMs = asr.durationMs != null && asr.durationMs > 0
+            ? asr.durationMs
+            : Math.max(500, Math.round((targetMemo.audioDurationSec ?? 1) * 1000))
+          recordAsrBilling(deps.stateDir, {
+            projectDir: targetMemo.projectDir,
+            projectName: targetMemo.projectName,
+            audioMs: billAudioMs,
+          })
+          const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, memoId, {
+            content: finalText,
+            ...(finalDur !== undefined ? { audioDurationSec: finalDur } : {}),
+            transcribeError: '',
+          }))
+          return sendJson(res, 200, {
+            ok: true,
+            item: updated.item,
+            items: updated.items,
+            transcribed: true,
+            file,
+          })
+        } catch (e) {
+          const msg = errText(e)
+          try {
+            const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, memoId, {
+              transcribeError: msg,
+            }))
+            return sendJson(res, 200, {
+              ok: true,
+              item: updated.item,
+              items: updated.items,
+              transcribed: false,
+              transcribeError: msg,
+              file,
+            })
+          } catch {
+            return sendErr(res, 400, msg)
+          }
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/memos',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        const file = homeMemosFile(assetRoot)
+        try {
+          const result = await withMemoWriteLock(assetRoot, () => {
+            if (action === 'add') {
+              const { item, items } = addHomeMemo(assetRoot, {
+                title: typeof body.title === 'string' ? body.title : undefined,
+                content: typeof body.content === 'string' ? body.content : '',
+                color: typeof body.color === 'string' ? body.color : undefined,
+                pinned: body.pinned === true,
+                projectDir: typeof body.projectDir === 'string' ? body.projectDir : undefined,
+                projectName: typeof body.projectName === 'string' ? body.projectName : undefined,
+                source: body.source === 'voice' ? 'voice' : (body.source === 'text' ? 'text' : undefined),
+                audioFile: typeof body.audioFile === 'string' ? body.audioFile : undefined,
+                audioDurationSec: typeof body.audioDurationSec === 'number' ? body.audioDurationSec : undefined,
+                transcribeError: typeof body.transcribeError === 'string' ? body.transcribeError : undefined,
+              })
+              return { ok: true, item, items, file }
+            }
+            if (action === 'update') {
+              const id = typeof body.id === 'string' ? body.id : ''
+              const { item, items } = updateHomeMemo(assetRoot, id, {
+                ...(typeof body.title === 'string' ? { title: body.title } : {}),
+                ...(typeof body.content === 'string' ? { content: body.content } : {}),
+                ...(typeof body.color === 'string' ? { color: body.color } : {}),
+                ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+                ...(typeof body.projectDir === 'string' ? { projectDir: body.projectDir } : {}),
+                ...(typeof body.projectName === 'string' ? { projectName: body.projectName } : {}),
+                ...(body.source === 'voice' || body.source === 'text' ? { source: body.source } : {}),
+                ...(typeof body.audioFile === 'string' ? { audioFile: body.audioFile } : {}),
+                ...(typeof body.audioDurationSec === 'number' ? { audioDurationSec: body.audioDurationSec } : {}),
+                ...(typeof body.transcribeError === 'string' ? { transcribeError: body.transcribeError } : {}),
+              })
+              return { ok: true, item, items, file }
+            }
+            if (action === 'delete') {
+              const id = typeof body.id === 'string' ? body.id : ''
+              const { removed, removedAudio, items } = deleteHomeMemo(assetRoot, id)
+              return { ok: true, removed, ...(removedAudio !== undefined ? { removedAudio } : {}), items, file }
+            }
+            if (action === 'to-todo') {
+              const id = typeof body.id === 'string' ? body.id.trim() : ''
+              const memos = readHomeMemos(assetRoot)
+              const memo = id !== '' ? memos.find((m) => m.id === id) : undefined
+              if (id !== '' && memo == null) {
+                throw new Error('未找到对应的便签')
+              }
+              const explicitText = typeof body.text === 'string' ? body.text.trim() : ''
+              const todoText = explicitText !== ''
+                ? explicitText
+                : deriveTodoTextFromMemo(memo?.title, memo?.content)
+              if (todoText === '') {
+                throw new Error('待办内容不能为空')
+              }
+              const projectDir = typeof body.projectDir === 'string' ? body.projectDir : memo?.projectDir
+              const projectName = typeof body.projectName === 'string' ? body.projectName : memo?.projectName
+              const added = addHomeTodo(assetRoot, {
+                text: todoText,
+                projectDir,
+                projectName,
+                dueDate: typeof body.dueDate === 'string' ? body.dueDate : undefined,
+                dueTime: typeof body.dueTime === 'string' ? body.dueTime : undefined,
+                pinned: body.pinned === true,
+              })
+              return {
+                ok: true,
+                todoItem: added.item,
+                todos: added.items,
+                ...(memo != null ? { memoItem: memo } : {}),
+                file: homeTodosFile(assetRoot),
+              }
+            }
+            return null
+          })
+          if (result == null) {
+            return sendErr(res, 400, '未知的便签操作类型：' + (action || '(空)'))
+          }
+          return sendJson(res, 200, result)
+        } catch (e) {
+          return sendErr(res, 400, errText(e))
+        }
+      },
+    },
+  ]
+}

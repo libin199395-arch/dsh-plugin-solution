@@ -11,21 +11,20 @@
  * 「节点库 md 渲染出的六类提示词 + 自查清单」这一套，缺了就在派工前拦下（driver 报缺提示词）。
  */
 import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, sep } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { outputAbs } from './artifact.js'
 import { ensureXlsxSidecar, isParseableXlsxPath } from './xlsxparse.js'
 import type { UnitBriefView } from './api.js'
 import { renderRefs, stripCheckbox } from './brief.js'
-import { buildPacket, renderTemplate, type RenderContext, type RenderNote, type RenderUnit, type RenderUpstream } from './render.js'
+import { buildPacket, type RenderContext, type RenderNote, type RenderUnit, type RenderUpstream } from './render.js'
 import { resolveFrom } from './scenepath.js'
 import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
-import { existingMaterials, resolveMaterials, stampLocal, type Material } from './materials.js'
+import { existingMaterials, resolveMaterials } from './materials.js'
 import { INFO_LIST_REL } from './form.js'
 import { isFreezeUnit, isRegenReasons } from './gatelogic.js'
 import { scopeOf, workDirOf } from './scope.js'
 import { actionRoleOf, defaultActionSentence } from './actionsentence.js'
-import { PROMPT_SECTION_TITLES } from './template.js'
 
 export interface PacketInput {
   /** 对话目录（板子所在目录）绝对路径 */
@@ -231,42 +230,6 @@ function historyOfNotes(unit: Unit, notes: readonly RenderNote[] | undefined): R
   return note === '' ? [] : [{ text: note }]
 }
 
-/**
- * v0.45.7 紧凑派工：把「用户补充」摊成 `## 文字——时间戳` / `## 文档——路径`。
- * 打回时只保留上次生成之后新增的补充（upstream 是任务输入，始终保留）。
- */
-function compactSupplements(ups: readonly RenderUpstream[], notes: readonly RenderNote[], mats: readonly Material[], after: string): string {
-  const afterMs = after === '' ? 0 : Date.parse(after)
-  const isNew = (iso: string | undefined): boolean => {
-    if (!Number.isFinite(afterMs) || afterMs <= 0) return true
-    if (iso == null || iso === '') return true
-    const t = Date.parse(iso)
-    return !Number.isFinite(t) || t > afterMs
-  }
-  const local = (iso: string | undefined): string => {
-    if (iso == null || iso === '') return ''
-    const d = new Date(iso)
-    return Number.isNaN(d.getTime()) ? iso : stampLocal(d)
-  }
-  const lines: string[] = []
-  for (const note of notes) {
-    if (!isNew(note.ts)) continue
-    const text = String(note.text ?? '').replace(/\s*\r?\n\s*/g, ' ').trim()
-    if (text === '') continue
-    const ts = local(note.ts)
-    lines.push('## ' + text + (ts === '' ? '' : '——' + ts))
-  }
-  for (const m of mats) {
-    if (!isNew(m.mtime)) continue
-    lines.push('## ' + m.name + '——' + m.abs)
-  }
-  for (const up of ups) {
-    if (up.path === '' && up.title === '') continue
-    lines.push('## ' + up.title + '——' + (up.path === '' ? '（无产物路径）' : up.path) + (up.exists ? '' : '（不存在）'))
-  }
-  return lines.length === 0 ? '（无）' : lines.join('\n')
-}
-
 /** 节点产出物默认文件夹：项目目录/<节点名称>（去掉 Windows 非法字符） */
 function defaultOutDir(dialog: string, title: string): string {
   const name = String(title || '未命名节点').replace(/[\\/:*?"<>|\r\n\t]/g, '_').trim() || '未命名节点'
@@ -450,7 +413,10 @@ function materialsBlockOf(
       }
     }
   }
-  for (const m of spec.must.materials) row('素材', m, true)
+  for (const m of spec.must.materials) {
+    const preloaded = m.exists && m.nodeId != null && sharedPrefixNodeIds?.has(m.nodeId) === true
+    row(m.label || '素材', m, !preloaded, preloaded)
+  }
   if (spec.must.prev != null) row('上一版', spec.must.prev, false)
   for (const u of spec.must.upstreams) {
     const preloaded = u.exists && u.nodeId != null && sharedPrefixNodeIds?.has(u.nodeId) === true

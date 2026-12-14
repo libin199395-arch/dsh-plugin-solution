@@ -17,8 +17,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { writeFileSyncRetry } from './fsretry.js'
-import { isProjectInfoForm } from './formschema.js'
-import { isBlankInfoValue, parseInfoList } from './snippet.js'
+import { isBlankInfoValue, isProjectInfoForm, parseInfoList } from './formschema.js'
 import type { FormTableRow, FormTables } from './api.js'
 import type { FormField, Unit, UnitForm } from './schema.js'
 

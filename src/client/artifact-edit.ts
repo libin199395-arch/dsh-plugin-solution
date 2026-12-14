@@ -20,6 +20,7 @@ import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, UiIcon, useMobileNarro
 import { findAllMatchOffsets, replaceAllLiteral } from './search-modal.js'
 import { SvgEditorModal } from './svg-editor.js'
 import { VersionNoteModal } from './version-note.js'
+import { KnowledgeInsertModal } from './knowledge-project-modals.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 
 export type ArtifactEditViewMode = 'view' | 'edit'
@@ -158,6 +159,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const [localMediaRev, setLocalMediaRev] = useState(0)
   const mediaRev = (props.mediaRev ?? 0) + localMediaRev
   const [svgEditRel, setSvgEditRel] = useState('')
+  const [kbInsertOpen, setKbInsertOpen] = useState(false)
   const [tableModal, setTableModal] = useState<{
     initial: MdTable
     range: { start: number; end: number } | null
@@ -633,6 +635,17 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       ),
       h('button', {
         type: 'button',
+        className: 'sw-mini',
+        title: '从全局知识库选择段落直接插入，或由 AI 按当前项目信息改写后插入',
+        onClick: () => { if (editView === 'view') setEditView('edit'); setKbInsertOpen(true) },
+      },
+        h('svg', { width: 13.5, height: 13.5, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M3.5 2.5h9v11h-9zM5.8 5.5h4.5M5.8 8h4.5M5.8 10.5h3' }),
+        ),
+        '知识库',
+      ),
+      h('button', {
+        type: 'button',
         className: 'sw-mini sw-artedit-mob-find' + (editFindOpen && !editFindRepOpen ? ' on' : ''),
         title: '本节查找（Ctrl+F）',
         onClick: toggleFindOnly,
@@ -665,6 +678,17 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           title: '在渲染态直接点击段落、标题、题注、表格与图片进行编辑',
           onClick: () => setEditView('edit'),
         }, '编辑'),
+      ),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        title: '从全局知识库选择段落直接插入本节，或由 AI 按当前项目信息自动改写后插入',
+        onClick: () => { if (editView === 'view') setEditView('edit'); setKbInsertOpen(true) },
+      },
+        h('svg', { width: 13.5, height: 13.5, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M3.5 2.5h9v11h-9zM5.8 5.5h4.5M5.8 8h4.5M5.8 10.5h3' }),
+        ),
+        '引用知识库',
       ),
       h('button', {
         type: 'button',
@@ -881,18 +905,23 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                   ? h(ArtPreview, {
                     text: draft,
                     dir: props.dir,
+                    docFormat,
                     onPreview: props.onPreviewImage,
                     rev: mediaRev,
                     highlight: activeHlSpec,
                   })
-                  : h('div', { className: 'sw-be-paper standalone', style: padStyle },
-                    h(ArtPreview, {
-                      text: draft,
-                      dir: props.dir,
-                      onPreview: props.onPreviewImage,
-                      rev: mediaRev,
-                      highlight: activeHlSpec,
-                    }),
+                  : h('div', { className: 'sw-be-sheets standalone' },
+                    h('div', { className: 'sw-be-sheet', style: padStyle },
+                      h(ArtPreview, {
+                        text: draft,
+                        dir: props.dir,
+                        docFormat,
+                        density: 'paper',
+                        onPreview: props.onPreviewImage,
+                        rev: mediaRev,
+                        highlight: activeHlSpec,
+                      }),
+                    ),
                   ),
             ),
         ),
@@ -911,6 +940,22 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         busy: saveBusy,
         onConfirm: (note: string) => { void commitSaveContent(note) },
         onCancel: () => { if (!saveBusy) setNoteModalOpen(false) },
+      })
+      : null,
+    kbInsertOpen
+      ? h(KnowledgeInsertModal, {
+        dir: props.dir,
+        unitId: props.nodeId,
+        unitTitle: props.sub ?? props.title,
+        toast: props.toast,
+        onInsert: (snippetMd: string) => {
+          editorFlushRef.current?.()
+          const base = draftRef.current
+          const sep = base.trim() === '' ? '' : (base.endsWith('\n\n') ? '' : (base.endsWith('\n') ? '\n' : '\n\n'))
+          applyDraftEdit(base + sep + snippetMd.trim() + '\n')
+          props.toast('已插入知识库片段（Ctrl+Z 可撤销）')
+        },
+        onClose: () => setKbInsertOpen(false),
       })
       : null,
     svgEditRel !== ''

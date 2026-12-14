@@ -1,0 +1,356 @@
+/**
+ * DeepSeek 官方 ASR 语音转文字引擎与本机密钥安全存储：
+ *  - 密钥配置仅落盘于本机 `<stateDir>/asr-config.json`（严禁写入 `<dataRoot>/shared/`，绝不随 OneDrive 云同步泄漏）；
+ *  - 凭据优先级：`<stateDir>/asr-config.json` 中 `apiKey` > `process.env.DEEPSEEK_API_KEY`；
+ *  - 对外状态接口仅返回掩码提示（如 `sk-****1234`），绝不返回明文 API Key；
+ *  - 调用 `POST https://api.deepseek.com/v1/tools/asr`（multipart/form-data，字段名 `file`），零第三方依赖。
+ */
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { writeFileAtomic } from './fsretry.js'
+
+export const ASR_CONFIG_SCHEMA = 'dsh-asr-config/1'
+export const DEFAULT_DEEPSEEK_ASR_ENDPOINT = 'https://api.deepseek.com/v1/tools/asr'
+export const MAX_ASR_AUDIO_BYTES = 8 * 1024 * 1024
+export const DEFAULT_ASR_TIMEOUT_MS = 60_000
+
+export type AsrConfigSource = 'config' | 'env' | 'none'
+
+export interface AsrConfigDisk {
+  schema: typeof ASR_CONFIG_SCHEMA
+  apiKey?: string
+  endpoint?: string
+  updatedAt: string
+}
+
+export interface AsrConfigStatus {
+  configured: boolean
+  source: AsrConfigSource
+  endpoint: string
+  keyHint: string
+}
+
+export interface AsrDetectedAudio {
+  ext: '.wav' | '.ogg'
+  mime: 'audio/wav' | 'audio/ogg'
+  fileName: 'voice.wav' | 'voice.ogg'
+}
+
+export interface DeepSeekAsrResult {
+  text: string
+  requestId?: string
+  durationMs?: number
+}
+
+export type AsrFetchFn = (input: string, init?: RequestInit) => Promise<Response>
+
+/** 本机 ASR 配置文件路径：严格落盘于 `<stateDir>/asr-config.json`，与 `<dataRoot>/shared/` 完全隔离 */
+export function asrConfigFile(stateDir: string): string {
+  return join(stateDir, 'asr-config.json')
+}
+
+/** 校验自定义 ASR 接口地址：仅允许 http:// 或 https:// */
+export function isValidAsrEndpoint(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const s = raw.trim()
+  if (s === '' || s.length > 500) return false
+  try {
+    const u = new URL(s)
+    return u.protocol === 'http:' || u.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/** 自动清洗粘贴的 API Key：剥离首尾引号及误带前缀 `Bearer `（不区分大小写） */
+export function cleanAsrApiKey(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  let s = raw.trim()
+  while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`')))) {
+    s = s.slice(1, -1).trim()
+  }
+  s = s.replace(/^(?:bearer\s+)+/i, '').trim()
+  while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) || (s.startsWith('`') && s.endsWith('`')))) {
+    s = s.slice(1, -1).trim()
+  }
+  return s
+}
+
+/** 脱敏错误信息中的潜在密钥片段，防止任何 sk- / Bearer 片段暴露 */
+function sanitizeAsrErrorDetail(detail: string): string {
+  return detail
+    .replace(/bearer\s+\S+/gi, 'Bearer ***')
+    .replace(/sk-[a-zA-Z0-9_-]{3,}/g, 'sk-****')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 120)
+}
+
+/** 脱敏掩码（绝不回传明文 Key） */
+export function maskApiKey(rawKey: string): string {
+  const k = cleanAsrApiKey(rawKey)
+  if (k === '') return ''
+  if (k.length <= 8) return '*'.repeat(Math.max(4, k.length))
+  if (k.startsWith('sk-')) return `sk-****${k.slice(-4)}`
+  return `${k.slice(0, 3)}****${k.slice(-4)}`
+}
+
+function readAsrConfigDisk(stateDir: string): AsrConfigDisk | null {
+  const file = asrConfigFile(stateDir)
+  if (!existsSync(file)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> | null
+    if (parsed == null || typeof parsed !== 'object') return null
+    const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : ''
+    const endpoint = typeof parsed.endpoint === 'string' && isValidAsrEndpoint(parsed.endpoint)
+      ? parsed.endpoint.trim()
+      : ''
+    return {
+      schema: ASR_CONFIG_SCHEMA,
+      ...(apiKey !== '' ? { apiKey } : {}),
+      ...(endpoint !== '' ? { endpoint } : {}),
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+/** 解析生效的 ASR 凭据（仅供服务端内部发起请求使用，严禁直接序列化回前端） */
+export function resolveAsrCredentials(
+  stateDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): { apiKey: string; source: AsrConfigSource; endpoint: string } {
+  const disk = readAsrConfigDisk(stateDir)
+  const endpoint = disk?.endpoint && isValidAsrEndpoint(disk.endpoint)
+    ? disk.endpoint
+    : DEFAULT_DEEPSEEK_ASR_ENDPOINT
+  const diskKey = cleanAsrApiKey(disk?.apiKey)
+  if (diskKey !== '') {
+    return { apiKey: diskKey, source: 'config', endpoint }
+  }
+  const envKey = cleanAsrApiKey(env.DEEPSEEK_API_KEY)
+  if (envKey !== '') {
+    return { apiKey: envKey, source: 'env', endpoint }
+  }
+  return { apiKey: '', source: 'none', endpoint }
+}
+
+/** 读取脱敏配置状态（绝不返回明文 API Key） */
+export function readAsrConfigStatus(
+  stateDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AsrConfigStatus {
+  const creds = resolveAsrCredentials(stateDir, env)
+  return {
+    configured: creds.apiKey !== '',
+    source: creds.source,
+    endpoint: creds.endpoint,
+    keyHint: creds.apiKey !== '' ? maskApiKey(creds.apiKey) : '',
+  }
+}
+
+export interface SaveAsrConfigPatch {
+  apiKey?: string | null
+  clearKey?: boolean
+  endpoint?: string | null
+}
+
+/** 原子保存/更新本机 ASR 配置（支持更新 Key、清空 Key、配置或重置自定义 endpoint） */
+export function saveAsrConfig(
+  stateDir: string,
+  patch: SaveAsrConfigPatch,
+  env: NodeJS.ProcessEnv = process.env,
+): AsrConfigStatus {
+  const prev = readAsrConfigDisk(stateDir)
+  let nextKey = prev?.apiKey ?? ''
+  if (patch.clearKey === true || patch.apiKey === null) {
+    nextKey = ''
+  } else if (typeof patch.apiKey === 'string') {
+    const trimmed = cleanAsrApiKey(patch.apiKey)
+    if (trimmed === '') {
+      nextKey = ''
+    } else {
+      if (trimmed.length > 256 || /[\r\n\0]/.test(trimmed)) {
+        throw new Error('API Key 格式非法')
+      }
+      nextKey = trimmed
+    }
+  }
+
+  let nextEndpoint = prev?.endpoint ?? ''
+  if (patch.endpoint !== undefined) {
+    if (patch.endpoint === null || patch.endpoint.trim() === '') {
+      nextEndpoint = ''
+    } else {
+      const ep = patch.endpoint.trim()
+      if (!isValidAsrEndpoint(ep)) {
+        throw new Error('ASR 接口地址非法（仅允许 http:// 或 https://）')
+      }
+      nextEndpoint = ep === DEFAULT_DEEPSEEK_ASR_ENDPOINT ? '' : ep
+    }
+  }
+
+  const file = asrConfigFile(stateDir)
+  mkdirSync(dirname(file), { recursive: true })
+  const payload: AsrConfigDisk = {
+    schema: ASR_CONFIG_SCHEMA,
+    ...(nextKey !== '' ? { apiKey: nextKey } : {}),
+    ...(nextEndpoint !== '' ? { endpoint: nextEndpoint } : {}),
+    updatedAt: new Date().toISOString(),
+  }
+  writeFileAtomic(file, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+  return readAsrConfigStatus(stateDir, env)
+}
+
+function isPcm16WavBuffer(buf: Uint8Array): boolean {
+  if (buf.byteLength < 44) return false
+  if (
+    buf[0] !== 0x52 || buf[1] !== 0x49 || buf[2] !== 0x46 || buf[3] !== 0x46 // RIFF
+    || buf[8] !== 0x57 || buf[9] !== 0x41 || buf[10] !== 0x56 || buf[11] !== 0x45 // WAVE
+  ) {
+    return false
+  }
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  let offset = 12
+  while (offset + 8 <= buf.byteLength) {
+    const id0 = buf[offset]
+    const id1 = buf[offset + 1]
+    const id2 = buf[offset + 2]
+    const id3 = buf[offset + 3]
+    const chunkSize = view.getUint32(offset + 4, true)
+    if (id0 === 0x66 && id1 === 0x6d && id2 === 0x74 && id3 === 0x20) { // "fmt "
+      if (chunkSize < 16 || offset + 8 + 16 > buf.byteLength) return false
+      const audioFormat = view.getUint16(offset + 8, true)
+      const bitsPerSample = view.getUint16(offset + 22, true)
+      return audioFormat === 1 && bitsPerSample === 16
+    }
+    const step = 8 + chunkSize + (chunkSize % 2)
+    if (step <= 8) break
+    offset += step
+  }
+  return false
+}
+
+function isOggBuffer(buf: Uint8Array): boolean {
+  return buf.byteLength >= 28
+    && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53 // OggS
+}
+
+/** 校验音频 Buffer 为合法 16-bit PCM WAV（RIFF....WAVE）或 Ogg Opus（OggS），且 <= 8 MiB */
+export function detectAsrAudioFormat(audio: Buffer | Uint8Array): AsrDetectedAudio {
+  if (audio.byteLength === 0) {
+    throw new Error('音频数据为空')
+  }
+  if (audio.byteLength > MAX_ASR_AUDIO_BYTES) {
+    throw new Error('音频体积超过 8 MiB 上限，请缩短录音时长')
+  }
+  if (isPcm16WavBuffer(audio)) {
+    return { ext: '.wav', mime: 'audio/wav', fileName: 'voice.wav' }
+  }
+  if (isOggBuffer(audio)) {
+    return { ext: '.ogg', mime: 'audio/ogg', fileName: 'voice.ogg' }
+  }
+  throw new Error('音频格式不符，仅支持 16-bit PCM WAV 或 Ogg Opus 格式')
+}
+
+export function mapDeepSeekAsrHttpError(status: number, detail = ''): string {
+  const safeDetail = sanitizeAsrErrorDetail(detail)
+  const suffix = safeDetail !== '' ? `（${safeDetail}）` : ''
+  if (status === 400) return '音频格式不符，请确认录音为 16-bit PCM WAV 或 Ogg Opus' + suffix
+  if (status === 401) return 'DeepSeek API Key 无效或未授权，请检查配置' + suffix
+  if (status === 402) return 'DeepSeek 账户余额不足，请前往开放平台充值后重试'
+  if (status === 408) return '语音上传超时，请检查网络后重试'
+  if (status === 413) return '音频超过 8 MiB 上限，请缩短录音时长'
+  if (status === 429) return '语音识别请求并发超限，请稍后重试'
+  if (status === 503 || status === 504) return '语音服务繁忙或识别超时，请稍后重试'
+  return `语音识别失败（HTTP ${status}）${suffix}`
+}
+
+export interface TranscribeDeepSeekAsrOpts {
+  audio: Buffer | Uint8Array
+  apiKey: string
+  endpoint?: string
+  timeoutMs?: number
+  fetchImpl?: AsrFetchFn
+}
+
+/** 调用 DeepSeek 官方 ASR 接口（multipart/form-data，字段名 `file`）将语音转写为文字 */
+export async function transcribeWithDeepSeekAsr(opts: TranscribeDeepSeekAsrOpts): Promise<DeepSeekAsrResult> {
+  const apiKey = cleanAsrApiKey(opts.apiKey)
+  if (apiKey === '') {
+    throw new Error('尚未配置 DeepSeek API Key')
+  }
+  const endpoint = opts.endpoint != null && opts.endpoint.trim() !== ''
+    ? opts.endpoint.trim()
+    : DEFAULT_DEEPSEEK_ASR_ENDPOINT
+  if (!isValidAsrEndpoint(endpoint)) {
+    throw new Error('ASR 接口地址非法（仅允许 http:// 或 https://）')
+  }
+  const fmt = detectAsrAudioFormat(opts.audio)
+  const fetchFn: AsrFetchFn = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
+  const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? Math.round(opts.timeoutMs)
+    : DEFAULT_ASR_TIMEOUT_MS
+
+  const form = new FormData()
+  const copy = new Uint8Array(opts.audio.byteLength)
+  copy.set(opts.audio)
+  const blob = new Blob([copy], { type: fmt.mime })
+  form.append('file', blob, fmt.fileName)
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let res: Response
+  try {
+    res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: form,
+      signal: controller.signal,
+    })
+  } catch (e) {
+    const err = e as { name?: string; message?: string }
+    if (err?.name === 'AbortError' || controller.signal.aborted) {
+      throw new Error('语音转写请求超时，请检查网络后重试')
+    }
+    throw new Error('连接语音转写服务失败：' + (err?.message || String(e)))
+  } finally {
+    clearTimeout(timer)
+  }
+
+  if (!res.ok) {
+    let detail = ''
+    try {
+      const txt = await res.text()
+      if (txt.trim().startsWith('{')) {
+        const parsed = JSON.parse(txt) as { error?: { message?: string } | string; message?: string }
+        if (typeof parsed.error === 'string') detail = parsed.error
+        else if (parsed.error && typeof parsed.error.message === 'string') detail = parsed.error.message
+        else if (typeof parsed.message === 'string') detail = parsed.message
+      } else {
+        detail = txt.trim()
+      }
+    } catch { /* ignore */ }
+    throw new Error(mapDeepSeekAsrHttpError(res.status, detail))
+  }
+
+  let data: { request_id?: unknown; text?: unknown; duration_ms?: unknown }
+  try {
+    data = (await res.json()) as { request_id?: unknown; text?: unknown; duration_ms?: unknown }
+  } catch {
+    throw new Error('语音识别响应解析失败（非合法 JSON）')
+  }
+  const text = typeof data.text === 'string' ? data.text.trim() : ''
+  const requestId = typeof data.request_id === 'string' && data.request_id.trim() !== '' ? data.request_id.trim() : undefined
+  const durationMs = typeof data.duration_ms === 'number' && Number.isFinite(data.duration_ms) && data.duration_ms >= 0
+    ? data.duration_ms
+    : undefined
+  return {
+    text,
+    ...(requestId !== undefined ? { requestId } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  }
+}

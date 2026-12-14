@@ -7,6 +7,7 @@ import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from 
 import { ArtPreview, contentMediaUrl, isWordNativeVectorPath, localizeInfoList, wordVectorFallbackText, type HighlightSpec } from './mdview.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
+import { DepositToKnowledgeModal } from './knowledge-project-modals.js'
 import { HScrollBar, ImageLightbox, Sheet, UiIcon, sizeText, useMobileNarrow, type Node, type PrimaryAction } from './ui-shared.js'
 import { pushRecentVersionNote } from './version-note.js'
 import { materialFileKind } from './work-modals.js'
@@ -231,7 +232,8 @@ export function UnitContent(p: UnitContentProps): unknown {
   }, [p.externalMediaRev])
   /** Prompt 266：.xlsx 产物 0 Token 在线表格编辑弹窗开关 */
   const [xlsxEditing, setXlsxEditing] = useState(false)
-  useEffect(() => { setXlsxEditing(false) }, [n.id])
+  const [depositKbOpen, setDepositKbOpen] = useState(false)
+  useEffect(() => { setXlsxEditing(false); setDepositKbOpen(false) }, [n.id])
 
   const startEdit = (): void => {
     setEditing(true)
@@ -314,6 +316,19 @@ export function UnitContent(p: UnitContentProps): unknown {
             h(UiIcon, { name: 'history' }),
             isMobile ? '版本' : '版本管理',
           ),
+          !isForm && outIsPlainText && body != null && body.trim() !== ''
+            ? h('button', {
+              type: 'button',
+              className: 'sw-art-btn',
+              title: '将本节已撰写的现状、架构或规范正文一键沉淀至跨项目全局知识库（自动归档配图并剔除待确认标记）',
+              onClick: () => setDepositKbOpen(true),
+            },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                h('path', { d: 'M3.5 2.5h9v11h-9zM6 5.5h4M8 4.2v4.6M5.8 7l2.2 2.2L10.2 7M5.5 11.2h5' }),
+              ),
+              isMobile ? '存知识' : '存入知识库',
+            )
+            : null,
           p.artifactBtn ?? null,
         ),
       ),
@@ -449,6 +464,14 @@ export function UnitContent(p: UnitContentProps): unknown {
         onClose: () => setEditing(false),
       }) : null,
       // Prompt 266：.xlsx 产物 0 Token 在线多 Sheet 表格编辑弹窗
+      depositKbOpen ? h(DepositToKnowledgeModal, {
+        key: 'deposit-kb-' + n.id,
+        dir: p.dir,
+        unitId: n.id,
+        unitTitle: n.title,
+        toast: p.toast,
+        onClose: () => setDepositKbOpen(false),
+      }) : null,
       xlsxEditing && outExt === 'xlsx' ? h(XlsxEditorModal, {
         key: 'xlsx-edit-' + n.id,
         dir: p.dir,

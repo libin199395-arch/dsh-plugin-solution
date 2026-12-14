@@ -13,7 +13,7 @@ import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, clampPreviewZoom } from './touch-ge
 import { insertBlockAfter, type FocusTableHint } from './blockeditor.js'
 import { computeTableSliceRowIndex } from './blockparse.js'
 import { RibbonPlaceholderBar } from './unified-toolbar.js'
-import { FORMAT_CHANGED_EVENT, cssFontFamily, formatPageNumByFmt, headingPrefixOf, loadEffectiveFormat, notifyFormatChanged, renderInlineRich, resolveFormatImageStyle, tableBorderStylesOf, cellBorderStylesOf } from './doc-render.js'
+import { notifyFormatChanged } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { classifyAssembleWarning, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'

@@ -16,7 +16,7 @@
  * 纯文件 I/O，不碰路由、不落板子（板子由调用方 save），与 store/materials 的分工一致。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { dirname, extname, join, resolve } from 'node:path'
 import type { Board, Unit, UpstreamRef } from './schema.js'
