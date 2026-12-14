@@ -556,6 +556,8 @@ export function ArtPreview(props: {
   chapterNum?: number | string
   /** 渲染密度：'sidebar' 用于节点详情窄侧栏，微调字号与行距提升屏幕清晰度 */
   density?: ArtDensity
+  /** 可选：覆盖图片 URL 解析（版本管理查看历史版本 vN 时用于指向 /unit/version/media 历史快照） */
+  resolveImageSrc?: (rel: string) => string
 }): unknown {
   const blocks = useMemo(() => parseArtMarkdown(props.text), [props.text])
   if (blocks.length === 0) return h('span', { className: 'sw-dim' }, '（空内容）')
@@ -608,7 +610,9 @@ export function ArtPreview(props: {
     if (b.kind === 'code') return h('pre', { className: 'sw-md-code', key: 'c' + bIdx, 'data-block-idx': bIdx }, highlightChunk(b.text, hl, counter, 'c' + bIdx))
     if (b.kind === 'image') {
       // 只读查看态保持纯粹浏览：单击放大看原图，不挂打开文件/编辑 SVG/回填按钮，不触发双击开 SVG 编辑器
-      const src = contentMediaUrl(props.dir, b.path, props.rev)
+      const src = props.resolveImageSrc != null
+        ? props.resolveImageSrc(b.path)
+        : contentMediaUrl(props.dir, b.path, props.rev)
       const next = blocks[i + 1]
       const altEcho = b.alt.trim() !== '' && next != null
         && (next.kind === 'caption' || next.kind === 'p')
@@ -635,7 +639,7 @@ export function ArtPreview(props: {
               tip.textContent = wordVectorFallbackText(b.path)
             } else {
               tip.className = 'sw-dim sw-md-imgerr'
-              tip.textContent = '图未找到：' + b.path + '（图必须放进对话目录，如 _源/图/xxx.svg，正文只写相对路径）'
+              tip.textContent = '图未找到：' + b.path + '（新绘矢量图放 _源/图/xxx.svg，复用原图放 _源/媒体/xxx.png|emf，正文只写相对路径）'
             }
             box.appendChild(tip)
           },

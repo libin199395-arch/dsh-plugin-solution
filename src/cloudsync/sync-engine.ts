@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { mirrorLegacyAsrConfigToShared } from '../asr.js'
 import { safeNamePart } from '../cover.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { mirrorHomeThreadsToShared, projectImHistoryDir, readImHistorySnapshot, sharedHomeImHistoryDir, sharedHomeImThreadsFile, syncHomeThreadsFromShared, writeImHistorySnapshot } from '../imhistory.js'
@@ -767,7 +768,26 @@ function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string)
         const extracted = extractChatMessagesFromEvents(evs, { projectDir })
         if (extracted.messages.length === 0) continue
         const existing = readImHistorySnapshot(historyDir, c.threadId)
-        if (
+        const isReview = c.threadId.startsWith('review:')
+        const isNonContinuedUnit = c.threadId.startsWith('unit:')
+          && !c.sessionId.startsWith('im-unit-')
+          && !(existing != null && existing.sessionId === c.sessionId && (existing.continuedFrom?.length ?? 0) > 0)
+        const shouldReplace = isReview || isNonContinuedUnit
+        if (shouldReplace) {
+          if (
+            existing == null
+            || existing.sessionId !== c.sessionId
+            || existing.messages.length !== extracted.messages.length
+          ) {
+            writeImHistorySnapshot(historyDir, {
+              threadId: c.threadId,
+              sessionId: c.sessionId,
+              messages: extracted.messages,
+              metrics: extracted.metrics,
+              replace: true,
+            })
+          }
+        } else if (
           existing == null
           || existing.sessionId !== c.sessionId
           || extracted.messages.length > existing.messages.length
@@ -1094,6 +1114,7 @@ export async function pushAssets(opts: {
 
   assertNotAborted(opts.signal)
   backfillHomeImHistorySnapshots(opts.stateDir, dataRoot, opts.dshHome)
+  mirrorLegacyAsrConfigToShared(opts.stateDir, dataRoot)
   const localFiles = collectAssetFiles(dataRoot)
   const pushed = await executeHybridPush({
     token,

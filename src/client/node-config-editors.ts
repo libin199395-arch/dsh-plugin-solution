@@ -277,13 +277,14 @@ export function ProductsEditor(props: {
       h('details', { className: 'sw-outadd sw-nlm-outadd' },
         h('summary', {
           className: 'sw-mini sw-nlm-addbtn',
-          title: '添加一个附加产物：.svg 默认放到 _源/图/，其它沿用主产物目录',
+          title: '添加一个附加产物：.svg 默认放到 _源/图/（若复用素材里的 .png/.jpg/.emf 原图也可自动替代验收），其它沿用主产物目录',
         }, '+ 添加产物'),
         h('div', { className: 'sw-outadd-menu' },
           ...['.md', '.svg', '.xlsx'].map((ext) => h('button', {
             key: ext,
             type: 'button',
             className: 'sw-mini',
+            title: ext === '.svg' ? '.svg 放 _源/图/（若复用素材里的 .png/.jpg/.emf 原图也可自动替代验收）' : undefined,
             onClick: (e: { currentTarget: Element }) => {
               addProduct(ext)
               e.currentTarget.closest('details')?.removeAttribute('open')

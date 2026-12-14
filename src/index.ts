@@ -670,7 +670,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
           if (scope != null) {
             const reason = denialOf(scope, { name: toolName, args: e.arguments })
             if (reason != null && cid !== '') {
-              try { recordReadscopeDenial(cid, toolName, reason) } catch { /* 静默降级 */ }
+              try { recordReadscopeDenial(cid, toolName, reason, e.arguments) } catch { /* 静默降级 */ }
             }
             return reason
           }

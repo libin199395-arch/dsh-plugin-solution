@@ -127,11 +127,16 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     const st = statSync(sessionsFile(project))
     sessFp = String(st.mtimeMs) + ':' + String(st.size)
   } catch { sessFp = 'none' }
+  let kbFp = 'none'
+  try {
+    const st = statSync(join(project, '_源', '知识绑定.json'))
+    kbFp = String(st.mtimeMs) + ':' + String(st.size)
+  } catch { kbFp = 'none' }
   const runOf = ctx.runs.get(cacheKey)
   const asmOf = ctx.assembles.get(cacheKey)
   const live = concurrencyOf(project, ctx.driver)
   const snapKey = [
-    cacheKey, fp, instrFp, slotsFp, sessFp,
+    cacheKey, fp, instrFp, slotsFp, sessFp, kbFp,
     isRunning(project) ? '1' : '0',
     isPauseRequested(project) ? '1' : '0',
     String(live.writing) + ':' + String(live.reviewing),
@@ -256,7 +261,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       figure: n.figure === true, inputs: Array.isArray(n.inputs) ? n.inputs : [],
       scripted: isScriptedUnit(n),
       deliverable: n.deliverable === true,
-      materials: resolveMaterials(project, n).map((m) => {
+      materials: resolveMaterials(project, n, { board: b, scenario: stateScenario }).map((m) => {
         const meta = libMeta.get(m.name)
         return {
           name: m.name, rel: m.rel, exists: m.exists, bytes: m.bytes,
@@ -265,6 +270,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
           sources: meta?.sources ?? [],
           /** V1.0：本节定稿材料（copy 动作只认这些） */
           final: (finalsByUnit.get(n.id) ?? []).some((p) => p.replace(/\\/g, '/').toLowerCase() === m.abs.replace(/\\/g, '/').toLowerCase()),
+          ...(m.inheritedFrom != null ? { inheritedFrom: m.inheritedFrom } : {}),
         }
       }),
       // 基线可见性（v0.13.0）：baseline=null 表示「未登记基线」（历史节点），不是最新；

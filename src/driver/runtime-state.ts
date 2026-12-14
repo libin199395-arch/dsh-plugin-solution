@@ -17,7 +17,7 @@ import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
 import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js'
 import { attachMaterials, type AttachBlock, type AttachOutcome } from '../attach.js'
-import { extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, isSameChatMessage, toolPhaseLabel, type ChatMessageItem, type DiagAlert, type DiagCategory } from '../session-diag.js'
+import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, isSameChatMessage, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
 import { costOf, isPeak, priceTierOf } from '../usage.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from '../workspaces.js'
 
@@ -493,9 +493,14 @@ export function concurrencyOf(project: string, deps: DriverDeps): { host: number
  * 铁律（调研 §⑥-B）：**附件失败不能阻断派工**。这里再包一层 try/catch，
  * 任何意外都退回"只有文字路径"的老行为，并写一条 `attach` 事件留痕。
  */
-export async function attachFor(project: string, u: Unit, deps: DriverDeps): Promise<AttachOutcome> {
+export async function attachFor(
+  project: string,
+  u: Unit,
+  deps: DriverDeps,
+  opts?: { board?: Board | null; scenario?: Scenario | null },
+): Promise<AttachOutcome> {
   try {
-    const mats = existingMaterials(resolveMaterials(project, u))
+    const mats = existingMaterials(resolveMaterials(project, u, opts))
     const out = await attachMaterials({
       materials: mats.map((m) => ({ abs: m.abs, name: m.name })),
       resolve: deps.resolve,
@@ -789,6 +794,10 @@ export interface LiveProgressEntry {
   model?: string
   reasoningEffort?: string
   alert?: LiveProgressAlert
+  /** 环形保留最近 30 条实时工具调用轨迹 */
+  recentTools?: ChatToolSummary[]
+  /** 累计各工具调用次数 */
+  toolCounts?: Record<string, number>
 }
 
 /** 纯内存实时运行态表（零磁盘轮询）：childId → 当前步数 / 阶段提示 / 用量 / 熔断告警 */
@@ -1364,8 +1373,91 @@ function resolveChildIdFromHostEvent(ev: Record<string, unknown>): string {
   return ''
 }
 
+const LIVE_RECENT_TOOLS_LIMIT = 30
+/** 标记已在实时轨迹中回填结果的条目（WeakSet 避免污染 JSON 序列化字段） */
+const settledLiveTools = new WeakSet<ChatToolSummary>()
+
+function firstLineBriefForLive(raw: string, projectDir?: string, maxLen = 160): string {
+  const s = String(raw ?? '').trim()
+  if (s === '') return ''
+  const first = s.split(/\r?\n/).find((l) => l.trim() !== '') ?? s.split(/\r?\n/)[0] ?? ''
+  const clean = desensitizePaths(first.trim(), projectDir).replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLen) return clean
+  return clean.slice(0, maxLen - 1) + '…'
+}
+
+function pushRecentLiveTool(entry: LiveProgressEntry, item: ChatToolSummary, countTool: boolean, settled = false): void {
+  const list = entry.recentTools ?? []
+  list.push(item)
+  if (list.length > LIVE_RECENT_TOOLS_LIMIT) {
+    list.splice(0, list.length - LIVE_RECENT_TOOLS_LIMIT)
+  }
+  entry.recentTools = list
+  if (settled) settledLiveTools.add(item)
+  if (countTool) {
+    const key = item.name.trim() || 'tool'
+    const counts = entry.toolCounts ?? {}
+    counts[key] = (counts[key] ?? 0) + 1
+    entry.toolCounts = counts
+  }
+}
+
+function settleOrPushLiveTool(
+  entry: LiveProgressEntry,
+  opts: {
+    callId: string
+    name: string
+    target: string
+    step?: number
+    at: string
+    isError: boolean
+    brief: string
+  },
+): void {
+  const list = entry.recentTools
+  let matched: ChatToolSummary | undefined
+  if (list != null && list.length > 0) {
+    if (opts.callId !== '') {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].callId === opts.callId) {
+          matched = list[i]
+          break
+        }
+      }
+    }
+    if (matched == null && opts.name !== '') {
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (!settledLiveTools.has(list[i]) && list[i].name === opts.name) {
+          matched = list[i]
+          break
+        }
+      }
+    }
+  }
+  if (matched != null) {
+    matched.ok = !opts.isError
+    if (opts.isError && opts.brief !== '') matched.brief = opts.brief
+    if (matched.target == null && opts.target !== '') matched.target = opts.target
+    if (matched.step == null && opts.step != null && opts.step > 0) matched.step = opts.step
+    settledLiveTools.add(matched)
+    return
+  }
+  const name = opts.name || 'tool'
+  pushRecentLiveTool(entry, {
+    ...(opts.callId !== '' ? { callId: opts.callId } : {}),
+    name,
+    phase: toolPhaseLabel(name),
+    doneLabel: toolDoneLabel(name),
+    ...(opts.target !== '' ? { target: opts.target } : {}),
+    ...(opts.step != null && opts.step > 0 ? { step: opts.step } : {}),
+    at: opts.at,
+    ok: !opts.isError,
+    ...(opts.isError && opts.brief !== '' ? { brief: opts.brief } : {}),
+  }, true, true)
+}
+
 /** 供 index.ts `tools.guard` 在取材闸门拦截时即时累计 readscope 拦截次数 */
-export function recordReadscopeDenial(childId: string, toolName: string, reason: string): void {
+export function recordReadscopeDenial(childId: string, toolName: string, reason: string, rawArgs?: unknown): void {
   const cid = childId.trim()
   if (cid === '') return
   const meta = activeChildMeta.get(cid)
@@ -1376,16 +1468,31 @@ export function recordReadscopeDenial(childId: string, toolName: string, reason:
     step: 0, phaseText: toolPhaseLabel(toolName), lastTool: toolName, updatedAt: now,
     inputTokens: 0, cachedTokens: 0, outputTokens: 0, tokPerSec: 0,
   }
-  entry.lastTool = toolName
+  const cleanName = toolName.trim() || 'tool'
+  const target = rawArgs !== undefined ? summarizeToolArgs(cleanName, rawArgs, meta.project) : ''
+  const brief = firstLineBriefForLive(reason, meta.project, 160)
+  entry.lastTool = cleanName
   entry.updatedAt = now
+  pushRecentLiveTool(entry, {
+    name: cleanName,
+    phase: toolPhaseLabel(cleanName),
+    doneLabel: toolDoneLabel(cleanName),
+    ...(target !== '' ? { target } : {}),
+    ...(entry.step > 0 ? { step: entry.step } : {}),
+    at: new Date(now).toISOString(),
+    ok: false,
+    ...(brief !== '' ? { brief } : {}),
+  }, true, true)
   liveProgressByChild.set(cid, entry)
   const alert = inspectToolResultAnomaly({
-    toolName,
+    toolName: cleanName,
     resultText: reason,
     isError: true,
     step: entry.step || undefined,
     projectDir: meta.project,
     readscopeDenials: meta.readscopeDenials,
+    recentTools: entry.recentTools,
+    toolCounts: entry.toolCounts,
     at: now,
   })
   if (alert != null) applyAlertToChild(cid, meta, entry, alert)
@@ -1403,6 +1510,8 @@ export function recordHostToolResult(raw: unknown): void {
   const toolName = String(ev.name ?? ev.toolName ?? (ev.tool as { name?: unknown } | undefined)?.name ?? '').trim()
   const msgObj = ev.message != null && typeof ev.message === 'object' ? ev.message as Record<string, unknown> : undefined
   const resObj = ev.result != null && typeof ev.result === 'object' ? ev.result as Record<string, unknown> : undefined
+  const callId = String(ev.callId ?? ev.toolCallId ?? msgObj?.toolCallId ?? msgObj?.callId ?? resObj?.toolCallId ?? '').trim()
+  const rawArgs = ev.args ?? ev.arguments ?? ev.input ?? (ev.tool as { args?: unknown; arguments?: unknown; input?: unknown } | undefined)?.args
   const isError = ev.isError === true
     || ev.ok === false
     || msgObj?.isError === true
@@ -1433,6 +1542,17 @@ export function recordHostToolResult(raw: unknown): void {
   if (entry.step < entry.toolCalls) entry.step = entry.toolCalls
   const displayStep = Math.max(entry.step, entry.toolCalls)
   entry.updatedAt = now
+  const target = rawArgs !== undefined ? summarizeToolArgs(toolName, rawArgs, meta.project) : ''
+  const brief = isError ? firstLineBriefForLive(resultText || errorCode, meta.project, 160) : ''
+  settleOrPushLiveTool(entry, {
+    callId,
+    name: toolName || entry.lastTool || 'tool',
+    target,
+    step: entry.step || undefined,
+    at: new Date(now).toISOString(),
+    isError,
+    brief,
+  })
   liveProgressByChild.set(cid, entry)
 
   if (isError && isReadscopeDenialText(resultText)) {
@@ -1474,6 +1594,8 @@ export function recordHostToolResult(raw: unknown): void {
     projectDir: meta.project,
     readscopeDenials: meta.readscopeDenials,
     consecutiveToolErrors: meta.consecutiveToolErrors,
+    recentTools: entry.recentTools,
+    toolCounts: entry.toolCounts,
     at: now,
   })
   if (alert != null) applyAlertToChild(cid, meta, entry, alert)
@@ -1510,20 +1632,42 @@ export function recordHostSessionEvent(raw: unknown): void {
     meta.lastStepStartMs = now
     entry.updatedAt = now
     changed = true
-    const spinAlert = inspectToolResultAnomaly({ step: entry.step, projectDir: meta.project, at: now })
+    const spinAlert = inspectToolResultAnomaly({
+      step: entry.step,
+      projectDir: meta.project,
+      recentTools: entry.recentTools,
+      toolCounts: entry.toolCounts,
+      at: now,
+    })
     if (spinAlert != null) applyAlertToChild(cid, meta, entry, spinAlert)
   } else if (type === 'tool/call') {
     const name = typeof data.name === 'string' ? data.name.trim() : ''
     if (name !== '') {
+      const callId = typeof data.callId === 'string' ? data.callId.trim() : ''
+      const target = summarizeToolArgs(name, data.args ?? data.arguments ?? data.input, meta.project)
+      const stepNum = typeof data.step === 'number' && Number.isFinite(data.step) && data.step > 0
+        ? Math.floor(data.step)
+        : (entry.step > 0 ? entry.step : undefined)
       entry.lastTool = name
       entry.phaseText = toolPhaseLabel(name)
       entry.updatedAt = now
+      pushRecentLiveTool(entry, {
+        ...(callId !== '' ? { callId } : {}),
+        name,
+        phase: toolPhaseLabel(name),
+        doneLabel: toolDoneLabel(name),
+        ...(target !== '' ? { target } : {}),
+        ...(stepNum != null ? { step: stepNum } : {}),
+        at: new Date(now).toISOString(),
+        ok: true,
+      }, true, false)
       changed = true
     }
   } else if (type === 'tool/result') {
     const msg = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
     recordHostToolResult({
       sessionId: cid,
+      callId: msg.toolCallId ?? data.callId,
       name: data.name ?? entry.lastTool,
       isError: msg.isError === true || data.isError === true || msg.ok === false || data.ok === false,
       errorCode: msg.errorCode ?? data.errorCode,

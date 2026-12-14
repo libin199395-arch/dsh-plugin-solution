@@ -11,10 +11,12 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
+import type { ScenarioKnowledgeBindings } from './api.js'
 import type { DocProfile } from './docgen.js'
 import { effectiveRunner, resolveFrom } from './scenepath.js'
 
 export { effectiveRunner, resolveFrom }
+export type { ScenarioKnowledgeBindings }
 
 /** 场景包校验失败：issues 一次性给出全部问题，文案带定位。 */
 export class ScenarioError extends Error {
@@ -110,6 +112,8 @@ export interface Scenario {
    */
   docBase?: string
   docFormatId?: string
+  /** 场景级与章/节级知识库绑定（可选；新建项目自动继承，章级绑定派工时自动向下穿透） */
+  knowledge?: ScenarioKnowledgeBindings
 }
 
 /** 扫描用的轻量摘要：不加载产物，只数板子节点。 */
@@ -132,7 +136,9 @@ export const CORE_RUNNER: RunnerSpec = {
 
 // 2026-11-25：'assemble' 已从允许键移除 —— 合稿只走 doc，旧包带它应当直接报未知键，而不是静默丢配置
 // 2026-11-25：'judge' 已删除 —— minBytes 字节下限取消，判据只剩 driver.judge 的存在+非空
-const TOP_KEYS = ['name', 'aliases', 'version', 'description', 'board', 'units', 'dispatch', 'runner', 'doc', 'docBase', 'docFormatId', 'materials'] as const
+const TOP_KEYS = ['name', 'aliases', 'version', 'description', 'board', 'units', 'dispatch', 'runner', 'doc', 'docBase', 'docFormatId', 'materials', 'knowledge'] as const
+const KNOWLEDGE_KEYS = ['baseline', 'slots'] as const
+const SAFE_SCENARIO_KB_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/
 const BOARD_KEYS = ['presets', 'frameworks', 'default'] as const
 const PRESET_KEYS = ['name', 'file'] as const
 const UNITS_KEYS = ['output', 'cardDir', 'figureCardDir', 'nodesDir', 'checkDir', 'snippetDir', 'snippetVars'] as const
@@ -838,6 +844,7 @@ export function parseScenario(dir: string): Scenario {
   const dispatch = parseDispatch(raw, root, issues)
   const runner = parseRunner(raw, issues)
   const materials = parseMaterials(raw, issues)
+  const knowledge = normalizeScenarioKnowledge(raw.knowledge, issues)
   const doc = parseDoc(raw, root, issues)
   // 套壳母版：相对路径按场景目录解析；声明了就必须存在（fail-closed，免得合稿时才 500）
   let docBase: string | undefined
@@ -869,6 +876,83 @@ export function parseScenario(dir: string): Scenario {
     doc,
     docBase,
     docFormatId,
+    ...(knowledge != null ? { knowledge } : {}),
+  }
+}
+
+/** 清洗并校验场景 knowledge 字段（严格兼容存量无 knowledge 的老场景，过滤非法知识 ID 并去重） */
+export function normalizeScenarioKnowledge(
+  raw: unknown,
+  issues?: string[],
+): ScenarioKnowledgeBindings | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (!isRecord(raw)) {
+    issues?.push('knowledge 必须是对象')
+    return undefined
+  }
+  if (issues != null) checkUnknownKeys(raw, KNOWLEDGE_KEYS, 'knowledge', issues)
+
+  const cleanIds = (arr: unknown, label: string): string[] => {
+    if (arr === undefined || arr === null) return []
+    if (!Array.isArray(arr)) {
+      issues?.push(label + ' 必须是字符串数组')
+      return []
+    }
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const item of arr) {
+      if (typeof item !== 'string') continue
+      const id = item.trim()
+      if (!SAFE_SCENARIO_KB_ID_RE.test(id) || seen.has(id)) continue
+      seen.add(id)
+      out.push(id)
+    }
+    return out
+  }
+
+  const baseline = cleanIds(raw.baseline, 'knowledge.baseline')
+  const slots: Record<string, string[]> = {}
+  if (raw.slots !== undefined && raw.slots !== null) {
+    if (!isRecord(raw.slots)) {
+      issues?.push('knowledge.slots 必须是对象（key 为章/节 ID，值为知识 ID 数组）')
+    } else {
+      for (const [slotIdRaw, list] of Object.entries(raw.slots)) {
+        const slotId = String(slotIdRaw ?? '').trim()
+        if (slotId === '') continue
+        const ids = cleanIds(list, 'knowledge.slots.' + slotId)
+        if (ids.length > 0) slots[slotId] = ids
+      }
+    }
+  }
+
+  if (baseline.length === 0 && Object.keys(slots).length === 0) return undefined
+  return {
+    ...(baseline.length > 0 ? { baseline } : {}),
+    ...(Object.keys(slots).length > 0 ? { slots } : {}),
+  }
+}
+
+/** 根据框架当前有效章/节 ID 集合清理 knowledge.slots 中的悬空键 */
+export function pruneScenarioKnowledgeSlots(
+  knowledge: ScenarioKnowledgeBindings | undefined,
+  validSlotIds: ReadonlySet<string>,
+): ScenarioKnowledgeBindings | undefined {
+  if (knowledge == null) return undefined
+  const baseline = Array.isArray(knowledge.baseline)
+    ? knowledge.baseline.filter((id) => SAFE_SCENARIO_KB_ID_RE.test(String(id ?? '').trim()))
+    : []
+  const slots: Record<string, string[]> = {}
+  if (knowledge.slots != null) {
+    for (const [slotId, ids] of Object.entries(knowledge.slots)) {
+      if (!validSlotIds.has(slotId)) continue
+      const clean = (ids ?? []).filter((id) => SAFE_SCENARIO_KB_ID_RE.test(String(id ?? '').trim()))
+      if (clean.length > 0) slots[slotId] = [...new Set(clean)]
+    }
+  }
+  if (baseline.length === 0 && Object.keys(slots).length === 0) return undefined
+  return {
+    ...(baseline.length > 0 ? { baseline: [...new Set(baseline)] } : {}),
+    ...(Object.keys(slots).length > 0 ? { slots } : {}),
   }
 }
 

@@ -76,7 +76,6 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/im/alert/clear',
   '/polish',
   '/knowledge/rewrite',
-  '/memos/asr-config',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -95,7 +94,7 @@ function isAssetsWriteRoute(sub: string): boolean {
   if (sub.startsWith('/deliverables/lib/') || (sub.startsWith('/deliverable-templates/') && sub !== '/deliverable-templates/preview' && sub !== '/deliverable-templates/export-pptx')) return true
   if (sub === '/ppt-themes/save' || sub === '/ppt-themes/delete' || sub === '/ppt-themes/import-pptx') return true
   if (sub === '/polish/presets' || sub === '/todos' || sub.startsWith('/todos/')) return true
-  if (sub === '/memos' || (sub.startsWith('/memos/') && sub !== '/memos/audio' && sub !== '/memos/asr-config')) return true
+  if (sub === '/memos' || sub === '/memos/asr-config' || (sub.startsWith('/memos/') && sub !== '/memos/audio')) return true
   if (
     sub === '/knowledge/save'
     || sub === '/knowledge/upload-asset'

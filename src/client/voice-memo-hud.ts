@@ -53,6 +53,7 @@ export interface AsrConfigStatusView {
   source: 'config' | 'env' | 'none'
   endpoint: string
   keyHint: string
+  syncToCloud: boolean
 }
 
 interface VoiceResultBannerState {
@@ -285,6 +286,7 @@ function AsrConfigModal(props: {
   const [status, setStatus] = useState<AsrConfigStatusView | null>(null)
   const [apiKey, setApiKey] = useState('')
   const [endpoint, setEndpoint] = useState('')
+  const [syncToCloud, setSyncToCloud] = useState(true)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
@@ -298,9 +300,11 @@ function AsrConfigModal(props: {
           source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
           endpoint: typeof j.endpoint === 'string' ? j.endpoint : 'https://api.deepseek.com/v1/tools/asr',
           keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
+          syncToCloud: j.syncToCloud !== false,
         }
         setStatus(st)
         setEndpoint(st.endpoint)
+        setSyncToCloud(st.syncToCloud)
       })
       .catch(() => { /* ignore */ })
     return () => { alive = false }
@@ -310,21 +314,24 @@ function AsrConfigModal(props: {
     setErr('')
     setBusy(true)
     try {
-      const payload: Record<string, unknown> = { endpoint: endpoint.trim() }
+      const payload: Record<string, unknown> = { endpoint: endpoint.trim(), syncToCloud }
       if (apiKey.trim() !== '') payload.apiKey = apiKey.trim()
       const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(API + '/memos/asr-config', payload)
       if (j.ok !== true) {
         setErr(String(j.error ?? '保存失败'))
         return
       }
+      const nextSync = j.syncToCloud !== false
       setStatus({
         configured: j.configured === true,
         source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
         endpoint: typeof j.endpoint === 'string' ? j.endpoint : endpoint,
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
+        syncToCloud: nextSync,
       })
+      setSyncToCloud(nextSync)
       setApiKey('')
-      props.toast('语音转文字配置已保存（仅存本机）')
+      props.toast(nextSync ? '语音转文字配置已保存（将随 OneDrive 多端同步）' : '语音转文字配置已保存（仅本机保存）')
       props.onClose()
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -337,19 +344,22 @@ function AsrConfigModal(props: {
     setErr('')
     setBusy(true)
     try {
-      const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(API + '/memos/asr-config', { clearKey: true })
+      const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(API + '/memos/asr-config', { clearKey: true, syncToCloud })
       if (j.ok !== true) {
         setErr(String(j.error ?? '清除失败'))
         return
       }
+      const nextSync = j.syncToCloud !== false
       setStatus({
         configured: j.configured === true,
         source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
         endpoint: typeof j.endpoint === 'string' ? j.endpoint : 'https://api.deepseek.com/v1/tools/asr',
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
+        syncToCloud: nextSync,
       })
+      setSyncToCloud(nextSync)
       setApiKey('')
-      props.toast('已清除本机保存的 DeepSeek API Key')
+      props.toast(nextSync ? '已清除 DeepSeek API Key（变更将同步至其他设备）' : '已清除本机保存的 DeepSeek API Key')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -360,7 +370,9 @@ function AsrConfigModal(props: {
   const sourceLabel = status == null
     ? '读取中…'
     : status.source === 'config'
-      ? `已配置（本机密钥 ${status.keyHint}）`
+      ? (status.syncToCloud
+        ? `已配置 · 随 OneDrive 多端同步（${status.keyHint}）`
+        : `已配置 · 仅本机保存（${status.keyHint}）`)
       : status.source === 'env'
         ? `已配置（环境变量 ${status.keyHint}）`
         : '尚未配置（录音仍会完整本地保存，可配置后一键转写）'
@@ -417,8 +429,18 @@ function AsrConfigModal(props: {
             onInput: (e: { target: { value: string } }) => setEndpoint(e.target.value),
           }),
         ),
+        h('label', { className: 'sw-asr-sync-opt' },
+          h('input', {
+            type: 'checkbox',
+            className: 'sw-asr-sync-chk',
+            checked: syncToCloud,
+            disabled: busy,
+            onChange: (e: { target: { checked: boolean } }) => setSyncToCloud(e.target.checked),
+          }),
+          h('span', { className: 'sw-asr-sync-txt' }, '随 OneDrive 自动同步到我的手机 / 平板'),
+        ),
         h('div', { className: 'sw-asr-note' },
-          '安全说明：API Key 仅保存在本机状态目录（asr-config.json），严格与 OneDrive 云同步目录隔离，且界面永不回显明文。',
+          '同步与安全说明：默认随个人 OneDrive 私有资产目录在多设备间同步，绝不进入对外导出的项目/场景交接包，界面永不回显明文；取消勾选则仅保存在本机。',
         ),
         err !== '' ? h('div', { className: 'sw-asr-err' }, err) : null,
       ),
@@ -429,7 +451,7 @@ function AsrConfigModal(props: {
             className: 'sw-btn sw-asr-clr',
             disabled: busy,
             onClick: () => { void clearKey() },
-          }, '清除本机密钥')
+          }, '清除密钥')
           : h('span', null),
         h('div', { className: 'sw-asr-ft-r' },
           h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),

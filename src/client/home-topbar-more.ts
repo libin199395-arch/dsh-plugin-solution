@@ -1,0 +1,228 @@
+/**
+ * 首页顶栏中/小屏「··· 更多」溢出收纳菜单与手机端首行常驻快捷栏。
+ *
+ * - 桌面大屏（>= 1280px）：全部隐藏，不影响原 11 颗按钮一字排开布局；
+ * - 中屏平板（769px – 1279px）：收纳 4 颗相对低频按钮（封面管理 / 配套材料 / 迁移交接 / 并发设置），
+ *   点击「··· 更多」弹出清晰下拉菜单，保证单行顶栏 100% 装下且最右侧主题切换绝不裁切；
+ * - 小屏手机（<= 768px）：首行右侧常驻「云同步 + 浅色/深色模式 + ··· 更多」，
+ *   点击「··· 更多」展开全量管理入口网格菜单，一键直达任意模块。
+ */
+import { createElement as h, useEffect, useRef, useState } from 'react'
+import { cloudIconSvg } from './cloudsync-modal.js'
+import { ThemeModePicker, type ThemePref } from './ui-shared.js'
+import { computeInfoHelpPopoverPos, getActiveImDockWidth } from './ui-shared-base.js'
+
+export interface HomeTopbarMoreItem {
+  id: string
+  label: string
+  iconPath: string
+  badge?: string
+  disabled?: boolean
+  title?: string
+  /** 是否属于平板（769px–1279px）溢出收纳项 */
+  tabletOverflow?: boolean
+  onClick: () => void
+}
+
+export interface HomeTopbarMoreMenuProps {
+  items: ReadonlyArray<HomeTopbarMoreItem>
+  /** 'tablet' 仅展示平板溢出 4 项列表；'mobile' 展示全量管理入口网格菜单 */
+  mode: 'tablet' | 'mobile'
+  buttonClassName?: string
+  wrapClassName?: string
+}
+
+function moreDotsIconSvg(): unknown {
+  return h('svg', {
+    width: 16,
+    height: 16,
+    viewBox: '0 0 16 16',
+    fill: 'currentColor',
+    'aria-hidden': true,
+  },
+    h('circle', { cx: 3.4, cy: 8, r: 1.35 }),
+    h('circle', { cx: 8, cy: 8, r: 1.35 }),
+    h('circle', { cx: 12.6, cy: 8, r: 1.35 }),
+  )
+}
+
+function itemIconSvg(pathD: string): unknown {
+  return h('svg', {
+    width: 16,
+    height: 16,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  }, h('path', { d: pathD }))
+}
+
+export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
+    const updatePos = (): void => {
+      const btn = btnRef.current
+      if (btn == null) return
+      const rect = btn.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return
+      if (props.mode === 'mobile') {
+        setPos({ top: Math.round(rect.bottom + 8), left: 10, right: 10 })
+        return
+      }
+      const menu = menuRef.current
+      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 196
+      const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 190
+      const availW = Math.max(320, window.innerWidth - getActiveImDockWidth())
+      setPos(computeInfoHelpPopoverPos(rect, 'right', availW, window.innerHeight, menuW, menuH))
+    }
+    updatePos()
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
+    const onDown = (e: MouseEvent): void => {
+      const t = e.target as globalThis.Node | null
+      if (t != null && (wrapRef.current?.contains(t) || menuRef.current?.contains(t))) return
+      setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      setOpen(false)
+    }
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos, true)
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos, true)
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [open, props.mode])
+
+  const visibleItems = props.mode === 'tablet'
+    ? props.items.filter((it) => it.tabletOverflow === true)
+    : props.items
+  const isMobileGrid = props.mode === 'mobile'
+
+  return h('span', {
+    ref: wrapRef,
+    className: (props.wrapClassName ?? 'sw-home-more-wrap') + (open ? ' is-open' : ''),
+  },
+    h('button', {
+      ref: btnRef,
+      type: 'button',
+      className: (props.buttonClassName ?? 'sw-home-navbtn sw-home-more-btn') + (open ? ' on' : ''),
+      title: isMobileGrid ? '打开全部全局管理入口' : '更多全局配置入口',
+      'aria-label': isMobileGrid ? '更多管理入口' : '更多配置',
+      'aria-haspopup': 'menu',
+      'aria-expanded': open,
+      onClick: (e: { stopPropagation(): void }) => {
+        e.stopPropagation()
+        setOpen((v) => !v)
+      },
+    },
+      h('span', { className: 'sw-home-ic', 'aria-hidden': true }, moreDotsIconSvg()),
+      h('span', null, '更多'),
+    ),
+    open
+      ? h('div', {
+        ref: menuRef,
+        className: 'sw-home-more-menu' + (isMobileGrid ? ' is-mobile-grid' : ''),
+        role: 'menu',
+        'aria-label': isMobileGrid ? '全部管理入口' : '更多配置入口',
+        style: pos == null ? undefined : (
+          isMobileGrid
+            ? { top: String(pos.top) + 'px', left: '10px', right: '10px' }
+            : {
+              top: String(pos.top) + 'px',
+              ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+              ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+            }
+        ),
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        isMobileGrid
+          ? h('div', { className: 'sw-home-more-hd' }, '全部管理入口')
+          : null,
+        h('div', { className: isMobileGrid ? 'sw-home-more-grid' : 'sw-home-more-list' },
+          ...visibleItems.map((it) => h('button', {
+            key: it.id,
+            type: 'button',
+            role: 'menuitem',
+            disabled: it.disabled === true,
+            title: it.title,
+            className: isMobileGrid ? 'sw-home-more-grid-item' : 'sw-home-more-item',
+            onClick: () => {
+              if (it.disabled === true) return
+              setOpen(false)
+              it.onClick()
+            },
+          },
+            h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
+            h('span', { className: 'sw-home-more-lbl' }, it.label),
+            it.badge != null && it.badge !== ''
+              ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
+              : null,
+          )),
+        ),
+      )
+      : null,
+  )
+}
+
+export interface HomeTopbarMobileQuickProps {
+  cloudConnected: boolean
+  cloudSyncing: boolean
+  cloudDotCls: string
+  cloudTitle: string
+  onOpenCloud: () => void
+  themePref?: ThemePref
+  themeMode?: 'light' | 'dark'
+  hostDark?: boolean
+  onChangeThemePref?: (next: ThemePref) => void
+  items: ReadonlyArray<HomeTopbarMoreItem>
+}
+
+/** 手机端（<= 768px）顶栏第一行右侧常驻快捷栏：云同步 + 外观主题 + 更多网格菜单 */
+export function HomeTopbarMobileQuick(props: HomeTopbarMobileQuickProps): unknown {
+  return h('div', { className: 'sw-home-topbar-mobquick', 'aria-label': '快捷状态与更多入口' },
+    h('button', {
+      type: 'button',
+      className: 'sw-home-mobqbtn sw-home-cloudbtn',
+      title: props.cloudTitle,
+      onClick: props.onOpenCloud,
+    },
+      h('span', { className: 'sw-home-ic sw-home-ic-wrap', 'aria-hidden': true },
+        cloudIconSvg(16),
+        props.cloudConnected ? h('span', { className: props.cloudDotCls }) : null,
+      ),
+      h('span', null, props.cloudSyncing ? '同步中…' : '云同步'),
+    ),
+    props.onChangeThemePref != null
+      ? h(ThemeModePicker, {
+        pref: props.themePref ?? 'auto',
+        effectiveMode: props.themeMode ?? 'light',
+        hostDark: props.hostDark,
+        variant: 'home-nav',
+        onChange: props.onChangeThemePref,
+      })
+      : null,
+    h(HomeTopbarMoreMenu, {
+      items: props.items,
+      mode: 'mobile',
+      wrapClassName: 'sw-home-mobmore-wrap',
+      buttonClassName: 'sw-home-mobqbtn sw-home-more-btn',
+    }),
+  )
+}

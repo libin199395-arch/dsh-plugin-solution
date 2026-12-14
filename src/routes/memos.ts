@@ -143,7 +143,7 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
       match: (method, sub) => method === 'GET' && sub === '/memos/asr-config',
       run: async (_req, res) => {
         try {
-          const status = readAsrConfigStatus(deps.stateDir)
+          const status = readAsrConfigStatus(deps.stateDir, process.env, assetRoot)
           sendJson(res, 200, { ok: true, ...status })
         } catch (e) {
           sendErr(res, 500, '读取语音转写配置失败：' + errText(e))
@@ -161,7 +161,8 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             ...(body.apiKey === null || typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
             ...(body.clearKey === true ? { clearKey: true } : {}),
             ...(body.endpoint === null || typeof body.endpoint === 'string' ? { endpoint: body.endpoint } : {}),
-          })
+            ...(typeof body.syncToCloud === 'boolean' ? { syncToCloud: body.syncToCloud } : {}),
+          }, process.env, assetRoot)
           return sendJson(res, 200, { ok: true, ...status })
         } catch (e) {
           return sendErr(res, 400, errText(e))
@@ -214,7 +215,7 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             })
           })
 
-          const creds = resolveAsrCredentials(deps.stateDir)
+          const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
           if (creds.apiKey === '') {
             return sendJson(res, 200, {
               ok: true,
@@ -300,7 +301,7 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
         if (audioPath == null || !existsSync(audioPath)) {
           return sendErr(res, 404, '关联录音文件不存在')
         }
-        const creds = resolveAsrCredentials(deps.stateDir)
+        const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
         if (creds.apiKey === '') {
           return sendErr(res, 400, '尚未配置 DeepSeek 语音转文字 API Key', { needConfig: true })
         }

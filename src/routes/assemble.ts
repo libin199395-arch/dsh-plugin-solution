@@ -19,9 +19,9 @@ import { buildDocPreviewSpec, buildDocSpec, docSpecToOoxmlSpec, planDocGen, reso
 import { buildDocx } from '../ooxml.js'
 import { preRasterizeSpecSvgs } from '../svgraster.js'
 import { checkTargetPdfWritable, exportDocxToPdf, pdfPathForDocx, refreshDocxToc } from '../pdfexport.js'
-import { buildOutline, renderMergedMd, renderOutlineMd } from '../outline.js'
+import { buildOutline, filterBoardForAssemble, renderMergedMd, renderOutlineMd } from '../outline.js'
 import { resolveCoverForDoc } from '../coverlib.js'
-import { buildDocVars } from '../cover.js'
+import { buildDocVars, sanitizeOutputRel } from '../cover.js'
 import {
   assetRootOf, deleteOutputFiles, errText, isUncPath, projectOf, readBody, resolvePluginRootFrom, sameOrigin, sendErr, sendJson, stampDocHidden, targetOf, withinDir,
   type AssembleState, type RouteDeps, type RouteHandler,
@@ -170,6 +170,27 @@ function writeOutlineFiles(project: string, board: Board): { outline: string; me
     try { return readFileSync(abs, 'utf8') } catch { return null }
   }), 'utf8')
   return { outline: outlinePath, merged: mergedPath }
+}
+
+/** 局部选章合稿输出文件名后缀：单章追加 `_选章_<清洗后章名>`，多章追加 `_选章(N节)`，绝不覆写整册成品 */
+function appendPartialOutputSuffix(
+  baseRel: string,
+  selectedTaskCount: number,
+  singleChapterTitle?: string,
+): string {
+  const cleanChap = String(singleChapterTitle ?? '')
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[._\s]+|[._\s]+$/g, '')
+    .slice(0, 30)
+    .replace(/[._\s]+$/g, '')
+  const suffix = cleanChap !== ''
+    ? `_选章_${cleanChap}`
+    : `_选章(${String(selectedTaskCount)}节)`
+  const withSuffix = /\.docx$/i.test(baseRel)
+    ? baseRel.replace(/\.docx$/i, suffix + '.docx')
+    : baseRel + suffix + '.docx'
+  return sanitizeOutputRel(withSuffix)
 }
 
 /** 无场景且缺失 shared/doc/doc.json 时的内置默认排版底座（保障全新设备合稿预览与出稿仍完整呈现封面、目录与页码） */
@@ -686,27 +707,61 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (!ctxRes.ok) return sendErr(res, ctxRes.code, ctxRes.error, ctxRes.extra)
         const { board, scenario, effectiveScenario } = ctxRes
 
+        const rawIncludeIds = Array.isArray(body.includeIds)
+          ? body.includeIds.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+          : []
+        const filterRes = rawIncludeIds.length > 0
+          ? filterBoardForAssemble(board, rawIncludeIds)
+          : null
+        if (filterRes != null && filterRes.selectedTaskCount === 0) {
+          return sendErr(res, 400, '请至少选择一个可合稿的章节或节点')
+        }
+        const isPartial = filterRes?.isPartial === true
+        const targetBoard = filterRes != null ? filterRes.board : board
+        const includeCover = body.includeCover !== false
+        const includeToc = body.includeToc !== false
+
         // ① 通用出稿：场景（或内置兜底）有 doc 排版块 → 树 → DocSpec → 转换器（任何场景通用）
         if (effectiveScenario != null && effectiveScenario.doc != null) {
-          const docPlan = planDocGen(board, effectiveScenario, project)
+          const runDoc: DocProfile = isPartial && (!includeCover || !includeToc)
+            ? {
+              ...effectiveScenario.doc,
+              ...(includeCover ? {} : { cover: { ...(effectiveScenario.doc.cover ?? {}), enabled: false } }),
+              ...(includeToc ? {} : { toc: { ...(effectiveScenario.doc.toc ?? {}), enabled: false } }),
+            }
+            : effectiveScenario.doc
+          const runScenario: Scenario = runDoc === effectiveScenario.doc
+            ? effectiveScenario
+            : { ...effectiveScenario, doc: runDoc }
+          const docPlan = planDocGen(targetBoard, runScenario, project)
           if (!docPlan.ok) return sendErr(res, 409, docPlan.reason ?? '不能合稿')
-          const outAbs = resolvePath(project, docPlan.outputRel)
+          let outputRel = docPlan.outputRel
+          if (isPartial && filterRes != null) {
+            try {
+              outputRel = appendPartialOutputSuffix(docPlan.outputRel, filterRes.selectedTaskCount, filterRes.singleChapterTitle)
+            } catch (e) {
+              return sendErr(res, 400, '局部合稿文件名非法：' + errText(e))
+            }
+          }
+          const outAbs = resolvePath(project, outputRel)
           if (!withinDialog(project, outAbs)) {
-            return sendErr(res, 400, '合稿输出路径越界（必须落在项目目录内）：' + docPlan.outputRel)
+            return sendErr(res, 400, '合稿输出路径越界（必须落在项目目录内）：' + outputRel)
           }
           let skeleton: { outline: string; merged: string } | null = null
-          try {
-            skeleton = writeOutlineFiles(project, board)
-          } catch (e) {
-            deps.log('outline failed: ' + (e instanceof Error ? e.message : String(e)))
+          if (!isPartial) {
+            try {
+              skeleton = writeOutlineFiles(project, targetBoard)
+            } catch (e) {
+              deps.log('outline failed: ' + (e instanceof Error ? e.message : String(e)))
+            }
           }
           const specPath = join(project, '_源', '内容源', '00_排版规格.json')
           // T-31：spec 提到 try 外层 —— 响应与 lastAssemble 都要带它的 warnings
           let spec: ReturnType<typeof buildDocSpec>
           const assetRoot = assetRootOf(deps)
           try {
-            mkdirSync(join(project, '_源', '内容源'), { recursive: true })
-            spec = buildDocSpec(board, effectiveScenario.doc, (rel) => {
+            if (!isPartial) mkdirSync(join(project, '_源', '内容源'), { recursive: true })
+            spec = buildDocSpec(targetBoard, runDoc, (rel) => {
               const abs = outputAbs(project, rel)
               if (abs === '') return null
               try { return readFileSync(abs, 'utf8') } catch { return null }
@@ -716,19 +771,21 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
              * 解析完成，这里不再二次覆盖。底板永远只有 scenario.docBase（样式母版），
              * 封面只是若干挂模板样式（AA封面标题/副标题/封内正文）的段落。
              */
-            writeFileSyncRetry(specPath, JSON.stringify(spec, null, 2), 'utf8')
+            if (!isPartial) {
+              writeFileSyncRetry(specPath, JSON.stringify(spec, null, 2), 'utf8')
+            }
           } catch (e) {
             return sendErr(res, 500, '生成排版规格失败：' + (e instanceof Error ? e.message : String(e)))
           }
           const withPdf = body.withPdf === true
           const refreshToc = body.refreshToc === true
-          const pdfRel = withPdf ? pdfPathForDocx(docPlan.outputRel) : undefined
+          const pdfRel = withPdf ? pdfPathForDocx(outputRel) : undefined
           const pdfAbs = withPdf ? pdfPathForDocx(outAbs) : undefined
           const trackChanges = body.trackChanges === true
           const baselineOpt = typeof body.baseline === 'string' && body.baseline.trim() !== '' ? body.baseline.trim() : 'last_merge'
           const revisionAuthor = typeof body.revisionAuthor === 'string' && body.revisionAuthor.trim() !== '' ? body.revisionAuthor.trim() : '方案工作台'
           const revRel = trackChanges
-            ? docPlan.outputRel.replace(/\.docx$/i, '') + '_修订版.docx'
+            ? outputRel.replace(/\.docx$/i, '') + '_修订版.docx'
             : undefined
           const revAbs = trackChanges
             ? outAbs.replace(/\.docx$/i, '') + '_修订版.docx'
@@ -776,13 +833,16 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           // T-31：合稿时的"跳过/退化"提醒要能到界面（只 warn 不拦），随状态一起存，轮询可见
           assembles.set(pk, {
             startedAt: new Date().toISOString(),
-            output: docPlan.outputRel,
+            output: outputRel,
             warnings: [...(spec.warnings ?? []), ...(revBaselineWarn !== '' ? [revBaselineWarn] : [])],
             ...(pdfRel != null ? { pdfOutput: pdfRel } : {}),
           })
           invalidateStateSnapshot(project)
           const formatIdOverride = typeof body.formatId === 'string' && body.formatId.trim() ? body.formatId.trim() : undefined
           const effectiveFormat = resolveEffectiveFormat(assetRoot, project, effectiveScenario.docFormatId, formatIdOverride)
+          const runFormat = isPartial && !includeToc
+            ? { ...effectiveFormat, toc: { ...effectiveFormat.toc, enabled: false } }
+            : effectiveFormat
           const loadImgFn = (imgPath: string): Buffer | null => {
             const candidates = [
               isAbsolute(imgPath) ? imgPath : join(project, imgPath),
@@ -798,7 +858,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           const headerOpts = scenario != null
             ? { resolveEffectiveForm: (_b: Board, unit: Parameters<typeof effectiveFormOf>[1]) => effectiveFormOf(scenario, unit) ?? unit.form ?? null }
             : undefined
-          const ooxmlSpec = docSpecToOoxmlSpec(spec, effectiveFormat, project, board, headerOpts)
+          const ooxmlSpec = docSpecToOoxmlSpec(spec, runFormat, project, targetBoard, headerOpts)
           const svgCacheDir = join(project, '.plan-board', 'svg-cache')
           const runPromise = Promise.resolve().then(async () => {
             const skippedImages: string[] = []
@@ -821,7 +881,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
               mkdirSync(dirname(outAbs), { recursive: true })
               writeFileSyncRetry(outAbs, Buffer.from(buf))
               if (trackChanges && revAbs != null && revBaselineReader != null) {
-                const revSpec = buildDocSpec(board, effectiveScenario.doc, (rel) => {
+                const revSpec = buildDocSpec(targetBoard, runDoc, (rel) => {
                   const abs = outputAbs(project, rel)
                   if (abs === '') return null
                   try { return readFileSync(abs, 'utf8') } catch { return null }
@@ -831,7 +891,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                   readBaseline: revBaselineReader,
                   revisionMeta: { author: revisionAuthor, date: new Date().toISOString().replace(/\.\d+Z$/, 'Z') },
                 })
-                const revOoxmlSpec = docSpecToOoxmlSpec(revSpec, effectiveFormat, project, board, headerOpts)
+                const revOoxmlSpec = docSpecToOoxmlSpec(revSpec, runFormat, project, targetBoard, headerOpts)
                 const revSvgPngMap = await preRasterizeSpecSvgs(revOoxmlSpec, loadImgFn, {
                   cacheDir: svgCacheDir,
                   log: deps.log,
@@ -944,25 +1004,26 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                 via: 'docgen',
                 ok: r.ok,
                 code: r.code,
-                output: docPlan.outputRel,
+                output: outputRel,
                 error: r.error,
+                ...(isPartial && filterRes != null ? { partial: true, selectedTaskCount: filterRes.selectedTaskCount, totalTaskCount: filterRes.totalTaskCount } : {}),
                 ...(pdfRel != null ? { pdfOutput: pdfRel, ...(pdfStatus != null ? { pdfStatus } : {}), ...(pdfError != null ? { pdfError } : {}) } : {}),
               })
-              deps.log('docgen done ok=' + r.ok + ' output=' + docPlan.outputRel)
-              // v0.29.0 B1：成功的合稿归档为一版（合稿正文 + spec + docx + 各节快照）。
-              // 归档失败只记日志，不把"合稿成功"翻成失败（页面在合稿版本区单独告警）。
-              if (r.ok) {
+              deps.log('docgen done ok=' + r.ok + ' output=' + outputRel + (isPartial ? ' (partial)' : ''))
+              // v0.29.0 B1：成功的整册合稿归档为一版（合稿正文 + spec + docx + 各节快照）。
+              // 局部选章出稿严禁归档进整册合稿版本链，避免污染后续修订留痕版的 last_merge 基准。
+              if (r.ok && !isPartial) {
                 try {
                   const arch = await withLock(project, () => archiveMergeVersion(project, {
                     mergedPath: join(project, '_源', '内容源', '00_合稿.md'),
                     specPath,
-                    docxPath: join(project, docPlan.outputRel),
-                    docxName: docPlan.outputRel,
+                    docxPath: join(project, outputRel),
+                    docxName: outputRel,
                     board,
                     warnings: finalWarnings,
                   }))
                   if (arch.ok) {
-                    appendEvent(project, { kind: 'merge_version', n: arch.n, docx: docPlan.outputRel })
+                    appendEvent(project, { kind: 'merge_version', n: arch.n, docx: outputRel })
                     deps.log('merge version archived v' + String(arch.n))
                   } else {
                     deps.log('merge version archive failed: ' + String(arch.error))
@@ -981,8 +1042,9 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
               deps.log('docgen crashed: ' + (e instanceof Error ? e.message : String(e)))
             })
           return sendJson(res, 200, {
-            ok: true, started: true, via: 'docgen', output: docPlan.outputRel, spec: specPath,
+            ok: true, started: true, via: 'docgen', output: outputRel, spec: isPartial ? null : specPath,
             outline: skeleton?.outline ?? null, merged: skeleton?.merged ?? null,
+            ...(isPartial && filterRes != null ? { partial: true, selectedTaskCount: filterRes.selectedTaskCount, totalTaskCount: filterRes.totalTaskCount } : {}),
             // T-31：缺图/表退化等"只提醒不拦"的问题（例：图「xxx」的产物不存在，已跳过）
             warnings: [...(spec.warnings ?? []), ...(revBaselineWarn !== '' ? [revBaselineWarn] : [])],
             ...(withPdf && pdfRel != null ? { withPdf: true, pdfOutput: pdfRel } : {}),

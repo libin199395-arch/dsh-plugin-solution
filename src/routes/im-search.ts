@@ -9,7 +9,11 @@ import { inflight } from '../control.js'
 import { isDeliverableNode } from '../schema.js'
 import { load, readAllEvents, type Event } from '../store.js'
 import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from '../imstore.js'
-import { mergeImHistoryMessages } from '../imhistory.js'
+import {
+  mergeImHistoryMessages,
+  shouldMergeHistorySnapshotForSession,
+  type ImHistorySnapshot,
+} from '../imhistory.js'
 import { extractChatMessagesFromEvents, type ChatMessageItem } from '../session-diag.js'
 import { isUncPath, sendErr, sendJson, type RouteDeps, type RouteHandler } from './shared.js'
 
@@ -27,7 +31,7 @@ export interface ImSearchRouteCallbacks {
     scopeProject: string,
     isHome: boolean,
     threadId: string,
-  ) => { messages: ChatMessageItem[] } | null
+  ) => ImHistorySnapshot | null
   collectNotesByUnit: (events: readonly Event[]) => Map<string, ImParsedUnitNote[]>
 }
 
@@ -182,14 +186,19 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
               const fullTid = 'unit:' + n.id
               const titleHits = countSubstringOccurrences(n.title, qLow) + countSubstringOccurrences(n.id, qLow)
               const snap = readThreadHistorySnapshot(deps, project, false, fullTid)
-              let unitMsgs: ChatMessageItem[] = snap?.messages ?? []
-              if (sid !== '') {
-                const rawEv = readEventsForSession(deps, sid)
-                if (rawEv.length > 0) {
-                  const ex = extractChatMessagesFromEvents(rawEv, { projectDir: project })
-                  unitMsgs = mergeImHistoryMessages(unitMsgs, ex.messages)
-                }
-              }
+              const rawEv = sid !== '' ? readEventsForSession(deps, sid) : []
+              const exMsgs = rawEv.length > 0
+                ? extractChatMessagesFromEvents(rawEv, { projectDir: project }).messages
+                : []
+              const useUnitSnap = shouldMergeHistorySnapshotForSession({
+                kind: 'unit',
+                sessionId: sid,
+                extractedCount: exMsgs.length,
+                snapshot: snap,
+              })
+              let unitMsgs: ChatMessageItem[] = useUnitSnap
+                ? mergeImHistoryMessages(snap?.messages ?? [], exMsgs)
+                : exMsgs
               if (sid === '' && notes.length > 0) {
                 const noteMsgs: ChatMessageItem[] = notes.map((note: ImParsedUnitNote, idx: number) => ({
                   id: `note-${idx + 1}`,
@@ -207,12 +216,19 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
               let revRes = { count: 0, snippet: '', matchedIn: 'message' as 'message' | 'attachment' }
               if (reviewSid !== '') {
                 const revSnap = readThreadHistorySnapshot(deps, project, false, 'review:' + n.id)
-                let revMsgs = revSnap?.messages ?? []
                 const revEv = readEventsForSession(deps, reviewSid)
-                if (revEv.length > 0) {
-                  const rex = extractChatMessagesFromEvents(revEv, { projectDir: project })
-                  revMsgs = mergeImHistoryMessages(revMsgs, rex.messages)
-                }
+                const rexMsgs = revEv.length > 0
+                  ? extractChatMessagesFromEvents(revEv, { projectDir: project }).messages
+                  : []
+                const useRevSnap = shouldMergeHistorySnapshotForSession({
+                  kind: 'review',
+                  sessionId: reviewSid,
+                  extractedCount: rexMsgs.length,
+                  snapshot: revSnap,
+                })
+                const revMsgs = useRevSnap
+                  ? mergeImHistoryMessages(revSnap?.messages ?? [], rexMsgs)
+                  : rexMsgs
                 revRes = collectMessagesHits(revMsgs, qLow)
               }
 

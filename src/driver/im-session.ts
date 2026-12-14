@@ -578,7 +578,8 @@ export async function sendImSessionMessage(
     stateDir: effStateDir,
   })
 
-  let sid = String(opts.sessionId ?? '').trim()
+  const initialSid = String(opts.sessionId ?? '').trim()
+  let sid = initialSid
   let agent: Record<string, unknown> | null = null
   let needsContinuationContext = false
   let continuationSnapshot: ImHistorySnapshot | null = null
@@ -1140,12 +1141,17 @@ export async function sendImSessionMessage(
       try {
         const turnExtras: ChatMessageItem[] = assistantMsg != null ? [userMsg, assistantMsg] : [userMsg]
         const snapshotMessages = mergeImHistoryMessages(persistedAfterTurn, turnExtras)
+        const prevSid = initialSid || String(continuationSnapshot?.sessionId ?? '').trim()
+        const continuedFrom = opts.kind === 'unit' && needsContinuationContext && prevSid !== '' && prevSid !== sid
+          ? [prevSid]
+          : undefined
         if (historyDir !== '' && snapshotMessages.length > 0) {
           writeImHistorySnapshot(historyDir, {
             threadId: opts.threadId,
             sessionId: sid,
             messages: snapshotMessages,
             metrics: persistedChatAfterTurn.metrics,
+            ...(continuedFrom != null ? { continuedFrom } : {}),
           })
         }
         if (isHome && effStateDir !== '' && effDataRoot !== '') {

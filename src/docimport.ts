@@ -2152,11 +2152,18 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     warnings.push('检测到 ' + String(suspectedMergeTables.size) + ' 张表格存在疑似合并单元格，导入后请核对列对齐')
   }
   let vectorCount = 0
+  let binVectorCount = 0
   for (const img of uniqueImages.values()) {
-    if (img.ext === 'emf' || img.ext === 'wmf' || img.ext === 'bin') vectorCount += 1
+    if (img.ext === 'emf' || img.ext === 'wmf') vectorCount += 1
+    else if (img.ext === 'bin') binVectorCount += 1
   }
-  if (vectorCount > 0) {
-    warnings.push('检测到 ' + String(vectorCount) + ' 张 EMF/WMF 矢量图（多来自 Visio/公式），前端可能无法预览，建议在 Word 中另存为 PNG 后替换')
+  const totalVector = vectorCount + binVectorCount
+  if (totalVector > 0) {
+    if (binVectorCount > 0) {
+      warnings.push('检测到 ' + String(totalVector) + ' 张 EMF/WMF 矢量图（含 ' + String(binVectorCount) + ' 张未识别 .bin，多来自 Visio/公式），部分图片可能无法直接预览，原始文件已保留')
+    } else {
+      warnings.push('检测到 ' + String(vectorCount) + ' 张 EMF/WMF 矢量图（多来自 Visio/公式），已保留原始矢量用于无损导出 Word；非 Windows 端在尚无预览缓存时将回退占位提示')
+    }
   }
   const stats = {
     headings: sections.length,

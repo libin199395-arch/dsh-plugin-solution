@@ -129,7 +129,7 @@ function buildBrief(input: BriefInput): UnitBriefView {
     const depId = at >= 0 ? depCandidates.splice(at, 1)[0].id : undefined
     refs.push({ kind: 'dep', id: depId, title: up.title, path: up.path, exists: up.exists })
   }
-  for (const m of resolveMaterials(project, unit)) {
+  for (const m of resolveMaterials(project, unit, { board, scenario: input.scenario })) {
     refs.push({ kind: 'material', title: m.name, path: m.abs, exists: m.exists })
   }
   const infoPath = infoListAbs(project)

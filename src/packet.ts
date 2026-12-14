@@ -10,9 +10,10 @@
  * 2026-11-23：**派工包里不再出现节卡**（路径、名字、内容都不给）。写手的指令只有
  * 「节点库 md 渲染出的六类提示词 + 自查清单」这一套，缺了就在派工前拦下（driver 报缺提示词）。
  */
-import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { basename, dirname, join, sep } from 'node:path'
 import { outputAbs } from './artifact.js'
+import { isImagePath } from './editmedia.js'
 import { ensureXlsxSidecar, isParseableXlsxPath } from './xlsxparse.js'
 import type { UnitBriefView } from './api.js'
 import { renderRefs, stripCheckbox } from './brief.js'
@@ -20,6 +21,7 @@ import { buildPacket, type RenderContext, type RenderNote, type RenderUnit, type
 import { resolveFrom } from './scenepath.js'
 import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
+import { knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import { existingMaterials, resolveMaterials } from './materials.js'
 import { INFO_LIST_REL } from './form.js'
 import { isFreezeUnit, isRegenReasons } from './gatelogic.js'
@@ -316,6 +318,11 @@ function productsBlockOf(unit: Unit, dialog: string): string {
     return ['产物' + String(i + 1) + '：', '提交路径：' + dirWithSep, '文件名称：' + basename(abs)].join('\n')
   })
   if (figures.length > 0) rows.push('图产物与正文一起交付，不要放 .work/。')
+  const hasSvgProduct = (action === 'copy' ? [] : [out, ...extras, ...figures])
+    .some((rel) => /\.svg$/i.test(rel))
+  if (hasSvgProduct) {
+    rows.push('若参考素材或知识库中已有同主题现成配图（png/jpg/emf/wmf 等），可直接复用原图（复制到同目录同名对应扩展名，如 _源/图/<原名>.png 或 .emf，或在正文直接引用素材原图），无需强行重绘 .svg。')
+  }
   return rows.join('\n')
 }
 
@@ -383,6 +390,18 @@ function headerOf(unit: Unit): string {
   return parts.join('')
 }
 
+/** 扫描知识库材料附带的 assets/ 图片文件名（忽略点文件与 .emf-preview 等隐藏项） */
+function listKnowledgeAssetImages(assetsDir: string): string[] {
+  try {
+    return readdirSync(assetsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.') && isImagePath(e.name))
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))
+  } catch {
+    return []
+  }
+}
+
 /** 段 3：材料清单（素材 → 上一版 → 上游），只给路径；已前置公共底座的上游标注无需再调 read */
 function materialsBlockOf(
   unit: Unit,
@@ -416,6 +435,19 @@ function materialsBlockOf(
   for (const m of spec.must.materials) {
     const preloaded = m.exists && m.nodeId != null && sharedPrefixNodeIds?.has(m.nodeId) === true
     row(m.label || '素材', m, !preloaded, preloaded)
+    if (m.exists) {
+      const kbAssetsDir = knowledgeAssetsDirOfMaterialPath(m.abs)
+      if (kbAssetsDir != null) {
+        const imgs = listKnowledgeAssetImages(kbAssetsDir)
+        if (imgs.length > 0) {
+          const shown = imgs.slice(0, 12).map((f) => 'assets/' + f).join('、')
+            + (imgs.length > 12 ? ` 等共 ${imgs.length} 张` : '')
+          lines.push(`   └─ 附带配图（可直接复用原图，支持 png/jpg/emf/wmf/svg）：${shown}（正文直接写 ![图名](assets/<文件名>)，结算时系统自动入库到 _源/媒体/ 并保留原格式，无需强行重绘 .svg）`)
+        }
+      } else if (isImagePath(m.abs)) {
+        lines.push(`   └─ 图片素材：可直接复用原图，无需重绘 .svg（正文直接写 ![图名](${basename(m.abs)})，结算时系统自动入库到 _源/媒体/ 并保留原格式）`)
+      }
+    }
   }
   if (spec.must.prev != null) row('上一版', spec.must.prev, false)
   for (const u of spec.must.upstreams) {
@@ -428,6 +460,7 @@ function materialsBlockOf(
   if (noMaterials) {
     lines.push('当前未关联任何外部素材或上游产物：严禁调用 bash/glob/read 探索项目其他目录，严禁调用跨项目工作台工具；若正文所需口径或数据缺失，请直接按格式要求用【待确认】标注并尽快写出本节正文落盘。')
   }
+  lines.push('插图纪律：严禁编造不存在的图片路径；复用素材/知识库原图可直接引用原文件名或 assets/<文件名>（支持 png/jpg/emf/wmf/svg），若无现成图且未配置绘图技能/无法实际生成文件，请写【待确认】说明待补插图，不要留断链。')
   return lines.join('\n')
 }
 
@@ -447,7 +480,7 @@ export function buildRenderContext(input: PacketInput): RenderContext {
     note: unit.note ?? '',
   }
   const notes = historyOfNotes(unit, input.notes)
-  const mats = existingMaterials(resolveMaterials(dialog, unit))
+  const mats = existingMaterials(resolveMaterials(dialog, unit, { board, scenario }))
   const ups = upstreamsOf(dialog, board, unit, input.sharedPrefixNodeIds)
   const redo = isHumanReject(unit.lastReject)
   const acceptance = (Array.isArray(unit.acceptance) ? unit.acceptance.map(String) : [])

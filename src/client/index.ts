@@ -13,7 +13,7 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { readVersionsFullscreenPref, writeVersionsFullscreenPref } from './versions.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
-import { ProjectKnowledgeModal } from './knowledge-project-modals.js'
+import { ChapterKnowledgeModal, ProjectKnowledgeModal } from './knowledge-project-modals.js'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { CSS } from './styles/index.js'
@@ -398,6 +398,7 @@ function Work(props: {
   /** v0.32.0：导入方案改成弹窗，不再整页替换工作台 */
   const [importOpen, setImportOpen] = useState(false)
   const [kbProjOpen, setKbProjOpen] = useState(false)
+  const [chapterKbTarget, setChapterKbTarget] = useState<{ id: string; title: string } | null>(null)
   const [kbRevisedCount, setKbRevisedCount] = useState(0)
   const refreshKbRevisedCount = (): void => {
     if (path === '') return
@@ -1059,7 +1060,8 @@ function Work(props: {
     )
   }
 
-  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
+  const openChapterKb = (chapterId: string, chapterTitle: string): void => setChapterKbTarget({ id: chapterId, title: chapterTitle })
+  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onManageChapterKnowledge: openChapterKb, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
     className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls + (imDockWidth > 0 ? ' sw-im-docked' : ''),
@@ -1563,13 +1565,13 @@ function Work(props: {
               ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onManageChapterKnowledge: openChapterKb, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
       ...renderWorkOutlineDrawerNode({ collapsed, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
     // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
-    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
+    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
     asmPreviewOpen
       ? h(AssemblePreviewModal, {
         key: 'asm-preview',
@@ -1603,6 +1605,7 @@ function Work(props: {
         defaultTrackChanges: asmDefaultTrackChanges,
         previewDrafts: asmPreviewOpen ? asmPreviewDrafts : undefined,
         units,
+        mods,
         nodes: state?.nodes,
         headingNums: state?.headingNums?.detail,
         retryErr: asmReqErr,
@@ -1626,6 +1629,11 @@ function Work(props: {
             ...(opts.refreshToc === true ? { refreshToc: true } : {}),
             ...(opts.formatId ? { formatId: opts.formatId } : {}),
             ...(opts.trackChanges === true ? { trackChanges: true, baseline: opts.baseline ?? 'last_merge' } : {}),
+            ...(Array.isArray(opts.includeIds) && opts.includeIds.length > 0 ? {
+              includeIds: opts.includeIds,
+              includeCover: opts.includeCover !== false,
+              includeToc: opts.includeToc !== false,
+            } : {}),
           })
         },
         toast: props.toast,
@@ -1648,10 +1656,22 @@ function Work(props: {
         dir: path,
         projectName: state?.plan?.name ?? '',
         nodes: units,
+        chapters: allModules.map((m) => ({ id: m.id, title: m.title })),
         toast: props.toast,
         onRefreshState: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
         onJumpUnit: (uid: string) => { setKbProjOpen(false); setSel(uid) },
         onClose: () => { setKbProjOpen(false); refreshKbRevisedCount() },
+      })
+      : null,
+    chapterKbTarget != null
+      ? h(ChapterKnowledgeModal, {
+        key: 'chap-kb-' + chapterKbTarget.id,
+        dir: path,
+        chapterId: chapterKbTarget.id,
+        chapterTitle: chapterKbTarget.title,
+        toast: props.toast,
+        onSaved: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
+        onClose: () => setChapterKbTarget(null),
       })
       : null,
   )

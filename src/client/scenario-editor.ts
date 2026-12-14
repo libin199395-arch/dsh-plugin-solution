@@ -5,12 +5,19 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type {
+  KnowledgeItemMeta,
+  ScenarioKnowledgeBindings,
   ScenarioSlotView, ScenarioStructureResponse,
   ScenarioStructureSaveResponse, ScenarioSyncProjectView, ScenarioSyncResponse,
   ScenarioSyncResultView, ScenarioSyncTargetsResponse, ScenarioView,
 } from '../api.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import {
+  KnowledgeMultiPickerSheet,
+  ScenarioBaselineKnowledgeControl,
+  ScenarioSlotKnowledgeCard,
+} from './scenario-knowledge-picker.js'
 import {
   computeScenarioTreeNumbers,
   formatScenarioTreeNumPrefix,
@@ -160,6 +167,16 @@ export function ScenarioEditor(props: {
   const [formatList, setFormatList] = useState<Array<{ id: string; name: string; isDefault?: boolean }>>([])
   const [defaultFormatId, setDefaultFormatId] = useState('')
   const defaultFormatName = formatList.find((f) => f.id === defaultFormatId || f.isDefault)?.name ?? formatList[0]?.name ?? '默认样式'
+  /** 场景级与章/节级知识库绑定（写入 scenario.json 的 knowledge 字段） */
+  const [kbBaseline, setKbBaseline] = useState<string[]>([])
+  const [kbSlots, setKbSlots] = useState<Record<string, string[]>>({})
+  const [kbItems, setKbItems] = useState<KnowledgeItemMeta[]>([])
+  const [kbPicker, setKbPicker] = useState<
+    | { kind: 'baseline' }
+    | { kind: 'slot'; slotId: string; slotType: 'module' | 'task'; title: string }
+    | null
+  >(null)
+  const kbMap = useMemo(() => new Map(kbItems.map((it) => [it.id, it])), [kbItems])
   /** 依赖搜索与过滤 */
   const [depQ, setDepQ] = useState('')
   const [depOnlySel, setDepOnlySel] = useState(false)
@@ -212,6 +229,8 @@ export function ScenarioEditor(props: {
       setData(j)
       setSlots(list)
       setDocFormatId(typeof j.docFormatId === 'string' ? j.docFormatId : '')
+      setKbBaseline(Array.isArray(j.knowledge?.baseline) ? j.knowledge!.baseline : [])
+      setKbSlots(j.knowledge?.slots != null ? { ...j.knowledge.slots } : {})
       const first = list.find((s) => s.type === 'module') ?? list[0]
       setSel(first == null ? '' : edKeyOf(first))
       setCollapsed({})
@@ -236,6 +255,23 @@ export function ScenarioEditor(props: {
     window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
     return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
   }, [props.scn.dir])
+
+  useEffect(() => {
+    let alive = true
+    const loadKb = (): void => {
+      void apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[] }>(API + '/knowledge/list')
+        .then((r) => {
+          if (alive && r.ok === true && Array.isArray(r.items)) setKbItems(r.items)
+        })
+        .catch(() => {})
+    }
+    loadKb()
+    if (typeof window !== 'undefined') window.addEventListener(SW_LIBRARY_MUTATED_EVENT, loadKb)
+    return () => {
+      alive = false
+      if (typeof window !== 'undefined') window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, loadKb)
+    }
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -488,6 +524,11 @@ export function ScenarioEditor(props: {
     setSlots((cur) => cur
       .filter((s) => !removed.has(edKeyOf(s)))
       .map((s) => ({ ...s, deps: (s.deps ?? []).filter((d) => !removedIds.has(d)) })))
+    setKbSlots((cur) => {
+      const next = { ...cur }
+      for (const id of removedIds) delete next[id]
+      return next
+    })
     setSel(selSlot.type === 'module'
       ? (selSlot.parent == null ? '' : 'module:' + selSlot.parent)
       : 'module:' + selSlot.parent)
@@ -546,6 +587,14 @@ export function ScenarioEditor(props: {
       // 换节点会换 id：其它节里指向旧 id 的依赖跟着改，避免保存时被判悬空
       return { ...base, deps: (base.deps ?? []).map((d) => (d === oldId ? node.id : d)) }
     }))
+    if (oldId !== node.id && kbSlots[oldId] != null) {
+      setKbSlots((cur) => {
+        const nextMap = { ...cur }
+        nextMap[node.id] = nextMap[oldId]
+        delete nextMap[oldId]
+        return nextMap
+      })
+    }
     setSel(edKeyOf(next))
     setDirty(true)
     setErr('')
@@ -677,13 +726,18 @@ export function ScenarioEditor(props: {
     setBusy(true)
     setErr('')
     try {
+      const knowledgePayload: ScenarioKnowledgeBindings = {
+        ...(kbBaseline.length > 0 ? { baseline: kbBaseline } : {}),
+        ...(Object.keys(kbSlots).length > 0 ? { slots: kbSlots } : {}),
+      }
       const j = await apiPost<ScenarioStructureSaveResponse & { error?: string }>(API + '/scenario/save', {
         dir: props.scn.dir,
         framework: data.framework.name,
         baseSha1: data.framework.sha1,
         docFormatId,
+        knowledge: knowledgePayload,
         // 2026-11-24：场景名/描述/版本不再在这个弹窗里改（「基本信息」页已删）。
-        // 不传 = 服务端保留原值；只把结构与默认合稿格式写回去。
+        // 不传 = 服务端保留原值；只把结构、默认合稿格式与场景知识库绑定写回去。
         slots: slots.map((s) => ({
           type: s.type,
           id: s.id,
@@ -706,12 +760,15 @@ export function ScenarioEditor(props: {
       if (j.ok !== true) { setErr(String(j.error ?? '保存失败')); return false }
       const savedFmtId = typeof j.docFormatId === 'string' ? j.docFormatId : ''
       setDocFormatId(savedFmtId)
+      setKbBaseline(Array.isArray(j.knowledge?.baseline) ? j.knowledge!.baseline : [])
+      setKbSlots(j.knowledge?.slots != null ? { ...j.knowledge.slots } : {})
       setData((cur) => (cur == null ? cur : {
         ...cur,
         name: j.name,
         version: j.version,
         description: j.description,
         docFormatId: savedFmtId,
+        knowledge: j.knowledge,
         framework: j.framework,
       }))
       setDirty(false)
@@ -845,17 +902,19 @@ export function ScenarioEditor(props: {
 
   const renderTask = (t: ScenarioSlotView): unknown => {
     const dep = depMetaOf(t)
+    const kbCnt = (kbSlots[t.id] ?? []).length
     const displayTitle = t.title === '' ? '（节点库缺失：' + (t.key ?? '') + '）' : t.title
     return h('div', {
       className: 'sw-scned-row is-task' + (sel === edKeyOf(t) ? ' on' : ''),
       key: 't:' + t.id,
-      title: displayTitle + '；' + dep.tip,
+      title: displayTitle + '；' + dep.tip + (kbCnt > 0 ? '；已绑知识库 ' + String(kbCnt) + ' 条' : ''),
       onClick: () => { setSel(edKeyOf(t)); if (isMobile) setMobilePane('detail') },
     },
       h('span', { className: 'sw-scned-dot', 'aria-hidden': 'true' }),
       h('span', { className: 'sw-scned-rt' }, hasTreeSearch ? hlText(displayTitle, treeQTrim) : displayTitle),
       t.missing === true ? h('span', { className: 'sw-scned-missbadge' }, '库缺失') : null,
       t.optional === true ? h('span', { className: 'sw-ed-opt sw-scned-opt', title: '可选：新建项目默认不生成' }, '可选') : null,
+      kbCnt > 0 ? h('span', { className: 'sw-scn-kb-badge', title: '已绑定 ' + String(kbCnt) + ' 条知识库资料' }, '知 ' + String(kbCnt)) : null,
       dep.count === 0
         ? null
         : h('span', {
@@ -873,11 +932,14 @@ export function ScenarioEditor(props: {
     const isDeliv = m.deliverable === true
     const isPre = isScenarioPreludeModule(m)
     const numPrefix = formatScenarioTreeNumPrefix(m.title, modNumMap.get(m.id))
+    const kbCnt = (kbSlots[m.id] ?? []).length
     return [
       h('div', { className: 'sw-scned-mod' + (isRoot ? ' lv-0' : ' lv-sub'), key: 'm:' + m.id },
         h('div', {
           className: 'sw-scned-row is-mod ' + (isRoot ? 'lv-0' : 'lv-sub') + (sel === edKeyOf(m) ? ' on' : ''),
-          title: (numPrefix !== '' ? numPrefix + ' ' : '') + m.title + '（' + String(cnt) + ' 节）' + (m.optional === true ? '；可选：新建项目默认不生成' : ''),
+          title: (numPrefix !== '' ? numPrefix + ' ' : '') + m.title + '（' + String(cnt) + ' 节）'
+            + (kbCnt > 0 ? '；已绑章级知识库 ' + String(kbCnt) + ' 条（向下自动继承）' : '')
+            + (m.optional === true ? '；可选：新建项目默认不生成' : ''),
           onClick: () => { setSel(edKeyOf(m)); if (isMobile) setMobilePane('detail') },
         },
           h('span', {
@@ -896,6 +958,7 @@ export function ScenarioEditor(props: {
           isPre ? h('span', { className: 'sw-scned-kind is-pre', title: '前置环节（不编入正文目录编号）' }, '前置') : null,
           isDeliv ? h('span', { className: 'sw-scned-kind is-deliv', title: '独立配套材料模块（不编入正文目录）' }, '配套') : null,
           m.optional === true ? h('span', { className: 'sw-ed-opt sw-scned-opt', title: '可选：新建项目默认不生成' }, '可选') : null,
+          kbCnt > 0 ? h('span', { className: 'sw-scn-kb-badge', title: '本章绑定 ' + String(kbCnt) + ' 条知识库资料（章下子节自动继承）' }, '知 ' + String(kbCnt)) : null,
           isRoot || cnt > 1
             ? h('span', { className: 'sw-scned-cnt' + (isRoot ? '' : ' sub'), title: '包含 ' + String(cnt) + ' 节' }, String(cnt))
             : null,
@@ -909,6 +972,27 @@ export function ScenarioEditor(props: {
   })
 
   const crumbs = breadcrumbsOf(selSlot)
+  const inheritedScenarioKb = useMemo(() => {
+    const out: Array<{ kbId: string; chapterId: string; chapterTitle: string }> = []
+    const seen = new Set<string>()
+    for (const c of crumbs) {
+      for (const kbId of kbSlots[c.id] ?? []) {
+        if (seen.has(kbId)) continue
+        seen.add(kbId)
+        out.push({ kbId, chapterId: c.id, chapterTitle: c.title || c.id })
+      }
+    }
+    return out
+  }, [crumbs, kbSlots])
+  const updateSlotKb = (slotId: string, nextIds: string[]): void => {
+    setKbSlots((cur) => {
+      const next = { ...cur }
+      if (nextIds.length > 0) next[slotId] = [...new Set(nextIds)]
+      else delete next[slotId]
+      return next
+    })
+    setDirty(true)
+  }
   const selModNode = selSlot?.type === 'module' ? (edNodeById.get(selSlot.id) ?? null) : null
   const selDirectItems: ScenarioSlotView[] = selModNode == null
     ? []
@@ -1030,6 +1114,17 @@ export function ScenarioEditor(props: {
             ),
           ),
         ),
+        // 卡片 1.5 · 本章关联知识库（章下全部小节自动继承）
+        h(ScenarioSlotKnowledgeCard, {
+          slotType: 'module',
+          slotId: selSlot.id,
+          boundIds: kbSlots[selSlot.id] ?? [],
+          inheritedFromAncestors: inheritedScenarioKb,
+          kbMap,
+          disabled: busy || loading || data == null,
+          onPick: () => setKbPicker({ kind: 'slot', slotId: selSlot.id, slotType: 'module', title: selSlot.title || selSlot.id }),
+          onRemove: (kbId) => updateSlotKb(selSlot.id, (kbSlots[selSlot.id] ?? []).filter((x) => x !== kbId)),
+        }),
         // 卡片 2 · 本章内容一览
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
@@ -1191,6 +1286,17 @@ export function ScenarioEditor(props: {
             ),
           ),
         ),
+        // 卡片 1.5 · 本节关联知识库（含所属章自动继承展示）
+        h(ScenarioSlotKnowledgeCard, {
+          slotType: 'task',
+          slotId: selSlot.id,
+          boundIds: kbSlots[selSlot.id] ?? [],
+          inheritedFromAncestors: inheritedScenarioKb,
+          kbMap,
+          disabled: busy || loading || data == null,
+          onPick: () => setKbPicker({ kind: 'slot', slotId: selSlot.id, slotType: 'task', title: selSlot.title || selSlot.key || selSlot.id }),
+          onRemove: (kbId) => updateSlotKb(selSlot.id, (kbSlots[selSlot.id] ?? []).filter((x) => x !== kbId)),
+        }),
         // 卡片 2 · 前置依赖
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
@@ -1383,6 +1489,12 @@ export function ScenarioEditor(props: {
         ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name + (f.isDefault ? '（默认）' : ''))),
       ),
     ),
+    h(ScenarioBaselineKnowledgeControl, {
+      baselineIds: kbBaseline,
+      kbMap,
+      disabled: busy || loading || data == null,
+      onOpen: () => setKbPicker({ kind: 'baseline' }),
+    }),
     h('span', { className: 'sw-scned-hsep', 'aria-hidden': 'true' }),
     h('button', {
       type: 'button',
@@ -2038,6 +2150,33 @@ export function ScenarioEditor(props: {
           ),
         ),
       )
+      : null,
+    kbPicker != null
+      ? h(KnowledgeMultiPickerSheet, {
+        title: kbPicker.kind === 'baseline'
+          ? '配置场景通用知识'
+          : (kbPicker.slotType === 'module'
+            ? `本章关联知识库 · ${kbPicker.title}`
+            : `本节关联知识库 · ${kbPicker.title}`),
+        sub: kbPicker.kind === 'baseline'
+          ? '使用本场景新建项目时，自动设为全项目基准知识（注入所有章节公共底座）；保存场景后生效'
+          : (kbPicker.slotType === 'module'
+            ? '新建项目自动继承，且本章下所有子章与小节在派工时自动获得这些只读参考知识；保存场景后生效'
+            : '新建项目时自动绑定到该节；若整章共用推荐直接绑定在所属章上；保存场景后生效'),
+        selectedIds: kbPicker.kind === 'baseline' ? kbBaseline : (kbSlots[kbPicker.slotId] ?? []),
+        items: kbItems,
+        confirmText: '应用到场景',
+        onConfirm: (nextIds: string[]) => {
+          if (kbPicker.kind === 'baseline') {
+            setKbBaseline([...new Set(nextIds)])
+            setDirty(true)
+          } else {
+            updateSlotKb(kbPicker.slotId, nextIds)
+          }
+          setKbPicker(null)
+        },
+        onClose: () => setKbPicker(null),
+      })
       : null,
   )
 

@@ -1,13 +1,14 @@
 /**
  * 项目工作台合稿出稿、补全、阻塞重试与移动节点弹窗（从 work-modals.ts 拆出）。
  */
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
 import { AssembleXlsxTab } from './assemble-xlsx-tab.js'
-import { ConfirmDialog, Sheet, fmtMin, fmtStamp, type RState, type RUnit } from './ui-shared.js'
+import { AssembleChapterPicker, buildAssemblableChapterTree, collectAssemblableLeafIds } from './assemble-chapter-picker.js'
+import { ConfirmDialog, Sheet, fmtMin, fmtStamp, type Mod, type RState, type RUnit } from './ui-shared.js'
 import { matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
 
 const ASM_WITH_PDF_KEY = 'sw-asm-with-pdf'
@@ -36,14 +37,24 @@ export function AssembleSheet(props: {
   defaultTrackChanges?: boolean
   previewDrafts?: Record<string, string>
   units?: RUnit[]
-  nodes?: Array<{ id: string; title: string }>
+  mods?: Mod[]
+  nodes?: Array<{ id: string; title: string; status?: string }>
   headingNums?: Record<string, string>
   retryErr?: string
   onClearRetryErr?: () => void
   onRefresh?: () => Promise<void>
   onJumpToNode?: (id: string) => void
   onClose: () => void
-  onRetry: (opts: { withPdf: boolean; refreshToc?: boolean; formatId?: string; trackChanges?: boolean; baseline?: string }) => void
+  onRetry: (opts: {
+    withPdf: boolean
+    refreshToc?: boolean
+    formatId?: string
+    trackChanges?: boolean
+    baseline?: string
+    includeIds?: string[]
+    includeCover?: boolean
+    includeToc?: boolean
+  }) => void
   toast: (s: string) => void
 }): unknown {
   type AssembleFileItem = { name: string; rel: string; abs: string; ext?: '.docx' | '.pdf' | '.xlsx'; bytes: number; mtime: string }
@@ -86,6 +97,52 @@ export function AssembleSheet(props: {
   const [formatId, setFormatId] = useState<string>('')
   const [formatList, setFormatList] = useState<Array<{ id: string; name: string }>>([])
   const [formatBusy, setFormatBusy] = useState<boolean>(false)
+  const [chapCustomized, setChapCustomized] = useState<boolean>(false)
+  const [chapSelectedIds, setChapSelectedIds] = useState<Set<string>>(() => new Set())
+  const [includeCover, setIncludeCover] = useState<boolean>(true)
+  const [includeToc, setIncludeToc] = useState<boolean>(true)
+  useEffect(() => {
+    setChapCustomized(false)
+    setChapSelectedIds(new Set())
+    setIncludeCover(true)
+    setIncludeToc(true)
+  }, [props.dir])
+  const canceledModIds = useMemo(() => {
+    const s = new Set<string>()
+    for (const n of props.nodes ?? []) {
+      if (n.status === 'canceled') s.add(n.id)
+    }
+    return s
+  }, [props.nodes])
+  const eligibleLeafIds = useMemo(() => {
+    if (!Array.isArray(props.mods) || props.mods.length === 0) return []
+    return collectAssemblableLeafIds(buildAssemblableChapterTree(props.mods, canceledModIds))
+  }, [props.mods, canceledModIds])
+  const effectiveSelectedIds = useMemo(() => {
+    if (!chapCustomized) return new Set(eligibleLeafIds)
+    const next = new Set<string>()
+    for (const id of eligibleLeafIds) {
+      if (chapSelectedIds.has(id)) next.add(id)
+    }
+    return next
+  }, [chapCustomized, eligibleLeafIds, chapSelectedIds])
+  const totalChapters = eligibleLeafIds.length
+  const selectedChapterCount = effectiveSelectedIds.size
+  const isPartialChapters = totalChapters > 0 && selectedChapterCount > 0 && selectedChapterCount < totalChapters
+  const isNoneChaptersSelected = totalChapters > 0 && selectedChapterCount === 0
+  const onChangeChapterSelection = (next: Set<string>): void => {
+    const clean = new Set<string>()
+    for (const id of eligibleLeafIds) {
+      if (next.has(id)) clean.add(id)
+    }
+    if (clean.size === totalChapters) {
+      setChapCustomized(false)
+      setChapSelectedIds(clean)
+    } else {
+      setChapCustomized(true)
+      setChapSelectedIds(clean)
+    }
+  }
   useEffect(() => {
     let alive = true
     void apiGet<{ ok?: boolean; versions?: Array<{ n: number; createdAt: string; note?: string }> }>(
@@ -509,13 +566,30 @@ export function AssembleSheet(props: {
   const pdfRunning = props.assembling && asm?.pdfStatus === 'running'
   const pdfFailed = asm?.pdfStatus === 'failed' && (asm?.pdfError ?? '') !== ''
   const otherWarnings = (asm?.warnings ?? []).filter((w) => !(pdfFailed && w.startsWith('PDF 生成失败')))
-  const liveUnits = (props.units ?? []).filter((u) => u.status !== 'canceled')
+  const allLiveUnits = (props.units ?? []).filter((u) => u.status !== 'canceled')
+  const liveUnits = isNoneChaptersSelected
+    ? []
+    : (isPartialChapters
+      ? allLiveUnits.filter((u) => effectiveSelectedIds.has(u.id) || u.form != null)
+      : allLiveUnits)
   const doingUnits = liveUnits.filter((u) => u.status === 'doing')
   const unconfirmedUnits = liveUnits.filter((u) => u.confirmed !== true || (u.reconfirm != null && u.reconfirm !== 'none'))
   const confirmableUnits = unconfirmedUnits.filter((u) => u.status !== 'doing')
   const blockingUnits = liveUnits.filter(
     (u) => u.status === 'doing' || u.confirmed !== true || (u.reconfirm != null && u.reconfirm !== 'none'),
   )
+  const buildAssembleOpts = (): Parameters<typeof props.onRetry>[0] => ({
+    withPdf,
+    refreshToc: withPdf ? true : refreshToc,
+    formatId: formatId || undefined,
+    trackChanges,
+    baseline: trackChanges ? baseline : undefined,
+    ...(isPartialChapters ? {
+      includeIds: [...effectiveSelectedIds],
+      includeCover,
+      includeToc,
+    } : {}),
+  })
   const retryErr = (props.retryErr ?? '').trim()
   const chapterLabel = (u: RUnit): string => {
     const num = props.headingNums?.[u.id] ?? ''
@@ -551,7 +625,7 @@ export function AssembleSheet(props: {
       if (props.onRefresh != null) await props.onRefresh()
       if (doingUnits.length === 0) {
         props.toast('已确认 ' + String(signedCount) + ' 个章节，正在开始合稿…')
-        props.onRetry({ withPdf, formatId: formatId || undefined })
+        props.onRetry(buildAssembleOpts())
       } else {
         props.toast('已确认 ' + String(signedCount) + ' 个已就绪章节，另有 ' + String(doingUnits.length) + ' 个正在生成中')
       }
@@ -655,6 +729,7 @@ export function AssembleSheet(props: {
     : (files.length > 0 ? '共 ' + String(files.length) + ' 份' : '')
   const curFmtName = formatList.find((f) => f.id === formatId)?.name ?? (formatId !== '' ? formatId : '默认格式')
   const cfgSummaryParts = [curFmtName]
+  if (isPartialChapters) cfgSummaryParts.push('选章（' + String(selectedChapterCount) + '/' + String(totalChapters) + '节）')
   if (withPdf) cfgSummaryParts.push('同步生成 PDF')
   else if (refreshToc) cfgSummaryParts.push('Word 校准精确目录页码')
   if (trackChanges) cfgSummaryParts.push('含修订留痕')
@@ -713,22 +788,33 @@ export function AssembleSheet(props: {
     footer: h('div', { className: 'sw-asm-fo' },
       isXlsxTab ? null : (isHistoryMode ? null : blockerBanner),
       h('div', { className: 'sw-sheet-f' },
+        isNoneChaptersSelected && !isHistoryMode && !isXlsxTab
+          ? h('span', { className: 'sw-asm-chap-warn', role: 'status' }, '请至少选择 1 个章节')
+          : null,
         h('span', { className: 'sw-grow' }),
         h('button', { className: 'sw-btn', onClick: props.onClose }, '关闭'),
         isHistoryMode || isXlsxTab
           ? null
           : h('button', {
             className: 'sw-btn pri',
-            disabled: props.busy || props.assembling || confirmingAll || convertingFile !== '',
-            title: props.assembling ? '正在进行中' : (convertingFile !== '' ? '正在转换 PDF，请稍候' : '确认后按模板排版合成整册（同名成品会被覆盖，旧版自动归档为合稿版本）'),
-            onClick: () => props.onRetry({
-              withPdf,
-              refreshToc: withPdf ? true : refreshToc,
-              formatId: formatId || undefined,
-              trackChanges,
-              baseline: trackChanges ? baseline : undefined,
-            }),
-          }, pdfRunning ? '转 PDF 中…' : (props.assembling ? '合稿中…' : (asm == null && files.length === 0 ? '开始合稿' : '重新合稿'))),
+            disabled: props.busy || props.assembling || confirmingAll || convertingFile !== '' || isNoneChaptersSelected,
+            title: isNoneChaptersSelected
+              ? '请至少选择 1 个章节'
+              : (props.assembling
+                ? '正在进行中'
+                : (convertingFile !== ''
+                  ? '正在转换 PDF，请稍候'
+                  : (isPartialChapters
+                    ? '仅合成已选的 ' + String(selectedChapterCount) + ' 个章节并生成独立 _选章 文件（不覆盖整册成品与历史版本链）'
+                    : '确认后按模板排版合成整册（同名成品会被覆盖，旧版自动归档为合稿版本）'))),
+            onClick: () => props.onRetry(buildAssembleOpts()),
+          }, pdfRunning
+            ? '转 PDF 中…'
+            : (props.assembling
+              ? '合稿中…'
+              : (isPartialChapters
+                ? '合稿所选章节（' + String(selectedChapterCount) + ' / ' + String(totalChapters) + ' 节）'
+                : (asm == null && files.length === 0 ? '开始合稿' : '重新合稿')))),
       ),
     ),
   },
@@ -904,6 +990,22 @@ export function AssembleSheet(props: {
                   }, '历史合稿 v' + String(v.n) + '（' + fmtMin(v.createdAt) + (v.note ? ' · ' + v.note : '') + '）')),
                 ),
               )
+              : null,
+            totalChapters > 0 && Array.isArray(props.mods)
+              ? h(AssembleChapterPicker, {
+                mods: props.mods,
+                canceledModIds,
+                headingNums: props.headingNums,
+                units: props.units,
+                selectedIds: effectiveSelectedIds,
+                onChange: onChangeChapterSelection,
+                includeCover,
+                onIncludeCoverChange: setIncludeCover,
+                includeToc,
+                onIncludeTocChange: setIncludeToc,
+                disabled: props.busy || props.assembling || confirmingAll,
+                toast: props.toast,
+              })
               : null,
           )),
       h('div', { className: 'sw-field' },

@@ -9,6 +9,13 @@ import { outputAbs } from '../artifact.js'
 import { emitImEvent } from '../driver.js'
 import { recalculateMarkdownTables } from '../formula.js'
 import { writeFileAtomic } from '../fsretry.js'
+import {
+  knowledgeAssetsDir,
+  parseKbInputId,
+  projectKnowledgeSnapshotDir,
+  readProjectKnowledgeConfig,
+  resolveKnowledgeDataRootForProject,
+} from '../knowledge.js'
 import { headingNumbersOf } from '../outline.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { isFormUnit, type Unit } from '../schema.js'
@@ -159,7 +166,64 @@ function collectMarkdownImageTargetKeys(md: string): Set<string> {
   return set
 }
 
-function listAvailableImageSamples(deps: HostToolsDeps, projectDir: string): string[] {
+function collectProjectKnowledgeAssetDirs(
+  deps: HostToolsDeps,
+  projectDir: string,
+  extraKbIds?: readonly string[],
+): Array<{ kbId: string; dir: string }> {
+  const out: Array<{ kbId: string; dir: string }> = []
+  const seenDir = new Set<string>()
+  const pushDir = (kbId: string, dir: string): void => {
+    if (dir === '' || !existsSync(dir)) return
+    try {
+      if (!statSync(dir).isDirectory()) return
+    } catch {
+      return
+    }
+    const key = resolvePath(dir).toLowerCase()
+    if (seenDir.has(key)) return
+    seenDir.add(key)
+    out.push({ kbId, dir: resolvePath(dir) })
+  }
+
+  const kbIds = new Set<string>()
+  for (const id of extraKbIds ?? []) {
+    const clean = String(id ?? '').trim()
+    if (clean !== '') kbIds.add(clean)
+  }
+  const cfg = readProjectKnowledgeConfig(projectDir)
+  for (const ref of cfg.baseline) kbIds.add(ref.id)
+  for (const list of Object.values(cfg.chapterRefs ?? {})) {
+    for (const ref of list) kbIds.add(ref.id)
+  }
+  for (const list of Object.values(cfg.unitRefs ?? {})) {
+    for (const ref of list) kbIds.add(ref.id)
+  }
+
+  const dataRoot = resolveKnowledgeDataRootForProject(projectDir, deps.dataRoot)
+  for (const kbId of kbIds) {
+    if (dataRoot !== '') pushDir(kbId, knowledgeAssetsDir(dataRoot, kbId))
+    pushDir(kbId, join(projectKnowledgeSnapshotDir(projectDir, kbId), 'assets'))
+  }
+
+  const snapRoot = join(projectDir, '_源', '知识快照')
+  if (existsSync(snapRoot)) {
+    try {
+      for (const ent of readdirSync(snapRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue
+        pushDir(ent.name, join(snapRoot, ent.name, 'assets'))
+      }
+    } catch { /* ignore */ }
+  }
+
+  return out
+}
+
+function listAvailableImageSamples(
+  deps: HostToolsDeps,
+  projectDir: string,
+  kbAssetDirs?: ReadonlyArray<{ kbId: string; dir: string }>,
+): string[] {
   const out: string[] = []
   const seen = new Set<string>()
   const scanDir = (dir: string, prefix: string): void => {
@@ -167,7 +231,7 @@ function listAvailableImageSamples(deps: HostToolsDeps, projectDir: string): str
     try {
       const ents = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
       for (const e of ents) {
-        if (e.isFile() && EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(e.name))) {
+        if (e.isFile() && !e.name.startsWith('.') && EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(e.name))) {
           const label = `${prefix}/${e.name}`
           if (!seen.has(label)) {
             seen.add(label)
@@ -182,12 +246,15 @@ function listAvailableImageSamples(deps: HostToolsDeps, projectDir: string): str
   scanDir(join(projectDir, '_源', '媒体'), '_源/媒体')
   scanDir(join(projectDir, '_源', '图'), '_源/图')
   scanDir(join(deps.stateDir, 'home-im-uploads'), 'home-im-uploads')
+  for (const entry of kbAssetDirs ?? []) {
+    scanDir(entry.dir, 'assets')
+  }
   return out.slice(0, 12)
 }
 
 /**
  * 在 solution_edit_unit 校验/落盘阶段自动解析正文里的 Markdown 本地图片引用：
- *  - 自动从项目素材库（含 素材库/_im/、素材库/<unitId>/）、_源/媒体/、_源/图/ 与 home-im-uploads/ 定位图片；
+ *  - 自动从项目素材库（含 素材库/_im/、素材库/<unitId>/）、_源/媒体/、_源/图/、项目已绑定知识库 `assets/` 与 home-im-uploads/ 定位图片；
  *  - 需要入库的图片规划复制到 `_源/媒体/`（或显式指定的 `_源/图/`），并把正文路径统一规范为无空格相对路径；
  *  - 若新引入的图片在白名单与项目内均找不到，直接拦截报错并列出可用图片名，避免写出「图未找到」断链。
  */
@@ -197,6 +264,7 @@ function planEditUnitImages(
   beforeText: string,
   nextText: string,
   fallbackCwd?: string,
+  extraKbIds?: readonly string[],
 ): PlanEditUnitImagesResult | { ok: false; error: string } {
   const beforeTargets = collectMarkdownImageTargetKeys(beforeText)
   const sourceRoot = resolvePath(join(projectDir, '_源'))
@@ -205,6 +273,13 @@ function planEditUnitImages(
   const plannedDestSha = new Map<string, string>()
   const missing: string[] = []
   let rewrittenCount = 0
+  let kbAssetDirsCache: Array<{ kbId: string; dir: string }> | null = null
+  const getKbAssetDirs = (): Array<{ kbId: string; dir: string }> => {
+    if (kbAssetDirsCache == null) {
+      kbAssetDirsCache = collectProjectKnowledgeAssetDirs(deps, projectDir, extraKbIds)
+    }
+    return kbAssetDirsCache
+  }
 
   const resolveExistingImageFile = (abs: string, withinRoot: string): string | null => {
     if (!isStrictlyWithinDir(withinRoot, abs) || !existsSync(abs)) return null
@@ -333,6 +408,76 @@ function planEditUnitImages(
         }
       }
 
+      // 3.5) 扫描当前项目已绑定知识库全局 `knowledge/items/<id>/assets/` 与离线快照 `_源/知识快照/<id>/assets/`
+      const kbAssetDirs = getKbAssetDirs()
+      if (kbAssetDirs.length > 0) {
+        const cleanDecoded = decoded.replace(/[?#].*$/, '')
+        const absLike = isAbsolute(cleanDecoded) || /^[A-Za-z]:\//.test(cleanDecoded)
+        const findInKbDirByName = (dir: string, targetName: string): string | null => {
+          if (targetName === '' || hasPathTraversalToken(targetName)) return null
+          const direct = resolveExistingImageFile(resolvePath(join(dir, targetName)), dir)
+          if (direct != null) return direct
+          const low = targetName.toLowerCase()
+          try {
+            for (const ent of readdirSync(dir, { withFileTypes: true })) {
+              if (!ent.isFile() || ent.name.startsWith('.')) continue
+              if (ent.name.toLowerCase() === low) {
+                const hit = resolveExistingImageFile(resolvePath(join(dir, ent.name)), dir)
+                if (hit != null) return hit
+              }
+            }
+          } catch { /* ignore */ }
+          return null
+        }
+
+        let hitKb: string | null = null
+        if (absLike) {
+          const absClean = resolvePath(cleanDecoded)
+          for (const entry of kbAssetDirs) {
+            hitKb = resolveExistingImageFile(absClean, entry.dir)
+            if (hitKb != null) break
+          }
+        }
+        if (hitKb == null) {
+          const mKbRel = /^([a-z0-9][a-z0-9_-]{1,62})\/assets\/(.+)$/i.exec(cleanDecoded)
+          if (mKbRel != null && !hasPathTraversalToken(mKbRel[2])) {
+            const targetKbId = mKbRel[1].toLowerCase()
+            const subRel = mKbRel[2]
+            const ordered = [
+              ...kbAssetDirs.filter((x) => x.kbId.toLowerCase() === targetKbId),
+              ...kbAssetDirs.filter((x) => x.kbId.toLowerCase() !== targetKbId),
+            ]
+            for (const entry of ordered) {
+              hitKb = resolveExistingImageFile(resolvePath(join(entry.dir, subRel)), entry.dir)
+                ?? findInKbDirByName(entry.dir, basename(subRel))
+              if (hitKb != null) break
+            }
+          }
+        }
+        if (hitKb == null) {
+          const mAssetsRel = /^assets\/(.+)$/i.exec(cleanDecoded)
+          if (mAssetsRel != null && !hasPathTraversalToken(mAssetsRel[1])) {
+            const subRel = mAssetsRel[1]
+            for (const entry of kbAssetDirs) {
+              hitKb = resolveExistingImageFile(resolvePath(join(entry.dir, subRel)), entry.dir)
+                ?? findInKbDirByName(entry.dir, basename(subRel))
+              if (hitKb != null) break
+            }
+          }
+        }
+        if (hitKb == null && base !== '' && !hasPathTraversalToken(base)) {
+          for (const entry of kbAssetDirs) {
+            hitKb = findInKbDirByName(entry.dir, base)
+            if (hitKb != null) break
+          }
+        }
+        if (hitKb != null) {
+          const destRel = planCopyToProjectMedia(hitKb, preferredSubdir)
+          if (destRel !== rawPath) rewrittenCount += 1
+          return `![${alt}](${destRel}${titleSuffix})`
+        }
+      }
+
       // 4) 找不到：若是原正文里本就存在的旧断链则放行；若是本次新引入的图片引用则拦截报错
       if (beforeTargets.has(rawPath) || beforeTargets.has(decoded)) {
         return full
@@ -343,7 +488,7 @@ function planEditUnitImages(
   })
 
   if (missing.length > 0) {
-    const samples = listAvailableImageSamples(deps, projectDir)
+    const samples = listAvailableImageSamples(deps, projectDir, getKbAssetDirs())
     const sampleHint = samples.length > 0
       ? `；当前可用图片：${samples.join('、')}`
       : '（请先在会话中上传/粘贴图片，或确认图片已放入项目素材库 / _源/媒体）'
@@ -654,7 +799,10 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           appliedEdits = 1
         }
 
-        const imgPlan = planEditUnitImages(deps, projectDir, beforeText, nextRaw, agentCwdOf(exec))
+        const unitKbIds = (node.inputs ?? [])
+          .map((inp) => parseKbInputId(String(inp)))
+          .filter((id): id is string => id != null)
+        const imgPlan = planEditUnitImages(deps, projectDir, beforeText, nextRaw, agentCwdOf(exec), unitKbIds)
         if (!imgPlan.ok) {
           return { ok: false as const, error: imgPlan.error }
         }

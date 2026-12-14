@@ -10,7 +10,16 @@ import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { applyCardModes } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { isRunning } from '../driver.js'
-import { mergeScenarioAliases, parseScenario, resolveFrom, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
+import {
+  mergeScenarioAliases,
+  normalizeScenarioKnowledge,
+  parseScenario,
+  pruneScenarioKnowledgeSlots,
+  resolveFrom,
+  scanScenarioRoots,
+  scenarioIdOf,
+  type Scenario,
+} from '../scenario.js'
 import { ensureNodeLibraryBootstrap } from '../libraryedit.js'
 import { applyUpgrade, diffUpgrade, type UpgradeApplyInput, type UpgradeContext, type UpgradePlan } from '../upgrade.js'
 import {
@@ -477,6 +486,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
           version: scenario.version,
           description: scenario.description,
           docFormatId: scenario.docFormatId ?? '',
+          ...(scenario.knowledge != null ? { knowledge: scenario.knowledge } : {}),
           framework: { name: fw.name, version: fw.version, file: ref.file, sha1: frameworkSha1(fw) },
           frameworks: refs.map((x) => ({ name: x.name, file: x.file })),
           slots,
@@ -895,6 +905,22 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               if (docFormatId !== '') scRaw.docFormatId = docFormatId
               else delete scRaw.docFormatId
             }
+            const validSlotIds = new Set<string>()
+            for (const s of next.slots) {
+              if (s.type === 'module') validSlotIds.add(s.id)
+              else {
+                const rid = s.id ?? lib.defs.get(s.key)?.id ?? s.key
+                validSlotIds.add(rid)
+              }
+            }
+            const hasKnowledge = body.knowledge !== undefined
+            const rawKnowledge = hasKnowledge
+              ? normalizeScenarioKnowledge(body.knowledge)
+              : normalizeScenarioKnowledge(scRaw.knowledge)
+            const savedKnowledge = pruneScenarioKnowledgeSlots(rawKnowledge, validSlotIds)
+            if (savedKnowledge != null) scRaw.knowledge = savedKnowledge
+            else delete scRaw.knowledge
+
             writeFileAtomic(file, JSON.stringify({ ...next }, null, 2) + '\n', 'utf8')
             writeFileAtomic(scFile, JSON.stringify(scRaw, null, 2) + '\n', 'utf8')
             // 自检：两份文件写完后场景仍可解析（失败走回滚）
@@ -909,6 +935,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               version,
               description,
               docFormatId,
+              ...(savedKnowledge != null ? { knowledge: savedKnowledge } : {}),
               framework: { name: next.name, version: next.version, file: ref.file, sha1: frameworkSha1(next) },
               savedAt,
             })
@@ -918,6 +945,72 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               writeFileAtomic(scFile, oldScText, 'utf8')
             } catch { /* 回滚尽力而为：原文件内容已在内存里，下一次请求还能看出来 */ }
             return sendErr(res, 500, '保存失败，已回滚：' + errText(e))
+          }
+        })
+      },
+    },
+    /**
+     * 轻量更新场景级与章/节级知识库绑定（POST /scenario/knowledge）：
+     * 仅更新 scenario.json 的 knowledge 字段并自动清理不在当前框架中的悬空槽位键。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/scenario/knowledge',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const target = scenarioEditTarget(String(body.dir ?? '').trim(), deps.scenarioRoots)
+        if (!target.ok) return sendErr(res, target.code, target.error)
+        const scenario = target.scenario
+        const scFile = join(scenario.dir, 'scenario.json')
+        return await withLock(scenario.dir, () => {
+          let oldScText = ''
+          try {
+            oldScText = readFileSync(scFile, 'utf8')
+          } catch (e) {
+            return sendErr(res, 500, '读取 scenario.json 失败：' + errText(e))
+          }
+          try {
+            const scRaw = JSON.parse(oldScText) as Record<string, unknown>
+            if (typeof scRaw !== 'object' || scRaw == null || Array.isArray(scRaw)) {
+              throw new Error('scenario.json 顶层必须是对象')
+            }
+            const normalized = normalizeScenarioKnowledge(body.knowledge)
+            let finalKnowledge = normalized
+            // 若场景配置了框架，按框架全部槽位 ID 过滤悬空键
+            if (normalized != null && scenario.board.frameworks.length > 0) {
+              const validSlotIds = new Set<string>()
+              const nodesDirRaw = scenario.units.nodesDir.trim()
+              const lib = nodesDirRaw !== '' ? loadFrameworkLibrary(resolveFrom(scenario.dir, nodesDirRaw)) : null
+              for (const fwRef of scenario.board.frameworks) {
+                const fwFile = resolveFrom(scenario.dir, fwRef.file)
+                if (!withinDir(fwFile, scenario.dir) || !existsSync(fwFile)) continue
+                try {
+                  const fw = parseFramework(JSON.parse(readFileSync(fwFile, 'utf8')), '框架文件 ' + fwFile)
+                  for (const s of fw.slots) {
+                    if (s.type === 'module') validSlotIds.add(s.id)
+                    else validSlotIds.add(s.id ?? lib?.defs.get(s.key)?.id ?? s.key)
+                  }
+                } catch { /* ignore broken fw */ }
+              }
+              if (validSlotIds.size > 0) {
+                finalKnowledge = pruneScenarioKnowledgeSlots(normalized, validSlotIds)
+              }
+            }
+            if (finalKnowledge != null) scRaw.knowledge = finalKnowledge
+            else delete scRaw.knowledge
+            writeFileAtomic(scFile, JSON.stringify(scRaw, null, 2) + '\n', 'utf8')
+            parseScenario(scenario.dir)
+            invalidateAllStateSnapshots()
+            deps.log('scenario knowledge ' + scenario.dir)
+            return sendJson(res, 200, {
+              ok: true,
+              dir: scenario.dir,
+              ...(finalKnowledge != null ? { knowledge: finalKnowledge } : {}),
+            })
+          } catch (e) {
+            try { writeFileAtomic(scFile, oldScText, 'utf8') } catch { /* ignore */ }
+            return sendErr(res, 500, '保存场景知识库绑定失败，已回滚：' + errText(e))
           }
         })
       },

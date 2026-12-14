@@ -96,6 +96,8 @@ export {
   driverWithRunOptions,
   hasWriteCapacity,
   judge,
+  materializeSettledUnitImages,
+  type MaterializeSettledImagesResult,
   packet,
   type PacketOutcome,
   packetText,

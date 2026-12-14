@@ -128,6 +128,10 @@ export interface ToolAnomalyInput {
   /** 节点期望推理等级 / 请求头实际推理等级 */
   expectedReasoningEffort?: string
   actualReasoningEffort?: string
+  /** 最近工具调用轨迹（供空转 STEP_SPIN_LIMIT 填充诊断明细） */
+  recentTools?: readonly ChatToolSummary[]
+  /** 累计各工具调用频次（供空转 STEP_SPIN_LIMIT 填充诊断明细） */
+  toolCounts?: Readonly<Record<string, number>>
   at?: string | number
 }
 
@@ -375,6 +379,10 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
   }
 
   if (step != null && step >= 25) {
+    const spinDetail = formatSpinTraceDetail({
+      toolCounts: input.toolCounts,
+      recentTools: input.recentTools,
+    })
     return {
       category: 'model_network',
       label: '[模型/网络]',
@@ -382,6 +390,7 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
       shouldAbort: false,
       code: 'STEP_SPIN_LIMIT',
       summary: `已连续运行 ${step} 步仍未收尾，疑似空转，可发纠偏指令或中止重跑`,
+      ...(spinDetail !== '' ? { detail: spinDetail } : {}),
       at,
       ...(toolName !== '' ? { toolName } : {}),
       step,
@@ -452,7 +461,7 @@ export function formatDesensitizedDiagSummary(
   const proj = opts?.projectDir
   const summary = desensitizePaths(diag.summary, proj)
   const detail = diag.detail != null && diag.detail.trim() !== ''
-    ? desensitizePaths(diag.detail.trim(), proj).slice(0, 400)
+    ? desensitizePaths(diag.detail.trim(), proj).slice(0, 1200)
     : ''
   const unitTag = opts?.unitId != null && opts.unitId !== ''
     ? (opts.unitTitle != null && opts.unitTitle !== '' ? `${opts.unitId}（${opts.unitTitle}）` : opts.unitId)
@@ -497,8 +506,159 @@ export interface ChatToolSummary {
   name: string
   phase: string
   doneLabel?: string
+  target?: string
+  step?: number
+  at?: string
   ok: boolean
   brief?: string
+}
+
+const TOOL_ARG_PRIORITY = [
+  'path', 'file', 'filePath', 'file_path', 'target',
+  'command', 'cmd',
+  'pattern', 'query', 'url',
+  'unit', 'unitId', 'name', 'action',
+] as const
+
+function stripProjectPrefixForSummary(raw: string, projectDir?: string): string {
+  const s = raw.trim()
+  const proj = String(projectDir ?? '').trim().replace(/[\\/]+$/, '')
+  if (s === '' || proj === '') return s
+  const normS = s.replace(/\\/g, '/')
+  const normP = proj.replace(/\\/g, '/')
+  const isWin = /^[A-Za-z]:\//.test(normP) || /^[A-Za-z]:\//.test(normS)
+  const cmpS = isWin ? normS.toLowerCase() : normS
+  const cmpP = isWin ? normP.toLowerCase() : normP
+  if (cmpS === cmpP) return '.'
+  if (cmpS.startsWith(cmpP + '/')) {
+    return normS.slice(normP.length + 1)
+  }
+  return s
+}
+
+function cleanToolArgSnippet(raw: string, projectDir?: string, firstLineOnly = false, maxLen = 120): string {
+  let s = String(raw ?? '').trim()
+  if (s === '') return ''
+  if (firstLineOnly) {
+    const first = s.split(/\r?\n/).find((l) => l.trim() !== '') ?? s.split(/\r?\n/)[0] ?? ''
+    s = first.trim()
+  }
+  s = stripProjectPrefixForSummary(s, projectDir)
+  s = desensitizePaths(s, projectDir)
+  s = s.replace(/\r?\n+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (s.length <= maxLen) return s
+  return s.slice(0, maxLen - 1) + '…'
+}
+
+function stringifyArgCandidate(v: unknown): string {
+  if (typeof v === 'string') return v.trim()
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  if (Array.isArray(v)) {
+    const items = v
+      .map((x) => (typeof x === 'string' ? x.trim() : (typeof x === 'number' || typeof x === 'boolean' ? String(x) : '')))
+      .filter((x) => x !== '')
+    return items.join(' ')
+  }
+  return ''
+}
+
+/** 从工具调用入参（对象或 JSON 字符串）提取脱敏并截断至 <= 120 字符的目标摘要 */
+export function summarizeToolArgs(toolName: string, rawArgs: unknown, projectDir?: string): string {
+  if (rawArgs == null) return ''
+  let parsed: unknown = rawArgs
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (trimmed === '' || trimmed === '{}' || trimmed === '[]') return ''
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        parsed = JSON.parse(trimmed) as unknown
+      } catch {
+        return ''
+      }
+    } else {
+      return cleanToolArgSnippet(trimmed, projectDir, isShellTool(toolName), 120)
+    }
+  }
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return ''
+  const obj = parsed as Record<string, unknown>
+  let primaryKey = ''
+  let primaryRaw = ''
+  for (const key of TOOL_ARG_PRIORITY) {
+    const cand = stringifyArgCandidate(obj[key])
+    if (cand !== '') {
+      primaryKey = key
+      primaryRaw = cand
+      break
+    }
+  }
+  if (primaryRaw === '') return ''
+  const isCmd = primaryKey === 'command' || primaryKey === 'cmd' || isShellTool(toolName)
+  const primaryClean = cleanToolArgSnippet(primaryRaw, projectDir, isCmd, 120)
+  const isPathKey = primaryKey === 'path' || primaryKey === 'file' || primaryKey === 'filePath' || primaryKey === 'file_path' || primaryKey === 'target'
+  if (isPathKey) {
+    const extraRaw = stringifyArgCandidate(obj.pattern) || stringifyArgCandidate(obj.query)
+    if (extraRaw !== '') {
+      const extraClean = cleanToolArgSnippet(extraRaw, projectDir, true, 60)
+      if (extraClean !== '') {
+        const combined = `${primaryClean} · ${extraClean}`
+        return combined.length <= 120 ? combined : combined.slice(0, 119) + '…'
+      }
+    }
+  }
+  return primaryClean
+}
+
+/** 输出两段简洁空转诊断文本：工具调用频次（前 8 项）+ 最近步骤明细 */
+export function formatSpinTraceDetail(opts: {
+  toolCounts?: Readonly<Record<string, number>>
+  recentTools?: readonly ChatToolSummary[]
+  maxRecent?: number
+}): string {
+  const maxRecent = typeof opts.maxRecent === 'number' && Number.isFinite(opts.maxRecent) && opts.maxRecent > 0
+    ? Math.floor(opts.maxRecent)
+    : 8
+  const recent = Array.isArray(opts.recentTools) ? opts.recentTools : []
+  const countMap = new Map<string, number>()
+  if (opts.toolCounts != null && typeof opts.toolCounts === 'object') {
+    for (const [rawName, rawVal] of Object.entries(opts.toolCounts)) {
+      const name = rawName.trim()
+      if (name !== '' && typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0) {
+        countMap.set(name, Math.floor(rawVal))
+      }
+    }
+  }
+  if (countMap.size === 0 && recent.length > 0) {
+    for (const t of recent) {
+      const name = String(t?.name ?? '').trim() || 'tool'
+      countMap.set(name, (countMap.get(name) ?? 0) + 1)
+    }
+  }
+  const sortedCounts = [...countMap.entries()]
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+    .slice(0, 8)
+
+  const lines: string[] = []
+  if (sortedCounts.length > 0) {
+    lines.push(`工具调用频次：${sortedCounts.map(([k, v]) => `${k} ×${v}`).join('、')}`)
+  }
+  if (recent.length > 0) {
+    const slice = recent.slice(-maxRecent)
+    const offset = recent.length - slice.length
+    lines.push(`最近步骤（最多 ${maxRecent} 步）：`)
+    for (let i = 0; i < slice.length; i += 1) {
+      const t = slice[i]
+      const stepTag = typeof t.step === 'number' && Number.isFinite(t.step) && t.step > 0
+        ? `#${Math.floor(t.step)}`
+        : `#${offset + i + 1}`
+      const name = String(t.name ?? '').trim() || 'tool'
+      const target = String(t.target ?? '').trim()
+      const call = target !== '' ? `${name}(${target})` : name
+      const mark = t.ok === false ? '✗' : '✓'
+      const brief = String(t.brief ?? '').trim()
+      lines.push(`${stepTag} ${call} ${mark}${brief !== '' ? ` ${brief}` : ''}`)
+    }
+  }
+  return lines.join('\n')
 }
 
 export interface ChatUiAction {
@@ -958,13 +1118,19 @@ export function extractChatMessagesFromEvents(
   let detectedAlert: DiagAlert | null = null
 
   const toolCallById = new Map<string, ChatToolSummary>()
+  const toolCounts: Record<string, number> = {}
+  const allRecentTools: ChatToolSummary[] = []
   let pendingTools: ChatToolSummary[] = []
   let pendingUiActions: ChatUiAction[] = []
   let msgSeq = 0
 
   const recordAlert = (a: DiagAlert | null): void => {
     if (a == null) return
-    if (detectedAlert == null || (a.shouldAbort && !detectedAlert.shouldAbort)) {
+    if (
+      detectedAlert == null
+      || (a.shouldAbort && !detectedAlert.shouldAbort)
+      || (a.code === 'STEP_SPIN_LIMIT' && detectedAlert.code === 'STEP_SPIN_LIMIT')
+    ) {
       detectedAlert = a
     }
   }
@@ -997,6 +1163,16 @@ export function extractChatMessagesFromEvents(
         lastStepStartTime = evTime
         const t = numVal(data.turn)
         if (t > turns) turns = t
+        const spinStep = currentStep || steps
+        if (spinStep >= 25) {
+          recordAlert(inspectToolResultAnomaly({
+            step: spinStep,
+            projectDir: opts?.projectDir,
+            recentTools: allRecentTools,
+            toolCounts,
+            at: evTime || undefined,
+          }))
+        }
         continue
       }
 
@@ -1077,16 +1253,25 @@ export function extractChatMessagesFromEvents(
         const callId = typeof data.callId === 'string' ? data.callId : ''
         const phase = toolPhaseLabel(name)
         const doneLabel = toolDoneLabel(name)
+        const toolNameKey = name || 'tool'
+        const toolStep = numVal(data.step) || currentStep || steps || undefined
+        const target = summarizeToolArgs(name, data.args ?? data.arguments ?? data.input, opts?.projectDir)
         lastPhase = phase
         const summary: ChatToolSummary = {
           ...(callId !== '' ? { callId } : {}),
-          name: name || 'tool',
+          name: toolNameKey,
           phase,
           doneLabel,
+          ...(target !== '' ? { target } : {}),
+          ...(toolStep != null ? { step: toolStep } : {}),
+          ...(at !== '' ? { at } : {}),
           ok: true,
         }
         if (callId !== '') toolCallById.set(callId, summary)
         pendingTools.push(summary)
+        toolCounts[toolNameKey] = (toolCounts[toolNameKey] ?? 0) + 1
+        allRecentTools.push(summary)
+        if (allRecentTools.length > 30) allRecentTools.splice(0, allRecentTools.length - 30)
         continue
       }
 
@@ -1107,7 +1292,9 @@ export function extractChatMessagesFromEvents(
         if (tracked != null) {
           tracked.ok = !isError
           if (isError && resultText !== '') {
-            tracked.brief = resultText.split(/\r?\n/)[0].slice(0, 120)
+            const firstLine = resultText.split(/\r?\n/).find((l) => l.trim() !== '') ?? resultText.split(/\r?\n/)[0] ?? ''
+            const cleanBrief = desensitizePaths(firstLine.trim(), opts?.projectDir).replace(/\s+/g, ' ').trim()
+            tracked.brief = cleanBrief.length <= 160 ? cleanBrief : cleanBrief.slice(0, 159) + '…'
           }
         }
         if (isError && isReadscopeDenialText(resultText)) {
@@ -1143,6 +1330,8 @@ export function extractChatMessagesFromEvents(
           projectDir: opts?.projectDir,
           readscopeDenials,
           consecutiveToolErrors,
+          recentTools: allRecentTools,
+          toolCounts,
           at: evTime || undefined,
         }))
         continue
@@ -1198,7 +1387,7 @@ export function extractChatMessagesFromEvents(
           if (text.trim() !== '') clearTransientInfoAlert()
           msgSeq += 1
           const id = typeof msgObj.id === 'string' && msgObj.id !== '' ? msgObj.id : `a-${msgSeq}`
-          const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-12) : undefined
+          const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-30) : undefined
           const attachedActions = pendingUiActions.length > 0 ? pendingUiActions.slice(-12) : undefined
           pendingTools = []
           pendingUiActions = []
@@ -1207,7 +1396,7 @@ export function extractChatMessagesFromEvents(
           const prev = messages[messages.length - 1]
           const isPureToolMsg = text.trim() === '' && (attachedTools != null || attachedActions != null)
           if (isPureToolMsg && prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
-            if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-16)
+            if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-30)
             if (attachedActions != null) prev.uiActions = mergeUniqueUiActions(prev.uiActions, attachedActions)
           } else {
             messages.push({
@@ -1235,7 +1424,7 @@ export function extractChatMessagesFromEvents(
   if (pendingTools.length > 0 || pendingUiActions.length > 0) {
     const prev = messages[messages.length - 1]
     if (prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
-      if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-16)
+      if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-30)
       if (pendingUiActions.length > 0) prev.uiActions = mergeUniqueUiActions(prev.uiActions, pendingUiActions)
     } else {
       msgSeq += 1
@@ -1244,7 +1433,7 @@ export function extractChatMessagesFromEvents(
         role: 'assistant',
         text: '',
         at: '',
-        ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-12) } : {}),
+        ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-30) } : {}),
         ...(pendingUiActions.length > 0 ? { uiActions: pendingUiActions.slice(-12) } : {}),
       })
     }

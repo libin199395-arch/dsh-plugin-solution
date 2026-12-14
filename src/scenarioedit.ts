@@ -22,7 +22,15 @@ import {
 } from './framework.js'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { ensureNodeLibraryBootstrap } from './libraryedit.js'
-import { parseScenario, resolveFrom, scanScenarioRoots, type Scenario } from './scenario.js'
+import {
+  normalizeScenarioKnowledge,
+  parseScenario,
+  pruneScenarioKnowledgeSlots,
+  resolveFrom,
+  scanScenarioRoots,
+  type Scenario,
+  type ScenarioKnowledgeBindings,
+} from './scenario.js'
 import { withLock } from './store.js'
 
 export interface ScenarioFrameworkSlotView {
@@ -44,6 +52,7 @@ export interface ScenarioFrameworkStructureResult {
   version: string
   description: string
   docFormatId: string
+  knowledge?: ScenarioKnowledgeBindings
   frameworkName: string
   frameworkVersion: string
   file: string
@@ -76,6 +85,8 @@ export interface SaveScenarioFrameworkOptions {
   docFormatId?: string
   hasDescription?: boolean
   hasDocFormatId?: boolean
+  hasKnowledge?: boolean
+  knowledge?: ScenarioKnowledgeBindings
 }
 
 export interface SlotDepUpdateItem {
@@ -341,6 +352,7 @@ export function readScenarioFrameworkStructure(
     version: sc.version,
     description: sc.description,
     docFormatId: sc.docFormatId ?? '',
+    ...(sc.knowledge != null ? { knowledge: sc.knowledge } : {}),
     frameworkName: fw.name,
     frameworkVersion: fw.version,
     file: target.ref.file,
@@ -514,17 +526,35 @@ export async function saveScenarioFramework(
 
     try {
       writeFileAtomic(validated.file, JSON.stringify({ ...validated.fw }, null, 2) + '\n', 'utf8')
-      if (opts.hasDescription || opts.hasDocFormatId) {
-        const scRaw = JSON.parse(oldScText) as { [k: string]: unknown }
-        if (typeof scRaw !== 'object' || scRaw === null || Array.isArray(scRaw)) {
-          throw new Error('scenario.json 顶层必须是对象')
+      const scRaw = JSON.parse(oldScText) as { [k: string]: unknown }
+      if (typeof scRaw !== 'object' || scRaw === null || Array.isArray(scRaw)) {
+        throw new Error('scenario.json 顶层必须是对象')
+      }
+      const nodesDirRaw = sc.units.nodesDir.trim()
+      const libForIds = nodesDirRaw !== '' ? loadFrameworkLibrary(resolveFrom(sc.dir, nodesDirRaw)) : null
+      const validSlotIds = new Set<string>()
+      for (const s of validated.fw.slots) {
+        if (s.type === 'module') validSlotIds.add(s.id)
+        else {
+          const rid = s.id ?? libForIds?.defs.get(s.key)?.id ?? s.key
+          validSlotIds.add(rid)
         }
+      }
+      const existingKnowledge = normalizeScenarioKnowledge(scRaw.knowledge)
+      const nextKnowledge = opts.hasKnowledge
+        ? pruneScenarioKnowledgeSlots(normalizeScenarioKnowledge(opts.knowledge), validSlotIds)
+        : pruneScenarioKnowledgeSlots(existingKnowledge, validSlotIds)
+      const knowledgeChanged = JSON.stringify(existingKnowledge ?? null) !== JSON.stringify(nextKnowledge ?? null)
+
+      if (opts.hasDescription || opts.hasDocFormatId || opts.hasKnowledge || knowledgeChanged) {
         if (opts.hasDescription) scRaw.description = String(opts.description ?? '')
         if (opts.hasDocFormatId) {
           const fmt = String(opts.docFormatId ?? '').trim()
           if (fmt !== '') scRaw.docFormatId = fmt
           else delete scRaw.docFormatId
         }
+        if (nextKnowledge != null) scRaw.knowledge = nextKnowledge
+        else delete scRaw.knowledge
         writeFileAtomic(scFile, JSON.stringify(scRaw, null, 2) + '\n', 'utf8')
       }
       parseScenario(sc.dir)

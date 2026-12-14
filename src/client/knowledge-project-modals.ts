@@ -14,7 +14,6 @@ import type {
 } from '../api.js'
 import { API, apiGet, apiPost } from './http.js'
 import {
-  KNOWLEDGE_PRESET_TAGS,
   KnowledgeBaseModal,
   KnowledgeDiffModal,
   compareKnowledgeItemsByPinyin,
@@ -27,6 +26,7 @@ import {
   CompactTagsRow,
   compareTextByPinyin,
 } from './node-manager-dialogs.js'
+import { KnowledgeMultiPickerSheet } from './scenario-knowledge-picker.js'
 import {
   SW_LIBRARY_MUTATED_EVENT,
   Sheet,
@@ -40,6 +40,7 @@ export function ProjectKnowledgeModal(props: {
   dir: string
   projectName: string
   nodes: BoardNode[]
+  chapters?: Array<{ id: string; title: string }>
   toast: (s: string) => void
   onRefreshState: () => void
   onJumpUnit: (unitId: string) => void
@@ -49,9 +50,73 @@ export function ProjectKnowledgeModal(props: {
     projectDir: props.dir,
     projectName: props.projectName,
     projectNodes: props.nodes,
+    projectChapters: props.chapters,
     onProjectBindingChanged: props.onRefreshState,
     onJumpUnit: props.onJumpUnit,
     toast: props.toast,
+    onClose: props.onClose,
+  })
+}
+
+/* ---------------- 1.5 项目内按章配置知识库弹窗（模块右键菜单 / 节点继承提示直达） ---------------- */
+
+export function ChapterKnowledgeModal(props: {
+  dir: string
+  chapterId: string
+  chapterTitle: string
+  toast: (s: string) => void
+  onSaved: () => void
+  onClose: () => void
+}): unknown {
+  const [selectedIds, setSelectedIds] = useState<string[] | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    void apiGet<ProjectKnowledgeStatusResponse>(
+      `${API}/knowledge/project-status?dialog=${encodeURIComponent(props.dir)}`,
+    ).then((j) => {
+      if (!alive) return
+      const cur = j.ok === true ? (j.chapterRefs?.[props.chapterId] ?? []).map((x) => x.id) : []
+      setSelectedIds(cur)
+    }).catch(() => {
+      if (alive) setSelectedIds([])
+    })
+    return () => { alive = false }
+  }, [props.dir, props.chapterId])
+
+  if (selectedIds == null) return null
+
+  const saveChapter = async (nextIds: string[]): Promise<void> => {
+    setBusy(true)
+    try {
+      const j = await apiPost<ProjectKnowledgeStatusResponse & { error?: string }>(
+        API + '/knowledge/chapter-refs',
+        { dialog: props.dir, chapterId: props.chapterId, ids: nextIds },
+      )
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '保存章级知识库绑定失败'))
+        return
+      }
+      props.onSaved()
+      props.toast(nextIds.length > 0
+        ? `「${props.chapterTitle}」已绑定 ${String(nextIds.length)} 条知识资料（章下全部小节自动继承）`
+        : `已清空「${props.chapterTitle}」的章级知识绑定`)
+      props.onClose()
+    } catch (e) {
+      props.toast('保存失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return h(KnowledgeMultiPickerSheet, {
+    title: `本章知识库 · ${props.chapterTitle}`,
+    sub: '勾选后，本章下所有子章与小节在派工时都会自动继承这些只读知识资料（零文件拷贝）',
+    selectedIds,
+    confirmText: '保存章级绑定',
+    busy,
+    onConfirm: saveChapter,
     onClose: props.onClose,
   })
 }
@@ -66,11 +131,12 @@ export function DepositToKnowledgeModal(props: {
   toast: (s: string) => void
 }): unknown {
   const [existingItems, setExistingItems] = useState<KnowledgeItemMeta[]>([])
-  const [knownTags, setKnownTags] = useState<string[]>([...KNOWLEDGE_PRESET_TAGS])
+  const [presetTags, setPresetTags] = useState<string[]>([])
+  const [knownTags, setKnownTags] = useState<string[]>([])
   const [mode, setMode] = useState<'create' | 'update'>('create')
   const [targetKbId, setTargetKbId] = useState('')
   const [title, setTitle] = useState(props.unitTitle)
-  const [tags, setTags] = useState<string[]>(['政务云现状'])
+  const [tags, setTags] = useState<string[]>([])
   const [stripPending, setStripPending] = useState(true)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -82,7 +148,9 @@ export function DepositToKnowledgeModal(props: {
       if (j.ok === true && Array.isArray(j.items)) {
         setExistingItems(j.items)
         if (j.items.length > 0) setTargetKbId(j.items[0].id)
-        const pool = new Set<string>([...KNOWLEDGE_PRESET_TAGS, ...(j.tagSuggestions ?? []), ...(j.tags ?? [])])
+        const suggestions = Array.isArray(j.tagSuggestions) ? j.tagSuggestions : []
+        setPresetTags(suggestions)
+        const pool = new Set<string>([...suggestions, ...(j.tags ?? [])])
         setKnownTags([...pool])
       }
     }).catch(() => null)
@@ -214,18 +282,20 @@ export function DepositToKnowledgeModal(props: {
           onChange: setTags,
           resetKey: mode === 'update' ? targetKbId : 'create',
         }),
-        h('div', { className: 'sw-kb-quicktags' },
-          h('span', null, '快捷点选：'),
-          ...KNOWLEDGE_PRESET_TAGS.map((tg) => {
-            const on = tags.includes(tg)
-            return h('button', {
-              key: 'dtg-' + tg,
-              type: 'button',
-              className: 'sw-kb-qtag' + (on ? ' on' : ''),
-              onClick: () => setTags((prev) => (prev.includes(tg) ? prev.filter((x) => x !== tg) : [...prev, tg])),
-            }, (on ? '✓ ' : '+ ') + tg)
-          }),
-        ),
+        presetTags.length > 0
+          ? h('div', { className: 'sw-kb-quicktags' },
+            h('span', null, '快捷点选：'),
+            ...presetTags.map((tg) => {
+              const on = tags.includes(tg)
+              return h('button', {
+                key: 'dtg-' + tg,
+                type: 'button',
+                className: 'sw-kb-qtag is-btn' + (on ? ' on' : ''),
+                onClick: () => setTags((prev) => (prev.includes(tg) ? prev.filter((x) => x !== tg) : [...prev, tg])),
+              }, (on ? '✓ ' : '+ ') + tg)
+            }),
+          )
+          : null,
       ),
       h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: 'pointer' } },
         h('input', {
@@ -248,6 +318,7 @@ export function UnitKnowledgeRefsSection(props: {
   mats: MaterialCard[]
   toast: (s: string) => void
   onChanged: () => void
+  onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
 }): unknown {
   const boundIds = useMemo(() => {
     const fromInputs = (props.inputs ?? [])
@@ -256,22 +327,34 @@ export function UnitKnowledgeRefsSection(props: {
       .filter((x) => x !== '')
     if (fromInputs.length > 0) return fromInputs
     return (props.mats ?? [])
-      .filter((m) => (m.rel ?? '').startsWith('kb:'))
+      .filter((m) => (m.rel ?? '').startsWith('kb:') && m.inheritedFrom == null)
       .map((m) => m.rel.slice(3).trim())
       .filter((x) => x !== '')
   }, [props.inputs, props.mats])
 
+  const inheritedList = useMemo(() => {
+    const directSet = new Set(boundIds)
+    return (props.mats ?? [])
+      .filter((m) => (m.rel ?? '').startsWith('kb:') && m.inheritedFrom != null)
+      .map((m) => ({
+        id: m.rel.slice(3).trim(),
+        title: m.name.replace(/^【知识库】/, ''),
+        chapterId: m.inheritedFrom!.chapterId,
+        chapterTitle: m.inheritedFrom!.chapterTitle,
+      }))
+      .filter((x) => x.id !== '' && !directSet.has(x.id))
+  }, [props.mats, boundIds])
+
   const [statusList, setStatusList] = useState<KnowledgeRefStatusView[]>([])
+  const [chapterStatusMap, setChapterStatusMap] = useState<Record<string, KnowledgeRefStatusView[]>>({})
   const [pickerOpen, setPickerOpen] = useState(false)
-  const [allItems, setAllItems] = useState<KnowledgeItemMeta[]>([])
-  const [draftIds, setDraftIds] = useState<string[]>([])
-  const [q, setQ] = useState('')
   const [saving, setSaving] = useState(false)
-  const [diffKbId, setDiffKbId] = useState<string | null>(null)
+  const [diffTarget, setDiffTarget] = useState<{ kbId: string; scopeUnitId: string } | null>(null)
 
   const refreshStatus = async (): Promise<void> => {
-    if (props.dir === '' || boundIds.length === 0) {
+    if (props.dir === '' || (boundIds.length === 0 && inheritedList.length === 0)) {
       setStatusList([])
+      setChapterStatusMap({})
       return
     }
     try {
@@ -280,21 +363,14 @@ export function UnitKnowledgeRefsSection(props: {
       )
       if (j.ok === true) {
         setStatusList(j.unitRefs[props.unitId] ?? [])
+        setChapterStatusMap(j.chapterRefs ?? {})
       }
     } catch { /* ignore */ }
   }
 
-  useEffect(() => { void refreshStatus() }, [props.dir, props.unitId, boundIds.join(',')])
-
-  const openPicker = async (): Promise<void> => {
-    setDraftIds([...boundIds])
-    setQ('')
-    setPickerOpen(true)
-    try {
-      const j = await apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[] }>(API + '/knowledge/list')
-      if (j.ok === true && Array.isArray(j.items)) setAllItems(j.items)
-    } catch { /* ignore */ }
-  }
+  useEffect(() => {
+    void refreshStatus()
+  }, [props.dir, props.unitId, boundIds.join(','), inheritedList.map((x) => x.chapterId + ':' + x.id).join(',')])
 
   const applyRefs = async (nextIds: string[]): Promise<void> => {
     setSaving(true)
@@ -308,6 +384,7 @@ export function UnitKnowledgeRefsSection(props: {
         return
       }
       setStatusList(j.unitRefs[props.unitId] ?? [])
+      setChapterStatusMap(j.chapterRefs ?? {})
       setPickerOpen(false)
       props.onChanged()
       props.toast(nextIds.length > 0 ? `本节已关联 ${String(nextIds.length)} 条知识资料` : '已清空本节专属知识关联')
@@ -319,32 +396,32 @@ export function UnitKnowledgeRefsSection(props: {
   }
 
   const statusById = new Map(statusList.map((s) => [s.id, s]))
-  const terms = splitKnowledgeSearchTerms(q)
-  const filteredPickerItems = allItems
-    .filter((it) => matchesKnowledgeSearchTerms(it, terms))
-    .sort(compareKnowledgeItemsByPinyin)
+  const totalCount = boundIds.length + inheritedList.length
 
   return h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
     h('div', { className: 'sw-cfg-lf-row' },
       h('div', { className: 'sw-cfg-lf-meta' },
         h('div', { className: 'sw-cfg-lf-title' },
           '关联全局知识库资料',
-          boundIds.length > 0
-            ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(boundIds.length) + ' 条')
+          totalCount > 0
+            ? h('span', { className: 'sw-cfg-lf-cnt' },
+              inheritedList.length > 0
+                ? `本节 ${String(boundIds.length)} 条 · 章继承 ${String(inheritedList.length)} 条`
+                : `已关联 ${String(boundIds.length)} 条`)
             : null,
         ),
         h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
-          '勾选仅需提供给本章节参考的知识库资料（不复制文件）；若某份资料全项目所有章节都要参考，直接在工作台顶栏点「知识库 → 设为本项目通用参考」即可。'),
+          '勾选仅需提供给本章节参考的知识库资料（不复制文件）；所属章绑定的知识会自动继承至本节，全项目共用资料可在顶栏「知识库」一键设为通用参考。'),
       ),
       h('button', {
         type: 'button',
         className: 'sw-btn',
         disabled: saving,
-        onClick: () => { void openPicker() },
+        onClick: () => setPickerOpen(true),
       }, '选择知识库资料'),
     ),
 
-    boundIds.length > 0
+    boundIds.length > 0 || inheritedList.length > 0
       ? h('div', { className: 'sw-kb-unit-list' },
         ...boundIds.map((id) => {
           const st = statusById.get(id)
@@ -362,7 +439,7 @@ export function UnitKnowledgeRefsSection(props: {
               ? h('button', {
                 type: 'button',
                 className: 'sw-kb-rev-pill',
-                onClick: () => setDiffKbId(id),
+                onClick: () => setDiffTarget({ kbId: id, scopeUnitId: props.unitId }),
               }, '知识库有更新 · 查看对比')
               : null,
             h('span', { className: 'sw-grow' }),
@@ -375,67 +452,61 @@ export function UnitKnowledgeRefsSection(props: {
             }, '取消关联'),
           )
         }),
+        ...inheritedList.map((inh) => {
+          const st = (chapterStatusMap[inh.chapterId] ?? []).find((x) => x.id === inh.id)
+          const title = st?.title ?? inh.title ?? inh.id
+          const revised = st?.status === 'revised'
+          return h('div', {
+            key: 'ikh-' + inh.chapterId + '-' + inh.id,
+            className: 'sw-kb-ref-row is-inherited' + (revised ? ' is-revised' : ''),
+          },
+            h('span', { className: 'sw-kb-ref-title' }, title),
+            h('span', {
+              className: 'sw-kb-inherit-pill',
+              title: `该知识库绑定在所属章「${inh.chapterTitle}」，派工时自动向下穿透至本节`,
+            }, `继承自「${inh.chapterTitle}」`),
+            st != null && st.chars > 0 ? h('span', { className: 'sw-dim' }, `${String(st.chars)} 字`) : null,
+            revised
+              ? h('button', {
+                type: 'button',
+                className: 'sw-kb-rev-pill',
+                onClick: () => setDiffTarget({ kbId: inh.id, scopeUnitId: 'chapter:' + inh.chapterId }),
+              }, '知识库有更新 · 查看对比')
+              : null,
+            h('span', { className: 'sw-grow' }),
+            props.onManageChapterKnowledge != null
+              ? h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                title: `调整所属章「${inh.chapterTitle}」的知识库绑定`,
+                onClick: () => props.onManageChapterKnowledge?.(inh.chapterId, inh.chapterTitle),
+              }, '调整本章')
+              : null,
+          )
+        }),
       )
       : null,
 
     pickerOpen
-      ? h(Sheet, {
+      ? h(KnowledgeMultiPickerSheet, {
         title: '选择本章节参考的知识库资料',
         sub: '勾选后在 AI 生成本章节时自动提供参考，不复制任何冗余文件',
-        wrapClassName: 'sw-asm-over',
+        selectedIds: boundIds,
+        confirmText: '确认关联',
+        busy: saving,
+        onConfirm: applyRefs,
         onClose: () => setPickerOpen(false),
-        footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-hint' }, `已选 ${String(draftIds.length)} 条知识资料`),
-          h('span', { className: 'sw-grow' }),
-          h('button', { type: 'button', className: 'sw-btn', onClick: () => setPickerOpen(false) }, '取消'),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            disabled: saving,
-            onClick: () => { void applyRefs(draftIds) },
-          }, saving ? '保存中…' : '确认关联'),
-        ),
-      },
-        h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '66vh', overflow: 'auto' } },
-          h('input', {
-            className: 'sw-input',
-            value: q,
-            placeholder: '搜索知识标题 / 标签 / 拼音首字母…',
-            onChange: (e: { target: { value: string } }) => setQ(e.target.value),
-          }),
-          filteredPickerItems.length === 0
-            ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } },
-              allItems.length === 0 ? '全局知识库暂无资料，请先从顶栏「知识库」导入或新建。' : '没有匹配的知识资料')
-            : filteredPickerItems.map((it) => {
-              const on = draftIds.includes(it.id)
-              return h('div', {
-                key: 'upk-' + it.id,
-                className: 'sw-kb-pickcard' + (on ? ' on' : ''),
-                onClick: () => setDraftIds((prev) => (prev.includes(it.id) ? prev.filter((x) => x !== it.id) : [...prev, it.id])),
-              },
-                h('div', { className: 'sw-kb-pickcard-h' },
-                  h('input', { type: 'checkbox', checked: on, onChange: () => {} }),
-                  h('span', { style: { flex: 1 } }, it.title),
-                  h('span', { className: 'sw-dim' }, `${String(it.chars)} 字`),
-                ),
-                it.summary ? h('div', { className: 'sw-kb-pickcard-sum' }, it.summary) : null,
-                (it.tags?.length ?? 0) > 0
-                  ? h('div', { className: 'sw-kb-pickcard-meta' }, ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag' }, tg)))
-                  : null,
-              )
-            }),
-        ),
-      )
+      })
       : null,
 
-    diffKbId != null
+    diffTarget != null
       ? h(KnowledgeDiffModal, {
         dir: props.dir,
-        kbId: diffKbId,
-        unitId: props.unitId,
+        kbId: diffTarget.kbId,
+        unitId: diffTarget.scopeUnitId,
         toast: props.toast,
         onSynced: () => { void refreshStatus(); props.onChanged() },
-        onClose: () => setDiffKbId(null),
+        onClose: () => setDiffTarget(null),
       })
       : null,
   )

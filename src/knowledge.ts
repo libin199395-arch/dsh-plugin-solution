@@ -25,6 +25,7 @@ import type {
   KnowledgeRefStatusView,
   KnowledgeSourceType,
   ProjectKnowledgeConfig,
+  ScenarioKnowledgeBindings,
 } from './api.js'
 import { outputAbs } from './artifact.js'
 import { diffLines, sha1OfText, type LineDiff } from './contentlink.js'
@@ -33,6 +34,7 @@ import { INFO_LIST_REL } from './form.js'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { parsePdfBuffer } from './pdfparse.js'
 import { splitPendingTips } from './pendingtips.js'
+import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
 import { appendEvent, load, save, withLock } from './store.js'
 import { parseXlsxBuffer, renderXlsxToMarkdown } from './xlsxparse.js'
@@ -54,14 +56,23 @@ export const DEFAULT_KNOWLEDGE_TAG_SUGGESTIONS: readonly string[] = [
 const SAFE_KB_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024
 const ALLOWED_KNOWLEDGE_ASSET_EXTS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.tif', '.tiff', '.emf', '.wmf',
   '.pdf', '.doc', '.docx', '.xlsx', '.md', '.txt', '.csv',
 ])
 
-interface KnowledgeIndexFile {
+export interface KnowledgeIndexFile {
   schemaVersion: 1
   updatedAt: string
   items: KnowledgeItemMeta[]
+  /** 持久化的快捷分类标签；未定义时回退 DEFAULT_KNOWLEDGE_TAG_SUGGESTIONS，一旦落盘（哪怕空数组 []）严格以磁盘为准 */
+  presetTags?: string[]
+}
+
+export function resolveEffectivePresetTags(idx: Pick<KnowledgeIndexFile, 'presetTags'>): string[] {
+  if (Array.isArray(idx.presetTags)) {
+    return normalizeKnowledgeTags(idx.presetTags)
+  }
+  return [...DEFAULT_KNOWLEDGE_TAG_SUGGESTIONS]
 }
 
 interface CachedKnowledgeMdEntry {
@@ -336,12 +347,16 @@ export function readKnowledgeIndex(dataRoot: string): KnowledgeIndexFile {
   const idxPath = knowledgeIndexPath(dataRoot)
   let parsedItems: KnowledgeItemMeta[] = []
   let updatedAt = ''
+  let presetTags: string[] | undefined
   if (existsSync(idxPath)) {
     try {
       const raw = JSON.parse(readFileSync(idxPath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>
       updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : ''
       if (Array.isArray(raw.items)) {
         parsedItems = raw.items.map(normalizeMetaRecord).filter((x): x is KnowledgeItemMeta => x != null)
+      }
+      if (Array.isArray(raw.presetTags)) {
+        presetTags = normalizeKnowledgeTags(raw.presetTags)
       }
     } catch {
       parsedItems = []
@@ -391,15 +406,17 @@ export function readKnowledgeIndex(dataRoot: string): KnowledgeIndexFile {
     schemaVersion: 1,
     updatedAt: updatedAt || new Date().toISOString(),
     items,
+    ...(presetTags !== undefined ? { presetTags } : {}),
   }
 }
 
-function writeKnowledgeIndex(dataRoot: string, items: KnowledgeItemMeta[]): KnowledgeIndexFile {
+function writeKnowledgeIndex(dataRoot: string, items: KnowledgeItemMeta[], presetTags?: string[]): KnowledgeIndexFile {
   mkdirSync(knowledgeRoot(dataRoot), { recursive: true })
   const payload: KnowledgeIndexFile = {
     schemaVersion: 1,
     updatedAt: new Date().toISOString(),
     items: [...items].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    ...(presetTags !== undefined ? { presetTags: normalizeKnowledgeTags(presetTags) } : {}),
   }
   writeFileAtomic(knowledgeIndexPath(dataRoot), JSON.stringify(payload, null, 2) + '\n', 'utf8')
   return payload
@@ -408,12 +425,16 @@ function writeKnowledgeIndex(dataRoot: string, items: KnowledgeItemMeta[]): Know
 /** 统一索引写事务：写盘前重读最新 _index.json 并原子提交，避免并发改写覆盖丢失条目 */
 function withKnowledgeIndexTransaction<T>(
   dataRoot: string,
-  mutate: (latest: KnowledgeIndexFile) => { nextItems?: KnowledgeItemMeta[]; result: T },
+  mutate: (latest: KnowledgeIndexFile) => { nextItems?: KnowledgeItemMeta[]; nextPresetTags?: string[]; result: T },
 ): T {
   const latest = readKnowledgeIndex(dataRoot)
-  const { nextItems, result } = mutate(latest)
-  if (nextItems != null) {
-    writeKnowledgeIndex(dataRoot, nextItems)
+  const { nextItems, nextPresetTags, result } = mutate(latest)
+  if (nextItems != null || nextPresetTags !== undefined) {
+    writeKnowledgeIndex(
+      dataRoot,
+      nextItems ?? latest.items,
+      nextPresetTags !== undefined ? nextPresetTags : latest.presetTags,
+    )
   }
   return result
 }
@@ -421,6 +442,7 @@ function withKnowledgeIndexTransaction<T>(
 export function listKnowledgeItems(dataRoot: string, opts?: { query?: string }): {
   items: KnowledgeItemMeta[]
   tags: string[]
+  tagSuggestions: string[]
   fullTextHitIds?: string[]
   updatedAt: string
 } {
@@ -450,6 +472,7 @@ export function listKnowledgeItems(dataRoot: string, opts?: { query?: string }):
   return {
     items: idx.items,
     tags: [...tagSet].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN')),
+    tagSuggestions: resolveEffectivePresetTags(idx),
     ...(fullTextHitIds != null ? { fullTextHitIds } : {}),
     updatedAt: idx.updatedAt,
   }
@@ -576,19 +599,35 @@ export function deleteKnowledgeItem(dataRoot: string, id: string): boolean {
   })
 }
 
-/** 批量重命名/合并或删除知识库分类标签（对标节点管理标签管理） */
+/** 批量重命名/合并、彻底删除或增删快捷分类标签（持久化于 _index.json 的 presetTags） */
 export function manageKnowledgeTag(
   dataRoot: string,
-  action: 'rename' | 'delete',
+  action: 'rename' | 'delete' | 'add-preset' | 'remove-preset',
   fromTag: string,
   toTag?: string,
-): { updatedCount: number; tags: string[] } {
-  const src = String(fromTag ?? '').trim()
-  if (src === '') throw new Error('原标签名不能为空')
+): { updatedCount: number; tags: string[]; tagSuggestions: string[] } {
+  const src = String(fromTag ?? '').trim().slice(0, 32)
+  if (src === '') throw new Error(action === 'add-preset' || action === 'remove-preset' ? '快捷分类标签名不能为空' : '原标签名不能为空')
   const dst = action === 'rename' ? String(toTag ?? '').trim().slice(0, 32) : ''
   if (action === 'rename' && dst === '') throw new Error('新标签名不能为空')
 
   const updatedCount = withKnowledgeIndexTransaction(dataRoot, (idx) => {
+    const curPresets = resolveEffectivePresetTags(idx)
+    if (action === 'add-preset') {
+      const nextPresets = normalizeKnowledgeTags([...curPresets, src])
+      return {
+        nextPresetTags: nextPresets,
+        result: nextPresets.length > curPresets.length ? 1 : 0,
+      }
+    }
+    if (action === 'remove-preset') {
+      const nextPresets = curPresets.filter((t) => t !== src)
+      return {
+        nextPresetTags: nextPresets,
+        result: curPresets.length - nextPresets.length,
+      }
+    }
+
     let count = 0
     const now = new Date().toISOString()
     const nextItems = idx.items.map((it) => {
@@ -599,14 +638,31 @@ export function manageKnowledgeTag(
         : normalizeKnowledgeTags(it.tags.map((t) => (t === src ? dst : t)))
       return { ...it, tags: nextTags, updatedAt: now }
     })
+
+    const presetHit = curPresets.includes(src)
+    let nextPresetTags: string[] | undefined
+    if (action === 'delete') {
+      if (presetHit || idx.presetTags !== undefined) {
+        nextPresetTags = curPresets.filter((t) => t !== src)
+      }
+    } else if (action === 'rename') {
+      if (presetHit) {
+        nextPresetTags = normalizeKnowledgeTags(curPresets.map((t) => (t === src ? dst : t)))
+      }
+    }
+
     return {
       nextItems: count > 0 ? nextItems : undefined,
+      nextPresetTags,
       result: count,
     }
   })
+
+  const listed = listKnowledgeItems(dataRoot)
   return {
     updatedCount,
-    tags: listKnowledgeItems(dataRoot).tags,
+    tags: listed.tags,
+    tagSuggestions: listed.tagSuggestions,
   }
 }
 
@@ -919,9 +975,20 @@ export function readProjectKnowledgeConfig(projectDir: string): ProjectKnowledge
         if (parsed.length > 0) unitRefs[uid] = parsed
       }
     }
+    let chapterRefs: Record<string, KnowledgeRefBinding[]> | undefined
+    if (raw.chapterRefs != null && typeof raw.chapterRefs === 'object' && !Array.isArray(raw.chapterRefs)) {
+      chapterRefs = {}
+      for (const [cid, list] of Object.entries(raw.chapterRefs as Record<string, unknown>)) {
+        const cleanCid = String(cid ?? '').trim()
+        if (cleanCid === '' || !Array.isArray(list)) continue
+        // 显式保留空数组 []，以区分「项目内已主动清空本章绑定」与「尚未自定义、可回退场景绑定」
+        chapterRefs[cleanCid] = parseRefs(list)
+      }
+    }
     return {
       schemaVersion: 1,
       baseline,
+      ...(chapterRefs !== undefined ? { chapterRefs } : {}),
       unitRefs,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
     }
@@ -934,6 +1001,7 @@ export function writeProjectKnowledgeConfig(projectDir: string, cfg: ProjectKnow
   const next: ProjectKnowledgeConfig = {
     schemaVersion: 1,
     baseline: cfg.baseline,
+    ...(cfg.chapterRefs !== undefined ? { chapterRefs: cfg.chapterRefs } : {}),
     unitRefs: cfg.unitRefs,
     updatedAt: new Date().toISOString(),
   }
@@ -953,6 +1021,11 @@ function collectProjectBoundSha1sForKb(cfg: ProjectKnowledgeConfig, kbId: string
   const out = new Set<string>()
   for (const b of cfg.baseline) {
     if (b.id === kbId && b.boundSha1 !== '') out.add(b.boundSha1)
+  }
+  for (const list of Object.values(cfg.chapterRefs ?? {})) {
+    for (const b of list) {
+      if (b.id === kbId && b.boundSha1 !== '') out.add(b.boundSha1)
+    }
   }
   for (const list of Object.values(cfg.unitRefs)) {
     for (const b of list) {
@@ -1161,6 +1234,315 @@ export async function setUnitKnowledgeRefs(
   })
 }
 
+/** 模式 2b：设置项目内章（module）级只读知识绑定（派工时自动向下穿透至该章全部子节） */
+export async function setProjectChapterKnowledgeRefs(
+  dataRoot: string,
+  projectDir: string,
+  chapterId: string,
+  kbIds: readonly string[],
+): Promise<{ chapterId: string; refs: KnowledgeRefBinding[]; config: ProjectKnowledgeConfig }> {
+  const cleanChapterId = String(chapterId ?? '').trim()
+  if (cleanChapterId === '') throw new Error('缺少章（module）ID')
+
+  return withLock(projectDir, () => {
+    if (existsSync(join(projectDir, '.plan-board', 'plan.board.json'))) {
+      const loaded = load(projectDir)
+      const mod = loaded.board.nodes.find((n) => n.id === cleanChapterId && n.type === 'module')
+      if (mod == null) throw new Error('未找到指定章节点：' + cleanChapterId)
+    }
+
+    const cleanIds: string[] = []
+    const seen = new Set<string>()
+    for (const raw of kbIds) {
+      const id = String(raw ?? '').trim()
+      if (!isSafeKnowledgeId(id) || seen.has(id)) continue
+      seen.add(id)
+      cleanIds.push(id)
+    }
+
+    const cfg = readProjectKnowledgeConfig(projectDir)
+    const prevById = new Map((cfg.chapterRefs?.[cleanChapterId] ?? []).map((b) => [b.id, b]))
+    const now = new Date().toISOString()
+    const nextRefs: KnowledgeRefBinding[] = []
+    for (const id of cleanIds) {
+      const prev = prevById.get(id)
+      const detail = readKnowledgeItem(dataRoot, id)
+      if (detail != null) {
+        if (prev == null) {
+          writeProjectBoundSnapshot(dataRoot, projectDir, detail, {
+            preserveSha1s: collectProjectBoundSha1sForKb(cfg, id),
+          })
+          nextRefs.push({
+            id,
+            title: detail.meta.title,
+            boundSha1: detail.meta.sha1,
+            boundAt: now,
+            tags: detail.meta.tags,
+          })
+        } else {
+          nextRefs.push(prev)
+        }
+      } else if (prev != null) {
+        nextRefs.push(prev)
+      } else {
+        const snap = readOfflineSnapshotMeta(projectDir, id)
+        nextRefs.push({
+          id,
+          title: snap?.title ?? id,
+          boundSha1: snap?.sha1 ?? '',
+          boundAt: now,
+          ...(snap != null ? { tags: snap.tags } : {}),
+        })
+      }
+    }
+
+    const nextChapterRefs: Record<string, KnowledgeRefBinding[]> = { ...(cfg.chapterRefs ?? {}) }
+    nextChapterRefs[cleanChapterId] = nextRefs
+    const saved = writeProjectKnowledgeConfig(projectDir, { ...cfg, chapterRefs: nextChapterRefs })
+    appendEvent(projectDir, { kind: 'chapter_knowledge_refs', id: cleanChapterId, kbIds: cleanIds })
+    return { chapterId: cleanChapterId, refs: nextRefs, config: saved }
+  })
+}
+
+/**
+ * 新建项目自动继承场景级 + 章/节级知识库绑定：
+ *  - `scenarioKnowledge.baseline` → 写入项目基准知识与快照；
+ *  - `scenarioKnowledge.slots` 中绑定在 `module`（章）→ 写入 `_源/知识绑定.json` 的 `chapterRefs[modId]` 与快照；
+ *  - `scenarioKnowledge.slots` 中绑定在 `task`（节）→ 追加 `kb:<id>` 到节点 `inputs` 与 `unitRefs[unitId]` 并写快照。
+ */
+export function applyScenarioKnowledgeToProject(
+  dataRoot: string,
+  projectDir: string,
+  board: Board,
+  scenarioKnowledge?: ScenarioKnowledgeBindings | null,
+): { baselineCount: number; chapterCount: number; unitCount: number; boardModified: boolean } {
+  if (scenarioKnowledge == null) {
+    return { baselineCount: 0, chapterCount: 0, unitCount: 0, boardModified: false }
+  }
+
+  const rawBaseline = Array.isArray(scenarioKnowledge.baseline) ? scenarioKnowledge.baseline : []
+  const rawSlots = scenarioKnowledge.slots != null && typeof scenarioKnowledge.slots === 'object' ? scenarioKnowledge.slots : {}
+  if (rawBaseline.length === 0 && Object.keys(rawSlots).length === 0) {
+    return { baselineCount: 0, chapterCount: 0, unitCount: 0, boardModified: false }
+  }
+
+  const cfg = readProjectKnowledgeConfig(projectDir)
+  const now = new Date().toISOString()
+  let touchedConfig = false
+  let boardModified = false
+
+  const buildBindings = (ids: readonly string[], prevList: readonly KnowledgeRefBinding[]): KnowledgeRefBinding[] => {
+    const prevById = new Map(prevList.map((b) => [b.id, b]))
+    const out: KnowledgeRefBinding[] = []
+    const seen = new Set<string>()
+    for (const raw of ids) {
+      const id = String(raw ?? '').trim()
+      if (!isSafeKnowledgeId(id) || seen.has(id)) continue
+      seen.add(id)
+      const prev = prevById.get(id)
+      const detail = dataRoot !== '' ? readKnowledgeItem(dataRoot, id) : null
+      if (detail != null) {
+        if (prev == null) {
+          writeProjectBoundSnapshot(dataRoot, projectDir, detail, {
+            preserveSha1s: collectProjectBoundSha1sForKb(cfg, id),
+          })
+          out.push({
+            id,
+            title: detail.meta.title,
+            boundSha1: detail.meta.sha1,
+            boundAt: now,
+            tags: detail.meta.tags,
+          })
+        } else {
+          out.push(prev)
+        }
+      } else if (prev != null) {
+        out.push(prev)
+      } else {
+        const snap = readOfflineSnapshotMeta(projectDir, id)
+        if (snap != null) {
+          out.push({ id, title: snap.title, boundSha1: snap.sha1, boundAt: now, tags: snap.tags })
+        } else {
+          // 即使当前机器尚未拉取该条全局知识，仍保留绑定指纹供后续云同步恢复或提醒
+          out.push({ id, title: id, boundSha1: '', boundAt: now })
+        }
+      }
+    }
+    return out
+  }
+
+  let nextBaseline = cfg.baseline
+  if (rawBaseline.length > 0) {
+    nextBaseline = buildBindings(rawBaseline, cfg.baseline)
+    if (nextBaseline.length > 0) touchedConfig = true
+  }
+
+  const nextChapterRefs: Record<string, KnowledgeRefBinding[]> = { ...(cfg.chapterRefs ?? {}) }
+  const nextUnitRefs: Record<string, KnowledgeRefBinding[]> = { ...cfg.unitRefs }
+  let chapterCount = 0
+  let unitCount = 0
+
+  for (const [slotIdRaw, ids] of Object.entries(rawSlots)) {
+    const slotId = String(slotIdRaw ?? '').trim()
+    if (slotId === '' || !Array.isArray(ids) || ids.length === 0) continue
+    const node = board.nodes.find((n) => n.id === slotId)
+    if (node == null) continue
+
+    if (node.type === 'module') {
+      const refs = buildBindings(ids, nextChapterRefs[node.id] ?? [])
+      if (refs.length > 0) {
+        nextChapterRefs[node.id] = refs
+        chapterCount += 1
+        touchedConfig = true
+      }
+    } else if (node.type === 'task') {
+      const refs = buildBindings(ids, nextUnitRefs[node.id] ?? [])
+      if (refs.length > 0) {
+        nextUnitRefs[node.id] = refs
+        const curInputs = Array.isArray(node.inputs) ? [...node.inputs] : []
+        const seenInputs = new Set(curInputs.map((x) => String(x).trim()))
+        for (const r of refs) {
+          const inp = formatKbInput(r.id)
+          if (!seenInputs.has(inp)) {
+            curInputs.push(inp)
+            seenInputs.add(inp)
+            boardModified = true
+          }
+        }
+        if (boardModified) {
+          node.inputs = curInputs
+          node.updatedAt = now
+        }
+        unitCount += 1
+        touchedConfig = true
+      }
+    }
+  }
+
+  if (touchedConfig) {
+    writeProjectKnowledgeConfig(projectDir, {
+      ...cfg,
+      baseline: nextBaseline,
+      ...(Object.keys(nextChapterRefs).length > 0 ? { chapterRefs: nextChapterRefs } : {}),
+      unitRefs: nextUnitRefs,
+    })
+    appendEvent(projectDir, {
+      kind: 'scenario_knowledge_inherited',
+      baselineCount: nextBaseline.length,
+      chapterCount,
+      unitCount,
+    })
+  }
+
+  if (boardModified && existsSync(join(projectDir, '.plan-board', 'plan.board.json'))) {
+    save(projectDir, board, { backupFrom: 2, actor: 'solution:scenario_knowledge' })
+  }
+
+  return {
+    baselineCount: nextBaseline.length,
+    chapterCount,
+    unitCount,
+    boardModified,
+  }
+}
+
+export interface InheritedChapterKnowledgeEntry {
+  kbId: string
+  input: string
+  chapterId: string
+  chapterTitle: string
+  source: 'project' | 'scenario'
+}
+
+/**
+ * 沿 `unit.parent` 逐级向上收集所有祖先章绑定的知识库条目（含来源章名称，供派工穿透与前端展示）：
+ *  - 若项目 `_源/知识绑定.json` 的 `chapterRefs` 已包含该祖先章键（哪怕为空数组 `[]`），以项目级配置为准；
+ *  - 否则兼容回退对应场景 `scenario.knowledge.slots[chapterId]`。
+ */
+export function resolveInheritedChapterKnowledgeEntries(
+  projectDir: string,
+  board: Pick<Board, 'nodes'> | null | undefined,
+  unitId: string,
+  scenario?: Pick<Scenario, 'knowledge'> | null,
+): InheritedChapterKnowledgeEntry[] {
+  const cleanUid = String(unitId ?? '').trim()
+  if (cleanUid === '') return []
+
+  const cfg = readProjectKnowledgeConfig(projectDir)
+  const hasProjectChapters = cfg.chapterRefs != null && Object.keys(cfg.chapterRefs).length > 0
+  const scenarioSlots = scenario?.knowledge?.slots
+  const hasScenarioSlots = scenarioSlots != null && Object.keys(scenarioSlots).length > 0
+  if (!hasProjectChapters && !hasScenarioSlots) return []
+
+  let effBoard: Pick<Board, 'nodes'> | null = board ?? null
+  if (effBoard == null && projectDir !== '' && existsSync(join(projectDir, '.plan-board', 'plan.board.json'))) {
+    try { effBoard = load(projectDir).board } catch { effBoard = null }
+  }
+  if (effBoard == null || !Array.isArray(effBoard.nodes)) return []
+
+  const byId = new Map(effBoard.nodes.map((n) => [n.id, n]))
+  const start = byId.get(cleanUid)
+  if (start == null) return []
+
+  const ancestors: Unit[] = []
+  const visited = new Set<string>([start.id])
+  let curParent = start.parent
+  while (typeof curParent === 'string' && curParent.trim() !== '' && !visited.has(curParent)) {
+    visited.add(curParent)
+    const p = byId.get(curParent)
+    if (p == null) break
+    if (p.type === 'module') ancestors.push(p)
+    curParent = p.parent
+  }
+  if (ancestors.length === 0) return []
+  ancestors.reverse()
+
+  const out: InheritedChapterKnowledgeEntry[] = []
+  const seenKb = new Set<string>()
+  const projChapters = cfg.chapterRefs
+
+  for (const mod of ancestors) {
+    const hasProjOverride = projChapters != null && Object.prototype.hasOwnProperty.call(projChapters, mod.id)
+    if (hasProjOverride) {
+      for (const ref of projChapters[mod.id] ?? []) {
+        if (!isSafeKnowledgeId(ref.id) || seenKb.has(ref.id)) continue
+        seenKb.add(ref.id)
+        out.push({
+          kbId: ref.id,
+          input: formatKbInput(ref.id),
+          chapterId: mod.id,
+          chapterTitle: mod.title || mod.id,
+          source: 'project',
+        })
+      }
+    } else if (scenarioSlots != null && Array.isArray(scenarioSlots[mod.id])) {
+      for (const rawId of scenarioSlots[mod.id]) {
+        const id = String(rawId ?? '').trim()
+        if (!isSafeKnowledgeId(id) || seenKb.has(id)) continue
+        seenKb.add(id)
+        out.push({
+          kbId: id,
+          input: formatKbInput(id),
+          chapterId: mod.id,
+          chapterTitle: mod.title || mod.id,
+          source: 'scenario',
+        })
+      }
+    }
+  }
+  return out
+}
+
+/** 沿 `unit.parent` 逐级向上收集所有祖先章绑定的 `kb:<id>`（供派工与材料解析零重复配置穿透） */
+export function resolveInheritedChapterKnowledgeIds(
+  projectDir: string,
+  board: Pick<Board, 'nodes'> | null | undefined,
+  unitId: string,
+  scenario?: Pick<Scenario, 'knowledge'> | null,
+): string[] {
+  return resolveInheritedChapterKnowledgeEntries(projectDir, board, unitId, scenario).map((e) => e.input)
+}
+
 /** 供 materials.resolveMaterials 调用：将 kb:<id> 解析为只读绝对路径（优先全局知识库，离线回退项目 _源/知识快照/） */
 export function resolveKnowledgeMaterialEntry(
   projectDir: string,
@@ -1192,6 +1574,7 @@ export function resolveKnowledgeMaterialEntry(
   } else {
     const cfg = readProjectKnowledgeConfig(projectDir)
     const bound = cfg.baseline.find((b) => b.id === kbId)
+      ?? Object.values(cfg.chapterRefs ?? {}).flat().find((b) => b.id === kbId)
       ?? Object.values(cfg.unitRefs).flat().find((b) => b.id === kbId)
     if (bound != null && bound.title !== '') title = bound.title
   }
@@ -1378,13 +1761,14 @@ function buildRefStatusView(
   }
 }
 
-/** 检查项目内所有知识库引用（项目基准 + 各节点 kb:<id>）的 sha1 版本状态与行级修订统计 */
+/** 检查项目内所有知识库引用（项目基准 + 章级 chapterRefs + 各节点 kb:<id>）的 sha1 版本状态与行级修订统计 */
 export function inspectProjectKnowledgeStatus(
   dataRoot: string,
   projectDir: string,
   board?: Board | null,
 ): {
   baseline: KnowledgeRefStatusView[]
+  chapterRefs: Record<string, KnowledgeRefStatusView[]>
   unitRefs: Record<string, KnowledgeRefStatusView[]>
   revisedCount: number
   baselineTotalChars: number
@@ -1404,6 +1788,20 @@ export function inspectProjectKnowledgeStatus(
   let effBoard = board ?? null
   if (effBoard == null && existsSync(join(projectDir, '.plan-board', 'plan.board.json'))) {
     try { effBoard = load(projectDir).board } catch { effBoard = null }
+  }
+
+  const chapterRefs: Record<string, KnowledgeRefStatusView[]> = {}
+  const modIdSet = effBoard != null
+    ? new Set(effBoard.nodes.filter((n) => n.type === 'module').map((n) => n.id))
+    : null
+  for (const [cid, list] of Object.entries(cfg.chapterRefs ?? {})) {
+    if (!Array.isArray(list) || list.length === 0) continue
+    if (modIdSet != null && !modIdSet.has(cid)) continue
+    chapterRefs[cid] = list.map((binding) => {
+      const v = buildRefStatusView(dataRoot, projectDir, binding, metaById)
+      if (v.status === 'revised') revisedIds.add(`chapter:${cid}:${v.id}`)
+      return v
+    })
   }
 
   const unitRefs: Record<string, KnowledgeRefStatusView[]> = {}
@@ -1431,6 +1829,7 @@ export function inspectProjectKnowledgeStatus(
 
   return {
     baseline,
+    chapterRefs,
     unitRefs,
     revisedCount: revisedIds.size,
     baselineTotalChars,
@@ -1461,14 +1860,21 @@ export function getProjectKnowledgeDiff(
   let binding: KnowledgeRefBinding | undefined
   if (unitId === '__baseline__') {
     binding = cfg.baseline.find((b) => b.id === kbId)
+  } else if (unitId?.startsWith('chapter:')) {
+    const cid = unitId.slice('chapter:'.length)
+    binding = cfg.chapterRefs?.[cid]?.find((b) => b.id === kbId)
   } else if (unitId && unitId !== 'all') {
     binding = cfg.unitRefs[unitId]?.find((b) => b.id === kbId)
+      ?? cfg.chapterRefs?.[unitId]?.find((b) => b.id === kbId)
   } else {
     const baseHit = cfg.baseline.find((b) => b.id === kbId)
+    const chapterHits = Object.values(cfg.chapterRefs ?? {}).flat().filter((b) => b.id === kbId)
     const unitHits = Object.values(cfg.unitRefs).flat().filter((b) => b.id === kbId)
     binding = (baseHit != null && baseHit.boundSha1 !== detail.meta.sha1 ? baseHit : undefined)
+      ?? chapterHits.find((b) => b.boundSha1 !== detail.meta.sha1)
       ?? unitHits.find((b) => b.boundSha1 !== detail.meta.sha1)
       ?? baseHit
+      ?? chapterHits[0]
       ?? unitHits[0]
   }
   const snapText = readBoundBaselineText(projectDir, kbId, binding?.boundSha1)
@@ -1508,23 +1914,44 @@ export function syncProjectKnowledgeRefVersion(
   }
 
   const syncAll = !unitId || unitId === 'all'
+  const isChapterScope = typeof unitId === 'string' && unitId.startsWith('chapter:')
+  const targetChapterId = isChapterScope ? unitId.slice('chapter:'.length) : ''
   const nextBaseline = cfg.baseline.map((b) => (b.id === kbId && (syncAll || unitId === '__baseline__') ? freshBinding : b))
+  let nextChapterRefs: Record<string, KnowledgeRefBinding[]> | undefined
+  if (cfg.chapterRefs !== undefined) {
+    nextChapterRefs = {}
+    for (const [cid, list] of Object.entries(cfg.chapterRefs)) {
+      if (syncAll || (isChapterScope && cid === targetChapterId) || (!isChapterScope && unitId === cid)) {
+        nextChapterRefs[cid] = list.map((b) => (b.id === kbId ? freshBinding : b))
+      } else {
+        nextChapterRefs[cid] = list
+      }
+    }
+  }
   const nextUnitRefs: Record<string, KnowledgeRefBinding[]> = {}
   for (const [uid, list] of Object.entries(cfg.unitRefs)) {
-    if (syncAll || uid === unitId) {
+    if (syncAll || (!isChapterScope && uid === unitId)) {
       nextUnitRefs[uid] = list.map((b) => (b.id === kbId ? freshBinding : b))
     } else {
       nextUnitRefs[uid] = list
     }
   }
   // 若节点 inputs 含 kb:<id> 但尚未写入 cfg.unitRefs[uid]，一并补齐最新指纹
-  if (unitId && unitId !== 'all' && unitId !== '__baseline__' && !nextUnitRefs[unitId]?.some((b) => b.id === kbId)) {
+  if (
+    unitId
+    && unitId !== 'all'
+    && unitId !== '__baseline__'
+    && !isChapterScope
+    && !(cfg.chapterRefs != null && Object.prototype.hasOwnProperty.call(cfg.chapterRefs, unitId))
+    && !nextUnitRefs[unitId]?.some((b) => b.id === kbId)
+  ) {
     nextUnitRefs[unitId] = [...(nextUnitRefs[unitId] ?? []), freshBinding]
   }
 
   const nextCfg: ProjectKnowledgeConfig = {
     ...cfg,
     baseline: nextBaseline,
+    ...(nextChapterRefs !== undefined ? { chapterRefs: nextChapterRefs } : {}),
     unitRefs: nextUnitRefs,
   }
   // 写入新快照前，检查该项目是否仍有未同步到最新 sha1 的绑定方；若有则归档旧 bound.md 按指纹保留基线
@@ -1551,6 +1978,11 @@ export function bundleProjectKnowledgeSnapshots(
   const referencedIds = new Set<string>()
   for (const b of cfg.baseline) {
     if (isSafeKnowledgeId(b.id)) referencedIds.add(b.id)
+  }
+  for (const list of Object.values(cfg.chapterRefs ?? {})) {
+    for (const b of list) {
+      if (isSafeKnowledgeId(b.id)) referencedIds.add(b.id)
+    }
   }
   for (const n of activeNodes) {
     for (const inp of n.inputs ?? []) {

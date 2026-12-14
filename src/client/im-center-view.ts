@@ -573,7 +573,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 h('span', { className: 'sw-im-hd-copy-lbl' }, '查找'),
               ))
             }
-            const canCopyTranscript = detail != null && (detail.messages.length > 0 || streamError !== '')
+            const canCopyTranscript = detail != null && (
+              detail.messages.length > 0
+              || streamError !== ''
+              || (detail.liveProgress?.recentTools?.length ?? 0) > 0
+            )
             if (canCopyTranscript) {
               items.push(h('button', {
                 key: 'hd-copy-transcript',
@@ -588,10 +592,13 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   const md = formatImTranscriptMarkdown({
                     title: detail.title || activeThread?.title || '工作台助手',
                     kind: detail.kind,
+                    status: detail.status,
                     model: detail.model ?? activeThread?.model ?? selModel,
                     reasoningEffort: detail.reasoningEffort ?? selEffort,
                     messages: detail.messages,
                     metrics: detail.metrics,
+                    livePhase: detail.livePhase,
+                    liveProgress: detail.liveProgress,
                     diagnosis: detail.diagCard,
                     streamError: streamError || detail.lastError || '',
                     isRunning: runningNow,

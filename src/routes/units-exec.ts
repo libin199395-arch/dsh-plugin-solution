@@ -34,6 +34,7 @@ import { writeSlotsConf } from '../slotsconf.js'
 import { resolveFrom, type Scenario } from '../scenario.js'
 import { outputAbs } from '../packet.js'
 import { isRegenReasons } from '../gatelogic.js'
+import { deleteImHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { reclaimUnits, rejectUnits, signUnits } from '../review.js'
 import {
   emptyUsage, emptyUsageCache, parseUsageCache, unitOfLabel, usageFileOf,
@@ -880,12 +881,18 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
            */
           const regen = body.regen === true || isRegenReasons(reasons)
           if (regen) {
+            const histDir = projectImHistoryDir(project)
             for (const id of r.changed) {
               const n = loaded.board.nodes.find((x) => x.id === id)
               if (n != null) delete n.confirmedVersion
+              deleteImHistorySnapshot(histDir, 'unit:' + id)
+              deleteImHistorySnapshot(histDir, 'review:' + id)
             }
           }
           if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:reject' })
+          if (regen && r.changed.length > 0) {
+            deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+          }
           appendEvent(project, { kind: 'human_reject', ids: r.changed, skipped: r.skipped, reasons, regen, prev: [...before].map(([k, v]) => ({ id: k, prevOutput: v.prevOutput, evidence: v.evidence.length })) })
           /**
            * v0.24.9：打回 = 直接进生成队列 —— 不再让人再点一次「开工」。

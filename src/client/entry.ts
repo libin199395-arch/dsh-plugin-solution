@@ -27,6 +27,7 @@ import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilter
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
+import { HomeTopbarMobileQuick, HomeTopbarMoreMenu, type HomeTopbarMoreItem } from './home-topbar-more.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
 import type {
@@ -1005,6 +1006,29 @@ export function Entry(props: {
   )
 
   const mk = buildMark(build)
+  const cloudBtnTitle = formatCloudButtonTitle({
+    connected: cloudAuto.connected,
+    tone: cloudToneOfAutoState(cloudAuto),
+    lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,
+    autoSync: cloudAuto.autoSync,
+    currentAction: cloudAuto.currentAction,
+    pendingCount: cloudAuto.pendingProjects.length + (cloudAuto.pendingAssets ? 1 : 0),
+    conflictCount: cloudAuto.conflicts.length,
+    lastError: cloudAuto.lastError,
+  })
+  const cloudDotCls = cloudDotClass(cloudToneOfAutoState(cloudAuto))
+  const openCloudModal = (): void => { cloudPulledRef.current = false; setCloudOpen(true) }
+  const topbarMoreItems: HomeTopbarMoreItem[] = [
+    { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', badge: String(scenarios.length), disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
+    { id: 'nodes', label: '节点管理', iconPath: 'M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z', disabled: loading, title: '节点管理：浏览/编辑全局节点配置（影响所有项目）', onClick: () => setLibMgr(true) },
+    { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => setKbLibOpen(true) },
+    { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', tabletOverflow: true, title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
+    { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
+    { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', tabletOverflow: true, title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
+    { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', tabletOverflow: true, title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
+    { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
+    { id: 'pools', label: '并发设置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', tabletOverflow: true, disabled: loading || dialogs.length === 0, title: dialogs.length === 0 ? '先建一个项目' : '并发设置：写手 / 审稿 / 宿主三个槽（存各项目设置，下一波生效）', onClick: () => { void openPools() } },
+  ]
 
   return h('div', { className: 'sw-entry' },
     // 顶部单行导航栏（不与宿主左侧栏冲突）
@@ -1051,7 +1075,7 @@ export function Entry(props: {
         ),
         h('button', {
           type: 'button',
-          className: 'sw-home-navbtn',
+          className: 'sw-home-navbtn is-tablet-overflow',
           title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）',
           onClick: () => setCoverLib(true),
         },
@@ -1069,7 +1093,7 @@ export function Entry(props: {
         ),
         h('button', {
           type: 'button',
-          className: 'sw-home-navbtn',
+          className: 'sw-home-navbtn is-tablet-overflow',
           title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用',
           onClick: () => setDeliverableLib(true),
         },
@@ -1078,7 +1102,7 @@ export function Entry(props: {
         ),
         h('button', {
           type: 'button',
-          className: 'sw-home-navbtn',
+          className: 'sw-home-navbtn is-tablet-overflow',
           title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）',
           onClick: () => setTransferOpen(true),
         },
@@ -1097,27 +1121,18 @@ export function Entry(props: {
         h('button', {
           type: 'button',
           className: 'sw-home-navbtn sw-home-cloudbtn',
-          title: formatCloudButtonTitle({
-            connected: cloudAuto.connected,
-            tone: cloudToneOfAutoState(cloudAuto),
-            lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,
-            autoSync: cloudAuto.autoSync,
-            currentAction: cloudAuto.currentAction,
-            pendingCount: cloudAuto.pendingProjects.length + (cloudAuto.pendingAssets ? 1 : 0),
-            conflictCount: cloudAuto.conflicts.length,
-            lastError: cloudAuto.lastError,
-          }),
-          onClick: () => { cloudPulledRef.current = false; setCloudOpen(true) },
+          title: cloudBtnTitle,
+          onClick: openCloudModal,
         },
           h('span', { className: 'sw-home-ic sw-home-ic-wrap', 'aria-hidden': true },
             cloudIconSvg(16),
-            cloudAuto.connected ? h('span', { className: cloudDotClass(cloudToneOfAutoState(cloudAuto)) }) : null,
+            cloudAuto.connected ? h('span', { className: cloudDotCls }) : null,
           ),
           h('span', null, cloudAuto.syncing ? '同步中…' : '云同步'),
         ),
         h('button', {
           type: 'button',
-          className: 'sw-home-navbtn',
+          className: 'sw-home-navbtn is-tablet-overflow',
           disabled: loading || dialogs.length === 0,
           title: dialogs.length === 0
             ? '先建一个项目'
@@ -1127,6 +1142,7 @@ export function Entry(props: {
           navIcon('M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3'),
           h('span', null, '并发设置'),
         ),
+        h(HomeTopbarMoreMenu, { items: topbarMoreItems, mode: 'tablet' }),
         props.onChangeThemePref != null
           ? h(ThemeModePicker, {
             pref: props.themePref ?? 'auto',
@@ -1137,6 +1153,18 @@ export function Entry(props: {
           })
           : null,
       ),
+      h(HomeTopbarMobileQuick, {
+        cloudConnected: cloudAuto.connected,
+        cloudSyncing: cloudAuto.syncing,
+        cloudDotCls,
+        cloudTitle: cloudBtnTitle,
+        onOpenCloud: openCloudModal,
+        themePref: props.themePref,
+        themeMode: props.themeMode,
+        hostDark: props.hostDark,
+        onChangeThemePref: props.onChangeThemePref,
+        items: topbarMoreItems,
+      }),
     ),
     // 主工作区（左待办 · 中项目 · 右便签独立三栏布局，支持左右互换与各自独立收起/抽屉）
     h('main', { ref: homeMainRef, className: 'sw-home-main' },

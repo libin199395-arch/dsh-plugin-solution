@@ -17,6 +17,7 @@ import { outputAbs } from '../packet.js'
 import { archiveVersion, artifactSha1 } from '../versions.js'
 import { findMergeVersion, readMergeNodeSnapshot } from '../mergeversions.js'
 import { parseDocx, parseMarkdownFile, type ImportedComment, type ImportedSection, type ParsedImport } from '../docimport.js'
+import { EMF_PREVIEW_DIR_NAME, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { composeMappedSectionBodies, foldImportSections, normalizeImportMaxTreeDepth } from '../importfold.js'
 import { autoMapping, compareImported, normTitle, parentSuggestions, resolveMappedTaskNodes } from '../impmap.js'
 import {
@@ -95,20 +96,52 @@ async function parseIntoBatch(input: {
   fileName: string
   board: Board
   spawn: SpawnFn
+  platform?: NodeJS.Platform
+  log?: (msg: string) => void
 }): Promise<
   | { ok: true; parsed: ParsedImport; plan: ReturnType<typeof autoMapping> }
   | { ok: false; error: string }
 > {
+  const mediaDir = join(input.project, '_源', '媒体')
   const pr = input.ext === 'docx'
     ? await parseDocx({
       docxPath: input.original,
-      mediaDir: join(input.project, '_源', '媒体'),
+      mediaDir,
       mediaRel: '_源/媒体',
       spawn: input.spawn,
       timeoutMs: 120000,
     })
     : parseMarkdownFile(input.original)
   if (!pr.ok) return { ok: false, error: pr.error }
+  // Windows 导入 docx 含 EMF/WMF 矢量图时，单进程批量预热高清 PNG 预览缓存（静默容错）
+  if (input.ext === 'docx') {
+    const seen = new Set<string>()
+    const emfItems: Array<{ inputPath: string; cacheDir: string }> = []
+    let hasBin = false
+    const cacheDir = join(mediaDir, EMF_PREVIEW_DIR_NAME)
+    for (const sec of pr.parsed.sections) {
+      for (const img of sec.images) {
+        if (img.ext === 'bin') { hasBin = true; continue }
+        if (!isEmfOrWmfExt(img.ext)) continue
+        const abs = join(mediaDir, baseName(img.relPath.replace(/\\/g, '/')))
+        if (seen.has(abs) || !existsSync(abs)) continue
+        seen.add(abs)
+        emfItems.push({ inputPath: abs, cacheDir })
+      }
+    }
+    if (emfItems.length > 0) {
+      try {
+        const ready = await preRasterizeEmfFiles(emfItems, {
+          spawn: input.spawn,
+          platform: input.platform,
+          log: input.log,
+        })
+        if (ready >= emfItems.length && !hasBin) {
+          pr.parsed.warnings = pr.parsed.warnings.filter((w) => !w.includes('EMF/WMF 矢量图'))
+        }
+      } catch { /* 静默容错，不阻断导入主流程 */ }
+    }
+  }
   // 解析器看到的是批次里的副本（原文件.docx）；展示的应是用户选的那份文件名
   pr.parsed.fileName = input.fileName
   try {
@@ -483,6 +516,9 @@ export interface ExecuteImportCreateProjectOpts {
   rememberProject?: (dir: string, name: string) => void
   workspaces?: WorkspaceBridge
   cloudDaemon?: Pick<CloudSyncDaemon, 'notifyLocalProjectWrite'>
+  spawn?: SpawnFn
+  platform?: NodeJS.Platform
+  log?: (msg: string) => void
 }
 
 export type ExecuteImportCreateProjectResult =
@@ -733,6 +769,26 @@ export async function executeImportCreateProject(
 
   if (!locked.ok) return locked
 
+  // 导入建项目后，若 _源/媒体 中含 EMF/WMF 矢量图，单进程批量预热高清 PNG 预览缓存（静默容错）
+  try {
+    const destMedia = join(dir, '_源', '媒体')
+    if (existsSync(destMedia)) {
+      const cacheDir = join(destMedia, EMF_PREVIEW_DIR_NAME)
+      const emfItems = readdirSync(destMedia)
+        .filter((f) => isEmfOrWmfExt(f))
+        .map((f) => join(destMedia, f))
+        .filter((p) => { try { return statSync(p).isFile() } catch { return false } })
+        .map((inputPath) => ({ inputPath, cacheDir }))
+      if (emfItems.length > 0) {
+        await preRasterizeEmfFiles(emfItems, {
+          spawn: opts.spawn,
+          platform: opts.platform,
+          log: opts.log,
+        })
+      }
+    }
+  } catch { /* 静默容错，不阻断导入建项目主流程 */ }
+
   if (opts.workspaces != null && (opts.baseDir ?? '').trim() !== '') {
     try {
       await ensureUnifiedWorkspace(opts.workspaces, opts.baseDir!, UNIFIED_WORKSPACE_TITLE)
@@ -815,6 +871,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           const re = await parseIntoBatch({
             project, batchId: reparseId, original, ext: reExt,
             fileName: entry.fileName, board: loadedRe.board, spawn: deps.spawn,
+            platform: deps.platform, log: deps.log,
           })
           if (!re.ok) return sendErr(res, 422, '重新解析失败：' + re.error)
           try {
@@ -876,6 +933,8 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
           fileName: src.replace(/\\/g, '/').split('/').pop() ?? ('原文件.' + ext),
           board: loaded.board,
           spawn: deps.spawn,
+          platform: deps.platform,
+          log: deps.log,
         })
         if (!parsed.ok) {
           try { rmSync(batchDir(project, batchId), { recursive: true, force: true }) } catch { /* ignore */ }
@@ -950,6 +1009,7 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
         }
         const parsed = await parseIntoBatch({
           project, batchId, original, ext, fileName: name, board: loaded.board, spawn: deps.spawn,
+          platform: deps.platform, log: deps.log,
         })
         if (!parsed.ok) {
           try { rmSync(batchDir(project, batchId), { recursive: true, force: true }) } catch { /* ignore */ }
@@ -1522,9 +1582,31 @@ export function createImportHandlers(ctx: ImportCtx): RouteHandler[] {
               : /\.webp$/i.test(name) ? 'image/webp'
                 : /\.bmp$/i.test(name) ? 'image/bmp'
                   : /\.tiff?$/i.test(name) ? 'image/tiff'
-                    : 'application/octet-stream'
+                    : /\.emf$/i.test(name) ? 'image/x-emf'
+                      : /\.wmf$/i.test(name) ? 'image/x-wmf'
+                        : 'application/octet-stream'
         try {
-          const buf = readFileSync(join(dir, name))
+          const abs = join(dir, name)
+          const buf = readFileSync(abs)
+          const wantRaw = u.searchParams.get('raw') === '1'
+          if (!wantRaw && isEmfOrWmfExt(name)) {
+            const raster = await rasterizeEmfToPng({
+              inputPath: abs,
+              bytes: buf,
+              cacheDir: join(dir, EMF_PREVIEW_DIR_NAME),
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              if (!raster.cached) {
+                try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
+              }
+              res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff' })
+              res.end(raster.png)
+              return
+            }
+          }
           res.writeHead(200, { 'content-type': mime, 'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff' })
           res.end(buf)
         } catch (e) {

@@ -546,6 +546,7 @@ export function exportScenarioZip(
       try {
         if (!existsSync(abs) || !statSync(abs).isFile()) continue
         const rel = relative(sharedRoot, abs).replace(/\\/g, '/')
+        if (rel.toLowerCase() === 'asr-config.json') continue
         addFile('shared/' + rel, readFileSync(abs))
       } catch { /* ignore */ }
     }

@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } fr
 import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../cloudsync.js'
+import { applyScenarioKnowledgeToProject } from '../knowledge.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { isRunning, isSameOrAncestorDir } from '../driver.js'
@@ -606,7 +607,15 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           if (initCat !== '') {
             built.board.plan = { ...built.board.plan, category: initCat }
           }
-          const saved = save(dir, built.board, { backupFrom: 2, actor: 'solution:dialog_create' })
+          let finalVersion = save(dir, built.board, { backupFrom: 2, actor: 'solution:dialog_create' }).version
+          if (scenario.knowledge != null) {
+            try {
+              const applied = applyScenarioKnowledgeToProject(assetRootOf(deps), dir, built.board, scenario.knowledge)
+              if (applied.boardModified) finalVersion = built.board.version
+            } catch (e) {
+              deps.log('apply scenario knowledge skipped: ' + errText(e))
+            }
+          }
           rememberProject(deps.stateDir, dir, name)
           if (workspace != null) {
             // 绑定文件独立于 board：老板不用迁移，读不到也只是不归类
@@ -620,7 +629,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             + (workspace == null ? '' : ' workspace=' + workspace.title))
           return sendJson(res, 200, {
             ok: true, dir, scenario: scenario.name, preset: built.presetName,
-            nodes: built.nodes, filled: built.filled.filled, cards: built.filled.cards, human: built.filled.human, version: saved.version,
+            nodes: built.nodes, filled: built.filled.filled, cards: built.filled.cards, human: built.filled.human, version: finalVersion,
             workspace,
           })
         })
@@ -860,6 +869,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           rememberProject: (d, n) => rememberProject(deps.stateDir, d, n),
           workspaces: deps.workspaces,
           cloudDaemon: deps.cloudDaemon,
+          spawn: deps.spawn,
+          platform: deps.platform,
+          log: deps.log,
         })
         if (!created.ok) {
           const status = created.code === 'CONFLICT' ? 409 : created.code === 'INVALID' ? 400 : 500

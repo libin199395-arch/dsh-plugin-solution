@@ -9,11 +9,11 @@ import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 
 import { parseDocx } from '../docimport.js'
+import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { driverWithRunOptions, extractSubagentText, runScopedSubagent } from '../driver.js'
 import { INFO_LIST_REL } from '../form.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
-  DEFAULT_KNOWLEDGE_TAG_SUGGESTIONS,
   archiveAndSaveUploadedKnowledge,
   deleteKnowledgeItem,
   depositUnitToKnowledge,
@@ -33,6 +33,7 @@ import {
   saveKnowledgeItem,
   setActiveKnowledgeDataRoot,
   setProjectBaselineKnowledge,
+  setProjectChapterKnowledgeRefs,
   setUnitKnowledgeRefs,
   syncProjectKnowledgeRefVersion,
 } from '../knowledge.js'
@@ -62,6 +63,8 @@ const MIME_BY_EXT: Record<string, string> = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
+  '.emf': 'image/x-emf',
+  '.wmf': 'image/x-wmf',
   '.pdf': 'application/pdf',
   '.doc': 'application/msword',
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -130,7 +133,7 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
             ok: true,
             items: listed.items,
             tags: listed.tags,
-            tagSuggestions: [...DEFAULT_KNOWLEDGE_TAG_SUGGESTIONS],
+            tagSuggestions: listed.tagSuggestions,
             ...(listed.fullTextHitIds != null ? { fullTextHitIds: listed.fullTextHitIds } : {}),
             updatedAt: listed.updatedAt,
           })
@@ -155,7 +158,7 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'GET' && (sub === '/knowledge/asset' || sub === '/knowledge/raw'),
-      run: async (_req, res, u) => {
+      run: async (req, res, u) => {
         const id = (u.searchParams.get('id') ?? '').trim()
         const rawFile = (u.searchParams.get('file') ?? '').trim()
         if (!isSafeKnowledgeId(id) || rawFile === '' || rawFile.includes('..') || /[\\/]/.test(rawFile)) {
@@ -168,6 +171,38 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         try {
           const buf = readFileSync(target)
           const ext = extname(target).toLowerCase()
+          const wantRaw = u.searchParams.get('raw') === '1'
+          if (!isRaw && !wantRaw && isEmfOrWmfExt(ext)) {
+            const cacheDir = join(baseDir, EMF_PREVIEW_DIR_NAME)
+            const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
+            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
+              res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'no-cache' })
+              res.end('')
+              return
+            }
+            const raster = await rasterizeEmfToPng({
+              inputPath: target,
+              bytes: buf,
+              cacheDir,
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              if (!raster.cached) {
+                try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+              }
+              res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Cache-Control': 'no-cache',
+                ETag: pngEtag,
+                'X-Content-Type-Options': 'nosniff',
+              })
+              res.end(raster.png)
+              return
+            }
+          }
           const mime = MIME_BY_EXT[ext] ?? 'application/octet-stream'
           const headers: Record<string, string> = {
             'Content-Type': mime,
@@ -249,8 +284,14 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const action = body.action === 'delete' ? 'delete' : 'rename'
-        const fromTag = typeof body.fromTag === 'string' ? body.fromTag : ''
+        const rawAction = String(body.action ?? '').trim()
+        const action = rawAction === 'delete' || rawAction === 'rename' || rawAction === 'add-preset' || rawAction === 'remove-preset'
+          ? rawAction
+          : null
+        if (action == null) return sendErr(res, 400, '不支持的标签操作类型：' + rawAction)
+        const fromTag = typeof body.fromTag === 'string'
+          ? body.fromTag
+          : (typeof body.tag === 'string' ? body.tag : '')
         const toTag = typeof body.toTag === 'string' ? body.toTag : ''
         try {
           const r = manageKnowledgeTag(dataRoot, action, fromTag, toTag)
@@ -323,6 +364,27 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
                 mkdirSync(assetsDir, { recursive: true })
                 for (const f of extractedFiles) {
                   copyFileSync(join(tmpAssetsDir, f), join(assetsDir, f))
+                }
+                const emfItems = extractedFiles
+                  .filter((f) => isEmfOrWmfExt(f))
+                  .map((f) => ({
+                    inputPath: join(assetsDir, f),
+                    cacheDir: join(assetsDir, EMF_PREVIEW_DIR_NAME),
+                  }))
+                if (emfItems.length > 0) {
+                  try {
+                    const ready = await preRasterizeEmfFiles(emfItems, {
+                      spawn: deps.spawn,
+                      platform: deps.platform,
+                      log: deps.log,
+                    })
+                    const hasBin = extractedFiles.some((f) => f.toLowerCase().endsWith('.bin'))
+                    if (ready >= emfItems.length && !hasBin) {
+                      for (let wi = warnings.length - 1; wi >= 0; wi -= 1) {
+                        if (warnings[wi].includes('EMF/WMF 矢量图')) warnings.splice(wi, 1)
+                      }
+                    }
+                  } catch { /* 静默容错，不阻断知识库导入主流程 */ }
                 }
               }
             }
@@ -422,6 +484,27 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
           sendJson(res, 200, { ok: true, version: updated.version, inputs: updated.inputs, ...status })
         } catch (e) {
           sendErr(res, 400, '更新节点知识库引用失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/knowledge/chapter-refs',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = projectOf(u) || targetOf(body)
+        const chapterId = typeof body.chapterId === 'string' ? body.chapterId.trim() : ''
+        if (dialog === '' || !existsSync(dialog)) return sendErr(res, 400, '项目路径无效')
+        if (chapterId === '') return sendErr(res, 400, '缺少章节点 ID')
+        const ids = Array.isArray(body.ids) ? body.ids.map(String) : []
+        try {
+          await setProjectChapterKnowledgeRefs(dataRoot, dialog, chapterId, ids)
+          invalidateStateSnapshot(dialog)
+          const status = inspectProjectKnowledgeStatus(dataRoot, dialog)
+          sendJson(res, 200, { ok: true, chapterId, ...status })
+        } catch (e) {
+          sendErr(res, 400, '更新章级知识库绑定失败：' + errText(e))
         }
       },
     },

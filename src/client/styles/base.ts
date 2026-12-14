@@ -763,22 +763,26 @@ export const BASE_CSS = `
 .sw-body.sw-mode-mobile .sw-h1.sw-h1-proj .sw-h1-nav{position:sticky;left:0;z-index:2;flex:none;background:#f8fafc;box-shadow:4px 0 6px -2px rgba(255,255,255,.95)}
 .sw-body.sw-mode-mobile .sw-h1.sw-h1-proj .sw-h1-out{flex:none;margin-left:auto;padding-left:4px;border-left:1px solid #e2e8f0;gap:4px}
 .sw-body.sw-mode-mobile .sw-h1.sw-h1-proj .sw-h1-pri{flex:none}
-/* 移动端首页适配（<768px）：项目卡片单列 100% 宽、顶栏 7 个管理入口横向平滑滚动不遮挡 */
+/* 中/小屏首页底部安全留白（避让左下角「工作台助手」悬浮胶囊） */
+@media (max-width:1024px){
+  .sw-root .sw-home-main-in{padding-bottom:calc(88px + env(safe-area-inset-bottom, 0px))}
+}
+/* 移动端首页适配（<=767px）：第一行品牌+常驻快捷栏、第二行高频管理入口柔和渐隐横滑、卡片单列 */
 @media (max-width:767px){
-  .sw-root .sw-home-topbar{height:auto;flex-direction:column;align-items:stretch;gap:8px;padding:10px 12px}
+  .sw-root .sw-home-topbar{height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;padding:8px 12px 7px}
   .sw-root .sw-home-topbar-r{margin-left:0;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px}
   .sw-root .sw-home-topbar-r::-webkit-scrollbar{display:none}
-  .sw-root .sw-home-navbtn{flex:none;padding:6px 10px;font-size:13px}
-  .sw-root .sw-home-main-in{padding:16px 12px 28px;gap:14px}
+  .sw-root .sw-home-navbtn{flex:none;padding:0 8px;font-size:12.5px}
+  .sw-root .sw-home-main-in{padding:16px 12px calc(88px + env(safe-area-inset-bottom, 0px));gap:14px}
   .sw-root .sw-dlgs{grid-template-columns:1fr;gap:10px}
   .sw-root .sw-dlg{width:100%;padding:14px 16px}
 }
 @container sw-root (max-width:767px){
-  .sw-root .sw-home-topbar{height:auto;flex-direction:column;align-items:stretch;gap:8px;padding:10px 12px}
+  .sw-root .sw-home-topbar{height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;padding:8px 12px 7px}
   .sw-root .sw-home-topbar-r{margin-left:0;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px}
   .sw-root .sw-home-topbar-r::-webkit-scrollbar{display:none}
-  .sw-root .sw-home-navbtn{flex:none;padding:6px 10px;font-size:13px}
-  .sw-root .sw-home-main-in{padding:16px 12px 28px;gap:14px}
+  .sw-root .sw-home-navbtn{flex:none;padding:0 8px;font-size:12.5px}
+  .sw-root .sw-home-main-in{padding:16px 12px calc(88px + env(safe-area-inset-bottom, 0px));gap:14px}
   .sw-root .sw-dlgs{grid-template-columns:1fr;gap:10px}
   .sw-root .sw-dlg{width:100%;padding:14px 16px}
 }

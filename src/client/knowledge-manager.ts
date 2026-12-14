@@ -210,34 +210,49 @@ export function KnowledgeDiffModal(props: {
 
 function KnowledgeTagManagerModal(props: {
   items: KnowledgeItemMeta[]
+  tagSuggestions: string[]
   onClose: () => void
-  onDone: (opts?: { renamedFrom?: string; renamedTo?: string; deletedTag?: string }) => Promise<void>
+  onDone: (opts?: { renamedFrom?: string; renamedTo?: string; deletedTag?: string; tagSuggestions?: string[] }) => Promise<void>
   toast: (s: string) => void
 }): unknown {
-  const counts = useMemo(() => {
+  const presetSet = useMemo(() => new Set(props.tagSuggestions), [props.tagSuggestions])
+  const rows = useMemo(() => {
     const m = new Map<string, number>()
     for (const it of props.items) {
       for (const tg of it.tags ?? []) {
         m.set(tg, (m.get(tg) ?? 0) + 1)
       }
     }
+    for (const pt of props.tagSuggestions) {
+      if (!m.has(pt)) m.set(pt, 0)
+    }
     return [...m.entries()].sort((a, b) => compareTextByPinyin(a[0], b[0]))
-  }, [props.items])
+  }, [props.items, props.tagSuggestions])
 
+  const [newPresetVal, setNewPresetVal] = useState('')
   const [renamingTag, setRenamingTag] = useState('')
   const [renameVal, setRenameVal] = useState('')
   const [confirmDeleteTag, setConfirmDeleteTag] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
-  const runManage = async (action: 'rename' | 'delete', fromTag: string, toTag?: string): Promise<void> => {
+  const runManage = async (
+    action: 'rename' | 'delete' | 'add-preset' | 'remove-preset',
+    fromTag: string,
+    toTag?: string,
+  ): Promise<void> => {
+    const cleanFrom = fromTag.trim()
+    if (cleanFrom === '') return
     setBusy(true); setErr('')
     try {
-      const j = await apiPost<{ ok?: boolean; updatedCount?: number; error?: string }>(API + '/knowledge/tags/manage', {
-        action,
-        fromTag,
-        ...(toTag != null ? { toTag } : {}),
-      })
+      const j = await apiPost<{ ok?: boolean; updatedCount?: number; tagSuggestions?: string[]; error?: string }>(
+        API + '/knowledge/tags/manage',
+        {
+          action,
+          fromTag: cleanFrom,
+          ...(toTag != null ? { toTag: toTag.trim() } : {}),
+        },
+      )
       if (j.ok !== true) {
         setErr(String(j.error ?? '操作失败'))
         return
@@ -245,13 +260,22 @@ function KnowledgeTagManagerModal(props: {
       setRenamingTag('')
       setRenameVal('')
       setConfirmDeleteTag('')
+      if (action === 'add-preset') setNewPresetVal('')
       kbBroadcastMutated()
-      props.toast(action === 'delete'
-        ? `已移除标签「${fromTag}」（共更新 ${String(j.updatedCount ?? 0)} 条知识）`
-        : `已将标签「${fromTag}」重命名为「${toTag}」`)
-      await props.onDone(action === 'delete'
-        ? { deletedTag: fromTag }
-        : { renamedFrom: fromTag, renamedTo: toTag })
+      if (action === 'delete') {
+        props.toast(`已彻底移除标签「${cleanFrom}」（更新 ${String(j.updatedCount ?? 0)} 条知识）`)
+      } else if (action === 'rename') {
+        props.toast(`已将标签「${cleanFrom}」重命名为「${String(toTag ?? '').trim()}」`)
+      } else if (action === 'add-preset') {
+        props.toast(`已添加快捷分类「${cleanFrom}」`)
+      } else {
+        props.toast(`已从快捷分类移除「${cleanFrom}」`)
+      }
+      await props.onDone({
+        ...(action === 'delete' ? { deletedTag: cleanFrom } : {}),
+        ...(action === 'rename' ? { renamedFrom: cleanFrom, renamedTo: String(toTag ?? '').trim() } : {}),
+        ...(Array.isArray(j.tagSuggestions) ? { tagSuggestions: j.tagSuggestions } : {}),
+      })
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -261,7 +285,7 @@ function KnowledgeTagManagerModal(props: {
 
   return h(Sheet, {
     title: '知识库分类标签管理',
-    sub: `共 ${String(counts.length)} 个标签 · 重命名已有同名标签时自动合并`,
+    sub: `共 ${String(rows.length)} 个标签（含 ${String(props.tagSuggestions.length)} 个快捷分类） · 支持增删快捷分类、重命名合并与彻底移除`,
     wrapClassName: 'sw-asm-over',
     onClose: props.onClose,
     footer: h('div', { className: 'sw-sheet-f' },
@@ -269,82 +293,116 @@ function KnowledgeTagManagerModal(props: {
       h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onClose }, '完成'),
     ),
   },
-    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '62vh', overflow: 'auto' } },
+    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '64vh', overflow: 'auto' } },
       err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
-      counts.length === 0
-        ? h('div', { className: 'sw-dim', style: { padding: '18px 0', textAlign: 'center' } }, '当前知识库尚未设置任何分类标签')
-        : counts.map(([tag, cnt]) => h('div', {
-          key: 'tm-' + tag,
-          className: 'sw-nlm-tmgr-row',
-        },
-          renamingTag === tag
-            ? [
-              h('input', {
-                key: 'in',
-                className: 'sw-input',
-                style: { flex: '1 1 180px' },
-                value: renameVal,
-                autoFocus: true,
-                placeholder: '输入新标签名（若与现有标签同名则自动合并）',
-                onChange: (e: { target: { value: string } }) => setRenameVal(e.target.value),
-                onKeyDown: (e: { key: string }) => {
-                  if (e.key === 'Enter' && renameVal.trim() !== '') void runManage('rename', tag, renameVal.trim())
-                  if (e.key === 'Escape') setRenamingTag('')
-                },
-              }),
-              h('button', {
-                key: 'ok',
-                type: 'button',
-                className: 'sw-btn pri',
-                disabled: busy || renameVal.trim() === '' || renameVal.trim() === tag,
-                onClick: () => { void runManage('rename', tag, renameVal.trim()) },
-              }, '确认'),
-              h('button', {
-                key: 'cancel',
-                type: 'button',
-                className: 'sw-btn',
-                disabled: busy,
-                onClick: () => setRenamingTag(''),
-              }, '取消'),
-            ]
-            : confirmDeleteTag === tag
+      h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', paddingBottom: '8px', borderBottom: '1px solid var(--sw-line,#e2e8f0)' } },
+        h('input', {
+          className: 'sw-input',
+          style: { flex: 1 },
+          value: newPresetVal,
+          disabled: busy,
+          placeholder: '输入新快捷分类名，如：信创改造标准、安全等保要求…',
+          'aria-label': '新增快捷分类',
+          onChange: (e: { target: { value: string } }) => setNewPresetVal(e.target.value),
+          onKeyDown: (e: { key: string }) => {
+            if (e.key === 'Enter' && newPresetVal.trim() !== '') void runManage('add-preset', newPresetVal)
+          },
+        }),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: busy || newPresetVal.trim() === '',
+          onClick: () => { void runManage('add-preset', newPresetVal) },
+        }, '+ 新增快捷分类'),
+      ),
+      rows.length === 0
+        ? h('div', { className: 'sw-dim', style: { padding: '18px 0', textAlign: 'center' } }, '当前知识库尚未设置任何分类标签或快捷分类')
+        : rows.map(([tag, cnt]) => {
+          const isPreset = presetSet.has(tag)
+          return h('div', {
+            key: 'tm-' + tag,
+            className: 'sw-nlm-tmgr-row',
+          },
+            renamingTag === tag
               ? [
-                h('span', { key: 'ask', style: { flex: 1, fontSize: '13px', color: '#b91c1c', fontWeight: 600 } },
-                  `确定从 ${String(cnt)} 条知识中移除标签「${tag}」？（知识正文保留）`),
+                h('input', {
+                  key: 'in',
+                  className: 'sw-input',
+                  style: { flex: '1 1 180px' },
+                  value: renameVal,
+                  autoFocus: true,
+                  placeholder: '输入新标签名（若与现有标签同名则自动合并）',
+                  onChange: (e: { target: { value: string } }) => setRenameVal(e.target.value),
+                  onKeyDown: (e: { key: string }) => {
+                    if (e.key === 'Enter' && renameVal.trim() !== '') void runManage('rename', tag, renameVal.trim())
+                    if (e.key === 'Escape') setRenamingTag('')
+                  },
+                }),
                 h('button', {
-                  key: 'yes',
+                  key: 'ok',
                   type: 'button',
                   className: 'sw-btn pri',
-                  disabled: busy,
-                  onClick: () => { void runManage('delete', tag) },
-                }, '确认移除'),
+                  disabled: busy || renameVal.trim() === '' || renameVal.trim() === tag,
+                  onClick: () => { void runManage('rename', tag, renameVal.trim()) },
+                }, '确认'),
                 h('button', {
-                  key: 'no',
+                  key: 'cancel',
                   type: 'button',
                   className: 'sw-btn',
                   disabled: busy,
-                  onClick: () => setConfirmDeleteTag(''),
+                  onClick: () => setRenamingTag(''),
                 }, '取消'),
               ]
-              : [
-                h('span', { key: 'nm', style: { fontWeight: 600, fontSize: '13.5px', flex: 1 } }, tag),
-                h('span', { key: 'cnt', className: 'sw-dim', style: { fontSize: '12.5px' } }, `${String(cnt)} 条知识`),
-                h('button', {
-                  key: 'rn',
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: busy,
-                  onClick: () => { setConfirmDeleteTag(''); setRenamingTag(tag); setRenameVal(tag) },
-                }, '重命名 / 合并'),
-                h('button', {
-                  key: 'del',
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: busy,
-                  onClick: () => { setRenamingTag(''); setConfirmDeleteTag(tag) },
-                }, '移除标签'),
-              ],
-        )),
+              : confirmDeleteTag === tag
+                ? [
+                  h('span', { key: 'ask', style: { flex: 1, fontSize: '13px', color: '#b91c1c', fontWeight: 600 } },
+                    `确定彻底移除标签「${tag}」？（将从 ${String(cnt)} 条知识${isPreset ? '及快捷分类' : ''}中移除，知识正文保留）`),
+                  h('button', {
+                    key: 'yes',
+                    type: 'button',
+                    className: 'sw-btn pri',
+                    disabled: busy,
+                    onClick: () => { void runManage('delete', tag) },
+                  }, '确认移除'),
+                  h('button', {
+                    key: 'no',
+                    type: 'button',
+                    className: 'sw-btn',
+                    disabled: busy,
+                    onClick: () => setConfirmDeleteTag(''),
+                  }, '取消'),
+                ]
+                : [
+                  h('span', { key: 'nm', style: { fontWeight: 600, fontSize: '13.5px', flex: 1, display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
+                    h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, tag),
+                    isPreset ? h('span', { className: 'sw-kb-preset-badge' }, '快捷分类') : null,
+                  ),
+                  h('span', { key: 'cnt', className: 'sw-dim', style: { fontSize: '12.5px' } }, `${String(cnt)} 条知识`),
+                  h('button', {
+                    key: 'pt',
+                    type: 'button',
+                    className: 'sw-mini',
+                    disabled: busy,
+                    title: isPreset ? '仅从快捷点选分类移除，保留已有条目上的该标签' : '加入快捷点选分类',
+                    onClick: () => { void runManage(isPreset ? 'remove-preset' : 'add-preset', tag) },
+                  }, isPreset ? '取消快捷' : '设为快捷'),
+                  h('button', {
+                    key: 'rn',
+                    type: 'button',
+                    className: 'sw-mini',
+                    disabled: busy,
+                    onClick: () => { setConfirmDeleteTag(''); setRenamingTag(tag); setRenameVal(tag) },
+                  }, '重命名'),
+                  h('button', {
+                    key: 'del',
+                    type: 'button',
+                    className: 'sw-mini',
+                    disabled: busy,
+                    onClick: () => { setRenamingTag(''); setConfirmDeleteTag(tag) },
+                  }, '彻底移除'),
+                ],
+          )
+        }),
     ),
   )
 }
@@ -358,6 +416,7 @@ export function KnowledgeBaseModal(props: {
   projectDir?: string
   projectName?: string
   projectNodes?: BoardNode[]
+  projectChapters?: Array<{ id: string; title: string }>
   onProjectBindingChanged?: () => void
   onJumpUnit?: (unitId: string) => void
   onClose: () => void
@@ -417,9 +476,10 @@ export function KnowledgeBaseModal(props: {
 
   // 列表与项目绑定状态
   const [items, setItems] = useState<KnowledgeItemMeta[]>([])
-  const [tagSuggestions, setTagSuggestions] = useState<string[]>([...KNOWLEDGE_PRESET_TAGS])
+  const [tagSuggestions, setTagSuggestions] = useState<string[]>([])
   const [projStatus, setProjStatus] = useState<ProjectKnowledgeStatusResponse | null>(null)
   const [projBindBusy, setProjBindBusy] = useState(false)
+  const [chapDrawerOpen, setChapDrawerOpen] = useState(false)
   const [onlyProjUsed, setOnlyProjUsed] = useState(false)
   const [diffTarget, setDiffTarget] = useState<{ kbId: string; unitId?: string } | null>(null)
   const [loading, setLoading] = useState(true)
@@ -442,7 +502,7 @@ export function KnowledgeBaseModal(props: {
   // 新建知识内联栏状态（先填真实名称与分类标签再创建，避免产生无名“新建知识条目”）
   const [createBarOpen, setCreateBarOpen] = useState(false)
   const [createTitle, setCreateTitle] = useState('')
-  const [createTag, setCreateTag] = useState<string>('政务云现状')
+  const [createTag, setCreateTag] = useState<string>('')
   const [createCustomTag, setCreateCustomTag] = useState('')
   const createTitleInRef = useRef<HTMLInputElement | null>(null)
 
@@ -511,7 +571,7 @@ export function KnowledgeBaseModal(props: {
         return []
       }
       setItems(j.items)
-      if (Array.isArray(j.tagSuggestions) && j.tagSuggestions.length > 0) {
+      if (Array.isArray(j.tagSuggestions)) {
         setTagSuggestions(j.tagSuggestions)
       }
       const wantId = keepSelectionId ?? selId
@@ -660,6 +720,18 @@ export function KnowledgeBaseModal(props: {
     return m
   }, [projStatus])
 
+  const chapterRefsByKbId = useMemo(() => {
+    const m = new Map<string, Array<{ chapterId: string; status: KnowledgeRefStatusView }>>()
+    for (const [cid, list] of Object.entries(projStatus?.chapterRefs ?? {})) {
+      for (const r of list) {
+        const arr = m.get(r.id) ?? []
+        arr.push({ chapterId: cid, status: r })
+        m.set(r.id, arr)
+      }
+    }
+    return m
+  }, [projStatus])
+
   const unitRefsByKbId = useMemo(() => {
     const m = new Map<string, Array<{ unitId: string; status: KnowledgeRefStatusView }>>()
     for (const [uid, list] of Object.entries(projStatus?.unitRefs ?? {})) {
@@ -675,9 +747,15 @@ export function KnowledgeBaseModal(props: {
   const projUsedIdSet = useMemo(() => {
     const s = new Set<string>()
     for (const id of baselineById.keys()) s.add(id)
+    for (const id of chapterRefsByKbId.keys()) s.add(id)
     for (const id of unitRefsByKbId.keys()) s.add(id)
     return s
-  }, [baselineById, unitRefsByKbId])
+  }, [baselineById, chapterRefsByKbId, unitRefsByKbId])
+
+  const chapterTitleById = useMemo(
+    () => new Map((props.projectChapters ?? []).map((c) => [c.id, c.title])),
+    [props.projectChapters],
+  )
 
   const unitTitleById = useMemo(
     () => new Map((props.projectNodes ?? []).map((n) => [n.id, n.title])),
@@ -866,11 +944,56 @@ export function KnowledgeBaseModal(props: {
   })
 
   const openCreateBar = (): void => {
-    const defaultTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : '政务云现状'
+    const defaultTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : (tagSuggestions[0] ?? '')
     setCreateTag(defaultTag)
     setCreateCustomTag('')
     setCreateTitle('')
     setCreateBarOpen(true)
+  }
+
+  const removePresetTag = async (preset: string): Promise<void> => {
+    try {
+      const j = await apiPost<{ ok?: boolean; tagSuggestions?: string[]; error?: string }>(
+        API + '/knowledge/tags/manage',
+        { action: 'remove-preset', fromTag: preset },
+      )
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '移除快捷分类失败'))
+        return
+      }
+      setTagSuggestions(Array.isArray(j.tagSuggestions) ? j.tagSuggestions : tagSuggestions.filter((t) => t !== preset))
+      kbBroadcastMutated()
+      props.toast(`已从快捷分类删除「${preset}」`)
+    } catch (e) {
+      props.toast('移除快捷分类失败：' + (e instanceof Error ? e.message : String(e)))
+    }
+  }
+
+  const toggleProjectChapterRef = async (chapterId: string, chapterTitle: string, kbId: string): Promise<void> => {
+    if (!inProject || projBindBusy) return
+    const curList = (projStatus?.chapterRefs?.[chapterId] ?? []).map((x) => x.id)
+    const exists = curList.includes(kbId)
+    const nextIds = exists ? curList.filter((x) => x !== kbId) : [...curList, kbId]
+    setProjBindBusy(true)
+    try {
+      const j = await apiPost<ProjectKnowledgeStatusResponse & { error?: string }>(
+        API + '/knowledge/chapter-refs',
+        { dialog: projDir, chapterId, ids: nextIds },
+      )
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '更新章级知识绑定失败'))
+        return
+      }
+      setProjStatus(j)
+      props.onProjectBindingChanged?.()
+      props.toast(exists
+        ? `已取消「${chapterTitle}」对该知识的章级绑定`
+        : `已将本知识绑定到「${chapterTitle}」（章下全部小节自动继承）`)
+    } catch (e) {
+      props.toast('操作失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setProjBindBusy(false)
+    }
   }
 
   const submitCreateManual = async (): Promise<void> => {
@@ -1072,8 +1195,11 @@ export function KnowledgeBaseModal(props: {
   const renderRow = (it: KnowledgeItemMeta, opts?: { hideTag?: string; reactKey?: string; azAnchor?: string }): unknown => {
     const active = it.id === selId
     const baseRef = inProject ? baselineById.get(it.id) : undefined
+    const cRefs = inProject ? (chapterRefsByKbId.get(it.id) ?? []) : []
     const uRefs = inProject ? (unitRefsByKbId.get(it.id) ?? []) : []
-    const hasRevised = baseRef?.status === 'revised' || uRefs.some((r) => r.status.status === 'revised')
+    const hasRevised = baseRef?.status === 'revised'
+      || cRefs.some((r) => r.status.status === 'revised')
+      || uRefs.some((r) => r.status.status === 'revised')
     const visibleTags = (it.tags ?? []).filter((t) => t !== opts?.hideTag)
 
     let rightBadge: unknown = null
@@ -1081,6 +1207,8 @@ export function KnowledgeBaseModal(props: {
       rightBadge = h('span', { className: 'sw-kb-row-badge is-rev', title: '全局知识库有新修订，点击右侧可查看对比' }, '有更新')
     } else if (inProject && baseRef != null) {
       rightBadge = h('span', { className: 'sw-kb-row-badge is-proj', title: '已设为本项目通用参考（全项目章节自动引用）' }, '通用参考')
+    } else if (inProject && cRefs.length > 0) {
+      rightBadge = h('span', { className: 'sw-kb-row-badge is-chap', title: `已按章绑定到本项目 ${String(cRefs.length)} 个章（章下子节自动继承）` }, `${String(cRefs.length)}章关联`)
     } else if (inProject && uRefs.length > 0) {
       rightBadge = h('span', { className: 'sw-kb-row-badge is-unit', title: `已关联到本项目 ${String(uRefs.length)} 个章节` }, `${String(uRefs.length)}节关联`)
     } else if (visibleTags.length > 0) {
@@ -1157,11 +1285,15 @@ export function KnowledgeBaseModal(props: {
   )
 
   const curBaseRef = detail != null && inProject ? baselineById.get(detail.meta.id) : undefined
+  const curChapterRefs = detail != null && inProject ? (chapterRefsByKbId.get(detail.meta.id) ?? []) : []
   const curUnitRefs = detail != null && inProject ? (unitRefsByKbId.get(detail.meta.id) ?? []) : []
   const curIsBaseline = curBaseRef != null
+  const curRevisedChapter = curChapterRefs.find((c) => c.status.status === 'revised')
   const curRevisedUnitId = curBaseRef?.status === 'revised'
     ? '__baseline__'
-    : curUnitRefs.find((u) => u.status.status === 'revised')?.unitId
+    : (curRevisedChapter != null
+      ? 'chapter:' + curRevisedChapter.chapterId
+      : curUnitRefs.find((u) => u.status.status === 'revised')?.unitId)
 
   return h(Sheet, {
     title: inProject ? '知识库' : '全局知识库',
@@ -1584,6 +1716,10 @@ export function KnowledgeBaseModal(props: {
                         rel: 'noreferrer',
                         style: { color: '#2563eb', textDecoration: 'none', fontWeight: 500 },
                       }, `下载原件 (${rf.name})`)),
+                      inProject && curChapterRefs.length > 0
+                        ? h('span', { style: { color: '#6b21a8' } },
+                          '按章绑定（向下穿透）：' + curChapterRefs.map((c) => chapterTitleById.get(c.chapterId) ?? c.chapterId).join('、'))
+                        : null,
                       inProject && curUnitRefs.length > 0
                         ? h('span', { style: { color: '#1d4ed8' } },
                           '章节单独关联：' + curUnitRefs.map((u) => unitTitleById.get(u.unitId) ?? u.unitId).join('、'))
@@ -1600,6 +1736,15 @@ export function KnowledgeBaseModal(props: {
                         title: '全局知识库中这篇资料有新修改，点击查看新增/删减对比',
                         onClick: () => setDiffTarget({ kbId: detail.meta.id, unitId: curRevisedUnitId }),
                       }, '查看更新对比')
+                      : null,
+                    inProject && (props.projectChapters?.length ?? 0) > 0
+                      ? h('button', {
+                        type: 'button',
+                        disabled: projBindBusy,
+                        className: 'sw-mini' + (chapDrawerOpen || curChapterRefs.length > 0 ? ' on' : ''),
+                        title: '按章绑定此知识资料：绑定到某章后，该章下全部小节派工时自动继承',
+                        onClick: () => setChapDrawerOpen((v) => !v),
+                      }, curChapterRefs.length > 0 ? `按章绑定 (${String(curChapterRefs.length)})` : '按章绑定')
                       : null,
                     inProject
                       ? h('button', {
@@ -1661,6 +1806,25 @@ export function KnowledgeBaseModal(props: {
                   ),
                 ),
 
+                /* 1.5 按需展开的按章绑定条（项目工作台内：把当前知识绑定至指定章，章下子节自动穿透继承） */
+                inProject && chapDrawerOpen && (props.projectChapters?.length ?? 0) > 0
+                  ? h('div', { key: 'chapdrawer', className: 'sw-kb-chap-pop' },
+                    h('span', { style: { fontWeight: 600, color: 'var(--sw-ink2,#475569)' } }, '绑定到本项目章（章下全部子节自动继承）：'),
+                    ...(props.projectChapters ?? []).map((ch) => {
+                      const on = curChapterRefs.some((r) => r.chapterId === ch.id)
+                      return h('button', {
+                        key: 'chb-' + ch.id,
+                        type: 'button',
+                        disabled: projBindBusy,
+                        className: 'sw-kb-qtag is-btn' + (on ? ' on' : ''),
+                        onClick: () => { void toggleProjectChapterRef(ch.id, ch.title, detail.meta.id) },
+                      }, (on ? '✓ ' : '+ ') + ch.title)
+                    }),
+                    h('span', { className: 'sw-grow' }),
+                    h('button', { type: 'button', className: 'sw-mini', onClick: () => setChapDrawerOpen(false) }, '收起'),
+                  )
+                  : null,
+
                 /* 2. 按需展开的紧凑分类标签抽屉（平时收起不占阅读视野） */
                 tagDrawerOpen
                   ? h('div', { key: 'tagdrawer', className: 'sw-kb-tagdrawer' },
@@ -1673,20 +1837,47 @@ export function KnowledgeBaseModal(props: {
                       }),
                       h('button', { type: 'button', className: 'sw-mini', onClick: () => setTagDrawerOpen(false) }, '收起'),
                     ),
-                    h('div', { className: 'sw-kb-quicktags' },
-                      h('span', null, '快捷点选分类：'),
-                      ...KNOWLEDGE_PRESET_TAGS.map((preset) => {
-                        const has = editTags.includes(preset)
-                        return h('button', {
-                          key: 'preset-' + preset,
-                          type: 'button',
-                          className: 'sw-kb-qtag' + (has ? ' on' : ''),
-                          onClick: () => {
-                            setEditTags((prev) => (prev.includes(preset) ? prev.filter((x) => x !== preset) : [...prev, preset]))
+                    tagSuggestions.length > 0
+                      ? h('div', { className: 'sw-kb-quicktags' },
+                        h('span', null, '快捷点选分类：'),
+                        ...tagSuggestions.map((preset) => {
+                          const has = editTags.includes(preset)
+                          return h('span', {
+                            key: 'preset-' + preset,
+                            className: 'sw-kb-qtag' + (has ? ' on' : ''),
                           },
-                        }, (has ? '✓ ' : '+ ') + preset)
-                      }),
-                    ),
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-kb-qtag-main',
+                              onClick: () => {
+                                setEditTags((prev) => (prev.includes(preset) ? prev.filter((x) => x !== preset) : [...prev, preset]))
+                              },
+                            }, (has ? '✓ ' : '+ ') + preset),
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-kb-qtag-x',
+                              'aria-label': `从快捷分类删除 ${preset}`,
+                              title: `从快捷分类中永久移除「${preset}」（不删已有条目标签）`,
+                              onClick: (e: { stopPropagation(): void }) => {
+                                e.stopPropagation()
+                                void removePresetTag(preset)
+                              },
+                            }, '×'),
+                          )
+                        }),
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini',
+                          onClick: () => setTagMgrOpen(true),
+                        }, '+ 管理分类'),
+                      )
+                      : h('div', { className: 'sw-kb-quicktags' },
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini',
+                          onClick: () => setTagMgrOpen(true),
+                        }, '+ 管理快捷分类'),
+                      ),
                   )
                   : null,
 
@@ -1801,10 +1992,12 @@ export function KnowledgeBaseModal(props: {
     tagMgrOpen
       ? h(KnowledgeTagManagerModal, {
         items,
+        tagSuggestions,
         toast: props.toast,
         onDone: async (chg) => {
           if (chg?.deletedTag && tagFilter === chg.deletedTag) setTagFilter('')
           if (chg?.renamedFrom && chg.renamedTo && tagFilter === chg.renamedFrom) setTagFilter(chg.renamedTo)
+          if (Array.isArray(chg?.tagSuggestions)) setTagSuggestions(chg.tagSuggestions)
           await loadList(selId)
           if (selId !== '') await loadDetail(selId)
         },

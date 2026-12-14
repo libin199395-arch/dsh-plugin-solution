@@ -213,3 +213,136 @@ export function renderMergedMd(items: OutlineItem[], read: (rel: string) => stri
   }
   return parts.join('\n\n') + (parts.length === 0 ? '' : '\n')
 }
+
+export interface FilterBoardForAssembleResult {
+  board: Board
+  isPartial: boolean
+  selectedTaskCount: number
+  totalTaskCount: number
+  singleChapterTitle?: string
+}
+
+/**
+ * 按选中的章节/节点 ID 裁剪用于合稿的 Board 副本（纯函数，绝不修改原 board）：
+ *  - 完整文档范围口径与 `buildOutline(board)` 一致（排除 `doc:false`、配套材料、`form != null` 及 `canceled` 节点）；
+ *  - 传入模块 ID 会展开命中其下全部可合稿后代；传入叶子任务/图节点 ID 直接命中；
+ *  - 全选时返回 `isPartial: false` 与原 `board`；
+ *  - 局部选章时向上补齐祖先 `module` 路径、剪除无命中后代的空 `module`，并始终保留全部 `form != null` 表单节点；
+ *  - 若全部命中节点同属唯一一个顶层章模块，返回 `singleChapterTitle` 供生成直观文件名。
+ */
+export function filterBoardForAssemble(
+  board: Board,
+  includeIds: readonly string[],
+): FilterBoardForAssembleResult {
+  const byParent = new Map<string | null, Unit[]>()
+  const byId = new Map<string, Unit>()
+  const order = new Map<string, number>()
+  board.nodes.forEach((n, i) => {
+    byId.set(n.id, n)
+    order.set(n.id, i)
+    const key = n.parent ?? null
+    const arr = byParent.get(key) ?? []
+    arr.push(n)
+    byParent.set(key, arr)
+  })
+  for (const arr of byParent.values()) {
+    arr.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
+  }
+
+  interface EligibleLeaf {
+    id: string
+    ancestors: string[]
+    topChapterId: string | null
+  }
+  const eligible: EligibleLeaf[] = []
+  const walk = (parent: string | null, ancestors: string[]): void => {
+    for (const n of byParent.get(parent) ?? []) {
+      if (n.doc === false || isDeliverableNode(board.nodes, n)) continue
+      if (n.type === 'module') {
+        if (n.status === 'canceled') continue
+        walk(n.id, [...ancestors, n.id])
+        continue
+      }
+      if (n.figure === true) {
+        if (n.status === 'canceled') continue
+        eligible.push({
+          id: n.id,
+          ancestors,
+          topChapterId: ancestors.length > 0 ? ancestors[0] : null,
+        })
+        continue
+      }
+      if (n.form != null) continue
+      if (n.status === 'canceled') continue
+      eligible.push({
+        id: n.id,
+        ancestors,
+        topChapterId: ancestors.length > 0 ? ancestors[0] : null,
+      })
+    }
+  }
+  walk(null, [])
+
+  const totalTaskCount = eligible.length
+  const wanted = new Set<string>()
+  for (const raw of includeIds) {
+    const id = String(raw ?? '').trim()
+    if (id !== '') wanted.add(id)
+  }
+
+  const selected = eligible.filter((leaf) =>
+    wanted.has(leaf.id) || leaf.ancestors.some((ancId) => wanted.has(ancId)),
+  )
+  const selectedTaskCount = selected.length
+
+  if (selectedTaskCount === 0) {
+    return {
+      board: {
+        ...board,
+        nodes: board.nodes.filter((n) => n.form != null),
+      },
+      isPartial: true,
+      selectedTaskCount: 0,
+      totalTaskCount,
+    }
+  }
+
+  if (selectedTaskCount === totalTaskCount) {
+    return {
+      board,
+      isPartial: false,
+      selectedTaskCount,
+      totalTaskCount,
+    }
+  }
+
+  const keepIds = new Set<string>()
+  const topChapterIds = new Set<string | null>()
+  for (const leaf of selected) {
+    keepIds.add(leaf.id)
+    for (const ancId of leaf.ancestors) keepIds.add(ancId)
+    topChapterIds.add(leaf.topChapterId)
+  }
+
+  const filteredNodes = board.nodes.filter((n) => keepIds.has(n.id) || n.form != null)
+  let singleChapterTitle: string | undefined
+  if (topChapterIds.size === 1) {
+    const [onlyTopId] = topChapterIds
+    if (onlyTopId != null) {
+      const topMod = byId.get(onlyTopId)
+      const t = (topMod?.title ?? '').trim()
+      if (t !== '') singleChapterTitle = t
+    }
+  }
+
+  return {
+    board: {
+      ...board,
+      nodes: filteredNodes,
+    },
+    isPartial: true,
+    selectedTaskCount,
+    totalTaskCount,
+    ...(singleChapterTitle != null ? { singleChapterTitle } : {}),
+  }
+}

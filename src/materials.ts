@@ -19,8 +19,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { writeFileSyncRetry } from './fsretry.js'
 import { basename, isAbsolute, join } from 'node:path'
 import { MATERIAL_ACTIONS, MATERIAL_HOWS } from './api.js'
-import { parseKbInputId, resolveKnowledgeMaterialEntry } from './knowledge.js'
-import type { Unit } from './schema.js'
+import {
+  parseKbInputId,
+  resolveInheritedChapterKnowledgeEntries,
+  resolveKnowledgeMaterialEntry,
+} from './knowledge.js'
+import type { Scenario } from './scenario.js'
+import type { Board, Unit } from './schema.js'
 
 /**
  * 材料分发（2026-11-16，场景 `materials.from/to` 的实现）：
@@ -76,6 +81,8 @@ export interface Material {
   bytes: number
   /** mtime ISO（读不到为空串） */
   mtime: string
+  /** 若由所属祖先章（module）自动向下继承穿透，记录来源章信息 */
+  inheritedFrom?: { chapterId: string; chapterTitle: string }
 }
 
 /** 素材库：所有上传/粘贴的文件统一放这里，便于溯源 */
@@ -95,10 +102,14 @@ const toAbs = (dialog: string, p: string): string => {
 }
 
 /**
- * 解析一个节点的全部材料：显式 inputs 在前，目录扫描在后，按绝对路径去重。
+ * 解析一个节点的全部材料：显式 inputs 在前，祖先章继承知识库次之，目录扫描在后，按绝对路径去重。
  * 目录里的文件按名字排序；子目录只取一层（避免误挂整个仓库）。
  */
-export function resolveMaterials(dialog: string, unit: Pick<Unit, 'id' | 'inputs'>): Material[] {
+export function resolveMaterials(
+  dialog: string,
+  unit: Pick<Unit, 'id' | 'inputs'> & { parent?: string | null },
+  opts?: { board?: Pick<Board, 'nodes'> | null; scenario?: Pick<Scenario, 'knowledge'> | null },
+): Material[] {
   const out: Material[] = []
   const seen = new Set<string>()
   const push = (abs: string): void => {
@@ -126,6 +137,18 @@ export function resolveMaterials(dialog: string, unit: Pick<Unit, 'id' | 'inputs
       continue
     }
     push(toAbs(dialog, String(p)))
+  }
+  // 按章向上收集祖先章绑定的知识库条目（自动向下穿透至该章全部子节，按 abs 去重）
+  const inherited = resolveInheritedChapterKnowledgeEntries(dialog, opts?.board, unit.id, opts?.scenario)
+  for (const entry of inherited) {
+    const kbMat = resolveKnowledgeMaterialEntry(dialog, entry.kbId)
+    if (kbMat != null && !seen.has(kbMat.abs)) {
+      seen.add(kbMat.abs)
+      out.push({
+        ...kbMat,
+        inheritedFrom: { chapterId: entry.chapterId, chapterTitle: entry.chapterTitle },
+      })
+    }
   }
   const dir = materialsDir(dialog, unit.id)
   if (existsSync(dir)) {

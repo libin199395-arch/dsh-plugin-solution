@@ -944,7 +944,9 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
                 ),
 
                 h('div', {
-                  className: 'sw-todo-row-acts' + (!item.done && (item.pinned === true || isEditingDue || isEditingProj) ? ' is-vis' : ''),
+                  className: 'sw-todo-row-acts' + (!item.done && (isEditingDue || isEditingProj) ? ' is-vis' : ''),
+                  role: 'group',
+                  'aria-label': '待办操作',
                 },
                   !item.done && props.dialogs.length > 0
                     ? h('button', {
@@ -952,6 +954,7 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
                       'data-todo-pop-trig': '1',
                       className: 'sw-todo-icbtn' + (isEditingProj ? ' on' : ''),
                       title: '关联或更换项目',
+                      'aria-label': '关联或更换项目',
                       onClick: () => setPopMenu((cur) => (cur === itemProjKey ? '' : itemProjKey)),
                     }, linkProjIconSvg())
                     : null,
@@ -961,6 +964,7 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
                       'data-todo-pop-trig': '1',
                       className: 'sw-todo-icbtn' + (isEditingDue ? ' on' : ''),
                       title: '设置截止日期与时刻',
+                      'aria-label': '设置截止日期与时刻',
                       onClick: () => setPopMenu((cur) => (cur === itemDueKey ? '' : itemDueKey)),
                     }, calIconSvg())
                     : null,
@@ -969,6 +973,7 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
                       type: 'button',
                       className: 'sw-todo-icbtn' + (item.pinned === true ? ' on' : ''),
                       title: item.pinned === true ? '取消置顶' : '置顶该项',
+                      'aria-label': item.pinned === true ? '取消置顶' : '置顶该项',
                       onClick: () => { void props.onUpdateTodo(item.id, { pinned: item.pinned !== true }) },
                     }, pinIconSvg())
                     : null,

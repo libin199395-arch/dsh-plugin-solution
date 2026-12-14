@@ -24,9 +24,9 @@ import { reclaimIfExpired } from '../lease.js'
 import { appendEvent, appendSession, load, save, withLock, writeRun } from '../store.js'
 import { existingMaterials, resolveMaterials } from '../materials.js'
 import { archiveVersion } from '../versions.js'
-import { persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
+import { deleteImHistorySnapshot, persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, concurrencyOf, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
-import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, driverWithRunOptions, judge, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
+import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, driverWithRunOptions, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
 
 /** 将因满槽暂未并发起飞的指定单元记入项目级待派队列 */
 export function enqueuePendingUnits(project: string, ids: string[], deps: DriverDeps): string[] {
@@ -154,7 +154,8 @@ async function startReview(
     .filter((p) => p !== '')
     .map((p) => outputAbs(project, p))
     .filter((p) => p !== '')
-  const mats = existingMaterials(resolveMaterials(project, u)).map((m) => m.abs)
+  const reviewScenario = deps.resolveScenario?.(board) ?? null
+  const mats = existingMaterials(resolveMaterials(project, u, { board, scenario: reviewScenario })).map((m) => m.abs)
   const upstreams = upstreamPathsOf(project, u, board.nodes)
     .map((x) => x.abs)
     .filter((abs) => abs !== '' && existsSync(abs))
@@ -232,6 +233,7 @@ async function startReview(
             const cur = load(project).board
             const node = cur.nodes.find((n) => n.id === u.id)
             if (node == null || node.review?.state !== 'running' || node.review.startedAt !== startedAt) return
+            deleteImHistorySnapshot(projectImHistoryDir(project), 'review:' + u.id)
             node.review.childId = rcid
             save(project, cur, { actor: 'solution:reviewer' })
           })
@@ -320,6 +322,7 @@ async function startReview(
             sessionId: rcid,
             projectDir: project,
             memoryEvents: memReviewEvents,
+            replace: true,
           })
           deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
         } catch { /* 快照落盘失败不影响审稿主流程 */ }
@@ -649,6 +652,11 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       if (changed) {
         save(project, cur, { actor: 'solution:regenerate' })
         appendEvent(project, { kind: 'regenerate', ids: unblocked, runId })
+        const histDir = projectImHistoryDir(project)
+        for (const id of unblocked) {
+          deleteImHistorySnapshot(histDir, 'unit:' + id)
+          deleteImHistorySnapshot(histDir, 'review:' + id)
+        }
       }
     })
     before = load(project).board
@@ -668,7 +676,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
 
   const dispatched: string[] = []
   const results: UnitResult[] = []
-  type DispatchedJob = { u: Unit; act: Activation; ac: AbortController; t0: number; childId: string }
+  type DispatchedJob = { u: Unit; act: Activation; ac: AbortController; t0: number; childId: string; freshSession: boolean }
   const jobs: DispatchedJob[] = []
   /**
    * T-17：记下哪些 job 已经走完"dispose + untrack"的正常收尾。
@@ -896,7 +904,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       // 不带是哪一步、哪个节点，实机排障根本看不出（§90）。这里把 stage 写进错误与事件。
       // Prompt 143：派工与写后审计基准时间之前幂等预热本节素材/上游中的 .xlsx 预解析侧车（失败静默跳过，绝不阻断派工）
       try {
-        const preMats = existingMaterials(resolveMaterials(project, u)).map((m) => m.abs)
+        const preMats = existingMaterials(resolveMaterials(project, u, { board, scenario })).map((m) => m.abs)
         const preUps = upstreamPathsOf(project, u, board.nodes).map((x) => x.abs)
         for (const p of [...preMats, ...preUps]) {
           if (isParseableXlsxPath(p)) {
@@ -924,7 +932,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
         text = out.text
         stage = 'attach'
         // 材料 → 附件块：图片进 image 块（模型直接看），其它进 file 块（不可变只读副本 + 路径）
-        att = await attachFor(project, u, deps)
+        att = await attachFor(project, u, deps, { board, scenario })
       } catch (e) {
         throw new Error('派工失败（' + u.id + ' · ' + stage + '）：' + (e instanceof Error ? e.message : String(e)))
       }
@@ -952,7 +960,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       const humanReject = u.lastReject != null && u.lastReject.by === 'human' && !isRegenReasons(u.lastReject.reasons)
       const resumeChildId = humanReject ? String(u.childId ?? '').trim() : ''
       // F-13：在 startActivation 前预构 scope；续聊已知 childId 时提前登记，消除启动空窗
-      const mats = existingMaterials(resolveMaterials(project, u)).map((m) => m.abs)
+      const mats = existingMaterials(resolveMaterials(project, u, { board, scenario })).map((m) => m.abs)
       const redo = humanReject
       const writeScope = buildReadScope({ project, unit: u, nodes: board.nodes, materials: mats, redo })
       const sharedBinding = useSharedPrefix && sharedPrefixBundle != null
@@ -1032,6 +1040,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       }
       // F-13：紧接 startActivation 立刻登记范围（同步，无 await 间隙），再落盘 childId
       const cid = String((act as unknown as { childId?: unknown }).childId ?? '')
+      const freshSession = resumeChildId === '' || cid !== resumeChildId
       if (resumeChildId !== '' && cid !== resumeChildId) {
         clearReadScope(resumeChildId)
         clearSharedPrefixForChild(resumeChildId)
@@ -1061,6 +1070,9 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
             const cur = load(project).board
             const node = cur.nodes.find((n) => n.id === u.id)
             if (node == null) return
+            if (freshSession) {
+              deleteImHistorySnapshot(projectImHistoryDir(project), 'unit:' + u.id)
+            }
             node.childId = cid
             save(project, cur, { actor: 'solution:driver' })
           })
@@ -1070,7 +1082,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       } catch {
         unreserveOne(u.id)
       }
-      jobs.push({ u, act, ac, t0: Date.now(), childId: cid })
+      jobs.push({ u, act, ac, t0: Date.now(), childId: cid, freshSession })
     }
     // 派工循环结束（如中途 abort/host_limit 提前 break）：把未进入 trackUnit 的剩余占位全部释放
     if (reservedIds.size > 0) {
@@ -1120,16 +1132,39 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       drainPendingUnits(project)
 
       const elapsedMs = Date.now() - job.t0
+      // 本轮到底有没有真的动过产物（mtime >= 派工时刻）。必须在自动入库改写正文之前读取，避免改写刷高旧产物 mtime。
+      let wroteThisRound = false
+      try { wroteThisRound = statSync(join(project, String(job.u.output ?? '').replace(/\\/g, '/'))).mtimeMs >= job.t0 } catch { wroteThisRound = false }
+      let materializedImages: MaterializeSettledImagesResult | null = null
+      if (!wasAborted && (wait.ok || wroteThisRound)) {
+        try {
+          materializedImages = materializeSettledUnitImages({ project, unit: job.u, board, scenario })
+          if (materializedImages.copied > 0 || materializedImages.rewritten > 0) {
+            deps.log('settled images materialized', {
+              id: job.u.id,
+              copied: materializedImages.copied,
+              rewritten: materializedImages.rewritten,
+            })
+          }
+          if (materializedImages.missing.length > 0) {
+            deps.log('settled images missing', {
+              id: job.u.id,
+              missingImages: materializedImages.missing,
+            })
+          }
+        } catch (err) {
+          deps.log('materialize settled images failed', {
+            id: job.u.id,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
       // 被判据卡住的原因只剩"没有东西"（缺失 / 空）；篇幅与占位词都不参与判定（2026-11-16 / 11-22 定调）。
       // 被中止的单元：不判"不合格"、也不算完成，回 planned 并把旧产物放回去（§7.3 承诺档 1）
       let v: { ok: boolean; reasons: string[]; bytes: number } = wasAborted
         ? { ok: false, reasons: ['已中止'], bytes: 0 }
-        : judge(project, job.u)
+        : judge(project, job.u, { board, scenario })
       let checkFailed = false
-      // 本轮到底有没有真的动过产物（mtime >= 派工时刻）。B6 用它判"没跑过"：
-      // 排队超时 / 超时且一个字没写，不算单元自己的失败次数（否则一次排队就把重试预算吃掉）。
-      let wroteThisRound = false
-      try { wroteThisRound = statSync(join(project, String(job.u.output ?? '').replace(/\\/g, '/'))).mtimeMs >= job.t0 } catch { wroteThisRound = false }
       // 超时（含排队超时）时不能拿"旧产物"判过（v0.20.1 验收补）：返工节点的原路径上往往还留着上一版，
       // 若本轮一个字都没写（mtime 早于派工时刻），判过就是拿旧内容冒充新内容。这种情况按超时失败结算。
       if (!wait.ok && v.ok) {
@@ -1250,7 +1285,17 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
         bytes: v.bytes,
         elapsedMs,
       }
-      appendEvent(project, { kind: 'settle', id: job.u.id, ok: v.ok, bytes: v.bytes, reasons: wasAborted ? ['已中止'] : v.reasons, runId })
+      appendEvent(project, {
+        kind: 'settle',
+        id: job.u.id,
+        ok: v.ok,
+        bytes: v.bytes,
+        reasons: wasAborted ? ['已中止'] : v.reasons,
+        runId,
+        ...(materializedImages != null && materializedImages.missing.length > 0
+          ? { missingImages: materializedImages.missing }
+          : {}),
+      })
       if (job.childId !== '') {
         try {
           persistSessionHistorySnapshot(projectImHistoryDir(project), {
@@ -1258,6 +1303,7 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
             sessionId: job.childId,
             projectDir: project,
             memoryEvents: memJobEvents,
+            replace: job.freshSession,
           })
           deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
         } catch { /* 快照落盘失败不影响结算主流程 */ }

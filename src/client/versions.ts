@@ -46,6 +46,22 @@ import {
   type ModTreeFoldNode,
 } from './work-tree.js'
 import { pushRecentVersionNote } from './version-note.js'
+import {
+  buildCompareVersionOptions,
+  buildVersionMediaSha1Map,
+  createVersionImageResolver,
+  fmtVersionAt as fmtAt,
+  fmtVersionBytes as fmtBytes,
+  hasImageMediaSha1Diff,
+  ImageCompareLightbox,
+  isPreviewableImageOutput,
+  renderFullscreenSvgIcon,
+  versionOutcomeText as outcomeText,
+  VersionSvgComparePanel,
+  VersionSvgPreview,
+  type ImageComparePair,
+  type VersionMediaSnapItem,
+} from './version-svg-preview.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { splitPendingTips } from '../pendingtips.js'
 import { isTableSeparatorCells } from '../tablemerge.js'
@@ -78,7 +94,7 @@ interface Overview {
   errors?: string[]
 }
 
-interface VersionRow { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string }
+interface VersionRow { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string; mediaSnapshots?: VersionMediaSnapItem[] }
 interface VersionList { ok?: boolean; error?: string; output?: string; isFile?: boolean; isForm?: boolean; current?: number; confirmed?: number | null; versions?: VersionRow[] }
 interface TextResp { ok?: boolean; error?: string; text?: string; n?: number }
 
@@ -127,26 +143,6 @@ export function writeVersionsFullscreenPref(
   } catch { /* 隐私模式忽略 */ }
 }
 
-const fmtBytes = (n: number): string => {
-  if (!Number.isFinite(n) || n <= 0) return '0 B'
-  if (n < 1024) return String(n) + ' B'
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
-  return (n / 1024 / 1024).toFixed(1) + ' MB'
-}
-
-const fmtAt = (iso: string): string => {
-  if (iso === '') return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16)
-  const p = (x: number): string => String(x).padStart(2, '0')
-  return String(d.getFullYear()).slice(2) + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
-}
-
-const OUTCOME_TEXT: Record<string, string> = {
-  ok: 'AI生成', check: '判定', restore: '回滚', manual: '人工改',
-}
-const outcomeText = (o: string): string => OUTCOME_TEXT[o] ?? (o === '' ? '' : o)
-
 export interface RedlineVersionOption {
   n: number
   label: string
@@ -190,6 +186,15 @@ export interface RedlineViewProps {
   leftHeadExtra?: unknown
   /** 嵌入右列列头的自定义控件（如版本选择下拉） */
   rightHeadExtra?: unknown
+  /** 可选：左右列历史版本图片 URL 解析器与指纹表（章节对比时按左右快照渲染并识别同路径图面变更） */
+  leftResolveImageSrc?: (rel: string) => string
+  rightResolveImageSrc?: (rel: string) => string
+  leftMediaSha1Map?: ReadonlyMap<string, string>
+  rightMediaSha1Map?: ReadonlyMap<string, string>
+  /** 可选：点击对比弹窗内的图像时放大预览原图 */
+  onPreviewImage?: (src: string) => void
+  /** 可选：点击左右配对图片任一侧时弹出全屏双图同步对比灯箱 */
+  onCompareImagePair?: (pair: ImageComparePair) => void
 }
 
 type ParsedDiffLine =
@@ -257,12 +262,25 @@ function renderSingleRenderedLine(
   diffMode: 'same' | 'del' | 'ins',
   dir: string | undefined,
   keyPrefix: string,
+  resolveImg?: (rel: string) => string,
+  onPreviewImage?: (src: string) => void,
+  imgTitle?: string,
 ): unknown {
   if (parsed.kind === 'image') {
-    const src = dir != null && dir !== '' ? contentMediaUrl(dir, parsed.path) : ''
+    const src = dir != null && dir !== ''
+      ? (resolveImg != null ? resolveImg(parsed.path) : contentMediaUrl(dir, parsed.path))
+      : ''
     return h('div', { className: 'sw-rl-imgbox' },
       src !== ''
-        ? h('img', { className: 'sw-rl-img', src, alt: parsed.alt, loading: 'lazy' })
+        ? h('img', {
+          className: 'sw-rl-img',
+          src,
+          alt: parsed.alt,
+          loading: 'lazy',
+          title: onPreviewImage != null ? (imgTitle ?? '点击放大查看原图') : undefined,
+          style: onPreviewImage != null ? { cursor: 'zoom-in' } : undefined,
+          onClick: onPreviewImage != null ? () => onPreviewImage(src) : undefined,
+        })
         : null,
       h('span', { className: 'sw-rl-imgcap' }, (parsed.alt !== '' ? parsed.alt : parsed.path)),
     )
@@ -354,14 +372,27 @@ export function RedlineView(props: RedlineViewProps): unknown {
 
     res.blocks.forEach((blk: RedlineBlock, i: number) => {
       if (blk.kind === 'same') {
-        nextStats.same += 1
         const len = Math.max(blk.left.length, blk.right.length, 1)
+        let blockSame = 0
+        let blockReplaced = 0
         for (let k = 0; k < len; k += 1) {
           const lp = parseDiffLine(blk.left[k] ?? '')
           const rp = parseDiffLine(blk.right[k] ?? '')
           if (lp.kind === 'table-sep' && rp.kind === 'table-sep') continue
-          items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
+          if (lp.kind === 'image' && rp.kind === 'image' && hasImageMediaSha1Diff(lp.path, props.leftMediaSha1Map, props.rightMediaSha1Map)) {
+            items.push({ kind: 'replace-fallback', key: 'imgchg-' + String(i) + '-' + String(k), diffIdx: diffCount, lp, rp, fmtDesc: '图像内容已更新' })
+            diffCount += 1
+            blockReplaced += 1
+          } else {
+            items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
+            blockSame += 1
+          }
         }
+        if (blockReplaced > 0) {
+          nextStats.replaced += blockReplaced
+          nextStats.changed += blockReplaced
+        }
+        if (blockSame > 0) nextStats.same += 1
         return
       }
       if (blk.kind === 'del') {
@@ -481,7 +512,9 @@ export function RedlineView(props: RedlineViewProps): unknown {
           continue
         }
 
-        if (lp != null && rp != null && lp.kind === 'image' && rp.kind === 'image' && lp.path === rp.path && lp.alt === rp.alt && fmtDesc === '') {
+        const imgMediaChanged = lp != null && rp != null && lp.kind === 'image' && rp.kind === 'image'
+          && hasImageMediaSha1Diff(lp.path, props.leftMediaSha1Map, props.rightMediaSha1Map)
+        if (lp != null && rp != null && lp.kind === 'image' && rp.kind === 'image' && lp.path === rp.path && lp.alt === rp.alt && fmtDesc === '' && !imgMediaChanged) {
           items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
           sameRows += 1
           continue
@@ -493,7 +526,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
           diffIdx: diffCount,
           lp,
           rp,
-          fmtDesc,
+          fmtDesc: imgMediaChanged ? (fmtDesc !== '' ? fmtDesc + ' · 图像内容已更新' : '图像内容已更新') : fmtDesc,
         })
         diffCount += 1
         replacedRows += 1
@@ -507,7 +540,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
     })
 
     return { items, stats: nextStats, diffCount }
-  }, [res])
+  }, [res, props.leftMediaSha1Map, props.rightMediaSha1Map])
 
   const stats = prepared.stats
   const diffCount = prepared.diffCount
@@ -583,17 +616,35 @@ export function RedlineView(props: RedlineViewProps): unknown {
     sameRun = 0
   }
 
+  const pairImgAction = (lp: ParsedDiffLine | null, rp: ParsedDiffLine | null, changed: boolean): { onClick?: (src: string) => void; tip?: string } => {
+    if (props.onCompareImagePair != null && lp?.kind === 'image' && rp?.kind === 'image' && props.dir != null && props.dir !== '') {
+      const leftSrc = props.leftResolveImageSrc != null ? props.leftResolveImageSrc(lp.path) : contentMediaUrl(props.dir, lp.path)
+      const rightSrc = props.rightResolveImageSrc != null ? props.rightResolveImageSrc(rp.path) : contentMediaUrl(props.dir, rp.path)
+      if (leftSrc !== '' && rightSrc !== '') {
+        return {
+          tip: '点击双图同步放大对比',
+          onClick: () => props.onCompareImagePair!({
+            leftSrc, rightSrc, leftLabel: props.leftLabel ?? '旧版', rightLabel: props.rightLabel ?? '新版',
+            title: rp.alt || lp.alt || rp.path, changed,
+          }),
+        }
+      }
+    }
+    return { onClick: props.onPreviewImage }
+  }
+
   prepared.items.forEach((item, idx) => {
     if (item.kind === 'same') {
       sameRun += 1
       if (showSame) {
+        const imgAct = pairImgAction(item.lp, item.rp, false)
         rows.push(h('div', { className: 'sw-rl-row', key: item.key },
           h('div', {
             className: 'sw-rl-cell left same ' + diffLineKindClass(item.lp),
-          }, renderSingleRenderedLine(item.lp, 'same', props.dir, item.key + '-l')),
+          }, renderSingleRenderedLine(item.lp, 'same', props.dir, item.key + '-l', props.leftResolveImageSrc, imgAct.onClick, imgAct.tip)),
           h('div', {
             className: 'sw-rl-cell right same ' + diffLineKindClass(item.rp),
-          }, renderSingleRenderedLine(item.rp, 'same', props.dir, item.key + '-r')),
+          }, renderSingleRenderedLine(item.rp, 'same', props.dir, item.key + '-r', props.rightResolveImageSrc, imgAct.onClick, imgAct.tip)),
         ))
       }
       return
@@ -607,7 +658,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
         h('div', {
           className: 'sw-rl-cell left del ' + diffLineKindClass(item.lp) + activeCls,
           'data-diff-idx': diffAttr,
-        }, renderSingleRenderedLine(item.lp, 'del', props.dir, item.key)),
+        }, renderSingleRenderedLine(item.lp, 'del', props.dir, item.key, props.leftResolveImageSrc, props.onPreviewImage)),
         h('div', {
           className: 'sw-rl-cell right empty' + activeCls,
           'data-diff-idx': diffAttr,
@@ -626,7 +677,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
         h('div', {
           className: 'sw-rl-cell right ins ' + diffLineKindClass(item.rp) + activeCls,
           'data-diff-idx': diffAttr,
-        }, renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key)),
+        }, renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key, props.rightResolveImageSrc, props.onPreviewImage)),
       ))
       return
     }
@@ -698,6 +749,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
     const fmtBar = item.fmtDesc !== ''
       ? h('div', { className: 'sw-rl-fmt-bar' }, h('span', { className: 'sw-rl-fmt-tag', title: item.fmtDesc }, item.fmtDesc))
       : null
+    const fbImgAct = pairImgAction(item.lp, item.rp, true)
     rows.push(h('div', { className: 'sw-rl-row', key: item.key },
       item.lp != null
         ? h('div', {
@@ -705,7 +757,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
           'data-diff-idx': diffAttr,
         },
           fmtBar,
-          renderSingleRenderedLine(item.lp, 'del', props.dir, item.key + '-lf'),
+          renderSingleRenderedLine(item.lp, 'del', props.dir, item.key + '-lf', props.leftResolveImageSrc, fbImgAct.onClick, fbImgAct.tip),
         )
         : h('div', {
           className: 'sw-rl-cell left empty' + activeCls,
@@ -718,7 +770,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
           'data-diff-idx': diffAttr,
         },
           fmtBar,
-          renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key + '-rf'),
+          renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key + '-rf', props.rightResolveImageSrc, fbImgAct.onClick, fbImgAct.tip),
         )
         : h('div', {
           className: 'sw-rl-cell right empty' + activeCls,
@@ -796,15 +848,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
             'aria-label': props.modalHeader.fullscreen === true ? '退出全屏 (Esc)' : '全屏对比',
             'aria-pressed': props.modalHeader.fullscreen === true,
             onClick: () => props.modalHeader!.onToggleFullscreen!(),
-          },
-            props.modalHeader.fullscreen === true
-              ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
-              )
-              : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
-              ),
-          )
+          }, renderFullscreenSvgIcon(props.modalHeader.fullscreen === true))
           : null,
         h('button', {
           type: 'button',
@@ -937,6 +981,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const [reading, setReading] = useState<{ n: number; text: string } | null>(null)
   const [readLoading, setReadLoading] = useState(false)
   const [artZoom, setArtZoom] = useState('')
+  const [cmpImgPair, setCmpImgPair] = useState<ImageComparePair | null>(null)
   const readSeqRef = useRef(0)
   /** 遮罩点击防护：从弹层里拖选到遮罩上松手不能关（同 Sheet 的 R11 口径） */
   const maskDown = useRef(false)
@@ -971,10 +1016,25 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   /** 版本正文缓存：n → text（对比/查看共用，避免来回请求） */
   const textCache = useRef<Map<number, string>>(new Map())
 
+  const isTransientFetchErr = (msg: string): boolean => /failed to fetch|networkerror|load failed|fetch failed/i.test(msg)
+  const formatOverviewErr = (msg: string): string => (
+    isTransientFetchErr(msg) ? '无法连接本地服务，请稍后重试或刷新窗口' : msg
+  )
+
   const loadOv = async (): Promise<void> => {
     setLoading(true); setOvErr('')
+    const url = API + '/versions/overview?dialog=' + encodeURIComponent(props.dir)
     try {
-      const j = await apiGet<Overview>(API + '/versions/overview?dialog=' + encodeURIComponent(props.dir))
+      let j: Overview
+      try {
+        j = await apiGet<Overview>(url)
+      } catch (firstErr) {
+        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+        if (!isTransientFetchErr(firstMsg)) throw firstErr
+        // 瞬时网络抖动（如 Failed to fetch）自动静默重试 1 次
+        await new Promise<void>((resolve) => { setTimeout(resolve, 450) })
+        j = await apiGet<Overview>(url)
+      }
       if (j.ok !== true) { setOvErr(String(j.error ?? '请求失败')); return }
       setOv(j)
       setSel((cur) => {
@@ -986,7 +1046,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         return first?.id ?? ''
       })
     } catch (e) {
-      setOvErr(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      setOvErr(formatOverviewErr(msg))
     } finally { setLoading(false) }
   }
 
@@ -1211,11 +1272,18 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     }
   }
 
+  const isPreviewImageFile = detail?.isFile === true && isPreviewableImageOutput(detail.output)
+  const isNonPreviewFile = detail?.isFile === true && !isPreviewImageFile
+
   const runCompare = async (pair?: { a: number; b: number }): Promise<void> => {
     const aN = pair?.a ?? cmpA
     const bN = pair?.b ?? cmpB
     if (aN < 1 || bN < 1) return
     if (pair != null) { setCmpA(aN); setCmpB(bN) }
+    if (isPreviewImageFile) {
+      setCmpErr(''); setCmpText(null); setCmpOpen(true)
+      return
+    }
     setCmpBusy(true); setCmpErr('')
     try {
       const [a, b] = await Promise.all([getText(aN), getText(bN)])
@@ -1311,7 +1379,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       if (active != null && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) return
       e.preventDefault()
       e.stopPropagation()
-      if (artZoom !== '') setArtZoom('')
+      if (cmpImgPair != null) setCmpImgPair(null)
+      else if (artZoom !== '') setArtZoom('')
       else if (cmpOpen) requestCloseCmp()
       else if (mcmp != null) setMcmp(null)
       else if (!isMobile && props.fullscreen === true && props.onToggleFullscreen != null) props.onToggleFullscreen()
@@ -1319,7 +1388,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [cmpOpen, mcmp, artZoom, isMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
+  }, [cmpImgPair, cmpOpen, mcmp, artZoom, isMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
 
   const loadMerge = async (): Promise<void> => {
     setMergeErr('')
@@ -1748,15 +1817,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 disabled: openingVer != null || selectedVerN <= 0,
                 onClick: () => { if (selectedVerN > 0) void openVersionFile(selectedVerN) },
               }, openingVer === selectedVerN ? '打开中…' : '打开文件')
-              : (prevVerN > 0
-                ? h('button', {
-                  key: 'cmp',
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: cmpBusy,
-                  onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
-                }, cmpBusy ? '对比中…' : '对比上一版')
-                : null),
+              : null,
+            (!isNonPreviewFile && prevVerN > 0)
+              ? h('button', {
+                key: 'cmp',
+                type: 'button',
+                className: 'sw-mini',
+                disabled: cmpBusy,
+                onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
+              }, cmpBusy ? '对比中…' : '对比上一版')
+              : null,
           )
           : null,
         err === '' ? null : h('div', { className: 'sw-warn', style: { margin: '6px 10px 0' } }, err),
@@ -1774,7 +1844,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             : versions.length === 0
               ? h('div', { className: 'sw-vc-empty' }, '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
               : detail?.isFile === true
-                ? h('div', { className: 'sw-vc-empty' }, '该节点为文件类产物（' + String(detail.output ?? '') + '），点击上方「打开文件」用系统程序打开 v' + String(selectedVerN) + ' 副本。')
+                ? (isPreviewableImageOutput(detail.output)
+                  ? h(VersionSvgPreview, {
+                    dir: props.dir,
+                    unitId: sel,
+                    output: String(detail.output ?? ''),
+                    selectedN: selectedVerN,
+                    versions,
+                    onZoom: setArtZoom,
+                    compact: true,
+                  })
+                  : h('div', { className: 'sw-vc-empty' }, '该节点为文件类产物（' + String(detail.output ?? '') + '），点击上方「打开文件」用系统程序打开 v' + String(selectedVerN) + ' 副本。'))
                 : readLoading
                   ? h('div', { className: 'sw-vc-empty' }, '正在读取 v' + String(selectedVerN) + ' 正文…')
                   : reading == null
@@ -1795,6 +1875,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                             text: sp.body,
                             dir: props.dir,
                             onPreview: setArtZoom,
+                            resolveImageSrc: createVersionImageResolver(
+                              props.dir, sel, selectedVerN, versions, (rel) => contentMediaUrl(props.dir, rel),
+                            ),
                           })
                           : h('div', { className: 'sw-dim' }, '（这一版仅包含上方【待确认】提示，无正文内容）'),
                       ),
@@ -1891,6 +1974,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     )
   }
 
+  const noteToolbarBtn = selectedRow != null
+    ? h('button', {
+      type: 'button',
+      className: 'sw-mini',
+      disabled: noteEditBusy,
+      title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
+      onClick: () => toggleNoteEditor(selectedRow),
+    }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
+    : null
+
   const nodeTab = h('div', { className: 'sw-vc-body sw-vc-three' + (isMobile ? ' sw-mob-single' : '') },
     // 左栏：可折叠章节目录树（缺省 mods 时回退清爽单行列表；手机端 detail 态隐藏）
     !isMobile || mobilePane === 'list'
@@ -1928,7 +2021,15 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         loading
           ? h('div', { className: 'sw-vc-empty' }, '读取中…')
           : ovErr !== ''
-            ? h('div', { className: 'sw-vc-empty sw-err' }, ovErr)
+            ? h('div', { className: 'sw-vc-empty sw-err' },
+              h('div', null, ovErr),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini pri',
+                style: { marginTop: '8px' },
+                onClick: () => { void loadOv() },
+              }, '重新加载'),
+            )
             : (hasTree ? filteredTree.length === 0 : shown.length === 0)
               ? h('div', { className: 'sw-vc-empty' }, nodes.length === 0 ? '这个项目还没有节点' : '没有匹配的章节')
               : h('div', { className: 'sw-vc-list' },
@@ -1966,18 +2067,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 ? h('div', { className: 'sw-vc-empty' }, '这个节点没有产物路径（output），不会有版本。')
                 : versions.length === 0
                   ? h('div', { className: 'sw-vc-empty' }, '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
-                  : detail?.isFile === true
+                  : isNonPreviewFile
                     ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
                       h('span', { className: 'sw-hint' }, '文件类节点不支持正文对比'),
-                      selectedRow != null
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-mini',
-                          disabled: noteEditBusy,
-                          title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
-                          onClick: () => toggleNoteEditor(selectedRow),
-                        }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
-                        : null,
+                      noteToolbarBtn,
                     )
                     : versions.length >= 2
                       ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
@@ -1991,27 +2084,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                           onChange: (e: { target: { value: string } }) => setCmpB(Number(e.target.value)),
                         }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
                         h('button', { className: 'sw-mini pri', disabled: cmpBusy, onClick: () => { void runCompare() } }, cmpBusy ? '对比中…' : '对比'),
-                        selectedRow != null
-                          ? h('button', {
-                            type: 'button',
-                            className: 'sw-mini',
-                            disabled: noteEditBusy,
-                            title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
-                            onClick: () => toggleNoteEditor(selectedRow),
-                          }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
-                          : null,
+                        noteToolbarBtn,
                         cmpErr === '' ? null : h('span', { className: 'sw-warn' }, cmpErr),
                       )
                       : selectedRow != null
-                        ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
-                          h('button', {
-                            type: 'button',
-                            className: 'sw-mini',
-                            disabled: noteEditBusy,
-                            title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
-                            onClick: () => toggleNoteEditor(selectedRow),
-                          }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注'),
-                        )
+                        ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' }, noteToolbarBtn)
                         : null,
             versions.length === 0 ? null : h('div', { className: 'sw-vc-vlist' },
               versions.map((v) => h('div', {
@@ -2049,6 +2126,14 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   h('b', null, 'v' + String(selectedVerN) + ' 文件快照'),
                 ),
                 h('div', { className: 'sw-vc-reader-acts' },
+                  isPreviewImageFile && prevVerN > 0
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-mini',
+                      disabled: cmpBusy,
+                      onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
+                    }, '对比上一版')
+                    : null,
                   selectedRow != null && selectedRow.n !== currentVerN
                     ? h('button', {
                       type: 'button',
@@ -2067,7 +2152,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               ),
               noteEditorBar,
               restoreConfirmBar,
-              h('div', { className: 'sw-vc-empty' }, '该节点为文件类产物（' + String(detail.output ?? '') + '），点击上方按钮用系统默认程序打开 v' + String(selectedVerN) + ' 的只读副本。'),
+              isPreviewableImageOutput(detail.output)
+                ? h(VersionSvgPreview, {
+                  dir: props.dir,
+                  unitId: sel,
+                  output: String(detail.output ?? ''),
+                  selectedN: selectedVerN,
+                  versions,
+                  onZoom: setArtZoom,
+                })
+                : h('div', { className: 'sw-vc-empty' }, '该节点为文件类产物（' + String(detail.output ?? '') + '），点击上方按钮用系统默认程序打开 v' + String(selectedVerN) + ' 的只读副本。'),
             )
             : (() => {
               const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
@@ -2111,6 +2205,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                             text: sp.body,
                             dir: props.dir,
                             onPreview: setArtZoom,
+                            resolveImageSrc: createVersionImageResolver(
+                              props.dir, sel, selectedVerN, versions, (rel) => contentMediaUrl(props.dir, rel),
+                            ),
                           })
                           : h('div', { className: 'sw-dim' }, '（这一版仅包含上方【待确认】提示，无正文内容）'),
                       ),
@@ -2161,120 +2258,138 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           'aria-label': props.fullscreen === true ? '退出全屏 (Esc)' : '全屏查看',
           'aria-pressed': props.fullscreen === true,
           onClick: props.onToggleFullscreen,
-        },
-          props.fullscreen === true
-            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
-            )
-            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
-            ),
-        )
+        }, renderFullscreenSvgIcon(props.fullscreen === true))
         : null,
       h('button', { type: 'button', className: 'sw-x', onClick: props.onBack, title: '关闭内容版本', 'aria-label': '关闭弹层' }, '×'),
     ),
     tab === 'nodes' ? nodeTab : mergeTab,
-    h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
-    /** 节点版本对比宽弹窗：左右两列渲染态对照 + 右侧当前版直接编辑 */
-    cmpOpen && cmpText != null
-      ? h('div', {
-        className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
-        onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
-          maskDown.current = e.target === e.currentTarget
+    /** 节点版本统一对比宽弹窗：正文/Word 修订 + 章节内嵌 SVG + 独立 SVG/图片共用同一个 sw-sheet-cmp */
+    cmpOpen && (isPreviewImageFile || cmpText != null)
+      ? (() => {
+        const cmpVersionOptions = buildCompareVersionOptions(detail?.versions ?? [], detail?.current, detail?.confirmed)
+        const handleCmpLeft = (nextA: number): void => {
+          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'left', n: nextA })
+          void runCompare({ a: next.left, b: next.right })
+        }
+        const handleCmpRight = (nextB: number): void => {
+          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'right', n: nextB })
+          void runCompare({ a: next.left, b: next.right })
+        }
+        const handleCmpSwap = (): void => {
+          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'swap' })
+          void runCompare({ a: next.left, b: next.right })
+        }
+        return h('div', {
+          className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+          onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
+            maskDown.current = e.target === e.currentTarget
+          },
+          onClick: (e: { target: unknown; currentTarget: unknown }) => {
+            const hit = maskDown.current && e.target === e.currentTarget
+            maskDown.current = false
+            if (hit) requestCloseCmp()
+          },
         },
-        onClick: (e: { target: unknown; currentTarget: unknown }) => {
-          const hit = maskDown.current && e.target === e.currentTarget
-          maskDown.current = false
-          if (hit) requestCloseCmp()
-        },
-      },
-        h('div', {
-          className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
-          role: 'dialog',
-          'aria-modal': 'true',
-          'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-        },
-          h('div', { className: 'sw-sheet-b' },
-            h('div', { className: 'sw-cmp-body' },
-              h(RedlineView, {
-                left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
-                right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
-                leftLabel: 'v' + String(cmpA),
-                rightLabel: 'v' + String(cmpB),
-                guardRef: cmpGuardRef,
-                versionOptions: [...(detail?.versions ?? [])]
-                  .sort((x, y) => y.n - x.n)
-                  .map((v) => ({
-                    n: v.n,
-                    label: 'v' + String(v.n)
-                      + ' · ' + fmtAt(v.at)
-                      + ' · ' + outcomeText(v.outcome)
-                      + (v.n === (detail?.current ?? 0) ? ' · 当前' : '')
-                      + (v.n === detail?.confirmed ? ' · 已确认' : ''),
-                  })),
-                leftVersion: cmpA,
-                rightVersion: cmpB,
-                compareBusy: cmpBusy,
-                onChangeLeft: (nextA) => {
-                  const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'left', n: nextA })
-                  void runCompare({ a: next.left, b: next.right })
-                },
-                onChangeRight: (nextB) => {
-                  const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'right', n: nextB })
-                  void runCompare({ a: next.left, b: next.right })
-                },
-                onSwap: () => {
-                  const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'swap' })
-                  void runCompare({ a: next.left, b: next.right })
-                },
-                modalHeader: {
-                  title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
-                    + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
-                  onClose: () => setCmpOpen(false),
-                  fullscreen: !isMobile && cmpFullscreen,
-                  onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
-                },
-                dir: props.dir,
-                nodeId: sel,
-                nodeTitle: selDisplayTitle,
-                canEditRight: detail?.isFile !== true && !isFormNode && cmpB === (detail?.current ?? -1) && sel !== '',
-                toast: props.toast,
-                onRightSaved: (res) => {
-                  textCache.current = new Map()
-                  const nextN = res.n ?? cmpB
-                  if (res.unchanged !== true && nextN > 0) {
-                    textCache.current.set(nextN, res.text)
-                    setCmpB(nextN)
-                    setCmpText((prev) => (prev == null ? prev : { a: prev.a, b: res.text }))
-                    setSelectedVerN(nextN)
-                    setReading({ n: nextN, text: res.text })
-                  }
-                  props.onContentChanged?.()
-                  void loadOv()
-                  void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
-                    .then((r) => { if (r.ok === true) setDetail(r) })
-                },
-                onMediaSaved: () => {
-                  props.onContentChanged?.()
-                  void loadOv()
-                  if (sel !== '') {
-                    void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
-                      .then((r) => {
-                        if (r.ok === true) {
-                          setDetail(r)
-                          if (r.current != null && r.current > 0) {
-                            setCmpB(r.current)
-                            setSelectedVerN(r.current)
-                          }
-                        }
-                      })
-                  }
-                },
-              }),
+          h('div', {
+            className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
+            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          },
+            h('div', { className: 'sw-sheet-b' },
+              h('div', { className: 'sw-cmp-body' },
+                isPreviewImageFile
+                  ? h(VersionSvgComparePanel, {
+                    dir: props.dir,
+                    unitId: sel,
+                    output: String(detail?.output ?? ''),
+                    title: selDisplayTitle,
+                    leftVersion: cmpA,
+                    rightVersion: cmpB,
+                    versions,
+                    versionOptions: cmpVersionOptions,
+                    onChangeLeft: handleCmpLeft,
+                    onChangeRight: handleCmpRight,
+                    onSwap: handleCmpSwap,
+                    onZoom: setArtZoom,
+                    onComparePair: setCmpImgPair,
+                    onClose: () => setCmpOpen(false),
+                    fullscreen: !isMobile && cmpFullscreen,
+                    onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                    compact: isMobile,
+                  })
+                  : cmpText == null ? null : h(RedlineView, {
+                    left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
+                    right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
+                    leftLabel: 'v' + String(cmpA),
+                    rightLabel: 'v' + String(cmpB),
+                    guardRef: cmpGuardRef,
+                    versionOptions: cmpVersionOptions,
+                    leftVersion: cmpA,
+                    rightVersion: cmpB,
+                    compareBusy: cmpBusy,
+                    onChangeLeft: handleCmpLeft,
+                    onChangeRight: handleCmpRight,
+                    onSwap: handleCmpSwap,
+                    modalHeader: {
+                      title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
+                        + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
+                      onClose: () => setCmpOpen(false),
+                      fullscreen: !isMobile && cmpFullscreen,
+                      onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                    },
+                    dir: props.dir,
+                    nodeId: sel,
+                    nodeTitle: selDisplayTitle,
+                    leftResolveImageSrc: createVersionImageResolver(
+                      props.dir, sel, cmpA, detail?.versions ?? [], (rel) => contentMediaUrl(props.dir, rel),
+                    ),
+                    rightResolveImageSrc: createVersionImageResolver(
+                      props.dir, sel, cmpB, detail?.versions ?? [], (rel) => contentMediaUrl(props.dir, rel),
+                    ),
+                    leftMediaSha1Map: buildVersionMediaSha1Map(detail?.versions ?? [], cmpA),
+                    rightMediaSha1Map: buildVersionMediaSha1Map(detail?.versions ?? [], cmpB),
+                    onPreviewImage: setArtZoom,
+                    onCompareImagePair: setCmpImgPair,
+                    canEditRight: detail?.isFile !== true && !isFormNode && cmpB === (detail?.current ?? -1) && sel !== '',
+                    toast: props.toast,
+                    onRightSaved: (res) => {
+                      textCache.current = new Map()
+                      const nextN = res.n ?? cmpB
+                      if (res.unchanged !== true && nextN > 0) {
+                        textCache.current.set(nextN, res.text)
+                        setCmpB(nextN)
+                        setCmpText((prev) => (prev == null ? prev : { a: prev.a, b: res.text }))
+                        setSelectedVerN(nextN)
+                        setReading({ n: nextN, text: res.text })
+                      }
+                      props.onContentChanged?.()
+                      void loadOv()
+                      void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
+                        .then((r) => { if (r.ok === true) setDetail(r) })
+                    },
+                    onMediaSaved: () => {
+                      props.onContentChanged?.()
+                      void loadOv()
+                      if (sel !== '') {
+                        void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
+                          .then((r) => {
+                            if (r.ok === true) {
+                              setDetail(r)
+                              if (r.current != null && r.current > 0) {
+                                setCmpB(r.current)
+                                setSelectedVerN(r.current)
+                              }
+                            }
+                          })
+                      }
+                    },
+                  }),
+              ),
             ),
-          ),
-        ))
+          ))
+      })()
       : null,
     /** 合稿版本对比宽弹窗：左右两列对照 + 下方「组成变化」折叠区 */
     mcmp == null
@@ -2311,15 +2426,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   'aria-label': cmpFullscreen ? '退出全屏 (Esc)' : '全屏对比',
                   'aria-pressed': cmpFullscreen,
                   onClick: () => setCmpFullscreen((v) => !v),
-                },
-                  cmpFullscreen
-                    ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                      h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
-                    )
-                    : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                      h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
-                    ),
-                )
+                }, renderFullscreenSvgIcon(cmpFullscreen))
                 : null,
               h('button', { className: 'sw-x', title: '关闭', 'aria-label': '关闭', onClick: () => setMcmp(null) }, '×'),
             ),
@@ -2331,6 +2438,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   leftLabel: 'v' + String(mcmp.from),
                   rightLabel: 'v' + String(mcmp.to),
                   dir: props.dir,
+                  onPreviewImage: setArtZoom,
+                  onCompareImagePair: setCmpImgPair,
                 }),
                 h('div', { className: 'sw-vc-nodechg' + (mcmpNodesOpen ? '' : ' collapsed') },
                   h('div', { className: 'sw-vc-reader-h' },
@@ -2357,5 +2466,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             ),
           ))
       })(),
+    h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
+    h(ImageCompareLightbox, { pair: cmpImgPair, onClose: () => setCmpImgPair(null) }),
   )
 }

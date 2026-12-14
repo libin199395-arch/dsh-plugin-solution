@@ -665,6 +665,13 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
             : null
           const isDirectSvgNode = liveNode != null
             && String(liveNode.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === targetRel.toLowerCase()
+
+          // 1. 读改前先备份磁盘旧字节（供章节内嵌 SVG 归档补存上一版媒体快照）
+          let prevBuf: Buffer | null = null
+          if (existsSync(targetAbs)) {
+            try { prevBuf = readFileSync(targetAbs) } catch { prevBuf = null }
+          }
+
           let prevVer = 0
           if (isDirectSvgNode && liveNode != null && existed) {
             const first = ensureFirstVersion(projectDir, liveNode)
@@ -674,18 +681,110 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
 
           mkdirSync(dirname(targetAbs), { recursive: true })
           writeFileAtomic(targetAbs, nextText, 'utf8')
+          const nextBuf = Buffer.from(nextText, 'utf8')
 
           let nextVer = prevVer
+          let reportNode: Unit | null = liveNode
           if (isDirectSvgNode && liveNode != null) {
+            const wasConfirmed = liveNode.confirmed === true
             const arch = archiveVersion(projectDir, liveNode, 'manual', liveNode.attempts ?? 0, { force: true, note })
-            if (arch != null) nextVer = arch.n
-            if (liveNode.confirmed === true) {
-              liveNode.confirmed = false
-              liveNode.updatedAt = new Date().toISOString()
-              save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+            if (arch.ok) {
+              nextVer = arch.n
+              if (!arch.unchanged) {
+                if (wasConfirmed) {
+                  liveNode.confirmed = false
+                  liveNode.confirmedVersion = undefined
+                  liveNode.reconfirm = 'content'
+                }
+                liveNode.updatedAt = new Date().toISOString()
+                save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+              }
+            }
+          } else {
+            // 章节正文内嵌 SVG：扫描引用了 targetRel 的 .md 章节节点（若显式传入了 liveNode 且正文存在也纳入）
+            const rootAbs = resolvePath(projectDir)
+            const normFs = (p: string): string => (process.platform === 'win32' ? p.toLowerCase() : p)
+            const targetNorm = normFs(resolvePath(targetAbs))
+            const mdReferencesTarget = (mdAbs: string): boolean => {
+              let text = ''
+              try { text = readFileSync(mdAbs, 'utf8') } catch { return false }
+              const mdDir = dirname(mdAbs)
+              const re = /!\[[^\]]*\]\(([^)\r\n]+)\)/g
+              let m: RegExpExecArray | null
+              while ((m = re.exec(text)) !== null) {
+                let rawUrl = m[1].trim()
+                if (rawUrl.startsWith('<')) {
+                  const closeIdx = rawUrl.indexOf('>')
+                  if (closeIdx > 1) rawUrl = rawUrl.slice(1, closeIdx).trim()
+                } else {
+                  rawUrl = rawUrl.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '').trim()
+                }
+                rawUrl = rawUrl.replace(/[?#].*$/, '').trim()
+                if (rawUrl === '' || /^(?:https?:|data:|mailto:)/i.test(rawUrl)) continue
+                let decoded = rawUrl
+                try { decoded = decodeURIComponent(rawUrl) } catch { /* 保留原串 */ }
+                const cand1 = resolvePath(mdDir, decoded)
+                if (isStrictlyWithinDir(rootAbs, cand1) && normFs(cand1) === targetNorm) return true
+                const cand2 = resolvePath(rootAbs, decoded)
+                if (isStrictlyWithinDir(rootAbs, cand2) && normFs(cand2) === targetNorm) return true
+              }
+              return false
+            }
+
+            const related: Unit[] = []
+            const seenIds = new Set<string>()
+            if (liveNode != null && liveNode.type === 'task' && liveNode.status !== 'canceled') {
+              const liveOutAbs = outputAbs(projectDir, liveNode.output)
+              if (liveOutAbs !== '' && existsSync(liveOutAbs)) {
+                seenIds.add(liveNode.id)
+                related.push(liveNode)
+              }
+            }
+            for (const n of curBoard.nodes) {
+              if (n.type !== 'task' || n.status === 'canceled' || seenIds.has(n.id)) continue
+              if (n.output == null || n.output === '' || !/\.(md|markdown)$/i.test(n.output)) continue
+              const mdAbs = outputAbs(projectDir, n.output)
+              if (mdAbs === '' || !existsSync(mdAbs)) continue
+              if (!mdReferencesTarget(mdAbs)) continue
+              seenIds.add(n.id)
+              related.push(n)
+            }
+
+            if (related.length > 0) {
+              const now = new Date().toISOString()
+              let archivedAny = false
+              for (const n of related) {
+                const outAbs = outputAbs(projectDir, n.output)
+                if (outAbs === '' || !existsSync(outAbs)) continue
+                const first = ensureFirstVersion(projectDir, n)
+                const beforeList = listVersions(projectDir, n.id)
+                const beforeN = beforeList.versions.length > 0
+                  ? beforeList.versions[beforeList.versions.length - 1].n
+                  : (first?.n ?? 0)
+                const arch = archiveVersion(projectDir, n, 'manual', n.attempts ?? 0, {
+                  force: true,
+                  note,
+                  mediaChanges: [{ rel: targetRel, prevBuf, nextBuf }],
+                })
+                if (arch.ok && !arch.unchanged) {
+                  n.updatedAt = now
+                  archivedAny = true
+                  if (reportNode == null || reportNode.id === n.id) {
+                    reportNode = n
+                    prevVer = beforeN
+                    nextVer = arch.n
+                  } else if (nextVer === 0) {
+                    prevVer = beforeN
+                    nextVer = arch.n
+                  }
+                }
+              }
+              if (archivedAny) {
+                save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+              }
             }
           }
-          return { prevVer, nextVer, liveNode }
+          return { prevVer, nextVer, liveNode: reportNode }
         })
 
         invalidateStateSnapshot(projectDir)

@@ -68,9 +68,19 @@ import {
   projectImHistoryDir,
   readImHistorySnapshot,
   sharedHomeImHistoryDir,
+  shouldMergeHistorySnapshotForSession,
   type ImHistorySnapshot,
 } from '../imhistory.js'
 import { isSafeInstructionId } from '../instruction.js'
+import {
+  isSafeKnowledgeId,
+  knowledgeItemDir,
+  parseKbInputId,
+  projectKnowledgeSnapshotDir,
+  readKnowledgeIndex,
+  readProjectKnowledgeConfig,
+  resolveKnowledgeDataRootForProject,
+} from '../knowledge.js'
 import {
   MATERIAL_ACTION,
   MATERIAL_HOW,
@@ -439,6 +449,7 @@ export interface ResolveImAttachmentInput {
   name?: string
   ref?: string
   stateDir?: string
+  dataRoot?: string
 }
 
 export interface ResolvedImAttachment {
@@ -448,7 +459,7 @@ export interface ResolvedImAttachment {
   root: string
   /** 纯文件名 */
   name: string
-  /** 安全相对标识（项目态相对 素材库/；全局态为纯 basename） */
+  /** 安全相对标识（项目态相对 素材库/ 或 `_kb/<kbId>`；全局态为纯 basename） */
   ref: string
   /** 文件真实字节大小 */
   bytes: number
@@ -588,9 +599,211 @@ async function recordSentStagedAttachments(
   })
 }
 
+const KB_ATTACH_PREFIX = '【知识库】'
+
+function readKbSnapshotMetaTitle(realSnapDir: string): string {
+  const metaPath = resolvePath(realSnapDir, 'meta.json')
+  if (!withinDir(metaPath, realSnapDir) || normPathOf(dirname(metaPath)) !== normPathOf(realSnapDir)) {
+    return ''
+  }
+  if (!existsSync(metaPath)) return ''
+  try {
+    const realMeta = realpathSync(metaPath)
+    if (!withinDir(realMeta, realSnapDir) || normPathOf(dirname(realMeta)) !== normPathOf(realSnapDir)) {
+      return ''
+    }
+    const raw = JSON.parse(readFileSync(realMeta, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>
+    return typeof raw.title === 'string' ? raw.title.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+function tryKbContentInDir(
+  itemDir: string,
+  parentRoot: string,
+): { abs: string; root: string; bytes: number } | null {
+  const resolvedParent = resolvePath(parentRoot)
+  const resolvedDir = resolvePath(itemDir)
+  if (!withinDir(resolvedDir, resolvedParent) || normPathOf(resolvedDir) === normPathOf(resolvedParent)) {
+    return null
+  }
+  if (!existsSync(resolvedDir)) return null
+  let realParent: string
+  let realRootDir: string
+  try {
+    realParent = realpathSync(resolvedParent)
+    realRootDir = realpathSync(resolvedDir)
+  } catch {
+    return null
+  }
+  if (!withinDir(realRootDir, realParent) || normPathOf(realRootDir) === normPathOf(realParent)) {
+    return null
+  }
+  const abs = resolvePath(resolvedDir, 'content.md')
+  if (!withinDir(abs, resolvedDir) || normPathOf(dirname(abs)) !== normPathOf(resolvedDir)) {
+    return null
+  }
+  let st: ReturnType<typeof statSync>
+  try {
+    st = statSync(abs)
+  } catch {
+    return null
+  }
+  if (!st.isFile()) return null
+  let realAbs: string
+  try {
+    realAbs = realpathSync(abs)
+  } catch {
+    return null
+  }
+  if (!withinDir(realAbs, realRootDir) || normPathOf(realAbs) === normPathOf(realRootDir)) {
+    return null
+  }
+  if (normPathOf(dirname(realAbs)) !== normPathOf(realRootDir)) {
+    return null
+  }
+  return { abs: realAbs, root: realRootDir, bytes: st.size }
+}
+
 /**
- * 纯安全附件路径解析（Prompt 241）：
- * - 严格隔离全局助手（`<stateDir>/home-im-uploads/`）与项目作用域（`<project>/素材库/`）；
+ * 项目作用域内解析「【知识库】」只读附件（Prompt 298）：
+ * - 统一使用无冒号安全相对 `ref` 格式 `_kb/<kbId>`；
+ * - 优先命中当前项目已绑定知识条目（baseline / chapterRefs / unitRefs / 节点 inputs），按需结合全局知识库索引精确匹配标题；
+ * - 优先定位 `<dataRoot>/knowledge/items/<kbId>/content.md`，离线或缺失时回退 `<project>/_源/知识快照/<kbId>/content.md`；
+ * - 严格执行 `withinDir` + `statSync().isFile()` + `realpathSync` 边界校验。
+ */
+function resolveProjectKnowledgeAttachment(opts: {
+  scopeProject: string
+  rawName: string
+  kbIdFromRef: string | null
+  kbTitleFromName: string
+  dataRoot?: string
+}): ResolvedImAttachment | null {
+  const { scopeProject, kbIdFromRef, kbTitleFromName } = opts
+  if (kbIdFromRef == null && kbTitleFromName === '') return null
+
+  const effDataRoot = resolveKnowledgeDataRootForProject(scopeProject, opts.dataRoot)
+  const boundTitleById = new Map<string, string>()
+  const addBound = (id: string, title: string): void => {
+    if (!isSafeKnowledgeId(id)) return
+    const cleanTitle = title.trim()
+    const prev = boundTitleById.get(id)
+    if (prev == null || (prev === '' && cleanTitle !== '') || (prev === id && cleanTitle !== '' && cleanTitle !== id)) {
+      boundTitleById.set(id, cleanTitle)
+    }
+  }
+
+  try {
+    const cfg = readProjectKnowledgeConfig(scopeProject)
+    for (const b of cfg.baseline) addBound(b.id, b.title)
+    for (const list of Object.values(cfg.chapterRefs ?? {})) {
+      for (const b of list) addBound(b.id, b.title)
+    }
+    for (const list of Object.values(cfg.unitRefs)) {
+      for (const b of list) addBound(b.id, b.title)
+    }
+  } catch { /* ignore */ }
+
+  try {
+    const loaded = load(scopeProject)
+    for (const node of loaded.board.nodes) {
+      for (const inp of node.inputs ?? []) {
+        const id = parseKbInputId(String(inp))
+        if (id != null) addBound(id, '')
+      }
+    }
+  } catch { /* ignore */ }
+
+  const kbIndexItems = effDataRoot !== '' ? readKnowledgeIndex(effDataRoot).items : []
+  const indexById = new Map(kbIndexItems.map((it) => [it.id, it]))
+
+  let kbId = ''
+  if (kbIdFromRef != null) {
+    if (boundTitleById.has(kbIdFromRef) || indexById.has(kbIdFromRef)) {
+      kbId = kbIdFromRef
+    }
+  } else if (kbTitleFromName !== '') {
+    // 1) 优先匹配当前项目已绑定条目的绑定标题
+    for (const [id, boundTitle] of boundTitleById.entries()) {
+      if (boundTitle !== '' && boundTitle === kbTitleFromName) {
+        kbId = id
+        break
+      }
+    }
+    // 2) 已绑定条目在全局知识库中改名，或仅在节点 inputs 中登记 kb:<id>
+    if (kbId === '') {
+      for (const id of boundTitleById.keys()) {
+        if (indexById.get(id)?.title === kbTitleFromName) {
+          kbId = id
+          break
+        }
+      }
+    }
+    // 3) 离线项目：检查已绑定条目的离线快照 meta.json 标题
+    if (kbId === '') {
+      const snapParent = resolvePath(scopeProject, '_源', '知识快照')
+      for (const id of boundTitleById.keys()) {
+        const hit = tryKbContentInDir(projectKnowledgeSnapshotDir(scopeProject, id), snapParent)
+        if (hit != null && readKbSnapshotMetaTitle(hit.root) === kbTitleFromName) {
+          kbId = id
+          break
+        }
+      }
+    }
+    // 4) 回退全局知识库索引精确标题匹配（兼容场景穿透继承或历史派工后解绑的知识条目）
+    if (kbId === '') {
+      const idxHit = kbIndexItems.find((it) => isSafeKnowledgeId(it.id) && it.title === kbTitleFromName)
+      if (idxHit != null) kbId = idxHit.id
+    }
+  }
+
+  if (kbId === '' || !isSafeKnowledgeId(kbId)) return null
+
+  const globalHit = effDataRoot !== ''
+    ? tryKbContentInDir(knowledgeItemDir(effDataRoot, kbId), resolvePath(effDataRoot, 'knowledge', 'items'))
+    : null
+  if (globalHit != null) {
+    const resolvedTitle = indexById.get(kbId)?.title
+      || boundTitleById.get(kbId)
+      || kbTitleFromName
+      || kbId
+    return {
+      abs: globalHit.abs,
+      root: globalHit.root,
+      name: `${KB_ATTACH_PREFIX}${resolvedTitle}`,
+      ref: `_kb/${kbId}`,
+      bytes: globalHit.bytes,
+      isHome: false,
+    }
+  }
+
+  const snapHit = tryKbContentInDir(
+    projectKnowledgeSnapshotDir(scopeProject, kbId),
+    resolvePath(scopeProject, '_源', '知识快照'),
+  )
+  if (snapHit != null) {
+    const resolvedTitle = readKbSnapshotMetaTitle(snapHit.root)
+      || boundTitleById.get(kbId)
+      || indexById.get(kbId)?.title
+      || kbTitleFromName
+      || kbId
+    return {
+      abs: snapHit.abs,
+      root: snapHit.root,
+      name: `${KB_ATTACH_PREFIX}${resolvedTitle}`,
+      ref: `_kb/${kbId}`,
+      bytes: snapHit.bytes,
+      isHome: false,
+    }
+  }
+
+  return null
+}
+
+/**
+ * 纯安全附件路径解析（Prompt 241 / Prompt 298）：
+ * - 严格隔离全局助手（`<stateDir>/home-im-uploads/`）与项目作用域（`<project>/素材库/` + 项目知识库/离线快照）；
  * - 拒绝绝对路径、`..`、`\0`、`.trash` / `.plan-board` 及任意以 `.` 开头的隐藏目录；
  * - 所有命中均经过 `withinDir(abs, root)` + `statSync().isFile()` + `withinDir(realpathSync(abs), realpathSync(root))` 三重校验；
  * - 返回的 `abs` 仅供服务端内部打开/读取，绝不向外暴露。
@@ -645,6 +858,36 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
 
   if (isUncPath(scopeProject) || !isAbsolute(scopeProject)) return null
   if (!existsSync(boardFile(scopeProject))) return null
+
+  const refSegs = rawRef !== '' ? parseSafeAttachRelSegments(rawRef) : null
+  const isKbRefAttempt = refSegs != null && refSegs[0] === '_kb'
+  const kbIdFromRef = isKbRefAttempt && refSegs.length === 2 && isSafeKnowledgeId(refSegs[1])
+    ? refSegs[1]
+    : null
+  const kbTitleFromName = rawName.startsWith(KB_ATTACH_PREFIX)
+    ? rawName.slice(KB_ATTACH_PREFIX.length).trim()
+    : ''
+  if (isKbRefAttempt) {
+    if (kbIdFromRef == null) return null
+    return resolveProjectKnowledgeAttachment({
+      scopeProject,
+      rawName,
+      kbIdFromRef,
+      kbTitleFromName,
+      dataRoot: input.dataRoot,
+    })
+  }
+  if (kbTitleFromName !== '') {
+    const kbHit = resolveProjectKnowledgeAttachment({
+      scopeProject,
+      rawName,
+      kbIdFromRef: null,
+      kbTitleFromName,
+      dataRoot: input.dataRoot,
+    })
+    if (kbHit != null) return kbHit
+  }
+
   const libRoot = resolvePath(libraryDir(scopeProject))
   if (!existsSync(libRoot)) return null
   let realLibRoot: string
@@ -681,7 +924,6 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
   }
 
   // 1) 若传入安全相对 ref：直接匹配 <素材库>/<ref>
-  const refSegs = rawRef !== '' ? parseSafeAttachRelSegments(rawRef) : null
   if (refSegs != null) {
     const hit = tryCandidate(refSegs)
     if (hit != null) return hit
@@ -803,7 +1045,7 @@ function enrichConfirmUiActions(
 
 export function enrichMessageAttachments(
   messages: readonly ChatMessageItem[],
-  opts: { project: string; threadId?: string; stateDir?: string },
+  opts: { project: string; threadId?: string; stateDir?: string; dataRoot?: string },
 ): ChatMessageItem[] {
   const { isHome } = resolveEffectiveScope(opts.project)
   let lastUserIdx = -1
@@ -860,6 +1102,7 @@ export function enrichMessageAttachments(
         name: lookupName,
         ref: lookupRef,
         stateDir: opts.stateDir,
+        dataRoot: opts.dataRoot,
       })
       if (resolved != null) {
         return {
@@ -1096,7 +1339,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const messages = enrichMessageAttachments(
             mergePendingMessages(mergedBase, pending),
-            { project: scopeProject, threadId: idea.id, stateDir: deps.stateDir },
+            { project: scopeProject, threadId: idea.id, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
           )
           const lp = idea.sessionId !== '' ? getLiveProgress(idea.sessionId) : null
           const busy = isImSessionBusy(idea.sessionId)
@@ -1157,9 +1400,19 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const rawEvents = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
           const extracted = extractChatMessagesFromEvents(rawEvents, { projectDir: project })
           const snapshot = readThreadHistorySnapshot(deps, project, false, 'review:' + node.id)
-          const mergedMessages = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
+          const useSnapshot = shouldMergeHistorySnapshotForSession({
+            kind: 'review',
+            sessionId: reviewSid,
+            extractedCount: extracted.messages.length,
+            snapshot,
+          })
+          const mergedMessages = useSnapshot
+            ? mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
+            : extracted.messages
           const lp = reviewSid !== '' ? getLiveProgress(reviewSid) : null
-          const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
+          const metrics = useSnapshot
+            ? mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
+            : mergeMetrics(extracted.metrics, lp)
           const rawAlert = lp?.alert ?? extracted.detectedAlert
           const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
           const diagCard = rawAlert != null && diagObj != null
@@ -1194,6 +1447,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
               project,
               threadId: 'review:' + node.id,
               stateDir: deps.stateDir,
+              dataRoot: assetRootOf(deps),
             }),
             metrics: (metrics.steps > 0 || metrics.totalTokens > 0) ? metrics : null,
             liveProgress: status === 'review' ? lp : null,
@@ -1239,6 +1493,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             project,
             threadId: fullThreadId,
             stateDir: deps.stateDir,
+            dataRoot: assetRootOf(deps),
           })
           const memDiag = memAlert != null ? toDiagAlert(memAlert) : null
           const diagCard = memAlert != null && memDiag != null
@@ -1284,16 +1539,26 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           expectedReasoningEffort: node.reasoningEffort ?? undefined,
         })
         const snapshot = readThreadHistorySnapshot(deps, project, false, fullThreadId)
-        const mergedBase = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
+        const useSnapshot = shouldMergeHistorySnapshotForSession({
+          kind: 'unit',
+          sessionId: sid,
+          extractedCount: extracted.messages.length,
+          snapshot,
+        })
+        const mergedBase = useSnapshot
+          ? mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
+          : extracted.messages
         const pending = sid !== '' ? getImPendingMessages(sid) : []
         const messages = enrichMessageAttachments(
           mergePendingMessages(mergedBase, pending),
-          { project, threadId: fullThreadId, stateDir: deps.stateDir },
+          { project, threadId: fullThreadId, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
         )
         const imBusy = sid !== '' && isImSessionBusy(sid)
         const lastError = sid !== '' ? getImSessionError(sid) : ''
         const effectiveStatus = imBusy ? 'doing' : status
-        const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
+        const metrics = useSnapshot
+          ? mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
+          : mergeMetrics(extracted.metrics, lp)
         // Prompt 250：已完成/在审查节点离线回放历史日志时，将高危熔断告警降级为历史提示，避免矛盾红标
         const downgradedDetectedAlert = memAlert == null
           && (effectiveStatus === 'done' || effectiveStatus === 'review')
@@ -1908,6 +2173,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           name,
           ref,
           stateDir: deps.stateDir,
+          dataRoot: assetRootOf(deps),
         })
         if (resolved == null) {
           return sendErr(res, 404, '未找到该附件原文件（可能已被移动或删除）')
@@ -1995,6 +2261,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           name,
           ref,
           stateDir: deps.stateDir,
+          dataRoot: assetRootOf(deps),
         })
         if (resolved == null) {
           return sendErr(res, 404, '未找到该附件原文件（可能已被移动或删除）')
@@ -2017,7 +2284,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
         }
         if (download || !IM_INLINE_IMAGE_EXTS.has(ext)) {
-          const fileName = resolved.name
+          let fileName = resolved.name
+          if (resolved.ref.startsWith('_kb/') && !/\.[a-z][a-z0-9]{0,7}$/i.test(fileName)) {
+            fileName += '.md'
+          }
           const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || ('download' + ext)
           headers['Content-Disposition'] = `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
         }

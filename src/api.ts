@@ -261,6 +261,14 @@ export interface ScenarioLibraryNodeView {
   figure: boolean
 }
 
+/** 场景级与章/节级知识库绑定（存于 scenario.json 的 knowledge 字段，新建项目自动继承） */
+export interface ScenarioKnowledgeBindings {
+  /** 场景级通用参考知识 ID 列表（新建项目时自动写入项目基准知识） */
+  baseline?: string[]
+  /** 按场景章（module）或节（task）ID 绑定的知识 ID 列表 */
+  slots?: Record<string, string[]>
+}
+
 /** GET /scenario/structure：场景基本信息 + 一个框架的槽位 + 节点库可选节点 */
 export interface ScenarioStructureResponse {
   ok: true
@@ -270,6 +278,8 @@ export interface ScenarioStructureResponse {
   description: string
   /** 场景默认合稿格式 id（未设置时按格式库首个真实格式生效） */
   docFormatId?: string
+  /** 场景级与章/节级知识库绑定 */
+  knowledge?: ScenarioKnowledgeBindings
   framework: { name: string; version: string; file: string; sha1: string }
   frameworks: Array<{ name: string; file: string }>
   slots: ScenarioSlotView[]
@@ -291,6 +301,8 @@ export interface ScenarioStructureSaveRequest {
   version?: string
   /** 场景默认合稿格式 id（未设置时按格式库首个真实格式生效；不传 = 保留原值） */
   docFormatId?: string
+  /** 场景级与章/节级知识库绑定（不传 = 保留原值并自动清理已删除槽位的悬空键） */
+  knowledge?: ScenarioKnowledgeBindings
   frameworkVersion?: string
 }
 
@@ -302,6 +314,7 @@ export interface ScenarioStructureSaveResponse {
   version: string
   description: string
   docFormatId?: string
+  knowledge?: ScenarioKnowledgeBindings
   framework: { name: string; version: string; file: string; sha1: string }
   savedAt: string
 }
@@ -1747,6 +1760,8 @@ export interface ProjectKnowledgeConfig {
   schemaVersion: 1
   /** 模式 1：项目级基准知识绑定（自动注入 shared-prefix KV 缓存） */
   baseline: KnowledgeRefBinding[]
+  /** 模式 2b：章级只读引用指纹表（moduleId -> KnowledgeRefBinding[]，派工时自动向下穿透至该章全部子节） */
+  chapterRefs?: Record<string, KnowledgeRefBinding[]>
   /** 模式 2：节点级只读引用指纹表（unitId -> KnowledgeRefBinding[]，与 unit.inputs 中的 kb:<id> 对应） */
   unitRefs: Record<string, KnowledgeRefBinding[]>
   updatedAt: string
@@ -1776,6 +1791,7 @@ export interface KnowledgeRefStatusView {
 export interface ProjectKnowledgeStatusResponse {
   ok: true
   baseline: KnowledgeRefStatusView[]
+  chapterRefs?: Record<string, KnowledgeRefStatusView[]>
   unitRefs: Record<string, KnowledgeRefStatusView[]>
   revisedCount: number
   baselineTotalChars: number

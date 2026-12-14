@@ -1,11 +1,12 @@
 /**
- * DeepSeek 官方 ASR 语音转文字引擎与本机密钥安全存储：
- *  - 密钥配置仅落盘于本机 `<stateDir>/asr-config.json`（严禁写入 `<dataRoot>/shared/`，绝不随 OneDrive 云同步泄漏）；
- *  - 凭据优先级：`<stateDir>/asr-config.json` 中 `apiKey` > `process.env.DEEPSEEK_API_KEY`；
+ * DeepSeek 官方 ASR 语音转文字引擎与双位置配置存储：
+ *  - 多端云同步位置（默认）：`<dataRoot>/shared/asr-config.json`（随个人 OneDrive 私有资产目录在 PC / 平板 / 手机间同步，绝不进入对外交接包）；
+ *  - 仅本机位置（兼容旧配置及用户关闭云同步）：`<stateDir>/asr-config.json`；
+ *  - 凭据优先级：显式 `syncToCloud: false` 仅读本机 > `shared/asr-config.json`（缺失时自动无感迁移旧本机有效密钥）> `process.env.DEEPSEEK_API_KEY`；
  *  - 对外状态接口仅返回掩码提示（如 `sk-****1234`），绝不返回明文 API Key；
  *  - 调用 `POST https://api.deepseek.com/v1/tools/asr`（multipart/form-data，字段名 `file`），零第三方依赖。
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { writeFileAtomic } from './fsretry.js'
 
@@ -20,6 +21,7 @@ export interface AsrConfigDisk {
   schema: typeof ASR_CONFIG_SCHEMA
   apiKey?: string
   endpoint?: string
+  syncToCloud?: boolean
   updatedAt: string
 }
 
@@ -28,6 +30,7 @@ export interface AsrConfigStatus {
   source: AsrConfigSource
   endpoint: string
   keyHint: string
+  syncToCloud: boolean
 }
 
 export interface AsrDetectedAudio {
@@ -44,9 +47,14 @@ export interface DeepSeekAsrResult {
 
 export type AsrFetchFn = (input: string, init?: RequestInit) => Promise<Response>
 
-/** 本机 ASR 配置文件路径：严格落盘于 `<stateDir>/asr-config.json`，与 `<dataRoot>/shared/` 完全隔离 */
+/** 仅本机 ASR 配置文件路径：`<stateDir>/asr-config.json` */
 export function asrConfigFile(stateDir: string): string {
   return join(stateDir, 'asr-config.json')
+}
+
+/** OneDrive 多端云同步 ASR 配置文件路径：`<dataRoot>/shared/asr-config.json` */
+export function sharedAsrConfigFile(dataRoot: string): string {
+  return join(dataRoot, 'shared', 'asr-config.json')
 }
 
 /** 校验自定义 ASR 接口地址：仅允许 http:// 或 https:// */
@@ -95,8 +103,7 @@ export function maskApiKey(rawKey: string): string {
   return `${k.slice(0, 3)}****${k.slice(-4)}`
 }
 
-function readAsrConfigDisk(stateDir: string): AsrConfigDisk | null {
-  const file = asrConfigFile(stateDir)
+function readAsrConfigFile(file: string): AsrConfigDisk | null {
   if (!existsSync(file)) return null
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> | null
@@ -105,10 +112,12 @@ function readAsrConfigDisk(stateDir: string): AsrConfigDisk | null {
     const endpoint = typeof parsed.endpoint === 'string' && isValidAsrEndpoint(parsed.endpoint)
       ? parsed.endpoint.trim()
       : ''
+    const syncToCloud = typeof parsed.syncToCloud === 'boolean' ? parsed.syncToCloud : undefined
     return {
       schema: ASR_CONFIG_SCHEMA,
       ...(apiKey !== '' ? { apiKey } : {}),
       ...(endpoint !== '' ? { endpoint } : {}),
+      ...(syncToCloud !== undefined ? { syncToCloud } : {}),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
     }
   } catch {
@@ -116,37 +125,101 @@ function readAsrConfigDisk(stateDir: string): AsrConfigDisk | null {
   }
 }
 
+function safeRemoveFile(file: string): void {
+  try {
+    if (existsSync(file)) unlinkSync(file)
+  } catch { /* ignore */ }
+}
+
+/**
+ * 将旧本机 `<stateDir>/asr-config.json` 中的有效密钥平滑迁移到 `<dataRoot>/shared/asr-config.json`：
+ * - 若本机配置显式标记 `syncToCloud: false`，或 `shared/asr-config.json` 已存在，或无有效 apiKey，则不执行迁移；
+ * - 采用原子写入，任意异常静默返回 false，绝不丢失或破坏原有本机密钥。
+ */
+export function mirrorLegacyAsrConfigToShared(stateDir: string, dataRoot: string): boolean {
+  const sd = String(stateDir ?? '').trim()
+  const dr = String(dataRoot ?? '').trim()
+  if (sd === '' || dr === '') return false
+  const sharedFile = sharedAsrConfigFile(dr)
+  if (existsSync(sharedFile)) return false
+  const local = readAsrConfigFile(asrConfigFile(sd))
+  if (local == null || local.syncToCloud === false) return false
+  const cleanedKey = cleanAsrApiKey(local.apiKey)
+  if (cleanedKey === '') return false
+  try {
+    mkdirSync(dirname(sharedFile), { recursive: true })
+    const payload: AsrConfigDisk = {
+      schema: ASR_CONFIG_SCHEMA,
+      apiKey: cleanedKey,
+      ...(local.endpoint && isValidAsrEndpoint(local.endpoint) && local.endpoint !== DEFAULT_DEEPSEEK_ASR_ENDPOINT
+        ? { endpoint: local.endpoint }
+        : {}),
+      syncToCloud: true,
+      updatedAt: local.updatedAt || new Date().toISOString(),
+    }
+    writeFileAtomic(sharedFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** 解析生效的 ASR 凭据（仅供服务端内部发起请求使用，严禁直接序列化回前端） */
 export function resolveAsrCredentials(
   stateDir: string,
   env: NodeJS.ProcessEnv = process.env,
-): { apiKey: string; source: AsrConfigSource; endpoint: string } {
-  const disk = readAsrConfigDisk(stateDir)
-  const endpoint = disk?.endpoint && isValidAsrEndpoint(disk.endpoint)
-    ? disk.endpoint
+  dataRoot?: string,
+): { apiKey: string; source: AsrConfigSource; endpoint: string; syncToCloud: boolean } {
+  const sd = String(stateDir ?? '').trim()
+  const dr = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+  const localDisk = sd !== '' ? readAsrConfigFile(asrConfigFile(sd)) : null
+
+  let activeDisk: AsrConfigDisk | null = localDisk
+  let syncToCloud = false
+
+  if (dr !== '') {
+    if (localDisk?.syncToCloud === false) {
+      activeDisk = localDisk
+      syncToCloud = false
+    } else {
+      let sharedDisk = readAsrConfigFile(sharedAsrConfigFile(dr))
+      if (sharedDisk == null && localDisk != null && cleanAsrApiKey(localDisk.apiKey) !== '') {
+        if (mirrorLegacyAsrConfigToShared(sd, dr)) {
+          sharedDisk = readAsrConfigFile(sharedAsrConfigFile(dr))
+        }
+      }
+      activeDisk = sharedDisk ?? localDisk
+      syncToCloud = true
+    }
+  }
+
+  const endpoint = activeDisk?.endpoint && isValidAsrEndpoint(activeDisk.endpoint)
+    ? activeDisk.endpoint
     : DEFAULT_DEEPSEEK_ASR_ENDPOINT
-  const diskKey = cleanAsrApiKey(disk?.apiKey)
+  const diskKey = cleanAsrApiKey(activeDisk?.apiKey)
   if (diskKey !== '') {
-    return { apiKey: diskKey, source: 'config', endpoint }
+    return { apiKey: diskKey, source: 'config', endpoint, syncToCloud }
   }
   const envKey = cleanAsrApiKey(env.DEEPSEEK_API_KEY)
   if (envKey !== '') {
-    return { apiKey: envKey, source: 'env', endpoint }
+    return { apiKey: envKey, source: 'env', endpoint, syncToCloud }
   }
-  return { apiKey: '', source: 'none', endpoint }
+  return { apiKey: '', source: 'none', endpoint, syncToCloud }
 }
 
 /** 读取脱敏配置状态（绝不返回明文 API Key） */
 export function readAsrConfigStatus(
   stateDir: string,
   env: NodeJS.ProcessEnv = process.env,
+  dataRoot?: string,
 ): AsrConfigStatus {
-  const creds = resolveAsrCredentials(stateDir, env)
+  const creds = resolveAsrCredentials(stateDir, env, dataRoot)
   return {
     configured: creds.apiKey !== '',
     source: creds.source,
     endpoint: creds.endpoint,
     keyHint: creds.apiKey !== '' ? maskApiKey(creds.apiKey) : '',
+    syncToCloud: creds.syncToCloud,
   }
 }
 
@@ -154,15 +227,29 @@ export interface SaveAsrConfigPatch {
   apiKey?: string | null
   clearKey?: boolean
   endpoint?: string | null
+  syncToCloud?: boolean
 }
 
-/** 原子保存/更新本机 ASR 配置（支持更新 Key、清空 Key、配置或重置自定义 endpoint） */
+/** 原子保存/更新 ASR 配置（支持多端 OneDrive 同步与仅本机模式切换、更新/清空 Key、自定义 endpoint） */
 export function saveAsrConfig(
   stateDir: string,
   patch: SaveAsrConfigPatch,
   env: NodeJS.ProcessEnv = process.env,
+  dataRoot?: string,
 ): AsrConfigStatus {
-  const prev = readAsrConfigDisk(stateDir)
+  const sd = String(stateDir ?? '').trim()
+  const dr = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+  const localFile = asrConfigFile(sd)
+  const sharedFile = dr !== '' ? sharedAsrConfigFile(dr) : ''
+  const localPrev = sd !== '' ? readAsrConfigFile(localFile) : null
+  const sharedPrev = sharedFile !== '' ? readAsrConfigFile(sharedFile) : null
+  const prev = dr !== ''
+    ? (localPrev?.syncToCloud === false ? (localPrev ?? sharedPrev) : (sharedPrev ?? localPrev))
+    : localPrev
+
+  const defaultCloud = dr !== '' && localPrev?.syncToCloud !== false
+  const wantCloud = dr !== '' && (typeof patch.syncToCloud === 'boolean' ? patch.syncToCloud : defaultCloud)
+
   let nextKey = prev?.apiKey ?? ''
   if (patch.clearKey === true || patch.apiKey === null) {
     nextKey = ''
@@ -191,16 +278,26 @@ export function saveAsrConfig(
     }
   }
 
-  const file = asrConfigFile(stateDir)
-  mkdirSync(dirname(file), { recursive: true })
   const payload: AsrConfigDisk = {
     schema: ASR_CONFIG_SCHEMA,
     ...(nextKey !== '' ? { apiKey: nextKey } : {}),
     ...(nextEndpoint !== '' ? { endpoint: nextEndpoint } : {}),
+    syncToCloud: wantCloud,
     updatedAt: new Date().toISOString(),
   }
-  writeFileAtomic(file, JSON.stringify(payload, null, 2) + '\n', 'utf8')
-  return readAsrConfigStatus(stateDir, env)
+
+  if (wantCloud && sharedFile !== '') {
+    mkdirSync(dirname(sharedFile), { recursive: true })
+    writeFileAtomic(sharedFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+    safeRemoveFile(localFile)
+  } else {
+    mkdirSync(dirname(localFile), { recursive: true })
+    writeFileAtomic(localFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+    if (sharedFile !== '') {
+      safeRemoveFile(sharedFile)
+    }
+  }
+  return readAsrConfigStatus(stateDir, env, dr !== '' ? dr : undefined)
 }
 
 function isPcm16WavBuffer(buf: Uint8Array): boolean {

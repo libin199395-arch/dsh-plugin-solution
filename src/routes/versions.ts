@@ -3,7 +3,7 @@
  *
  * 包含：/versions/overview、/merge/versions、/merge/version、/merge/diff、
  * /merge/version/rebuild、/merge/version/restore、/content/media、
- * /unit/versions、/unit/version、/unit/version/open、/unit/version/restore。
+ * /unit/versions、/unit/version、/unit/version/media、/unit/version/open、/unit/version/restore、/unit/version/note。
  */
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename as baseName, dirname, extname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path'
@@ -20,6 +20,7 @@ import {
 } from '../mergeversions.js'
 import { buildDocx, type OoxmlDocSpec } from '../ooxml.js'
 import { preRasterizeSpecSvgs } from '../svgraster.js'
+import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, rasterizeEmfToPng } from '../emfraster.js'
 import type { DocSpec } from '../docgen.js'
 import { formDraftFile, formOutputRel, readFormFullValues, summaryOf, writeStoredFormData } from '../form.js'
 import { parseInfoList } from '../snippet.js'
@@ -45,7 +46,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
      */
     /**
      * 版本中心（v0.29.0 B0）：全项目节点版本总览。
-     * 只读、不补 v1、不落盘 —— 打开版本页不该改任何数据。
+     * 只读、不补 v1、不落盘 —— 与只读查询保持同一口径，不加 withLock 避免被同项目写操作/长任务阻塞。
      */
     {
       match: (method, sub) => method === 'GET' && sub === '/versions/overview',
@@ -53,12 +54,8 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const project = projectOf(u)
         if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
         if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
+        try {
+          const loaded = load(project)
           const ov = versionsOverview(project, loaded.board)
           return sendJson(res, 200, {
             ok: true,
@@ -66,7 +63,10 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             errors: loaded.errors,
             ...ov,
           })
-        })
+        } catch (e) {
+          const code = (e as { code?: string }).code
+          return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+        }
       },
     },
     {
@@ -307,6 +307,54 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           const st = statSync(abs)
           if (!st.isFile()) return sendErr(res, 400, '不是文件：' + rel)
           if (st.size > 25 * 1024 * 1024) return sendErr(res, 413, '图片超过 25MB：' + rel)
+          const wantRaw = u.searchParams.get('raw') === '1'
+          if (!wantRaw && isEmfOrWmfExt(ext)) {
+            const rawBuf = readFileSync(abs)
+            const cacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
+            const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, rawBuf)
+            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
+              res.writeHead(304, { etag: pngEtag, 'cache-control': 'private, no-cache' })
+              res.end('')
+              return
+            }
+            const raster = await rasterizeEmfToPng({
+              inputPath: abs,
+              bytes: rawBuf,
+              cacheDir,
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              if (!raster.cached) {
+                try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
+              }
+              res.writeHead(200, {
+                'content-type': 'image/png',
+                'cache-control': 'private, no-cache',
+                etag: pngEtag,
+                'x-content-type-options': 'nosniff',
+              })
+              res.end(raster.png)
+              return
+            }
+            // 非 Windows 且无缓存或转换失败时，平滑回退原始矢量字节
+            const rawEtag = 'W/"' + String(st.size) + '-' + String(Math.round(st.mtimeMs)) + '"'
+            if (req.headers['if-none-match'] === rawEtag) {
+              res.writeHead(304, { etag: rawEtag, 'cache-control': 'private, no-cache' })
+              res.end('')
+              return
+            }
+            res.writeHead(200, {
+              'content-type': mime,
+              'cache-control': 'private, no-cache',
+              etag: rawEtag,
+              'x-content-type-options': 'nosniff',
+            })
+            res.end(rawBuf)
+            return
+          }
           /**
            * 2026-11-24（老板：正文里的图要能打开去编辑）：改完外部文件回来必须能看到新图，
            * 所以不能再用 `max-age=3600` —— 换成 ETag + `no-cache`（每次回来都校验，没变就 304）。
@@ -377,6 +425,9 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             versions: list.versions.map((v) => ({
               n: v.n, sha1: v.sha1, bytes: v.bytes, at: v.at, attempt: v.attempt, outcome: v.outcome,
               ...(v.note !== undefined ? { note: v.note } : {}),
+              ...(v.mediaSnapshots != null && v.mediaSnapshots.length > 0
+                ? { mediaSnapshots: v.mediaSnapshots.map((m) => ({ rel: m.rel, sha1: m.sha1 })) }
+                : {}),
             })),
           })
         })
@@ -411,6 +462,172 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             ok: true, n: r.entry.n, sha1: r.entry.sha1, bytes: r.entry.bytes, at: r.entry.at, text: r.bytes.toString('utf8'),
           })
         })
+      },
+    },
+    /**
+     * 只读历史媒体预览（独立 .svg/图片节点的历史版本，或章节正文某历史版 vN 关联的内嵌图片快照）。
+     * 强制 X-Content-Type-Options: nosniff；.svg 强制 Content-Security-Policy 防 XSS。
+     */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/unit/version/media',
+      run: async (req, res, u) => {
+        const project = projectOf(u)
+        const id = u.searchParams.get('id') ?? ''
+        const n = Number(u.searchParams.get('n') ?? '')
+        const rawRel = (u.searchParams.get('rel') ?? '').trim()
+        if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
+        if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
+        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
+        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+
+        let loaded
+        try { loaded = load(project) } catch (e) {
+          const code = (e as { code?: string }).code
+          return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+        }
+        const node = loaded.board.nodes.find((x) => x.id === id)
+        if (node == null) return sendErr(res, 404, '节点不存在：' + id)
+
+        const mediaMimeOf = (ext: string): string => (
+          ext === '.svg' ? 'image/svg+xml'
+            : ext === '.png' ? 'image/png'
+              : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
+                : ext === '.webp' ? 'image/webp'
+                  : ext === '.gif' ? 'image/gif'
+                    : ext === '.bmp' ? 'image/bmp'
+                      : ext === '.emf' ? 'image/x-emf'
+                        : ext === '.wmf' ? 'image/x-wmf'
+                          : ''
+        )
+        const wantRaw = u.searchParams.get('raw') === '1'
+        const sendMedia = async (buf: Buffer, ext: string, mime: string, sha1: string, sourceHint: string): Promise<void> => {
+          if (!wantRaw && isEmfOrWmfExt(ext)) {
+            const cacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
+            const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
+            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            const pngHeaders: Record<string, string> = {
+              'cache-control': 'private, no-cache',
+              etag: pngEtag,
+              'x-content-type-options': 'nosniff',
+            }
+            if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
+              res.writeHead(304, pngHeaders)
+              res.end('')
+              return
+            }
+            const raster = await rasterizeEmfToPng({
+              inputPath: sourceHint,
+              bytes: buf,
+              cacheDir,
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              if (!raster.cached) {
+                try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
+              }
+              res.writeHead(200, { 'content-type': 'image/png', ...pngHeaders })
+              res.end(raster.png)
+              return
+            }
+          }
+          const etag = 'W/"' + sha1 + '"'
+          const baseHeaders: Record<string, string> = {
+            'cache-control': 'private, no-cache',
+            etag,
+            'x-content-type-options': 'nosniff',
+            ...(ext === '.svg' ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
+          }
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, baseHeaders)
+            res.end('')
+            return
+          }
+          res.writeHead(200, { 'content-type': mime, ...baseHeaders })
+          res.end(buf)
+        }
+
+        if (rawRel === '') {
+          const outExt = extname((node.output ?? '').trim()).toLowerCase()
+          const mime = mediaMimeOf(outExt)
+          if (mime === '') {
+            return sendErr(res, 400, '该节点不是可预览图片产物（仅支持 svg/png/jpg/jpeg/webp/gif/bmp/emf/wmf）：' + String(node.output ?? ''))
+          }
+          const r = readVersionBytes(project, id, n)
+          if (!r.ok) return sendErr(res, 404, r.error)
+          await sendMedia(r.bytes, outExt, mime, r.entry.sha1, String(node.output ?? ('v' + String(n) + outExt)))
+          return
+        }
+
+        if (isUncPath(rawRel)) return sendErr(res, 403, '路径越界：rel 不允许使用网络共享路径')
+        let decodedRel = rawRel
+        if (rawRel.includes('%')) {
+          try { decodedRel = decodeURIComponent(rawRel) } catch { return sendErr(res, 400, 'rel URL 编码非法') }
+        }
+        if (isUncPath(decodedRel) || isAbsolute(decodedRel) || /^[a-zA-Z]:/.test(decodedRel) || /[\u0000-\u001f]/.test(decodedRel)) {
+          return sendErr(res, 403, '路径越界：rel 仅允许项目内相对路径')
+        }
+        const cleanedRel = decodedRel.replace(/\\/g, '/').replace(/^\.\//, '')
+        const segs = cleanedRel.split('/')
+        if (segs.some((s) => s === '' || s === '.' || s === '..')) {
+          return sendErr(res, 403, '路径越界：rel 包含非法路径段')
+        }
+        const normRel = segs.join('/')
+        const relExt = extname(normRel).toLowerCase()
+        const mime = mediaMimeOf(relExt)
+        if (mime === '') {
+          return sendErr(res, 400, '只支持预览图片快照（svg/png/jpg/jpeg/webp/gif/bmp/emf/wmf）：' + normRel)
+        }
+
+        const list = listVersions(project, id)
+        const targetEntry = list.versions.find((v) => v.n === n)
+        if (targetEntry == null) {
+          return sendErr(res, 404, '版本 v' + String(n) + ' 不存在')
+        }
+        const matchSnap = (snaps: typeof targetEntry.mediaSnapshots) => {
+          if (snaps == null || snaps.length === 0) return null
+          const exact = snaps.find((s) => s.rel === normRel)
+          if (exact != null) return exact
+          const low = normRel.toLowerCase()
+          return snaps.find((s) => s.rel.toLowerCase() === low) ?? null
+        }
+        let snap = matchSnap(targetEntry.mediaSnapshots)
+        if (snap == null) {
+          const earlier = list.versions.filter((v) => v.n < n).sort((a, b) => b.n - a.n)
+          for (const v of earlier) {
+            const hit = matchSnap(v.mediaSnapshots)
+            if (hit != null) { snap = hit; break }
+          }
+        }
+        if (snap == null) {
+          const later = list.versions.filter((v) => v.n > n).sort((a, b) => a.n - b.n)
+          for (const v of later) {
+            const hit = matchSnap(v.mediaSnapshots)
+            if (hit != null) { snap = hit; break }
+          }
+        }
+        if (snap == null) {
+          return sendErr(res, 404, '版本 v' + String(n) + ' 中没有该图片的快照：' + normRel)
+        }
+        const vDir = resolvePath(versionsDir(project, id))
+        const snapAbs = resolvePath(vDir, snap.file)
+        const normFs = (x: string): string => (process.platform === 'win32' ? x.toLowerCase() : x)
+        if (!normFs(snapAbs).startsWith(normFs(vDir) + pathSep)) {
+          return sendErr(res, 403, '快照文件路径越界')
+        }
+        if (!existsSync(snapAbs)) {
+          return sendErr(res, 404, '版本 v' + String(n) + ' 的媒体快照文件不在了：' + snap.file)
+        }
+        try {
+          const buf = readFileSync(snapAbs)
+          await sendMedia(buf, relExt, mime, snap.sha1, snapAbs)
+        } catch (e) {
+          return sendErr(res, 500, '读取媒体快照失败：' + errText(e))
+        }
+        return
       },
     },
     /**

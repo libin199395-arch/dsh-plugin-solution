@@ -10,8 +10,8 @@
 import { readdirSync, rmSync, statSync, type Dirent, type Stats } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-/** 图片扩展名：与 `GET /content/media` 同一份口径 —— 能在面板里看，才谈得上回填 */
-const IMAGE_EXTS = new Set(['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff'])
+/** 图片扩展名：与 `GET /content/media` 同一份口径 —— 能在面板里看，才谈得上回填与复用 */
+const IMAGE_EXTS = new Set(['svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'emf', 'wmf'])
 
 export function imageExtOf(p: string): string {
   const m = /\.([a-z0-9]+)$/i.exec(p)

@@ -47,6 +47,7 @@ export interface ImHistorySnapshot {
   updatedAt: string
   messages: ChatMessageItem[]
   metrics?: SessionMetrics | null
+  continuedFrom?: string[]
 }
 
 export interface SharedHomeThreadsFile {
@@ -296,6 +297,21 @@ function hasValidMetrics(m: SessionMetrics | null | undefined): m is SessionMetr
   return m != null && typeof m === 'object' && ((m.steps ?? 0) > 0 || (m.totalTokens ?? 0) > 0)
 }
 
+function normalizeContinuedFrom(...lists: Array<readonly string[] | undefined>): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      const s = typeof item === 'string' ? item.trim() : ''
+      if (s === '' || seen.has(s)) continue
+      seen.add(s)
+      out.push(s)
+    }
+  }
+  return out
+}
+
 /** 读取指定会话的历史快照；不存在或损坏时返回 `null` */
 export function readImHistorySnapshot(historyDir: string, threadId: string): ImHistorySnapshot | null {
   const dir = String(historyDir ?? '').trim()
@@ -309,6 +325,7 @@ export function readImHistorySnapshot(historyDir: string, threadId: string): ImH
       return null
     }
     const messages = mergeImHistoryMessages(raw.messages as ChatMessageItem[], [])
+    const continuedFrom = normalizeContinuedFrom(raw.continuedFrom)
     return {
       version: 1,
       threadId: typeof raw.threadId === 'string' && raw.threadId.trim() !== '' ? raw.threadId.trim() : tid,
@@ -316,6 +333,7 @@ export function readImHistorySnapshot(historyDir: string, threadId: string): ImH
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
       messages,
       ...(hasValidMetrics(raw.metrics) ? { metrics: raw.metrics } : {}),
+      ...(continuedFrom.length > 0 ? { continuedFrom } : {}),
     }
   } catch {
     return null
@@ -323,8 +341,9 @@ export function readImHistorySnapshot(historyDir: string, threadId: string): ImH
 }
 
 /**
- * 合并写入会话历史快照：先读已有快照并与 `input.messages` 去重保序合并，再通过 `writeFileSyncRetry` 落盘。
- * 合并后消息为空时不写空壳文件，返回 `null`。
+ * 写入会话历史快照：默认先读已有快照并与 `input.messages` 去重保序合并；
+ * 当 `replace === true` 时以本次清洗后的消息与指标直接覆盖落盘（并清空 `continuedFrom`），用于全新派工/重审隔离旧跑次。
+ * 最终消息为空时不写空壳文件，返回 `null`。
  */
 export function writeImHistorySnapshot(
   historyDir: string,
@@ -333,24 +352,31 @@ export function writeImHistorySnapshot(
     sessionId: string
     messages: readonly ChatMessageItem[]
     metrics?: SessionMetrics | null
+    replace?: boolean
+    continuedFrom?: readonly string[]
   },
 ): ImHistorySnapshot | null {
   const dir = String(historyDir ?? '').trim()
   const tid = String(input.threadId ?? '').trim()
   if (dir === '' || tid === '') return null
-  const existing = readImHistorySnapshot(dir, tid)
+  const replace = input.replace === true
+  const existing = replace ? null : readImHistorySnapshot(dir, tid)
   const merged = mergeImHistoryMessages(existing?.messages ?? [], input.messages ?? [])
   if (merged.length === 0) return null
   const nextMetrics = hasValidMetrics(input.metrics)
     ? input.metrics
-    : (hasValidMetrics(existing?.metrics) ? existing!.metrics : null)
+    : (!replace && hasValidMetrics(existing?.metrics) ? existing!.metrics : null)
+  const nextContinuedFrom = replace
+    ? []
+    : normalizeContinuedFrom(existing?.continuedFrom, input.continuedFrom)
   const snapshot: ImHistorySnapshot = {
     version: 1,
     threadId: tid,
-    sessionId: String(input.sessionId ?? '').trim() || existing?.sessionId || '',
+    sessionId: String(input.sessionId ?? '').trim() || (!replace ? (existing?.sessionId || '') : ''),
     updatedAt: new Date().toISOString(),
     messages: merged,
     ...(nextMetrics != null ? { metrics: nextMetrics } : {}),
+    ...(nextContinuedFrom.length > 0 ? { continuedFrom: nextContinuedFrom } : {}),
   }
   mkdirSync(dir, { recursive: true })
   const file = join(dir, safeImHistoryFileName(tid))
@@ -370,6 +396,34 @@ export function deleteImHistorySnapshot(historyDir: string, threadId: string): v
 }
 
 /**
+ * 判定读取节点/审稿会话时是否应叠加磁盘历史快照，防止重生成/重派/重审后旧跑次快照与当前会话串台。
+ */
+export function shouldMergeHistorySnapshotForSession(opts: {
+  kind: 'unit' | 'review'
+  sessionId: string
+  extractedCount: number
+  snapshot: ImHistorySnapshot | null
+}): boolean {
+  const snapshot = opts.snapshot
+  if (snapshot == null || snapshot.messages.length === 0) return false
+  const sessionId = String(opts.sessionId ?? '').trim()
+  const snapSid = String(snapshot.sessionId ?? '').trim()
+  if (opts.kind === 'review') {
+    if (opts.extractedCount > 0) return false
+    return sessionId === '' || snapSid === '' || snapSid === sessionId
+  }
+  const isContinued = sessionId.startsWith('im-unit-')
+    || (sessionId !== '' && Array.isArray(snapshot.continuedFrom) && snapshot.continuedFrom.length > 0 && snapSid === sessionId)
+  if (sessionId !== '' && snapSid !== '' && snapSid !== sessionId && !isContinued) {
+    return false
+  }
+  if (opts.extractedCount > 0 && !isContinued) {
+    return false
+  }
+  return true
+}
+
+/**
  * 从内存事件或本机宿主会话日志提取聊天消息并落盘快照（供写手/审稿结算等场景复用）。
  */
 export function persistSessionHistorySnapshot(
@@ -380,6 +434,8 @@ export function persistSessionHistorySnapshot(
     projectDir?: string
     memoryEvents?: readonly unknown[] | null
     dshHome?: string
+    replace?: boolean
+    continuedFrom?: readonly string[]
   },
 ): ImHistorySnapshot | null {
   const sid = String(opts.sessionId ?? '').trim()
@@ -395,6 +451,8 @@ export function persistSessionHistorySnapshot(
     sessionId: sid,
     messages: extracted.messages,
     metrics: extracted.metrics,
+    ...(opts.replace !== undefined ? { replace: opts.replace } : {}),
+    ...(opts.continuedFrom != null ? { continuedFrom: opts.continuedFrom } : {}),
   })
 }
 

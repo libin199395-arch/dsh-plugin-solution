@@ -3,10 +3,19 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { writeFileSyncRetry } from '../fsretry.js'
-import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
+import { imageExtOf, isImagePath, isInside } from '../editmedia.js'
+import {
+  extractKnowledgeIdFromMaterialPath,
+  knowledgeAssetsDir,
+  knowledgeAssetsDirOfMaterialPath,
+  projectKnowledgeSnapshotDir,
+  readProjectKnowledgeConfig,
+  resolveKnowledgeDataRootForProject,
+} from '../knowledge.js'
 import { resolveNodeType } from '../nodetype.js'
 import { effectiveRunner, resolveFrom } from '../scenepath.js'
 import type { Scenario } from '../scenario.js'
@@ -28,7 +37,7 @@ import { planDispatch, poolOfUnit, type DispatchPlan } from '../pools.js'
 import { blocksDownstream, fromUnit, toBoardPatch } from '../statemachine.js'
 import { acquireLease } from '../lease.js'
 import { appendEvent, load, save, withLock } from '../store.js'
-import { finalMaterialsOf } from '../materials.js'
+import { existingMaterials, finalMaterialsOf, resolveMaterials } from '../materials.js'
 import { currentBaselineRef } from '../manifest.js'
 import { archiveVersion } from '../versions.js'
 import { concurrencyOf, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
@@ -138,6 +147,516 @@ function isTextArtifact(rel: string): boolean {
   return ext === '' || TEXT_ARTIFACT_EXTS.has(ext)
 }
 
+export interface MaterializeSettledImagesResult {
+  copied: number
+  rewritten: number
+  missing: string[]
+}
+
+function safeDecodeImageUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function splitMarkdownImageInner(innerRaw: string): { rawPath: string; titleSuffix: string } {
+  const s = innerRaw.trim()
+  if (s.startsWith('<')) {
+    const close = s.indexOf('>')
+    if (close > 1) {
+      return {
+        rawPath: s.slice(1, close).trim(),
+        titleSuffix: s.slice(close + 1),
+      }
+    }
+  }
+  const titleMatch = /(\s+(?:"[^"]*"|'[^']*'))$/.exec(s)
+  if (titleMatch != null) {
+    return {
+      rawPath: s.slice(0, titleMatch.index).trim(),
+      titleSuffix: titleMatch[1],
+    }
+  }
+  return { rawPath: s, titleSuffix: '' }
+}
+
+function isRemoteOrDataImageTarget(target: string): boolean {
+  return /^(?:https?:|data:|mailto:|#)/i.test(target.trim())
+}
+
+function hasPathTraversal(rel: string): boolean {
+  return /(?:^|\/)\.\.(?:\/|$)/.test(rel.replace(/\\/g, '/'))
+}
+
+function sanitizeMediaFileName(nameRaw: string, fallbackExt: string): string {
+  const base = basename(nameRaw.replace(/\\/g, '/')).trim()
+  const cleaned = base
+    .replace(/\s+/g, '_')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/^\.+/, '')
+  if (cleaned === '') return `img.${fallbackExt}`
+  if (imageExtOf(cleaned) === '') return `${cleaned}.${fallbackExt}`
+  return cleaned
+}
+
+function sha1OfFile(abs: string): string {
+  return createHash('sha1').update(readFileSync(abs)).digest('hex')
+}
+
+function isExistingImageFile(absPath: string, withinRoot?: string): string | null {
+  const resolved = resolve(absPath)
+  if (withinRoot != null && !isInside(withinRoot, resolved)) return null
+  if (!existsSync(resolved)) return null
+  try {
+    if (!statSync(resolved).isFile()) return null
+  } catch {
+    return null
+  }
+  return isImagePath(resolved) ? resolved : null
+}
+
+function isNonEmptyImageFile(absPath: string): boolean {
+  const hit = isExistingImageFile(absPath)
+  if (hit == null) return false
+  try {
+    const st = statSync(hit)
+    if (st.size <= 0) return false
+    if (extname(hit).toLowerCase() === '.svg') {
+      return readFileSync(hit, 'utf8').trim() !== ''
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function listDirImageNames(dir: string): string[] {
+  if (!existsSync(dir)) return []
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.') && isImagePath(e.name))
+      .map((e) => e.name)
+  } catch {
+    return []
+  }
+}
+
+function findImageInDirByName(dir: string, targetName: string): string | null {
+  if (targetName === '' || hasPathTraversal(targetName)) return null
+  const direct = isExistingImageFile(join(dir, targetName), dir)
+  if (direct != null) return direct
+  const lower = targetName.toLowerCase()
+  for (const name of listDirImageNames(dir)) {
+    if (name.toLowerCase() === lower) {
+      const hit = isExistingImageFile(join(dir, name), dir)
+      if (hit != null) return hit
+    }
+  }
+  return null
+}
+
+function collectKnowledgeAssetDirsForUnit(
+  project: string,
+  unit: Unit,
+  board?: Board | null,
+  scenario?: Scenario | null,
+): { kbAssets: Array<{ kbId: string; dir: string }>; materialImages: string[] } {
+  const kbAssets: Array<{ kbId: string; dir: string }> = []
+  const seenDir = new Set<string>()
+  const materialImages: string[] = []
+  const seenMat = new Set<string>()
+
+  const pushKbDir = (kbId: string, dir: string): void => {
+    if (dir === '' || !existsSync(dir)) return
+    try {
+      if (!statSync(dir).isDirectory()) return
+    } catch {
+      return
+    }
+    const key = resolve(dir).toLowerCase()
+    if (seenDir.has(key)) return
+    seenDir.add(key)
+    kbAssets.push({ kbId, dir: resolve(dir) })
+  }
+
+  const mats = existingMaterials(resolveMaterials(project, unit, { board: board ?? null, scenario: scenario ?? null }))
+  for (const m of mats) {
+    const kbDir = knowledgeAssetsDirOfMaterialPath(m.abs)
+    if (kbDir != null) {
+      pushKbDir(extractKnowledgeIdFromMaterialPath(m.abs) ?? '', kbDir)
+    } else if (isImagePath(m.abs)) {
+      const key = resolve(m.abs).toLowerCase()
+      if (!seenMat.has(key)) {
+        seenMat.add(key)
+        materialImages.push(resolve(m.abs))
+      }
+    }
+  }
+
+  // 补充扫描项目已绑定的知识库（含基准/章/节）以及离线快照 `_源/知识快照/<kbId>/assets/`
+  const dataRoot = resolveKnowledgeDataRootForProject(project)
+  const cfg = readProjectKnowledgeConfig(project)
+  const boundIds = new Set<string>()
+  for (const r of cfg.baseline) boundIds.add(r.id)
+  for (const list of Object.values(cfg.chapterRefs ?? {})) {
+    for (const r of list) boundIds.add(r.id)
+  }
+  for (const list of Object.values(cfg.unitRefs ?? {})) {
+    for (const r of list) boundIds.add(r.id)
+  }
+  for (const kbId of boundIds) {
+    if (dataRoot !== '') pushKbDir(kbId, knowledgeAssetsDir(dataRoot, kbId))
+    pushKbDir(kbId, join(projectKnowledgeSnapshotDir(project, kbId), 'assets'))
+  }
+
+  const snapRoot = join(project, '_源', '知识快照')
+  if (existsSync(snapRoot)) {
+    try {
+      for (const ent of readdirSync(snapRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue
+        pushKbDir(ent.name, join(snapRoot, ent.name, 'assets'))
+      }
+    } catch { /* ignore */ }
+  }
+
+  return { kbAssets, materialImages }
+}
+
+/**
+ * 写手结算前自动入库正文中引用的素材库/知识库原图（支持 png/jpg/jpeg/gif/webp/bmp/tif/tiff/svg/emf/wmf）：
+ *  1. 已在项目 `_源/` 下的合法图片保持不动（反斜杠规范为正斜杠）；
+ *  2. 命中项目 `素材库/`（含 `素材库/<unitId>/`、`素材库/_im/` 与节点图片素材）按 SHA-1 去重复制到 `_源/媒体/` 并改写相对路径；
+ *  3. 命中本节/项目知识库 `assets/`（含全局与 `_源/知识快照/<kbId>/assets/`）按 SHA-1 去重复制到 `_源/媒体/` 并改写相对路径；
+ *  4. 均未命中则记录到 `missing`，保持原正文不动、不删原句。
+ */
+export function materializeSettledUnitImages(opts: {
+  project: string
+  unit: Unit
+  board: Board
+  scenario: Scenario | null
+}): MaterializeSettledImagesResult {
+  const rel = String(opts.unit.output ?? '').trim().replace(/\\/g, '/')
+  if (rel === '' || !/\.(?:md|markdown)$/i.test(rel)) {
+    return { copied: 0, rewritten: 0, missing: [] }
+  }
+  const abs = join(opts.project, rel)
+  if (!existsSync(abs)) return { copied: 0, rewritten: 0, missing: [] }
+  try {
+    if (!statSync(abs).isFile()) return { copied: 0, rewritten: 0, missing: [] }
+  } catch {
+    return { copied: 0, rewritten: 0, missing: [] }
+  }
+
+  let raw = ''
+  try {
+    raw = readFileSync(abs, 'utf8')
+  } catch {
+    return { copied: 0, rewritten: 0, missing: [] }
+  }
+
+  const projRoot = resolve(opts.project)
+  const sourceRoot = resolve(join(projRoot, '_源'))
+  const libRoot = resolve(join(projRoot, '素材库'))
+  const mediaRoot = resolve(join(projRoot, '_源', '媒体'))
+  const figRoot = resolve(join(projRoot, '_源', '图'))
+  const unitId = String(opts.unit.id ?? '').trim()
+  const safeUnitId = unitId !== '' && !/[\\/]/.test(unitId) && !unitId.includes('..') ? unitId : ''
+
+  let kbCache: { kbAssets: Array<{ kbId: string; dir: string }>; materialImages: string[] } | null = null
+  const getKbContext = () => {
+    if (kbCache == null) {
+      kbCache = collectKnowledgeAssetDirsForUnit(opts.project, opts.unit, opts.board, opts.scenario)
+    }
+    return kbCache
+  }
+
+  let copied = 0
+  let rewritten = 0
+  const missing: string[] = []
+  const missingSet = new Set<string>()
+
+  const copyToMedia = (srcAbs: string): string => {
+    const ext = imageExtOf(srcAbs)
+    const safeName = sanitizeMediaFileName(basename(srcAbs), ext || 'png')
+    const srcSha1 = sha1OfFile(srcAbs)
+    let candidateName = safeName
+    let destAbs = resolve(join(mediaRoot, candidateName))
+
+    const existingSha = (target: string): string | null => {
+      if (!existsSync(target)) return null
+      try {
+        if (statSync(target).isFile()) return sha1OfFile(target)
+      } catch { /* ignore */ }
+      return null
+    }
+
+    const curSha = existingSha(destAbs)
+    if (curSha != null && curSha !== srcSha1) {
+      const dot = safeName.lastIndexOf('.')
+      const stem = dot > 0 ? safeName.slice(0, dot) : safeName
+      const extPart = dot > 0 ? safeName.slice(dot) : (ext !== '' ? `.${ext}` : '')
+      candidateName = `${stem}-${srcSha1.slice(0, 8)}${extPart}`
+      destAbs = resolve(join(mediaRoot, candidateName))
+    }
+
+    if (existingSha(destAbs) !== srcSha1) {
+      mkdirSync(mediaRoot, { recursive: true })
+      copyFileSync(srcAbs, destAbs)
+      copied += 1
+    }
+    return `_源/媒体/${candidateName}`
+  }
+
+  const lines = raw.split('\n')
+  let inFence = false
+  let fenceChar = ''
+  const outLines = lines.map((line) => {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      if (!inFence) { inFence = true; fenceChar = ch }
+      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
+      return line
+    }
+    if (inFence) return line
+
+    return line.replace(/!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g, (full, alt: string, inner: string) => {
+      const { rawPath, titleSuffix } = splitMarkdownImageInner(inner)
+      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) return full
+
+      const decoded = safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
+      const clean = decoded.replace(/[?#].*$/, '')
+      if (!isImagePath(clean)) return full
+
+      const absLike = isAbsolute(clean) || /^[A-Za-z]:\//.test(clean)
+      const base = basename(clean)
+
+      // 1) 已在项目 `_源/`（如 `_源/图/`、`_源/媒体/`）下存在的合法图片：保持不变（反斜杠规范为正斜杠）
+      if (!absLike && !hasPathTraversal(clean)) {
+        const hitInSource = isExistingImageFile(join(projRoot, clean), sourceRoot)
+        if (hitInSource != null) {
+          const relNorm = relative(projRoot, hitInSource).replace(/\\/g, '/')
+          if (relNorm !== rawPath) {
+            rewritten += 1
+            return `![${alt}](${relNorm}${titleSuffix})`
+          }
+          return full
+        }
+      } else if (!absLike && hasPathTraversal(clean)) {
+        const hitRelMd = isExistingImageFile(join(dirname(abs), clean), sourceRoot)
+        if (hitRelMd != null) {
+          const relNorm = relative(projRoot, hitRelMd).replace(/\\/g, '/')
+          if (relNorm !== rawPath) {
+            rewritten += 1
+            return `![${alt}](${relNorm}${titleSuffix})`
+          }
+          return full
+        }
+      } else if (absLike) {
+        const hitAbsSource = isExistingImageFile(clean, sourceRoot)
+        if (hitAbsSource != null) {
+          const relNorm = relative(projRoot, hitAbsSource).replace(/\\/g, '/')
+          if (relNorm !== rawPath) {
+            rewritten += 1
+            return `![${alt}](${relNorm}${titleSuffix})`
+          }
+          return full
+        }
+      }
+
+      // 2) 在项目 `素材库/`（相对路径或按文件名在 素材库/、素材库/<unitId>/、素材库/_im/ 及节点图片素材）命中
+      let hitMaterial: string | null = null
+      if (!absLike && !hasPathTraversal(clean)) {
+        hitMaterial = isExistingImageFile(join(projRoot, clean), libRoot)
+          ?? isExistingImageFile(join(libRoot, clean), libRoot)
+      } else if (absLike) {
+        hitMaterial = isExistingImageFile(clean, libRoot)
+      }
+      if (hitMaterial == null && base !== '' && !hasPathTraversal(base)) {
+        if (safeUnitId !== '') {
+          hitMaterial = findImageInDirByName(join(libRoot, safeUnitId), base)
+        }
+        if (hitMaterial == null) hitMaterial = findImageInDirByName(join(libRoot, '_im'), base)
+        if (hitMaterial == null) hitMaterial = findImageInDirByName(libRoot, base)
+      }
+      if (hitMaterial == null) {
+        const { materialImages } = getKbContext()
+        if (absLike) {
+          const low = resolve(clean).toLowerCase()
+          const matched = materialImages.find((p) => p.toLowerCase() === low)
+          if (matched != null) hitMaterial = isExistingImageFile(matched)
+        }
+        if (hitMaterial == null && base !== '') {
+          const baseLow = base.toLowerCase()
+          const matched = materialImages.find((p) => basename(p).toLowerCase() === baseLow)
+          if (matched != null) hitMaterial = isExistingImageFile(matched)
+        }
+      }
+      if (hitMaterial != null) {
+        const destRel = copyToMedia(hitMaterial)
+        if (destRel !== rawPath) rewritten += 1
+        return `![${alt}](${destRel}${titleSuffix})`
+      }
+
+      // 3) 在本节关联的知识库 `assets/` 目录与项目离线快照 `_源/知识快照/<kbId>/assets/` 中命中
+      const { kbAssets } = getKbContext()
+      let hitKb: string | null = null
+      if (kbAssets.length > 0) {
+        if (absLike) {
+          for (const entry of kbAssets) {
+            hitKb = isExistingImageFile(clean, entry.dir)
+            if (hitKb != null) break
+          }
+        }
+        if (hitKb == null) {
+          const mKbRel = /^([a-z0-9][a-z0-9_-]{1,62})\/assets\/(.+)$/i.exec(clean)
+          if (mKbRel != null && !hasPathTraversal(mKbRel[2])) {
+            const targetKbId = mKbRel[1].toLowerCase()
+            const subRel = mKbRel[2]
+            const ordered = [
+              ...kbAssets.filter((x) => x.kbId.toLowerCase() === targetKbId),
+              ...kbAssets.filter((x) => x.kbId.toLowerCase() !== targetKbId),
+            ]
+            for (const entry of ordered) {
+              hitKb = isExistingImageFile(join(entry.dir, subRel), entry.dir)
+                ?? findImageInDirByName(entry.dir, basename(subRel))
+              if (hitKb != null) break
+            }
+          }
+        }
+        if (hitKb == null) {
+          const mAssetsRel = /^assets\/(.+)$/i.exec(clean)
+          if (mAssetsRel != null && !hasPathTraversal(mAssetsRel[1])) {
+            const subRel = mAssetsRel[1]
+            for (const entry of kbAssets) {
+              hitKb = isExistingImageFile(join(entry.dir, subRel), entry.dir)
+                ?? findImageInDirByName(entry.dir, basename(subRel))
+              if (hitKb != null) break
+            }
+          }
+        }
+        if (hitKb == null && base !== '' && !hasPathTraversal(base)) {
+          for (const entry of kbAssets) {
+            hitKb = findImageInDirByName(entry.dir, base)
+            if (hitKb != null) break
+          }
+        }
+      }
+      if (hitKb != null) {
+        const destRel = copyToMedia(hitKb)
+        if (destRel !== rawPath) rewritten += 1
+        return `![${alt}](${destRel}${titleSuffix})`
+      }
+
+      // 兜底：若写手只写了裸文件名且 `_源/媒体/` 或 `_源/图/` 已有同名图，则规范化为相对路径
+      if (base !== '' && !hasPathTraversal(base)) {
+        const inMedia = findImageInDirByName(mediaRoot, base)
+        if (inMedia != null) {
+          const relNorm = relative(projRoot, inMedia).replace(/\\/g, '/')
+          if (relNorm !== rawPath) rewritten += 1
+          return `![${alt}](${relNorm}${titleSuffix})`
+        }
+        const inFig = findImageInDirByName(figRoot, base)
+        if (inFig != null) {
+          const relNorm = relative(projRoot, inFig).replace(/\\/g, '/')
+          if (relNorm !== rawPath) rewritten += 1
+          return `![${alt}](${relNorm}${titleSuffix})`
+        }
+      }
+
+      // 4) 均未找到：记录到 missing，保持原正文不变
+      if (!missingSet.has(rawPath)) {
+        missingSet.add(rawPath)
+        missing.push(rawPath)
+      }
+      return full
+    })
+  })
+
+  const nextText = outLines.join('\n')
+  if (rewritten > 0 && nextText !== raw) {
+    writeFileSyncRetry(abs, nextText, 'utf8')
+  }
+  return { copied, rewritten, missing }
+}
+
+function hasSameStemImageInDir(dirAbs: string, expectedStemLower: string): boolean {
+  if (expectedStemLower === '' || !existsSync(dirAbs)) return false
+  for (const name of listDirImageNames(dirAbs)) {
+    const stem = basename(name, extname(name)).toLowerCase()
+    if (stem === expectedStemLower && isNonEmptyImageFile(join(dirAbs, name))) {
+      return true
+    }
+  }
+  return false
+}
+
+function extractReferencedProjectMediaImages(project: string, md: string): string[] {
+  if (md.trim() === '') return []
+  const projRoot = resolve(project)
+  const mediaRoot = resolve(join(projRoot, '_源', '媒体'))
+  const figRoot = resolve(join(projRoot, '_源', '图'))
+  const found: string[] = []
+  const seen = new Set<string>()
+  let inFence = false
+  let fenceChar = ''
+  for (const line of md.split(/\r?\n/)) {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      if (!inFence) { inFence = true; fenceChar = ch }
+      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
+      continue
+    }
+    if (inFence) continue
+    const re = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(line)) != null) {
+      const { rawPath } = splitMarkdownImageInner(m[2])
+      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) continue
+      const clean = safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/[?#].*$/, '')
+      if (clean === '' || isAbsolute(clean) || /^[A-Za-z]:\//.test(clean) || hasPathTraversal(clean)) continue
+      if (!isImagePath(clean)) continue
+      const absImg = resolve(join(projRoot, clean))
+      if (!isInside(mediaRoot, absImg) && !isInside(figRoot, absImg)) continue
+      if (!isNonEmptyImageFile(absImg)) continue
+      const key = absImg.toLowerCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        found.push(absImg)
+      }
+    }
+  }
+  return found
+}
+
+function unitHasReusableImageMaterials(
+  project: string,
+  unit: Unit,
+  opts?: { board?: Board | null; scenario?: Scenario | null },
+): boolean {
+  const mats = existingMaterials(resolveMaterials(project, unit, {
+    board: opts?.board ?? null,
+    scenario: opts?.scenario ?? null,
+  }))
+  for (const m of mats) {
+    if (isImagePath(m.abs)) return true
+    const kbDir = knowledgeAssetsDirOfMaterialPath(m.abs)
+    if (kbDir != null && listDirImageNames(kbDir).length > 0) return true
+  }
+  const cfg = readProjectKnowledgeConfig(project)
+  if (cfg.baseline.length > 0) {
+    const dataRoot = resolveKnowledgeDataRootForProject(project)
+    for (const ref of cfg.baseline) {
+      if (dataRoot !== '' && listDirImageNames(knowledgeAssetsDir(dataRoot, ref.id)).length > 0) return true
+      if (listDirImageNames(join(projectKnowledgeSnapshotDir(project, ref.id), 'assets')).length > 0) return true
+    }
+  }
+  return false
+}
+
 /**
  * 产物判据（2026-11-22 老板定调：**只判「存在 + 非空」**；2026-11-26 对齐「配了必检、多写不拦」）。
  *
@@ -149,15 +668,21 @@ function isTextArtifact(rel: string): boolean {
  * 占位词（待填 / TODO / XXX）也不判了（2026-11-22）——
  * 内容对不对交给技能流程、人审与合稿，代码不替它们做判断。
  */
-export function judge(project: string, u: Unit): { ok: boolean; reasons: string[]; bytes: number } {
+export function judge(
+  project: string,
+  u: Unit,
+  opts?: { board?: Board | null; scenario?: Scenario | null },
+): { ok: boolean; reasons: string[]; bytes: number } {
   const rel = (u.output ?? '').replace(/\\/g, '/')
   const abs = join(project, rel)
   if (!existsSync(abs)) return { ok: false, reasons: ['产物不存在: ' + rel], bytes: 0 }
   const bytes = statSync(abs).size
   const reasons: string[] = []
+  let mainMdText = ''
   try {
     if (isTextArtifact(rel)) {
       const text = readFileSync(abs, 'utf8')
+      if (/\.(?:md|markdown)$/i.test(rel)) mainMdText = text
       if (text.trim() === '') reasons.push('产物为空')
     } else if (bytes <= 0) {
       reasons.push('产物为空')
@@ -169,12 +694,17 @@ export function judge(project: string, u: Unit): { ok: boolean; reasons: string[
    * 2026-11-25 / 2026-11-26（配了必检、多写不拦）：
    * 附加产物 `products` 与附属图产物 `figures` 同样逐项查「存在 + 非空」
    * （文本/svg 检查 trim 非空，二进制检查 size > 0），去重避免同一路径重复报错。
+   * 当预期产物为 `.svg` 且精确路径缺失时，兼容复用原图替代交付：
+   *  1. 同目录存在同文件主名（stem）的合法非空图片文件（png/jpg/emf/wmf 等）；
+   *  2. 主产物正文已实际引用至少一张非空项目内入库原图（`_源/媒体/` 或 `_源/图/`），且本节关联含配图知识库/图片素材或 `_源/媒体/` 存在同 stem 原图。
    */
   const seenExtra = new Set<string>([rel.trim().toLowerCase()])
   const extras = [
     ...(Array.isArray(u.products) ? u.products : []),
     ...(Array.isArray(u.figures) ? u.figures : []),
   ]
+  let cachedReferencedMedia: string[] | null = null
+  let cachedHasReusableImages: boolean | null = null
   for (const raw of extras) {
     const extraRel = String(raw ?? '').trim().replace(/\\/g, '/')
     if (extraRel === '') continue
@@ -182,7 +712,29 @@ export function judge(project: string, u: Unit): { ok: boolean; reasons: string[
     if (seenExtra.has(key)) continue
     seenExtra.add(key)
     const p = join(project, extraRel)
-    if (!existsSync(p)) { reasons.push('产物不存在: ' + extraRel); continue }
+    if (!existsSync(p)) {
+      if (extname(extraRel).toLowerCase() === '.svg') {
+        const expectedStemLower = basename(extraRel, extname(extraRel)).toLowerCase()
+        if (hasSameStemImageInDir(dirname(p), expectedStemLower)) {
+          continue
+        }
+        if (mainMdText !== '') {
+          if (cachedReferencedMedia == null) {
+            cachedReferencedMedia = extractReferencedProjectMediaImages(project, mainMdText)
+          }
+          if (cachedReferencedMedia.length > 0) {
+            const hasMediaStem = hasSameStemImageInDir(join(project, '_源', '媒体'), expectedStemLower)
+            if (hasMediaStem) continue
+            if (cachedHasReusableImages == null) {
+              cachedHasReusableImages = unitHasReusableImageMaterials(project, u, opts)
+            }
+            if (cachedHasReusableImages) continue
+          }
+        }
+      }
+      reasons.push('产物不存在: ' + extraRel)
+      continue
+    }
     try {
       const st = statSync(p)
       if (!st.isFile()) { reasons.push('产物不存在: ' + extraRel); continue }

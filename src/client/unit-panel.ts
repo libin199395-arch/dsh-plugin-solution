@@ -237,6 +237,8 @@ export type UnitPanelProps = {
   onOpenOutline?: () => void
   /** 左侧滑出目录抽屉当前是否展开 */
   outlineOpen?: boolean
+  /** 调整所属章知识库绑定回调 */
+  onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
 }
 
 /** 详情栏标题行 + 主按钮行（v0.26.4：从 UnitPanel 抽出，纯搬运 —— DOM 结构、类名、文案、顺序都不变） */
@@ -525,6 +527,7 @@ export type UnitConfigSheetProps = {
   onPreview: (name: string) => void
   onRemoveInput: (libKey: string) => Promise<boolean>
   onPickFiles: (opts?: { pasteHint?: boolean }) => void
+  onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
   onArtifactUploaded: () => void
   onClose: () => void
   onCancel: () => void
@@ -671,6 +674,7 @@ export function UnitConfigSheet(p: UnitConfigSheetProps): unknown {
               onPreview: p.onPreview,
               onRemoveInput: p.onRemoveInput,
               onPickFiles: p.onPickFiles,
+              onManageChapterKnowledge: p.onManageChapterKnowledge,
               onArtifactUploaded: p.onArtifactUploaded,
             }),
           ),
@@ -694,6 +698,7 @@ function UnitLocalFilesBlock(props: {
   onPreview: (name: string) => void
   onRemoveInput: (libKey: string) => Promise<boolean>
   onPickFiles: (opts?: { pasteHint?: boolean }) => void
+  onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
   onArtifactUploaded: () => void
 }): unknown {
   const n = props.n
@@ -766,6 +771,7 @@ function UnitLocalFilesBlock(props: {
         mats: props.mats,
         toast: props.toast,
         onChanged: props.onArtifactUploaded,
+        onManageChapterKnowledge: props.onManageChapterKnowledge,
       }),
       showArtifactUpload
         ? h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
@@ -2031,6 +2037,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         onPreview: setPreview,
         onRemoveInput: props.onRemoveInput,
         onPickFiles: props.onPickFiles,
+        onManageChapterKnowledge: props.onManageChapterKnowledge,
         onArtifactUploaded: () => { setArtSeq((x) => x + 1); props.onDone?.() },
         closeLabel: '关闭',
         closeDanger: true,
