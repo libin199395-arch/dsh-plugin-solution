@@ -23,7 +23,7 @@ import type { ScriptedOutcome } from '../scripted.js'
 import { outputAbs, renderPacket } from '../packet.js'
 import { briefOf, type LibraryView } from '../briefkit.js'
 import type { UnitBriefView } from '../api.js'
-import { notesSection, type RenderNote } from '../render.js'
+import { BUILTIN_PROMPT_TEMPLATE, notesSection, type RenderNote } from '../render.js'
 import { isSharedPrefixHookActive } from '../shared-prefix.js'
 import { XLSX_CACHE_DIR_REL } from '../xlsxparse.js'
 import { recalculateMarkdownTables } from '../formula.js'
@@ -1077,49 +1077,76 @@ export function promptMissingReason(b: UnitBriefView, lib: LibraryView | null): 
   return ''
 }
 
-/** 插件内置 6 段派工外壳兜底（当 dataRoot/shared/prompt.md 与仓库 shared/prompt.md 均不存在时使用） */
-export const BUILTIN_PROMPT_TEMPLATE = [
-  '{{header}}',
-  '{{rejectBlock}}',
-  '【产物】',
-  '{{products}}',
-  '',
-  '【过程文件】',
-  '存储路径：{{workDir}}',
-  '',
-  '【可用技能】',
-  '{{skillsBlock}}',
-  '',
-  '【具体要求】',
-  '{{promptSections}}',
-  '',
-  '【素材】',
-  '{{materialsBlock}}',
-  '',
-  '【用户补充交代】（不改变产物及产物路径）',
-  '{{exceptions}}',
-  '',
-].join('\n')
+export { BUILTIN_PROMPT_TEMPLATE }
 
-/** 读场景的派工模板；无场景时降级读「数据根/shared/prompt.md」，再退回插件自带 shared/prompt.md，最终退回内置骨架 */
-export function readPromptTemplate(scenario: Scenario | null, sharedRoot = ''): string {
-  if (scenario == null) {
-    const candidates = [
-      sharedRoot !== '' ? join(sharedRoot, 'prompt.md') : '',
-      join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'shared', 'prompt.md'),
-    ].filter((p) => p !== '')
-    for (const p of candidates) {
-      try {
-        return readFileSync(p, 'utf8')
-      } catch { /* 试下一个 */ }
+/** 派工模板核心占位符校验：至少包含任一核心/兼容单元派工占位符，方可视为有效派工外壳（兼容只含 {{title}} 的历史模板） */
+const CORE_PROMPT_PLACEHOLDER_RE = /\{\{\s*(?:header|products|promptSections|materialsBlock|output|unit\.output|brief|instruction|title|unitId|compactHeader|supplements)\s*\}\}/
+
+/**
+ * 规整派工模板，防止无占位符的残废 prompt.md 导致所有写手丢失产物路径、写作要求与素材清单。
+ * - 空模板 → 回退内置 6 段骨架；
+ * - 已含核心派工占位符 → 原样保留；
+ * - 历史残废默认文案（`# 通用方案写作指令` 开头且不含 `{{`）→ 直接替换为内置 6 段骨架；
+ * - 其它无占位符自定义纯文本 → 保留为前置说明并拼在内置 6 段骨架之前。
+ */
+export function normalizePromptTemplate(raw: string): { text: string; repaired: boolean } {
+  const text = String(raw ?? '')
+  const trimmed = text.trim()
+  if (trimmed === '') {
+    return { text: BUILTIN_PROMPT_TEMPLATE, repaired: true }
+  }
+  if (CORE_PROMPT_PLACEHOLDER_RE.test(text)) {
+    return { text, repaired: false }
+  }
+  if (trimmed.startsWith('# 通用方案写作指令') && !trimmed.includes('{{')) {
+    return { text: BUILTIN_PROMPT_TEMPLATE, repaired: true }
+  }
+  return { text: `${trimmed}\n\n${BUILTIN_PROMPT_TEMPLATE}`, repaired: true }
+}
+
+export interface ReadPromptTemplateMeta {
+  repaired?: boolean
+  source?: string
+}
+
+/** 读场景的派工模板；读不到或为空时依次回退「数据根/shared/prompt.md」→ 插件自带 shared/prompt.md → 内置 6 段骨架，并经 normalizePromptTemplate 自愈兜底 */
+export function readPromptTemplate(
+  scenario: Scenario | null,
+  sharedRoot = '',
+  meta?: ReadPromptTemplateMeta,
+): string {
+  const rawCandidates = [
+    scenario != null && String(scenario.dispatch.prompt ?? '').trim() !== ''
+      ? resolveFrom(scenario.dir, scenario.dispatch.prompt)
+      : '',
+    sharedRoot !== '' ? join(sharedRoot, 'prompt.md') : '',
+    join(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'), 'shared', 'prompt.md'),
+  ].filter((p) => p !== '')
+  const candidates = [...new Set(rawCandidates.map((p) => resolve(p)))]
+  let emptySource = ''
+  for (const p of candidates) {
+    let raw: string
+    try {
+      raw = readFileSync(p, 'utf8')
+    } catch {
+      continue
     }
-    return BUILTIN_PROMPT_TEMPLATE
+    if (raw.trim() === '') {
+      if (emptySource === '') emptySource = p
+      continue
+    }
+    const normalized = normalizePromptTemplate(raw)
+    if (meta != null) {
+      meta.repaired = normalized.repaired
+      meta.source = p
+    }
+    return normalized.text
   }
-  try {
-    return readFileSync(resolveFrom(scenario.dir, scenario.dispatch.prompt), 'utf8')
-  } catch {
-    return ''
+  if (meta != null) {
+    meta.repaired = scenario != null || emptySource !== ''
+    meta.source = emptySource !== '' ? emptySource : (candidates[0] ?? 'builtin')
   }
+  return BUILTIN_PROMPT_TEMPLATE
 }
 
 /**

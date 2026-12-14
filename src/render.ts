@@ -128,6 +128,30 @@ export interface RenderContext {
   handler?: string
 }
 
+/** 插件内置 6 段派工外壳兜底（当 dataRoot/shared/prompt.md 与仓库 shared/prompt.md 均不存在，或空白场景初始化 shared/prompt.md 时使用） */
+export const BUILTIN_PROMPT_TEMPLATE = [
+  '{{header}}',
+  '{{rejectBlock}}',
+  '【产物】',
+  '{{products}}',
+  '',
+  '【过程文件】',
+  '存储路径：{{workDir}}',
+  '',
+  '【可用技能】',
+  '{{skillsBlock}}',
+  '',
+  '【具体要求】',
+  '{{promptSections}}',
+  '',
+  '【素材】',
+  '{{materialsBlock}}',
+  '',
+  '【用户补充交代】（不改变产物及产物路径）',
+  '{{exceptions}}',
+  '',
+].join('\n')
+
 /** 规范占位符名（不含别名）。 */
 export const PLACEHOLDERS: readonly string[] = [
   'dialog',

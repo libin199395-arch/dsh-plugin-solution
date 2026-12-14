@@ -582,7 +582,15 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
   const scenario = deps.resolveScenario?.(loaded.board) ?? null
   const cardDir = scenario != null ? cardDirAbs(scenario) : deps.cardDir
   const figureCardDir = scenario != null ? figureCardDirAbs(scenario) : ''
-  const promptTemplate = readPromptTemplate(scenario, deps.sharedRoot ?? '')
+  const promptTemplateMeta: { repaired?: boolean; source?: string } = {}
+  const promptTemplate = readPromptTemplate(scenario, deps.sharedRoot ?? '', promptTemplateMeta)
+  if (promptTemplateMeta.repaired === true) {
+    deps.log('prompt template missing placeholders, fell back to builtin 6-section shell', {
+      runId,
+      scenario: scenario?.name ?? '',
+      source: promptTemplateMeta.source ?? '',
+    })
+  }
   // 节点库：**每波一次**（sync，按 `_index.json` 的 mtime 缓存），不进单元循环
   // （148 json + 146 md 的读盘不能按单元重复做；设计 §7「性能」；场景缺失时自动回落全局节点库）
   const lib = openLibraryWithFallback(scenario, deps.scenarioRoots, deps.dataRoot)

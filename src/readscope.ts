@@ -13,7 +13,7 @@
  *
  * 纯逻辑 + 一张进程内 Map：不落盘、不碰网络，测试可离线跑。
  */
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, posix as pathPosix, resolve, win32 as pathWin32 } from 'node:path'
 
 import { outputAbs, projectKey } from './artifact.js'
 import { canRead, canWrite, scopeOf, type ScopeSpec } from './scope.js'
@@ -164,9 +164,74 @@ export function shellPathsOf(command: string, cwd: string): string[] {
     if (clean === '') return
     out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
   }
-  for (const m of command.matchAll(/[A-Za-z]:[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
-  for (const m of command.matchAll(/(?:^|[\s"'=(])(\.\.[\\/][^\s"'`|&;<>)]*)/g)) add(m[1])
+  // 优先抽取引号包裹的 Windows 绝对路径（兼容含空格目录如 "C:\Program Files\...\python.exe"），并禁止跨越第二个盘符冒号
+  const rest = command.replace(
+    /(?:"([A-Za-z]:[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:[\\/][^"'`|&;<>:]+)')/g,
+    (_m, dq: string | undefined, sq: string | undefined) => {
+      add(dq ?? sq ?? '')
+      return ' '
+    },
+  )
+  for (const m of rest.matchAll(/[A-Za-z]:[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
+  for (const m of rest.matchAll(/(?:^|[\s"'=(])(\.\.[\\/][^\s"'`|&;<>)]*)/g)) add(m[1])
   return [...new Set(out)]
+}
+
+/** Windows 受信任运行时/系统可执行扩展名 */
+const WIN_EXEC_EXT_RE = /\.(?:exe|cmd|bat)$/i
+/** Unix 常见 bin 可执行文件名（不含文档/数据扩展名，允许版本号后缀如 python3.11） */
+const UNIX_BIN_NAME_RE = /^[A-Za-z0-9_+-]+(?:\.\d+)*$/
+/** 非 bin 子目录下允许的 Unix 解释器文件名 */
+const UNIX_RUNTIME_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|pip(?:\d+(?:\.\d+)*)?|node|npm|npx|uv|deno|bun)$/
+
+/**
+ * 判 `absPath` 是否为受信任的宿主运行时解释器或系统标准命令行可执行文件。
+ *
+ * 仅用于 `SHELL_TOOLS`（`pwsh`/`bash`/`shell`）路径预检豁免，不影响 `READ_TOOLS`/`WRITE_TOOLS`：
+ * - 放行 `<dshHome>/dsh-runtimes/` 下及 Windows（`Windows/System32`、`Program Files`、`Program Files (x86)`）
+ *   / Unix（`/usr/bin/`、`/usr/local/bin/`、`/bin/`）标准程序目录内的可执行文件；
+ * - 严禁放行 `.plan-board/`、普通数据/文档文件或非可执行文件路径。
+ */
+export function isTrustedRuntimeExecutable(absPath: string): boolean {
+  const raw = String(absPath ?? '').trim()
+  if (raw === '') return false
+
+  if (/^[A-Za-z]:[\\/]/.test(raw)) {
+    const norm = pathWin32.normalize(raw).replace(/\\/g, '/')
+    if (norm.endsWith('/') || /(?:^|\/)\.plan-board(?:\/|$)/i.test(norm)) return false
+    const idx = norm.lastIndexOf('/')
+    if (idx < 0) return false
+    const dir = norm.slice(0, idx + 1)
+    const base = norm.slice(idx + 1)
+    if (base === '' || base === '.' || base === '..') return false
+    if (!WIN_EXEC_EXT_RE.test(base)) return false
+    const isDshRuntime = /(?:^|\/)dsh-runtimes\//i.test(dir)
+    const isWinSystemDir = /^[a-z]:\/(?:windows\/system32|program files(?: \(x86\))?)\//i.test(dir)
+    return isDshRuntime || isWinSystemDir
+  }
+
+  if (raw.startsWith('/')) {
+    const norm = pathPosix.normalize(raw)
+    if (norm.endsWith('/') || /(?:^|\/)\.plan-board(?:\/|$)/i.test(norm)) return false
+    const idx = norm.lastIndexOf('/')
+    if (idx < 0) return false
+    const dir = norm.slice(0, idx + 1)
+    const base = norm.slice(idx + 1)
+    if (base === '' || base === '.' || base === '..') return false
+    const isUnixSystemBin = /^\/(?:usr\/local\/bin|usr\/bin|bin)\//.test(dir)
+    if (isUnixSystemBin) {
+      return UNIX_BIN_NAME_RE.test(base)
+    }
+    const isDshRuntime = /(?:^|\/)dsh-runtimes\//.test(dir)
+    if (isDshRuntime) {
+      if (WIN_EXEC_EXT_RE.test(base)) return true
+      if (/\/bin\/$/.test(dir) && UNIX_BIN_NAME_RE.test(base)) return true
+      return UNIX_RUNTIME_INTERPRETER_RE.test(base)
+    }
+    return false
+  }
+
+  return false
 }
 
 export interface DenialInput {
@@ -233,6 +298,7 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
     const command = typeof args.command === 'string' ? args.command : ''
     // 2026-11-26：技能引擎（Copy-Item / python）要写项目内目录或图 → 可读或可写任一放行
     for (const abs of shellPathsOf(command, cwd)) {
+      if (isTrustedRuntimeExecutable(abs)) continue
       if (!canRead(scope.spec, abs) && !canWrite(scope.spec, abs)) {
         return scope.spec.denyText + '（命令里出现）：' + abs
       }

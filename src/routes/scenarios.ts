@@ -7,6 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, relative as relativePath, resolve as resolvePath, sep as pathSep } from 'node:path'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { BUILTIN_PROMPT_TEMPLATE } from '../render.js'
 import { applyCardModes } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { isRunning } from '../driver.js'
@@ -543,11 +544,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               mkdirSync(nodesDir, { recursive: true })
               if (!existsSync(sharedPromptPath)) {
                 mkdirSync(dirname(sharedPromptPath), { recursive: true })
-                writeFileSyncRetry(
-                  sharedPromptPath,
-                  '# 通用方案写作指令\n\n请依据本节写作要求、项目背景信息及已关联素材，采用专业、准确、客观的中文技术方案行文风格撰写正文，输出结构清晰的 Markdown 内容。\n',
-                  'utf8',
-                )
+                writeFileSyncRetry(sharedPromptPath, BUILTIN_PROMPT_TEMPLATE, 'utf8')
               }
               if (!existsSync(sharedDocPath)) {
                 mkdirSync(dirname(sharedDocPath), { recursive: true })
