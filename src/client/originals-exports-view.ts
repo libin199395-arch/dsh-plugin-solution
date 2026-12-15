@@ -315,35 +315,19 @@ export function OriginalsExportsView(props: {
 
     if (preview.kind === 'markdown') {
       return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas' },
-        preview.truncated === true
-          ? h('div', { className: 'sw-orig-trunc-bar sw-orig-paper-trunc' },
-            h('span', null, '成稿正文较长，在线预览已截断展示前段内容，完整版请使用系统打开或下载查看。'),
-            h('div', { className: 'sw-orig-trunc-acts' },
-              hasAnyBridge
-                ? h('button', {
-                  type: 'button',
-                  className: 'sw-mini pri',
-                  disabled: openingSystem,
-                  onClick: () => { void openExportWithSystem('share') },
-                }, openingSystem ? '打开中…' : '系统预览 / 分享')
-                : (!isMobileShareEnv
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-mini pri',
-                    disabled: openingSystem,
-                    onClick: () => { void openExportWithSystem('preview') },
-                  }, openingSystem ? '打开中…' : '用本机程序打开')
-                  : null),
-              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载成稿'),
-            ),
-          )
-          : null,
         h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
           h(ArtPreview, {
             text: preview.markdown ?? '',
             dir: '',
             onPreview: props.onPreviewImage == null ? undefined : (src) => props.onPreviewImage?.(src),
           }),
+          preview.truncated === true
+            ? h('div', { className: 'sw-orig-trunc-foot' },
+              hasAnyBridge
+                ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
+                : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
+            )
+            : null,
         ),
       )
     }
@@ -491,23 +475,31 @@ export function OriginalsExportsView(props: {
           activeItem != null
             ? h('div', { className: 'sw-nlm-sticky sw-orig-sticky' },
               h('div', { className: 'sw-nlm-sticky-l' },
-                h('div', { className: 'sw-orig-sticky-top' },
+                h('div', { className: 'sw-orig-title-line' },
                   h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
-                  h('span', { className: 'sw-orig-exp-title', title: activeItem.fileName }, activeItem.fileName),
+                  h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
+                ),
+                h('div', { className: 'sw-orig-tags-meta' },
                   h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName }, activeItem.projectName),
                   h('span', { className: 'sw-orig-cat-pill' + (activeItem.category === 'deliverable' ? ' is-deliv' : '') },
                     activeItem.category === 'assemble' ? '方案合稿' : '配套材料'),
-                ),
-                h('div', { className: 'sw-orig-meta-row' },
                   h('span', {
                     className: 'sw-orig-meta-txt',
                     title: `${activeItem.rel} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 导出于 ${fmtLocalFull(activeItem.mtime)}`,
-                  }, `${activeItem.rel} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 导出于 ${fmtLocalFull(activeItem.mtime)}`),
+                  }, `${formatOriginalBytes(activeItem.bytes)} · ${fmtLocalFull(activeItem.mtime)}`),
                 ),
               ),
               h('div', { className: 'sw-orig-det-acts' },
                 hasDirectShare && hasPreviewBridge
                   ? [
+                    h('button', {
+                      key: 'exp-sys-share',
+                      type: 'button',
+                      className: 'sw-btn pri',
+                      disabled: openingSystem,
+                      title: '通过系统分享面板转发该成稿',
+                      onClick: () => { void openExportWithSystem('share') },
+                    }, '分享'),
                     h('button', {
                       key: 'exp-sys-preview',
                       type: 'button',
@@ -516,19 +508,11 @@ export function OriginalsExportsView(props: {
                       title: '使用系统文档预览打开完整成稿',
                       onClick: () => { void openExportWithSystem('preview') },
                     }, openingSystem ? '打开中…' : '系统预览'),
-                    h('button', {
-                      key: 'exp-sys-share',
-                      type: 'button',
-                      className: 'sw-btn',
-                      disabled: openingSystem,
-                      title: '通过系统分享面板转发该成稿',
-                      onClick: () => { void openExportWithSystem('share') },
-                    }, '分享'),
                   ]
                   : (hasAnyBridge
                     ? h('button', {
                       type: 'button',
-                      className: 'sw-btn',
+                      className: 'sw-btn pri',
                       disabled: openingSystem,
                       title: '使用系统文档预览查看完整成稿，并可在预览窗左下角直接分享',
                       onClick: () => { void openExportWithSystem('share') },
@@ -549,11 +533,11 @@ export function OriginalsExportsView(props: {
                 }, '下载'),
                 h('button', {
                   type: 'button',
-                  className: 'sw-btn pri',
+                  className: hasAnyBridge ? 'sw-btn' : 'sw-btn pri',
                   disabled: archiving,
                   title: '将该导出成稿复制一份归档到全局原件库，便于跨项目节点挂载与工作台助手引用',
                   onClick: () => { void handleArchive() },
-                }, archiving ? '归档中…' : '归档到原件库'),
+                }, archiving ? '归档中…' : (props.isCompactMobile ? '归档原件' : '归档到原件库')),
                 confirmDel
                   ? h('span', { className: 'sw-inline-confirm' },
                     h('button', {

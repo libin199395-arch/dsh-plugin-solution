@@ -766,6 +766,12 @@ export function OriginalsManagerModal(props: {
     ? `${API}/originals/file?id=${encodeURIComponent(activeItem.id)}`
     : ''
   const convertible = activeItem != null && canConvertOriginalToKb(activeItem.ext)
+  const origFileStem = activeItem != null ? activeItem.fileName.replace(/\.[^./\\]+$/, '').trim() : ''
+  const origMetaBrief = activeItem != null
+    ? (origFileStem !== '' && origFileStem !== activeItem.title.trim()
+      ? `${activeItem.fileName} · ${formatOriginalBytes(activeItem.bytes)} · ${fmtLocalFull(activeItem.updatedAt)}`
+      : `${formatOriginalBytes(activeItem.bytes)} · ${fmtLocalFull(activeItem.updatedAt)}`)
+    : ''
   const hasDirectShare = hasDshmDirectFileShareBridge()
   const hasPreviewBridge = hasDshmFilePreviewBridge()
   const hasAnyBridge = hasPreviewBridge || hasDirectShare
@@ -866,35 +872,19 @@ export function OriginalsManagerModal(props: {
     if (preview.kind === 'markdown') {
       return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas' },
         renderMobileInlineNote('sw-orig-paper-trunc'),
-        preview.truncated === true
-          ? h('div', { className: 'sw-orig-trunc-bar sw-orig-paper-trunc' },
-            h('span', null, '原件正文较长，在线预览已截断展示前段内容，完整版请使用系统打开或下载查看。'),
-            h('div', { className: 'sw-orig-trunc-acts' },
-              hasAnyBridge
-                ? h('button', {
-                  type: 'button',
-                  className: 'sw-mini pri',
-                  disabled: openingSystem,
-                  onClick: () => { void openOriginalWithSystem('share') },
-                }, openingSystem ? '打开中…' : '系统预览 / 分享')
-                : (!isMobileShareEnv
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-mini pri',
-                    disabled: openingSystem,
-                    onClick: () => { void openOriginalWithSystem('preview') },
-                  }, openingSystem ? '打开中…' : '用本机程序打开')
-                  : null),
-              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
-            ),
-          )
-          : null,
         h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
           h(ArtPreview, {
             text: preview.markdown ?? '',
             dir: '',
             onPreview: (src) => setZoomSrc(src),
           }),
+          preview.truncated === true
+            ? h('div', { className: 'sw-orig-trunc-foot' },
+              hasAnyBridge
+                ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
+                : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
+            )
+            : null,
         ),
       )
     }
@@ -902,29 +892,6 @@ export function OriginalsManagerModal(props: {
     if (preview.kind === 'text') {
       return h('div', { className: 'sw-orig-prev-wrap' },
         renderMobileInlineNote(),
-        preview.truncated === true
-          ? h('div', { className: 'sw-orig-trunc-bar' },
-            h('span', null, '文本原件较长，已截断展示前段内容，完整版请使用系统打开或下载查看。'),
-            h('div', { className: 'sw-orig-trunc-acts' },
-              hasAnyBridge
-                ? h('button', {
-                  type: 'button',
-                  className: 'sw-mini pri',
-                  disabled: openingSystem,
-                  onClick: () => { void openOriginalWithSystem('share') },
-                }, openingSystem ? '打开中…' : '系统预览 / 分享')
-                : (!isMobileShareEnv
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-mini pri',
-                    disabled: openingSystem,
-                    onClick: () => { void openOriginalWithSystem('preview') },
-                  }, openingSystem ? '打开中…' : '用本机程序打开')
-                  : null),
-              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
-            ),
-          )
-          : null,
         h('div', { className: 'sw-orig-text-wrap' },
           h('div', { className: 'sw-orig-prev-bar' },
             h('span', null, `${activeItem.fileName} · ${formatOriginalBytes(activeItem.bytes)}`),
@@ -934,7 +901,16 @@ export function OriginalsManagerModal(props: {
               onClick: () => { void copyPreviewText() },
             }, '复制文本'),
           ),
-          h('pre', { className: 'sw-orig-text-pre' }, preview.text ?? ''),
+          h('div', { className: 'sw-orig-text-box' },
+            h('pre', { className: 'sw-orig-text-pre' }, preview.text ?? ''),
+            preview.truncated === true
+              ? h('div', { className: 'sw-orig-trunc-foot' },
+                hasAnyBridge
+                  ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
+                  : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
+              )
+              : null,
+          ),
         ),
       )
     }
@@ -1234,7 +1210,8 @@ export function OriginalsManagerModal(props: {
                 ? [
                   h('div', { key: 'sticky', className: 'sw-nlm-sticky sw-orig-sticky' },
                     h('div', { className: 'sw-nlm-sticky-l' },
-                      h('div', { className: 'sw-orig-sticky-top' },
+                      h('div', { className: 'sw-orig-title-line' },
+                        h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
                         renamingTitle
                           ? h('input', {
                             className: 'sw-input sw-orig-title-in',
@@ -1250,9 +1227,11 @@ export function OriginalsManagerModal(props: {
                           : h('button', {
                             type: 'button',
                             className: 'sw-orig-title-btn',
-                            title: '点击重命名原件标题',
+                            title: `${activeItem.fileName}（点击重命名原件标题）`,
                             onClick: () => { setTitleDraft(activeItem.title); setRenamingTitle(true) },
-                          }, activeItem.title),
+                          }, h('span', { className: 'sw-orig-title-clamp' }, activeItem.title)),
+                      ),
+                      h('div', { className: 'sw-orig-tags-meta' },
                         ...(activeItem.tags ?? []).map((tg) => h('button', {
                           key: 'det-tg-' + tg,
                           type: 'button',
@@ -1264,21 +1243,20 @@ export function OriginalsManagerModal(props: {
                           ? h('button', {
                             type: 'button',
                             className: 'sw-nlm-belong sw-orig-tag-btn',
+                            title: '点击为当前原件添加标签',
                             onClick: () => setTagMgrOpen(true),
-                          }, '+ 打标签')
+                          }, '+ 标签')
                           : null,
-                      ),
-                      h('div', { className: 'sw-orig-meta-row' },
-                        h('span', {
-                          className: 'sw-orig-meta-txt',
-                          title: `${activeItem.fileName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 更新于 ${fmtLocalFull(activeItem.updatedAt)}`,
-                        }, `${activeItem.fileName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 更新于 ${fmtLocalFull(activeItem.updatedAt)}`),
                         activeItem.convertedKbId
                           ? h('span', {
                             className: 'sw-orig-kb-badge',
                             title: activeItem.convertedKbTitle ? '知识库条目：' + activeItem.convertedKbTitle : '已转入全局知识库',
-                          }, '已转入知识库')
+                          }, '已入知识库')
                           : null,
+                        h('span', {
+                          className: 'sw-orig-meta-txt',
+                          title: `${activeItem.fileName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 更新于 ${fmtLocalFull(activeItem.updatedAt)}`,
+                        }, origMetaBrief),
                         !hasNote && !editingNote
                           ? h('button', {
                             type: 'button',
@@ -1300,6 +1278,14 @@ export function OriginalsManagerModal(props: {
                       hasDirectShare && hasPreviewBridge
                         ? [
                           h('button', {
+                            key: 'orig-sys-share',
+                            type: 'button',
+                            className: 'sw-btn pri',
+                            disabled: openingSystem,
+                            title: '通过系统分享面板转发该原件',
+                            onClick: () => { void openOriginalWithSystem('share') },
+                          }, '分享'),
+                          h('button', {
                             key: 'orig-sys-preview',
                             type: 'button',
                             className: 'sw-btn',
@@ -1307,19 +1293,11 @@ export function OriginalsManagerModal(props: {
                             title: '使用系统文档预览打开完整原件',
                             onClick: () => { void openOriginalWithSystem('preview') },
                           }, openingSystem ? '打开中…' : '系统预览'),
-                          h('button', {
-                            key: 'orig-sys-share',
-                            type: 'button',
-                            className: 'sw-btn',
-                            disabled: openingSystem,
-                            title: '通过系统分享面板转发该原件',
-                            onClick: () => { void openOriginalWithSystem('share') },
-                          }, '分享'),
                         ]
                         : (hasAnyBridge
                           ? h('button', {
                             type: 'button',
-                            className: 'sw-btn',
+                            className: 'sw-btn pri',
                             disabled: openingSystem,
                             title: '使用系统文档预览查看完整版，并可在预览窗左下角直接分享',
                             onClick: () => { void openOriginalWithSystem('share') },
@@ -1337,15 +1315,15 @@ export function OriginalsManagerModal(props: {
                         className: 'sw-btn',
                         href: downloadUrl,
                         download: activeItem.fileName,
-                      }, '下载原件'),
+                      }, isCompactMobile ? '下载' : '下载原件'),
                       convertible
                         ? h('button', {
                           type: 'button',
-                          className: 'sw-btn pri',
+                          className: hasAnyBridge ? 'sw-btn' : 'sw-btn pri',
                           disabled: converting,
                           title: '解析原件正文与表格并生成全局知识库条目，同时保留原件附件与双向溯源',
                           onClick: () => { void handleConvertToKnowledge() },
-                        }, converting ? '转入中…' : (activeItem.convertedKbId ? '再次转入知识库' : '转入知识库'))
+                        }, converting ? '转入中…' : (isCompactMobile ? '转知识库' : (activeItem.convertedKbId ? '再次转入知识库' : '转入知识库')))
                         : null,
                       confirmDel
                         ? h('span', { className: 'sw-inline-confirm' },
