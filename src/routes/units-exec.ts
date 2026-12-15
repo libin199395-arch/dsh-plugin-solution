@@ -19,8 +19,9 @@ import {
 } from '../store.js'
 import {
   abortUnit, abortWave, allDispatchIds, canUnblockForDispatch, driverWithRunOptions,
-  enqueuePendingUnits, extractSubagentText, hasWriteCapacity, isAutoRunning, isRunning, isUnitBusy,
-  liveReviewChildIds, retryReview, runScopedSubagent, runWave, slotsOf,
+  enqueuePendingUnits, extractSubagentText, hasWriteCapacity, isAutoRunning, isRunning,
+  isSharedAnchorSessionId, isUnitBusy, liveReviewChildIds, retryReview, runScopedSubagent,
+  runWave, slotsOf,
 } from '../driver.js'
 import {
   POLISH_OUTPUT_SCHEMA,
@@ -224,7 +225,9 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
                 endedRuns.push({ runId, endedAt: rec.endedAt })
               }
             }
-            if (residentAnchorId !== '' && anchorBudget > 0) {
+            // Prompt 301：共享调度锚点（wb-shared-*）服务多个项目，严禁盲扫其 subagent/catalog 防跨项目用量串账；
+            // 新派工与审稿均已在各自项目的 .plan-board/sessions.ndjson 完整记账，旧单项目锚点（wb-run-* / wb-rv-*）保留历史补账。
+            if (residentAnchorId !== '' && !isSharedAnchorSessionId(residentAnchorId) && anchorBudget > 0) {
               const sz = typeof anchorSize === 'function' ? anchorSize(residentAnchorId) : -1
               const latestEnded = endedRuns.map((x) => x.endedAt).sort().at(-1) ?? ''
               const sig = 's:' + String(sz) + '|r:' + String(endedRuns.length) + ':' + latestEnded
@@ -250,6 +253,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
               if (anchorBudget <= 0) break
               const anchorId = 'wb-' + runId
               if (anchorId === residentAnchorId) continue
+              if (isSharedAnchorSessionId(anchorId)) continue
               if (cache.anchors[anchorId] === 1) continue
               anchorBudget -= 1
               try {

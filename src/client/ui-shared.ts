@@ -60,6 +60,7 @@ export {
   getActiveImDockWidth,
   notifyLibraryMutated,
   syncDocumentImDock,
+  useHorizontalScrollEnhancer,
   useMobileNarrow,
 } from './ui-shared-base.js'
 export type {
@@ -68,6 +69,7 @@ export type {
   AuditUnit,
   ConfirmDialogProps,
   HScrollBarProps,
+  HorizontalScrollEnhancerState,
   ImageLightboxProps,
   InfoHelpButtonProps,
   InfoHelpItem,

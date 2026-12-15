@@ -16,12 +16,19 @@ export const MAX_ASR_AUDIO_BYTES = 8 * 1024 * 1024
 export const DEFAULT_ASR_TIMEOUT_MS = 60_000
 
 export type AsrConfigSource = 'config' | 'env' | 'none'
+export type QuickCaptureMode = 'ime' | 'asr'
+
+/** 归一化长按速记模式（仅 'ime' | 'asr' 合法，其余返回 undefined） */
+export function normalizeQuickCaptureMode(raw: unknown): QuickCaptureMode | undefined {
+  return raw === 'ime' || raw === 'asr' ? raw : undefined
+}
 
 export interface AsrConfigDisk {
   schema: typeof ASR_CONFIG_SCHEMA
   apiKey?: string
   endpoint?: string
   syncToCloud?: boolean
+  quickCaptureMode?: QuickCaptureMode
   updatedAt: string
 }
 
@@ -31,6 +38,7 @@ export interface AsrConfigStatus {
   endpoint: string
   keyHint: string
   syncToCloud: boolean
+  quickCaptureMode: QuickCaptureMode
 }
 
 export interface AsrDetectedAudio {
@@ -113,11 +121,13 @@ function readAsrConfigFile(file: string): AsrConfigDisk | null {
       ? parsed.endpoint.trim()
       : ''
     const syncToCloud = typeof parsed.syncToCloud === 'boolean' ? parsed.syncToCloud : undefined
+    const quickCaptureMode = normalizeQuickCaptureMode(parsed.quickCaptureMode)
     return {
       schema: ASR_CONFIG_SCHEMA,
       ...(apiKey !== '' ? { apiKey } : {}),
       ...(endpoint !== '' ? { endpoint } : {}),
       ...(syncToCloud !== undefined ? { syncToCloud } : {}),
+      ...(quickCaptureMode !== undefined ? { quickCaptureMode } : {}),
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
     }
   } catch {
@@ -154,6 +164,7 @@ export function mirrorLegacyAsrConfigToShared(stateDir: string, dataRoot: string
       ...(local.endpoint && isValidAsrEndpoint(local.endpoint) && local.endpoint !== DEFAULT_DEEPSEEK_ASR_ENDPOINT
         ? { endpoint: local.endpoint }
         : {}),
+      ...(local.quickCaptureMode !== undefined ? { quickCaptureMode: local.quickCaptureMode } : {}),
       syncToCloud: true,
       updatedAt: local.updatedAt || new Date().toISOString(),
     }
@@ -169,7 +180,7 @@ export function resolveAsrCredentials(
   stateDir: string,
   env: NodeJS.ProcessEnv = process.env,
   dataRoot?: string,
-): { apiKey: string; source: AsrConfigSource; endpoint: string; syncToCloud: boolean } {
+): { apiKey: string; source: AsrConfigSource; endpoint: string; syncToCloud: boolean; quickCaptureMode: QuickCaptureMode } {
   const sd = String(stateDir ?? '').trim()
   const dr = typeof dataRoot === 'string' ? dataRoot.trim() : ''
   const localDisk = sd !== '' ? readAsrConfigFile(asrConfigFile(sd)) : null
@@ -196,15 +207,34 @@ export function resolveAsrCredentials(
   const endpoint = activeDisk?.endpoint && isValidAsrEndpoint(activeDisk.endpoint)
     ? activeDisk.endpoint
     : DEFAULT_DEEPSEEK_ASR_ENDPOINT
+  const explicitMode = activeDisk?.quickCaptureMode
   const diskKey = cleanAsrApiKey(activeDisk?.apiKey)
   if (diskKey !== '') {
-    return { apiKey: diskKey, source: 'config', endpoint, syncToCloud }
+    return {
+      apiKey: diskKey,
+      source: 'config',
+      endpoint,
+      syncToCloud,
+      quickCaptureMode: explicitMode ?? 'asr',
+    }
   }
   const envKey = cleanAsrApiKey(env.DEEPSEEK_API_KEY)
   if (envKey !== '') {
-    return { apiKey: envKey, source: 'env', endpoint, syncToCloud }
+    return {
+      apiKey: envKey,
+      source: 'env',
+      endpoint,
+      syncToCloud,
+      quickCaptureMode: explicitMode ?? 'asr',
+    }
   }
-  return { apiKey: '', source: 'none', endpoint, syncToCloud }
+  return {
+    apiKey: '',
+    source: 'none',
+    endpoint,
+    syncToCloud,
+    quickCaptureMode: explicitMode ?? 'ime',
+  }
 }
 
 /** 读取脱敏配置状态（绝不返回明文 API Key） */
@@ -220,6 +250,7 @@ export function readAsrConfigStatus(
     endpoint: creds.endpoint,
     keyHint: creds.apiKey !== '' ? maskApiKey(creds.apiKey) : '',
     syncToCloud: creds.syncToCloud,
+    quickCaptureMode: creds.quickCaptureMode,
   }
 }
 
@@ -228,6 +259,7 @@ export interface SaveAsrConfigPatch {
   clearKey?: boolean
   endpoint?: string | null
   syncToCloud?: boolean
+  quickCaptureMode?: QuickCaptureMode
 }
 
 /** 原子保存/更新 ASR 配置（支持多端 OneDrive 同步与仅本机模式切换、更新/清空 Key、自定义 endpoint） */
@@ -278,10 +310,20 @@ export function saveAsrConfig(
     }
   }
 
+  let nextQuickCaptureMode: QuickCaptureMode | undefined = prev?.quickCaptureMode
+  if (patch.quickCaptureMode !== undefined) {
+    const norm = normalizeQuickCaptureMode(patch.quickCaptureMode)
+    if (norm === undefined) {
+      throw new Error('速记模式非法（仅允许 ime 或 asr）')
+    }
+    nextQuickCaptureMode = norm
+  }
+
   const payload: AsrConfigDisk = {
     schema: ASR_CONFIG_SCHEMA,
     ...(nextKey !== '' ? { apiKey: nextKey } : {}),
     ...(nextEndpoint !== '' ? { endpoint: nextEndpoint } : {}),
+    ...(nextQuickCaptureMode !== undefined ? { quickCaptureMode: nextQuickCaptureMode } : {}),
     syncToCloud: wantCloud,
     updatedAt: new Date().toISOString(),
   }

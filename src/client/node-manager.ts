@@ -10,6 +10,7 @@ import type {
   ScenarioView, TemplateVarView, UnitForm,
 } from '../api.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { useMobileBackHandler } from './mobile-back-nav.js'
 import {
   FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, PROMPT_CATS,
   Sheet, TemplateEditor, UiIcon,
@@ -139,6 +140,7 @@ export function NodeLibManager(props: {
   }, [fullscreen])
   const isFullscreen = !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回节点列表')
   const [rows, setRows] = useState<LibRow[]>([])
   const [allTags, setAllTags] = useState<Array<{ name: string; count: number }>>([])
   const [tagFilter, setTagFilter] = useState('')
@@ -1659,38 +1661,40 @@ export function NodeLibManager(props: {
       requestClose()
     },
     headAction: h('div', { className: 'sw-nlm-headacts' },
-      h('button', {
-        type: 'button',
-        className: 'sw-mini' + (batchMode ? ' on' : ''),
-        disabled: saving || listBusy,
-        title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量挂载/移除技能、修改提示词分类或AI审查',
-        onClick: toggleBatchMode,
-      }, batchMode ? '退出批量选择' : '批量选择'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: saving || listBusy || dirtyFields().length > 0,
-        title: '在节点管理中新建生成类 / 固定模板 / 表单类节点',
-        onClick: () => {
-          setNewFormErr('')
-          setNewFormTitle('')
-          setNewNodeKind('generated')
-          setNewNodeGroup(tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : (sortedAllTagNames[0] ?? ''))
-          setNewNodeCustomGroup('')
-          setNewFormOpen((v) => !v)
-        },
-      }, h(UiIcon, { name: 'plus' }), '新建节点'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: saving || listBusy || dirtyFields().length > 0 || startDir === '',
-        title: startDir === ''
-          ? '尚未创建场景，新建场景与项目后可同步节点配置'
-          : (dirtyFields().length > 0
-            ? '先保存当前节点改动，再同步到项目'
-            : '把节点管理中的提示词（清覆盖）、图产物、默认技能、AI审查、名称、执行方式、表单结构同步给已有项目'),
-        onClick: () => { void openSync('all') },
-      }, '同步到项目'),
+      h('div', { className: 'sw-nlm-headtools', 'data-sw-no-swipe-back': '1' },
+        h('button', {
+          type: 'button',
+          className: 'sw-mini' + (batchMode ? ' on' : ''),
+          disabled: saving || listBusy,
+          title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量挂载/移除技能、修改提示词分类或AI审查',
+          onClick: toggleBatchMode,
+        }, batchMode ? '退出批量选择' : '批量选择'),
+        h('button', {
+          type: 'button',
+          className: 'sw-mini',
+          disabled: saving || listBusy || dirtyFields().length > 0 || startDir === '',
+          title: startDir === ''
+            ? '尚未创建场景，新建场景与项目后可同步节点配置'
+            : (dirtyFields().length > 0
+              ? '先保存当前节点改动，再同步到项目'
+              : '把节点管理中的提示词（清覆盖）、图产物、默认技能、AI审查、名称、执行方式、表单结构同步给已有项目'),
+          onClick: () => { void openSync('all') },
+        }, '同步到项目'),
+        h('button', {
+          type: 'button',
+          className: 'sw-mini',
+          disabled: saving || listBusy || dirtyFields().length > 0,
+          title: '在节点管理中新建生成类 / 固定模板 / 表单类节点',
+          onClick: () => {
+            setNewFormErr('')
+            setNewFormTitle('')
+            setNewNodeKind('generated')
+            setNewNodeGroup(tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : (sortedAllTagNames[0] ?? ''))
+            setNewNodeCustomGroup('')
+            setNewFormOpen((v) => !v)
+          },
+        }, h(UiIcon, { name: 'plus' }), '新建节点'),
+      ),
       h(InfoHelpButton, {
         title: '节点库说明',
         items: [
@@ -1956,7 +1960,7 @@ export function NodeLibManager(props: {
             ),
           ),
           rows.length > 0 && tagCategoryPills.length > 0
-            ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按标签分类' },
+            ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按标签分类', 'data-sw-no-swipe-back': '1' },
               h('button', {
                 key: 'tc-all',
                 type: 'button',

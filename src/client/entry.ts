@@ -29,6 +29,7 @@ import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSide
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
 import { HomeTopbarMobileQuick, HomeTopbarMoreMenu, type HomeTopbarMoreItem } from './home-topbar-more.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
+import { useMobileBackHandler } from './mobile-back-nav.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
 import type {
   DialogCreateResponse, DialogListResponse, DialogView,
@@ -223,6 +224,9 @@ export function Entry(props: {
   const homeMainRef = useRef<HTMLElement | null>(null)
   const todoCtrl = useHomeTodosController({ dialogs, homeMainRef, toast: props.toast })
   const memoCtrl = useHomeMemosController({ homeMainRef, memoSide: todoCtrl.memoSide, toast: props.toast, onTodosUpdated: todoCtrl.syncTodos })
+  useMobileBackHandler(todoCtrl.todoDrawerOpen, todoCtrl.closeTodoDrawer, '关闭待办')
+  useMobileBackHandler(memoCtrl.memoDrawerOpen, memoCtrl.closeMemoDrawer, '关闭便签')
+  useMobileBackHandler(billingOpen, () => setBillingOpen(false), '关闭账单')
   const lastHandledMgrSeqRef = useRef(0)
 
   /**
@@ -1217,14 +1221,14 @@ export function Entry(props: {
               disabled: busy,
               title: '导入已有 .docx / .md / .txt 方案，按原文档目录直接建项目（不绑场景）',
               onClick: () => setImportProjOpen(true),
-            }, h(UiIcon, { name: 'upload' }), '导入已有方案'),
+            }, h(UiIcon, { name: 'upload' }), h('span', { className: 'sw-home-act-full' }, '导入已有方案'), h('span', { className: 'sw-home-act-short' }, '导入')),
             h('button', {
               type: 'button',
               className: 'sw-btn pri sw-create-go',
               disabled: busy,
               title: projectRoot === '' ? '在项目根目录下新建同名目录' : '目录：' + projectRoot + '\\<项目名>',
               onClick: openCreate,
-            }, h(UiIcon, { name: 'plus' }), '新建项目'),
+            }, h(UiIcon, { name: 'plus' }), h('span', { className: 'sw-home-act-full' }, '新建项目'), h('span', { className: 'sw-home-act-short' }, '新建')),
           ),
         ),
         loadErr === '' ? null : h('div', { className: 'sw-warn' }, '读场景 / 项目列表失败：' + loadErr),

@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import {
   detectAsrAudioFormat,
+  normalizeQuickCaptureMode,
   readAsrConfigStatus,
   resolveAsrCredentials,
   saveAsrConfig,
@@ -156,12 +157,20 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        let quickCaptureMode: 'ime' | 'asr' | undefined
+        if (body.quickCaptureMode !== undefined) {
+          quickCaptureMode = normalizeQuickCaptureMode(body.quickCaptureMode)
+          if (quickCaptureMode === undefined) {
+            return sendErr(res, 400, '速记模式非法（仅支持 ime 或 asr）')
+          }
+        }
         try {
           const status = saveAsrConfig(deps.stateDir, {
             ...(body.apiKey === null || typeof body.apiKey === 'string' ? { apiKey: body.apiKey } : {}),
             ...(body.clearKey === true ? { clearKey: true } : {}),
             ...(body.endpoint === null || typeof body.endpoint === 'string' ? { endpoint: body.endpoint } : {}),
             ...(typeof body.syncToCloud === 'boolean' ? { syncToCloud: body.syncToCloud } : {}),
+            ...(quickCaptureMode !== undefined ? { quickCaptureMode } : {}),
           }, process.env, assetRoot)
           return sendJson(res, 200, { ok: true, ...status })
         } catch (e) {

@@ -84,7 +84,7 @@ export function unitOfLabel(label: unknown): string {
   const m = /^(?:wb|rv)-(.+)$/.exec(s)
   if (m == null) return ''
   const unit = m[1].trim()
-  if (unit === '' || unit.startsWith('run-')) return ''
+  if (unit === '' || unit.startsWith('run-') || unit.startsWith('shared-')) return ''
   return unit
 }
 

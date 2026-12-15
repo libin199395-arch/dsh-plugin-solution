@@ -8,7 +8,7 @@ import { API, apiGet, apiPost } from './http.js'
 import type {
   LibrarySyncProjectView, LibrarySyncResponse, LibrarySyncResultView, LibrarySyncTargetsResponse,
 } from '../api.js'
-import { Sheet } from './ui-shared.js'
+import { InfoHelpButton, Sheet } from './ui-shared.js'
 
 export const UNTAGGED_NODE_GROUP = '未设置标签'
 export const UNTAGGED_FILTER_KEY = '__untagged__'
@@ -318,8 +318,16 @@ export function TagManagerModal(props: TagManagerModalProps): unknown {
   return h(Sheet, {
     key: 'nlm-tag-mgr',
     title: '标签管理',
-    sub: '共 ' + String(props.allTags.length) + ' 个自定义标签（重命名到已有标签会自动合并去重；删除标签不会删除节点）',
     onClose: () => { if (!busy) props.onClose() },
+    headAction: h(InfoHelpButton, {
+      title: '标签管理说明',
+      align: 'right',
+      items: [
+        { label: '标签数量', value: '共 ' + String(props.allTags.length) + ' 个自定义标签' },
+        '重命名到已有标签会自动合并去重；删除标签不会删除节点。',
+        '自定义标签仅用于节点库区分与筛选，不进入 Word 成稿。',
+      ],
+    }),
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-footl' }, '自定义标签仅用于节点库区分与筛选，不进入 Word 成稿'),
       h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '关闭'),

@@ -1124,7 +1124,8 @@ export function renderHomeTodoRestoreBtn(ctrl: HomeTodosController): unknown {
     title: `展开${sideLabel}待办事项面板`,
     onClick: ctrl.toggleOrOpenTodoPanel,
   },
-    h('span', null, '待办事项'),
+    h('span', { className: 'sw-home-act-full' }, '待办事项'),
+    h('span', { className: 'sw-home-act-short' }, '待办'),
     ctrl.activeTodoCount > 0
       ? h('span', { className: 'sw-todo-nav-cnt' }, String(ctrl.activeTodoCount))
       : null,

@@ -19,6 +19,7 @@ import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflict
 import { CSS } from './styles/index.js'
 import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './entry.js'
 import { VoiceMemoOverlay, requestFocusMemo, useVoiceMemoController } from './voice-memo-hud.js'
+import { installMobileSwipeBackGesture, useMobileBackHandler } from './mobile-back-nav.js'
 import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -28,7 +29,7 @@ import { stampName } from './unit-content.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
-import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
+import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useHorizontalScrollEnhancer, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
@@ -415,9 +416,6 @@ function Work(props: {
   /** 意见修订中心（MVP）：弹窗开关 + 未闭环意见数角标 */
   const [revisionOpen, setRevisionOpen] = useState(false)
   const [revisionOpenCount, setRevisionOpenCount] = useState(0)
-  /** 竖屏（<=720px）顶栏「⋯」更多工具浮层菜单 */
-  const [headMoreOpen, setHeadMoreOpen] = useState(false)
-  const headMoreRef = useRef<HTMLDivElement | null>(null)
   /** 全项目节点内容搜索（仅当前版本）：弹窗开闭与保留的搜索词/选项/结果/正文高亮态 */
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchReplaceMode, setSearchReplaceMode] = useState(false)
@@ -442,7 +440,6 @@ function Work(props: {
     setSearchErr('')
     setActiveSearch(null)
     setRevisionOpen(false)
-    setHeadMoreOpen(false)
     handleImDockLayoutChange({ active: false, width: 0 })
     let alive = true
     void apiGet<{ ok?: boolean; openTotal?: number }>(API + '/revision/rounds?dialog=' + encodeURIComponent(path))
@@ -467,28 +464,15 @@ function Work(props: {
       setOutlineOpen(false)
     }
   }, [mobilePane, narrow, layoutMode, isMobileViewport, imDockWidth])
+  useMobileBackHandler(layoutMode === 'mobile' && mobilePane === 'detail', () => {
+    setMobilePane('tree')
+    setOutlineOpen(false)
+  }, '返回目录')
+  useMobileBackHandler(outlineOpen, () => setOutlineOpen(false), '关闭目录')
+  const h1ScrollRef = useRef<HTMLDivElement | null>(null)
+  const h1Scroll = useHorizontalScrollEnhancer(h1ScrollRef)
 
   // 项目工作台激活时监听 Ctrl+F / Cmd+F（搜索）、Ctrl+H / Cmd+H（搜索并替换），保留 Ctrl+K / Ctrl+Shift+F 兼容
-  useEffect(() => {
-    if (!headMoreOpen || typeof document === 'undefined') return
-    const onDown = (e: Event): void => {
-      const target = e.target as HTMLElement | null
-      if (headMoreRef.current != null && target != null && headMoreRef.current.contains(target)) return
-      setHeadMoreOpen(false)
-    }
-    const onKey = (e: KeyboardEvent): void => {
-      if (shortcutKeyOf(e) === 'escape') setHeadMoreOpen(false)
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('touchstart', onDown, { passive: true })
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('touchstart', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [headMoreOpen])
-
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
@@ -1069,206 +1053,136 @@ function Work(props: {
   },
     h('div', { className: 'sw-head' },
       h('div', { className: 'sw-h1 sw-h1-proj' },
-        // 左：导航层 ← 返回 | 工具层 搜索·意见修订·批处理·版本管理·导入方案（<=720px 零横滚，次高频工具收拢至 ⋯ 更多菜单）
-        h('div', { className: 'sw-h1-acts' },
-          h('button', {
-            className: 'sw-btn sw-h1-nav',
-            onClick: handleBack,
-            title: '返回对话列表（换场景 / 换对话）',
-          }, navIcon(['M10 3.5L5.5 8 10 12.5']), '返回'),
-          h('span', { className: 'sw-h1-sep', 'aria-hidden': 'true' }),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-search',
-            title: '查找当前项目内容（Ctrl+F）',
-            'aria-label': '查找',
-            onClick: () => { setSearchReplaceMode(false); setSearchOpen(true) },
-          },
-            navIcon(['M7 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10z', 'M14 14l-3.2-3.2']),
-            h('span', { className: 'sw-h1-search-lbl' }, '查找'),
-          ),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool sw-h1-replace',
-            title: '替换当前项目内容（Ctrl+H）',
-            'aria-label': '替换',
-            onClick: () => { setSearchReplaceMode(true); setSearchOpen(true) },
-          },
-            navIcon(['M3 6h9.2', 'M9.8 3.6L12.2 6 9.8 8.4', 'M13 10.2H3.8', 'M6.2 7.8L3.8 10.2 6.2 12.6']),
-            '替换',
-          ),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool',
-            title: '意见修订中心：导入评审修改意见 → AI 拆解映射 → 口径拍板 → 按依赖顺序定向修订 → 红线对比验收',
-            onClick: () => setRevisionOpen(true),
-          },
-            navIcon(['M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z', 'M5.5 6.5h5', 'M5.5 8.8h3.2']),
-            '意见修订',
-            revisionOpenCount > 0
-              ? h('span', { className: 'sw-rev-btn-badge' }, String(revisionOpenCount))
-              : null,
-          ),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool',
-            disabled: busyAny,
-            title: '批处理：批量确认待确认的节 / 重新生成依赖发生变化的节 / 勾选已生成的节重新生成（含已确认的）',
-            onClick: () => { setBatchSel({}); setBatchQ(''); setBatching(true) },
-          }, navIcon(['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h7', 'M11.5 10.5l1.5 1.5 2-2.5']), '批处理'),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool',
-            title: '版本管理：节点版本链（对比/回滚）与合稿版本（整册快照/重出/整册回退）',
-            onClick: () => openVersionsModal(''),
-          }, navIcon(['M8 3.5v4.5l3 1.8', 'M3.2 8a4.8 4.8 0 1 0 1.2-3.2', 'M3.2 2.8v2.2h2.2']), '版本管理'),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool',
-            title: '知识库：绑定本项目基准知识（自动前置 KV 缓存）、查看章节引用修订差异或打开全局知识库',
-            onClick: () => setKbProjOpen(true),
-          },
-            navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
-            '知识库',
-            kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot', title: `有 ${String(kbRevisedCount)} 处关联知识条目已修订` }, String(kbRevisedCount)) : null,
-          ),
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-desktool',
-            title: '导入方案：解析 docx 过程稿，与当前内容/某版合稿比对后逐节点采纳',
-            onClick: () => setImportOpen(true),
-          }, navIcon(['M8 2.5v7.2', 'M5.2 7l2.8 2.8L10.8 7', 'M3 11.5v1.8h10v-1.8']), '导入方案'),
-          // 竖屏（<=720px）更多菜单：收拢意见修订 / 批处理 / 版本管理 / 导入方案，带未闭环角标点
-          h('div', { className: 'sw-h1-more-wrap', ref: headMoreRef },
+        // 左：全工具与辅助出稿横滑轨（小屏单行横向滑动、不与右侧「合稿预览」重叠，禁止触发页内滑屏返回；支持滚轮/拖拽/步进箭头）
+        h('div', { className: 'sw-h1-scroll-wrap' + (h1Scroll.overflows ? ' has-overflow' : '') },
+          h('div', { ref: h1Scroll.ref, className: 'sw-h1-scroll', 'data-sw-no-swipe-back': '1' },
+          h('div', { className: 'sw-h1-acts' },
             h('button', {
-              type: 'button',
-              className: 'sw-btn sw-h1-tool sw-h1-more-btn' + (headMoreOpen ? ' on' : ''),
-              'aria-haspopup': 'menu',
-              'aria-expanded': headMoreOpen,
-              'aria-label': '更多工具',
-              title: '更多工具（意见修订 / 批处理 / 版本管理 / 导入方案）',
-              onClick: () => setHeadMoreOpen((v) => !v),
+              className: 'sw-btn sw-h1-nav',
+              onClick: handleBack,
+              title: '返回对话列表（换场景 / 换对话）',
+            }, navIcon(['M10 3.5L5.5 8 10 12.5']), '返回'),
+            h('span', { className: 'sw-h1-sep', 'aria-hidden': 'true' }),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-search',
+              title: '查找当前项目内容（Ctrl+F）',
+              'aria-label': '查找',
+              onClick: () => { setSearchReplaceMode(false); setSearchOpen(true) },
             },
-              h('svg', { className: 'sw-h1-ico', width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': 'true' },
-                h('circle', { cx: 3.5, cy: 8, r: 1.35, fill: 'currentColor', stroke: 'none' }),
-                h('circle', { cx: 8, cy: 8, r: 1.35, fill: 'currentColor', stroke: 'none' }),
-                h('circle', { cx: 12.5, cy: 8, r: 1.35, fill: 'currentColor', stroke: 'none' }),
-              ),
-              h('span', { className: 'sw-h1-more-lbl' }, '更多'),
-              revisionOpenCount > 0 ? h('span', { className: 'sw-h1-more-dot', 'aria-hidden': 'true' }) : null,
+              navIcon(['M7 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10z', 'M14 14l-3.2-3.2']),
+              h('span', { className: 'sw-h1-search-lbl' }, '查找'),
             ),
-            headMoreOpen
-              ? h('div', { className: 'sw-h1-more-menu', role: 'menu' },
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  onClick: () => { setHeadMoreOpen(false); setSearchReplaceMode(true); setSearchOpen(true) },
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool sw-h1-replace',
+              title: '替换当前项目内容（Ctrl+H）',
+              'aria-label': '替换',
+              onClick: () => { setSearchReplaceMode(true); setSearchOpen(true) },
+            },
+              navIcon(['M3 6h9.2', 'M9.8 3.6L12.2 6 9.8 8.4', 'M13 10.2H3.8', 'M6.2 7.8L3.8 10.2 6.2 12.6']),
+              '替换',
+            ),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              title: '意见修订中心：导入评审修改意见 → AI 拆解映射 → 口径拍板 → 按依赖顺序定向修订 → 红线对比验收',
+              onClick: () => setRevisionOpen(true),
+            },
+              navIcon(['M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z', 'M5.5 6.5h5', 'M5.5 8.8h3.2']),
+              '意见修订',
+              revisionOpenCount > 0
+                ? h('span', { className: 'sw-rev-btn-badge' }, String(revisionOpenCount))
+                : null,
+            ),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              disabled: busyAny,
+              title: '批处理：批量确认待确认的节 / 重新生成依赖发生变化的节 / 勾选已生成的节重新生成（含已确认的）',
+              onClick: () => { setBatchSel({}); setBatchQ(''); setBatching(true) },
+            }, navIcon(['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h7', 'M11.5 10.5l1.5 1.5 2-2.5']), '批处理'),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              title: '版本管理：节点版本链（对比/回滚）与合稿版本（整册快照/重出/整册回退）',
+              onClick: () => openVersionsModal(''),
+            }, navIcon(['M8 3.5v4.5l3 1.8', 'M3.2 8a4.8 4.8 0 1 0 1.2-3.2', 'M3.2 2.8v2.2h2.2']), '版本管理'),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              title: '知识库：绑定本项目基准知识（自动前置 KV 缓存）、查看章节引用修订差异或打开全局知识库',
+              onClick: () => setKbProjOpen(true),
+            },
+              navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
+              '知识库',
+              kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot', title: `有 ${String(kbRevisedCount)} 处关联知识条目已修订` }, String(kbRevisedCount)) : null,
+            ),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              title: '导入方案：解析 docx 过程稿，与当前内容/某版合稿比对后逐节点采纳',
+              onClick: () => setImportOpen(true),
+            }, navIcon(['M8 2.5v7.2', 'M5.2 7l2.8 2.8L10.8 7', 'M3 11.5v1.8h10v-1.8']), '导入方案'),
+          ),
+          // 次级与全局工具组：切换布局 · 深色模式 · 云同步 · 配套材料（桌面靠右紧贴合稿预览，小屏随左侧轨道横滑）
+          h('div', { className: 'sw-h1-out' },
+            !narrow && !detailExpanded
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn sw-h1-tool sw-h1-desktool sw-h1-swap',
+                title: paneSwapped ? '当前：左目录 · 右详情（点击切换为左详情 · 右目录）' : '当前：左详情 · 右目录（点击切换为左目录 · 右详情）',
+                'aria-label': paneSwapped ? '切换布局：改为左详情右目录' : '切换布局：改为左目录右详情',
+                onClick: () => {
+                  const next = !paneSwapped
+                  setPaneSwapped(next)
+                  savePaneSwapped(next)
+                  props.toast(next ? '已切换为：左目录 · 右详情' : '已切换为：左详情 · 右目录')
                 },
-                  navIcon(['M3 6h9.2', 'M9.8 3.6L12.2 6 9.8 8.4', 'M13 10.2H3.8', 'M6.2 7.8L3.8 10.2 6.2 12.6']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '替换'),
-                ),
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  onClick: () => { setHeadMoreOpen(false); setRevisionOpen(true) },
-                },
-                  navIcon(['M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z', 'M5.5 6.5h5', 'M5.5 8.8h3.2']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '意见修订'),
-                  revisionOpenCount > 0
-                    ? h('span', { className: 'sw-rev-btn-badge' }, String(revisionOpenCount))
-                    : null,
-                ),
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  disabled: busyAny,
-                  onClick: () => { setHeadMoreOpen(false); setBatchSel({}); setBatchQ(''); setBatching(true) },
-                },
-                  navIcon(['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h7', 'M11.5 10.5l1.5 1.5 2-2.5']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '批处理'),
-                ),
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  onClick: () => { setHeadMoreOpen(false); openVersionsModal('') },
-                },
-                  navIcon(['M8 3.5v4.5l3 1.8', 'M3.2 8a4.8 4.8 0 1 0 1.2-3.2', 'M3.2 2.8v2.2h2.2']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '版本管理'),
-                ),
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  onClick: () => { setHeadMoreOpen(false); setKbProjOpen(true) },
-                },
-                  navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '知识库'),
-                  kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot' }, String(kbRevisedCount)) : null,
-                ),
-                h('button', {
-                  type: 'button',
-                  role: 'menuitem',
-                  className: 'sw-h1-more-item',
-                  onClick: () => { setHeadMoreOpen(false); setImportOpen(true) },
-                },
-                  navIcon(['M8 2.5v7.2', 'M5.2 7l2.8 2.8L10.8 7', 'M3 11.5v1.8h10v-1.8']),
-                  h('span', { className: 'sw-h1-more-item-lbl' }, '导入方案'),
-                ),
+              },
+                navIcon(['M2.5 5.2h11', 'M10.5 2.4l3 2.8-3 2.8', 'M13.5 10.8h-11', 'M5.5 8l-3 2.8 3 2.8']),
+                h('span', { className: 'sw-h1-swap-lbl' }, '切换布局'),
               )
               : null,
+            props.onChangeThemePref != null
+              ? h(ThemeModePicker, {
+                pref: props.themePref ?? 'auto',
+                effectiveMode: props.themeMode ?? 'light',
+                hostDark: props.hostDark,
+                variant: 'proj-tool',
+                onChange: props.onChangeThemePref,
+              })
+              : null,
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-cloud',
+              title: formatCloudButtonTitle({
+                connected: cloudAuto.connected,
+                tone: cloudToneOfAutoState(cloudAuto),
+                lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,
+                autoSync: cloudAuto.autoSync,
+                currentAction: cloudAuto.currentAction,
+                pendingCount: cloudAuto.pendingProjects.length + (cloudAuto.pendingAssets ? 1 : 0),
+                conflictCount: cloudAuto.conflicts.length,
+                lastError: cloudAuto.lastError,
+              }),
+              onClick: () => setCloudOpen(true),
+            },
+              h('span', { className: 'sw-h1-cloud-ic', 'aria-hidden': 'true' },
+                cloudIconSvg(16, 'sw-h1-ico'),
+                cloudAuto.connected ? h('span', { className: cloudDotClass(cloudToneOfAutoState(cloudAuto)) }) : null,
+              ),
+              h('span', { className: 'sw-h1-cloud-lbl' }, cloudAuto.syncing ? '同步中…' : '云同步'),
+            ),
+            h('span', { className: 'sw-h1-sep', 'aria-hidden': 'true' }),
+            h('button', {
+              className: 'sw-btn sw-h1-sub',
+              title: '配套材料管理（独立出稿节点：导入 Word / 可视化编辑 / AI 生成块 + 一键导出 Word / PDF）',
+              onClick: () => setDelivOpen(true),
+            }, navIcon(['M3 3h7l3 3v7H3z', 'M10 3v3h3', 'M5.5 8.5h5', 'M5.5 10.8h3.5']), '配套材料'),
+          ),
+          ),
+          h('span', { className: 'sw-hscroll-fade left' + (h1Scroll.canLeft ? ' on' : '') },
+            h('span', { role: 'button', tabIndex: -1, 'aria-label': '向左滚动', onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); h1Scroll.scrollByStep(-1) }, className: 'sw-hscroll-arrow' }, '‹'),
+          ),
+          h('span', { className: 'sw-hscroll-fade right' + (h1Scroll.canRight ? ' on' : '') },
+            h('span', { role: 'button', tabIndex: -1, 'aria-label': '向右滚动', onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); h1Scroll.scrollByStep(1) }, className: 'sw-hscroll-arrow' }, '›'),
           ),
         ),
-        // 出稿层：切换布局 · 深色模式 · 云同步 · 配套材料 · 合稿（窄屏固定常驻顶栏右侧，绝不被横向滚动遮挡）
-        h('div', { className: 'sw-h1-out' },
-          !narrow && !detailExpanded
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn sw-h1-tool sw-h1-desktool sw-h1-swap',
-              title: paneSwapped ? '当前：左目录 · 右详情（点击切换为左详情 · 右目录）' : '当前：左详情 · 右目录（点击切换为左目录 · 右详情）',
-              'aria-label': paneSwapped ? '切换布局：改为左详情右目录' : '切换布局：改为左目录右详情',
-              onClick: () => {
-                const next = !paneSwapped
-                setPaneSwapped(next)
-                savePaneSwapped(next)
-                props.toast(next ? '已切换为：左目录 · 右详情' : '已切换为：左详情 · 右目录')
-              },
-            },
-              navIcon(['M2.5 5.2h11', 'M10.5 2.4l3 2.8-3 2.8', 'M13.5 10.8h-11', 'M5.5 8l-3 2.8 3 2.8']),
-              h('span', { className: 'sw-h1-swap-lbl' }, '切换布局'),
-            )
-            : null,
-          props.onChangeThemePref != null
-            ? h(ThemeModePicker, {
-              pref: props.themePref ?? 'auto',
-              effectiveMode: props.themeMode ?? 'light',
-              hostDark: props.hostDark,
-              variant: 'proj-tool',
-              onChange: props.onChangeThemePref,
-            })
-            : null,
-          h('button', {
-            className: 'sw-btn sw-h1-tool sw-h1-cloud',
-            title: formatCloudButtonTitle({
-              connected: cloudAuto.connected,
-              tone: cloudToneOfAutoState(cloudAuto),
-              lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,
-              autoSync: cloudAuto.autoSync,
-              currentAction: cloudAuto.currentAction,
-              pendingCount: cloudAuto.pendingProjects.length + (cloudAuto.pendingAssets ? 1 : 0),
-              conflictCount: cloudAuto.conflicts.length,
-              lastError: cloudAuto.lastError,
-            }),
-            onClick: () => setCloudOpen(true),
-          },
-            h('span', { className: 'sw-h1-cloud-ic', 'aria-hidden': 'true' },
-              cloudIconSvg(16, 'sw-h1-ico'),
-              cloudAuto.connected ? h('span', { className: cloudDotClass(cloudToneOfAutoState(cloudAuto)) }) : null,
-            ),
-            h('span', { className: 'sw-h1-cloud-lbl' }, cloudAuto.syncing ? '同步中…' : '云同步'),
-          ),
-          h('span', { className: 'sw-h1-sep', 'aria-hidden': 'true' }),
-          h('button', {
-            className: 'sw-btn sw-h1-sub',
-            title: '配套材料管理（独立出稿节点：导入 Word / 可视化编辑 / AI 生成块 + 一键导出 Word / PDF）',
-            onClick: () => setDelivOpen(true),
-          }, navIcon(['M3 3h7l3 3v7H3z', 'M10 3v3h3', 'M5.5 8.5h5', 'M5.5 10.8h3.5']), '配套材料'),
+        // 右侧固定主按钮区：合稿预览（全尺寸常驻右侧，不被横滑轨道遮挡或挤压）
+        h('div', { className: 'sw-h1-pri-dock' },
           h('button', {
             className: 'sw-btn pri sw-h1-pri',
             disabled: pending['assemble'] === true,
@@ -2112,6 +2026,14 @@ function Dock(props?: { sessionId?: string }): unknown {
 
   const isMainWorkbench = props?.sessionId == null
   const activeWorkIm = dialog != null && workIm != null && workIm.dir === dialog ? workIm : null
+  const closeImModal = (): void => {
+    applyRootDockLayout({ active: false, width: 0 })
+    activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
+    setImOpen(false)
+  }
+  useEffect(() => installMobileSwipeBackGesture(), [])
+  useMobileBackHandler(dialog != null && dialog !== '', back, '返回首页')
+  useMobileBackHandler(isMainWorkbench && imOpen, closeImModal, '关闭助手')
 
   return h('div', {
     className: 'sw-root' + (themeMode === 'dark' ? ' sw-dark' : ''),

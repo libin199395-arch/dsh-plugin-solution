@@ -25,6 +25,7 @@ import {
 } from './blockeditor.js'
 import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
 import {
   KNOWLEDGE_PRESET_TAGS,
@@ -164,12 +165,19 @@ export function KnowledgeDiffModal(props: {
 
   return h(Sheet, {
     title: '知识库内容更新对比' + (data != null ? ' · ' + data.title : ''),
-    sub: data != null
-      ? `全局知识库中该资料有新修改（新增 ${String(data.diff.stats.added)} 行 / 删减 ${String(data.diff.stats.removed)} 行）`
-      : '正在读取全局知识库更新内容…',
     className: 'sw-kb-diff-sheet',
     wrapClassName: 'sw-artedit-over',
     onClose: props.onClose,
+    headAction: h(InfoHelpButton, {
+      title: '知识库内容更新对比说明',
+      align: 'right',
+      items: [
+        data != null
+          ? { label: '变更统计', value: `新增 ${String(data.diff.stats.added)} 行 / 删减 ${String(data.diff.stats.removed)} 行` }
+          : '正在读取全局知识库更新内容…',
+        '确认采用新版只会更新本项目关联的参考资料，不会覆盖已写好的章节正文。',
+      ],
+    }),
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-hint' }, '说明：确认采用新版只会更新本项目关联的参考资料，不会覆盖你已写好的章节正文。'),
       h('span', { className: 'sw-grow' }),
@@ -285,9 +293,16 @@ function KnowledgeTagManagerModal(props: {
 
   return h(Sheet, {
     title: '知识库分类标签管理',
-    sub: `共 ${String(rows.length)} 个标签（含 ${String(props.tagSuggestions.length)} 个快捷分类） · 支持增删快捷分类、重命名合并与彻底移除`,
     wrapClassName: 'sw-asm-over',
     onClose: props.onClose,
+    headAction: h(InfoHelpButton, {
+      title: '知识库分类标签管理说明',
+      align: 'right',
+      items: [
+        { label: '标签统计', value: `共 ${String(rows.length)} 个标签（含 ${String(props.tagSuggestions.length)} 个快捷分类）` },
+        '支持增删快捷分类、重命名合并与彻底移除。',
+      ],
+    }),
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-grow' }),
       h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onClose }, '完成'),
@@ -434,6 +449,7 @@ export function KnowledgeBaseModal(props: {
   }, [fullscreen])
   const isFullscreen = !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回知识列表')
 
   // 全局/项目 Word 排版格式（与全局预览、单节点编辑保持同一套 A4 纸面边距与字体）
   const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
@@ -1304,29 +1320,31 @@ export function KnowledgeBaseModal(props: {
     className: 'sw-nlm-sheet sw-kb-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (props.overSheet === true ? ' sw-asm-over' : '') + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: requestClose,
-    headAction: h('div', { className: 'sw-nlm-hacts', style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-      h('input', {
-        ref: docInputRef,
-        type: 'file',
-        multiple: true,
-        accept: '.docx,.doc,.pdf,.xlsx,.md,.markdown,.txt,.csv',
-        style: { display: 'none' },
-        onChange: (e: { target: { files: FileList | null } }) => { void onUploadDocuments(e.target.files) },
-      }),
-      h('button', {
-        type: 'button',
-        className: 'sw-btn',
-        disabled: uploadingDoc,
-        title: '导入已有的 Word (.docx/.doc)、PDF、Excel (.xlsx) 或文本文件，自动识别为可编辑纸面正文与表格并保留原件',
-        onClick: () => docInputRef.current?.click(),
-      }, uploadingDoc ? '导入解析中…' : '导入文档'),
-      h('button', {
-        type: 'button',
-        className: 'sw-btn pri',
-        disabled: saving,
-        title: '新建一条空白知识资料，进入所见即所得纸面编辑',
-        onClick: openCreateBar,
-      }, '+ 新建知识'),
+    headAction: h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
+      h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
+        h('input', {
+          ref: docInputRef,
+          type: 'file',
+          multiple: true,
+          accept: '.docx,.doc,.pdf,.xlsx,.md,.markdown,.txt,.csv',
+          style: { display: 'none' },
+          onChange: (e: { target: { files: FileList | null } }) => { void onUploadDocuments(e.target.files) },
+        }),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: uploadingDoc,
+          title: '导入已有的 Word (.docx/.doc)、PDF、Excel (.xlsx) 或文本文件，自动识别为可编辑纸面正文与表格并保留原件',
+          onClick: () => docInputRef.current?.click(),
+        }, uploadingDoc ? '导入解析中…' : '导入文档'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: saving,
+          title: '新建一条空白知识资料，进入所见即所得纸面编辑',
+          onClick: openCreateBar,
+        }, '+ 新建知识'),
+      ),
       h(InfoHelpButton, {
         title: '知识库怎么存、怎么用？',
         items: [
@@ -1512,7 +1530,7 @@ export function KnowledgeBaseModal(props: {
               ),
             ),
             items.length > 0 && tagCategoryPills.length > 0
-              ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按分类标签筛选' },
+              ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按分类标签筛选', 'data-sw-no-swipe-back': '1' },
                 h('button', {
                   key: 'kbtc-all',
                   type: 'button',

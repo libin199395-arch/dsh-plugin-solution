@@ -28,6 +28,7 @@ import {
 } from './node-manager-dialogs.js'
 import { KnowledgeMultiPickerSheet } from './scenario-knowledge-picker.js'
 import {
+  InfoHelpButton,
   SW_LIBRARY_MUTATED_EVENT,
   Sheet,
   type MaterialCard,
@@ -208,9 +209,17 @@ export function DepositToKnowledgeModal(props: {
 
   return h(Sheet, {
     title: '存入全局知识库',
-    sub: `来源章节：${props.unitTitle} · 自动提取正文、表格与配图，供后续其他项目直接复用`,
     wrapClassName: 'sw-asm-over',
     onClose: props.onClose,
+    headAction: h(InfoHelpButton, {
+      title: '存入全局知识库说明',
+      align: 'right',
+      items: [
+        { label: '来源章节', value: props.unitTitle },
+        '自动提取本节正文、表格与配图，供后续其他项目直接复用。',
+        '默认自动剔除正文中尚未核实的【待确认】提示行，如需保留可在下方取消勾选。',
+      ],
+    }),
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-grow' }),
       h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),

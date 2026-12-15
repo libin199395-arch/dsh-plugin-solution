@@ -1,14 +1,21 @@
 /**
- * 长按「工作台助手」语音记录独立浮层组件与控制 Hook：
- *  - 录音 HUD（计时 00:05 / 02:00、实时声波条、上滑取消红态、桌面端「锁定录音」）；
- *  - 落盘后 8 秒自动消失（悬停暂停）轻提示条，含「查看便签」「转为待办」「发给助手」「配置语音转文字」一键动作；
- *  - DeepSeek ASR 密钥配置紧凑弹窗（仅显示掩码，绝不回显明文 Key）。
+ * 长按「工作台助手」语音/极速速记浮层组件与控制 Hook：
+ *  - 双模式可切换（多端云同步 + localStorage 0ms 缓存）：
+ *    1) 系统输入法语音（0 费用）：长按立即弹出贴键盘极速速记条，支持一键贴便签/记待办/发给助手或临时切去录音；
+ *    2) DeepSeek 录音转写（保留原声）：长按直接录音并保存音频回放、上滑取消、锁定录音与 DeepSeek ASR 转写；
+ *  - 语音与速记设置弹窗（二选一分段开关 + 仅显示掩码的 DeepSeek ASR 密钥配置）。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { HomeMemoItem } from '../api.js'
-import { notifyMemoMutated } from './home-memo-logic.js'
+import {
+  SW_TODO_MUTATED_EVENT,
+  notifyMemoMutated,
+  notifyTodoMutated,
+} from './home-memo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
+import { QuickCaptureSheet } from './quick-capture-sheet.js'
+import { useMobileBackHandler } from './mobile-back-nav.js'
 import {
   VOICE_MIN_DURATION_SEC,
   createVoiceRecorder,
@@ -22,7 +29,34 @@ export const VOICE_SLIDE_UP_CANCEL_PX = 48
 
 export const SW_OPEN_ASR_CONFIG_EVENT = 'sw-open-asr-config'
 export const SW_FOCUS_MEMO_EVENT = 'sw-focus-memo'
-export const SW_TODO_MUTATED_EVENT = 'sw-todo-mutated'
+export { SW_TODO_MUTATED_EVENT, notifyTodoMutated }
+
+export type QuickCaptureMode = 'ime' | 'asr'
+export const VOICE_CAPTURE_MODE_KEY = 'sw-voice-capture-mode'
+
+export function readCachedQuickCaptureMode(): QuickCaptureMode | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    const v = localStorage.getItem(VOICE_CAPTURE_MODE_KEY)
+    return v === 'ime' || v === 'asr' ? v : null
+  } catch {
+    return null
+  }
+}
+
+export function writeCachedQuickCaptureMode(mode: QuickCaptureMode): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(VOICE_CAPTURE_MODE_KEY, mode)
+  } catch { /* ignore */ }
+}
+
+function resolveModeFromConfigResp(j: Partial<AsrConfigStatusView>): QuickCaptureMode {
+  if (j.quickCaptureMode === 'ime' || j.quickCaptureMode === 'asr') {
+    return j.quickCaptureMode
+  }
+  return j.configured === true ? 'asr' : 'ime'
+}
 
 export function requestOpenAsrConfig(): void {
   try {
@@ -40,20 +74,13 @@ export function requestFocusMemo(memoId: string): void {
   } catch { /* ignore */ }
 }
 
-export function notifyTodoMutated(): void {
-  try {
-    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(SW_TODO_MUTATED_EVENT))
-    }
-  } catch { /* ignore */ }
-}
-
 export interface AsrConfigStatusView {
   configured: boolean
   source: 'config' | 'env' | 'none'
   endpoint: string
   keyHint: string
   syncToCloud: boolean
+  quickCaptureMode: QuickCaptureMode
 }
 
 interface VoiceResultBannerState {
@@ -72,9 +99,17 @@ export interface VoiceMemoController {
   level: number
   resultBanner: VoiceResultBannerState | null
   asrModalOpen: boolean
+  quickCaptureMode: QuickCaptureMode
+  quickCaptureOpen: boolean
+  projectDir: string
+  projectName: string
   openAsrModal: () => void
   closeAsrModal: () => void
+  openQuickCapture: () => void
+  closeQuickCapture: () => void
+  setQuickCaptureMode: (mode: QuickCaptureMode) => void
   startVoicePress: () => void
+  startDirectVoiceRecord: () => void
   setSlideCancel: (v: boolean) => void
   endVoicePress: (cancelledBySlide: boolean) => void
   lockRecording: () => void
@@ -113,6 +148,30 @@ export function useVoiceMemoController(opts: {
   const [resultBanner, setResultBanner] = useState<VoiceResultBannerState | null>(null)
   const [bannerPaused, setBannerPaused] = useState(false)
   const [asrModalOpen, setAsrModalOpen] = useState(false)
+  const [quickCaptureOpen, setQuickCaptureOpen] = useState(false)
+  const [quickCaptureMode, setQuickCaptureModeState] = useState<QuickCaptureMode>(
+    () => readCachedQuickCaptureMode() ?? 'ime',
+  )
+  const quickCaptureModeRef = useRef<QuickCaptureMode>(quickCaptureMode)
+  quickCaptureModeRef.current = quickCaptureMode
+
+  const applyQuickCaptureMode = (mode: QuickCaptureMode): void => {
+    quickCaptureModeRef.current = mode
+    setQuickCaptureModeState(mode)
+    writeCachedQuickCaptureMode(mode)
+  }
+
+  // 初始化时后台拉取一次服务端 ASR/速记配置（含多端云同步变更），刷新 localStorage 缓存
+  useEffect(() => {
+    let alive = true
+    void apiGet<Partial<AsrConfigStatusView> & { ok?: boolean }>(API + '/memos/asr-config')
+      .then((j) => {
+        if (!alive || j.ok !== true) return
+        applyQuickCaptureMode(resolveModeFromConfigResp(j))
+      })
+      .catch(() => { /* ignore */ })
+    return () => { alive = false }
+  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -186,12 +245,13 @@ export function useVoiceMemoController(opts: {
     setLevel(0)
   }
 
-  const startVoicePress = (): void => {
+  const startAudioRecording = (autoLock = false): void => {
     if (recording || uploading) return
+    setQuickCaptureOpen(false)
     const sessionId = activeSessionRef.current + 1
     activeSessionRef.current = sessionId
-    lockedRef.current = false
-    setLocked(false)
+    lockedRef.current = autoLock
+    setLocked(autoLock)
     setSlideCancelState(false)
     setElapsedSec(0)
     setLevel(0)
@@ -219,6 +279,19 @@ export function useVoiceMemoController(opts: {
       resetRecUi()
       opts.toast(err instanceof Error ? err.message : String(err))
     })
+  }
+
+  const startVoicePress = (): void => {
+    if (recording || uploading) return
+    if (quickCaptureModeRef.current === 'ime') {
+      setQuickCaptureOpen(true)
+      return
+    }
+    startAudioRecording(false)
+  }
+
+  const startDirectVoiceRecord = (): void => {
+    startAudioRecording(true)
   }
 
   const cancelRecording = (): void => {
@@ -264,9 +337,17 @@ export function useVoiceMemoController(opts: {
     level,
     resultBanner,
     asrModalOpen,
+    quickCaptureMode,
+    quickCaptureOpen,
+    projectDir: projDirRef.current,
+    projectName: projNameRef.current,
     openAsrModal: () => setAsrModalOpen(true),
     closeAsrModal: () => setAsrModalOpen(false),
+    openQuickCapture: () => setQuickCaptureOpen(true),
+    closeQuickCapture: () => setQuickCaptureOpen(false),
+    setQuickCaptureMode: applyQuickCaptureMode,
     startVoicePress,
+    startDirectVoiceRecord,
     setSlideCancel: (v) => {
       if (!lockedRef.current) setSlideCancelState(v)
     },
@@ -282,8 +363,13 @@ export function useVoiceMemoController(opts: {
 function AsrConfigModal(props: {
   onClose: () => void
   toast: (s: string) => void
+  onModeUpdated?: (mode: QuickCaptureMode) => void
 }): unknown {
   const [status, setStatus] = useState<AsrConfigStatusView | null>(null)
+  const [quickCaptureMode, setQuickCaptureMode] = useState<QuickCaptureMode>(
+    () => readCachedQuickCaptureMode() ?? 'ime',
+  )
+  const [asrExpanded, setAsrExpanded] = useState(false)
   const [apiKey, setApiKey] = useState('')
   const [endpoint, setEndpoint] = useState('')
   const [syncToCloud, setSyncToCloud] = useState(true)
@@ -295,16 +381,20 @@ function AsrConfigModal(props: {
     void apiGet<Partial<AsrConfigStatusView> & { ok?: boolean }>(API + '/memos/asr-config')
       .then((j) => {
         if (!alive || j.ok !== true) return
+        const mode = resolveModeFromConfigResp(j)
         const st: AsrConfigStatusView = {
           configured: j.configured === true,
           source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
           endpoint: typeof j.endpoint === 'string' ? j.endpoint : 'https://api.deepseek.com/v1/tools/asr',
           keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
           syncToCloud: j.syncToCloud !== false,
+          quickCaptureMode: mode,
         }
         setStatus(st)
+        setQuickCaptureMode(mode)
         setEndpoint(st.endpoint)
         setSyncToCloud(st.syncToCloud)
+        props.onModeUpdated?.(mode)
       })
       .catch(() => { /* ignore */ })
     return () => { alive = false }
@@ -314,7 +404,11 @@ function AsrConfigModal(props: {
     setErr('')
     setBusy(true)
     try {
-      const payload: Record<string, unknown> = { endpoint: endpoint.trim(), syncToCloud }
+      const payload: Record<string, unknown> = {
+        quickCaptureMode,
+        endpoint: endpoint.trim(),
+        syncToCloud,
+      }
       if (apiKey.trim() !== '') payload.apiKey = apiKey.trim()
       const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(API + '/memos/asr-config', payload)
       if (j.ok !== true) {
@@ -322,16 +416,25 @@ function AsrConfigModal(props: {
         return
       }
       const nextSync = j.syncToCloud !== false
+      const nextMode = resolveModeFromConfigResp(j)
       setStatus({
         configured: j.configured === true,
         source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
         endpoint: typeof j.endpoint === 'string' ? j.endpoint : endpoint,
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
         syncToCloud: nextSync,
+        quickCaptureMode: nextMode,
       })
+      setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
       setApiKey('')
-      props.toast(nextSync ? '语音转文字配置已保存（将随 OneDrive 多端同步）' : '语音转文字配置已保存（仅本机保存）')
+      props.onModeUpdated?.(nextMode)
+      const modeName = nextMode === 'ime' ? '系统输入法语音（0 费用）' : 'DeepSeek 录音转写'
+      props.toast(
+        nextSync
+          ? `已保存为「${modeName}」（将随 OneDrive 多端同步）`
+          : `已保存为「${modeName}」（仅本机保存）`,
+      )
       props.onClose()
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -344,21 +447,28 @@ function AsrConfigModal(props: {
     setErr('')
     setBusy(true)
     try {
-      const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(API + '/memos/asr-config', { clearKey: true, syncToCloud })
+      const j = await apiPost<Partial<AsrConfigStatusView> & { ok?: boolean; error?: string }>(
+        API + '/memos/asr-config',
+        { clearKey: true, syncToCloud, quickCaptureMode },
+      )
       if (j.ok !== true) {
         setErr(String(j.error ?? '清除失败'))
         return
       }
       const nextSync = j.syncToCloud !== false
+      const nextMode = resolveModeFromConfigResp(j)
       setStatus({
         configured: j.configured === true,
         source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
         endpoint: typeof j.endpoint === 'string' ? j.endpoint : 'https://api.deepseek.com/v1/tools/asr',
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
         syncToCloud: nextSync,
+        quickCaptureMode: nextMode,
       })
+      setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
       setApiKey('')
+      props.onModeUpdated?.(nextMode)
       props.toast(nextSync ? '已清除 DeepSeek API Key（变更将同步至其他设备）' : '已清除本机保存的 DeepSeek API Key')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -383,11 +493,13 @@ function AsrConfigModal(props: {
     ? '提示：DeepSeek 官方 API Key 通常以 sk- 开头，请确认未漏复制前缀（若确认无误仍可直接保存）。'
     : ''
 
+  const showAsrSection = quickCaptureMode === 'asr' || asrExpanded
+
   return h('div', {
     className: 'sw-asr-mask',
     role: 'dialog',
     'aria-modal': 'true',
-    'aria-label': '配置语音转文字（DeepSeek ASR）',
+    'aria-label': '语音与速记设置',
     onClick: props.onClose,
   },
     h('div', {
@@ -395,7 +507,7 @@ function AsrConfigModal(props: {
       onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
       h('div', { className: 'sw-asr-hd' },
-        h('div', { className: 'sw-asr-title' }, '语音转文字设置（DeepSeek ASR）'),
+        h('div', { className: 'sw-asr-title' }, '语音与速记设置'),
         h('button', {
           type: 'button',
           className: 'sw-asr-x',
@@ -404,31 +516,83 @@ function AsrConfigModal(props: {
         }, '×'),
       ),
       h('div', { className: 'sw-asr-body' },
-        h('div', { className: 'sw-asr-status' + (status?.configured ? ' is-ok' : '') }, sourceLabel),
-        h('label', { className: 'sw-asr-field' },
-          h('span', { className: 'sw-asr-lbl' }, 'DeepSeek API Key'),
-          h('input', {
-            type: 'password',
-            className: 'sw-asr-in',
-            value: apiKey,
-            placeholder: status?.configured ? '留空保持当前密钥，输入新密钥即可覆盖…' : 'sk-...',
-            autoComplete: 'off',
-            onInput: (e: { target: { value: string } }) => setApiKey(e.target.value),
-          }),
-          keyPrefixWarn !== ''
-            ? h('div', { className: 'sw-asr-warn', role: 'status' }, keyPrefixWarn)
-            : null,
+        h('div', { className: 'sw-asr-field' },
+          h('span', { className: 'sw-asr-lbl' }, '长按「工作台助手」默认速记模式'),
+          h('div', { className: 'sw-asr-modes', role: 'radiogroup', 'aria-label': '速记模式选择' },
+            h('button', {
+              type: 'button',
+              role: 'radio',
+              'aria-checked': quickCaptureMode === 'ime',
+              className: 'sw-asr-mode' + (quickCaptureMode === 'ime' ? ' on' : ''),
+              disabled: busy,
+              onClick: () => setQuickCaptureMode('ime'),
+            },
+              h('div', { className: 'sw-asr-mode-hd' },
+                h('span', { className: 'sw-asr-mode-name' }, '系统输入法语音'),
+                h('span', { className: 'sw-asr-mode-tag is-free' }, '推荐 · 0 费用'),
+              ),
+              h('div', { className: 'sw-asr-mode-desc' }, '长按工作台助手弹出贴键盘速记条，用手机自带输入法麦克风实时出字，0 Token、免配 Key'),
+            ),
+            h('button', {
+              type: 'button',
+              role: 'radio',
+              'aria-checked': quickCaptureMode === 'asr',
+              className: 'sw-asr-mode' + (quickCaptureMode === 'asr' ? ' on' : ''),
+              disabled: busy,
+              onClick: () => setQuickCaptureMode('asr'),
+            },
+              h('div', { className: 'sw-asr-mode-hd' },
+                h('span', { className: 'sw-asr-mode-name' }, 'DeepSeek 录音转写'),
+                h('span', { className: 'sw-asr-mode-tag' }, '保留原声'),
+              ),
+              h('div', { className: 'sw-asr-mode-desc' }, '长按直接录音并保存音频回放，松手后调用 DeepSeek ASR 转文字'),
+            ),
+          ),
         ),
-        h('label', { className: 'sw-asr-field' },
-          h('span', { className: 'sw-asr-lbl' }, 'ASR 接口地址（默认官方地址）'),
-          h('input', {
-            type: 'url',
-            className: 'sw-asr-in',
-            value: endpoint,
-            placeholder: 'https://api.deepseek.com/v1/tools/asr',
-            onInput: (e: { target: { value: string } }) => setEndpoint(e.target.value),
-          }),
-        ),
+
+        quickCaptureMode === 'ime'
+          ? h('button', {
+            type: 'button',
+            className: 'sw-asr-fold-btn' + (asrExpanded ? ' is-open' : ''),
+            onClick: () => setAsrExpanded((v) => !v),
+          },
+            h('span', { className: 'sw-asr-fold-l' },
+              `DeepSeek 录音转写密钥（选填 · ${status?.configured ? `已配置 ${status.keyHint}` : '未配置'}）`,
+            ),
+            h('span', { className: 'sw-asr-fold-r' }, asrExpanded ? '收起 ▴' : '展开配置 ▾'),
+          )
+          : null,
+
+        showAsrSection
+          ? h('div', { className: 'sw-asr-sec' },
+            h('div', { className: 'sw-asr-status' + (status?.configured ? ' is-ok' : '') }, sourceLabel),
+            h('label', { className: 'sw-asr-field' },
+              h('span', { className: 'sw-asr-lbl' }, 'DeepSeek API Key'),
+              h('input', {
+                type: 'password',
+                className: 'sw-asr-in',
+                value: apiKey,
+                placeholder: status?.configured ? '留空保持当前密钥，输入新密钥即可覆盖…' : 'sk-...',
+                autoComplete: 'off',
+                onInput: (e: { target: { value: string } }) => setApiKey(e.target.value),
+              }),
+              keyPrefixWarn !== ''
+                ? h('div', { className: 'sw-asr-warn', role: 'status' }, keyPrefixWarn)
+                : null,
+            ),
+            h('label', { className: 'sw-asr-field' },
+              h('span', { className: 'sw-asr-lbl' }, 'ASR 接口地址（默认官方地址）'),
+              h('input', {
+                type: 'url',
+                className: 'sw-asr-in',
+                value: endpoint,
+                placeholder: 'https://api.deepseek.com/v1/tools/asr',
+                onInput: (e: { target: { value: string } }) => setEndpoint(e.target.value),
+              }),
+            ),
+          )
+          : null,
+
         h('label', { className: 'sw-asr-sync-opt' },
           h('input', {
             type: 'checkbox',
@@ -440,7 +604,7 @@ function AsrConfigModal(props: {
           h('span', { className: 'sw-asr-sync-txt' }, '随 OneDrive 自动同步到我的手机 / 平板'),
         ),
         h('div', { className: 'sw-asr-note' },
-          '同步与安全说明：默认随个人 OneDrive 私有资产目录在多设备间同步，绝不进入对外导出的项目/场景交接包，界面永不回显明文；取消勾选则仅保存在本机。',
+          '同步与安全说明：速记模式与密钥均默认随个人 OneDrive 私有资产目录在多设备间同步，绝不进入对外导出的项目/场景交接包，界面永不回显明文；取消勾选则仅保存在本机。',
         ),
         err !== '' ? h('div', { className: 'sw-asr-err' }, err) : null,
       ),
@@ -479,6 +643,8 @@ const WAVE_WEIGHTS = [0.38, 0.62, 0.88, 1.0, 0.92, 0.72, 0.55, 0.82, 0.96, 0.68,
 export function VoiceMemoOverlay(props: VoiceMemoOverlayProps): unknown {
   const { ctrl } = props
   const [convertingTodo, setConvertingTodo] = useState(false)
+  useMobileBackHandler(ctrl.quickCaptureOpen, ctrl.closeQuickCapture, '关闭速记')
+  useMobileBackHandler(ctrl.asrModalOpen, ctrl.closeAsrModal, '关闭语音设置')
 
   const handleToTodo = async (memo: HomeMemoItem): Promise<void> => {
     if (convertingTodo) return
@@ -632,12 +798,32 @@ export function VoiceMemoOverlay(props: VoiceMemoOverlayProps): unknown {
       )
       : null,
 
+    ctrl.quickCaptureOpen
+      ? h(QuickCaptureSheet, {
+        open: true,
+        projectDir: ctrl.projectDir,
+        projectName: ctrl.projectName,
+        toast: props.toast,
+        onClose: ctrl.closeQuickCapture,
+        onSwitchToVoiceRecord: ctrl.startDirectVoiceRecord,
+        onOpenSettings: () => {
+          ctrl.closeQuickCapture()
+          ctrl.openAsrModal()
+        },
+        onSendToAssistant: props.onSendToAssistant,
+      })
+      : null,
+
     ctrl.asrModalOpen
-      ? h(AsrConfigModal, { onClose: ctrl.closeAsrModal, toast: props.toast })
+      ? h(AsrConfigModal, {
+        onClose: ctrl.closeAsrModal,
+        toast: props.toast,
+        onModeUpdated: ctrl.setQuickCaptureMode,
+      })
       : null,
   )
 
-  if (!ctrl.recording && !ctrl.uploading && ctrl.resultBanner == null && !ctrl.asrModalOpen) {
+  if (!ctrl.recording && !ctrl.uploading && ctrl.resultBanner == null && !ctrl.asrModalOpen && !ctrl.quickCaptureOpen) {
     return null
   }
   return typeof document !== 'undefined' && document.body != null

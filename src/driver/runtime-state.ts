@@ -19,7 +19,7 @@ import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js
 import { attachMaterials, type AttachBlock, type AttachOutcome } from '../attach.js'
 import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, isSameChatMessage, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
 import { costOf, isPeak, priceTierOf } from '../usage.js'
-import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from '../workspaces.js'
+import { attachSessionToUnifiedWorkspace, ensureUnifiedWorkspace, normalizeWorkspacePath, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from '../workspaces.js'
 
 export interface DriverDeps {
   /** 从宿主 ctx 取名服务（agents / subagents） */
@@ -198,14 +198,29 @@ export const activeWaves = new Map<string, number>()
 export const reserving = new Map<string, Set<string>>()
 /** 满槽待派队列：当前写池/宿主满载时暂存指定单元 id，槽位释放后自动续跑 */
 export const pendingUnitQueue = new Map<string, { ids: Set<string>; deps: DriverDeps }>()
+/** Prompt 301：全工作台共享单一调度锚点前缀与统一标题 */
+export const SHARED_ANCHOR_PREFIX = 'wb-shared-'
+export const SHARED_ANCHOR_TITLE = '方案工作台（调度锚点）'
+const SHARED_ANCHOR_STATE_FILE = 'shared-anchor.json'
+
+/** 判断会话 ID 是否为全工作台共享调度锚点（`wb-shared-*`） */
+export function isSharedAnchorSessionId(id: string): boolean {
+  return String(id ?? '').trim().startsWith(SHARED_ANCHOR_PREFIX)
+}
+
 /** 常驻锚点：子代理会话只在父会话在线时可写，所以跑完不能销毁父（键统一走 projectKey，同时记录建锚点时的 cwd 供复用校验） */
 export interface CachedAnchor {
   handle: { agent: unknown; dispose(): Promise<void> }
   cwd: string
+  sessionId?: string
 }
 export const anchors = new Map<string, CachedAnchor>()
+/** Prompt 301：进程级共享调度锚点缓存（按 `projectKey(validDefaultAnchor)` 索引） */
+export const sharedAnchors = new Map<string, CachedAnchor>()
 /** `ensureAnchor` 并发单飞（single-flight），避免并发波次同时 `agents.create` 创建重复锚点 */
 const anchorPending = new Map<string, Promise<{ ok: true; anchorAgent: unknown } | { ok: false; error: string }>>()
+/** 宿主暂未暴露运行期工作区挂接能力时仅记一次日志，避免刷屏 */
+let anchorAttachUnsupportedLogged = false
 /** F-13：在飞写手的 AbortController（键统一走 projectKey → unitId），中止/超时立即触发 ac.abort() */
 const inflightControllers = new Map<string, Map<string, AbortController>>()
 
@@ -239,20 +254,32 @@ function abortControllers(project: string, unitId?: string): void {
   }
 }
 
-/** 插件卸载时统一释放 */
+/** 插件卸载时统一释放（对共享锚点句柄做去重，避免多次 dispose） */
 export async function disposeAnchors(): Promise<void> {
   pendingUnitQueue.clear()
   anchorPending.clear()
+  anchorAttachUnsupportedLogged = false
   for (const [k, h] of imAgentHandles) {
     try { await h.dispose?.() } catch { /* 忽略 */ }
     imAgentHandles.delete(k)
   }
   imActiveSessions.clear()
   imAbortedSessions.clear()
+  const disposed = new Set<unknown>()
   for (const [k, h] of anchors) {
-    try { await h.handle.dispose() } catch { /* 忽略 */ }
+    if (!disposed.has(h.handle)) {
+      disposed.add(h.handle)
+      try { await h.handle.dispose() } catch { /* 忽略 */ }
+    }
     clearDialog(k)
     anchors.delete(k)
+  }
+  for (const [ck, h] of sharedAnchors) {
+    if (!disposed.has(h.handle)) {
+      disposed.add(h.handle)
+      try { await h.handle.dispose() } catch { /* 忽略 */ }
+    }
+    sharedAnchors.delete(ck)
   }
 }
 
@@ -289,6 +316,7 @@ function nameAnchorSession(
   handle: unknown,
   project: string,
   board: Board,
+  explicitTitle?: string,
 ): void {
   try {
     const titles = deps.resolve('sessionTitle') as { rename?: (session: unknown, title: string) => unknown } | undefined
@@ -296,8 +324,10 @@ function nameAnchorSession(
     const agent = agentOfHandle(handle) as { session?: unknown } | null
     const session = agent?.session
     if (session == null) return
-    const name = (board.plan?.name ?? '').trim() !== '' ? board.plan.name.trim() : basename(project)
-    titles.rename(session, name + '（方案工作台）')
+    const title = (explicitTitle ?? '').trim() !== ''
+      ? explicitTitle!.trim()
+      : (((board.plan?.name ?? '').trim() !== '' ? board.plan.name.trim() : basename(project)) + '（方案工作台）')
+    titles.rename(session, title)
   } catch (e) {
     deps.log('anchor rename skipped', { error: e instanceof Error ? e.message : String(e) })
   }
@@ -570,9 +600,138 @@ export function notesCacheOf(project: string): (unitId: string) => RenderNote[] 
  * R3：prompt / 回执 schema / 裁决解析都走 `aicheck.ts`；脚本结果只作为输入，
  * AI 不重跑脚本。回执坏 / AI 不可用只记 `pass:false` + error 事件，不阻塞。
  */
+interface SharedAnchorRecord {
+  sessionId: string
+  cwd: string
+  updatedAt: string
+}
+
+function readSharedAnchorState(stateDir?: string): SharedAnchorRecord | null {
+  const dir = String(stateDir ?? '').trim()
+  if (dir === '') return null
+  try {
+    const raw: unknown = JSON.parse(readFileSync(join(dir, SHARED_ANCHOR_STATE_FILE), 'utf8'))
+    if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null
+    const rec = raw as { sessionId?: unknown; cwd?: unknown; updatedAt?: unknown }
+    if (typeof rec.sessionId !== 'string' || typeof rec.cwd !== 'string') return null
+    const sessionId = rec.sessionId.trim()
+    const cwd = rec.cwd.trim()
+    if (sessionId === '' || cwd === '') return null
+    return {
+      sessionId,
+      cwd,
+      updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeSharedAnchorState(stateDir: string | undefined, sessionId: string, cwd: string): void {
+  const dir = String(stateDir ?? '').trim()
+  if (dir === '' || sessionId === '' || cwd === '') return
+  try {
+    mkdirSync(dir, { recursive: true })
+    const payload: SharedAnchorRecord = { sessionId, cwd, updatedAt: new Date().toISOString() }
+    writeFileSyncRetry(join(dir, SHARED_ANCHOR_STATE_FILE), JSON.stringify(payload, null, 2), 'utf8')
+  } catch { /* 忽略状态落盘异常，不阻断派工 */ }
+}
+
+/** F-17：读-合并-写项目 `.plan-board/workbench.json`，保留 `chatSessionId` 等已有字段 */
+function writeProjectWorkbenchAnchor(project: string, anchorSessionId: string, anchorCwd: string): void {
+  if (anchorSessionId === '' || anchorCwd === '') return
+  const anchorStateFile = join(project, '.plan-board', 'workbench.json')
+  try {
+    let prev: Record<string, unknown> = {}
+    try {
+      const raw: unknown = JSON.parse(readFileSync(anchorStateFile, 'utf8'))
+      if (raw != null && typeof raw === 'object' && !Array.isArray(raw)) prev = raw as Record<string, unknown>
+    } catch { /* 首次或坏文件按空对象 */ }
+    if (prev.anchorSessionId === anchorSessionId && prev.cwd === anchorCwd) return
+    mkdirSync(join(project, '.plan-board'), { recursive: true })
+    writeFileSyncRetry(
+      anchorStateFile,
+      JSON.stringify({ ...prev, anchorSessionId, cwd: anchorCwd, updatedAt: new Date().toISOString() }, null, 2),
+      'utf8',
+    )
+  } catch { /* 忽略 */ }
+}
+
+function resolveAnchorSessionId(entry: CachedAnchor): string {
+  if (typeof entry.sessionId === 'string' && entry.sessionId.trim() !== '') return entry.sessionId.trim()
+  const ag = agentOfHandle(entry.handle) as { id?: unknown } | null
+  return typeof ag?.id === 'string' ? ag.id.trim() : ''
+}
+
+function extractExposedAnchorCwd(handle: unknown, agent: unknown): string {
+  const candidates: unknown[] = [
+    (handle as { cwd?: unknown } | null)?.cwd,
+    (agent as { cwd?: unknown } | null)?.cwd,
+    (agent as { session?: { cwd?: unknown } } | null)?.session?.cwd,
+  ]
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim() !== '') return c.trim()
+  }
+  return ''
+}
+
+function isHandleStillShared(handle: unknown, excludePk: string): boolean {
+  for (const entry of sharedAnchors.values()) {
+    if (entry.handle === handle) return true
+  }
+  for (const [k, entry] of anchors) {
+    if (k !== excludePk && entry.handle === handle) return true
+  }
+  return false
+}
+
+function resolveLiveAgent(
+  agents: { get?(id: string): unknown },
+  handle: unknown,
+): unknown | null {
+  let anchorAgent = agentOfHandle(handle)
+  if (anchorAgent == null) return null
+  try {
+    const aid = String((anchorAgent as { id?: unknown }).id ?? '')
+    if (aid !== '' && typeof agents.get === 'function') {
+      const live = agents.get(aid)
+      if (live != null) anchorAgent = live
+    }
+  } catch { /* 没有 get 就用句柄里的 agent */ }
+  return anchorAgent
+}
+
+async function tryAttachSharedAnchorToWorkspace(
+  deps: DriverDeps,
+  anchorCwd: string,
+  sessionId: string,
+): Promise<void> {
+  const attached = await attachSessionToUnifiedWorkspace(
+    workspaceBridge(deps.resolve),
+    anchorCwd,
+    sessionId,
+    UNIFIED_WORKSPACE_TITLE,
+    deps.log,
+  )
+  if (!attached && !anchorAttachUnsupportedLogged) {
+    anchorAttachUnsupportedLogged = true
+    deps.log('anchor workspace attach unsupported by host', { sessionId })
+  }
+}
+
+function resolveValidDefaultAnchor(project: string, deps: DriverDeps): string {
+  const raw = String(deps.anchorCwd ?? '').trim()
+  if (raw === '' || !isAbsolute(raw) || !isSameOrAncestorDir(raw, project)) return ''
+  if (!existsSync(raw)) {
+    try { mkdirSync(raw, { recursive: true }) } catch { /* 忽略 */ }
+  }
+  return isValidExistingDir(raw) ? resolve(raw) : ''
+}
+
 /**
- * F-12：确保项目有活的锚点 agent（供 runWave 与重启后的 retryReview 共用）。
- * 优先复用内存 `anchors` 里的活句柄；没有或句柄失效时，按项目绑定工作区/配置 cwd 新建锚点并注册。
+ * F-12 / Prompt 301：确保项目有活的锚点 agent（供 runWave、retryReview、runScopedSubagent 共用）。
+ *  - 受管项目（位于 `deps.anchorCwd` 内）：统一共享同 1 条常驻调度锚点（`wb-shared-*`），支持跨重启安全 `resume` 与单飞并发锁；
+ *  - 外部独立项目：保持原按项目独立建锚点行为不变。
  */
 export async function ensureAnchor(
   project: string,
@@ -581,14 +740,29 @@ export async function ensureAnchor(
   runId: string,
 ): Promise<{ ok: true; anchorAgent: unknown } | { ok: false; error: string }> {
   const pk = projectKey(project)
-  const pending = anchorPending.get(pk)
-  if (pending != null) return pending
-  const task = ensureAnchorInner(project, board, deps, runId)
-  anchorPending.set(pk, task)
+  const cached = anchors.get(pk) ?? null
+  const cachedCwdOutside = cached != null && agentOfHandle(cached.handle) != null && !isSameOrAncestorDir(cached.cwd, project)
+  const validDefault = cachedCwdOutside ? '' : resolveValidDefaultAnchor(project, deps)
+  const lockKey = validDefault !== '' ? 'shared:' + projectKey(validDefault) : pk
+  const pending = anchorPending.get(lockKey)
+  if (pending != null) {
+    const res = await pending
+    if (res.ok && validDefault !== '') {
+      const shared = sharedAnchors.get(projectKey(validDefault))
+      if (shared != null) {
+        anchors.set(pk, shared)
+        const sid = resolveAnchorSessionId(shared)
+        if (sid !== '') writeProjectWorkbenchAnchor(project, sid, shared.cwd)
+      }
+    }
+    return res
+  }
+  const task = ensureAnchorInner(project, board, deps, runId, validDefault)
+  anchorPending.set(lockKey, task)
   try {
     return await task
   } finally {
-    if (anchorPending.get(pk) === task) anchorPending.delete(pk)
+    if (anchorPending.get(lockKey) === task) anchorPending.delete(lockKey)
   }
 }
 
@@ -620,6 +794,7 @@ async function ensureAnchorInner(
   board: Board,
   deps: DriverDeps,
   runId: string,
+  preResolvedDefaultAnchor: string,
 ): Promise<{ ok: true; anchorAgent: unknown } | { ok: false; error: string }> {
   const pk = projectKey(project)
   const agents = deps.resolve('agents') as {
@@ -630,135 +805,160 @@ async function ensureAnchorInner(
   if (agents == null) return { ok: false, error: '缺少锚点或子代理服务' }
 
   const cached = anchors.get(pk) ?? null
-  let anchor: { agent: unknown; dispose(): Promise<void> } | null = cached?.handle ?? null
   let forceProjectCwd = false
   try {
     if (cached != null && agentOfHandle(cached.handle) != null && isSameOrAncestorDir(cached.cwd, project)) {
-      deps.log('anchor reused', { sessionId: String((agentOfHandle(cached.handle) as { id?: unknown })?.id ?? ''), cwd: cached.cwd })
-    } else {
-      if (cached != null) {
-        const cwdOutside = agentOfHandle(cached.handle) != null && !isSameOrAncestorDir(cached.cwd, project)
-        try { await cached.handle.dispose() } catch { /* 忽略 */ }
-        anchors.delete(pk)
-        if (cwdOutside) {
-          forceProjectCwd = true
-          deps.log('stale cached anchor cwd disposed', { cwd: cached.cwd, project })
-          appendEvent(project, { kind: 'anchor_cwd_mismatch', cwd: cached.cwd, project, note: '缓存锚点 cwd 不覆盖当前项目，重建', runId })
-        } else {
-          appendEvent(project, { kind: 'anchor_unusable', note: '内存里的锚点句柄没有 agent，重建', runId })
-        }
-        anchor = null
+      const liveAgent = resolveLiveAgent(agents, cached.handle)
+      if (liveAgent != null) {
+        deps.log('anchor reused', { sessionId: resolveAnchorSessionId(cached), cwd: cached.cwd })
+        return { ok: true, anchorAgent: liveAgent }
       }
-      const anchorStateFile = join(project, '.plan-board', 'workbench.json')
-      let anchorSessionId = ''
-      try {
-        const st = JSON.parse(readFileSync(anchorStateFile, 'utf8')) as { anchorSessionId?: string }
-        if (typeof st.anchorSessionId === 'string') anchorSessionId = st.anchorSessionId
-      } catch { /* 首次运行没有这个文件 */ }
-
-      let anchorCwd = ''
-      let validDefaultAnchor = ''
-      if (forceProjectCwd) {
-        anchorCwd = resolve(project)
-      } else {
-        // Prompt 186：项目位于 deps.anchorCwd（默认 projectRoot）之内时，优先收拢到统一工作区目录
-        // （即便老项目残留了指向自身子目录的旧 workspace.json，也不再散落进 DSH 左侧「未分组」）。
-        if (deps.anchorCwd !== '' && isAbsolute(deps.anchorCwd) && isSameOrAncestorDir(deps.anchorCwd, project)) {
-          if (!existsSync(deps.anchorCwd)) {
-            try { mkdirSync(deps.anchorCwd, { recursive: true }) } catch { /* 忽略 */ }
-          }
-          if (isValidExistingDir(deps.anchorCwd)) {
-            validDefaultAnchor = resolve(deps.anchorCwd)
-          }
-        }
-
-        let boundCwd = ''
-        if (validDefaultAnchor === '') {
-          try {
-            const link = JSON.parse(readFileSync(join(project, '.plan-board', 'workspace.json'), 'utf8')) as { path?: unknown }
-            if (typeof link.path === 'string' && link.path !== '') {
-              if (!isValidExistingDir(link.path)) {
-                deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'invalid-or-missing' })
-              } else if (!isSameOrAncestorDir(link.path, project)) {
-                deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'outside-project' })
-              } else {
-                boundCwd = resolve(link.path)
-              }
-            }
-          } catch { /* 老项目没有绑定文件 */ }
-        }
-
-        if (validDefaultAnchor !== '') {
-          anchorCwd = validDefaultAnchor
-        } else if (boundCwd !== '') {
-          anchorCwd = boundCwd
-        } else {
-          anchorCwd = resolve(project)
-        }
-      }
-      const ANCHOR_RESUME_ENABLED = false
-      if (ANCHOR_RESUME_ENABLED && anchorSessionId !== '' && typeof agents.resume === 'function') {
-        try {
-          anchor = await agents.resume({ resumeSessionId: anchorSessionId, agentOptions: agentOptionsOf(deps, null) })
-          if (agentOfHandle(anchor) == null) {
-            appendEvent(project, { kind: 'anchor_resume_unusable', sessionId: anchorSessionId, keys: Object.keys(anchor ?? {}), runId })
-            deps.log('anchor resume returned no agent, recreating', { sessionId: anchorSessionId })
-            try { await (anchor as { dispose?: () => Promise<void> }).dispose?.() } catch { /* 忽略 */ }
-            anchor = null
-          } else {
-            deps.log('anchor resumed', { sessionId: anchorSessionId })
-          }
-        } catch (e) {
-          deps.log('anchor resume failed, recreating', { error: e instanceof Error ? e.message : String(e) })
-          anchor = null
-        }
-      }
-      if (anchor == null) {
-        if (validDefaultAnchor !== '' && anchorCwd === validDefaultAnchor) {
-          await ensureUnifiedWorkspace(workspaceBridge(deps.resolve), anchorCwd, UNIFIED_WORKSPACE_TITLE)
-        }
-        anchorSessionId = 'wb-' + runId
-        anchor = await agents.create({
-          sessionId: anchorSessionId,
-          meta: { cwd: anchorCwd, agentPreset: deps.agentPreset },
-          agentOptions: agentOptionsOf(deps, null),
-        })
-        if (agentOfHandle(anchor) == null) {
-          const keys = Object.keys((anchor ?? {}) as object).join(',')
-          appendEvent(project, { kind: 'anchor_create_unusable', sessionId: anchorSessionId, keys, runId })
-          return { ok: false, error: '建锚点失败：agents.create 没返回 agent（返回键：' + keys + '）' }
-        }
-        nameAnchorSession(deps, anchor, project, board)
-        // F-17：读-合并-写 workbench.json，保留 chatSessionId 等已有字段
-        try {
-          let prev: Record<string, unknown> = {}
-          try {
-            const raw: unknown = JSON.parse(readFileSync(anchorStateFile, 'utf8'))
-            if (raw != null && typeof raw === 'object' && !Array.isArray(raw)) prev = raw as Record<string, unknown>
-          } catch { /* 首次或坏文件按空对象 */ }
-          writeFileSyncRetry(
-            anchorStateFile,
-            JSON.stringify({ ...prev, anchorSessionId, cwd: anchorCwd, updatedAt: new Date().toISOString() }, null, 2),
-            'utf8',
-          )
-        } catch { /* 忽略 */ }
-        deps.log('anchor created', { sessionId: anchorSessionId, cwd: anchorCwd })
-      }
-      if (anchor != null) anchors.set(pk, { handle: anchor, cwd: anchorCwd })
     }
+    if (cached != null) {
+      const cwdOutside = agentOfHandle(cached.handle) != null && !isSameOrAncestorDir(cached.cwd, project)
+      anchors.delete(pk)
+      if (cwdOutside) {
+        // 单项目故障隔离：若该句柄仍被共享锚点或其它受管项目引用，仅解除本项目映射，严禁销毁共享句柄
+        if (!isHandleStillShared(cached.handle, pk)) {
+          try { await cached.handle.dispose() } catch { /* 忽略 */ }
+        }
+        forceProjectCwd = true
+        deps.log('stale cached anchor cwd disposed', { cwd: cached.cwd, project })
+        appendEvent(project, { kind: 'anchor_cwd_mismatch', cwd: cached.cwd, project, note: '缓存锚点 cwd 不覆盖当前项目，重建', runId })
+      } else {
+        for (const [ck, entry] of sharedAnchors) {
+          if (entry.handle === cached.handle) sharedAnchors.delete(ck)
+        }
+        if (!isHandleStillShared(cached.handle, pk)) {
+          try { await cached.handle.dispose() } catch { /* 忽略 */ }
+        }
+        appendEvent(project, { kind: 'anchor_unusable', note: '内存里的锚点句柄没有 agent，重建', runId })
+      }
+    }
+
+    const validDefaultAnchor = forceProjectCwd ? '' : preResolvedDefaultAnchor
+
+    // Prompt 301：受管项目（位于 deps.anchorCwd 内）统一共享单一调度锚点，跨重启安全 resume 复用
+    if (validDefaultAnchor !== '') {
+      const ck = projectKey(validDefaultAnchor)
+      const cachedShared = sharedAnchors.get(ck) ?? null
+      if (cachedShared != null) {
+        const sharedAgent = resolveLiveAgent(agents, cachedShared.handle)
+        if (sharedAgent != null) {
+          anchors.set(pk, cachedShared)
+          const sid = resolveAnchorSessionId(cachedShared)
+          if (sid !== '') writeProjectWorkbenchAnchor(project, sid, cachedShared.cwd)
+          deps.log('shared anchor reused', { sessionId: sid, cwd: cachedShared.cwd })
+          return { ok: true, anchorAgent: sharedAgent }
+        }
+        try { await cachedShared.handle.dispose() } catch { /* 忽略 */ }
+        sharedAnchors.delete(ck)
+      }
+
+      const saved = readSharedAnchorState(deps.stateDir)
+      if (
+        saved != null
+        && isSharedAnchorSessionId(saved.sessionId)
+        && normalizeWorkspacePath(saved.cwd) === normalizeWorkspacePath(validDefaultAnchor)
+        && typeof agents.resume === 'function'
+      ) {
+        try {
+          const resumed = await agents.resume({
+            resumeSessionId: saved.sessionId,
+            agentOptions: agentOptionsOf(deps, null),
+          })
+          const resumedAgent = resolveLiveAgent(agents, resumed)
+          const exposedCwd = extractExposedAnchorCwd(resumed, resumedAgent)
+          const cwdMatches = exposedCwd === '' || normalizeWorkspacePath(exposedCwd) === normalizeWorkspacePath(validDefaultAnchor)
+          if (resumedAgent != null && cwdMatches) {
+            nameAnchorSession(deps, resumed, project, board, SHARED_ANCHOR_TITLE)
+            const entry: CachedAnchor = { handle: resumed, cwd: validDefaultAnchor, sessionId: saved.sessionId }
+            sharedAnchors.set(ck, entry)
+            anchors.set(pk, entry)
+            await tryAttachSharedAnchorToWorkspace(deps, validDefaultAnchor, saved.sessionId)
+            writeProjectWorkbenchAnchor(project, saved.sessionId, validDefaultAnchor)
+            deps.log('shared anchor resumed', { sessionId: saved.sessionId, cwd: validDefaultAnchor })
+            return { ok: true, anchorAgent: resumedAgent }
+          }
+          try { await (resumed as { dispose?: () => Promise<void> })?.dispose?.() } catch { /* 忽略 */ }
+          deps.log('shared_anchor_resume_fallback', {
+            sessionId: saved.sessionId,
+            reason: resumedAgent == null ? 'no-agent' : 'cwd-mismatch',
+          })
+        } catch (e) {
+          deps.log('shared_anchor_resume_fallback', {
+            sessionId: saved.sessionId,
+            error: e instanceof Error ? e.message : String(e),
+          })
+        }
+      }
+
+      const wsBridge = workspaceBridge(deps.resolve)
+      await ensureUnifiedWorkspace(wsBridge, validDefaultAnchor, UNIFIED_WORKSPACE_TITLE)
+      const anchorSessionId = SHARED_ANCHOR_PREFIX + runId
+      const created = await agents.create({
+        sessionId: anchorSessionId,
+        meta: { cwd: validDefaultAnchor, agentPreset: deps.agentPreset },
+        agentOptions: agentOptionsOf(deps, null),
+      })
+      const createdAgent = resolveLiveAgent(agents, created)
+      if (createdAgent == null) {
+        const keys = Object.keys((created ?? {}) as object).join(',')
+        appendEvent(project, { kind: 'anchor_create_unusable', sessionId: anchorSessionId, keys, runId })
+        return { ok: false, error: '建锚点失败：agents.create 没返回 agent（返回键：' + keys + '）' }
+      }
+      nameAnchorSession(deps, created, project, board, SHARED_ANCHOR_TITLE)
+      await tryAttachSharedAnchorToWorkspace(deps, validDefaultAnchor, anchorSessionId)
+      writeSharedAnchorState(deps.stateDir, anchorSessionId, validDefaultAnchor)
+      writeProjectWorkbenchAnchor(project, anchorSessionId, validDefaultAnchor)
+      const entry: CachedAnchor = { handle: created, cwd: validDefaultAnchor, sessionId: anchorSessionId }
+      sharedAnchors.set(ck, entry)
+      anchors.set(pk, entry)
+      deps.log('shared anchor created', { sessionId: anchorSessionId, cwd: validDefaultAnchor })
+      return { ok: true, anchorAgent: createdAgent }
+    }
+
+    // 外部独立项目：保持原独立锚点行为不变
+    let anchorCwd = ''
+    if (forceProjectCwd) {
+      anchorCwd = resolve(project)
+    } else {
+      let boundCwd = ''
+      try {
+        const link = JSON.parse(readFileSync(join(project, '.plan-board', 'workspace.json'), 'utf8')) as { path?: unknown }
+        if (typeof link.path === 'string' && link.path !== '') {
+          if (!isValidExistingDir(link.path)) {
+            deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'invalid-or-missing' })
+          } else if (!isSameOrAncestorDir(link.path, project)) {
+            deps.log('stale workspace.json path ignored', { path: link.path, project, reason: 'outside-project' })
+          } else {
+            boundCwd = resolve(link.path)
+          }
+        }
+      } catch { /* 老项目没有绑定文件 */ }
+      anchorCwd = boundCwd !== '' ? boundCwd : resolve(project)
+    }
+
+    const anchorSessionId = 'wb-' + runId
+    const anchor = await agents.create({
+      sessionId: anchorSessionId,
+      meta: { cwd: anchorCwd, agentPreset: deps.agentPreset },
+      agentOptions: agentOptionsOf(deps, null),
+    })
+    const anchorAgent = resolveLiveAgent(agents, anchor)
+    if (anchorAgent == null) {
+      const keys = Object.keys((anchor ?? {}) as object).join(',')
+      appendEvent(project, { kind: 'anchor_create_unusable', sessionId: anchorSessionId, keys, runId })
+      return { ok: false, error: '建锚点失败：agents.create 没返回 agent（返回键：' + keys + '）' }
+    }
+    nameAnchorSession(deps, anchor, project, board)
+    writeProjectWorkbenchAnchor(project, anchorSessionId, anchorCwd)
+    deps.log('anchor created', { sessionId: anchorSessionId, cwd: anchorCwd })
+    anchors.set(pk, { handle: anchor, cwd: anchorCwd, sessionId: anchorSessionId })
+    return { ok: true, anchorAgent }
   } catch (e) {
     return { ok: false, error: '建锚点失败：' + (e instanceof Error ? e.message : String(e)) }
   }
-  let anchorAgent = agentOfHandle(anchor)
-  if (anchorAgent == null) return { ok: false, error: '建锚点失败：锚点句柄里取不到 agent' }
-  try {
-    const aid = String((anchorAgent as { id?: unknown }).id ?? '')
-    if (aid !== '' && typeof agents.get === 'function') {
-      const live = agents.get(aid)
-      if (live != null) anchorAgent = live
-    }
-  } catch { /* 没有 get 就用句柄里的 agent */ }
-  return { ok: true, anchorAgent }
 }
 
 /* ============================================================================

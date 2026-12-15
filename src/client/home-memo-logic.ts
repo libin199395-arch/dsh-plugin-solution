@@ -10,6 +10,7 @@ import type { DialogView, HomeMemoItem, HomeTodoItem, MemoColor } from '../api.j
 export const HOME_MEMO_COLLAPSED_KEY = 'sw-home-memo-collapsed'
 export const HOME_SIDE_TAB_KEY = 'sw-home-side-tab'
 export const SW_MEMO_MUTATED_EVENT = 'sw-memo-mutated'
+export const SW_TODO_MUTATED_EVENT = 'sw-todo-mutated'
 
 export type HomeSideTab = 'todo' | 'memo'
 
@@ -38,6 +39,15 @@ export function notifyMemoMutated(): void {
   try {
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent(SW_MEMO_MUTATED_EVENT))
+    }
+  } catch { /* ignore */ }
+}
+
+/** 任意位置新增/修改/删除待办后派发，驱动首页待办栏实时无感刷新 */
+export function notifyTodoMutated(): void {
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(SW_TODO_MUTATED_EVENT))
     }
   } catch { /* ignore */ }
 }

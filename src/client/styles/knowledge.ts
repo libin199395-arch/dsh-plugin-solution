@@ -4,6 +4,8 @@
  * 与节点管理共用 .sw-nlm-row / .sw-nlm-tagcats / .sw-nlm-azrail，所有字号 >= 12px，全面适配亮暗色主题变量）。
  */
 export const KNOWLEDGE_CSS = `
+.sw-kb-headacts{display:flex;align-items:center;gap:8px;flex:none}
+.sw-kb-headtools{display:inline-flex;align-items:center;gap:8px;flex:none}
 .sw-kb-sheet .sw-nlm-body{min-height:560px}
 .sw-kb-sheet .sw-nlm-edit{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--sw-bg,#f8fafc)}
 .sw-kb-sheet .sw-edwork{flex:1 1 auto;min-height:0;overflow:auto}
@@ -111,5 +113,23 @@ export const KNOWLEDGE_CSS = `
 
 @media (max-width:860px){
   .sw-kb-ins-grid{grid-template-columns:1fr}
+}
+@media (max-width:768px){
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h{flex-wrap:wrap;align-items:center;gap:6px;padding:calc(8px + env(safe-area-inset-top, 0px)) 12px 8px}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-t{order:1;flex:0 0 auto;white-space:nowrap;font-size:15.5px;line-height:1.35}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-grow{display:none}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-kb-headacts{display:contents}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h .sw-info-help{order:2;flex:none;margin-left:auto}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-x{order:3;flex:none}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-s,.sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-sub{order:4;flex:1 0 100%;width:100%;margin:0;font-size:12px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h .sw-kb-headtools{order:5;flex:1 0 100%;width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding-top:2px;box-sizing:border-box}
+  .sw-kb-headtools>.sw-btn{width:100%;min-width:0;height:34px;min-height:34px;padding:0 10px;justify-content:center;font-size:13px;white-space:nowrap}
+  .sw-kb-sheet .sw-nlm-body{min-height:0}
+  .sw-kb-sheet .sw-edwork{padding-bottom:calc(84px + env(safe-area-inset-bottom, 0px))}
+  .sw-kb-sheet .sw-kb-onboard{margin:12px;padding:14px}
+  .sw-kb-sheet .sw-nlm-sticky{height:auto;min-height:44px;flex-wrap:wrap;gap:6px 8px;padding:8px 12px}
+  .sw-kb-sheet .sw-nlm-sticky-l{flex:1 0 100%;width:100%}
+  .sw-kb-sheet .sw-kb-tagdrawer{padding:8px 12px}
+  .sw-kb-sheet .sw-kb-chap-pop{padding:6px 12px}
 }
 `

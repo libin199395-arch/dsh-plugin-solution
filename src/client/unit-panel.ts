@@ -140,13 +140,13 @@ export function primaryActionOf(n: Node): PrimaryAction {
       ? { kind: 'fill', label: '修改关键信息', hint: '重新打开固定格式表单；提交后覆盖《项目信息清单》并刷新本节点' }
       : { kind: 'fill', label: '填写关键信息', hint: '打开固定格式表单；提交后写《项目信息清单》并完成本节点' }
   }
-  // R10：上一轮失败 → 阻塞（失败暂停），调度器按设计不会自动重试，开工也捡不到它。
-  // 阻塞态重试语义与 done 态一致：抛开失败历史、新开干净对话重新生成，主按钮文案统一为「重新生成」。
+  // R10 / Prompt 314：上一轮失败 → 阻塞（失败暂停），调度器按设计不会自动重试，开工也捡不到它。
+  // 阻塞态重试语义为抛开失败历史、新开干净对话重跑，主按钮文案统一为「重试生成」（红底白字危险态）。
   if (n.status === 'blocked' && (kind === 'text' || kind === 'script')) {
     const why = n.reject != null && n.reject !== '' ? '（上一轮失败原因：' + n.reject + '）' : ''
     return {
-      kind: 'gen', label: '重新生成',
-      hint: '已阻塞，点这里清掉暂停状态、抛开失败历史新开干净对话重新生成' + why,
+      kind: 'gen', label: '重试生成',
+      hint: '已阻塞，点这里清掉暂停状态、抛开失败历史新开干净对话重试生成' + why,
     }
   }
   if (kind === 'script') {
@@ -335,6 +335,7 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
   const showFillPrimary = !showDelivPrimary && p.primary.kind === 'fill'
   const showConfirmCompletePrimary = !showDelivPrimary && p.primary.kind === 'confirm'
   const showGenPrimary = !showDelivPrimary && p.primary.kind === 'gen' && n.status !== 'doing' && n.status !== 'done' && n.status !== 'canceled'
+  const isRetryGen = n.stage === 'rework' || n.status === 'blocked'
   const hasOtherPrimary = showDelivPrimary || showFillPrimary || showConfirmCompletePrimary || showGenPrimary
   const confirmIsPrimary = !hasOtherPrimary && (p.needReconfirm || p.confirm.kind === 'show')
   const showConfirm = p.needReconfirm || p.confirm.kind !== 'signed'
@@ -428,11 +429,11 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           : null,
         showGenPrimary
           ? h('button', {
-            className: 'sw-btn pri',
+            className: isRetryGen ? 'sw-btn sw-act-danger' : 'sw-btn pri',
             disabled: p.busy,
             title: p.primary.hint,
             onClick: () => p.onGen(),
-          }, n.stage === 'rework' || n.status === 'blocked' ? '重新生成' : p.primary.label)
+          }, isRetryGen ? '重试生成' : p.primary.label)
           : null,
         showConfirm
           ? h('button', {

@@ -2,6 +2,7 @@
  * 客户端共用基础类型、格式化工具、弹层容器（Sheet/SideDrawer/ConfirmDialog）与通用原子组件（从 ui-shared.ts 拆出）。
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock } from './im-dock-state.js'
 export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock }
 import { API } from './http.js'
@@ -9,6 +10,7 @@ import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api
 import { PROMPT_SECTION_TITLES } from '../template.js'
 import type { NodeHandler } from '../gatelogic.js'
 import { LIGHT_PALETTE_OPTIONS, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
+import { useMobileBackHandler } from './mobile-back-nav.js'
 
 export type LibRow = ScenarioNodeRowView
 
@@ -390,50 +392,246 @@ export interface HScrollBarProps {
   children?: unknown
 }
 
-export function HScrollBar(props: HScrollBarProps): unknown {
-  const scrollerRef = useRef<HTMLDivElement | null>(null)
+export interface HorizontalScrollEnhancerState {
+  ref: (node: HTMLDivElement | null) => void
+  canLeft: boolean
+  canRight: boolean
+  overflows: boolean
+  scrollByStep: (dir: -1 | 1) => void
+}
+
+/**
+ * 通用横向滚动容器增强 Hook（全端四合一：触屏原生滑动 + 鼠标滚轮横滚 + 鼠标拖拽横滑 + 可点步进箭头）：
+ *  - 回调 ref 驱动：通过 useState<HTMLDivElement | null> 响应条件渲染延迟挂载，杜绝首次渲染为 null 时漏绑监听；
+ *  - 滚轮横滚：纵向滚轮为主且容器存在横向溢出时映射为 scrollLeft，触底/触顶放行页面滚动，触控板原生 deltaX 透传；
+ *  - 鼠标拖拽：仅响应鼠标主键（不干扰触屏），超过 5px 阈值进入拖拽并拦截松手后的单次误触 click；
+ *  - 溢出同步：联合监听 scroll、ResizeObserver（容器+全部直接子元素）与 MutationObserver，并在首帧 rAF 补测尺寸。
+ */
+export function useHorizontalScrollEnhancer(
+  scrollerRef?: { current: HTMLDivElement | null },
+  opts?: { onFirstOverflow?: () => void },
+): HorizontalScrollEnhancerState {
+  const [el, setEl] = useState<HTMLDivElement | null>(null)
   const [canLeft, setCanLeft] = useState(false)
   const [canRight, setCanRight] = useState(false)
-  const [hinting, setHinting] = useState(false)
-  const hintedRef = useRef(false)
+  const firstOverflowCalledRef = useRef(false)
+  const onFirstOverflowRef = useRef(opts?.onFirstOverflow)
+  onFirstOverflowRef.current = opts?.onFirstOverflow
+
+  const setNode = useMemo(() => (node: HTMLDivElement | null): void => {
+    if (scrollerRef != null) scrollerRef.current = node
+    setEl(node)
+  }, [scrollerRef])
 
   useEffect(() => {
-    const el = scrollerRef.current
-    if (el == null) return
-    let hintTimer: ReturnType<typeof setTimeout> | null = null
+    if (el == null) {
+      setCanLeft(false)
+      setCanRight(false)
+      return
+    }
+    const observedChildren = new Set<Element>()
+    let ro: ResizeObserver | null = null
+    let rafId: number | null = null
+
+    const syncObservedChildren = (): void => {
+      if (ro == null) return
+      const cur = new Set(Array.from(el.children))
+      for (const prev of observedChildren) {
+        if (!cur.has(prev)) {
+          ro.unobserve(prev)
+          observedChildren.delete(prev)
+        }
+      }
+      for (const child of cur) {
+        if (!observedChildren.has(child)) {
+          ro.observe(child)
+          observedChildren.add(child)
+        }
+      }
+    }
+
     const sync = (): void => {
       const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
       const left = el.scrollLeft > 2
       const right = maxScroll > 2 && el.scrollLeft < maxScroll - 2
       setCanLeft(left)
       setCanRight(right)
-      if (!hintedRef.current && el.scrollWidth > el.clientWidth + 8) {
-        hintedRef.current = true
-        setHinting(true)
-        hintTimer = setTimeout(() => { setHinting(false) }, 950)
+      if (!firstOverflowCalledRef.current && el.scrollWidth > el.clientWidth + 8) {
+        firstOverflowCalledRef.current = true
+        onFirstOverflowRef.current?.()
+      }
+      syncObservedChildren()
+    }
+
+    const onWheel = (e: WheelEvent): void => {
+      if (e.ctrlKey) return
+      const maxScroll = el.scrollWidth - el.clientWidth
+      if (maxScroll <= 2) return
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return
+      const scale = e.deltaMode === 1 ? 16 : (e.deltaMode === 2 ? Math.max(120, el.clientWidth) : 1)
+      const delta = e.deltaY * scale
+      const prev = el.scrollLeft
+      const next = Math.max(0, Math.min(maxScroll, prev + delta))
+      if (Math.abs(next - prev) >= 0.5) {
+        e.preventDefault()
+        el.scrollLeft = next
+        sync()
       }
     }
-    sync()
-    const onScroll = (): void => sync()
-    el.addEventListener('scroll', onScroll, { passive: true })
-    let ro: ResizeObserver | null = null
+
+    let dragging = false
+    let moved = false
+    let startX = 0
+    let startLeft = 0
+    let suppressClick = false
+    let clearSuppressTimer: ReturnType<typeof setTimeout> | null = null
+
+    const isInteractiveInput = (target: EventTarget | null): boolean => {
+      if (target == null || typeof (target as HTMLElement).closest !== 'function') return false
+      return (target as HTMLElement).closest('input, textarea, select, [contenteditable="true"], .sw-hscroll-arrow') != null
+    }
+
+    const onDragMove = (clientX: number, prevent: () => void): void => {
+      if (!dragging) return
+      const dx = clientX - startX
+      if (!moved && Math.abs(dx) < 5) return
+      if (!moved) {
+        moved = true
+        el.classList.add('is-dragging')
+      }
+      el.scrollLeft = startLeft - dx
+      prevent()
+      sync()
+    }
+
+    const endDrag = (): void => {
+      if (!dragging) return
+      el.classList.remove('is-dragging')
+      if (moved) {
+        suppressClick = true
+        if (clearSuppressTimer != null) clearTimeout(clearSuppressTimer)
+        clearSuppressTimer = setTimeout(() => { suppressClick = false }, 0)
+      }
+      dragging = false
+      moved = false
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('pointerup', endDrag)
+        window.removeEventListener('pointercancel', endDrag)
+        window.removeEventListener('mousemove', onMouseMove)
+        window.removeEventListener('mouseup', endDrag)
+      }
+    }
+
+    const onPointerMove = (e: PointerEvent): void => {
+      onDragMove(e.clientX, () => e.preventDefault())
+    }
+    const onMouseMove = (e: MouseEvent): void => {
+      onDragMove(e.clientX, () => e.preventDefault())
+    }
+
+    const startDrag = (clientX: number, usePointer: boolean): void => {
+      if (el.scrollWidth <= el.clientWidth + 2) return
+      dragging = true
+      moved = false
+      startX = clientX
+      startLeft = el.scrollLeft
+      if (typeof window !== 'undefined') {
+        if (usePointer) {
+          window.addEventListener('pointermove', onPointerMove)
+          window.addEventListener('pointerup', endDrag)
+          window.addEventListener('pointercancel', endDrag)
+        } else {
+          window.addEventListener('mousemove', onMouseMove)
+          window.addEventListener('mouseup', endDrag)
+        }
+      }
+    }
+
+    const onPointerDown = (e: PointerEvent): void => {
+      if (e.pointerType !== 'mouse' || e.button !== 0 || isInteractiveInput(e.target)) return
+      startDrag(e.clientX, true)
+    }
+    const onMouseDown = (e: MouseEvent): void => {
+      if (e.button !== 0 || isInteractiveInput(e.target)) return
+      startDrag(e.clientX, false)
+    }
+
+    const onClickCapture = (e: MouseEvent): void => {
+      if (!suppressClick) return
+      suppressClick = false
+      if (clearSuppressTimer != null) { clearTimeout(clearSuppressTimer); clearSuppressTimer = null }
+      e.preventDefault()
+      e.stopPropagation()
+    }
+
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(sync)
       ro.observe(el)
-      const first = el.firstElementChild
-      if (first != null) ro.observe(first)
     } else if (typeof window !== 'undefined') {
       window.addEventListener('resize', sync)
     }
+
+    sync()
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(sync)
+    }
+    el.addEventListener('scroll', sync, { passive: true })
+    el.addEventListener('wheel', onWheel, { passive: false })
+    el.addEventListener('click', onClickCapture, true)
+    const usePointerEvents = typeof PointerEvent === 'function'
+    if (usePointerEvents) el.addEventListener('pointerdown', onPointerDown)
+    else el.addEventListener('mousedown', onMouseDown)
+
+    let mo: MutationObserver | null = null
+    if (typeof MutationObserver === 'function') {
+      mo = new MutationObserver(sync)
+      mo.observe(el, { childList: true, subtree: true })
+    }
+
     return () => {
-      el.removeEventListener('scroll', onScroll)
+      endDrag()
+      if (rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      if (clearSuppressTimer != null) clearTimeout(clearSuppressTimer)
+      el.removeEventListener('scroll', sync)
+      el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('click', onClickCapture, true)
+      if (usePointerEvents) el.removeEventListener('pointerdown', onPointerDown)
+      else el.removeEventListener('mousedown', onMouseDown)
       if (ro != null) ro.disconnect()
       else if (typeof window !== 'undefined') window.removeEventListener('resize', sync)
-      if (hintTimer != null) clearTimeout(hintTimer)
+      if (mo != null) mo.disconnect()
     }
+  }, [el])
+
+  const scrollByStep = useMemo(() => (dir: -1 | 1): void => {
+    const target = el ?? scrollerRef?.current ?? null
+    if (target == null) return
+    const step = Math.max(140, Math.round(target.clientWidth * 0.65))
+    if (typeof target.scrollBy === 'function') target.scrollBy({ left: dir * step, behavior: 'smooth' })
+    else target.scrollLeft += dir * step
+  }, [el, scrollerRef])
+
+  return { ref: setNode, canLeft, canRight, overflows: canLeft || canRight, scrollByStep }
+}
+
+export function HScrollBar(props: HScrollBarProps): unknown {
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const [hinting, setHinting] = useState(false)
+  const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const { ref: hscrollRef, canLeft, canRight, overflows, scrollByStep } = useHorizontalScrollEnhancer(scrollerRef, {
+    onFirstOverflow: () => {
+      setHinting(true)
+      if (hintTimerRef.current != null) clearTimeout(hintTimerRef.current)
+      hintTimerRef.current = setTimeout(() => { setHinting(false) }, 950)
+    },
+  })
+
+  useEffect(() => () => {
+    if (hintTimerRef.current != null) clearTimeout(hintTimerRef.current)
   }, [])
 
-  const overflows = canLeft || canRight
   const sizeCls = props.size === 'bar' ? ' is-bar' : (props.size === 'none' ? '' : ' is-sub')
   const wrapStyle = props.fadeBg != null
     ? ({ ['--sw-hscroll-bg' as string]: props.fadeBg } as Record<string, string>)
@@ -444,8 +642,9 @@ export function HScrollBar(props: HScrollBarProps): unknown {
     style: wrapStyle,
   },
     h('div', {
-      ref: scrollerRef,
+      ref: hscrollRef,
       className: 'sw-hscroll' + sizeCls + (overflows ? ' is-scrollable' : ''),
+      'data-sw-no-swipe-back': '1',
       role: props.role,
       'aria-label': props['aria-label'],
     },
@@ -453,9 +652,11 @@ export function HScrollBar(props: HScrollBarProps): unknown {
         className: 'sw-hscroll-inner' + (hinting ? ' is-hinting' : '') + (props.innerClassName ? ' ' + props.innerClassName : ''),
       }, props.children),
     ),
-    h('span', { className: 'sw-hscroll-fade left' + (canLeft ? ' on' : ''), 'aria-hidden': 'true' }),
-    h('span', { className: 'sw-hscroll-fade right' + (canRight ? ' on' : ''), 'aria-hidden': 'true' },
-      h('span', { className: 'sw-hscroll-arrow' }, '›'),
+    h('span', { className: 'sw-hscroll-fade left' + (canLeft ? ' on' : '') },
+      h('span', { role: 'button', tabIndex: -1, 'aria-label': '向左滚动', onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); scrollByStep(-1) }, className: 'sw-hscroll-arrow' }, '‹'),
+    ),
+    h('span', { className: 'sw-hscroll-fade right' + (canRight ? ' on' : '') },
+      h('span', { role: 'button', tabIndex: -1, 'aria-label': '向右滚动', onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); scrollByStep(1) }, className: 'sw-hscroll-arrow' }, '›'),
     ),
   )
 }
@@ -485,6 +686,7 @@ export function SideDrawer(props: SideDrawerProps): unknown {
     window.addEventListener('keydown', onKey, true)
     return () => { window.removeEventListener('keydown', onKey, true) }
   }, [props.open])
+  useMobileBackHandler(props.open, () => onCloseRef.current(), '关闭抽屉')
 
   if (!props.open) return null
   return h('div', {
@@ -567,6 +769,7 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
   }, [props.onClose, props.onEscape])
+  useMobileBackHandler(true, () => (props.onEscape ?? props.onClose)(), '关闭弹窗')
   const raw = Array.isArray(props.children) ? props.children : (props.children == null ? [] : [props.children])
   // 兜一层：只放行"合法子节点"（字符串/数字/React 元素/数组），把误传的对象丢掉，
   // 免得一次 props 用错就把整块面板打崩（React #31）。
@@ -981,6 +1184,7 @@ export function ImageLightbox(props: ImageLightboxProps): unknown {
     window.addEventListener('keydown', onKey, true)
     return () => { window.removeEventListener('keydown', onKey, true) }
   }, [props.src])
+  useMobileBackHandler(props.src !== '', () => onCloseRef.current(), '关闭预览')
 
   if (props.src === '') return null
 
@@ -1415,70 +1619,75 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
       h('span', { className: props.variant === 'home-nav' ? undefined : 'sw-h1-theme-lbl' }, triggerLabel),
     ),
     open
-      ? h('div', {
-        ref: menuRef,
-        className: 'sw-theme-menu' + (pos == null ? ' is-abs' : ''),
-        role: 'menu',
-        'aria-label': '外观主题',
-        style: pos == null ? undefined : {
-          top: String(pos.top) + 'px',
-          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
-          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+      ? (() => {
+        const menuNode = h('div', {
+          ref: menuRef,
+          className: 'sw-theme-menu' + (pos == null ? ' is-abs' : ''),
+          role: 'menu',
+          'aria-label': '外观主题',
+          style: pos == null ? undefined : {
+            top: String(pos.top) + 'px',
+            ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+            ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+          },
+          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
         },
-        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-      },
-        ...options.map((opt) => {
-          const active = props.pref === opt.id
-          return h('button', {
-            key: opt.id,
-            type: 'button',
-            role: 'menuitemradio',
-            'aria-checked': active,
-            className: 'sw-theme-item' + (active ? ' on' : ''),
-            onClick: () => {
-              setOpen(false)
-              props.onChange(opt.id)
+          ...options.map((opt) => {
+            const active = props.pref === opt.id
+            return h('button', {
+              key: opt.id,
+              type: 'button',
+              role: 'menuitemradio',
+              'aria-checked': active,
+              className: 'sw-theme-item' + (active ? ' on' : ''),
+              onClick: () => {
+                setOpen(false)
+                props.onChange(opt.id)
+              },
             },
-          },
-            h('span', { className: 'sw-theme-item-ic', 'aria-hidden': 'true' }, h(UiIcon, { name: opt.icon, size: 15 })),
-            h('span', { className: 'sw-theme-item-body' },
-              h('span', { className: 'sw-theme-item-lbl' }, opt.label),
-              opt.sub != null ? h('span', { className: 'sw-theme-item-sub' }, opt.sub) : null,
-            ),
-            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
-          )
-        }),
-        h('div', { className: 'sw-theme-sep', role: 'separator' }),
-        h('div', { className: 'sw-theme-grp-hd' }, '浅色配色风格'),
-        ...LIGHT_PALETTE_OPTIONS.map((pal) => {
-          const active = palette === pal.id
-          return h('button', {
-            key: 'pal-' + pal.id,
-            type: 'button',
-            role: 'menuitemradio',
-            'aria-checked': active,
-            className: 'sw-theme-item sw-theme-pal-item' + (active && !isEffectiveDark ? ' on' : ''),
-            onClick: () => {
-              setPalette(pal.id)
-              writeLightPalette(pal.id)
-              syncDocumentLightPalette(pal.id)
-              try { window.dispatchEvent(new CustomEvent(SW_PALETTE_CHANGE_EVENT, { detail: pal.id })) } catch { /* ignore */ }
-              if (isEffectiveDark) props.onChange('light')
-              setOpen(false)
+              h('span', { className: 'sw-theme-item-ic', 'aria-hidden': 'true' }, h(UiIcon, { name: opt.icon, size: 15 })),
+              h('span', { className: 'sw-theme-item-body' },
+                h('span', { className: 'sw-theme-item-lbl' }, opt.label),
+                opt.sub != null ? h('span', { className: 'sw-theme-item-sub' }, opt.sub) : null,
+              ),
+              h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
+            )
+          }),
+          h('div', { className: 'sw-theme-sep', role: 'separator' }),
+          h('div', { className: 'sw-theme-grp-hd' }, '浅色配色风格'),
+          ...LIGHT_PALETTE_OPTIONS.map((pal) => {
+            const active = palette === pal.id
+            return h('button', {
+              key: 'pal-' + pal.id,
+              type: 'button',
+              role: 'menuitemradio',
+              'aria-checked': active,
+              className: 'sw-theme-item sw-theme-pal-item' + (active && !isEffectiveDark ? ' on' : ''),
+              onClick: () => {
+                setPalette(pal.id)
+                writeLightPalette(pal.id)
+                syncDocumentLightPalette(pal.id)
+                try { window.dispatchEvent(new CustomEvent(SW_PALETTE_CHANGE_EVENT, { detail: pal.id })) } catch { /* ignore */ }
+                if (isEffectiveDark) props.onChange('light')
+                setOpen(false)
+              },
             },
-          },
-            h('span', { className: 'sw-theme-swatch', 'aria-hidden': 'true' },
-              h('span', { className: 'sw-theme-sw-paper', style: { background: pal.paper } }),
-              h('span', { className: 'sw-theme-sw-ink', style: { background: pal.ink } }),
-            ),
-            h('span', { className: 'sw-theme-item-body' },
-              h('span', { className: 'sw-theme-item-lbl' }, pal.label),
-              h('span', { className: 'sw-theme-item-sub' }, pal.sub),
-            ),
-            h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
-          )
-        }),
-      )
+              h('span', { className: 'sw-theme-swatch', 'aria-hidden': 'true' },
+                h('span', { className: 'sw-theme-sw-paper', style: { background: pal.paper } }),
+                h('span', { className: 'sw-theme-sw-ink', style: { background: pal.ink } }),
+              ),
+              h('span', { className: 'sw-theme-item-body' },
+                h('span', { className: 'sw-theme-item-lbl' }, pal.label),
+                h('span', { className: 'sw-theme-item-sub' }, pal.sub),
+              ),
+              h('span', { className: 'sw-theme-item-chk', 'aria-hidden': 'true' }, active ? h(UiIcon, { name: 'check', size: 14 }) : null),
+            )
+          }),
+        )
+        return pos != null && typeof document !== 'undefined' && document.body != null
+          ? createPortal(menuNode, document.body)
+          : menuNode
+      })()
       : null,
   )
 }

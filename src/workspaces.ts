@@ -22,6 +22,7 @@ interface RegistryWorkspace {
   readonly id: unknown
   readonly path: string
   readonly title: string
+  readonly sessionIds?: unknown
 }
 
 interface Registry {
@@ -29,18 +30,67 @@ interface Registry {
   create(path: string, title?: string): Promise<RegistryWorkspace>
 }
 
+/** 运行期安全探测宿主 workspaceRegistry 公开会话挂接方法名（按优先级顺序） */
+const WORKSPACE_ATTACH_METHODS = [
+  'addSession',
+  'attachSession',
+  'bindSession',
+  'registerSession',
+  'linkSession',
+  'appendSession',
+  'moveSession',
+] as const
+
 /** routes 侧使用的工作区接口 */
 export interface WorkspaceBridge {
   list(): WorkspaceSummary[]
   /** 把已存在的目录注册成工作区（已注册则原样返回），支持透传可选自定义标题 */
   create(path: string, title?: string): Promise<WorkspaceSummary>
   get(id: string): WorkspaceSummary | undefined
+  /** Prompt 301：尝试通过宿主公开方法把会话挂接到指定工作区（不支持或异常时安全返回 false） */
+  attachSession?(workspaceId: string, sessionId: string): Promise<boolean>
 }
 
 /** 宿主没装配工作区服务（例如 headless/sdk profile）时抛这个，routes 转 503 而不是 500 */
 export class WorkspaceUnavailableError extends Error {}
 
 const summaryOf = (w: RegistryWorkspace): WorkspaceSummary => ({ id: String(w.id), path: w.path, title: w.title })
+
+function hasSessionId(sessionIds: unknown, sessionId: string): boolean {
+  if (Array.isArray(sessionIds)) {
+    return sessionIds.some((x) => typeof x === 'string' && x.trim() === sessionId)
+  }
+  if (typeof sessionIds === 'string' && sessionIds.trim() !== '') {
+    return sessionIds.trim().split(/\s+/).includes(sessionId)
+  }
+  return false
+}
+
+async function tryInvokeAttach(
+  reg: Record<string, unknown>,
+  fn: (...args: unknown[]) => unknown,
+  workspaceId: string,
+  sessionId: string,
+): Promise<boolean> {
+  const attempts: Array<() => unknown> = fn.length === 1
+    ? [
+      () => fn.call(reg, { workspaceId, sessionId }),
+      () => fn.call(reg, workspaceId, sessionId),
+    ]
+    : [
+      () => fn.call(reg, workspaceId, sessionId),
+      () => fn.call(reg, { workspaceId, sessionId }),
+    ]
+  for (const run of attempts) {
+    try {
+      const res = await run()
+      return res !== false
+    } catch {
+      /* 尝试下一种参数签名，绝不阻断主流程 */
+    }
+  }
+  return false
+}
 
 /**
  * 用 `resolve(name)` 做懒解析：apply 阶段 registry 可能还没挂上，请求到来时才取。
@@ -62,7 +112,52 @@ export function workspaceBridge(resolve: (name: string) => unknown): WorkspaceBr
       title !== undefined ? await registry().create(path, title) : await registry().create(path),
     ),
     get: (id: string) => registry().list().map(summaryOf).find((w) => w.id === id),
+    attachSession: async (workspaceId: string, sessionId: string): Promise<boolean> => {
+      const wsId = String(workspaceId ?? '').trim()
+      const sid = String(sessionId ?? '').trim()
+      if (wsId === '' || sid === '') return false
+      try {
+        const reg = registry()
+        const existing = reg.list().find((w) => String(w.id) === wsId)
+        if (existing != null && hasSessionId(existing.sessionIds, sid)) return true
+        const rec = reg as unknown as Record<string, unknown>
+        for (const methodName of WORKSPACE_ATTACH_METHODS) {
+          const fn = rec[methodName]
+          if (typeof fn !== 'function') continue
+          const ok = await tryInvokeAttach(rec, fn as (...args: unknown[]) => unknown, wsId, sid)
+          if (ok) return true
+        }
+        return false
+      } catch {
+        return false
+      }
+    },
   }
+}
+
+/**
+ * Prompt 301：只读收集宿主 `workspaceRegistry` 实例及原型链上的公开可调用方法名
+ * （排除 `constructor` 与 `_` 开头内部属性），用于启动诊断日志（不含任何用户路径或敏感数据）。
+ */
+export function inspectWorkspaceRegistryMethods(resolve: (name: string) => unknown): string[] {
+  let found: unknown
+  try { found = resolve('workspaceRegistry') } catch { return [] }
+  if (found == null || (typeof found !== 'object' && typeof found !== 'function')) return []
+  const methods = new Set<string>()
+  const rec = found as Record<string, unknown>
+  let cur: unknown = found
+  while (cur != null && cur !== Object.prototype) {
+    let keys: string[]
+    try { keys = Object.getOwnPropertyNames(cur) } catch { break }
+    for (const k of keys) {
+      if (k === 'constructor' || k.startsWith('_')) continue
+      try {
+        if (typeof rec[k] === 'function') methods.add(k)
+      } catch { /* 忽略不可读 getter */ }
+    }
+    try { cur = Object.getPrototypeOf(cur) } catch { break }
+  }
+  return [...methods].sort()
 }
 
 /** 规范化工作区路径用于幂等去重（统一斜杠、去尾斜杠；Windows 大小写不敏感） */
@@ -97,5 +192,35 @@ export async function ensureUnifiedWorkspace(
     return await bridge.create(target, title)
   } catch {
     return null
+  }
+}
+
+/**
+ * Prompt 301：确保统一工作区已注册并尝试将指定会话挂接入该工作区。
+ *  - 先调用 `ensureUnifiedWorkspace` 幂等取得工作区摘要；
+ *  - 再调用 `bridge.attachSession(ws.id, sessionId)`；
+ *  - 宿主未暴露挂接能力或任何异常时静默降级返回 `false`，绝不阻断主流程。
+ */
+export async function attachSessionToUnifiedWorkspace(
+  bridge: WorkspaceBridge,
+  dirPath: string,
+  sessionId: string,
+  title: string = UNIFIED_WORKSPACE_TITLE,
+  log?: (msg: string, data?: Record<string, unknown>) => void,
+): Promise<boolean> {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return false
+  const ws = await ensureUnifiedWorkspace(bridge, dirPath, title)
+  if (ws == null) return false
+  if (typeof bridge.attachSession !== 'function') return false
+  try {
+    return await bridge.attachSession(ws.id, sid)
+  } catch (e) {
+    log?.('workspace attachSession failed', {
+      workspaceId: ws.id,
+      sessionId: sid,
+      error: e instanceof Error ? e.message : String(e),
+    })
+    return false
   }
 }

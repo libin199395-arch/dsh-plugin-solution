@@ -185,7 +185,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   const [maximized, setMaximized] = useState<boolean>(() => (
     props.allowMaximize === true ? readTwbMaximizedPref(props.defaultMaximized === true) : false
   ))
-  const isMaximized = props.allowMaximize === true && maximized
+  const isMaximized = !isMobile && props.allowMaximize === true && maximized
   const toggleMaximize = (): void => {
     setMaximized((prev) => {
       const next = !prev
@@ -636,7 +636,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       align: 'right',
     })
     : null
-  const maximizeBtnEl = props.allowMaximize === true
+  const maximizeBtnEl = !isMobile && props.allowMaximize === true
     ? h('button', {
       type: 'button',
       className: 'sw-twb-maxbtn' + (isMaximized ? ' on' : ''),

@@ -13,7 +13,7 @@ import {
   splitKnowledgeSearchTerms,
 } from './knowledge-logic.js'
 import { compareTextByPinyin } from './node-manager-dialogs.js'
-import { Sheet } from './ui-shared.js'
+import { InfoHelpButton, Sheet } from './ui-shared.js'
 
 export interface KnowledgePickerOption {
   id: string
@@ -82,9 +82,13 @@ export function KnowledgeMultiPickerSheet(props: {
 
   return h(Sheet, {
     title: props.title,
-    sub: props.sub ?? '勾选后保存生效，零文件拷贝',
     wrapClassName: 'sw-asm-over',
     onClose: () => { if (props.busy !== true) props.onClose() },
+    headAction: h(InfoHelpButton, {
+      title: props.title + '说明',
+      align: 'right',
+      items: [props.sub ?? '勾选后保存生效，零文件拷贝'],
+    }),
     footer: h('div', { className: 'sw-sheet-f' },
       h('span', { className: 'sw-hint' }, `已选 ${String(draftIds.length)} 条知识资料`),
       draftIds.length > 0

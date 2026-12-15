@@ -16,7 +16,7 @@ import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
 import { formatDraftLintFeedback, lintWrittenDraft } from './draft-lint.js'
 import { registerSolutionHostTools, type HostToolsRegistryLike } from './host-tools.js'
-import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
+import { ensureUnifiedWorkspace, inspectWorkspaceRegistryMethods, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
 import { buildDshUserMessage, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
@@ -623,9 +623,17 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     return (ctx as unknown as Record<string, unknown>)[name]
   }
 
-  /** Prompt 186：幂等注册唯一「方案工作台」统一工作区（捕获全部异常，绝不阻断插件启动） */
+  /** Prompt 186 / 301：幂等注册唯一「方案工作台」统一工作区并记录一次 workspaceRegistry 公开方法探测日志 */
+  let workspaceMethodsLogged = false
   const registerUnifiedWorkspace = (resolver: (n: string) => unknown): void => {
     if (!shouldRegisterUnifiedWorkspace) return
+    if (!workspaceMethodsLogged) {
+      const methods = inspectWorkspaceRegistryMethods(resolver)
+      if (methods.length > 0) {
+        workspaceMethodsLogged = true
+        log('workspaceRegistry methods', { methods })
+      }
+    }
     void ensureUnifiedWorkspace(workspaceBridge(resolver), anchorCwd, UNIFIED_WORKSPACE_TITLE)
       .then((ws) => {
         if (ws != null) log('unified workspace ready', { id: ws.id, title: ws.title, path: ws.path })

@@ -1008,7 +1008,8 @@ export function renderHomeMemoRestoreBtn(ctrl: HomeMemosController): unknown {
     title: `展开${sideLabel}备忘便签面板`,
     onClick: ctrl.toggleOrOpenMemoPanel,
   },
-    h('span', null, '备忘便签'),
+    h('span', { className: 'sw-home-act-full' }, '备忘便签'),
+    h('span', { className: 'sw-home-act-short' }, '便签'),
     ctrl.memoCount > 0
       ? h('span', { className: 'sw-memo-nav-cnt' }, String(ctrl.memoCount))
       : null,
