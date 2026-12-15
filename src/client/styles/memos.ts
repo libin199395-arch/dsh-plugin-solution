@@ -216,6 +216,7 @@ export const MEMOS_CSS = `
 
 .sw-voice-toast{pointer-events:auto;position:fixed;right:24px;bottom:86px;width:min(380px,92vw);padding:12px 14px;border-radius:12px;background:var(--sw-card,#ffffff);color:var(--sw-ink,#2b3037);border:1px solid var(--sw-line,#dce1e8);box-shadow:0 14px 34px rgba(15,23,42,.16);display:flex;flex-direction:column;gap:8px;box-sizing:border-box}
 .sw-voice-toast-hd{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sw-voice-toast-hd-l{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .sw-voice-toast-badge{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:999px;background:#eff6ff;color:#1d4ed8;font-size:12px;font-weight:600}
 .sw-voice-toast-x{width:24px;height:24px;border:none;border-radius:6px;background:transparent;color:var(--sw-mut,#5e6673);font-size:15px;line-height:1;cursor:pointer}
 .sw-voice-toast-x:hover{background:var(--sw-soft,#f6f7f9);color:var(--sw-ink,#2b3037)}

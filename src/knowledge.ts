@@ -807,7 +807,7 @@ export function parseKnowledgeBufferSync(fileName: string, buf: Buffer): {
   }
 }
 
-/** 归档上传原始文件并保存解析后的 Markdown 到知识条目 */
+/** 保存导入文档解析后的 Markdown 与来源文件名到知识条目（不再向 knowledge/raw/ 重复拷贝原件副本） */
 export function archiveAndSaveUploadedKnowledge(
   dataRoot: string,
   opts: {
@@ -816,15 +816,12 @@ export function archiveAndSaveUploadedKnowledge(
     tags?: unknown
     summary?: string
     fileName: string
-    rawBuffer: Buffer
+    rawBuffer?: Buffer
     markdown: string
   },
 ): KnowledgeItemDetail {
   const id = opts.id && isSafeKnowledgeId(opts.id) ? opts.id : generateKnowledgeId('kb')
   const safeRawName = sanitizeFileName(opts.fileName, 'source.bin')
-  const rawDir = knowledgeRawDir(dataRoot, id)
-  mkdirSync(rawDir, { recursive: true })
-  writeFileSyncRetry(join(rawDir, safeRawName), opts.rawBuffer)
 
   const defaultTitle = safeRawName.replace(/\.[^.]+$/, '').trim() || '导入知识文档'
   return saveKnowledgeItem(dataRoot, {
@@ -835,7 +832,7 @@ export function archiveAndSaveUploadedKnowledge(
     content: opts.markdown,
     sourceType: 'upload',
     rawFileName: safeRawName,
-    rawBytes: opts.rawBuffer.length,
+    ...(opts.rawBuffer != null ? { rawBytes: opts.rawBuffer.length } : {}),
   })
 }
 

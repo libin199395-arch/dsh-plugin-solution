@@ -29,6 +29,7 @@ import { createPolishHandlers } from './routes/polish.js'
 import { createTodosHandlers } from './routes/todos.js'
 import { createMemosHandlers } from './routes/memos.js'
 import { createKnowledgeHandlers } from './routes/knowledge.js'
+import { createOriginalsHandlers } from './routes/originals.js'
 import { createLibraryHandlers } from './routes/library.js'
 import { createImportHandlers } from './routes/import.js'
 import { createVersionsHandlers } from './routes/versions.js'
@@ -103,6 +104,7 @@ function isAssetsWriteRoute(sub: string): boolean {
     || sub === '/knowledge/import-file'
     || sub === '/knowledge/deposit-unit'
   ) return true
+  if (sub.startsWith('/originals/') && sub !== '/originals/unit-refs' && sub !== '/originals/export-delete') return true
   if (sub === '/transfer/scenario/import' || sub === '/transfer/format/import' || sub === '/transfer/cover/import' || sub === '/transfer/deliverable/import') return true
   return false
 }
@@ -216,6 +218,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createTodosHandlers(effDeps),
     ...createMemosHandlers(effDeps),
     ...createKnowledgeHandlers(effDeps),
+    ...createOriginalsHandlers(effDeps),
     ...createLibraryHandlers({ deps: effDeps }),
     ...createUnitsFormFilesHandlers({ deps: effDeps }),
     ...createSearchHandlers({ deps: effDeps }),

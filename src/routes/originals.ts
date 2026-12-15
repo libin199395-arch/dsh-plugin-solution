@@ -1,0 +1,1454 @@
+/**
+ * 全局原件管理（Global Originals Archive）HTTP 路由（adapter 层）：
+ *  - 原件列表检索、单条元信息查询、安全流式下载/预览（含 EMF/WMF 光栅化缓存与 SVG CSP sandbox）；
+ *  - 纯 TS 在线预览（图片/矢量/PDF/Word/Excel/CSV/文本/不支持格式友好提示）；
+ *  - 单文件与批量上传（50MB 上限 + 危险可执行后缀拦截）、元信息更新、删除、标签管理与一键转入知识库。
+ */
+import { createHash } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
+
+import type {
+  ExportedOutputCategory,
+  OriginalExportsListResponse,
+  OriginalFileKind,
+  OriginalItemMeta,
+  OriginalPreviewResponse,
+  OriginalPreviewSheet,
+  OriginalPreviewSheetCell,
+  OriginalPreviewSheetRow,
+  ProjectExportedFileItem,
+} from '../api.js'
+import { DELIVERABLE_OUT_REL } from '../deliverable.js'
+import { parseDocx } from '../docimport.js'
+import { parseDocBuffer } from '../docparse.js'
+import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
+import { writeFileSyncRetry } from '../fsretry.js'
+import {
+  archiveAndSaveUploadedKnowledge,
+  generateKnowledgeId,
+  knowledgeAssetsDir,
+  normalizeKnowledgeMarkdown,
+  parseKnowledgeBufferSync,
+  sanitizeFileName,
+} from '../knowledge.js'
+import {
+  MAX_ORIGINAL_BYTES,
+  classifyOriginalKind,
+  deleteOriginal,
+  formatOrigInput,
+  getOriginalMeta,
+  isBlockedOriginalExt,
+  isSafeOriginalId,
+  listOriginals,
+  manageOriginalTags,
+  mimeOfOriginalExt,
+  originalItemDir,
+  parseOrigInputId,
+  resolveOriginalFilePath,
+  sanitizeOriginalFileName,
+  saveOriginalUpload,
+  setActiveOriginalsDataRoot,
+  updateOriginalMeta,
+} from '../originals.js'
+import { load, save, withLock } from '../store.js'
+import { parseXlsxBuffer, type XlsxCell, type XlsxSheet } from '../xlsxparse.js'
+import { listDialogs } from './dialogs.js'
+import {
+  ROUTE_PREFIX,
+  assetRootOf,
+  deleteOutputFiles,
+  errText,
+  normPathOf,
+  projectOf,
+  readBody,
+  sameOrigin,
+  sendErr,
+  sendJson,
+  targetOf,
+  withinDir,
+  type RouteDeps,
+  type RouteHandler,
+} from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
+
+const PREVIEW_MAX_CHARS = 80_000
+const SPREADSHEET_MAX_ROWS = 300
+const SPREADSHEET_MAX_COLS = 50
+const MAX_UPLOAD_BODY_BYTES = 75 * 1024 * 1024
+const PREVIEW_CACHE_DIR_NAME = 'originals-preview-cache'
+const PREVIEW_CACHE_MAX_ENTRIES = 60
+const PREVIEW_CACHE_HASH_RE = /^[a-f0-9]{16,64}$/i
+const ASSEMBLE_OUT_REL = '成果'
+const ASSEMBLE_EXPORT_EXTS: ReadonlySet<string> = new Set(['.docx', '.pdf', '.xlsx'])
+const DELIVERABLE_EXPORT_EXTS: ReadonlySet<string> = new Set(['.docx', '.pdf', '.pptx'])
+
+export interface SafeResolvedProjectExport {
+  projectDir: string
+  projectName: string
+  category: ExportedOutputCategory
+  fileName: string
+  rel: string
+  ext: string
+  kind: OriginalFileKind
+  mime: string
+  abs: string
+  outDir: string
+  relPrefix: string
+  bytes: number
+  mtime: string
+}
+
+export function resolveSafeProjectExportFile(
+  knownProjects: ReadonlyArray<{ dir: string; name: string }>,
+  dialog: string,
+  rel: string,
+): { ok: true; file: SafeResolvedProjectExport } | { ok: false; status: number; error: string } {
+  const cleanDialog = String(dialog ?? '').trim()
+  const cleanRelRaw = String(rel ?? '').trim()
+  if (cleanDialog === '' || cleanRelRaw === '') {
+    return { ok: false, status: 400, error: '缺少项目目录 dialog 或成稿相对路径 rel' }
+  }
+  if (cleanRelRaw.includes('\0') || isAbsolute(cleanRelRaw) || /^[A-Za-z]:/.test(cleanRelRaw)) {
+    return { ok: false, status: 403, error: '非法的成稿相对路径' }
+  }
+
+  const targetProjKey = normPathOf(resolve(cleanDialog))
+  const matchedProj = knownProjects.find((p) => normPathOf(resolve(p.dir)) === targetProjKey)
+  if (matchedProj == null) {
+    return { ok: false, status: 403, error: '目标项目不在已知项目列表中，拒绝访问' }
+  }
+
+  const projDir = resolve(matchedProj.dir)
+  const projName = matchedProj.name.trim() || basename(projDir)
+  const normRel = cleanRelRaw.replace(/\\/g, '/').replace(/^\.\//, '')
+  if (normRel === '' || normRel.startsWith('/') || normRel.endsWith('/')) {
+    return { ok: false, status: 403, error: '非法的成稿相对路径' }
+  }
+  const segs = normRel.split('/')
+  if (segs.some((s) => s === '' || s === '.' || s === '..' || s.startsWith('.'))) {
+    return { ok: false, status: 403, error: '路径越界：成稿路径不允许包含 .. 或隐藏目录' }
+  }
+
+  let category: ExportedOutputCategory
+  let fileName: string
+  let outDir: string
+  let relPrefix: string
+  let allowedExts: ReadonlySet<string>
+  if (segs.length === 2 && segs[0] === ASSEMBLE_OUT_REL) {
+    category = 'assemble'
+    fileName = segs[1]
+    outDir = resolve(projDir, ASSEMBLE_OUT_REL)
+    relPrefix = ASSEMBLE_OUT_REL
+    allowedExts = ASSEMBLE_EXPORT_EXTS
+  } else if (segs.length === 3 && segs[0] === ASSEMBLE_OUT_REL && segs[1] === '配套材料') {
+    category = 'deliverable'
+    fileName = segs[2]
+    outDir = resolve(projDir, ASSEMBLE_OUT_REL, '配套材料')
+    relPrefix = DELIVERABLE_OUT_REL
+    allowedExts = DELIVERABLE_EXPORT_EXTS
+  } else {
+    return { ok: false, status: 403, error: '仅允许访问项目 成果/ 或 成果/配套材料/ 内的一级导出成稿' }
+  }
+
+  const ext = extname(fileName).toLowerCase()
+  if (!allowedExts.has(ext)) {
+    return { ok: false, status: 400, error: `不支持的成稿文件类型（${ext || '无扩展名'}）` }
+  }
+
+  const outRoot = resolve(projDir, ASSEMBLE_OUT_REL)
+  const abs = resolve(outDir, fileName)
+  if (!withinDir(abs, outRoot) || !withinDir(abs, outDir) || normPathOf(dirname(abs)) !== normPathOf(outDir)) {
+    return { ok: false, status: 403, error: '路径越界：成稿文件不在允许的成果目录内' }
+  }
+  if (!existsSync(abs)) {
+    return { ok: false, status: 404, error: '成稿文件不存在或已被删除' }
+  }
+  let st: ReturnType<typeof statSync>
+  try {
+    st = statSync(abs)
+  } catch {
+    return { ok: false, status: 404, error: '成稿文件不存在或无法读取' }
+  }
+  if (!st.isFile()) {
+    return { ok: false, status: 400, error: '目标不是普通文件' }
+  }
+
+  let realOutRoot: string
+  let realOutDir: string
+  let realAbs: string
+  try {
+    realOutRoot = realpathSync(outRoot)
+    realOutDir = realpathSync(outDir)
+    realAbs = realpathSync(abs)
+  } catch {
+    return { ok: false, status: 404, error: '成稿文件路径校验失败' }
+  }
+  if (!withinDir(realAbs, realOutRoot) || !withinDir(realAbs, realOutDir) || normPathOf(dirname(realAbs)) !== normPathOf(realOutDir)) {
+    return { ok: false, status: 403, error: '路径越界：禁止通过符号链接访问成果目录外文件' }
+  }
+
+  return {
+    ok: true,
+    file: {
+      projectDir: projDir,
+      projectName: projName,
+      category,
+      fileName: basename(realAbs),
+      rel: `${relPrefix}/${basename(realAbs)}`,
+      ext,
+      kind: classifyOriginalKind(ext),
+      mime: mimeOfOriginalExt(ext),
+      abs: realAbs,
+      outDir: realOutDir,
+      relPrefix,
+      bytes: st.size,
+      mtime: st.mtime.toISOString(),
+    },
+  }
+}
+
+function scanAllProjectExports(
+  knownProjects: ReadonlyArray<{ dir: string; name: string }>,
+): { items: ProjectExportedFileItem[]; projects: Array<{ dir: string; name: string; count: number }> } {
+  const items: ProjectExportedFileItem[] = []
+  const countByProj = new Map<string, { dir: string; name: string; count: number }>()
+
+  const scanBucket = (
+    projDir: string,
+    projName: string,
+    outRoot: string,
+    bucketDir: string,
+    relPrefix: string,
+    category: ExportedOutputCategory,
+    allowedExts: ReadonlySet<string>,
+  ): void => {
+    if (!existsSync(bucketDir)) return
+    let realOutRoot: string
+    let realBucketDir: string
+    try {
+      realOutRoot = realpathSync(outRoot)
+      realBucketDir = realpathSync(bucketDir)
+    } catch { return }
+    if (!withinDir(realBucketDir, realOutRoot)) return
+
+    let entries: Array<{ isFile(): boolean; name: string }>
+    try {
+      entries = readdirSync(bucketDir, { withFileTypes: true })
+    } catch { return }
+
+    for (const ent of entries) {
+      if (!ent.isFile()) continue
+      const name = String(ent.name)
+      if (name === '' || name.startsWith('.') || name.startsWith('~$')) continue
+      const ext = extname(name).toLowerCase()
+      if (!allowedExts.has(ext)) continue
+      const abs = resolve(bucketDir, name)
+      try {
+        const realAbs = realpathSync(abs)
+        if (!withinDir(realAbs, realOutRoot) || normPathOf(dirname(realAbs)) !== normPathOf(realBucketDir)) continue
+        const st = statSync(realAbs)
+        if (!st.isFile()) continue
+        const rel = `${relPrefix}/${name}`
+        items.push({
+          key: `${normPathOf(projDir)}::${rel}`,
+          projectDir: projDir,
+          projectName: projName,
+          category,
+          fileName: name,
+          rel,
+          ext,
+          kind: classifyOriginalKind(ext),
+          mime: mimeOfOriginalExt(ext),
+          bytes: st.size,
+          mtime: st.mtime.toISOString(),
+        })
+        const pk = normPathOf(projDir)
+        const cur = countByProj.get(pk)
+        if (cur != null) cur.count += 1
+        else countByProj.set(pk, { dir: projDir, name: projName, count: 1 })
+      } catch { /* 跳过不可读项 */ }
+    }
+  }
+
+  for (const p of knownProjects) {
+    const projDir = resolve(p.dir)
+    const projName = p.name.trim() || basename(projDir)
+    const outRoot = resolve(projDir, ASSEMBLE_OUT_REL)
+    if (!existsSync(outRoot)) continue
+    scanBucket(projDir, projName, outRoot, outRoot, ASSEMBLE_OUT_REL, 'assemble', ASSEMBLE_EXPORT_EXTS)
+    scanBucket(
+      projDir,
+      projName,
+      outRoot,
+      resolve(outRoot, '配套材料'),
+      DELIVERABLE_OUT_REL,
+      'deliverable',
+      DELIVERABLE_EXPORT_EXTS,
+    )
+  }
+
+  items.sort((a, b) => b.mtime.localeCompare(a.mtime) || a.fileName.localeCompare(b.fileName, 'zh-Hans-CN'))
+  const projects = [...countByProj.values()].sort(
+    (a, b) => (b.count - a.count) || a.name.localeCompare(b.name, 'zh-Hans-CN'),
+  )
+  return { items, projects }
+}
+
+async function buildOriginalFilePreview(opts: {
+  fileAbs: string
+  title: string
+  fileName: string
+  ext: string
+  kind: OriginalFileKind
+  mime: string
+  bytes: number
+  fileUrl: string
+  deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>
+}): Promise<OriginalPreviewResponse> {
+  const baseResp = {
+    ok: true as const,
+    title: opts.title,
+    fileName: opts.fileName,
+    mime: opts.mime || mimeOfOriginalExt(opts.ext),
+    bytes: opts.bytes,
+    fileUrl: opts.fileUrl,
+  }
+
+  if (opts.kind === 'image' || opts.kind === 'vector') {
+    const previewImageUrl = isEmfOrWmfExt(opts.ext) ? opts.fileUrl + '&preview=1' : opts.fileUrl
+    return { ...baseResp, kind: 'image', previewImageUrl }
+  }
+  if (opts.kind === 'pdf') {
+    return { ...baseResp, kind: 'pdf' }
+  }
+  if (opts.kind === 'doc') {
+    const buf = readFileSync(opts.fileAbs)
+    if (opts.ext === '.docx') {
+      const pr = await parseDocxToMarkdownPreview(buf, opts.fileName, opts.deps)
+      if (!pr.ok) {
+        return {
+          ...baseResp,
+          kind: 'unsupported',
+          note: 'Word (.docx) 在线预览解析失败（' + pr.error + '），请下载文件查看。',
+        }
+      }
+      const cut = truncatePreview(pr.markdown)
+      return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+    }
+    const docRes = parseDocBuffer(buf)
+    if (!docRes.ok) {
+      return {
+        ...baseResp,
+        kind: 'unsupported',
+        note: 'Word (.doc) 在线预览解析失败（' + docRes.error + '），请下载文件查看。',
+      }
+    }
+    if (docRes.isDocxZip) {
+      const pr = await parseDocxToMarkdownPreview(buf, opts.fileName, opts.deps)
+      if (!pr.ok) {
+        return {
+          ...baseResp,
+          kind: 'unsupported',
+          note: 'Word 文档在线预览解析失败（' + pr.error + '），请下载文件查看。',
+        }
+      }
+      const cut = truncatePreview(pr.markdown)
+      return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+    }
+    const cut = truncatePreview(normalizeKnowledgeMarkdown(docRes.text))
+    return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+  }
+  if (opts.kind === 'sheet') {
+    const buf = readFileSync(opts.fileAbs)
+    const isZip = isZipMagicBuffer(buf)
+    if (opts.ext === '.xlsx' || opts.ext === '.xlsm' || (opts.ext === '.xls' && isZip)) {
+      try {
+        const wb = parseXlsxBuffer(buf)
+        const sheets = wb.sheets.map(xlsxSheetToPreviewSheet)
+        if (sheets.length === 0) {
+          return {
+            ...baseResp,
+            kind: 'unsupported',
+            note: '该电子表格未包含可展示的工作表，请下载使用表格软件打开查看。',
+          }
+        }
+        return { ...baseResp, kind: 'spreadsheet', sheets }
+      } catch (e) {
+        return {
+          ...baseResp,
+          kind: 'unsupported',
+          note: '电子表格在线预览解析失败（' + errText(e) + '），请下载使用表格软件打开查看。',
+        }
+      }
+    }
+    if (opts.ext === '.csv' || opts.ext === '.tsv') {
+      if (isZip) {
+        return {
+          ...baseResp,
+          kind: 'unsupported',
+          note: '该文件扩展名为文本表格但实际内容为压缩包，请检查扩展名或下载使用表格软件查看。',
+        }
+      }
+      try {
+        const sheet = parseDelimitedToPreviewSheet(buf, opts.fileName, opts.ext)
+        return { ...baseResp, kind: 'spreadsheet', sheets: [sheet] }
+      } catch (e) {
+        return {
+          ...baseResp,
+          kind: 'unsupported',
+          note: '表格文本在线预览解析失败（' + errText(e) + '），请下载原件查看。',
+        }
+      }
+    }
+    if (opts.ext === '.xls') {
+      return {
+        ...baseResp,
+        kind: 'unsupported',
+        note: '暂不支持旧版二进制 Excel (.xls) 在线网格预览，请下载原件或另存为 .xlsx 后查看。',
+      }
+    }
+    return {
+      ...baseResp,
+      kind: 'unsupported',
+      note: '该电子表格格式暂不支持在线预览，请下载使用表格软件打开查看。',
+    }
+  }
+  if (opts.kind === 'text') {
+    const rawText = readFileSync(opts.fileAbs, 'utf8').replace(/^\uFEFF/, '')
+    const cut = truncatePreview(rawText)
+    if (opts.ext === '.md' || opts.ext === '.markdown') {
+      return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+    }
+    return { ...baseResp, kind: 'text', text: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+  }
+  return {
+    ...baseResp,
+    kind: 'unsupported',
+    note: opts.kind === 'slide'
+      ? '演示文稿（PPT）暂不支持在线分页预览，请下载原件后使用演示软件查看完整动画与版式。'
+      : '该文件格式暂不支持在线正文预览，请下载原件或使用系统默认应用查看。',
+  }
+}
+
+function isZipMagicBuffer(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)
+}
+
+function xlsxSheetToPreviewSheet(sheet: XlsxSheet): OriginalPreviewSheet {
+  let maxR = -1
+  let maxC = -1
+  const rowMap = new Map<number, Map<number, XlsxCell>>()
+  for (const row of sheet.rows) {
+    for (const [c, cell] of row.cells) {
+      if (cell.text === '' && (cell.formula == null || cell.formula === '')) continue
+      let cm = rowMap.get(row.r)
+      if (cm == null) {
+        cm = new Map<number, XlsxCell>()
+        rowMap.set(row.r, cm)
+      }
+      cm.set(c, cell)
+      if (row.r > maxR) maxR = row.r
+      if (c > maxC) maxC = c
+    }
+  }
+  for (const m of sheet.merges) {
+    if (m.e.r > maxR) maxR = m.e.r
+    if (m.e.c > maxC) maxC = m.e.c
+  }
+
+  const totalRows = maxR >= 0 ? maxR + 1 : 0
+  const totalCols = maxC >= 0 ? maxC + 1 : 0
+  if (totalRows === 0 || totalCols === 0) {
+    return {
+      name: sheet.name,
+      colCount: 0,
+      totalRows: 0,
+      totalCols: 0,
+      rows: [],
+    }
+  }
+
+  const rowLimit = Math.min(totalRows, SPREADSHEET_MAX_ROWS)
+  const colLimit = Math.min(totalCols, SPREADSHEET_MAX_COLS)
+  const truncatedRows = totalRows > SPREADSHEET_MAX_ROWS
+  const truncatedCols = totalCols > SPREADSHEET_MAX_COLS
+
+  const mergeOrigin = new Map<string, { rowSpan: number; colSpan: number }>()
+  const mergeCovered = new Set<string>()
+  for (const mg of sheet.merges) {
+    if (mg.s.r >= rowLimit || mg.s.c >= colLimit) continue
+    const r0 = Math.max(0, mg.s.r)
+    const c0 = Math.max(0, mg.s.c)
+    const r1 = Math.min(rowLimit - 1, mg.e.r)
+    const c1 = Math.min(colLimit - 1, mg.e.c)
+    if (r0 > r1 || c0 > c1) continue
+    const rowSpan = r1 - r0 + 1
+    const colSpan = c1 - c0 + 1
+    if (rowSpan > 1 || colSpan > 1) {
+      mergeOrigin.set(`${r0}:${c0}`, { rowSpan, colSpan })
+      for (let rr = r0; rr <= r1; rr += 1) {
+        for (let cc = c0; cc <= c1; cc += 1) {
+          if (rr === r0 && cc === c0) continue
+          mergeCovered.add(`${rr}:${cc}`)
+        }
+      }
+    }
+  }
+
+  const rows: OriginalPreviewSheetRow[] = []
+  for (let r = 0; r < rowLimit; r += 1) {
+    const cm = rowMap.get(r)
+    const cells: OriginalPreviewSheetCell[] = []
+    for (let c = 0; c < colLimit; c += 1) {
+      const key = `${r}:${c}`
+      if (mergeCovered.has(key)) continue
+      const cell = cm?.get(c)
+      const span = mergeOrigin.get(key)
+      cells.push({
+        c,
+        text: cell?.text ?? '',
+        ...(cell?.t === 'n' ? { num: true } : {}),
+        ...(cell?.formula ? { formula: cell.formula } : {}),
+        ...(span != null && span.rowSpan > 1 ? { rowSpan: span.rowSpan } : {}),
+        ...(span != null && span.colSpan > 1 ? { colSpan: span.colSpan } : {}),
+      })
+    }
+    rows.push({ rowNum: r + 1, cells })
+  }
+
+  return {
+    name: sheet.name,
+    colCount: colLimit,
+    totalRows,
+    totalCols,
+    rows,
+    ...(truncatedRows ? { truncatedRows: true } : {}),
+    ...(truncatedCols ? { truncatedCols: true } : {}),
+  }
+}
+
+function parseDelimitedGrid(rawText: string, sep: string): string[][] {
+  const rows: string[][] = []
+  let row: string[] = []
+  let cell = ''
+  let inQuotes = false
+  for (let i = 0; i < rawText.length; i += 1) {
+    const ch = rawText[i]
+    if (inQuotes) {
+      if (ch === '"') {
+        if (rawText[i + 1] === '"') {
+          cell += '"'
+          i += 1
+        } else {
+          inQuotes = false
+        }
+      } else {
+        cell += ch
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuotes = true
+      continue
+    }
+    if (ch === sep) {
+      row.push(cell)
+      cell = ''
+      continue
+    }
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && rawText[i + 1] === '\n') i += 1
+      row.push(cell)
+      cell = ''
+      if (row.some((v) => v.trim() !== '')) rows.push(row)
+      row = []
+      continue
+    }
+    cell += ch
+  }
+  row.push(cell)
+  if (row.some((v) => v.trim() !== '')) rows.push(row)
+  return rows
+}
+
+function isPlainNumericCell(s: string): boolean {
+  const t = s.trim()
+  if (t === '') return false
+  return /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?%?$/.test(t)
+}
+
+function parseDelimitedToPreviewSheet(buf: Buffer, fileName: string, ext: string): OriginalPreviewSheet {
+  const text = buf.toString('utf8').replace(/^\uFEFF/, '')
+  const sep = ext === '.tsv' ? '\t' : ','
+  const parsed = parseDelimitedGrid(text, sep)
+  const sheetName = fileName.replace(/\.[^.]+$/, '').trim() || '工作表1'
+  const totalRows = parsed.length
+  let totalCols = 0
+  for (const r of parsed) {
+    if (r.length > totalCols) totalCols = r.length
+  }
+  if (totalRows === 0 || totalCols === 0) {
+    return { name: sheetName, colCount: 0, totalRows: 0, totalCols: 0, rows: [] }
+  }
+
+  const rowLimit = Math.min(totalRows, SPREADSHEET_MAX_ROWS)
+  const colLimit = Math.min(totalCols, SPREADSHEET_MAX_COLS)
+  const truncatedRows = totalRows > SPREADSHEET_MAX_ROWS
+  const truncatedCols = totalCols > SPREADSHEET_MAX_COLS
+
+  const rows: OriginalPreviewSheetRow[] = []
+  for (let r = 0; r < rowLimit; r += 1) {
+    const srcRow = parsed[r]
+    const cells: OriginalPreviewSheetCell[] = []
+    for (let c = 0; c < colLimit; c += 1) {
+      const val = srcRow[c] ?? ''
+      cells.push({
+        c,
+        text: val,
+        ...(isPlainNumericCell(val) ? { num: true } : {}),
+      })
+    }
+    rows.push({ rowNum: r + 1, cells })
+  }
+  return {
+    name: sheetName,
+    colCount: colLimit,
+    totalRows,
+    totalCols,
+    rows,
+    ...(truncatedRows ? { truncatedRows: true } : {}),
+    ...(truncatedCols ? { truncatedCols: true } : {}),
+  }
+}
+
+function decodeBase64Payload(raw: string): Buffer {
+  const trimmed = raw.trim()
+  const comma = trimmed.indexOf(',')
+  const b64 = trimmed.startsWith('data:') && comma >= 0 ? trimmed.slice(comma + 1) : trimmed
+  return Buffer.from(b64, 'base64')
+}
+
+function truncatePreview(raw: string, maxChars = PREVIEW_MAX_CHARS): { text: string; truncated: boolean } {
+  const norm = raw.replace(/\r\n?/g, '\n')
+  if (norm.length <= maxChars) return { text: norm, truncated: false }
+  return { text: norm.slice(0, maxChars), truncated: true }
+}
+
+/** 本机 `.docx` 在线预览媒体缓存根目录（严格与 `<dataRoot>/originals/` 隔离，零云同步污染） */
+export function originalsPreviewCacheRoot(stateDir?: string): string {
+  const clean = String(stateDir ?? '').trim()
+  if (clean !== '') return join(clean, PREVIEW_CACHE_DIR_NAME)
+  return join(tmpdir(), 'dsh-originals-preview-cache')
+}
+
+function rewriteDocxPreviewMediaUrls(markdown: string, fileSha1: string): string {
+  return markdown.replace(
+    /!\[([^\]]*)\]\(((?:\.\/)?assets\/([^)\s]+))(\s+"[^"]*")?\)/g,
+    (_m, alt: string, _origPath: string, rawFile: string, titlePart?: string) => {
+      const cleanName = rawFile.replace(/\\/g, '/').split('/').pop() ?? rawFile
+      const url = `${ROUTE_PREFIX}/originals/preview-media?hash=${fileSha1}&file=${encodeURIComponent(cleanName)}`
+      return `![${alt}](${url}${titlePart ?? ''})`
+    },
+  )
+}
+
+function pruneDocxPreviewCache(cacheRoot: string, keepHash: string): void {
+  try {
+    if (!existsSync(cacheRoot)) return
+    const entries = readdirSync(cacheRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && PREVIEW_CACHE_HASH_RE.test(d.name))
+    if (entries.length <= PREVIEW_CACHE_MAX_ENTRIES) return
+    const ranked = entries.map((d) => {
+      const dirAbs = join(cacheRoot, d.name)
+      const mdAbs = join(dirAbs, 'preview.md')
+      let mtimeMs = 0
+      try {
+        mtimeMs = existsSync(mdAbs) ? statSync(mdAbs).mtimeMs : statSync(dirAbs).mtimeMs
+      } catch { mtimeMs = 0 }
+      return { name: d.name, dirAbs, mtimeMs }
+    }).sort((a, b) => b.mtimeMs - a.mtimeMs)
+    let kept = 0
+    for (const item of ranked) {
+      if (item.name === keepHash || kept < PREVIEW_CACHE_MAX_ENTRIES) {
+        kept += 1
+        continue
+      }
+      try { rmSync(item.dirAbs, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+async function parseDocxToMarkdownPreview(
+  buf: Buffer,
+  fileName: string,
+  deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>,
+): Promise<{ ok: true; markdown: string } | { ok: false; error: string }> {
+  const fileSha1 = createHash('sha1').update(buf).digest('hex')
+  const cacheRoot = originalsPreviewCacheRoot(deps.stateDir)
+  const cacheEntryDir = join(cacheRoot, fileSha1)
+  const cacheMdPath = join(cacheEntryDir, 'preview.md')
+  const cacheAssetsDir = join(cacheEntryDir, 'assets')
+
+  if (existsSync(cacheMdPath)) {
+    try {
+      const cachedMd = readFileSync(cacheMdPath, 'utf8')
+      const now = new Date()
+      try { utimesSync(cacheEntryDir, now, now) } catch { /* ignore */ }
+      try { utimesSync(cacheMdPath, now, now) } catch { /* ignore */ }
+      return { ok: true, markdown: cachedMd }
+    } catch { /* 缓存读取失败时回退重新解析 */ }
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-prev-'))
+  try {
+    const tmpDocx = join(tmpDir, sanitizeOriginalFileName(fileName, 'preview.docx'))
+    mkdirSync(cacheAssetsDir, { recursive: true })
+    writeFileSyncRetry(tmpDocx, buf)
+    const pr = await parseDocx({
+      docxPath: tmpDocx,
+      mediaDir: cacheAssetsDir,
+      mediaRel: 'assets',
+      includeFrontMatter: true,
+      allowNoHeadings: true,
+      includeTextBoxes: true,
+    })
+    if (!pr.ok) return { ok: false, error: pr.error }
+
+    try {
+      const extractedFiles = readdirSync(cacheAssetsDir).filter((f) => {
+        try { return !f.startsWith('.') && statSync(join(cacheAssetsDir, f)).isFile() } catch { return false }
+      })
+      const emfItems = extractedFiles
+        .filter((f) => isEmfOrWmfExt(f))
+        .map((f) => ({
+          inputPath: join(cacheAssetsDir, f),
+          cacheDir: join(cacheAssetsDir, EMF_PREVIEW_DIR_NAME),
+        }))
+      if (emfItems.length > 0) {
+        await preRasterizeEmfFiles(emfItems, {
+          spawn: deps.spawn,
+          platform: deps.platform,
+          log: deps.log,
+        })
+      }
+    } catch { /* 静默容错，按需访问时再兜底光栅化 */ }
+
+    const blocks = pr.parsed.sections.map((s) => {
+      const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+      const b = s.bodyMd.trim()
+      if (s.rawTitle.trim() === '') return b
+      return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
+    }).filter((x) => x !== '')
+    const normalized = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
+    const rewritten = rewriteDocxPreviewMediaUrls(normalized, fileSha1)
+    try {
+      writeFileSyncRetry(cacheMdPath, rewritten, 'utf8')
+      pruneDocxPreviewCache(cacheRoot, fileSha1)
+    } catch { /* 缓存落盘失败不影响本次预览返回 */ }
+    return { ok: true, markdown: rewritten }
+  } catch (e) {
+    return { ok: false, error: errText(e) }
+  } finally {
+    try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
+  const dataRoot = assetRootOf(deps)
+  setActiveOriginalsDataRoot(dataRoot)
+
+  return [
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/list',
+      run: async (_req, res, u) => {
+        try {
+          const q = u.searchParams.get('q') ?? ''
+          const kind = u.searchParams.get('kind') ?? ''
+          const tag = u.searchParams.get('tag') ?? ''
+          const listed = listOriginals(dataRoot, { q, kind, tag })
+          sendJson(res, 200, {
+            ok: true,
+            items: listed.items,
+            presetTags: listed.presetTags,
+            allTags: listed.allTags,
+          })
+        } catch (e) {
+          sendErr(res, 500, '读取全局原件列表失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/item',
+      run: async (_req, res, u) => {
+        const id = (u.searchParams.get('id') ?? '').trim()
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        try {
+          const item = getOriginalMeta(dataRoot, id)
+          if (item == null) return sendErr(res, 404, '未找到原件条目：' + id)
+          sendJson(res, 200, { ok: true, item })
+        } catch (e) {
+          sendErr(res, 500, '读取原件信息失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/file',
+      run: async (req, res, u) => {
+        const id = (u.searchParams.get('id') ?? '').trim()
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        const item = getOriginalMeta(dataRoot, id)
+        const fileAbs = resolveOriginalFilePath(dataRoot, id)
+        if (item == null || fileAbs == null) return sendErr(res, 404, '原件文件不存在')
+
+        try {
+          const buf = readFileSync(fileAbs)
+          const wantDownload = u.searchParams.get('download') === '1'
+          const wantPreview = u.searchParams.get('preview') === '1'
+
+          if (!wantDownload && wantPreview && isEmfOrWmfExt(item.ext)) {
+            const cacheDir = join(originalItemDir(dataRoot, item.id), EMF_PREVIEW_DIR_NAME)
+            const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
+            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
+              res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'no-cache' })
+              res.end('')
+              return
+            }
+            const raster = await rasterizeEmfToPng({
+              inputPath: fileAbs,
+              bytes: buf,
+              cacheDir,
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              if (!raster.cached) {
+                try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+              }
+              res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Cache-Control': 'no-cache',
+                ETag: pngEtag,
+                'X-Content-Type-Options': 'nosniff',
+              })
+              res.end(raster.png)
+              return
+            }
+          }
+
+          const mime = item.mime || mimeOfOriginalExt(item.ext)
+          const dispType = wantDownload ? 'attachment' : 'inline'
+          const headers: Record<string, string> = {
+            'Content-Type': mime,
+            'Content-Disposition': `${dispType}; filename*=UTF-8''${encodeURIComponent(item.fileName)}`,
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+          }
+          if (!wantDownload && item.ext === '.svg') {
+            headers['Content-Security-Policy'] = 'sandbox'
+          }
+          res.writeHead(200, headers)
+          res.end(buf)
+        } catch (e) {
+          sendErr(res, 500, '读取原件流失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/preview',
+      run: async (_req, res, u) => {
+        const id = (u.searchParams.get('id') ?? '').trim()
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        const item = getOriginalMeta(dataRoot, id)
+        const fileAbs = resolveOriginalFilePath(dataRoot, id)
+        if (item == null || fileAbs == null) return sendErr(res, 404, '原件文件不存在')
+
+        const fileUrl = `${ROUTE_PREFIX}/originals/file?id=${encodeURIComponent(item.id)}`
+        try {
+          const payload = await buildOriginalFilePreview({
+            fileAbs,
+            title: item.title,
+            fileName: item.fileName,
+            ext: item.ext,
+            kind: item.kind,
+            mime: item.mime,
+            bytes: item.bytes,
+            fileUrl,
+            deps,
+          })
+          sendJson(res, 200, payload)
+        } catch (e) {
+          sendErr(res, 500, '生成原件在线预览失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/preview-media',
+      run: async (req, res, u) => {
+        const hash = (u.searchParams.get('hash') ?? '').trim().toLowerCase()
+        const rawFile = (u.searchParams.get('file') ?? '').trim()
+        if (!PREVIEW_CACHE_HASH_RE.test(hash)) {
+          return sendErr(res, 400, '非法的预览缓存哈希参数')
+        }
+        if (rawFile === '' || rawFile.includes('\0') || rawFile.includes('..') || /[\\/]/.test(rawFile)) {
+          return sendErr(res, 400, '非法的预览媒体文件名')
+        }
+        const safeFile = sanitizeFileName(rawFile, '')
+        if (safeFile === '' || safeFile.includes('..') || /[\\/]/.test(safeFile) || safeFile.startsWith('.')) {
+          return sendErr(res, 400, '非法的预览媒体文件名')
+        }
+
+        const cacheRoot = resolve(originalsPreviewCacheRoot(deps.stateDir))
+        const entryDir = resolve(cacheRoot, hash)
+        const assetsDir = resolve(entryDir, 'assets')
+        const target = resolve(assetsDir, safeFile)
+        if (
+          !withinDir(entryDir, cacheRoot)
+          || !withinDir(assetsDir, entryDir)
+          || !withinDir(target, assetsDir)
+          || normPathOf(dirname(target)) !== normPathOf(assetsDir)
+        ) {
+          return sendErr(res, 400, '路径越界：预览媒体不在允许的缓存目录内')
+        }
+        if (!existsSync(target)) {
+          return sendErr(res, 404, '预览媒体文件不存在')
+        }
+
+        let realAssetsDir: string
+        let realTarget: string
+        try {
+          const st = statSync(target)
+          if (!st.isFile()) return sendErr(res, 400, '目标不是普通文件')
+          realAssetsDir = realpathSync(assetsDir)
+          realTarget = realpathSync(target)
+        } catch {
+          return sendErr(res, 404, '预览媒体文件不存在或无法读取')
+        }
+        if (!withinDir(realTarget, realAssetsDir) || normPathOf(dirname(realTarget)) !== normPathOf(realAssetsDir)) {
+          return sendErr(res, 400, '路径越界：禁止访问缓存目录外文件')
+        }
+
+        try {
+          const buf = readFileSync(realTarget)
+          const ext = extname(realTarget).toLowerCase()
+          if (isEmfOrWmfExt(ext)) {
+            const emfCacheDir = join(realAssetsDir, EMF_PREVIEW_DIR_NAME)
+            const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(emfCacheDir, buf)
+            const pngEtag = 'W/"orig-prev-emf-' + emfSha1 + '"'
+            if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
+              res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'private, max-age=86400' })
+              res.end('')
+              return
+            }
+            const raster = await rasterizeEmfToPng({
+              inputPath: realTarget,
+              bytes: buf,
+              cacheDir: emfCacheDir,
+              spawn: deps.spawn,
+              platform: deps.platform,
+              log: deps.log,
+            })
+            if (raster.ok) {
+              res.writeHead(200, {
+                'Content-Type': 'image/png',
+                'Cache-Control': 'private, max-age=86400',
+                ETag: pngEtag,
+                'X-Content-Type-Options': 'nosniff',
+              })
+              res.end(raster.png)
+              return
+            }
+          }
+
+          const mime = mimeOfOriginalExt(ext)
+          const headers: Record<string, string> = {
+            'Content-Type': mime,
+            'Cache-Control': 'private, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+          }
+          if (ext === '.svg') {
+            headers['Content-Security-Policy'] = 'sandbox'
+          }
+          res.writeHead(200, headers)
+          res.end(buf)
+        } catch (e) {
+          sendErr(res, 500, '读取预览媒体失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/upload',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req, MAX_UPLOAD_BODY_BYTES)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法或超过请求大小上限')
+
+        const sharedTags = body.tags
+        const sharedNote = typeof body.note === 'string' ? body.note : undefined
+        const deduplicate = body.deduplicate === true
+
+        const rawFiles = Array.isArray(body.files)
+          ? body.files
+          : [{
+            fileName: typeof body.fileName === 'string' ? body.fileName : body.name,
+            data: body.data,
+            title: body.title,
+            tags: body.tags,
+            note: body.note,
+          }]
+
+        if (rawFiles.length === 0) return sendErr(res, 400, '缺少待上传的原件文件')
+
+        const isBatch = Array.isArray(body.files)
+        const savedItems: OriginalItemMeta[] = []
+        const duplicates: Array<{ id: string; duplicateOfId: string; duplicateOfTitle: string }> = []
+
+        for (const entry of rawFiles) {
+          if (entry == null || typeof entry !== 'object') {
+            return sendErr(res, 400, '上传文件条目格式非法')
+          }
+          const e = entry as Record<string, unknown>
+          const rawName = typeof e.fileName === 'string'
+            ? e.fileName.trim()
+            : (typeof e.name === 'string' ? e.name.trim() : '')
+          const rawData = typeof e.data === 'string' ? e.data : ''
+          if (rawName === '' || rawData.trim() === '') {
+            return sendErr(res, 400, '缺少上传文件名或内容')
+          }
+          const ext = extname(sanitizeOriginalFileName(rawName, 'original.bin')).toLowerCase()
+          if (isBlockedOriginalExt(ext)) {
+            return sendErr(res, 400, `出于安全考虑，不允许上传危险可执行或脚本后缀文件（${ext}）`)
+          }
+          const buf = decodeBase64Payload(rawData)
+          if (buf.length === 0) return sendErr(res, 400, '上传的原件内容为空')
+          if (buf.length > MAX_ORIGINAL_BYTES) {
+            return sendErr(res, 413, `原件文件超过 50MB 上限（当前 ${buf.length} 字节）`)
+          }
+          try {
+            const r = saveOriginalUpload(dataRoot, {
+              fileName: rawName,
+              buffer: buf,
+              title: typeof e.title === 'string' ? e.title : undefined,
+              tags: e.tags !== undefined ? e.tags : sharedTags,
+              note: typeof e.note === 'string' ? e.note : sharedNote,
+              deduplicate,
+            })
+            savedItems.push(r.item)
+            if (r.duplicateOf != null) {
+              duplicates.push({
+                id: r.item.id,
+                duplicateOfId: r.duplicateOf.id,
+                duplicateOfTitle: r.duplicateOf.title,
+              })
+            }
+          } catch (err) {
+            return sendErr(res, 400, '保存原件失败：' + errText(err))
+          }
+        }
+
+        if (!isBatch) {
+          const dup = duplicates[0]
+          return sendJson(res, 200, {
+            ok: true,
+            item: savedItems[0],
+            ...(dup != null ? { duplicateOf: { id: dup.duplicateOfId, title: dup.duplicateOfTitle } } : {}),
+          })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          items: savedItems,
+          duplicates,
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/update',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        try {
+          const updated = updateOriginalMeta(dataRoot, id, {
+            title: typeof body.title === 'string' ? body.title : undefined,
+            tags: body.tags,
+            note: typeof body.note === 'string' ? body.note : undefined,
+          })
+          if (updated == null) return sendErr(res, 404, '未找到要更新的原件条目')
+          sendJson(res, 200, { ok: true, item: updated })
+        } catch (e) {
+          sendErr(res, 400, '更新原件信息失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/delete',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        try {
+          const deleted = deleteOriginal(dataRoot, id)
+          if (!deleted) return sendErr(res, 404, '未找到要删除的原件条目')
+          sendJson(res, 200, { ok: true, deleted: id })
+        } catch (e) {
+          sendErr(res, 500, '删除原件失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/tags',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const rawAction = String(body.action ?? '').trim()
+        if (rawAction !== 'add-preset' && rawAction !== 'remove-preset' && rawAction !== 'rename' && rawAction !== 'delete') {
+          return sendErr(res, 400, '不支持的原件标签操作类型：' + rawAction)
+        }
+        try {
+          const r = manageOriginalTags(dataRoot, {
+            action: rawAction,
+            tag: typeof body.tag === 'string' ? body.tag : '',
+            fromTag: typeof body.fromTag === 'string' ? body.fromTag : (typeof body.tag === 'string' ? body.tag : ''),
+            toTag: typeof body.toTag === 'string' ? body.toTag : '',
+          })
+          sendJson(res, 200, { ok: true, ...r })
+        } catch (e) {
+          sendErr(res, 400, '管理原件标签失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/to-knowledge',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+
+        const item = getOriginalMeta(dataRoot, id)
+        const fileAbs = resolveOriginalFilePath(dataRoot, id)
+        if (item == null || fileAbs == null) return sendErr(res, 404, '未找到原件条目：' + id)
+
+        try {
+          const buf = readFileSync(fileAbs)
+          const syncRes = parseKnowledgeBufferSync(item.fileName, buf)
+          if (!syncRes.ok) {
+            return sendErr(res, 400, '该原件格式暂不支持转入知识库：' + syncRes.error)
+          }
+
+          const reqKbId = generateKnowledgeId('kb')
+          let markdown = syncRes.markdown ?? ''
+          const warnings: string[] = [...syncRes.warnings]
+          let tmpDir = ''
+          let tmpAssetsDir = ''
+
+          try {
+            if (syncRes.needsDocxParser === true) {
+              tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-to-kb-'))
+              const tmpDocx = join(tmpDir, sanitizeFileName(item.fileName, 'source.docx'))
+              writeFileSyncRetry(tmpDocx, buf)
+              tmpAssetsDir = join(tmpDir, 'assets')
+              mkdirSync(tmpAssetsDir, { recursive: true })
+              const pr = await parseDocx({
+                docxPath: tmpDocx,
+                mediaDir: tmpAssetsDir,
+                mediaRel: 'assets',
+                includeFrontMatter: true,
+                allowNoHeadings: true,
+                includeTextBoxes: true,
+              })
+              if (!pr.ok) return sendErr(res, 400, '解析 Word (.docx) 原件失败：' + pr.error)
+              const blocks = pr.parsed.sections.map((s) => {
+                const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+                const b = s.bodyMd.trim()
+                if (s.rawTitle.trim() === '') return b
+                return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
+              }).filter((x) => x !== '')
+              markdown = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
+              warnings.push(...pr.parsed.warnings)
+            }
+
+            if (markdown.trim() === '') {
+              return sendErr(res, 400, '未能从该原件中提取出有效正文或表格内容')
+            }
+
+            if (tmpAssetsDir !== '' && existsSync(tmpAssetsDir)) {
+              const extractedFiles = readdirSync(tmpAssetsDir).filter((f) => {
+                try { return !f.startsWith('.') && statSync(join(tmpAssetsDir, f)).isFile() } catch { return false }
+              })
+              if (extractedFiles.length > 0) {
+                const assetsDir = knowledgeAssetsDir(dataRoot, reqKbId)
+                mkdirSync(assetsDir, { recursive: true })
+                for (const f of extractedFiles) {
+                  copyFileSync(join(tmpAssetsDir, f), join(assetsDir, f))
+                }
+                const emfItems = extractedFiles
+                  .filter((f) => isEmfOrWmfExt(f))
+                  .map((f) => ({
+                    inputPath: join(assetsDir, f),
+                    cacheDir: join(assetsDir, EMF_PREVIEW_DIR_NAME),
+                  }))
+                if (emfItems.length > 0) {
+                  try {
+                    await preRasterizeEmfFiles(emfItems, {
+                      spawn: deps.spawn,
+                      platform: deps.platform,
+                      log: deps.log,
+                    })
+                  } catch { /* 静默容错 */ }
+                }
+              }
+            }
+
+            const kbTitle = typeof body.title === 'string' && body.title.trim() !== ''
+              ? body.title.trim()
+              : item.title
+            const kbTags = body.tags !== undefined ? body.tags : item.tags
+
+            const kbDetail = archiveAndSaveUploadedKnowledge(dataRoot, {
+              id: reqKbId,
+              title: kbTitle,
+              tags: kbTags,
+              fileName: item.fileName,
+              markdown,
+            })
+
+            const updatedOrig = updateOriginalMeta(dataRoot, item.id, {
+              convertedKbId: kbDetail.meta.id,
+              convertedKbTitle: kbDetail.meta.title,
+            })
+
+            return sendJson(res, 200, {
+              ok: true,
+              kbItem: kbDetail,
+              original: updatedOrig ?? item,
+              warnings: warnings.slice(0, 8),
+            })
+          } finally {
+            if (tmpDir !== '') {
+              try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+            }
+          }
+        } catch (e) {
+          sendErr(res, 500, '原件转入知识库失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/unit-refs',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = projectOf(u) || targetOf(body)
+        const unitId = typeof body.unitId === 'string' ? body.unitId.trim() : ''
+        if (dialog === '' || !existsSync(dialog)) return sendErr(res, 400, '项目路径无效')
+        if (unitId === '') return sendErr(res, 400, '缺少节点 ID')
+        const rawIds = Array.isArray(body.ids) ? body.ids : []
+        const cleanIds: string[] = []
+        const seen = new Set<string>()
+        for (const raw of rawIds) {
+          const s = String(raw ?? '').trim()
+          const id = parseOrigInputId(s) ?? s
+          if (!isSafeOriginalId(id) || seen.has(id)) continue
+          if (getOriginalMeta(dataRoot, id) == null) continue
+          seen.add(id)
+          cleanIds.push(id)
+        }
+        try {
+          const out = await withLock(dialog, () => {
+            const loaded = load(dialog)
+            if (loaded.errors.length > 0) {
+              return { ok: false as const, code: 400, error: '项目板校验失败：' + loaded.errors.join('；') }
+            }
+            const node = loaded.board.nodes.find((n) => n.id === unitId)
+            if (node == null) {
+              return { ok: false as const, code: 404, error: '未找到节点：' + unitId }
+            }
+            const kept = (node.inputs ?? []).filter((inp) => parseOrigInputId(String(inp)) == null)
+            node.inputs = [...kept, ...cleanIds.map(formatOrigInput)]
+            node.updatedAt = new Date().toISOString()
+            const saved = save(dialog, loaded.board, {
+              backupFrom: loaded.from,
+              actor: 'human:orig-refs',
+              expectVersion: loaded.board.version,
+            })
+            return { ok: true as const, version: saved.version, inputs: node.inputs }
+          })
+          if (!out.ok) return sendErr(res, out.code, out.error)
+          invalidateStateSnapshot(dialog)
+          sendJson(res, 200, { ok: true, unitId, ids: cleanIds, version: out.version, inputs: out.inputs })
+        } catch (e) {
+          sendErr(res, 400, '更新节点原件关联失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/exports',
+      run: async (_req, res, u) => {
+        try {
+          const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+          const known = dialogs.map((d) => ({ dir: d.dir, name: d.name }))
+          const scanned = scanAllProjectExports(known)
+
+          const qLower = (u.searchParams.get('q') ?? '').trim().toLowerCase()
+          const projFilterRaw = (u.searchParams.get('projectDir') ?? '').trim()
+          const projFilterKey = projFilterRaw !== '' ? normPathOf(resolve(projFilterRaw)) : ''
+          const catFilter = (u.searchParams.get('category') ?? '').trim().toLowerCase()
+          const kindFilter = (u.searchParams.get('kind') ?? '').trim().toLowerCase()
+
+          const filtered = scanned.items.filter((it) => {
+            if (projFilterKey !== '' && normPathOf(resolve(it.projectDir)) !== projFilterKey) return false
+            if (catFilter !== '' && catFilter !== 'all' && it.category !== catFilter) return false
+            if (kindFilter !== '' && kindFilter !== 'all' && it.kind !== kindFilter) return false
+            if (qLower !== '') {
+              const hay = `${it.fileName} ${it.projectName} ${it.rel}`.toLowerCase()
+              const terms = qLower.split(/\s+/).filter(Boolean)
+              for (const t of terms) {
+                if (!hay.includes(t)) return false
+              }
+            }
+            return true
+          })
+
+          const payload: OriginalExportsListResponse = {
+            ok: true,
+            items: filtered,
+            projects: scanned.projects,
+          }
+          sendJson(res, 200, payload)
+        } catch (e) {
+          sendErr(res, 500, '扫描项目导出成稿失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/export-file',
+      run: async (_req, res, u) => {
+        const dialog = (u.searchParams.get('dialog') ?? '').trim()
+        const rel = (u.searchParams.get('rel') ?? '').trim()
+        const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
+        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
+
+        try {
+          const buf = readFileSync(resolved.file.abs)
+          const wantDownload = u.searchParams.get('download') === '1'
+          const dispType = wantDownload ? 'attachment' : 'inline'
+          res.writeHead(200, {
+            'Content-Type': resolved.file.mime,
+            'Content-Disposition': `${dispType}; filename*=UTF-8''${encodeURIComponent(resolved.file.fileName)}`,
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+          })
+          res.end(buf)
+        } catch (e) {
+          sendErr(res, 500, '读取项目导出成稿流失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/originals/export-preview',
+      run: async (_req, res, u) => {
+        const dialog = (u.searchParams.get('dialog') ?? '').trim()
+        const rel = (u.searchParams.get('rel') ?? '').trim()
+        const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
+        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
+
+        const fileUrl = `${ROUTE_PREFIX}/originals/export-file?dialog=${encodeURIComponent(resolved.file.projectDir)}&rel=${encodeURIComponent(resolved.file.rel)}`
+        try {
+          const payload = await buildOriginalFilePreview({
+            fileAbs: resolved.file.abs,
+            title: resolved.file.fileName,
+            fileName: resolved.file.fileName,
+            ext: resolved.file.ext,
+            kind: resolved.file.kind,
+            mime: resolved.file.mime,
+            bytes: resolved.file.bytes,
+            fileUrl,
+            deps,
+          })
+          sendJson(res, 200, payload)
+        } catch (e) {
+          sendErr(res, 500, '生成项目导出成稿预览失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/export-archive',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = targetOf(body)
+        const rel = typeof body.rel === 'string' ? body.rel.trim() : ''
+        const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
+        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
+
+        try {
+          const buf = readFileSync(resolved.file.abs)
+          if (buf.length === 0) return sendErr(res, 400, '导出成稿内容为空，无法归档')
+          if (buf.length > MAX_ORIGINAL_BYTES) {
+            return sendErr(res, 413, `导出成稿超过 50MB 上限（当前 ${buf.length} 字节）`)
+          }
+          const catTag = resolved.file.category === 'assemble' ? '方案合稿' : '配套材料'
+          const defaultTags = [resolved.file.projectName, catTag]
+          const defaultNote = `来自项目「${resolved.file.projectName}」导出成稿`
+          const saved = saveOriginalUpload(dataRoot, {
+            fileName: resolved.file.fileName,
+            buffer: buf,
+            title: typeof body.title === 'string' && body.title.trim() !== '' ? body.title.trim() : undefined,
+            tags: body.tags !== undefined ? body.tags : defaultTags,
+            note: typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim() : defaultNote,
+          })
+          sendJson(res, 200, {
+            ok: true,
+            item: saved.item,
+            ...(saved.duplicateOf != null ? { duplicateOf: { id: saved.duplicateOf.id, title: saved.duplicateOf.title } } : {}),
+          })
+        } catch (e) {
+          sendErr(res, 400, '归档导出成稿到原件库失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/export-delete',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = targetOf(body)
+        const rel = typeof body.rel === 'string' ? body.rel.trim() : ''
+        const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
+        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
+
+        const allowedExts = resolved.file.category === 'assemble'
+          ? [...ASSEMBLE_EXPORT_EXTS]
+          : [...DELIVERABLE_EXPORT_EXTS]
+        const delRes = deleteOutputFiles({
+          project: resolved.file.projectDir,
+          outDir: resolved.file.outDir,
+          relPrefix: resolved.file.relPrefix,
+          rawFiles: [resolved.file.fileName],
+          allowedExts,
+        })
+        if (!delRes.ok) {
+          return sendErr(res, delRes.status, delRes.error ?? delRes.failed[0]?.error ?? '删除项目成稿失败')
+        }
+        sendJson(res, 200, { ok: true, deleted: resolved.file.rel })
+      },
+    },
+  ]
+}

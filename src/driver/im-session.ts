@@ -10,6 +10,7 @@ import { inflight } from '../control.js'
 import { clearImChatGuard, setImChatGuard } from '../readscope.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, shareLibraryInputs } from '../materials.js'
+import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
 import { attachmentBaseName, extractChatMessagesFromEvents, isSameChatMessage, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
 import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
@@ -22,7 +23,7 @@ export interface SaveUnitNoteResult {
   ok: true
   note: string
   version: number
-  attachments: Array<{ name: string; bytes: number; sha1: string }>
+  attachments: Array<{ name: string; bytes: number; sha1: string; ref?: string }>
   shared: string[]
   inputs: string[]
 }
@@ -46,9 +47,20 @@ export async function saveUnitNoteEntry(
     const node = loaded.board.nodes.find((n) => n.id === unitId)
     if (node == null) return { ok: false as const, code: 'NOT_FOUND' as const, error: '节点不存在：' + unitId }
 
-    const attachments: Array<{ name: string; bytes: number; sha1: string }> = []
+    const attachments: Array<{ name: string; bytes: number; sha1: string; ref?: string }> = []
+    const origInputIds: string[] = []
     const missing: string[] = []
     for (const raw of cleanFiles) {
+      const origId = parseImOriginalRef(raw)
+      if (origId != null) {
+        const origAtt = resolveImOriginalAttachment({ projectDir: project, origId })
+        if (origAtt == null) { missing.push(raw + '（全局原件库里没有这个原件）'); continue }
+        let sha1 = ''
+        try { sha1 = createHash('sha1').update(readFileSync(origAtt.abs)).digest('hex') } catch { sha1 = '' }
+        attachments.push({ name: origAtt.name, bytes: origAtt.bytes, sha1, ref: origAtt.ref })
+        origInputIds.push(origId)
+        continue
+      }
       const name = resolveLibraryKey(project, raw)
       if (name == null) { missing.push(raw + '（不是素材库里的文件名）'); continue }
       if (name === LIB_INDEX_FILE || name === LIB_TRASH) { missing.push(name + '（不是素材）'); continue }
@@ -66,9 +78,15 @@ export async function saveUnitNoteEntry(
     }
 
     for (const a of attachments) {
+      if (a.ref != null && a.ref.startsWith('_orig/')) continue
       const rel = join('素材库', a.name)
       const inputs = Array.isArray(node.inputs) ? node.inputs : []
       if (!inputs.includes(rel)) node.inputs = [...inputs, rel]
+    }
+    for (const oid of origInputIds) {
+      const origInput = formatOrigInput(oid)
+      const inputs = Array.isArray(node.inputs) ? node.inputs : []
+      if (!inputs.includes(origInput)) node.inputs = [...inputs, origInput]
     }
     const now = new Date().toISOString()
     const sc = deps.resolveScenario?.(loaded.board) ?? null
@@ -176,6 +194,11 @@ export async function steerRunningUnit(
     const imgCandidates: AttachCandidate[] = []
     for (const att of saved.attachments) {
       if (imageMediaTypeOf(att.name) == null) continue
+      if (att.ref != null && att.ref.startsWith('_orig/')) {
+        const origAtt = resolveImOriginalFromRef(att.ref, { projectDir: project })
+        if (origAtt != null) imgCandidates.push({ abs: origAtt.abs, name: origAtt.name })
+        continue
+      }
       const abs = resolve(join(matRoot, att.name))
       if (!isStrictlyWithinRoot(matRoot, abs)) continue
       imgCandidates.push({ abs, name: basename(att.name) || att.name })
@@ -233,7 +256,7 @@ export async function steerRunningUnit(
       role: 'user',
       text: steerText,
       at: new Date().toISOString(),
-      ...(saved.attachments.length > 0 ? { attachments: saved.attachments.map((a) => ({ name: a.name, bytes: a.bytes })) } : {}),
+      ...(saved.attachments.length > 0 ? { attachments: saved.attachments.map((a) => ({ name: a.name, bytes: a.bytes, ...(a.ref != null ? { ref: a.ref } : {}) })) } : {}),
     })
     emitImEvent(project, {
       type: 'message',
@@ -548,7 +571,17 @@ export async function sendImSessionMessage(
   const shouldAutoTitle = existingIdea != null
     && opts.threadId !== HOME_ASSISTANT_THREAD_ID
     && isIdeaTitleAutoCandidate(existingIdea)
-  const stage1Title = shouldAutoTitle ? deriveFallbackIdeaTitle(userVisibleText, staged) : ''
+  const effDataRoot = String(opts.dataRoot ?? deps.dataRoot ?? '').trim()
+  const stagedOrigByRaw = new Map<string, ResolvedImOriginalAttachment>()
+  for (const raw of staged) {
+    const origAtt = resolveImOriginalFromRef(raw, {
+      dataRoot: effDataRoot || undefined,
+      projectDir: isHome ? undefined : opts.project,
+    })
+    if (origAtt != null) stagedOrigByRaw.set(raw, origAtt)
+  }
+  const stagedDisplayForTitle = staged.map((raw) => stagedOrigByRaw.get(raw)?.name ?? raw)
+  const stage1Title = shouldAutoTitle ? deriveFallbackIdeaTitle(userVisibleText, stagedDisplayForTitle) : ''
   const effectiveTitle = stage1Title !== '' ? stage1Title : (opts.title ?? existingIdea?.title ?? '')
 
   const fakeUnitForOpts: Unit | null = (opts.llmProvider != null || opts.model != null || opts.reasoningEffort != null)
@@ -568,7 +601,6 @@ export async function sendImSessionMessage(
     : null
   const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts)
 
-  const effDataRoot = String(opts.dataRoot ?? deps.dataRoot ?? '').trim()
   const effStateDir = String(deps.stateDir ?? '').trim()
     || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
   const historyDir = String(opts.historyDir ?? '').trim() || resolveImHistoryDir({
@@ -750,10 +782,13 @@ export async function sendImSessionMessage(
   if (dshAgent && staged.length > 0) {
     const imgEntries: Array<{ raw: string; key: string; name: string; abs: string | null }> = []
     for (const raw of staged) {
-      const baseName = attachmentBaseName(raw) || raw
+      const origAtt = stagedOrigByRaw.get(raw)
+      const baseName = origAtt != null ? origAtt.name : (attachmentBaseName(raw) || raw)
       if (imageMediaTypeOf(baseName) == null) continue
       const key = raw
-      const abs = resolveStagedImImageAbs(raw, { isHome, project: opts.project, uploadsDir: opts.uploadsDir })
+      const abs = origAtt != null
+        ? origAtt.abs
+        : resolveStagedImImageAbs(raw, { isHome, project: opts.project, uploadsDir: opts.uploadsDir })
       imgEntries.push({ raw, key, name: baseName, abs })
     }
     if (imgEntries.length > 0) {
@@ -819,7 +854,10 @@ export async function sendImSessionMessage(
 
   const attachSuffix = staged.length > 0
     ? '\n\n【关联附件】\n' + staged.map((f) => {
-      const display = isHome && opts.uploadsDir ? join(opts.uploadsDir, f) : `素材库/${f}`
+      const origAtt = stagedOrigByRaw.get(f)
+      const display = origAtt != null
+        ? origAtt.abs
+        : (isHome && opts.uploadsDir ? join(opts.uploadsDir, f) : `素材库/${f}`)
       if (attachedImgKeys.has(f)) return `- ${display}（已随本条消息附带原图，可直接查看）`
       const deg = degradedImgReasons.get(f)
       if (deg != null) return `- ${display}（未附带原图：${deg}）`
@@ -839,9 +877,17 @@ export async function sendImSessionMessage(
   imSessionErrors.delete(sid)
 
   const cleanPendingAttachments = (() => {
-    const out: Array<{ name: string; ref?: string }> = []
+    const out: Array<{ name: string; ref?: string; bytes?: number }> = []
     const seen = new Set<string>()
     for (const rawName of staged) {
+      const origAtt = stagedOrigByRaw.get(rawName)
+      if (origAtt != null) {
+        const k = origAtt.ref.toLowerCase()
+        if (seen.has(k)) continue
+        seen.add(k)
+        out.push({ name: origAtt.name, ref: origAtt.ref, bytes: origAtt.bytes })
+        continue
+      }
       const base = attachmentBaseName(rawName) || rawName
       const k = base.toLowerCase()
       if (seen.has(k)) continue
@@ -972,6 +1018,8 @@ export async function sendImSessionMessage(
         'formats',
         'deliverables',
         'ppt-themes',
+        'knowledge',
+        'originals',
         'im-history',
         join('shared', 'im-history'),
       ]) {

@@ -10,6 +10,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { HScrollBar, InfoHelpButton, useMobileNarrow } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { compareTexts, diffSegments } from './redline.js'
 import type { RedlineResult } from './redline.js'
 import { blockText, isTableRow, isTableSep, rowOf, tableRunOf } from './tablediff.js'
@@ -614,6 +615,8 @@ export function ImportPage(props: ImportPageProps): unknown {
   const [sel, setSel] = useState(0)
   const isMobile = useMobileNarrow(768)
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  useMobileBackHandler(true, () => props.onBack(), '关闭导入比对', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回章节列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [fullscreen, setFullscreenState] = useState<boolean>(() => readImportFullscreenPref())
   const setFullscreen = (next: boolean | ((prev: boolean) => boolean)): void => {
     setFullscreenState((prev) => {

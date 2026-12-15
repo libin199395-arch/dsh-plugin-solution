@@ -333,85 +333,94 @@ export function TagManagerModal(props: TagManagerModalProps): unknown {
       h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '关闭'),
     ),
   },
-    h('div', { style: { padding: '8px 16px' } },
-      err !== '' ? h('div', { className: 'sw-instr-err', role: 'alert', style: { marginBottom: '8px' } }, err) : null,
+    h('div', { className: 'sw-kb-tmgr-body sw-nlm-tmgr-body' },
+      err !== '' ? h('div', { className: 'sw-instr-err', role: 'alert', style: { marginBottom: '4px' } }, err) : null,
       props.allTags.length === 0
         ? h('div', { className: 'sw-vempty' }, '当前节点库还没有自定义标签，请在右侧「基本信息 → 标签」中为节点添加。')
-        : props.allTags.map((item) => {
-          const isRen = renaming?.tag === item.name
-          const isDel = deleting === item.name
-          return h('div', { key: 'tm-' + item.name, className: 'sw-nlm-tmgr-row' },
-            isRen
-              ? h('input', {
-                type: 'text',
-                className: 'sw-input',
-                style: { flex: 1, minWidth: 0, height: '28px', fontSize: '12.5px' },
-                maxLength: 20,
-                value: renaming.next,
-                autoFocus: true,
-                placeholder: '输入新标签名（输入已有标签名可合并）',
-                onInput: (e: { target: { value: string } }) => setRenaming({ tag: item.name, next: e.target.value }),
-                onKeyDown: (e: KeyboardEvent) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    void runManageTag('rename', item.name, renaming.next)
-                  } else if (e.key === 'Escape') {
-                    setRenaming(null)
-                  }
-                },
-              })
-              : h('span', { className: 'sw-nlm-tag', style: { fontSize: '12px', padding: '1px 8px' } }, item.name),
-            !isRen
-              ? h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, String(item.count) + ' 个节点')
-              : null,
-            h('span', { className: 'sw-grow' }),
-            isRen
-              ? h('div', { style: { display: 'inline-flex', gap: '4px' } },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini pri',
-                  disabled: busy || renaming.next.trim() === '' || renaming.next.trim() === item.name,
-                  onClick: () => { void runManageTag('rename', item.name, renaming.next) },
-                }, busy ? '保存中…' : '确定'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: busy,
-                  onClick: () => setRenaming(null),
-                }, '取消'),
-              )
-              : isDel
-                ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-                  h('span', { style: { fontSize: '12px', color: '#b91c1c' } }, '确认从 ' + String(item.count) + ' 个节点移除？'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini danger',
-                    disabled: busy,
-                    onClick: () => { void runManageTag('delete', item.name) },
-                  }, busy ? '移除中…' : '确认移除'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    disabled: busy,
-                    onClick: () => setDeleting(''),
-                  }, '取消'),
-                )
-                : h('div', { style: { display: 'inline-flex', gap: '4px' } },
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    disabled: busy,
-                    onClick: () => { setDeleting(''); setRenaming({ tag: item.name, next: item.name }) },
-                  }, '重命名/合并'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini danger',
-                    disabled: busy,
-                    onClick: () => { setRenaming(null); setDeleting(item.name) },
-                  }, '删除'),
-                ),
-          )
-        }),
+        : h('div', { className: 'sw-kb-tmgr-list' },
+          ...props.allTags.map((item) => {
+            const isRen = renaming?.tag === item.name
+            const isDel = deleting === item.name
+            return h('div', { key: 'tm-' + item.name, className: 'sw-nlm-tmgr-row' },
+              isRen
+                ? [
+                  h('div', { key: 'rn-info', className: 'sw-kb-tmgr-info' },
+                    h('input', {
+                      type: 'text',
+                      className: 'sw-input sw-kb-tmgr-rin',
+                      maxLength: 20,
+                      value: renaming.next,
+                      autoFocus: true,
+                      placeholder: '输入新标签名（输入已有标签名可合并）',
+                      onInput: (e: { target: { value: string } }) => setRenaming({ tag: item.name, next: e.target.value }),
+                      onKeyDown: (e: KeyboardEvent) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void runManageTag('rename', item.name, renaming.next)
+                        } else if (e.key === 'Escape') {
+                          setRenaming(null)
+                        }
+                      },
+                    }),
+                  ),
+                  h('div', { key: 'rn-acts', className: 'sw-kb-tmgr-acts' },
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-mini pri',
+                      disabled: busy || renaming.next.trim() === '' || renaming.next.trim() === item.name,
+                      onClick: () => { void runManageTag('rename', item.name, renaming.next) },
+                    }, busy ? '保存中…' : '确定'),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-mini',
+                      disabled: busy,
+                      onClick: () => setRenaming(null),
+                    }, '取消'),
+                  ),
+                ]
+                : isDel
+                  ? [
+                    h('div', { key: 'cf-info', className: 'sw-kb-tmgr-info' },
+                      h('span', { className: 'sw-kb-tmgr-ask' }, '确认从 ' + String(item.count) + ' 个节点移除「' + item.name + '」？'),
+                    ),
+                    h('div', { key: 'cf-acts', className: 'sw-kb-tmgr-acts' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini danger',
+                        disabled: busy,
+                        onClick: () => { void runManageTag('delete', item.name) },
+                      }, busy ? '移除中…' : '确认移除'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: busy,
+                        onClick: () => setDeleting(''),
+                      }, '取消'),
+                    ),
+                  ]
+                  : [
+                    h('div', { key: 'info', className: 'sw-kb-tmgr-info' },
+                      h('span', { className: 'sw-kb-tmgr-name', title: item.name }, item.name),
+                      h('span', { className: 'sw-kb-tmgr-cnt' }, String(item.count) + ' 个节点'),
+                    ),
+                    h('div', { key: 'acts', className: 'sw-kb-tmgr-acts' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: busy,
+                        onClick: () => { setDeleting(''); setRenaming({ tag: item.name, next: item.name }) },
+                      }, '重命名/合并'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini sw-kb-tmgr-del',
+                        disabled: busy,
+                        onClick: () => { setRenaming(null); setDeleting(item.name) },
+                      }, '删除'),
+                    ),
+                  ],
+            )
+          }),
+        ),
     ),
   )
 }

@@ -467,6 +467,11 @@ export interface RunWaveOptions {
   autoContinue?: boolean
   /** 安全上限：每波至少 1 个单元，正常远用不到；只为防"某个 bug 导致永远有就绪集"把进程拖死 */
   maxWaves?: number
+  /**
+   * Prompt 320：限定本轮多波自动续跑的允许派工节点范围（与单节定点重生成的 onlyIds 严格解耦）：
+   * 保持 autoRunning 锁与 autoContinue 自动逐波续跑语义不变，且绝不自动解封 blocked 节点。
+   */
+  scopeIds?: string[]
 }
 
 /**
@@ -491,6 +496,8 @@ export async function runWave(project: string, count: number, deps: DriverDeps, 
   const startedAt = new Date().toISOString()
   const auto = opts.autoContinue === true && !isTargeted
   const maxWaves = Math.max(1, Math.trunc(opts.maxWaves ?? 500))
+  const cleanScopeIds = (opts.scopeIds ?? []).map((x) => String(x).trim()).filter((x) => x !== '')
+  const scopeSet: ReadonlySet<string> | undefined = cleanScopeIds.length > 0 ? new Set(cleanScopeIds) : undefined
   const dispatched: string[] = []
   const skipped: string[] = []
   const results: UnitResult[] = []
@@ -508,7 +515,7 @@ export async function runWave(project: string, count: number, deps: DriverDeps, 
     }
     for (;;) {
       // 仅首个活动波次的第一波清中止标记；后续波与并发单节波**不清**
-      const r = await wave(project, count, deps, runId, onlyIds, prevActive === 0 && waves === 0)
+      const r = await wave(project, count, deps, runId, onlyIds, prevActive === 0 && waves === 0, scopeSet)
       waves += 1
       dispatched.push(...r.dispatched)
       skipped.push(...r.skipped)
@@ -572,7 +579,15 @@ export async function runWave(project: string, count: number, deps: DriverDeps, 
   }
 }
 
-async function wave(project: string, count: number, deps: DriverDeps, runId: string, onlyIds?: string[], resetAbort = true): Promise<WaveResult> {
+async function wave(
+  project: string,
+  count: number,
+  deps: DriverDeps,
+  runId: string,
+  onlyIds?: string[],
+  resetAbort = true,
+  scopeSet?: ReadonlySet<string>,
+): Promise<WaveResult> {
   if (resetAbort) clearAbort(project)
   const loaded = load(project)
   if (loaded.errors.length > 0) {
@@ -677,10 +692,13 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
    *  - 派工组：其余就绪单元，仍走子代理派工与并发限制。
    * 脚本段的产物可能让下游立刻就绪，所以脚本跑完再重新读盘、重算派工池。
    */
+  const hasScope = scopeSet != null && scopeSet.size > 0
   const scriptedReady = planForBoard(before, deps, new Date().toISOString()).script
     .map((id) => before.nodes.find((n) => n.id === id))
     .filter((n): n is Unit => n != null)
-  const scriptedWanted = want.length > 0 ? scriptedReady.filter((n) => want.includes(n.id)) : scriptedReady
+  const scriptedWanted = want.length > 0
+    ? scriptedReady.filter((n) => want.includes(n.id))
+    : (hasScope ? scriptedReady.filter((n) => scopeSet.has(n.id)) : scriptedReady)
 
   const dispatched: string[] = []
   const results: UnitResult[] = []
@@ -754,12 +772,17 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
   const conc = concurrencyOf(project, deps)
   const width = Math.min(waveCapacity({ slots, writing: conc.writing, reviewing: conc.reviewing }), Math.max(0, Math.trunc(count)))
   const nowIso = new Date().toISOString()
-  // F-15：want 非空时先全量排程，再按 want 过滤后由 picked 截 width，避免被 slots.write 提前截掉指定节点
+  // F-15 / Prompt 320：want 非空或 scopeSet 非空时先不设写池上限全量排程，再按目标集合过滤后由 picked 按写池余量截断，
+  // 避免写池配额被范围外的未勾选节点提前占满导致选中节点漏派
   const genIds = want.length > 0
     ? allDispatchIds(board, { ...deps, slots }, nowIso).generate
-    : planForBoard(board, { ...deps, slots }, nowIso).generate
+    : (hasScope
+      ? planForBoard(board, { ...deps, slots: { ...slots, write: Number.MAX_SAFE_INTEGER } }, nowIso).generate
+      : planForBoard(board, { ...deps, slots }, nowIso).generate)
   const allReady = genIds.map((id) => board.nodes.find((n) => n.id === id)).filter((n): n is Unit => n != null)
-  const ready = want.length > 0 ? allReady.filter((n) => want.includes(n.id)) : allReady
+  const ready = want.length > 0
+    ? allReady.filter((n) => want.includes(n.id))
+    : (hasScope ? allReady.filter((n) => scopeSet.has(n.id)) : allReady)
   // 只数「生成类 + 缺产物路径」的活跃单元：未定义/人工/脚本段不该被算成"缺产物路径"
   const noOut = activeUnits(board).filter((n) => isGenerateType(resolveNodeType(n)) && (n.output ?? '') === '').length
   // R10：阻塞（失败暂停）按设计不自动重试，所以"开工"永远捡不到它；报错必须点名，
@@ -790,6 +813,12 @@ async function wave(project: string, count: number, deps: DriverDeps, runId: str
       return {
         ok: false, runId, dispatched, skipped: [], results,
         error: '指定单元当前不可派工：' + want.join(',') + '（可能已完成 / 依赖未满足 / 人审形态 / 缺产物路径 / 不是就绪脚本段）',
+      }
+    }
+    if (hasScope) {
+      return {
+        ok: true, runId, dispatched, skipped: [], results,
+        error: '所选范围内暂无可派工节点（可能上游依赖尚未生成或均已完成/阻塞）',
       }
     }
     return {

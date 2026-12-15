@@ -13,7 +13,7 @@ import type { Board } from '../schema.js'
 import { extractChatMessagesFromEvents } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
 import { buildZip, parseZip } from '../zip.js'
-import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_CONCURRENCY, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_CONCURRENCY, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
 
 /** 汇总本地项目、云端项目与全局资产库的同步状态总览 */
 export async function getCloudOverview(opts: {
@@ -27,7 +27,11 @@ export async function getCloudOverview(opts: {
   const remoteRoot = cfg.remoteRoot
   const proxyUrl = cfg.proxyUrl
 
-  // 1. 扫描本地 projectRoot 下的项目目录
+  // 1. 并行启动远端项目目录列举与资产库 manifest 拉取，同时在本地完成项目与资产库扫描（哈希缓存毫秒级）
+  const remoteProjectsDir = `${remoteRoot}/projects`
+  const remoteEntriesPromise = listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl)
+  const remoteAssetsPromise = fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl)
+
   const localMap = new Map<string, {
     projectName: string
     displayName: string
@@ -51,16 +55,22 @@ export async function getCloudOverview(opts: {
       })
     }
   }
+  const localAssetFiles = collectAssetFiles(opts.dataRoot)
+  const localAssetCount = Object.keys(localAssetFiles).length
+  const localAssetsHash = hashManifestFiles(localAssetFiles)
+  const assetsState = readLocalSyncStateFile(assetsSyncStatePath(opts.stateDir))
 
-  // 2. 扫描远端 <remoteRoot>/projects 子目录并并发拉取各项目 manifest
-  const remoteProjectsDir = `${remoteRoot}/projects`
-  const remoteEntries = await listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl)
+  // 2. 高并发（OVERVIEW_MANIFEST_CONCURRENCY）拉取全部远端项目 manifest，并与远端资产库 manifest 并行收口
+  const remoteEntries = await remoteEntriesPromise
   const remoteFolderNames = (remoteEntries ?? []).filter((e) => e.isFolder).map((e) => e.name)
   const remoteMap = new Map<string, SyncManifest>()
-  await runWithConcurrency(remoteFolderNames, SYNC_CONCURRENCY, async (name) => {
-    const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl)
-    if (manifest != null) remoteMap.set(name, manifest)
-  })
+  const [, remoteAssetsManifest] = await Promise.all([
+    runWithConcurrency(remoteFolderNames, OVERVIEW_MANIFEST_CONCURRENCY, async (name) => {
+      const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl)
+      if (manifest != null) remoteMap.set(name, manifest)
+    }),
+    remoteAssetsPromise,
+  ])
 
   // 3. 合并计算项目状态
   const allNames = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort((a, b) => a.localeCompare(b, 'zh-CN'))
@@ -89,12 +99,7 @@ export async function getCloudOverview(opts: {
     }
   })
 
-  // 4. 汇总全局资产库状态
-  const localAssetFiles = collectAssetFiles(opts.dataRoot)
-  const localAssetCount = Object.keys(localAssetFiles).length
-  const localAssetsHash = hashManifestFiles(localAssetFiles)
-  const assetsState = readLocalSyncStateFile(assetsSyncStatePath(opts.stateDir))
-  const remoteAssetsManifest = await fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl)
+  // 4. 计算全局资产库状态
 
   let assetsStatus: SyncStatus
   if (remoteAssetsManifest == null) {

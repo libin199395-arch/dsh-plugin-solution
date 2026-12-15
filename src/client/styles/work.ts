@@ -900,4 +900,29 @@ label.sw-edit-l{cursor:pointer}
 [data-sw-theme="dark"] .sw-asm-chap-opt{background:#232329;border-color:#3f3f46;color:#e4e4e7}
 [data-sw-theme="dark"] .sw-asm-chap-opt:hover:not(.disabled){background:#2c2c34;border-color:#60a5fa}
 [data-sw-theme="dark"] .sw-asm-chap-opt.checked{background:rgba(59,130,246,.2);border-color:#60a5fa;color:#93c5fd}
+/* Prompt 320：开工生成范围选择弹窗（.sw-runscope-*，复用 .sw-asm-chap-* 章节树样式） */
+.sw-runscope-sheet{width:min(680px,94vw)}
+.sw-runscope-body{display:flex;flex-direction:column;gap:10px;padding:12px 16px 14px;min-width:0}
+.sw-runscope-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.sw-runscope-badge{display:inline-flex;align-items:center;height:22px;padding:0 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--sw-line);white-space:nowrap}
+.sw-runscope-badge.is-all{background:#ecfdf5;border-color:#a7f3d0;color:#047857}
+.sw-runscope-badge.is-partial{background:#eff6ff;border-color:#93c5fd;color:#1d4ed8}
+.sw-runscope-badge.is-empty{background:#fef2f2;border-color:#fecaca;color:#b91c1c}
+.sw-runscope-sum{font-size:12.5px;color:var(--sw-ink2,#475569);min-width:0}
+.sw-runscope-tree{max-height:min(46vh,380px)}
+.sw-runscope-depbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 11px;border-radius:8px;border:1px solid #fde68a;background:#fffbeb;color:#92400e;font-size:12.5px;line-height:1.5}
+.sw-runscope-deptxt{flex:1 1 260px;min-width:0}
+.sw-runscope-depbtn{flex:none;white-space:nowrap}
+.sw-runscope-foot{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+[data-sw-theme="dark"] .sw-runscope-badge.is-all{background:rgba(16,185,129,.18);border-color:rgba(52,211,153,.4);color:#34d399}
+[data-sw-theme="dark"] .sw-runscope-badge.is-partial{background:rgba(59,130,246,.2);border-color:rgba(96,165,250,.45);color:#93c5fd}
+[data-sw-theme="dark"] .sw-runscope-badge.is-empty{background:rgba(239,68,68,.18);border-color:rgba(248,113,113,.45);color:#fca5a5}
+[data-sw-theme="dark"] .sw-runscope-sum{color:#cbd5e1}
+[data-sw-theme="dark"] .sw-runscope-depbar{background:rgba(245,158,11,.14);border-color:rgba(251,191,36,.38);color:#fde68a}
+@media (max-width:768px){
+  .sw-runscope-body{padding:10px 12px 12px}
+  .sw-runscope-tree{max-height:44vh}
+  .sw-runscope-depbtn{width:100%;justify-content:center}
+  .sw-runscope-foot{white-space:normal}
+}
 `

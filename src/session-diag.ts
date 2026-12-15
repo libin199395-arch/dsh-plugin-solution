@@ -797,8 +797,13 @@ export function extractInternalAttachmentItems(rawText: string): {
     for (const line of listLines) {
       const rawStripped = line.replace(/^[ \t]*[-*•][ \t]+/, '').trim()
       if (rawStripped === '') continue
-      const stripped = rawStripped.replace(/\s*（(?:已随本条消息附带原图[^）]*|未附带原图：[^）]*)）\s*$/, '').trim()
+      const stripped = rawStripped.replace(/\s*（(?:已随本条消息附带原图[^\r\n]*|未附带原图：[^\r\n]*)）\s*$/, '').trim()
       if (stripped === '') continue
+      const origPathMatch = /[\\/]originals[\\/]items[\\/]([a-z0-9][a-z0-9_-]{1,62})[\\/]([^\\/]+)$/i.exec(stripped)
+      if (origPathMatch != null) {
+        blockItems.push({ name: origPathMatch[2], ref: `_orig/${origPathMatch[1]}` })
+        continue
+      }
       const base = attachmentBaseName(stripped)
       if (base === '') continue
       const ref = safeRelativeAttachRef(stripped, false)

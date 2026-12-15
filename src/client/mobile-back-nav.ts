@@ -7,6 +7,7 @@ import { useEffect, useRef } from 'react'
 import { registerMobileBackHandler } from './mobile-back-core.js'
 
 export {
+  MOBILE_BACK_PRIORITY,
   SWIPE_BACK_AXIS_RATIO,
   SWIPE_BACK_EDGE_GUARD_PX,
   SWIPE_BACK_HINT_PX,
@@ -16,6 +17,7 @@ export {
   evaluateSwipeBackGesture,
   getMobileBackStackDepth,
   installMobileSwipeBackGesture,
+  pickTopBackIndex,
   registerMobileBackHandler,
   resetMobileBackNavForTest,
   shouldIgnoreSwipeTarget,
@@ -25,7 +27,12 @@ export {
   type SwipeBackGestureResult,
 } from './mobile-back-core.js'
 
-export function useMobileBackHandler(active: boolean, onBack: () => void, label?: string): void {
+export function useMobileBackHandler(
+  active: boolean,
+  onBack: () => void,
+  label?: string,
+  priority?: number,
+): void {
   const onBackRef = useRef(onBack)
   onBackRef.current = onBack
 
@@ -33,7 +40,8 @@ export function useMobileBackHandler(active: boolean, onBack: () => void, label?
     if (!active) return
     return registerMobileBackHandler({
       label,
+      priority,
       onBack: () => onBackRef.current(),
     })
-  }, [active, label])
+  }, [active, label, priority])
 }

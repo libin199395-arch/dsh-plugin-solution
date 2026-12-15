@@ -40,6 +40,8 @@ import {
 } from './doc-render.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, UiIcon, useMobileNarrow, type Mod } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
+import { VersionDiffModalHeader, useMediaQueryMatch } from './version-diff-header.js'
 import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
 import {
   computeModTreeFoldState, getModTreeFoldLabels, stepCollapseModTree, stepExpandModTree,
@@ -813,51 +815,24 @@ export function RedlineView(props: RedlineViewProps): unknown {
     )
     : null
 
-  const topActionControls = [
-    h('span', { className: 'sw-rl-stats', key: 'st' }, summary),
-    stats.approximate ? h('span', { className: 'sw-warn', key: 'apx' }, '文档过长，已退化为整段对照') : null,
-    jumpControls,
-    stats.same > 0 && stats.changed > 0
-      ? h('button', { type: 'button', className: 'sw-mini', key: 'same', onClick: () => setShowSame((v) => !v) },
-        showSame ? '只看变化段落' : '显示完整原文')
-      : null,
-    openEditBtn != null ? h('span', { key: 'eb', style: { display: 'inline-flex' } }, openEditBtn) : null,
-  ]
-
   return h('div', { className: 'sw-rl' },
     props.modalHeader != null
-      ? h('div', { className: 'sw-sheet-h sw-rl-compact-h' },
-        h('span', { className: 'sw-sheet-t' }, props.modalHeader.title),
-        props.modalHeader.sub != null && props.modalHeader.sub !== ''
-          ? h('span', { className: 'sw-sheet-s' }, props.modalHeader.sub)
-          : null,
-        h('span', { className: 'sw-grow' }),
-        ...topActionControls,
-        h(InfoHelpButton, {
-          title: '版本对比说明',
-          items: [
-            { label: '差异色标', value: '红底删除线 = 旧版删改；蓝底 = 新版新增；黄底标签 = 格式变更' },
-            '默认采用所见即所得渲染对照；右侧为当前最新版本时，可点右上角「编辑」在统一编辑器中修改并归档新版本。',
-          ],
-        }),
-        props.modalHeader.onToggleFullscreen != null
-          ? h('button', {
-            type: 'button',
-            className: 'sw-imp-fsbtn' + (props.modalHeader.fullscreen === true ? ' on' : ''),
-            title: props.modalHeader.fullscreen === true ? '退出全屏 (Esc)' : '全屏对比',
-            'aria-label': props.modalHeader.fullscreen === true ? '退出全屏 (Esc)' : '全屏对比',
-            'aria-pressed': props.modalHeader.fullscreen === true,
-            onClick: () => props.modalHeader!.onToggleFullscreen!(),
-          }, renderFullscreenSvgIcon(props.modalHeader.fullscreen === true))
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'sw-x',
-          title: '关闭',
-          'aria-label': '关闭',
-          onClick: () => props.modalHeader!.onClose(),
-        }, '×'),
-      )
+      ? h(VersionDiffModalHeader, {
+        title: props.modalHeader.title,
+        sub: props.modalHeader.sub,
+        summary,
+        approximate: stats.approximate,
+        diffCount,
+        activeDiffIdx,
+        onJump: jumpToDiff,
+        showSame,
+        canToggleShowSame: stats.same > 0 && stats.changed > 0,
+        onToggleShowSame: () => setShowSame((v) => !v),
+        editButton: openEditBtn,
+        fullscreen: props.modalHeader.fullscreen,
+        onToggleFullscreen: props.modalHeader.onToggleFullscreen,
+        onClose: props.modalHeader.onClose,
+      })
       : h('div', { className: 'sw-rl-top' },
         h('span', { className: 'sw-rl-stats' }, summary),
         stats.approximate ? h('span', { className: 'sw-warn' }, '文档过长，已退化为整段对照') : null,
@@ -964,8 +939,12 @@ interface MergeRow {
   sameAs?: number
 }
 
+const SHORT_LANDSCAPE_MQ = '(max-width: 960px) and (max-height: 520px)'
+
 export function VersionsPage(props: VersionsPageProps): unknown {
   const isMobile = useMobileNarrow(768)
+  const isShortLandscape = useMediaQueryMatch(SHORT_LANDSCAPE_MQ)
+  const isCompactMobile = isMobile || isShortLandscape
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => ((props.initialNodeId ?? '').trim() !== '' ? 'detail' : 'list'))
   const [tab, setTab] = useState<'nodes' | 'merge'>('nodes')
   const [ov, setOv] = useState<Overview | null>(null)
@@ -1383,12 +1362,21 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       else if (artZoom !== '') setArtZoom('')
       else if (cmpOpen) requestCloseCmp()
       else if (mcmp != null) setMcmp(null)
-      else if (!isMobile && props.fullscreen === true && props.onToggleFullscreen != null) props.onToggleFullscreen()
+      else if (!isCompactMobile && props.fullscreen === true && props.onToggleFullscreen != null) props.onToggleFullscreen()
       else props.onBack()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [cmpImgPair, cmpOpen, mcmp, artZoom, isMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
+  }, [cmpImgPair, cmpOpen, mcmp, artZoom, isCompactMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
+
+  useMobileBackHandler(true, () => props.onBack(), '关闭版本管理', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(isCompactMobile && mobilePane === 'detail', () => {
+    setMobilePane('list')
+    setRestoreView(null)
+  }, '返回版本列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(cmpOpen, () => requestCloseCmp(), '关闭版本对比', MOBILE_BACK_PRIORITY.SUBMODAL)
+  useMobileBackHandler(mcmp != null, () => setMcmp(null), '关闭合稿对比', MOBILE_BACK_PRIORITY.SUBMODAL)
+  useMobileBackHandler(cmpImgPair != null, () => setCmpImgPair(null), '关闭图片对比', MOBILE_BACK_PRIORITY.LIGHTBOX)
 
   const loadMerge = async (): Promise<void> => {
     setMergeErr('')
@@ -1492,7 +1480,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
 
   const activeMergeIdx = (merge ?? []).findIndex((m) => m.n === msel)
   const activeMergePrev = activeMergeIdx >= 0 && merge != null && activeMergeIdx < merge.length - 1 ? (merge[activeMergeIdx + 1]?.n ?? 0) : 0
-  const mergeTab = isMobile && mobilePane === 'detail'
+  const mergeTab = isCompactMobile && mobilePane === 'detail'
     ? h('div', { className: 'sw-vc-body sw-mob-single' },
       h('div', { className: 'sw-vc-merge' },
         h('div', { className: 'sw-mob-backbar' },
@@ -1565,7 +1553,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 h(ArtPreview, { text: mtext.text, dir: props.dir, onPreview: setArtZoom })),
       ),
     )
-    : h('div', { className: 'sw-vc-body' + (isMobile ? ' sw-mob-single' : '') },
+    : h('div', { className: 'sw-vc-body' + (isCompactMobile ? ' sw-mob-single' : '') },
     h('div', { className: 'sw-vc-merge' },
       h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
         h('div', { className: 'sw-vc-hero-t' }, '合稿版本'),
@@ -1593,7 +1581,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               key: m.n,
               onClick: () => {
                 setMsel(m.n)
-                if (isMobile) {
+                if (isCompactMobile) {
                   void openMergeRead(m.n)
                   setMobilePane('detail')
                 }
@@ -1609,7 +1597,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               ),
               h('span', { className: 'sw-grow' }),
               h('span', { className: 'sw-hint', title: m.docxName }, m.docxName),
-              !isMobile && msel === m.n
+              !isCompactMobile && msel === m.n
                 ? h(HScrollBar, { className: 'sw-vc-mactions-hs', innerClassName: 'sw-vc-mactions', size: 'sub', fadeBg: '#f8faff' },
                   h('button', { className: 'sw-mini', disabled: mBusy, onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); void openMergeRead(m.n) } }, '看正文'),
                   h('button', {
@@ -1757,7 +1745,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     )
     : null
 
-  const mobileNodeDetailPane = isMobile && mobilePane === 'detail'
+  const mobileNodeDetailPane = isCompactMobile && mobilePane === 'detail'
     ? (() => {
       const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
       const sp = displayReadingText === '' ? null : splitPendingTips(displayReadingText)
@@ -1926,7 +1914,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       style: { paddingLeft: padLeft },
       onClick: () => {
         setSel(n.id)
-        if (isMobile) setMobilePane('detail')
+        if (isCompactMobile) setMobilePane('detail')
       },
       title: (num !== '' ? num + ' ' : '') + n.title
         + (n.count > 0 ? ' · 共 ' + String(n.count) + ' 版 · ' + fmtAt(n.lastAt) : ' · 暂无版本'),
@@ -1984,9 +1972,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
     : null
 
-  const nodeTab = h('div', { className: 'sw-vc-body sw-vc-three' + (isMobile ? ' sw-mob-single' : '') },
+  const nodeTab = h('div', { className: 'sw-vc-body sw-vc-three' + (isCompactMobile ? ' sw-mob-single' : '') },
     // 左栏：可折叠章节目录树（缺省 mods 时回退清爽单行列表；手机端 detail 态隐藏）
-    !isMobile || mobilePane === 'list'
+    !isCompactMobile || mobilePane === 'list'
       ? h('div', { className: 'sw-vc-side' },
         h('div', { className: 'sw-vc-side-top' },
           h('input', {
@@ -2042,7 +2030,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     // 手机端 detail 态：顶部返回条 + HScrollBar 版本操作条 + 全高正文阅读区
     mobileNodeDetailPane,
     // 中栏（桌面/平板）：当前节点的精简版本卡片链（无重复按钮、不暴露内部 ID）
-    !isMobile
+    !isCompactMobile
       ? h('div', { className: 'sw-vc-mid' },
         selStat == null
           ? h('div', { className: 'sw-vc-empty' }, nodes.length === 0 ? '没有可看的节点' : '左边选一个章节看版本')
@@ -2114,7 +2102,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       )
       : null,
     // 右栏（桌面/平板）：内嵌直看正文 + 唯一统一操作出口（不重复堆中间卡片已有标签）
-    !isMobile
+    !isCompactMobile
       ? h('div', { className: 'sw-vc-reader-pane' },
         selStat == null || versions.length === 0 || selectedVerN <= 0
           ? h('div', { className: 'sw-vc-empty' },
@@ -2222,7 +2210,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       h('div', { className: 'sw-hdr-titlewrap' },
         h('span', { className: 'sw-title sw-hdr-title' }, '版本管理'),
       ),
-      !isMobile || mobilePane === 'list'
+      !isCompactMobile || mobilePane === 'list'
         ? h('div', { className: 'sw-seg sw-vc-tabseg', role: 'tablist', 'aria-label': '版本视图' },
           h('button', {
             type: 'button',
@@ -2250,7 +2238,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           '每次生成成功、手动保存或回滚都会新建一版；支持任意两版红字对照与一键回滚。',
         ],
       }),
-      !isMobile && props.onToggleFullscreen != null
+      !isCompactMobile && props.onToggleFullscreen != null
         ? h('button', {
           type: 'button',
           className: 'sw-imp-fsbtn' + (props.fullscreen === true ? ' on' : ''),
@@ -2280,7 +2268,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           void runCompare({ a: next.left, b: next.right })
         }
         return h('div', {
-          className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+          className: 'sw-sheetwrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
             maskDown.current = e.target === e.currentTarget
           },
@@ -2291,7 +2279,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           },
         },
           h('div', {
-            className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+            className: 'sw-sheet wide sw-sheet-cmp' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
@@ -2315,9 +2303,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     onZoom: setArtZoom,
                     onComparePair: setCmpImgPair,
                     onClose: () => setCmpOpen(false),
-                    fullscreen: !isMobile && cmpFullscreen,
-                    onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
-                    compact: isMobile,
+                    fullscreen: !isCompactMobile && cmpFullscreen,
+                    onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                    compact: isCompactMobile,
                   })
                   : cmpText == null ? null : h(RedlineView, {
                     left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
@@ -2336,8 +2324,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
                         + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
                       onClose: () => setCmpOpen(false),
-                      fullscreen: !isMobile && cmpFullscreen,
-                      onToggleFullscreen: !isMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                      fullscreen: !isCompactMobile && cmpFullscreen,
+                      onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     },
                     dir: props.dir,
                     nodeId: sel,
@@ -2397,7 +2385,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       : (() => {
         const changedNodes = mcmp.nodes.filter((x) => x.changed)
         return h('div', {
-          className: 'sw-sheetwrap' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+          className: 'sw-sheetwrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
             maskDown.current = e.target === e.currentTarget
           },
@@ -2408,7 +2396,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           },
         },
           h('div', {
-            className: 'sw-sheet wide sw-sheet-cmp' + (!isMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+            className: 'sw-sheet wide sw-sheet-cmp' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': 'v' + String(mcmp.from) + ' → v' + String(mcmp.to) + ' 合稿版本对比',
@@ -2418,7 +2406,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               h('span', { className: 'sw-sheet-t' }, 'v' + String(mcmp.from) + ' → v' + String(mcmp.to) + ' 合稿版本对比'),
               h('span', { className: 'sw-sheet-s' }, '左右对照整册正文变化 · ' + String(changedNodes.length) + ' 个组成节点有变化'),
               h('span', { className: 'sw-grow' }),
-              !isMobile
+              !isCompactMobile
                 ? h('button', {
                   type: 'button',
                   className: 'sw-imp-fsbtn' + (cmpFullscreen ? ' on' : ''),

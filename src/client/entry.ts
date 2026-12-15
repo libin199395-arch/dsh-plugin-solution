@@ -23,13 +23,14 @@ import {
 import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
 import { KnowledgeBaseModal } from './knowledge-manager.js'
+import { OriginalsManagerModal } from './originals-manager.js'
 import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, type HomeSortMode } from './home-filter.js'
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
 import { HomeTopbarMobileQuick, HomeTopbarMoreMenu, type HomeTopbarMoreItem } from './home-topbar-more.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
-import { useMobileBackHandler } from './mobile-back-nav.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
 import type {
   DialogCreateResponse, DialogListResponse, DialogView,
@@ -183,6 +184,7 @@ export function Entry(props: {
   /** v0.46.0：首页「节点库管理」弹层（场景维度，直接改库） */
   const [libMgr, setLibMgr] = useState(false)
   const [kbLibOpen, setKbLibOpen] = useState(false)
+  const [origLibOpen, setOrigLibOpen] = useState(false)
   const [libMgrFocusKey, setLibMgrFocusKey] = useState('')
   /** 全局封面库管理弹层（跨所有项目共用） */
   const [coverLib, setCoverLib] = useState(false)
@@ -224,9 +226,9 @@ export function Entry(props: {
   const homeMainRef = useRef<HTMLElement | null>(null)
   const todoCtrl = useHomeTodosController({ dialogs, homeMainRef, toast: props.toast })
   const memoCtrl = useHomeMemosController({ homeMainRef, memoSide: todoCtrl.memoSide, toast: props.toast, onTodosUpdated: todoCtrl.syncTodos })
-  useMobileBackHandler(todoCtrl.todoDrawerOpen, todoCtrl.closeTodoDrawer, '关闭待办')
-  useMobileBackHandler(memoCtrl.memoDrawerOpen, memoCtrl.closeMemoDrawer, '关闭便签')
-  useMobileBackHandler(billingOpen, () => setBillingOpen(false), '关闭账单')
+  useMobileBackHandler(todoCtrl.todoDrawerOpen, todoCtrl.closeTodoDrawer, '关闭待办', MOBILE_BACK_PRIORITY.PANE)
+  useMobileBackHandler(memoCtrl.memoDrawerOpen, memoCtrl.closeMemoDrawer, '关闭便签', MOBILE_BACK_PRIORITY.PANE)
+  useMobileBackHandler(billingOpen, () => setBillingOpen(false), '关闭账单', MOBILE_BACK_PRIORITY.MODAL)
   const lastHandledMgrSeqRef = useRef(0)
 
   /**
@@ -1026,6 +1028,7 @@ export function Entry(props: {
     { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', badge: String(scenarios.length), disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
     { id: 'nodes', label: '节点管理', iconPath: 'M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z', disabled: loading, title: '节点管理：浏览/编辑全局节点配置（影响所有项目）', onClick: () => setLibMgr(true) },
     { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => setKbLibOpen(true) },
+    { id: 'originals', label: '原件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', tabletOverflow: true, title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
     { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', tabletOverflow: true, title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
     { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
     { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', tabletOverflow: true, title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
@@ -1076,6 +1079,15 @@ export function Entry(props: {
         },
           navIcon('M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5'),
           h('span', null, '知识库'),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'sw-home-navbtn is-tablet-overflow',
+          title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）',
+          onClick: () => setOrigLibOpen(true),
+        },
+          navIcon('M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5'),
+          h('span', null, '原件管理'),
         ),
         h('button', {
           type: 'button',
@@ -1702,6 +1714,13 @@ export function Entry(props: {
       ? h(KnowledgeBaseModal, {
         key: 'home-kb-modal',
         onClose: () => setKbLibOpen(false),
+        toast: props.toast,
+      })
+      : null,
+    origLibOpen
+      ? h(OriginalsManagerModal, {
+        key: 'home-orig-modal',
+        onClose: () => setOrigLibOpen(false),
         toast: props.toast,
       })
       : null,

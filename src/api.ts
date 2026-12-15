@@ -1796,3 +1796,101 @@ export interface ProjectKnowledgeStatusResponse {
   revisedCount: number
   baselineTotalChars: number
 }
+
+/** 全局原件管理：原始文件分类 */
+export type OriginalFileKind = 'pdf' | 'doc' | 'sheet' | 'slide' | 'image' | 'vector' | 'text' | 'other'
+
+/** 全局原件条目索引元数据（落盘于 <dataRoot>/originals/_index.json） */
+export interface OriginalItemMeta {
+  id: string
+  title: string
+  fileName: string
+  ext: string
+  kind: OriginalFileKind
+  mime: string
+  bytes: number
+  sha1: string
+  tags: string[]
+  note: string
+  convertedKbId?: string
+  convertedKbTitle?: string
+  createdAt: string
+  updatedAt: string
+}
+
+/** GET /originals/list 响应 */
+export interface OriginalListResponse {
+  ok: true
+  items: OriginalItemMeta[]
+  presetTags: string[]
+  allTags: Array<{ name: string; count: number }>
+}
+
+/** 电子表格在线预览单个单元格 */
+export interface OriginalPreviewSheetCell {
+  c: number
+  text: string
+  num?: boolean
+  formula?: string
+  rowSpan?: number
+  colSpan?: number
+}
+
+/** 电子表格在线预览单行 */
+export interface OriginalPreviewSheetRow {
+  rowNum: number
+  cells: OriginalPreviewSheetCell[]
+}
+
+/** 电子表格在线预览单个工作表 */
+export interface OriginalPreviewSheet {
+  name: string
+  colCount: number
+  totalRows: number
+  totalCols: number
+  rows: OriginalPreviewSheetRow[]
+  truncatedRows?: boolean
+  truncatedCols?: boolean
+}
+
+/** GET /originals/preview 响应 */
+export interface OriginalPreviewResponse {
+  ok: true
+  kind: 'image' | 'pdf' | 'markdown' | 'spreadsheet' | 'text' | 'unsupported'
+  title: string
+  fileName: string
+  mime: string
+  bytes: number
+  fileUrl: string
+  previewImageUrl?: string
+  markdown?: string
+  sheets?: OriginalPreviewSheet[]
+  text?: string
+  truncated?: boolean
+  note?: string
+}
+
+/** 项目导出成稿来源分类：方案合稿（成果/）与配套材料（成果/配套材料/） */
+export type ExportedOutputCategory = 'assemble' | 'deliverable'
+
+/** 全局原件管理「项目成稿」聚合条目 */
+export interface ProjectExportedFileItem {
+  key: string
+  projectDir: string
+  projectName: string
+  category: ExportedOutputCategory
+  fileName: string
+  rel: string
+  ext: string
+  kind: OriginalFileKind
+  mime: string
+  bytes: number
+  mtime: string
+}
+
+/** GET /originals/exports 响应 */
+export interface OriginalExportsListResponse {
+  ok: true
+  items: ProjectExportedFileItem[]
+  projects: Array<{ dir: string; name: string; count: number }>
+}

@@ -20,6 +20,7 @@ import type { ActiveSearch } from './search-modal.js'
 import { attCard, versionOfName } from './work-modals.js'
 import { ArtifactUpload, UnitContent } from './unit-content.js'
 import { UnitKnowledgeRefsSection } from './knowledge-project-modals.js'
+import { UnitOriginalRefsSection } from './originals-project-modals.js'
 import type { ContentDiffResponse, InstructionView, UnitForm, UnitPatch, UnitTemplateResponse } from '../api.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { confirmActionOf, depsActionOf } from '../gatelogic.js'
@@ -703,7 +704,7 @@ function UnitLocalFilesBlock(props: {
   onArtifactUploaded: () => void
 }): unknown {
   const n = props.n
-  const localFileMats = (props.mats ?? []).filter((m) => !(m.rel ?? '').startsWith('kb:'))
+  const localFileMats = (props.mats ?? []).filter((m) => !(m.rel ?? '').startsWith('kb:') && !(m.rel ?? '').startsWith('orig:'))
   const showArtifactUpload = !props.isForm && n.output !== ''
   const matTip = (m: MaterialCard): string => {
     const lines = [m.name, '大小：' + sizeText(m.bytes ?? 0), '版本：v' + String(m.version ?? versionOfName(m.name))]
@@ -773,6 +774,14 @@ function UnitLocalFilesBlock(props: {
         toast: props.toast,
         onChanged: props.onArtifactUploaded,
         onManageChapterKnowledge: props.onManageChapterKnowledge,
+      }),
+      h(UnitOriginalRefsSection, {
+        dir: props.dir,
+        unitId: n.id,
+        inputs: n.inputs,
+        mats: props.mats,
+        toast: props.toast,
+        onChanged: props.onArtifactUploaded,
       }),
       showArtifactUpload
         ? h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },

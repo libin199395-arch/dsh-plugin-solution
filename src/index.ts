@@ -11,6 +11,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } 
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { mountRoutes } from './routes.js'
+import { DEFAULT_ASR_TIMEOUT_MS, inspectCanonicalMono16kWav, type HostSpeechToTextBridge } from './asr.js'
 import { readProjects, rememberProject } from './routes/dialogs.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
@@ -151,6 +152,17 @@ type HostOfficeKitConvertResult = {
 
 type HostOfficeKitService = {
   convertTo?: (request: HostOfficeKitConvertRequest, signal?: AbortSignal) => Promise<HostOfficeKitConvertResult>
+}
+
+interface HostSpeechToTextService {
+  resolve?: (input: { audio: Uint8Array; language?: string; providerId?: string }) => unknown
+  transcribe?: (spec: unknown, signal: AbortSignal) => Promise<{
+    text?: unknown
+    audioSeconds?: unknown
+    inferenceSeconds?: unknown
+    language?: unknown
+  } | null | undefined>
+  listProviders?: () => unknown[]
 }
 
 function isNonEmptyFile(p: string): boolean {
@@ -418,6 +430,110 @@ export function createHostConvertPdf(
       return { ok: false, message: path1Error || 'officeKit.convertTo 转换失败' }
     }
     return { ok: false, unavailable: true, message: '当前宿主未提供 officeKit / document_convert 服务' }
+  }
+}
+
+const HOST_STT_UNAVAILABLE_RE = /无可用\s*provider|no\s+.*provider|provider\s+is\s+no\s+longer\s+registered|not\s+registered|not\s+available|\bunavailable\b|未注册|不可用/i
+
+/**
+ * 构造宿主系统级免费语音识别桥接（DSHM Cordis `ctx.speechToText` 服务）：
+ *  - `isAvailable()` 每次实时探测服务与已注册 provider 列表，绝不缓存旧引用；
+ *  - `transcribe()` 先以 `inspectCanonicalMono16kWav` 严格校验并规整为 44 字节头 16kHz 单声道 PCM16 WAV，
+ *    再严格按宿主契约先 `resolve()` 再 `transcribe(spec, signal)`，兼容不返回 `audioSeconds` 的 DSHM `hms-provider`。
+ */
+export function createHostSpeechToText(
+  resolveSvc: (name: string) => unknown,
+  log: (msg: string, data?: Record<string, unknown>) => void,
+): HostSpeechToTextBridge {
+  const resolveService = (): HostSpeechToTextService | undefined => {
+    try {
+      const svc = resolveSvc('speechToText')
+      return svc != null && typeof svc === 'object' ? (svc as HostSpeechToTextService) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  return {
+    isAvailable: () => {
+      const svc = resolveService()
+      if (svc == null || typeof svc.resolve !== 'function' || typeof svc.transcribe !== 'function') {
+        return false
+      }
+      if (typeof svc.listProviders === 'function') {
+        try {
+          const list = svc.listProviders()
+          if (!Array.isArray(list) || list.length === 0) return false
+        } catch {
+          return false
+        }
+      }
+      return true
+    },
+    transcribe: async (input) => {
+      const svc = resolveService()
+      if (svc == null || typeof svc.resolve !== 'function' || typeof svc.transcribe !== 'function') {
+        return { ok: false, unavailable: true, message: '当前宿主未提供 speechToText 服务' }
+      }
+      const checked = inspectCanonicalMono16kWav(input.audio)
+      if (!checked.ok) {
+        return { ok: false, message: checked.reason }
+      }
+      const timeoutMs = typeof input.timeoutMs === 'number' && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0
+        ? Math.round(input.timeoutMs)
+        : DEFAULT_ASR_TIMEOUT_MS
+      const ac = new AbortController()
+      let timedOut = false
+      const timer = setTimeout(() => { timedOut = true; ac.abort() }, timeoutMs)
+      const onOuterAbort = (): void => { ac.abort() }
+      if (input.signal != null) {
+        if (input.signal.aborted) ac.abort()
+        else input.signal.addEventListener('abort', onOuterAbort, { once: true })
+      }
+      try {
+        let spec: unknown
+        try {
+          spec = svc.resolve({ audio: checked.wav, language: input.language || 'zh-CN' })
+        } catch (e) {
+          const formatted = formatHostConvertError(e)
+          const msg = formatted.summary || '当前宿主暂无可用语音识别引擎'
+          log('hostSpeechToText resolve 不可用', { error: msg })
+          return { ok: false, unavailable: true, message: msg }
+        }
+        const raw = await svc.transcribe(spec, ac.signal)
+        if (timedOut) {
+          return { ok: false, message: '系统语音识别超时，请缩短录音或重试' }
+        }
+        const text = typeof raw?.text === 'string' ? raw.text.trim() : ''
+        const durationMs = typeof raw?.audioSeconds === 'number' && Number.isFinite(raw.audioSeconds) && raw.audioSeconds > 0
+          ? Math.round(raw.audioSeconds * 1000)
+          : checked.durationMs
+        const language = typeof raw?.language === 'string' && raw.language.trim() !== ''
+          ? raw.language.trim()
+          : 'zh-CN'
+        return { ok: true, text, durationMs, language }
+      } catch (e) {
+        if (timedOut) {
+          log('hostSpeechToText 超时', { timeoutMs })
+          return { ok: false, message: '系统语音识别超时，请缩短录音或重试' }
+        }
+        if (input.signal?.aborted) {
+          return { ok: false, message: '已取消系统语音识别' }
+        }
+        const code = errorCodeOf(e)
+        const formatted = formatHostConvertError(e)
+        const msg = formatted.summary || '系统语音识别失败'
+        if (code === 'unavailable' || HOST_STT_UNAVAILABLE_RE.test(msg)) {
+          log('hostSpeechToText 不可用', { error: msg })
+          return { ok: false, unavailable: true, message: msg }
+        }
+        log('hostSpeechToText 失败', { error: msg })
+        return { ok: false, message: msg }
+      } finally {
+        clearTimeout(timer)
+        if (input.signal != null) input.signal.removeEventListener('abort', onOuterAbort)
+      }
+    },
   }
 }
 
@@ -870,6 +986,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       return resolve(n)
     }
     const hostConvertPdf = createHostConvertPdf(resolveFromSub, log)
+    const hostSpeechToText = createHostSpeechToText(resolveFromSub, log)
     registerUnifiedWorkspace(resolveFromSub)
     const hostDriverDeps: DriverDeps = {
       resolve: (n) => {
@@ -936,6 +1053,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       workspaces: workspaceBridge(resolve),
       spawn: spawnCommand,
       hostConvertPdf,
+      hostSpeechToText,
       log: (m) => log(m),
       /**
        * 逐节 token 消耗：直读子代理会话日志（~10ms 级），折出 provider 回报的 usage。

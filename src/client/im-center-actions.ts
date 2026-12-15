@@ -3,7 +3,9 @@
  */
 import { createElement as h } from 'react'
 import { createPortal } from 'react-dom'
+import type { OriginalItemMeta, OriginalListResponse } from '../api.js'
 import { API, apiGet, apiPost } from './http.js'
+import { formatOriginalBytes, originalKindBadgeMeta } from './originals-logic.js'
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
 import type { ChatUiActionView, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
@@ -72,7 +74,7 @@ activeIdRef.current = activeId
   return { loadMessages, loadThreads }
 }
 
-export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibFiles: (value: (Array<{ name: string; bytes: number }>) | ((prev: Array<{ name: string; bytes: number }>) => Array<{ name: string; bytes: number }>)) => void; setLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
+export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibFiles: (value: (Array<{ name: string; bytes: number }>) | ((prev: Array<{ name: string; bytes: number }>) => Array<{ name: string; bytes: number }>)) => void; setLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigItems: (value: (OriginalItemMeta[]) | ((prev: OriginalItemMeta[]) => OriginalItemMeta[])) => void; setOrigLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
     name: string
     ref?: string
     bytes?: number
@@ -88,7 +90,7 @@ export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef:
     bytes?: number
     url: string
   } | null)) => void; setPreviewImgErr: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenamingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setUploading: (value: (boolean) | ((prev: boolean) => boolean)) => void; stagedBytesRef: { current: Map<string, number> }; taRef: { current: HTMLTextAreaElement | null }; titleDraft: string }) {
-  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
+  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
 const createNewIdea = async (successToast?: string): Promise<void> => {
     const reqDir = scopeDirRef.current
     try {
@@ -422,6 +424,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       })
     }
     setPlusOpen(false)
+    setOrigPopOpen(false)
     setLibSearch('')
     setLibPopOpen(true)
     setLibLoading(true)
@@ -442,9 +445,32 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
     }
   }
 
+  const openOriginalsQuickPicker = async (): Promise<void> => {
+    if (plusBtnRef.current != null && typeof window !== 'undefined') {
+      const r = plusBtnRef.current.getBoundingClientRect()
+      setPlusPos({
+        bottom: Math.max(12, window.innerHeight - r.top + 8),
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 350)),
+      })
+    }
+    setPlusOpen(false)
+    setLibPopOpen(false)
+    setOrigSearch('')
+    setOrigPopOpen(true)
+    setOrigLoading(true)
+    try {
+      const j = await apiGet<OriginalListResponse>(API + '/originals/list')
+      setOrigItems(j.ok === true && Array.isArray(j.items) ? j.items : [])
+    } catch {
+      setOrigItems([])
+    } finally {
+      setOrigLoading(false)
+    }
+  }
+
   // Prompt 183：AI 思考/运行态启用 1.2s 短轮询兜底，即使 SSE 暂断也能稳稳刷出回复与报错
   const isThinking = detail?.status === 'doing' || detail?.status === 'review'
-  return { commitRenameIdea, createNewIdea, deleteIdea, handleAttachmentPrimaryClick, handleCompDragLeave, handleCompDragOver, handleCompDrop, handlePaste, isThinking, openLibraryQuickPicker, openOrLocateImAttachment, removeStagedFile, stageUploadFiles, startRenameIdea, triggerImAttachmentDownload }
+  return { commitRenameIdea, createNewIdea, deleteIdea, handleAttachmentPrimaryClick, handleCompDragLeave, handleCompDragOver, handleCompDrop, handlePaste, isThinking, openLibraryQuickPicker, openOriginalsQuickPicker, openOrLocateImAttachment, removeStagedFile, stageUploadFiles, startRenameIdea, triggerImAttachmentDownload }
 }
 
 export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: string; activeIdRef: any; batchConfirmState: {
@@ -461,8 +487,8 @@ export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: s
     [token: string]: ConfirmLocalEntry | undefined
   }) => {
     [token: string]: ConfirmLocalEntry | undefined
-  })) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null } }) {
-  const { aborting, activeId, activeIdRef, batchConfirmState, confirmBusyMap, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef } = ctx
+  })) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null } }) {
+  const { aborting, activeId, activeIdRef, batchConfirmState, confirmBusyMap, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef } = ctx
 const handleSend = async (overrideText?: string): Promise<void> => {
     if (sending) return
     const text = (typeof overrideText === 'string' ? overrideText : draft).trim()
@@ -733,12 +759,13 @@ const handleSend = async (overrideText?: string): Promise<void> => {
       })
     }
     setLibPopOpen(false)
+    setOrigPopOpen(false)
     setPlusOpen(true)
   }
   return { clearAlertAndRerun, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
 }
 
-export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
+export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
     pointerId: number
     startX: number
     startY: number
@@ -747,7 +774,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_
     curW: number
     curH: number
     moved: boolean
-  } | null }; offset: { x: number; y: number }; onDockLayoutChangeRef: any; openLibraryQuickPicker: () => Promise<void>; pinnedWindow: boolean; plusMenuRef: { current: HTMLDivElement | null }; plusOpen: boolean; plusPos: { bottom: number; left: number } | null; preDockModalSnapRef: { current: {
+  } | null }; offset: { x: number; y: number }; onDockLayoutChangeRef: any; openLibraryQuickPicker: () => Promise<void>; openOriginalsQuickPicker: () => Promise<void>; pinnedWindow: boolean; plusMenuRef: { current: HTMLDivElement | null }; plusOpen: boolean; plusPos: { bottom: number; left: number } | null; preDockModalSnapRef: { current: {
     customSize: { w: number; h: number } | null
     offset: { x: number; y: number }
     pinnedWindow: boolean
@@ -765,7 +792,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_
     curH: number
     changed: boolean
   } | null }; saveModalPinned: any; saveModalSize: any; sending: boolean; setCustomSize: (value: ({ w: number; h: number } | null) | ((prev: { w: number; h: number } | null) => { w: number; h: number } | null)) => void; setDockedRight: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDockedUnitId: (value: (string) | ((prev: string) => string)) => void; setInteracting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMaximized: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOffset: (value: ({ x: number; y: number }) | ((prev: { x: number; y: number }) => { x: number; y: number })) => void; setPinnedWindow: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; shouldShowHighContextHint: any; stagedFiles: string[]; uploading: boolean; vp: { w: number; h: number } }) {
-  const { HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp } = ctx
+  const { HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp } = ctx
 const isDesktop = vp.w > IM_MOBILE_BP
   const isPinnedActive = isDesktop && pinnedWindow
   const exitDockMode = (opts?: { restoreModal?: boolean }): void => {
@@ -1107,14 +1134,25 @@ const isDesktop = vp.w > IM_MOBILE_BP
         role: 'menu',
         style: { bottom: String(plusPos.bottom) + 'px', left: String(plusPos.left) + 'px' },
       },
+        !isHomeDir && !isGlobalActive
+          ? h('button', {
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-im-portal-item',
+            onClick: () => { void openLibraryQuickPicker() },
+          },
+            imSvg(['M13 7.5L7.3 13.2a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3L6.2 11.3a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4'], 14),
+            '关联项目附件',
+          )
+          : null,
         h('button', {
           type: 'button',
           role: 'menuitem',
           className: 'sw-im-portal-item',
-          onClick: () => { void openLibraryQuickPicker() },
+          onClick: () => { void openOriginalsQuickPicker() },
         },
-          imSvg(['M13 7.5L7.3 13.2a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3L6.2 11.3a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4'], 14),
-          '关联项目附件',
+          imSvg(['M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v7A1.5 1.5 0 0 1 11.5 13h-7A1.5 1.5 0 0 1 3 11.5z', 'M5.5 6.2h5', 'M5.5 9h5', 'M5.5 11.5h3'], 14),
+          '从全局原件库选取',
         ),
         h('button', {
           type: 'button',
@@ -1151,12 +1189,12 @@ const isDesktop = vp.w > IM_MOBILE_BP
   return { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
 }
 
-export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; fmtAttachBytes: any; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; plusPos: { bottom: number; left: number } | null; previewImg: {
+export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; filteredOrigItems: OriginalItemMeta[]; fmtAttachBytes: any; imOrigNameByRef: Map<string, string>; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; origItems: OriginalItemMeta[]; origLoading: boolean; origPopOpen: boolean; origPopRef: { current: HTMLDivElement | null }; origSearch: string; plusPos: { bottom: number; left: number } | null; previewImg: {
     name: string
     ref?: string
     bytes?: number
     url: string
-  } | null; previewImgErr: boolean; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setPreviewImg: (value: ({
+  } | null; previewImgErr: boolean; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPreviewImg: (value: ({
     name: string
     ref?: string
     bytes?: number
@@ -1172,7 +1210,7 @@ export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; fmtAtta
     bytes?: number
     url: string
   } | null)) => void; setPreviewImgErr: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; triggerImAttachmentDownload: (att: { name: string; ref?: string }) => void }) {
-  const { filteredLibFiles, fmtAttachBytes, libFiles, libLoading, libPopOpen, libPopRef, libSearch, openOrLocateImAttachment, plusPos, previewImg, previewImgErr, setLibPopOpen, setLibSearch, setPreviewImg, setPreviewImgErr, setStagedFiles, stagedBytesRef, stagedFiles, triggerImAttachmentDownload } = ctx
+  const { filteredLibFiles, filteredOrigItems, fmtAttachBytes, imOrigNameByRef, libFiles, libLoading, libPopOpen, libPopRef, libSearch, openOrLocateImAttachment, origItems, origLoading, origPopOpen, origPopRef, origSearch, plusPos, previewImg, previewImgErr, setLibPopOpen, setLibSearch, setOrigPopOpen, setOrigSearch, setPreviewImg, setPreviewImgErr, setStagedFiles, stagedBytesRef, stagedFiles, triggerImAttachmentDownload } = ctx
 const libPortal = libPopOpen && plusPos != null && typeof document !== 'undefined' && document.body != null
     ? createPortal(
       h('div', {
@@ -1296,5 +1334,65 @@ const libPortal = libPopOpen && plusPos != null && typeof document !== 'undefine
       document.body,
     )
     : null
-  return { imgLightboxPortal, libPortal }
+  const origPortal = origPopOpen && plusPos != null && typeof document !== 'undefined' && document.body != null
+    ? createPortal(
+      h('div', {
+        ref: origPopRef,
+        className: 'sw-im-libpop',
+        style: { bottom: String(plusPos.bottom) + 'px', left: String(plusPos.left) + 'px' },
+      },
+        h('div', { className: 'sw-im-libpop-hd' },
+          h('span', null, '从全局原件库选取'),
+          h('button', {
+            type: 'button',
+            className: 'sw-im-hd-x',
+            onClick: () => setOrigPopOpen(false),
+            'aria-label': '关闭',
+          }, '×'),
+        ),
+        h('div', { className: 'sw-im-libpop-srch' },
+          h('input', {
+            type: 'text',
+            value: origSearch,
+            placeholder: '搜索全局原件标题 / 文件名 / 标签…',
+            'aria-label': '搜索全局原件',
+            onInput: (e: { target: { value: string } }) => setOrigSearch(e.target.value),
+          }),
+        ),
+        h('div', { className: 'sw-im-libpop-list' },
+          origLoading
+            ? h('div', { className: 'sw-im-empty' }, '正在加载全局原件库…')
+            : filteredOrigItems.length === 0
+              ? h('div', { className: 'sw-im-empty' }, origItems.length === 0 ? '全局原件库暂无文件' : '未找到匹配原件')
+              : filteredOrigItems.map((it) => {
+                const refKey = '_orig/' + it.id
+                const checked = stagedFiles.includes(refKey)
+                const badge = originalKindBadgeMeta(it.kind)
+                const subText = `${it.fileName} · ${formatOriginalBytes(it.bytes)}`
+                return h('label', { key: refKey, className: 'sw-im-origpop-row', title: `${it.title}（${subText}）` },
+                  h('input', {
+                    type: 'checkbox',
+                    checked,
+                    onChange: () => {
+                      if (it.bytes > 0) stagedBytesRef.current.set(refKey, it.bytes)
+                      imOrigNameByRef.set(refKey, it.fileName)
+                      setStagedFiles((prev) => (
+                        prev.includes(refKey) ? prev.filter((x) => x !== refKey) : [...prev, refKey]
+                      ))
+                    },
+                  }),
+                  h('span', { className: 'sw-orig-badge ' + badge.cls, 'aria-hidden': 'true' }, badge.label),
+                  h('span', { className: 'sw-im-origpop-info' },
+                    h('span', { className: 'sw-im-origpop-title' }, it.title),
+                    h('span', { className: 'sw-im-origpop-sub' }, subText),
+                  ),
+                )
+              }),
+        ),
+      ),
+      document.body,
+    )
+    : null
+
+  return { imgLightboxPortal, libPortal, origPortal }
 }

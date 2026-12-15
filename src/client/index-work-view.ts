@@ -88,6 +88,7 @@ h('div', { className: 'sw-scroll' },
                             y,
                             human: n.human === true,
                             doing: n.status === 'doing',
+                            replaceable: n.form == null && n.deliverable !== true,
                           })
                         },
                         toggle: (id: string) => setCollapsed((c) => ({ ...c, [id]: !(c[id] === true) })),
@@ -233,8 +234,8 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
       skillsCount: number
       acceptanceCount: number
     }>
-  } | null)) => void; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRegen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void }): any {
-  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge } = ctx
+  } | null)) => void; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRegen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
+  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
   return [
 matchLibOpen
       ? (() => {
@@ -647,6 +648,18 @@ matchLibOpen
                 },
               }, '配置本章知识库…'),
               h('button', {
+                key: 'chapter-kb-replace',
+                type: 'button',
+                role: 'menuitem',
+                className: 'sw-ctxitem',
+                onClick: () => {
+                  const modId = ctxMenu.id
+                  const modTitle = ctxMenu.title
+                  closeCtx()
+                  onReplaceChapterFromKnowledge?.(modId, modTitle)
+                },
+              }, '从知识库替换本章内容…'),
+              h('button', {
                 key: 'rename',
                 type: 'button',
                 role: 'menuitem',
@@ -692,6 +705,21 @@ matchLibOpen
                   setRenameReq((r) => ({ kind: 'unit', id: unitId, tick: (r?.tick ?? 0) + 1 }))
                 },
               }, '重命名'),
+              ctxMenu.replaceable !== false
+                ? h('button', {
+                  key: 'unit-kb-replace',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  disabled: ctxMenu.doing === true,
+                  onClick: () => {
+                    const target = ctxMenu
+                    closeCtx()
+                    if (target.doing === true) return
+                    onReplaceUnitFromKnowledge?.(target.id)
+                  },
+                }, ctxMenu.doing === true ? '从知识库替换（生成中不可替）' : '从知识库替换本节内容…')
+                : null,
               ctxMenu.parent != null && ctxMenu.parent !== ''
                 ? h('button', {
                   key: 'add-sibling',

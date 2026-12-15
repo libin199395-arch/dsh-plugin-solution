@@ -986,6 +986,7 @@ export type CtxMenuState = {
   childCount?: number
   human?: boolean
   doing?: boolean
+  replaceable?: boolean
 }
 
 /* ---------------- 当前对话（记住上次打开的） ---------------- */

@@ -24,6 +24,10 @@ import {
   resolveInheritedChapterKnowledgeEntries,
   resolveKnowledgeMaterialEntry,
 } from './knowledge.js'
+import {
+  parseOrigInputId,
+  resolveOriginalMaterialEntry,
+} from './originals.js'
 import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
 
@@ -133,6 +137,15 @@ export function resolveMaterials(
       if (kbMat != null && !seen.has(kbMat.abs)) {
         seen.add(kbMat.abs)
         out.push(kbMat)
+      }
+      continue
+    }
+    const origId = parseOrigInputId(String(p))
+    if (origId != null) {
+      const origMat = resolveOriginalMaterialEntry(dialog, origId)
+      if (origMat != null && !seen.has(origMat.abs)) {
+        seen.add(origMat.abs)
+        out.push(origMat)
       }
       continue
     }

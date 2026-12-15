@@ -10,6 +10,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import type { OriginalItemMeta } from '../api.js'
 import { API, apiGet } from './http.js'
 import { clearImStreamDomHighlights, collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments, syncImStreamDomHighlights, type ImRemoteThreadHit } from './im-search.js'
 export { collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments }
@@ -17,7 +18,7 @@ import { hasActiveWorkspaceModalOverlay } from './im-dock-state.js'
 export { hasActiveWorkspaceModalOverlay }
 import { useAvailableModels } from './node-config-editors.js'
 import type { Node } from './ui-shared.js'
-import { useMobileBackHandler } from './mobile-back-nav.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { buildImCenterActionsBlock1, buildImCenterActionsBlock2, buildImCenterActionsBlock3, buildImCenterActionsBlock4, buildImCenterActionsBlock5 } from './im-center-actions.js'
 import { renderImCenterModalNode } from './im-center-view.js'
 import {
@@ -743,6 +744,7 @@ const IM_MOBILE_BP = 768
 const imLastThreadByDir = new Map<string, string>()
 const imLastTabByDir = new Map<string, ImTab>()
 const imDraftByThread = new Map<string, string>()
+const imOrigNameByRef = new Map<string, string>()
 const imStagedByThread = new Map<string, string[]>()
 // Prompt 242：仅记录本次在输入框中通过 stageUploadFiles 新上传且非重复的未发送附件，供点击 × 时安全丢弃磁盘暂存文件
 const imFreshUploadsByThread = new Map<string, Set<string>>()
@@ -960,13 +962,17 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [selModel, setSelModel] = useState('')
   const [selEffort, setSelEffort] = useState('')
 
-  // + 号 Portal 菜单 & 项目附件快选浮层
+  // + 号 Portal 菜单 & 项目附件 / 全局原件快选浮层
   const [plusOpen, setPlusOpen] = useState(false)
   const [plusPos, setPlusPos] = useState<{ bottom: number; left: number } | null>(null)
   const [libPopOpen, setLibPopOpen] = useState(false)
   const [libFiles, setLibFiles] = useState<Array<{ name: string; bytes: number }>>([])
   const [libLoading, setLibLoading] = useState(false)
   const [libSearch, setLibSearch] = useState('')
+  const [origPopOpen, setOrigPopOpen] = useState(false)
+  const [origItems, setOrigItems] = useState<OriginalItemMeta[]>([])
+  const [origLoading, setOrigLoading] = useState(false)
+  const [origSearch, setOrigSearch] = useState('')
 
   // 「存入节点补充」目标节点选择状态
   const [saveTargetMsgId, setSaveTargetMsgId] = useState('')
@@ -1029,6 +1035,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const plusBtnRef = useRef<HTMLButtonElement | null>(null)
   const plusMenuRef = useRef<HTMLDivElement | null>(null)
   const libPopRef = useRef<HTMLDivElement | null>(null)
+  const origPopRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const activeIdRef = useRef(activeId)
   const { loadMessages, loadThreads } = buildImCenterActionsBlock1({ activeId, activeIdRef, imLastThreadByDir, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef })
@@ -1386,6 +1393,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
         if (deletingThreadId === '') setConfirmDeleteId('')
         return
       }
+      if (origPopOpen) { e.stopPropagation(); setOrigPopOpen(false); return }
       if (libPopOpen) { e.stopPropagation(); setLibPopOpen(false); return }
       if (plusOpen) { e.stopPropagation(); setPlusOpen(false); return }
       if (chatSearchOpen) {
@@ -1405,23 +1413,25 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [scopeMenuOpen, previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, pinnedWindow, vp.w])
+  }, [scopeMenuOpen, previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, origPopOpen, pinnedWindow, vp.w])
 
   // 点击外部关闭 + 号浮层 / 附件快选浮层
   useEffect(() => {
-    if (!plusOpen && !libPopOpen) return
+    if (!plusOpen && !libPopOpen && !origPopOpen) return
     const onDown = (e: MouseEvent): void => {
       const target = e.target as globalThis.Node | null
       if (target == null) return
       if (plusBtnRef.current?.contains(target)) return
       if (plusMenuRef.current?.contains(target)) return
       if (libPopRef.current?.contains(target)) return
+      if (origPopRef.current?.contains(target)) return
       setPlusOpen(false)
       setLibPopOpen(false)
+      setOrigPopOpen(false)
     }
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
-  }, [plusOpen, libPopOpen])
+  }, [plusOpen, libPopOpen, origPopOpen])
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeId) ?? null,
@@ -1558,7 +1568,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     [threads],
   )
 
-  const { commitRenameIdea, createNewIdea, deleteIdea, handleAttachmentPrimaryClick, handleCompDragLeave, handleCompDragOver, handleCompDrop, handlePaste, isThinking, openLibraryQuickPicker, openOrLocateImAttachment, removeStagedFile, stageUploadFiles, startRenameIdea, triggerImAttachmentDownload } = buildImCenterActionsBlock2({ activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft })
+  const { commitRenameIdea, createNewIdea, deleteIdea, handleAttachmentPrimaryClick, handleCompDragLeave, handleCompDragOver, handleCompDrop, handlePaste, isThinking, openLibraryQuickPicker, openOriginalsQuickPicker, openOrLocateImAttachment, removeStagedFile, stageUploadFiles, startRenameIdea, triggerImAttachmentDownload } = buildImCenterActionsBlock2({ activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft })
   useEffect(() => {
     if (!isThinking || activeId === '') return
     const timer = setInterval(() => {
@@ -1571,7 +1581,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     return () => clearInterval(timer)
   }, [isThinking, activeId])
 
-  const { clearAlertAndRerun, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu } = buildImCenterActionsBlock3({ aborting, activeId, activeIdRef, batchConfirmState, confirmBusyMap, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef })
+  const { clearAlertAndRerun, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu } = buildImCenterActionsBlock3({ aborting, activeId, activeIdRef, batchConfirmState, confirmBusyMap, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef })
 
   const statusText = useMemo(() => {
     const st = detail?.status ?? activeThread?.status ?? 'idle'
@@ -1624,7 +1634,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
   }, [customSize, dockedRight])
 
-  const { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp })
+  const { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp })
 
   const filteredLibFiles = useMemo(() => {
     const q = libSearch.trim().toLowerCase()
@@ -1632,7 +1642,16 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     return libFiles.filter((f) => f.name.toLowerCase().includes(q))
   }, [libFiles, libSearch])
 
-  const { imgLightboxPortal, libPortal } = buildImCenterActionsBlock5({ filteredLibFiles, fmtAttachBytes, libFiles, libLoading, libPopOpen, libPopRef, libSearch, openOrLocateImAttachment, plusPos, previewImg, previewImgErr, setLibPopOpen, setLibSearch, setPreviewImg, setPreviewImgErr, setStagedFiles, stagedBytesRef, stagedFiles, triggerImAttachmentDownload })
+  const filteredOrigItems = useMemo(() => {
+    const q = origSearch.trim().toLowerCase()
+    if (q === '') return origItems
+    return origItems.filter((it) => {
+      const hay = [it.title, it.fileName, it.note, ...(it.tags ?? [])].join(' ').toLowerCase()
+      return q.split(/\s+/).filter(Boolean).every((t) => hay.includes(t))
+    })
+  }, [origItems, origSearch])
+
+  const { imgLightboxPortal, libPortal, origPortal } = buildImCenterActionsBlock5({ filteredLibFiles, filteredOrigItems, fmtAttachBytes, imOrigNameByRef, libFiles, libLoading, libPopOpen, libPopRef, libSearch, openOrLocateImAttachment, origItems, origLoading, origPopOpen, origPopRef, origSearch, plusPos, previewImg, previewImgErr, setLibPopOpen, setLibSearch, setOrigPopOpen, setOrigSearch, setPreviewImg, setPreviewImgErr, setStagedFiles, stagedBytesRef, stagedFiles, triggerImAttachmentDownload })
 
   const modalInlineStyle = useMemo((): Record<string, string> | undefined => {
     if (!isDesktop || maximized) return undefined
@@ -1650,9 +1669,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
     return Object.keys(s).length > 0 ? s : undefined
   }, [isDesktop, maximized, dockedRight, clampedCustom, clampedOffset])
-  useMobileBackHandler(!isDesktop && mobileView === 'chat', () => setMobileView('list'), '返回会话列表')
+  useMobileBackHandler(!isDesktop && mobileView === 'chat', () => setMobileView('list'), '返回会话列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
-  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading })
+  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading })
 
   return typeof document !== 'undefined' && document.body != null
     ? createPortal(modalNode, document.body)

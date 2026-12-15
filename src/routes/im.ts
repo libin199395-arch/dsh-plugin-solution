@@ -91,6 +91,7 @@ import {
   resolveMaterials,
 } from '../materials.js'
 import { isDeliverableNode, parseModelField, parseReasoningEffort, type Unit } from '../schema.js'
+import { parseImOriginalRef, resolveImOriginalAttachment } from '../originals.js'
 import {
   attachmentBaseName,
   extractChatMessagesFromEvents,
@@ -135,7 +136,7 @@ export interface ImRouteCtx {
 interface ParsedUnitNote {
   at: string
   text: string
-  attachments: Array<{ name: string; bytes: number; sha1: string }>
+  attachments: Array<{ name: string; bytes: number; sha1: string; ref?: string }>
 }
 
 function collectNotesByUnit(events: readonly Event[]): Map<string, ParsedUnitNote[]> {
@@ -162,9 +163,14 @@ function collectNotesByUnit(events: readonly Event[]): Map<string, ParsedUnitNot
     const text = typeof e.text === 'string' ? e.text : ''
     const rawAtt = Array.isArray(e.attachments) ? e.attachments : []
     const attachments = rawAtt
-      .map((x) => x as { name?: unknown; bytes?: unknown; sha1?: unknown })
+      .map((x) => x as { name?: unknown; bytes?: unknown; sha1?: unknown; ref?: unknown })
       .filter((x) => typeof x.name === 'string' && x.name !== '')
-      .map((x) => ({ name: String(x.name), bytes: Number(x.bytes ?? 0) || 0, sha1: String(x.sha1 ?? '') }))
+      .map((x) => ({
+        name: String(x.name),
+        bytes: Number(x.bytes ?? 0) || 0,
+        sha1: String(x.sha1 ?? ''),
+        ...(typeof x.ref === 'string' && x.ref.trim() !== '' ? { ref: x.ref.trim() } : {}),
+      }))
     if (text.trim() === '' && attachments.length === 0) continue
     const list = byUnit.get(id) ?? []
     list.push({ at: ts, text, attachments })
@@ -819,6 +825,13 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
   if (checkStrictScopeMismatch(rawProject, threadId) != null) return null
   const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
 
+  if (rawRef.replace(/\\/g, '/').startsWith('_orig/')) {
+    const origId = parseImOriginalRef(rawRef)
+    if (origId == null) return null
+    const orig = resolveImOriginalAttachment({ dataRoot: input.dataRoot, projectDir: isHome ? undefined : scopeProject, origId })
+    return orig != null ? { abs: orig.abs, root: orig.root, name: orig.name, ref: orig.ref, bytes: orig.bytes, isHome } : null
+  }
+
   if (isHome) {
     const stateDir = String(input.stateDir ?? '').trim()
     if (stateDir === '') return null
@@ -1114,7 +1127,7 @@ export function enrichMessageAttachments(
       }
       const cleanName = attachmentBaseName(att.name) || att.name
       const safeRef = isHome
-        ? undefined
+        ? (parseImOriginalRef(att.ref ?? '') != null ? att.ref : undefined)
         : (safeRelativeAttachRef(att.ref ?? '', true) ?? safeRelativeAttachRef(att.name ?? '', false))
       return {
         name: cleanName,
@@ -1486,7 +1499,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             at: note.at,
             isNote: true,
             ...(note.attachments.length > 0
-              ? { attachments: note.attachments.map((a) => ({ name: a.name, bytes: a.bytes })) }
+              ? { attachments: note.attachments.map((a) => ({ name: a.name, bytes: a.bytes, ...(a.ref != null ? { ref: a.ref } : {}) })) }
               : {}),
           }))
           const messages = enrichMessageAttachments(rawNoteMsgs, {
@@ -2241,7 +2254,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
 
     /* 7.6. GET /im/attachment/file（预览图片或下载附件，带准确 MIME、nosniff、SVG sandbox 与 RFC 5987 中文文件名） */
     {
-      match: (method, sub) => method === 'GET' && sub === '/im/attachment/file',
+      match: (method, sub) => method === 'GET' && (sub === '/im/attachment/file' || sub === '/im/attachment'),
       run: async (_req, res, u) => {
         const project = imScopeFromUrl(u)
         const threadId = (u.searchParams.get('threadId') ?? u.searchParams.get('id') ?? '').trim()

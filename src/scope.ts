@@ -22,6 +22,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { outputAbs } from './artifact.js'
 import { INFO_LIST_REL } from './form.js'
 import { extractKnowledgeIdFromMaterialPath, knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
+import { extractOriginalIdFromMaterialPath } from './originals.js'
 import type { Unit } from './schema.js'
 import { resolveXlsxSidecarPath } from './xlsxparse.js'
 
@@ -127,11 +128,12 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     .map((raw) => {
       const abs = isAbsolute(raw) ? raw : resolve(project, raw)
       const kbId = extractKnowledgeIdFromMaterialPath(abs)
+      const origId = kbId == null ? extractOriginalIdFromMaterialPath(abs) : null
       return {
-        label: kbId != null ? '知识库' : '素材',
+        label: kbId != null ? '知识库' : (origId != null ? '原件' : '素材'),
         abs,
         exists: existsSync(abs),
-        ...(kbId != null ? { nodeId: 'kb:' + kbId } : {}),
+        ...(kbId != null ? { nodeId: 'kb:' + kbId } : (origId != null ? { nodeId: 'orig:' + origId } : {})),
       }
     })
 

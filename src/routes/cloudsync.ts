@@ -18,6 +18,7 @@ import { basename, isAbsolute, join, resolve } from 'node:path'
 
 import {
   CloudSyncError,
+  type CloudOverviewResult,
   checkProjectCloudStatus,
   deleteRemoteProject,
   disconnectOneDrive,
@@ -107,6 +108,20 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
   const activeTasks = new Map<string, ActiveSyncTask>()
   let taskSeq = 0
 
+  const OVERVIEW_CACHE_TTL_MS = 60_000
+  let overviewCache: { result: CloudOverviewResult; fetchedAt: number; remoteRoot: string } | null = null
+  let overviewInFlight: {
+    remoteRoot: string
+    promise: Promise<{ result: CloudOverviewResult; fetchedAt: number }>
+  } | null = null
+  let overviewEpoch = 0
+
+  const invalidateOverviewCache = (): void => {
+    overviewEpoch += 1
+    overviewCache = null
+    overviewInFlight = null
+  }
+
   const getLatestActiveSnapshot = () => {
     let latest: ActiveSyncTask | null = null
     for (const t of activeTasks.values()) {
@@ -193,16 +208,26 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
     {
       match: (method, sub) => method === 'GET' && sub === '/cloud/auto-state',
       run: (_req, res) => {
+        const activeSnap = getLatestActiveSnapshot()
+        const manualAction = activeSnap != null
+          ? `${activeSnap.action === 'push' ? '正在推送' : '正在拉取'}「${activeSnap.targetName}」…`
+          : null
         if (daemon != null) {
-          return sendJson(res, 200, { ok: true, ...daemon.getState() })
+          const ds = daemon.getState()
+          return sendJson(res, 200, {
+            ok: true,
+            ...ds,
+            syncing: ds.syncing || activeSnap != null,
+            currentAction: ds.currentAction || manualAction,
+          })
         }
         const st = getCloudStatus(deps.stateDir)
         return sendJson(res, 200, {
           ok: true,
           connected: st.connected,
           autoSync: st.autoSync,
-          syncing: false,
-          currentAction: null,
+          syncing: activeSnap != null,
+          currentAction: manualAction,
           lastSyncAt: null,
           lastError: null,
           pendingProjects: [],
@@ -228,6 +253,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
           const autoSync = typeof body.autoSync === 'boolean' ? body.autoSync : undefined
           const st = saveCloudConfig(deps.stateDir, { clientId, remoteRoot, proxyUrl, autoSync })
+          invalidateOverviewCache()
           daemon?.onConfigChanged()
           return sendJson(res, 200, { ok: true, ...st })
         } catch (e) {
@@ -264,7 +290,10 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           const clientId = typeof body.clientId === 'string' ? body.clientId : undefined
           const remoteRoot = typeof body.remoteRoot === 'string' ? body.remoteRoot : undefined
           const result = await pollDeviceLogin(deps.stateDir, { clientId, deviceCode, remoteRoot }, fetchFn)
-          if (result.status === 'connected') daemon?.onConfigChanged()
+          if (result.status === 'connected') {
+            invalidateOverviewCache()
+            daemon?.onConfigChanged()
+          }
           return sendJson(res, 200, { ok: true, ...result })
         } catch (e) {
           return sendCloudError(res, e, '轮询 OneDrive 授权失败')
@@ -277,6 +306,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         try {
           const st = disconnectOneDrive(deps.stateDir)
+          invalidateOverviewCache()
           daemon?.onConfigChanged()
           return sendJson(res, 200, { ok: true, ...st })
         } catch (e) {
@@ -286,15 +316,56 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'GET' && sub === '/cloud/overview',
-      run: async (_req, res) => {
+      run: async (_req, res, u) => {
         try {
-          const overview = await getCloudOverview({
-            stateDir: deps.stateDir,
-            dataRoot,
-            projectRoot: projectRootOf(),
-            fetchFn,
+          const forceRefresh = u.searchParams.get('refresh') === '1' || u.searchParams.get('refresh') === 'true'
+          const curStatus = getCloudStatus(deps.stateDir)
+          const remoteRootKey = curStatus.remoteRoot
+
+          if (
+            !forceRefresh
+            && overviewCache != null
+            && overviewCache.remoteRoot === remoteRootKey
+            && (Date.now() - overviewCache.fetchedAt) < OVERVIEW_CACHE_TTL_MS
+          ) {
+            return sendJson(res, 200, {
+              ok: true,
+              ...overviewCache.result,
+              cached: true,
+              fetchedAt: new Date(overviewCache.fetchedAt).toISOString(),
+            })
+          }
+
+          let flight = overviewInFlight
+          if (flight == null || flight.remoteRoot !== remoteRootKey) {
+            const startEpoch = overviewEpoch
+            const promise = getCloudOverview({
+              stateDir: deps.stateDir,
+              dataRoot,
+              projectRoot: projectRootOf(),
+              fetchFn,
+            }).then((result) => {
+              const fetchedAt = Date.now()
+              if (overviewEpoch === startEpoch) {
+                overviewCache = { result, fetchedAt, remoteRoot: result.remoteRoot }
+              }
+              return { result, fetchedAt }
+            }).finally(() => {
+              if (overviewInFlight?.promise === promise) {
+                overviewInFlight = null
+              }
+            })
+            flight = { remoteRoot: remoteRootKey, promise }
+            overviewInFlight = flight
+          }
+
+          const { result, fetchedAt } = await flight.promise
+          return sendJson(res, 200, {
+            ok: true,
+            ...result,
+            cached: false,
+            fetchedAt: new Date(fetchedAt).toISOString(),
           })
-          return sendJson(res, 200, { ok: true, ...overview })
         } catch (e) {
           return sendCloudError(res, e, '获取云同步总览失败')
         }
@@ -423,6 +494,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             }),
           )
           if (!result.ok) return sendConflict(res, result)
+          invalidateOverviewCache()
           daemon?.onManualSyncResult({
             scope: 'project',
             action: 'push',
@@ -460,6 +532,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             }),
           )
           if (!result.ok) return sendConflict(res, result)
+          invalidateOverviewCache()
           try { rememberProject(deps.stateDir, result.projectDir, result.projectName) } catch { /* ignore */ }
           invalidateStateSnapshot(result.projectDir)
           daemon?.onManualSyncResult({
@@ -514,6 +587,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             ...(projectDir !== '' ? { projectDir } : {}),
             fetchFn,
           })
+          invalidateOverviewCache()
           daemon?.onManualSyncResult({
             scope: 'project',
             action: 'delete_remote',
@@ -548,6 +622,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             }),
           )
           if (!result.ok) return sendConflict(res, result)
+          invalidateOverviewCache()
           daemon?.onManualSyncResult({ scope: 'assets', action: 'push' })
           return sendJson(res, 200, result)
         } catch (e) {
@@ -574,6 +649,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             }),
           )
           if (!result.ok) return sendConflict(res, result)
+          invalidateOverviewCache()
           daemon?.onManualSyncResult({ scope: 'assets', action: 'pull' })
           return sendJson(res, 200, result)
         } catch (e) {

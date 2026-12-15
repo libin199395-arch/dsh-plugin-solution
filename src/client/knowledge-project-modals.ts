@@ -3,7 +3,8 @@
  *  1. ProjectKnowledgeModal：项目顶栏「知识库」入口，直接打开统一的全局知识库双态纸面工作台（内置「设为本项目通用参考」与「本项目已用」筛选，告别割裂的第二套界面）；
  *  2. DepositToKnowledgeModal：从项目已写好章节右上角一键「存入知识库」；
  *  3. UnitKnowledgeRefsSection：章节「节点配置 → 本地文件」内按需关联单章节参考知识；
- *  4. KnowledgeInsertModal：章节正文编辑器「引用知识库」弹窗（默认渲染态预览 + 按小节摘录直插或 AI 结合当前项目改写后插入）。
+ *  4. KnowledgeInsertModal：章节正文编辑器「引用知识库」弹窗（默认渲染态预览 + 按小节摘录直插或 AI 结合当前项目改写后插入）；
+ *  5. KnowledgeReplaceUnitModal：目录树章/节点右键「从知识库替换内容」弹窗（一键覆盖正文/表格/配图、旧版自动留痕、置为待确认）。
  */
 import { createElement as h, useEffect, useMemo, useState } from 'react'
 import type {
@@ -799,6 +800,358 @@ export function KnowledgeInsertModal(props: {
                 : null,
             ),
           ],
+      ),
+    ),
+  )
+}
+
+/* ---------------- 5. 目录树章/节点右键「从知识库替换内容」弹窗 ---------------- */
+
+export type KnowledgeReplaceUnitCandidate = {
+  id: string
+  title: string
+  headingNum?: string
+  status?: string
+  confirmed?: boolean
+  hasContent?: boolean
+}
+
+function replaceUnitStatusLabel(u: KnowledgeReplaceUnitCandidate): string {
+  if (u.status === 'doing') return '生成中'
+  if (u.confirmed === true) return '已确认'
+  if (u.status === 'done') return '待确认'
+  if (u.status === 'blocked') return '受阻'
+  return '待生成'
+}
+
+export function KnowledgeReplaceUnitModal(props: {
+  dir: string
+  targetUnit?: KnowledgeReplaceUnitCandidate | null
+  chapterTitle?: string
+  candidateUnits?: KnowledgeReplaceUnitCandidate[]
+  toast: (s: string) => void
+  onReplaced: (res: {
+    unitId: string
+    unitTitle: string
+    kbTitle: string
+    n: number
+    copiedImages: number
+  }) => void
+  onClose: () => void
+}): unknown {
+  const isChapterMode = props.targetUnit == null
+  const unitChoices = useMemo<KnowledgeReplaceUnitCandidate[]>(() => {
+    if (props.targetUnit != null) return [props.targetUnit]
+    return props.candidateUnits ?? []
+  }, [props.targetUnit, props.candidateUnits])
+
+  const defaultUnitId = useMemo(() => {
+    if (props.targetUnit != null) return props.targetUnit.id
+    const firstIdle = unitChoices.find((u) => u.status !== 'doing')
+    return firstIdle?.id ?? unitChoices[0]?.id ?? ''
+  }, [props.targetUnit, unitChoices])
+
+  const [selectedUnitId, setSelectedUnitId] = useState(defaultUnitId)
+  const [items, setItems] = useState<KnowledgeItemMeta[]>([])
+  const [loading, setLoading] = useState(true)
+  const [q, setQ] = useState('')
+  const [tagFilter, setTagFilter] = useState('')
+  const [selId, setSelId] = useState('')
+  const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [secIdx, setSecIdx] = useState<number>(-1)
+  const [submitting, setSubmitting] = useState(false)
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    setSelectedUnitId(defaultUnitId)
+  }, [defaultUnitId])
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    void apiGet<{ ok?: boolean; items?: KnowledgeItemMeta[] }>(API + '/knowledge/list')
+      .then((j) => {
+        if (!alive) return
+        if (j.ok === true && Array.isArray(j.items)) {
+          const sorted = [...j.items].sort(compareKnowledgeItemsByPinyin)
+          setItems(sorted)
+          if (sorted.length > 0) setSelId(sorted[0].id)
+        }
+      })
+      .finally(() => { if (alive) setLoading(false) })
+    return () => { alive = false }
+  }, [])
+
+  useEffect(() => {
+    if (selId === '') { setDetail(null); return }
+    let alive = true
+    setDetailLoading(true)
+    setErr('')
+    void apiGet<{ ok?: boolean; item?: KnowledgeItemDetail }>(
+      API + '/knowledge/item?id=' + encodeURIComponent(selId),
+    ).then((j) => {
+      if (!alive) return
+      if (j.ok === true && j.item != null) {
+        setDetail(j.item)
+        setSecIdx(-1)
+      }
+    }).catch(() => null).finally(() => {
+      if (alive) setDetailLoading(false)
+    })
+    return () => { alive = false }
+  }, [selId])
+
+  const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
+  const filtered = useMemo(() => {
+    return items.filter((it) => {
+      if (!matchesKnowledgeSearchTerms(it, terms)) return false
+      if (tagFilter !== '' && !(it.tags ?? []).includes(tagFilter)) return false
+      return true
+    })
+  }, [items, terms, tagFilter])
+
+  const allTags = useMemo(() => {
+    const s = new Set<string>()
+    for (const it of items) for (const t of it.tags ?? []) s.add(t)
+    return [...s].sort(compareTextByPinyin)
+  }, [items])
+
+  const activeUnit = useMemo(() => {
+    return unitChoices.find((u) => u.id === selectedUnitId) ?? null
+  }, [unitChoices, selectedUnitId])
+
+  const activeSection = useMemo(() => {
+    if (detail == null || secIdx < 0) return null
+    return (detail.sections ?? []).find((s) => s.index === secIdx) ?? null
+  }, [detail, secIdx])
+
+  const activeText = useMemo(() => {
+    if (detail == null) return ''
+    if (activeSection != null) return activeSection.markdown
+    return detail.content
+  }, [detail, activeSection])
+
+  const activeUnitDisplay = activeUnit != null
+    ? ((activeUnit.headingNum ? activeUnit.headingNum + ' ' : '') + activeUnit.title)
+    : ''
+  const activeUnitDoing = activeUnit?.status === 'doing'
+  const activeUnitHasHistory = activeUnit != null && (
+    activeUnit.confirmed === true || activeUnit.status === 'done' || activeUnit.hasContent === true
+  )
+  const canSubmit = !submitting
+    && detail != null
+    && activeText.trim() !== ''
+    && activeUnit != null
+    && !activeUnitDoing
+
+  const doReplace = async (): Promise<void> => {
+    if (!canSubmit || detail == null || activeUnit == null) return
+    setSubmitting(true)
+    setErr('')
+    try {
+      const payload: Record<string, unknown> = {
+        dialog: props.dir,
+        unitId: activeUnit.id,
+        kbId: detail.meta.id,
+      }
+      if (activeSection != null) {
+        payload.text = activeSection.markdown
+        payload.sectionTitle = activeSection.title
+      }
+      const j = await apiPost<{
+        ok?: boolean
+        id?: string
+        n?: number
+        copiedImages?: number
+        kbTitle?: string
+        error?: string
+      }>(API + '/knowledge/replace-unit', payload)
+      if (j.ok !== true) {
+        setErr(String(j.error ?? '替换章节内容失败'))
+        return
+      }
+      props.onReplaced({
+        unitId: activeUnit.id,
+        unitTitle: activeUnit.title,
+        kbTitle: typeof j.kbTitle === 'string' && j.kbTitle !== '' ? j.kbTitle : detail.meta.title,
+        n: typeof j.n === 'number' ? j.n : 1,
+        copiedImages: typeof j.copiedImages === 'number' ? j.copiedImages : 0,
+      })
+      props.onClose()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return h(Sheet, {
+    title: isChapterMode
+      ? ('从知识库替换本章内容' + (props.chapterTitle ? ' · ' + props.chapterTitle : ''))
+      : '从知识库替换本节内容',
+    wide: true,
+    className: 'sw-kb-ins-sheet sw-kb-rep-sheet',
+    onClose: () => { if (!submitting) props.onClose() },
+    headAction: h(InfoHelpButton, {
+      title: '从知识库替换内容说明',
+      align: 'right',
+      items: [
+        ...(isChapterMode && props.chapterTitle ? [{ label: '目标章节', value: props.chapterTitle }] : []),
+        ...(!isChapterMode && activeUnitDisplay !== '' ? [{ label: '目标小节', value: activeUnitDisplay }] : []),
+        '零 AI Token 消耗：直接将所选知识条目的整篇或单节正文、表格与配图套用到目标小节。',
+        '知识库内的配图会自动去重迁移至本项目 _源/内容源/媒体/，预览与 Word 导出即刻生效。',
+        '替换前原有正文会自动留痕至「版本记录」，替换后目标节点统一置为「待确认」以便人工核对。',
+      ],
+    }),
+    footer: h('div', { className: 'sw-sheet-f' },
+      h('span', { className: 'sw-hint' }, '零 AI 消耗 · 自动迁图 · 旧版自动留痕'),
+      h('span', { className: 'sw-grow' }),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn',
+        disabled: submitting,
+        onClick: props.onClose,
+      }, '取消'),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        disabled: !canSubmit,
+        onClick: () => { void doReplace() },
+      }, submitting ? '正在替换…' : '确认替换（设为待确认）'),
+    ),
+  },
+    h('div', { className: 'sw-kb-ins-grid' },
+      h('div', { className: 'sw-kb-ins-left' },
+        h('div', { style: { padding: '10px 10px 6px', display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('input', {
+            className: 'sw-input',
+            value: q,
+            placeholder: '搜索标题 / 标签 / 拼音首字母…',
+            onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+          }),
+          allTags.length > 0
+            ? h('div', { className: 'sw-nlm-tagcats', style: { padding: 0 } },
+              h('button', {
+                type: 'button',
+                className: 'sw-nlm-tagcat' + (tagFilter === '' ? ' on' : ''),
+                onClick: () => setTagFilter(''),
+              }, h('span', { className: 'sw-nlm-tagcat-t' }, '全部')),
+              ...allTags.map((tg) => h('button', {
+                key: 'rtg-' + tg,
+                type: 'button',
+                className: 'sw-nlm-tagcat' + (tagFilter === tg ? ' on' : ''),
+                onClick: () => setTagFilter(tagFilter === tg ? '' : tg),
+              }, h('span', { className: 'sw-nlm-tagcat-t' }, tg))),
+            )
+            : null,
+        ),
+        h('div', { className: 'sw-kb-ins-list' },
+          loading
+            ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取知识库…')
+            : filtered.length === 0
+              ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '暂无匹配的知识资料')
+              : filtered.map((it) => h('button', {
+                key: 'repi-' + it.id,
+                type: 'button',
+                className: 'sw-nlm-row' + (selId === it.id ? ' on' : ''),
+                onClick: () => setSelId(it.id),
+              },
+                h('span', { className: 'sw-nlm-rowmain' },
+                  h('span', { className: 'sw-nlm-rowt' }, it.title),
+                ),
+                (it.tags ?? []).length > 0
+                  ? h('span', { className: 'sw-nlm-tag' }, it.tags[0])
+                  : null,
+              )),
+        ),
+      ),
+
+      h('div', { className: 'sw-kb-ins-right' },
+        isChapterMode
+          ? (unitChoices.length === 0
+            ? h('div', { className: 'sw-kb-rep-empty' }, '本章下暂无可替换的正文节点（仅支持普通正文节点，自动排除表单与配套材料）')
+            : h('div', { className: 'sw-kb-rep-target' },
+              h('div', { className: 'sw-kb-rep-target-row' },
+                h('label', { className: 'sw-kb-rep-target-lbl', htmlFor: 'sw-kb-rep-unit-sel' }, '目标小节'),
+                h('select', {
+                  id: 'sw-kb-rep-unit-sel',
+                  className: 'sw-input sw-kb-rep-select',
+                  value: selectedUnitId,
+                  disabled: submitting,
+                  onChange: (e: { target: { value: string } }) => { setSelectedUnitId(e.target.value); setErr('') },
+                },
+                  ...unitChoices.map((u) => {
+                    const lbl = (u.headingNum ? u.headingNum + ' ' : '') + u.title + '（' + replaceUnitStatusLabel(u) + '）'
+                    return h('option', { key: u.id, value: u.id, disabled: u.status === 'doing' }, lbl)
+                  }),
+                ),
+              ),
+              activeUnitDoing
+                ? h('div', { className: 'sw-kb-rep-warn is-danger' }, '所选小节正在生成中，请先切换到其他小节或等结算后再替换')
+                : (activeUnitHasHistory
+                  ? h('div', { className: 'sw-kb-rep-warn' }, '旧版将自动留痕至版本记录，替换后需重新确认')
+                  : null),
+            ))
+          : (activeUnit != null
+            ? h('div', { className: 'sw-kb-rep-target' },
+              h('div', { className: 'sw-kb-rep-target-row' },
+                h('span', { className: 'sw-kb-rep-target-lbl' }, '目标小节'),
+                h('span', { className: 'sw-kb-rep-target-name', title: activeUnitDisplay }, activeUnitDisplay),
+                h('span', {
+                  className: 'sw-kb-row-badge ' + (activeUnit.confirmed === true ? 'is-proj' : (activeUnit.status === 'done' ? 'is-rev' : 'is-unit')),
+                }, replaceUnitStatusLabel(activeUnit)),
+              ),
+              activeUnitDoing
+                ? h('div', { className: 'sw-kb-rep-warn is-danger' }, '该节点正在生成中，等结算后再替换')
+                : (activeUnitHasHistory
+                  ? h('div', { className: 'sw-kb-rep-warn' }, '旧版将自动留痕至版本记录，替换后需重新确认')
+                  : null),
+            )
+            : null),
+
+        err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
+
+        detailLoading
+          ? h('div', { className: 'sw-nlm-empty' }, '正在加载知识库预览…')
+          : detail == null
+            ? h('div', { className: 'sw-nlm-empty' }, '从左侧选择一条知识库资料，即可预览并一键覆盖目标章节正文')
+            : [
+              (detail.sections ?? []).length > 1
+                ? h('div', { key: 'rsecs', className: 'sw-kb-sec-pills' },
+                  h('span', { style: { fontSize: '12.5px', fontWeight: 600 } }, '替换范围：'),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-kb-sec-pill' + (secIdx === -1 ? ' on' : ''),
+                    onClick: () => setSecIdx(-1),
+                  }, `整篇 (${String(detail.content.length)} 字)`),
+                  ...(detail.sections ?? []).map((s) => h('button', {
+                    key: 'rsec-' + String(s.index),
+                    type: 'button',
+                    className: 'sw-kb-sec-pill' + (secIdx === s.index ? ' on' : ''),
+                    title: s.title,
+                    onClick: () => setSecIdx(s.index),
+                  }, s.title)),
+                )
+                : null,
+
+              h('div', { key: 'rmeta', className: 'sw-kb-rep-meta' },
+                h('span', { className: 'sw-kb-rep-meta-t' },
+                  activeSection != null
+                    ? `单节摘录：${activeSection.title}（${String(activeText.length)} 字）`
+                    : `整篇内容：${detail.meta.title}（${String(activeText.length)} 字）`),
+                detail.assets.length > 0
+                  ? h('span', { className: 'sw-kb-row-badge is-unit' }, `含 ${String(detail.assets.length)} 张配图`)
+                  : null,
+              ),
+
+              h('div', { key: 'rprev', className: 'sw-kb-ins-prev sw-kb-rep-prev' },
+                h(ArtPreview, {
+                  text: activeText,
+                  dir: 'kb:' + detail.meta.id,
+                }),
+              ),
+            ],
       ),
     ),
   )

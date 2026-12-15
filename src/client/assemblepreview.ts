@@ -21,6 +21,7 @@ import type { AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
 import { useMobileNarrow } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { applyHistoryRedo, applyHistoryUndo, countLiteralOccurrences, pushSingleHistory, stripMarkdownBlockMarkers, type HistoryEntry } from './preview-find-replace.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import type { DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
@@ -1284,6 +1285,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
   }, [ctxMenu, warnOpen, polishPanel, closeGuardOpen, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editNode, editCoverOpen, svgEditTarget, activeEditBlock, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
+
+  useMobileBackHandler(props.suspended !== true, () => requestClosePreview(), '关闭合稿预览', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(props.suspended !== true && tocDrawerMode && tocOpen, () => setTocOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
   // 点击空白处收起右键菜单 / 提醒下拉，并对右键菜单按真实渲染尺寸做视口安全区夹紧
   useEffect(() => {

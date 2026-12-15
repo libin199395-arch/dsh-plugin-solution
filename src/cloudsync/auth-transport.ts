@@ -38,6 +38,8 @@ export const SMALL_BUNDLE_NAME = 'small-bundle.zip'
 export const SYNC_UPLOAD_CONCURRENCY = 8
 /** 大文件并发下载度 */
 export const SYNC_DOWNLOAD_CONCURRENCY = 12
+/** 总览盘点时并发拉取轻量远端 manifest 的并发度 */
+export const OVERVIEW_MANIFEST_CONCURRENCY = 8
 
 /** 直连模式模块级 HTTP/HTTPS Keep-Alive 连接池，复用 TCP/TLS 减少握手开销 */
 const directHttpsAgent = new https.Agent({
@@ -50,7 +52,7 @@ const directHttpAgent = new http.Agent({
   maxSockets: 20,
 })
 
-export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'knowledge', 'shared'] as const
+export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'knowledge', 'originals', 'shared'] as const
 
 const OAUTH_SCOPE = 'Files.ReadWrite offline_access User.Read'
 const OAUTH_DEVICE_CODE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode'
@@ -764,6 +766,44 @@ function resolveFetch(fetchFn?: FetchFn, proxyUrl?: string): FetchFn {
 
 export function sha256OfBuffer(buf: Buffer | Uint8Array): string {
   return createHash('sha256').update(buf).digest('hex')
+}
+
+const FILE_HASH_CACHE_MAX = 20_000
+interface CachedFileFingerprint {
+  size: number
+  mtimeMs: number
+  sha256: string
+}
+const fileHashCache = new Map<string, CachedFileFingerprint>()
+
+/** 清空本地文件 SHA-256 增量指纹缓存（供单测隔离使用） */
+export function clearFileHashCacheForTest(): void {
+  fileHashCache.clear()
+}
+
+/**
+ * 基于 (size, mtimeMs) 的本地文件 SHA-256 增量指纹计算：
+ * 命中缓存时跳过 readFileSync 与加密哈希重算；文件新增或 size/mtimeMs 变化时实时重算并刷新缓存。
+ */
+export function hashFileCached(absPath: string): SyncFileEntry {
+  const key = resolve(absPath)
+  const st = statSync(key)
+  const hit = fileHashCache.get(key)
+  if (hit != null && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+    return { size: hit.size, sha256: hit.sha256 }
+  }
+  const buf = readFileSync(key)
+  const sha256 = sha256OfBuffer(buf)
+  if (fileHashCache.size >= FILE_HASH_CACHE_MAX) {
+    let toDrop = Math.floor(FILE_HASH_CACHE_MAX * 0.2)
+    for (const k of fileHashCache.keys()) {
+      fileHashCache.delete(k)
+      toDrop -= 1
+      if (toDrop <= 0) break
+    }
+  }
+  fileHashCache.set(key, { size: buf.length, mtimeMs: st.mtimeMs, sha256 })
+  return { size: buf.length, sha256 }
 }
 
 export function hashManifestFiles(files: Record<string, SyncFileEntry>): string {
@@ -1604,8 +1644,7 @@ export function collectProjectFiles(projectDir: string): Record<string, SyncFile
       if (isDir) {
         walk(full, relPosix)
       } else if (ent.isFile()) {
-        const buf = readFileSync(full)
-        out[relPosix] = { size: buf.length, sha256: sha256OfBuffer(buf) }
+        out[relPosix] = hashFileCached(full)
       }
     }
   }
@@ -1625,8 +1664,7 @@ export function collectAssetFiles(dataRoot: string): Record<string, SyncFileEntr
       if (isDir) {
         walk(full, relPosix)
       } else if (ent.isFile()) {
-        const buf = readFileSync(full)
-        out[relPosix] = { size: buf.length, sha256: sha256OfBuffer(buf) }
+        out[relPosix] = hashFileCached(full)
       }
     }
   }

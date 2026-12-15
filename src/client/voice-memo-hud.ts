@@ -15,7 +15,7 @@ import {
 } from './home-memo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
 import { QuickCaptureSheet } from './quick-capture-sheet.js'
-import { useMobileBackHandler } from './mobile-back-nav.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import {
   VOICE_MIN_DURATION_SEC,
   createVoiceRecorder,
@@ -81,6 +81,7 @@ export interface AsrConfigStatusView {
   keyHint: string
   syncToCloud: boolean
   quickCaptureMode: QuickCaptureMode
+  hostSttAvailable?: boolean
 }
 
 interface VoiceResultBannerState {
@@ -88,6 +89,7 @@ interface VoiceResultBannerState {
   transcribed: boolean
   needConfig: boolean
   transcribeError: string
+  engine?: 'host-stt' | 'deepseek-asr'
 }
 
 export interface VoiceMemoController {
@@ -210,6 +212,7 @@ export function useVoiceMemoController(opts: {
         transcribed?: boolean
         needConfig?: boolean
         transcribeError?: string
+        engine?: 'host-stt' | 'deepseek-asr'
         error?: string
       }>(API + '/memos/voice', {
         audioBase64: res.base64,
@@ -228,6 +231,7 @@ export function useVoiceMemoController(opts: {
         transcribed: j.transcribed === true,
         needConfig: j.needConfig === true,
         transcribeError: typeof j.transcribeError === 'string' ? j.transcribeError : '',
+        ...(j.engine === 'host-stt' || j.engine === 'deepseek-asr' ? { engine: j.engine } : {}),
       })
     } catch (e) {
       opts.toast('保存语音便签失败：' + (e instanceof Error ? e.message : String(e)))
@@ -308,7 +312,9 @@ export function useVoiceMemoController(opts: {
     activeSessionRef.current += 1
     resetRecUi()
     if (rec == null) return
-    void rec.stop().then((res) => uploadRecordingResult(res))
+    void rec.stop()
+      .then((res) => uploadRecordingResult(res))
+      .catch((err) => opts.toast('结束录音失败：' + (err instanceof Error ? err.message : String(err))))
   }
 
   const endVoicePress = (cancelledBySlide: boolean): void => {
@@ -389,6 +395,7 @@ function AsrConfigModal(props: {
           keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
           syncToCloud: j.syncToCloud !== false,
           quickCaptureMode: mode,
+          hostSttAvailable: j.hostSttAvailable === true,
         }
         setStatus(st)
         setQuickCaptureMode(mode)
@@ -417,6 +424,7 @@ function AsrConfigModal(props: {
       }
       const nextSync = j.syncToCloud !== false
       const nextMode = resolveModeFromConfigResp(j)
+      const nextHostStt = j.hostSttAvailable === true
       setStatus({
         configured: j.configured === true,
         source: j.source === 'config' || j.source === 'env' ? j.source : 'none',
@@ -424,12 +432,15 @@ function AsrConfigModal(props: {
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
         syncToCloud: nextSync,
         quickCaptureMode: nextMode,
+        hostSttAvailable: nextHostStt,
       })
       setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
       setApiKey('')
       props.onModeUpdated?.(nextMode)
-      const modeName = nextMode === 'ime' ? '系统输入法语音（0 费用）' : 'DeepSeek 录音转写'
+      const modeName = nextMode === 'ime'
+        ? '系统输入法语音（0 费用）'
+        : (nextHostStt ? '系统免费录音转写' : 'DeepSeek 录音转写')
       props.toast(
         nextSync
           ? `已保存为「${modeName}」（将随 OneDrive 多端同步）`
@@ -464,6 +475,7 @@ function AsrConfigModal(props: {
         keyHint: typeof j.keyHint === 'string' ? j.keyHint : '',
         syncToCloud: nextSync,
         quickCaptureMode: nextMode,
+        hostSttAvailable: j.hostSttAvailable === true,
       })
       setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
@@ -493,7 +505,9 @@ function AsrConfigModal(props: {
     ? '提示：DeepSeek 官方 API Key 通常以 sk- 开头，请确认未漏复制前缀（若确认无误仍可直接保存）。'
     : ''
 
-  const showAsrSection = quickCaptureMode === 'asr' || asrExpanded
+  const hostSttAvailable = status?.hostSttAvailable === true
+  const foldAsrSection = quickCaptureMode === 'ime' || hostSttAvailable
+  const showAsrSection = !foldAsrSection || asrExpanded
 
   return h('div', {
     className: 'sw-asr-mask',
@@ -542,22 +556,30 @@ function AsrConfigModal(props: {
               onClick: () => setQuickCaptureMode('asr'),
             },
               h('div', { className: 'sw-asr-mode-hd' },
-                h('span', { className: 'sw-asr-mode-name' }, 'DeepSeek 录音转写'),
-                h('span', { className: 'sw-asr-mode-tag' }, '保留原声'),
+                h('span', { className: 'sw-asr-mode-name' }, hostSttAvailable ? '系统录音转写' : 'DeepSeek 录音转写'),
+                h('span', { className: 'sw-asr-mode-tag' + (hostSttAvailable ? ' is-free' : '') },
+                  hostSttAvailable ? '系统免费 · 保留原声' : '保留原声',
+                ),
               ),
-              h('div', { className: 'sw-asr-mode-desc' }, '长按直接录音并保存音频回放，松手后调用 DeepSeek ASR 转文字'),
+              h('div', { className: 'sw-asr-mode-desc' },
+                hostSttAvailable
+                  ? '长按直接录音并保存音频回放，优先使用系统内置语音识别免费转文字（0 Token、免配 Key），其他设备自动回退 DeepSeek ASR'
+                  : '长按直接录音并保存音频回放，松手后调用 DeepSeek ASR 转文字',
+              ),
             ),
           ),
         ),
 
-        quickCaptureMode === 'ime'
+        foldAsrSection
           ? h('button', {
             type: 'button',
             className: 'sw-asr-fold-btn' + (asrExpanded ? ' is-open' : ''),
             onClick: () => setAsrExpanded((v) => !v),
           },
             h('span', { className: 'sw-asr-fold-l' },
-              `DeepSeek 录音转写密钥（选填 · ${status?.configured ? `已配置 ${status.keyHint}` : '未配置'}）`,
+              hostSttAvailable
+                ? 'DeepSeek 备用云端转写密钥（选填 · PC 端或系统识别不可用时兜底）'
+                : `DeepSeek 录音转写密钥（选填 · ${status?.configured ? `已配置 ${status.keyHint}` : '未配置'}）`,
             ),
             h('span', { className: 'sw-asr-fold-r' }, asrExpanded ? '收起 ▴' : '展开配置 ▾'),
           )
@@ -643,8 +665,8 @@ const WAVE_WEIGHTS = [0.38, 0.62, 0.88, 1.0, 0.92, 0.72, 0.55, 0.82, 0.96, 0.68,
 export function VoiceMemoOverlay(props: VoiceMemoOverlayProps): unknown {
   const { ctrl } = props
   const [convertingTodo, setConvertingTodo] = useState(false)
-  useMobileBackHandler(ctrl.quickCaptureOpen, ctrl.closeQuickCapture, '关闭速记')
-  useMobileBackHandler(ctrl.asrModalOpen, ctrl.closeAsrModal, '关闭语音设置')
+  useMobileBackHandler(ctrl.quickCaptureOpen, ctrl.closeQuickCapture, '关闭速记', MOBILE_BACK_PRIORITY.SUBMODAL)
+  useMobileBackHandler(ctrl.asrModalOpen, ctrl.closeAsrModal, '关闭语音设置', MOBILE_BACK_PRIORITY.SUBMODAL)
 
   const handleToTodo = async (memo: HomeMemoItem): Promise<void> => {
     if (convertingTodo) return
@@ -738,8 +760,13 @@ export function VoiceMemoOverlay(props: VoiceMemoOverlayProps): unknown {
         onMouseLeave: () => ctrl.pauseResultBannerTimer(false),
       },
         h('div', { className: 'sw-voice-toast-hd' },
-          h('span', { className: 'sw-voice-toast-badge' },
-            ctrl.resultBanner.transcribed ? '语音已转写并存为便签' : '语音便签已保存',
+          h('div', { className: 'sw-voice-toast-hd-l' },
+            h('span', { className: 'sw-voice-toast-badge' },
+              ctrl.resultBanner.transcribed ? '语音已转写并存为便签' : '语音便签已保存',
+            ),
+            ctrl.resultBanner.transcribed && ctrl.resultBanner.engine === 'host-stt'
+              ? h('span', { className: 'sw-asr-mode-tag is-free' }, '系统免费转写（0 费用）')
+              : null,
           ),
           h('button', {
             type: 'button',

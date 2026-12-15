@@ -82,7 +82,22 @@ interface CloudOverviewResponse {
   remoteRoot?: string
   projects?: ProjectOverviewItem[]
   assets?: AssetsOverview
+  cached?: boolean
+  fetchedAt?: string
 }
+
+interface CachedCloudModalState {
+  connected: boolean
+  account: CloudAccount | null
+  clientId: string
+  remoteRoot: string
+  proxyUrl: string
+  autoSync: boolean
+  overview: { projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null
+}
+
+/** 模块级轻缓存（按 remoteRoot 隔离）：二次打开云同步弹窗零白屏秒开 */
+let lastCloudModalCache: CachedCloudModalState | null = null
 
 interface SyncActionResponse {
   ok?: boolean
@@ -312,13 +327,13 @@ export function cloudIconSvg(size = 16, className?: string): unknown {
 }
 
 export function CloudSyncModal(props: CloudSyncModalProps): unknown {
-  const [loadingStatus, setLoadingStatus] = useState(true)
-  const [connected, setConnected] = useState(false)
-  const [account, setAccount] = useState<CloudAccount | null>(null)
-  const [clientId, setClientId] = useState('')
-  const [remoteRoot, setRemoteRoot] = useState('DSH-方案工作台')
-  const [proxyUrl, setProxyUrl] = useState('')
-  const [autoSync, setAutoSync] = useState(true)
+  const [loadingStatus, setLoadingStatus] = useState(() => lastCloudModalCache == null)
+  const [connected, setConnected] = useState(() => lastCloudModalCache?.connected === true)
+  const [account, setAccount] = useState<CloudAccount | null>(() => lastCloudModalCache?.account ?? null)
+  const [clientId, setClientId] = useState(() => lastCloudModalCache?.clientId ?? '')
+  const [remoteRoot, setRemoteRoot] = useState(() => lastCloudModalCache?.remoteRoot || 'DSH-方案工作台')
+  const [proxyUrl, setProxyUrl] = useState(() => lastCloudModalCache?.proxyUrl ?? '')
+  const [autoSync, setAutoSync] = useState(() => lastCloudModalCache?.autoSync ?? true)
   const [savingAutoSync, setSavingAutoSync] = useState(false)
   const [editingCfg, setEditingCfg] = useState(false)
   const [savingCfg, setSavingCfg] = useState(false)
@@ -336,9 +351,12 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
   } | null>(null)
   const [pollHint, setPollHint] = useState('')
 
-  // 总览与同步操作态
+  // 总览与同步操作态（默认承接模块级轻缓存，秒开后后台静默核对云端最新状态）
   const [loadingOverview, setLoadingOverview] = useState(false)
-  const [overview, setOverview] = useState<{ projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null>(null)
+  const [revalidating, setRevalidating] = useState(false)
+  const [overview, setOverview] = useState<{ projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null>(
+    () => (lastCloudModalCache?.connected === true ? lastCloudModalCache.overview : null),
+  )
   const [err, setErr] = useState('')
   /** 行级或资产库同步中标识：`proj:<name>:push` / `proj:<name>:pull` / `assets:push` / `assets:pull` */
   const [busyKey, setBusyKey] = useState('')
@@ -355,6 +373,10 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
   statusCbRef.current = props.onStatusChange
   const autoSyncCbRef = useRef(props.onAutoSyncChange)
   autoSyncCbRef.current = props.onAutoSyncChange
+  const toastRef = useRef(props.toast)
+  toastRef.current = props.toast
+  const onSyncedRef = useRef(props.onSynced)
+  onSyncedRef.current = props.onSynced
 
   const clearPollTimer = (): void => {
     if (pollTimerRef.current != null) {
@@ -371,14 +393,25 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     progressInFlightRef.current = false
   }
 
+  const updateOverviewCache = (nextOverview: { projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null, nextRemoteRoot?: string): void => {
+    if (lastCloudModalCache != null) {
+      lastCloudModalCache = {
+        ...lastCloudModalCache,
+        ...(nextRemoteRoot ? { remoteRoot: nextRemoteRoot } : {}),
+        overview: nextOverview,
+      }
+    }
+  }
+
   const startProgressPolling = (
     scope: 'project' | 'assets',
     action: 'push' | 'pull',
     targetName: string,
+    opts?: { initialActive?: CloudProgressActive; watchFinish?: boolean },
   ): void => {
     clearProgressTimer()
-    setCancellingSync(false)
-    setSyncProgress({
+    setCancellingSync(opts?.initialActive?.cancelling === true)
+    let lastActive: CloudProgressActive = opts?.initialActive ?? {
       id: '',
       scope,
       action,
@@ -387,7 +420,8 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       done: 0,
       total: 1,
       detail: '正在扫描并比对指纹…',
-    })
+    }
+    setSyncProgress(lastActive)
     const pollOnce = (): void => {
       if (unmountedRef.current || progressInFlightRef.current) return
       progressInFlightRef.current = true
@@ -395,7 +429,22 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         .then((j) => {
           if (unmountedRef.current) return
           if (j.ok === true && j.active != null) {
+            lastActive = j.active
             setSyncProgress(j.active)
+          } else if (opts?.watchFinish === true && j.ok === true && j.active == null) {
+            clearProgressTimer()
+            setSyncProgress(null)
+            setCancellingSync(false)
+            setBusyKey('')
+            updateOverviewCache(null)
+            const verb = lastActive.action === 'push' ? '推送' : '拉取'
+            toastRef.current(`后台${verb}「${lastActive.targetName}」已完成`)
+            onSyncedRef.current?.({
+              kind: lastActive.scope,
+              action: lastActive.action,
+              ...(lastActive.scope === 'project' ? { projectName: lastActive.targetName } : {}),
+            })
+            void loadOverview({ forceRefresh: true, silent: true })
           }
         })
         .catch(() => { /* 轮询偶发失败忽略，等待下一次 */ })
@@ -404,6 +453,17 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         })
     }
     progressTimerRef.current = setInterval(pollOnce, 400)
+  }
+
+  const attachBackgroundProgress = (active: CloudProgressActive): void => {
+    const key = active.scope === 'assets'
+      ? `assets:${active.action}`
+      : `proj:${active.targetName}:${active.action}`
+    setBusyKey(key)
+    startProgressPolling(active.scope, active.action, active.targetName, {
+      initialActive: active,
+      watchFinish: true,
+    })
   }
 
   const stopProgressPolling = (): void => {
@@ -432,64 +492,128 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     }
   }, [])
 
-  const loadOverview = async (): Promise<void> => {
-    setLoadingOverview(true)
-    setErr('')
+  const loadOverview = async (opts: { forceRefresh?: boolean; silent?: boolean } = {}): Promise<void> => {
+    const forceRefresh = opts.forceRefresh === true
+    const silent = opts.silent === true
+    if (silent) {
+      setRevalidating(true)
+    } else {
+      setLoadingOverview(true)
+      setErr('')
+    }
     try {
-      const j = await apiGet<CloudOverviewResponse>(API + '/cloud/overview')
+      const url = API + '/cloud/overview' + (forceRefresh ? '?refresh=1' : '?cached=1')
+      const j = await apiGet<CloudOverviewResponse>(url)
       if (unmountedRef.current) return
       if (j.ok !== true) {
-        setErr(String(j.error ?? '读取云端同步状态失败'))
+        if (!silent) setErr(String(j.error ?? '读取云端同步状态失败'))
         return
       }
-      if (typeof j.remoteRoot === 'string' && j.remoteRoot !== '') {
-        setRemoteRoot(j.remoteRoot)
-      }
-      setOverview({
+      const nextRoot = typeof j.remoteRoot === 'string' && j.remoteRoot !== '' ? j.remoteRoot : undefined
+      if (nextRoot != null) setRemoteRoot(nextRoot)
+      const nextOv = {
         projects: Array.isArray(j.projects) ? j.projects : [],
         assets: j.assets ?? null,
-      })
-    } catch (e) {
-      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      if (!unmountedRef.current) setLoadingOverview(false)
-    }
-  }
-
-  const loadStatus = async (autoOverview = true): Promise<void> => {
-    setLoadingStatus(true)
-    setErr('')
-    try {
-      const j = await apiGet<CloudStatusResponse>(API + '/cloud/status')
-      if (unmountedRef.current) return
-      if (j.ok !== true) {
-        setErr(String(j.error ?? '读取云同步配置失败'))
-        return
       }
-      const isConn = j.connected === true
-      const nextAuto = j.autoSync !== false
-      setConnected(isConn)
-      setAccount(j.account ?? null)
-      setClientId(typeof j.clientId === 'string' ? j.clientId : '')
-      setRemoteRoot(typeof j.remoteRoot === 'string' && j.remoteRoot !== '' ? j.remoteRoot : 'DSH-方案工作台')
-      setProxyUrl(typeof j.proxyUrl === 'string' ? j.proxyUrl : '')
-      setAutoSync(nextAuto)
-      statusCbRef.current?.(isConn)
-      autoSyncCbRef.current?.(nextAuto)
-      if (isConn && autoOverview) {
-        void loadOverview()
-      } else if (!isConn) {
-        setOverview(null)
-      }
+      setOverview(nextOv)
+      updateOverviewCache(nextOv, nextRoot)
     } catch (e) {
-      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+      if (!unmountedRef.current && !silent) setErr(e instanceof Error ? e.message : String(e))
     } finally {
-      if (!unmountedRef.current) setLoadingStatus(false)
+      if (!unmountedRef.current) {
+        if (silent) setRevalidating(false)
+        else setLoadingOverview(false)
+      }
     }
   }
 
   useEffect(() => {
-    void loadStatus(true)
+    let alive = true
+    const initOpen = async (): Promise<void> => {
+      if (lastCloudModalCache == null) setLoadingStatus(true)
+      setErr('')
+      // 并行发起 /cloud/status、/cloud/progress 与 /cloud/overview?cached=1，实现秒开与后台任务无缝接管
+      const statusP = apiGet<CloudStatusResponse>(API + '/cloud/status')
+      const progressP = apiGet<CloudProgressResponse>(API + '/cloud/progress').catch(() => null)
+      const cachedOvP = apiGet<CloudOverviewResponse>(API + '/cloud/overview?cached=1').catch(() => null)
+
+      void progressP.then((pj) => {
+        if (!alive || unmountedRef.current) return
+        if (pj?.ok === true && pj.active != null) {
+          attachBackgroundProgress(pj.active)
+        }
+      })
+
+      try {
+        const j = await statusP
+        if (!alive || unmountedRef.current) return
+        if (j.ok !== true) {
+          setErr(String(j.error ?? '读取云同步配置失败'))
+          return
+        }
+        const isConn = j.connected === true
+        const nextAuto = j.autoSync !== false
+        const nextRoot = typeof j.remoteRoot === 'string' && j.remoteRoot !== '' ? j.remoteRoot : 'DSH-方案工作台'
+        const nextClientId = typeof j.clientId === 'string' ? j.clientId : ''
+        const nextProxy = typeof j.proxyUrl === 'string' ? j.proxyUrl : ''
+        const sameRootCachedOv = lastCloudModalCache != null && lastCloudModalCache.remoteRoot === nextRoot
+          ? lastCloudModalCache.overview
+          : null
+
+        setConnected(isConn)
+        setAccount(j.account ?? null)
+        setClientId(nextClientId)
+        setRemoteRoot(nextRoot)
+        setProxyUrl(nextProxy)
+        setAutoSync(nextAuto)
+        statusCbRef.current?.(isConn)
+        autoSyncCbRef.current?.(nextAuto)
+
+        lastCloudModalCache = {
+          connected: isConn,
+          account: j.account ?? null,
+          clientId: nextClientId,
+          remoteRoot: nextRoot,
+          proxyUrl: nextProxy,
+          autoSync: nextAuto,
+          overview: isConn ? sameRootCachedOv : null,
+        }
+
+        if (!isConn) {
+          setOverview(null)
+          return
+        }
+        if (sameRootCachedOv == null) {
+          setOverview(null)
+          setLoadingOverview(true)
+        }
+
+        const cachedOv = await cachedOvP
+        if (!alive || unmountedRef.current) return
+        if (cachedOv?.ok === true) {
+          const ovRoot = typeof cachedOv.remoteRoot === 'string' && cachedOv.remoteRoot !== '' ? cachedOv.remoteRoot : nextRoot
+          const nextOv = {
+            projects: Array.isArray(cachedOv.projects) ? cachedOv.projects : [],
+            assets: cachedOv.assets ?? null,
+          }
+          setOverview(nextOv)
+          setLoadingOverview(false)
+          updateOverviewCache(nextOv, ovRoot)
+          // 命中服务端缓存时，后台静默拉一次最新云端状态平滑更新列表
+          if (cachedOv.cached === true) {
+            void loadOverview({ forceRefresh: true, silent: true })
+          }
+        } else {
+          void loadOverview({ forceRefresh: true, silent: sameRootCachedOv != null })
+        }
+      } catch (e) {
+        if (alive && !unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (alive && !unmountedRef.current) setLoadingStatus(false)
+      }
+    }
+    void initOpen()
+    return () => { alive = false }
   }, [])
 
   const schedulePoll = (flow: { deviceCode: string; interval: number }, delaySec: number): void => {
@@ -520,7 +644,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
             setAccount(j.account ?? null)
             statusCbRef.current?.(true)
             props.toast('已连接 OneDrive' + (j.account?.displayName ? '（' + j.account.displayName + '）' : ''))
-            void loadOverview()
+            void loadOverview({ forceRefresh: true })
             return
           }
           if (j.status === 'slow_down') {
@@ -643,7 +767,8 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       autoSyncCbRef.current?.(nextAuto)
       setEditingCfg(false)
       props.toast('云同步配置已保存')
-      if (isConn) void loadOverview()
+      lastCloudModalCache = null
+      if (isConn) void loadOverview({ forceRefresh: true })
       else setOverview(null)
     } catch (e) {
       if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
@@ -667,6 +792,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       setConnected(false)
       setAccount(null)
       setOverview(null)
+      lastCloudModalCache = null
       setEditingCfg(false)
       statusCbRef.current?.(false)
       props.toast('已退出 OneDrive 登录')
@@ -690,8 +816,11 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         ? { projectName: item.projectName, ...(item.projectDir ? { project: item.projectDir } : {}), force }
         : { projectName: item.projectName, force }
       const j = await apiPost<SyncActionResponse>(API + endpoint, payload)
-      if (unmountedRef.current) return
       if (j.conflict === true) {
+        if (unmountedRef.current) {
+          toastRef.current(`「${item.displayName || item.projectName}」同步检测到版本冲突，请重新打开「云同步」处理`)
+          return
+        }
         setConflict({
           scope: 'project',
           action,
@@ -706,11 +835,13 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         return
       }
       if (j.code === 'SYNC_ABORTED') {
-        props.toast('已取消本次同步')
+        toastRef.current('已取消本次同步')
         return
       }
       if (j.ok !== true) {
-        setErr(String(j.error ?? (action === 'push' ? '推送项目失败' : '拉取项目失败')))
+        const msg = String(j.error ?? (action === 'push' ? '推送项目失败' : '拉取项目失败'))
+        if (unmountedRef.current) toastRef.current(msg)
+        else setErr(msg)
         return
       }
       const changed = action === 'push' ? Number(j.uploaded ?? 0) : Number(j.downloaded ?? 0)
@@ -718,17 +849,20 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       const skipped = Number(j.skipped ?? 0)
       const verb = action === 'push' ? '已推送' : '已拉取'
       const delPart = deleted > 0 ? `，清理 ${deleted} 个多余文件` : ''
-      props.toast(`${verb} ${changed} 个变更文件${delPart}，跳过 ${skipped} 个未变文件`)
-      props.onSynced?.({
+      updateOverviewCache(null)
+      toastRef.current(`${verb}「${item.displayName || item.projectName}」${changed} 个变更文件${delPart}，跳过 ${skipped} 个未变文件`)
+      onSyncedRef.current?.({
         kind: 'project',
         action,
         projectName: j.projectName ?? item.projectName,
         projectDir: j.projectDir ?? item.projectDir ?? undefined,
         boardVersion: typeof j.boardVersion === 'number' ? j.boardVersion : undefined,
       })
-      void loadOverview()
+      if (!unmountedRef.current) void loadOverview({ forceRefresh: true, silent: true })
     } catch (e) {
-      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      if (unmountedRef.current) toastRef.current(msg)
+      else setErr(msg)
     } finally {
       stopProgressPolling()
       if (!unmountedRef.current) setBusyKey('')
@@ -743,8 +877,11 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     try {
       const endpoint = action === 'push' ? '/cloud/assets/push' : '/cloud/assets/pull'
       const j = await apiPost<SyncActionResponse>(API + endpoint, { force })
-      if (unmountedRef.current) return
       if (j.conflict === true) {
+        if (unmountedRef.current) {
+          toastRef.current('全局资产库同步检测到版本冲突，请重新打开「云同步」处理')
+          return
+        }
         setConflict({
           scope: 'assets',
           action,
@@ -757,11 +894,13 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         return
       }
       if (j.code === 'SYNC_ABORTED') {
-        props.toast('已取消本次同步')
+        toastRef.current('已取消本次同步')
         return
       }
       if (j.ok !== true) {
-        setErr(String(j.error ?? (action === 'push' ? '推送资产库失败' : '拉取资产库失败')))
+        const msg = String(j.error ?? (action === 'push' ? '推送资产库失败' : '拉取资产库失败'))
+        if (unmountedRef.current) toastRef.current(msg)
+        else setErr(msg)
         return
       }
       const changed = action === 'push' ? Number(j.uploaded ?? 0) : Number(j.downloaded ?? 0)
@@ -769,11 +908,14 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       const skipped = Number(j.skipped ?? 0)
       const verb = action === 'push' ? '资产库已推送' : '资产库已拉取'
       const delPart = deleted > 0 ? `，清理 ${deleted} 个多余文件` : ''
-      props.toast(`${verb} ${changed} 个变更文件${delPart}，跳过 ${skipped} 个未变文件`)
-      props.onSynced?.({ kind: 'assets', action })
-      void loadOverview()
+      updateOverviewCache(null)
+      toastRef.current(`${verb} ${changed} 个变更文件${delPart}，跳过 ${skipped} 个未变文件`)
+      onSyncedRef.current?.({ kind: 'assets', action })
+      if (!unmountedRef.current) void loadOverview({ forceRefresh: true, silent: true })
     } catch (e) {
-      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      if (unmountedRef.current) toastRef.current(msg)
+      else setErr(msg)
     } finally {
       stopProgressPolling()
       if (!unmountedRef.current) setBusyKey('')
@@ -807,25 +949,27 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           ...(item.projectDir ? { project: item.projectDir } : {}),
         },
       )
-      if (unmountedRef.current) return
       if (j.ok !== true) {
-        setErr(String(j.error ?? '删除云端项目备份失败'))
+        const msg = String(j.error ?? '删除云端项目备份失败')
+        if (unmountedRef.current) toastRef.current(msg)
+        else setErr(msg)
         return
       }
-      setConfirmDeleteItem(null)
+      updateOverviewCache(null)
+      if (!unmountedRef.current) setConfirmDeleteItem(null)
       const title = item.displayName || item.projectName
-      props.toast(
+      toastRef.current(
         j.deleted === false
           ? `云端已无「${title}」备份，列表已刷新`
           : `已删除云端项目备份：「${title}」（可在 OneDrive 回收站找回）`,
       )
-      props.onSynced?.({
+      onSyncedRef.current?.({
         kind: 'project',
         action: 'delete_remote',
         projectName: j.projectName ?? item.projectName,
         ...(item.projectDir ? { projectDir: item.projectDir } : {}),
       })
-      void loadOverview()
+      if (!unmountedRef.current) void loadOverview({ forceRefresh: true, silent: true })
     } catch (e) {
       if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -986,9 +1130,9 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       h('button', {
         type: 'button',
         className: 'sw-mini',
-        disabled: loadingOverview || anyBusy,
-        onClick: () => { void loadOverview() },
-      }, loadingOverview ? '刷新中…' : '刷新状态'),
+        disabled: loadingOverview || revalidating || anyBusy,
+        onClick: () => { void loadOverview({ forceRefresh: true, silent: false }) },
+      }, loadingOverview || revalidating ? '刷新中…' : '刷新状态'),
       h('button', {
         type: 'button',
         className: 'sw-mini',
@@ -1093,6 +1237,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           style: info.indeterminate ? undefined : { width: `${info.pct}%` },
         }),
       ),
+      h('div', { className: 'sw-cs-prog-hint' }, '关闭此窗口后，同步仍会在后台继续完成'),
     )
   }
 
@@ -1152,7 +1297,9 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
                 h('span', { className: 'sw-cs-sec-sub' },
                   loadingOverview && overview == null
                     ? '加载中…'
-                    : `共 ${sortedProjects.length} 个项目 · 仅传输变更文件`,
+                    : (revalidating
+                      ? `共 ${sortedProjects.length} 个项目 · 正在核对云端最新状态…`
+                      : `共 ${sortedProjects.length} 个项目 · 仅传输变更文件`),
                 ),
               ),
               loadingOverview && overview == null

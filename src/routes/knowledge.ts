@@ -4,15 +4,18 @@
  *  - 项目级基准绑定、节点级 kb:<id> 只读引用挂载、sha1 版本状态与行级 diff 查看、非破坏性同步确认；
  *  - 编辑器「AI 按本项目改写知识库片段」（优先走 quickllm 极速直连，回退受控只读子代理）。
  */
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { extname, join } from 'node:path'
+import { dirname, extname, join, resolve as resolvePath } from 'node:path'
 
+import { outputAbs, withinDialog } from '../artifact.js'
 import { parseDocx } from '../docimport.js'
 import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { driverWithRunOptions, extractSubagentText, runScopedSubagent } from '../driver.js'
 import { INFO_LIST_REL } from '../form.js'
-import { writeFileSyncRetry } from '../fsretry.js'
+import { recalculateMarkdownTables } from '../formula.js'
+import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import {
   archiveAndSaveUploadedKnowledge,
   deleteKnowledgeItem,
@@ -39,7 +42,9 @@ import {
 } from '../knowledge.js'
 import { POLISH_OUTPUT_SCHEMA, stripPolishFences } from '../polish.js'
 import { runQuickLlmText } from '../quickllm.js'
-import { load } from '../store.js'
+import { isDeliverableNode } from '../schema.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { archiveVersion, isSafeVersionId, listVersions } from '../versions.js'
 import {
   assetRootOf,
   errText,
@@ -79,6 +84,163 @@ function decodeBase64Payload(raw: string): Buffer {
   const comma = trimmed.indexOf(',')
   const b64 = trimmed.startsWith('data:') && comma >= 0 ? trimmed.slice(comma + 1) : trimmed
   return Buffer.from(b64, 'base64')
+}
+
+function sha1OfBuffer(buf: Buffer): string {
+  return createHash('sha1').update(buf).digest('hex')
+}
+
+function splitMarkdownImageTarget(inner: string): { rawPath: string; titleSuffix: string } {
+  const trimmed = inner.trim()
+  if (trimmed === '') return { rawPath: '', titleSuffix: '' }
+  if (trimmed.startsWith('<')) {
+    const close = trimmed.indexOf('>')
+    if (close > 1) {
+      return { rawPath: trimmed.slice(1, close).trim(), titleSuffix: trimmed.slice(close + 1) }
+    }
+  }
+  const m = /^(\S+)([\s\S]*)$/.exec(trimmed)
+  if (m == null) return { rawPath: trimmed, titleSuffix: '' }
+  return { rawPath: m[1], titleSuffix: m[2] ?? '' }
+}
+
+async function migrateKnowledgeAssetsToProjectMedia(opts: {
+  dataRoot: string
+  kbId: string
+  dialog: string
+  markdown: string
+  deps: RouteDeps
+}): Promise<{ text: string; copiedImages: number }> {
+  const assetsBaseAbs = resolvePath(knowledgeAssetsDir(opts.dataRoot, opts.kbId))
+  const projectMediaDir = resolvePath(join(opts.dialog, '_源', '内容源', '媒体'))
+  const bySha1 = new Map<string, string>()
+  const emfToRasterize: Array<{ inputPath: string; cacheDir: string }> = []
+  let copiedImages = 0
+
+  const migrateOneRef = (rawRef: string): string | null => {
+    const cleaned = rawRef.trim()
+    if (cleaned === '' || /^(?:https?:|data:|mailto:|#)/i.test(cleaned)) return null
+    let decoded = cleaned
+    try { decoded = decodeURIComponent(cleaned) } catch { /* 保持原串 */ }
+    const norm = decoded.replace(/\\/g, '/').replace(/^\.\//, '')
+    if (norm.includes('\0') || norm.includes('..')) return null
+    const m = /^assets\/([^/?#]+)$/i.exec(norm)
+    if (m == null) return null
+    const rawFileName = m[1]
+    if (rawFileName === '' || rawFileName.startsWith('.') || rawFileName.includes('..') || /[\\/]/.test(rawFileName)) {
+      return null
+    }
+    const srcAbs = resolvePath(join(assetsBaseAbs, rawFileName))
+    if (!withinDialog(assetsBaseAbs, srcAbs) || srcAbs === assetsBaseAbs) return null
+    if (!existsSync(srcAbs)) return null
+    let srcBuf: Buffer
+    try {
+      if (!statSync(srcAbs).isFile()) return null
+      srcBuf = readFileSync(srcAbs)
+    } catch {
+      return null
+    }
+
+    const srcSha1 = sha1OfBuffer(srcBuf)
+    const cachedRel = bySha1.get(srcSha1)
+    if (cachedRel != null) return cachedRel
+
+    const safeBase = sanitizeFileName(rawFileName, 'image.png').replace(/\s+/g, '_')
+    let candidateName = safeBase
+    let destAbs = resolvePath(join(projectMediaDir, candidateName))
+    if (!withinDialog(opts.dialog, destAbs)) return null
+
+    const readExistingSha1 = (abs: string): string | null => {
+      if (!existsSync(abs)) return null
+      try {
+        if (!statSync(abs).isFile()) return null
+        return sha1OfBuffer(readFileSync(abs))
+      } catch {
+        return null
+      }
+    }
+
+    const curSha1 = readExistingSha1(destAbs)
+    if (curSha1 != null && curSha1 !== srcSha1) {
+      const ext = extname(safeBase)
+      const stem = ext !== '' ? safeBase.slice(0, -ext.length) : safeBase
+      candidateName = `${stem}-${srcSha1.slice(0, 8)}${ext}`
+      destAbs = resolvePath(join(projectMediaDir, candidateName))
+      if (!withinDialog(opts.dialog, destAbs)) return null
+    }
+
+    const finalExistingSha1 = readExistingSha1(destAbs)
+    if (finalExistingSha1 !== srcSha1) {
+      mkdirSync(projectMediaDir, { recursive: true })
+      writeFileAtomic(destAbs, srcBuf)
+      copiedImages += 1
+    }
+
+    if (isEmfOrWmfExt(destAbs)) {
+      const destCacheDir = join(projectMediaDir, EMF_PREVIEW_DIR_NAME)
+      const srcCache = emfPreviewCachePath(join(assetsBaseAbs, EMF_PREVIEW_DIR_NAME), srcBuf)
+      const destCache = emfPreviewCachePath(destCacheDir, srcBuf)
+      if (!existsSync(destCache.path)) {
+        if (existsSync(srcCache.path) && withinDialog(opts.dialog, destCache.path)) {
+          try {
+            mkdirSync(destCacheDir, { recursive: true })
+            copyFileSync(srcCache.path, destCache.path)
+          } catch {
+            emfToRasterize.push({ inputPath: destAbs, cacheDir: destCacheDir })
+          }
+        } else {
+          emfToRasterize.push({ inputPath: destAbs, cacheDir: destCacheDir })
+        }
+      }
+    }
+
+    const relPath = '_源/内容源/媒体/' + candidateName
+    bySha1.set(srcSha1, relPath)
+    return relPath
+  }
+
+  let inFence = false
+  let fenceChar = ''
+  const outLines = opts.markdown.split('\n').map((line) => {
+    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      if (!inFence) { inFence = true; fenceChar = ch }
+      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
+      return line
+    }
+    if (inFence) return line
+
+    const afterMd = line.replace(/!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g, (full, alt: string, inner: string) => {
+      const { rawPath, titleSuffix } = splitMarkdownImageTarget(inner)
+      const migrated = migrateOneRef(rawPath)
+      if (migrated == null) return full
+      return `![${alt}](${migrated}${titleSuffix})`
+    })
+
+    return afterMd.replace(
+      /<img\b([^>]*?)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))([^>]*)>/gi,
+      (full, before: string, dq: string | undefined, sq: string | undefined, bare: string | undefined, after: string) => {
+        const rawSrc = dq ?? sq ?? bare ?? ''
+        const migrated = migrateOneRef(rawSrc)
+        if (migrated == null) return full
+        const quote = dq != null ? '"' : (sq != null ? "'" : '"')
+        return `<img${before}src=${quote}${migrated}${quote}${after}>`
+      },
+    )
+  })
+
+  if (emfToRasterize.length > 0) {
+    try {
+      await preRasterizeEmfFiles(emfToRasterize, {
+        spawn: opts.deps.spawn,
+        platform: opts.deps.platform,
+        log: opts.deps.log,
+      })
+    } catch { /* 静默容错，不阻断替换主流程 */ }
+  }
+
+  return { text: outLines.join('\n'), copiedImages }
 }
 
 function buildKnowledgeRewritePrompt(opts: {
@@ -395,7 +557,6 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
               tags: body.tags,
               summary: typeof body.summary === 'string' ? body.summary : undefined,
               fileName,
-              rawBuffer: buf,
               markdown,
             })
             sendJson(res, 200, { ok: true, item: detail, warnings: warnings.slice(0, 8) })
@@ -637,6 +798,153 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         }
 
         return sendErr(res, 502, quick.ok ? 'AI 未返回有效改写文本' : ('AI 改写不可用：' + quick.reason))
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/knowledge/replace-unit',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = projectOf(u) || targetOf(body)
+        const unitId = typeof body.unitId === 'string' ? body.unitId.trim() : ''
+        const kbId = typeof body.kbId === 'string' ? body.kbId.trim() : ''
+        const customText = typeof body.text === 'string' ? body.text : undefined
+        const sectionTitle = typeof body.sectionTitle === 'string' ? body.sectionTitle.trim() : ''
+
+        if (dialog === '' || !existsSync(dialog)) return sendErr(res, 400, '项目路径无效')
+        if (unitId === '' || !isSafeVersionId(unitId)) return sendErr(res, 400, '目标节点 ID 非法')
+        if (!isSafeKnowledgeId(kbId)) return sendErr(res, 400, '知识条目 ID 非法')
+
+        return await withLock(dialog, async () => {
+          let loaded
+          try {
+            loaded = load(dialog)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
+          }
+          if (loaded.errors.length > 0) {
+            return sendErr(res, 409, '节点表校验未通过，请先修复后再替换：', { errors: loaded.errors })
+          }
+          const node = loaded.board.nodes.find((x) => x.id === unitId)
+          if (node == null) return sendErr(res, 404, '目标节点不存在：' + unitId)
+          if (node.type !== 'task' || node.form != null || isDeliverableNode(loaded.board.nodes, node)) {
+            return sendErr(res, 400, '仅支持替换普通正文节点，不支持章、表单或配套材料节点')
+          }
+          if (node.status === 'doing') {
+            return sendErr(res, 409, '正在生成中，等结算后再替换')
+          }
+          const outAbs = outputAbs(dialog, node.output)
+          if (outAbs === '' || !withinDialog(dialog, outAbs)) {
+            return sendErr(res, 400, '目标节点未声明有效产物路径或路径越界')
+          }
+
+          const kbDetail = readKnowledgeItem(dataRoot, kbId)
+          if (kbDetail == null) return sendErr(res, 404, '未找到知识库条目：' + kbId)
+          const rawMd = (customText !== undefined ? customText : kbDetail.content).replace(/\r\n?/g, '\n')
+          if (rawMd.trim() === '') return sendErr(res, 400, '待替换的知识库正文为空')
+          if (Buffer.byteLength(rawMd, 'utf8') > 8 * 1024 * 1024) {
+            return sendErr(res, 413, '待替换的知识库正文超过 8MB 上限')
+          }
+
+          const migrated = await migrateKnowledgeAssetsToProjectMedia({
+            dataRoot,
+            kbId,
+            dialog,
+            markdown: rawMd,
+            deps,
+          })
+          const finalMd = recalculateMarkdownTables(migrated.text).text
+          if (finalMd.trim() === '') return sendErr(res, 400, '待替换的知识库正文为空')
+
+          const hadPrev = existsSync(outAbs)
+          const prevBuf = hadPrev ? (() => { try { return readFileSync(outAbs) } catch { return null } })() : null
+          const rollbackArtifact = (): void => {
+            try {
+              if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)
+              else if (!hadPrev && existsSync(outAbs)) rmSync(outAbs, { force: true })
+            } catch { /* 尽力回滚 */ }
+          }
+
+          // 若替换前磁盘上已存在正文且与当前最新归档版本不一致，先补存一版 manual 快照防旧稿丢失
+          if (hadPrev && prevBuf != null && prevBuf.toString('utf8').trim() !== '') {
+            const prevSha1 = sha1OfBuffer(prevBuf)
+            const verList = listVersions(dialog, unitId)
+            const latestVer = verList.versions.find((v) => v.n === verList.current)
+              ?? verList.versions[verList.versions.length - 1]
+            if (latestVer == null || latestVer.sha1 !== prevSha1) {
+              const snap = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, {
+                clearConfirm: false,
+                note: '替换前原稿自动留痕',
+              })
+              if (!snap.ok) {
+                return sendErr(res, 500, '备份替换前原稿版本失败：' + String(snap.error))
+              }
+            }
+          }
+
+          try {
+            mkdirSync(dirname(outAbs), { recursive: true })
+            writeFileAtomic(outAbs, finalMd, 'utf8')
+          } catch (e) {
+            rollbackArtifact()
+            return sendErr(res, 500, '写入目标章节正文失败：' + errText(e))
+          }
+
+          const archNote = '从知识库替换：' + kbDetail.meta.title + (sectionTitle !== '' ? '（' + sectionTitle + '）' : '')
+          const arch = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, { note: archNote })
+          if (!arch.ok) {
+            rollbackArtifact()
+            return sendErr(res, 500, '归档新版本失败，已回滚原文件：' + String(arch.error))
+          }
+
+          const at = new Date().toISOString()
+          const needEvidence = node.status === 'planned'
+            || node.status === 'blocked'
+            || node.status === 'ready'
+            || !Array.isArray(node.evidence)
+            || node.evidence.length === 0
+          node.status = 'done'
+          node.confirmed = false
+          node.confirmedVersion = undefined
+          node.reconfirm = undefined
+          node.phase = undefined
+          node.owner = null
+          node.lease = null
+          node.lastReject = null
+          node.updatedAt = at
+          if (needEvidence) {
+            node.evidence = Array.isArray(node.evidence) ? node.evidence : []
+            node.evidence.push({ check: 'file', path: node.output ?? '', ok: true, at, note: 'knowledge:replace ' + kbId })
+          }
+
+          try {
+            save(dialog, loaded.board, { actor: 'human:kb-replace' })
+          } catch (e) {
+            rollbackArtifact()
+            return sendErr(res, 500, '保存项目板失败，已回滚原文件：' + errText(e))
+          }
+
+          appendEvent(dialog, {
+            kind: 'unit_version',
+            id: unitId,
+            n: arch.n,
+            outcome: 'manual',
+            via: 'knowledge_replace',
+            kbId,
+          })
+          invalidateStateSnapshot(dialog)
+
+          return sendJson(res, 200, {
+            ok: true,
+            id: unitId,
+            n: arch.n,
+            bytes: arch.bytes,
+            copiedImages: migrated.copiedImages,
+            kbTitle: kbDetail.meta.title,
+          })
+        })
       },
     },
   ]

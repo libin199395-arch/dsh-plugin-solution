@@ -14,6 +14,7 @@ export const ASR_CONFIG_SCHEMA = 'dsh-asr-config/1'
 export const DEFAULT_DEEPSEEK_ASR_ENDPOINT = 'https://api.deepseek.com/v1/tools/asr'
 export const MAX_ASR_AUDIO_BYTES = 8 * 1024 * 1024
 export const DEFAULT_ASR_TIMEOUT_MS = 60_000
+export const MAX_HOST_STT_DURATION_SEC = 125
 
 export type AsrConfigSource = 'config' | 'env' | 'none'
 export type QuickCaptureMode = 'ime' | 'asr'
@@ -54,6 +55,20 @@ export interface DeepSeekAsrResult {
 }
 
 export type AsrFetchFn = (input: string, init?: RequestInit) => Promise<Response>
+
+export type HostSpeechToTextResult =
+  | { ok: true; text: string; durationMs: number; language?: string }
+  | { ok: false; unavailable?: boolean; message: string }
+
+export interface HostSpeechToTextBridge {
+  isAvailable: () => boolean
+  transcribe: (opts: {
+    audio: Buffer | Uint8Array
+    language?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+  }) => Promise<HostSpeechToTextResult>
+}
 
 /** 仅本机 ASR 配置文件路径：`<stateDir>/asr-config.json` */
 export function asrConfigFile(stateDir: string): string {
@@ -374,6 +389,144 @@ function isPcm16WavBuffer(buf: Uint8Array): boolean {
 function isOggBuffer(buf: Uint8Array): boolean {
   return buf.byteLength >= 28
     && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53 // OggS
+}
+
+/**
+ * 校验并规范化 16kHz 单声道 16-bit PCM WAV（供 DSHM 宿主 `ctx.speechToText` 使用）：
+ *  - 校验非空且 <= 8 MiB、RIFF....WAVE 魔数、PCM(1) / 单声道 / 16000Hz / 16-bit、dataBytes > 0 且为偶数；
+ *  - 若含 JUNK/LIST 等扩展 chunk 或非标准 44 字节头，自动重封装为标准 44 字节头 canonical WAV；
+ *  - 按 32000 B/s 推算时长，超过 MAX_HOST_STT_DURATION_SEC（125s）拒绝。
+ */
+export function inspectCanonicalMono16kWav(
+  audio: Buffer | Uint8Array,
+): { ok: true; wav: Uint8Array; dataBytes: number; durationMs: number } | { ok: false; reason: string } {
+  if (audio.byteLength === 0) {
+    return { ok: false, reason: '音频数据为空' }
+  }
+  if (audio.byteLength > MAX_ASR_AUDIO_BYTES) {
+    return { ok: false, reason: '音频体积超过 8 MiB 上限，请缩短录音时长' }
+  }
+  if (audio.byteLength < 44) {
+    return { ok: false, reason: 'WAV 音频头不完整（不足 44 字节）' }
+  }
+  if (
+    audio[0] !== 0x52 || audio[1] !== 0x49 || audio[2] !== 0x46 || audio[3] !== 0x46 // RIFF
+    || audio[8] !== 0x57 || audio[9] !== 0x41 || audio[10] !== 0x56 || audio[11] !== 0x45 // WAVE
+  ) {
+    return { ok: false, reason: '音频不是合法的 RIFF/WAVE 格式' }
+  }
+
+  const view = new DataView(audio.buffer, audio.byteOffset, audio.byteLength)
+  let offset = 12
+  let hasFmt = false
+  let fmtOffset = -1
+  let fmtSize = 0
+  let audioFormat = 0
+  let numChannels = 0
+  let sampleRate = 0
+  let bitsPerSample = 0
+  let hasData = false
+  let dataChunkOffset = -1
+  let dataPayloadOffset = -1
+  let dataBytes = 0
+
+  while (offset + 8 <= audio.byteLength) {
+    const id0 = audio[offset]
+    const id1 = audio[offset + 1]
+    const id2 = audio[offset + 2]
+    const id3 = audio[offset + 3]
+    const chunkSize = view.getUint32(offset + 4, true)
+    const payloadOffset = offset + 8
+    if (id0 === 0x66 && id1 === 0x6d && id2 === 0x74 && id3 === 0x20) { // "fmt "
+      if (chunkSize < 16 || payloadOffset + 16 > audio.byteLength) {
+        return { ok: false, reason: 'WAV fmt 块损坏或不完整' }
+      }
+      hasFmt = true
+      fmtOffset = offset
+      fmtSize = chunkSize
+      audioFormat = view.getUint16(payloadOffset, true)
+      numChannels = view.getUint16(payloadOffset + 2, true)
+      sampleRate = view.getUint32(payloadOffset + 4, true)
+      bitsPerSample = view.getUint16(payloadOffset + 14, true)
+    } else if (id0 === 0x64 && id1 === 0x61 && id2 === 0x74 && id3 === 0x61) { // "data"
+      if (payloadOffset + chunkSize > audio.byteLength) {
+        return { ok: false, reason: 'WAV data 块长度超出文件实际字节数' }
+      }
+      hasData = true
+      dataChunkOffset = offset
+      dataPayloadOffset = payloadOffset
+      dataBytes = chunkSize
+    }
+    const step = 8 + chunkSize + (chunkSize % 2)
+    if (step < 8 || offset + step > audio.byteLength) break
+    offset += step
+  }
+
+  if (!hasFmt) {
+    return { ok: false, reason: 'WAV 缺少 fmt 块' }
+  }
+  if (audioFormat !== 1) {
+    return { ok: false, reason: `系统语音识别仅支持 PCM 编码 WAV（当前 format=${audioFormat}）` }
+  }
+  if (numChannels !== 1) {
+    return { ok: false, reason: `系统语音识别仅支持单声道 WAV（当前 ${numChannels} 声道）` }
+  }
+  if (sampleRate !== 16000) {
+    return { ok: false, reason: `系统语音识别仅支持 16000 Hz 采样率（当前 ${sampleRate} Hz）` }
+  }
+  if (bitsPerSample !== 16) {
+    return { ok: false, reason: `系统语音识别仅支持 16-bit PCM（当前 ${bitsPerSample}-bit）` }
+  }
+  if (!hasData) {
+    return { ok: false, reason: 'WAV 缺少 data 块' }
+  }
+  if (dataBytes <= 0) {
+    return { ok: false, reason: 'WAV 音频数据为空' }
+  }
+  if (dataBytes % 2 !== 0) {
+    return { ok: false, reason: 'WAV 16-bit PCM 数据字节数必须为偶数' }
+  }
+
+  const durationMs = Math.round((dataBytes / 32000) * 1000)
+  if (durationMs > MAX_HOST_STT_DURATION_SEC * 1000) {
+    return { ok: false, reason: `录音时长超过系统语音识别上限（${MAX_HOST_STT_DURATION_SEC} 秒）` }
+  }
+
+  const isAlreadyCanonical = audio.byteLength === 44 + dataBytes
+    && fmtOffset === 12
+    && fmtSize === 16
+    && dataChunkOffset === 36
+    && dataPayloadOffset === 44
+    && view.getUint32(4, true) === 36 + dataBytes
+    && view.getUint32(28, true) === 32000
+    && view.getUint16(32, true) === 2
+    && view.getUint32(40, true) === dataBytes
+  if (isAlreadyCanonical) {
+    return {
+      ok: true,
+      wav: new Uint8Array(audio.buffer, audio.byteOffset, audio.byteLength),
+      dataBytes,
+      durationMs,
+    }
+  }
+
+  const out = new Uint8Array(44 + dataBytes)
+  const outView = new DataView(out.buffer)
+  out[0] = 0x52; out[1] = 0x49; out[2] = 0x46; out[3] = 0x46 // RIFF
+  outView.setUint32(4, 36 + dataBytes, true)
+  out[8] = 0x57; out[9] = 0x41; out[10] = 0x56; out[11] = 0x45 // WAVE
+  out[12] = 0x66; out[13] = 0x6d; out[14] = 0x74; out[15] = 0x20 // fmt 
+  outView.setUint32(16, 16, true)
+  outView.setUint16(20, 1, true)
+  outView.setUint16(22, 1, true)
+  outView.setUint32(24, 16000, true)
+  outView.setUint32(28, 32000, true)
+  outView.setUint16(32, 2, true)
+  outView.setUint16(34, 16, true)
+  out[36] = 0x64; out[37] = 0x61; out[38] = 0x74; out[39] = 0x61 // data
+  outView.setUint32(40, dataBytes, true)
+  out.set(audio.subarray(dataPayloadOffset, dataPayloadOffset + dataBytes), 44)
+  return { ok: true, wav: out, dataBytes, durationMs }
 }
 
 /** 校验音频 Buffer 为合法 16-bit PCM WAV（RIFF....WAVE）或 Ogg Opus（OggS），且 <= 8 MiB */

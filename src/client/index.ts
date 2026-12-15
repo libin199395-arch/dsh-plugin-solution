@@ -13,14 +13,16 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { readVersionsFullscreenPref, writeVersionsFullscreenPref } from './versions.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
-import { ChapterKnowledgeModal, ProjectKnowledgeModal } from './knowledge-project-modals.js'
+import { ChapterKnowledgeModal, KnowledgeReplaceUnitModal, ProjectKnowledgeModal, type KnowledgeReplaceUnitCandidate } from './knowledge-project-modals.js'
+import { OriginalsManagerModal } from './originals-manager.js'
+import { RunScopeModal } from './run-scope-modal.js'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { CSS } from './styles/index.js'
 import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './entry.js'
 import { VoiceMemoOverlay, requestFocusMemo, useVoiceMemoController } from './voice-memo-hud.js'
-import { installMobileSwipeBackGesture, useMobileBackHandler } from './mobile-back-nav.js'
-import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
+import { MOBILE_BACK_PRIORITY, installMobileSwipeBackGesture, useMobileBackHandler } from './mobile-back-nav.js'
+import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, findModById, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
@@ -399,7 +401,14 @@ function Work(props: {
   /** v0.32.0：导入方案改成弹窗，不再整页替换工作台 */
   const [importOpen, setImportOpen] = useState(false)
   const [kbProjOpen, setKbProjOpen] = useState(false)
+  const [origLibOpen, setOrigLibOpen] = useState(false)
+  const [runScopeOpen, setRunScopeOpen] = useState(false)
   const [chapterKbTarget, setChapterKbTarget] = useState<{ id: string; title: string } | null>(null)
+  const [kbReplaceTarget, setKbReplaceTarget] = useState<{
+    targetUnit?: KnowledgeReplaceUnitCandidate | null
+    chapterTitle?: string
+    candidateUnits?: KnowledgeReplaceUnitCandidate[]
+  } | null>(null)
   const [kbRevisedCount, setKbRevisedCount] = useState(0)
   const refreshKbRevisedCount = (): void => {
     if (path === '') return
@@ -467,8 +476,8 @@ function Work(props: {
   useMobileBackHandler(layoutMode === 'mobile' && mobilePane === 'detail', () => {
     setMobilePane('tree')
     setOutlineOpen(false)
-  }, '返回目录')
-  useMobileBackHandler(outlineOpen, () => setOutlineOpen(false), '关闭目录')
+  }, '返回目录', MOBILE_BACK_PRIORITY.PANE)
+  useMobileBackHandler(outlineOpen, () => setOutlineOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.PANE)
   const h1ScrollRef = useRef<HTMLDivElement | null>(null)
   const h1Scroll = useHorizontalScrollEnhancer(h1ScrollRef)
 
@@ -731,9 +740,13 @@ function Work(props: {
         if (sub === '/fill') props.toast('已补全：生成内容路径 +' + String(j.filled ?? 0) + '，写作要求 +' + String(j.cards ?? 0) + '，转人审 +' + String(j.human ?? 0))
         if (sub === '/run') {
           const n = String(j.count ?? '')
-          props.toast(j.auto === false
-            ? '开工：这一轮每波最多 ' + n + ' 个（指定上限），跑完自动接下一波'
-            : '开工：每波按当前并发 ' + n + ' 个自动派，跑完自动接下一波')
+          if (j.scoped === true && typeof j.scopeCount === 'number') {
+            props.toast('已开工：仅生成所选 ' + String(j.scopeCount) + ' 节（每波并发 ' + n + '，跑完自动接下一波）')
+          } else {
+            props.toast(j.auto === false
+              ? '开工：这一轮每波最多 ' + n + ' 个（指定上限），跑完自动接下一波'
+              : '开工：每波按当前并发 ' + n + ' 个自动派，跑完自动接下一波')
+          }
         }
         if (sub === '/pause') props.toast('已暂停派工：这一波跑完就停；点「开工」继续')
         if (sub === '/slots') {
@@ -1045,6 +1058,42 @@ function Work(props: {
   }
 
   const openChapterKb = (chapterId: string, chapterTitle: string): void => setChapterKbTarget({ id: chapterId, title: chapterTitle })
+  const toKbReplaceCandidate = (u: {
+    id: string
+    title: string
+    status?: string
+    confirmed?: boolean
+    outputVersion?: unknown
+  }): KnowledgeReplaceUnitCandidate => ({
+    id: u.id,
+    title: u.title,
+    headingNum: state?.headingNums?.detail?.[u.id],
+    status: u.status,
+    confirmed: u.confirmed === true,
+    hasContent: u.outputVersion != null || u.status === 'done',
+  })
+  const openUnitKbReplace = (unitId: string): void => {
+    const u = units.find((x) => x.id === unitId)
+    if (u == null || u.form != null || u.deliverable === true) return
+    setKbReplaceTarget({ targetUnit: toKbReplaceCandidate(u) })
+  }
+  const openChapterKbReplace = (chapterId: string, chapterTitle: string): void => {
+    const mod = findModById(mods, chapterId)
+    const list: KnowledgeReplaceUnitCandidate[] = []
+    const collect = (m: Mod): void => {
+      for (const u of m.nodes) {
+        if (u.form != null || u.deliverable === true) continue
+        list.push(toKbReplaceCandidate(u))
+      }
+      for (const c of m.children) collect(c)
+    }
+    if (mod != null) collect(mod)
+    if (list.length === 0) {
+      props.toast('本章下暂无可替换的正文节点')
+      return
+    }
+    setKbReplaceTarget({ chapterTitle, candidateUnits: list })
+  }
   const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onManageChapterKnowledge: openChapterKb, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
@@ -1111,6 +1160,14 @@ function Work(props: {
               navIcon(['M3.5 2.5h9v11h-9z', 'M5.8 5.5h4.5', 'M5.8 8h4.5', 'M5.8 10.5h3']),
               '知识库',
               kbRevisedCount > 0 ? h('span', { className: 'sw-h1-kb-dot', title: `有 ${String(kbRevisedCount)} 处关联知识条目已修订` }, String(kbRevisedCount)) : null,
+            ),
+            h('button', {
+              className: 'sw-btn sw-h1-tool sw-h1-desktool',
+              title: '原件库：随时查阅、下载、上传跨项目原始文件或一键转入全局知识库',
+              onClick: () => setOrigLibOpen(true),
+            },
+              navIcon(['M3.5 2.5h6l3 3v8h-9z', 'M9 2.5v3.5h3.5', 'M5.5 9h5']),
+              '原件库',
             ),
             h('button', {
               className: 'sw-btn sw-h1-tool sw-h1-desktool',
@@ -1325,8 +1382,8 @@ function Work(props: {
                       ? h('button', {
                         className: 'sw-mini pri' + (dispatchable === 0 && needFill === 0 ? ' sw-tb-run-idle' : ''),
                         disabled: pending['run'] || needFill > 0 || dispatchable === 0,
-                        // v0.45.14：不传 count —— 服务端按写池给每波上限，driver 每波现算余量。
-                        onClick: () => { void post('/run', {}) },
+                        // Prompt 320：点击「开工」先弹出生成范围选择弹窗（默认全选，一键即可全量开跑，也支持局部选章）
+                        onClick: () => setRunScopeOpen(true),
                         title: needFill > 0
                           ? '有 ' + String(needFill) + ' 个节点缺产物路径：先点右边「补全生成内容」'
                           : (ready.length === 0
@@ -1485,7 +1542,7 @@ function Work(props: {
       ...renderWorkOutlineDrawerNode({ collapsed, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
     // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
-    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
+    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
     asmPreviewOpen
       ? h(AssemblePreviewModal, {
         key: 'asm-preview',
@@ -1577,6 +1634,14 @@ function Work(props: {
         onClose: () => { setKbProjOpen(false); refreshKbRevisedCount() },
       })
       : null,
+    origLibOpen
+      ? h(OriginalsManagerModal, {
+        key: 'proj-orig-modal',
+        overSheet: true,
+        onClose: () => setOrigLibOpen(false),
+        toast: props.toast,
+      })
+      : null,
     chapterKbTarget != null
       ? h(ChapterKnowledgeModal, {
         key: 'chap-kb-' + chapterKbTarget.id,
@@ -1586,6 +1651,38 @@ function Work(props: {
         toast: props.toast,
         onSaved: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
         onClose: () => setChapterKbTarget(null),
+      })
+      : null,
+    kbReplaceTarget != null
+      ? h(KnowledgeReplaceUnitModal, {
+        key: 'kb-rep-' + (kbReplaceTarget.targetUnit?.id ?? kbReplaceTarget.chapterTitle ?? 'chapter'),
+        dir: path,
+        targetUnit: kbReplaceTarget.targetUnit,
+        chapterTitle: kbReplaceTarget.chapterTitle,
+        candidateUnits: kbReplaceTarget.candidateUnits,
+        toast: props.toast,
+        onReplaced: (res) => {
+          setKbReplaceTarget(null)
+          void refreshAfterLocalMutation()
+          pickSel(res.unitId)
+          props.toast(`已用知识库「${res.kbTitle}」替换「${res.unitTitle}」（v${String(res.n)} · 已设为待确认）`)
+        },
+        onClose: () => setKbReplaceTarget(null),
+      })
+      : null,
+    runScopeOpen
+      ? h(RunScopeModal, {
+        key: 'run-scope-modal',
+        mods,
+        allNodes: units,
+        canceledModIds: new Set((state?.nodes ?? []).filter((n) => n.type === 'module' && n.status === 'canceled').map((n) => n.id)),
+        headingNums: state?.headingNums?.detail,
+        busy: pending['run'] === true,
+        onConfirm: (selectedIds, isAll) => {
+          setRunScopeOpen(false)
+          void post('/run', isAll ? {} : { ids: selectedIds })
+        },
+        onClose: () => setRunScopeOpen(false),
       })
       : null,
   )
@@ -2032,8 +2129,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     setImOpen(false)
   }
   useEffect(() => installMobileSwipeBackGesture(), [])
-  useMobileBackHandler(dialog != null && dialog !== '', back, '返回首页')
-  useMobileBackHandler(isMainWorkbench && imOpen, closeImModal, '关闭助手')
+  useMobileBackHandler(dialog != null && dialog !== '', back, '返回首页', MOBILE_BACK_PRIORITY.PAGE)
+  useMobileBackHandler(isMainWorkbench && imOpen, closeImModal, '关闭助手', MOBILE_BACK_PRIORITY.MODAL)
 
   return h('div', {
     className: 'sw-root' + (themeMode === 'dark' ? ' sw-dark' : ''),

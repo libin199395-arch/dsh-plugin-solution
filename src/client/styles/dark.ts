@@ -1370,6 +1370,7 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-cs-prog-title,
 [data-sw-theme="dark"] .sw-cs-device-h{color:#93c5fd}
 [data-sw-theme="dark"] .sw-cs-prog-track{background:#141416}
+[data-sw-theme="dark"] .sw-cs-prog-hint{color:#93c5fd}
 [data-sw-theme="dark"] .sw-cs-acc-root,
 [data-sw-theme="dark"] .sw-cs-lbl,
 [data-sw-theme="dark"] .sw-cs-poll-hint,

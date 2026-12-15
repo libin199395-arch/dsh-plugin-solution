@@ -187,8 +187,11 @@ export const MANAGERS_CSS = `
 .sw-nlm-tagopt{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;border:none;background:transparent;color:var(--sw-ink);font:inherit;font-size:12px;padding:5px 8px;border-radius:6px;cursor:pointer;text-align:left}
 .sw-nlm-tagopt:hover{background:#eff6ff;color:#1d4ed8}
 .sw-nlm-tagopt-cnt{font-size:11px;color:#64748b;flex:none}
-.sw-nlm-tmgr-row{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--sw-line);border-radius:8px;background:#fff}
+.sw-nlm-tmgr-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--sw-line);border-radius:8px;background:#fff;box-sizing:border-box;min-width:0}
 .sw-nlm-tmgr-row+.sw-nlm-tmgr-row{margin-top:6px}
+@media (max-width:600px){
+  .sw-nlm-tmgr-row{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px;border-radius:8px}
+}
 /* Prompt 162：节点管理左侧 2 排筛选栏 + 纯白 Portal 筛选浮层 + 按需激活筛选芯片条 */
 .sw-nlm-qwrap{position:relative;flex:1 1 0;min-width:0;display:flex;align-items:center}
 .sw-nlm-qwrap .sw-nlm-q{width:100%;padding-right:24px}
@@ -1722,8 +1725,8 @@ textarea.sw-input{height:auto;padding:7px 10px}
 }
 @media (max-width:860px){
   .sw-vc-body{flex-direction:column}
-  .sw-vc-side{flex:0 0 auto;max-height:28vh;border-right:none;border-bottom:1px solid var(--sw-line)}
-  .sw-vc-mid{flex:0 0 auto;max-height:32vh;max-width:none;border-right:none;border-bottom:1px solid var(--sw-line)}
+  .sw-vc-body:not(.sw-mob-single)>.sw-vc-side{flex:0 0 auto;max-height:28vh;border-right:none;border-bottom:1px solid var(--sw-line)}
+  .sw-vc-body:not(.sw-mob-single)>.sw-vc-mid{flex:0 0 auto;max-height:32vh;max-width:none;border-right:none;border-bottom:1px solid var(--sw-line)}
   .sw-rl-edit-split{grid-template-columns:minmax(0,1fr)}
   .sw-rl-edit-col.left{border-right:none;border-bottom:1px solid var(--sw-line);max-height:38%}
 }
@@ -1742,6 +1745,7 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-cs-prog-track{position:relative;height:6px;border-radius:99px;background:#dbeafe;overflow:hidden}
 .sw-cs-prog-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#2563eb,#3b82f6);transition:width .24s ease}
 .sw-cs-prog-fill.indet{width:38%;position:absolute;left:0;top:0;animation:swCsIndet 1.2s ease-in-out infinite}
+.sw-cs-prog-hint{font-size:12px;color:#3b82f6;line-height:1.4}
 @keyframes swCsIndet{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}
 .sw-cs-card{background:#fff;border:1px solid var(--sw-line);border-radius:10px;padding:12px 14px}
 .sw-cs-conn{background:#f8fafc}

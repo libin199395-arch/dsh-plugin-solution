@@ -10,7 +10,7 @@ import type {
   ScenarioView, TemplateVarView, UnitForm,
 } from '../api.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { useMobileBackHandler } from './mobile-back-nav.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import {
   FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, PROMPT_CATS,
   Sheet, TemplateEditor, UiIcon,
@@ -140,7 +140,7 @@ export function NodeLibManager(props: {
   }, [fullscreen])
   const isFullscreen = !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
-  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回节点列表')
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回节点列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [rows, setRows] = useState<LibRow[]>([])
   const [allTags, setAllTags] = useState<Array<{ name: string; count: number }>>([])
   const [tagFilter, setTagFilter] = useState('')

@@ -15,6 +15,7 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ArtPreview } from './mdview.js'
 import { HScrollBar, InfoHelpButton, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { RedlineView } from './versions.js'
 import type {
   RevisionItem,
@@ -321,6 +322,11 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     loading: boolean
     error?: string
   } | null>(null)
+
+  useMobileBackHandler(true, () => props.onClose(), '关闭意见修订', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回意见列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(importOpen, () => { if (!importing) setImportOpen(false) }, '关闭导入意见', MOBILE_BACK_PRIORITY.SUBMODAL)
+  useMobileBackHandler(diffModal != null, () => setDiffModal(null), '关闭修订对比', MOBILE_BACK_PRIORITY.SUBMODAL)
 
   useEffect(() => {
     if (typeof document === 'undefined' || !isRevFullscreen) return

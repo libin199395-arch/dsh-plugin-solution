@@ -10,7 +10,7 @@ import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api
 import { PROMPT_SECTION_TITLES } from '../template.js'
 import type { NodeHandler } from '../gatelogic.js'
 import { LIGHT_PALETTE_OPTIONS, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
-import { useMobileBackHandler } from './mobile-back-nav.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 
 export type LibRow = ScenarioNodeRowView
 
@@ -686,7 +686,7 @@ export function SideDrawer(props: SideDrawerProps): unknown {
     window.addEventListener('keydown', onKey, true)
     return () => { window.removeEventListener('keydown', onKey, true) }
   }, [props.open])
-  useMobileBackHandler(props.open, () => onCloseRef.current(), '关闭抽屉')
+  useMobileBackHandler(props.open, () => onCloseRef.current(), '关闭抽屉', MOBILE_BACK_PRIORITY.PANE)
 
   if (!props.open) return null
   return h('div', {
@@ -769,7 +769,10 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
   }, [props.onClose, props.onEscape])
-  useMobileBackHandler(true, () => (props.onEscape ?? props.onClose)(), '关闭弹窗')
+  const sheetBackPriority = props.wrapClassName != null && props.wrapClassName.includes('over')
+    ? MOBILE_BACK_PRIORITY.SUBMODAL
+    : MOBILE_BACK_PRIORITY.MODAL
+  useMobileBackHandler(true, () => (props.onEscape ?? props.onClose)(), '关闭弹窗', sheetBackPriority)
   const raw = Array.isArray(props.children) ? props.children : (props.children == null ? [] : [props.children])
   // 兜一层：只放行"合法子节点"（字符串/数字/React 元素/数组），把误传的对象丢掉，
   // 免得一次 props 用错就把整块面板打崩（React #31）。
@@ -1184,7 +1187,7 @@ export function ImageLightbox(props: ImageLightboxProps): unknown {
     window.addEventListener('keydown', onKey, true)
     return () => { window.removeEventListener('keydown', onKey, true) }
   }, [props.src])
-  useMobileBackHandler(props.src !== '', () => onCloseRef.current(), '关闭预览')
+  useMobileBackHandler(props.src !== '', () => onCloseRef.current(), '关闭预览', MOBILE_BACK_PRIORITY.LIGHTBOX)
 
   if (props.src === '') return null
 

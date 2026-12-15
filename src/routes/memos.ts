@@ -9,6 +9,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import {
   detectAsrAudioFormat,
+  inspectCanonicalMono16kWav,
   normalizeQuickCaptureMode,
   readAsrConfigStatus,
   resolveAsrCredentials,
@@ -75,6 +76,84 @@ function decodeAudioBase64(raw: unknown): Buffer {
   const b64 = comma >= 0 ? trimmed.slice(comma + 1).trim() : trimmed
   if (b64 === '') throw new Error('录音音频数据为空')
   return Buffer.from(b64, 'base64')
+}
+
+type TranscribeMemoAudioOutcome =
+  | {
+    ok: true
+    engine: 'host-stt' | 'deepseek-asr'
+    text: string
+    durationMs: number
+    reportedDurationMs?: number
+  }
+  | {
+    ok: false
+    needConfig?: true
+    error?: string
+  }
+
+/**
+ * 统一语音便签转写调度：
+ *  1. 优先调用宿主免费 `ctx.speechToText`（需可用且音频为合法 16kHz 单声道 PCM16 WAV），成功时返回 `engine: 'host-stt'`（绝不计费）；
+ *  2. 宿主不可用或失败且已配置 DeepSeek API Key 时，无缝回退 DeepSeek ASR（返回 `engine: 'deepseek-asr'`）；
+ *  3. 未配置 DeepSeek Key 时：宿主 unavailable 走 `needConfig: true`，具体识别错误原样回传 `error`。
+ */
+async function transcribeMemoAudio(
+  deps: RouteDeps,
+  assetRoot: string,
+  audioBuf: Buffer,
+  fallbackDurationSec?: number,
+): Promise<TranscribeMemoAudioOutcome> {
+  const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
+  const hostStt = deps.hostSpeechToText
+  if (hostStt?.isAvailable() === true && inspectCanonicalMono16kWav(audioBuf).ok === true) {
+    let hostRes: Awaited<ReturnType<typeof hostStt.transcribe>>
+    try {
+      hostRes = await hostStt.transcribe({ audio: audioBuf, language: 'zh-CN' })
+    } catch (e) {
+      hostRes = { ok: false, message: errText(e) }
+    }
+    if (hostRes.ok) {
+      return {
+        ok: true,
+        engine: 'host-stt',
+        text: hostRes.text,
+        durationMs: hostRes.durationMs,
+        reportedDurationMs: hostRes.durationMs,
+      }
+    }
+    if (creds.apiKey === '') {
+      if (hostRes.unavailable === true) {
+        return { ok: false, needConfig: true }
+      }
+      return { ok: false, error: hostRes.message || '系统语音识别失败' }
+    }
+  }
+
+  if (creds.apiKey === '') {
+    return { ok: false, needConfig: true }
+  }
+
+  try {
+    const asr = await transcribeWithDeepSeekAsr({
+      audio: audioBuf,
+      apiKey: creds.apiKey,
+      endpoint: creds.endpoint,
+      fetchImpl: deps.asrFetch,
+    })
+    const durationMs = asr.durationMs != null && asr.durationMs > 0
+      ? asr.durationMs
+      : Math.max(500, Math.round((fallbackDurationSec ?? 1) * 1000))
+    return {
+      ok: true,
+      engine: 'deepseek-asr',
+      text: asr.text,
+      durationMs,
+      ...(asr.durationMs != null ? { reportedDurationMs: asr.durationMs } : {}),
+    }
+  } catch (asrErr) {
+    return { ok: false, error: errText(asrErr) }
+  }
 }
 
 const AUDIO_MIME_BY_EXT: Record<string, string> = {
@@ -145,7 +224,11 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
       run: async (_req, res) => {
         try {
           const status = readAsrConfigStatus(deps.stateDir, process.env, assetRoot)
-          sendJson(res, 200, { ok: true, ...status })
+          sendJson(res, 200, {
+            ok: true,
+            ...status,
+            hostSttAvailable: deps.hostSpeechToText?.isAvailable() === true,
+          })
         } catch (e) {
           sendErr(res, 500, '读取语音转写配置失败：' + errText(e))
         }
@@ -172,7 +255,11 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             ...(typeof body.syncToCloud === 'boolean' ? { syncToCloud: body.syncToCloud } : {}),
             ...(quickCaptureMode !== undefined ? { quickCaptureMode } : {}),
           }, process.env, assetRoot)
-          return sendJson(res, 200, { ok: true, ...status })
+          return sendJson(res, 200, {
+            ok: true,
+            ...status,
+            hostSttAvailable: deps.hostSpeechToText?.isAvailable() === true,
+          })
         } catch (e) {
           return sendErr(res, 400, errText(e))
         }
@@ -224,51 +311,19 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             })
           })
 
-          const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
-          if (creds.apiKey === '') {
-            return sendJson(res, 200, {
-              ok: true,
-              item: created.item,
-              items: created.items,
-              transcribed: false,
-              needConfig: true,
-              file,
-            })
-          }
-
-          try {
-            const asr = await transcribeWithDeepSeekAsr({
-              audio: audioBuf,
-              apiKey: creds.apiKey,
-              endpoint: creds.endpoint,
-              fetchImpl: deps.asrFetch,
-            })
-            const finalText = asr.text !== '' ? asr.text : '（未识别到清晰语音内容）'
-            const finalDur = asr.durationMs != null
-              ? Math.round((asr.durationMs / 1000) * 10) / 10
-              : rawDuration
-            const billAudioMs = asr.durationMs != null && asr.durationMs > 0
-              ? asr.durationMs
-              : Math.max(500, Math.round((rawDuration ?? 1) * 1000))
-            recordAsrBilling(deps.stateDir, {
-              projectDir: safeProjDir,
-              projectName,
-              audioMs: billAudioMs,
-            })
-            const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, created.item.id, {
-              content: finalText,
-              ...(finalDur !== undefined ? { audioDurationSec: finalDur } : {}),
-              transcribeError: '',
-            }))
-            return sendJson(res, 200, {
-              ok: true,
-              item: updated.item,
-              items: updated.items,
-              transcribed: true,
-              file,
-            })
-          } catch (asrErr) {
-            const msg = errText(asrErr)
+          const outcome = await transcribeMemoAudio(deps, assetRoot, audioBuf, rawDuration)
+          if (!outcome.ok) {
+            if (outcome.needConfig === true) {
+              return sendJson(res, 200, {
+                ok: true,
+                item: created.item,
+                items: created.items,
+                transcribed: false,
+                needConfig: true,
+                file,
+              })
+            }
+            const msg = outcome.error || '语音转写失败'
             const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, created.item.id, {
               content: VOICE_PENDING_TEXT,
               transcribeError: msg,
@@ -282,6 +337,31 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
               file,
             })
           }
+
+          const finalText = outcome.text !== '' ? outcome.text : '（未识别到清晰语音内容）'
+          const finalDur = outcome.reportedDurationMs != null
+            ? Math.round((outcome.reportedDurationMs / 1000) * 10) / 10
+            : rawDuration
+          if (outcome.engine === 'deepseek-asr') {
+            recordAsrBilling(deps.stateDir, {
+              projectDir: safeProjDir,
+              projectName,
+              audioMs: outcome.durationMs,
+            })
+          }
+          const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, created.item.id, {
+            content: finalText,
+            ...(finalDur !== undefined ? { audioDurationSec: finalDur } : {}),
+            transcribeError: '',
+          }))
+          return sendJson(res, 200, {
+            ok: true,
+            item: updated.item,
+            items: updated.items,
+            transcribed: true,
+            engine: outcome.engine,
+            file,
+          })
         } catch (e) {
           const msg = errText(e)
           const status = msg.includes('8 MiB') ? 413 : 400
@@ -310,30 +390,37 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
         if (audioPath == null || !existsSync(audioPath)) {
           return sendErr(res, 404, '关联录音文件不存在')
         }
-        const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
-        if (creds.apiKey === '') {
-          return sendErr(res, 400, '尚未配置 DeepSeek 语音转文字 API Key', { needConfig: true })
-        }
         try {
           const audioBuf = readFileSync(audioPath)
-          const asr = await transcribeWithDeepSeekAsr({
-            audio: audioBuf,
-            apiKey: creds.apiKey,
-            endpoint: creds.endpoint,
-            fetchImpl: deps.asrFetch,
-          })
-          const finalText = asr.text !== '' ? asr.text : '（未识别到清晰语音内容）'
-          const finalDur = asr.durationMs != null
-            ? Math.round((asr.durationMs / 1000) * 10) / 10
+          const outcome = await transcribeMemoAudio(deps, assetRoot, audioBuf, targetMemo.audioDurationSec)
+          if (!outcome.ok) {
+            if (outcome.needConfig === true) {
+              return sendErr(res, 400, '尚未配置 DeepSeek 语音转文字 API Key', { needConfig: true })
+            }
+            const msg = outcome.error || '语音转写失败'
+            const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, memoId, {
+              transcribeError: msg,
+            }))
+            return sendJson(res, 200, {
+              ok: true,
+              item: updated.item,
+              items: updated.items,
+              transcribed: false,
+              transcribeError: msg,
+              file,
+            })
+          }
+          const finalText = outcome.text !== '' ? outcome.text : '（未识别到清晰语音内容）'
+          const finalDur = outcome.reportedDurationMs != null
+            ? Math.round((outcome.reportedDurationMs / 1000) * 10) / 10
             : targetMemo.audioDurationSec
-          const billAudioMs = asr.durationMs != null && asr.durationMs > 0
-            ? asr.durationMs
-            : Math.max(500, Math.round((targetMemo.audioDurationSec ?? 1) * 1000))
-          recordAsrBilling(deps.stateDir, {
-            projectDir: targetMemo.projectDir,
-            projectName: targetMemo.projectName,
-            audioMs: billAudioMs,
-          })
+          if (outcome.engine === 'deepseek-asr') {
+            recordAsrBilling(deps.stateDir, {
+              projectDir: targetMemo.projectDir,
+              projectName: targetMemo.projectName,
+              audioMs: outcome.durationMs,
+            })
+          }
           const updated = await withMemoWriteLock(assetRoot, () => updateHomeMemo(assetRoot, memoId, {
             content: finalText,
             ...(finalDur !== undefined ? { audioDurationSec: finalDur } : {}),
@@ -344,6 +431,7 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             item: updated.item,
             items: updated.items,
             transcribed: true,
+            engine: outcome.engine,
             file,
           })
         } catch (e) {

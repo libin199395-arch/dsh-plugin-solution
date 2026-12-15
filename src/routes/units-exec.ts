@@ -415,12 +415,24 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         const explicit = Number.isFinite(asked) && asked > 0
         // 自动模式给一个足够大的上限，真正每波派几个由 driver 现算（写池余量、宿主余额）
         const count = explicit ? Math.max(1, Math.min(writeSlots, asked)) : Number.MAX_SAFE_INTEGER
+        const rawScopeIds = Array.isArray(body.ids)
+          ? body.ids
+          : (Array.isArray(body.scopeIds) ? body.scopeIds : [])
+        const scopeIds = [...new Set(
+          rawScopeIds
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter((x) => x !== ''),
+        )]
+        const scoped = scopeIds.length > 0
         if (isAutoRunning(project)) return sendErr(res, 409, '这个项目已有一轮在跑', { running: true })
         const pk = projectKey(project)
         runs.set(pk, { startedAt: new Date().toISOString() })
         // 立即返回，前端轮询 /state 看进度（子代理可能跑几分钟，不能挂住 HTTP）
-        // R12：开工 = 跑到没有可派单元为止；count 只是每波并发上限（写池），不是总闸门
-        void runWave(project, count, drv, undefined, { autoContinue: true })
+        // R12 / Prompt 320：开工 = 跑到没有可派单元为止；传入 scopeIds 时仅在所选范围内逐波推进
+        void runWave(project, count, drv, undefined, {
+          autoContinue: true,
+          ...(scoped ? { scopeIds } : {}),
+        })
           .then((r) => {
             const cur = runs.get(pk) ?? { startedAt: new Date().toISOString() }
             runs.set(pk, { ...cur, runId: r.runId, finishedAt: new Date().toISOString(), result: r, error: r.error })
@@ -432,7 +444,13 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
             deps.log('run crashed: ' + (e instanceof Error ? e.message : String(e)))
           })
         // count = 面板要显示的"每波最多几个"（生效并发）；explicit 时就是调用方给的硬上限
-        return sendJson(res, 200, { ok: true, started: true, count: explicit ? count : writeSlots, auto: !explicit })
+        return sendJson(res, 200, {
+          ok: true,
+          started: true,
+          count: explicit ? count : writeSlots,
+          auto: !explicit,
+          ...(scoped ? { scoped: true, scopeCount: scopeIds.length } : {}),
+        })
       },
     },
     /**

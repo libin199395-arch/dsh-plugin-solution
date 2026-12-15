@@ -11,6 +11,16 @@ export const SWIPE_BACK_HINT_PX = 28
 export const SWIPE_BACK_AXIS_RATIO = 1.8
 export const SWIPE_BACK_MAX_MS = 750
 
+/** 移动端返回栈层级优先级（数值越大越优先退栈；同级按压栈顺序后进先出 LIFO） */
+export const MOBILE_BACK_PRIORITY = {
+  PAGE: 10,       // 页面根级（如项目工作台 → 返回首页）
+  PANE: 20,       // 页内次级视图/抽屉（如节点详情 → 返回目录、首页待办/便签抽屉、大纲抽屉）
+  MODAL: 30,      // 一级弹窗/全屏工作台（Sheet、版本管理、合稿预览、意见修订、导入方案、助手、账单）
+  MODAL_PANE: 40, // 弹窗内部详情切回列表（知识库/节点管理/原件管理/版本管理/意见修订/导入比对/助手详情）
+  SUBMODAL: 50,   // 叠加在弹窗之上的二级子弹窗/对比层（差异对比、合稿对比、overSheet、速记、语音设置）
+  LIGHTBOX: 60,   // 最顶层全屏看图/双图对比灯箱
+} as const
+
 const BACK_DEBOUNCE_MS = 220
 const BACK_TOKEN_KEY = '__swBackToken'
 
@@ -31,12 +41,14 @@ export interface SwipeBackGestureResult {
 
 export interface MobileBackEntry {
   label?: string
+  priority?: number
   onBack: () => void
 }
 
 interface BackStackItem {
   token: string
   label: string
+  priority: number
   onBack: () => void
   hasHistoryEntry: boolean
 }
@@ -212,6 +224,24 @@ function recycleHistoryToken(item: BackStackItem): void {
   }
 }
 
+/**
+ * 选取当前返回栈应最先响应的条目索引：
+ * 始终返回 priority 最大且同级中最后压栈（索引最大）的条目，彻底根除 React 子先父后 useEffect 导致的越级直退。
+ */
+export function pickTopBackIndex(): number {
+  if (backStack.length === 0) return -1
+  let bestIdx = 0
+  let bestPriority = backStack[0].priority
+  for (let i = 1; i < backStack.length; i += 1) {
+    const p = backStack[i].priority
+    if (p >= bestPriority) {
+      bestPriority = p
+      bestIdx = i
+    }
+  }
+  return bestIdx
+}
+
 function handlePopState(): void {
   if (pendingProgrammaticBacks > 0) {
     pendingProgrammaticBacks -= 1
@@ -221,8 +251,9 @@ function handlePopState(): void {
   if (lastSwipeTriggerAt > 0 && now - lastSwipeTriggerAt < BACK_DEBOUNCE_MS) {
     return
   }
-  if (backStack.length === 0) return
-  const top = backStack.pop()
+  const idx = pickTopBackIndex()
+  if (idx < 0) return
+  const [top] = backStack.splice(idx, 1)
   if (top == null) return
   // 浏览器本次 popstate 已弹出栈顶历史记录，回收标记置为 false 防止卸载时二次 history.back()
   top.hasHistoryEntry = false
@@ -263,6 +294,9 @@ export function registerMobileBackHandler(entry: MobileBackEntry): () => void {
   const item: BackStackItem = {
     token,
     label,
+    priority: typeof entry.priority === 'number' && Number.isFinite(entry.priority)
+      ? entry.priority
+      : MOBILE_BACK_PRIORITY.MODAL,
     onBack: entry.onBack,
     hasHistoryEntry,
   }
@@ -292,7 +326,9 @@ export function triggerTopMobileBack(): boolean {
   ) {
     return false
   }
-  const top = backStack.pop()
+  const idx = pickTopBackIndex()
+  if (idx < 0) return false
+  const [top] = backStack.splice(idx, 1)
   if (top == null) return false
   lastSwipeTriggerAt = now
   recycleHistoryToken(top)
@@ -431,7 +467,8 @@ export function installMobileSwipeBackGesture(): () => void {
         elapsedMs: Date.now() - tracking.startAt,
       })
       if (res.allowed && res.direction != null && absX >= SWIPE_BACK_HINT_PX) {
-        const topLabel = backStack[backStack.length - 1]?.label ?? '返回上一级'
+        const topIdx = pickTopBackIndex()
+        const topLabel = (topIdx >= 0 ? backStack[topIdx]?.label : undefined) ?? '返回上一级'
         updateSwipePill(res.direction, res.progress, res.triggered, topLabel)
       } else {
         hideSwipePill()
