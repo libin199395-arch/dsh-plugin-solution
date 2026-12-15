@@ -16,9 +16,11 @@ import {
 import { API, apiGet, apiPost } from './http.js'
 import { QuickCaptureSheet } from './quick-capture-sheet.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
+import { getDshmBridges } from './dshm-file.js'
 import {
   VOICE_MIN_DURATION_SEC,
   createVoiceRecorder,
+  detectDshmNativeCaptureBridge,
   type VoiceRecorderController,
   type VoiceRecordingResult,
 } from './voice-recorder.js'
@@ -82,6 +84,7 @@ export interface AsrConfigStatusView {
   syncToCloud: boolean
   quickCaptureMode: QuickCaptureMode
   hostSttAvailable?: boolean
+  hostSttDiag?: string
 }
 
 interface VoiceResultBannerState {
@@ -396,6 +399,7 @@ function AsrConfigModal(props: {
           syncToCloud: j.syncToCloud !== false,
           quickCaptureMode: mode,
           hostSttAvailable: j.hostSttAvailable === true,
+          hostSttDiag: typeof j.hostSttDiag === 'string' ? j.hostSttDiag : '',
         }
         setStatus(st)
         setQuickCaptureMode(mode)
@@ -433,6 +437,7 @@ function AsrConfigModal(props: {
         syncToCloud: nextSync,
         quickCaptureMode: nextMode,
         hostSttAvailable: nextHostStt,
+        hostSttDiag: typeof j.hostSttDiag === 'string' ? j.hostSttDiag : '',
       })
       setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
@@ -476,6 +481,7 @@ function AsrConfigModal(props: {
         syncToCloud: nextSync,
         quickCaptureMode: nextMode,
         hostSttAvailable: j.hostSttAvailable === true,
+        hostSttDiag: typeof j.hostSttDiag === 'string' ? j.hostSttDiag : '',
       })
       setQuickCaptureMode(nextMode)
       setSyncToCloud(nextSync)
@@ -506,6 +512,8 @@ function AsrConfigModal(props: {
     : ''
 
   const hostSttAvailable = status?.hostSttAvailable === true
+  const inDshmShell = getDshmBridges() != null
+  const hasNativeCapture = detectDshmNativeCaptureBridge() != null
   const foldAsrSection = quickCaptureMode === 'ime' || hostSttAvailable
   const showAsrSection = !foldAsrSection || asrExpanded
 
@@ -612,6 +620,12 @@ function AsrConfigModal(props: {
                 onInput: (e: { target: { value: string } }) => setEndpoint(e.target.value),
               }),
             ),
+          )
+          : null,
+
+        status != null && !hostSttAvailable && inDshmShell
+          ? h('div', { className: 'sw-asr-note', role: 'status' },
+            `端侧语音诊断：${status.hostSttDiag || '未检测到宿主 speechToText'} · 原生录音桥：${hasNativeCapture ? '已就绪' : '未注入'}`,
           )
           : null,
 

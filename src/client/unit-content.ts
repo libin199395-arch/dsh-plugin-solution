@@ -3,7 +3,16 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
-import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
+import {
+  hasDshmFilePreviewBridge,
+  hasDshmReadAloudBridge,
+  hasDshmTextShareBridge,
+  invokeDshmFilePreview,
+  invokeDshmReadAloud,
+  invokeDshmTextShare,
+  joinClientPath,
+  stripMarkdownForSpeech,
+} from './dshm-file.js'
 import { ArtPreview, contentMediaUrl, isWordNativeVectorPath, localizeInfoList, wordVectorFallbackText, type HighlightSpec } from './mdview.js'
 import { ArtifactEditModal } from './artifact-edit.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
@@ -134,6 +143,8 @@ export function UnitContent(p: UnitContentProps): unknown {
    * 二进制产物不再显示「不是文本文件（含 NUL 字节）」这种内部原因；图片仍照旧在卡片下面渲染。
    */
   const outIsPlainText = /\.(md|markdown|txt)$/i.test(n.output)
+  const canReadAloud = hasDshmReadAloudBridge()
+  const canShareText = hasDshmTextShareBridge()
   const outName = n.output === '' ? '' : (n.output.split(/[\\/]/).pop() ?? '')
   const outKind = materialFileKind(outName)
   const outExt = (/\.([a-z0-9]+)$/i.exec(n.output)?.[1] ?? '').toLowerCase()
@@ -327,6 +338,45 @@ export function UnitContent(p: UnitContentProps): unknown {
                 h('path', { d: 'M3.5 2.5h9v11h-9zM6 5.5h4M8 4.2v4.6M5.8 7l2.2 2.2L10.2 7M5.5 11.2h5' }),
               ),
               isMobile ? '存知识' : '存入知识库',
+            )
+            : null,
+          !isForm && outIsPlainText && body != null && body.trim() !== '' && canReadAloud
+            ? h('button', {
+              type: 'button',
+              className: 'sw-art-btn',
+              title: '使用系统语音朗读本节正文',
+              onClick: () => {
+                const r = invokeDshmReadAloud(stripMarkdownForSpeech(body))
+                p.toast(r.ok ? '已开始系统朗读' : r.error)
+              },
+            },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                h('path', { d: 'M2.5 6h2.6l3.2-2.6v9.2L5.1 10H2.5z' }),
+                h('path', { d: 'M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 3.8a6 6 0 0 1 0 8.4' }),
+              ),
+              '朗读',
+            )
+            : null,
+          !isForm && outIsPlainText && body != null && body.trim() !== '' && canShareText
+            ? h('button', {
+              type: 'button',
+              className: 'sw-art-btn',
+              title: '通过系统分享发送本节纯文本正文',
+              onClick: () => {
+                const cleaned = stripMarkdownForSpeech(body)
+                const title = (n.title ?? '').trim()
+                const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
+                const r = invokeDshmTextShare(payload)
+                p.toast(r.ok ? '已调起系统分享' : r.error)
+              },
+            },
+              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                h('circle', { cx: 12, cy: 3.5, r: 1.8 }),
+                h('circle', { cx: 4, cy: 8, r: 1.8 }),
+                h('circle', { cx: 12, cy: 12.5, r: 1.8 }),
+                h('path', { d: 'M5.6 7.1l4.8-2.7M5.6 8.9l4.8 2.7' }),
+              ),
+              '分享',
             )
             : null,
           p.artifactBtn ?? null,

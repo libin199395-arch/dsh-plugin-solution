@@ -435,6 +435,23 @@ export function createHostConvertPdf(
 
 const HOST_STT_UNAVAILABLE_RE = /无可用\s*provider|no\s+.*provider|provider\s+is\s+no\s+longer\s+registered|not\s+registered|not\s+available|\bunavailable\b|未注册|不可用/i
 
+function countProvidersFromList(raw: unknown): { known: boolean; count: number } {
+  if (raw == null) return { known: true, count: 0 }
+  if (Array.isArray(raw)) return { known: true, count: raw.length }
+  if (typeof (raw as { then?: unknown }).then === 'function') {
+    return { known: false, count: -1 }
+  }
+  if (typeof (raw as { size?: unknown }).size === 'number') {
+    return { known: true, count: (raw as { size: number }).size }
+  }
+  if (typeof (raw as Iterable<unknown>)[Symbol.iterator] === 'function') {
+    let n = 0
+    for (const _item of raw as Iterable<unknown>) n += 1
+    return { known: true, count: n }
+  }
+  return { known: false, count: -1 }
+}
+
 /**
  * 构造宿主系统级免费语音识别桥接（DSHM Cordis `ctx.speechToText` 服务）：
  *  - `isAvailable()` 每次实时探测服务与已注册 provider 列表，绝不缓存旧引用；
@@ -448,28 +465,48 @@ export function createHostSpeechToText(
   const resolveService = (): HostSpeechToTextService | undefined => {
     try {
       const svc = resolveSvc('speechToText')
-      return svc != null && typeof svc === 'object' ? (svc as HostSpeechToTextService) : undefined
+      return svc != null && (typeof svc === 'object' || typeof svc === 'function')
+        ? (svc as HostSpeechToTextService)
+        : undefined
     } catch {
       return undefined
     }
   }
 
-  return {
-    isAvailable: () => {
-      const svc = resolveService()
-      if (svc == null || typeof svc.resolve !== 'function' || typeof svc.transcribe !== 'function') {
-        return false
+  const probe = (): { available: boolean; reason: string } => {
+    const svc = resolveService()
+    if (svc == null) {
+      return { available: false, reason: '宿主未提供 speechToText 服务' }
+    }
+    const hasResolve = typeof svc.resolve === 'function'
+    const hasTranscribe = typeof svc.transcribe === 'function'
+    if (!hasResolve || !hasTranscribe) {
+      const missing = [!hasResolve ? 'resolve' : '', !hasTranscribe ? 'transcribe' : ''].filter(Boolean).join('/')
+      const keys = Object.keys(svc as object).slice(0, 8).join(',')
+      return {
+        available: false,
+        reason: `speechToText 缺少 ${missing} 方法${keys !== '' ? `（成员：${keys}）` : ''}`,
       }
-      if (typeof svc.listProviders === 'function') {
-        try {
-          const list = svc.listProviders()
-          if (!Array.isArray(list) || list.length === 0) return false
-        } catch {
-          return false
+    }
+    if (typeof svc.listProviders === 'function') {
+      try {
+        const info = countProvidersFromList(svc.listProviders())
+        if (info.known && info.count === 0) {
+          return { available: false, reason: '宿主已提供 speechToText，但未注册可用识别引擎（listProviders 为空）' }
+        }
+      } catch (e) {
+        return {
+          available: false,
+          reason: 'speechToText.listProviders 异常：' + (e instanceof Error ? e.message : String(e)),
         }
       }
-      return true
-    },
+    }
+    return { available: true, reason: 'ok' }
+  }
+
+  return {
+    isAvailable: () => probe().available,
+    diagnose: () => probe().reason,
     transcribe: async (input) => {
       const svc = resolveService()
       if (svc == null || typeof svc.resolve !== 'function' || typeof svc.transcribe !== 'function') {
@@ -731,12 +768,39 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
 
   try { mkdirSync(stateDir, { recursive: true }) } catch { /* 建目录失败不阻断装配 */ }
 
-  const resolve = (name: string): unknown => {
-    const self = ctx as unknown as { get?: (n: string) => unknown }
-    if (typeof self.get === 'function') {
-      try { return self.get(name) } catch { /* 退到属性 */ }
+  const tryGetSvc = (target: unknown, name: string): unknown => {
+    if (target == null || typeof target !== 'object') return undefined
+    const rec = target as { get?: (n: string, strict?: boolean) => unknown; [k: string]: unknown }
+    if (typeof rec.get === 'function') {
+      try { const v = rec.get(name); if (v != null) return v } catch { /* 继续 */ }
+      try { const v = rec.get(name, false); if (v != null) return v } catch { /* 继续 */ }
     }
-    return (ctx as unknown as Record<string, unknown>)[name]
+    try { const v = rec[name]; if (v != null) return v } catch { /* 退回 */ }
+    return undefined
+  }
+
+  let injectedSpeechToText: unknown
+  try {
+    ctx.inject(['speechToText'], (sttSub) => {
+      const found = tryGetSvc(sttSub, 'speechToText')
+      injectedSpeechToText = found
+      log('speechToText service injected', { available: found != null })
+      return () => {
+        if (injectedSpeechToText === found) injectedSpeechToText = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 speechToText 注入时静默降级 */ }
+
+  const resolve = (name: string): unknown => {
+    if (name === 'speechToText' && injectedSpeechToText != null) return injectedSpeechToText
+    const direct = tryGetSvc(ctx, name)
+    if (direct != null) return direct
+    const root = (ctx as unknown as { root?: unknown }).root
+    if (root != null && root !== ctx) {
+      const fromRoot = tryGetSvc(root, name)
+      if (fromRoot != null) return fromRoot
+    }
+    return undefined
   }
 
   /** Prompt 186 / 301：幂等注册唯一「方案工作台」统一工作区并记录一次 workspaceRegistry 公开方法探测日志 */
@@ -979,14 +1043,17 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     const ws = (sub as unknown as HostCtx).webServer
     if (ws == null) throw new Error('dsh-plugin-solution 需要 webServer 服务（web profile 才提供）')
     const resolveFromSub = (n: string): unknown => {
-      const s = sub as unknown as { get?: (x: string) => unknown }
-      if (typeof s.get === 'function') {
-        try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
-      }
+      if (n === 'speechToText' && injectedSpeechToText != null) return injectedSpeechToText
+      const fromSub = tryGetSvc(sub, n)
+      if (fromSub != null) return fromSub
       return resolve(n)
     }
     const hostConvertPdf = createHostConvertPdf(resolveFromSub, log)
     const hostSpeechToText = createHostSpeechToText(resolveFromSub, log)
+    log('hostSpeechToText initial probe', {
+      available: hostSpeechToText.isAvailable(),
+      diag: hostSpeechToText.diagnose?.() ?? '',
+    })
     registerUnifiedWorkspace(resolveFromSub)
     const hostDriverDeps: DriverDeps = {
       resolve: (n) => {

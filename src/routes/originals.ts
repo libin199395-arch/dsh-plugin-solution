@@ -61,11 +61,14 @@ import {
   deleteOutputFiles,
   errText,
   normPathOf,
+  openFileWithSystem,
   projectOf,
   readBody,
+  resolveDshmBridgeFilePath,
   sameOrigin,
   sendErr,
   sendJson,
+  shouldUseClientBridge,
   targetOf,
   withinDir,
   type RouteDeps,
@@ -1448,6 +1451,65 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
           return sendErr(res, delRes.status, delRes.error ?? delRes.failed[0]?.error ?? '删除项目成稿失败')
         }
         sendJson(res, 200, { ok: true, deleted: resolved.file.rel })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/open-file',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const id = typeof body.id === 'string' ? body.id.trim() : ''
+        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
+        const item = getOriginalMeta(dataRoot, id)
+        const fileAbs = resolveOriginalFilePath(dataRoot, id)
+        if (item == null || fileAbs == null) return sendErr(res, 404, '原件文件不存在')
+        if (isBlockedOriginalExt(extname(fileAbs).toLowerCase())) {
+          return sendErr(res, 400, '出于安全考虑，不允许直接打开该类型文件')
+        }
+        const platform = deps.platform ?? process.platform
+        if (shouldUseClientBridge(body, platform)) {
+          const forShare = body.share === true
+          const staged = resolveDshmBridgeFilePath(fileAbs, { forShare, log: deps.log })
+          deps.log((forShare ? 'originals-share-file' : 'originals-open-file') + ' (dshm-bridge) ' + staged.path)
+          return sendJson(res, 200, {
+            ok: true,
+            via: 'dshm-bridge',
+            path: staged.path,
+            ...(staged.published ? { published: true } : {}),
+          })
+        }
+        const launched = openFileWithSystem(fileAbs, dirname(fileAbs), deps, 'originals-open-file', platform)
+        if (!launched.ok) return sendErr(res, launched.code, launched.error)
+        return sendJson(res, 200, { ok: true })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/originals/export-open-file',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dialog = targetOf(body)
+        const rel = typeof body.rel === 'string' ? body.rel.trim() : ''
+        const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
+        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
+        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
+        const platform = deps.platform ?? process.platform
+        if (shouldUseClientBridge(body, platform)) {
+          const forShare = body.share === true
+          const staged = resolveDshmBridgeFilePath(resolved.file.abs, { forShare, log: deps.log })
+          deps.log((forShare ? 'originals-export-share-file' : 'originals-export-open-file') + ' (dshm-bridge) ' + staged.path)
+          return sendJson(res, 200, {
+            ok: true,
+            via: 'dshm-bridge',
+            path: staged.path,
+            ...(staged.published ? { published: true } : {}),
+          })
+        }
+        const launched = openFileWithSystem(resolved.file.abs, dirname(resolved.file.abs), deps, 'originals-export-open-file', platform)
+        if (!launched.ok) return sendErr(res, launched.code, launched.error)
+        return sendJson(res, 200, { ok: true })
       },
     },
   ]

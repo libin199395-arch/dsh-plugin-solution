@@ -20,6 +20,7 @@ import {
   type HomeTodoSide,
 } from './home-todo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
+import { hasDshmTextShareBridge, invokeDshmTextShare } from './dshm-file.js'
 import { SW_FOCUS_MEMO_EVENT, requestOpenAsrConfig } from './voice-memo-hud.js'
 
 export * from './home-memo-logic.js'
@@ -79,6 +80,7 @@ export interface HomeMemosController {
   handleConvertMemoToTodo: (memo: HomeMemoItem) => Promise<boolean>
   handleSaveTodoAsMemo: (todo: HomeTodoItem) => Promise<boolean>
   handleRetranscribeMemo: (memo: HomeMemoItem) => Promise<void>
+  toast: (s: string) => void
 }
 
 export function useHomeMemosController(opts: {
@@ -325,6 +327,7 @@ export function useHomeMemosController(opts: {
     handleConvertMemoToTodo,
     handleSaveTodoAsMemo,
     handleRetranscribeMemo,
+    toast: opts.toast,
   }
 }
 
@@ -359,6 +362,25 @@ function memoToTodoIconSvg(): unknown {
   },
     h('rect', { x: 2.2, y: 2.6, width: 11.6, height: 10.8, rx: 2 }),
     h('path', { d: 'M5.2 8.2l1.9 1.9 3.8-4' }),
+  )
+}
+
+function memoShareIconSvg(): unknown {
+  return h('svg', {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.55,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  },
+    h('circle', { cx: 11.8, cy: 3.4, r: 1.8 }),
+    h('circle', { cx: 4.2, cy: 8, r: 1.8 }),
+    h('circle', { cx: 11.8, cy: 12.6, r: 1.8 }),
+    h('path', { d: 'M5.8 7.1l4.4-2.7M5.8 8.9l4.4 2.7' }),
   )
 }
 
@@ -437,6 +459,7 @@ export interface HomeMemoColumnProps {
   onRetryTranscribe?: (memo: HomeMemoItem) => void
   onToggleSide: () => void
   onCollapseOrClose: () => void
+  toast?: (s: string) => void
 }
 
 type MemoPopMenu = '' | 'draft-proj' | `card-proj:${string}`
@@ -586,6 +609,7 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
   }
 
   const memoStatLabel = props.memos.length > 0 ? `${props.memos.length} 条` : '暂无'
+  const canShareText = hasDshmTextShareBridge()
 
   return h('div', { ref: rootRef, className: 'sw-todo-col-in sw-memo-col-in' },
     h('div', { className: 'sw-home-head sw-memo-head' },
@@ -820,6 +844,20 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
                   'aria-label': '转为待办事项',
                   onClick: () => { void props.onConvertToTodo(item) },
                 }, memoToTodoIconSvg()),
+                canShareText && ((item.title ?? '') + (item.content ?? '')).trim() !== ''
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-memo-icbtn',
+                    title: '分享便签',
+                    'aria-label': '分享便签',
+                    onClick: () => {
+                      const parts = [(item.title ?? '').trim(), (item.content ?? '').trim()].filter((s) => s !== '')
+                      const r = invokeDshmTextShare(parts.join('\n'))
+                      if (r.ok) props.toast?.('已调起系统分享')
+                      else props.toast?.(r.error)
+                    },
+                  }, memoShareIconSvg())
+                  : null,
                 h('button', {
                   type: 'button',
                   className: 'sw-memo-icbtn is-del',
@@ -1044,6 +1082,7 @@ export function renderHomeMemoSideMount(
       onOpenProject,
       onToggleSide,
       onCollapseOrClose: ctrl.collapseSideMemo,
+      toast: ctrl.toast,
     }),
   )
 }
@@ -1084,6 +1123,7 @@ export function renderHomeMemoDrawerMount(
         onOpenProject: openProjAndClose,
         onToggleSide,
         onCollapseOrClose: ctrl.closeMemoDrawer,
+        toast: ctrl.toast,
       }),
     ),
   )

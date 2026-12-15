@@ -24,6 +24,13 @@ import {
   type EditableBlock,
 } from './blockeditor.js'
 import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
+import {
+  hasDshmReadAloudBridge,
+  hasDshmTextShareBridge,
+  invokeDshmReadAloud,
+  invokeDshmTextShare,
+  stripMarkdownForSpeech,
+} from './dshm-file.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
@@ -1814,6 +1821,33 @@ export function KnowledgeBaseModal(props: {
                         onClick: () => setEditView('edit'),
                       }, '编辑'),
                     ),
+
+                    editView === 'view' && editContent.trim() !== '' && hasDshmReadAloudBridge()
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        title: '使用系统语音朗读当前知识正文',
+                        onClick: () => {
+                          const r = invokeDshmReadAloud(stripMarkdownForSpeech(editContent))
+                          props.toast(r.ok ? '已开始系统朗读' : r.error)
+                        },
+                      }, '朗读')
+                      : null,
+
+                    editView === 'view' && editContent.trim() !== '' && hasDshmTextShareBridge()
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        title: '通过系统分享发送当前知识纯文本',
+                        onClick: () => {
+                          const cleaned = stripMarkdownForSpeech(editContent)
+                          const title = editTitle.trim() || detail.meta.title.trim()
+                          const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
+                          const r = invokeDshmTextShare(payload)
+                          props.toast(r.ok ? '已调起系统分享' : r.error)
+                        },
+                      }, '分享')
+                      : null,
 
                     (editView === 'edit' || isDirty)
                       ? h('button', {

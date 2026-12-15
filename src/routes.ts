@@ -77,6 +77,8 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/im/alert/clear',
   '/polish',
   '/knowledge/rewrite',
+  '/originals/open-file',
+  '/originals/export-open-file',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([

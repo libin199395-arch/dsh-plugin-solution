@@ -13,10 +13,13 @@
 export interface DshmBridges {
   openFilePreview?: (absPath: string) => string
   openFileLocation?: (absPath: string) => string
+  shareFile?: (absPath: string) => unknown
+  shareText?: (text: string) => unknown
+  readAloud?: (text: string) => unknown
 }
 
 export type DshmBridgeResult =
-  | { ok: true }
+  | { ok: true; direct?: boolean }
   | { ok: false; code: string; error: string }
 
 /** 系统预览窗拉起成功后的分享引导提示 */
@@ -37,6 +40,21 @@ export function hasDshmFilePreviewBridge(): boolean {
 /** 实时检测当前 WebView 是否存在 DSHM 原生文件位置定位桥 */
 export function hasDshmFileLocationBridge(): boolean {
   return typeof getDshmBridges()?.openFileLocation === 'function'
+}
+
+/** 实时检测当前 WebView 是否存在 DSHM 一步直弹文件分享桥（shareFile） */
+export function hasDshmDirectFileShareBridge(): boolean {
+  return typeof getDshmBridges()?.shareFile === 'function'
+}
+
+/** 实时检测当前 WebView 是否存在 DSHM 原生系统文本分享桥（shareText） */
+export function hasDshmTextShareBridge(): boolean {
+  return typeof getDshmBridges()?.shareText === 'function'
+}
+
+/** 实时检测当前 WebView 是否存在 DSHM 原生系统听稿朗读桥（readAloud） */
+export function hasDshmReadAloudBridge(): boolean {
+  return typeof getDshmBridges()?.readAloud === 'function'
 }
 
 /**
@@ -117,9 +135,11 @@ export function invokeDshmFilePreview(absPath: string): DshmBridgeResult {
 
 /**
  * 移动端 / 平板端文件分享入口：
- * 将文件系统绝对路径（禁止传 `file://` URI）交给 `globalThis.__DSHM_BRIDGES__.openFilePreview(absPath)`，
- * 拉起 HarmonyOS Preview Kit 系统预览窗，由预览窗左下角系统自带「分享」按钮调起 Share Kit。
- * 注意：`openFilePreview` 仅反馈预览窗受理状态（`'ok'` / `'empty'` / `'nouri'`），不返回用户在系统面板中的最终分享结果。
+ *  1. 优先探测 `globalThis.__DSHM_BRIDGES__.shareFile(absPath)`（一步直弹系统分享面板），
+ *     成功时返回 `{ ok: true, direct: true }`；
+ *  2. 若当前壳层尚未注入 `shareFile`，自动沿用 `openFilePreview(absPath)` 曲线分享链路：
+ *     拉起 HarmonyOS Preview Kit 系统预览窗，由预览窗左下角系统自带「分享」按钮调起 Share Kit。
+ *  注意：严禁传入 `file://` URI，必须传文件系统绝对路径。
  */
 export function invokeDshmFileShare(absPath: string): DshmBridgeResult {
   const target = typeof absPath === 'string' ? absPath.trim() : ''
@@ -134,6 +154,53 @@ export function invokeDshmFileShare(absPath: string): DshmBridgeResult {
     }
   }
   const bridges = getDshmBridges()
+  const directFn = bridges?.shareFile
+  if (typeof directFn === 'function') {
+    let ret: unknown
+    try {
+      ret = directFn.call(bridges, target)
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      return {
+        ok: false,
+        code: 'exception',
+        error: '调用系统分享异常：' + (msg !== '' ? msg : '未知错误'),
+      }
+    }
+    if (ret === 'ok' || ret === true || ret === undefined || ret === '') {
+      return { ok: true, direct: true }
+    }
+    if (ret === false) {
+      return {
+        ok: false,
+        code: 'failed',
+        error: '调起系统分享失败，建议点击「下载」保存到本地后分享',
+      }
+    }
+    const code = typeof ret === 'string' && ret !== '' ? ret : String(ret ?? 'unknown')
+    if (code === 'empty') {
+      return { ok: false, code, error: '文件路径为空' }
+    }
+    if (code === 'nouri') {
+      return {
+        ok: false,
+        code,
+        error: '系统无法将该路径转为可分享 URI，建议点击「下载」保存到本地后分享',
+      }
+    }
+    if (code === 'context') {
+      return { ok: false, code, error: '系统分享上下文不可用，请稍后重试' }
+    }
+    if (code === 'cancel' || code === 'cancelled') {
+      return { ok: false, code, error: '已取消系统分享' }
+    }
+    return {
+      ok: false,
+      code,
+      error: '调起系统分享失败（' + code + '），建议点击「下载」保存到本地后分享',
+    }
+  }
+
   const fn = bridges?.openFilePreview
   if (typeof fn !== 'function') {
     return {
@@ -170,6 +237,191 @@ export function invokeDshmFileShare(absPath: string): DshmBridgeResult {
     code,
     error: '打开系统预览分享窗失败（' + code + '），建议点击「下载」保存到本地后分享',
   }
+}
+
+/**
+ * 调用 HarmonyOS DSHM `shareText(text)` 系统文本分享。
+ * 返回 `'ok'` / `true` / `undefined` / `''` 判成功；空文本、缺桥、异常及错误码均映射清晰中文原因。
+ */
+export function invokeDshmTextShare(text: string): DshmBridgeResult {
+  const content = typeof text === 'string' ? text.trim() : ''
+  if (content === '') {
+    return { ok: false, code: 'empty', error: '分享内容为空' }
+  }
+  const bridges = getDshmBridges()
+  const fn = bridges?.shareText
+  if (typeof fn !== 'function') {
+    return {
+      ok: false,
+      code: 'unavailable',
+      error: '当前设备未提供系统文本分享能力',
+    }
+  }
+  let ret: unknown
+  try {
+    ret = fn.call(bridges, content)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return {
+      ok: false,
+      code: 'exception',
+      error: '调用系统文本分享异常：' + (msg !== '' ? msg : '未知错误'),
+    }
+  }
+  if (ret === 'ok' || ret === true || ret === undefined || ret === '') {
+    return { ok: true }
+  }
+  if (ret === false) {
+    return { ok: false, code: 'failed', error: '调起系统文本分享失败，请稍后重试' }
+  }
+  const code = typeof ret === 'string' && ret !== '' ? ret : String(ret ?? 'unknown')
+  if (code === 'empty') {
+    return { ok: false, code, error: '分享内容为空' }
+  }
+  if (code === 'context') {
+    return { ok: false, code, error: '系统分享上下文不可用，请稍后重试' }
+  }
+  if (code === 'cancel' || code === 'cancelled') {
+    return { ok: false, code, error: '已取消系统分享' }
+  }
+  return {
+    ok: false,
+    code,
+    error: '系统文本分享失败（' + code + '）',
+  }
+}
+
+/**
+ * 调用 HarmonyOS DSHM `readAloud(text)` 系统听稿朗读。
+ * 返回 `'ok'` / `true` / `undefined` / `''` 判成功；空文本、缺桥、异常及错误码均映射清晰中文原因。
+ */
+export function invokeDshmReadAloud(text: string): DshmBridgeResult {
+  const content = typeof text === 'string' ? text.trim() : ''
+  if (content === '') {
+    return { ok: false, code: 'empty', error: '朗读内容为空' }
+  }
+  const bridges = getDshmBridges()
+  const fn = bridges?.readAloud
+  if (typeof fn !== 'function') {
+    return {
+      ok: false,
+      code: 'unavailable',
+      error: '当前设备未提供系统朗读能力',
+    }
+  }
+  let ret: unknown
+  try {
+    ret = fn.call(bridges, content)
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e)
+    return {
+      ok: false,
+      code: 'exception',
+      error: '调用系统朗读异常：' + (msg !== '' ? msg : '未知错误'),
+    }
+  }
+  if (ret === 'ok' || ret === true || ret === undefined || ret === '') {
+    return { ok: true }
+  }
+  if (ret === false) {
+    return { ok: false, code: 'failed', error: '启动系统朗读失败，请稍后重试' }
+  }
+  const code = typeof ret === 'string' && ret !== '' ? ret : String(ret ?? 'unknown')
+  if (code === 'empty') {
+    return { ok: false, code, error: '朗读内容为空' }
+  }
+  if (code === 'context') {
+    return { ok: false, code, error: '系统朗读上下文不可用，请稍后重试' }
+  }
+  if (code === 'busy') {
+    return { ok: false, code, error: '系统正在朗读中，请稍候再试' }
+  }
+  return {
+    ok: false,
+    code,
+    error: '系统朗读启动失败（' + code + '）',
+  }
+}
+
+/**
+ * 将 Markdown 清洗为适合 `readAloud` 朗读与 `shareText` 分享的整洁纯文本：
+ *  - 移除代码块围栏、图片语法 `![alt](url)`、HTML 标签与注释、表格分隔行与竖线噪声、标题 `#` 前缀及加粗/斜体/删除线包裹符；
+ *  - 将链接 `[文本](url)` 还原为 `文本`；
+ *  - 合并多余空白与连续空行，按 `maxChars` 安全截断（超出时末尾补 `…`）。
+ */
+export function stripMarkdownForSpeech(raw: string, maxChars = 6000): string {
+  if (typeof raw !== 'string' || raw.trim() === '') return ''
+  let text = raw.replace(/\r\n?/g, '\n')
+  // 移除代码块围栏行（``` / ~~~）
+  text = text.replace(/^[ \t]*(?:`{3,}|~{3,})[^\n]*$/gm, '')
+  // 移除 HTML 注释
+  text = text.replace(/<!--[\s\S]*?-->/g, '')
+  // 移除图片语法 ![alt](url) 与引用式图片 ![alt][ref]
+  text = text.replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+  text = text.replace(/!\[[^\]]*\]\[[^\]]*\]/g, '')
+  // 还原链接 [文本](url) 与引用式链接 [文本][ref]
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+  text = text.replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1')
+  // 移除 HTML 标签
+  text = text.replace(/<\/?[A-Za-z][^>]*>/g, '')
+
+  const outLines: string[] = []
+  for (const rawLine of text.split('\n')) {
+    let line = rawLine.trim()
+    if (line === '') {
+      outLines.push('')
+      continue
+    }
+    // 跳过 Markdown 表格分隔行（如 |---|---| 或 :---:|:---: ）
+    if (/^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$/.test(line)) {
+      continue
+    }
+    // 跳过纯分割线（--- / *** / ___）
+    if (/^(?:[-*_]\s*){3,}$/.test(line)) {
+      continue
+    }
+    // 剥离引用前缀 >
+    line = line.replace(/^(?:>\s*)+/, '')
+    // 剥离标题 # 前缀与尾部装饰 #
+    line = line.replace(/^#{1,6}[ \t]+/, '').replace(/[ \t]+#+$/, '')
+    // 剥离无序列表项目符
+    line = line.replace(/^[-*+][ \t]+/, '')
+    // 清理表格竖线噪声：将单元格以中文逗号拼接
+    if (line.includes('|')) {
+      const cells = line
+        .replace(/^\|+/, '')
+        .replace(/\|+$/, '')
+        .split('|')
+        .map((c) => c.trim())
+        .filter((c) => c !== '')
+      line = cells.join('，')
+    }
+    // 去除行内代码、加粗、斜体、删除线包裹符
+    line = line
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/~~([^~]+)~~/g, '$1')
+      .replace(/\*\*\*([^*]+)\*\*\*/g, '$1')
+      .replace(/___([^_]+)___/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/__([^_]+)__/g, '$1')
+      .replace(/(?<!\*)\*(\S(?:[^*]*?\S)?)\*(?!\*)/g, '$1')
+      .replace(/(?<![A-Za-z0-9_])_(\S(?:[^_]*?\S)?)_(?![A-Za-z0-9_])/g, '$1')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim()
+    outLines.push(line)
+  }
+
+  let cleaned = outLines
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  const limit = Number.isFinite(maxChars) ? Math.floor(maxChars) : 6000
+  if (limit > 0 && cleaned.length > limit) {
+    if (limit === 1) return '…'
+    cleaned = cleaned.slice(0, limit - 1).trimEnd() + '…'
+  }
+  return cleaned
 }
 
 /** HarmonyOS 公开用户存储目录根路径（系统「文件管理」仅支持定位此目录下路径） */

@@ -62,6 +62,7 @@ export type HostSpeechToTextResult =
 
 export interface HostSpeechToTextBridge {
   isAvailable: () => boolean
+  diagnose?: () => string
   transcribe: (opts: {
     audio: Buffer | Uint8Array
     language?: string

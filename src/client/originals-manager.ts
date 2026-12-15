@@ -6,6 +6,14 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import type { OriginalExportsListResponse, OriginalItemMeta, OriginalListResponse, OriginalPreviewResponse, ProjectExportedFileItem } from '../api.js'
+import {
+  DSHM_SHARE_SUCCESS_TOAST,
+  hasDshmDirectFileShareBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFilePreview,
+  invokeDshmFileShare,
+  isMobileOrTabletShareEnv,
+} from './dshm-file.js'
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
 import { ArtPreview } from './mdview.js'
@@ -354,12 +362,18 @@ export function OriginalsManagerModal(props: {
   const [converting, setConverting] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [openingSystem, setOpeningSystem] = useState(false)
   const [tagMgrOpen, setTagMgrOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dragDepthRef = useRef(0)
   const inMobileDetail = isCompactMobile && mobilePane === 'detail'
+
+  useEffect(() => () => {
+    if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
+  }, [])
 
   useEffect(() => {
     setMobilePane('list')
@@ -654,6 +668,71 @@ export function OriginalsManagerModal(props: {
     props.toast('当前环境不支持自动剪贴板，请手动选中复制')
   }
 
+  const openOriginalWithSystem = async (mode: 'preview' | 'share'): Promise<void> => {
+    if (activeItem == null || openingSystem) return
+    const hasDirectShare = hasDshmDirectFileShareBridge()
+    const hasPreview = hasDshmFilePreviewBridge()
+    const clientBridge = mode === 'share' ? (hasDirectShare || hasPreview) : hasPreview
+    if (openCoolTimerRef.current != null) {
+      clearTimeout(openCoolTimerRef.current)
+      openCoolTimerRef.current = null
+    }
+    const startedAt = Date.now()
+    setOpeningSystem(true)
+    if (!clientBridge) {
+      props.toast('正在调用系统程序打开…')
+    }
+    let keepCooldown = false
+    try {
+      const j = await apiPost<{
+        ok?: boolean
+        via?: string
+        path?: string
+        published?: boolean
+        error?: string
+      }>(API + '/originals/open-file', {
+        id: activeItem.id,
+        ...(clientBridge ? { clientBridge: true } : {}),
+        ...(mode === 'share' ? { share: true } : {}),
+      })
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? (mode === 'share' ? '系统预览/分享失败' : '打开原件失败')))
+        return
+      }
+      if (j.via === 'dshm-bridge' && typeof j.path === 'string' && j.path !== '') {
+        const r = mode === 'share' ? invokeDshmFileShare(j.path) : invokeDshmFilePreview(j.path)
+        if (!r.ok) {
+          props.toast(r.error)
+          return
+        }
+        keepCooldown = true
+        if (mode === 'share') {
+          props.toast(r.direct === true ? '已调起系统分享' : DSHM_SHARE_SUCCESS_TOAST)
+        } else {
+          props.toast('已调起系统文档预览')
+        }
+        return
+      }
+      keepCooldown = true
+    } catch (e) {
+      props.toast('打开失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      if (keepCooldown) {
+        const remain = Math.max(0, 1500 - (Date.now() - startedAt))
+        if (remain > 0) {
+          openCoolTimerRef.current = setTimeout(() => {
+            setOpeningSystem(false)
+            openCoolTimerRef.current = null
+          }, remain)
+        } else {
+          setOpeningSystem(false)
+        }
+      } else {
+        setOpeningSystem(false)
+      }
+    }
+  }
+
   const onDragEnter = (e: { preventDefault(): void; dataTransfer?: { types?: readonly string[] } }): void => {
     if (e.dataTransfer?.types && !Array.from(e.dataTransfer.types).includes('Files')) return
     e.preventDefault()
@@ -687,6 +766,10 @@ export function OriginalsManagerModal(props: {
     ? `${API}/originals/file?id=${encodeURIComponent(activeItem.id)}`
     : ''
   const convertible = activeItem != null && canConvertOriginalToKb(activeItem.ext)
+  const hasDirectShare = hasDshmDirectFileShareBridge()
+  const hasPreviewBridge = hasDshmFilePreviewBridge()
+  const hasAnyBridge = hasPreviewBridge || hasDirectShare
+  const isMobileShareEnv = isMobileOrTabletShareEnv()
   const hasNote = activeItem != null && activeItem.note.trim() !== ''
   const mobileNoteInScroll = inMobileDetail && hasNote && !editingNote
     && preview != null && preview.kind !== 'pdf' && preview.kind !== 'spreadsheet'
@@ -785,8 +868,25 @@ export function OriginalsManagerModal(props: {
         renderMobileInlineNote('sw-orig-paper-trunc'),
         preview.truncated === true
           ? h('div', { className: 'sw-orig-trunc-bar sw-orig-paper-trunc' },
-            h('span', null, '原件正文较长，在线预览已截断展示前段内容，完整版请下载原件查看。'),
-            h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
+            h('span', null, '原件正文较长，在线预览已截断展示前段内容，完整版请使用系统打开或下载查看。'),
+            h('div', { className: 'sw-orig-trunc-acts' },
+              hasAnyBridge
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-mini pri',
+                  disabled: openingSystem,
+                  onClick: () => { void openOriginalWithSystem('share') },
+                }, openingSystem ? '打开中…' : '系统预览 / 分享')
+                : (!isMobileShareEnv
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini pri',
+                    disabled: openingSystem,
+                    onClick: () => { void openOriginalWithSystem('preview') },
+                  }, openingSystem ? '打开中…' : '用本机程序打开')
+                  : null),
+              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
+            ),
           )
           : null,
         h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
@@ -804,8 +904,25 @@ export function OriginalsManagerModal(props: {
         renderMobileInlineNote(),
         preview.truncated === true
           ? h('div', { className: 'sw-orig-trunc-bar' },
-            h('span', null, '文本原件较长，已截断展示前段内容，完整版请下载原件查看。'),
-            h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
+            h('span', null, '文本原件较长，已截断展示前段内容，完整版请使用系统打开或下载查看。'),
+            h('div', { className: 'sw-orig-trunc-acts' },
+              hasAnyBridge
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-mini pri',
+                  disabled: openingSystem,
+                  onClick: () => { void openOriginalWithSystem('share') },
+                }, openingSystem ? '打开中…' : '系统预览 / 分享')
+                : (!isMobileShareEnv
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini pri',
+                    disabled: openingSystem,
+                    onClick: () => { void openOriginalWithSystem('preview') },
+                  }, openingSystem ? '打开中…' : '用本机程序打开')
+                  : null),
+              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载原件'),
+            ),
           )
           : null,
         h('div', { className: 'sw-orig-text-wrap' },
@@ -830,11 +947,28 @@ export function OriginalsManagerModal(props: {
         h('div', { className: 'sw-orig-unsup-title' }, activeItem.fileName),
         h('div', { className: 'sw-orig-unsup-meta' }, `${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)}`),
         h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该原件格式暂不支持在线正文预览，请下载原件查看完整内容。'),
-        h('a', {
-          className: 'sw-btn pri',
-          href: downloadUrl,
-          download: activeItem.fileName,
-        }, '下载原件查看'),
+        h('div', { className: 'sw-orig-unsup-acts' },
+          hasAnyBridge
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn pri',
+              disabled: openingSystem,
+              onClick: () => { void openOriginalWithSystem('share') },
+            }, openingSystem ? '正在打开…' : '系统预览 / 分享')
+            : (!isMobileShareEnv
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: openingSystem,
+                onClick: () => { void openOriginalWithSystem('preview') },
+              }, openingSystem ? '正在打开…' : '用本机程序打开')
+              : null),
+          h('a', {
+            className: hasAnyBridge || !isMobileShareEnv ? 'sw-btn' : 'sw-btn pri',
+            href: downloadUrl,
+            download: activeItem.fileName,
+          }, '下载原件查看'),
+        ),
       ),
     )
   }
@@ -1163,6 +1297,42 @@ export function OriginalsManagerModal(props: {
                       ),
                     ),
                     h('div', { className: 'sw-orig-det-acts' },
+                      hasDirectShare && hasPreviewBridge
+                        ? [
+                          h('button', {
+                            key: 'orig-sys-preview',
+                            type: 'button',
+                            className: 'sw-btn',
+                            disabled: openingSystem,
+                            title: '使用系统文档预览打开完整原件',
+                            onClick: () => { void openOriginalWithSystem('preview') },
+                          }, openingSystem ? '打开中…' : '系统预览'),
+                          h('button', {
+                            key: 'orig-sys-share',
+                            type: 'button',
+                            className: 'sw-btn',
+                            disabled: openingSystem,
+                            title: '通过系统分享面板转发该原件',
+                            onClick: () => { void openOriginalWithSystem('share') },
+                          }, '分享'),
+                        ]
+                        : (hasAnyBridge
+                          ? h('button', {
+                            type: 'button',
+                            className: 'sw-btn',
+                            disabled: openingSystem,
+                            title: '使用系统文档预览查看完整版，并可在预览窗左下角直接分享',
+                            onClick: () => { void openOriginalWithSystem('share') },
+                          }, openingSystem ? '打开中…' : '预览 / 分享')
+                          : (!isMobileShareEnv
+                            ? h('button', {
+                              type: 'button',
+                              className: 'sw-btn',
+                              disabled: openingSystem,
+                              title: '使用本机默认程序打开原件',
+                              onClick: () => { void openOriginalWithSystem('preview') },
+                            }, openingSystem ? '打开中…' : '打开')
+                            : null)),
                       h('a', {
                         className: 'sw-btn',
                         href: downloadUrl,

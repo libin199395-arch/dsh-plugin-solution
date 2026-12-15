@@ -10,6 +10,7 @@ import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
+  hasDshmDirectFileShareBridge,
   hasDshmFileLocationBridge,
   hasDshmFilePreviewBridge,
   invokeDshmFileLocation,
@@ -333,7 +334,7 @@ export function DeliverableModal(props: {
     setOpenErr('')
     const startedAt = Date.now()
     const clientBridge = isOpenFile
-      ? hasDshmFilePreviewBridge()
+      ? (isShare ? (hasDshmDirectFileShareBridge() || hasDshmFilePreviewBridge()) : hasDshmFilePreviewBridge())
       : (isOpenDir ? hasDshmFileLocationBridge() : false)
     if (isShare && !clientBridge) {
       const r = invokeDshmFileShare(filePath)
@@ -376,7 +377,7 @@ export function DeliverableModal(props: {
             setOpenErr(r.error)
           } else {
             keepCooldown = filePath !== ''
-            props.toast(isShare ? DSHM_SHARE_SUCCESS_TOAST : '已调起系统文档预览')
+            props.toast(isShare ? (r.direct === true ? '已调起系统分享' : DSHM_SHARE_SUCCESS_TOAST) : '已调起系统文档预览')
           }
         } else if (isOpenDir) {
           const r = invokeDshmFileLocation(bridgePath)

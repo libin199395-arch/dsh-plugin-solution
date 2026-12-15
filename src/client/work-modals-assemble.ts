@@ -3,7 +3,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
-import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
+import { DSHM_SHARE_SUCCESS_TOAST, hasDshmDirectFileShareBridge, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
 import { AssembleXlsxTab } from './assemble-xlsx-tab.js'
@@ -321,7 +321,7 @@ export function AssembleSheet(props: {
     setOpenErr('')
     const startedAt = Date.now()
     const clientBridge = isOpenFile
-      ? hasDshmFilePreviewBridge()
+      ? (isShare ? (hasDshmDirectFileShareBridge() || hasDshmFilePreviewBridge()) : hasDshmFilePreviewBridge())
       : (isOpenDir ? hasDshmFileLocationBridge() : false)
     if (isShare && !clientBridge) {
       const r = invokeDshmFileShare(filePath)
@@ -361,7 +361,7 @@ export function AssembleSheet(props: {
             setOpenErr(r.error)
           } else {
             keepCooldown = filePath !== ''
-            props.toast(isShare ? DSHM_SHARE_SUCCESS_TOAST : '已调起系统文档预览')
+            props.toast(isShare ? (r.direct === true ? '已调起系统分享' : DSHM_SHARE_SUCCESS_TOAST) : '已调起系统文档预览')
           }
         } else if (isOpenDir) {
           const r = invokeDshmFileLocation(bridgePath)

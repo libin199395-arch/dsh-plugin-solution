@@ -224,10 +224,15 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
       run: async (_req, res) => {
         try {
           const status = readAsrConfigStatus(deps.stateDir, process.env, assetRoot)
+          const hostSttAvailable = deps.hostSpeechToText?.isAvailable() === true
+          const hostSttDiag = hostSttAvailable
+            ? 'ok'
+            : (deps.hostSpeechToText?.diagnose?.() ?? '宿主未注入 speechToText 桥接')
           sendJson(res, 200, {
             ok: true,
             ...status,
-            hostSttAvailable: deps.hostSpeechToText?.isAvailable() === true,
+            hostSttAvailable,
+            hostSttDiag,
           })
         } catch (e) {
           sendErr(res, 500, '读取语音转写配置失败：' + errText(e))
@@ -255,10 +260,15 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
             ...(typeof body.syncToCloud === 'boolean' ? { syncToCloud: body.syncToCloud } : {}),
             ...(quickCaptureMode !== undefined ? { quickCaptureMode } : {}),
           }, process.env, assetRoot)
+          const hostSttAvailable = deps.hostSpeechToText?.isAvailable() === true
+          const hostSttDiag = hostSttAvailable
+            ? 'ok'
+            : (deps.hostSpeechToText?.diagnose?.() ?? '宿主未注入 speechToText 桥接')
           return sendJson(res, 200, {
             ok: true,
             ...status,
-            hostSttAvailable: deps.hostSpeechToText?.isAvailable() === true,
+            hostSttAvailable,
+            hostSttDiag,
           })
         } catch (e) {
           return sendErr(res, 400, errText(e))

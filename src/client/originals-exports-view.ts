@@ -4,8 +4,16 @@
  *  - 支持按项目下拉筛选、关键词/拼音首字母搜索、来源/格式胶囊快筛、多格式在线预览、下载、一键归档到原件库与安全删除；
  *  - 全端适配：桌面/平板双栏 + 手机/横屏矮屏列表↔详情切页 + useMobileBackHandler 返回栈。
  */
-import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import type { OriginalItemMeta, OriginalPreviewResponse, ProjectExportedFileItem } from '../api.js'
+import {
+  DSHM_SHARE_SUCCESS_TOAST,
+  hasDshmDirectFileShareBridge,
+  hasDshmFilePreviewBridge,
+  invokeDshmFilePreview,
+  invokeDshmFileShare,
+  isMobileOrTabletShareEnv,
+} from './dshm-file.js'
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
 import { ArtPreview } from './mdview.js'
@@ -69,6 +77,12 @@ export function OriginalsExportsView(props: {
   const [archiving, setArchiving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
+  const [openingSystem, setOpeningSystem] = useState(false)
+  const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => () => {
+    if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
+  }, [])
 
   const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
   const filteredItems = useMemo(() => {
@@ -179,10 +193,80 @@ export function OriginalsExportsView(props: {
     }
   }
 
+  const openExportWithSystem = async (mode: 'preview' | 'share'): Promise<void> => {
+    if (activeItem == null || openingSystem) return
+    const hasDirectShare = hasDshmDirectFileShareBridge()
+    const hasPreview = hasDshmFilePreviewBridge()
+    const clientBridge = mode === 'share' ? (hasDirectShare || hasPreview) : hasPreview
+    if (openCoolTimerRef.current != null) {
+      clearTimeout(openCoolTimerRef.current)
+      openCoolTimerRef.current = null
+    }
+    const startedAt = Date.now()
+    setOpeningSystem(true)
+    if (!clientBridge) {
+      props.toast('正在调用系统程序打开…')
+    }
+    let keepCooldown = false
+    try {
+      const j = await apiPost<{
+        ok?: boolean
+        via?: string
+        path?: string
+        published?: boolean
+        error?: string
+      }>(API + '/originals/export-open-file', {
+        dialog: activeItem.projectDir,
+        rel: activeItem.rel,
+        ...(clientBridge ? { clientBridge: true } : {}),
+        ...(mode === 'share' ? { share: true } : {}),
+      })
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? (mode === 'share' ? '系统预览/分享失败' : '打开成稿失败')))
+        return
+      }
+      if (j.via === 'dshm-bridge' && typeof j.path === 'string' && j.path !== '') {
+        const r = mode === 'share' ? invokeDshmFileShare(j.path) : invokeDshmFilePreview(j.path)
+        if (!r.ok) {
+          props.toast(r.error)
+          return
+        }
+        keepCooldown = true
+        if (mode === 'share') {
+          props.toast(r.direct === true ? '已调起系统分享' : DSHM_SHARE_SUCCESS_TOAST)
+        } else {
+          props.toast('已调起系统文档预览')
+        }
+        return
+      }
+      keepCooldown = true
+    } catch (e) {
+      props.toast('打开失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      if (keepCooldown) {
+        const remain = Math.max(0, 1500 - (Date.now() - startedAt))
+        if (remain > 0) {
+          openCoolTimerRef.current = setTimeout(() => {
+            setOpeningSystem(false)
+            openCoolTimerRef.current = null
+          }, remain)
+        } else {
+          setOpeningSystem(false)
+        }
+      } else {
+        setOpeningSystem(false)
+      }
+    }
+  }
+
   const inlineUrl = activeItem != null
     ? `${API}/originals/export-file?dialog=${encodeURIComponent(activeItem.projectDir)}&rel=${encodeURIComponent(activeItem.rel)}`
     : ''
   const downloadUrl = inlineUrl !== '' ? inlineUrl + '&download=1' : ''
+  const hasDirectShare = hasDshmDirectFileShareBridge()
+  const hasPreviewBridge = hasDshmFilePreviewBridge()
+  const hasAnyBridge = hasPreviewBridge || hasDirectShare
+  const isMobileShareEnv = isMobileOrTabletShareEnv()
 
   const renderPreviewArea = (): unknown => {
     if (activeItem == null) {
@@ -233,8 +317,25 @@ export function OriginalsExportsView(props: {
       return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas' },
         preview.truncated === true
           ? h('div', { className: 'sw-orig-trunc-bar sw-orig-paper-trunc' },
-            h('span', null, '成稿正文较长，在线预览已截断展示前段内容，完整版请下载查看。'),
-            h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载成稿'),
+            h('span', null, '成稿正文较长，在线预览已截断展示前段内容，完整版请使用系统打开或下载查看。'),
+            h('div', { className: 'sw-orig-trunc-acts' },
+              hasAnyBridge
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-mini pri',
+                  disabled: openingSystem,
+                  onClick: () => { void openExportWithSystem('share') },
+                }, openingSystem ? '打开中…' : '系统预览 / 分享')
+                : (!isMobileShareEnv
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini pri',
+                    disabled: openingSystem,
+                    onClick: () => { void openExportWithSystem('preview') },
+                  }, openingSystem ? '打开中…' : '用本机程序打开')
+                  : null),
+              h('a', { className: 'sw-mini', href: downloadUrl, download: activeItem.fileName }, '下载成稿'),
+            ),
           )
           : null,
         h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
@@ -254,11 +355,28 @@ export function OriginalsExportsView(props: {
         h('div', { className: 'sw-orig-unsup-title' }, activeItem.fileName),
         h('div', { className: 'sw-orig-unsup-meta' }, `${activeItem.projectName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)}`),
         h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该成稿格式暂不支持在线正文预览，请下载后使用系统默认应用查看完整效果。'),
-        h('a', {
-          className: 'sw-btn pri',
-          href: downloadUrl,
-          download: activeItem.fileName,
-        }, '下载成稿查看'),
+        h('div', { className: 'sw-orig-unsup-acts' },
+          hasAnyBridge
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn pri',
+              disabled: openingSystem,
+              onClick: () => { void openExportWithSystem('share') },
+            }, openingSystem ? '正在打开…' : '系统预览 / 分享')
+            : (!isMobileShareEnv
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: openingSystem,
+                onClick: () => { void openExportWithSystem('preview') },
+              }, openingSystem ? '正在打开…' : '用本机程序打开')
+              : null),
+          h('a', {
+            className: hasAnyBridge || !isMobileShareEnv ? 'sw-btn' : 'sw-btn pri',
+            href: downloadUrl,
+            download: activeItem.fileName,
+          }, '下载成稿查看'),
+        ),
       ),
     )
   }
@@ -388,6 +506,42 @@ export function OriginalsExportsView(props: {
                 ),
               ),
               h('div', { className: 'sw-orig-det-acts' },
+                hasDirectShare && hasPreviewBridge
+                  ? [
+                    h('button', {
+                      key: 'exp-sys-preview',
+                      type: 'button',
+                      className: 'sw-btn',
+                      disabled: openingSystem,
+                      title: '使用系统文档预览打开完整成稿',
+                      onClick: () => { void openExportWithSystem('preview') },
+                    }, openingSystem ? '打开中…' : '系统预览'),
+                    h('button', {
+                      key: 'exp-sys-share',
+                      type: 'button',
+                      className: 'sw-btn',
+                      disabled: openingSystem,
+                      title: '通过系统分享面板转发该成稿',
+                      onClick: () => { void openExportWithSystem('share') },
+                    }, '分享'),
+                  ]
+                  : (hasAnyBridge
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-btn',
+                      disabled: openingSystem,
+                      title: '使用系统文档预览查看完整成稿，并可在预览窗左下角直接分享',
+                      onClick: () => { void openExportWithSystem('share') },
+                    }, openingSystem ? '打开中…' : '预览 / 分享')
+                    : (!isMobileShareEnv
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-btn',
+                        disabled: openingSystem,
+                        title: '使用本机默认程序打开成稿',
+                        onClick: () => { void openExportWithSystem('preview') },
+                      }, openingSystem ? '打开中…' : '打开')
+                      : null)),
                 h('a', {
                   className: 'sw-btn',
                   href: downloadUrl,
