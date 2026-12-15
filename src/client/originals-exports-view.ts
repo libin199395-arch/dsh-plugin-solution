@@ -533,7 +533,7 @@ export function OriginalsExportsView(props: {
                 }, '下载'),
                 h('button', {
                   type: 'button',
-                  className: hasAnyBridge ? 'sw-btn' : 'sw-btn pri',
+                  className: 'sw-btn',
                   disabled: archiving,
                   title: '将该导出成稿复制一份归档到全局原件库，便于跨项目节点挂载与工作台助手引用',
                   onClick: () => { void handleArchive() },
@@ -555,7 +555,7 @@ export function OriginalsExportsView(props: {
                   )
                   : h('button', {
                     type: 'button',
-                    className: 'sw-mini sw-orig-del-btn',
+                    className: 'sw-btn',
                     disabled: deleting,
                     onClick: () => setConfirmDel(true),
                   }, '删除'),

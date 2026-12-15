@@ -1319,7 +1319,7 @@ export function OriginalsManagerModal(props: {
                       convertible
                         ? h('button', {
                           type: 'button',
-                          className: hasAnyBridge ? 'sw-btn' : 'sw-btn pri',
+                          className: 'sw-btn',
                           disabled: converting,
                           title: '解析原件正文与表格并生成全局知识库条目，同时保留原件附件与双向溯源',
                           onClick: () => { void handleConvertToKnowledge() },
@@ -1342,7 +1342,7 @@ export function OriginalsManagerModal(props: {
                         )
                         : h('button', {
                           type: 'button',
-                          className: 'sw-mini sw-orig-del-btn',
+                          className: 'sw-btn',
                           disabled: deleting,
                           onClick: () => setConfirmDel(true),
                         }, '删除'),
