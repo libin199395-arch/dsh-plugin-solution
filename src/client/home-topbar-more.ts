@@ -4,8 +4,8 @@
  * - 桌面大屏（>= 1280px）：全部隐藏，不影响原 11 颗按钮一字排开布局；
  * - 中屏平板（769px – 1279px）：收纳 4 颗相对低频按钮（封面管理 / 配套材料 / 迁移交接 / 并发设置），
  *   点击「··· 更多」弹出清晰下拉菜单，保证单行顶栏 100% 装下且最右侧主题切换绝不裁切；
- * - 小屏手机（<= 768px）：首行右侧常驻「云同步 + 浅色/深色模式 + ··· 更多」，
- *   点击「··· 更多」展开全量管理入口网格菜单，一键直达任意模块。
+ * - 小屏手机（<= 768px）：顶栏保持单行（品牌 + 右侧常驻「云同步 + 浅色/深色模式 + ··· 更多」），
+ *   隐藏重复的第二行管理入口；点击「··· 更多」展开全量 9 项管理入口 3×3 网格菜单，一键直达任意模块。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { cloudIconSvg } from './cloudsync-modal.js'
@@ -194,7 +194,7 @@ export interface HomeTopbarMobileQuickProps {
   items: ReadonlyArray<HomeTopbarMoreItem>
 }
 
-/** 手机端（<= 768px）顶栏第一行右侧常驻快捷栏：云同步 + 外观主题 + 更多网格菜单 */
+/** 手机端（<= 768px）单行顶栏右侧常驻快捷栏：云同步 + 外观主题 + 更多网格菜单（无重复第二行） */
 export function HomeTopbarMobileQuick(props: HomeTopbarMobileQuickProps): unknown {
   return h('div', { className: 'sw-home-topbar-mobquick', 'aria-label': '快捷状态与更多入口' },
     h('button', {

@@ -767,21 +767,19 @@ export const BASE_CSS = `
 @media (max-width:1024px){
   .sw-root .sw-home-main-in{padding-bottom:calc(88px + env(safe-area-inset-bottom, 0px))}
 }
-/* 移动端首页适配（<=767px）：第一行品牌+常驻快捷栏、第二行高频管理入口柔和渐隐横滑、卡片单列 */
+/* 移动端首页适配（<=767px）：单行顶栏（品牌 + 常驻快捷栏），隐藏重复的第二行管理入口，卡片单列 */
 @media (max-width:767px){
-  .sw-root .sw-home-topbar{height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;padding:8px 12px 7px}
-  .sw-root .sw-home-topbar-r{margin-left:0;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px}
-  .sw-root .sw-home-topbar-r::-webkit-scrollbar{display:none}
-  .sw-root .sw-home-navbtn{flex:none;padding:0 8px;font-size:12.5px}
+  .sw-root .sw-home-topbar{height:var(--sw-topbar-h);min-height:var(--sw-topbar-h);flex-direction:row;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:6px;padding:0 10px 0 12px}
+  .sw-root .sw-home-topbar-r{display:none}
+  .sw-root .sw-home-topbar-mobquick{display:inline-flex}
   .sw-root .sw-home-main-in{padding:16px 12px calc(88px + env(safe-area-inset-bottom, 0px));gap:14px}
   .sw-root .sw-dlgs{grid-template-columns:1fr;gap:10px}
   .sw-root .sw-dlg{width:100%;padding:14px 16px}
 }
 @container sw-root (max-width:767px){
-  .sw-root .sw-home-topbar{height:auto;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;padding:8px 12px 7px}
-  .sw-root .sw-home-topbar-r{margin-left:0;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding-bottom:2px}
-  .sw-root .sw-home-topbar-r::-webkit-scrollbar{display:none}
-  .sw-root .sw-home-navbtn{flex:none;padding:0 8px;font-size:12.5px}
+  .sw-root .sw-home-topbar{height:var(--sw-topbar-h);min-height:var(--sw-topbar-h);flex-direction:row;flex-wrap:nowrap;align-items:center;justify-content:space-between;gap:6px;padding:0 10px 0 12px}
+  .sw-root .sw-home-topbar-r{display:none}
+  .sw-root .sw-home-topbar-mobquick{display:inline-flex}
   .sw-root .sw-home-main-in{padding:16px 12px calc(88px + env(safe-area-inset-bottom, 0px));gap:14px}
   .sw-root .sw-dlgs{grid-template-columns:1fr;gap:10px}
   .sw-root .sw-dlg{width:100%;padding:14px 16px}

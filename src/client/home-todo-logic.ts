@@ -19,9 +19,9 @@ export function oppositeHomeSide(side: HomeTodoSide): HomeTodoSide {
   return side === 'left' ? 'right' : 'left'
 }
 
-/** 分级响应式自动收纳判定：右侧栏 <=1360px 退入抽屉，左侧栏 <=1020px 退入抽屉 */
+/** 分级响应式自动收纳判定：右侧栏 <=840px 退入抽屉，左侧栏 <=680px 退入抽屉（与 styles/managers.ts 的 @container sw-homemain 断点像素级一致） */
 export function isHomeSideAutoCompacted(side: HomeTodoSide, containerWidth: number): boolean {
-  return side === 'right' ? containerWidth <= 1360 : containerWidth <= 1020
+  return side === 'right' ? containerWidth <= 840 : containerWidth <= 680
 }
 
 /** 解析已忽略收尾提醒的项目路径集合（兼容旧版单字符串与新版 JSON 数组） */
