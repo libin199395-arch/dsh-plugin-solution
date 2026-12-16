@@ -3,12 +3,14 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
-import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS, type AvailableModelsResponse, type AvailableModelView, type AvailableReasoningEffortView, type FormField, type FormFieldType, type FormTableColumn, type FormTableRow, type FormTables, type ReasoningEffortValue, type ScenarioView, type TemplateVarView, type UnitForm, type UnitTemplatePreviewResponse } from '../api.js'
+import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS, type AvailableModelsResponse, type AvailableModelView, type AvailableReasoningEffortView, type FormField, type FormFieldType, type FormTableColumn, type FormTableRow, type FormTables, type ReasoningEffortValue, type ScenarioView, type TemplateVarView, type UnitForm } from '../api.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { blockedLine, mergeValues, parseBlocked, parseGate, type BlockedUnit, type FormGate } from '../gatelogic.js'
 import type { CoverEntryView } from './cover-render.js'
 import { ProjectCoverModal } from './cover-manager.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import type { FixedTemplateEditorProps } from './template-visual-editor.js'
+import { FixedTemplateVisualEditor } from './template-workbench-modal.js'
 import { fileDataUrl, fmtLocal, type Node, Sheet, uploadFormMaterial } from './ui-shared-base.js';
 
 export {
@@ -95,182 +97,8 @@ export type {
   UploadResult,
 } from './ui-shared-base.js';
 
-export function TemplateEditor(props: {
-  value: string
-  onChange: (next: string) => void
-  vars: TemplateVarView[]
-  dialog?: string
-  unitId?: string
-  scenarioDir?: string
-  sourceLabel?: string
-  onReset?: () => void
-  resetBusy?: boolean
-  warning?: string
-  rows?: number
-  placeholder?: string
-}): unknown {
-  const taRef = useRef<HTMLTextAreaElement | null>(null)
-  const [withFallback, setWithFallback] = useState(false)
-  const [showAllVars, setShowAllVars] = useState(false)
-  const [previewOpen, setPreviewOpen] = useState(false)
-  const [previewBusy, setPreviewBusy] = useState(false)
-  const [previewData, setPreviewData] = useState<UnitTemplatePreviewResponse | null>(null)
-  const [previewErr, setPreviewErr] = useState('')
-
-  const visibleVars = showAllVars ? props.vars : props.vars.slice(0, 12)
-
-  const insertVar = (key: string): void => {
-    const token = withFallback ? '{{' + key + '|【待确认】}}' : '{{' + key + '}}'
-    const el = taRef.current
-    if (el == null) {
-      props.onChange(props.value + token)
-      return
-    }
-    const start = typeof el.selectionStart === 'number' ? el.selectionStart : props.value.length
-    const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start
-    const next = props.value.slice(0, start) + token + props.value.slice(end)
-    props.onChange(next)
-    const caret = start + token.length
-    setTimeout(() => {
-      try {
-        el.focus()
-        el.setSelectionRange(caret, caret)
-      } catch { /* ignore */ }
-    }, 0)
-  }
-
-  const runPreview = async (): Promise<void> => {
-    if (previewBusy) return
-    setPreviewOpen(true)
-    setPreviewBusy(true)
-    setPreviewErr('')
-    try {
-      const payload: Record<string, unknown> = { text: props.value }
-      if (props.dialog != null && props.dialog !== '') {
-        payload.dialog = props.dialog
-        if (props.unitId != null && props.unitId !== '') payload.id = props.unitId
-      } else if (props.scenarioDir != null && props.scenarioDir !== '') {
-        payload.dir = props.scenarioDir
-      }
-      const j = await apiPost<UnitTemplatePreviewResponse & { error?: string }>(API + '/unit/template/preview', payload)
-      setPreviewData({
-        ok: j.ok === true,
-        text: typeof j.text === 'string' ? j.text : '',
-        used: Array.isArray(j.used) ? j.used : [],
-        missing: Array.isArray(j.missing) ? j.missing : [],
-        ...(typeof j.error === 'string' && j.error !== '' ? { error: j.error } : {}),
-      })
-    } catch (e: unknown) {
-      setPreviewErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setPreviewBusy(false)
-    }
-  }
-
-  return h('div', { className: 'sw-tpl' },
-    props.warning != null && props.warning !== ''
-      ? h('div', { className: 'sw-warn', role: 'alert' }, props.warning)
-      : null,
-    h('div', { className: 'sw-tpl-bar' },
-      h('div', { className: 'sw-tpl-bar-h' },
-        h('label', {
-          className: 'sw-fdm-check',
-          style: { fontSize: '12px', color: 'var(--sw-ink)' },
-          title: '勾选后插入 {{key|【待确认】}}，该变量未填写时不拦截运行，直接显示【待确认】',
-        },
-          h('input', {
-            type: 'checkbox',
-            checked: withFallback,
-            onChange: (e: { target: { checked: boolean } }) => setWithFallback(e.target.checked),
-          }),
-          h('span', null, '未填时显示【待确认】'),
-        ),
-        h('span', { className: 'sw-grow' }),
-        h('span', null, '点击下方胶囊插入变量（悬停看当前值）'),
-      ),
-      h('div', { className: 'sw-tpl-pills' },
-        ...(visibleVars.length === 0
-          ? [h('span', { className: 'sw-dim', key: 'empty' }, '暂无预设变量，可手写 {{project.name}} 等占位符')]
-          : visibleVars.map((v) => h('button', {
-            key: v.key,
-            type: 'button',
-            className: 'sw-tpl-pill',
-            title: (v.label || v.key) + '（{{' + v.key + '}}）\n当前取值：' + (v.currentValue !== '' ? v.currentValue : '（未填写）'),
-            onClick: () => insertVar(v.key),
-          },
-            h('span', null, v.label || v.key),
-            h('code', null, '{{' + v.key + '}}'),
-          ))),
-      ),
-      props.vars.length > 12
-        ? h('div', { style: { display: 'flex', justifyContent: 'flex-end', width: '100%' } },
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            onClick: () => setShowAllVars((v) => !v),
-          }, showAllVars ? '收起 ▴' : '展开全部（共 ' + String(props.vars.length) + ' 个）▾'))
-        : null,
-    ),
-    h('textarea', {
-      ref: taRef,
-      className: 'sw-tpl-ta',
-      'aria-label': '固定模板正文',
-      rows: props.rows ?? 10,
-      value: props.value,
-      spellCheck: false,
-      placeholder: props.placeholder ?? '输入固定模板 Markdown 正文，使用 {{project.name}} 或 {{project.leader|【待确认】}} 引用项目变量…',
-      onInput: (e: { target: { value: string } }) => props.onChange(e.target.value),
-    }),
-    h('div', { className: 'sw-tpl-foot' },
-      props.sourceLabel != null && props.sourceLabel !== ''
-        ? h('span', { className: 'sw-badge' }, props.sourceLabel)
-        : null,
-      props.onReset != null
-        ? h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: props.resetBusy === true,
-          title: '删除本项目的模板覆盖文件，恢复继承节点库模板',
-          onClick: props.onReset,
-        }, props.resetBusy === true ? '恢复中…' : '恢复节点库模板')
-        : null,
-      h('span', { className: 'sw-grow' }),
-      previewOpen
-        ? h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          onClick: () => setPreviewOpen(false),
-        }, '收起预览')
-        : null,
-      h('button', {
-        type: 'button',
-        className: 'sw-btn',
-        disabled: previewBusy,
-        title: props.dialog != null && props.dialog !== ''
-          ? '用当前项目变量实时渲染预览（不落盘）'
-          : '用示例变量实时渲染预览（不落盘）',
-        onClick: () => { void runPreview() },
-      }, previewBusy ? '预览中…' : '渲染预览'),
-    ),
-    previewOpen
-      ? h('div', { className: 'sw-tpl-prev' },
-        previewErr !== ''
-          ? h('div', { className: 'sw-instr-err', role: 'alert' }, '预览失败：' + previewErr)
-          : previewData == null
-            ? h('div', { className: 'sw-dim' }, previewBusy ? '渲染中…' : '点击「渲染预览」查看结果')
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-              h('div', { className: 'sw-tpl-prev-h' },
-                previewData.error != null && previewData.error !== ''
-                  ? h('span', { className: 'sw-tpl-prev-miss' }, '模板语法错误：' + previewData.error)
-                  : previewData.missing.length > 0
-                    ? h('span', { className: 'sw-tpl-prev-miss' }, '缺失变量（运行时会阻塞）：' + previewData.missing.join('、'))
-                    : h('span', { className: 'sw-tpl-prev-ok' }, '渲染正常（已替换 ' + String(previewData.used.length) + ' 个变量）'),
-              ),
-              h('pre', { className: 'sw-tpl-prev-pre' }, previewData.text !== '' ? previewData.text : '（渲染结果为空）'),
-            ),
-      )
-      : null,
-  )
+export function TemplateEditor(props: FixedTemplateEditorProps): unknown {
+  return h(FixedTemplateVisualEditor, props)
 }
 
 export const FORM_FIELD_TYPE_LABELS: ReadonlyArray<[FormFieldType, string]> = [

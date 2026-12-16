@@ -20,7 +20,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 
+import { extractAiSlotsWithContext, fillAiSlotsInTemplate, isAiSlotRawKey, isMarkdownTableLine } from './aislot.js'
 import { writeFileSyncRetry } from './fsretry.js'
+import { applyVarLineBreaks, parseVarKeyAndBreaks } from './varbreaks.js'
 import { isBlankInfoValue, isProjectInfoForm, parseInfoList } from './formschema.js'
 import { formOutputRel, readStoredFormData, renderTableMarkdown } from './form.js'
 import type { Board, Unit } from './schema.js'
@@ -195,26 +197,52 @@ function asText(v: unknown): string | null {
 
 /** 只匹配 `{{key}}`；key 允许点号。单遍替换：替换进去的文本不再扫描。 */
 const PLACEHOLDER_RE = /\{\{\s*([^{}]*?)\s*\}\}/g
+/** 兼容 `{{ai:...}}` 内合法转义 `\}` 的占位符匹配正则（用于保留 AI 槽位、提取变量与实时预览）。 */
+const PLACEHOLDER_WITH_AI_RE = /\{\{\s*((?:ai\s*:\s*(?:\\.|[^}])+?|[^{}]*?))\s*\}\}/gi
+
+function isOffsetInMarkdownTableLine(tpl: string, offset: number): boolean {
+  const lineStart = tpl.lastIndexOf('\n', Math.max(0, offset - 1)) + 1
+  const lineEnd = tpl.indexOf('\n', offset)
+  const line = lineEnd < 0 ? tpl.slice(lineStart) : tpl.slice(lineStart, lineEnd)
+  return isMarkdownTableLine(line)
+}
+
+function formatVarWithBreaks(tpl: string, offset: number, val: string, breaks: ReadonlyArray<number>): string {
+  if (breaks.length === 0) return val
+  const broken = applyVarLineBreaks(val, breaks)
+  return isOffsetInMarkdownTableLine(tpl, offset)
+    ? broken.replace(/\r\n?/g, '\n').replace(/\n/g, '<br>')
+    : broken
+}
 
 /**
  * 渲染一段片段正文。
- *  - 支持 `{{key}}` 与带兜底值的 `{{key|兜底值}}`（按首个 `|` 切分，兜底值须为非空字符串）；
+ *  - 支持 `{{key}}`、`{{key#br=10,18}}` 与带兜底值的 `{{key|兜底值}}`（按首个 `|` 切分，兜底值须为非空字符串）；
  *  - 未知键 / 空键 / 未闭合的 `{{` 一律抛 SnippetError，错误里带键名（fail-closed）；
  *  - 取到有效值优先替换并计入 `used`；取不到值且存在非空兜底值时使用兜底值替换，不再抛错；
  *  - 已知键但值为空串（且未配兜底值）算"有来源"，渲染成空串（与 render.ts 同一口径）；
- *  - 单遍替换，值里恰好出现 `{{...}}` 不会被二次替换。
+ *  - 单遍替换，值里恰好出现 `{{...}}` 不会被二次替换；
+ *  - 当 `opts.preserveAiSlots === true` 时原样保留 `{{ai:...}}`（不计入 `used`/`missing`，且兼容内部转义 `\}`）。
  */
-export function renderVars(tpl: string, vars: VarTable): { text: string; used: string[] } {
-  const matched = tpl.match(PLACEHOLDER_RE) ?? []
+export function renderVars(
+  tpl: string,
+  vars: VarTable,
+  opts?: { preserveAiSlots?: boolean },
+): { text: string; used: string[] } {
+  const preserveAiSlots = opts?.preserveAiSlots === true
+  const re = preserveAiSlots ? PLACEHOLDER_WITH_AI_RE : PLACEHOLDER_RE
+  const matched = tpl.match(re) ?? []
   const opens = (tpl.match(/\{\{/g) ?? []).length
   if (opens > matched.length) throw new SnippetError(['模板含未闭合的占位符（{{ 之后没有 }}）'])
 
   const missing: string[] = []
   const used: string[] = []
-  const text = tpl.replace(PLACEHOLDER_RE, (whole: string, rawKey: string): string => {
+  const text = tpl.replace(re, (whole: string, rawKey: string, offset: number): string => {
     const raw = String(rawKey)
+    if (preserveAiSlots && isAiSlotRawKey(raw)) return whole
     const pipe = raw.indexOf('|')
-    const key = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const rawBeforePipe = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const { key, breaks } = parseVarKeyAndBreaks(rawBeforePipe)
     const fallback = pipe >= 0 ? raw.slice(pipe + 1).trim() : ''
     if (key === '') {
       missing.push('（空键）')
@@ -222,12 +250,12 @@ export function renderVars(tpl: string, vars: VarTable): { text: string; used: s
     }
     const s = asText(readPath(vars, key))
     if (s == null || (fallback !== '' && s.trim() === '')) {
-      if (pipe >= 0 && fallback !== '') return fallback
+      if (pipe >= 0 && fallback !== '') return formatVarWithBreaks(tpl, offset, fallback, breaks)
       missing.push(key)
       return whole
     }
     used.push(key)
-    return s
+    return formatVarWithBreaks(tpl, offset, s, breaks)
   })
   if (missing.length > 0) {
     const names = [...new Set(missing)]
@@ -443,13 +471,15 @@ export function removeProjectTemplateText(project: string, id: string): boolean 
   return true
 }
 
-/** 从模板正文中提取所有 `{{key}}` / `{{key|兜底值}}` 里的去重变量键（排序后返回）。 */
+/** 从模板正文中提取所有 `{{key}}` / `{{key#br=...}}` / `{{key|兜底值}}` 里的去重基础变量键（自动跳过 `{{ai:...}}` 槽位，排序后返回）。 */
 export function extractTemplateVars(tpl: string): string[] {
   const out = new Set<string>()
-  for (const m of tpl.matchAll(PLACEHOLDER_RE)) {
+  for (const m of tpl.matchAll(PLACEHOLDER_WITH_AI_RE)) {
     const raw = String(m[1] ?? '')
+    if (isAiSlotRawKey(raw)) continue
     const pipe = raw.indexOf('|')
-    const key = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const rawBeforePipe = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const { key } = parseVarKeyAndBreaks(rawBeforePipe)
     if (key !== '') out.add(key)
   }
   return [...out].sort()
@@ -460,6 +490,7 @@ export interface PreviewVarsResult {
   text: string
   used: string[]
   missing: string[]
+  aiSlots?: Array<{ key: string; guide: string; deps: string[]; inTableCell: boolean }>
   error?: string
 }
 
@@ -467,20 +498,23 @@ export interface PreviewVarsResult {
  * 预览渲染模板（不抛异常、不落盘）：
  *  - 未闭合占位符返回 `ok: false` + `error`；
  *  - 缺变量时不抛错，保留原占位符并在 `missing` 里清晰列出缺失变量名；
- *  - 带兜底值的 `{{key|兜底值}}` 无值时按兜底值替换且不计入 `missing`。
+ *  - 带兜底值的 `{{key|兜底值}}` 无值时按兜底值替换且不计入 `missing`；
+ *  - 自动识别 `{{ai:...}}` 槽位：不报未知变量缺失，按预览占位清晰展示并在 `aiSlots` 中返回元数据。
  */
 export function previewVars(tpl: string, vars: VarTable): PreviewVarsResult {
-  const matched = tpl.match(PLACEHOLDER_RE) ?? []
+  const matched = tpl.match(PLACEHOLDER_WITH_AI_RE) ?? []
   const opens = (tpl.match(/\{\{/g) ?? []).length
   if (opens > matched.length) {
     return { ok: false, text: tpl, used: [], missing: [], error: '模板含未闭合的占位符（{{ 之后没有 }}）' }
   }
   const missing: string[] = []
   const used: string[] = []
-  const text = tpl.replace(PLACEHOLDER_RE, (whole: string, rawKey: string): string => {
+  const afterVars = tpl.replace(PLACEHOLDER_WITH_AI_RE, (whole: string, rawKey: string, offset: number): string => {
     const raw = String(rawKey)
+    if (isAiSlotRawKey(raw)) return whole
     const pipe = raw.indexOf('|')
-    const key = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const rawBeforePipe = (pipe >= 0 ? raw.slice(0, pipe) : raw).trim()
+    const { key, breaks } = parseVarKeyAndBreaks(rawBeforePipe)
     const fallback = pipe >= 0 ? raw.slice(pipe + 1).trim() : ''
     if (key === '') {
       missing.push('（空键）')
@@ -488,16 +522,32 @@ export function previewVars(tpl: string, vars: VarTable): PreviewVarsResult {
     }
     const s = asText(readPath(vars, key))
     if (s == null || (fallback !== '' && s.trim() === '')) {
-      if (pipe >= 0 && fallback !== '') return fallback
+      if (pipe >= 0 && fallback !== '') return formatVarWithBreaks(tpl, offset, fallback, breaks)
       missing.push(key)
       return whole
     }
     used.push(key)
-    return s
+    return formatVarWithBreaks(tpl, offset, s, breaks)
   })
+  const initialSlots = extractAiSlotsWithContext(tpl)
+  const text = initialSlots.length > 0
+    ? fillAiSlotsInTemplate(afterVars, {}, { preview: true }).text
+    : afterVars
+  const aiSlots = initialSlots.map((s) => ({
+    key: s.key,
+    guide: s.guide,
+    deps: s.deps,
+    inTableCell: s.inTableCell,
+  }))
   const uniqMissing = [...new Set(missing)]
   const uniqUsed = [...new Set(used)]
-  return { ok: uniqMissing.length === 0, text, used: uniqUsed, missing: uniqMissing }
+  return {
+    ok: uniqMissing.length === 0,
+    text,
+    used: uniqUsed,
+    missing: uniqMissing,
+    ...(aiSlots.length > 0 ? { aiSlots } : {}),
+  }
 }
 
 export interface TemplateVarItem {

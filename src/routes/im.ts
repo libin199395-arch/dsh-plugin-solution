@@ -65,6 +65,7 @@ import {
   fallbackHomeImHistoryDir,
   mergeImHistoryMessages,
   mirrorHomeThreadsToShared,
+  patchConfirmActionInHistory,
   projectImHistoryDir,
   readImHistorySnapshot,
   sharedHomeImHistoryDir,
@@ -97,7 +98,7 @@ import {
   extractChatMessagesFromEvents,
   formatDesensitizedDiagSummary,
   formatLivePhase,
-  isSameChatMessage,
+  matchPendingToPersisted,
   safeRelativeAttachRef,
   type ChatMessageAttachment,
   type ChatMessageItem,
@@ -275,10 +276,11 @@ function readEventsForSession(deps: RouteDeps, sessionId: string): readonly unkn
 
 export function mergePendingMessages(persisted: ChatMessageItem[], pending: ChatMessageItem[]): ChatMessageItem[] {
   if (pending.length === 0) return persisted
+  const matched = matchPendingToPersisted(persisted, pending)
+  if (matched.size === pending.length) return persisted
   const out = [...persisted]
-  for (const pm of pending) {
-    const dup = out.some((m) => isSameChatMessage(m, pm))
-    if (!dup) out.push(pm)
+  for (let i = 0; i < pending.length; i += 1) {
+    if (!matched.has(i)) out.push(pending[i])
   }
   return out
 }
@@ -985,10 +987,18 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
   return null
 }
 
-/** 统一补齐消息附件的 `exists`、真实 `bytes` 与安全相对 `ref`（绝不透出本机绝对路径，不修改原消息对象） */
-function enrichConfirmUiActions(
+export interface HealedConfirmPatch {
+  token: string
+  status: 'confirmed' | 'cancelled'
+  message?: string
+  followUiAction?: ChatUiAction
+}
+
+/** 统一补齐审批按钮状态（严守单调终态原则：绝不允许 expired / pending 覆写已固化的 confirmed / cancelled） */
+export function enrichConfirmUiActions(
   acts: readonly ChatUiAction[] | undefined,
-  superseded = false,
+  _superseded = false,
+  onHealedTerminal?: (patch: HealedConfirmPatch) => void,
 ): ChatUiAction[] | undefined {
   if (!Array.isArray(acts) || acts.length === 0) return undefined
   let changed = false
@@ -996,29 +1006,61 @@ function enrichConfirmUiActions(
   const followUps: ChatUiAction[] = []
   for (const act of acts) {
     if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
-      const live = getPendingConfirmStatus(act.confirmToken)
-      const effectiveStatus = live.status === 'pending' && superseded ? 'expired' : live.status
-      const effectiveMessage = live.status === 'pending' && superseded
-        ? '已有新消息，该待确认操作已自动失效'
-        : live.message
-      if (effectiveStatus !== act.confirmStatus || (effectiveMessage != null && effectiveMessage !== act.confirmResult)) {
-        changed = true
-      }
-      out.push({
-        ...act,
-        confirmStatus: effectiveStatus,
-        ...(effectiveMessage != null ? { confirmResult: effectiveMessage } : {}),
-      })
-      if (live.status === 'confirmed' && live.uiAction != null) {
-        changed = true
-        followUps.push(live.uiAction)
+      const token = act.confirmToken.trim()
+      const live = getPendingConfirmStatus(token)
+      const isPersistedTerminal = act.confirmStatus === 'confirmed' || act.confirmStatus === 'cancelled'
+      if (isPersistedTerminal) {
+        if (live.status === 'expired' || live.status === 'pending') {
+          out.push(act)
+        } else {
+          const sameTerminal = live.status === act.confirmStatus
+          const curRes = typeof act.confirmResult === 'string' ? act.confirmResult.trim() : ''
+          const liveMsg = typeof live.message === 'string' ? live.message.trim() : ''
+          const richerMsg = sameTerminal && liveMsg !== '' && (curRes === '' || liveMsg.length > curRes.length)
+            ? live.message
+            : undefined
+          if (richerMsg !== undefined && richerMsg !== act.confirmResult) {
+            changed = true
+            out.push({ ...act, confirmResult: richerMsg })
+          } else {
+            out.push(act)
+          }
+          if (sameTerminal && live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action') {
+            followUps.push(live.uiAction)
+          }
+        }
+      } else {
+        // Prompt 361：严格以 getPendingConfirmStatus(token) 真实状态为准，不再因差 1 句追问强行将有效待确认按钮标灰
+        const effectiveStatus = live.status
+        const effectiveMessage = live.message
+        if (effectiveStatus !== act.confirmStatus || (effectiveMessage != null && effectiveMessage !== act.confirmResult)) {
+          changed = true
+        }
+        out.push({
+          ...act,
+          confirmStatus: effectiveStatus,
+          ...(effectiveMessage != null ? { confirmResult: effectiveMessage } : {}),
+        })
+        const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
+          ? live.uiAction
+          : undefined
+        if (followAct != null) {
+          followUps.push(followAct)
+        }
+        if (live.status === 'confirmed' || live.status === 'cancelled') {
+          onHealedTerminal?.({
+            token,
+            status: live.status,
+            ...(live.message != null && live.message.trim() !== '' ? { message: live.message } : {}),
+            ...(followAct != null ? { followUiAction: followAct } : {}),
+          })
+        }
       }
     } else {
       out.push(act)
     }
   }
-  if (!changed) return undefined
-  if (followUps.length === 0) return out
+  if (followUps.length === 0) return changed ? out : undefined
   const seen = new Set(
     out.map((a) => JSON.stringify([
       a.kind,
@@ -1035,6 +1077,7 @@ function enrichConfirmUiActions(
     ])),
   )
   const merged = [...out]
+  let addedFollowUp = false
   for (const f of followUps) {
     const k = JSON.stringify([
       f.kind,
@@ -1052,15 +1095,16 @@ function enrichConfirmUiActions(
     if (seen.has(k)) continue
     seen.add(k)
     merged.push(f)
+    addedFollowUp = true
   }
-  return merged
+  return changed || addedFollowUp ? merged : undefined
 }
 
 export function enrichMessageAttachments(
   messages: readonly ChatMessageItem[],
   opts: { project: string; threadId?: string; stateDir?: string; dataRoot?: string },
 ): ChatMessageItem[] {
-  const { isHome } = resolveEffectiveScope(opts.project)
+  const { scopeProject, isHome } = resolveEffectiveScope(opts.project)
   let lastUserIdx = -1
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === 'user') {
@@ -1068,7 +1112,8 @@ export function enrichMessageAttachments(
       break
     }
   }
-  return messages.map((m, idx) => {
+  const healedPatches: HealedConfirmPatch[] = []
+  const result = messages.map((m, idx) => {
     const superseded = lastUserIdx >= 0 && idx < lastUserIdx
     let baseActions = m.uiActions
     // 兜底补卡：若最新一轮助手回复正文里提到了后端仍处于 pending 的 lct- 令牌，但事件提取漏掉了 confirm_action，自动补回审批按钮
@@ -1101,7 +1146,7 @@ export function enrichMessageAttachments(
         }
       }
     }
-    const enrichedActions = enrichConfirmUiActions(baseActions, superseded)
+    const enrichedActions = enrichConfirmUiActions(baseActions, superseded, (p) => healedPatches.push(p))
     const nextUiActions = enrichedActions ?? (baseActions !== m.uiActions ? baseActions : undefined)
     if (!Array.isArray(m.attachments) || m.attachments.length === 0) {
       return nextUiActions != null ? { ...m, uiActions: nextUiActions } : m
@@ -1138,6 +1183,31 @@ export function enrichMessageAttachments(
     })
     return { ...m, attachments: enriched, ...(nextUiActions != null ? { uiActions: nextUiActions } : {}) }
   })
+
+  // 自愈闭环：若历史快照里的 pending/expired 按钮已在持久化账本中落为终态，顺带回写固化到磁盘快照
+  if (healedPatches.length > 0 && scopeProject !== '') {
+    const dirs: string[] = isHome
+      ? [
+        ...(typeof opts.dataRoot === 'string' && opts.dataRoot.trim() !== '' ? [sharedHomeImHistoryDir(opts.dataRoot.trim())] : []),
+        ...(typeof opts.stateDir === 'string' && opts.stateDir.trim() !== '' ? [fallbackHomeImHistoryDir(opts.stateDir.trim())] : []),
+      ]
+      : [projectImHistoryDir(scopeProject)]
+    const dedup = new Map<string, HealedConfirmPatch>()
+    for (const p of healedPatches) dedup.set(p.token, p)
+    for (const dir of dirs) {
+      for (const p of dedup.values()) {
+        try {
+          patchConfirmActionInHistory(
+            dir,
+            p.token,
+            { status: p.status, message: p.message, followUiAction: p.followUiAction },
+            opts.threadId,
+          )
+        } catch { /* 自愈写回失败不阻断历史读取 */ }
+      }
+    }
+  }
+  return result
 }
 
 export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
@@ -2343,8 +2413,36 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const rawProject = String(body.project ?? '').trim()
         const threadId = String(body.threadId ?? '').trim()
 
+        const persistConfirmDecisionToHistory = (
+          patch: { status: 'confirmed' | 'cancelled'; message?: string; followUiAction?: ChatUiAction },
+        ): void => {
+          if (rawProject === '') return
+          const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
+          const dirs = isHome
+            ? [sharedHomeImHistoryDir(assetRootOf(deps)), fallbackHomeImHistoryDir(deps.stateDir)]
+            : [projectImHistoryDir(scopeProject)]
+          let patchedAny = false
+          for (const dir of dirs) {
+            if (!dir) continue
+            try {
+              if (patchConfirmActionInHistory(dir, token, patch, threadId || undefined)) {
+                patchedAny = true
+              }
+            } catch { /* 回写快照失败不阻断审批响应 */ }
+          }
+          if (patchedAny) {
+            try {
+              if (isHome) deps.cloudDaemon?.notifyLocalAssetsWrite?.()
+              else deps.cloudDaemon?.notifyLocalProjectWrite?.(scopeProject)
+            } catch { /* ignore */ }
+          }
+        }
+
         if (decision === 'cancel') {
           const canceled = cancelPendingConfirmAction(token)
+          if (canceled.status === 'cancelled') {
+            persistConfirmDecisionToHistory({ status: 'cancelled', message: canceled.message })
+          }
           if (rawProject !== '') {
             const { scopeProject } = resolveEffectiveScope(rawProject)
             emitImEvent(scopeProject, {
@@ -2356,6 +2454,13 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         }
 
         const result = await executePendingConfirmAction(token)
+        if (result.status === 'confirmed') {
+          persistConfirmDecisionToHistory({
+            status: 'confirmed',
+            message: result.message,
+            ...(result.uiAction != null ? { followUiAction: result.uiAction } : {}),
+          })
+        }
         if (result.ok && rawProject !== '') {
           const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
           if (!isHome) invalidateStateSnapshot(scopeProject)

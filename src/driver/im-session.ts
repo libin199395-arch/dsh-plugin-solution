@@ -12,7 +12,7 @@ import { appendEvent, load, save, withLock } from '../store.js'
 import { LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, shareLibraryInputs } from '../materials.js'
 import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
-import { attachmentBaseName, extractChatMessagesFromEvents, isSameChatMessage, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
+import { attachmentBaseName, extractChatMessagesFromEvents, matchPendingToPersisted, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
 import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
@@ -990,6 +990,7 @@ export async function sendImSessionMessage(
   }
   const collectPersistedChatMessages = (): ChatMessageItem[] => collectPersistedChat().messages
   const prevLen = readAgentEvents()?.length ?? 0
+  const prevPersistedCount = collectPersistedChatMessages().length
 
   imAbortedSessions.delete(sid)
   imActiveSessions.add(sid)
@@ -1126,8 +1127,10 @@ export async function sendImSessionMessage(
 
       const persistedChatAfterTurn = collectPersistedChat()
       const persistedAfterTurn = persistedChatAfterTurn.messages
-      if (persistedAfterTurn.length > 0) {
-        pruneImPendingMessages(sid, persistedAfterTurn)
+      const splitAt = Math.min(prevPersistedCount, persistedAfterTurn.length)
+      const turnTailPersisted = persistedAfterTurn.slice(splitAt)
+      if (turnTailPersisted.length > 0) {
+        pruneImPendingMessages(sid, turnTailPersisted)
       }
 
       let assistantMsg: ChatMessageItem | null = null
@@ -1140,7 +1143,7 @@ export async function sendImSessionMessage(
           model: agentOptions.model,
           ...(replyUiActions != null && replyUiActions.length > 0 ? { uiActions: replyUiActions } : {}),
         }
-        if (!persistedAfterTurn.some((m) => isSameChatMessage(m, assistantMsg!))) {
+        if (matchPendingToPersisted(turnTailPersisted, [assistantMsg]).size === 0) {
           pushImPendingMessage(sid, assistantMsg)
         }
         if (opts.kind === 'idea') {
@@ -1188,7 +1191,10 @@ export async function sendImSessionMessage(
       // Prompt 256：将本轮完整对话落盘至跨设备同步快照，并触发防抖云同步
       try {
         const turnExtras: ChatMessageItem[] = assistantMsg != null ? [userMsg, assistantMsg] : [userMsg]
-        const snapshotMessages = mergeImHistoryMessages(persistedAfterTurn, turnExtras)
+        const turnMerged = mergeImHistoryMessages(turnTailPersisted, turnExtras)
+        const snapshotMessages = splitAt > 0
+          ? [...persistedAfterTurn.slice(0, splitAt), ...turnMerged]
+          : turnMerged
         const prevSid = initialSid || String(continuationSnapshot?.sessionId ?? '').trim()
         const continuedFrom = opts.kind === 'unit' && needsContinuationContext && prevSid !== '' && prevSid !== sid
           ? [prevSid]
@@ -1234,8 +1240,9 @@ export async function sendImSessionMessage(
     .finally(() => {
       try {
         const finalPersisted = collectPersistedChatMessages()
-        if (finalPersisted.length > 0) {
-          pruneImPendingMessages(sid, finalPersisted)
+        const finalTail = finalPersisted.slice(Math.min(prevPersistedCount, finalPersisted.length))
+        if (finalTail.length > 0) {
+          pruneImPendingMessages(sid, finalTail)
         }
       } catch { /* 清理 pending 失败不影响收尾 */ }
       imActiveSessions.delete(sid)

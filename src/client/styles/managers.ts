@@ -265,6 +265,31 @@ export const MANAGERS_CSS = `
 .sw-nlm-prevagg-cnt{font-size:11.5px;color:#3b82f6;font-weight:600;font-variant-numeric:tabular-nums}
 .sw-nlm-prevagg-togs{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .sw-nlm-prevagg-detail{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;padding-top:2px}
+/* Prompt 358：节点管理批量删除确认弹窗与移动端底栏防挤压 */
+.sw-nlm-bdel{padding:10px 16px 14px;display:flex;flex-direction:column;gap:12px;max-height:70vh;overflow-y:auto;box-sizing:border-box}
+.sw-nlm-bdel-loading{padding:26px 12px;text-align:center;font-size:13px;color:var(--sw-mut)}
+.sw-nlm-bdel-errwrap{display:flex;flex-direction:column;align-items:flex-start;gap:10px}
+.sw-nlm-bdel-sec{border:1px solid var(--sw-line);border-radius:10px;padding:10px 12px;background:#fff;display:flex;flex-direction:column;gap:8px}
+.sw-nlm-bdel-sec.is-danger{border-color:#fecaca;background:#fffafa}
+.sw-nlm-bdel-sec.is-warn{border-color:#fde68a;background:#fffbeb}
+.sw-nlm-bdel-h{font-size:13.5px;font-weight:650;color:var(--sw-ink);line-height:1.4}
+.sw-nlm-bdel-sec.is-danger .sw-nlm-bdel-h{color:#b91c1c}
+.sw-nlm-bdel-sec.is-warn .sw-nlm-bdel-h{color:#92400e}
+.sw-nlm-bdel-hint{font-size:12.5px;line-height:1.5;color:#64748b}
+.sw-nlm-bdel-sec.is-warn .sw-nlm-bdel-hint{color:#92400e}
+.sw-nlm-bdel-list{max-height:180px;overflow-y:auto;border:1px solid #eef2f7;border-radius:8px;background:#fff;display:flex;flex-direction:column}
+.sw-nlm-bdel-item{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid #f1f5f9;font-size:12.5px;line-height:1.45}
+.sw-nlm-bdel-item:last-child{border-bottom:none}
+.sw-nlm-bdel-title{font-weight:600;color:var(--sw-ink);min-width:0;overflow-wrap:anywhere}
+.sw-nlm-bdel-id{font-family:var(--sw-font-mono);font-size:12px;color:#64748b;flex:none}
+.sw-nlm-bdel-refs{margin-left:auto;font-size:12px;color:#b45309;background:#fef3c7;border:1px solid #fde68a;border-radius:999px;padding:1px 8px;max-width:100%;overflow-wrap:anywhere}
+@media (max-width:600px){
+  .sw-nlm-batchfoot{flex-wrap:wrap;justify-content:flex-end;gap:6px}
+  .sw-nlm-batchfoot>.sw-grow{display:none}
+  .sw-nlm-batchfoot>.sw-btn{flex:1 1 auto;min-width:0;padding:0 10px;font-size:12.5px;justify-content:center}
+  .sw-nlm-bdel-refs{margin-left:0}
+  .sw-sheet.sw-nlm-sheet>.sw-sheet-fo{padding-bottom:calc(9px + env(safe-area-inset-bottom, 0px))}
+}
 @media (max-width:900px){
   .sw-sheet.sw-nlm-sheet{width:100vw;height:94vh;max-height:96vh;border-radius:8px}
   .sw-nlm-body{flex-direction:column}
@@ -1397,12 +1422,13 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-scned-row.on,.sw-scned-row.is-mod.lv-0.on{background:#eff6ff;box-shadow:inset 2.5px 0 0 #2563eb}
 .sw-scned-row.on .sw-scned-rt{color:#1d4ed8;font-weight:600}
 .sw-scned-row.on .sw-scned-num{color:#2563eb}
+.sw-scned-row.on .sw-scned-num.lv-0{color:#1d4ed8;font-weight:600}
 .sw-scned-row.on .sw-scned-dot{background:#2563eb}
 .sw-scned-caret{flex:none;width:16px;height:18px;display:inline-flex;align-items:center;justify-content:center;color:#64748b;font-size:11px;border-radius:4px;user-select:none}
 .sw-scned-caret:hover{background:#dbeafe;color:#1d4ed8}
 .sw-scned-dot{flex:none;width:4px;height:4px;border-radius:50%;background:#cbd5e1;margin:0 3px}
-.sw-scned-num{flex:none;font:500 11.5px/1.3 var(--sw-font-mono);color:#94a3b8;font-variant-numeric:tabular-nums;white-space:nowrap}
-.sw-scned-num.lv-0{font-size:12px;font-weight:600;color:#64748b}
+.sw-scned-num{flex:none;font-family:inherit;font-size:12.5px;font-weight:500;line-height:1.4;color:#64748b;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sw-scned-num.lv-0{font-size:inherit;font-weight:inherit;line-height:1.4;color:inherit}
 .sw-scned-rt{flex:1;min-width:80px;font-size:inherit;font-weight:inherit;color:inherit;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-scned-rt.mod{font-weight:inherit;color:inherit}
 .sw-scned-kind{flex:none;font-size:10.5px;font-weight:500;line-height:16px;padding:0 5px;border-radius:4px;white-space:nowrap}

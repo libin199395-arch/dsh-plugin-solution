@@ -151,7 +151,7 @@ export const ORIGINALS_CSS = `
 .sw-orig-dropmask-box{padding:22px 32px;border-radius:14px;border:2px dashed #2563eb;background:var(--sw-card,#fff);color:#1d4ed8;font-size:15px;font-weight:700;box-shadow:0 8px 28px rgba(37,99,235,.18);text-align:center}
 .sw-orig-pick-kinds{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
 .sw-orig-ref-row{align-items:center}
-.sw-orig-ref-fname{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-orig-ref-fname{max-width:min(160px,100%);min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-orig-ref-unbind{min-width:24px;padding:0 6px;font-size:14px;line-height:1}
 .sw-im-origpop-row{display:flex;align-items:center;gap:7px;padding:6px 8px;border-radius:6px;cursor:pointer;font-size:12px;color:#0f172a}
 .sw-im-origpop-row:hover{background:#f8fafc}
@@ -307,5 +307,9 @@ export const ORIGINALS_CSS = `
   .sw-orig-sheet.is-mob-detail .sw-orig-det-acts{width:auto;flex:none}
   .sw-orig-sheet.is-mob-detail .sw-orig-pdf-wrap,.sw-orig-sheet.is-mob-detail .sw-orig-pdf-frame{min-height:200px}
   .sw-orig-sheet.is-mob-detail .sw-orig-sheet-scroll{min-height:180px}
+}
+@media (max-width:600px){
+  .sw-orig-ref-row{align-items:flex-start}
+  .sw-orig-ref-fname{max-width:100%}
 }
 `

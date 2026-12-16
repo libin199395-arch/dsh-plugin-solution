@@ -35,7 +35,7 @@ export interface ImportPreviewData {
     inferredHeadings?: boolean
     stats: { headings: number; elements: number; tables: number; images: number; comments: number; revisions: number }
   }
-  treeDefaults: Array<{ i: number; include: boolean; role: 'module' | 'task'; hasLeadBody: boolean }>
+  treeDefaults: Array<{ i: number; include: boolean; role: 'module' | 'task'; hasLeadBody: boolean; hasPlannedLead?: boolean }>
   libMatches: Array<{ key: string; title: string; skills?: string[]; acceptanceCount?: number } | null>
   defaultPrereqScenario?: string
   defaultPrereqNodes?: number
@@ -119,8 +119,10 @@ export function ImportProjectModal(props: {
       setParseErr('只支持 .docx / .md / .txt（.doc / .wps 请先在 Word 中另存为 .docx）')
       return
     }
-    if (f.size > 30 * 1024 * 1024) {
-      setParseErr('文件超过 30MB 上限，请精简后再导入')
+    const isDocx = /\.docx$/i.test(f.name)
+    const maxBytes = isDocx ? 200 * 1024 * 1024 : 30 * 1024 * 1024
+    if (f.size > maxBytes) {
+      setParseErr(isDocx ? '文件超过 200MB 上限，请精简后再导入' : '文件超过 30MB 上限，请精简后再导入')
       return
     }
     setParsing(true)
@@ -256,7 +258,7 @@ export function ImportProjectModal(props: {
     headAction: h(InfoHelpButton, {
       title: '导入已有方案说明',
       items: [
-        '支持 .docx / .md / .txt，单文件上限 30MB；不绑定场景，按原文档目录结构直接创建项目。',
+        '支持 .docx（单文件上限 200MB）/ .md / .txt（单文件上限 30MB）；不绑定场景，按原文档目录结构直接创建项目。',
         '旧版 .doc / .wps 文档请先在 Word 中另存为 .docx 后再导入。',
         '自动识别标题层级、正文加粗、表格、图片与批注；Word 自绘流程图 / SmartArt 建议先截图插图，复杂合并表格导入后请核对。',
       ],
@@ -325,7 +327,7 @@ export function ImportProjectModal(props: {
           },
         },
           h('div', { className: 'sw-pi-drop-t' }, parsing ? '正在解析文档结构、表格与图片，大文档约需 10–40 秒…' : '点击选择文件，或将方案文档拖拽到这里'),
-          h('div', { className: 'sw-pi-drop-s' }, parsing ? '请稍候，解析完成后将进入目录确认页' : '支持 .docx / .md / .txt，单文件上限 30MB'),
+          h('div', { className: 'sw-pi-drop-s' }, parsing ? '请稍候，解析完成后将进入目录确认页' : '支持 .docx（单文件上限 200MB）/ .md / .txt（单文件上限 30MB）'),
         ),
         parseErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, parseErr),
       )
@@ -443,6 +445,16 @@ export function ImportProjectModal(props: {
             const sec = sections[idx]
             if (sec == null) return null
             const hasBody = sec.bodyMd.trim() !== ''
+            let hasCheckedChild = false
+            for (let j = idx + 1; j < rows.length; j += 1) {
+              const nextSec = sections[j]
+              if (nextSec == null) continue
+              if (nextSec.level <= sec.level) break
+              if (rows[j].include) {
+                hasCheckedChild = true
+                break
+              }
+            }
             const match = libMatches[sec.i] ?? null
             const foldedMeta = foldedMetaByIndex[sec.i]
             const indent = Math.max(0, Math.min(5, sec.level - 1)) * 16
@@ -476,7 +488,9 @@ export function ImportProjectModal(props: {
               r.role === 'module' && hasBody
                 ? h('span', { className: 'sw-pi-tag lead', title: '保留为目录树，并在下方自动创建同名正文节点；合稿导出不产生重复标题' }, '含正文')
                 : r.role === 'module'
-                  ? h('span', { className: 'sw-pi-tag blank', title: '仅保留为目录树分组，不自动创建空正文节点' }, '纯目录')
+                  ? (hasCheckedChild
+                    ? h('span', { className: 'sw-pi-tag blank', title: '仅保留为目录树分组，不自动创建空正文节点' }, '纯目录')
+                    : h('span', { className: 'sw-pi-tag blank', title: '保留为目录树，并在下方自动创建同名待生成节点；可直接编辑或 AI 生成' }, '待生成'))
                   : hasBody
                     ? h('span', { className: 'sw-pi-tag ok' }, '有正文')
                     : h('span', { className: 'sw-pi-tag blank' }, '空白·待生成'),

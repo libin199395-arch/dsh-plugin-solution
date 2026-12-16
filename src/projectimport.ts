@@ -700,7 +700,7 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
     let id = ''
     do {
       taskSeq += 1
-      id = 's' + String(taskSeq).padStart(3, '0')
+      id = 'imp' + String(taskSeq).padStart(3, '0')
     } while (usedIds.has(id))
     usedIds.add(id)
     return id
@@ -806,7 +806,8 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
   }
   let createdBodyModules = 0
   const modStack: Array<{ level: number; id: string }> = []
-  for (const it of picked) {
+  for (let pIdx = 0; pIdx < picked.length; pIdx += 1) {
+    const it = picked[pIdx]
     const sec = sectionByOrigIndex.get(it.i)!
     const title = ((typeof it.title === 'string' && it.title.trim() !== '' ? it.title.trim() : sec.title.trim()).slice(0, 200)) || '未命名节'
     const defaultRole: 'module' | 'task' = defaultByOrigIndex.get(it.i)?.role ?? 'module'
@@ -818,6 +819,15 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
       modStack.pop()
     }
     const parentId = modStack.length > 0 ? modStack[modStack.length - 1].id : null
+
+    // 基于最终勾选序列判断当前标题下是否仍存在更深层级的已勾选子节
+    let hasPickedChild = false
+    for (let j = pIdx + 1; j < picked.length; j += 1) {
+      const nextSec = sectionByOrigIndex.get(picked[j].i)!
+      if (nextSec.level <= sec.level) break
+      hasPickedChild = true
+      break
+    }
 
     if (role === 'module') {
       const modId = nextModId()
@@ -833,8 +843,10 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
         scope: [],
       })
       modStack.push({ level: sec.level, id: modId })
-      // 标题下含正文时，在目录树首位自动创建 1 个同名正文节点（lead: true, status: 'done'）；无正文则仅保留纯目录树 module
-      if (sec.bodyMd.trim() !== '') {
+      // 1) 标题下含正文：在目录树首位自动创建 1 个同名正文节点（lead: true, status: 'done'）
+      // 2) 无正文且为末级标题（!hasPickedChild）：自动创建 1 个同名待生成节点（lead: true, status: 'planned'），照常应用节点库匹配指令
+      // 3) 无正文且有已勾选子标题（hasPickedChild）：仅保留纯目录树 module，不建空节点
+      if (sec.bodyMd.trim() !== '' || !hasPickedChild) {
         createTask({
           parent: modId,
           title,

@@ -4,6 +4,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { extractAiSlotsWithContext } from '../aislot.js'
 import { outputAbs, projectKey, withinDialog } from '../artifact.js'
 import { limitsFrom, type AttachmentService, type ImageMediaType } from '../attach.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
@@ -20,7 +21,9 @@ import { listDialogs, type DialogEntry } from '../routes/dialogs.js'
 import { safeDialogName } from '../routes/shared.js'
 import { parseScenario, resolveFrom, scanScenarioRoots, type Scenario } from '../scenario.js'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
+import { extractTemplateVars, previewVars, type VarTable } from '../snippet.js'
 import type { Event } from '../store.js'
+import type { UsageEntry } from '../usage.js'
 import type { WorkspaceBridge } from '../workspaces.js'
 import { renderXlsxForEdit } from '../xlsxedit.js'
 import { parseXlsxFile } from '../xlsxparse.js'
@@ -33,6 +36,9 @@ export interface HostToolsDeps {
   scenarioRoots: string[]
   workspaces?: WorkspaceBridge
   driver?: DriverDeps
+  usage?: {
+    read: (sessionId: string) => Promise<UsageEntry | null>
+  }
   cloudDaemon?: Pick<CloudSyncDaemon, 'notifyLocalProjectWrite'> & Partial<Pick<CloudSyncDaemon, 'notifyLocalAssetsWrite'>>
   resolveScenario?: (board: Board) => Scenario | null
   log?: (msg: string, data?: Record<string, unknown>) => void
@@ -58,6 +64,7 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_edit_xlsx',
   'solution_edit_svg',
   'solution_read_skill',
+  'solution_personal_notes',
 ] as const
 
 export interface ProjectCandidate {
@@ -1106,7 +1113,7 @@ export function inspectMarkdownFormulaDetails(markdown: string): {
   return { tablesChecked: tableIndex, cells, inlineErrors }
 }
 
-/* ---------------- 5 个 DSH 原生工具定义 ---------------- */
+/* ---------------- DSH 原生工具共享 Schema 与辅助 ---------------- */
 
 export const projectCandidateSchema = {
   type: 'object',
@@ -1176,7 +1183,12 @@ export function hostProjectBaseOf(deps: HostToolsDeps): string {
   return p !== '' ? resolvePath(p) : join(hostAssetRootOf(deps), 'projects')
 }
 
-export function scenarioDefaultInfo(sc: Scenario): { defaultNodes: number; depsByKey: Map<string, string[]> } {
+export function scenarioDefaultInfo(sc: Scenario): {
+  defaultNodes: number
+  moduleCount: number
+  taskCount: number
+  depsByKey: Map<string, string[]>
+} {
   const depsByKey = new Map<string, string[]>()
   const fwRef = sc.board.frameworks?.[0]
   if (fwRef != null) {
@@ -1185,32 +1197,51 @@ export function scenarioDefaultInfo(sc: Scenario): { defaultNodes: number; depsB
       if (existsSync(fwFile)) {
         const fw = parseFramework(JSON.parse(readFileSync(fwFile, 'utf8')), fwRef.name)
         let count = 0
+        let moduleCount = 0
+        let taskCount = 0
         for (const slot of fw.slots) {
+          if (slot.type === 'module') {
+            moduleCount += 1
+            continue
+          }
           if (slot.type !== 'task') continue
+          taskCount += 1
           if (slot.deliverable !== true) count += 1
           if (Array.isArray(slot.deps) && slot.deps.length > 0) {
             depsByKey.set(slot.key, [...slot.deps])
           }
         }
-        return { defaultNodes: count, depsByKey }
+        return { defaultNodes: count, moduleCount, taskCount, depsByKey }
       }
     } catch { /* 框架读取失败时回落节点库计数 */ }
   }
-  return { defaultNodes: 0, depsByKey }
+  return { defaultNodes: 0, moduleCount: 0, taskCount: 0, depsByKey }
 }
 
-export function listScenarioCandidates(deps: HostToolsDeps): Array<{ name: string; description: string; defaultNodes: number; dir: string }> {
+export function listScenarioCandidates(deps: HostToolsDeps): Array<{
+  name: string
+  description: string
+  defaultNodes: number
+  moduleCount: number
+  taskCount: number
+  dir: string
+}> {
   const scanned = scanScenarioRoots(deps.scenarioRoots)
-  const out: Array<{ name: string; description: string; defaultNodes: number; dir: string }> = []
+  const out: Array<{ name: string; description: string; defaultNodes: number; moduleCount: number; taskCount: number; dir: string }> = []
   for (const s of scanned.scenarios) {
     let description = ''
     let defaultNodes = 0
+    let moduleCount = 0
+    let taskCount = 0
     try {
       const sc = parseScenario(s.dir)
       description = String(sc.description ?? '').trim()
-      defaultNodes = scenarioDefaultInfo(sc).defaultNodes
+      const info = scenarioDefaultInfo(sc)
+      defaultNodes = info.defaultNodes
+      moduleCount = info.moduleCount
+      taskCount = info.taskCount
     } catch { /* 单个场景解析失败跳过细节 */ }
-    out.push({ name: s.name, description, defaultNodes, dir: s.dir })
+    out.push({ name: s.name, description, defaultNodes, moduleCount, taskCount, dir: s.dir })
   }
   return out
 }
@@ -1510,5 +1541,43 @@ export function resolveWhitelistedAttachment(
     error: samples.length > 0
       ? `未在白名单目录找到附件「${basename(norm)}」。可用附件示例：${samples.slice(0, 8).join('、')}`
       : `未在白名单目录找到附件「${basename(norm)}」（当前暂无已上传附件）`,
+  }
+}
+
+export type FixedTemplateSummary =
+  | { ok: false; error: string }
+  | {
+    ok: true
+    usedVars: string[]
+    missingVars: string[]
+    aiSlotCount: number
+    tableAiSlotCount: number
+    summaryText: string
+  }
+
+/** 固定模板静态预检：校验占位符闭合语法，并统计变量、缺失变量与独立行/表格内 AI 槽位。 */
+export function inspectFixedTemplateSummary(tpl: string, vars: VarTable): FixedTemplateSummary {
+  const pv = previewVars(tpl, vars)
+  if (pv.error != null && pv.error !== '') {
+    return { ok: false, error: pv.error }
+  }
+  const usedVars = extractTemplateVars(tpl)
+  const missingVars = [...pv.missing]
+  const slots = extractAiSlotsWithContext(tpl)
+  const aiSlotCount = slots.length
+  const tableAiSlotCount = slots.filter((s) => s.inTableCell).length
+  const aiPart = tableAiSlotCount > 0
+    ? `AI 槽位 ${aiSlotCount} 个（其中 ${tableAiSlotCount} 个在表格单元格内）`
+    : `AI 槽位 ${aiSlotCount} 个`
+  const missingPart = missingVars.length > 0
+    ? `；当前未填变量：${missingVars.slice(0, 12).join('、')}${missingVars.length > 12 ? ` 等 ${missingVars.length} 项` : ''}`
+    : ''
+  return {
+    ok: true,
+    usedVars,
+    missingVars,
+    aiSlotCount,
+    tableAiSlotCount,
+    summaryText: `变量 ${usedVars.length} 个，${aiPart}${missingPart}`,
   }
 }

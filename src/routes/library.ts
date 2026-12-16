@@ -4,6 +4,7 @@
  * 包含：/library/nodes、/library/node、/library/scenario、/library/scenario-node、
  * /library/scenario-search、/library/node/create、/library/node/duplicate、/library/node/delete、
  * /library/scenario-nodes/batch-preview、/library/scenario-nodes/batch-apply、
+ * /library/scenario-nodes/batch-delete-preview、/library/scenario-nodes/batch-delete、
  * /library/projects、/library/sync。
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
@@ -15,7 +16,7 @@ import { isRunning } from '../driver.js'
 import { parseScenario, resolveFrom, scanScenarioRoots, type Scenario } from '../scenario.js'
 import { loadFrameworkLibrary, parseFramework } from '../framework.js'
 import {
-  LibraryEditError, aggregateLibraryTags, batchEditScenarioNodes, createScenarioNode,
+  LibraryEditError, aggregateLibraryTags, batchDeleteScenarioNodes, batchEditScenarioNodes, createScenarioNode,
   deleteScenarioNode, duplicateScenarioNode, editScenarioNode, ensureNodeLibraryBootstrap,
   manageLibraryTags, normalizePrompt,
   readScenarioNodeDetail, readScenarioNodeList, searchScenarioNodePrompts,
@@ -341,12 +342,23 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
           return sendErr(res, 404, e instanceof Error ? e.message : String(e))
         }
         const sc = scenarioForLock(deps, board, '').scenario
-        if (sc == null) return sendJson(res, 200, { ok: true, scenarioDir: '', groups: [], nodes: [], error: '板子没有绑定场景，读不到节点库' })
-        const dir = sc.units.nodesDir.trim()
-        if (dir === '') return sendJson(res, 200, { ok: true, scenarioDir: sc.dir, groups: [], nodes: [], error: '场景没有配置节点库目录（units.nodesDir）' })
-        const lib = loadFrameworkLibrary(isAbsolute(dir) ? dir : resolveFrom(sc.dir, dir))
+        let nodesDir = ''
+        let scenarioDir = ''
+        if (sc != null) {
+          const dir = sc.units.nodesDir.trim()
+          if (dir === '') return sendJson(res, 200, { ok: true, scenarioDir: sc.dir, groups: [], nodes: [], error: '场景没有配置节点库目录（units.nodesDir）' })
+          nodesDir = isAbsolute(dir) ? dir : resolveFrom(sc.dir, dir)
+          scenarioDir = sc.dir
+        } else {
+          // 未绑定场景（如独立导入项目）优雅回落读取全局 <dataRoot>/library/nodes
+          const fallback = resolveLibraryTarget('')
+          if (!fallback.ok) return sendJson(res, 200, { ok: true, scenarioDir: '', groups: [], nodes: [], error: fallback.error })
+          nodesDir = fallback.nodesDir
+          scenarioDir = ''
+        }
+        const lib = loadFrameworkLibrary(nodesDir)
         // v0.42.1：依赖不在库定义里，在框架 slot 上 —— 读一次框架，按 key 带出来
-        const fw = upgradeFrameworkOf(sc, board).framework
+        const fw = sc != null ? upgradeFrameworkOf(sc, board).framework : null
         const slotByKey = new Map<string, { deps: string[] }>()
         if (fw != null) {
           for (const s of fw.slots) {
@@ -373,7 +385,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
           }
         }).sort((a, b) => a.id.localeCompare(b.id))
         const groups = [...groupSet].sort((a, b) => a.localeCompare(b, 'zh-CN'))
-        return sendJson(res, 200, { ok: true, scenarioDir: sc.dir, groups, nodes, allTags: customTags, scenarioTags, issues: lib.issues })
+        return sendJson(res, 200, { ok: true, scenarioDir, groups, nodes, allTags: customTags, scenarioTags, issues: lib.issues })
       },
     },
     {
@@ -387,18 +399,44 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
           return sendErr(res, 404, e instanceof Error ? e.message : String(e))
         }
         const sc = scenarioForLock(deps, board, '').scenario
-        if (sc == null) return sendErr(res, 400, '板子没有绑定场景')
-        const dir = sc.units.nodesDir.trim()
-        if (dir === '') return sendErr(res, 400, '场景没有配置节点库目录（units.nodesDir）')
-        const lib = loadFrameworkLibrary(isAbsolute(dir) ? dir : resolveFrom(sc.dir, dir))
+        let nodesDir = ''
+        let sDir: string | undefined
+        if (sc != null) {
+          const dir = sc.units.nodesDir.trim()
+          if (dir === '') return sendErr(res, 400, '场景没有配置节点库目录（units.nodesDir）')
+          nodesDir = isAbsolute(dir) ? dir : resolveFrom(sc.dir, dir)
+          sDir = snippetDirFor(deps, sc, nodesDir)
+        } else {
+          // 未绑定场景（如独立导入项目）优雅回落读取全局 <dataRoot>/library/nodes
+          const fallback = resolveLibraryTarget('')
+          if (!fallback.ok) return sendErr(res, fallback.code, fallback.error)
+          nodesDir = fallback.nodesDir
+          sDir = fallback.snippetDir
+        }
+        const lib = loadFrameworkLibrary(nodesDir)
         const d = lib.defs.get(key)
         if (d == null) return sendErr(res, 404, '节点库里没有这个 key：' + key)
-        const fw = upgradeFrameworkOf(sc, board).framework
+        const fw = sc != null ? upgradeFrameworkOf(sc, board).framework : null
         const slot = fw == null ? undefined : fw.slots.find((s) => s.type === 'task' && s.key === key)
+        let promptText = ''
         let promptChars = (d.config ?? '').length
         if (d.content?.file != null && d.content.file !== '') {
           const mdPath = join(lib.dir, ...d.content.file.split('/'))
-          try { promptChars = readFileSync(mdPath, 'utf8').length } catch { /* ignore */ }
+          try {
+            promptText = readFileSync(mdPath, 'utf8')
+            promptChars = promptText.length
+          } catch { /* ignore */ }
+        }
+        let templateText = ''
+        if (d.mode === 'fixed' && sDir != null && sDir !== '') {
+          const snipMatch = /^snippet:([A-Za-z0-9._-]+)$/.exec((d.cmd ?? '').trim())
+          const snipId = snipMatch != null ? snipMatch[1] : d.id
+          if (snipId !== '') {
+            const snipPath = join(sDir, snipId + '.md')
+            try {
+              if (existsSync(snipPath)) templateText = readFileSync(snipPath, 'utf8')
+            } catch { /* ignore */ }
+          }
         }
         return sendJson(res, 200, {
           ok: true,
@@ -408,6 +446,8 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
             figures: Array.isArray(d.figures) ? d.figures : [],
             skills: Array.isArray(d.skills) ? d.skills : [],
             config: d.config ?? '', promptChars,
+            ...(promptText !== '' ? { promptText } : {}),
+            ...(templateText !== '' ? { templateText } : {}),
             acceptance: Array.isArray(d.acceptance) ? d.acceptance : [],
             form: d.form ?? null, deps: slot?.deps ?? [],
           },
@@ -801,6 +841,77 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
         } catch (e) {
           if (e instanceof LibraryEditError) return sendErr(res, e.status, e.message)
           return sendErr(res, 500, (isApply ? '批量修改节点失败：' : '批量预览失败：') + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/library/scenario-nodes/batch-delete-preview',
+      run: async (req, res) => {
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dir = typeof body.dir === 'string' ? body.dir.trim() : ''
+        const target = resolveLibraryTarget(dir)
+        if (!target.ok) return sendErr(res, target.code, target.error)
+        const { scenario, nodesDir, manifestFile } = target
+        if (nodesDir === '') return sendErr(res, 400, '场景没有配置节点库目录（units.nodesDir）')
+        if (scenario == null) {
+          await ensureNodeLibraryBootstrap(nodesDir, manifestFile)
+        } else if (!existsSync(manifestFile)) {
+          return sendErr(res, 400, '这个场景没有节点库清单 nodes.manifest.json，不能批量删除')
+        }
+        const frameworkFiles = collectFrameworkFiles(scenario, nodesDir)
+        try {
+          const r = await batchDeleteScenarioNodes({
+            nodesDir,
+            manifestFile,
+            keys: Array.isArray(body.keys) ? body.keys : [],
+            frameworkFiles,
+            dryRun: true,
+          })
+          return sendJson(res, 200, { ok: true, ...r })
+        } catch (e) {
+          if (e instanceof LibraryEditError) return sendErr(res, e.status, e.message)
+          return sendErr(res, 500, '批量删除预检失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/library/scenario-nodes/batch-delete',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const dir = typeof body.dir === 'string' ? body.dir.trim() : ''
+        const target = resolveLibraryTarget(dir)
+        if (!target.ok) return sendErr(res, target.code, target.error)
+        const { scenario, nodesDir, manifestFile } = target
+        if (nodesDir === '') return sendErr(res, 400, '场景没有配置节点库目录（units.nodesDir）')
+        if (scenario == null) {
+          await ensureNodeLibraryBootstrap(nodesDir, manifestFile)
+        } else if (!existsSync(manifestFile)) {
+          return sendErr(res, 400, '这个场景没有节点库清单 nodes.manifest.json，不能批量删除')
+        }
+        const frameworkFiles = collectFrameworkFiles(scenario, nodesDir)
+        try {
+          const r = await withLock(nodesDir, async () => {
+            const del = await batchDeleteScenarioNodes({
+              nodesDir,
+              manifestFile,
+              keys: Array.isArray(body.keys) ? body.keys : [],
+              frameworkFiles,
+              dryRun: false,
+            })
+            if (del.dryRun === false) {
+              for (const d of del.deleted) {
+                syncSiblingManifests(scenario, nodesDir, manifestFile, d.key, 'delete')
+              }
+            }
+            return del
+          })
+          return sendJson(res, 200, { ok: true, ...r })
+        } catch (e) {
+          if (e instanceof LibraryEditError) return sendErr(res, e.status, e.message)
+          return sendErr(res, 500, '批量删除节点失败：' + errText(e))
         }
       },
     },

@@ -49,6 +49,7 @@ export interface ImportTreeDefault {
   include: boolean
   role: 'module' | 'task'
   hasLeadBody: boolean
+  hasPlannedLead?: boolean
 }
 
 export interface ComposeMappedSectionBodiesInput<T extends FoldableImportSection> {
@@ -279,10 +280,11 @@ export function composeMappedSectionBodies<T extends FoldableImportSection>(
 }
 
 /**
- * 树预览默认规划（服务端 `projectimport.ts` 与前端导入弹窗共用单源，Prompt 240 统一口径）：
+ * 树预览默认规划（服务端 `projectimport.ts` 与前端导入弹窗共用单源）：
  *  - 只要整份文档至少有 1 节含正文（`docHasAnyBody === true`）：
  *    - 所有保留层级的标题一律默认 `role: 'module'`（无论该标题下是否有子标题），严格落实「标题 = 目录树」；
- *    - `hasLeadBody: hasBody`（该标题下有非空正文即为 `true`，建板时自动在该目录树首位挂 1 个同名 `task` 节点承载正文）；
+ *    - `hasLeadBody: hasBody`（该标题下有非空正文即为 `true`，建板时自动在该目录树首位挂 1 个同名 `lead: true, status: 'done'` 节点承载正文）；
+ *    - `hasPlannedLead: !hasBody && !hasChildren`（无子标题且暂无正文的末级空白标题标为 `true`，建板时自动挂 1 个同名 `lead: true, status: 'planned'` 待生成节点；有子标题且无正文的非末级父标题保持 `false`，仍为纯目录）；
  *  - 仅当整份文档所有标题均无正文（纯空白大纲模板）时，末级标题仍默认 `role: 'task'` 供后续 AI 生成。
  */
 export function suggestImportTreeForSections(
@@ -295,11 +297,14 @@ export function suggestImportTreeForSections(
     const role: 'module' | 'task' = docHasAnyBody
       ? 'module'
       : (hasChildren ? 'module' : 'task')
+    const hasLeadBody = role === 'module' && hasBody
+    const hasPlannedLead = docHasAnyBody && role === 'module' && !hasBody && !hasChildren
     return {
       i: s.i,
       include: true,
       role,
-      hasLeadBody: role === 'module' && hasBody,
+      hasLeadBody,
+      hasPlannedLead,
     }
   })
 }

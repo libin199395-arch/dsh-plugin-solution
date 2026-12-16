@@ -893,6 +893,14 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
         get driver() {
           return driverDepsRef ?? undefined
         },
+        usage: {
+          read: async (sessionId: string) => {
+            const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+            const events = readSessionLog(dshHome, sessionId)
+            if (events.length === 0) return null
+            return foldEvents(events, Date.now())
+          },
+        },
         cloudDaemon: {
           notifyLocalProjectWrite: (projectDir: string) => {
             cloudDaemonRef?.notifyLocalProjectWrite(projectDir)

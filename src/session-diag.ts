@@ -53,6 +53,7 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   solution_library_action: '正在管理资产库',
   solution_read_attachment: '正在解析附件',
   solution_import_project: '正在导入方案项目',
+  solution_personal_notes: '正在处理待办与便签',
 }
 
 /** 将宿主工具名映射为克制简短的中文阶段提示 */
@@ -862,10 +863,24 @@ function normalizedChatIdentity(msg: Pick<ChatMessageItem, 'text' | 'attachments
   }
 }
 
-/** 判断两条聊天消息是否代表同一条用户/助手气泡（支持 id 匹配、清洗后正文与 basename 附件集联合去重） */
+function parseChatTimestampMs(at: string | undefined): number {
+  if (typeof at !== 'string' || at.trim() === '') return NaN
+  return Date.parse(at)
+}
+
+/**
+ * 判断两条聊天消息是否代表同一条用户/助手气泡（支持 id 匹配、轮次/时间窗护栏与清洗后正文+附件集比对）。
+ * 注意：仅用于同条消息双份投影比对，绝不可用于同一会话内不同轮次的全局内容去重。
+ */
 export function isSameChatMessage(a: ChatMessageItem, b: ChatMessageItem): boolean {
   if (a.id !== '' && a.id === b.id) return true
   if (a.role !== b.role) return false
+  const aTurn = typeof a.turn === 'number' && Number.isFinite(a.turn) && a.turn > 0 ? a.turn : 0
+  const bTurn = typeof b.turn === 'number' && Number.isFinite(b.turn) && b.turn > 0 ? b.turn : 0
+  if (aTurn > 0 && bTurn > 0 && aTurn !== bTurn) return false
+  const ta = parseChatTimestampMs(a.at)
+  const tb = parseChatTimestampMs(b.at)
+  if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 120_000) return false
   const na = normalizedChatIdentity(a)
   const nb = normalizedChatIdentity(b)
   if (na.text === '' && na.attachKeys.length === 0) return false
@@ -873,6 +888,75 @@ export function isSameChatMessage(a: ChatMessageItem, b: ChatMessageItem): boole
   if (na.text !== nb.text) return false
   if (na.attachKeys.length !== nb.attachKeys.length) return false
   return na.attachKeys.every((k, idx) => k === nb.attachKeys[idx])
+}
+
+/**
+ * 将乐观占位消息 `pending` 与已落盘消息 `persisted` 做「发送时刻 + 轮次边界锚定」的 1 对 1 配对，
+ * 返回 `pending` 中已被 `persisted` 承接的下标集合。
+ * 绝不拿更早轮次的重复短句（如上一轮的「继续」）抵消新一轮刚发送的 pending 消息。
+ */
+export function matchPendingToPersisted(
+  persisted: readonly ChatMessageItem[],
+  pending: readonly ChatMessageItem[],
+): Set<number> {
+  const matched = new Set<number>()
+  if (persisted.length === 0 || pending.length === 0) return matched
+  const usedPersisted = new Set<number>()
+
+  for (let pi = 0; pi < pending.length; pi += 1) {
+    const pm = pending[pi]
+    if (pm == null) continue
+
+    // 1) 精确非空 id 优先 1 对 1 匹配
+    if (pm.id !== '') {
+      let idHit = -1
+      for (let mi = 0; mi < persisted.length; mi += 1) {
+        if (usedPersisted.has(mi)) continue
+        if (persisted[mi].id !== '' && persisted[mi].id === pm.id) {
+          idHit = mi
+          break
+        }
+      }
+      if (idHit >= 0) {
+        usedPersisted.add(idHit)
+        matched.add(pi)
+        continue
+      }
+    }
+
+    // 2) 内容 + 发送时间锚定 + 轮次边界锚定 1 对 1 匹配
+    const pmMs = parseChatTimestampMs(pm.at)
+    for (let mi = 0; mi < persisted.length; mi += 1) {
+      if (usedPersisted.has(mi)) continue
+      const m = persisted[mi]
+      if (!isSameChatMessage(m, pm)) continue
+
+      const mMs = parseChatTimestampMs(m.at)
+      if (Number.isFinite(pmMs) && Number.isFinite(mMs) && mMs < pmMs - 5000) {
+        continue
+      }
+
+      if (Number.isFinite(pmMs)) {
+        let crossedPriorTurn = false
+        for (let k = mi + 1; k < persisted.length; k += 1) {
+          const other = persisted[k]
+          if (other.role === pm.role) continue
+          const otherMs = parseChatTimestampMs(other.at)
+          if (Number.isFinite(otherMs) && otherMs < pmMs - 1000) {
+            crossedPriorTurn = true
+            break
+          }
+        }
+        if (crossedPriorTurn) continue
+      }
+
+      usedPersisted.add(mi)
+      matched.add(pi)
+      break
+    }
+  }
+
+  return matched
 }
 
 const numVal = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)

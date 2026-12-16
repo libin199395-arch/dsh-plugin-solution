@@ -17,6 +17,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node
 import { homedir } from 'node:os'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import {
+  AI_SLOT_OUTPUT_SCHEMA,
+  extractAiSlotsWithContext,
+  fillAiSlotsInTemplate,
+  stripMarkdownCodeFence,
+  type AiSlotSpec,
+} from './aislot.js'
 import { outputAbs as safeOutputAbs } from './artifact.js'
 
 import type { SpawnFn } from './spawn.js'
@@ -29,11 +36,11 @@ import {
   loadSnippetIndex,
   projectTemplatePath,
   readProjectTemplateText,
-  renderSnippet,
   renderVars,
   resolveSnippetDir,
   varsHash,
   type SnippetIndex,
+  type VarTable,
 } from './snippet.js'
 
 /** cmd 前缀：`snippet:<id>` = 片段渲染（与片段库同一约定） */
@@ -74,6 +81,16 @@ export interface ScriptedInput {
   skillsRoots?: string[]
   /** 默认拒绝任意 shell 命令（仅允许 snippet:<id> 与受控内置命令 skill:boq-split）；仅受控测试或显式开启时允许 */
   allowShellCommand?: boolean
+  /** 受控只读 AI 槽位执行器（仅固定模板含 `{{ai:...}}` 时调用；纯固定模板绝不触发） */
+  aiSlotRunner?: (req: {
+    label: string
+    prompt: string
+    allowReadPaths: string[]
+    readOnly: true
+    outputSchema: Record<string, unknown>
+  }) => Promise<{ ok: boolean; text?: string; structured?: unknown; error?: string; childId?: string }>
+  /** 协作中止检查（含 AI 槽位时，每个槽位执行前检测） */
+  isAborted?: () => boolean
   timeoutMs?: number
   log?: (msg: string, data?: Record<string, unknown>) => void
 }
@@ -91,8 +108,8 @@ export interface ScriptedOutcome {
   code?: number
   /** 模板来源：'project-override' | 'snippet:<id>' | 'inline' */
   templateSource?: string
-  /** 片段形态的证据：片段 id / 文件 / 字节数 / 变量取值哈希 / 用到的键 / 模板来源 */
-  snippet?: { id: string; file: string; bytes: number; varsHash: string; varsUsed: string[]; source?: string }
+  /** 片段形态的证据：片段 id / 文件 / 字节数 / 变量取值哈希 / 用到的键 / 模板来源 / AI 槽位 */
+  snippet?: { id: string; file: string; bytes: number; varsHash: string; varsUsed: string[]; source?: string; aiSlotsUsed?: string[] }
 }
 
 /** 失败结果：所有 fail-closed 分支都从这里出，避免到处手抄同一坨空值。 */
@@ -108,30 +125,219 @@ export function scriptedOutputAbs(project: string, unit: Unit): string {
   return safeOutputAbs(project, unit.output)
 }
 
-/** 用给定模板文本渲染变量并写盘（项目覆盖 / 内联模板共用）。 */
-function renderTemplateAndWrite(
+const SKIP_PROMPT_VAR_KEYS = new Set(['dialog', 'project.dir', 'scenario.dir', 'unit.config', 'unit.card', 'unit.output'])
+const MAX_PROMPT_VARS = 40
+const MAX_PROMPT_VAR_VALUE_CHARS = 400
+const MAX_TOTAL_DEP_CHARS = 36000
+const MAX_ONE_DEP_CHARS = 12000
+
+/** 收集最多 40 条非空项目变量摘要，供固定模板 AI 槽位子代理参考。 */
+function collectPromptVarSummary(vars: VarTable): string[] {
+  const lines: string[] = []
+  for (const [k, raw] of Object.entries(vars)) {
+    if (lines.length >= MAX_PROMPT_VARS) break
+    if (SKIP_PROMPT_VAR_KEYS.has(k)) continue
+    if (typeof raw !== 'string' && typeof raw !== 'number' && typeof raw !== 'boolean') continue
+    const text = String(raw).trim()
+    if (text === '') continue
+    const shown = text.length > MAX_PROMPT_VAR_VALUE_CHARS
+      ? text.slice(0, MAX_PROMPT_VAR_VALUE_CHARS) + '…'
+      : text
+    lines.push(`- ${k}：${shown}`)
+  }
+  return lines
+}
+
+/** 为固定模板中的单个 AI 槽位组装只读写作提示词与允许读取的上游节点路径。 */
+function buildFixedAiSlotPrompt(
+  input: ScriptedInput,
+  vars: VarTable,
+  varSummaryLines: string[],
+  slot: AiSlotSpec,
+): { prompt: string; allowReadPaths: string[] } {
+  const depIds = slot.deps.length > 0 ? slot.deps : (Array.isArray(input.unit.deps) ? input.unit.deps : [])
+  const byId = new Map(input.board.nodes.map((n) => [n.id, n]))
+  const allowReadPaths: string[] = []
+  const depSections: string[] = []
+  let totalDepChars = 0
+
+  for (const depId of depIds) {
+    const depUnit = byId.get(depId)
+    if (depUnit == null || !depUnit.output) continue
+    const abs = safeOutputAbs(input.project, depUnit.output)
+    if (abs === '' || !existsSync(abs)) continue
+    allowReadPaths.push(abs)
+    if (totalDepChars >= MAX_TOTAL_DEP_CHARS) continue
+    try {
+      const content = readFileSync(abs, 'utf8').replace(/^\uFEFF/, '').trim()
+      if (content === '') continue
+      const remain = Math.min(MAX_ONE_DEP_CHARS, MAX_TOTAL_DEP_CHARS - totalDepChars)
+      const snippet = content.length > remain ? content.slice(0, remain) + '\n…（后略）' : content
+      totalDepChars += snippet.length
+      depSections.push(`### 参考章节：${depUnit.title}（${depUnit.id}）\n${snippet}`)
+    } catch { /* 跳过不可读依赖 */ }
+  }
+
+  const projectName = typeof vars['project.name'] === 'string' && vars['project.name'].trim() !== ''
+    ? vars['project.name'].trim()
+    : (input.board.plan?.name ?? '').trim()
+
+  const lines: string[] = [
+    `你正在填写方案节点《${input.unit.title}》（${input.unit.id}）固定模板中的 AI 槽位「${slot.key}」。`,
+    ...(projectName !== '' ? [`所属项目：${projectName}`] : []),
+    '',
+    '## 本槽位写作要求',
+    slot.guide.trim() !== '' ? slot.guide.trim() : `请围绕「${slot.key}」撰写准确、精炼、专业的内容。`,
+  ]
+
+  if (slot.inTableCell) {
+    lines.push('', '## 所在表格上下文')
+    if (slot.tableHeader != null && slot.tableHeader !== '') lines.push(`- 表头行：${slot.tableHeader}`)
+    if (slot.rowTemplate != null && slot.rowTemplate !== '') lines.push(`- 当前行骨架：${slot.rowTemplate}`)
+  }
+
+  if (varSummaryLines.length > 0) {
+    lines.push('', '## 项目关键变量', ...varSummaryLines)
+  }
+
+  if (depSections.length > 0) {
+    lines.push('', '## 参考上游章节正文', ...depSections)
+  }
+
+  lines.push('', '## 输出规范')
+  if (slot.inTableCell) {
+    lines.push(
+      '- 当前槽位位于 Markdown 表格单元格内，仅输出该单元格紧凑文本，不要输出表格边框 `|`、外层代码围栏或开场白；如需分点换行可直接换行，系统会自动转为 `<br>`。',
+    )
+  } else {
+    lines.push(
+      '- 直接输出该槽位所需的标准 Markdown 正文或完整 Markdown 表格，不要包含多余开场白、解释语或外层代码围栏。',
+    )
+  }
+  lines.push('- 引用数据须与上方项目变量或参考章节保持严格一致，不得编造数据。')
+
+  return { prompt: lines.join('\n'), allowReadPaths }
+}
+
+/**
+ * 用给定模板文本渲染变量（及可选 AI 槽位）并写盘（项目覆盖 / snippet 片段 / 内联模板共用）：
+ *  1) 无 AI 槽位 → 100% 原纯本地快路径（不触发 aiSlotRunner）；
+ *  2) 含 AI 槽位 → 先 fail-fast 校验普通变量（不消耗 AI 额度）→ 逐槽位调用只读轻量子代理 → 安全回填写盘。
+ */
+async function renderTemplateAndWrite(
   input: ScriptedInput,
   tpl: string,
   meta: { id: string; file: string; source: string },
   outputAbs: string,
-): ScriptedOutcome {
+): Promise<ScriptedOutcome> {
   const vars = buildScriptVars({ project: input.project, board: input.board, unit: input.unit, scenario: input.scenario })
-  let rendered: { text: string; used: string[]; hash: string }
+  const initialSlots = extractAiSlotsWithContext(tpl)
+
+  // 阶段 1a：无 AI 槽位 → 纯本地快路径（0 token，零回归）
+  if (initialSlots.length === 0) {
+    let rendered: { text: string; used: string[]; hash: string }
+    try {
+      const r = renderVars(tpl, vars)
+      rendered = { text: r.text, used: r.used, hash: varsHash(vars, r.used) }
+    } catch (e) {
+      return failed('snippet', reasonsOf(e), outputAbs)
+    }
+
+    try {
+      mkdirSync(dirname(outputAbs), { recursive: true })
+      writeFileSyncRetry(outputAbs, rendered.text, 'utf8')
+    } catch (e) {
+      return failed('snippet', ['产物写入失败：' + outputAbs + '：' + errText(e)], outputAbs)
+    }
+
+    const bytes = statSync(outputAbs).size
+    const out: ScriptedOutcome = {
+      ok: true,
+      kind: 'snippet',
+      reasons: [],
+      bytes,
+      outputAbs,
+      templateSource: meta.source,
+      snippet: { id: meta.id, file: meta.file, bytes, varsHash: rendered.hash, varsUsed: rendered.used, source: meta.source },
+    }
+    input.log?.('scripted snippet', { id: meta.id, source: meta.source, bytes, vars: rendered.used.length })
+    return out
+  }
+
+  // 阶段 1b：含 AI 槽位 → 先 fail-fast 校验并渲染普通变量（缺变量直接阻塞，不消耗 AI 额度）
+  let varsRendered: { text: string; used: string[] }
   try {
-    const r = renderVars(tpl, vars)
-    rendered = { text: r.text, used: r.used, hash: varsHash(vars, r.used) }
+    varsRendered = renderVars(tpl, vars, { preserveAiSlots: true })
   } catch (e) {
     return failed('snippet', reasonsOf(e), outputAbs)
   }
 
+  if (input.aiSlotRunner == null) {
+    return failed('snippet', ['固定模板包含 AI 槽位，但当前未提供 AI 子代理服务'], outputAbs)
+  }
+
+  // 阶段 2：在已替换普通变量的模板上提取上下文，逐个槽位调用只读轻量子代理
+  const slots = extractAiSlotsWithContext(varsRendered.text)
+  const effectiveSlots = slots.length > 0 ? slots : initialSlots
+  const varSummaryLines = collectPromptVarSummary(vars)
+  const slotValues: Record<string, string> = {}
+  const aiSlotsUsed: string[] = []
+  const errors: string[] = []
+
+  for (const slot of effectiveSlots) {
+    if (input.isAborted?.() === true) {
+      return failed('snippet', ['已中止'], outputAbs)
+    }
+    const built = buildFixedAiSlotPrompt(input, vars, varSummaryLines, slot)
+    try {
+      const res = await input.aiSlotRunner({
+        label: `tpl-${input.unit.id}-${slot.key}`,
+        prompt: built.prompt,
+        allowReadPaths: built.allowReadPaths,
+        readOnly: true,
+        outputSchema: AI_SLOT_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+      })
+      if (input.isAborted?.() === true || res.error === '已中止') {
+        return failed('snippet', ['已中止'], outputAbs)
+      }
+      const structuredText = res.structured != null
+        && typeof res.structured === 'object'
+        && !Array.isArray(res.structured)
+        && typeof (res.structured as Record<string, unknown>).text === 'string'
+        ? String((res.structured as Record<string, unknown>).text)
+        : ''
+      const rawOutput = structuredText.trim() !== '' ? structuredText : (typeof res.text === 'string' ? res.text : '')
+      const cleaned = stripMarkdownCodeFence(rawOutput)
+      if (res.ok && cleaned !== '') {
+        slotValues[slot.key] = cleaned
+        aiSlotsUsed.push(slot.key)
+      } else {
+        errors.push(`AI 槽位「${slot.key}」填充失败：${res.error || 'AI 未返回有效内容'}`)
+      }
+    } catch (e) {
+      errors.push(`AI 槽位「${slot.key}」执行异常：${errText(e)}`)
+    }
+  }
+
+  if (errors.length > 0) {
+    return failed('snippet', errors, outputAbs)
+  }
+
+  // 阶段 3：安全回填 AI 槽位并写盘（普通变量已在阶段 1 完成，AI 正文中的字面 {{...}} 绝不二次解析）
+  const filled = fillAiSlotsInTemplate(varsRendered.text, slotValues, { preview: false })
+  if (filled.unfilled.length > 0) {
+    return failed('snippet', filled.unfilled.map((k) => `AI 槽位「${k}」未成功填充`), outputAbs)
+  }
+
   try {
     mkdirSync(dirname(outputAbs), { recursive: true })
-    writeFileSyncRetry(outputAbs, rendered.text, 'utf8')
+    writeFileSyncRetry(outputAbs, filled.text, 'utf8')
   } catch (e) {
     return failed('snippet', ['产物写入失败：' + outputAbs + '：' + errText(e)], outputAbs)
   }
 
   const bytes = statSync(outputAbs).size
+  const hash = varsHash(vars, varsRendered.used)
   const out: ScriptedOutcome = {
     ok: true,
     kind: 'snippet',
@@ -139,9 +345,23 @@ function renderTemplateAndWrite(
     bytes,
     outputAbs,
     templateSource: meta.source,
-    snippet: { id: meta.id, file: meta.file, bytes, varsHash: rendered.hash, varsUsed: rendered.used, source: meta.source },
+    snippet: {
+      id: meta.id,
+      file: meta.file,
+      bytes,
+      varsHash: hash,
+      varsUsed: varsRendered.used,
+      source: meta.source,
+      aiSlotsUsed,
+    },
   }
-  input.log?.('scripted snippet', { id: meta.id, source: meta.source, bytes, vars: rendered.used.length })
+  input.log?.('scripted snippet', {
+    id: meta.id,
+    source: meta.source,
+    bytes,
+    vars: varsRendered.used.length,
+    aiSlots: aiSlotsUsed.length,
+  })
   return out
 }
 
@@ -207,8 +427,8 @@ export async function runScriptedUnit(input: ScriptedInput): Promise<ScriptedOut
   return runCommand(input, cmd, outputAbs)
 }
 
-/** 片段形态：定位目录 → 加载索引 → 渲染 → 写 output。 */
-function runSnippet(input: ScriptedInput, id: string, outputAbs: string, inlineFallback: string | null): ScriptedOutcome {
+/** 片段形态：定位目录 → 加载索引 → 渲染（含可选 AI 槽位）→ 写 output。 */
+async function runSnippet(input: ScriptedInput, id: string, outputAbs: string, inlineFallback: string | null): Promise<ScriptedOutcome> {
   if (id === '') return failed('snippet', ['cmd 写的是 snippet: 但没给片段 id'], outputAbs)
 
   const loc = resolveSnippetDir({ scenario: input.scenario, cardDir: input.cardDir ?? '', configured: input.snippetDir })
@@ -236,33 +456,18 @@ function runSnippet(input: ScriptedInput, id: string, outputAbs: string, inlineF
     return failed('snippet', ['片段索引里没有 id「' + id + '」（索引：' + index.file + '）'], outputAbs)
   }
 
-  let rendered: { text: string; used: string[]; hash: string }
+  let tpl: string
   try {
-    rendered = renderSnippet(entry, buildScriptVars({ project: input.project, board: input.board, unit: input.unit, scenario: input.scenario }))
+    tpl = readFileSync(entry.file, 'utf8')
   } catch (e) {
-    return failed('snippet', reasonsOf(e), outputAbs)
+    return failed('snippet', ['片段读取失败：' + entry.file + '：' + errText(e)], outputAbs)
   }
-
-  try {
-    mkdirSync(dirname(outputAbs), { recursive: true })
-    writeFileSyncRetry(outputAbs, rendered.text, 'utf8')
-  } catch (e) {
-    return failed('snippet', ['产物写入失败：' + outputAbs + '：' + errText(e)], outputAbs)
-  }
-
-  const bytes = statSync(outputAbs).size
-  const source = SNIPPET_CMD_PREFIX + entry.id
-  const out: ScriptedOutcome = {
-    ok: true,
-    kind: 'snippet',
-    reasons: [],
-    bytes,
+  return renderTemplateAndWrite(
+    input,
+    tpl,
+    { id: entry.id, file: entry.file, source: SNIPPET_CMD_PREFIX + entry.id },
     outputAbs,
-    templateSource: source,
-    snippet: { id: entry.id, file: entry.file, bytes, varsHash: rendered.hash, varsUsed: rendered.used, source },
-  }
-  input.log?.('scripted snippet', { id: entry.id, source, bytes, vars: rendered.used.length })
-  return out
+  )
 }
 
 /** 判断路径是否为可读的真实 .xlsx 文件（排除 Office 临时锁文件 ~$*） */

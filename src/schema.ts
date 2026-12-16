@@ -275,6 +275,8 @@ export interface Unit {
   actionText?: string
   /** V1.0：本节允许读的技能名（来自节点库，建板时写入） */
   skills?: string[]
+  /** 可选节点标签（项目内轻量加节时附带，用于分类/检索） */
+  tags?: string[]
   scope?: string[]
   evidence?: unknown[]
   note?: string

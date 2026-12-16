@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { writeFileSyncRetry } from './fsretry.js'
 import { setCellShading } from './tablemerge.js'
+import { parseZipSelected } from './zip.js'
 
 export interface SpawnLike {
   (command: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }>
@@ -27,6 +28,9 @@ export interface SpawnLike {
 
 /** 解析结果版本号（以后字段增删要升） */
 export const IMPORT_SCHEMA = 'dsh-import/1'
+
+/** `.docx` 单文件体积上限（200MB，与上传路由保持一致） */
+export const MAX_DOCX_BYTES = 200 * 1024 * 1024
 
 export interface ImportedImage {
   /** 内容 sha1 前 8 位（文件名） */
@@ -113,10 +117,12 @@ export interface ParsedImport {
 
 export interface ParseOptions {
   docxPath: string
-  /** 图片落盘目录（绝对路径） */
-  mediaDir: string
+  /** 图片落盘目录（绝对路径；`skipMedia` 为 true 时允许为空串或省略） */
+  mediaDir?: string
   /** 图片在 Markdown 里的相对前缀（如 `_源/媒体`） */
   mediaRel: string
+  /** 为 true 时仅解压 `*.xml` / `*.rels`、跳过 `word/media/*` 与图片落盘，用于极速提取章节树/正文/表格（缺省 false） */
+  skipMedia?: boolean
   /** 保留兼容旧调用方类型，运行时不再调用外部子进程 */
   spawn?: SpawnLike
   /** 保留兼容旧调用方类型 */
@@ -130,6 +136,8 @@ export interface ParseOptions {
   /** 为 true 时额外提取文本框 `<w:txbxContent>` 内文字与表格（先剥离 `<mc:Fallback>` 避免重复，缺省 false） */
   includeTextBoxes?: boolean
 }
+
+export type ParseDocxOptions = ParseOptions
 
 export type ParseResult = { ok: true; parsed: ParsedImport } | { ok: false; error: string }
 
@@ -413,10 +421,27 @@ interface DocxZip {
   listEntries: () => string[]
 }
 
-/** 一次读入 .docx（ZIP）并索引中央目录，支持 O(1) 读取 XML 与 `word/media/*` */
-function openDocxZip(docxPath: string): DocxZip | null {
+/** 一次读入或复用 .docx（ZIP）Buffer：`skipMedia` 模式下仅解压 XML/关系条目，跳过大体积媒体 */
+function openDocxZip(source: string | Buffer, skipMedia = false): DocxZip | null {
   try {
-    const buf = readFileSync(docxPath)
+    const buf = Buffer.isBuffer(source) ? source : readFileSync(source)
+    if (skipMedia) {
+      const selected = parseZipSelected(buf, (name) => /\.(?:xml|rels)$/i.test(name))
+      const lowerMap = new Map<string, Buffer>()
+      for (const [k, v] of selected.entries()) {
+        lowerMap.set(k.replace(/\\/g, '/').toLowerCase(), v)
+      }
+      const readBuf = (entryName: string): Buffer | null =>
+        lowerMap.get(entryName.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()) ?? null
+      return {
+        readBuf,
+        readText: (entryName: string): string | null => {
+          const b = readBuf(entryName)
+          return b == null ? null : b.toString('utf8')
+        },
+        listEntries: (): string[] => [...lowerMap.keys()],
+      }
+    }
     const minEocd = Math.max(0, buf.length - 65_557)
     let eocd = -1
     for (let i = buf.length - 22; i >= minEocd; i -= 1) {
@@ -1485,21 +1510,25 @@ function saveImage(
 export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const maxElements = opts.maxElements ?? 20_000
   const file = opts.docxPath
+  const skipMedia = opts.skipMedia === true
+  const mediaDir = opts.mediaDir ?? ''
   let bytes = 0
   let sha1 = ''
+  let rawBuf: Buffer
   try {
     if (!existsSync(file)) return { ok: false, error: '文件不存在：' + file }
     const st = statSync(file)
     if (!st.isFile()) return { ok: false, error: '不是文件：' + file }
     bytes = st.size
-    sha1 = sha1Of(readFileSync(file))
+    if (bytes <= 0) return { ok: false, error: '文件是空的：' + file }
+    if (bytes > MAX_DOCX_BYTES) return { ok: false, error: '文件超过 200MB 上限：' + String(bytes) }
+    rawBuf = readFileSync(file)
+    sha1 = sha1Of(rawBuf)
   } catch (e) {
     return { ok: false, error: '读原文件失败：' + errText(e) }
   }
-  if (bytes <= 0) return { ok: false, error: '文件是空的：' + file }
-  if (bytes > 30 * 1024 * 1024) return { ok: false, error: '文件超过 30MB 上限：' + String(bytes) }
 
-  const zip = openDocxZip(file)
+  const zip = openDocxZip(rawBuf, skipMedia)
   const docXml = zip?.readText('word/document.xml') ?? null
   if (zip == null || docXml == null) {
     return { ok: false, error: '这份文档不是合法的 .docx（读不到 word/document.xml）' }
@@ -1795,84 +1824,86 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     return hit
   }
 
-  // 图片：直接从 docx ZIP 的 word/media/* 提取，内容寻址去重
+  // 图片：直接从 docx ZIP 的 word/media/* 提取，内容寻址去重；skipMedia=true 时完全跳过媒体落盘与目录访问
   const picturesByPara = new Map<string, ImportedImage[]>()
   const picturesByTable = new Map<string, ImportedImage[]>()
   const imageCache = new Map<string, ImportedImage>()
   let imageCount = 0
   let skippedPictures = 0
-  // 统计页眉/页脚/文本框里的非正文图片
-  const txbxRe = /<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/gi
-  let tbm: RegExpExecArray | null
-  while ((tbm = txbxRe.exec(bodyXml)) != null) skippedPictures += countXmlPictures(tbm[0])
-  for (const entryName of zip.listEntries()) {
-    if (/^word\/(?:header|footer)\d*\.xml$/i.test(entryName)) {
-      const partXml = zip.readText(entryName)
-      if (partXml != null) skippedPictures += countXmlPictures(partXml)
+  if (!skipMedia) {
+    // 统计页眉/页脚/文本框里的非正文图片
+    const txbxRe = /<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/gi
+    let tbm: RegExpExecArray | null
+    while ((tbm = txbxRe.exec(bodyXml)) != null) skippedPictures += countXmlPictures(tbm[0])
+    for (const entryName of zip.listEntries()) {
+      if (/^word\/(?:header|footer)\d*\.xml$/i.test(entryName)) {
+        const partXml = zip.readText(entryName)
+        if (partXml != null) skippedPictures += countXmlPictures(partXml)
+      }
     }
-  }
 
-  let mediaIndex: Map<string, string> | null = null
-  const existingNameOf = (sha: string): string => {
-    if (mediaIndex == null) {
-      mediaIndex = new Map()
-      try {
-        for (const name of readdirSync(opts.mediaDir)) {
-          if (name.startsWith('.tmp-')) continue
-          try {
-            const s = sha1Of(readFileSync(join(opts.mediaDir, name)))
-            if (!mediaIndex.has(s)) mediaIndex.set(s, name)
-          } catch { /* 单个文件读不到跳过 */ }
-        }
-      } catch { /* 目录不存在 = 没有可复用 */ }
+    let mediaIndex: Map<string, string> | null = null
+    const existingNameOf = (sha: string): string => {
+      if (mediaIndex == null) {
+        mediaIndex = new Map()
+        try {
+          for (const name of readdirSync(mediaDir)) {
+            if (name.startsWith('.tmp-')) continue
+            try {
+              const s = sha1Of(readFileSync(join(mediaDir, name)))
+              if (!mediaIndex.has(s)) mediaIndex.set(s, name)
+            } catch { /* 单个文件读不到跳过 */ }
+          }
+        } catch { /* 目录不存在 = 没有可复用 */ }
+      }
+      return mediaIndex.get(sha) ?? ''
     }
-    return mediaIndex.get(sha) ?? ''
-  }
 
-  const exportRawPics = (raws: RawXmlPic[]): ImportedImage[] => {
-    const out: ImportedImage[] = []
-    for (const rp of raws) {
-      if (imageCount >= 400) { warnings.push('图片超过 400 张，后面的已跳过'); break }
-      const mediaPath = docRels.get(rp.rId)
-      if (mediaPath == null) continue
-      let saved = imageCache.get(mediaPath)
-      if (saved == null) {
-        const buf = zip.readBuf(mediaPath)
-        if (buf == null || buf.length === 0) {
-          warnings.push('图片导出失败（' + mediaPath + '）：ZIP 内缺失')
-          continue
+    const exportRawPics = (raws: RawXmlPic[]): ImportedImage[] => {
+      const out: ImportedImage[] = []
+      for (const rp of raws) {
+        if (imageCount >= 400) { warnings.push('图片超过 400 张，后面的已跳过'); break }
+        const mediaPath = docRels.get(rp.rId)
+        if (mediaPath == null) continue
+        let saved = imageCache.get(mediaPath)
+        if (saved == null) {
+          const buf = zip.readBuf(mediaPath)
+          if (buf == null || buf.length === 0) {
+            warnings.push('图片导出失败（' + mediaPath + '）：ZIP 内缺失')
+            continue
+          }
+          const mime = sniffMime(buf, mediaPath)
+          const s = saveImage(mediaDir, opts.mediaRel, buf, mime, existingNameOf)
+          saved = {
+            sha8: s.sha8, sha1: s.sha1, ext: s.ext, relPath: s.relPath, alt: '',
+            ...(rp.width != null ? { width: rp.width } : {}),
+            ...(rp.height != null ? { height: rp.height } : {}),
+            relId: rp.rId,
+          }
+          imageCache.set(mediaPath, saved)
         }
-        const mime = sniffMime(buf, mediaPath)
-        const s = saveImage(opts.mediaDir, opts.mediaRel, buf, mime, existingNameOf)
-        saved = {
-          sha8: s.sha8, sha1: s.sha1, ext: s.ext, relPath: s.relPath, alt: '',
+        imageCount += 1
+        out.push({
+          ...saved,
           ...(rp.width != null ? { width: rp.width } : {}),
           ...(rp.height != null ? { height: rp.height } : {}),
-          relId: rp.rId,
-        }
-        imageCache.set(mediaPath, saved)
+          ...(rp.rotate != null && rp.rotate !== 0 ? { rotate: rp.rotate } : {}),
+        })
       }
-      imageCount += 1
-      out.push({
-        ...saved,
-        ...(rp.width != null ? { width: rp.width } : {}),
-        ...(rp.height != null ? { height: rp.height } : {}),
-        ...(rp.rotate != null && rp.rotate !== 0 ? { rotate: rp.rotate } : {}),
-      })
+      return out
     }
-    return out
-  }
 
-  for (const [paraPath, raws] of rawPicsByPara.entries()) {
-    const imgs = exportRawPics(raws)
-    if (imgs.length > 0) picturesByPara.set(paraPath, imgs)
-  }
-  for (const [tablePath, raws] of rawPicsByTable.entries()) {
-    const imgs = exportRawPics(raws)
-    if (imgs.length > 0) picturesByTable.set(tablePath, imgs)
-  }
-  if (skippedPictures > 0) {
-    warnings.push('有 ' + String(skippedPictures) + ' 张图片位于页眉/文本框等非正文区域，未导入')
+    for (const [paraPath, raws] of rawPicsByPara.entries()) {
+      const imgs = exportRawPics(raws)
+      if (imgs.length > 0) picturesByPara.set(paraPath, imgs)
+    }
+    for (const [tablePath, raws] of rawPicsByTable.entries()) {
+      const imgs = exportRawPics(raws)
+      if (imgs.length > 0) picturesByTable.set(tablePath, imgs)
+    }
+    if (skippedPictures > 0) {
+      warnings.push('有 ' + String(skippedPictures) + ' 张图片位于页眉/文本框等非正文区域，未导入')
+    }
   }
 
   // 表格内容（纯 XML 解析 + 缓存）

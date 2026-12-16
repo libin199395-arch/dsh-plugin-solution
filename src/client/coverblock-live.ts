@@ -4,11 +4,12 @@
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { parseTableMerges } from '../tablemerge.js'
+import { addVarBreak, parseVarKeyAndBreaks, removeVarBreak } from '../varbreaks.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { cellBorderStylesOf, cssFontFamily, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
 import { isImeComposing, isModKey, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
-import { type createCoverVarResolver, expandCoverVarToPlainText, insertTokenAtCaret, serializeLiveTokensToMd, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
+import { type createCoverVarResolver, expandCoverVarToPlainText, insertTokenAtCaret, serializeLiveTokensToMd, setCoverVarBreaks, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
 import type { CoverPreviewCellLite, CoverPreviewLineLite } from './cover-render.js'
 
 export type FormFieldCatalogLite = {
@@ -345,6 +346,35 @@ function buildLiveTokenSpans(raw: string): CoverLiveTokenSpan[] {
   return spans
 }
 
+interface ActiveVarCaretInfo {
+  varEl: HTMLElement
+  varIdx: number
+  charOffset: number
+  totalChars: number
+  afterBreak: boolean
+  beforeBreak: boolean
+}
+
+const codePointLen = (s: string): number => Array.from(s.replace(/\u200b/g, '')).length
+
+function utf16OffsetForCodePoints(raw: string, wantCp: number): number {
+  let cp = 0
+  let i = 0
+  while (i < raw.length && cp < wantCp) {
+    const code = raw.codePointAt(i) ?? 0
+    const step = code > 0xffff ? 2 : 1
+    if (code !== 0x200b) cp += 1
+    i += step
+  }
+  return i
+}
+
+function isVarBrElement(node: Node | null | undefined): boolean {
+  if (node == null || node.nodeType !== Node.ELEMENT_NODE) return false
+  const el = node as HTMLElement
+  return el.tagName === 'BR' && (el.getAttribute('data-var-br') === '1' || el.closest('.sw-cov-livevar') != null)
+}
+
 function renderLiveTokensIntoEl(el: HTMLElement, raw: string, resolver: CoverVarResolver): void {
   const tokens = tokenizeCoverLiveText(raw)
   el.textContent = ''
@@ -358,17 +388,25 @@ function renderLiveTokensIntoEl(el: HTMLElement, raw: string, resolver: CoverVar
     if (tok.kind === 'var') {
       if (el.lastChild == null || el.lastChild.nodeType !== Node.TEXT_NODE) appendAnchor()
       const sp = document.createElement('span')
-      const val = resolver.resolveVar(tok.key, tok.fallback)
+      const val = resolver.resolveVarWithBreaks(tok.key, tok.fallback, tok.breaks)
       const filled = resolver.isVarFilled(tok.key, tok.fallback)
       const lbl = resolver.getLabel(tok.key)
       sp.className = 'sw-cov-livevar' + (filled ? '' : ' is-missing')
-      sp.setAttribute('contenteditable', 'false')
       sp.setAttribute('data-var-raw', tok.raw)
       sp.setAttribute('data-var-key', tok.key)
       if (tok.fallback !== undefined) sp.setAttribute('data-var-fb', tok.fallback)
+      if (tok.breaks != null && tok.breaks.length > 0) sp.setAttribute('data-var-breaks', tok.breaks.join(','))
       sp.setAttribute('data-var-idx', String(varIdx))
-      sp.title = `${lbl} · ${tok.raw}（实值调版保护变量；右键或点工具栏「展开为纯文本」可转为可编辑文字）`
-      sp.textContent = val
+      sp.title = `${lbl} · ${tok.raw}（直接点进字间按回车即可段内换行并保留绑定；右键可清除换行或转为纯文本）`
+      const parts = val.split('\n')
+      for (let pi = 0; pi < parts.length; pi += 1) {
+        if (pi > 0) {
+          const br = document.createElement('br')
+          br.setAttribute('data-var-br', '1')
+          sp.appendChild(br)
+        }
+        if (parts[pi] !== '') sp.appendChild(document.createTextNode(parts[pi]))
+      }
       el.appendChild(sp)
       varIdx += 1
     } else if (tok.kind === 'br') {
@@ -380,6 +418,199 @@ function renderLiveTokensIntoEl(el: HTMLElement, raw: string, resolver: CoverVar
   if (el.lastChild != null && el.lastChild.nodeType !== Node.TEXT_NODE) {
     appendAnchor()
   }
+}
+
+/** 计算给定 DOM 点在 `.sw-cov-livevar` 内的精确码点坐标与紧邻折行状态。 */
+function computeVarCaretInfoFromPoint(
+  varEl: HTMLElement,
+  targetNode: Node,
+  targetOffset: number,
+): ActiveVarCaretInfo {
+  const varIdxAttr = Number(varEl.getAttribute('data-var-idx'))
+  const varIdx = Number.isInteger(varIdxAttr) && varIdxAttr >= 0 ? varIdxAttr : -1
+
+  type LeafItem = { kind: 'text'; node: Text; cpLen: number } | { kind: 'br'; node: Node }
+  const leaves: LeafItem[] = []
+  const collectLeaves = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      leaves.push({ kind: 'text', node: node as Text, cpLen: codePointLen(node.nodeValue ?? '') })
+      return
+    }
+    if (isVarBrElement(node)) {
+      leaves.push({ kind: 'br', node })
+      return
+    }
+    for (let i = 0; i < node.childNodes.length; i += 1) collectLeaves(node.childNodes[i])
+  }
+  collectLeaves(varEl)
+
+  let totalChars = 0
+  for (const item of leaves) {
+    if (item.kind === 'text') totalChars += item.cpLen
+  }
+
+  let charOffset = 0
+  let afterBreak = false
+  let beforeBreak = false
+
+  if (targetNode.nodeType === Node.TEXT_NODE) {
+    let foundIdx = -1
+    for (let i = 0; i < leaves.length; i += 1) {
+      const it = leaves[i]
+      if (it.kind === 'text' && it.node === targetNode) {
+        const raw = it.node.nodeValue ?? ''
+        const clamped = Math.max(0, Math.min(targetOffset, raw.length))
+        const beforeCp = codePointLen(raw.slice(0, clamped))
+        const afterCp = codePointLen(raw.slice(clamped))
+        charOffset += beforeCp
+        foundIdx = i
+        if (beforeCp === 0) {
+          for (let j = i - 1; j >= 0; j -= 1) {
+            const prevLeaf = leaves[j]
+            if (prevLeaf.kind === 'br') { afterBreak = true; break }
+            if (prevLeaf.cpLen > 0) break
+          }
+        }
+        if (afterCp === 0) {
+          for (let j = i + 1; j < leaves.length; j += 1) {
+            const nextLeaf = leaves[j]
+            if (nextLeaf.kind === 'br') { beforeBreak = true; break }
+            if (nextLeaf.cpLen > 0) break
+          }
+        }
+        break
+      }
+      if (it.kind === 'text') charOffset += it.cpLen
+    }
+    if (foundIdx < 0) charOffset = totalChars
+  } else {
+    const lim = Math.max(0, Math.min(targetOffset, targetNode.childNodes.length))
+    const beforeSet = new Set<Node>()
+    const collectSub = (n: Node): void => {
+      beforeSet.add(n)
+      for (let i = 0; i < n.childNodes.length; i += 1) collectSub(n.childNodes[i])
+    }
+    for (let i = 0; i < lim; i += 1) collectSub(targetNode.childNodes[i])
+    let lastBefore: LeafItem | null = null
+    let firstAfter: LeafItem | null = null
+    for (const it of leaves) {
+      if (beforeSet.has(it.node)) {
+        if (it.kind === 'text') charOffset += it.cpLen
+        if (it.kind === 'br' || it.cpLen > 0) lastBefore = it
+      } else if (firstAfter == null && (it.kind === 'br' || it.cpLen > 0)) {
+        firstAfter = it
+      }
+    }
+    afterBreak = lastBefore?.kind === 'br'
+    beforeBreak = firstAfter?.kind === 'br'
+  }
+
+  return { varEl, varIdx, charOffset, totalChars, afterBreak, beforeBreak }
+}
+
+/** 当当前折叠选区落在某个 `.sw-cov-livevar` 内部时，返回其精确码点坐标与折行邻接信息。 */
+function getActiveVarCaretInfo(container: HTMLElement): ActiveVarCaretInfo | null {
+  if (typeof window === 'undefined') return null
+  const sel = window.getSelection()
+  if (sel == null || sel.rangeCount === 0 || !sel.isCollapsed) return null
+  const range = sel.getRangeAt(0)
+  if (!container.contains(range.startContainer)) return null
+  const startEl = range.startContainer.nodeType === Node.ELEMENT_NODE
+    ? (range.startContainer as HTMLElement)
+    : range.startContainer.parentElement
+  const varEl = startEl?.closest?.('.sw-cov-livevar') as HTMLElement | null
+  if (varEl == null || !container.contains(varEl)) return null
+  return computeVarCaretInfoFromPoint(varEl, range.startContainer, range.startOffset)
+}
+
+/** 在就地重渲 `.sw-cov-livevar` 后，将真实光标精准放回折行新行首（`preferAfterBreak=true`）或原字间位置。 */
+function setDomCaretInVar(
+  container: HTMLElement,
+  varIdx: number,
+  charOffset: number,
+  preferAfterBreak: boolean,
+): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false
+  const sel = window.getSelection()
+  if (sel == null) return false
+  const varEl = container.querySelector(`.sw-cov-livevar[data-var-idx="${String(varIdx)}"]`) as HTMLElement | null
+  if (varEl == null) return false
+  const want = Math.max(0, charOffset)
+  const range = document.createRange()
+  let acc = 0
+  let placed = false
+
+  for (let i = 0; i < varEl.childNodes.length; i += 1) {
+    const child = varEl.childNodes[i]
+    if (child.nodeType === Node.TEXT_NODE) {
+      const v = child.nodeValue ?? ''
+      const cpLen = codePointLen(v)
+      const nextIsBr = isVarBrElement(varEl.childNodes[i + 1])
+      if (want >= acc && want <= acc + cpLen) {
+        if (want === acc + cpLen && preferAfterBreak && nextIsBr) {
+          acc += cpLen
+          continue
+        }
+        const utf16Pos = utf16OffsetForCodePoints(v, want - acc)
+        range.setStart(child, utf16Pos)
+        range.collapse(true)
+        placed = true
+        break
+      }
+      acc += cpLen
+    } else if (isVarBrElement(child)) {
+      if (want === acc && preferAfterBreak) {
+        const next = varEl.childNodes[i + 1]
+        if (next != null && next.nodeType === Node.TEXT_NODE) {
+          range.setStart(next, 0)
+        } else {
+          range.setStart(varEl, i + 1)
+        }
+        range.collapse(true)
+        placed = true
+        break
+      }
+      if (want <= acc && !preferAfterBreak) {
+        range.setStart(varEl, i)
+        range.collapse(true)
+        placed = true
+        break
+      }
+    }
+  }
+
+  if (!placed) {
+    const last = varEl.lastChild
+    if (last != null && last.nodeType === Node.TEXT_NODE) {
+      range.setStart(last, (last.nodeValue ?? '').length)
+    } else {
+      range.setStart(varEl, varEl.childNodes.length)
+    }
+    range.collapse(true)
+  }
+
+  try {
+    sel.removeAllRanges()
+    sel.addRange(range)
+  } catch { /* ignore */ }
+  return true
+}
+
+/** 读取 `.sw-cov-livevar` 当前实际 DOM 显示文本（折行 `<br>` 视作 `\n`，剥离 `\u200b`）。 */
+function readVarSpanDisplayText(varEl: HTMLElement): string {
+  let out = ''
+  const walk = (n: Node): void => {
+    if (n.nodeType === Node.TEXT_NODE) {
+      out += (n.nodeValue ?? '').replace(/\u200b/g, '').replace(/\u00a0/g, ' ')
+      return
+    }
+    if (n.nodeType === Node.ELEMENT_NODE) {
+      if ((n as HTMLElement).tagName === 'BR') { out += '\n'; return }
+      for (let i = 0; i < n.childNodes.length; i += 1) walk(n.childNodes[i])
+    }
+  }
+  walk(varEl)
+  return out
 }
 
 function readDomToLiveTokens(container: HTMLElement): CoverLiveToken[] {
@@ -402,7 +633,15 @@ function readDomToLiveTokens(container: HTMLElement): CoverLiveToken[] {
         if (rawAttr != null && rawAttr !== '') {
           const key = el.getAttribute('data-var-key') ?? ''
           const fb = el.hasAttribute('data-var-fb') ? (el.getAttribute('data-var-fb') ?? '') : undefined
-          tokens.push({ kind: 'var', raw: rawAttr, key, ...(fb !== undefined ? { fallback: fb } : {}) })
+          const brAttr = el.getAttribute('data-var-breaks') ?? ''
+          const breaks = brAttr !== '' ? parseVarKeyAndBreaks(key + '#br=' + brAttr).breaks : []
+          tokens.push({
+            kind: 'var',
+            raw: rawAttr,
+            key,
+            ...(fb !== undefined ? { fallback: fb } : {}),
+            ...(breaks.length > 0 ? { breaks } : {}),
+          })
         } else if (el.tagName === 'BR') {
           if (el.getAttribute('data-live-sentinel') !== '1') tokens.push({ kind: 'br' })
         } else if (el.tagName === 'DIV' || el.tagName === 'P') {
@@ -459,7 +698,8 @@ function rawOffsetAtDomPoint(container: HTMLElement, targetNode: Node, targetOff
       const rawAttr = el.getAttribute('data-var-raw')
       if (rawAttr != null && rawAttr !== '') {
         if (el.contains(targetNode)) {
-          offset += targetOffset === 0 ? 0 : rawAttr.length
+          const info = computeVarCaretInfoFromPoint(el, targetNode, targetOffset)
+          offset += info.charOffset === 0 ? 0 : rawAttr.length
           found = true
           return
         }
@@ -572,14 +812,19 @@ export function renderLiveRichDisplay(raw: string, resolver: CoverVarResolver): 
   const nodes: unknown[] = tokens.map((tok, i) => {
     if (tok.kind === 'br') return h('br', { key: 'br-' + String(i) })
     if (tok.kind === 'text') return h('span', { key: 't-' + String(i) }, renderInlineRich(tok.text))
-    const val = resolver.resolveVar(tok.key, tok.fallback)
+    const val = resolver.resolveVarWithBreaks(tok.key, tok.fallback, tok.breaks)
     const filled = resolver.isVarFilled(tok.key, tok.fallback)
     const lbl = resolver.getLabel(tok.key)
+    const parts = val.split('\n')
+    const content = parts.length > 1
+      ? parts.flatMap((part, pi) => (pi > 0 ? [h('br', { key: 'vbr-' + String(i) + '-' + String(pi), 'data-var-br': '1' }), part] : [part]))
+      : val
     return h('span', {
       key: 'v-' + String(i),
       className: 'sw-cov-livevar' + (filled ? '' : ' is-missing'),
-      title: `${lbl} · ${tok.raw}（实值调版保护变量；点击该段后可右键或点「展开为纯文本」转为可编辑文字）`,
-    }, val)
+      ...(tok.breaks != null && tok.breaks.length > 0 ? { 'data-var-breaks': tok.breaks.join(',') } : {}),
+      title: `${lbl} · ${tok.raw}（直接点进字间按回车即可段内换行并保留绑定；右键可清除换行或转为纯文本）`,
+    }, content)
   })
   if (tokens[tokens.length - 1]?.kind === 'br') {
     nodes.push('\u00a0')
@@ -617,21 +862,33 @@ export function CoverLiveEditable(props: {
   const pendingCaretRef = useRef<number | null>(null)
   const lastSelRef = useRef<{ start: number; end: number }>({ start: props.value.length, end: props.value.length })
   const lastVarIdxRef = useRef<number | null>(null)
+  const lastVarCaretRef = useRef<ActiveVarCaretInfo | null>(null)
+  const lastProtectToastRef = useRef<number>(0)
   const propsRef = useRef(props)
   propsRef.current = props
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; varIdx: number; raw: string; label: string } | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; varIdx: number; raw: string; label: string; breaks: number[] } | null>(null)
 
   const resolvedSig = useMemo(() => {
     const tokens = tokenizeCoverLiveText(props.value)
     return tokens
       .filter((t): t is Extract<CoverLiveToken, { kind: 'var' }> => t.kind === 'var')
-      .map((t) => `${t.raw}=${props.resolver.resolveVar(t.key, t.fallback)}`)
+      .map((t) => `${t.raw}=${props.resolver.resolveVarWithBreaks(t.key, t.fallback, t.breaks)}`)
       .join('\u0001')
   }, [props.value, props.resolver])
+
+  const notifyProtectedVar = (): void => {
+    const now = Date.now()
+    if (now - lastProtectToastRef.current < 3000) return
+    lastProtectToastRef.current = now
+    propsRef.current.onToast?.('动态字段已保护文字：按回车可段内换行，改字请右键转为纯文本')
+  }
 
   const syncSel = (): { start: number; end: number } | null => {
     const el = elRef.current
     if (el == null) return null
+    const vc = getActiveVarCaretInfo(el)
+    lastVarCaretRef.current = vc
+    if (vc != null && vc.varIdx >= 0) lastVarIdxRef.current = vc.varIdx
     const sel = getDomRawSelection(el)
     if (sel != null) {
       lastSelRef.current = sel
@@ -642,7 +899,7 @@ export function CoverLiveEditable(props: {
 
   const computeResolvedSig = (raw: string): string => tokenizeCoverLiveText(raw)
     .filter((t): t is Extract<CoverLiveToken, { kind: 'var' }> => t.kind === 'var')
-    .map((t) => `${t.raw}=${propsRef.current.resolver.resolveVar(t.key, t.fallback)}`)
+    .map((t) => `${t.raw}=${propsRef.current.resolver.resolveVarWithBreaks(t.key, t.fallback, t.breaks)}`)
     .join('\u0001')
 
   const applyRawEdit = (nextRaw: string, nextCaret: number): void => {
@@ -650,6 +907,7 @@ export function CoverLiveEditable(props: {
     const clamped = Math.max(0, Math.min(nextCaret, nextRaw.length))
     pendingCaretRef.current = clamped
     lastSelRef.current = { start: clamped, end: clamped }
+    lastVarCaretRef.current = null
     propsRef.current.onCaretChange?.({ start: clamped, end: clamped })
     if (el != null) {
       renderLiveTokensIntoEl(el, nextRaw, propsRef.current.resolver)
@@ -672,11 +930,127 @@ export function CoverLiveEditable(props: {
     const res = expandCoverVarToPlainText(curRaw, varIdx, propsRef.current.resolver.resolveVar)
     if (!res.changed) return false
     const nextCaret = targetSpan != null && targetSpan.token.kind === 'var'
-      ? targetSpan.start + propsRef.current.resolver.resolveVar(targetSpan.token.key, targetSpan.token.fallback).length
+      ? targetSpan.start + propsRef.current.resolver.resolveVarWithBreaks(
+        targetSpan.token.key,
+        targetSpan.token.fallback,
+        targetSpan.token.breaks,
+      ).length
       : res.text.length
     applyRawEdit(res.text, nextCaret)
     propsRef.current.onToast?.('已转为当前项目纯文本，可在任意字间换行')
     return true
+  }
+
+  const applyVarBreaksByIndex = (varIdx: number, nextBreaks: ReadonlyArray<number>): boolean => {
+    const curRaw = elRef.current != null ? serializeLiveTokensToMd(readDomToLiveTokens(elRef.current)) : propsRef.current.value
+    const res = setCoverVarBreaks(curRaw, varIdx, nextBreaks)
+    if (res.changed) {
+      const nextSpan = buildLiveTokenSpans(res.text).find((s) => s.varIndex === varIdx)
+      applyRawEdit(res.text, nextSpan != null ? nextSpan.end : res.text.length)
+      propsRef.current.onToast?.('已更新字段内换行（保留变量绑定）')
+      return true
+    }
+    return false
+  }
+
+  const mutateVarBreakInPlace = (
+    varIdx: number,
+    op: 'add' | 'remove',
+    charOffset: number,
+    totalChars: number,
+  ): boolean => {
+    if (propsRef.current.readOnly === true) return false
+    const el = elRef.current
+    const curRaw = el != null ? serializeLiveTokensToMd(readDomToLiveTokens(el)) : propsRef.current.value
+    const targetSpan = buildLiveTokenSpans(curRaw).find((s) => s.varIndex === varIdx)
+    if (targetSpan == null || targetSpan.token.kind !== 'var') return false
+    const tok = targetSpan.token
+    const resolver = propsRef.current.resolver
+    if (!resolver.isVarFilled(tok.key, tok.fallback)) {
+      propsRef.current.onToast?.('该字段尚未填写实值，填写项目信息后再调整字段内换行')
+      return false
+    }
+    const curBreaks = tok.breaks ?? []
+    const nextBreaks = op === 'add'
+      ? addVarBreak(curBreaks, charOffset, totalChars)
+      : removeVarBreak(curBreaks, charOffset)
+    const res = setCoverVarBreaks(curRaw, varIdx, nextBreaks)
+    if (!res.changed) return false
+    if (el != null) {
+      renderLiveTokensIntoEl(el, res.text, resolver)
+      lastEmittedRef.current = res.text
+      lastResolvedSigRef.current = computeResolvedSig(res.text)
+      el.focus({ preventScroll: true })
+      setDomCaretInVar(el, varIdx, charOffset, op === 'add')
+      syncSel()
+    }
+    propsRef.current.onChange(res.text)
+    return true
+  }
+
+  /** 兜底校验：若输入法绕过 beforeinput 改写了 `.sw-cov-livevar` 内部文本节点，按保护策略立即还原或把边界输入移出字段。 */
+  const syncAndRepairDomInput = (): void => {
+    const el = elRef.current
+    if (el == null) return
+    const nextRaw = serializeLiveTokensToMd(readDomToLiveTokens(el))
+    const resolver = propsRef.current.resolver
+    const spans = buildLiveTokenSpans(nextRaw)
+    const varEls = Array.from(el.querySelectorAll('.sw-cov-livevar')) as HTMLElement[]
+    let corrupted = false
+    let restoreVarIdx = -1
+    let restoreOffset = 0
+    let hoistedRaw: string | null = null
+    let hoistedCaret = 0
+
+    for (const ve of varEls) {
+      const idx = Number(ve.getAttribute('data-var-idx'))
+      const sp = spans.find((s) => s.varIndex === idx)
+      if (sp == null || sp.token.kind !== 'var') continue
+      const expected = resolver.resolveVarWithBreaks(sp.token.key, sp.token.fallback, sp.token.breaks)
+      const actual = readVarSpanDisplayText(ve)
+      if (actual === expected) continue
+      corrupted = true
+      restoreVarIdx = idx
+      const prevCaret = lastVarCaretRef.current
+      restoreOffset = prevCaret != null && prevCaret.varIdx === idx
+        ? Math.min(prevCaret.charOffset, codePointLen(expected))
+        : 0
+      // 若输入法恰好在字段首/尾边界键入了额外文字，把额外文字无损挪到字段外部
+      if (prevCaret != null && prevCaret.varIdx === idx && prevCaret.charOffset === prevCaret.totalChars && actual.startsWith(expected)) {
+        const extra = actual.slice(expected.length)
+        if (extra !== '') {
+          hoistedRaw = nextRaw.slice(0, sp.end) + extra + nextRaw.slice(sp.end)
+          hoistedCaret = sp.end + extra.length
+        }
+      } else if (prevCaret != null && prevCaret.varIdx === idx && prevCaret.charOffset === 0 && actual.endsWith(expected)) {
+        const extra = actual.slice(0, actual.length - expected.length)
+        if (extra !== '') {
+          hoistedRaw = nextRaw.slice(0, sp.start) + extra + nextRaw.slice(sp.start)
+          hoistedCaret = sp.start + extra.length
+        }
+      }
+      break
+    }
+
+    if (hoistedRaw != null) {
+      applyRawEdit(hoistedRaw, hoistedCaret)
+      return
+    }
+    if (corrupted) {
+      renderLiveTokensIntoEl(el, nextRaw, resolver)
+      lastEmittedRef.current = nextRaw
+      lastResolvedSigRef.current = computeResolvedSig(nextRaw)
+      if (restoreVarIdx >= 0) setDomCaretInVar(el, restoreVarIdx, restoreOffset, false)
+      syncSel()
+      notifyProtectedVar()
+      if (nextRaw !== propsRef.current.value) propsRef.current.onChange(nextRaw)
+      return
+    }
+
+    lastEmittedRef.current = nextRaw
+    lastResolvedSigRef.current = computeResolvedSig(nextRaw)
+    syncSel()
+    if (nextRaw !== propsRef.current.value) propsRef.current.onChange(nextRaw)
   }
 
   const pickAdjacentVarIndex = (raw: string, caretPos: number): number => {
@@ -732,6 +1106,11 @@ export function CoverLiveEditable(props: {
       insertBreakAtCaret: () => {
         if (propsRef.current.readOnly === true) return
         const el = elRef.current
+        const liveVarCaret = (el != null ? getActiveVarCaretInfo(el) : null) ?? lastVarCaretRef.current
+        if (liveVarCaret != null && liveVarCaret.varIdx >= 0 && liveVarCaret.charOffset > 0 && liveVarCaret.charOffset < liveVarCaret.totalChars) {
+          mutateVarBreakInPlace(liveVarCaret.varIdx, 'add', liveVarCaret.charOffset, liveVarCaret.totalChars)
+          return
+        }
         const curRaw = el != null ? serializeLiveTokensToMd(readDomToLiveTokens(el)) : propsRef.current.value
         const sel = (el != null ? getDomRawSelection(el) : null) ?? lastSelRef.current
         const s = Math.max(0, Math.min(sel.start, curRaw.length))
@@ -774,6 +1153,65 @@ export function CoverLiveEditable(props: {
   }, [])
 
   useEffect(() => {
+    const el = elRef.current
+    if (el == null) return
+    const onBeforeInput = (e: Event): void => {
+      if (propsRef.current.readOnly === true) {
+        e.preventDefault()
+        return
+      }
+      const ie = e as InputEvent
+      const varCaret = getActiveVarCaretInfo(el)
+      if (varCaret == null || varCaret.varIdx < 0) return
+      const inputType = ie.inputType ?? ''
+      const strictlyInside = varCaret.charOffset > 0 && varCaret.charOffset < varCaret.totalChars
+
+      if (strictlyInside) {
+        if (inputType === 'insertLineBreak' || inputType === 'insertParagraph') {
+          e.preventDefault()
+          mutateVarBreakInPlace(varCaret.varIdx, 'add', varCaret.charOffset, varCaret.totalChars)
+          return
+        }
+        if (inputType === 'deleteContentBackward') {
+          e.preventDefault()
+          if (varCaret.afterBreak) {
+            mutateVarBreakInPlace(varCaret.varIdx, 'remove', varCaret.charOffset, varCaret.totalChars)
+          } else {
+            notifyProtectedVar()
+          }
+          return
+        }
+        if (inputType === 'deleteContentForward') {
+          e.preventDefault()
+          if (varCaret.beforeBreak) {
+            mutateVarBreakInPlace(varCaret.varIdx, 'remove', varCaret.charOffset, varCaret.totalChars)
+          } else {
+            notifyProtectedVar()
+          }
+          return
+        }
+        // 其它改字/粘贴/输入法上屏：严格保护动态字段文字
+        e.preventDefault()
+        notifyProtectedVar()
+        return
+      }
+
+      // 折叠光标落在字段最前或最后边界时，输入文字自然写到字段外部
+      if ((inputType === 'insertText' || inputType === 'insertFromPaste') && typeof ie.data === 'string' && ie.data !== '') {
+        const curRaw = serializeLiveTokensToMd(readDomToLiveTokens(el))
+        const span = buildLiveTokenSpans(curRaw).find((s) => s.varIndex === varCaret.varIdx)
+        if (span != null) {
+          e.preventDefault()
+          const pos = varCaret.charOffset === 0 ? span.start : span.end
+          applyRawEdit(curRaw.slice(0, pos) + ie.data + curRaw.slice(pos), pos + ie.data.length)
+        }
+      }
+    }
+    el.addEventListener('beforeinput', onBeforeInput)
+    return () => { el.removeEventListener('beforeinput', onBeforeInput) }
+  }, [])
+
+  useEffect(() => {
     if (ctxMenu == null) return
     const close = (): void => setCtxMenu(null)
     const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') setCtxMenu(null) }
@@ -792,8 +1230,8 @@ export function CoverLiveEditable(props: {
       h('div', {
         className: 'sw-cov-varctx',
         style: {
-          left: String(Math.min(ctxMenu.x, Math.max(12, window.innerWidth - 220))) + 'px',
-          top: String(Math.min(ctxMenu.y, Math.max(12, window.innerHeight - 120))) + 'px',
+          left: String(Math.min(ctxMenu.x, Math.max(12, window.innerWidth - 240))) + 'px',
+          top: String(Math.min(ctxMenu.y, Math.max(12, window.innerHeight - 140))) + 'px',
         },
         onMouseDown: (e: MouseEvent) => e.stopPropagation(),
         onClick: (e: MouseEvent) => e.stopPropagation(),
@@ -802,6 +1240,17 @@ export function CoverLiveEditable(props: {
           h('strong', null, ctxMenu.label),
           ctxMenu.raw,
         ),
+        ctxMenu.breaks.length > 0
+          ? h('button', {
+            type: 'button',
+            className: 'sw-cov-varctx-btn',
+            onClick: () => {
+              const idx = ctxMenu.varIdx
+              setCtxMenu(null)
+              applyVarBreaksByIndex(idx, [])
+            },
+          }, '清除字段内换行')
+          : null,
         h('button', {
           type: 'button',
           className: 'sw-cov-varctx-btn',
@@ -810,7 +1259,7 @@ export function CoverLiveEditable(props: {
             setCtxMenu(null)
             expandVarByIndex(idx)
           },
-        }, '转为可编辑文字（支持任意字间换行）'),
+        }, '转为可编辑文字（断开变量绑定）'),
       ),
       document.body,
     )
@@ -827,23 +1276,11 @@ export function CoverLiveEditable(props: {
       onCompositionStart: () => { isComposingRef.current = true },
       onCompositionEnd: () => {
         isComposingRef.current = false
-        const el = elRef.current
-        if (el == null) return
-        const nextRaw = serializeLiveTokensToMd(readDomToLiveTokens(el))
-        lastEmittedRef.current = nextRaw
-        lastResolvedSigRef.current = computeResolvedSig(nextRaw)
-        syncSel()
-        if (nextRaw !== propsRef.current.value) propsRef.current.onChange(nextRaw)
+        syncAndRepairDomInput()
       },
       onInput: () => {
         if (isComposingRef.current) return
-        const el = elRef.current
-        if (el == null) return
-        const nextRaw = serializeLiveTokensToMd(readDomToLiveTokens(el))
-        lastEmittedRef.current = nextRaw
-        lastResolvedSigRef.current = computeResolvedSig(nextRaw)
-        syncSel()
-        if (nextRaw !== propsRef.current.value) propsRef.current.onChange(nextRaw)
+        syncAndRepairDomInput()
       },
       onMouseUp: () => { syncSel() },
       onKeyUp: () => { syncSel() },
@@ -856,16 +1293,6 @@ export function CoverLiveEditable(props: {
         if (varEl != null && el.contains(varEl)) {
           const idxAttr = Number(varEl.getAttribute('data-var-idx'))
           if (Number.isInteger(idxAttr) && idxAttr >= 0) lastVarIdxRef.current = idxAttr
-          const winSel = typeof window !== 'undefined' ? window.getSelection() : null
-          if (winSel == null || winSel.isCollapsed) {
-            const curRaw = serializeLiveTokensToMd(readDomToLiveTokens(el))
-            const span = buildLiveTokenSpans(curRaw).find((s) => s.varIndex === idxAttr)
-            if (span != null) {
-              const rect = varEl.getBoundingClientRect()
-              const snapPos = e.clientX < rect.left + rect.width / 2 ? span.start : span.end
-              setDomCaretAtRawOffset(el, snapPos)
-            }
-          }
         }
         syncSel()
       },
@@ -877,6 +1304,7 @@ export function CoverLiveEditable(props: {
         const idxAttr = Number(varEl.getAttribute('data-var-idx'))
         const rawAttr = varEl.getAttribute('data-var-raw') ?? ''
         const keyAttr = varEl.getAttribute('data-var-key') ?? ''
+        const brAttr = varEl.getAttribute('data-var-breaks') ?? ''
         if (!Number.isInteger(idxAttr) || idxAttr < 0 || rawAttr === '') return
         e.preventDefault()
         e.stopPropagation()
@@ -887,13 +1315,19 @@ export function CoverLiveEditable(props: {
           varIdx: idxAttr,
           raw: rawAttr,
           label: propsRef.current.resolver.getLabel(keyAttr),
+          breaks: brAttr !== '' ? parseVarKeyAndBreaks(keyAttr + '#br=' + brAttr).breaks : [],
         })
       },
       onPaste: (e: ClipboardEvent) => {
         if (propsRef.current.readOnly === true) return
         e.preventDefault()
-        const pasted = (e.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
         const el = elRef.current
+        const varCaret = el != null ? getActiveVarCaretInfo(el) : null
+        if (varCaret != null && varCaret.charOffset > 0 && varCaret.charOffset < varCaret.totalChars) {
+          notifyProtectedVar()
+          return
+        }
+        const pasted = (e.clipboardData?.getData('text/plain') ?? '').replace(/\r\n?/g, '\n')
         const curRaw = el != null ? serializeLiveTokensToMd(readDomToLiveTokens(el)) : propsRef.current.value
         const sel = (el != null ? getDomRawSelection(el) : null) ?? lastSelRef.current
         const s = Math.max(0, Math.min(sel.start, curRaw.length))
@@ -915,10 +1349,15 @@ export function CoverLiveEditable(props: {
         const sel = getDomRawSelection(el) ?? lastSelRef.current
         const s = Math.max(0, Math.min(sel.start, curRaw.length))
         const end = Math.max(s, Math.min(sel.end, curRaw.length))
+        const varCaret = getActiveVarCaretInfo(el)
 
         if (k === 'enter') {
           e.preventDefault()
           if (propsRef.current.readOnly === true) return
+          if (varCaret != null && varCaret.varIdx >= 0 && varCaret.charOffset > 0 && varCaret.charOffset < varCaret.totalChars) {
+            mutateVarBreakInPlace(varCaret.varIdx, 'add', varCaret.charOffset, varCaret.totalChars)
+            return
+          }
           if (e.shiftKey || propsRef.current.onSplitAtCaret == null) {
             applyRawEdit(curRaw.slice(0, s) + '\n' + curRaw.slice(end), s + 1)
           } else {
@@ -929,6 +1368,19 @@ export function CoverLiveEditable(props: {
 
         if (k === 'backspace' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (propsRef.current.readOnly === true) { e.preventDefault(); return }
+          if (varCaret != null && varCaret.varIdx >= 0) {
+            if (varCaret.afterBreak) {
+              e.preventDefault()
+              mutateVarBreakInPlace(varCaret.varIdx, 'remove', varCaret.charOffset, varCaret.totalChars)
+              return
+            }
+            if (varCaret.charOffset > 0 && varCaret.charOffset < varCaret.totalChars) {
+              e.preventDefault()
+              notifyProtectedVar()
+              return
+            }
+            // charOffset === 0 按字段前边界退格，charOffset === totalChars 按既有逻辑整块删除该变量
+          }
           if (s < end) {
             e.preventDefault()
             applyRawEdit(curRaw.slice(0, s) + curRaw.slice(end), s)
@@ -965,6 +1417,19 @@ export function CoverLiveEditable(props: {
 
         if (k === 'delete' && !e.ctrlKey && !e.metaKey && !e.altKey) {
           if (propsRef.current.readOnly === true) { e.preventDefault(); return }
+          if (varCaret != null && varCaret.varIdx >= 0) {
+            if (varCaret.beforeBreak) {
+              e.preventDefault()
+              mutateVarBreakInPlace(varCaret.varIdx, 'remove', varCaret.charOffset, varCaret.totalChars)
+              return
+            }
+            if (varCaret.charOffset < varCaret.totalChars) {
+              e.preventDefault()
+              notifyProtectedVar()
+              return
+            }
+            // charOffset === totalChars 按字段后边界向后删除
+          }
           if (s < end) {
             e.preventDefault()
             applyRawEdit(curRaw.slice(0, s) + curRaw.slice(end), s)
@@ -995,27 +1460,6 @@ export function CoverLiveEditable(props: {
             return
           }
           return
-        }
-
-        if ((k === 'arrowleft' || k === 'arrowright') && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && s === end) {
-          const spans = buildLiveTokenSpans(curRaw)
-          if (k === 'arrowleft') {
-            const prevVar = spans.find((sp) => sp.token.kind === 'var' && sp.end === s)
-            if (prevVar != null) {
-              e.preventDefault()
-              setDomCaretAtRawOffset(el, prevVar.start)
-              syncSel()
-              return
-            }
-          } else {
-            const nextVar = spans.find((sp) => sp.token.kind === 'var' && sp.start === s)
-            if (nextVar != null) {
-              e.preventDefault()
-              setDomCaretAtRawOffset(el, nextVar.end)
-              syncSel()
-              return
-            }
-          }
         }
 
         if (!isModKey(e)) return

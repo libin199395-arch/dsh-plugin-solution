@@ -13,7 +13,8 @@ import type { DocFormatRecord } from '../formatlib.js'
 import { FORMAT_CHANGED_EVENT, headingPrefixOf, loadEffectiveFormat } from './doc-render.js'
 import { DocInsertToolbar, RibbonPlaceholderBar, useFloatingBarClamp } from './unified-toolbar.js'
 import { LONG_PRESS_DELAY_MS, clampCtxMenuPos, isLongPressMoveExceeded, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { deleteSelectionRangeFromMarkdown, resolveBlockEditorSelection, type BlockEditorSelBarState, type BlockSelectionSpec } from './block-selection-delete.js'
 import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, splitEditableBlocksIntoSheets, splitParagraphWithDirectives, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
@@ -125,7 +126,15 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   blocksRef.current = blocks
   const lastSelectionRef = useRef<CachedTextSelection | null>(null)
   const selHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [selBar, setSelBar] = useState<{ blockId: string; idx: number; text: string } | null>(null)
+  const [selBar, setSelBar] = useState<BlockEditorSelBarState | null>(null)
+  const selBarRef = useRef<BlockEditorSelBarState | null>(null)
+  selBarRef.current = selBar
+  const valueRef = useRef(props.value)
+  valueRef.current = props.value
+  const onChangeRef = useRef(props.onChange)
+  onChangeRef.current = props.onChange
+  const ctxMenuOpenRef = useRef(false)
+  ctxMenuOpenRef.current = ctxMenu != null
   const [kbBottomOffset, setKbBottomOffset] = useState(0)
   const effFormat = props.format !== undefined ? props.format : autoFormat
   const imagePageRules = effFormat?.image?.pageRules
@@ -247,6 +256,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     strike: false,
   })
   const [commentTarget, setCommentTarget] = useState<{ x: number; y: number; selectedText: string } | null>(null)
+  const commentTargetOpenRef = useRef(false)
+  commentTargetOpenRef.current = commentTarget != null
 
   const refreshFmtState = (): void => {
     if (typeof document === 'undefined') return
@@ -295,11 +306,15 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   }
 
   const isSingleBlockMode = props.onlyBlockIndex != null && props.onlyBlockIndex >= 0
+  const isSingleBlockModeRef = useRef(isSingleBlockMode)
+  isSingleBlockModeRef.current = isSingleBlockMode
   const singleBlockIdx = isSingleBlockMode && props.onlyBlockIndex! < blocks.length ? props.onlyBlockIndex! : null
   // 当激活块下标越界（如外部删减文本后），自动收起激活态；单块模式下锁定为 singleBlockIdx
   const safeActiveIdx = isSingleBlockMode
     ? singleBlockIdx
     : (activeIdx != null && activeIdx >= 0 && activeIdx < blocks.length ? activeIdx : null)
+  const safeActiveIdxRef = useRef<number | null>(safeActiveIdx)
+  safeActiveIdxRef.current = safeActiveIdx
 
   const selectActiveIdx = (next: number | null): void => {
     setActiveIdx(next)
@@ -374,7 +389,49 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     }
   }
 
-  // 实时追踪正文/标题/题注块内局部选区，供移动端触控防丢选区与底部选区胶囊使用
+  const deleteSelectedRange = (explicitSpec?: BlockSelectionSpec): boolean => {
+    const spec = explicitSpec ?? selBarRef.current?.spec ?? (() => {
+      if (typeof window === 'undefined' || rootRef.current == null) return null
+      const sel = window.getSelection?.()
+      if (sel == null || sel.isCollapsed || sel.rangeCount === 0) return null
+      const resolved = resolveBlockEditorSelection(rootRef.current, blocksRef.current, sel.getRangeAt(0))
+      return resolved != null && resolved.canDelete ? resolved.spec : null
+    })()
+    if (spec == null) return false
+    const res = deleteSelectionRangeFromMarkdown(valueRef.current, blocksRef.current, spec)
+    if (!res.changed) return false
+    if (typeof window !== 'undefined') {
+      try { window.getSelection?.()?.removeAllRanges() } catch { /* ignore */ }
+    }
+    clearSelectionTracking()
+    setInsertMenuIdx(null)
+    onChangeRef.current(res.next)
+    if (res.caretBlockIdx != null) {
+      pendingCaretOffsetRef.current = { blockIdx: res.caretBlockIdx, offset: res.caretTextOffset }
+      if (safeActiveIdxRef.current === res.caretBlockIdx) {
+        const targetOffset = res.caretTextOffset
+        const placeSame = (): void => {
+          const rich = activeRichRef.current
+          if (rich == null) return
+          pendingCaretOffsetRef.current = null
+          rich.focus({ preventScroll: true })
+          placeCaretAtTextOffset(rich, targetOffset)
+          refreshFmtState()
+        }
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(placeSame)
+        else placeSame()
+      } else {
+        selectActiveIdx(res.caretBlockIdx)
+      }
+    } else {
+      selectActiveIdx(null)
+    }
+    return true
+  }
+  const deleteSelectedRangeRef = useRef(deleteSelectedRange)
+  deleteSelectedRangeRef.current = deleteSelectedRange
+
+  // 实时追踪单块局部选区与跨多块选区，快照 BlockSelectionSpec 供底部选区胶囊与键盘删除使用
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onSelectionChange = (): void => {
@@ -382,13 +439,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       const root = rootRef.current
       if (root == null) return
       const sel = window.getSelection?.()
-      const rawText = sel != null && !sel.isCollapsed ? sel.toString().trim() : ''
-      if (rawText === '' || sel == null || sel.rangeCount === 0) {
+      if (sel == null || sel.isCollapsed || sel.rangeCount === 0) {
         if (selHideTimerRef.current != null) clearTimeout(selHideTimerRef.current)
         selHideTimerRef.current = setTimeout(() => {
           selHideTimerRef.current = null
-          const curSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-          if (curSel === '') setSelBar(null)
+          const curSel = typeof window !== 'undefined' ? window.getSelection?.() : null
+          if (curSel == null || curSel.isCollapsed || curSel.rangeCount === 0) setSelBar(null)
         }, 260)
         return
       }
@@ -400,24 +456,20 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       const focusEl = focusNode != null
         ? (focusNode.nodeType === 1 ? (focusNode as HTMLElement) : focusNode.parentElement)
         : null
-      if (anchorEl == null || !root.contains(anchorEl)) {
+      if (anchorEl != null && anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-fab, .sw-be-dock') != null) return
+      const anchorInRoot = anchorEl != null && root.contains(anchorEl)
+      const focusInRoot = focusEl != null && root.contains(focusEl)
+      // 全文预览内嵌单块模式下若选区拖出当前块编辑器，交由 AssemblePreviewModal 接管跨块胶囊
+      if (isSingleBlockModeRef.current && (!anchorInRoot || !focusInRoot)) {
         setSelBar(null)
         return
       }
-      if (anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-fab, .sw-be-dock') != null) return
-      const itemEl = anchorEl.closest<HTMLElement>('[data-be-block-id]')
-      const focusItemEl = focusEl?.closest<HTMLElement>('[data-be-block-id]') ?? itemEl
-      if (itemEl == null || !root.contains(itemEl) || (focusItemEl != null && focusItemEl !== itemEl)) {
+      if (!anchorInRoot && !focusInRoot) {
         setSelBar(null)
         return
       }
-      const blockId = itemEl.getAttribute('data-be-block-id') ?? ''
-      if (blockId === '') return
-      const curBlocks = blocksRef.current
-      const idx = curBlocks.findIndex((x) => x.id === blockId)
-      if (idx < 0) return
-      const blk = curBlocks[idx]
-      if (blk.kind !== 'paragraph' && blk.kind !== 'heading' && blk.kind !== 'caption') {
+      const resolved = resolveBlockEditorSelection(root, blocksRef.current, sel.getRangeAt(0))
+      if (resolved == null || (!resolved.canDelete && !resolved.canPolishOrComment)) {
         setSelBar(null)
         return
       }
@@ -425,11 +477,38 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         clearTimeout(selHideTimerRef.current)
         selHideTimerRef.current = null
       }
-      lastSelectionRef.current = { text: rawText, scopeId: blockId, at: Date.now() }
+      const blockId = resolved.startBlock.id
+      const idx = resolved.spec.startIdx
+      if (resolved.canPolishOrComment && resolved.selectedText !== '') {
+        lastSelectionRef.current = { text: resolved.selectedText, scopeId: blockId, at: Date.now() }
+      }
+      const nextState: BlockEditorSelBarState = {
+        blockId,
+        idx,
+        text: resolved.selectedText,
+        isMultiBlock: resolved.isMultiBlock,
+        blockCount: resolved.blockCount,
+        canPolishOrComment: resolved.canPolishOrComment,
+        canDelete: resolved.canDelete,
+        spec: resolved.spec,
+      }
       setSelBar((prev) => (
-        prev != null && prev.blockId === blockId && prev.idx === idx && prev.text === rawText
+        prev != null
+        && prev.blockId === nextState.blockId
+        && prev.idx === nextState.idx
+        && prev.text === nextState.text
+        && prev.isMultiBlock === nextState.isMultiBlock
+        && prev.blockCount === nextState.blockCount
+        && prev.canPolishOrComment === nextState.canPolishOrComment
+        && prev.canDelete === nextState.canDelete
+        && prev.spec.startIdx === nextState.spec.startIdx
+        && prev.spec.endIdx === nextState.spec.endIdx
+        && prev.spec.startOffset === nextState.spec.startOffset
+        && prev.spec.endOffset === nextState.spec.endOffset
+        && prev.spec.wholeStart === nextState.spec.wholeStart
+        && prev.spec.wholeEnd === nextState.spec.wholeEnd
           ? prev
-          : { blockId, idx, text: rawText }
+          : nextState
       ))
     }
     document.addEventListener('selectionchange', onSelectionChange)
@@ -440,6 +519,39 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         selHideTimerRef.current = null
       }
     }
+  }, [])
+
+  // 跨块选区 / 非激活静态块选区直接按 Backspace / Delete 删除（严禁干扰单块 contentEditable 原生编辑与中文 IME）
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (isImeComposing(e) || e.ctrlKey || e.metaKey || e.altKey) return
+      const k = shortcutKeyOf(e)
+      if (k !== 'backspace' && k !== 'delete') return
+      if (polishTargetRef.current != null || ctxMenuOpenRef.current || commentTargetOpenRef.current) return
+      const targetEl = e.target as HTMLElement | null
+      const tag = (targetEl?.tagName ?? '').toUpperCase()
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      const root = rootRef.current
+      if (root == null) return
+      const sel = window.getSelection?.()
+      if (sel == null || sel.isCollapsed || sel.rangeCount === 0) return
+      const anchorEl = sel.anchorNode != null
+        ? (sel.anchorNode.nodeType === 1 ? (sel.anchorNode as HTMLElement) : sel.anchorNode.parentElement)
+        : null
+      const focusEl = sel.focusNode != null
+        ? (sel.focusNode.nodeType === 1 ? (sel.focusNode as HTMLElement) : sel.focusNode.parentElement)
+        : null
+      if (anchorEl == null || focusEl == null || !root.contains(anchorEl) || !root.contains(focusEl)) return
+      if (anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-fab, .sw-be-dock') != null) return
+      const resolved = resolveBlockEditorSelection(root, blocksRef.current, sel.getRangeAt(0))
+      if (resolved == null || !resolved.canDelete || resolved.isInsideSingleEditable) return
+      e.preventDefault()
+      e.stopPropagation()
+      deleteSelectedRangeRef.current(resolved.spec)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => { document.removeEventListener('keydown', onKeyDown) }
   }, [])
 
   // 监听 visualViewport，移动端软键盘弹出时将底部选区胶囊贴紧键盘上方
@@ -1372,5 +1484,5 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     )
   }
 
-  return renderNonEmptyBlockEditorView({ activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
+  return renderNonEmptyBlockEditorView({ activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
 }

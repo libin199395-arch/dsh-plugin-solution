@@ -20,12 +20,14 @@ import {
 } from './scenario-knowledge-picker.js'
 import {
   computeScenarioTreeNumbers,
+  formatScenarioTreeDisplayParts,
   formatScenarioTreeNumPrefix,
   isScenarioPreludeModule,
   type ScenarioTreeNumberNode,
 } from './scenario-tree-num.js'
 export {
   computeScenarioTreeNumbers,
+  formatScenarioTreeDisplayParts,
   formatScenarioTreeNumPrefix,
   isScenarioPreludeModule,
   type ScenarioTreeNumberNode,
@@ -931,13 +933,13 @@ export function ScenarioEditor(props: {
     const isRoot = level === 0
     const isDeliv = m.deliverable === true
     const isPre = isScenarioPreludeModule(m)
-    const numPrefix = formatScenarioTreeNumPrefix(m.title, modNumMap.get(m.id))
+    const { numPrefix, displayTitle } = formatScenarioTreeDisplayParts(m.title, modNumMap.get(m.id))
     const kbCnt = (kbSlots[m.id] ?? []).length
     return [
       h('div', { className: 'sw-scned-mod' + (isRoot ? ' lv-0' : ' lv-sub'), key: 'm:' + m.id },
         h('div', {
           className: 'sw-scned-row is-mod ' + (isRoot ? 'lv-0' : 'lv-sub') + (sel === edKeyOf(m) ? ' on' : ''),
-          title: (numPrefix !== '' ? numPrefix + ' ' : '') + m.title + '（' + String(cnt) + ' 节）'
+          title: (numPrefix !== '' ? numPrefix + ' ' : '') + displayTitle + '（' + String(cnt) + ' 节）'
             + (kbCnt > 0 ? '；已绑章级知识库 ' + String(kbCnt) + ' 条（向下自动继承）' : '')
             + (m.optional === true ? '；可选：新建项目默认不生成' : ''),
           onClick: () => { setSel(edKeyOf(m)); if (isMobile) setMobilePane('detail') },
@@ -954,7 +956,7 @@ export function ScenarioEditor(props: {
           numPrefix !== ''
             ? h('span', { className: 'sw-scned-num' + (isRoot ? ' lv-0' : '') }, numPrefix)
             : null,
-          h('span', { className: 'sw-scned-rt mod' }, hasTreeSearch ? hlText(m.title, treeQTrim) : m.title),
+          h('span', { className: 'sw-scned-rt mod' }, hasTreeSearch ? hlText(displayTitle, treeQTrim) : displayTitle),
           isPre ? h('span', { className: 'sw-scned-kind is-pre', title: '前置环节（不编入正文目录编号）' }, '前置') : null,
           isDeliv ? h('span', { className: 'sw-scned-kind is-deliv', title: '独立配套材料模块（不编入正文目录）' }, '配套') : null,
           m.optional === true ? h('span', { className: 'sw-ed-opt sw-scned-opt', title: '可选：新建项目默认不生成' }, '可选') : null,

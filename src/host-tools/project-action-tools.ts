@@ -3,18 +3,17 @@
  */
 import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { isAbortRequested } from '../control.js'
 import { buildBoard } from '../create.js'
 import { buildStarterTemplate, DELIVERABLE_SRC_REL, deliverableKindOf, listDeliverables, readPptDeck, writeDeliverableState, writePptDeck } from '../deliverable.js'
-import { allDispatchIds, canUnblockForDispatch, driverWithRunOptions, emitImEvent, isAutoRunning, isUnitBusy, runWave } from '../driver.js'
+import { allDispatchIds, canUnblockForDispatch, driverWithRunOptions, isAutoRunning, isUnitBusy, runWave } from '../driver.js'
 import { addUnit } from '../edit.js'
-import { formDraftFile, formOutputRel, readFormDraft, readFormFullValues } from '../form.js'
-import { isProjectInfoForm } from '../formschema.js'
-import { writeFileAtomic } from '../fsretry.js'
 import { resolveNodesDir } from '../libview.js'
+import { normalizeInputs } from '../materials.js'
+import { headingNumbersOf } from '../outline.js'
 import { PPT_THEMES, createDefaultPptDeck, isPptThemeId, normalizePptDeck, normalizePptSlide, validatePptDeck, type PptDeck, type PptThemeId } from '../pptschema.js'
 import { listCustomPptThemes } from '../pptthemelib.js'
 import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary } from '../projectimport.js'
@@ -25,11 +24,23 @@ import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from '../routes/s
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { isDeliverableNode, isFormUnit, type Board, type Unit } from '../schema.js'
+import { BOQ_SPLIT_CMD } from '../scripted.js'
 import type { ChatUiAction } from '../session-diag.js'
+import { buildScriptVars, isSafeTemplateId, removeProjectTemplateText, TEMPLATE_MAX_BYTES, writeProjectTemplateText } from '../snippet.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE } from '../workspaces.js'
-import { agentCwdOf, allocDeliverableId, assertNotScopedSubagent, ensureHostDeliverableModule, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, listRegisteredProjects, projectCandidateSchema, resolveRegisteredProject, resolveScenarioByQuery, resolveUnitInBoard, safeDeliverableFilePart, scenarioCandidateSchema, scenarioDefaultInfo, textBlock, toUnitCandidate, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { agentCwdOf, allocDeliverableId, assertNotScopedSubagent, collectModuleTasks, ensureHostDeliverableModule, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, inspectFixedTemplateSummary, listRegisteredProjects, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveScenarioByQuery, resolveUnitInBoard, safeDeliverableFilePart, scenarioCandidateSchema, scenarioDefaultInfo, textBlock, toUnitCandidate, uiActionSchema, unitCandidateSchema } from './shared.js'
+import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { handleProjectExtraAction, isProjectExtraAction } from './project-extra-actions.js'
+import {
+  describeProjectForms,
+  formatUnsubmittedFormsWarning,
+  handleAttachMaterialAction,
+  handleFillFormAction,
+  importMaterialsToProjectLibrary,
+  listUnsubmittedForms,
+  resolveMaterialCandidates,
+} from './project-form-materials.js'
 
 /** Prompt 197 工具 7：受控新建方案项目（强制 confirmed===true 才落盘） */
 export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
@@ -39,6 +50,8 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
     parameters: {
       name: { type: 'string', required: true, description: '新方案项目名称（1–80 字，不可与已有项目重名）' },
       scenario: { type: 'string', required: true, description: '目标场景名称（支持精确或唯一模糊匹配）' },
+      materialFiles: { type: 'array', items: { type: 'string' }, description: '可选：随新项目一并入库到项目 素材库/（带台账索引）的白名单聊天上传参考文档文件名列表' },
+      materialUnits: { type: 'array', items: { type: 'string' }, description: '可选：创建项目时同步把 materialFiles 绑定到指定节点（节点 id 或标题列表）的取材清单 inputs；省略则仅入库至项目 素材库/' },
       confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意创建后传 true；未传或 false 时只返回待确认预览' },
       confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认创建时原样回传（严禁同轮自批）' },
     },
@@ -71,6 +84,59 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
               },
             },
           },
+          forms: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                unitId: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                fields: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      key: { type: 'string', required: true },
+                      label: { type: 'string', required: true },
+                      required: { type: 'boolean', required: true },
+                      type: { type: 'string', required: true },
+                    },
+                  },
+                },
+                tableFields: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      key: { type: 'string', required: true },
+                      label: { type: 'string', required: true },
+                      required: { type: 'boolean', required: true },
+                      columns: {
+                        type: 'array',
+                        required: true,
+                        items: {
+                          type: 'object',
+                          additionalProperties: false,
+                          properties: {
+                            key: { type: 'string', required: true },
+                            label: { type: 'string', required: true },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          attachedMaterials: { type: 'array', items: { type: 'string' } },
+          materialRels: { type: 'array', items: { type: 'string' } },
+          boundUnitIds: { type: 'array', items: { type: 'string' } },
           uiAction: uiActionSchema,
         },
       },
@@ -91,13 +157,12 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
             `【待用户确认】${value.preview ?? ''}`,
             `- 项目名称：${value.name ?? ''}`,
             `- 所选场景：${value.scenario ?? ''}`,
+            ...(value.attachedMaterials != null && value.attachedMaterials.length > 0
+              ? [`- 将同步入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}`]
+              : []),
+            '',
+            formatConfirmPendingFooter(value.confirmToken),
           ]
-          if (value.confirmToken) {
-            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '请立刻结束本轮回复，向用户确认上述项目名称与场景，待用户下一轮明确同意后再携带此 confirmToken 与 confirmed=true 执行创建（严禁同轮自批）。')
-          } else {
-            lines.push('', '请先向用户确认上述项目名称与场景，获明确同意后再传 confirmed=true 执行创建。')
-          }
           return textBlock(lines.join('\n'))
         }
         const lines = [
@@ -106,7 +171,25 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           `- 路径标识：${value.project ?? ''}`,
           `- 初始节点数：${value.nodesCount ?? 0}`,
         ]
-        if (value.formFields != null && value.formFields.length > 0) {
+        if (value.attachedMaterials != null && value.attachedMaterials.length > 0) {
+          const bindPart = value.boundUnitIds != null && value.boundUnitIds.length > 0
+            ? `（已同时绑定到节点：${value.boundUnitIds.join('、')}）`
+            : '（仅入库至项目素材库，如需供特定节点写手读取可再用 attach_material 指定 units/chapter 绑定）'
+          lines.push(`- 已入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}${bindPart}`)
+        }
+        if (value.forms != null && value.forms.length > 0) {
+          lines.push('', `## 全部前置表单清单（共 ${value.forms.length} 张；fill_form 省略 unit 时将自动分派到各自表单）`)
+          for (const fm of value.forms) {
+            lines.push(`### ${fm.title}（unitId: ${fm.unitId}）`)
+            for (const f of fm.fields.slice(0, 25)) {
+              lines.push(`- ${f.label}（\`${f.key}\`）${f.required ? ' [必填]' : ''}`)
+            }
+            for (const tf of fm.tableFields) {
+              const cols = tf.columns.map((c) => `${c.label}(${c.key})`).join('、')
+              lines.push(`- [动态表格] ${tf.label}（\`${tf.key}\`）${tf.required ? ' [必填]' : ''} — 列：${cols}`)
+            }
+          }
+        } else if (value.formFields != null && value.formFields.length > 0) {
           lines.push('', `## 初始项目信息表单（${value.formUnitId ?? ''}，共 ${value.formFields.length} 项）`)
           for (const f of value.formFields.slice(0, 20)) {
             lines.push(`- ${f.label}（\`${f.key}\`）${f.required ? ' [必填]' : ''}`)
@@ -145,14 +228,38 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const defaultInfo = scenarioDefaultInfo(sc)
+      if (defaultInfo.taskCount === 0) {
+        return {
+          ok: false,
+          error: `场景《${sc.name}》的默认框架目前仅含空占位章（0 个任务节），请先通过 solution_library_action(update_scenario_framework) 配置章节树与节点绑定，再基于该场景新建项目。`,
+        }
+      }
+      const materialCheck = resolveMaterialCandidates(deps, args.materialFiles, undefined, agentCwdOf(exec))
+      if (!materialCheck.ok) {
+        return { ok: false, error: materialCheck.error }
+      }
+      const materialItems = materialCheck.items
+      const materialNames = materialItems.map((m) => m.name)
+      const materialUnitQueries = Array.isArray(args.materialUnits)
+        ? args.materialUnits.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+        : []
+
       const createGuard = checkLibraryConfirmGuard(
         exec,
         'solution_create_project',
-        { name, scenario: sc.name, dir },
+        {
+          name,
+          scenario: sc.name,
+          dir,
+          ...(materialNames.length > 0 ? { materialFiles: materialNames } : {}),
+          ...(materialUnitQueries.length > 0 ? { materialUnits: materialUnitQueries } : {}),
+        },
         args.confirmed === true,
         args.confirmToken,
       )
       if (!createGuard.ok) {
+        const bindNote = materialUnitQueries.length > 0 ? `并绑定到 ${materialUnitQueries.join('、')}` : '（暂不自动挂载到具体节点）'
+        const matPart = materialNames.length > 0 ? `，并同步入库 ${materialNames.length} 份文档至项目 素材库/（${materialNames.join('、')}）${bindNote}` : ''
         return {
           ok: true,
           needsConfirmation: true,
@@ -161,7 +268,8 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           scenario: sc.name,
           project: dir,
           nodesCount: defaultInfo.defaultNodes,
-          preview: `将按《${sc.name}》创建方案项目《${name}》${defaultInfo.defaultNodes > 0 ? `（预计初始化 ${defaultInfo.defaultNodes} 个默认节点）` : ''}${confirmBlockSuffix(createGuard)}`,
+          ...(materialNames.length > 0 ? { attachedMaterials: materialNames, materialRels: materialNames.map((m) => '素材库/' + m) } : {}),
+          preview: `将按《${sc.name}》创建方案项目《${name}》${defaultInfo.defaultNodes > 0 ? `（预计初始化 ${defaultInfo.defaultNodes} 个默认节点）` : ''}${matPart}${confirmBlockSuffix(createGuard)}`,
         }
       }
 
@@ -172,9 +280,24 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         }
         const built = buildBoard({ dir, name, goal: '', scenario: sc })
         mkdirSync(join(dir, '.plan-board'), { recursive: true })
+        const importedMaterials = importMaterialsToProjectLibrary(dir, materialItems)
+        const boundUnitIds: string[] = []
+        if (importedMaterials.length > 0 && materialUnitQueries.length > 0) {
+          const rels = importedMaterials.map((m) => m.rel)
+          const seenIds = new Set<string>()
+          const at = new Date().toISOString()
+          for (const uq of materialUnitQueries) {
+            const ru = resolveUnitInBoard(built.board, uq)
+            if (!ru.ok || ru.unit.status === 'canceled' || seenIds.has(ru.unit.id)) continue
+            seenIds.add(ru.unit.id)
+            ru.unit.inputs = normalizeInputs([...(ru.unit.inputs ?? []), ...rels])
+            ru.unit.updatedAt = at
+            boundUnitIds.push(ru.unit.id)
+          }
+        }
         save(dir, built.board, { backupFrom: 2, actor: 'chat:tool-create-project' })
         rememberProject(deps.stateDir, dir, name)
-        return { ok: true as const, built }
+        return { ok: true as const, built, importedMaterials, boundUnitIds }
       })
       if (!created.ok) return { ok: false, error: created.error }
 
@@ -187,16 +310,9 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         deps.cloudDaemon?.notifyLocalProjectWrite(dir)
       } catch { /* 云同步通知失败不影响本地创建 */ }
 
-      const formNode = created.built.board.nodes
-        .filter((n) => n.type === 'task' && n.form != null && Array.isArray(n.form.fields) && n.form.fields.length > 0)
-        .sort((a, b) => Number(isProjectInfoForm(b.id, b.form)) - Number(isProjectInfoForm(a.id, a.form)))[0]
-
-      const formFields = formNode?.form?.fields.slice(0, 40).map((f) => ({
-        key: f.key,
-        label: f.label,
-        required: f.required === true,
-        type: f.type,
-      })) ?? []
+      const forms = describeProjectForms(created.built.board)
+      const primaryForm = forms[0]
+      const formFields = primaryForm?.fields.slice(0, 40) ?? []
 
       const uiAction: ChatUiAction = {
         kind: 'open_project',
@@ -212,8 +328,16 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         name,
         scenario: sc.name,
         nodesCount: created.built.nodes,
-        ...(formNode != null ? { formUnitId: formNode.id } : {}),
+        ...(primaryForm != null ? { formUnitId: primaryForm.unitId } : {}),
         formFields,
+        ...(forms.length > 0 ? { forms } : {}),
+        ...(created.importedMaterials.length > 0
+          ? {
+            attachedMaterials: created.importedMaterials.map((m) => m.name),
+            materialRels: created.importedMaterials.map((m) => m.rel),
+          }
+          : {}),
+        ...(created.boundUnitIds.length > 0 ? { boundUnitIds: created.boundUnitIds } : {}),
         uiAction,
       }
     },
@@ -365,24 +489,65 @@ function resolveTargetPptDeliverable(
 export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_action',
-    description: '对指定或当前方案项目执行受控操作：fill_form（写入项目信息表单草稿，合并已有字段不锁定确认）、start_run（启动全量自动派工）、run_unit（派工单节）、regen_unit（重生成单节）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿，避免用户点「确认执行」后只建出默认 10 页空白骨架）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view 与 read_ppt 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
+    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目指定章下新增一节：支持生成类 prompt 自动保底格式协议或固定模板 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_ppt 与 read_deliverable 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['fill_form', 'start_run', 'run_unit', 'regen_unit', 'create_deliverable', 'read_ppt', 'edit_ppt', 'open_view', 'match_library'],
+        enum: [
+          'fill_form',
+          'attach_material',
+          'set_unit_template',
+          'start_run',
+          'run_unit',
+          'regen_unit',
+          'add_unit',
+          'update_unit_deps',
+          'create_deliverable',
+          'read_deliverable',
+          'edit_deliverable',
+          'generate_deliverable',
+          'read_ppt',
+          'edit_ppt',
+          'open_view',
+          'match_library',
+        ],
         description: '项目内动作类型',
       },
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', description: '可选：目标节点 unitId 或节点标题（fill_form / run_unit / regen_unit 使用）' },
+      unit: { type: 'string', description: '可选：目标节点 unitId 或节点标题（fill_form 省略时自动多表单分派；set_unit_template / run_unit / regen_unit / update_unit_deps 使用）' },
+      files: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时要正规入库到项目 素材库/ 的白名单聊天上传参考文档文件名列表' },
+      units: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时同时把入库文件绑定到指定节点（节点 id 或标题列表）的取材清单 inputs；不传则仅放入项目素材库' },
+      chapter: { type: 'string', description: '可选：attach_material 时同时把入库文件绑定到指定章（模块 id 或标题）下全部任务节点的取材清单 inputs' },
+      submit: { type: 'boolean', description: '可选：fill_form 时设为 true，经用户确认后直接正式提交表单产出 _源/*.md 并标为已完成确认态（必填项未齐时自动退回草稿并列出缺失项）；默认 false 仅写入草稿' },
+      parent: { type: 'string', description: '可选：add_unit 时的目标父章（支持章 ID、章节编号或章标题）' },
+      title: { type: 'string', description: '可选：add_unit 时的新节标题，或 edit_deliverable 时的新配套材料标题' },
+      prompt: { type: 'string', description: '可选：add_unit（mode="generated"）时的写作指令（自动规范化并保底工作台格式协议）' },
+      content: { type: 'string', description: '可选：set_unit_template / add_unit（mode="fixed"）时的固定模板正文，或 edit_deliverable 时的 Word 配套材料模板正文（上限 200 KB）' },
+      mode: { type: 'string', enum: ['fixed', 'generated'], description: '可选：set_unit_template 或 add_unit 时的节点执行方式（fixed 固定模板 / generated 生成类）' },
+      deps: { type: 'array', items: { type: 'string' }, description: '可选：add_unit / update_unit_deps / edit_deliverable 时的前置依赖节点 ID 或标题数组（空数组表示清空）' },
+      tags: { type: 'array', items: { type: 'string' }, description: '可选：add_unit 时的新节标签数组' },
+      reset: { type: 'boolean', description: '可选：set_unit_template 时设为 true 以清除项目级固定模板覆盖文件、恢复继承节点库模板' },
       fields: {
         type: 'object',
         additionalProperties: true,
-        description: '可选：fill_form 时要预填的字段键值映射（支持字段 key 或中文 label，值为字符串）',
+        description: '可选：fill_form 时要预填的标量字段键值映射（支持字段 key 或中文 label，值为字符串）',
+      },
+      tables: {
+        type: 'object',
+        additionalProperties: true,
+        description: '可选：fill_form 时要预填的动态表格行数据（键为表格字段 key 或中文 label，值为行对象数组，行对象键支持列 key 或中文列 label）',
+      },
+      scopeUnits: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '可选：start_run 时指定按章或按节局部开工的范围列表（支持章 ID/章标题/章编号或具体节 ID/节标题/节编号；命中章时自动递归展开该章下全部可执行任务节）',
       },
       deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选：create_deliverable 时的材料类型（默认 doc）' },
-      deliverableTitle: { type: 'string', description: '可选：create_deliverable 时的配套材料标题' },
-      deliverableId: { type: 'string', description: '可选：read_ppt / edit_ppt 的目标 PPT 配套材料 ID（项目仅 1 份 PPT 时可省略）' },
+      deliverableTitle: { type: 'string', description: '可选：create_deliverable 时的配套材料标题，或 read_deliverable / edit_deliverable / generate_deliverable / read_ppt / edit_ppt 按标题定位目标材料' },
+      deliverableId: { type: 'string', description: '可选：read_deliverable / edit_deliverable / generate_deliverable / read_ppt / edit_ppt 的目标配套材料 ID（项目仅 1 份同类材料时可省略）' },
+      slotKey: { type: 'string', description: '可选：generate_deliverable 时指定仅重跑单个 {{ai:...}} 槽位的槽位名；省略则生成全部槽位' },
+      maxChars: { type: 'integer', description: '可选：read_deliverable 时模板正文最大返回字符数（默认 20000，范围 200–40000）' },
       themeId: { type: 'string', description: '可选：PPT 汇报材料的主题 ID（内置 gov-blue/tech-slate/biz-emerald/party-red/light-crimson 或自定义主题 ID）' },
       pptOp: { type: 'string', enum: ['set_theme', 'add_slide', 'update_slide', 'replace_slides'], description: '可选：edit_ppt 的操作类型（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套 1–40 页）' },
       slideId: { type: 'string', description: '可选：update_slide 时的目标页 id（也可传 1 起始 slideIndex）' },
@@ -421,8 +586,86 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           missingPrereqs: { type: 'boolean' },
           prereqsAdded: { type: 'integer' },
           filledFields: { type: 'array', items: { type: 'string' } },
+          filledTables: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                key: { type: 'string', required: true },
+                label: { type: 'string', required: true },
+                rowCount: { type: 'integer', required: true },
+              },
+            },
+          },
           missingRequiredFields: { type: 'array', items: { type: 'string' } },
+          attachedMaterials: { type: 'array', items: { type: 'string' } },
+          materialRels: { type: 'array', items: { type: 'string' } },
+          boundUnitIds: { type: 'array', items: { type: 'string' } },
+          submittedFormUnits: { type: 'array', items: { type: 'string' } },
+          filledForms: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                unitId: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                submitted: { type: 'boolean', required: true },
+                filledFields: { type: 'array', required: true, items: { type: 'string' } },
+                filledTables: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      key: { type: 'string', required: true },
+                      label: { type: 'string', required: true },
+                      rowCount: { type: 'integer', required: true },
+                    },
+                  },
+                },
+                missingRequiredFields: { type: 'array', required: true, items: { type: 'string' } },
+              },
+            },
+          },
           deliverableId: { type: 'string' },
+          deliverable: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', required: true },
+              title: { type: 'string', required: true },
+              status: { type: 'string', required: true },
+              output: { type: 'string', required: true },
+              deps: { type: 'array', required: true, items: { type: 'string' } },
+              deliverableMode: { type: 'string', required: true },
+              hasArtifact: { type: 'boolean', required: true },
+              updatedAt: { type: 'string', required: true },
+              template: { type: 'string', required: true },
+              templateTotalChars: { type: 'integer', required: true },
+              templateTruncated: { type: 'boolean', required: true },
+              aiSlots: {
+                type: 'array',
+                required: true,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    key: { type: 'string', required: true },
+                    guide: { type: 'string', required: true },
+                    deps: { type: 'array', required: true, items: { type: 'string' } },
+                    filled: { type: 'boolean', required: true },
+                    value: { type: 'string', required: true },
+                    valueChars: { type: 'integer', required: true },
+                  },
+                },
+              },
+            },
+          },
+          generatedSlots: { type: 'array', items: { type: 'string' } },
+          warnings: { type: 'array', items: { type: 'string' } },
           confirmToken: { type: 'string' },
           pptDeck: {
             type: 'object',
@@ -485,29 +728,70 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         }
         if (value.needsConfirmation === true) {
           const lines = [`【待用户确认】${value.preview ?? ''}`]
+          if (value.warnings != null && value.warnings.length > 0) {
+            for (const w of value.warnings.slice(0, 8)) lines.push(`- ${w}`)
+          }
           if (value.affectedUnits != null && value.affectedUnits.length > 0) {
             lines.push('', `涉及节点（共 ${value.affectedCount ?? value.affectedUnits.length} 项）：`)
             for (const u of value.affectedUnits.slice(0, 15)) {
               lines.push(`- [${u.unitId}] ${u.title}（${u.status}）`)
             }
           }
-          if (value.confirmToken) {
-            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '系统已自动在界面弹出「确认执行 / 取消」审批按钮。请立刻结束本轮回复，简要说明以上改动并提示用户直接点击「确认执行」按钮即可落盘（无需让用户打字回复“确认”，严禁同轮自批）。')
-          } else {
-            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 执行。')
-          }
+          lines.push('', formatConfirmPendingFooter(value.confirmToken))
           return textBlock(lines.join('\n'))
         }
         const lines = [`✓ 已完成操作（${value.action}）— 项目《${value.name ?? ''}》`]
         if (value.preview) lines.push(`- ${value.preview}`)
-        if (value.filledFields != null && value.filledFields.length > 0) {
-          lines.push(`- 本次已写入草稿字段：${value.filledFields.join('、')}`)
+        if (value.attachedMaterials != null && value.attachedMaterials.length > 0) {
+          const bindPart = value.boundUnitIds != null && value.boundUnitIds.length > 0
+            ? `（已绑定到节点：${value.boundUnitIds.join('、')}）`
+            : '（仅入库至项目素材库，未自动挂载到具体节点）'
+          lines.push(`- 已入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}${bindPart}`)
+        }
+        if (value.filledForms != null && value.filledForms.length > 1) {
+          for (const fm of value.filledForms) {
+            const parts: string[] = []
+            if (fm.filledFields.length > 0) parts.push(`标量 ${fm.filledFields.length} 项`)
+            if (fm.filledTables.length > 0) parts.push(fm.filledTables.map((t) => `${t.label}（${t.rowCount} 行）`).join('、'))
+            lines.push(`- 表单「${fm.title}（${fm.unitId}）」[${fm.submitted ? '已正式提交' : '草稿'}]：${parts.join(' + ')}`)
+          }
+        } else {
+          if (value.filledFields != null && value.filledFields.length > 0) {
+            lines.push(`- 本次已写入${value.submittedFormUnits && value.submittedFormUnits.length > 0 ? '并提交' : '草稿'}字段：${value.filledFields.join('、')}`)
+          }
+          if (value.filledTables != null && value.filledTables.length > 0) {
+            lines.push(`- 本次已写入动态表格：${value.filledTables.map((t) => `${t.label}（${t.rowCount} 行）`).join('、')}`)
+          }
         }
         if (value.missingRequiredFields != null && value.missingRequiredFields.length > 0) {
           lines.push(`- 剩余未填必填项：${value.missingRequiredFields.join('、')}`)
         }
         if (value.deliverableId) lines.push(`- 配套材料 ID：${value.deliverableId}`)
+        if (value.deliverable != null) {
+          const d = value.deliverable
+          lines.push(`- Word 配套材料：《${d.title}》（${d.id}，状态：${d.status}，依赖：${d.deps.length > 0 ? d.deps.join('、') : '无'}）`)
+          if (d.aiSlots.length > 0) {
+            lines.push(`- AI 槽位（${d.aiSlots.length} 个）：`)
+            for (const s of d.aiSlots) {
+              const stLabel = s.filled ? `已生成 ${s.valueChars} 字` : '未生成'
+              const guidePart = s.guide ? `（指引：${s.guide.slice(0, 60)}）` : ''
+              lines.push(`  - ${s.key} [${stLabel}]${guidePart}`)
+              if (s.filled && s.value) {
+                lines.push(`    > ${s.value.replace(/\r?\n/g, ' ').slice(0, 160)}${s.value.length > 160 ? '…' : ''}`)
+              }
+            }
+          }
+          lines.push('', '## 当前模板正文', d.template || '（模板为空）')
+          if (d.templateTruncated) {
+            lines.push('', `> [已截断] 当前显示前 ${d.template.length} / 共 ${d.templateTotalChars} 字，可增大 maxChars 读取更多。`)
+          }
+        }
+        if (value.generatedSlots != null && value.generatedSlots.length > 0) {
+          lines.push(`- 已生成 AI 槽位：${value.generatedSlots.join('、')}`)
+        }
+        if (value.warnings != null && value.warnings.length > 0) {
+          lines.push(`- 提示信息：${value.warnings.slice(0, 8).join('；')}`)
+        }
         if (value.pptDeck != null) {
           lines.push(`- PPT：《${value.pptDeck.title}》（主题：${value.pptDeck.themeId}，共 ${value.pptDeck.slideCount} 页）`)
           for (const s of (value.pptDeck.slides ?? []).slice(0, 40)) {
@@ -528,13 +812,27 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转查看。`)
         }
         if (value.affectedUnits != null && value.affectedUnits.length > 0) {
-          const listLabel = value.action === 'match_library' ? '已补匹配节点' : '已派工节点'
+          const listLabel = value.action === 'match_library'
+            ? '已补匹配节点'
+            : value.action === 'set_unit_template'
+              ? '已配置模板节点'
+              : value.action === 'add_unit'
+                ? '已新增节点'
+                : value.action === 'update_unit_deps'
+                  ? '已调整依赖节点'
+                  : '已派工节点'
           lines.push(`- ${listLabel}（${value.affectedCount ?? value.affectedUnits.length} 项）：${value.affectedUnits.slice(0, 10).map((u) => `${u.unitId}(${u.title})`).join('、')}`)
+        }
+        if (value.action === 'start_run' && value.started === true) {
+          lines.push('', '后台自动派工已在运行，请直接向用户汇报当前启动进度并结束本轮，切勿在后台生成中途继续修改前置表单或重复发起开工。')
         }
         return textBlock(lines.join('\n'))
       },
     },
-    isConcurrencySafe: (args) => { const a = (args as { action?: string })?.action; return a === 'open_view' || a === 'read_ppt' },
+    isConcurrencySafe: (args) => {
+      const a = (args as { action?: string })?.action
+      return a === 'open_view' || a === 'read_ppt' || a === 'read_deliverable'
+    },
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_project_action', exec)
       const action = args.action
@@ -581,97 +879,61 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       }
       const board = loaded.board
 
-      // 2) fill_form（写入表单草稿，不覆盖未提及字段、不锁定确认）
-      if (action === 'fill_form') {
-        const rawFields = args.fields
-        if (rawFields == null || typeof rawFields !== 'object' || Object.keys(rawFields).length === 0) {
-          return { ok: false, action, error: 'fill_form 需要提供非空的 fields 字段键值对' }
-        }
-        let formNode: Unit | undefined
-        if ((args.unit ?? '').trim() !== '') {
-          const ru = resolveUnitInBoard(board, args.unit!)
-          if (!ru.ok) return { ok: false, action, error: ru.error, unitCandidates: ru.candidates }
-          formNode = ru.unit
-        } else {
-          formNode = board.nodes
-            .filter((n) => n.type === 'task' && n.form != null && Array.isArray(n.form.fields) && n.form.fields.length > 0)
-            .sort((a, b) => Number(isProjectInfoForm(b.id, b.form)) - Number(isProjectInfoForm(a.id, a.form)))[0]
-        }
-        if (formNode == null || formNode.form == null) {
-          return { ok: false, action, error: '当前项目未找到可填写的表单节点' }
-        }
-        const form = formNode.form
-        const full = readFormFullValues(projectDir, form, formNode.id, formOutputRel(formNode))
-        const draft = readFormDraft(projectDir, formNode.id)
-        const mergedValues: Record<string, string> = { ...full.values, ...(draft?.values ?? {}) }
-        const mergedTables = { ...full.tables, ...(draft?.tables ?? {}) }
-
-        const filledLabels: string[] = []
-        for (const [rawKey, rawVal] of Object.entries(rawFields)) {
-          const val = String(rawVal ?? '').trim().slice(0, 20_000)
-          const kClean = rawKey.trim()
-          const matchedField = form.fields.find((f) => f.key === kClean || f.label === kClean)
-          const targetKey = matchedField?.key ?? kClean
-          mergedValues[targetKey] = val
-          filledLabels.push(matchedField?.label ?? targetKey)
-        }
-
-        const missingRequiredFields = form.fields
-          .filter((f) => f.required === true && f.type !== 'table' && String(mergedValues[f.key] ?? '').trim() === '')
-          .map((f) => f.label)
-
-        const fillGuard = checkLibraryConfirmGuard(
-          exec,
-          'project:fill_form',
-          { projectDir, unitId: formNode.id, mergedValues },
-          args.confirmed === true,
-          args.confirmToken,
-        )
-        if (!fillGuard.ok) {
-          return {
-            ok: true,
+      // 1.5) 扩展项目动作（Word 配套材料读写生成 / 项目内加节与调依赖）
+      if (isProjectExtraAction(action)) {
+        return handleProjectExtraAction(
+          { deps, exec, projectDir, projectName, board },
+          {
             action,
-            needsConfirmation: true,
-            confirmToken: fillGuard.confirmToken,
-            project: projectDir,
-            name: projectName,
-            unitId: formNode.id,
-            filledFields: filledLabels,
-            missingRequiredFields,
-            preview: `将把 ${filledLabels.length} 个字段（${filledLabels.join('、')}）写入项目《${projectName}》表单「${formNode.title}」草稿（不清空其他字段、不自动锁定确认）${confirmBlockSuffix(fillGuard)}`,
-          }
-        }
-
-        await withLock(projectDir, () => {
-          const dFile = formDraftFile(projectDir, formNode!.id)
-          mkdirSync(dirname(dFile), { recursive: true })
-          writeFileAtomic(dFile, JSON.stringify({
-            at: new Date().toISOString(),
-            values: mergedValues,
-            ...(Object.keys(mergedTables).length > 0 ? { tables: mergedTables } : {}),
-          }, null, 2), 'utf8')
-        })
-        invalidateStateSnapshot(projectDir)
-        emitImEvent(projectDir, { type: 'thread_updated', threadId: 'unit:' + formNode.id, unitId: formNode.id })
-        try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
-
-        return {
-          ok: true,
-          action,
-          needsConfirmation: false,
-          project: projectDir,
-          name: projectName,
-          unitId: formNode.id,
-          filledFields: filledLabels,
-          missingRequiredFields,
-          preview: `已将 ${filledLabels.length} 个字段写入表单「${formNode.title}」草稿（尚未锁定确认，可继续核对修改）`,
-          uiAction: {
-            kind: 'open_project',
-            label: `查看项目「${projectName}」表单`,
-            project: projectDir,
-            name: projectName,
+            unit: args.unit,
+            parent: args.parent,
+            title: args.title,
+            prompt: args.prompt,
+            content: args.content,
+            mode: args.mode,
+            deps: args.deps,
+            tags: args.tags,
+            deliverableId: args.deliverableId,
+            deliverableTitle: args.deliverableTitle,
+            slotKey: args.slotKey,
+            maxChars: args.maxChars,
+            confirmed: args.confirmed,
+            confirmToken: args.confirmToken,
           },
-        }
+        )
+      }
+
+      // 2) attach_material（将白名单聊天附件正规入库至项目 素材库/ 并可选绑定到节点或章的 inputs）
+      if (action === 'attach_material') {
+        return await handleAttachMaterialAction({
+          deps,
+          board,
+          projectDir,
+          projectName,
+          filesRaw: args.files,
+          unitsRaw: args.units,
+          chapterRaw: args.chapter,
+          confirmed: args.confirmed === true,
+          confirmToken: args.confirmToken,
+          exec,
+        }) as never
+      }
+
+      // 2.5) fill_form（多表单智能路由 + 严格字段校验 + 可选 submit=true 正式提交）
+      if (action === 'fill_form') {
+        return await handleFillFormAction({
+          deps,
+          board,
+          projectDir,
+          projectName,
+          unitArg: String(args.unit ?? ''),
+          rawFields: args.fields,
+          rawTables: args.tables,
+          submit: args.submit === true,
+          confirmed: args.confirmed === true,
+          confirmToken: args.confirmToken,
+          exec,
+        }) as never
       }
 
       // 3) create_deliverable（新建 Word 或 PPT 配套材料）
@@ -1130,11 +1392,346 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      // 3.6) set_unit_template（项目级固定模板写入 / 切形态 / 恢复继承节点库模板）
+      if (action === 'set_unit_template') {
+        const resolvedUnit = resolveUnitInBoard(board, args.unit ?? '')
+        if (!resolvedUnit.ok) {
+          return { ok: false, action, error: resolvedUnit.error, unitCandidates: resolvedUnit.candidates }
+        }
+        const target = resolvedUnit.unit
+        if (target.type !== 'task') {
+          return { ok: false, action, project: projectDir, name: projectName, error: `模块节点不能配置固定模板：${target.title}（${target.id}）` }
+        }
+        if (isFormUnit(target)) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」是表单节点，不支持配置固定模板` }
+        }
+        const curCmd = (target.cmd ?? '').trim()
+        if (curCmd === BOQ_SPLIT_CMD || curCmd.startsWith('skill:')) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」是受控内置脚本节点（${curCmd}），不支持配置固定模板覆盖或切换执行模式` }
+        }
+        if (!isSafeTemplateId(target.id)) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点 ID 非法，不能写入模板覆盖文件：${target.id}` }
+        }
+
+        const hasContent = typeof args.content === 'string'
+        const content: string = typeof args.content === 'string' ? args.content : ''
+        const reset = args.reset === true
+        const modeReq = args.mode === 'fixed' || args.mode === 'generated' ? args.mode : undefined
+        if (args.mode !== undefined && modeReq === undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'mode 仅支持 fixed 或 generated' }
+        }
+        if (!hasContent && !reset && modeReq === undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'set_unit_template 至少需要提供 content、mode 或 reset=true 之一' }
+        }
+        if (reset && hasContent && content.trim() !== '') {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'reset=true 与非空 content 不能同时传入' }
+        }
+        if (hasContent) {
+          const bytes = Buffer.byteLength(content, 'utf8')
+          if (bytes > TEMPLATE_MAX_BYTES) {
+            return { ok: false, action, project: projectDir, name: projectName, error: `固定模板正文超长（${bytes} 字节，上限 ${TEMPLATE_MAX_BYTES} 字节）` }
+          }
+        }
+        if ((isUnitBusy(projectDir, target.id) || target.status === 'doing') && modeReq !== undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」正在生成中，请先等待完成或中止后再切换模式` }
+        }
+
+        let tplSummaryText: string | undefined
+        let missingVars: string[] = []
+        if (hasContent && content.trim() !== '') {
+          const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+          const scriptVars = buildScriptVars({ project: projectDir, board, unit: target, scenario: sc })
+          const precheck = inspectFixedTemplateSummary(content, scriptVars)
+          if (!precheck.ok) {
+            return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: `固定模板语法错误：${precheck.error}` }
+          }
+          tplSummaryText = precheck.summaryText
+          missingVars = precheck.missingVars
+        }
+
+        const willReset = reset || (hasContent && content.trim() === '')
+        const tplGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:set_unit_template',
+          { projectDir, unitId: target.id, hasContent, content: hasContent ? content : null, mode: modeReq ?? null, reset: willReset },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!tplGuard.ok) {
+          const ops: string[] = []
+          if (willReset) {
+            ops.push('清除项目级固定模板覆盖并恢复继承节点库模板')
+          } else if (hasContent) {
+            ops.push(`写入项目级固定模板覆盖（${content.trim().length} 字；${tplSummaryText ?? ''}）`)
+          }
+          if (modeReq !== undefined) {
+            ops.push(`切换执行方式为 ${modeReq === 'fixed' ? '固定模板（fixed）' : '生成类（generated）'}`)
+          }
+          const missingTip = missingVars.length > 0
+            ? '。【提示】存在未填变量，派工前请先在项目信息表单补齐或改用 {{变量|兜底值}}'
+            : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            confirmToken: tplGuard.confirmToken,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+            affectedCount: 1,
+            affectedUnits: [toUnitCandidate(target)],
+            preview: `将为项目《${projectName}》节点「${target.title}（${target.id}）」${ops.join('，')}${missingTip}${confirmBlockSuffix(tplGuard)}`,
+          }
+        }
+
+        const tplWriteRes = await withLock(projectDir, () => {
+          const fresh = load(projectDir)
+          const node = fresh.board.nodes.find((n) => n.id === target.id)
+          if (node == null) return { ok: false as const, error: '节点不存在：' + target.id }
+          if (node.type !== 'task') return { ok: false as const, error: '模块节点不能配置固定模板：' + target.id }
+          if (isFormUnit(node)) return { ok: false as const, error: '表单节点不支持配置固定模板：' + target.id }
+          const freshCmd = (node.cmd ?? '').trim()
+          if (freshCmd === BOQ_SPLIT_CMD || freshCmd.startsWith('skill:')) {
+            return { ok: false as const, error: `受控内置脚本节点（${freshCmd}）不支持覆盖固定模板` }
+          }
+          const now = new Date().toISOString()
+          if (modeReq === 'fixed') {
+            const safeCmd = freshCmd !== '' ? freshCmd : ('snippet:' + node.id.replace(/[^A-Za-z0-9._-]/g, '_'))
+            node.mode = 'fixed'
+            node.cmd = safeCmd
+            node.waitsHuman = false
+          } else if (modeReq === 'generated') {
+            node.mode = 'generated'
+            delete node.cmd
+            node.waitsHuman = false
+          } else if (hasContent && content.trim() !== '' && node.mode === 'fixed' && freshCmd === '') {
+            node.cmd = 'snippet:' + node.id.replace(/[^A-Za-z0-9._-]/g, '_')
+          }
+          node.updatedAt = now
+
+          let bytes = 0
+          let removed = false
+          if (willReset) {
+            removed = removeProjectTemplateText(projectDir, node.id)
+            appendEvent(projectDir, { kind: 'unit_template', id: node.id, bytes: 0, mode: 'reset' })
+          } else if (hasContent) {
+            bytes = writeProjectTemplateText(projectDir, node.id, content)
+            appendEvent(projectDir, { kind: 'unit_template', id: node.id, bytes, mode: 'save' })
+          } else if (modeReq !== undefined) {
+            appendEvent(projectDir, { kind: 'unit_template', id: node.id, mode: node.mode ?? 'generated', action: 'switch' })
+          }
+
+          save(projectDir, fresh.board, { actor: 'im:set-unit-template' })
+          invalidateStateSnapshot(projectDir)
+          return { ok: true as const, node, bytes, removed }
+        })
+        if (!tplWriteRes.ok) return { ok: false, action, project: projectDir, name: projectName, error: tplWriteRes.error }
+        try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
+        deps.log?.('host tool set_unit_template', {
+          project: projectDir,
+          unitId: target.id,
+          mode: tplWriteRes.node.mode ?? 'generated',
+          reset: willReset,
+          bytes: tplWriteRes.bytes,
+        })
+        const doneParts: string[] = []
+        if (willReset) {
+          doneParts.push(tplWriteRes.removed ? '已清除项目级固定模板覆盖并恢复继承节点库模板' : '已确认恢复继承节点库模板（原本无独立覆盖文件）')
+        } else if (hasContent) {
+          doneParts.push(`已保存项目级固定模板覆盖（${tplWriteRes.bytes} 字节${tplSummaryText ? `；${tplSummaryText}` : ''}）`)
+        }
+        if (modeReq !== undefined) {
+          doneParts.push(`执行方式已设为 ${modeReq === 'fixed' ? '固定模板（fixed）' : '生成类（generated）'}`)
+        }
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          unitId: target.id,
+          affectedCount: 1,
+          affectedUnits: [toUnitCandidate(tplWriteRes.node)],
+          preview: `节点「${target.title}（${target.id}）」${doneParts.join('，')}`,
+          uiAction: {
+            kind: 'open_unit',
+            label: `在工作台定位节点「${target.title}」`,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+          },
+        }
+      }
+
       // 4) start_run / run_unit / regen_unit（调度类操作）
       const drv = deps.driver != null ? driverWithRunOptions(projectDir, deps.driver) : null
       const nowIso = new Date().toISOString()
 
       if (action === 'start_run') {
+        const unsubmittedForms = listUnsubmittedForms(board, projectDir)
+        const unsubmittedFormWarning = formatUnsubmittedFormsWarning(unsubmittedForms)
+        const rawScopeUnits = Array.isArray(args.scopeUnits)
+          ? args.scopeUnits.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+          : []
+
+        // 局部开工模式（按章/节展开范围并自动补齐未完成的必要上游可执行前置）
+        if (rawScopeUnits.length > 0) {
+          const nums = headingNumbersOf(board)
+          const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
+          const isExecutableTask = (u: Unit): boolean =>
+            u.type === 'task'
+            && u.status !== 'canceled'
+            && !isDeliverableNode(board.nodes, u)
+            && !isFormUnit(u)
+            && u.waitsHuman !== true
+
+          const selectedTasks: Unit[] = []
+          const selectedIdSet = new Set<string>()
+          const coveredChapterIds = new Set<string>()
+          for (const q of rawScopeUnits) {
+            const hit = resolveNodeOrModuleInBoard(board, q, nums)
+            if (!hit.ok) {
+              return {
+                ok: false,
+                action,
+                project: projectDir,
+                name: projectName,
+                error: `局部开工范围项「${q}」无法匹配：${hit.error}`,
+                unitCandidates: hit.candidates,
+              }
+            }
+            if (hit.node.type === 'module') {
+              coveredChapterIds.add(hit.node.id)
+              const tasks = collectModuleTasks(board, hit.node.id).filter(isExecutableTask)
+              for (const t of tasks) {
+                if (!selectedIdSet.has(t.id)) {
+                  selectedIdSet.add(t.id)
+                  selectedTasks.push(t)
+                }
+              }
+            } else {
+              if (isFormUnit(hit.node)) {
+                return { ok: false, action, project: projectDir, name: projectName, error: `节点「${hit.node.title}（${hit.node.id}）」是表单节点，不能直接局部开工，请先用 fill_form 填写草稿` }
+              }
+              if (hit.node.waitsHuman === true) {
+                return { ok: false, action, project: projectDir, name: projectName, error: `节点「${hit.node.title}（${hit.node.id}）」是人工节点，不能自动派工` }
+              }
+              if (isDeliverableNode(board.nodes, hit.node)) {
+                return { ok: false, action, project: projectDir, name: projectName, error: `节点「${hit.node.title}（${hit.node.id}）」是配套材料节点，请改用 generate_deliverable` }
+              }
+              if (!selectedIdSet.has(hit.node.id)) {
+                selectedIdSet.add(hit.node.id)
+                selectedTasks.push(hit.node)
+              }
+              if (hit.node.parent) coveredChapterIds.add(hit.node.parent)
+            }
+          }
+
+          if (selectedTasks.length === 0) {
+            return { ok: false, action, project: projectDir, name: projectName, error: '所选局部开工范围内没有可执行任务节（已自动排除表单、人工节点与配套材料）' }
+          }
+
+          // 递归补齐选中范围所依赖的未完成可执行前置节点（已完成节点不重复拉入）
+          const extraPrereqTasks: Unit[] = []
+          const extraIdSet = new Set<string>()
+          const visitedDeps = new Set<string>()
+          const walkPrereqs = (u: Unit): void => {
+            for (const depId of u.deps ?? []) {
+              if (visitedDeps.has(depId)) continue
+              visitedDeps.add(depId)
+              const dep = nodeById.get(depId)
+              if (dep == null || dep.status === 'done' || dep.status === 'canceled') continue
+              if (isExecutableTask(dep) && !selectedIdSet.has(dep.id) && !extraIdSet.has(dep.id)) {
+                extraIdSet.add(dep.id)
+                extraPrereqTasks.push(dep)
+              }
+              walkPrereqs(dep)
+            }
+          }
+          for (const t of selectedTasks) walkPrereqs(t)
+
+          const allScopeTasks = [...selectedTasks, ...extraPrereqTasks]
+          const scopeUnitIds = allScopeTasks.map((u) => u.id)
+          const chapterCount = Math.max(1, coveredChapterIds.size)
+          const affectedUnits = allScopeTasks.map((u) => toUnitCandidate(u, nodeById, nums))
+
+          const startGuard = checkLibraryConfirmGuard(
+            exec,
+            'project:start_run',
+            { projectDir, scopeUnitIds },
+            args.confirmed === true,
+            args.confirmToken,
+          )
+          const unitListPreview = selectedTasks.slice(0, 8).map((u) => `${u.id}(${u.title})`).join('、')
+            + (selectedTasks.length > 8 ? ` 等 ${selectedTasks.length} 节` : '')
+          const prereqNote = extraPrereqTasks.length > 0
+            ? `（另含 ${extraPrereqTasks.length} 节未完成必要前置：${extraPrereqTasks.slice(0, 5).map((u) => `${u.id}(${u.title})`).join('、')}）`
+            : ''
+          if (!startGuard.ok) {
+            const warnSuffix = unsubmittedFormWarning !== '' ? `\n${unsubmittedFormWarning}` : ''
+            const preview = `将启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）：${unitListPreview}${prereqNote}${warnSuffix}${confirmBlockSuffix(startGuard)}`
+            const confirmDetails: string[] = [
+              `项目：${projectName}`,
+              `局部开工范围：覆盖 ${chapterCount} 章，共 ${scopeUnitIds.length} 节（选中 ${selectedTasks.length} 节${extraPrereqTasks.length > 0 ? ` + 必要前置 ${extraPrereqTasks.length} 节` : ''}）`,
+              `目标节清单：${unitListPreview}`,
+            ]
+            if (extraPrereqTasks.length > 0) {
+              confirmDetails.push(`自动补齐前置：${extraPrereqTasks.slice(0, 8).map((u) => `${u.id}(${u.title})`).join('、')}`)
+            }
+            if (unsubmittedFormWarning !== '') {
+              confirmDetails.push(unsubmittedFormWarning)
+            }
+            return {
+              ok: true,
+              action,
+              needsConfirmation: true,
+              confirmToken: startGuard.confirmToken,
+              project: projectDir,
+              name: projectName,
+              affectedCount: affectedUnits.length,
+              affectedUnits: affectedUnits.slice(0, 30),
+              ...(unsubmittedFormWarning !== '' ? { warnings: [unsubmittedFormWarning] } : {}),
+              preview,
+              uiAction: {
+                kind: 'confirm_action',
+                label: '确认局部开工',
+                confirmToken: startGuard.confirmToken,
+                confirmSummary: `局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）`,
+                confirmDetails,
+                confirmPreview: preview.slice(0, 160),
+                confirmStatus: 'pending',
+              },
+            }
+          }
+          if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法启动派工' }
+          if (isAutoRunning(projectDir)) return { ok: false, action, error: '该项目已有一轮自动派工正在运行中' }
+          if (isAbortRequested(projectDir)) return { ok: false, action, error: '该项目当前正在中止中，暂不可派工' }
+          void runWave(projectDir, Number.MAX_SAFE_INTEGER, drv, undefined, {
+            autoContinue: true,
+            scopeIds: scopeUnitIds,
+          })
+            .catch((e: unknown) => {
+              deps.log?.('host tool start_run (scoped) failed', { project: projectDir, scopeCount: scopeUnitIds.length, error: e instanceof Error ? e.message : String(e) })
+            })
+          return {
+            ok: true,
+            action,
+            needsConfirmation: false,
+            project: projectDir,
+            name: projectName,
+            started: true,
+            affectedCount: affectedUnits.length,
+            affectedUnits: affectedUnits.slice(0, 30),
+            preview: `已启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）：${unitListPreview}${prereqNote}`,
+            uiAction: {
+              kind: 'open_project',
+              label: `查看「${projectName}」实时进度`,
+              project: projectDir,
+              name: projectName,
+            },
+          }
+        }
+
         const readyIds = drv != null
           ? (() => {
             const pools = allDispatchIds(board, drv, nowIso)
@@ -1156,6 +1753,12 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           args.confirmToken,
         )
         if (!startGuard.ok) {
+          const warnSuffix = unsubmittedFormWarning !== '' ? `\n${unsubmittedFormWarning}` : ''
+          const preview = (affectedUnits.length > 0
+            ? `将启动项目《${projectName}》自动派工，当前就绪可派节点 ${affectedUnits.length} 个`
+            : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单）`)
+            + warnSuffix
+            + confirmBlockSuffix(startGuard)
           return {
             ok: true,
             action,
@@ -1165,10 +1768,8 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             name: projectName,
             affectedCount: affectedUnits.length,
             affectedUnits: affectedUnits.slice(0, 30),
-            preview: (affectedUnits.length > 0
-              ? `将启动项目《${projectName}》自动派工，当前就绪可派节点 ${affectedUnits.length} 个`
-              : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单）`)
-              + confirmBlockSuffix(startGuard),
+            ...(unsubmittedFormWarning !== '' ? { warnings: [unsubmittedFormWarning] } : {}),
+            preview,
           }
         }
         if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法启动派工' }

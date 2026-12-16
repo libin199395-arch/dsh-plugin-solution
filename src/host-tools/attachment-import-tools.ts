@@ -22,7 +22,7 @@ import { boardFile } from '../store.js'
 import { renderXlsxForEdit } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 
 /** 按章节号/标题查询匹配章节（供 solution_read_attachment 精准读取 .docx / .md） */
 function matchSectionsByQuery(sections: readonly ImportedSection[], queryRaw: string): ImportedSection[] {
@@ -191,7 +191,7 @@ function parsePageNumberQuery(queryRaw: string): number | null {
 export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_attachment',
-    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与改后缀 .docx 全部变体）、.xlsx（工作表清单与 Markdown 表格）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif（解析格式与像素尺寸，在宿主支持时直接回传多模态原图图像块供看图）与 .svg（解析画布尺寸与可读文字节点）。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号匹配与正文关键词智能降级检索。严格限定在 home-im-uploads 与当前项目素材库白名单内。',
+    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（最高 200MB，自动跳过大图媒体仅极速提取正文、表格与目录结构；默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与最高 200MB 改后缀 .docx 全部变体）、.xlsx（工作表清单与 Markdown 表格）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif（解析格式与像素尺寸，在宿主支持时直接回传多模态原图图像块供看图）与 .svg（解析画布尺寸与可读文字节点）。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号匹配与正文关键词智能降级检索。严格限定在 home-im-uploads 与当前项目素材库白名单内。',
     parameters: {
       file: { type: 'string', required: true, description: '附件文件名、相对路径或上传消息里的路径' },
       project: { type: 'string', description: '关联方案项目名称或路径标识（省略时自动按当前会话目录匹配）' },
@@ -326,75 +326,48 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       const sectionQuery = String(args.sectionQuery ?? '').trim()
 
       const readAsDocx = async (extraWarnings: string[] = []) => {
-        const tmpMedia = mkdtempSync(join(tmpdir(), 'dsh-read-att-'))
-        try {
-          const pr = await parseDocx({
-            docxPath: abs,
-            mediaDir: tmpMedia,
-            mediaRel: '_源/媒体',
-            ...(mode === 'full' ? {
-              includeFrontMatter: true,
-              allowNoHeadings: true,
-              includeTextBoxes: true,
-            } : {}),
-          })
-          if (!pr.ok) return { ok: false as const, error: `解析 .${ext} 失败：${pr.error}` }
-          const parsed = pr.parsed
-          const toc = parsed.sections.slice(0, 200).map((s) => ({
-            index: s.i,
-            level: s.level,
-            rawTitle: s.rawTitle,
-            title: s.title,
-            bodyChars: s.bodyMd.length,
-          }))
-          const allBlocks = parsed.sections.map((s) => {
-            const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-            const body = s.bodyMd.trim()
-            return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
-          })
-          const allFullText = allBlocks.join('\n\n')
-          const combinedWarnings = [...extraWarnings, ...parsed.warnings].slice(0, 10)
+        const pr = await parseDocx({
+          docxPath: abs,
+          mediaDir: '',
+          mediaRel: '_源/媒体',
+          skipMedia: true,
+          ...(mode === 'full' ? {
+            includeFrontMatter: true,
+            allowNoHeadings: true,
+            includeTextBoxes: true,
+          } : {}),
+        })
+        if (!pr.ok) {
+          return {
+            ok: false as const,
+            error: `解析 .${ext} 失败：${pr.error}。请直接向用户说明失败原因，严禁改用其它无关工具反复重试或空转。`,
+          }
+        }
+        const parsed = pr.parsed
+        const toc = parsed.sections.slice(0, 200).map((s) => ({
+          index: s.i,
+          level: s.level,
+          rawTitle: s.rawTitle,
+          title: s.title,
+          bodyChars: s.bodyMd.length,
+        }))
+        const allBlocks = parsed.sections.map((s) => {
+          const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+          const body = s.bodyMd.trim()
+          return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
+        })
+        const allFullText = allBlocks.join('\n\n')
+        const combinedWarnings = [...extraWarnings, ...parsed.warnings].slice(0, 10)
 
-          if (sectionQuery !== '') {
-            const targetSections = matchSectionsByQuery(parsed.sections, sectionQuery)
-            if (targetSections.length > 0) {
-              const matchedText = targetSections.map((s) => {
-                const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-                const body = s.bodyMd.trim()
-                return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
-              }).join('\n\n')
-              const page = sliceWithOffset(matchedText, offset, maxChars)
-              return {
-                ok: true as const,
-                fileName,
-                ext,
-                source,
-                displayPath,
-                bytes,
-                sectionsCount: parsed.sections.length,
-                matchedSections: targetSections.length,
-                ...page,
-                toc,
-                warnings: combinedWarnings,
-              }
-            }
-            const kw = searchParagraphsByKeywords(allFullText, sectionQuery)
-            if (kw.matchedCount > 0) {
-              const page = sliceWithOffset(kw.text, offset, maxChars)
-              return {
-                ok: true as const,
-                fileName,
-                ext,
-                source,
-                displayPath,
-                bytes,
-                sectionsCount: parsed.sections.length,
-                matchedSections: kw.matchedCount,
-                ...page,
-                toc,
-                warnings: combinedWarnings,
-              }
-            }
+        if (sectionQuery !== '') {
+          const targetSections = matchSectionsByQuery(parsed.sections, sectionQuery)
+          if (targetSections.length > 0) {
+            const matchedText = targetSections.map((s) => {
+              const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+              const body = s.bodyMd.trim()
+              return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
+            }).join('\n\n')
+            const page = sliceWithOffset(matchedText, offset, maxChars)
             return {
               ok: true as const,
               fileName,
@@ -403,18 +376,29 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               displayPath,
               bytes,
               sectionsCount: parsed.sections.length,
-              matchedSections: 0,
-              totalChars: 0,
-              offset: 0,
-              remainingChars: 0,
-              truncated: false,
+              matchedSections: targetSections.length,
+              ...page,
               toc,
-              content: `未在目录标题或正文中找到与「${sectionQuery}」匹配的内容，请参考上方目录清单调整 sectionQuery 或省略后分页浏览全文。`,
               warnings: combinedWarnings,
             }
           }
-
-          const page = sliceWithOffset(allFullText, offset, maxChars)
+          const kw = searchParagraphsByKeywords(allFullText, sectionQuery)
+          if (kw.matchedCount > 0) {
+            const page = sliceWithOffset(kw.text, offset, maxChars)
+            return {
+              ok: true as const,
+              fileName,
+              ext,
+              source,
+              displayPath,
+              bytes,
+              sectionsCount: parsed.sections.length,
+              matchedSections: kw.matchedCount,
+              ...page,
+              toc,
+              warnings: combinedWarnings,
+            }
+          }
           return {
             ok: true as const,
             fileName,
@@ -423,13 +407,30 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             displayPath,
             bytes,
             sectionsCount: parsed.sections.length,
-            matchedSections: parsed.sections.length,
-            ...page,
+            matchedSections: 0,
+            totalChars: 0,
+            offset: 0,
+            remainingChars: 0,
+            truncated: false,
             toc,
+            content: `未在目录标题或正文中找到与「${sectionQuery}」匹配的内容，请参考上方目录清单调整 sectionQuery 或省略后分页浏览全文。`,
             warnings: combinedWarnings,
           }
-        } finally {
-          try { rmSync(tmpMedia, { recursive: true, force: true }) } catch { /* 临时目录清理失败忽略 */ }
+        }
+
+        const page = sliceWithOffset(allFullText, offset, maxChars)
+        return {
+          ok: true as const,
+          fileName,
+          ext,
+          source,
+          displayPath,
+          bytes,
+          sectionsCount: parsed.sections.length,
+          matchedSections: parsed.sections.length,
+          ...page,
+          toc,
+          warnings: combinedWarnings,
         }
       }
 
@@ -441,7 +442,12 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       // 2) 传统 Word 文档（.doc：OLE2 / RTF / HTML / XML / 改后缀 ZIP）
       if (ext === 'doc') {
         const parsed = parseDocFile(abs)
-        if (!parsed.ok) return { ok: false, error: `解析 .doc 失败：${parsed.error}` }
+        if (!parsed.ok) {
+          return {
+            ok: false,
+            error: `解析 .doc 失败：${parsed.error}。请直接向用户说明失败原因，严禁改用其它无关工具反复重试或空转。`,
+          }
+        }
         if (parsed.isDocxZip === true) {
           return await readAsDocx(parsed.warnings)
         }
@@ -1021,16 +1027,8 @@ export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             ...(value.libMatchedSections != null ? [`- 命中同名节点库提示词章节数：${value.libMatchedSections}`] : []),
             ...((value.prereqNodesCount ?? 0) > 0 ? [`- 将带入前置环节节点数：${value.prereqNodesCount}${value.prereqSource ? `（来源：${value.prereqSource}）` : ''}`] : []),
             `- 未匹配章节处理：${value.unmatchedSummary ?? '无'}`,
-            ...(value.confirmToken
-              ? [
-                `- 授权令牌（confirmToken）：${value.confirmToken}`,
-                '',
-                '请立刻结束本轮回复，向用户确认上述导入方案信息，待用户下一轮明确同意后再携带此 confirmToken 与 confirmed=true 执行建项目（严禁同轮自批）。',
-              ]
-              : [
-                '',
-                '请先向用户确认上述导入方案信息，获明确同意后再传 confirmed=true 执行建项目。',
-              ]),
+            '',
+            formatConfirmPendingFooter(value.confirmToken),
           ]
           return textBlock(lines.join('\n'))
         }

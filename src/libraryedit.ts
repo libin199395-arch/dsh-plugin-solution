@@ -53,12 +53,17 @@ export {
 } from './libraryedit/node-read-edit.js'
 export {
   batchCreateScenarioNodes,
+  batchDeleteScenarioNodes,
   createScenarioNode,
   deleteScenarioNode,
   duplicateScenarioNode,
   type ScenarioNodeBatchCreateInput,
   type ScenarioNodeBatchCreateItem,
   type ScenarioNodeBatchCreateResult,
+  type ScenarioNodeBatchDeleteBlocked,
+  type ScenarioNodeBatchDeleteInput,
+  type ScenarioNodeBatchDeleteResult,
+  type ScenarioNodeBatchDeleteTarget,
   searchScenarioNodePrompts,
 } from './libraryedit/node-lifecycle.js'
 export {

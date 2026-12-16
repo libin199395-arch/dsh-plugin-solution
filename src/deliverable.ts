@@ -10,6 +10,15 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
+import {
+  AI_SLOT_OUTPUT_SCHEMA,
+  AI_SLOT_RE,
+  escapeAiField,
+  isMarkdownTableLine,
+  parseAiSlotBody,
+  sanitizeMarkdownTableCell,
+  stripMarkdownCodeFence,
+} from './aislot.js'
 import { outputAbs } from './artifact.js'
 import { collectProjectFormCatalog, safeNamePart } from './cover.js'
 import {
@@ -31,6 +40,7 @@ import {
 import { preRasterizeSpecSvgs } from './svgraster.js'
 import { exportDocxToPdf, type ExportPdfOpts, type ExportPdfResult, type PdfEngine } from './pdfexport.js'
 import { parseTableMerges } from './tablemerge.js'
+import { applyVarLineBreaks, parseVarKeyAndBreaks } from './varbreaks.js'
 import type { Board, Unit } from './schema.js'
 import type { SpawnFn } from './spawn.js'
 
@@ -46,17 +56,7 @@ export interface DeliverableAiSlot {
 
 export type DeliverableStarterKind = 'blank' | 'full-ai'
 
-export const AI_SLOT_OUTPUT_SCHEMA = {
-  type: 'object',
-  properties: {
-    text: {
-      type: 'string',
-      description: '最终可直接放入文档的正文 Markdown，不含任何思考过程、草稿或开场白',
-    },
-  },
-  required: ['text'],
-  additionalProperties: false,
-} as const
+export { AI_SLOT_OUTPUT_SCHEMA }
 
 export type DeliverableAiRunner = (req: {
   label: string
@@ -136,11 +136,10 @@ export interface ExportDeliverablePdfOpts {
   timeoutMs?: number
 }
 
-const AI_SLOT_RE = /\{\{\s*ai\s*:\s*((?:\\.|[^}])+?)\s*\}\}/g
-const PREFIXED_AI_SLOT_LINE_RE = /^【(?:段落|文字|正文)((?:\|[^】]+)?)】\s*\{\{\s*ai\s*:\s*((?:\\.|[^}])+?)\s*\}\}\s*$/
+const PREFIXED_AI_SLOT_LINE_RE = /^【(?:段落|文字|正文)((?:\|[^】]+)?)】\s*\{\{\s*ai\s*:\s*((?:\\.|[^}])+?)\s*\}\}\s*$/i
 const TABLE_TOKEN_LINE_RE = /^\{\{\s*table\s*:\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)\s*\}\}$/
 const TABLE_MARKER_LINE_RE = /^【(?:动态表格|表单表格)((?:\|[^】]*)?)】\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)\s*$/
-const VAR_RE = /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)(?:\|([^}]*))?\s*\}\}/g
+const VAR_RE = /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+(?:#br=[0-9,\s]+)?)(?:\|([^}]*))?\s*\}\}/gi
 const IMPORTED_ASSET_LINE_RE = /^([【〖](?:封面图片|封面背景|背景图片|封面水印|封面页眉图片|页眉图片|封面页脚图片|页脚图片)(?:[|｜][^【】〖〗]*)?[】〗]\s*)assets\//gm
 
 /** 配套材料导出成品目录（绝对路径） */
@@ -178,55 +177,6 @@ export function resolveDeliverableImageAbs(projectRoot: string, unitId: string, 
     if (fallback !== '' && existsSync(fallback)) return fallback
   }
   return ''
-}
-
-function splitUnescapedPipe(input: string): string[] {
-  const out: string[] = []
-  let buf = ''
-  for (let i = 0; i < input.length; i += 1) {
-    if (input[i] === '\\' && i + 1 < input.length && (input[i + 1] === '|' || input[i + 1] === '}')) {
-      buf += input[i + 1]
-      i += 1
-      continue
-    }
-    if (input[i] === '|') {
-      out.push(buf)
-      buf = ''
-      continue
-    }
-    buf += input[i]
-  }
-  out.push(buf)
-  return out
-}
-
-function unescapeAiField(raw: string): string {
-  return raw.trim().replace(/\\n/g, '\n').replace(/\\\|/g, '|').replace(/\\\}/g, '}')
-}
-
-function escapeAiField(raw: string): string {
-  return raw.replace(/\r\n?/g, '\n').trim().replace(/\|/g, '\\|').replace(/\}/g, '\\}').replace(/\n/g, '\\n')
-}
-
-function parseAiSlotBody(rawBody: string): { key: string; guide: string; deps: string[] } | null {
-  const parts = splitUnescapedPipe(rawBody)
-  const key = unescapeAiField(parts[0] ?? '')
-  if (key === '') return null
-  const deps: string[] = []
-  const guideParts: string[] = []
-  for (let i = 1; i < parts.length; i += 1) {
-    const seg = parts[i].trim()
-    const dm = /^deps\s*=\s*(.*)$/i.exec(seg)
-    if (dm != null) {
-      for (const item of dm[1].split(/[,，]/)) {
-        const id = item.trim()
-        if (id !== '' && !deps.includes(id)) deps.push(id)
-      }
-      continue
-    }
-    if (seg !== '') guideParts.push(unescapeAiField(seg))
-  }
-  return { key, guide: guideParts.join(' | '), deps }
 }
 
 /** 构造起步模板（空白文档 / AI 全文生成；不硬塞 `# ` 标题以免触发“第1章”编号） */
@@ -377,9 +327,9 @@ export function extractAiSlots(template: string): DeliverableAiSlot[] {
   const out: DeliverableAiSlot[] = []
   const seen = new Set<string>()
   const text = String(template ?? '')
-  AI_SLOT_RE.lastIndex = 0
+  const slotRe = new RegExp(AI_SLOT_RE.source, 'gi')
   let m: RegExpExecArray | null
-  while ((m = AI_SLOT_RE.exec(text)) != null) {
+  while ((m = slotRe.exec(text)) != null) {
     const parsed = parseAiSlotBody(m[1])
     if (parsed == null || seen.has(parsed.key)) continue
     seen.add(parsed.key)
@@ -519,32 +469,44 @@ export function renderDeliverableTemplate(
     aiExpandedLines.push(line)
   }
 
-  let md = aiExpandedLines.join('\n')
+  // 2b. 替换无前缀或行内 {{ai:slot|guide|deps=...}} 槽位（Markdown 表格行内强制单元格安全转义）
+  const slotRe = new RegExp(AI_SLOT_RE.source, 'gi')
+  let md = aiExpandedLines
+    .map((line) => {
+      const inTable = isMarkdownTableLine(line)
+      slotRe.lastIndex = 0
+      return line.replace(slotRe, (full, rawBody: string) => {
+        const parsed = parseAiSlotBody(rawBody)
+        if (parsed == null) return full
+        const { key, guide } = parsed
+        const val = (aiSlotValues[key] ?? '').trim()
+        if (val !== '') return inTable ? sanitizeMarkdownTableCell(val) : val
+        if (!unfilledAiSlots.includes(key)) unfilledAiSlots.push(key)
+        if (preview) {
+          if (inTable) return sanitizeMarkdownTableCell(`〔待填充 AI 槽位：${key}〕`)
+          return `〔待填充 AI 槽位：${key}${guide !== '' ? ' · ' + guide : ''}〕`
+        }
+        warnings.push(`AI 槽位 {{ai:${key}}} 尚未生成内容`)
+        return ''
+      })
+    })
+    .join('\n')
 
-  // 2b. 替换无前缀或行内 {{ai:slot|guide|deps=...}} 槽位
-  AI_SLOT_RE.lastIndex = 0
-  md = md.replace(AI_SLOT_RE, (full, rawBody: string) => {
-    const parsed = parseAiSlotBody(rawBody)
-    if (parsed == null) return full
-    const { key, guide } = parsed
-    const val = (aiSlotValues[key] ?? '').trim()
-    if (val !== '') return val
-    if (!unfilledAiSlots.includes(key)) unfilledAiSlots.push(key)
-    if (preview) {
-      return `〔待填充 AI 槽位：${key}${guide !== '' ? ' · ' + guide : ''}〕`
-    }
-    warnings.push(`AI 槽位 {{ai:${key}}} 尚未生成内容`)
-    return ''
-  })
-
-  // 3. 替换单值表单变量 {{key}} / {{key|fallback}}
+  // 3. 替换单值表单变量 {{key}} / {{key#br=10,18}} / {{key|fallback}}（应用 #br= 后编码为 <br> 保住单行段落标记与表格行）
   VAR_RE.lastIndex = 0
   md = md.replace(VAR_RE, (_full, rawKey: string, fallback?: string) => {
-    const key = rawKey.trim()
-    if (key.startsWith('ai:') || key.startsWith('table:')) return _full
+    const trimmedRaw = rawKey.trim()
+    if (trimmedRaw.startsWith('ai:') || trimmedRaw.startsWith('table:')) return _full
+    const { key, breaks } = parseVarKeyAndBreaks(trimmedRaw)
     const hit = varMap.get(key)
-    if (hit != null && hit.trim() !== '') return hit
-    if (fallback != null && fallback.trim() !== '') return fallback.trim()
+    if (hit != null && hit.trim() !== '') {
+      const broken = applyVarLineBreaks(hit, breaks)
+      return breaks.length > 0 ? broken.replace(/\r\n?/g, '\n').replace(/\n/g, '<br>') : broken
+    }
+    if (fallback != null && fallback.trim() !== '') {
+      const broken = applyVarLineBreaks(fallback.trim(), breaks)
+      return breaks.length > 0 ? broken.replace(/\r\n?/g, '\n').replace(/\n/g, '<br>') : broken
+    }
     if (!missingVars.includes(key)) missingVars.push(key)
     return preview ? `〔未填：${key}〕` : ''
   })
@@ -607,12 +569,6 @@ export function readDeliverableMarkdown(project: string, unit: Unit, opts: { pre
   const abs = unit.output != null && unit.output !== '' ? outputAbs(project, unit.output) : ''
   const md = abs !== '' && existsSync(abs) ? readFileSync(abs, 'utf8').replace(/^\uFEFF/, '') : ''
   return { md, mode, template, aiSlots, aiSlotValues, unfilledAiSlots: [], warnings: [] }
-}
-
-function stripMarkdownCodeFence(raw: string): string {
-  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-  const m = /^```(?:[a-zA-Z0-9_-]+)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(withoutThink)
-  return m != null ? m[1].trim() : withoutThink
 }
 
 /** 为单个 AI 生成块组装写作提示词与可读取路径（融合项目表单字段 + 块级/节点级依赖章节正文） */

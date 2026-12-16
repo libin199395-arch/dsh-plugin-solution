@@ -60,6 +60,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/project/match-library',
   '/transfer/scenario/dry-run',
   '/library/scenario-nodes/batch-preview',
+  '/library/scenario-nodes/batch-delete-preview',
   '/import/parse',
   '/import/map',
   '/import/compare',
@@ -90,7 +91,7 @@ const CREATE_PROJECT_ROUTES = new Set([
 
 function isAssetsWriteRoute(sub: string): boolean {
   if (sub.startsWith('/scenario/')) return true
-  if (sub.startsWith('/library/') && sub !== '/library/sync' && sub !== '/library/scenario-nodes/batch-preview') return true
+  if (sub.startsWith('/library/') && sub !== '/library/sync' && sub !== '/library/scenario-nodes/batch-preview' && sub !== '/library/scenario-nodes/batch-delete-preview') return true
   if (sub === '/formats' || (sub.startsWith('/formats/') && sub !== '/formats/sample-docx')) return true
   if (sub.startsWith('/format/')) return true
   if (sub.startsWith('/cover/lib/') || sub === '/cover/import' || sub === '/cover/update' || sub === '/cover/delete' || sub === '/cover/save-from-project') return true

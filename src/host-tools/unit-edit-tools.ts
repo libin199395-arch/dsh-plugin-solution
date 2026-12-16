@@ -25,7 +25,7 @@ import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } fro
 import { editXlsxFile, XlsxEditError, type XlsxEditOp } from '../xlsxedit.js'
 import { ensureXlsxSidecar } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, headingNumOf, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, resolveWhitelistedAttachment, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 
 const MAX_EDIT_UNIT_BYTES = 8 * 1024 * 1024
 
@@ -608,13 +608,9 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             `【待用户确认】${value.preview ?? ''}`,
             `- 目标节点：${label}`,
             `- 预计变更：v${value.fromVersion ?? 0} → v${value.toVersion ?? 0}，字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）`,
+            '',
+            formatConfirmPendingFooter(value.confirmToken),
           ]
-          if (value.confirmToken) {
-            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '请立刻结束本轮回复，向用户展示以上改动预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
-          } else {
-            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
-          }
           return textBlock(lines.join('\n'))
         }
         if (value.unchanged === true) {
@@ -1142,12 +1138,7 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           for (const w of warns.slice(0, 8)) lines.push(`- ${w}`)
         }
         if (value.needsConfirmation === true) {
-          if (value.confirmToken) {
-            lines.push('', `- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('请立刻结束本轮回复，向用户展示以上逐格变更预览并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
-          } else {
-            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
-          }
+          lines.push('', formatConfirmPendingFooter(value.confirmToken))
         }
         return textBlock(lines.join('\n'))
       },

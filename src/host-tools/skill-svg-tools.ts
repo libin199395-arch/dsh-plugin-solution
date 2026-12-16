@@ -14,7 +14,7 @@ import type { Unit } from '../schema.js'
 import { load, save, withLock } from '../store.js'
 import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 
 interface InstalledSkillEntry {
   name: string
@@ -407,12 +407,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
           lines.push(`- 版本归档：v${value.previousVersion ?? 0} → v${value.version}`)
         }
         if (value.needsConfirmation === true) {
-          if (value.confirmToken) {
-            lines.push('', `- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('请立刻结束本轮回复，向用户展示以上 SVG 改动摘要并等待用户下一轮明确同意，再携带此 confirmToken 与 confirmed=true 落盘（严禁同轮自批）。')
-          } else {
-            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
-          }
+          lines.push('', formatConfirmPendingFooter(value.confirmToken))
         }
         return textBlock(lines.join('\n'))
       },

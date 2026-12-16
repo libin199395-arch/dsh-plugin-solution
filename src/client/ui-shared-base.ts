@@ -7,7 +7,8 @@ import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth
 export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock }
 import { API } from './http.js'
 import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
-import { PROMPT_SECTION_TITLES } from '../template.js'
+import { DEFAULT_NODE_FORMAT_PROMPT, PROMPT_SECTION_TITLES } from '../template.js'
+export { DEFAULT_NODE_FORMAT_PROMPT }
 import type { NodeHandler } from '../gatelogic.js'
 import { LIGHT_PALETTE_OPTIONS, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
@@ -197,15 +198,6 @@ export const PROMPT_CATS: Array<[string, string, string]> = [
   ['extra', '其他要求', '与该节点相关的其他要求。'],
 ]
 
-export const DEFAULT_NODE_FORMAT_PROMPT = [
-  '1. 禁止写本节大标题：首行直接写正文，不要写 # / ## 标题（章、节标题及编号由合稿与全局样式自动生成）。',
-  '2. 节内分层小标题：依次使用「一、」「（一）」「1.」「（1）」四档手工编号（“一、”级整行用 〖粗〗…〖/粗〗 包裹），独占一行且末尾不加标点，正文另起一段；禁止「小标题。正文…」同行写法。',
-  '3. 表题与表格：用标准 Markdown 管道表（单行表头 + 分隔行 + 数据行，表内不换行）；表题独占一行紧贴表上方写 〖表〗表名〖/表〗，只写名称不写编号；同列相邻同值会自动纵向合并，横向跨列写 【合并左】、显式纵向跨行写 【合并上】；单格底纹写 【底纹=#RRGGBB】 或语义别名（浅灰/中灰/深灰/浅蓝/浅绿/浅黄/浅红/无），甘特图进度格优先用 【底纹=#7F7F7F】；按边框线覆盖写 【框线=上:双,下:双,左:无,右:无】。超过 8 列的宽表可在表前写 <!-- orientation: landscape -->、表后写 <!-- orientation: portrait --> 自动切横向页。',
-  '4. 图题与插图：先写 ![图名](路径)，下一行独占一行写 〖图〗图名〖/图〗，只写名称不写编号；正文引用写“见下图/见下表”或图/表名，不手写编号。参考素材或知识库已有现成图（png/jpg/emf/wmf/svg）时直接复用原图，无需强行转 .svg；严禁编造未实际落盘的图片路径（无现成图且未生成文件时改写【待确认】）。',
-  '5. 行内强调：仅对关键词/结论词用 〖粗〗文字〖/粗〗，不要整段加粗；字体、字号、缩进、行距、表头底纹由全局样式统一控制，无需在正文指定。',
-  '6. 待确认项：信息缺失或待人工核对的口径，单独成段写 【待确认】具体说明（放本节末尾，合稿时自动剥离不进成品）。',
-].join('\n')
-
 export function buildDefaultGeneratedNodePrompt(logicText = ''): string {
   const trimmed = typeof logicText === 'string' ? logicText.replace(/\r\n?/g, '\n').trim() : ''
   if (trimmed === '') {
@@ -249,6 +241,8 @@ export const promptRows = (s: string): number => {
   return Math.max(2, Math.min(14, approx))
 }
 
+const INLINE_PROMPT_H2_RE = /^##\s*(?:【\s*(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)\s*】|\[\s*(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)\s*\])\s*[：:]?\s*(.+)$/
+
 export function parsePromptSections(md: string): PromptParts {
   const parts: PromptParts = {}
   for (const [k] of PROMPT_CATS) parts[k] = ''
@@ -262,6 +256,25 @@ export function parsePromptSections(md: string): PromptParts {
     if (cur == null && /^#\s+/.test(line)) continue
     // F-27：库 md 顶部的 `> 模板来源：…` / `> 来源：…` 是元信息（template.ts 已排除），别落进「其他要求」
     if (cur == null && /^>[ \t\u3000]*(?:模板来源|来源)[ \t\u3000]*[：:]/.test(line)) continue
+    // Prompt 351：兼容存量同行写法 `## 【表达逻辑】正文…`；传统无同行正文的 `## 【产出内容】` 保持下方 __drop__ 行为
+    const inlineM = INLINE_PROMPT_H2_RE.exec(line)
+    if (inlineM != null) {
+      const inlineName = inlineM[1] ?? inlineM[2] ?? ''
+      const inlineBody = (inlineM[3] ?? '').trim()
+      if (inlineBody !== '') {
+        if (inlineName === '产出内容') {
+          cur = 'logic'
+          ;(bufs.logic ??= []).push(inlineBody)
+          continue
+        }
+        const inlineCat = promptCategoryOf(inlineName)
+        if (inlineCat != null && inlineCat !== '__drop__') {
+          cur = inlineCat
+          ;(bufs[inlineCat] ??= []).push(inlineBody)
+          continue
+        }
+      }
+    }
     // v0.47.4：只认两种标题——`## 【表达逻辑】`（库 md 原文）、`第一项：…`（派工模板）。
     // 老写法（`### 表达逻辑` / `1、表达逻辑`）不再识别（老板要求去掉兼容）。
     const m = /^##\s+(.+?)\s*$/.exec(line)

@@ -2032,6 +2032,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
                 vars: tplData?.vars ?? [],
                 dialog: props.dir,
                 unitId: n.id,
+                modalTitle: (n.title ? n.title + ' · 固定模板' : '固定模板可视化编辑器'),
                 sourceLabel: tplData?.hasOverride === true
                   ? '当前使用项目覆盖'
                   : (tplData?.snippetId != null && tplData.snippetId !== ''

@@ -8,9 +8,10 @@
  *  4. HTML / MHTML / WordprocessingML XML 伪 `.doc`：提取正文与 `<table>` 为 Markdown 表格；
  *  5. 30MB 体积保护与空/损坏文件明确报错。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 
 export const MAX_DOC_BYTES = 30 * 1024 * 1024
+const MAX_DOCX_ZIP_SNIFF_BYTES = 200 * 1024 * 1024
 
 export interface ParsedDocResult {
   ok: true
@@ -907,6 +908,24 @@ export function parseDocFile(filePath: string): ParseDocResult {
     if (!st.isFile()) return { ok: false, error: '目标路径不是文件：' + filePath }
     if (st.size <= 0) return { ok: false, error: '文件是空的：' + filePath }
     if (st.size > MAX_DOC_BYTES) {
+      if (st.size <= MAX_DOCX_ZIP_SNIFF_BYTES) {
+        const fd = openSync(filePath, 'r')
+        try {
+          const head = Buffer.alloc(4)
+          const bytesRead = readSync(fd, head, 0, 4, 0)
+          if (bytesRead === 4 && head.equals(ZIP_MAGIC)) {
+            return {
+              ok: true,
+              variant: 'docx_zip',
+              isDocxZip: true,
+              text: '',
+              warnings: [],
+            }
+          }
+        } finally {
+          closeSync(fd)
+        }
+      }
       return { ok: false, error: `文件超过 30MB 上限（当前 ${st.size} 字节）` }
     }
     const buf = readFileSync(filePath)

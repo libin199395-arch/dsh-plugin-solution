@@ -17,7 +17,7 @@ import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
 import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js'
 import { attachMaterials, type AttachBlock, type AttachOutcome } from '../attach.js'
-import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, isSameChatMessage, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
+import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
 import { costOf, isPeak, priceTierOf } from '../usage.js'
 import { attachSessionToUnifiedWorkspace, ensureUnifiedWorkspace, normalizeWorkspacePath, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from '../workspaces.js'
 
@@ -1460,12 +1460,14 @@ export function pushImPendingMessage(key: string, msg: ChatMessageItem): void {
   imPendingMessages.set(key, list)
 }
 
-/** 清理已在持久化会话事件流中落盘的 pending 条目，避免消息在顶部/底部重复出现 */
+/** 清理已在持久化会话事件流中落盘的 pending 条目（时间/轮次锚定 1 对 1 替换，绝不拿旧轮吞新轮） */
 export function pruneImPendingMessages(key: string, persistedMessages: readonly ChatMessageItem[]): void {
   if (key === '' || persistedMessages.length === 0) return
   const list = imPendingMessages.get(key)
   if (list == null || list.length === 0) return
-  const next = list.filter((pm) => !persistedMessages.some((m) => isSameChatMessage(m, pm)))
+  const matched = matchPendingToPersisted(persistedMessages, list)
+  if (matched.size === 0) return
+  const next = list.filter((_, idx) => !matched.has(idx))
   if (next.length === 0) imPendingMessages.delete(key)
   else imPendingMessages.set(key, next)
 }

@@ -7,10 +7,10 @@
  *    （位于已有 ASSET_SYNC_DIRS 的 `shared` 目录内，随全局资产库双向增量同步，不破坏 `<stateDir>/home-im-threads.json`）
  *  - 首页无独立 dataRoot 时的本机兜底：`<stateDir>/home-im-history/<safeFileName>.json`
  */
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { writeFileSyncRetry } from './fsretry.js'
+import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import {
   HOME_IM_SCOPE,
   homeImThreadsFile,
@@ -26,6 +26,7 @@ import {
   stripInternalAttachmentBlock,
   type ChatMessageAttachment,
   type ChatMessageItem,
+  type ChatUiAction,
   type SessionMetrics,
 } from './session-diag.js'
 import { readSessionLog } from './sessionlog.js'
@@ -103,24 +104,22 @@ const WORKBENCH_HANDBOOK_END_MARKER = '【认知手册结束，以下为用户�
 const WORKBENCH_HANDBOOK_PREFIX_RE = /^【方案工作台全景认知手册 · 系统前置背景】[\s\S]*?【认知手册结束，以下为用户本轮消息】\s*/
 
 export const WORKBENCH_HANDBOOK_TEXT = [
-  '你是「方案工作台」的专属工作台助手，协助用户以自然语言高效、安全地操控整个工作台。',
+  '你是「方案工作台」助手，以自然语言安全高效操控工作台。',
   '',
-  '一、主链路三层模型（核心心智）',
-  '1. 节点库（全局资产）：最小写作单元。从模板拆节点 = 按带实质内容的标题「一节一节点」拆分（扁平存储，用 group 分章、tags 归类）；形态含生成类/固定模板类/表单类/图节点；写作提示词二级标题必须严格使用标准六栏：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（细分小节用 ###）。',
-  '2. 场景库（全局资产）：负责目录层级树（框架）+ 节点绑定 + 前置环节 + 节点依赖顺序（DAG）+ 默认格式/封面配置；多场景可共享同一套节点库。',
-  '3. 项目工作台（单项目实例）：引用场景新建，或导入已有 .docx 拆章节树；支持填前置信息/冻结清单基线、按依赖并行开工或单节生成、AI初审与人工确认、合稿出稿。',
+  '一、主链路三层模型',
+  '1. 去项目特征：场景与节点库面向复用，须剥离个案抽象为通用章节节点；① 引用范例标「范例：」；② 仅明确要求专项场景才保留专有节点。',
+  '2. 节点库三形态：最小单元（group/tags），选型：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，标准 Markdown，支持 {{变量|兜底}}、{{变量#br=字位}} 与 {{ai:槽位|指引|deps=...}}，禁【段落|...】）、生成（generated）。生成提示词用标准五栏：## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（独占一行，【格式要求】保底 6 条排版协议，配 2–5 条 acceptance）。',
+  '3. 场景库与工作台：场景管章树、绑定、前置、DAG 依赖及默认格式/封面；项目支持前置基线、set_unit_template、全局知识库与全局原件库继承、并行/单节生成、初审与合稿。',
   '',
-  '二、工作台完整能力版图',
-  '- 正文/表格/素材/版本：支持 Markdown 正文局部/整篇修订与表格公式验算重算、.xlsx 清单受控编辑、素材库与补充记录管理、每次保存自动归档版本快照（支持红线对比与回滚）。Markdown 表格单元格支持【合并左】/【合并上】/【框线=...】/【底纹=#RRGGBB】（含浅灰/中灰/深灰/浅蓝/浅绿/浅黄/浅红/无语义别名，甘特图进度格优先用【底纹=#7F7F7F】）。',
-  '- 排版/封面/配套材料/PPT/出稿：支持全局与项目封面库（块级 Markdown、变量、Word .docx 一键导入与实值调版）、全局格式库（纸张/字体/1-9级编号/表样式/页眉页脚/横纵分节）、配套评审材料库与 PPT 演示稿（主题/页纲/备注/.pptx 导出）、A4 全文所见即所得预览、原生 SVG 架构图编辑，以及纯 TS 原生合稿 .docx/.pdf。',
-  '- 审阅与运维：意见修订中心（导入 Word 批注逐条修订留痕）、.zip 语义迁移交接、OneDrive 云同步与 AI 用量账单。',
+  '二、核心能力',
+  '- 正文/表格/知识库/原件/版本：Markdown/公式重算、.xlsx、全局知识库与全局原件库、素材、版本对比回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
+  '- 排版/封面/模板/PPT/出稿：封面库（#br=）、固定模板 {{ai:...}}、格式库、配套材料与 PPT（.pptx）、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
   '',
   '三、工具边界与作业纪律',
-  '- 搭体系默认顺序：先拆节点（一节一节点，大批量优先用 batch_create_nodes） → 再用 create_scenario / update_scenario_framework / update_scenario_deps 配场景目录树与 DAG 依赖（先用 solution_library_query(kind=scenarios, scenario=...) 查清现有结构） → 最后建项目；用户未要求建项目时绝不主动建议导入建项目。',
-  '- 项目内 PPT 汇报材料可通过 solution_project_action 闭环操控：create_deliverable（deliverableKind=ppt 新建）→ read_ppt（读页纲与可用主题）→ edit_ppt（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲），完成后给出 open_deliverable 按钮直达 PPT 编辑器。',
-  '- 技能规范与 SVG 矢量图：绘制/修改 SVG 矢量图或编写需遵循特定规范的内容前，务必先调用 solution_read_skill（或宿主 skill 工具）查阅已安装的技能规范与附带模板，严格按规范执行；编辑/新建项目内 .svg 文件一律使用 solution_edit_svg（支持 read 读取源码、patch 局部精准修改、replace 整图新建/替换，自动校验与版本归档），如需将新建 SVG 插入章节正文再配合 solution_edit_unit 写入引用。',
-  '- 严禁绕过 solution_* 工具直接用 shell/write 修改项目数据或全局资产库；不支持的破坏性删除或可视化排版操作（如删除资产、A4原位调版、意见修订逐条采纳、迁移打包）须诚实告知并给出 open_manager / open_view 跳转卡片。',
-  '- 所有写操作由工具内置的审批按钮自动保护：只要用户已明确表达修改/新建/执行意图，**本轮直接调用对应写工具（不传 confirmed 或传 false）生成审批卡片**，禁止先用纯文本反问「是否确认修改」再等下一轮才调工具；拿到 needsConfirmation 与 confirmToken 后立刻结束本轮回复，简述改动并提示用户**直接点击下方「确认执行」按钮**（点击按钮零耗时直接落盘，无需让用户打字回复“确认”）；仅当用户选择文字回复确认时，才在下一轮原样携带同一个 confirmToken 与 confirmed=true 落盘。',
+  '- 搭体系：先 solution_library_query(kind="node_guide") 看标杆 → 去项目特征抽象 → 无场景先 create_scenario → 分批（10–25 节）batch_create_nodes / batch_update_nodes → query(kind="nodes",tag="场景名",limit=200) 取 key → 1 次 update_scenario_framework 落定章树绑定与依赖。',
+  '- 建项目开工 4 步：① solution_create_project（有参考附件传 materialFiles 入项目 素材库/；需写手读取时通过 materialUnits 或 attach_material 传 units/chapter 显式绑定到对应节点 inputs）→ ② 1 次 fill_form 自动分派填齐全部前置表单（含 tables，确认无误可 submit=true 提交）→ ③ 确认表单与素材绑定就绪再 start_run → ④ start_run 启动后即汇报进度收尾，不在后台生成中途补填表单。',
+  '- PPT/技能/SVG/待办：PPT 走 create_deliverable(ppt)→read_ppt→edit_ppt；技能查 solution_read_skill；.svg 用 solution_edit_svg；待办便签用 solution_personal_notes；禁绕过 solution_* 直改数据。',
+  '- 审批纪律：明确写意图本轮直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 内部令牌，严禁未确认前声称已完成；获 confirmToken 即结束并提示点按钮；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；若有后续步骤请直接继续，已全部完成请简明收尾。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -194,6 +193,66 @@ function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | null {
   }
 }
 
+function confirmStatusRank(status: ChatUiAction['confirmStatus']): number {
+  if (status === 'confirmed' || status === 'cancelled') return 4
+  if (status === 'expired') return 2
+  if (status === 'pending') return 1
+  return 0
+}
+
+function uiActionDedupKey(item: ChatUiAction): string {
+  return JSON.stringify([
+    item.kind,
+    item.project ?? '',
+    item.unitId ?? '',
+    item.deliverableId ?? '',
+    item.view ?? '',
+    item.manager ?? '',
+    item.scenario ?? '',
+    item.nodeKey ?? '',
+    item.coverId ?? '',
+    item.templateId ?? '',
+    item.confirmToken ?? '',
+  ])
+}
+
+function mergeSingleUiAction(prev: ChatUiAction, next: ChatUiAction): ChatUiAction {
+  const prevRank = confirmStatusRank(prev.confirmStatus)
+  const nextRank = confirmStatusRank(next.confirmStatus)
+  const winner = nextRank > prevRank ? next : prev
+  const other = winner === next ? prev : next
+  const sameRank = prevRank === nextRank
+  const pickText = (a?: string, b?: string): string | undefined => {
+    const sa = typeof a === 'string' ? a.trim() : ''
+    if (sa !== '') return a
+    const sb = typeof b === 'string' ? b.trim() : ''
+    return sb !== '' ? b : undefined
+  }
+  const winnerResult = typeof winner.confirmResult === 'string' && winner.confirmResult.trim() !== ''
+    ? winner.confirmResult
+    : undefined
+  const otherResult = typeof other.confirmResult === 'string' && other.confirmResult.trim() !== ''
+    ? other.confirmResult
+    : undefined
+  const mergedResult = winnerResult ?? ((sameRank || winner.confirmStatus == null) ? otherResult : undefined)
+  const mergedLabel = pickText(winner.label, other.label)
+  const mergedPreview = pickText(winner.confirmPreview, other.confirmPreview)
+  const mergedSummary = pickText(winner.confirmSummary, other.confirmSummary)
+  const mergedDetails = (winner.confirmDetails?.length ?? 0) >= (other.confirmDetails?.length ?? 0)
+    ? (winner.confirmDetails ?? other.confirmDetails)
+    : other.confirmDetails
+  return {
+    ...other,
+    ...winner,
+    ...(mergedLabel !== undefined ? { label: mergedLabel } : {}),
+    ...(winner.confirmStatus !== undefined ? { confirmStatus: winner.confirmStatus } : {}),
+    ...(mergedResult !== undefined ? { confirmResult: mergedResult } : {}),
+    ...(mergedPreview !== undefined ? { confirmPreview: mergedPreview } : {}),
+    ...(mergedSummary !== undefined ? { confirmSummary: mergedSummary } : {}),
+    ...(mergedDetails != null && mergedDetails.length > 0 ? { confirmDetails: mergedDetails } : {}),
+  }
+}
+
 function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageItem): ChatMessageItem {
   const mergedAttachments = (() => {
     const a = existing.attachments ?? []
@@ -229,23 +288,15 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
       if (a.length === 0) return { uiActions: b }
       if (b.length === 0) return { uiActions: a }
       const out: NonNullable<ChatMessageItem['uiActions']> = []
-      const seen = new Set<string>()
+      const indexByKey = new Map<string, number>()
       for (const item of [...a, ...b]) {
-        const k = JSON.stringify([
-          item.kind,
-          item.project ?? '',
-          item.unitId ?? '',
-          item.deliverableId ?? '',
-          item.view ?? '',
-          item.manager ?? '',
-          item.scenario ?? '',
-          item.nodeKey ?? '',
-          item.coverId ?? '',
-          item.templateId ?? '',
-          item.confirmToken ?? '',
-        ])
-        if (seen.has(k)) continue
-        seen.add(k)
+        const k = uiActionDedupKey(item)
+        const prevIdx = indexByKey.get(k)
+        if (prevIdx !== undefined) {
+          out[prevIdx] = mergeSingleUiAction(out[prevIdx], item)
+          continue
+        }
+        indexByKey.set(k, out.length)
         out.push(item)
       }
       return { uiActions: out }
@@ -254,27 +305,120 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
   }
 }
 
+function parseHistoryTimestampMs(at: string | undefined): number {
+  if (typeof at !== 'string' || at.trim() === '') return NaN
+  return Date.parse(at)
+}
+
+/** 单边清洗：仅对完全相同的非空 id 合并，绝不对同边不同轮次做按内容去重 */
+function cleanHistorySide(list: readonly ChatMessageItem[]): ChatMessageItem[] {
+  const out: ChatMessageItem[] = []
+  const idxById = new Map<string, number>()
+  for (const raw of list) {
+    const clean = sanitizeHistoryMessage(raw)
+    if (clean == null) continue
+    if (clean.id !== '') {
+      const prevIdx = idxById.get(clean.id)
+      if (prevIdx !== undefined) {
+        out[prevIdx] = mergeDuplicateMessage(out[prevIdx], clean)
+        continue
+      }
+      idxById.set(clean.id, out.length)
+    }
+    out.push(clean)
+  }
+  return out
+}
+
 /**
- * 复用 `isSameChatMessage` 去重并按出现顺序与时间戳保序合并多端聊天记录，
- * 自动脱敏附件绝对路径、截断单条超长文本（32768 字符），最多保留最近 200 条消息。
+ * 合并双来源聊天记录（如持久化快照与宿主事件流）：
+ *  1. 单边内部零内容去重（仅合并精确同非空 id），完整保留同会话多轮重复短句（如连续发送「继续」「好的」）；
+ *  2. 跨来源按严格单调顺序 1 对 1 对齐重叠段，晚于基线尾条或跨过异角色轮次边界的新消息一律顺序追加；
+ *  3. 自动保留 `confirmStatus` 终态优先级、脱敏附件绝对路径、截断超长文本（32768 字符），最多保留最近 200 条。
  */
 export function mergeImHistoryMessages(
   base: readonly ChatMessageItem[],
   incoming: readonly ChatMessageItem[],
 ): ChatMessageItem[] {
-  const out: ChatMessageItem[] = []
-  const pushOne = (raw: ChatMessageItem): void => {
-    const clean = sanitizeHistoryMessage(raw)
-    if (clean == null) return
-    const idx = out.findIndex((m) => isSameChatMessage(m, clean))
-    if (idx >= 0) {
-      out[idx] = mergeDuplicateMessage(out[idx], clean)
-    } else {
-      out.push(clean)
+  const out = cleanHistorySide(base)
+  const cleanIncoming = cleanHistorySide(incoming)
+  const baseLen = out.length
+
+  let cursor = 0
+  const matchedOut = new Set<number>()
+  let lastMatchedAtMs = NaN
+
+  const recordMatchedTime = (at: string | undefined): void => {
+    const ms = parseHistoryTimestampMs(at)
+    if (Number.isFinite(ms) && (!Number.isFinite(lastMatchedAtMs) || ms > lastMatchedAtMs)) {
+      lastMatchedAtMs = ms
     }
   }
-  for (const m of base) pushOne(m)
-  for (const m of incoming) pushOne(m)
+
+  const hasLaterOppositeBeforeItem = (candIdx: number, itemRole: ChatMessageItem['role'], itemMs: number): boolean => {
+    if (!Number.isFinite(itemMs)) return false
+    for (let j = candIdx + 1; j < baseLen; j += 1) {
+      const other = out[j]
+      if (other.role === itemRole) continue
+      const otherMs = parseHistoryTimestampMs(other.at)
+      if (Number.isFinite(otherMs) && otherMs < itemMs - 1000) return true
+    }
+    return false
+  }
+
+  for (const item of cleanIncoming) {
+    // 1) 精确非空 id 优先 1 对 1 合并
+    if (item.id !== '') {
+      let idHit = -1
+      for (let i = 0; i < out.length; i += 1) {
+        if (!matchedOut.has(i) && out[i].id !== '' && out[i].id === item.id) {
+          idHit = i
+          break
+        }
+      }
+      if (idHit >= 0) {
+        out[idHit] = mergeDuplicateMessage(out[idHit], item)
+        matchedOut.add(idHit)
+        if (idHit >= cursor) cursor = idHit + 1
+        recordMatchedTime(out[idHit].at)
+        continue
+      }
+    }
+
+    // 2) 顺序重叠段单调 1 对 1 对齐（绝不回溯吞并旧轮次）
+    const itemMs = parseHistoryTimestampMs(item.at)
+    let hit = -1
+    for (let i = cursor; i < baseLen; i += 1) {
+      if (matchedOut.has(i)) continue
+      const cand = out[i]
+      if (!isSameChatMessage(cand, item)) continue
+      const candMs = parseHistoryTimestampMs(cand.at)
+      if (Number.isFinite(itemMs) && Number.isFinite(lastMatchedAtMs) && Number.isFinite(candMs) && candMs < lastMatchedAtMs - 1000) {
+        continue
+      }
+      if (hasLaterOppositeBeforeItem(i, item.role, itemMs)) {
+        continue
+      }
+      hit = i
+      break
+    }
+
+    if (hit >= 0) {
+      out[hit] = mergeDuplicateMessage(out[hit], item)
+      matchedOut.add(hit)
+      cursor = hit + 1
+      recordMatchedTime(out[hit].at)
+    } else {
+      const newIdx = out.length
+      out.push(item)
+      matchedOut.add(newIdx)
+      const nextBaseMs = cursor < baseLen ? parseHistoryTimestampMs(out[cursor].at) : NaN
+      if (!(Number.isFinite(itemMs) && Number.isFinite(nextBaseMs) && itemMs < nextBaseMs)) {
+        cursor = out.length
+      }
+      recordMatchedTime(item.at)
+    }
+  }
 
   if (out.length > 1) {
     const parsed = out.map((m, idx) => ({
@@ -393,6 +537,121 @@ export function deleteImHistorySnapshot(historyDir: string, threadId: string): v
   try {
     if (existsSync(file)) rmSync(file, { force: true })
   } catch { /* 清理失败不阻断删除主流程 */ }
+}
+
+/**
+ * 原地补丁历史快照中的 `confirm_action` 终态（`confirmed` / `cancelled`）并可选去重追加后续跳转按钮。
+ * 优先定位 `threadId` 对应文件；未传或未命中时按最近修改时间倒序扫描 `historyDir` 内 `.json` 快照文件。
+ * 仅在实际发生变更并原子落盘后返回 `true`。
+ */
+export function patchConfirmActionInHistory(
+  historyDir: string,
+  token: string,
+  patch: {
+    status: 'confirmed' | 'cancelled'
+    message?: string
+    followUiAction?: ChatUiAction
+  },
+  threadId?: string,
+): boolean {
+  const dir = String(historyDir ?? '').trim()
+  const tok = String(token ?? '').trim()
+  if (dir === '' || tok === '' || !existsSync(dir)) return false
+  const patchMsg = typeof patch.message === 'string' && patch.message.trim() !== '' ? patch.message.trim() : undefined
+  const follow = patch.followUiAction != null && patch.followUiAction.kind !== 'confirm_action'
+    ? patch.followUiAction
+    : undefined
+
+  const tryPatchFile = (file: string): { found: boolean; changed: boolean } => {
+    if (!existsSync(file)) return { found: false, changed: false }
+    let raw: Partial<ImHistorySnapshot> | null = null
+    try {
+      raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ImHistorySnapshot> | null
+    } catch {
+      return { found: false, changed: false }
+    }
+    if (raw == null || typeof raw !== 'object' || raw.version !== 1 || !Array.isArray(raw.messages)) {
+      return { found: false, changed: false }
+    }
+    let found = false
+    let changed = false
+    const nextMessages = raw.messages.map((msg) => {
+      if (msg == null || !Array.isArray(msg.uiActions) || msg.uiActions.length === 0) return msg
+      let msgHit = false
+      let msgChanged = false
+      const nextActions = msg.uiActions.map((act) => {
+        if (act.kind !== 'confirm_action' || String(act.confirmToken ?? '').trim() !== tok) return act
+        msgHit = true
+        found = true
+        const prevTerminal = act.confirmStatus === 'confirmed' || act.confirmStatus === 'cancelled'
+        const nextStatus = prevTerminal ? act.confirmStatus : patch.status
+        const prevResult = typeof act.confirmResult === 'string' && act.confirmResult.trim() !== '' ? act.confirmResult : undefined
+        const nextResult = prevTerminal
+          ? (prevResult ?? (act.confirmStatus === patch.status ? patchMsg : undefined))
+          : (patchMsg ?? prevResult)
+        if (nextStatus !== act.confirmStatus || nextResult !== act.confirmResult) {
+          msgChanged = true
+          changed = true
+          return {
+            ...act,
+            confirmStatus: nextStatus,
+            ...(nextResult !== undefined ? { confirmResult: nextResult } : {}),
+          }
+        }
+        return act
+      })
+      if (msgHit && follow != null) {
+        const followKey = uiActionDedupKey(follow)
+        const exists = nextActions.some((a) => uiActionDedupKey(a) === followKey)
+        if (!exists) {
+          nextActions.push(follow)
+          msgChanged = true
+          changed = true
+        }
+      }
+      return msgChanged ? { ...msg, uiActions: nextActions } : msg
+    })
+    if (!found || !changed) return { found, changed: false }
+    try {
+      const nextSnap: ImHistorySnapshot = {
+        ...(raw as ImHistorySnapshot),
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        messages: nextMessages,
+      }
+      writeFileAtomic(file, JSON.stringify(nextSnap, null, 2) + '\n', 'utf8')
+      return { found: true, changed: true }
+    } catch {
+      return { found: true, changed: false }
+    }
+  }
+
+  const tid = String(threadId ?? '').trim()
+  const primaryFile = tid !== '' ? join(dir, safeImHistoryFileName(tid)) : ''
+  if (primaryFile !== '') {
+    const first = tryPatchFile(primaryFile)
+    if (first.found) return first.changed
+  }
+
+  let files: Array<{ file: string; mtimeMs: number }> = []
+  try {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile() || !ent.name.endsWith('.json') || ent.name.includes('.tmp.')) continue
+      const full = join(dir, ent.name)
+      if (primaryFile !== '' && full === primaryFile) continue
+      let mtimeMs = 0
+      try { mtimeMs = statSync(full).mtimeMs } catch { /* ignore */ }
+      files.push({ file: full, mtimeMs })
+    }
+  } catch {
+    return false
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs)
+  for (const item of files) {
+    const res = tryPatchFile(item.file)
+    if (res.found) return res.changed
+  }
+  return false
 }
 
 /**

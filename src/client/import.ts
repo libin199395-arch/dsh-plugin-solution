@@ -882,7 +882,12 @@ export function ImportPage(props: ImportPageProps): unknown {
   const upload = async (f: File | null): Promise<void> => {
     if (f == null) return
     if (!/\.(docx|md|txt)$/i.test(f.name)) { setParseErr('只支持 .docx / .md / .txt（.doc/.pdf 请先另存为 .docx）'); return }
-    if (f.size > 30 * 1024 * 1024) { setParseErr('文件超过 30MB 上限：' + fmtBytes(f.size)); return }
+    const isDocx = /\.docx$/i.test(f.name)
+    const maxBytes = isDocx ? 200 * 1024 * 1024 : 30 * 1024 * 1024
+    if (f.size > maxBytes) {
+      setParseErr((isDocx ? '文件超过 200MB 上限：' : '文件超过 30MB 上限：') + fmtBytes(f.size))
+      return
+    }
     setUploading(true); setParseErr(''); setApplyErr(''); setApplied([]); setSkipped([])
     try {
       const data = await fileDataUrl(f)
@@ -1585,11 +1590,11 @@ export function ImportPage(props: ImportPageProps): unknown {
       },
     },
       h('div', { className: 'sw-imp-dropbig' }, '把 docx 拖到这里，或点击选择文件'),
-      h('div', { className: 'sw-imp-drophint' }, '支持 .docx / .md / .txt，单文件 ≤30MB；上传后复制进项目留底'),
+      h('div', { className: 'sw-imp-drophint' }, '支持 .docx（单文件 ≤200MB）/ .md / .txt（≤30MB）；上传后复制进项目留底'),
       h('div', { className: 'sw-imp-droprow' },
         h('label', {
           className: 'sw-imp-btn pri',
-          title: '选择 docx / md / txt 上传（≤30MB）',
+          title: '选择 docx（≤200MB）/ md / txt（≤30MB）上传',
           style: uploading ? { opacity: 0.6, pointerEvents: 'none' } : undefined,
         },
           uploading ? '上传并解析中…（大文档约 20 秒）' : '选择文件',

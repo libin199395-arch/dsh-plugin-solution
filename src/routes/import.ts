@@ -436,6 +436,7 @@ export function previewImportedProject(opts: {
     if (sec == null) continue
     if (item.role === 'module') {
       if (item.hasLeadBody) matchedDoneNodes += 1
+      else if (item.hasPlannedLead === true) pendingNodes += 1
     } else if (sec.bodyMd.trim() !== '') {
       matchedDoneNodes += 1
     } else {

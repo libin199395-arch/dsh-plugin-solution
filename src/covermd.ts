@@ -22,6 +22,7 @@ import {
   setCellVAlign,
   type TableCellSpec,
 } from './tablemerge.js'
+import { applyVarLineBreaks, parseVarKeyAndBreaks } from './varbreaks.js'
 
 /** 一个封面块（解析后的中间形态，不依赖 DocSpec） */
 export type CoverLineKind =
@@ -415,8 +416,8 @@ function parseLineSpacingToken(raw: string): number | null {
 
 /** 手写/导入的标记两侧可能混用【】〖〗；行首标记（可带 `|居中|段前=12pt|行距=1.5` 等修饰） + 可选行尾同标记 */
 const MARK_RE = /^[【〖]([^【】〖〗]{1,4096})[】〗](.*)$/
-/** 变量：`{{key}}` / `{{key|默认值}}`；键只认点号变量键，避免把正文里的花括号当变量 */
-const VAR_RE = /\{\{\s*([A-Za-z0-9_.\-]+)\s*(?:\|\s*([^}]*))?\}\}/g
+/** 变量：`{{key}}` / `{{key#br=10,18}}` / `{{key|默认值}}`；支持中文键名与折行修饰，避免把正文花括号当变量 */
+const VAR_RE = /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+(?:#br=[0-9,\s]+)?)\s*(?:\|\s*([^}]*))?\}\}/gi
 /** 兼容老口径：`{{project}}` / `{{date}}` */
 const VAR_ALIAS: Record<string, string> = { project: 'project.name', date: 'doc.date' }
 
@@ -882,11 +883,12 @@ function renderVarsInString(
 ): string {
   const missing: string[] = []
   const rendered = raw.replace(VAR_RE, (_all, rawKey: string, fallback: string | undefined) => {
-    const key = VAR_ALIAS[rawKey] ?? rawKey
+    const { key: parsedKey, breaks } = parseVarKeyAndBreaks(rawKey)
+    const key = VAR_ALIAS[parsedKey] ?? parsedKey
     const value = vars[key]
     const text = typeof value === 'string' ? value.trim() : (value == null ? '' : String(value).trim())
-    if (text !== '') return text
-    if (fallback != null && fallback.trim() !== '') return fallback.trim()
+    if (text !== '') return applyVarLineBreaks(text, breaks)
+    if (fallback != null && fallback.trim() !== '') return applyVarLineBreaks(fallback.trim(), breaks)
     missing.push(key)
     return preview ? '〔未填：' + key + '〕' : ''
   })

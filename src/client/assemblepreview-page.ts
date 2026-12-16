@@ -896,7 +896,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             marginBottom: String(hs?.after ?? 4) + 'pt',
           },
         },
-          p !== '' ? h('span', { key: 'hp', className: 'sw-ap-h-num' }, p) : null,
+          p !== '' ? h('span', { key: 'hp', className: 'sw-ap-h-num', 'data-be-prefix': 'true' }, p) : null,
           isEditingThisTitle
             ? h('input', {
               key: 'ht-in',
@@ -1102,7 +1102,12 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 style: { textAlign: figCapAlign },
               }, activeQ !== ''
                 ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit?.isSvgText !== true ? activeFindHit.occInBlock : null, k + '-fc')
-                : it.captionLabel)
+                : (() => {
+                  const pm = /^(?:图|表)\s+\d+(?:-\d+)?\s+/.exec(it.captionLabel)
+                  return pm != null
+                    ? [h('span', { key: k + '-fcp', 'data-be-prefix': 'true' }, pm[0]), it.captionLabel.slice(pm[0].length)]
+                    : it.captionLabel
+                })())
               : null),
         )
       }
@@ -1130,7 +1135,18 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
               }, activeQ !== ''
                 ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit.cellKey === 'cap' ? activeFindHit.occInBlock : null, k + '-tc')
-                : it.captionLabel)
+                : (() => {
+                  const pm = /^(?:表|图)\s+\d+(?:-\d+)?\s+/.exec(it.captionLabel)
+                  const hasCont = it.captionLabel.endsWith('（续）')
+                  if (pm == null && !hasCont) return it.captionLabel
+                  const bodyStart = pm != null ? pm[0].length : 0
+                  const bodyEnd = hasCont ? it.captionLabel.length - 3 : it.captionLabel.length
+                  return [
+                    pm != null ? h('span', { key: k + '-tcp', 'data-be-prefix': 'true' }, pm[0]) : null,
+                    it.captionLabel.slice(bodyStart, Math.max(bodyStart, bodyEnd)),
+                    hasCont ? h('span', { key: k + '-tcs', 'data-be-prefix': 'true' }, '（续）') : null,
+                  ]
+                })())
               : null),
           // 套壳母版项目：预览保持原有「标准网格表」口径（母版自带表样式，不套格式预设）
           renderSimTable(

@@ -8,7 +8,7 @@ import { API, apiGet, apiPost } from './http.js'
 import { formatOriginalBytes, originalKindBadgeMeta } from './originals-logic.js'
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
-import type { ChatUiActionView, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
 
 export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imLastThreadByDir: any; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab } }) {
   const { activeId, activeIdRef, imLastThreadByDir, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef } = ctx
@@ -475,7 +475,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
 export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: string; activeIdRef: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; confirmBusyMap: { [token: string]: boolean }; draft: string; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
+  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; draft: string; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }) | ((prev: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
@@ -488,14 +488,15 @@ export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: s
   }) => {
     [token: string]: ConfirmLocalEntry | undefined
   })) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null } }) {
-  const { aborting, activeId, activeIdRef, batchConfirmState, confirmBusyMap, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef } = ctx
-const handleSend = async (overrideText?: string): Promise<void> => {
-    if (sending) return
+  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef } = ctx
+const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }): Promise<void> => {
+    if (sending || sendingRef.current) return
     const text = (typeof overrideText === 'string' ? overrideText : draft).trim()
-    const filesToSend = [...stagedFiles]
+    const filesToSend = sendOpts?.ignoreStaged === true ? [] : [...stagedFiles]
     if (text === '' && filesToSend.length === 0) return
     const reqDir = scopeDirRef.current
     let tid = activeIdRef.current
+    sendingRef.current = true
     setSending(true)
     setStreamError('')
     try {
@@ -550,10 +551,12 @@ const handleSend = async (overrideText?: string): Promise<void> => {
         imDraftByThread.delete(imThreadCacheKey(reqDir, tid))
         if (taRef.current != null) taRef.current.style.height = ''
       }
-      setStagedFiles([])
-      imStagedByThread.delete(imThreadCacheKey(reqDir, tid))
-      imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, tid))
-      imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, ''))
+      if (sendOpts?.ignoreStaged !== true) {
+        setStagedFiles([])
+        imStagedByThread.delete(imThreadCacheKey(reqDir, tid))
+        imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, tid))
+        imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, ''))
+      }
       if (j.mode === 'note') {
         props.toast('已存入本节补充材料')
         props.onRefreshState()
@@ -577,6 +580,7 @@ const handleSend = async (overrideText?: string): Promise<void> => {
       setStreamError(msg)
       props.toast(msg)
     } finally {
+      sendingRef.current = false
       setSending(false)
     }
   }
@@ -635,17 +639,24 @@ const handleSend = async (overrideText?: string): Promise<void> => {
   const handleConfirmUiAction = async (
     token: string,
     decision: 'confirm' | 'cancel',
-    opts?: { silentToast?: boolean; skipReload?: boolean },
+    opts?: {
+      silentToast?: boolean
+      skipReload?: boolean
+      onConfirmedMessage?: (message: string) => void
+      autoReceipt?: ConfirmAutoReceiptOption
+    },
   ): Promise<SerialConfirmItemOutcome> => {
     const cleanToken = token.trim()
     if (cleanToken === '' || confirmBusyMap[cleanToken]) return 'error'
+    const reqDir = scopeDirRef.current
+    const reqTid = activeIdRef.current
     setConfirmBusyMap((prev) => ({ ...prev, [cleanToken]: true }))
     try {
       const resp = await apiPost(API + '/im/confirm-action', {
         token: cleanToken,
         decision,
-        project: scopeDirRef.current,
-        threadId: activeIdRef.current,
+        project: reqDir,
+        threadId: reqTid,
       }) as {
         ok?: boolean
         status?: 'confirmed' | 'cancelled' | 'expired' | 'error'
@@ -654,6 +665,7 @@ const handleSend = async (overrideText?: string): Promise<void> => {
       }
       if (resp.status === 'confirmed' || resp.status === 'cancelled' || resp.status === 'expired') {
         const finalStatus = resp.status
+        const confirmedMsg = typeof resp.message === 'string' ? resp.message.trim() : ''
         setConfirmLocalMap((prev) => ({
           ...prev,
           [cleanToken]: {
@@ -662,6 +674,9 @@ const handleSend = async (overrideText?: string): Promise<void> => {
             ...(resp.uiAction != null ? { uiAction: resp.uiAction } : {}),
           },
         }))
+        if (finalStatus === 'confirmed') {
+          opts?.onConfirmedMessage?.(confirmedMsg)
+        }
         if (!opts?.silentToast) {
           if (finalStatus === 'confirmed') {
             props.toast(resp.message || '已确认并执行完成')
@@ -674,6 +689,30 @@ const handleSend = async (overrideText?: string): Promise<void> => {
         if (finalStatus === 'confirmed' && !opts?.skipReload) {
           props.onRefreshState()
           void loadThreads()
+        }
+        if (
+          decision === 'confirm'
+          && finalStatus === 'confirmed'
+          && opts?.autoReceipt?.enabled === true
+          && opts.autoReceipt.remainingPendingCount === 0
+          && !sendingRef.current
+          && !isThinkingRef.current
+          && !confirmReceiptBusyRef.current
+          && scopeDirRef.current === reqDir
+          && activeIdRef.current === reqTid
+          && reqTid !== ''
+        ) {
+          confirmReceiptBusyRef.current = true
+          try {
+            const receiptItems = [
+              ...(opts.autoReceipt.priorConfirmedItems ?? []),
+              { title: opts.autoReceipt.title, message: confirmedMsg },
+            ]
+            const receiptMsg = buildConfirmReceiptMessage(receiptItems)
+            await handleSend(receiptMsg, { ignoreStaged: true })
+          } finally {
+            confirmReceiptBusyRef.current = false
+          }
         }
         return finalStatus
       }
@@ -695,14 +734,28 @@ const handleSend = async (overrideText?: string): Promise<void> => {
     msgKey: string,
     tokens: readonly string[],
     decision: 'confirm' | 'cancel',
+    opts?: {
+      autoReceipt?: boolean
+      titlesByToken?: Record<string, string>
+      priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }>
+    },
   ): Promise<void> => {
     if (tokens.length === 0 || batchConfirmState[msgKey] != null) return
+    const reqDir = scopeDirRef.current
+    const reqTid = activeIdRef.current
+    const confirmedItems: Array<{ title?: string; message?: string }> = []
     setBatchConfirmState((prev) => ({ ...prev, [msgKey]: { decision, done: 0, total: tokens.length } }))
     try {
       const summary = await runSerialConfirmBatch(
         tokens,
         decision,
-        (tok, dec) => handleConfirmUiAction(tok, dec, { silentToast: true, skipReload: true }),
+        (tok, dec) => handleConfirmUiAction(tok, dec, {
+          silentToast: true,
+          skipReload: true,
+          onConfirmedMessage: (msg) => {
+            confirmedItems.push({ title: opts?.titlesByToken?.[tok], message: msg })
+          },
+        }),
         (done, total) => {
           setBatchConfirmState((prev) => ({ ...prev, [msgKey]: { decision, done, total } }))
         },
@@ -717,6 +770,30 @@ const handleSend = async (overrideText?: string): Promise<void> => {
           props.toast(`全部确认执行完成（共 ${summary.confirmed} 项）`)
         } else {
           props.toast(`批量确认完成：成功 ${summary.confirmed} 项，失败/已过期 ${failCount} 项，请查看各项状态`)
+        }
+        if (
+          opts?.autoReceipt === true
+          && summary.confirmed > 0
+          && summary.failed === 0
+          && summary.expired === 0
+          && !sendingRef.current
+          && !isThinkingRef.current
+          && !confirmReceiptBusyRef.current
+          && scopeDirRef.current === reqDir
+          && activeIdRef.current === reqTid
+          && reqTid !== ''
+        ) {
+          confirmReceiptBusyRef.current = true
+          try {
+            const receiptItems = [
+              ...(opts.priorConfirmedItems ?? []),
+              ...confirmedItems,
+            ]
+            const receiptMsg = buildConfirmReceiptMessage(receiptItems)
+            await handleSend(receiptMsg, { ignoreStaged: true })
+          } finally {
+            confirmReceiptBusyRef.current = false
+          }
         }
       } else {
         const failCount = summary.failed + summary.expired

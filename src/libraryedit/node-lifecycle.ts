@@ -7,7 +7,7 @@ import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, parseNodeDef, renderNodeDefJson, type NodeDef } from '../nodes.js'
 import { SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
 import { parseUnitForm, type UnitForm } from '../schema.js'
-import { absOf, allocShortNodeId, allocUniqueKey, type CreateNodeKind, createScenarioFormNode, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, writeNewScenarioNode } from './node-read-edit.js'
+import { absOf, allocShortNodeId, allocUniqueKey, buildScenarioFormNodeRawDef, type CreateNodeKind, createScenarioFormNode, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, writeNewScenarioNode } from './node-read-edit.js'
 
 /**
  * 扩展新建节点：支持 `generated`（生成类）/ `fixed`（固定模板）/ `form`（表单类）。
@@ -32,6 +32,7 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
       group: input.group,
       title,
       form: defaultForm,
+      ...(input.tags !== undefined ? { tags: input.tags } : {}),
     })
     return { ...r, nodeKind: 'form' }
   }
@@ -111,9 +112,10 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
 }
 
 export interface ScenarioNodeBatchCreateItem {
-  nodeKind?: 'generated' | 'fixed'
+  nodeKind?: CreateNodeKind
   group?: string
   title: string
+  form?: unknown
   prompt?: string
   templateText?: string
   tags?: unknown
@@ -129,12 +131,12 @@ export interface ScenarioNodeBatchCreateInput {
 }
 
 export interface ScenarioNodeBatchCreateResult {
-  created: Array<{ key: string; id: string; title: string; output: string; nodeKind: 'generated' | 'fixed'; snippetId?: string }>
+  created: Array<{ key: string; id: string; title: string; output: string; nodeKind: CreateNodeKind; snippetId?: string; form?: UnitForm }>
   library: { sha1Before: string; sha1After: string }
 }
 
 /**
- * 原子批量新建多个生成类/固定模板节点：
+ * 原子批量新建多个生成类 / 固定模板 / 表单类节点：
  *  - 整批仅加载与校验一次节点库、一次性写入所有节点文件 + `_index.json` + `nodes.manifest.json`；
  *  - 任一校验或写盘失败时自动完整回滚全部新旧文件，绝不留半截库。
  */
@@ -227,73 +229,103 @@ export async function batchCreateScenarioNodes(
 
   for (let i = 0; i < input.items.length; i += 1) {
     const item = input.items[i]
-    const nodeKind = item.nodeKind === 'fixed' ? 'fixed' : 'generated'
+    const rawKind = item.nodeKind ?? (item.form !== undefined ? 'form' : 'generated')
+    if (rawKind !== 'generated' && rawKind !== 'fixed' && rawKind !== 'form') {
+      throw new LibraryEditError(400, `第 ${i + 1} 项 nodeKind 只支持 generated / fixed / form`)
+    }
+    const nodeKind: CreateNodeKind = rawKind
     const title = parseTitle(item.title)
     if (title === undefined) throw new LibraryEditError(400, `第 ${i + 1} 项标题不能为空`)
     const tagsReq = parseTagsInput(item.tags, '新建节点')
-    const skillsReq = parseSkills(item.skills)
-    const acceptanceReq = parseAcceptance(item.acceptance)
-    const rawGroup = typeof item.group === 'string' && item.group.trim() !== '' ? item.group.trim() : '00-自定义节点'
-    const groupSeg = safePathSeg(rawGroup, '00-自定义节点')
-    const titleSeg = safePathSeg(title, 'node')
+    const skillsReq = nodeKind === 'form' ? undefined : parseSkills(item.skills)
+    const acceptanceReq = nodeKind === 'form' ? undefined : parseAcceptance(item.acceptance)
+    const defaultGroup = nodeKind === 'form' ? '00-自定义表单' : '00-自定义节点'
+    const rawGroup = typeof item.group === 'string' && item.group.trim() !== '' ? item.group.trim() : defaultGroup
+    const groupSeg = safePathSeg(rawGroup, defaultGroup)
+    const titleSeg = safePathSeg(title, nodeKind === 'form' ? 'form' : 'node')
 
     const id = allocShortNodeId(usedIds)
     usedIds.add(id)
     const key = allocUniqueKey(usedKeys, groupSeg, titleSeg)
     usedKeys.add(key)
-    const output = '_源/内容源/节/' + id + '_' + titleSeg + '.md'
 
+    let output = '_源/内容源/节/' + id + '_' + titleSeg + '.md'
     let mdText: string | null = null
     let mdRel = ''
     let mdSha1 = ''
     let mdBytes = 0
     let snippetId: string | undefined
-    const rawDef: Record<string, unknown> = {
-      schema: 'dsh-node/1',
-      key,
-      version: '1.0.0',
-      id,
-      title,
-      kind: 'section',
-      mode: nodeKind,
-      output,
-      acceptance: acceptanceReq ?? [],
-      ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
-      ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
-    }
+    let parsedForm: UnitForm | undefined
+    let rawDef: Record<string, unknown>
 
-    if (nodeKind === 'fixed') {
-      const st = ensureSnippetState()
-      const rawSafe = safePathSeg(id + '_' + title, id)
-      let targetId = 'custom-' + rawSafe
-      let n = 2
-      while (st.usedSnippetIds.has(targetId)) {
-        targetId = 'custom-' + rawSafe + '-' + String(n)
-        n += 1
+    if (nodeKind === 'form') {
+      const formInput = item.form ?? {
+        title,
+        exposeVars: true,
+        fields: [{ key: 'custom.summary', label: '主要内容', type: 'text', required: true }],
       }
-      st.usedSnippetIds.add(targetId)
-      const relFile = 'custom/' + targetId + '.md'
-      const fileAbs = resolve(st.dir, relFile)
-      const tplRaw = typeof item.templateText === 'string' ? item.templateText : ''
-      const nextTpl = normalizeTemplateText(tplRaw !== '' ? tplRaw : ('# ' + title + '\n\n请在此编写固定模板正文（支持 {{project.name}} 等变量）。\n'))
-      const nextVars = extractTemplateVars(nextTpl)
-      const nextMinBytes = Math.max(SNIPPET_MIN_BYTES, Buffer.byteLength(nextTpl, 'utf8'))
-      st.snippetsArr.push({ id: targetId, title, file: relFile, vars: nextVars, minBytes: nextMinBytes })
-      snapshots.push({ file: fileAbs, before: readBufOrNull(fileAbs) })
-      writes.push({ file: fileAbs, data: nextTpl })
-      rawDef.cmd = 'snippet:' + targetId
-      snippetId = targetId
+      try {
+        parsedForm = parseUnitForm(formInput, `第 ${i + 1} 项新建表单节点 ${title} 的 form`)
+      } catch (e) {
+        throw new LibraryEditError(400, oneLine(e instanceof Error ? e.message : String(e)))
+      }
+      const built = buildScenarioFormNodeRawDef({
+        key,
+        id,
+        title,
+        form: parsedForm,
+        ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+      })
+      output = built.output
+      rawDef = built.rawDef
     } else {
-      const promptRaw = typeof item.prompt === 'string' && item.prompt.trim() !== ''
-        ? item.prompt
-        : ('# ' + title + '\n\n## 【表达逻辑】\n\n请围绕「' + title + '」展开撰写。\n')
-      mdText = normalizePrompt(promptRaw, title)
-      mdRel = key + '.md'
-      const mdBuf = Buffer.from(mdText, 'utf8')
-      mdSha1 = sha1Of(mdBuf)
-      mdBytes = mdBuf.length
-      rawDef.content = { file: mdRel, sha1: mdSha1, bytes: mdBytes }
-      addedMdCount += 1
+      rawDef = {
+        schema: 'dsh-node/1',
+        key,
+        version: '1.0.0',
+        id,
+        title,
+        kind: 'section',
+        mode: nodeKind,
+        output,
+        acceptance: acceptanceReq ?? [],
+        ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+        ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
+      }
+
+      if (nodeKind === 'fixed') {
+        const st = ensureSnippetState()
+        const rawSafe = safePathSeg(id + '_' + title, id)
+        let targetId = 'custom-' + rawSafe
+        let n = 2
+        while (st.usedSnippetIds.has(targetId)) {
+          targetId = 'custom-' + rawSafe + '-' + String(n)
+          n += 1
+        }
+        st.usedSnippetIds.add(targetId)
+        const relFile = 'custom/' + targetId + '.md'
+        const fileAbs = resolve(st.dir, relFile)
+        const tplRaw = typeof item.templateText === 'string' ? item.templateText : ''
+        const nextTpl = normalizeTemplateText(tplRaw !== '' ? tplRaw : ('# ' + title + '\n\n请在此编写固定模板正文（支持 {{project.name}} 等变量）。\n'))
+        const nextVars = extractTemplateVars(nextTpl)
+        const nextMinBytes = Math.max(SNIPPET_MIN_BYTES, Buffer.byteLength(nextTpl, 'utf8'))
+        st.snippetsArr.push({ id: targetId, title, file: relFile, vars: nextVars, minBytes: nextMinBytes })
+        snapshots.push({ file: fileAbs, before: readBufOrNull(fileAbs) })
+        writes.push({ file: fileAbs, data: nextTpl })
+        rawDef.cmd = 'snippet:' + targetId
+        snippetId = targetId
+      } else {
+        const promptRaw = typeof item.prompt === 'string' && item.prompt.trim() !== ''
+          ? item.prompt
+          : ('# ' + title + '\n\n## 【表达逻辑】\n\n请围绕「' + title + '」展开撰写。\n')
+        mdText = normalizePrompt(promptRaw, title)
+        mdRel = key + '.md'
+        const mdBuf = Buffer.from(mdText, 'utf8')
+        mdSha1 = sha1Of(mdBuf)
+        mdBytes = mdBuf.length
+        rawDef.content = { file: mdRel, sha1: mdSha1, bytes: mdBytes }
+        addedMdCount += 1
+      }
     }
 
     let nextDef: NodeDef
@@ -337,7 +369,15 @@ export async function batchCreateScenarioNodes(
     }
     createdDefs.set(key, nextDef)
     createdJsonShas.set(key, jsonSha1)
-    created.push({ key, id, title, output, nodeKind, ...(snippetId != null ? { snippetId } : {}) })
+    created.push({
+      key,
+      id,
+      title,
+      output,
+      nodeKind,
+      ...(snippetId != null ? { snippetId } : {}),
+      ...(parsedForm != null ? { form: parsedForm } : {}),
+    })
   }
 
   if (snippetBox.cur != null) {
@@ -671,6 +711,311 @@ export async function deleteScenarioNode(input: ScenarioNodeDeleteInput): Promis
     const why = e instanceof LibraryEditError ? e.message : '删除失败：' + oneLine(e instanceof Error ? e.message : String(e))
     const failed = rollback(snapshots)
     const tail = failed.length === 0 ? '已把原文件恢复' : '回滚也有 ' + String(failed.length) + ' 个文件失败：' + failed.join('；')
+    if (e instanceof LibraryEditError) throw new LibraryEditError(e.status, why + '；' + tail)
+    throw new LibraryEditError(500, why + '；' + tail)
+  }
+}
+
+const BATCH_DELETE_MAX_KEYS = 200
+
+export interface ScenarioNodeBatchDeleteInput {
+  nodesDir: string
+  manifestFile: string
+  keys: unknown[]
+  /** 待检查引用的框架文件列表（来自当前场景及共享 nodesDir 的兄弟场景） */
+  frameworkFiles?: ReadonlyArray<{ name: string; file: string }>
+  dryRun?: boolean
+  /** 仅测试注入：写盘完成、读库校验前触发，用于验证全量原子回滚 */
+  _afterWriteHook?: () => void
+}
+
+export interface ScenarioNodeBatchDeleteTarget {
+  key: string
+  id: string
+  title: string
+}
+
+export interface ScenarioNodeBatchDeleteBlocked extends ScenarioNodeBatchDeleteTarget {
+  referencedBy: string[]
+}
+
+export type ScenarioNodeBatchDeleteResult =
+  | {
+    dryRun: true
+    deletable: ScenarioNodeBatchDeleteTarget[]
+    blocked: ScenarioNodeBatchDeleteBlocked[]
+    missing: string[]
+    deletedCount: 0
+  }
+  | {
+    dryRun: false
+    deleted: ScenarioNodeBatchDeleteTarget[]
+    deletedCount: number
+    blocked: ScenarioNodeBatchDeleteBlocked[]
+    missing: string[]
+    library: { sha1Before: string; sha1After: string }
+  }
+
+/**
+ * 批量安全删除节点（支持 `dryRun` 预检 + 自动跳过被框架引用节点 + 写后校验失败全量原子回滚）：
+ *  1. 去重清洗 `keys`（单次上限 200 个，空数组抛 400）；
+ *  2. 单遍扫描全部 `frameworkFiles`，按与 `deleteScenarioNode` 一致的口径区分 `deletable` / `blocked` / `missing`；
+ *  3. `dryRun === true` 零写盘直接返回预检清单；
+ *  4. 真执行若无可删节点抛 409 并列出被引用框架名；否则备份全部待删 `.json`/`.md` 与两个清单后一次性原子更新并校验，任一失败全量回滚。
+ */
+export async function batchDeleteScenarioNodes(
+  input: ScenarioNodeBatchDeleteInput,
+): Promise<ScenarioNodeBatchDeleteResult> {
+  if (!Array.isArray(input.keys)) {
+    throw new LibraryEditError(400, '至少需要选择 1 个节点')
+  }
+  const seenKeys = new Set<string>()
+  const keys: string[] = []
+  for (const rk of input.keys) {
+    if (typeof rk !== 'string') continue
+    const trimmed = rk.trim()
+    if (trimmed === '') continue
+    const k = safeKey(trimmed)
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k)
+      keys.push(k)
+    }
+  }
+  if (keys.length === 0) {
+    throw new LibraryEditError(400, '至少需要选择 1 个节点')
+  }
+  if (keys.length > BATCH_DELETE_MAX_KEYS) {
+    throw new LibraryEditError(
+      400,
+      '单次批量删除最多支持 ' + String(BATCH_DELETE_MAX_KEYS) + ' 个节点（当前 ' + String(keys.length) + ' 个）',
+    )
+  }
+
+  const nodesDir = input.nodesDir
+  const manifestFile = input.manifestFile
+  const lib = await loadNodeLibrary(nodesDir)
+  if (lib.index === null) throw new LibraryEditError(400, '节点库没有可用的 _index.json，不能删除')
+
+  const defByKey = new Map(lib.defs.map((d) => [d.key, d]))
+  const missing: string[] = []
+  const existingDefs: NodeDef[] = []
+  for (const k of keys) {
+    const d = defByKey.get(k)
+    if (d == null) missing.push(k)
+    else existingDefs.push(d)
+  }
+
+  // 1) 单遍框架引用安全扫描（口径与 deleteScenarioNode 完全一致）
+  const refsByKey = new Map<string, string[]>()
+  if (existingDefs.length > 0) {
+    for (const fw of input.frameworkFiles ?? []) {
+      if (!existsSync(fw.file)) continue
+      try {
+        const parsed = JSON.parse(readFileSync(fw.file, 'utf8')) as {
+          name?: unknown
+          slots?: Array<{ id?: unknown; key?: unknown; deps?: unknown }>
+        }
+        const slots = Array.isArray(parsed?.slots) ? parsed.slots : []
+        const refKeys = new Set<string>()
+        const refIds = new Set<string>()
+        for (const s of slots) {
+          if (s == null) continue
+          if (typeof s.key === 'string' && s.key !== '') refKeys.add(s.key)
+          if (typeof s.id === 'string' && s.id !== '') refIds.add(s.id)
+          if (Array.isArray(s.deps)) {
+            for (const dep of s.deps) {
+              if (typeof dep === 'string' && dep !== '') refIds.add(dep)
+            }
+          }
+        }
+        const label = typeof parsed?.name === 'string' && parsed.name.trim() !== '' ? parsed.name.trim() : fw.name
+        for (const def of existingDefs) {
+          if (refKeys.has(def.key) || refIds.has(def.id)) {
+            let arr = refsByKey.get(def.key)
+            if (arr == null) {
+              arr = []
+              refsByKey.set(def.key, arr)
+            }
+            if (!arr.includes(label)) arr.push(label)
+          }
+        }
+      } catch {
+        // 坏框架文件按保守策略跳过（不影响其它框架检查）
+      }
+    }
+  }
+
+  const deletable: ScenarioNodeBatchDeleteTarget[] = []
+  const blocked: ScenarioNodeBatchDeleteBlocked[] = []
+  for (const def of existingDefs) {
+    const referencedBy = refsByKey.get(def.key)
+    if (referencedBy != null && referencedBy.length > 0) {
+      blocked.push({ key: def.key, id: def.id, title: def.title, referencedBy })
+    } else {
+      deletable.push({ key: def.key, id: def.id, title: def.title })
+    }
+  }
+
+  // 2) 预检模式：零写盘直接返回分类清单
+  if (input.dryRun === true) {
+    return { dryRun: true, deletable, blocked, missing, deletedCount: 0 }
+  }
+
+  // 3) 执行模式：无可删节点直接抛 409 并列出受保护框架 / 不存在的 key
+  if (deletable.length === 0) {
+    const parts: string[] = []
+    if (blocked.length > 0) {
+      const preview = blocked.slice(0, 5)
+        .map((b) => '「' + b.title + '（' + b.id + '）」（被 ' + b.referencedBy.join('、') + ' 引用）')
+        .join('；')
+      parts.push(
+        '所选节点仍被场景框架引用，不能删除：' + preview
+        + (blocked.length > 5 ? ' 等共 ' + String(blocked.length) + ' 个' : ''),
+      )
+    }
+    if (missing.length > 0) {
+      const missPreview = missing.slice(0, 5).join('、')
+      parts.push(
+        '以下节点不存在：' + missPreview
+        + (missing.length > 5 ? ' 等共 ' + String(missing.length) + ' 个' : ''),
+      )
+    }
+    throw new LibraryEditError(409, parts.length > 0 ? parts.join('；') : '没有可删除的节点')
+  }
+
+  const deleteKeySet = new Set(deletable.map((d) => d.key))
+  const deleteIdSet = new Set(deletable.map((d) => d.id))
+
+  const beforeIssueTexts = new Set(lib.issues.filter((i) => i.key == null || !deleteKeySet.has(i.key)).map(issueText))
+  const beforeIndexTexts = new Set(checkNodeIndex(lib.index, lib.defs).filter((i) => i.key == null || !deleteKeySet.has(i.key)).map(issueText))
+
+  const indexPath = absOf(nodesDir, '_index.json')
+  const indexTextBefore = readTextOrThrow(indexPath, '_index.json')
+  const manifestTextBefore = readTextOrThrow(manifestFile, '节点库清单')
+
+  let manifestBefore: unknown
+  try {
+    manifestBefore = JSON.parse(manifestTextBefore)
+  } catch (e) {
+    throw new LibraryEditError(400, 'nodes.manifest.json 不是合法 JSON：' + oneLine(e instanceof Error ? e.message : String(e)))
+  }
+  if (!isRecord(manifestBefore) || manifestBefore.schema !== MANIFEST_SCHEMA || !isRecord(manifestBefore.nodes)) {
+    throw new LibraryEditError(400, 'nodes.manifest.json 形状不对')
+  }
+
+  const diskByKey = new Map(lib.defs.map((d) => [d.key, d]))
+  const diskKeys = [...diskByKey.keys()].sort()
+  const beforeLines: string[] = []
+  const diskJsonSha = new Map<string, string>()
+  const diskVersion = new Map<string, string>()
+  for (const k of diskKeys) {
+    const d = diskByKey.get(k) as NodeDef
+    const jSha = sha1Of(readFileSync(absOf(nodesDir, keyToRelPath(k))))
+    diskJsonSha.set(k, jSha)
+    diskVersion.set(k, d.version)
+    beforeLines.push(k + '\t' + d.version + '\t' + jSha)
+  }
+  const sha1Before = sha1Of(Buffer.from(beforeLines.join('\n') + '\n', 'utf8'))
+
+  const nextNodesMap = { ...lib.index.nodes }
+  for (const k of deleteKeySet) delete nextNodesMap[k]
+  const nextBindings: Record<string, string> = {}
+  for (const [bid, bkey] of Object.entries(lib.index.bindings)) {
+    if (deleteKeySet.has(bkey) || deleteIdSet.has(bid)) continue
+    nextBindings[bid] = bkey
+  }
+  const nextIndexObj: Record<string, unknown> = {
+    schema: lib.index.schema,
+    framework: lib.index.framework,
+    nodes: sortRecordKeys(nextNodesMap),
+    bindings: sortRecordKeys(nextBindings),
+  }
+  if (lib.index.defects !== undefined) nextIndexObj.defects = lib.index.defects
+  const indexTextAfter = JSON.stringify(nextIndexObj, null, 2) + '\n'
+
+  const nextManifest = JSON.parse(manifestTextBefore) as Record<string, unknown>
+  const nextMNodes = nextManifest.nodes as Record<string, Record<string, unknown>>
+  for (const k of deleteKeySet) delete nextMNodes[k]
+  const afterKeys = Object.keys(nextMNodes).sort()
+  const afterLines = afterKeys.map((k) => k + '\t'
+    + String(diskVersion.get(k) ?? '') + '\t'
+    + String(diskJsonSha.get(k) ?? ''))
+  const sha1AfterExpected = sha1Of(Buffer.from(afterLines.join('\n') + '\n', 'utf8'))
+  nextManifest.librarySha1 = sha1AfterExpected
+
+  const remainDefs = lib.defs.filter((d) => !deleteKeySet.has(d.key))
+  const nextCounts = {
+    defs: remainDefs.length,
+    md: remainDefs.filter((d) => d.content !== undefined).length,
+  }
+  if (isRecord(nextManifest.counts)) {
+    nextManifest.counts = nextCounts
+    if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+      nextManifest.library.counts = { ...nextCounts }
+    }
+  } else if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+    nextManifest.library.counts = nextCounts
+  }
+  const manifestTextAfter = JSON.stringify(nextManifest, null, 2) + '\n'
+
+  const deleteFiles: Array<{ jsonAbs: string; mdAbs: string }> = []
+  const snapshots: Snapshot[] = []
+  for (const d of deletable) {
+    const jsonAbs = absOf(nodesDir, keyToRelPath(d.key))
+    const mdAbs = absOf(nodesDir, d.key + '.md')
+    deleteFiles.push({ jsonAbs, mdAbs })
+    snapshots.push({ file: jsonAbs, before: readBufOrNull(jsonAbs) })
+    snapshots.push({ file: mdAbs, before: readBufOrNull(mdAbs) })
+  }
+  snapshots.push({ file: indexPath, before: Buffer.from(indexTextBefore, 'utf8') })
+  snapshots.push({ file: manifestFile, before: Buffer.from(manifestTextBefore, 'utf8') })
+
+  try {
+    for (const f of deleteFiles) {
+      if (existsSync(f.mdAbs)) rmSync(f.mdAbs, { force: true })
+      if (existsSync(f.jsonAbs)) rmSync(f.jsonAbs, { force: true })
+    }
+    for (let wi = 0; wi < 2; wi += 1) {
+      const w = wi === 0
+        ? { file: indexPath, data: indexTextAfter }
+        : { file: manifestFile, data: manifestTextAfter }
+      const tmp = w.file + '.tmp.' + String(process.pid) + '.' + String(Date.now()) + '.' + String(wi)
+      try {
+        writeFileSyncRetry(tmp, w.data, 'utf8')
+        renameSyncRetry(tmp, w.file)
+      } catch (writeErr) {
+        try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
+        throw writeErr
+      }
+    }
+    if (typeof input._afterWriteHook === 'function') input._afterWriteHook()
+
+    const after = await loadNodeLibrary(nodesDir)
+    if (after.index === null) throw new LibraryEditError(500, '批量删除后 _index.json 读不回来')
+    const stillPresent = after.defs.filter((d) => deleteKeySet.has(d.key))
+    if (stillPresent.length > 0) {
+      throw new LibraryEditError(500, '批量删除后仍有节点未移除：' + stillPresent.slice(0, 3).map((d) => d.key).join('、'))
+    }
+    const newLibIssues = after.issues.map(issueText).filter((t) => !beforeIssueTexts.has(t))
+    if (newLibIssues.length > 0) {
+      throw new LibraryEditError(500, '批量删除后节点库校验新增问题：' + newLibIssues.slice(0, 3).join('；'))
+    }
+    const newIdxIssues = checkNodeIndex(after.index, after.defs).map(issueText).filter((t) => !beforeIndexTexts.has(t))
+    if (newIdxIssues.length > 0) {
+      throw new LibraryEditError(500, '批量删除后索引校验新增问题：' + newIdxIssues.slice(0, 3).join('；'))
+    }
+    return {
+      dryRun: false,
+      deleted: deletable,
+      deletedCount: deletable.length,
+      blocked,
+      missing,
+      library: { sha1Before, sha1After: sha1AfterExpected },
+    }
+  } catch (e) {
+    const why = e instanceof LibraryEditError ? e.message : '批量删除失败：' + oneLine(e instanceof Error ? e.message : String(e))
+    const failed = rollback(snapshots)
+    const tail = failed.length === 0 ? '已全量回滚恢复原文件' : '回滚也有 ' + String(failed.length) + ' 个文件失败：' + failed.join('；')
     if (e instanceof LibraryEditError) throw new LibraryEditError(e.status, why + '；' + tail)
     throw new LibraryEditError(500, why + '；' + tail)
   }

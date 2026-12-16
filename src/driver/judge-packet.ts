@@ -1294,6 +1294,69 @@ export interface Activation {
   dispose(): Promise<void>
 }
 
+/**
+ * 安全向宿主发送子代理协作中断指令：仅在宿主提供 `interrupt`、存在 `anchorAgent` 且 `childId` 非空时调用，
+ * 任意异常均捕获后交给可选 `onError` 记录日志，绝不向外抛错。
+ */
+export function interruptChildSafe(
+  sub: { interrupt?: (id: string, authority: unknown) => void } | null | undefined,
+  anchorAgent: unknown,
+  childId: string,
+  onError?: (err: unknown) => void,
+): void {
+  if (sub?.interrupt == null || anchorAgent == null || childId === '') return
+  try {
+    sub.interrupt(childId, { kind: 'ancestor', agent: anchorAgent })
+  } catch (err) {
+    try { onError?.(err) } catch { /* 忽略日志回调异常 */ }
+  }
+}
+
+/**
+ * 带超时护栏的安全 `act.dispose()` 收尾：
+ *  - 在 `timeoutMs`（默认 5000ms）内正常 resolve 或 reject：清理定时器并静默返回 `{ timedOut: false }`；
+ *  - 超过 `timeoutMs` 仍未 settle：清理定时器、触发可选 `onTimeout()` 并立刻返回 `{ timedOut: true }` 放行后续
+ *    `untrackUnit` / `unregisterLiveChild` / `judge` / `save`；同时对底层未完成的 `dispose()` Promise 挂静默 catch，
+ *    彻底防止迟到 reject 触发 `unhandledRejection`。
+ */
+export async function disposeActivationSafe(
+  act: Pick<Activation, 'dispose'> | null | undefined,
+  timeoutMs = 5000,
+  onTimeout?: () => void,
+): Promise<{ timedOut: boolean }> {
+  if (act == null || typeof act.dispose !== 'function') return { timedOut: false }
+  const ms = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs)
+    : 5000
+
+  const disposePromise = Promise.resolve().then(() => act.dispose())
+  disposePromise.catch(() => { /* 忽略迟到或收尾阶段的 dispose 异常，防止 unhandledRejection */ })
+
+  return await new Promise<{ timedOut: boolean }>((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { onTimeout?.() } catch { /* 忽略超时回调异常 */ }
+      resolve({ timedOut: true })
+    }, ms)
+    disposePromise.then(
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ timedOut: false })
+      },
+      () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ timedOut: false })
+      },
+    )
+  })
+}
+
 export async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const t = setTimeout(() => reject(new Error('TIMEOUT ' + ms + 'ms')), ms)

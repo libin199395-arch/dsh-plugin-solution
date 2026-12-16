@@ -160,7 +160,7 @@ export const IM_CSS = `
 .sw-im-starter{display:inline-flex;align-items:center;padding:6px 12px;border:1px solid #e2e8f0;border-radius:999px;background:#fff;color:#334155;font:inherit;font-size:12.5px;line-height:1.45;cursor:pointer;text-align:left;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .sw-im-starter:hover:not(:disabled){background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
 .sw-im-starter:disabled{opacity:.55;cursor:default}
-.sw-im-msg{display:flex;flex-direction:column;max-width:100%}
+.sw-im-msg{display:flex;flex-direction:column;max-width:100%;min-width:0}
 .sw-im-msg.is-user{align-items:flex-end}
 .sw-im-msg.is-ai{align-items:flex-start}
 .sw-im-ububble{max-width:78%;background:#f3f4f6;color:#0f172a;border-radius:14px;padding:9px 13px;font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
@@ -356,7 +356,7 @@ export const IM_CSS = `
 }
 
 /* Prompt 203 / Prompt 214：对话内 uiActions 紧凑跳转钮 */
-.sw-im-uiacts{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+.sw-im-uiacts{margin-top:8px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:6px}
 .sw-im-uiact{display:inline-flex;align-items:center;height:28px;padding:0 11px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;color:#0f172a;font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .sw-im-uiact:hover{background:#f8fafc;border-color:#94a3b8}
 .sw-im-uiact.is-pri{background:#2563eb;border-color:#2563eb;color:#fff}
@@ -374,14 +374,42 @@ export const IM_CSS = `
 .sw-im-expired-list{display:flex;flex-wrap:wrap;gap:6px}
 .sw-im-shortcut-list{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:6px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc}
 .sw-im-shortcut-list .sw-im-uiact{justify-content:flex-start;text-align:left;height:auto;min-height:28px;padding:4px 10px;white-space:normal}
-.sw-im-confirm-card{flex-basis:100%;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid #dbeafe;border-radius:9px;background:#f8fafc}
+.sw-im-confirm-card{flex-basis:100%;width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid #dbeafe;border-radius:9px;background:#f8fafc}
 .sw-im-confirm-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .sw-im-confirm-card-title{font-size:12.5px;font-weight:600;color:#0f172a}
 .sw-im-confirm-card-toggle{border:none;background:transparent;color:#2563eb;font:inherit;font-size:12px;font-weight:500;cursor:pointer;padding:2px 4px;border-radius:5px}
 .sw-im-confirm-card-toggle:hover{background:#eff6ff}
-.sw-im-confirm-card-list{max-height:180px;overflow:auto;padding:6px 8px;border:1px solid #e2e8f0;border-radius:7px;background:#fff;display:flex;flex-direction:column;gap:3px}
-.sw-im-confirm-card-item{font-size:12px;line-height:1.45;color:#334155;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-im-confirm-card-list{display:block;width:100%;max-width:100%;min-width:0;max-height:220px;overflow-y:auto;overflow-x:hidden;padding:6px 10px;border:1px solid #e2e8f0;border-radius:7px;background:#fff;box-sizing:border-box}
+.sw-im-confirm-card-item{display:block;padding:2px 0;font-size:12px;line-height:1.5;color:#334155;white-space:normal;word-break:break-word}
+.sw-im-confirm-card-item+.sw-im-confirm-card-item{border-top:1px dashed #f1f5f9;margin-top:2px;padding-top:3px}
 .sw-im-confirm-card-btns{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.sw-im-confirm-group{flex-basis:100%;width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;border:1px solid #dbeafe;border-radius:10px;background:#fff;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.04)}
+.sw-im-confirm-group-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 11px;background:#f8fafc;border-bottom:1px solid #e2e8f0}
+.sw-im-confirm-group-title{font-size:12.5px;font-weight:600;color:#0f172a;line-height:1.4}
+.sw-im-confirm-group-acts{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+.sw-im-confirm-list{width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column}
+.sw-im-confirm-row{width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 10px;padding:7px 11px;border-bottom:1px solid #f1f5f9;transition:background .12s ease}
+.sw-im-confirm-row:last-child{border-bottom:none}
+.sw-im-confirm-row:hover{background:#f8fafc}
+.sw-im-confirm-row-main{flex:1;min-width:0;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.sw-im-confirm-idx{flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:20px;padding:0 5px;border-radius:6px;background:#f1f5f9;color:#475569;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
+.sw-im-confirm-row-title{flex:1;min-width:120px;font-size:12.5px;line-height:1.45;color:#1e293b;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.sw-im-confirm-row-acts{flex:none;display:inline-flex;align-items:center;gap:5px;margin-left:auto}
+.sw-im-row-ok{height:26px;padding:0 9px;background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8;font-size:12px}
+.sw-im-row-ok:hover:not(:disabled){background:#dbeafe;border-color:#93c5fd;color:#1e40af}
+.sw-im-confirm-row-acts .sw-im-uiact.is-cancel{height:26px;padding:0 9px;font-size:12px}
+.sw-im-confirm-row-acts .sw-im-confirm-badge{height:24px;padding:0 8px;font-size:12px}
+.sw-im-confirm-row-details{flex:0 0 calc(100% - 31px);width:calc(100% - 31px);max-width:calc(100% - 31px);min-width:0;margin:4px 0 2px 31px;box-sizing:border-box}
+.sw-im-confirm-group-more{width:100%;border:none;border-top:1px solid #e2e8f0;background:#f8fafc;color:#2563eb;font:inherit;font-size:12px;font-weight:500;padding:7px 10px;cursor:pointer;text-align:center;transition:background .12s ease,color .12s ease}
+.sw-im-confirm-group-more:hover{background:#eff6ff;color:#1d4ed8}
+@media (max-width:600px){
+  .sw-im-confirm-group-hd{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px}
+  .sw-im-confirm-group-acts{justify-content:flex-end}
+  .sw-im-confirm-row{flex-direction:column;align-items:stretch;gap:6px;padding:8px 10px}
+  .sw-im-confirm-row-main{width:100%}
+  .sw-im-confirm-row-acts{width:100%;justify-content:flex-end}
+  .sw-im-confirm-row-details{flex-basis:100%;width:100%;max-width:100%;margin-left:0}
+}
 
 /* Prompt 241：消息中心轻量内置图片预览灯箱 */
 .sw-im-imgbox{position:fixed;inset:0;padding:20px;padding-top:48px;z-index:12000;-webkit-app-region:no-drag;app-region:no-drag;background:rgba(15,23,42,.72);backdrop-filter:blur(4px);display:flex;flex-direction:column;align-items:center;gap:14px;box-sizing:border-box;font-family:var(--sw-font-sans)}

@@ -5,34 +5,41 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { basename, extname, join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
-import { projectKey } from '../artifact.js'
 import { importCoverDocx } from '../coverimport.js'
 import { createCover, ensureCoverLibrary, listCovers, readCover, updateCover, type CoverEntry } from '../coverlib.js'
 import { parseCoverMd } from '../covermd.js'
-import { createDeliverableTemplate, listDeliverableTemplates } from '../deliverablelib.js'
+import { createDeliverableTemplate, listDeliverableTemplates, readDeliverableTemplate, updateDeliverableTemplate, type DeliverableTemplateEntry } from '../deliverablelib.js'
 import { ensureFormatLibrary, listFormats } from '../formatlib.js'
-import { writeFileAtomic } from '../fsretry.js'
-import { batchCreateScenarioNodes, createScenarioNode, editScenarioNode, ensureNodeLibraryBootstrap, readScenarioNodeDetail } from '../libraryedit.js'
-import { loadNodeLibrary } from '../nodes.js'
-import { safeDialogName } from '../routes/shared.js'
-import { parseScenario, scanScenarioRoots } from '../scenario.js'
+import { readScenarioNodeDetail } from '../libraryedit.js'
+import { loadNodeLibrary, type NodeDef } from '../nodes.js'
+import { safeDialogName, scenarioTemplateVarsOf } from '../routes/shared.js'
+import { scanScenarioRoots, type Scenario } from '../scenario.js'
 import type { FrameworkSlot } from '../framework.js'
 import { applySlotDepsUpdates, createBlankScenarioPack, normalizeFrameworkSlotsInput, readScenarioFrameworkStructure, saveScenarioFramework, validateScenarioFrameworkCandidate } from '../scenarioedit.js'
 import type { ChatUiAction } from '../session-diag.js'
-import { parseNodeTemplate } from '../template.js'
-import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, listScenarioCandidates, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
-import { BATCH_CREATE_NODES_MAX, checkLibraryConfirmGuard } from './confirm-guard.js'
+import { TEMPLATE_MAX_BYTES } from '../snippet.js'
+import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, inspectFixedTemplateSummary, listScenarioCandidates, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
+import { checkLibraryConfirmGuard, formatConfirmPendingFooter } from './confirm-guard.js'
+import { checkLargeShrink, handleLibraryNodeAction, nodeFormOutputSchema, nodeFormParamSchema, serializeNodeFormDetail } from './library-node-actions.js'
+import { BUILTIN_NODE_AUTHORING_EXAMPLES, formatNodeAuthoringGuideText, sampleLibraryBenchmarkNodes } from './node-authoring-guide.js'
 
 const COVER_MD_MAX_BYTES = 200 * 1024
 const COVER_IMPORT_MAX_BYTES = 20 * 1024 * 1024
-const LIBRARY_SHRINK_MIN_BEFORE_CHARS = 300
-const LIBRARY_SHRINK_KEEP_RATIO = 0.3
 const SAFE_COVER_IMPORT_RASTER_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.emf', '.wmf'])
 const DANGEROUS_SVG_RE = /<\s*script\b|\bon[a-z]+\s*=|javascript\s*:|<\s*foreignObject\b|<\s*iframe\b|<\s*object\b|<\s*embed\b/i
 
 function clampLibraryMaxChars(raw: unknown): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.floor(raw) : 12000
   return Math.min(40000, Math.max(500, n))
+}
+
+async function countLibraryNodesSafe(nodesDir: string): Promise<number> {
+  if (nodesDir === '' || !existsSync(nodesDir)) return 0
+  try {
+    return (await loadNodeLibrary(nodesDir)).defs.length
+  } catch {
+    return 0
+  }
 }
 
 function isSafeCoverAssetFileName(name: string): boolean {
@@ -141,6 +148,16 @@ function resolveCoverEntry(assetRoot: string, idOrName: string): CoverEntry | nu
   return hit != null ? readCover(assetRoot, hit.id) : null
 }
 
+function resolveDeliverableTemplateEntry(assetRoot: string, idOrName: string): DeliverableTemplateEntry | null {
+  const want = String(idOrName ?? '').trim()
+  if (want === '') return null
+  const exact = readDeliverableTemplate(assetRoot, want)
+  if (exact != null) return exact
+  const qLower = want.toLowerCase()
+  const hit = listDeliverableTemplates(assetRoot).find((t) => t.id.toLowerCase() === qLower || t.name.toLowerCase() === qLower)
+  return hit != null ? readDeliverableTemplate(assetRoot, hit.id) : null
+}
+
 function listCoverAssetFileNames(coverDir: string): string[] {
   const assetsDir = join(coverDir, 'assets')
   if (!existsSync(assetsDir)) return []
@@ -154,115 +171,111 @@ function listCoverAssetFileNames(coverDir: string): string[] {
   }
 }
 
-function validateNodeSkillsArg(raw: unknown): { ok: true; value?: string[] } | { ok: false; error: string } {
-  if (raw === undefined) return { ok: true, value: undefined }
-  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string')) {
-    return { ok: false, error: 'skills 必须是字符串数组' }
+/**
+ * 智能解析框架槽位里的 `slot.key`（key → id → 精确 title，同名时优先带当前场景名标签的唯一节点），
+ * 无法无歧义解析时保留原值交给 `validateScenarioFrameworkCandidate` 统一报错。
+ */
+async function resolveFrameworkSlotKeys(
+  sc: Scenario,
+  nextSlots: FrameworkSlot[],
+  rawTitles: readonly string[] = [],
+): Promise<FrameworkSlot[]> {
+  const { nodesDir } = scenarioLibraryPaths(sc)
+  if (!existsSync(nodesDir)) return nextSlots
+  const lib = await loadNodeLibrary(nodesDir)
+  if (lib.defs.length === 0) return nextSlots
+
+  const byKey = new Map<string, NodeDef>()
+  const byKeyLower = new Map<string, NodeDef[]>()
+  const byIdLower = new Map<string, NodeDef[]>()
+  const byTitleExact = new Map<string, NodeDef[]>()
+  const byTitleLower = new Map<string, NodeDef[]>()
+
+  const pushMap = (map: Map<string, NodeDef[]>, k: string, def: NodeDef): void => {
+    if (k === '') return
+    const list = map.get(k)
+    if (list == null) map.set(k, [def])
+    else list.push(def)
   }
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const s0 of raw as string[]) {
-    const s = s0.trim()
-    if (s === '' || s.startsWith('.') || /[\\/]/.test(s) || s.includes('..') || /[\x00-\x1f]/.test(s)) {
-      return { ok: false, error: `skills 含非法技能标识（不能为空、不能包含路径分隔符或 ..）：${s0}` }
-    }
-    if (seen.has(s)) continue
-    seen.add(s)
-    out.push(s)
+
+  for (const def of lib.defs) {
+    byKey.set(def.key, def)
+    pushMap(byKeyLower, def.key.toLowerCase(), def)
+    pushMap(byIdLower, def.id.toLowerCase(), def)
+    const trimmedTitle = def.title.trim()
+    pushMap(byTitleExact, trimmedTitle, def)
+    pushMap(byTitleLower, trimmedTitle.toLowerCase(), def)
   }
-  return { ok: true, value: out }
+
+  const scNameLower = sc.name.trim().toLowerCase()
+  const hasScenarioTag = (d: NodeDef): boolean =>
+    scNameLower !== ''
+    && Array.isArray(d.tags)
+    && d.tags.some((t) => String(t).trim().toLowerCase() === scNameLower)
+
+  const pickUnique = (candidates: NodeDef[] | undefined): NodeDef | null => {
+    if (candidates == null || candidates.length === 0) return null
+    if (candidates.length === 1) return candidates[0]
+    const tagged = candidates.filter(hasScenarioTag)
+    if (tagged.length === 1) return tagged[0]
+    return null
+  }
+
+  const resolveTitle = (titleRaw: string): NodeDef | null => {
+    const t = titleRaw.trim()
+    if (t === '') return null
+    return pickUnique(byTitleExact.get(t)) ?? pickUnique(byTitleLower.get(t.toLowerCase()))
+  }
+
+  return nextSlots.map((slot, idx) => {
+    if (slot.type !== 'task') return slot
+    const rawKey = slot.key.trim()
+    if (byKey.has(rawKey)) return slot
+    const lowerKey = rawKey.toLowerCase()
+    const hit = pickUnique(byKeyLower.get(lowerKey))
+      ?? pickUnique(byIdLower.get(lowerKey))
+      ?? resolveTitle(rawKey)
+      ?? (rawTitles[idx] != null && rawTitles[idx] !== '' && rawTitles[idx] !== rawKey ? resolveTitle(rawTitles[idx]) : null)
+    if (hit == null) return slot
+    return { ...slot, key: hit.key }
+  })
 }
 
-function validateNodeStringArrayArg(raw: unknown, field: string): { ok: true; value?: string[] } | { ok: false; error: string } {
-  if (raw === undefined) return { ok: true, value: undefined }
-  if (!Array.isArray(raw) || !raw.every((x) => typeof x === 'string')) {
-    return { ok: false, error: `${field} 必须是字符串数组` }
-  }
-  return { ok: true, value: (raw as string[]).map((s) => s.trim()).filter((s) => s !== '') }
-}
-
-const STANDARD_NODE_PROMPT_H2 = new Set([
-  '产出内容',
-  '表达逻辑',
-  '格式要求',
-  '内容长短',
-  '下游关键信息整理',
-  '其他要求',
-])
-
-function validateNodePromptHeadings(prompt: string): string | null {
-  if (prompt.trim() === '') return null
-  const parsed = parseNodeTemplate(prompt)
-  const bad: string[] = []
-  for (const sec of parsed.sections) {
-    const rawTitle = sec.title.trim()
-    if (rawTitle === '' || rawTitle === '【正文】') continue
-    const norm = rawTitle
-      .replace(/[【】\[\]「」\s\u3000]+/g, '')
-      .replace(/[：:]+$/, '')
-    if (!STANDARD_NODE_PROMPT_H2.has(norm)) {
-      bad.push(`## ${rawTitle}`)
-    }
-  }
-  if (bad.length > 0) {
-    return `节点提示词包含非标准二级标题（${bad.join('、')}），会导致节点管理页分栏错位并掉入「其他要求」。请仅使用以下 6 个标准二级标题：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】；如需细分小节请改用三级标题（###）。`
-  }
-  return null
-}
-
-function checkLargeShrink(beforeText: string, afterText: string, allowLargeShrink: boolean, label: string): string | null {
-  const beforeChars = beforeText.trim().length
-  const afterChars = afterText.trim().length
-  if (!allowLargeShrink && beforeChars > LIBRARY_SHRINK_MIN_BEFORE_CHARS && afterChars < beforeChars * LIBRARY_SHRINK_KEEP_RATIO) {
-    return `本次修改将使${label}从 ${beforeChars} 字大幅缩减至 ${afterChars} 字（低于原内容 30%），疑似漏写或误洗空；请核对是否漏写，若确需大幅精简请显式传 allowLargeShrink=true`
-  }
-  return null
-}
-
-function syncSharedNodesManifests(deps: HostToolsDeps, nodesDir: string, sourceManifestFile: string): void {
-  if (!existsSync(sourceManifestFile)) return
-  let content = ''
-  try { content = readFileSync(sourceManifestFile, 'utf8') } catch { return }
-  const targetDirKey = projectKey(nodesDir)
-  const sourceManifestKey = projectKey(sourceManifestFile)
-  try {
-    const scanned = scanScenarioRoots(deps.scenarioRoots)
-    for (const item of scanned.scenarios) {
-      try {
-        const sc = parseScenario(item.dir)
-        const paths = scenarioLibraryPaths(sc)
-        if (projectKey(paths.nodesDir) !== targetDirKey) continue
-        if (projectKey(paths.manifestFile) === sourceManifestKey) continue
-        if (!existsSync(paths.manifestFile)) continue
-        writeFileAtomic(paths.manifestFile, content)
-      } catch { /* 单个场景解析失败不影响主写入 */ }
-    }
-  } catch { /* 忽略扫描异常 */ }
-}
-
-/** Prompt 197 / Prompt 279 工具 6：只读统一资产查询（支持列表与单条节点/封面安全详情读取） */
+/** Prompt 197 / Prompt 279 / Prompt 354 工具 6：只读统一资产查询（支持列表、单条安全详情读取与三形态节点黄金示范/本库标杆） */
 export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_query',
-    description: '统一只读查询方案工作台全局资产库（5 合 1）：scenarios（场景库）、nodes（指定场景节点库）、covers（封面模板库）、formats（合稿格式库）、deliverables（配套材料模板库）。支持 keyword 过滤；当 kind="nodes" 或 kind="covers" 且传入 id 时，返回单条完整安全详情（节点提示词/验收标准/技能/标签，或封面 Markdown 原文与图片文件名列表）。只读。',
+    description: '统一只读查询方案工作台全局资产库（6 合 1）：scenarios（场景库）、nodes（指定场景节点库，每项返回完整 id/key/tags 及场景可用模板变量 templateVars）、covers（封面模板库）、formats（合稿格式库）、deliverables（配套材料模板库）、node_guide（三形态节点配置黄金示范 + 本机节点库高质量标杆动态抽样，首次按参考文档配置新场景或批量建/改节点前建议先调用 1 次对齐标准）。支持 keyword 模糊过滤、tag 精确过滤（如 kind="nodes", tag="场景名", limit=200 可 1 次取齐全部新建节点 key）与 limit/offset 分页；当 kind="nodes"、"covers" 或 "deliverables" 且传入 id 时，返回单条完整安全详情。只读。',
     parameters: {
       kind: {
         type: 'string',
         required: true,
-        enum: ['scenarios', 'nodes', 'covers', 'formats', 'deliverables'],
-        description: '资产类别：scenarios | nodes | covers | formats | deliverables',
+        enum: ['scenarios', 'nodes', 'covers', 'formats', 'deliverables', 'node_guide'],
+        description: '资产类别：scenarios | nodes | covers | formats | deliverables | node_guide（三形态配置黄金示范与本库标杆）',
       },
       scenario: {
         type: 'string',
-        description: '可选：kind="nodes" 时指定场景名称（支持模糊匹配；仅有一个场景时可省略）',
+        description: '可选：kind="nodes" 或 kind="node_guide" 时指定优先场景名称（支持模糊匹配；仅有一个场景时可省略）',
       },
       keyword: {
         type: 'string',
         description: '可选：按名称、标题、简介或标签模糊过滤',
       },
+      tag: {
+        type: 'string',
+        description: '可选（kind="nodes"）：按标签精确过滤节点（忽略大小写与前后空白，如传场景名 1 次拿齐全部新建节点与 key）',
+      },
+      limit: {
+        type: 'integer',
+        description: '可选：列表返回数量上限（kind="nodes" 默认 80、上限 400；其他类别默认 40、上限 200）',
+      },
+      offset: {
+        type: 'integer',
+        description: '可选：列表分页起始偏移量（非负整数，默认 0）',
+      },
       id: {
         type: 'string',
-        description: '可选：单条详情读取时的目标标识（kind="nodes" 时支持节点 ID / key / 精确标题；kind="covers" 时支持封面 ID / 名称）',
+        description: '可选：单条详情读取时的目标标识（kind="nodes" 支持节点 ID/key/精确标题；kind="covers" 支持封面 ID/名称；kind="deliverables" 支持模板 ID/精确名称）',
       },
       maxChars: {
         type: 'integer',
@@ -281,6 +294,20 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           scenarioCandidates: { type: 'array', items: scenarioCandidateSchema },
           total: { type: 'integer', required: true },
           shown: { type: 'integer', required: true },
+          offset: { type: 'integer' },
+          libraryNodeCount: { type: 'integer' },
+          templateVars: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                key: { type: 'string', required: true },
+                label: { type: 'string', required: true },
+                sample: { type: 'string', required: true },
+              },
+            },
+          },
           items: {
             type: 'array',
             required: true,
@@ -289,11 +316,14 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               additionalProperties: false,
               properties: {
                 id: { type: 'string', required: true },
+                key: { type: 'string' },
                 name: { type: 'string', required: true },
                 type: { type: 'string' },
+                tags: { type: 'array', items: { type: 'string' } },
                 summary: { type: 'string' },
                 deps: { type: 'array', items: { type: 'string' } },
                 count: { type: 'integer' },
+                moduleCount: { type: 'integer' },
                 isDefault: { type: 'boolean' },
                 updatedAt: { type: 'string' },
               },
@@ -309,9 +339,11 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               name: { type: 'string' },
               kind: { type: 'string' },
               mode: { type: 'string' },
+              description: { type: 'string' },
               tags: { type: 'array', items: { type: 'string' } },
               skills: { type: 'array', items: { type: 'string' } },
               acceptance: { type: 'array', items: { type: 'string' } },
+              form: nodeFormOutputSchema,
               prompt: { type: 'string' },
               sourceName: { type: 'string' },
               lineCount: { type: 'integer' },
@@ -322,6 +354,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               moduleCount: { type: 'integer' },
               taskCount: { type: 'integer' },
               depEdgeCount: { type: 'integer' },
+              libraryNodeCount: { type: 'integer' },
               slots: {
                 type: 'array',
                 items: {
@@ -344,6 +377,23 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               truncated: { type: 'boolean', required: true },
             },
           },
+          guideText: { type: 'string' },
+          benchmarks: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                nodeKind: { type: 'string', required: true },
+                scenario: { type: 'string', required: true },
+                id: { type: 'string', required: true },
+                key: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                summary: { type: 'string', required: true },
+                truncated: { type: 'boolean' },
+              },
+            },
+          },
         },
       },
       render: (_args, value) => {
@@ -357,6 +407,9 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           }
           return textBlock(lines.join('\n'))
         }
+        if (value.kind === 'node_guide' && typeof value.guideText === 'string') {
+          return textBlock(value.guideText)
+        }
         if (value.detail != null) {
           const d = value.detail
           if (value.kind === 'nodes') {
@@ -365,28 +418,70 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               '',
               `- 场景：${value.scenario ?? '-'}`,
               `- Key：${d.key ?? '-'}`,
-              `- 类型 / 模式：${d.kind ?? '-'} / ${d.mode ?? '-'}`,
+              `- 类型 / 模式：${d.kind ?? '-'} / ${d.form != null ? 'form（表单类）' : (d.mode ?? '-')}`,
               ...(d.tags != null && d.tags.length > 0 ? [`- 标签：${d.tags.join('、')}`] : []),
               ...(d.skills != null && d.skills.length > 0 ? [`- 技能白名单：${d.skills.join('、')}`] : []),
               ...(d.acceptance != null && d.acceptance.length > 0
                 ? ['- 验收标准：', ...d.acceptance.map((a: string) => `  - ${a}`)]
                 : []),
-              '',
-              `## ${d.mode === 'fixed' ? '固定模板正文' : '写作提示词'}`,
-              '',
-              d.prompt ?? '',
             ]
+            if (d.form != null) {
+              const fm = d.form
+              lines.push(
+                `- 表单共享全局变量（exposeVars）：${fm.exposeVars !== false ? '是（下游可通过 {{key}} 引用）' : '否'}`,
+                ...(fm.role ? [`- 表单角色：${fm.role}`] : []),
+                '',
+                `## 表单结构：${fm.title}（共 ${fm.fieldCount} 个字段）`,
+              )
+              if (fm.intro) lines.push('', `> ${fm.intro}`)
+              if (fm.materials) lines.push('', `> 材料提示：${fm.materials}`)
+              lines.push('')
+              for (const f of fm.fields) {
+                const extras: string[] = [f.type]
+                if (f.required === true) extras.push('必填')
+                if (f.unit) extras.push(`单位：${f.unit}`)
+                if (f.group) extras.push(`分组：${f.group}`)
+                if (Array.isArray(f.options) && f.options.length > 0) extras.push(`选项：${f.options.join('/')}`)
+                lines.push(`- \`{{${f.key}}}\` ${f.label}（${extras.join('｜')}）`)
+                if (f.type === 'table' && Array.isArray(f.columns) && f.columns.length > 0) {
+                  const colText = f.columns
+                    .map((c) => `${c.key}:${c.label}(${c.type}${c.unit ? '/' + c.unit : ''}${Array.isArray(c.options) && c.options.length > 0 ? '[' + c.options.join('/') + ']' : ''})`)
+                    .join('，')
+                  lines.push(`  - 表格列：${colText}`)
+                }
+              }
+              if ((d.prompt ?? '').trim() !== '') {
+                lines.push('', '## 补充说明', '', d.prompt ?? '')
+              }
+            } else {
+              lines.push(
+                '',
+                `## ${d.mode === 'fixed' ? '固定模板正文' : '写作提示词'}`,
+                '',
+                d.prompt ?? '',
+              )
+            }
             if (d.truncated) {
               lines.push('', `> [已截断] 共 ${d.totalChars} 字符，可调大 maxChars（上限 40000）读取更多。`)
+            }
+            if (Array.isArray(value.templateVars) && value.templateVars.length > 0) {
+              lines.push('', `## 当前场景可用模板变量（共 ${value.templateVars.length} 项）`)
+              for (const v of value.templateVars) {
+                lines.push(`- ${v.label}（{{${v.key}}}）：${v.sample}`)
+              }
             }
             return textBlock(lines.join('\n'))
           }
           if (value.kind === 'scenarios') {
+            const modCnt = d.moduleCount ?? 0
+            const taskCnt = d.taskCount ?? 0
             const lines = [
               `# 场景框架结构：${d.name ?? d.id}`,
               '',
               `- 框架：${d.frameworkName ?? '默认框架'}`,
-              `- 统计：${d.moduleCount ?? 0} 个章/模块，${d.taskCount ?? 0} 个节/任务，${d.depEdgeCount ?? 0} 条依赖边`,
+              `- 默认框架实绑：${modCnt} 章 / ${taskCnt} 节（${d.depEdgeCount ?? 0} 条依赖边）`,
+              ...(typeof d.libraryNodeCount === 'number' ? [`- 共享节点库总节点数：${d.libraryNodeCount} 个（多场景共享，实际建项目仅按框架实绑节数初始化）`] : []),
+              ...(taskCnt === 0 ? ['- ⚠️ 空壳框架：尚未配置章节与节点绑定，暂不可直接新建项目（请先调用 solution_library_action(update_scenario_framework) 配置章节树与节点绑定）'] : []),
               '',
               '## 目录与依赖树',
               '',
@@ -427,6 +522,24 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             }
             return textBlock(lines.join('\n'))
           }
+          if (value.kind === 'deliverables') {
+            const lines = [
+              `# 配套材料模板详情：${d.title ?? d.name ?? d.id}（${d.id}）`,
+              '',
+              `- 类型：${d.kind ?? 'doc'}`,
+              ...(d.description ? [`- 简介：${d.description}`] : []),
+              ...(d.updatedAt ? [`- 更新时间：${d.updatedAt}`] : []),
+              `- 已有图片资源（assets/）：${d.assets != null && d.assets.length > 0 ? d.assets.join('、') : '无'}`,
+              '',
+              '## 模板正文',
+              '',
+              d.content ?? '',
+            ]
+            if (d.truncated) {
+              lines.push('', `> [已截断] 共 ${d.totalChars} 字符，可调大 maxChars（上限 40000）读取更多。`)
+            }
+            return textBlock(lines.join('\n'))
+          }
         }
         const kindLabel: Record<string, string> = {
           scenarios: '场景库',
@@ -435,20 +548,62 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           formats: '合稿格式库',
           deliverables: '配套材料模板库',
         }
+        const appendTemplateVars = (lines: string[]): void => {
+          if (Array.isArray(value.templateVars) && value.templateVars.length > 0) {
+            lines.push('', `## 当前场景可用模板变量（共 ${value.templateVars.length} 项）`)
+            for (const v of value.templateVars) {
+              lines.push(`- ${v.label}（{{${v.key}}}）：${v.sample}`)
+            }
+          }
+        }
         if (value.items.length === 0) {
-          return textBlock(`${kindLabel[value.kind] ?? value.kind}：未找到匹配条目。`)
+          const emptyLines = [`${kindLabel[value.kind] ?? value.kind}：未找到匹配条目。`]
+          appendTemplateVars(emptyLines)
+          return textBlock(emptyLines.join('\n'))
         }
-        const lines = [`# ${kindLabel[value.kind] ?? value.kind}（共 ${value.total} 项，展示前 ${value.shown} 项）`, '']
-        for (const it of value.items) {
-          const extra: string[] = []
-          if (it.type) extra.push(it.type)
-          if (it.count != null && it.count > 0) extra.push(`默认 ${it.count} 节`)
-          if (it.isDefault === true) extra.push('默认')
-          if (it.deps != null && it.deps.length > 0) extra.push(`依赖：${it.deps.join('、')}`)
-          const tail = extra.length > 0 ? `（${extra.join('｜')}）` : ''
-          const desc = it.summary ? ` — ${it.summary}` : ''
-          lines.push(`- [${it.id}] ${it.name}${tail}${desc}`)
+        const offsetNum = typeof value.offset === 'number' && value.offset > 0 ? value.offset : 0
+        const rangeLabel = offsetNum > 0
+          ? `展示第 ${offsetNum + 1}–${offsetNum + value.shown} 项`
+          : `展示前 ${value.shown} 项`
+        const lines = [`# ${kindLabel[value.kind] ?? value.kind}（共 ${value.total} 项，${rangeLabel}）`, '']
+        if (value.kind === 'scenarios' && typeof value.libraryNodeCount === 'number') {
+          lines.push(`> 共享节点库总节点数：${value.libraryNodeCount} 个（多场景共享；下方每项标注各场景「默认框架实绑」章/节数）`, '')
         }
+        if (value.kind === 'nodes') {
+          for (const it of value.items) {
+            const typePart = it.type ? `（${it.type}）` : ''
+            lines.push(`- ${it.id} | key=${it.key ?? '-'} | ${it.name}${typePart}`)
+          }
+        } else if (value.kind === 'scenarios') {
+          for (const it of value.items) {
+            const modCnt = it.moduleCount ?? 0
+            const taskCnt = it.count ?? 0
+            const extra: string[] = [`默认框架实绑 ${modCnt} 章 / ${taskCnt} 节`]
+            if (taskCnt === 0) extra.push('⚠️ 空壳框架：尚未配置章节与节点绑定，暂不可直接新建项目')
+            const tail = `（${extra.join('｜')}）`
+            const desc = it.summary ? ` — ${it.summary}` : ''
+            lines.push(`- [${it.id}] ${it.name}${tail}${desc}`)
+          }
+        } else {
+          for (const it of value.items) {
+            const extra: string[] = []
+            if (it.type) extra.push(it.type)
+            if (it.count != null && it.count > 0) extra.push(`默认 ${it.count} 节`)
+            if (it.isDefault === true) extra.push('默认')
+            if (it.deps != null && it.deps.length > 0) extra.push(`依赖：${it.deps.join('、')}`)
+            const tail = extra.length > 0 ? `（${extra.join('｜')}）` : ''
+            const desc = it.summary ? ` — ${it.summary}` : ''
+            lines.push(`- [${it.id}] ${it.name}${tail}${desc}`)
+          }
+        }
+        const remaining = value.total - (offsetNum + value.shown)
+        if (remaining > 0) {
+          lines.push(
+            '',
+            `（还有 ${remaining} 条，可传 offset=${offsetNum + value.shown} 或 tag=... 一次性取全，禁止逐条按关键词查询）`,
+          )
+        }
+        appendTemplateVars(lines)
         return textBlock(lines.join('\n'))
       },
     },
@@ -457,9 +612,73 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       assertNotScopedSubagent('solution_library_query', exec)
       const kind = args.kind
       const kw = String(args.keyword ?? '').trim().toLowerCase()
+      const tagFilter = String(args.tag ?? '').trim().toLowerCase()
       const targetId = String(args.id ?? '').trim()
       const maxChars = clampLibraryMaxChars(args.maxChars)
+      const rawOffset = typeof args.offset === 'number' && Number.isFinite(args.offset) ? Math.floor(args.offset) : 0
+      const offset = Math.max(0, rawOffset)
+      const defaultLimit = kind === 'nodes' ? 80 : 40
+      const maxLimit = kind === 'nodes' ? 400 : 200
+      const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : defaultLimit
+      const limit = Math.min(maxLimit, Math.max(1, rawLimit))
       const assetRoot = hostAssetRootOf(deps)
+
+      if (kind === 'node_guide') {
+        let scenarioDirs: string[] = []
+        try {
+          scenarioDirs = scanScenarioRoots(deps.scenarioRoots).scenarios.map((s) => s.dir)
+        } catch {
+          scenarioDirs = []
+        }
+        let preferredScenarioDir: string | undefined
+        let preferredScenarioName: string | undefined
+        const wantScenario = String(args.scenario ?? '').trim()
+        if (wantScenario !== '') {
+          const scRes = resolveScenarioByQuery(deps, wantScenario, false)
+          if (scRes.ok) {
+            preferredScenarioDir = scRes.scenario.dir
+            preferredScenarioName = scRes.scenario.name
+          }
+        }
+        const benchmarks = await sampleLibraryBenchmarkNodes(scenarioDirs, preferredScenarioDir)
+        const guideMaxChars = args.maxChars !== undefined ? Math.min(8000, Math.max(2500, maxChars)) : 6000
+        const guideText = formatNodeAuthoringGuideText({
+          ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
+          benchmarks,
+          maxChars: guideMaxChars,
+        })
+        const ex = BUILTIN_NODE_AUTHORING_EXAMPLES
+        const items = [
+          { id: 'builtin-form', name: ex.form.title, type: 'form', summary: ex.form.note },
+          { id: 'builtin-fixed', name: ex.fixed.title, type: 'fixed', summary: ex.fixed.note },
+          { id: 'builtin-generated', name: ex.generated.title, type: 'generated', summary: ex.generated.note },
+          ...benchmarks.map((b) => ({
+            id: b.id,
+            key: b.key,
+            name: b.title,
+            type: b.nodeKind,
+            summary: `[本库标杆·${b.scenario}] ${b.summary}`,
+          })),
+        ]
+        return {
+          ok: true,
+          kind,
+          ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
+          total: items.length,
+          shown: items.length,
+          items,
+          benchmarks: benchmarks.map((b) => ({
+            nodeKind: b.nodeKind,
+            scenario: b.scenario,
+            id: b.id,
+            key: b.key,
+            title: b.title,
+            summary: b.summary,
+            ...(b.truncated === true ? { truncated: true } : {}),
+          })),
+          guideText,
+        }
+      }
 
       if (kind === 'scenarios') {
         const wantScenario = String(args.scenario ?? '').trim() || targetId
@@ -500,6 +719,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             ...(s.doc !== undefined ? { doc: s.doc } : {}),
             ...(s.deliverable === true ? { deliverable: true } : {}),
           }))
+          const libNodeCount = await countLibraryNodesSafe(scenarioLibraryPaths(scRes.scenario).nodesDir)
           return {
             ok: true,
             kind,
@@ -514,6 +734,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               moduleCount: struct.moduleCount,
               taskCount: struct.taskCount,
               depEdgeCount: struct.depEdgeCount,
+              libraryNodeCount: libNodeCount,
               slots: slicedSlots,
               totalChars: struct.slots.length,
               truncated: struct.slots.length > maxSlots,
@@ -524,17 +745,24 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         if (kw !== '') {
           list = list.filter((s) => s.name.toLowerCase().includes(kw) || s.description.toLowerCase().includes(kw))
         }
-        const sliced = list.slice(0, 30)
+        const sliced = list.slice(offset, offset + limit)
+        const sharedLibNodesDir = join(assetRoot, 'library', 'nodes')
+        const sharedLibCount = existsSync(sharedLibNodesDir)
+          ? await countLibraryNodesSafe(sharedLibNodesDir)
+          : (list.length > 0 ? await countLibraryNodesSafe(join(list[0].dir, 'nodes')) : 0)
         return {
           ok: true,
           kind,
           total: list.length,
           shown: sliced.length,
+          offset,
+          libraryNodeCount: sharedLibCount,
           items: sliced.map((s) => ({
             id: s.name,
             name: s.name,
             ...(s.description !== '' ? { summary: s.description.slice(0, 140) } : {}),
-            count: s.defaultNodes,
+            count: s.taskCount,
+            moduleCount: s.moduleCount,
           })),
         }
       }
@@ -554,6 +782,11 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         }
         const sc = scRes.scenario
         const { nodesDir } = scenarioLibraryPaths(sc)
+        const templateVars = scenarioTemplateVarsOf(nodesDir, sc).slice(0, 60).map((v) => ({
+          key: v.key,
+          label: v.label,
+          sample: v.currentValue.length > 60 ? v.currentValue.slice(0, 60) + '…' : v.currentValue,
+        }))
         if (!existsSync(nodesDir)) {
           if (targetId !== '') {
             return {
@@ -572,6 +805,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             scenario: sc.name,
             total: 0,
             shown: 0,
+            templateVars,
             items: [],
           }
         }
@@ -594,19 +828,27 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           const full = await readScenarioNodeDetail(nodesDir, hit.key)
-          const rawBody = full.def.mode === 'fixed' && full.prompt.trim() === ''
+          const rawBody = full.def.mode === 'fixed'
             ? full.templateText
             : full.prompt
           const truncated = rawBody.length > maxChars
           const shownBody = truncated ? rawBody.slice(0, maxChars) : rawBody
           const typeLabel = hit.form != null ? 'form' : (hit.figure === true ? 'figure' : (hit.mode ?? hit.kind ?? 'generated'))
+          const serializedForm = serializeNodeFormDetail(full.def.form)
           return {
             ok: true,
             kind,
             scenario: sc.name,
             total: 1,
             shown: 1,
-            items: [{ id: full.def.id, name: full.def.title, type: typeLabel }],
+            templateVars,
+            items: [{
+              id: full.def.id,
+              key: full.def.key,
+              name: full.def.title,
+              type: typeLabel,
+              ...(Array.isArray(full.def.tags) && full.def.tags.length > 0 ? { tags: full.def.tags } : {}),
+            }],
             detail: {
               id: full.def.id,
               key: full.def.key,
@@ -616,6 +858,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               tags: full.def.tags,
               skills: full.def.skills,
               acceptance: full.def.acceptance,
+              ...(serializedForm != null ? { form: serializedForm } : {}),
               prompt: shownBody,
               totalChars: rawBody.length,
               truncated,
@@ -623,6 +866,11 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           }
         }
         let defs = [...lib.defs]
+        if (tagFilter !== '') {
+          defs = defs.filter((d) =>
+            Array.isArray(d.tags) && d.tags.some((t) => String(t).trim().toLowerCase() === tagFilter),
+          )
+        }
         if (kw !== '') {
           defs = defs.filter((d) =>
             d.id.toLowerCase().includes(kw)
@@ -631,21 +879,26 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             || (Array.isArray(d.tags) && d.tags.some((t) => t.toLowerCase().includes(kw))),
           )
         }
-        const sliced = defs.slice(0, 60)
+        const sliced = defs.slice(offset, offset + limit)
         return {
           ok: true,
           kind,
           scenario: sc.name,
           total: defs.length,
           shown: sliced.length,
+          offset,
+          templateVars,
           items: sliced.map((d) => {
             const typeLabel = d.form != null ? 'form' : (d.figure === true ? 'figure' : (d.mode ?? d.kind ?? 'generated'))
             const depsList = depsByKey.get(d.key) ?? []
-            const tagsSummary = Array.isArray(d.tags) && d.tags.length > 0 ? `标签：${d.tags.join('、')}` : ''
+            const itemTags = Array.isArray(d.tags) ? d.tags.map((t) => String(t).trim()).filter((t) => t !== '') : []
+            const tagsSummary = itemTags.length > 0 ? `标签：${itemTags.join('、')}` : ''
             return {
               id: d.id,
+              key: d.key,
               name: d.title,
               type: typeLabel,
+              ...(itemTags.length > 0 ? { tags: itemTags } : {}),
               ...(tagsSummary !== '' ? { summary: tagsSummary } : {}),
               ...(depsList.length > 0 ? { deps: depsList.slice(0, 12) } : {}),
             }
@@ -700,12 +953,13 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         if (kw !== '') {
           covers = covers.filter((c) => c.name.toLowerCase().includes(kw) || c.id.toLowerCase().includes(kw))
         }
-        const sliced = covers.slice(0, 40)
+        const sliced = covers.slice(offset, offset + limit)
         return {
           ok: true,
           kind,
           total: covers.length,
           shown: sliced.length,
+          offset,
           items: sliced.map((c) => ({
             id: c.id,
             name: c.name,
@@ -725,12 +979,13 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             || String(f.description ?? '').toLowerCase().includes(kw),
           )
         }
-        const sliced = formats.slice(0, 40)
+        const sliced = formats.slice(offset, offset + limit)
         return {
           ok: true,
           kind,
           total: formats.length,
           shown: sliced.length,
+          offset,
           items: sliced.map((f) => ({
             id: f.id,
             name: f.name,
@@ -742,6 +997,50 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       // kind === 'deliverables'
+      if (targetId !== '') {
+        const entry = resolveDeliverableTemplateEntry(assetRoot, targetId)
+        if (entry == null) {
+          const sample = listDeliverableTemplates(assetRoot).slice(0, 12).map((t) => `${t.id}（${t.name}）`).join('、')
+          return {
+            ok: false,
+            kind,
+            error: `全局配套材料库中未找到模板「${targetId}」${sample !== '' ? `；可选模板参考：${sample}` : ''}`,
+            total: 0,
+            shown: 0,
+            items: [],
+          }
+        }
+        const rawBody = entry.kind === 'ppt' && entry.deck != null
+          ? JSON.stringify(entry.deck, null, 2)
+          : entry.template
+        const truncated = rawBody.length > maxChars
+        const shownBody = truncated ? rawBody.slice(0, maxChars) : rawBody
+        return {
+          ok: true,
+          kind,
+          total: 1,
+          shown: 1,
+          items: [{
+            id: entry.id,
+            name: entry.name,
+            type: entry.kind ?? 'doc',
+            ...(entry.description ? { summary: entry.description.slice(0, 120) } : {}),
+            updatedAt: entry.updatedAt,
+          }],
+          detail: {
+            id: entry.id,
+            name: entry.name,
+            title: entry.name,
+            kind: entry.kind ?? 'doc',
+            ...(entry.description ? { description: entry.description } : {}),
+            updatedAt: entry.updatedAt,
+            content: shownBody,
+            assets: entry.assets,
+            totalChars: rawBody.length,
+            truncated,
+          },
+        }
+      }
       let templates = listDeliverableTemplates(assetRoot)
       if (kw !== '') {
         templates = templates.filter((t) =>
@@ -750,12 +1049,13 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           || String(t.description ?? '').toLowerCase().includes(kw),
         )
       }
-      const sliced = templates.slice(0, 40)
+      const sliced = templates.slice(offset, offset + limit)
       return {
         ok: true,
         kind,
         total: templates.length,
         shown: sliced.length,
+        offset,
         items: sliced.map((t) => ({
           id: t.id,
           name: t.name,
@@ -767,11 +1067,11 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
-/** Prompt 197 / Prompt 279 工具 9：受控全局资产库统一动作（节点管理 / 封面管理与 Word 导入 / 配套材料模板库 / 打开管理页） */
+/** Prompt 197 / Prompt 279 / Prompt 353 / Prompt 354 工具 9：受控全局资产库统一动作（三形态节点管理与批改 / 封面管理与 Word 导入 / 配套材料模板库 / 打开管理页） */
 export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点）、batch_create_nodes（单次原子批量新建 1–200 个节点，按模板拆节点时务必合并为单次调用以生成单个确认提案，禁止拆成多次 create_node）、update_node（修改节点）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树与节点绑定，自动做完整覆盖与 DAG 防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖关系，自动防成环）、create_cover（新建封面）、update_cover（修改封面）、import_cover（从白名单上传 .docx 导入封面）、create_deliverable_template（新建配套材料模板）、open_manager（返回管理页跳转动作）。严禁任何删除操作与高危脚本字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
+    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持 nodeKind="form"|"fixed"|"generated"）、batch_create_nodes（单次原子批量新建 1–200 个混合形态节点）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、模式切换与验收标准）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持直接传 key、节点 id 或精确标题且优先同场景标签自动无歧义解析，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看三形态黄金示范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【三形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；批量修改多个已有节点时务必合并为单次 batch_update_nodes（严禁拆成几十次 update_node）；若场景配置完成后需挂载框架，用 1 次 update_scenario_framework 同步写齐章树、节绑定与 deps 依赖。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
     parameters: {
       action: {
         type: 'string',
@@ -780,6 +1080,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           'create_node',
           'batch_create_nodes',
           'update_node',
+          'batch_update_nodes',
           'create_scenario',
           'update_scenario_framework',
           'update_scenario_deps',
@@ -787,6 +1088,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           'update_cover',
           'import_cover',
           'create_deliverable_template',
+          'update_deliverable_template',
           'open_manager',
         ],
         description: '资产库动作类型（不包含任何删除动作）',
@@ -798,26 +1100,41 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       },
       scenario: { type: 'string', description: '可选：节点库操作或打开节点管理时的场景名称' },
       nodeId: { type: 'string', description: '可选：update_node 时的目标节点 id、key 或精确标题' },
+      nodeKind: {
+        type: 'string',
+        enum: ['generated', 'fixed', 'form'],
+        description: '可选：create_node / batch_create_nodes 的节点形态（form 表单类 / fixed 固定模板 / generated 生成类）；传入 form 对象时自动推断为 form',
+      },
+      mode: {
+        type: 'string',
+        enum: ['generated', 'fixed'],
+        description: '可选：create_node / batch_create_nodes / update_node 时的节点执行模式（generated 生成类 / fixed 固定模板）',
+      },
+      form: nodeFormParamSchema,
       coverId: { type: 'string', description: '可选：update_cover 时的目标封面 ID 或名称' },
+      templateId: { type: 'string', description: '可选：update_deliverable_template 时的目标配套材料模板 ID 或精确名称' },
       file: { type: 'string', description: '可选：import_cover 时的白名单上传 .docx 附件文件名或相对路径' },
       title: { type: 'string', description: '可选：节点标题 / 封面名称 / 配套材料模板名称' },
-      prompt: { type: 'string', description: '可选：节点写作提示词或配套材料模板简介。编写节点提示词时，二级标题（##）必须严格使用工作台标准六栏：## 【产出内容】、## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（细分小节用 ###，严禁自创非标准 ## 标题）' },
+      prompt: { type: 'string', description: '可选：节点写作提示词或配套材料模板简介。生成类节点二级标题（##）必须严格使用标准 5 栏：## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，不要写已废弃的 ## 【产出内容】；## 【表达逻辑】须写清本节专属论证顺序与必含要素（避免空泛套话）；## 【格式要求】系统自动保底工作台 6 条排版协议，无需写通用公文废话，仅按需补充专属表名与列名；## 【内容长短】给具体字数/段落区间' },
       deps: { type: 'array', items: { type: 'string' }, description: '可选：节点参考依赖说明列表' },
       tags: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的自定义标签列表' },
       skills: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的技能白名单列表' },
-      acceptance: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的验收标准条目列表' },
-      content: { type: 'string', description: '可选：封面 Markdown / 配套材料模板正文 / 固定节点正文' },
-      allowLargeShrink: { type: 'boolean', description: '可选：修改已有节点提示词/正文或已有封面 Markdown 时，新内容低于原内容 30% 的防误删放行开关（默认 false）' },
-      group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」' },
+      acceptance: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的 AI 审查验收标准条目列表（生成类节点强烈建议配 2–5 条具体可核查标准，勿留空）' },
+      content: { type: 'string', description: '可选：封面 Markdown / 配套材料模板正文 / 固定节点正文。固定模板正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），支持 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}（表内自动将换行转 <br>、| 转 \\| 不撑散表格）；封面与配套材料正文同样支持 {{变量#br=...}} 与表内 {{ai:...}} 安全填充。' },
+      allowLargeShrink: { type: 'boolean', description: '可选：修改已有节点提示词/正文、封面 Markdown 或配套材料模板正文时，新内容低于原内容 30% 的防误删放行开关（默认 false）' },
+      group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」或「00-自定义表单」' },
       nodes: {
         type: 'array',
-        description: '可选：batch_create_nodes 时的待建节点数组（1–200 个），每项含 title（必填）、group、prompt、content、tags、skills、acceptance',
+        description: '可选：batch_create_nodes 时的待建节点数组（单次上限 200，建议先调 node_guide 对齐标杆再按章分批 10–25 节精写），支持混合三形态——示范骨架：① form：{title, nodeKind:"form", form:{title, exposeVars:true, fields:[{key:"project.name",label:"项目名称",type:"text",required:true},{key:"project.items",label:"清单",type:"table",columns:[...]}]}}；② fixed：{title, nodeKind:"fixed", content:"| 项 | 值 |\\n|---|---|\\n| 名称 | {{project.name}} |\\n| 摘要 | {{ai:摘要|≤80字|deps=u-1}} |"}；③ generated：{title, nodeKind:"generated", prompt:"## 【表达逻辑】\\n一、… 二、…\\n## 【格式要求】\\n必含《XX表》(列：A|B|C)\\n## 【内容长短】\\n900–1300字", acceptance:["标准1","标准2","标准3"]}',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
             title: { type: 'string', required: true },
             group: { type: 'string' },
+            nodeKind: { type: 'string', enum: ['generated', 'fixed', 'form'] },
+            mode: { type: 'string', enum: ['generated', 'fixed'] },
+            form: nodeFormParamSchema,
             prompt: { type: 'string' },
             content: { type: 'string' },
             tags: { type: 'array', items: { type: 'string' } },
@@ -826,12 +1143,32 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           },
         },
       },
+      updates: {
+        type: 'array',
+        description: '可选：batch_update_nodes 时的待修改节点数组（1–200 项，批量精修多个节点时务必合并为单次调用，先调 node_guide 对齐颗粒度），每项含 nodeId（必填，支持 id/key/精确标题）及待改字段——示范：① 精修生成类：{nodeId, prompt:"## 【表达逻辑】\\n一、… 二、…\\n## 【格式要求】\\n必含《对照表》(列：维度|现状|目标)\\n## 【内容长短】\\n900–1200字", acceptance:["含对照表","口径一致"]}；② 改固定模板：{nodeId, content:"…{{var}}…{{ai:槽位|指引}}…"}；③ 改表单：{nodeId, form:{title, exposeVars:true, fields:[...]}}',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            nodeId: { type: 'string', required: true },
+            title: { type: 'string' },
+            mode: { type: 'string', enum: ['generated', 'fixed'] },
+            prompt: { type: 'string' },
+            content: { type: 'string' },
+            form: nodeFormParamSchema,
+            tags: { type: 'array', items: { type: 'string' } },
+            skills: { type: 'array', items: { type: 'string' } },
+            acceptance: { type: 'array', items: { type: 'string' } },
+            allowLargeShrink: { type: 'boolean' },
+          },
+        },
+      },
       description: { type: 'string', description: '可选：create_scenario / update_scenario_framework 的场景描述' },
       docFormatId: { type: 'string', description: '可选：create_scenario / update_scenario_framework 绑定的默认合稿格式 ID' },
       framework: { type: 'string', description: '可选：update_scenario_framework / update_scenario_deps 的框架名称（缺省为默认框架）' },
       slots: {
         type: 'array',
-        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task）',
+        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task，一次同步写齐章树、节绑定与 deps 依赖）。task 槽位的 key 支持传节点库 key、节点 id 或精确标题（同名时优先当前场景标签自动无歧义解析）',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -893,10 +1230,26 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
                 id: { type: 'string', required: true },
                 key: { type: 'string', required: true },
                 title: { type: 'string', required: true },
+                nodeKind: { type: 'string' },
+              },
+            },
+          },
+          updatedCount: { type: 'integer' },
+          updatedNodes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                key: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                changed: { type: 'array', items: { type: 'string' }, required: true },
               },
             },
           },
           changed: { type: 'array', items: { type: 'string' } },
+          qualityWarnings: { type: 'array', items: { type: 'string' } },
           uiAction: uiActionSchema,
         },
       },
@@ -911,15 +1264,22 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           return textBlock(lines.join('\n'))
         }
         if (value.needsConfirmation === true) {
-          const tokenHint = value.confirmToken ? `\n- 授权令牌（confirmToken）：${value.confirmToken}` : ''
-          return textBlock(`【待用户确认】${value.preview ?? ''}${tokenHint}\n\n请立刻结束本轮回复，向用户展示以上预览摘要并等待用户明确回复同意；严禁在同一轮内自行调用 confirmed=true（后端会拦截同轮自批）。待用户下一轮确认后，再携带此 confirmToken 与 confirmed=true 落盘。`)
+          const qaHint = Array.isArray(value.qualityWarnings) && value.qualityWarnings.length > 0
+            ? `\n\n【质量体检提醒（非阻断，建议一并告知用户或在修订时完善）】\n${value.qualityWarnings.map((w: string) => `- ${w}`).join('\n')}`
+            : ''
+          return textBlock(`【待用户确认】${value.preview ?? ''}${qaHint}\n\n${formatConfirmPendingFooter(value.confirmToken)}`)
         }
         const lines = [`✓ 已完成资产库操作（${value.action}）`]
         if (value.preview) lines.push(`- ${value.preview}`)
         if (Array.isArray(value.createdNodes) && value.createdNodes.length > 0) {
-          lines.push(`- 本批新建节点（共 ${value.createdNodes.length} 个）：`)
+          lines.push(`- 本批新建节点（共 ${value.createdNodes.length} 个，以下 id | key | title 可直接用于 update_scenario_framework 绑定）：`)
           for (const n of value.createdNodes) {
-            lines.push(`  · ${n.title} | ID：${n.id}（${n.key}）`)
+            lines.push(`  - ${n.id} | ${n.key} | ${n.title}${n.nodeKind ? ` [${n.nodeKind}]` : ''}`)
+          }
+        } else if (Array.isArray(value.updatedNodes) && value.updatedNodes.length > 0) {
+          lines.push(`- 本批更新节点（共 ${value.updatedNodes.length} 个）：`)
+          for (const n of value.updatedNodes) {
+            lines.push(`  - ${n.id} | ${n.key} | ${n.title}（已改：${n.changed.length > 0 ? n.changed.join('、') : '无变更'}）`)
           }
         } else if (value.nodeId) {
           lines.push(`- 节点 ID：${value.nodeId}${value.nodeKey ? `（${value.nodeKey}）` : ''}`)
@@ -927,6 +1287,10 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         if (value.coverId) lines.push(`- 封面 ID：${value.coverId}`)
         if (value.templateId) lines.push(`- 模板 ID：${value.templateId}`)
         if (value.changed != null && value.changed.length > 0) lines.push(`- 已更新字段：${value.changed.join('、')}`)
+        if (Array.isArray(value.qualityWarnings) && value.qualityWarnings.length > 0) {
+          lines.push('- ⚠ 质量体检提示：')
+          for (const w of value.qualityWarnings) lines.push(`  - ${w}`)
+        }
         if (value.uiAction != null && value.uiAction.label) {
           lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转定位查看。`)
         }
@@ -966,349 +1330,13 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      if (action === 'create_node' || action === 'batch_create_nodes' || action === 'update_node') {
-        const scRes = resolveScenarioByQuery(deps, args.scenario, true)
-        if (!scRes.ok) {
-          return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
-        }
-        const sc = scRes.scenario
-        const { nodesDir, manifestFile } = scenarioLibraryPaths(sc)
-        await ensureNodeLibraryBootstrap(nodesDir, manifestFile)
-
-        const tagsRes = validateNodeStringArrayArg(args.tags, 'tags')
-        if (!tagsRes.ok) return { ok: false, action, error: tagsRes.error }
-        const skillsRes = validateNodeSkillsArg(args.skills)
-        if (!skillsRes.ok) return { ok: false, action, error: skillsRes.error }
-        const acceptanceRes = validateNodeStringArrayArg(args.acceptance, 'acceptance')
-        if (!acceptanceRes.ok) return { ok: false, action, error: acceptanceRes.error }
-
-        if (action === 'batch_create_nodes') {
-          const rawNodes = Array.isArray(args.nodes) ? args.nodes : []
-          if (rawNodes.length === 0) {
-            return { ok: false, action, error: `batch_create_nodes 需要提供非空的 nodes 数组（1–${BATCH_CREATE_NODES_MAX} 个节点）` }
-          }
-          if (rawNodes.length > BATCH_CREATE_NODES_MAX) {
-            return { ok: false, action, error: `单次 batch_create_nodes 最多创建 ${BATCH_CREATE_NODES_MAX} 个节点（当前 ${rawNodes.length} 个），请按章分批调用` }
-          }
-          interface ValidatedBatchNode {
-            title: string
-            group?: string
-            nodeKind: 'generated' | 'fixed'
-            prompt: string
-            content: string
-            tags?: string[]
-            skills?: string[]
-            acceptance?: string[]
-          }
-          const validated: ValidatedBatchNode[] = []
-          for (let i = 0; i < rawNodes.length; i += 1) {
-            const item = rawNodes[i] as { [key: string]: unknown }
-            const idxLabel = `第 ${i + 1} 项`
-            const itemTitle = String(item?.title ?? '').trim()
-            if (itemTitle === '') return { ok: false, action, error: `batch_create_nodes ${idxLabel}缺少非空 title` }
-            const itemGroup = typeof item?.group === 'string' && item.group.trim() !== ''
-              ? item.group.trim()
-              : (typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined)
-            const itemPrompt = typeof item?.prompt === 'string' ? item.prompt : ''
-            const itemContent = typeof item?.content === 'string' ? item.content : ''
-            const headingErr = validateNodePromptHeadings(itemPrompt)
-            if (headingErr != null) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${headingErr}` }
-            const itemTags = validateNodeStringArrayArg(item?.tags !== undefined ? item.tags : args.tags, 'tags')
-            if (!itemTags.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemTags.error}` }
-            const itemSkills = validateNodeSkillsArg(item?.skills !== undefined ? item.skills : args.skills)
-            if (!itemSkills.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemSkills.error}` }
-            const itemAcc = validateNodeStringArrayArg(item?.acceptance !== undefined ? item.acceptance : args.acceptance, 'acceptance')
-            if (!itemAcc.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemAcc.error}` }
-            const itemKind = itemContent.trim() !== '' && itemPrompt.trim() === '' ? 'fixed' : 'generated'
-            validated.push({
-              title: itemTitle,
-              ...(itemGroup !== undefined ? { group: itemGroup } : {}),
-              nodeKind: itemKind,
-              prompt: itemPrompt,
-              content: itemContent,
-              ...(itemTags.value !== undefined ? { tags: itemTags.value } : {}),
-              ...(itemSkills.value !== undefined ? { skills: itemSkills.value } : {}),
-              ...(itemAcc.value !== undefined ? { acceptance: itemAcc.value } : {}),
-            })
-          }
-
-          const batchPayload = {
-            scenario: sc.name,
-            nodes: validated.map((v) => ({ title: v.title, group: v.group ?? '', nodeKind: v.nodeKind, promptLen: v.prompt.length, contentLen: v.content.length })),
-          }
-          const guard = checkLibraryConfirmGuard(exec, action, batchPayload, args.confirmed === true, args.confirmToken)
-          if (!guard.ok) {
-            const sampleTitles = validated.slice(0, 8).map((v) => `${v.group ? `[${v.group}] ` : ''}${v.title}`).join('、')
-            const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
-            const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-            const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量新建 ${sampleTitles}${moreText}`
-            const confirmSummary = `共新建 ${validated.length} 个节点（场景：${sc.name}）`
-            const confirmDetails = validated.map((v, idx) => `${idx + 1}. ${v.group ? `[${v.group}] ` : ''}${v.title}`)
-            return {
-              ok: true,
-              action,
-              needsConfirmation: true,
-              confirmToken: guard.confirmToken,
-              scenario: sc.name,
-              createdCount: validated.length,
-              preview: previewText,
-              uiAction: {
-                kind: 'confirm_action',
-                label: `确认新建（${validated.length}个节点）`,
-                confirmToken: guard.confirmToken,
-                confirmPreview: previewText.slice(0, 160),
-                confirmSummary,
-                confirmDetails,
-                confirmStatus: 'pending',
-              },
-            }
-          }
-
-          try {
-            const batchRes = await batchCreateScenarioNodes({
-              nodesDir,
-              manifestFile,
-              items: validated.map((v) => ({
-                nodeKind: v.nodeKind,
-                title: v.title,
-                ...(v.group !== undefined ? { group: v.group } : {}),
-                ...(v.prompt.trim() !== '' ? { prompt: v.prompt } : {}),
-                ...(v.nodeKind === 'fixed' ? { templateText: v.content } : {}),
-                ...(v.tags !== undefined ? { tags: v.tags } : {}),
-                ...(v.skills !== undefined ? { skills: v.skills } : {}),
-                ...(v.acceptance !== undefined ? { acceptance: v.acceptance } : {}),
-              })),
-            })
-            const createdNodes = batchRes.created.map((r) => ({ id: r.id, key: r.key, title: r.title }))
-            syncSharedNodesManifests(deps, nodesDir, manifestFile)
-            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
-            deps.log?.('host tool library action', {
-              action,
-              scenario: sc.name,
-              createdCount: createdNodes.length,
-              firstNodeId: createdNodes[0]?.id,
-            })
-            const first = createdNodes[0]
-            return {
-              ok: true,
-              action,
-              needsConfirmation: false,
-              scenario: sc.name,
-              ...(first != null ? { nodeId: first.id, nodeKey: first.key, title: first.title } : {}),
-              createdCount: createdNodes.length,
-              createdNodes,
-              preview: `已在场景《${sc.name}》节点库中批量新建 ${createdNodes.length} 个节点`,
-              uiAction: {
-                kind: 'open_manager',
-                label: first != null ? `在节点库定位「${first.title}」` : '打开节点库查看',
-                manager: 'nodes',
-                scenario: sc.name,
-                ...(first != null ? { nodeKey: first.key } : {}),
-              },
-            }
-          } catch (e) {
-            return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
-          }
-        }
-
-        if (action === 'create_node') {
-          const title = String(args.title ?? '').trim()
-          if (title === '') return { ok: false, action, error: 'create_node 需要提供非空的 title（节点标题）' }
-          const prompt = typeof args.prompt === 'string' ? args.prompt : ''
-          const promptHeadingErr = validateNodePromptHeadings(prompt)
-          if (promptHeadingErr != null) return { ok: false, action, error: promptHeadingErr }
-          const content = typeof args.content === 'string' ? args.content : ''
-          const nodeKind = content.trim() !== '' && prompt.trim() === '' ? 'fixed' : 'generated'
-          const nodeGroup = typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined
-          const createGuard = checkLibraryConfirmGuard(
-            exec,
-            action,
-            { scenario: sc.name, title, group: nodeGroup ?? '', nodeKind, prompt, content, tags: tagsRes.value ?? null, skills: skillsRes.value ?? null, acceptance: acceptanceRes.value ?? null },
-            args.confirmed === true,
-            args.confirmToken,
-          )
-          if (!createGuard.ok) {
-            const extras: string[] = []
-            if (nodeGroup !== undefined) extras.push(`分组：${nodeGroup}`)
-            if (tagsRes.value != null && tagsRes.value.length > 0) extras.push(`标签：${tagsRes.value.join('、')}`)
-            if (skillsRes.value != null && skillsRes.value.length > 0) extras.push(`技能白名单：${skillsRes.value.join('、')}`)
-            if (acceptanceRes.value != null && acceptanceRes.value.length > 0) extras.push(`验收标准：${acceptanceRes.value.length} 条`)
-            const extraText = extras.length > 0 ? `（${extras.join('；')}）` : ''
-            const bypassPrefix = createGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-            return {
-              ok: true,
-              action,
-              needsConfirmation: true,
-              confirmToken: createGuard.confirmToken,
-              scenario: sc.name,
-              title,
-              preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：新建${nodeKind === 'fixed' ? '固定模板' : '生成'}节点《${title}》${extraText}`,
-            }
-          }
-          try {
-            // 仅透传安全字段，严格禁止 cmd / output / card / form 等结构或执行字段
-            const res = await createScenarioNode({
-              nodesDir,
-              manifestFile,
-              nodeKind,
-              title,
-              ...(nodeGroup !== undefined ? { group: nodeGroup } : {}),
-              ...(prompt.trim() !== '' ? { prompt } : {}),
-              ...(nodeKind === 'fixed' ? { templateText: content } : {}),
-              ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
-              ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
-              ...(acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
-            })
-            syncSharedNodesManifests(deps, nodesDir, manifestFile)
-            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
-            deps.log?.('host tool library action', {
-              action,
-              scenario: sc.name,
-              nodeId: res.id,
-              nodeKey: res.key,
-              nodeKind,
-            })
-            return {
-              ok: true,
-              action,
-              needsConfirmation: false,
-              scenario: sc.name,
-              nodeId: res.id,
-              nodeKey: res.key,
-              title: res.title,
-              preview: `已在场景《${sc.name}》节点库中新建节点《${res.title}》`,
-              uiAction: {
-                kind: 'open_manager',
-                label: `在节点库查看「${res.title}」`,
-                manager: 'nodes',
-                scenario: sc.name,
-                nodeKey: res.key,
-              },
-            }
-          } catch (e) {
-            return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
-          }
-        }
-
-        // action === 'update_node'
-        const targetRef = String(args.nodeId ?? '').trim()
-        if (targetRef === '') return { ok: false, action, error: 'update_node 需要提供 nodeId（目标节点 ID 或 key）' }
-        const lib = await loadNodeLibrary(nodesDir)
-        const qLower = targetRef.toLowerCase()
-        const hit = lib.defs.find((d) => d.id.toLowerCase() === qLower || d.key.toLowerCase() === qLower)
-          ?? lib.defs.find((d) => d.title.trim().toLowerCase() === qLower)
-        if (hit == null) {
-          return { ok: false, action, error: `在场景《${sc.name}》节点库中未找到节点：${targetRef}` }
-        }
-        const nextTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
-        const nextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
-        const nextContent = typeof args.content === 'string' ? args.content : undefined
-        if (
-          nextTitle === undefined
-          && nextPrompt === undefined
-          && nextContent === undefined
-          && tagsRes.value === undefined
-          && skillsRes.value === undefined
-          && acceptanceRes.value === undefined
-        ) {
-          return { ok: false, action, error: 'update_node 至少需要提供 title、prompt、content、tags、skills 或 acceptance 之一' }
-        }
-
-        if (nextPrompt !== undefined) {
-          const promptHeadingErr = validateNodePromptHeadings(nextPrompt)
-          if (promptHeadingErr != null) return { ok: false, action, error: promptHeadingErr }
-        }
-        const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
-        if (nextPrompt !== undefined) {
-          const shrinkErr = checkLargeShrink(currentDetail.prompt, nextPrompt, allowLargeShrink, '节点提示词')
-          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
-        }
-        if (nextContent !== undefined) {
-          const shrinkErr = checkLargeShrink(currentDetail.templateText, nextContent, allowLargeShrink, '固定模板正文')
-          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
-        }
-
-        const willChange = [
-          ...(nextTitle !== undefined ? ['标题'] : []),
-          ...(nextPrompt !== undefined ? ['提示词'] : []),
-          ...(nextContent !== undefined ? ['固定正文'] : []),
-          ...(tagsRes.value !== undefined ? ['标签'] : []),
-          ...(skillsRes.value !== undefined ? ['技能白名单'] : []),
-          ...(acceptanceRes.value !== undefined ? ['验收标准'] : []),
-        ]
-        const updGuard = checkLibraryConfirmGuard(
-          exec,
-          action,
-          { scenario: sc.name, nodeKey: hit.key, nextTitle: nextTitle ?? null, nextPrompt: nextPrompt ?? null, nextContent: nextContent ?? null, tags: tagsRes.value ?? null, skills: skillsRes.value ?? null, acceptance: acceptanceRes.value ?? null },
-          args.confirmed === true,
-          args.confirmToken,
-        )
-        if (!updGuard.ok) {
-          const deltas: string[] = []
-          if (nextPrompt !== undefined) {
-            deltas.push(`提示词 ${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字`)
-          }
-          if (nextContent !== undefined) {
-            deltas.push(`固定正文 ${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`)
-          }
-          const deltaText = deltas.length > 0 ? `（${deltas.join('；')}）` : ''
-          const bypassPrefix = updGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-          return {
-            ok: true,
-            action,
-            needsConfirmation: true,
-            confirmToken: updGuard.confirmToken,
-            scenario: sc.name,
-            nodeId: hit.id,
-            nodeKey: hit.key,
-            title: nextTitle ?? hit.title,
-            changed: willChange,
-            preview: `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：修改节点「${hit.title}（${hit.id}）」的${willChange.join('、')}${deltaText}`,
-          }
-        }
-        try {
-          // 仅透传安全字段，严格禁止 cmd / output / card / form 等结构或执行字段
-          const res = await editScenarioNode({
-            nodesDir,
-            manifestFile,
-            key: hit.key,
-            ...(nextTitle !== undefined ? { title: nextTitle } : {}),
-            ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
-            ...(nextContent !== undefined ? { templateText: nextContent } : {}),
-            ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
-            ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
-            ...(acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
-          })
-          syncSharedNodesManifests(deps, nodesDir, manifestFile)
-          try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
-          deps.log?.('host tool library action', {
-            action,
-            scenario: sc.name,
-            nodeId: hit.id,
-            nodeKey: hit.key,
-            changed: res.changed,
-          })
-          return {
-            ok: true,
-            action,
-            needsConfirmation: false,
-            scenario: sc.name,
-            nodeId: hit.id,
-            nodeKey: hit.key,
-            title: nextTitle ?? hit.title,
-            changed: res.changed,
-            preview: `已更新场景《${sc.name}》节点「${nextTitle ?? hit.title}（${hit.id}）」`,
-            uiAction: {
-              kind: 'open_manager',
-              label: `查看节点：${nextTitle ?? hit.title}（${hit.id}）`,
-              manager: 'nodes',
-              scenario: sc.name,
-              nodeKey: hit.key,
-            },
-          }
-        } catch (e) {
-          return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
-        }
+      if (
+        action === 'create_node'
+        || action === 'batch_create_nodes'
+        || action === 'update_node'
+        || action === 'batch_update_nodes'
+      ) {
+        return handleLibraryNodeAction(deps, { ...args, action }, exec)
       }
 
       if (action === 'create_scenario') {
@@ -1378,11 +1406,29 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
         const sc = scRes.scenario
         let nextSlots: FrameworkSlot[]
+        const rawSlotTitles: string[] = []
         try {
-          nextSlots = normalizeFrameworkSlotsInput(args.slots)
+          const preppedSlots = Array.isArray(args.slots)
+            ? args.slots.map((item) => {
+                if (item != null && typeof item === 'object' && !Array.isArray(item)) {
+                  const o = item as { [k: string]: unknown }
+                  const rawTitle = typeof o.title === 'string' ? o.title.trim() : ''
+                  rawSlotTitles.push(rawTitle)
+                  if (o.type === 'task' && String(o.key ?? '').trim() === '') {
+                    const fallbackKey = String(o.id ?? '').trim() || rawTitle
+                    if (fallbackKey !== '') return { ...o, key: fallbackKey }
+                  }
+                } else {
+                  rawSlotTitles.push('')
+                }
+                return item
+              })
+            : args.slots
+          nextSlots = normalizeFrameworkSlotsInput(preppedSlots)
         } catch (e) {
           return { ok: false, action, error: 'slots 不合法：' + (e instanceof Error ? e.message : String(e)) }
         }
+        nextSlots = await resolveFrameworkSlotKeys(sc, nextSlots, rawSlotTitles)
         const fwName = typeof args.framework === 'string' ? args.framework.trim() : ''
         const validated = validateScenarioFrameworkCandidate(sc, nextSlots, fwName)
         if (!validated.ok) return { ok: false, action, scenario: sc.name, error: validated.error }
@@ -1732,6 +1778,112 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
         } finally {
           try { rmSync(tmpAssetsDir, { recursive: true, force: true }) } catch { /* ignore */ }
+        }
+      }
+
+      if (action === 'update_deliverable_template') {
+        const ref = String(args.templateId ?? args.title ?? '').trim()
+        if (ref === '') {
+          return { ok: false, action, error: 'update_deliverable_template 需要提供 templateId（目标配套材料模板 ID 或精确名称）' }
+        }
+        const hit = resolveDeliverableTemplateEntry(assetRoot, ref)
+        if (hit == null) {
+          return { ok: false, action, error: `全局配套材料库中未找到模板：${ref}` }
+        }
+        const hasExplicitId = String(args.templateId ?? '').trim() !== ''
+        const rawTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
+        const nextTitle = rawTitle !== undefined && (hasExplicitId || rawTitle !== hit.name) ? rawTitle : undefined
+        const nextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
+        const nextContent = typeof args.content === 'string' ? args.content : undefined
+        if (nextTitle === undefined && nextPrompt === undefined && nextContent === undefined) {
+          return { ok: false, action, error: 'update_deliverable_template 至少需要提供 title（改名）、prompt（简介）或 content（模板正文）之一' }
+        }
+        if (nextTitle !== undefined) {
+          if (nextTitle.length > 80) return { ok: false, action, error: '配套材料模板名称最长 80 个字' }
+          if (nextTitle !== hit.name && listDeliverableTemplates(assetRoot).some((t) => t.id !== hit.id && t.name === nextTitle)) {
+            return { ok: false, action, error: `全局配套材料库已存在同名模板：${nextTitle}` }
+          }
+        }
+        if (nextContent !== undefined) {
+          if (hit.kind === 'ppt') {
+            return { ok: false, action, error: '目标模板是 PPT 配套材料模板，暂不支持通过 content 修改 Markdown 正文' }
+          }
+          if (nextContent.trim() === '') {
+            return { ok: false, action, error: '配套材料模板正文不能为空' }
+          }
+          const bytes = Buffer.byteLength(nextContent, 'utf8')
+          if (bytes > TEMPLATE_MAX_BYTES) {
+            return { ok: false, action, error: `配套材料模板正文超长（${bytes} 字节，上限 ${TEMPLATE_MAX_BYTES} 字节）` }
+          }
+          const shrinkErr = checkLargeShrink(hit.template, nextContent, allowLargeShrink, '配套材料模板正文')
+          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
+          const precheck = inspectFixedTemplateSummary(nextContent, {})
+          if (!precheck.ok) {
+            return { ok: false, action, error: `配套材料模板语法错误：${precheck.error}` }
+          }
+        }
+        const willChange = [
+          ...(nextTitle !== undefined ? ['名称'] : []),
+          ...(nextPrompt !== undefined ? ['简介'] : []),
+          ...(nextContent !== undefined ? ['模板正文'] : []),
+        ]
+        const udGuard = checkLibraryConfirmGuard(
+          exec,
+          action,
+          { templateId: hit.id, nextTitle: nextTitle ?? null, nextPrompt: nextPrompt ?? null, nextContent: nextContent ?? null },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!udGuard.ok) {
+          const deltas: string[] = []
+          if (nextTitle !== undefined && nextTitle !== hit.name) deltas.push(`名称 ${hit.name} → ${nextTitle}`)
+          if (nextPrompt !== undefined) deltas.push('简介已更新')
+          if (nextContent !== undefined) {
+            deltas.push(`正文 ${hit.template.trim().length} → ${nextContent.trim().length} 字`)
+          }
+          const deltaText = deltas.length > 0 ? `（${deltas.join('；')}）` : ''
+          const bypassPrefix = udGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            confirmToken: udGuard.confirmToken,
+            templateId: hit.id,
+            title: nextTitle ?? hit.name,
+            changed: willChange,
+            preview: `${bypassPrefix}将修改全局配套材料模板《${hit.name}》（${hit.id}）的${willChange.join('、')}${deltaText}。注意：将修改全局模板库，影响后续选用该模板的项目。`,
+          }
+        }
+        try {
+          const updated = updateDeliverableTemplate(assetRoot, hit.id, {
+            ...(nextTitle !== undefined ? { name: nextTitle } : {}),
+            ...(nextPrompt !== undefined ? { description: nextPrompt } : {}),
+            ...(nextContent !== undefined ? { template: nextContent } : {}),
+          })
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          deps.log?.('host tool library action', {
+            action,
+            templateId: updated.id,
+            title: updated.name,
+            changed: willChange,
+          })
+          return {
+            ok: true,
+            action,
+            needsConfirmation: false,
+            templateId: updated.id,
+            title: updated.name,
+            changed: willChange,
+            preview: `已更新全局配套材料模板《${updated.name}》（${willChange.join('、')}）`,
+            uiAction: {
+              kind: 'open_manager',
+              label: `在配套材料库中查看「${updated.name}」`,
+              manager: 'deliverables',
+              templateId: updated.id,
+            },
+          }
+        } catch (e) {
+          return { ok: false, action, error: e instanceof Error ? e.message : String(e) }
         }
       }
 

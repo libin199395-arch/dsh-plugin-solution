@@ -1,0 +1,1180 @@
+/**
+ * 项目正规素材库入库与按需节点绑定、多前置表单智能自动路由与正式提交、未提交表单开工护栏（adapter 层）。
+ */
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname } from 'node:path'
+import { listCovers, readCoverJson, readProjectCoverMd, resolveCoverPreview, saveProjectCover } from '../coverlib.js'
+import { emitImEvent } from '../driver.js'
+import {
+  formDraftFile,
+  formOutputAbs,
+  formOutputRel,
+  formValuesFile,
+  readFormDraft,
+  readFormFullValues,
+  readStoredFormData,
+  renderInfoList,
+  summaryOf,
+  validateFormValues,
+  writeStoredFormData,
+} from '../form.js'
+import { isProjectInfoForm } from '../formschema.js'
+import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { normalizeInputs, placeInLibrary, recordImport } from '../materials.js'
+import { headingNumbersOf } from '../outline.js'
+import { invalidateStateSnapshot } from '../routes/state.js'
+import { displayStage, type Board, type Unit, type UnitForm } from '../schema.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
+import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import {
+  agentCwdOf,
+  hostAssetRootOf,
+  resolveNodeOrModuleInBoard,
+  resolveUnitInBoard,
+  resolveWhitelistedAttachment,
+  type HostToolsDeps,
+} from './shared.js'
+
+export interface ImportedLibraryMaterial {
+  name: string
+  rel: string
+  duplicate: boolean
+}
+
+export interface ResolvedMaterialCandidate {
+  requested: string
+  name: string
+  abs: string
+  bytes: number
+}
+
+export interface ProjectFormFieldDesc {
+  key: string
+  label: string
+  required: boolean
+  type: string
+}
+
+export interface ProjectFormTableFieldDesc {
+  key: string
+  label: string
+  required: boolean
+  columns: Array<{ key: string; label: string }>
+}
+
+export interface ProjectFormDescriptor {
+  unitId: string
+  title: string
+  fields: ProjectFormFieldDesc[]
+  tableFields: ProjectFormTableFieldDesc[]
+}
+
+export interface UnsubmittedFormInfo {
+  unitId: string
+  title: string
+  status: string
+  hasDraft: boolean
+}
+
+export interface FilledFormResult {
+  unitId: string
+  title: string
+  submitted: boolean
+  filledFields: string[]
+  filledTables: Array<{ key: string; label: string; rowCount: number }>
+  missingRequiredFields: string[]
+}
+
+function sanitizeMaterialFileName(raw: string): string {
+  const base = basename(String(raw ?? '').replace(/\\/g, '/').trim())
+    .replace(/[\0<>:"/\\|?*]/g, '_')
+    .replace(/^\.+/, '')
+    .trim()
+  return base !== '' ? base.slice(0, 160) : '参考素材'
+}
+
+/** 校验并解析白名单聊天上传参考文档列表（最多 30 个，按绝对路径去重） */
+export function resolveMaterialCandidates(
+  deps: HostToolsDeps,
+  rawFiles: unknown,
+  projectDir: string | undefined,
+  fallbackCwd?: string,
+): { ok: true; items: ResolvedMaterialCandidate[] } | { ok: false; error: string } {
+  if (!Array.isArray(rawFiles)) return { ok: true, items: [] }
+  const names = rawFiles
+    .map((x) => (typeof x === 'string' ? x.trim() : ''))
+    .filter((x) => x !== '')
+    .slice(0, 30)
+  if (names.length === 0) return { ok: true, items: [] }
+
+  const items: ResolvedMaterialCandidate[] = []
+  const seenAbs = new Set<string>()
+  for (const requested of names) {
+    const normReq = requested.replace(/\\/g, '/')
+    const explicitLibPath = normReq.startsWith('素材库/') || normReq.startsWith('_源/') || normReq.startsWith('成果/')
+    let resolved = explicitLibPath
+      ? resolveWhitelistedAttachment(deps, requested, projectDir, fallbackCwd)
+      : (() => {
+        if (projectDir != null && projectDir !== '' && !normReq.includes('/')) {
+          const imSub = resolveWhitelistedAttachment(deps, '_im/' + normReq, projectDir, fallbackCwd)
+          if (imSub.ok) return imSub
+        }
+        const chatFirst = resolveWhitelistedAttachment(deps, requested, undefined, fallbackCwd)
+        if (chatFirst.ok) return chatFirst
+        return resolveWhitelistedAttachment(deps, requested, projectDir, fallbackCwd)
+      })()
+    if (!resolved.ok) {
+      return { ok: false, error: `参考附件「${requested}」无法入库：${resolved.error}` }
+    }
+    const key = process.platform === 'win32' ? resolved.file.abs.toLowerCase() : resolved.file.abs
+    if (seenAbs.has(key)) continue
+    seenAbs.add(key)
+    items.push({
+      requested,
+      name: sanitizeMaterialFileName(resolved.file.fileName || requested),
+      abs: resolved.file.abs,
+      bytes: resolved.file.bytes,
+    })
+  }
+  return { ok: true, items }
+}
+
+/**
+ * 将已通过白名单校验的附件通过正规素材库 API（`placeInLibrary` + `recordImport`）入库到 `<project>/素材库/`：
+ *  - 同内容自动 SHA-1 去重（`duplicate: true`，不建冗余副本）；
+ *  - 同名异内容自动按 `-v2` 版本链落盘，并登记到 `素材库/索引.md` 台账。
+ */
+export function importMaterialsToProjectLibrary(
+  projectDir: string,
+  items: readonly ResolvedMaterialCandidate[],
+  opts?: { nodeId?: string },
+): ImportedLibraryMaterial[] {
+  if (items.length === 0) return []
+  const out: ImportedLibraryMaterial[] = []
+  const nodeId = typeof opts?.nodeId === 'string' ? opts.nodeId.trim() : ''
+  for (const item of items) {
+    const buf = readFileSync(item.abs)
+    const placed = placeInLibrary(projectDir, item.name, buf)
+    if (!placed.duplicate) {
+      recordImport(projectDir, {
+        file: placed.name,
+        bytes: placed.bytes,
+        sha1: placed.sha1,
+        how: 'chat',
+        originPath: item.requested,
+        nodeId,
+      })
+    }
+    out.push({
+      name: placed.name,
+      rel: '素材库/' + placed.name,
+      duplicate: placed.duplicate,
+    })
+  }
+  return out
+}
+
+function collectSubtreeTaskNodes(board: Board, moduleId: string): Unit[] {
+  const childrenByParent = new Map<string, Unit[]>()
+  for (const n of board.nodes) {
+    if (n.status === 'canceled') continue
+    const pid = n.parent ?? ''
+    const list = childrenByParent.get(pid) ?? []
+    list.push(n)
+    childrenByParent.set(pid, list)
+  }
+  const out: Unit[] = []
+  const visited = new Set<string>([moduleId])
+  const queue: string[] = [moduleId]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    for (const child of childrenByParent.get(cur) ?? []) {
+      if (visited.has(child.id)) continue
+      visited.add(child.id)
+      if (child.type === 'module') {
+        queue.push(child.id)
+      } else if (child.type === 'task' && child.status !== 'canceled') {
+        out.push(child)
+      }
+    }
+  }
+  return out
+}
+
+/** 收集项目内全部有效非取消表单节点（项目基础信息表单置前，其余保持看板原顺序） */
+export function listProjectFormNodes(board: Board): Unit[] {
+  return board.nodes
+    .filter((n) => n.type === 'task' && n.status !== 'canceled' && n.form != null && Array.isArray(n.form.fields) && n.form.fields.length > 0)
+    .sort((a, b) => Number(isProjectInfoForm(b.id, b.form)) - Number(isProjectInfoForm(a.id, a.form)))
+}
+
+/** 提取项目全部前置表单的结构化描述（含每张表的标量字段与动态表格列定义） */
+export function describeProjectForms(board: Board): ProjectFormDescriptor[] {
+  return listProjectFormNodes(board).map((fn) => {
+    const form = fn.form!
+    const fields: ProjectFormFieldDesc[] = []
+    const tableFields: ProjectFormTableFieldDesc[] = []
+    for (const f of form.fields) {
+      if (f.type === 'table') {
+        if (tableFields.length >= 20) continue
+        tableFields.push({
+          key: f.key,
+          label: f.label,
+          required: f.required === true,
+          columns: (f.columns ?? []).map((c) => ({ key: c.key, label: c.label })),
+        })
+      } else {
+        if (fields.length >= 60) continue
+        fields.push({
+          key: f.key,
+          label: f.label,
+          required: f.required === true,
+          type: f.type,
+        })
+      }
+    }
+    return {
+      unitId: fn.id,
+      title: fn.title,
+      fields,
+      tableFields,
+    }
+  })
+}
+
+/** 扫描项目内尚未确认提交的前置表单节点（含仅存草稿未提交者） */
+export function listUnsubmittedForms(board: Board, projectDir: string): UnsubmittedFormInfo[] {
+  const out: UnsubmittedFormInfo[] = []
+  for (const fn of listProjectFormNodes(board)) {
+    if (fn.status === 'done' && fn.confirmed === true) continue
+    const hasDraft = readFormDraft(projectDir, fn.id) != null
+    out.push({
+      unitId: fn.id,
+      title: fn.title,
+      status: fn.status,
+      hasDraft,
+    })
+  }
+  return out
+}
+
+export function formatUnsubmittedFormsWarning(unsubmitted: readonly UnsubmittedFormInfo[]): string {
+  if (unsubmitted.length === 0) return ''
+  const names = unsubmitted
+    .slice(0, 8)
+    .map((f) => `${f.title}${f.hasDraft ? '（仅存草稿）' : '（未填）'}`)
+    .join('、')
+  const tail = unsubmitted.length > 8 ? ` 等 ${unsubmitted.length} 张` : ''
+  return `⚠️ 提醒：尚有 ${unsubmitted.length} 张前置表单未确认提交（${names}${tail}），未提交的草稿不会被写手与固定模板读取，建议先填全并提交表单后再开工`
+}
+
+/**
+ * 处理 `solution_project_action(action="attach_material")`：
+ * 将白名单聊天附件正规入库至 `<project>/素材库/`（登记 `索引.md` 台账），
+ * 并按需通过 `units` / `chapter` 显式绑定到对应节点的取材清单 `unit.inputs`（不传则仅安静入库）。
+ */
+export async function handleAttachMaterialAction(ctx: {
+  deps: HostToolsDeps
+  board: Board
+  projectDir: string
+  projectName: string
+  filesRaw: unknown
+  unitsRaw?: unknown
+  chapterRaw?: unknown
+  confirmed: boolean
+  confirmToken: unknown
+  exec: unknown
+}): Promise<Record<string, unknown>> {
+  const action = 'attach_material'
+  const rawList = Array.isArray(ctx.filesRaw)
+    ? ctx.filesRaw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+    : []
+  if (rawList.length === 0) {
+    return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: 'attach_material 需要提供非空的 files 文件名数组' }
+  }
+  const resolved = resolveMaterialCandidates(ctx.deps, rawList, ctx.projectDir, agentCwdOf(ctx.exec))
+  if (!resolved.ok) {
+    return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: resolved.error }
+  }
+
+  // 解析可选绑定目标（units 列表与/或 chapter 模块子树），严格报错不静默忽略
+  const rawUnits = Array.isArray(ctx.unitsRaw)
+    ? ctx.unitsRaw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+    : []
+  const rawChapter = typeof ctx.chapterRaw === 'string' ? ctx.chapterRaw.trim() : ''
+  const targetUnits: Unit[] = []
+  const targetIdSet = new Set<string>()
+  const pushTarget = (u: Unit): void => {
+    if (u.type !== 'task' || u.status === 'canceled' || targetIdSet.has(u.id)) return
+    targetIdSet.add(u.id)
+    targetUnits.push(u)
+  }
+
+  for (const uq of rawUnits) {
+    const ru = resolveUnitInBoard(ctx.board, uq)
+    if (!ru.ok) {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `绑定目标节点「${uq}」无法匹配：${ru.error}`,
+        unitCandidates: ru.candidates,
+      }
+    }
+    if (ru.unit.status === 'canceled') {
+      return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: `绑定目标节点「${ru.unit.title}（${ru.unit.id}）」已取消，无法挂载素材` }
+    }
+    pushTarget(ru.unit)
+  }
+
+  if (rawChapter !== '') {
+    const nums = headingNumbersOf(ctx.board)
+    const modHit = resolveNodeOrModuleInBoard(ctx.board, rawChapter, nums)
+    if (!modHit.ok) {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `绑定目标章「${rawChapter}」无法匹配：${modHit.error}`,
+        unitCandidates: modHit.candidates,
+      }
+    }
+    if (modHit.node.type !== 'module' || modHit.node.status === 'canceled') {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `「${rawChapter}」命中了非章节点「${modHit.node.title}（${modHit.node.id}）」，绑定单节请改用 units 参数`,
+      }
+    }
+    const subtreeTasks = collectSubtreeTaskNodes(ctx.board, modHit.node.id)
+    if (subtreeTasks.length === 0) {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标章「${modHit.node.title}（${modHit.node.id}）」下没有可挂载素材的有效任务节点`,
+      }
+    }
+    for (const t of subtreeTasks) pushTarget(t)
+  }
+
+  if ((rawUnits.length > 0 || rawChapter !== '') && targetUnits.length === 0) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: '指定的绑定目标未匹配到任何有效任务节点，请核对节点 id/标题或章标题后重试',
+    }
+  }
+
+  const names = resolved.items.map((i) => i.name)
+  const targetUnitIds = targetUnits.map((u) => u.id)
+  const guard = checkLibraryConfirmGuard(
+    ctx.exec,
+    'project:attach_material',
+    { projectDir: ctx.projectDir, files: names, targetUnitIds },
+    ctx.confirmed,
+    ctx.confirmToken,
+  )
+  if (!guard.ok) {
+    const targetListText = targetUnits.length > 0
+      ? targetUnits.slice(0, 10).map((u) => `${u.title}(${u.id})`).join('、') + (targetUnits.length > 10 ? ` 等 ${targetUnits.length} 节` : '')
+      : ''
+    const bindSummary = targetUnits.length > 0
+      ? `并同时绑定到 ${targetUnits.length} 个节点的取材清单（${targetListText}）`
+      : '（仅入库至项目素材库，暂不自动挂载到具体节点）'
+    const preview = `将把 ${names.length} 份文档入库到项目《${ctx.projectName}》的 素材库/（${names.join('、')}）${bindSummary}${confirmBlockSuffix(guard)}`
+    const confirmDetails = [
+      `项目：${ctx.projectName}`,
+      '目标位置：项目素材库（素材库/）',
+      targetUnits.length > 0
+        ? `同时绑定到 ${targetUnits.length} 个节点：${targetListText}`
+        : '仅入库至项目素材库（暂不自动挂载到具体节点，后续可按需指定节点绑定）',
+      ...names.map((n, idx) => `${idx + 1}. ${n}`),
+    ]
+    return {
+      ok: true,
+      action,
+      needsConfirmation: true,
+      confirmToken: guard.confirmToken,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      attachedMaterials: names,
+      materialRels: names.map((n) => '素材库/' + n),
+      ...(targetUnitIds.length > 0 ? { boundUnitIds: targetUnitIds } : {}),
+      preview,
+      uiAction: {
+        kind: 'confirm_action',
+        label: targetUnitIds.length > 0 ? '确认入库并绑定素材' : '确认入库至素材库',
+        confirmToken: guard.confirmToken,
+        confirmSummary: (targetUnitIds.length > 0
+          ? `入库 ${names.length} 份素材并绑定至 ${targetUnitIds.length} 节`
+          : `入库 ${names.length} 份文档至《${ctx.projectName}》素材库`
+        ).slice(0, 80),
+        confirmDetails,
+        confirmPreview: preview.slice(0, 160),
+        confirmStatus: 'pending',
+      },
+    }
+  }
+
+  let imported: ImportedLibraryMaterial[]
+  const boundUnitIds: string[] = []
+  try {
+    imported = await withLock(ctx.projectDir, () => {
+      const placed = importMaterialsToProjectLibrary(ctx.projectDir, resolved.items, {
+        nodeId: targetUnitIds.length === 1 ? targetUnitIds[0] : '',
+      })
+      if (targetUnitIds.length > 0 && placed.length > 0) {
+        const rels = placed.map((p) => p.rel)
+        const loaded = load(ctx.projectDir)
+        const liveById = new Map(loaded.board.nodes.map((n) => [n.id, n]))
+        const at = new Date().toISOString()
+        for (const uid of targetUnitIds) {
+          const liveNode = liveById.get(uid)
+          if (liveNode == null || liveNode.type !== 'task' || liveNode.status === 'canceled') continue
+          liveNode.inputs = normalizeInputs([...(liveNode.inputs ?? []), ...rels])
+          liveNode.updatedAt = at
+          boundUnitIds.push(uid)
+        }
+        if (boundUnitIds.length > 0) {
+          const saved = save(ctx.projectDir, loaded.board, { actor: 'solution:attach_material' })
+          appendEvent(ctx.projectDir, {
+            kind: 'attach_material',
+            files: placed.map((p) => p.name),
+            rels,
+            units: boundUnitIds,
+            version: saved.version,
+          })
+        }
+      }
+      return placed
+    })
+  } catch (e) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: '入库项目素材库失败：' + (e instanceof Error ? e.message : String(e)),
+    }
+  }
+  if (boundUnitIds.length > 0) {
+    invalidateStateSnapshot(ctx.projectDir)
+    for (const uid of boundUnitIds) {
+      emitImEvent(ctx.projectDir, { type: 'thread_updated', threadId: 'unit:' + uid, unitId: uid })
+    }
+  }
+  try { ctx.deps.cloudDaemon?.notifyLocalProjectWrite(ctx.projectDir) } catch { /* ignore */ }
+
+  const attachedMaterials = imported.map((x) => x.name)
+  const materialRels = imported.map((x) => x.rel)
+  const dupCount = imported.filter((x) => x.duplicate).length
+  const dupNote = dupCount > 0 ? `（其中 ${dupCount} 份内容相同已自动去重复用）` : ''
+  const preview = boundUnitIds.length > 0
+    ? `已将 ${attachedMaterials.length} 份文档入库至项目《${ctx.projectName}》素材库/（${attachedMaterials.join('、')}）${dupNote}，并绑定到 ${boundUnitIds.length} 个节点的取材清单 inputs`
+    : `已将 ${attachedMaterials.length} 份文档入库至项目《${ctx.projectName}》素材库/（${attachedMaterials.join('、')}）${dupNote}；当前仅入库未挂载到具体节点，如需供指定章节写手读取可按需绑定 units 或 chapter`
+
+  return {
+    ok: true,
+    action,
+    needsConfirmation: false,
+    project: ctx.projectDir,
+    name: ctx.projectName,
+    attachedMaterials,
+    materialRels,
+    ...(boundUnitIds.length > 0 ? { boundUnitIds } : {}),
+    preview,
+    uiAction: {
+      kind: 'open_project',
+      label: `打开项目「${ctx.projectName}」`,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+    },
+  }
+}
+
+function hydrateCoverFieldOptions(deps: HostToolsDeps, form: UnitForm, currentValue: string): UnitForm {
+  const hasCover = form.fields.some((f) => f.key === 'cover.type')
+  if (!hasCover) return form
+  let names: string[] = []
+  try {
+    names = listCovers(hostAssetRootOf(deps)).map((c) => c.name)
+  } catch { names = [] }
+  const cur = currentValue.trim()
+  if (cur !== '' && !names.includes(cur)) names.push(cur)
+  // 若封面库为空但表单自带 options，保留原 options 以兼容精简测试环境
+  const existingOpts = form.fields.find((f) => f.key === 'cover.type')?.options ?? []
+  const effectiveOpts = names.length > 0 ? names : existingOpts
+  return {
+    ...form,
+    fields: form.fields.map((f) => (f.key === 'cover.type' ? { ...f, options: effectiveOpts } : f)),
+  }
+}
+
+function formatFormsSchemaCatalog(allFormNodes: readonly Unit[]): string {
+  const parts: string[] = []
+  for (const fn of allFormNodes) {
+    const scalar = fn.form!.fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`)
+    const tbls = fn.form!.fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`)
+    const sub: string[] = []
+    if (scalar.length > 0) sub.push(`标量：${scalar.slice(0, 12).join('、')}${scalar.length > 12 ? ' 等' : ''}`)
+    if (tbls.length > 0) sub.push(`动态表格：${tbls.join('、')}`)
+    parts.push(`「${fn.title}（${fn.id}）」[${sub.join('；')}]`)
+  }
+  return parts.join('；')
+}
+
+interface FormFillPlan {
+  node: Unit
+  form: UnitForm
+  mergedValues: Record<string, string>
+  mergedTables: Record<string, Array<Record<string, string>>>
+  filledLabels: string[]
+  filledTablesSummary: Array<{ key: string; label: string; rowCount: number }>
+  missingRequiredFields: string[]
+}
+
+/**
+ * 处理 `solution_project_action(action="fill_form")`：
+ *  - 未传 `unit` 时按字段/动态表格定义自动路由到各自所属表单节点，1 次调用可同时填写多张表单并生成 1 张统一审批卡；
+ *  - 显式传 `unit` 时严格校验字段/表格归属，若属于其它表单则明确报错指引，绝不静默写入未知垃圾键；
+ *  - 支持 `submit: true`：经用户确认后复用正式表单提交逻辑产出 `_源/*.md` 并标为已完成确认态（必填未齐时自动退回草稿）。
+ */
+export async function handleFillFormAction(ctx: {
+  deps: HostToolsDeps
+  board: Board
+  projectDir: string
+  projectName: string
+  unitArg: string
+  rawFields: unknown
+  rawTables: unknown
+  submit: boolean
+  confirmed: boolean
+  confirmToken: unknown
+  exec: unknown
+}): Promise<Record<string, unknown>> {
+  const action = 'fill_form'
+  const rawFields = ctx.rawFields != null && typeof ctx.rawFields === 'object' && !Array.isArray(ctx.rawFields)
+    ? (ctx.rawFields as Record<string, unknown>)
+    : null
+  const rawTables = ctx.rawTables != null && typeof ctx.rawTables === 'object' && !Array.isArray(ctx.rawTables)
+    ? (ctx.rawTables as Record<string, unknown>)
+    : null
+  const fieldEntries = rawFields != null ? Object.entries(rawFields) : []
+  const tableEntries = rawTables != null ? Object.entries(rawTables) : []
+  if (fieldEntries.length === 0 && tableEntries.length === 0) {
+    return { ok: false, action, error: 'fill_form 需要提供非空的 fields 标量字段或 tables 动态表格数据' }
+  }
+
+  const allFormNodes = listProjectFormNodes(ctx.board)
+  if (allFormNodes.length === 0) {
+    return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: '当前项目未找到可填写的表单节点' }
+  }
+
+  const findScalarIn = (node: Unit, kClean: string) =>
+    node.form!.fields.find((f) => f.type !== 'table' && f.key === kClean)
+    ?? node.form!.fields.find((f) => f.type !== 'table' && f.label === kClean)
+
+  const findTableIn = (node: Unit, tkClean: string) =>
+    node.form!.fields.find((f) => f.type === 'table' && f.key === tkClean)
+    ?? node.form!.fields.find((f) => f.type === 'table' && f.label === tkClean)
+
+  const assignedFields = new Map<string, Array<{ key: string; label: string; value: string }>>()
+  const assignedTables = new Map<string, Array<{ field: NonNullable<Unit['form']>['fields'][number]; rawRows: unknown }>>()
+
+  const explicitUnit = ctx.unitArg.trim()
+  if (explicitUnit !== '') {
+    const ru = resolveUnitInBoard(ctx.board, explicitUnit)
+    if (!ru.ok) return { ok: false, action, error: ru.error, unitCandidates: ru.candidates }
+    const targetNode = ru.unit
+    if (targetNode.form == null || !Array.isArray(targetNode.form.fields) || targetNode.form.fields.length === 0) {
+      return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: `节点「${targetNode.title}（${targetNode.id}）」不是可填写的表单节点` }
+    }
+
+    for (const [rawKey, rawVal] of fieldEntries) {
+      const kClean = rawKey.trim()
+      const hit = findScalarIn(targetNode, kClean)
+      if (hit == null) {
+        if (findTableIn(targetNode, kClean) != null) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            unitId: targetNode.id,
+            error: `「${kClean}」是动态表格字段，请通过 tables 参数传入行数组，勿放入 fields`,
+          }
+        }
+        const otherOwner = allFormNodes.find((n) => n.id !== targetNode.id && findScalarIn(n, kClean) != null)
+        if (otherOwner != null) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            unitId: targetNode.id,
+            error: `字段「${kClean}」不属于表单「${targetNode.title}（${targetNode.id}）」，它属于表单「${otherOwner.title}（${otherOwner.id}）」；请省略 unit 由系统自动分派多张表单，或指定 unit="${otherOwner.id}"`,
+          }
+        }
+        const otherTableOwner = allFormNodes.find((n) => n.id !== targetNode.id && findTableIn(n, kClean) != null)
+        if (otherTableOwner != null) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            unitId: targetNode.id,
+            error: `「${kClean}」是表单「${otherTableOwner.title}（${otherTableOwner.id}）」的动态表格字段，请改用 tables 参数并省略 unit 或指定 unit="${otherTableOwner.id}"`,
+          }
+        }
+        const avail = targetNode.form.fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（无标量字段）'
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          unitId: targetNode.id,
+          error: `表单「${targetNode.title}（${targetNode.id}）」不存在标量字段「${kClean}」；可用字段：${avail}`,
+        }
+      }
+      const list = assignedFields.get(targetNode.id) ?? []
+      list.push({ key: hit.key, label: hit.label, value: String(rawVal ?? '').trim().slice(0, 20_000) })
+      assignedFields.set(targetNode.id, list)
+    }
+
+    for (const [rawTableKey, rawRows] of tableEntries) {
+      const tkClean = rawTableKey.trim()
+      const hit = findTableIn(targetNode, tkClean)
+      if (hit == null) {
+        const otherOwner = allFormNodes.find((n) => n.id !== targetNode.id && findTableIn(n, tkClean) != null)
+        if (otherOwner != null) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            unitId: targetNode.id,
+            error: `动态表格「${tkClean}」不属于表单「${targetNode.title}（${targetNode.id}）」，它属于表单「${otherOwner.title}（${otherOwner.id}）」；请省略 unit 由系统自动分派多张表单，或指定 unit="${otherOwner.id}"`,
+          }
+        }
+        const avail = targetNode.form.fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（当前表单不含动态表格字段）'
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          unitId: targetNode.id,
+          error: `未找到名为「${tkClean}」的动态表格字段；可用动态表格：${avail}`,
+        }
+      }
+      const list = assignedTables.get(targetNode.id) ?? []
+      list.push({ field: hit, rawRows })
+      assignedTables.set(targetNode.id, list)
+    }
+  } else {
+    // 智能自动路由：按字段/动态表格定义精准分派至各自所属表单，拒绝任何未知键
+    const unknownFields: string[] = []
+    const unknownTables: string[] = []
+
+    for (const [rawKey, rawVal] of fieldEntries) {
+      const kClean = rawKey.trim()
+      let owner: Unit | undefined
+      let hit: NonNullable<Unit['form']>['fields'][number] | undefined
+      // 优先全项目精确 key 匹配，其次按中文 label 匹配
+      for (const fn of allFormNodes) {
+        const f = fn.form!.fields.find((item) => item.type !== 'table' && item.key === kClean)
+        if (f != null) { owner = fn; hit = f; break }
+      }
+      if (owner == null) {
+        for (const fn of allFormNodes) {
+          const f = fn.form!.fields.find((item) => item.type !== 'table' && item.label === kClean)
+          if (f != null) { owner = fn; hit = f; break }
+        }
+      }
+      if (owner == null || hit == null) {
+        const tblOwner = allFormNodes.find((fn) => findTableIn(fn, kClean) != null)
+        if (tblOwner != null) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            error: `「${kClean}」是表单「${tblOwner.title}（${tblOwner.id}）」的动态表格字段，请通过 tables 参数传入行数组，勿放入 fields`,
+          }
+        }
+        unknownFields.push(kClean)
+        continue
+      }
+      const list = assignedFields.get(owner.id) ?? []
+      list.push({ key: hit.key, label: hit.label, value: String(rawVal ?? '').trim().slice(0, 20_000) })
+      assignedFields.set(owner.id, list)
+    }
+
+    for (const [rawTableKey, rawRows] of tableEntries) {
+      const tkClean = rawTableKey.trim()
+      let owner: Unit | undefined
+      let hit: NonNullable<Unit['form']>['fields'][number] | undefined
+      for (const fn of allFormNodes) {
+        const f = fn.form!.fields.find((item) => item.type === 'table' && item.key === tkClean)
+        if (f != null) { owner = fn; hit = f; break }
+      }
+      if (owner == null) {
+        for (const fn of allFormNodes) {
+          const f = fn.form!.fields.find((item) => item.type === 'table' && item.label === tkClean)
+          if (f != null) { owner = fn; hit = f; break }
+        }
+      }
+      if (owner == null || hit == null) {
+        unknownTables.push(tkClean)
+        continue
+      }
+      const list = assignedTables.get(owner.id) ?? []
+      list.push({ field: hit, rawRows })
+      assignedTables.set(owner.id, list)
+    }
+
+    if (unknownFields.length > 0 || unknownTables.length > 0) {
+      const errs: string[] = []
+      if (unknownFields.length > 0) errs.push(`未知标量字段：${unknownFields.join('、')}`)
+      if (unknownTables.length > 0) errs.push(`未知动态表格：${unknownTables.join('、')}`)
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `${errs.join('；')}。请核对项目各前置表单可用定义：${formatFormsSchemaCatalog(allFormNodes)}`,
+      }
+    }
+  }
+
+  // 构建各受影响表单的合并计划并严格校验动态表格行结构
+  const plans: FormFillPlan[] = []
+  for (const fn of allFormNodes) {
+    const fList = assignedFields.get(fn.id) ?? []
+    const tList = assignedTables.get(fn.id) ?? []
+    if (fList.length === 0 && tList.length === 0) continue
+
+    const form = fn.form!
+    const full = readFormFullValues(ctx.projectDir, form, fn.id, formOutputRel(fn))
+    const draft = readFormDraft(ctx.projectDir, fn.id)
+    const mergedValues: Record<string, string> = { ...full.values, ...(draft?.values ?? {}) }
+    const mergedTables: Record<string, Array<Record<string, string>>> = { ...full.tables, ...(draft?.tables ?? {}) }
+    const filledLabels: string[] = []
+
+    for (const item of fList) {
+      mergedValues[item.key] = item.value
+      filledLabels.push(item.label)
+    }
+
+    const filledTablesSummary: Array<{ key: string; label: string; rowCount: number }> = []
+    for (const { field: matchedTable, rawRows } of tList) {
+      const columns = Array.isArray(matchedTable.columns) ? matchedTable.columns : []
+      if (columns.length === 0) {
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          unitId: fn.id,
+          error: `动态表格「${matchedTable.label}（${matchedTable.key}）」未定义列（columns），无法写入`,
+        }
+      }
+      if (!Array.isArray(rawRows)) {
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          unitId: fn.id,
+          error: `动态表格「${matchedTable.label}」的值必须是行对象数组`,
+        }
+      }
+      if (rawRows.length > 500) {
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          unitId: fn.id,
+          error: `动态表格「${matchedTable.label}」行数超过上限 500 行（当前 ${rawRows.length} 行）`,
+        }
+      }
+      const colLookup = new Map<string, string>()
+      for (const col of columns) {
+        colLookup.set(col.key.trim(), col.key)
+        if (col.label.trim() !== '') colLookup.set(col.label.trim(), col.key)
+      }
+      const cleanedRows: Array<Record<string, string>> = []
+      for (let ri = 0; ri < rawRows.length; ri += 1) {
+        const rawRow = rawRows[ri]
+        if (rawRow == null || typeof rawRow !== 'object' || Array.isArray(rawRow)) {
+          return {
+            ok: false,
+            action,
+            project: ctx.projectDir,
+            name: ctx.projectName,
+            unitId: fn.id,
+            error: `动态表格「${matchedTable.label}」第 ${ri + 1} 行必须是列键值对象`,
+          }
+        }
+        const cleaned: Record<string, string> = {}
+        for (const col of columns) cleaned[col.key] = ''
+        for (const [rawColKey, rawColVal] of Object.entries(rawRow as Record<string, unknown>)) {
+          const targetColKey = colLookup.get(rawColKey.trim())
+          if (targetColKey == null) continue
+          cleaned[targetColKey] = rawColVal == null ? '' : String(rawColVal).trim().slice(0, 5_000)
+        }
+        cleanedRows.push(cleaned)
+      }
+      mergedTables[matchedTable.key] = cleanedRows
+      filledTablesSummary.push({
+        key: matchedTable.key,
+        label: matchedTable.label,
+        rowCount: cleanedRows.length,
+      })
+    }
+
+    const missingRequiredFields = form.fields
+      .filter((f) => {
+        if (f.required !== true) return false
+        if (f.type === 'table') return (mergedTables[f.key]?.length ?? 0) === 0
+        return String(mergedValues[f.key] ?? '').trim() === ''
+      })
+      .map((f) => f.label)
+
+    plans.push({
+      node: fn,
+      form,
+      mergedValues,
+      mergedTables,
+      filledLabels,
+      filledTablesSummary,
+      missingRequiredFields,
+    })
+  }
+
+  // 按依赖顺序重排（本批内被依赖的表单先落盘，便于 submit=true 时下游表单顺利通过前置闸门）
+  const orderedPlans: FormFillPlan[] = []
+  const remaining = [...plans]
+  const placedIds = new Set<string>()
+  const batchIds = new Set(plans.map((p) => p.node.id))
+  while (remaining.length > 0) {
+    const idx = remaining.findIndex((p) =>
+      (p.node.deps ?? []).every((depId) => !batchIds.has(depId) || placedIds.has(depId)),
+    )
+    const picked = remaining.splice(idx >= 0 ? idx : 0, 1)[0]
+    placedIds.add(picked.node.id)
+    orderedPlans.push(picked)
+  }
+
+  const allFilledLabels = orderedPlans.flatMap((p) => p.filledLabels)
+  const allFilledTables = orderedPlans.flatMap((p) => p.filledTablesSummary)
+  const allMissingRequired = orderedPlans.flatMap((p) =>
+    orderedPlans.length > 1
+      ? p.missingRequiredFields.map((label) => `${p.node.title}:${label}`)
+      : p.missingRequiredFields,
+  )
+  const primaryUnitId = orderedPlans[0].node.id
+  const wantSubmit = ctx.submit === true
+
+  const fillGuard = checkLibraryConfirmGuard(
+    ctx.exec,
+    'project:fill_form',
+    {
+      projectDir: ctx.projectDir,
+      submit: wantSubmit,
+      forms: orderedPlans.map((p) => ({
+        unitId: p.node.id,
+        mergedValues: p.mergedValues,
+        mergedTables: p.mergedTables,
+      })),
+    },
+    ctx.confirmed,
+    ctx.confirmToken,
+  )
+
+  const summaryParts: string[] = []
+  if (allFilledLabels.length > 0) summaryParts.push(`${allFilledLabels.length} 个标量字段`)
+  if (allFilledTables.length > 0) {
+    summaryParts.push(allFilledTables.map((t) => `${t.label}：${t.rowCount} 行`).join('、'))
+  }
+  const summaryJoined = summaryParts.join(' + ')
+
+  if (!fillGuard.ok) {
+    const confirmDetails: string[] = [`项目：${ctx.projectName}`]
+    if (orderedPlans.length === 1) {
+      const p = orderedPlans[0]
+      confirmDetails.push(`表单节点：${p.node.title}（${p.node.id}）`)
+      if (p.filledLabels.length > 0) {
+        confirmDetails.push(`标量字段（${p.filledLabels.length} 项）：${p.filledLabels.slice(0, 12).join('、')}${p.filledLabels.length > 12 ? ' 等' : ''}`)
+      }
+      for (const t of p.filledTablesSummary) {
+        confirmDetails.push(`动态表格 · ${t.label}：${t.rowCount} 行`)
+      }
+      if (p.missingRequiredFields.length > 0) {
+        confirmDetails.push(`剩余未填必填项：${p.missingRequiredFields.join('、')}`)
+      }
+    } else {
+      confirmDetails.push(`涉及表单（共 ${orderedPlans.length} 张，自动分派）：`)
+      for (const p of orderedPlans) {
+        const sub: string[] = []
+        if (p.filledLabels.length > 0) {
+          sub.push(`标量 ${p.filledLabels.length} 项（${p.filledLabels.slice(0, 6).join('、')}${p.filledLabels.length > 6 ? ' 等' : ''}）`)
+        }
+        for (const t of p.filledTablesSummary) {
+          sub.push(`动态表格 ${t.label}：${t.rowCount} 行`)
+        }
+        const missPart = p.missingRequiredFields.length > 0 ? `；缺必填：${p.missingRequiredFields.join('、')}` : ''
+        confirmDetails.push(`【${p.node.title}（${p.node.id}）】${sub.join(' + ')}${missPart}`)
+      }
+    }
+    confirmDetails.push(
+      wantSubmit
+        ? '说明：确认后将写入并正式提交表单产出 _源/*.md（若某表必填项未齐，将自动退回保存为草稿）'
+        : '说明：仅写入表单草稿，未提及的已有字段与动态表格均原样保留、不自动锁定确认',
+    )
+
+    const targetDesc = orderedPlans.length === 1
+      ? `表单「${orderedPlans[0].node.title}」`
+      : `${orderedPlans.length} 张前置表单（${orderedPlans.map((p) => p.node.title).join('、')}）`
+    const modeDesc = wantSubmit ? '并正式提交确认' : '草稿（不清空其他字段/表格、不自动锁定确认）'
+    const preview = `将把 ${summaryJoined} 写入项目《${ctx.projectName}》${targetDesc}${modeDesc}${confirmBlockSuffix(fillGuard)}`
+    const confirmSummary = orderedPlans.length === 1
+      ? `${wantSubmit ? '写入并提交' : '写入'}表单「${orderedPlans[0].node.title}」${wantSubmit ? '' : '草稿'}（${summaryJoined}）`.slice(0, 80)
+      : `${wantSubmit ? '批量填报并提交' : '批量写入'} ${orderedPlans.length} 张表单（${summaryJoined}）`.slice(0, 80)
+
+    return {
+      ok: true,
+      action,
+      needsConfirmation: true,
+      confirmToken: fillGuard.confirmToken,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      unitId: primaryUnitId,
+      filledFields: allFilledLabels,
+      ...(allFilledTables.length > 0 ? { filledTables: allFilledTables } : {}),
+      missingRequiredFields: allMissingRequired,
+      filledForms: orderedPlans.map((p) => ({
+        unitId: p.node.id,
+        title: p.node.title,
+        submitted: false,
+        filledFields: p.filledLabels,
+        filledTables: p.filledTablesSummary,
+        missingRequiredFields: p.missingRequiredFields,
+      })),
+      preview,
+      uiAction: {
+        kind: 'confirm_action',
+        label: wantSubmit ? '确认写入并提交表单' : '确认写入草稿',
+        confirmToken: fillGuard.confirmToken,
+        confirmSummary,
+        confirmDetails,
+        confirmPreview: preview.slice(0, 160),
+        confirmStatus: 'pending',
+      },
+    }
+  }
+
+  // 确认落盘：写草稿或正式提交表单产出 `_源/*.md`
+  const warnings: string[] = []
+  const submittedFormUnits: string[] = []
+  const filledFormsOut: FilledFormResult[] = []
+
+  await withLock(ctx.projectDir, () => {
+    const loaded = load(ctx.projectDir)
+    const liveBoard = loaded.board
+    const liveById = new Map(liveBoard.nodes.map((n) => [n.id, n]))
+    const at = new Date().toISOString()
+    let boardDirty = false
+    const submittedEventPayloads: Array<{ id: string; keys: string[]; path: string; outputVersion?: number }> = []
+
+    const writeDraftFor = (p: FormFillPlan): void => {
+      const dFile = formDraftFile(ctx.projectDir, p.node.id)
+      mkdirSync(dirname(dFile), { recursive: true })
+      writeFileAtomic(dFile, JSON.stringify({
+        at,
+        values: p.mergedValues,
+        ...(Object.keys(p.mergedTables).length > 0 ? { tables: p.mergedTables } : {}),
+      }, null, 2), 'utf8')
+    }
+
+    for (const p of orderedPlans) {
+      const liveNode = liveById.get(p.node.id)
+      let submitted = false
+
+      if (wantSubmit && liveNode != null && liveNode.form != null) {
+        // 1) 前置依赖闸门校验
+        const blocked = (liveNode.deps ?? [])
+          .map((depId) => {
+            const d = liveById.get(depId)
+            if (d == null) return `${depId}（依赖不存在）`
+            if (d.status === 'done' || d.status === 'canceled') return ''
+            return `${d.title}（${d.id}，${displayStage(d)}）`
+          })
+          .filter((x) => x !== '')
+
+        const formWithCover = hydrateCoverFieldOptions(
+          ctx.deps,
+          liveNode.form,
+          String(p.mergedValues['cover.type'] ?? ''),
+        )
+        const check = validateFormValues(formWithCover, p.mergedValues, p.mergedTables)
+
+        if (blocked.length > 0) {
+          writeDraftFor(p)
+          warnings.push(`表单「${liveNode.title}」前置依赖未完成（${blocked.join('、')}），无法正式提交，已自动退回保存为草稿`)
+        } else if (!check.ok) {
+          writeDraftFor(p)
+          warnings.push(`表单「${liveNode.title}」校验未通过（${check.issues.map((x) => x.error).join('；')}），已自动退回保存为草稿`)
+        } else {
+          // 正式提交落盘：与 POST /unit/form 保持同一双态落盘与版本归档口径
+          const outRel = formOutputRel(liveNode)
+          const abs = formOutputAbs(ctx.projectDir, liveNode)
+          const fvFile = formValuesFile(ctx.projectDir, liveNode.id)
+          let prevFormBuf: Buffer | null = null
+          try {
+            if (existsSync(fvFile) && statSync(fvFile).isFile()) prevFormBuf = readFileSync(fvFile)
+          } catch { prevFormBuf = null }
+
+          const coverName = String(check.values['cover.type'] ?? '').trim()
+          if (coverName !== '') {
+            try {
+              const curName = String(readCoverJson(ctx.projectDir)?.name ?? '').trim()
+              const hasCopy = readProjectCoverMd(ctx.projectDir) != null
+              if (!hasCopy || curName !== coverName) {
+                const pv = resolveCoverPreview(ctx.projectDir, hostAssetRootOf(ctx.deps), coverName, check.values)
+                if (pv.source === 'library' && pv.md.trim() !== '') {
+                  saveProjectCover(ctx.projectDir, hostAssetRootOf(ctx.deps), pv.id ?? coverName, pv.md)
+                }
+              }
+            } catch { /* 封面实体化失败不阻断表单提交 */ }
+          }
+
+          const hadArtifactBefore = existsSync(abs)
+          liveNode.output = outRel
+          if (hadArtifactBefore && listVersions(ctx.projectDir, liveNode.id).versions.length === 0) {
+            ensureFirstVersion(ctx.projectDir, liveNode)
+          }
+          const prevStored = readStoredFormData(ctx.projectDir, liveNode.id)
+          writeStoredFormData(ctx.projectDir, liveNode.id, { at, values: check.values, tables: check.tables })
+          mkdirSync(dirname(abs), { recursive: true })
+          writeFileSyncRetry(abs, renderInfoList({
+            form: formWithCover,
+            values: check.values,
+            tables: check.tables,
+            unitId: liveNode.id,
+            unitTitle: liveNode.title,
+            at,
+          }), 'utf8')
+          try { rmSync(formDraftFile(ctx.projectDir, liveNode.id), { force: true }) } catch { /* ignore */ }
+
+          let nextFormBuf: Buffer | null = null
+          try {
+            if (existsSync(fvFile) && statSync(fvFile).isFile()) nextFormBuf = readFileSync(fvFile)
+          } catch { nextFormBuf = null }
+
+          const arch = archiveVersion(ctx.projectDir, liveNode, 'manual', 0, {
+            clearConfirm: false,
+            force: prevStored == null || !hadArtifactBefore || true,
+            now: at,
+            ...(nextFormBuf != null && nextFormBuf.length > 0 ? { formChange: { prevBuf: prevFormBuf, nextBuf: nextFormBuf } } : {}),
+          })
+
+          liveNode.answer = summaryOf(formWithCover, check.values, check.tables)
+          liveNode.output = outRel
+          liveNode.status = 'done'
+          liveNode.confirmed = true
+          if (arch.ok) liveNode.confirmedVersion = arch.n
+          liveNode.reconfirm = 'none'
+          liveNode.waitsHuman = false
+          delete liveNode.phase
+          const ev = (Array.isArray(liveNode.evidence) ? liveNode.evidence : []) as unknown[]
+          liveNode.evidence = [
+            ...ev.filter((x) => !(typeof x === 'object' && x !== null && (x as { check?: unknown }).check === 'form')),
+            { check: 'form', path: outRel, ok: true, at },
+          ]
+          liveNode.updatedAt = at
+          boardDirty = true
+          submitted = true
+          submittedFormUnits.push(liveNode.id)
+          submittedEventPayloads.push({
+            id: liveNode.id,
+            keys: formWithCover.fields.map((f) => f.key),
+            path: outRel,
+            ...(arch.ok ? { outputVersion: arch.n } : {}),
+          })
+        }
+      } else {
+        writeDraftFor(p)
+      }
+
+      filledFormsOut.push({
+        unitId: p.node.id,
+        title: p.node.title,
+        submitted,
+        filledFields: p.filledLabels,
+        filledTables: p.filledTablesSummary,
+        missingRequiredFields: p.missingRequiredFields,
+      })
+    }
+
+    if (boardDirty) {
+      const saved = save(ctx.projectDir, liveBoard, { actor: 'chat:tool-fill-form' })
+      for (const ep of submittedEventPayloads) {
+        appendEvent(ctx.projectDir, {
+          kind: 'unit_form',
+          id: ep.id,
+          keys: ep.keys,
+          path: ep.path,
+          version: saved.version,
+          ...(ep.outputVersion != null ? { outputVersion: ep.outputVersion } : {}),
+        })
+      }
+    }
+  })
+
+  invalidateStateSnapshot(ctx.projectDir)
+  for (const p of orderedPlans) {
+    emitImEvent(ctx.projectDir, { type: 'thread_updated', threadId: 'unit:' + p.node.id, unitId: p.node.id })
+  }
+  try { ctx.deps.cloudDaemon?.notifyLocalProjectWrite(ctx.projectDir) } catch { /* ignore */ }
+
+  const targetDesc = orderedPlans.length === 1
+    ? `表单「${orderedPlans[0].node.title}」`
+    : `${orderedPlans.length} 张前置表单（${orderedPlans.map((p) => p.node.title).join('、')}）`
+  const preview = submittedFormUnits.length === orderedPlans.length && wantSubmit
+    ? `已将 ${summaryJoined} 写入并正式提交确认 ${targetDesc}（已生成 _源/*.md，下游写手与固定模板立即可读）`
+    : submittedFormUnits.length > 0
+      ? `已写入 ${targetDesc}（其中 ${submittedFormUnits.length} 张已正式提交确认，其余因必填项未齐/前置未就绪已暂存草稿）`
+      : `已将 ${summaryJoined} 写入${targetDesc}草稿（尚未锁定确认，可继续核对修改）`
+
+  return {
+    ok: true,
+    action,
+    needsConfirmation: false,
+    project: ctx.projectDir,
+    name: ctx.projectName,
+    unitId: primaryUnitId,
+    filledFields: allFilledLabels,
+    ...(allFilledTables.length > 0 ? { filledTables: allFilledTables } : {}),
+    missingRequiredFields: allMissingRequired,
+    ...(submittedFormUnits.length > 0 ? { submittedFormUnits } : {}),
+    filledForms: filledFormsOut,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    preview,
+    uiAction: {
+      kind: 'open_project',
+      label: `查看项目「${ctx.projectName}」表单`,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+    },
+  }
+}

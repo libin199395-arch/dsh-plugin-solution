@@ -1053,6 +1053,9 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-polish .sw-btn:disabled,.sw-ap-polish .sw-btn.pri:disabled{background:var(--sw-btn-off-bg,#f1f5f9);border-color:var(--sw-btn-off-bd,#e2e8f0);color:var(--sw-btn-off-fg,#94a3b8);opacity:.55;cursor:not-allowed}
 .sw-sel-fab{position:fixed;left:50%;bottom:max(14px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:9990;display:inline-flex;align-items:center;gap:6px;padding:5px 7px;max-width:calc(100vw - 16px);background:rgba(255,255,255,.97);backdrop-filter:blur(8px);border:1px solid #cbd5e1;border-radius:999px;box-shadow:0 10px 28px rgba(15,23,42,.18);box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
 .sw-sel-fab .sw-btn{height:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0 11px;font-size:12.5px;line-height:1;border-radius:999px;white-space:nowrap;flex-shrink:0;box-sizing:border-box}
+.sw-sel-fab .sw-sel-fab-meta{font-size:12px;font-weight:500;color:#475569;padding:0 6px;white-space:nowrap;user-select:none}
+.sw-sel-fab .sw-sel-fab-del{border-color:#fecaca;background:#fef2f2;color:#dc2626;font-weight:500}
+.sw-sel-fab .sw-sel-fab-del:hover:not(:disabled){border-color:#fca5a5;background:#fee2e2;color:#b91c1c}
 .sw-sel-fab .sw-sel-fab-x{width:var(--sw-bar-h,32px);min-width:var(--sw-bar-h,32px);padding:0}
 @media (max-width:768px){
   .sw-ap-polish:not(.is-dragged){left:8px !important;right:8px !important;bottom:max(8px,env(safe-area-inset-bottom)) !important;top:auto !important;width:auto !important;max-width:none;max-height:76dvh;max-height:min(76dvh,calc(var(--sw-vv-h,100dvh) - 16px));overflow-y:auto;border-radius:14px;transform:translateY(calc(-1 * var(--sw-kb-bottom,0px)))}

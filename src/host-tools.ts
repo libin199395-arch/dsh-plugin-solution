@@ -1,15 +1,17 @@
 /**
  * 方案工作台 DSH 原生聊天工具集统一装配入口（adapter 层薄门面，具体领域实现已按职责拆入 `src/host-tools/*.ts`）。
  */
+import { join } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { HostToolsDeps, HostToolsRegistryLike } from './host-tools/shared.js'
-import { wrapConfirmableTool } from './host-tools/confirm-guard.js'
+import { configureConfirmStoreFile, wrapConfirmableTool } from './host-tools/confirm-guard.js'
 import { buildAddUnitNoteTool, buildCheckTableFormulasTool, buildListProjectsTool, buildProjectSnapshotTool, buildReadUnitTool } from './host-tools/project-read-tools.js'
 import { buildLibraryActionTool, buildLibraryQueryTool } from './host-tools/library-tools.js'
 import { buildCreateProjectTool, buildProjectActionTool } from './host-tools/project-action-tools.js'
 import { buildImportProjectTool, buildReadAttachmentTool } from './host-tools/attachment-import-tools.js'
 import { buildEditUnitTool, buildEditXlsxTool } from './host-tools/unit-edit-tools.js'
 import { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
+import { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
 export {
   agentCwdOf,
   allocateCharBudgets,
@@ -21,6 +23,7 @@ export {
   collectModuleTasks,
   computeBoardStats,
   ensureHostDeliverableModule,
+  type FixedTemplateSummary,
   formatUnitCandidateLine,
   hasPathTraversalToken,
   headingNumOf,
@@ -31,6 +34,7 @@ export {
   imageAttachmentRefSchema,
   type ImageMeta,
   imageMetaSchema,
+  inspectFixedTemplateSummary,
   inspectMarkdownFormulaDetails,
   inspectRasterImageMeta,
   isStrictlyWithinDir,
@@ -71,6 +75,7 @@ export {
   checkImRequiredConfirmGuard,
   checkLibraryConfirmGuard,
   clearPendingConfirmsForThread,
+  configureConfirmStoreFile,
   confirmBlockSuffix,
   executePendingConfirmAction,
   getPendingConfirmStatus,
@@ -78,7 +83,9 @@ export {
   type PendingApprovalThreadItem,
   type PendingConfirmCommitResult,
   type PendingLibraryConfirm,
+  resetConfirmStoreForTest,
   type ResolvedConfirmRecord,
+  summarizeConfirmPreview,
   wrapConfirmableTool,
 } from './host-tools/confirm-guard.js'
 export {
@@ -93,9 +100,10 @@ export { buildCreateProjectTool, buildProjectActionTool } from './host-tools/pro
 export { buildImportProjectTool, buildReadAttachmentTool } from './host-tools/attachment-import-tools.js'
 export { buildEditUnitTool, buildEditXlsxTool } from './host-tools/unit-edit-tools.js'
 export { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
+export { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
 
 
-/** 构造方案工作台全部 13 个 DSH 原生工具定义 */
+/** 构造方案工作台全部 16 个 DSH 原生工具定义 */
 export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   return [
     buildListProjectsTool(deps),
@@ -113,17 +121,32 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
     wrapConfirmableTool(buildEditXlsxTool(deps)),
     wrapConfirmableTool(buildEditSvgTool(deps)),
     buildReadSkillTool(deps),
+    wrapConfirmableTool(buildPersonalNotesTool(deps)),
   ]
 }
 
 /**
- * 向宿主 `tools` 服务注册全部 5 个原生工具，并返回幂等卸载函数。
+ * 向宿主 `tools` 服务注册全部 16 个原生工具，并返回幂等卸载函数。
  * 旧宿主未提供 `tools.register` 时静默降级，不阻塞插件加载。
  */
 export function registerSolutionHostTools(
   tools: HostToolsRegistryLike | null | undefined,
   deps: HostToolsDeps,
 ): () => void {
+  const dataRoot = String(deps.dataRoot ?? '').trim()
+  const stateDir = String(deps.stateDir ?? '').trim()
+  const confirmStorePath = dataRoot !== ''
+    ? join(dataRoot, 'shared', 'im-resolved-confirms.json')
+    : (stateDir !== '' ? join(stateDir, 'im-resolved-confirms.json') : '')
+  if (confirmStorePath !== '') {
+    const isSharedAsset = dataRoot !== ''
+    configureConfirmStoreFile(confirmStorePath, {
+      onWritten: isSharedAsset
+        ? () => { try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ } }
+        : undefined,
+    })
+  }
+
   if (tools == null || typeof tools.register !== 'function') {
     deps.log?.('tools 服务未暴露 register()：跳过方案工作台原生聊天工具注册（静默降级）')
     return () => {}

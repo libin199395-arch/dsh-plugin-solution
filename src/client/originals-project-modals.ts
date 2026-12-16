@@ -428,38 +428,41 @@ export function UnitOriginalRefsSection(props: {
             key: 'uorig-' + id,
             className: 'sw-kb-ref-row sw-orig-ref-row',
           },
-            h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
-            h('span', { className: 'sw-kb-ref-title', title }, title),
-            fileName !== '' && fileName !== title
-              ? h('span', { className: 'sw-dim sw-orig-ref-fname', title: fileName }, fileName)
-              : null,
-            bytes > 0 ? h('span', { className: 'sw-dim' }, formatOriginalBytes(bytes)) : null,
-            missing ? h('span', { className: 'sw-nlm-belong' }, '原件已删除') : null,
-            h('span', { className: 'sw-grow' }),
-            !missing && meta != null
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                title: '预览或下载该全局原件',
-                onClick: () => setPreviewItem(meta),
-              }, '下载/预览原件')
-              : (!missing
-                ? h('a', {
-                  href: downloadUrl,
-                  download: fileName || id,
+            h('div', { className: 'sw-kb-ref-main' },
+              h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
+              h('span', { className: 'sw-kb-ref-title', title }, title),
+              fileName !== '' && fileName !== title
+                ? h('span', { className: 'sw-kb-ref-meta sw-orig-ref-fname', title: fileName }, fileName)
+                : null,
+              bytes > 0 ? h('span', { className: 'sw-kb-ref-meta' }, formatOriginalBytes(bytes)) : null,
+              missing ? h('span', { className: 'sw-nlm-belong' }, '原件已删除') : null,
+            ),
+            h('div', { className: 'sw-kb-ref-acts' },
+              !missing && meta != null
+                ? h('button', {
+                  type: 'button',
                   className: 'sw-mini',
-                  style: { textDecoration: 'none' },
-                  title: '下载该全局原件',
+                  title: '预览或下载该全局原件',
+                  onClick: () => setPreviewItem(meta),
                 }, '下载/预览原件')
-                : null),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini sw-orig-ref-unbind',
-              disabled: saving,
-              title: '解除本节对该原件的关联（不删除全局原件库文件）',
-              'aria-label': '解除关联 ' + title,
-              onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
-            }, '×'),
+                : (!missing
+                  ? h('a', {
+                    href: downloadUrl,
+                    download: fileName || id,
+                    className: 'sw-mini',
+                    style: { textDecoration: 'none' },
+                    title: '下载该全局原件',
+                  }, '下载/预览原件')
+                  : null),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini sw-orig-ref-unbind',
+                disabled: saving,
+                title: '解除本节对该原件的关联（不删除全局原件库文件）',
+                'aria-label': '解除关联 ' + title,
+                onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
+              }, '×'),
+            ),
           )
         }),
       )

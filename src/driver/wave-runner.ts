@@ -26,7 +26,7 @@ import { existingMaterials, resolveMaterials } from '../materials.js'
 import { archiveVersion } from '../versions.js'
 import { deleteImHistorySnapshot, persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, concurrencyOf, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
-import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, driverWithRunOptions, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
+import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, disposeActivationSafe, driverWithRunOptions, interruptChildSafe, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
 
 /** 将因满槽暂未并发起飞的指定单元记入项目级待派队列 */
 export function enqueuePendingUnits(project: string, ids: string[], deps: DriverDeps): string[] {
@@ -99,7 +99,7 @@ async function startReview(
   u: Unit,
   deps: DriverDeps,
   parentAgent: unknown,
-  sub: { startActivation(spec: unknown): Promise<Activation> },
+  sub: { startActivation(spec: unknown): Promise<Activation>; interrupt?(id: string, authority: unknown): void },
   audit: ReviewAudit,
 ): Promise<void> {
   if (deps.reviewEnabled !== true) return
@@ -244,8 +244,11 @@ async function startReview(
         const r = await withTimeout(act.result, Math.min(deps.maxUnitMs, 180000))
         structured = (r as unknown as { structured?: unknown }).structured ?? null
       } catch {
-        // F-13：审稿超时/异常立刻触发 ac.abort() 通知底层中止；仍按"回执坏"处理，不拦、不重试
+        // F-13：审稿超时/异常立刻触发 ac.abort() 与 sub.interrupt 通知底层中止；仍按"回执坏"处理，不拦、不重试
         try { ac.abort() } catch { /* 忽略 */ }
+        interruptChildSafe(sub, reviewParent, rcid, (err) => {
+          deps.log('interrupt on review failed', { id: u.id, childId: rcid, error: err instanceof Error ? err.message : String(err) })
+        })
       }
       if (rcid !== '') {
         try { memReviewEvents = getLiveSessionEvents(rcid, deps) } catch { memReviewEvents = null }
@@ -253,12 +256,15 @@ async function startReview(
       verdict = parseAuditVerdict(structured, audit.checks)
     } catch (e) {
       try { ac.abort() } catch { /* 忽略 */ }
+      interruptChildSafe(sub, reviewParent, rcid, (err) => {
+        deps.log('interrupt on review error failed', { id: u.id, childId: rcid, error: err instanceof Error ? err.message : String(err) })
+      })
       verdict = { ok: false, pass: false, items: [], error: e instanceof Error ? e.message : String(e) }
     } finally {
-      // F-13：无论前面哪一步抛错，act.dispose() 都在 finally 中保证释放
-      if (act != null) {
-        try { await act.dispose() } catch { /* 忽略 */ }
-      }
+      // F-13：无论前面哪一步抛错，act.dispose() 都在 finally 中带超时护栏保证释放
+      await disposeActivationSafe(act, 5000, () => {
+        deps.log('act.dispose timeout', { id: u.id, childId: rcid, phase: 'review' })
+      })
     }
 
     const at = new Date().toISOString()
@@ -739,6 +745,12 @@ async function wave(
         snippetDir: deps.snippetDir,
         spawn: deps.spawn,
         allowShellCommand: deps.allowScriptedShell === true,
+        isAborted: () => isAbortRequested(project),
+        aiSlotRunner: (req) => runScopedSubagent(project, before, deps, {
+          ...req,
+          readOnly: true,
+          writeUnit: u,
+        }),
         log: deps.log,
       })
     } catch (e) {
@@ -1149,15 +1161,20 @@ async function wave(
         || isAbortRequested(project)
         || isUnitAbortRequested(project, job.u.id)
         || activeChildMeta.get(job.childId)?.abortedBySentinel === true
-      // F-13：超时或中止立刻调 ac.abort() 通知底层中止
+      // F-13：超时或中止立刻调 ac.abort() 并补调 sub.interrupt 通知底层中止
       if (!wait.ok || wasAborted) {
         try { job.ac.abort() } catch { /* 忽略 */ }
+        interruptChildSafe(sub, anchorAgent, job.childId, (err) => {
+          deps.log('interrupt on settle failed', { id: job.u.id, childId: job.childId, error: err instanceof Error ? err.message : String(err) })
+        })
       }
       let memJobEvents: readonly unknown[] | null = null
       if (job.childId !== '') {
         try { memJobEvents = getLiveSessionEvents(job.childId, deps) } catch { memJobEvents = null }
       }
-      try { await job.act.dispose() } catch { /* 忽略 */ }
+      await disposeActivationSafe(job.act, 5000, () => {
+        deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'write' })
+      })
       untrackUnit(project, job.u.id)
       clearReadScope(job.childId)
       clearSharedPrefixForChild(job.childId)
@@ -1371,14 +1388,12 @@ async function wave(
     for (const job of jobs) {
       if (settledJobs.has(job.u.id)) continue
       try { job.ac.abort() } catch { /* 忽略 */ }
-      try {
-        if (sub?.interrupt != null && anchorAgent != null && job.childId !== '') {
-          sub.interrupt(job.childId, { kind: 'ancestor', agent: anchorAgent })
-        }
-      } catch (err) {
+      interruptChildSafe(sub, anchorAgent, job.childId, (err) => {
         deps.log('interrupt on wave error failed', { id: job.u.id, error: err instanceof Error ? err.message : String(err) })
-      }
-      try { await job.act.dispose() } catch { /* 忽略 */ }
+      })
+      await disposeActivationSafe(job.act, 5000, () => {
+        deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'wave-error' })
+      })
       untrackUnit(project, job.u.id)
       clearReadScope(job.childId)
       clearSharedPrefixForChild(job.childId)
@@ -1505,7 +1520,7 @@ export async function runScopedSubagent(
   deps: DriverDeps,
   opts: ScopedSubagentOptions,
 ): Promise<ScopedSubagentResult> {
-  const sub = deps.resolve('subagents') as { startActivation?(spec: unknown): Promise<Activation> } | undefined
+  const sub = deps.resolve('subagents') as { startActivation?(spec: unknown): Promise<Activation>; interrupt?(id: string, authority: unknown): void } | undefined
   if (sub == null || typeof sub.startActivation !== 'function') {
     return { ok: false, error: '缺少 subagents 服务（宿主未提供）' }
   }
@@ -1589,11 +1604,14 @@ export async function runScopedSubagent(
     return { ok: true, structured, text, ...(childId !== '' ? { childId } : {}) }
   } catch (e) {
     try { ac.abort() } catch { /* 忽略 */ }
+    interruptChildSafe(sub, ensured.anchorAgent, childId, (err) => {
+      deps.log('interrupt on scoped subagent failed', { label: opts.label, childId, error: err instanceof Error ? err.message : String(err) })
+    })
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
   } finally {
     if (childId !== '') clearReadScope(childId)
-    if (act != null) {
-      try { await act.dispose() } catch { /* 忽略 */ }
-    }
+    await disposeActivationSafe(act, 5000, () => {
+      deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' })
+    })
   }
 }

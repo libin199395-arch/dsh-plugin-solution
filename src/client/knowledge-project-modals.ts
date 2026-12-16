@@ -442,24 +442,27 @@ export function UnitKnowledgeRefsSection(props: {
             key: 'ukb-' + id,
             className: 'sw-kb-ref-row' + (revised ? ' is-revised' : ''),
           },
-            h('span', { className: 'sw-kb-ref-title' }, title),
-            st != null && st.chars > 0 ? h('span', { className: 'sw-dim' }, `${String(st.chars)} 字`) : null,
-            st?.status === 'snapshot-only' ? h('span', { className: 'sw-nlm-belong' }, '项目快照') : null,
-            revised
-              ? h('button', {
+            h('div', { className: 'sw-kb-ref-main' },
+              h('span', { className: 'sw-kb-ref-title', title }, title),
+              st != null && st.chars > 0 ? h('span', { className: 'sw-kb-ref-meta' }, `${String(st.chars)} 字`) : null,
+              st?.status === 'snapshot-only' ? h('span', { className: 'sw-nlm-belong' }, '项目快照') : null,
+              revised
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-kb-rev-pill',
+                  onClick: () => setDiffTarget({ kbId: id, scopeUnitId: props.unitId }),
+                }, '知识库有更新 · 查看对比')
+                : null,
+            ),
+            h('div', { className: 'sw-kb-ref-acts' },
+              h('button', {
                 type: 'button',
-                className: 'sw-kb-rev-pill',
-                onClick: () => setDiffTarget({ kbId: id, scopeUnitId: props.unitId }),
-              }, '知识库有更新 · 查看对比')
-              : null,
-            h('span', { className: 'sw-grow' }),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: saving,
-              title: '取消本节对该知识资料的关联',
-              onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
-            }, '取消关联'),
+                className: 'sw-mini',
+                disabled: saving,
+                title: '取消本节对该知识资料的关联',
+                onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
+              }, '取消关联'),
+            ),
           )
         }),
         ...inheritedList.map((inh) => {
@@ -470,27 +473,30 @@ export function UnitKnowledgeRefsSection(props: {
             key: 'ikh-' + inh.chapterId + '-' + inh.id,
             className: 'sw-kb-ref-row is-inherited' + (revised ? ' is-revised' : ''),
           },
-            h('span', { className: 'sw-kb-ref-title' }, title),
-            h('span', {
-              className: 'sw-kb-inherit-pill',
-              title: `该知识库绑定在所属章「${inh.chapterTitle}」，派工时自动向下穿透至本节`,
-            }, `继承自「${inh.chapterTitle}」`),
-            st != null && st.chars > 0 ? h('span', { className: 'sw-dim' }, `${String(st.chars)} 字`) : null,
-            revised
-              ? h('button', {
-                type: 'button',
-                className: 'sw-kb-rev-pill',
-                onClick: () => setDiffTarget({ kbId: inh.id, scopeUnitId: 'chapter:' + inh.chapterId }),
-              }, '知识库有更新 · 查看对比')
-              : null,
-            h('span', { className: 'sw-grow' }),
+            h('div', { className: 'sw-kb-ref-main' },
+              h('span', { className: 'sw-kb-ref-title', title }, title),
+              st != null && st.chars > 0 ? h('span', { className: 'sw-kb-ref-meta' }, `${String(st.chars)} 字`) : null,
+              h('span', {
+                className: 'sw-kb-inherit-pill',
+                title: `该知识库绑定在所属章「${inh.chapterTitle}」，派工时自动向下穿透至本节`,
+              }, `继承自「${inh.chapterTitle}」`),
+              revised
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-kb-rev-pill',
+                  onClick: () => setDiffTarget({ kbId: inh.id, scopeUnitId: 'chapter:' + inh.chapterId }),
+                }, '知识库有更新 · 查看对比')
+                : null,
+            ),
             props.onManageChapterKnowledge != null
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                title: `调整所属章「${inh.chapterTitle}」的知识库绑定`,
-                onClick: () => props.onManageChapterKnowledge?.(inh.chapterId, inh.chapterTitle),
-              }, '调整本章')
+              ? h('div', { className: 'sw-kb-ref-acts' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  title: `调整所属章「${inh.chapterTitle}」的知识库绑定`,
+                  onClick: () => props.onManageChapterKnowledge?.(inh.chapterId, inh.chapterTitle),
+                }, '调整本章'),
+              )
               : null,
           )
         }),

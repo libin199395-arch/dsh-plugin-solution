@@ -158,6 +158,32 @@ export interface ScenarioFormNodeCreateInput {
   group?: unknown
   title: unknown
   form: unknown
+  tags?: unknown
+}
+
+/** 构造表单类节点的标准原始定义（供 createScenarioFormNode 与 batchCreateScenarioNodes 共享同一口径） */
+export function buildScenarioFormNodeRawDef(opts: {
+  key: string
+  id: string
+  title: string
+  form: UnitForm
+  tags?: readonly string[]
+}): { output: string; rawDef: Record<string, unknown> } {
+  const output = '_源/表单_' + opts.id + '.md'
+  const rawDef: Record<string, unknown> = {
+    schema: 'dsh-node/1',
+    key: opts.key,
+    version: '1.0.0',
+    id: opts.id,
+    title: opts.title,
+    kind: 'process',
+    mode: 'question',
+    output,
+    acceptance: [],
+    form: opts.form,
+    ...(opts.tags != null && opts.tags.length > 0 ? { tags: [...opts.tags] } : {}),
+  }
+  return { output, rawDef }
 }
 
 export interface ScenarioFormNodeCreateResult {
@@ -1215,6 +1241,7 @@ export async function createScenarioFormNode(
   } catch (e) {
     throw new LibraryEditError(400, oneLine(e instanceof Error ? e.message : String(e)))
   }
+  const tagsReq = parseTagsInput(input.tags, '新建表单节点')
 
   const nodesDir = input.nodesDir
   const manifestFile = input.manifestFile
@@ -1252,20 +1279,13 @@ export async function createScenarioFormNode(
     suffix += 1
   }
   key = safeKey(key)
-  const output = '_源/表单_' + id + '.md'
-
-  const rawDef: Record<string, unknown> = {
-    schema: 'dsh-node/1',
+  const { output, rawDef } = buildScenarioFormNodeRawDef({
     key,
-    version: '1.0.0',
     id,
     title,
-    kind: 'process',
-    mode: 'question',
-    output,
-    acceptance: [],
     form,
-  }
+    ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+  })
   let nextDef: NodeDef
   try {
     nextDef = parseNodeDef(rawDef, '新建节点 ' + key)

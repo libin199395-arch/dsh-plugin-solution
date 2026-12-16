@@ -13,7 +13,10 @@ export {
   AbortModal,
   AddUnitModal,
   PauseModal,
+  allocateLibraryNodeIdAndOutput,
+  isLibraryNodeInProject,
   nextUnitId,
+  normalizeLibNodeTitle,
 } from './work-modals-add.js'
 export {
   AssembleSheet,

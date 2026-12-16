@@ -16,6 +16,7 @@ import { UnifiedTableGrid } from './table-editor.js'
 import { serializeMdTable, type MdTable } from './mdtable.js'
 import { domToInlineMd, formatBlockWithStyle, formatImageBlock, splitEditableBlocksIntoSheets, stripInlineFormatMd, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableHeadingBlock, type EditableParagraphBlock, type SheetSeg } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, bodyParaStyleOf, captionStyleOf, escapeHtmlText, findNormalizedMatchRange, headingStyleOf, type RenderedBlockEditorProps, renderMergedTable, RichInlineEditable } from './blockeditor-inline.js'
+import type { BlockEditorSelBarState, BlockSelectionSpec } from './block-selection-delete.js'
 
 export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; applyCtxDirective: (ctx: {
       block: EditableBlock
@@ -30,7 +31,7 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     selectedText: string
     rangeParts?: { beforeMd: string; selectedMd: string; afterMd: string } | null
     fromToolbarMore?: boolean
-  } | null; ctxMenuRef: { current: HTMLDivElement | null }; effFormat: any; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean }; handleCommonKeyDown: (e: {
+  } | null; ctxMenuRef: { current: HTMLDivElement | null }; deleteSelectedRange: (explicitSpec?: BlockSelectionSpec) => boolean; effFormat: any; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean }; handleCommonKeyDown: (e: {
     key: string
     code?: string
     ctrlKey: boolean
@@ -45,7 +46,7 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock
     selectedText: string
     isPartial?: boolean
-  } | null; polishingBlockId: any; props: RenderedBlockEditorProps; refreshFmtState: () => void; removeBlock: (block: EditableBlock) => void; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; savedColorRangeRef: { current: Range | null }; selBar: { blockId: string; idx: number; text: string } | null; selectActiveIdx: (next: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
+  } | null; polishingBlockId: any; props: RenderedBlockEditorProps; refreshFmtState: () => void; removeBlock: (block: EditableBlock) => void; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; savedColorRangeRef: { current: Range | null }; selBar: BlockEditorSelBarState | null; selectActiveIdx: (next: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     block: EditableBlock
@@ -88,7 +89,7 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     selectedText: string
     isPartial?: boolean
   } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; standaloneImageRuleByIdx: any; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
-  const { activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
+  const { activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
 const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     if (el != null) blockElsRef.current.set(id, el)
     else blockElsRef.current.delete(id)
@@ -845,7 +846,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       return h('div', { className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''), 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('div', { className: 'sw-be-hrow', style: hRowStyle },
-          hPrefix !== '' ? h('span', { className: 'sw-md-h', style: { ...hInnerStyle, whiteSpace: 'nowrap', flex: 'none' } }, hPrefix) : null,
+          hPrefix !== '' ? h('span', { className: 'sw-md-h', 'data-be-prefix': 'true', style: { ...hInnerStyle, whiteSpace: 'nowrap', flex: 'none' } }, hPrefix) : null,
           isFrozen && polishTarget != null
             ? h('div', {
               className: 'sw-be-rich sw-md-h sw-md-h' + String(Math.min(6, b.level)),
@@ -895,7 +896,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       return h('div', { className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''), 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('div', { className: 'sw-be-capwrap' },
-          capPrefix !== '' ? h('span', { className: 'sw-md-cap', style: { ...captionStyleOf(effFormat, b.tag), whiteSpace: 'nowrap', userSelect: 'none' } }, capPrefix) : null,
+          capPrefix !== '' ? h('span', { className: 'sw-md-cap', 'data-be-prefix': 'true', style: { ...captionStyleOf(effFormat, b.tag), whiteSpace: 'nowrap', userSelect: 'none' } }, capPrefix) : null,
           isFrozen && polishTarget != null
             ? h('div', {
               className: 'sw-be-rich sw-md-cap',
@@ -1088,13 +1089,13 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       content = h('div', {
         className: 'sw-md-h sw-md-h' + String(Math.min(6, b.level)),
         style: mergeBlockStyle(headingStyleOf(effFormat, b.level), b.font, b.align, undefined, b.size, b.lineSpacing, b.color),
-      }, hPrefix, isPolishLocked ? renderPolishLockedRich(hTxt, polishTarget.selectedText, b.id) : renderBlockRich(hTxt, b.id + '-h'))
+      }, hPrefix !== '' ? h('span', { 'data-be-prefix': 'true' }, hPrefix) : null, isPolishLocked ? renderPolishLockedRich(hTxt, polishTarget.selectedText, b.id) : renderBlockRich(hTxt, b.id + '-h'))
     } else if (b.kind === 'caption') {
       const capPrefix = captionPrefixes.get(b.id) ?? ''
       content = h('div', {
         className: 'sw-md-cap',
         style: captionStyleOf(effFormat, b.tag),
-      }, capPrefix, isPolishLocked ? renderPolishLockedRich(b.text, polishTarget.selectedText, b.id) : renderBlockRich(b.text, b.id + '-c'))
+      }, capPrefix !== '' ? h('span', { 'data-be-prefix': 'true' }, capPrefix) : null, isPolishLocked ? renderPolishLockedRich(b.text, polishTarget.selectedText, b.id) : renderBlockRich(b.text, b.id + '-c'))
     } else if (b.kind === 'code') {
       content = h('pre', { className: 'sw-md-code' }, b.text)
     } else if (b.kind === 'table') {
@@ -1549,10 +1550,15 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       : null,
     selBar != null && polishTarget == null && ctxMenu == null && commentTarget == null
       ? (() => {
-        const selBlk = blocks.find((x) => x.id === selBar.blockId) ?? blocks[selBar.idx]
-        if (selBlk == null || (selBlk.kind !== 'paragraph' && selBlk.kind !== 'heading' && selBlk.kind !== 'caption')) return null
+        const selBlk = blocks.find((x: EditableBlock) => x.id === selBar.blockId) ?? blocks[selBar.idx]
         const cleanSel = selBar.text.trim()
-        if (cleanSel === '') return null
+        const showSingleTextTools = !selBar.isMultiBlock
+          && selBar.canPolishOrComment
+          && cleanSel !== ''
+          && selBlk != null
+          && (selBlk.kind === 'paragraph' || selBlk.kind === 'heading' || selBlk.kind === 'caption')
+        const showDeleteBtn = selBar.canDelete
+        if (!showSingleTextTools && !showDeleteBtn) return null
         return renderInBodyPortal(h('div', {
           className: 'sw-sel-fab',
           role: 'toolbar',
@@ -1561,34 +1567,39 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
           onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
         },
-          h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            onMouseDown: (e: { preventDefault(): void }) => {
-              e.preventDefault()
-              snapshotSelectionForBlock(selBlk.id)
-            },
-            onTouchStart: () => {
-              snapshotSelectionForBlock(selBlk.id)
-            },
-            onPointerDown: (e: { preventDefault(): void }) => {
-              snapshotSelectionForBlock(selBlk.id)
-              e.preventDefault()
-            },
-            onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-              e.stopPropagation()
-              const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-              const resolved = resolvePolishTargetText(
-                live !== '' ? live : cleanSel,
-                lastSelectionRef.current,
-                selBlk.id,
-                selBlk.text,
-              )
-              const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
-              openBlockPolish(selBlk, r != null ? r.left : 120, r != null ? Math.max(48, r.top - 280) : 120, resolved.text, resolved.isPartial)
-            },
-          }, '✨ AI 润色'),
-          props.dir !== ''
+          selBar.isMultiBlock
+            ? h('span', { className: 'sw-sel-fab-meta' }, '已选 ' + String(selBar.blockCount) + ' 块')
+            : null,
+          showSingleTextTools
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn pri',
+              onMouseDown: (e: { preventDefault(): void }) => {
+                e.preventDefault()
+                snapshotSelectionForBlock(selBlk.id)
+              },
+              onTouchStart: () => {
+                snapshotSelectionForBlock(selBlk.id)
+              },
+              onPointerDown: (e: { preventDefault(): void }) => {
+                snapshotSelectionForBlock(selBlk.id)
+                e.preventDefault()
+              },
+              onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
+                e.stopPropagation()
+                const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+                const resolved = resolvePolishTargetText(
+                  live !== '' ? live : cleanSel,
+                  lastSelectionRef.current,
+                  selBlk.id,
+                  selBlk.text,
+                )
+                const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
+                openBlockPolish(selBlk, r != null ? r.left : 120, r != null ? Math.max(48, r.top - 280) : 120, resolved.text, resolved.isPartial)
+              },
+            }, '✨ AI 润色')
+            : null,
+          showSingleTextTools && props.dir !== ''
             ? h('button', {
               type: 'button',
               className: 'sw-btn',
@@ -1618,6 +1629,19 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                 setCommentTarget({ x: pos.left, y: pos.top, selectedText: resolved.text })
               },
             }, '💬 批注')
+            : null,
+          showDeleteBtn
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn sw-sel-fab-del',
+              title: '删除选中内容（Backspace / Delete）',
+              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+              onPointerDown: (e: { preventDefault(): void }) => e.preventDefault(),
+              onClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                deleteSelectedRange(selBar.spec)
+              },
+            }, selBar.isMultiBlock ? '🗑 删除选中' : '🗑 删除')
             : null,
           h('button', {
             type: 'button',

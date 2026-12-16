@@ -753,17 +753,30 @@ matchLibOpen
         )
       })(),
     adding
-      ? h(AddUnitModal, {
-        key: 'add',
-        dir: path,
-        modules: allModules,
-        units: (state?.nodes ?? []).map((n) => ({ id: n.id, parent: n.parent, type: n.type })),
-        initialKind: addInit?.kind,
-        initialParent: addInit?.parent,
-        onDone: refresh,
-        onClose: () => { setAdding(false); setAddInit(null) },
-        toast: props.toast,
-      })
+      ? (() => {
+        const unitMetaById = new Map((state?.units ?? []).map((u) => [u.id, u]))
+        return h(AddUnitModal, {
+          key: 'add',
+          dir: path,
+          modules: allModules,
+          units: (state?.nodes ?? []).map((n) => {
+            const meta = unitMetaById.get(n.id)
+            return {
+              id: n.id,
+              parent: n.parent,
+              type: n.type,
+              title: n.title,
+              card: meta?.card ?? '',
+              output: meta?.output ?? '',
+            }
+          }),
+          initialKind: addInit?.kind,
+          initialParent: addInit?.parent,
+          onDone: refresh,
+          onClose: () => { setAdding(false); setAddInit(null) },
+          toast: props.toast,
+        })
+      })()
       : null,
     picking == null
       ? null

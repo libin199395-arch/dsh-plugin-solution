@@ -23,7 +23,7 @@ import {
   buildNodeDispatchPromptPreview, resolveModelDisplayName, useAvailableModels, useInstalledSkills,
 } from './node-config-editors.js'
 import {
-  BatchEditNodesModal, aggregateBatchPreviewSummaries,
+  BatchDeleteNodesModal, BatchEditNodesModal, aggregateBatchPreviewSummaries,
   type BatchPreviewRes, type BatchPreviewSkipped, type BatchPreviewUpdated,
 } from './node-manager-batch.js'
 import {
@@ -33,7 +33,7 @@ import {
 } from './node-manager-dialogs.js'
 
 export {
-  AZ_INDEX_LETTERS, BatchEditNodesModal, CompactTagsRow, SyncToProjectsModal, TagManagerModal,
+  AZ_INDEX_LETTERS, BatchDeleteNodesModal, BatchEditNodesModal, CompactTagsRow, SyncToProjectsModal, TagManagerModal,
   UNTAGGED_FILTER_KEY, UNTAGGED_NODE_GROUP,
   aggregateBatchPreviewSummaries, compareNodeRowsByPinyin, compareTextByPinyin,
   pinyinInitialOf, pinyinInitialsSequenceOf, tagsOfNodeRow,
@@ -229,10 +229,11 @@ export function NodeLibManager(props: {
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({ logic: true })
   const [dispatchPreviewOpen, setDispatchPreviewOpen] = useState(false)
   const [, setPreviewRev] = useState(0)
-  /** 批量选择与一页式批量修改弹窗 */
+  /** 批量选择与一页式批量修改/批量删除弹窗 */
   const [batchMode, setBatchMode] = useState(false)
   const [batchSel, setBatchSel] = useState<Record<string, boolean>>({})
   const [batchWizardOpen, setBatchWizardOpen] = useState(false)
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false)
   const [batchDoneBanner, setBatchDoneBanner] = useState<{ updated: number; skipped: number } | null>(null)
   const installedSkills = useInstalledSkills(true)
   const availableModels = useAvailableModels(true)
@@ -306,7 +307,7 @@ export function NodeLibManager(props: {
   }
 
   /** 拉节点库列表 */
-  const loadList = async (dir: string): Promise<void> => {
+  const loadList = async (dir: string): Promise<LibRow[] | null> => {
     const my = ++listSeq.current
     setListBusy(true)
     setListErr('')
@@ -318,14 +319,14 @@ export function NodeLibManager(props: {
       }>(
         API + '/library/scenario?dir=' + encodeURIComponent(dir),
       )
-      if (my !== listSeq.current) return
+      if (my !== listSeq.current) return null
       if (j.ok !== true) {
         setRows([])
         setAllTags([])
         setScenarioTags([])
         setListIssues([])
         setListErr(String(j.error ?? '读不到节点库'))
-        return
+        return null
       }
       const loadedRows = Array.isArray(j.nodes) ? j.nodes : []
       setRows(loadedRows)
@@ -343,10 +344,12 @@ export function NodeLibManager(props: {
           : (loadedRows.some((r) => r.key === remembered) ? remembered : loadedRows[0].key)
         doSelect(targetKey, loadedRows)
       }
+      return loadedRows
     } catch (e: unknown) {
-      if (my !== listSeq.current) return
+      if (my !== listSeq.current) return null
       setRows([])
       setListErr(e instanceof Error ? e.message : String(e))
+      return null
     } finally {
       if (my === listSeq.current) setListBusy(false)
     }
@@ -509,7 +512,7 @@ export function NodeLibManager(props: {
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
-      if (formDesignerOpen || formPreviewOpen || syncOpen || batchWizardOpen) return
+      if (formDesignerOpen || formPreviewOpen || syncOpen || batchWizardOpen || batchDeleteOpen) return
       if (isModKey(e) && !e.shiftKey && shortcutKeyOf(e) === 's') {
         e.preventDefault()
         e.stopPropagation()
@@ -656,7 +659,7 @@ export function NodeLibManager(props: {
   }
   /** 关闭：有脏先出确认条（× / 遮罩 / Esc / 页脚「放弃」都走它） */
   const requestClose = (): void => {
-    if (formDesignerOpen || formPreviewOpen || syncOpen || batchWizardOpen) return
+    if (formDesignerOpen || formPreviewOpen || syncOpen || batchWizardOpen || batchDeleteOpen) return
     if (askClose != null) { setAskClose(null); return }
     setPending(null)
     if (dirtyFields().length > 0) { setAskClose(dirtyText()); return }
@@ -1488,6 +1491,7 @@ export function NodeLibManager(props: {
                 onChange: setTemplateText,
                 vars: templateVars,
                 scenarioDir: startDir,
+                modalTitle: (title.trim() || detail.def.title || '节点') + ' · 固定模板',
                 warning: detail.issues.length > 0 ? detail.issues.join('；') : undefined,
                 rows: 12,
               })))
@@ -1666,7 +1670,7 @@ export function NodeLibManager(props: {
           type: 'button',
           className: 'sw-mini' + (batchMode ? ' on' : ''),
           disabled: saving || listBusy,
-          title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量挂载/移除技能、修改提示词分类或AI审查',
+          title: batchMode ? '退出批量选择模式' : '进入批量选择模式，批量修改节点配置或安全批量删除未引用节点',
           onClick: toggleBatchMode,
         }, batchMode ? '退出批量选择' : '批量选择'),
         h('button', {
@@ -1723,7 +1727,7 @@ export function NodeLibManager(props: {
         : null,
     ),
     footer: batchMode
-      ? h('div', { className: 'sw-sheet-f' },
+      ? h('div', { className: 'sw-sheet-f sw-nlm-batchfoot' },
         h('span', { className: 'sw-footl', style: { fontWeight: 600, color: '#1d4ed8' } }, '批量选择模式 · 已选 ' + String(batchCount) + ' 个节点'),
         h('span', { className: 'sw-grow' }),
         h('button', {
@@ -1731,6 +1735,12 @@ export function NodeLibManager(props: {
           className: 'sw-btn',
           onClick: toggleBatchMode,
         }, '退出批量选择'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn danger',
+          disabled: batchCount === 0,
+          onClick: () => setBatchDeleteOpen(true),
+        }, '批量删除…（' + String(batchCount) + '）'),
         h('button', {
           type: 'button',
           className: 'sw-btn pri',
@@ -2247,6 +2257,47 @@ export function NodeLibManager(props: {
             if (selKey !== '') void loadDetail(selKey)
           },
           onClose: () => setBatchWizardOpen(false),
+        })
+        : null,
+      batchDeleteOpen
+        ? h(BatchDeleteNodesModal, {
+          dir: startDir,
+          selectedRows: batchSelectedRows,
+          toast: props.toast,
+          onDeleted: ({ deletedKeys, deletedCount, blockedCount }) => {
+            setBatchDeleteOpen(false)
+            setBatchMode(false)
+            setBatchSel({})
+            setBatchDoneBanner(null)
+            props.toast(
+              blockedCount > 0
+                ? '已批量删除 ' + String(deletedCount) + ' 个节点（自动跳过 ' + String(blockedCount) + ' 个仍被框架引用的节点）'
+                : '已批量删除 ' + String(deletedCount) + ' 个节点',
+            )
+            const deletedSet = new Set(deletedKeys)
+            const needReselect = selKey !== '' && deletedSet.has(selKey)
+            if (needReselect) {
+              setDetail(null)
+              setSelKey('')
+              setDelConfirmOpen(false)
+              setDelErr('')
+            }
+            void (async () => {
+              const loadedRows = await loadList(startDir)
+              if (needReselect) {
+                const pool = loadedRows ?? rows.filter((r) => !deletedSet.has(r.key))
+                const nextRow = pool.find((r) => !deletedSet.has(r.key))
+                if (nextRow != null) {
+                  doSelect(nextRow.key, pool)
+                } else {
+                  setDetail(null)
+                  setSelKey('')
+                  try { localStorage.removeItem('sw-nlm-sel:' + startDir) } catch { /* ignore */ }
+                }
+              }
+            })()
+          },
+          onClose: () => setBatchDeleteOpen(false),
         })
         : null,
       tagMgrOpen

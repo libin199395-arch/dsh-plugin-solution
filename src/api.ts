@@ -623,6 +623,7 @@ export interface UnitTemplatePreviewResponse {
   text: string
   used: string[]
   missing: string[]
+  aiSlots?: Array<{ key: string; guide: string; deps: string[]; inTableCell: boolean }>
   error?: string
 }
 
@@ -672,6 +673,39 @@ export interface ScenarioNodeSaveResponse {
   mode?: string | null
   cmd?: string
   snippetId?: string
+  library: { sha1Before: string; sha1After: string }
+}
+
+/** 批量删除节点预检/执行单项摘要 */
+export interface LibraryBatchDeleteTargetView {
+  key: string
+  id: string
+  title: string
+}
+
+/** 批量删除中被框架引用自动跳过的节点项 */
+export interface LibraryBatchDeleteBlockedView extends LibraryBatchDeleteTargetView {
+  referencedBy: string[]
+}
+
+/** POST /library/scenario-nodes/batch-delete-preview 成功体 */
+export interface LibraryBatchDeletePreviewResponse {
+  ok: true
+  dryRun: true
+  deletable: LibraryBatchDeleteTargetView[]
+  blocked: LibraryBatchDeleteBlockedView[]
+  missing: string[]
+  deletedCount: 0
+}
+
+/** POST /library/scenario-nodes/batch-delete 成功体 */
+export interface LibraryBatchDeleteResponse {
+  ok: true
+  dryRun: false
+  deleted: LibraryBatchDeleteTargetView[]
+  deletedCount: number
+  blocked: LibraryBatchDeleteBlockedView[]
+  missing: string[]
   library: { sha1Before: string; sha1After: string }
 }
 
@@ -1623,6 +1657,7 @@ export interface ProjectImportTreeDefault {
   include: boolean
   role: 'module' | 'task'
   hasLeadBody: boolean
+  hasPlannedLead?: boolean
 }
 
 /** POST /project/import-create 单节确认项 */

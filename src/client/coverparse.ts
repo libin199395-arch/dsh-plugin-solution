@@ -11,6 +11,7 @@
  * 每块记录精确字符区间 `[start, end]`，满足 `md.slice(b.start, b.end) === b.raw`。
  */
 import { parseFormulaMapJson, recalculateTableGrid, serializeFormulaMapJson, type TableFormulaMap } from '../formula.ts'
+import { applyVarLineBreaks, formatVarToken, parseVarKeyAndBreaks } from '../varbreaks.ts'
 
 /** 存量旧标记一次性薄映射表（与 src/covermd.ts 同源；保持 coverparse.ts 零运行期依赖便于直接 Node 单测） */
 const LEGACY_COVER_MARKER_PROPS: Record<string, {
@@ -499,7 +500,7 @@ export interface LiveValueSegment {
   displayText: string
 }
 
-const LIVE_VAR_RE = /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)(?:\|([^}]*))?\s*\}\}/g
+const LIVE_VAR_RE = /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+(?:#br=[0-9,\s]+)?)(?:\|([^}]*))?\s*\}\}/gi
 
 export function buildLiveValueSegments(
   rawTemplate: string,
@@ -513,9 +514,11 @@ export function buildLiveValueSegments(
   while ((m = LIVE_VAR_RE.exec(rawTemplate)) !== null) {
     const start = m.index
     const end = start + m[0].length
-    const key = m[1].trim()
+    const rawKey = m[1].trim()
     const fb = m[2]
-    if (key.startsWith('ai:') || key.startsWith('table:')) continue
+    if (rawKey.startsWith('ai:') || rawKey.startsWith('table:')) continue
+    const brMatch = /^([^#]+?)#br\s*=\s*(.*)$/i.exec(rawKey)
+    const key = brMatch != null ? brMatch[1].trim() : rawKey
     if (start > rawCursor) {
       const chunk = rawTemplate.slice(rawCursor, start)
       out.push({
@@ -529,7 +532,27 @@ export function buildLiveValueSegments(
       })
       dispCursor += chunk.length
     }
-    const dispVal = resolveVar(key, fb)
+    const baseVal = resolveVar(key, fb)
+    let dispVal = baseVal
+    if (brMatch != null && baseVal !== '') {
+      const chars = Array.from(baseVal)
+      const pts = [...new Set(
+        brMatch[2]
+          .split(',')
+          .map((s) => Number(s.trim()))
+          .filter((n) => Number.isSafeInteger(n) && n > 0 && n < chars.length),
+      )].sort((a, b) => a - b)
+      if (pts.length > 0) {
+        const parts: string[] = []
+        let prev = 0
+        for (const p of pts) {
+          parts.push(chars.slice(prev, p).join(''))
+          prev = p
+        }
+        parts.push(chars.slice(prev).join(''))
+        dispVal = parts.join('\n')
+      }
+    }
     out.push({
       kind: 'var',
       rawStart: start,
@@ -601,14 +624,14 @@ export function insertTokenAtDisplayOffset(
   return rawTemplate.slice(0, rawPos) + token + rawTemplate.slice(rawPos)
 }
 
-/** 实值调版富编辑器原子片段：普通文本 / 软换行 `\n` / 受保护的 `{{key}}` 变量原子块 */
+/** 实值调版富编辑器原子片段：普通文本 / 软换行 `\n` / 受保护的 `{{key}}`（支持 `#br=`）变量原子块 */
 export type CoverLiveToken =
   | { kind: 'text'; text: string }
   | { kind: 'br' }
-  | { kind: 'var'; raw: string; key: string; fallback?: string }
+  | { kind: 'var'; raw: string; key: string; fallback?: string; breaks?: number[] }
 
 /**
- * 将模板原文无损拆分为有序片段：`text`（普通文字）、`br`（软换行 `\n`）、`var`（`{{key}}` 或 `{{key|fallback}}`）。
+ * 将模板原文无损拆分为有序片段：`text`（普通文字）、`br`（软换行 `\n`）、`var`（`{{key}}`、`{{key#br=10,18}}` 或 `{{key|fallback}}`）。
  * 跳过 `{{ai:...}}` 与 `{{table:...}}` 块级指令，保留 inline Markdown（如 `**加粗**` / `*斜体*`）原文。
  */
 export function tokenizeCoverLiveText(raw: string): CoverLiveToken[] {
@@ -629,15 +652,17 @@ export function tokenizeCoverLiveText(raw: string): CoverLiveToken[] {
   while ((m = LIVE_VAR_RE.exec(normalized)) !== null) {
     const start = m.index
     const end = start + m[0].length
-    const key = m[1].trim()
+    const rawKey = m[1].trim()
     const fb = m[2]
-    if (key.startsWith('ai:') || key.startsWith('table:')) continue
+    if (rawKey.startsWith('ai:') || rawKey.startsWith('table:')) continue
+    const { key, breaks } = parseVarKeyAndBreaks(rawKey)
     if (start > cursor) pushPlain(normalized.slice(cursor, start))
     tokens.push({
       kind: 'var',
       raw: m[0],
       key,
       ...(fb !== undefined ? { fallback: fb } : {}),
+      ...(breaks.length > 0 ? { breaks } : {}),
     })
     cursor = end
   }
@@ -658,7 +683,7 @@ export function serializeLiveTokensToMd(tokens: ReadonlyArray<CoverLiveToken>): 
     } else if (tok.kind === 'var') {
       out += tok.raw !== ''
         ? tok.raw
-        : ('{{' + tok.key + (tok.fallback !== undefined ? '|' + tok.fallback : '') + '}}')
+        : formatVarToken(tok.key, tok.breaks ?? [], tok.fallback)
     } else {
       out += tok.text.replace(/\u200b/g, '')
     }
@@ -689,6 +714,7 @@ export function createCoverVarResolver(
   now?: Date,
 ): {
   resolveVar: (key: string, fallback?: string) => string
+  resolveVarWithBreaks: (key: string, fallback?: string, breaks?: ReadonlyArray<number>) => string
   isVarFilled: (key: string, fallback?: string) => boolean
   getLabel: (key: string) => string
   resolveText: (raw: string) => string
@@ -732,6 +758,11 @@ export function createCoverVarResolver(
     if (fb != null && fb.trim() !== '') return true
     return resolveBuiltin(key) != null
   }
+  const resolveVarWithBreaks = (k: string, fb?: string, breaks?: ReadonlyArray<number>): string => {
+    const val = resolveVar(k, fb)
+    if (breaks == null || breaks.length === 0 || !isVarFilled(k, fb)) return val
+    return applyVarLineBreaks(val, breaks)
+  }
   const getLabel = (k: string): string => {
     const key = k.trim()
     return labelMap.get(key)
@@ -739,19 +770,53 @@ export function createCoverVarResolver(
       ?? (key === 'doc.date' || key === 'date' ? '日期' : key === 'doc.version' ? '版本号' : key)
   }
   const resolveText = (raw: string): string => raw.replace(
-    /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)(?:\|([^}]*))?\s*\}\}/g,
+    /\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+(?:#br=[0-9,\s]+)?)(?:\|([^}]*))?\s*\}\}/gi,
     (full, k: string, fb?: string) => {
-      const key = k.trim()
-      if (key.startsWith('ai:') || key.startsWith('table:')) return full
-      return resolveVar(key, fb)
+      const trimmed = k.trim()
+      if (trimmed.startsWith('ai:') || trimmed.startsWith('table:')) return full
+      const { key, breaks } = parseVarKeyAndBreaks(trimmed)
+      return resolveVarWithBreaks(key, fb, breaks)
     },
   )
-  return { resolveVar, isVarFilled, getLabel, resolveText }
+  return { resolveVar, resolveVarWithBreaks, isVarFilled, getLabel, resolveText }
+}
+
+/**
+ * 精准更新第 `varIndex` 个变量的 `#br=` 修饰（`breaks` 为空时移除 `#br=` 恢复干净的 `{{key}}`），
+ * 绝不影响同段内其它文字与变量。
+ */
+export function setCoverVarBreaks(
+  raw: string,
+  varIndex: number,
+  breaks: ReadonlyArray<number>,
+): { text: string; changed: boolean } {
+  if (!Number.isInteger(varIndex) || varIndex < 0) return { text: raw, changed: false }
+  const tokens = tokenizeCoverLiveText(raw)
+  let seenVar = 0
+  let changed = false
+  const nextTokens: CoverLiveToken[] = tokens.map((tok) => {
+    if (tok.kind !== 'var') return tok
+    const idx = seenVar
+    seenVar += 1
+    if (idx !== varIndex) return tok
+    const nextRaw = formatVarToken(tok.key, breaks, tok.fallback)
+    if (nextRaw === tok.raw) return tok
+    changed = true
+    const parsed = parseVarKeyAndBreaks(tok.key + (breaks.length > 0 ? '#br=' + breaks.join(',') : ''))
+    return {
+      kind: 'var',
+      raw: nextRaw,
+      key: tok.key,
+      ...(tok.fallback !== undefined ? { fallback: tok.fallback } : {}),
+      ...(parsed.breaks.length > 0 ? { breaks: parsed.breaks } : {}),
+    }
+  })
+  return { text: changed ? serializeLiveTokensToMd(nextTokens) : raw, changed }
 }
 
 /**
  * 将模板中的指定第 `varIndex` 个变量（或传 `-1` 展开全部变量）替换为当前实值纯文本，
- * 绝不破坏同一段内未转换的其它 `{{...}}` 变量。
+ * 保留已设置的 `#br=` 折行，绝不破坏同一段内未转换的其它 `{{...}}` 变量。
  */
 export function expandCoverVarToPlainText(
   raw: string,
@@ -767,7 +832,11 @@ export function expandCoverVarToPlainText(
     seenVar += 1
     if (varIndex < 0 || idx === varIndex) {
       changed = true
-      return { kind: 'text', text: resolveVar(tok.key, tok.fallback) }
+      const resolved = resolveVar(tok.key, tok.fallback)
+      const text = tok.breaks != null && tok.breaks.length > 0
+        ? applyVarLineBreaks(resolved, tok.breaks)
+        : resolved
+      return { kind: 'text', text }
     }
     return tok
   })

@@ -77,6 +77,7 @@ export interface NewUnit {
   role?: UnitRole
   action?: UnitAction
   skills?: string[]
+  tags?: string[]
   llmProvider?: string | null
   model?: string | null
   /** false = 过程/前置章节或前置节点（不进正文目录与合稿） */
@@ -486,6 +487,10 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
     const bad = unit.skills.filter((x) => typeof x !== 'string' || x.trim() === '' || /[\\/]/.test(String(x)) || String(x).includes('..'))
     if (bad.length > 0) return fail(id, 'skills 含非法技能名：' + bad.map(String).join('、'))
     node.skills = unit.skills.map((x) => String(x).trim())
+  }
+  if (Array.isArray(unit.tags)) {
+    const cleanedTags = [...new Set(unit.tags.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== ''))].slice(0, 20)
+    if (cleanedTags.length > 0) node.tags = cleanedTags
   }
   if (unit.model !== undefined || unit.llmProvider !== undefined) {
     let addModel: string | null = null

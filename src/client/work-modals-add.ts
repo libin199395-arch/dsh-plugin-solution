@@ -6,6 +6,25 @@ import { API, apiGet, apiPost } from './http.js'
 import { Sheet, TemplateEditor, buildDefaultGeneratedNodePrompt } from './ui-shared.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
 import { formatDisplayHeadingNum } from '../headingnum.js'
+import {
+  allocateLibraryNodeIdAndOutput,
+  isLibraryNodeInProject,
+  normalizeLibNodeTitle,
+  type BoardUnitLite,
+  type LibAllocDef,
+  type LibAllocResult,
+  type LibMatchCandidate,
+} from './library-add-match.js'
+
+export {
+  allocateLibraryNodeIdAndOutput,
+  isLibraryNodeInProject,
+  normalizeLibNodeTitle,
+  type BoardUnitLite,
+  type LibAllocDef,
+  type LibAllocResult,
+  type LibMatchCandidate,
+}
 
 const SHORT_ID_CHARS = '0123456789abcdefghijklmnopqrstuvwxyz'
 
@@ -64,6 +83,8 @@ interface LibFullDef {
   skills?: string[]
   config?: string
   promptChars?: number
+  promptText?: string
+  templateText?: string
   acceptance?: string[]
   form?: unknown
   deps?: string[]
@@ -106,26 +127,27 @@ export function highlightTokens(text: string, tokens: string[]): unknown {
   return parts.map((part, idx) => (idx % 2 === 1 ? h('mark', { key: idx, className: 'sw-combo-hl' }, part) : part))
 }
 
-/** 按库定义拼装 POST /unit/add 的 node 载荷（完整继承库定义字段） */
+/** 按库定义拼装 POST /unit/add 的 node 载荷（完整继承库定义字段，冲突时自动避让 ID 与产物路径） */
 function buildBoardNodeFromDef(
   def: LibFullDef,
   parent: string,
   title: string,
-  boardUnits: Array<{ id: string }>,
-): Record<string, unknown> {
-  const libId = typeof def.id === 'string' ? def.id.trim() : ''
+  boardUnits: readonly BoardUnitLite[],
+  preAlloc?: LibAllocResult,
+): { node: Record<string, unknown>; alloc: LibAllocResult } {
+  const alloc = preAlloc ?? allocateLibraryNodeIdAndOutput(def, title, boardUnits)
   const mode = def.mode === 'generated' || def.mode === 'fixed' || def.mode === 'question'
     ? def.mode
     : (def.form != null ? 'question' : 'generated')
-  const deps = Array.isArray(def.deps) ? def.deps.filter((x) => boardUnits.some((u) => u.id === x)) : []
+  const deps = Array.isArray(def.deps) ? def.deps.filter((x) => boardUnits.some((u) => u.id === x && u.id !== alloc.id)) : []
   const node: Record<string, unknown> = {
-    id: libId,
+    id: alloc.id,
     type: 'task',
     parent,
     title,
     mode,
   }
-  if (typeof def.output === 'string' && def.output.trim() !== '') node.output = def.output.trim()
+  if (alloc.output !== '') node.output = alloc.output
   if (typeof def.cmd === 'string' && def.cmd.trim() !== '') node.cmd = def.cmd.trim()
   if (typeof def.card === 'string' && def.card.trim() !== '') node.card = def.card.trim()
   if (typeof def.config === 'string' && def.config !== '') node.config = def.config
@@ -135,14 +157,14 @@ function buildBoardNodeFromDef(
   if (Array.isArray(def.figures) && def.figures.length > 0) node.figures = def.figures
   if (Array.isArray(def.skills) && def.skills.length > 0) node.skills = def.skills
   if (def.form != null) node.form = def.form
-  return node
+  return { node, alloc }
 }
 
 /** 新增节点/章：统一走节点库资产链路（从节点库添加 | 新建节点（存节点库） | 添加章） */
 export function AddUnitModal(props: {
   dir: string
   modules: Array<{ id: string; title: string; parent?: string | null; doc?: boolean }>
-  units: Array<{ id: string; parent: string | null; type?: string }>
+  units: Array<{ id: string; parent: string | null; type?: string; title?: string; card?: string; output?: string }>
   /** 2026-11-24：从工具条/右键进来时预选类型（unit 与 task 同义，均为节点） */
   initialKind?: 'task' | 'unit' | 'module'
   /** 2026-11-26：右键菜单「在此章下添加节点 / 添加子章」预填父章 */
@@ -394,7 +416,7 @@ export function AddUnitModal(props: {
     const avail: LibListItem[] = []
     const inProj: LibListItem[] = []
     for (const item of matched) {
-      if (unitIdSet.has(item.id)) inProj.push(item)
+      if (isLibraryNodeInProject(item, props.units)) inProj.push(item)
       else avail.push(item)
     }
     return [...avail, ...inProj]
@@ -414,7 +436,7 @@ export function AddUnitModal(props: {
 
   /** 选中库里的节点：拉取完整定义 */
   const pickFromLibrary = async (item: LibListItem): Promise<void> => {
-    if (unitIdSet.has(item.id)) return
+    if (isLibraryNodeInProject(item, props.units)) return
     setPickKey(item.key)
     setQuery(item.title)
     setComboOpen(false)
@@ -552,21 +574,49 @@ export function AddUnitModal(props: {
     if (picked == null) { setErr('请先从节点库选择一个节点'); return }
     const libId = typeof picked.id === 'string' ? picked.id.trim() : ''
     if (libId === '') { setErr('节点库定义缺少 id'); return }
-    if (unitIdSet.has(libId)) { setErr('该节点已在项目中：' + libId); return }
     const kt = libTitle.trim()
     if (kt === '') { setErr('标题不能为空'); return }
+    if (isLibraryNodeInProject({ id: libId, title: typeof picked.title === 'string' && picked.title !== '' ? picked.title : kt, card: picked.card }, props.units)) {
+      setErr('该节点已在项目中：' + (picked.title || libId))
+      return
+    }
     if (parent === '') { setErr('节点实例必须挂在模块下'); return }
     setBusy(true); setErr('')
     try {
-      const node = buildBoardNodeFromDef(picked, parent, kt, props.units)
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', {
+      const { node, alloc } = buildBoardNodeFromDef(picked, parent, kt, props.units)
+      const addPayload: Record<string, unknown> = {
         dialog: props.dir,
         project: props.dir,
         node,
-      })
+      }
+      if (
+        node.mode === 'fixed'
+        && (alloc.reallocated || scenarioDir === '')
+        && typeof picked.templateText === 'string'
+        && picked.templateText.trim() !== ''
+      ) {
+        addPayload.templateText = picked.templateText
+      }
+      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', addPayload)
       if (j.ok !== true) { setErr(String(j.error ?? '添加失败')); return }
+      // ID 重分配或无绑定场景时，同步写入节点提示词覆盖，确保新节点可直接打开编辑与 AI 生成
+      if (
+        node.mode !== 'fixed'
+        && (alloc.reallocated || scenarioDir === '')
+        && typeof picked.promptText === 'string'
+        && picked.promptText.trim() !== ''
+      ) {
+        try {
+          await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/instruction', {
+            dialog: props.dir,
+            project: props.dir,
+            id: alloc.id,
+            text: picked.promptText,
+          })
+        } catch { /* 提示词同步失败不阻断已成功入板的节点 */ }
+      }
       await props.onDone()
-      props.toast('已添加节点 ' + libId + ' · ' + kt)
+      props.toast('已添加节点 ' + alloc.id + ' · ' + kt + (alloc.reallocated ? '（已自动避让冲突 ID）' : ''))
       props.onClose()
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -624,16 +674,30 @@ export function AddUnitModal(props: {
           setErr('节点 ' + createdId + ' 已存入节点库，但读取库定义失败（' + String(defRes.error ?? '未知错误') + '）。可切回「从节点库添加」直接选用，无需重复新建。')
           return
         }
-        const node = buildBoardNodeFromDef(defRes.def, parent, kt, props.units)
-        const addRes = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', {
+        const { node, alloc } = buildBoardNodeFromDef(defRes.def, parent, kt, props.units)
+        const addPayload: Record<string, unknown> = {
           dialog: props.dir,
           project: props.dir,
           node,
-        })
+        }
+        if (node.mode === 'fixed' && alloc.reallocated && templateText.trim() !== '') {
+          addPayload.templateText = templateText
+        }
+        const addRes = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/add', addPayload)
         if (addRes.ok !== true) {
           void reloadLibrary()
           setErr('节点 ' + createdId + ' 已存入节点库，但添加到本项目失败（' + String(addRes.error ?? '未知错误') + '）。可切回「从节点库添加」直接选用，无需重复新建。')
           return
+        }
+        if (node.mode !== 'fixed' && alloc.reallocated && typeof defRes.def.promptText === 'string' && defRes.def.promptText.trim() !== '') {
+          try {
+            await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/instruction', {
+              dialog: props.dir,
+              project: props.dir,
+              id: alloc.id,
+              text: defRes.def.promptText,
+            })
+          } catch { /* ignore */ }
         }
       } catch (e2: unknown) {
         void reloadLibrary()
@@ -786,7 +850,7 @@ export function AddUnitModal(props: {
                       if (!comboOpen) return
                       e.preventDefault()
                       const cand = filteredLib[activeIdx]
-                      if (cand != null && !unitIdSet.has(cand.id)) void pickFromLibrary(cand)
+                      if (cand != null && !isLibraryNodeInProject(cand, props.units)) void pickFromLibrary(cand)
                     } else if (e.key === 'Escape') {
                       if (comboOpen) {
                         e.preventDefault()
@@ -819,7 +883,7 @@ export function AddUnitModal(props: {
                       libErr !== '' ? ('读不到节点库：' + libErr) : '节点库中没有匹配的节点')
                     : h('div', { className: 'sw-combo-list' },
                       ...filteredLib.map((item, idx) => {
-                        const inProj = unitIdSet.has(item.id)
+                        const inProj = isLibraryNodeInProject(item, props.units)
                         const k = libKindOf(item)
                         const grp = groupOfKey(item.key)
                         return h('button', {
@@ -868,19 +932,22 @@ export function AddUnitModal(props: {
           pickBusy
             ? h('div', { className: 'sw-hint' }, '正在加载节点库定义…')
             : picked != null && pickedKind != null
-              ? h('div', { className: 'sw-lib-sum' },
-                h('span', { className: 'sw-combo-badge ' + LIB_KIND_CLS[pickedKind] }, LIB_KIND_LABEL[pickedKind]),
-                ...(Array.isArray(picked.tags) ? picked.tags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag' }, tg)) : []),
-                picked.output != null && picked.output !== ''
-                  ? h('span', { className: 'sw-lib-sum-path', title: '产物路径' }, picked.output)
-                  : null,
-                pickedPromptChars > 0
-                  ? h('span', { className: 'sw-lib-sum-meta' }, '提示词 ' + String(pickedPromptChars) + ' 字')
-                  : null,
-                Array.isArray(picked.skills) && picked.skills.length > 0
-                  ? h('span', { className: 'sw-lib-sum-meta' }, '技能 ' + String(picked.skills.length) + ' 项')
-                  : null,
-              )
+              ? (() => {
+                const previewAlloc = allocateLibraryNodeIdAndOutput(picked, libTitle.trim() || picked.title || '', props.units)
+                return h('div', { className: 'sw-lib-sum' },
+                  h('span', { className: 'sw-combo-badge ' + LIB_KIND_CLS[pickedKind] }, LIB_KIND_LABEL[pickedKind]),
+                  ...(Array.isArray(picked.tags) ? picked.tags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag' }, tg)) : []),
+                  previewAlloc.output !== ''
+                    ? h('span', { className: 'sw-lib-sum-path', title: '产物路径' }, previewAlloc.output)
+                    : null,
+                  pickedPromptChars > 0
+                    ? h('span', { className: 'sw-lib-sum-meta' }, '提示词 ' + String(pickedPromptChars) + ' 字')
+                    : null,
+                  Array.isArray(picked.skills) && picked.skills.length > 0
+                    ? h('span', { className: 'sw-lib-sum-meta' }, '技能 ' + String(picked.skills.length) + ' 项')
+                    : null,
+                )
+              })()
               : null,
           picked != null
             ? h('div', { className: 'sw-form-2' },
@@ -968,6 +1035,7 @@ export function AddUnitModal(props: {
                   onChange: setTemplateText,
                   vars: tplVars,
                   dialog: props.dir,
+                  modalTitle: (newTitle.trim() !== '' ? newTitle.trim() + ' · 初始固定模板' : '初始固定模板编辑器'),
                   rows: 6,
                   placeholder: '输入固定模板 Markdown 正文（可点击上方变量一键插入，留空则生成默认模板并自动建独立 snippet:<id> 片段）…',
                 })))

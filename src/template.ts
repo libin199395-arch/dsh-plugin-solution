@@ -454,3 +454,294 @@ export function renderPrompt(t: NodeTemplate): string {
     return ''
   }
 }
+
+/* ---------------- 标准 5 栏提示词规范化与默认格式要求 ---------------- */
+
+/** 生成类节点默认【格式要求】正文（服务端规范化与客户端新建节点共用单一真源） */
+export const DEFAULT_NODE_FORMAT_PROMPT = [
+  '1. 禁止写本节大标题：首行直接写正文，不要写 # / ## 标题（章、节标题及编号由合稿与全局样式自动生成）。',
+  '2. 节内分层小标题：依次使用「一、」「（一）」「1.」「（1）」四档手工编号（“一、”级整行用 〖粗〗…〖/粗〗 包裹），独占一行且末尾不加标点，正文另起一段；禁止「小标题。正文…」同行写法。',
+  '3. 表题与表格：用标准 Markdown 管道表（单行表头 + 分隔行 + 数据行，表内不换行）；表题独占一行紧贴表上方写 〖表〗表名〖/表〗，只写名称不写编号；同列相邻同值会自动纵向合并，横向跨列写 【合并左】、显式纵向跨行写 【合并上】；单格底纹写 【底纹=#RRGGBB】 或语义别名（浅灰/中灰/深灰/浅蓝/浅绿/浅黄/浅红/无），甘特图进度格优先用 【底纹=#7F7F7F】；按边框线覆盖写 【框线=上:双,下:双,左:无,右:无】。超过 8 列的宽表可在表前写 <!-- orientation: landscape -->、表后写 <!-- orientation: portrait --> 自动切横向页。',
+  '4. 图题与插图：先写 ![图名](路径)，下一行独占一行写 〖图〗图名〖/图〗，只写名称不写编号；正文引用写“见下图/见下表”或图/表名，不手写编号。参考素材或知识库已有现成图（png/jpg/emf/wmf/svg）时直接复用原图，无需强行转 .svg；严禁编造未实际落盘的图片路径（无现成图且未生成文件时改写【待确认】）。',
+  '5. 行内强调：仅对关键词/结论词用 〖粗〗文字〖/粗〗，不要整段加粗；字体、字号、缩进、行距、表头底纹由全局样式统一控制，无需在正文指定。',
+  '6. 待确认项：信息缺失或待人工核对的口径，单独成段写 【待确认】具体说明（放本节末尾，合稿时自动剥离不进成品）。',
+].join('\n')
+
+type StandardPromptSlotName = '产出内容' | '表达逻辑' | '格式要求' | '内容长短' | '下游关键信息整理' | '其他要求'
+
+const STD_PROMPT_H2_BRACKETED_RE = /^##\s*(?:【\s*(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)\s*】|\[\s*(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)\s*\]|「\s*(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)\s*」)\s*[：:]?\s*(.*)$/
+const STD_PROMPT_H2_PLAIN_RE = /^##\s+(产出内容|表达逻辑|格式要求|内容长短|下游关键信息整理|其他要求)(?:(?:\s*[：:]\s*|\s+)(.*)|\s*)$/
+
+function matchStandardPromptH2(line: string): { name: StandardPromptSlotName; inlineBody: string } | null {
+  const m1 = STD_PROMPT_H2_BRACKETED_RE.exec(line)
+  if (m1 != null) {
+    const name = (m1[1] ?? m1[2] ?? m1[3]) as StandardPromptSlotName
+    return { name, inlineBody: (m1[4] ?? '').trim() }
+  }
+  const m2 = STD_PROMPT_H2_PLAIN_RE.exec(line)
+  if (m2 != null) {
+    return { name: m2[1] as StandardPromptSlotName, inlineBody: (m2[2] ?? '').trim() }
+  }
+  return null
+}
+
+const WORKBENCH_FORMAT_SPEC_MARKERS: readonly RegExp[] = [
+  /禁止写本节大标题|不要写\s*#\s*\/\s*##/,
+  /〖粗〗/,
+  /〖表〗/,
+  /〖图〗/,
+  /【合并左】|【合并上】|【底纹=/,
+  /【待确认】/,
+]
+
+/** 检测【格式要求】正文是否已包含工作台核心排版协议标记（至少命中 2 项） */
+export function hasWorkbenchFormatSpec(formatBody: string): boolean {
+  if (typeof formatBody !== 'string' || formatBody.trim() === '') return false
+  let hits = 0
+  for (const re of WORKBENCH_FORMAT_SPEC_MARKERS) {
+    if (re.test(formatBody)) hits += 1
+    if (hits >= 2) return true
+  }
+  return false
+}
+
+const SUBSTANTIVE_FORMAT_RE = /《[^》]{1,40}》|\||列为|列名|表头|字段(?:包括|包含|为|有)|两位小数|一位小数|万元|亿元|横版|横向页|orientation\s*:|对比表|汇总表|明细表|清单表|台账表|甘特图|架构图|流程图|拓扑图|矩阵图|\d+\s*(?:列|行|字|段|项|张|幅)/
+
+const GENERIC_FORMAT_PHRASES_RE = /(?:采用|遵循|使用|保持|做到|坚持|注意|结合|辅以|配备|运用|要求|建议|必要时|适当时|适当|合理|规范的?|标准的?|正式的?|专业的?|客观|严谨|准确|简明扼要|简洁明了|简明|简洁|清晰|清楚|完整|详实|充实|充分|突出|公文|报告|方案|技术文档|书面|文体|语言|表述|表达|文风|行文|排版|格式|结构|逻辑|层次分明|条理清晰|重点突出|图文并茂|分条列项|分点阐述|分点说明|分点列出|条目化|表格|图表|数据|正文|内容|呈现|展示|撰写|编写|输出|说明|阐述|Markdown|markdown|MD|md|以|并|和|与|及|或|等|的|地|得|应|需|需要|可|为主|结合|方式|形式)/g
+
+/** 判断不含工作台协议标记的【格式要求】是否仅为纯泛泛公文套话 */
+function isGenericFormatBoilerplate(formatBody: string): boolean {
+  const trimmed = formatBody.trim()
+  if (trimmed === '') return true
+  if (SUBSTANTIVE_FORMAT_RE.test(trimmed)) return false
+  const stripped = trimmed
+    .replace(GENERIC_FORMAT_PHRASES_RE, '')
+    .replace(/[\s\d.,;:!?()[\]{}"'`~@#$%^&*+=<>\\/_—–\-·•。，、；：！？（）【】「」『』“”‘’…]+/g, '')
+  return stripped.length <= 4
+}
+
+export interface NodePromptQualityAudit {
+  warnings: string[]
+  isGenericBoilerplate: boolean
+  missingAcceptance: boolean
+  logicChars: number
+}
+
+const LOGIC_BOILERPLATE_PHRASES_RE = /(?:总体结论\s*[—\-–→到至、,，与和及]+\s*依据支撑(?:\s*[—\-–→到至、,，与和及]+\s*具体要点)?|结论先行|总体结论|依据支撑|具体要点|按章节重要程度控制篇幅|根据章节重要性控制篇幅|合理控制篇幅|控制篇幅|避免空泛套话|杜绝空泛表述|避免泛泛而谈|切忌空谈|围绕[「“"']?[^」”"'\n]{1,24}[」”"']?展开(?:撰写|编写|阐述|说明)?|结合项目实际(?:情况)?|立足项目实际|紧扣项目需求|结合相关政策法规|依据国家及行业标准|采用规范公文(?:与报告)?文体|层次分明|逻辑清晰|结构完整|结构清晰|重点突出|条理清晰|分条列项|分点阐述|内容详实|客观严谨|数据详实|论证充分|表述准确|语言简洁|必要时使用表格(?:与数据)?|图文并茂|按[「“"']?背景[—\-–、,，]现状[—\-–、,，]目标[—\-–、,，]措施[」”"']?(?:等维度|等方面|的逻辑|顺序)?展开|从背景[、,，]现状[、,，]目标[、,，]措施(?:等维度|等方面)?展开)/g
+
+const LOGIC_CONNECTORS_RE = /(?:请|按|按照|遵循|采用|以|的|地|得|并|和|与|及|或|等|顺序|逻辑|原则|方式|方法|进行|展开|撰写|编写|阐述|说明|要求|确保|做到|保持|注意|需要|应当|必须|可|适度|充分|全面|系统|深入|详细|逐项|分点|突出)/g
+
+/**
+ * 纯函数质量体检：评估生成类节点提示词的【表达逻辑】是否过短或疑似万能套话，以及 AI 审查标准（acceptance）是否缺失。
+ * 仅产出提醒信息，不阻断合法写入。
+ */
+export function auditNodePromptQuality(
+  prompt: string,
+  acceptance?: readonly string[],
+): NodePromptQualityAudit {
+  const norm = normalizeNodePromptMarkdown(typeof prompt === 'string' ? prompt : '', { ensureDefaultFormat: false })
+  const lines = norm === '' ? [] : norm.split('\n')
+
+  let hasAnyH2 = false
+  let curSlot: StandardPromptSlotName | 'other' | null = null
+  const preambleBodyLines: string[] = []
+  const logicLines: string[] = []
+
+  for (const line of lines) {
+    const std = matchStandardPromptH2(line)
+    if (std != null) {
+      hasAnyH2 = true
+      curSlot = std.name
+      if (std.name === '表达逻辑' && std.inlineBody !== '') logicLines.push(std.inlineBody)
+      continue
+    }
+    if (/^##\s+/.test(line)) {
+      hasAnyH2 = true
+      curSlot = 'other'
+      continue
+    }
+    if (curSlot === '表达逻辑') {
+      logicLines.push(line)
+    } else if (curSlot === null) {
+      if (!H1_RE.test(line) && !SOURCE_RE.test(line)) preambleBodyLines.push(line)
+    }
+  }
+
+  const logicRaw = trimBlankLines(hasAnyH2 ? logicLines : preambleBodyLines)
+  const logicChars = logicRaw.replace(/\s+/g, '').length
+
+  let boilerplateHits = 0
+  const withoutBoilerplate = logicRaw.replace(LOGIC_BOILERPLATE_PHRASES_RE, () => {
+    boilerplateHits += 1
+    return ''
+  })
+  const residualLogic = withoutBoilerplate
+    .replace(LOGIC_CONNECTORS_RE, '')
+    .replace(/[\s\d.,;:!?()[\]{}"'`~@#$%^&*+=<>\\/_—–\-·•。，、；：！？（）【】「」『』“”‘’…]+/g, '')
+
+  const isGenericBoilerplate = logicChars < 35 || (boilerplateHits > 0 && residualLogic.length < 25)
+  const validAcc = Array.isArray(acceptance)
+    ? acceptance.map((s) => String(s ?? '').trim()).filter((s) => s !== '')
+    : []
+  const missingAcceptance = validAcc.length === 0
+
+  const warnings: string[] = []
+  if (logicChars === 0) {
+    warnings.push('缺少【表达逻辑】正文，请补充本节专属论证顺序与必含要素')
+  } else if (logicChars < 35) {
+    warnings.push(`【表达逻辑】偏短（${logicChars} 字，建议 ≥35 字并写清本节专属结构与核心要素）`)
+  } else if (isGenericBoilerplate) {
+    warnings.push('【表达逻辑】疑似偏空泛套话，建议结合参考文档补充本节专属要素、指标或表格结构')
+  }
+  if (missingAcceptance) {
+    warnings.push('AI 审查（acceptance）为 0 条，建议配置 2–5 条具体可核查标准')
+  }
+
+  return {
+    warnings,
+    isGenericBoilerplate,
+    missingAcceptance,
+    logicChars,
+  }
+}
+
+/**
+ * 规范化节点提示词 Markdown（标准 5 栏）：
+ *  1. 统一换行符 `\r\n?` → `\n`；
+ *  2. 自动拆分同行标准标题（如 `## 【表达逻辑】正文…` → `## 【表达逻辑】\n正文…`）；
+ *  3. 将标准栏标题统一为 `## 【表达逻辑】` / `## 【格式要求】` / `## 【内容长短】` / `## 【下游关键信息整理】` / `## 【其他要求】`；
+ *  4. 安全迁移已废弃的 `## 【产出内容】`：非空正文并入 `## 【表达逻辑】` 段首（已有则空行拼接，否则原地转为 `## 【表达逻辑】`）；
+ *  5. `opts?.ensureDefaultFormat === true` 且整体正文非空时：
+ *     - 缺省或为空的 `## 【格式要求】` 自动补齐 `DEFAULT_NODE_FORMAT_PROMPT`；
+ *     - 存在 `## 【格式要求】` 但缺少工作台核心排版协议标记（`!hasWorkbenchFormatSpec`）时，强制以 `DEFAULT_NODE_FORMAT_PROMPT` 为基线，仅保留实质专属格式要求作为 `补充格式要求：` 附加其后，自动剔除纯泛泛公文套话。
+ */
+export function normalizeNodePromptMarkdown(
+  raw: string,
+  opts?: { ensureDefaultFormat?: boolean },
+): string {
+  const text = typeof raw === 'string' ? normalizeLf(raw) : ''
+  if (text.trim() === '') return ''
+
+  interface NormSec {
+    heading: string
+    stdName: StandardPromptSlotName | null
+    bodyLines: string[]
+  }
+
+  const preambleLines: string[] = []
+  const sections: NormSec[] = []
+  let cur: NormSec | null = null
+
+  for (const line of text.split('\n')) {
+    const std = matchStandardPromptH2(line)
+    if (std != null) {
+      cur = {
+        heading: `## 【${std.name}】`,
+        stdName: std.name,
+        bodyLines: std.inlineBody !== '' ? [std.inlineBody] : [],
+      }
+      sections.push(cur)
+      continue
+    }
+    if (/^##\s+/.test(line)) {
+      cur = {
+        heading: line,
+        stdName: null,
+        bodyLines: [],
+      }
+      sections.push(cur)
+      continue
+    }
+    if (cur == null) preambleLines.push(line)
+    else cur.bodyLines.push(line)
+  }
+
+  const outputBodies: string[] = []
+  let firstOutputIdx = -1
+  let firstLogicIdx = -1
+  for (let i = 0; i < sections.length; i += 1) {
+    const sec = sections[i]
+    if (sec.stdName === '产出内容') {
+      if (firstOutputIdx < 0) firstOutputIdx = i
+      const b = trimBlankLines(sec.bodyLines)
+      if (b !== '') outputBodies.push(b)
+    } else if (sec.stdName === '表达逻辑' && firstLogicIdx < 0) {
+      firstLogicIdx = i
+    }
+  }
+
+  const mergedOutput = outputBodies.join('\n\n')
+  const finalSections: NormSec[] = []
+  if (firstOutputIdx >= 0) {
+    for (let i = 0; i < sections.length; i += 1) {
+      const sec = sections[i]
+      if (sec.stdName === '产出内容') {
+        if (firstLogicIdx < 0 && i === firstOutputIdx && mergedOutput !== '') {
+          finalSections.push({
+            heading: '## 【表达逻辑】',
+            stdName: '表达逻辑',
+            bodyLines: mergedOutput.split('\n'),
+          })
+        }
+        continue
+      }
+      if (sec.stdName === '表达逻辑' && i === firstLogicIdx && mergedOutput !== '') {
+        const existingLogic = trimBlankLines(sec.bodyLines)
+        const combined = existingLogic !== '' ? `${mergedOutput}\n\n${existingLogic}` : mergedOutput
+        finalSections.push({
+          heading: '## 【表达逻辑】',
+          stdName: '表达逻辑',
+          bodyLines: combined.split('\n'),
+        })
+        continue
+      }
+      finalSections.push(sec)
+    }
+  } else {
+    finalSections.push(...sections)
+  }
+
+  const preamble = trimBlankLines(preambleLines)
+  const hasAnyBody = (
+    preambleLines.some((l) => l.trim() !== '' && !H1_RE.test(l) && !SOURCE_RE.test(l))
+    || finalSections.some((s) => trimBlankLines(s.bodyLines) !== '')
+  )
+
+  if (opts?.ensureDefaultFormat === true && hasAnyBody) {
+    const hasRenderedFormat = /^第[一二三四五六七八九十]+\s*项\s*[:：]\s*格式要求/m.test(preamble)
+    const fmtIdx = finalSections.findIndex((s) => s.stdName === '格式要求')
+    if (fmtIdx >= 0) {
+      const existingFmt = trimBlankLines(finalSections[fmtIdx].bodyLines)
+      if (existingFmt === '') {
+        finalSections[fmtIdx] = {
+          heading: '## 【格式要求】',
+          stdName: '格式要求',
+          bodyLines: DEFAULT_NODE_FORMAT_PROMPT.split('\n'),
+        }
+      } else if (!hasWorkbenchFormatSpec(existingFmt)) {
+        const nextFmt = isGenericFormatBoilerplate(existingFmt)
+          ? DEFAULT_NODE_FORMAT_PROMPT
+          : `${DEFAULT_NODE_FORMAT_PROMPT}\n\n补充格式要求：\n${existingFmt}`
+        finalSections[fmtIdx] = {
+          heading: '## 【格式要求】',
+          stdName: '格式要求',
+          bodyLines: nextFmt.split('\n'),
+        }
+      }
+    } else if (!hasRenderedFormat) {
+      finalSections.push({
+        heading: '## 【格式要求】',
+        stdName: '格式要求',
+        bodyLines: DEFAULT_NODE_FORMAT_PROMPT.split('\n'),
+      })
+    }
+  }
+
+  const blocks: string[] = []
+  if (preamble !== '') blocks.push(preamble)
+  for (const sec of finalSections) {
+    const body = trimBlankLines(sec.bodyLines)
+    blocks.push(body !== '' ? `${sec.heading}\n${body}` : sec.heading)
+  }
+  return blocks.join('\n\n')
+}

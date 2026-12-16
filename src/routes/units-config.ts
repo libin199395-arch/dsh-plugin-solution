@@ -849,6 +849,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
               text: r.text,
               used: r.used,
               missing: r.missing,
+              ...(r.aiSlots != null ? { aiSlots: r.aiSlots } : {}),
               ...(r.error != null ? { error: r.error } : {}),
             })
           })
@@ -866,6 +867,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             text: r.text,
             used: r.used,
             missing: r.missing,
+            ...(r.aiSlots != null ? { aiSlots: r.aiSlots } : {}),
             ...(r.error != null ? { error: r.error } : {}),
           })
         }

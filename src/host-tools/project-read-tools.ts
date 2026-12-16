@@ -1,8 +1,8 @@
 /**
  * 工作台助手项目检视与批注验算工具：项目列表、目录树快照、节点/章正文读取、节点补充记录追加与表格公式纯 TS 验算。
  */
-import { existsSync } from 'node:fs'
-import { basename } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, join, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { imageMediaTypeOf } from '../attach.js'
@@ -10,13 +10,24 @@ import { emitImEvent, saveUnitNoteEntry } from '../driver.js'
 import { formOutputRel, readFormDraft, readFormFullValues } from '../form.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { recalculateMarkdownTables } from '../formula.js'
+import { resolveNodesDir } from '../libview.js'
 import { resolveMaterials } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
+import { cardDirAbs } from '../packet.js'
+import { resolvePluginRootFrom } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
-import { isDeliverableNode, type Unit } from '../schema.js'
+import { resolveBoardScenario } from '../scenario.js'
+import { isDeliverableNode, type Board, type Unit } from '../schema.js'
+import {
+  listTemplateVars,
+  loadSnippetIndex,
+  readProjectTemplateText,
+  resolveSnippetDir,
+  SNIPPET_DIR_NAME,
+} from '../snippet.js'
 import { load, readAllEvents } from '../store.js'
-import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema, type UnitOutputReadResult } from './shared.js'
+import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
@@ -120,7 +131,7 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表，以及项目信息表单字段值摘要。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树。只读。',
+    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要，以及当前项目真实可用模板变量目录（templateVars）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
       query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
@@ -191,6 +202,34 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
               properties: {
                 unitId: { type: 'string', required: true },
                 unitTitle: { type: 'string', required: true },
+                status: { type: 'string', required: true },
+                confirmed: { type: 'boolean', required: true },
+                scalarFieldCount: { type: 'integer', required: true },
+                tableFields: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      key: { type: 'string', required: true },
+                      label: { type: 'string', required: true },
+                      rowCount: { type: 'integer', required: true },
+                      columns: {
+                        type: 'array',
+                        required: true,
+                        items: {
+                          type: 'object',
+                          additionalProperties: false,
+                          properties: {
+                            key: { type: 'string', required: true },
+                            label: { type: 'string', required: true },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
                 fields: {
                   type: 'array',
                   required: true,
@@ -204,6 +243,18 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
                     },
                   },
                 },
+              },
+            },
+          },
+          templateVars: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                key: { type: 'string', required: true },
+                label: { type: 'string', required: true },
+                currentValue: { type: 'string', required: true },
               },
             },
           },
@@ -230,9 +281,16 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         ]
 
         if (value.formSummary != null && value.formSummary.length > 0) {
-          lines.push('', '## 项目信息表单摘要')
+          lines.push('', `## 项目信息表单摘要（共 ${value.formSummary.length} 张）`)
           for (const fs of value.formSummary) {
-            lines.push(`### ${fs.unitTitle}（${fs.unitId}）`)
+            const stTag = `${fs.status}${fs.confirmed ? '/已确认提交' : '/未提交'}`
+            lines.push(`### ${fs.unitTitle}（${fs.unitId}，状态：${stTag}，标量字段 ${fs.scalarFieldCount} 项${fs.tableFields.length > 0 ? `，动态表格 ${fs.tableFields.length} 张` : ''}）`)
+            if (fs.tableFields.length > 0) {
+              for (const tf of fs.tableFields) {
+                const cols = tf.columns.map((c) => `${c.label}(${c.key})`).join('、')
+                lines.push(`- [动态表格] ${tf.label}（\`${tf.key}\`）：当前 ${tf.rowCount} 行 ｜ 列：${cols}`)
+              }
+            }
             if (fs.fields.length === 0) {
               lines.push('- （尚未填写字段）')
             } else {
@@ -240,6 +298,13 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
                 lines.push(`- ${f.label}：${f.value}`)
               }
             }
+          }
+        }
+
+        if (value.templateVars != null && value.templateVars.length > 0) {
+          lines.push('', `## 可用模板变量目录（共 ${value.templateVars.length} 项）`)
+          for (const v of value.templateVars) {
+            lines.push(`- ${v.label}（{{${v.key}}}）：${v.currentValue !== '' ? v.currentValue : '（未填）'}`)
           }
         }
 
@@ -418,7 +483,7 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
       const formNodes = mainNodes
         .filter((n) => n.type === 'task' && n.form != null && Array.isArray(n.form.fields) && n.form.fields.length > 0)
         .sort((a, b) => Number(isProjectInfoForm(b.id, b.form)) - Number(isProjectInfoForm(a.id, a.form)))
-        .slice(0, 3)
+        .slice(0, 20)
 
       const formSummary = formNodes.map((fn) => {
         const form = fn.form!
@@ -427,16 +492,24 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         const values = { ...full.values, ...(draft?.values ?? {}) }
         const tables = { ...full.tables, ...(draft?.tables ?? {}) }
         const fields: Array<{ key: string; label: string; value: string }> = []
+        const tableFields: Array<{ key: string; label: string; rowCount: number; columns: Array<{ key: string; label: string }> }> = []
+        let scalarFieldCount = 0
         for (const f of form.fields) {
-          if (fields.length >= 50) break
           if (f.type === 'table') {
             const rows = tables[f.key] ?? []
-            if (rows.length > 0) {
+            tableFields.push({
+              key: f.key,
+              label: f.label,
+              rowCount: rows.length,
+              columns: (f.columns ?? []).map((c) => ({ key: c.key, label: c.label })),
+            })
+            if (rows.length > 0 && fields.length < 50) {
               fields.push({ key: f.key, label: f.label, value: `共 ${rows.length} 行` })
             }
           } else {
+            scalarFieldCount += 1
             const v = String(values[f.key] ?? '').trim()
-            if (v !== '') {
+            if (v !== '' && fields.length < 50) {
               fields.push({
                 key: f.key,
                 label: f.label,
@@ -448,9 +521,32 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         return {
           unitId: fn.id,
           unitTitle: fn.title,
+          status: fn.status,
+          confirmed: fn.confirmed === true,
+          scalarFieldCount,
+          tableFields,
           fields,
         }
       })
+
+      const scenario = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+      const sampleUnit: Unit = mainNodes.find((n) => n.type === 'task') ?? {
+        id: 'u001',
+        type: 'task',
+        parent: null,
+        title: '示例节点',
+        status: 'planned',
+        deps: [],
+        acceptance: [],
+        scope: [],
+      }
+      const templateVars = listTemplateVars({ project: projectDir, board, unit: sampleUnit, scenario })
+        .slice(0, 60)
+        .map((v) => ({
+          key: v.key,
+          label: v.label,
+          currentValue: v.currentValue.length > 60 ? v.currentValue.slice(0, 60) + '…' : v.currentValue,
+        }))
 
       return {
         ok: true,
@@ -463,6 +559,7 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         outlineTruncated,
         pendingOrUnconfirmed,
         formSummary,
+        templateVars,
       }
     },
   })
@@ -510,6 +607,89 @@ const batchReadItemSchema = {
   },
 } as const
 
+function resolveFixedUnitTemplateFallback(
+  projectDir: string,
+  board: Board,
+  unit: Unit,
+  deps: HostToolsDeps,
+): { source: '项目覆盖' | '节点库片段' | '内联模板'; text: string } | null {
+  if (unit.mode !== 'fixed') return null
+
+  // 1) 优先项目级固定模板覆盖文件
+  try {
+    const overrideText = readProjectTemplateText(projectDir, unit.id)
+    if (overrideText != null && overrideText.trim() !== '') {
+      return { source: '项目覆盖', text: overrideText }
+    }
+  } catch { /* 读取失败继续回落 */ }
+
+  // 2) 其次按 cmd: snippet:<id> 读取节点库/模板片段目录
+  const cmd = (unit.cmd ?? '').trim()
+  if (cmd.startsWith('snippet:')) {
+    const snippetId = cmd.slice('snippet:'.length).trim()
+    if (snippetId !== '') {
+      const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+      const cardDir = sc != null ? cardDirAbs(sc) : (deps.driver?.cardDir ?? '')
+      let sDir = resolveSnippetDir({
+        scenario: sc,
+        cardDir,
+        configured: deps.driver?.snippetDir,
+      }).dir
+      if (sDir === '') {
+        try {
+          const nodesDir = resolveNodesDir({
+            scenario: sc,
+            scenarioRoots: deps.scenarioRoots,
+            dataRoot: deps.dataRoot,
+            pluginNodesDir: join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes'),
+          })
+          if (nodesDir !== '') {
+            const sib = resolvePath(nodesDir, '..', SNIPPET_DIR_NAME)
+            if (existsSync(sib)) sDir = sib
+          }
+        } catch { /* ignore */ }
+      }
+      if (sDir !== '') {
+        try {
+          const idx = loadSnippetIndex(sDir)
+          const ent = idx.byId.get(snippetId)
+          if (ent != null) {
+            const libText = readFileSync(ent.file, 'utf8').replace(/^\uFEFF/, '')
+            if (libText.trim() !== '') {
+              return { source: '节点库片段', text: libText }
+            }
+          }
+        } catch { /* 片段索引或文件不可读时继续兜底 unit.config */ }
+      }
+    }
+  }
+
+  // 3) 兜底内联模板 unit.config
+  if (typeof unit.config === 'string' && unit.config.trim() !== '') {
+    return { source: '内联模板', text: unit.config }
+  }
+  return null
+}
+
+function readUnitOutputOrFixedTemplate(
+  projectDir: string,
+  board: Board,
+  unit: Unit,
+  deps: HostToolsDeps,
+): { out: UnitOutputReadResult; templateSource?: string } {
+  const out = readUnitOutputText(projectDir, unit)
+  if (out.exists && out.text.trim() !== '') return { out }
+  const tpl = resolveFixedUnitTemplateFallback(projectDir, board, unit, deps)
+  if (tpl == null) return { out }
+  return {
+    out: {
+      ...out,
+      text: `尚未生成成品，以下为当前生效固定模板正文（来源：${tpl.source}）：\n\n${tpl.text}`,
+    },
+    templateSource: tpl.source,
+  }
+}
+
 export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_unit',
@@ -541,6 +721,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           status: { type: 'string' },
           confirmed: { type: 'boolean' },
           outputRel: { type: 'string' },
+          templateSource: { type: 'string' },
           content: { type: 'string' },
           totalChars: { type: 'integer' },
           truncated: { type: 'boolean' },
@@ -798,7 +979,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           }
           const targetUnits = hit.node.type === 'module' ? collectModuleTasks(board, hit.node.id) : [hit.node]
           const slots: RawTaskSlot[] = targetUnits.map((u) => {
-            const out = readUnitOutputText(projectDir, u)
+            const { out } = readUnitOutputOrFixedTemplate(projectDir, board, u, deps)
             return {
               unit: u,
               outRel: out.rel,
@@ -928,7 +1109,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
       if (target.type === 'module') {
         const modTasks = collectModuleTasks(board, target.id)
         const rawSlots = modTasks.map((u) => {
-          const out = readUnitOutputText(projectDir, u)
+          const { out } = readUnitOutputOrFixedTemplate(projectDir, board, u, deps)
           return {
             unit: u,
             outRel: out.rel,
@@ -976,7 +1157,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      const out = readUnitOutputText(projectDir, target)
+      const { out, templateSource } = readUnitOutputOrFixedTemplate(projectDir, board, target, deps)
       let unitImage: NormalizedImageRef | undefined
       let extraImageNotice = ''
       if (out.kind === 'raster-image' && out.exists && out.abs !== '') {
@@ -1021,6 +1202,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         status: target.status,
         confirmed: target.confirmed === true,
         outputRel: out.rel,
+        ...(templateSource != null ? { templateSource } : {}),
         content,
         totalChars,
         truncated,
@@ -1089,13 +1271,9 @@ export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
           const lines = [
             `【待用户确认】${value.preview ?? ''}`,
             `- 目标节点：${value.title ?? ''}（${value.unitId ?? ''}）`,
+            '',
+            formatConfirmPendingFooter(value.confirmToken),
           ]
-          if (value.confirmToken) {
-            lines.push(`- 授权令牌（confirmToken）：${value.confirmToken}`)
-            lines.push('', '系统已自动在界面弹出「确认执行 / 取消」审批按钮。请立刻结束本轮回复，简要说明以上改动并提示用户直接点击「确认执行」按钮即可落盘（无需让用户打字回复“确认”，严禁同轮自批）。')
-          } else {
-            lines.push('', '请先征求用户确认，同意后再传 confirmed=true 落盘。')
-          }
           return textBlock(lines.join('\n'))
         }
         const attInfo = (value.attachmentsCount ?? 0) > 0 ? `，附带关联素材 ${value.attachmentsCount} 项` : ''

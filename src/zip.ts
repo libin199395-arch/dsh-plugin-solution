@@ -134,8 +134,11 @@ export function buildZip(entries: readonly ZipEntryInput[]): Buffer {
   return Buffer.concat([...localParts, centralBuf, eocd])
 }
 
-/** 解析标准 ZIP Buffer，返回 `规范化相对路径 → 原始字节 Buffer` 映射 */
-export function parseZip(input: Uint8Array | Buffer): Map<string, Buffer> {
+/** 选择性解析标准 ZIP Buffer，仅解压满足 filter 的条目，返回 `规范化相对路径 → 原始字节 Buffer` 映射 */
+export function parseZipSelected(
+  input: Uint8Array | Buffer,
+  filter?: (safeName: string) => boolean,
+): Map<string, Buffer> {
   const buf = Buffer.isBuffer(input)
     ? input
     : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
@@ -173,6 +176,7 @@ export function parseZip(input: Uint8Array | Buffer): Map<string, Buffer> {
     if (rawName.endsWith('/')) continue
     const safeName = normalizeZipEntryName(rawName)
     if (safeName === '') continue
+    if (filter != null && !filter(safeName)) continue
 
     if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) {
       throw new Error('ZIP 本地文件头损坏：' + safeName)
@@ -190,4 +194,9 @@ export function parseZip(input: Uint8Array | Buffer): Map<string, Buffer> {
     }
   }
   return out
+}
+
+/** 解析标准 ZIP Buffer，返回 `规范化相对路径 → 原始字节 Buffer` 映射 */
+export function parseZip(input: Uint8Array | Buffer): Map<string, Buffer> {
+  return parseZipSelected(input)
 }

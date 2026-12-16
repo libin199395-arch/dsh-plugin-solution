@@ -3,7 +3,13 @@
  */
 import { createElement as h, useEffect, useMemo, useState } from 'react'
 import { API, apiPost } from './http.js'
-import type { AvailableModelsResponse } from '../api.js'
+import type {
+  AvailableModelsResponse,
+  LibraryBatchDeleteBlockedView,
+  LibraryBatchDeletePreviewResponse,
+  LibraryBatchDeleteResponse,
+  LibraryBatchDeleteTargetView,
+} from '../api.js'
 import { InfoHelpButton, PROMPT_CATS, Sheet, type LibRow } from './ui-shared.js'
 import { ModelEffortPicker, resolveModelDisplayName } from './node-config-editors.js'
 
@@ -739,6 +745,181 @@ export function BatchEditNodesModal(props: {
           }, '取消'),
         )
         : null,
+    ),
+  )
+}
+
+/** 节点管理 · 安全批量删除确认弹窗（自动预检框架引用 + 自动跳过被引用节点保护） */
+export function BatchDeleteNodesModal(props: {
+  dir: string
+  selectedRows: LibRow[]
+  toast: (s: string) => void
+  onDeleted: (res: { deletedKeys: string[]; deletedCount: number; blockedCount: number }) => void
+  onClose: () => void
+}): unknown {
+  const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
+  const [preview, setPreview] = useState<{
+    deletable: LibraryBatchDeleteTargetView[]
+    blocked: LibraryBatchDeleteBlockedView[]
+    missing: string[]
+  } | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [delErr, setDelErr] = useState('')
+  const [retrySeq, setRetrySeq] = useState(0)
+
+  const selectedKeys = useMemo(() => props.selectedRows.map((r) => r.key), [props.selectedRows])
+  const keysSig = selectedKeys.join('\0')
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    setLoadErr('')
+    setDelErr('')
+    setPreview(null)
+    void (async () => {
+      try {
+        const j = await apiPost<Partial<LibraryBatchDeletePreviewResponse> & { error?: string }>(
+          API + '/library/scenario-nodes/batch-delete-preview',
+          { dir: props.dir, keys: selectedKeys },
+        )
+        if (!alive) return
+        if (j.ok !== true) {
+          setLoadErr(String(j.error ?? '预检失败，请重试'))
+          return
+        }
+        setPreview({
+          deletable: Array.isArray(j.deletable) ? j.deletable : [],
+          blocked: Array.isArray(j.blocked) ? j.blocked : [],
+          missing: Array.isArray(j.missing) ? j.missing : [],
+        })
+      } catch (e: unknown) {
+        if (!alive) return
+        setLoadErr(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => { alive = false }
+  }, [props.dir, keysSig, retrySeq])
+
+  const deletableCount = preview?.deletable.length ?? 0
+  const blockedCount = preview?.blocked.length ?? 0
+  const missingCount = preview?.missing.length ?? 0
+
+  const runDelete = async (): Promise<void> => {
+    if (loading || deleting || preview == null || deletableCount === 0) return
+    setDeleting(true)
+    setDelErr('')
+    try {
+      const j = await apiPost<Partial<LibraryBatchDeleteResponse> & { error?: string }>(
+        API + '/library/scenario-nodes/batch-delete',
+        { dir: props.dir, keys: selectedKeys },
+      )
+      if (j.ok !== true) {
+        setDelErr(String(j.error ?? '批量删除失败'))
+        return
+      }
+      const deletedList = Array.isArray(j.deleted) ? j.deleted : []
+      const actualDeletedCount = typeof j.deletedCount === 'number' ? j.deletedCount : deletedList.length
+      const actualBlockedCount = Array.isArray(j.blocked) ? j.blocked.length : blockedCount
+      props.onDeleted({
+        deletedKeys: deletedList.map((d) => d.key),
+        deletedCount: actualDeletedCount,
+        blockedCount: actualBlockedCount,
+      })
+    } catch (e: unknown) {
+      setDelErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const footText = loading
+    ? '正在检查场景框架引用…'
+    : loadErr !== ''
+      ? '预检失败，可点击重试'
+      : deletableCount > 0
+        ? ('将永久删除 ' + String(deletableCount) + ' 个节点' + (blockedCount > 0 ? '，自动跳过 ' + String(blockedCount) + ' 个' : ''))
+        : '当前所选节点均不可直接删除'
+
+  const footer = h('div', { className: 'sw-sheet-f' },
+    h('span', { className: 'sw-footl' }, footText),
+    h('span', { className: 'sw-grow' }),
+    h('button', {
+      type: 'button',
+      className: 'sw-btn',
+      disabled: deleting,
+      onClick: props.onClose,
+    }, '取消'),
+    h('button', {
+      type: 'button',
+      className: 'sw-btn danger',
+      disabled: loading || deleting || preview == null || deletableCount === 0,
+      onClick: () => { void runDelete() },
+    }, deleting ? '正在删除…' : '确认删除 ' + String(deletableCount) + ' 个节点'),
+  )
+
+  return h(Sheet, {
+    title: '批量删除节点',
+    sub: '已选 ' + String(props.selectedRows.length) + ' 个节点',
+    onClose: deleting ? () => {} : props.onClose,
+    footer,
+  },
+    h('div', { className: 'sw-nlm-bdel' },
+      delErr !== '' ? h('div', { className: 'sw-instr-err', role: 'alert' }, delErr) : null,
+      loading
+        ? h('div', { className: 'sw-nlm-bdel-loading', role: 'status' }, '正在检查所选节点的场景框架引用情况…')
+        : loadErr !== ''
+          ? h('div', { className: 'sw-nlm-bdel-errwrap', role: 'alert' },
+            h('div', { className: 'sw-instr-err' }, '预检失败：' + loadErr),
+            h('button', {
+              type: 'button',
+              className: 'sw-btn',
+              onClick: () => setRetrySeq((x) => x + 1),
+            }, '重试'),
+          )
+          : preview != null
+            ? [
+              // 1) 可安全永久删除清单
+              h('div', {
+                key: 'deletable',
+                className: 'sw-nlm-bdel-sec' + (deletableCount > 0 ? ' is-danger' : ''),
+              },
+                h('div', { className: 'sw-nlm-bdel-h' }, '将永久删除（' + String(deletableCount) + ' 个）'),
+                h('div', { className: 'sw-nlm-bdel-hint' },
+                  deletableCount > 0
+                    ? '以下节点未被任何场景框架引用，删除后不可恢复（不影响已有项目历史正文）'
+                    : '没有可直接删除的节点：所选节点均仍被场景框架引用或已不存在。'),
+                deletableCount > 0
+                  ? h('div', { className: 'sw-nlm-bdel-list' },
+                    preview.deletable.map((item) => h('div', { key: 'del-' + item.key, className: 'sw-nlm-bdel-item' },
+                      h('span', { className: 'sw-nlm-bdel-title' }, item.title),
+                      h('span', { className: 'sw-nlm-bdel-id' }, item.id),
+                    )),
+                  )
+                  : null,
+              ),
+              // 2) 自动跳过保护清单（仅非空时展示）
+              blockedCount > 0
+                ? h('div', { key: 'blocked', className: 'sw-nlm-bdel-sec is-warn', role: 'status' },
+                  h('div', { className: 'sw-nlm-bdel-h' }, '自动跳过保护（' + String(blockedCount) + ' 个）'),
+                  h('div', { className: 'sw-nlm-bdel-hint' }, '以下节点仍被场景框架引用，本次将自动跳过；如需删除请先在场景管理中解除框架绑定'),
+                  h('div', { className: 'sw-nlm-bdel-list' },
+                    preview.blocked.map((item) => h('div', { key: 'blk-' + item.key, className: 'sw-nlm-bdel-item' },
+                      h('span', { className: 'sw-nlm-bdel-title' }, item.title),
+                      h('span', { className: 'sw-nlm-bdel-id' }, item.id),
+                      h('span', { className: 'sw-nlm-bdel-refs' }, '引用框架：' + item.referencedBy.join('、')),
+                    )),
+                  ),
+                )
+                : null,
+              missingCount > 0
+                ? h('div', { key: 'missing', className: 'sw-nlm-bdel-hint' },
+                  '另有 ' + String(missingCount) + ' 个已选节点在节点库中已不存在，将自动忽略。')
+                : null,
+            ]
+            : null,
     ),
   )
 }

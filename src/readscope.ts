@@ -129,7 +129,7 @@ const READ_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'glob', '
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit'])
 /** shell 类：只做路径预检，不做沙箱 */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'shell'])
-/** 跨项目工作台聊天工具（共 13 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
+/** 跨项目工作台聊天工具（共 16 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
 const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_list_projects',
   'solution_project_snapshot',
@@ -138,6 +138,7 @@ const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_edit_xlsx',
   'solution_edit_svg',
   'solution_read_skill',
+  'solution_personal_notes',
   'solution_add_unit_note',
   'solution_check_table_formulas',
   'solution_library_query',
@@ -328,6 +329,8 @@ const imChatGuards = new Map<string, ImChatGuard>()
 const imChatTurns: { [sessionId: string]: number | undefined } = Object.create(null)
 /** (scopeProject, threadId) → 单调递增的 IM 线程轮次号（跨新建会话/sessionId 轮换仍可精准失效旧待确认令牌） */
 const imThreadTurns: { [threadKey: string]: number | undefined } = Object.create(null)
+/** (scopeProject, threadId) → 当前线程最新活跃 sessionId（会话轮换到新 sessionId 时立即失效旧会话残留令牌） */
+const imThreadSessions: { [threadKey: string]: string | undefined } = Object.create(null)
 
 function imThreadTurnKey(scopeProject: string | undefined | null, threadId: string | undefined | null): string {
   const p = String(scopeProject ?? '').trim()
@@ -343,7 +346,10 @@ export function setImChatGuard(sessionId: string, guard: ImChatGuard): void {
   imChatGuards.set(id, guard)
   imChatTurns[id] = (imChatTurns[id] ?? 0) + 1
   const tk = imThreadTurnKey(guard.scopeProject, guard.threadId)
-  if (tk !== '') imThreadTurns[tk] = (imThreadTurns[tk] ?? 0) + 1
+  if (tk !== '') {
+    imThreadTurns[tk] = (imThreadTurns[tk] ?? 0) + 1
+    imThreadSessions[tk] = id
+  }
 }
 
 export function clearImChatGuard(sessionId: string): void {
@@ -365,6 +371,11 @@ export function imChatTurnOf(sessionId: string | undefined | null): number {
 export function imThreadTurnOf(scopeProject: string | undefined | null, threadId: string | undefined | null): number {
   const tk = imThreadTurnKey(scopeProject, threadId)
   return tk === '' ? 0 : (imThreadTurns[tk] ?? 0)
+}
+
+export function imThreadActiveSessionOf(scopeProject: string | undefined | null, threadId: string | undefined | null): string {
+  const tk = imThreadTurnKey(scopeProject, threadId)
+  return tk === '' ? '' : (imThreadSessions[tk] ?? '')
 }
 
 function isInsideProtectedDir(absPath: string, rootDir: string): boolean {
