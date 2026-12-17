@@ -5,6 +5,9 @@ import { Component, createElement as h, useEffect, useRef, useState } from 'reac
 import type { ImDockLayoutState } from './im-center.js'
 import type { Node, RUnit, Stage } from './ui-shared.js'
 import type { UpgradePlanView } from '../api.js'
+import { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike } from './material-source-label.js'
+
+export { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike }
 
 export interface ImDockWorkbenchSnapshot {
   detailExpanded: boolean

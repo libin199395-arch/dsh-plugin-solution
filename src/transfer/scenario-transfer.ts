@@ -1477,7 +1477,7 @@ export function applyScenarioImport(
   } = {},
 ): ScenarioImportApplyResult {
   const hostSkillsRoot = resolveHostSkillsRoot(opts.hostSkillsRoot)
-  const syncSkillsToHost = opts.syncSkillsToHost !== false
+  const syncSkillsToHost = opts.syncSkillsToHost === true
   const overwriteSkills = opts.overwriteSkills === true
   const dry = dryRunScenarioImport(dataRoot, zipBuf, opts.scenarioId, hostSkillsRoot)
   const files = parseZip(zipBuf)

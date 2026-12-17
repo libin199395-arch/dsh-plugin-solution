@@ -34,6 +34,190 @@ export function isInside(root: string, abs: string): boolean {
   return a === r || a.startsWith(r.endsWith(sep) ? r : r + sep)
 }
 
+/**
+ * 规范化项目内图片相对路径：
+ *  - 忽略外链（http/https）、data:、mailto:、ftp:、file:、锚点、绝对路径、UNC 路径与含 `..` 越界路径；
+ *  - 去除 `?query` / `#hash` 并做 URI 百分号解码；
+ *  - 统一转为正斜杠、去除前导 `./`，仅保留 `isImagePath(rel) === true` 的路径。
+ */
+function normalizeProjectImageRel(raw: string): string {
+  let s = String(raw ?? '').trim()
+  if (s === '') return ''
+  if (/^(?:https?:|data:|mailto:|ftp:|file:|#)/i.test(s) || /^(?:\\\\|\/\/)/.test(s)) return ''
+  s = s.replace(/[?#].*$/, '').trim()
+  if (s === '') return ''
+  if (s.includes('%')) {
+    try { s = decodeURIComponent(s) } catch { /* 保留原串 */ }
+  }
+  if (/[\u0000-\u001f]/.test(s)) return ''
+  if (/^(?:https?:|data:|mailto:|ftp:|file:|#)/i.test(s)) return ''
+  if (/^(?:\\\\|\/\/)/.test(s) || s.startsWith('/') || /^[a-zA-Z]:/.test(s) || isAbsolute(s)) return ''
+  const unified = s.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const rawSegs = unified.split('/')
+  if (rawSegs.some((seg) => seg === '..')) return ''
+  const parts = rawSegs.filter((seg) => seg !== '' && seg !== '.')
+  if (parts.length === 0) return ''
+  const rel = parts.join('/')
+  return isImagePath(rel) ? rel : ''
+}
+
+/** 从单行 Markdown 中按出现顺序提取标准 `![alt](target)` 与内嵌 `<img src="...">` 原始目标 */
+function extractLineImageTargets(line: string): string[] {
+  const found: Array<{ pos: number; raw: string }> = []
+
+  // 1) 标准 Markdown 图片语法：![alt](target) / ![alt](<target> "title") / ![alt](target "title")
+  let i = 0
+  while (i < line.length) {
+    const idx = line.indexOf('![', i)
+    if (idx < 0) break
+    const rb = line.indexOf(']', idx + 2)
+    if (rb < 0) break
+    if (line[rb + 1] !== '(') {
+      i = idx + 2
+      continue
+    }
+    let p = rb + 2
+    while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p += 1
+    if (p < line.length && line[p] === '<') {
+      const gt = line.indexOf('>', p + 1)
+      if (gt < 0) {
+        i = p + 1
+        continue
+      }
+      const rawTarget = line.slice(p + 1, gt).trim()
+      const rp = line.indexOf(')', gt + 1)
+      if (rawTarget !== '') found.push({ pos: idx, raw: rawTarget })
+      i = rp >= 0 ? rp + 1 : gt + 1
+      continue
+    }
+    let q = p
+    let depth = 0
+    let quote: '' | '"' | "'" = ''
+    while (q < line.length) {
+      const ch = line[q]
+      if (quote !== '') {
+        if (ch === '\\' && q + 1 < line.length) { q += 2; continue }
+        if (ch === quote) quote = ''
+        q += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") { quote = ch; q += 1; continue }
+      if (ch === '(') { depth += 1; q += 1; continue }
+      if (ch === ')') {
+        if (depth === 0) break
+        depth -= 1
+        q += 1
+        continue
+      }
+      q += 1
+    }
+    if (q < line.length && line[q] === ')') {
+      const inner = line.slice(p, q).trim()
+      const titleMatch = /\s+(?:"[^"]*"|'[^']*')$/.exec(inner)
+      const rawTarget = titleMatch != null ? inner.slice(0, titleMatch.index).trim() : inner
+      if (rawTarget !== '') found.push({ pos: idx, raw: rawTarget })
+      i = q + 1
+    } else {
+      i = p
+    }
+  }
+
+  // 2) 内嵌 HTML <img src="...">
+  const imgTagRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+  let m: RegExpExecArray | null
+  while ((m = imgTagRe.exec(line)) != null) {
+    const rawTarget = (m[1] ?? m[2] ?? m[3] ?? '').trim()
+    if (rawTarget !== '') found.push({ pos: m.index, raw: rawTarget })
+  }
+
+  found.sort((a, b) => a.pos - b.pos)
+  return found.map((x) => x.raw)
+}
+
+/**
+ * 逐行提取 Markdown 正文中引用的项目内图片相对路径：
+ *  - 自动跳过 fenced code block（``` / ~~~）；
+ *  - 支持 `![alt](target)`（含 `"title"`、`<尖括号路径>`、URI 编码、`?query`/`#hash`）与 `<img src="...">`；
+ *  - 忽略外链、data URI、绝对路径、UNC 路径与 `..` 越界路径；
+ *  - 统一转为正斜杠并去除前导 `./`，按首次出现顺序不区分大小写去重。
+ */
+export function extractMarkdownImageRels(md: string): string[] {
+  const lines = String(md ?? '').split(/\r?\n/)
+  const out: string[] = []
+  const seen = new Set<string>()
+  let fenceChar: '' | '`' | '~' = ''
+  let fenceLen = 0
+
+  for (const line of lines) {
+    if (fenceChar !== '') {
+      const trimmed = line.trim()
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+    const openMatch = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (openMatch != null) {
+      fenceChar = openMatch[1][0] as '`' | '~'
+      fenceLen = openMatch[1].length
+      continue
+    }
+    for (const raw of extractLineImageTargets(line)) {
+      const rel = normalizeProjectImageRel(raw)
+      if (rel === '') continue
+      const key = rel.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(rel)
+    }
+  }
+  return out
+}
+
+/**
+ * 合并 Markdown 正文引用图片与节点附加产物中的项目内图片路径，校验文件落在 `dialog` 内且为非空、未超体积上限的普通文件。
+ */
+export function collectExistingUnitMedia(
+  dialog: string,
+  md: string,
+  extraOutputs?: readonly string[],
+  maxBytes = 20 * 1024 * 1024,
+): Array<{ rel: string; abs: string }> {
+  const rootTrim = String(dialog ?? '').trim()
+  if (rootTrim === '') return []
+  const root = resolve(rootTrim)
+  const rootNorm = norm(root)
+
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const pushCandidate = (rel: string): void => {
+    if (rel === '') return
+    const key = rel.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push(rel)
+  }
+
+  for (const rel of extractMarkdownImageRels(md)) pushCandidate(rel)
+  for (const extra of extraOutputs ?? []) {
+    const rel = normalizeProjectImageRel(extra)
+    if (rel !== '') pushCandidate(rel)
+  }
+
+  const out: Array<{ rel: string; abs: string }> = []
+  for (const rel of candidates) {
+    const abs = resolve(root, rel)
+    if (!isInside(root, abs) || norm(abs) === rootNorm) continue
+    try {
+      const st = statSync(abs)
+      if (!st.isFile() || st.size <= 0 || st.size > maxBytes) continue
+      out.push({ rel, abs })
+    } catch { /* 缺失或不可读图片跳过 */ }
+  }
+  return out
+}
+
 /** 一个"可能是刚另存的新图" */
 export interface EditCandidate {
   path: string

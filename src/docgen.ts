@@ -281,6 +281,16 @@ export interface DocPreviewNodeState {
   output: string
   isText: boolean
   headingNum: string
+  /** 该节点在预览树 / board.nodes 中的父模块 ID */
+  parentId?: string
+  /** 预览大纲层级 1..9 */
+  level?: number
+  /** 是否为父模块直属导语正文节点 */
+  isLead?: boolean
+  /** 同名独子合并时被折叠的父模块 ID（仅当该父模块无隐藏子节点时透传） */
+  mergedParentId?: string
+  /** 仅 module 节点：其子树下是否存在未进入当前正文预览 items 的隐藏子节点（如 form / doc:false / 配套交付物 / canceled） */
+  hasHiddenChildren?: boolean
 }
 
 export interface DocPreviewResult {
@@ -516,6 +526,52 @@ function buildDocSpecCore(
     const staleIds = [...new Set(staleAffected.map((a) => a.id))]
     warn('有 ' + staleIds.length + ' 个节点生成时的上游版本已更新（已按当前确认内容继续合稿）：' + preview(staleIds))
   }
+  // 预览模式：预计算各模块子树是否含未进入正文预览的隐藏子节点（form / doc:false / 配套交付物 / canceled 等）
+  const visibleItemIds = new Set<string>(previewMode ? items.map((x) => x.id) : [])
+  const mergedModIds = new Set<string>()
+  if (previewMode) {
+    for (const x of items) {
+      if (x.mergedParentId != null && x.mergedParentId !== '') mergedModIds.add(x.mergedParentId)
+    }
+  }
+  const childrenByParent = new Map<string, Unit[]>()
+  if (previewMode) {
+    for (const u of board.nodes) {
+      if (u.parent != null && u.parent !== '') {
+        const arr = childrenByParent.get(u.parent) ?? []
+        arr.push(u)
+        childrenByParent.set(u.parent, arr)
+      }
+    }
+  }
+  const hiddenChildrenCache = new Map<string, boolean>()
+  const modHasHiddenChildren = (modId: string): boolean => {
+    const cached = hiddenChildrenCache.get(modId)
+    if (cached != null) return cached
+    const visiting = new Set<string>([modId])
+    const stack: string[] = [modId]
+    let found = false
+    while (stack.length > 0 && !found) {
+      const cur = stack.pop()!
+      for (const ch of childrenByParent.get(cur) ?? []) {
+        if (ch.type === 'module') {
+          if (!visibleItemIds.has(ch.id) && !mergedModIds.has(ch.id)) {
+            found = true
+            break
+          }
+          if (!visiting.has(ch.id)) {
+            visiting.add(ch.id)
+            stack.push(ch.id)
+          }
+        } else if (!visibleItemIds.has(ch.id)) {
+          found = true
+          break
+        }
+      }
+    }
+    hiddenChildrenCache.set(modId, found)
+    return found
+  }
   let lastModuleNum = ''
   for (const it of items) {
     const u = unitById.get(it.id)
@@ -543,13 +599,16 @@ function buildDocSpecCore(
       }
       if (previewMode) {
         if (!confirmed || reconfirm !== 'none') unconfirmedCount += 1
+        const figLevel = Math.min(MAX_HEADING_LEVEL, Math.max(1, it.level))
         tocItems.push({
-          id: it.id, level: Math.min(MAX_HEADING_LEVEL, Math.max(1, it.level)), title: it.title,
+          id: it.id, level: figLevel, title: it.title,
           headingNum: '', status, confirmed, reconfirm, hasOutput, isFigure: true,
         })
         nodeStates[it.id] = {
           id: it.id, title: it.title, kind: 'figure', status, confirmed, reconfirm, hasOutput,
           output: rel, isText: false, headingNum: '',
+          ...(u?.parent != null && u.parent !== '' ? { parentId: u.parent } : {}),
+          level: figLevel,
         }
       }
       continue
@@ -572,6 +631,7 @@ function buildDocSpecCore(
       if (it.kind !== 'task') {
         lastModuleNum = hNum
         if (previewMode) {
+          const modHidden = modHasHiddenChildren(it.id)
           tocItems.push({
             id: it.id, level: nodeLevel, title: it.title, headingNum: hNum,
             status, confirmed, reconfirm, hasOutput: true, isFigure: false,
@@ -579,11 +639,19 @@ function buildDocSpecCore(
           nodeStates[it.id] = {
             id: it.id, title: it.title, kind: 'module', status, confirmed, reconfirm,
             hasOutput: true, output: '', isText: false, headingNum: hNum,
+            ...(u?.parent != null && u.parent !== '' ? { parentId: u.parent } : {}),
+            level: nodeLevel,
+            ...(modHidden ? { hasHiddenChildren: true } : {}),
           }
         }
         continue
       }
     }
+    const safeMergedParentId = previewMode && it.mergedParentId != null && it.mergedParentId !== '' && !modHasHiddenChildren(it.mergedParentId)
+      ? it.mergedParentId
+      : undefined
+    const mergedGrandParent = safeMergedParentId != null ? (unitById.get(safeMergedParentId)?.parent ?? undefined) : undefined
+    const taskParentId = mergedGrandParent != null && mergedGrandParent !== '' ? mergedGrandParent : (u?.parent ?? undefined)
     /**
      * 2026-11-22：**非文本产物不进正文**。以前对 xlsx/docx 也按 utf8 读，ZIP 二进制直接灌进 Word 会含 NUL 字节导致合稿失败。
      * 正文只吃 md/markdown/txt；图由 figure 分支处理，其它二进制一律跳过并提示。
@@ -610,6 +678,10 @@ function buildDocSpecCore(
         nodeStates[it.id] = {
           id: it.id, title: it.title, kind: 'task', status, confirmed, reconfirm,
           hasOutput: false, output: rel, isText, headingNum: hNum,
+          ...(taskParentId != null && taskParentId !== '' ? { parentId: taskParentId } : {}),
+          level: nodeLevel,
+          ...(isLead ? { isLead: true } : {}),
+          ...(safeMergedParentId != null ? { mergedParentId: safeMergedParentId } : {}),
         }
       }
       continue // 没产物就不写占位，避免成品里出现"（本节还没有产物）"
@@ -626,6 +698,10 @@ function buildDocSpecCore(
       nodeStates[it.id] = {
         id: it.id, title: it.title, kind: 'task', status, confirmed, reconfirm,
         hasOutput, output: rel, isText, headingNum: hNum,
+        ...(taskParentId != null && taskParentId !== '' ? { parentId: taskParentId } : {}),
+        level: nodeLevel,
+        ...(isLead ? { isLead: true } : {}),
+        ...(safeMergedParentId != null ? { mergedParentId: safeMergedParentId } : {}),
       }
     }
     const parsed = parseBodyMarkdown(text, { baseLevel: nodeLevel })

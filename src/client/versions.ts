@@ -52,6 +52,7 @@ import {
   buildCompareVersionOptions,
   buildVersionMediaSha1Map,
   createVersionImageResolver,
+  findUnarchivedImageRels,
   fmtVersionAt as fmtAt,
   fmtVersionBytes as fmtBytes,
   hasImageMediaSha1Diff,
@@ -197,6 +198,8 @@ export interface RedlineViewProps {
   onPreviewImage?: (src: string) => void
   /** 可选：点击左右配对图片任一侧时弹出全屏双图同步对比灯箱 */
   onCompareImagePair?: (pair: ImageComparePair) => void
+  /** 可选：历史旧版缺少插图快照时的温和诚实提示 */
+  mediaNotice?: string
 }
 
 type ParsedDiffLine =
@@ -843,6 +846,9 @@ export function RedlineView(props: RedlineViewProps): unknown {
             showSame ? '只看变化段落' : '显示完整原文')
           : null,
       ),
+    props.mediaNotice != null && props.mediaNotice !== ''
+      ? h(AlertBanner, { tone: 'info' }, props.mediaNotice)
+      : null,
     h('div', { className: 'sw-rl-body rendered', ref: bodyRef },
       (() => {
         const hasPickers = props.versionOptions != null && props.versionOptions.length > 0
@@ -1749,6 +1755,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     ? (() => {
       const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
       const sp = displayReadingText === '' ? null : splitPendingTips(displayReadingText)
+      const unarchivedRels = reading == null ? [] : findUnarchivedImageRels(reading.text, selectedVerN, currentVerN, versions)
       const mobSubMeta = selectedRow != null
         ? fmtAt(selectedRow.at)
           + (outcomeText(selectedRow.outcome) !== '' ? ' · ' + outcomeText(selectedRow.outcome) : '')
@@ -1850,6 +1857,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     : reading.text === ''
                       ? h('div', { className: 'sw-vc-empty' }, '（这一版是空内容）')
                       : h('div', { className: 'sw-vc-reader-b' },
+                        unarchivedRels.length > 0
+                          ? h(AlertBanner, { tone: 'info' },
+                            '提示：v' + String(selectedVerN) + ' 归档于插图快照生效前，未能保留当时的旧图，下方插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。',
+                          )
+                          : null,
                         sp != null && sp.tips.length > 0
                           ? h(AlertBanner, {
                             tone: 'warning',
@@ -2154,6 +2166,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             : (() => {
               const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
               const sp = displayReadingText === '' ? null : splitPendingTips(displayReadingText)
+              const unarchivedRels = reading == null ? [] : findUnarchivedImageRels(reading.text, selectedVerN, currentVerN, versions)
               return h('div', { className: 'sw-vc-reader-in' },
                 h('div', { className: 'sw-vc-reader-h' },
                   h('div', { className: 'sw-vc-reader-hl' },
@@ -2180,6 +2193,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     : reading.text === ''
                       ? h('div', { className: 'sw-vc-empty' }, '（这一版是空内容）')
                       : h('div', { className: 'sw-vc-reader-b' },
+                        unarchivedRels.length > 0
+                          ? h(AlertBanner, { tone: 'info' },
+                            '提示：v' + String(selectedVerN) + ' 归档于插图快照生效前，未能保留当时的旧图，下方插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。',
+                          )
+                          : null,
                         sp != null && sp.tips.length > 0
                           ? h(AlertBanner, {
                             tone: 'warning',
@@ -2307,11 +2325,23 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     compact: isCompactMobile,
                   })
-                  : cmpText == null ? null : h(RedlineView, {
-                    left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
-                    right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
-                    leftLabel: 'v' + String(cmpA),
-                    rightLabel: 'v' + String(cmpB),
+                  : cmpText == null ? null : (() => {
+                    const allRows = detail?.versions ?? []
+                    const leftMissing = findUnarchivedImageRels(cmpText.a, cmpA, currentVerN, allRows)
+                    const rightMissing = findUnarchivedImageRels(cmpText.b, cmpB, currentVerN, allRows)
+                    const missingLabels = [
+                      ...(leftMissing.length > 0 ? ['v' + String(cmpA)] : []),
+                      ...(rightMissing.length > 0 && cmpB !== cmpA ? ['v' + String(cmpB)] : []),
+                    ]
+                    const cmpMediaNotice = missingLabels.length > 0
+                      ? '提示：' + missingLabels.join('、') + ' 归档于插图快照生效前，未能保留当时的旧图，对应插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。'
+                      : undefined
+                    return h(RedlineView, {
+                      left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
+                      right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
+                      leftLabel: 'v' + String(cmpA),
+                      rightLabel: 'v' + String(cmpB),
+                      mediaNotice: cmpMediaNotice,
                     guardRef: cmpGuardRef,
                     versionOptions: cmpVersionOptions,
                     leftVersion: cmpA,
@@ -2373,7 +2403,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                           })
                       }
                     },
-                  }),
+                  })
+                  })(),
               ),
             ),
           ))

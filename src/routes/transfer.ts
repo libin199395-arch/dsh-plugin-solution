@@ -199,7 +199,7 @@ export function createTransferHandlers(deps: RouteDeps): RouteHandler[] {
           const scenarioName = typeof body.scenarioName === 'string' ? body.scenarioName.trim() : undefined
           const resolutions = parseResolutions(body.resolutions)
           const renameTag = typeof body.renameTag === 'string' ? body.renameTag : undefined
-          const syncSkillsToHost = typeof body.syncSkillsToHost === 'boolean' ? body.syncSkillsToHost : true
+          const syncSkillsToHost = body.syncSkillsToHost === true
           const overwriteSkills = typeof body.overwriteSkills === 'boolean' ? body.overwriteSkills : false
           const result = applyScenarioImport(dataRoot, buf, {
             scenarioId,

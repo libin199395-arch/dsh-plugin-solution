@@ -358,29 +358,72 @@ function nameIdeaSession(deps: DriverDeps, handle: unknown, title?: string, isHo
 
 const IDEA_PREFIX_RE = /^(?:(?:你好|您好|嗨|哈喽)[，,、!！\s]*|请帮我|麻烦帮我|麻烦你帮我|麻烦你|麻烦|帮我|请帮忙|帮忙|请问一下|请问|请|能否帮我|能不能帮我|可以帮我|想让你帮我|我想让你|我想|我需要|想要|给我|帮咱)+/
 const IDEA_EDGE_PUNCT_RE = /^[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+|[，,。.！!？?：:；;、“”"'‘’（）()【】\[\]《》<>—\-·•*#`~\s]+$/g
+const IDEA_TITLE_MAX_LEN = 18
+const IDEA_SENTENCE_SPLIT_RE = /[\r\n。！？!?；;]+/
+const TITLE_LOW_EFFORT_ORDER = ['off', 'minimal', 'low'] as const
+const inFlightIdeaTitleThreads = new Set<string>()
 
-/** 阶段 1（0ms 兜底）：从首条用户输入或首附件提炼 4–16 字可读主题 */
-export function deriveFallbackIdeaTitle(text: string, stagedFiles?: readonly string[]): string {
-  const stripMd = (raw: string): string => raw
+function stripIdeaMarkdownPreservingLines(raw: string): string {
+  return String(raw ?? '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]*)`/g, '$1')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/^\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/gm, '')
     .replace(/[*_~]+/g, '')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+    .replace(/\r\n?/g, '\n')
+}
 
-  const base = stripMd(String(text ?? ''))
-  if (base !== '') {
-    let cleaned = base.replace(IDEA_EDGE_PUNCT_RE, '')
-    const withoutPrefix = cleaned.replace(IDEA_PREFIX_RE, '').replace(IDEA_EDGE_PUNCT_RE, '')
-    if (withoutPrefix.length >= 2) cleaned = withoutPrefix
-    if (cleaned.length > 16) {
-      cleaned = cleaned.slice(0, 16).replace(IDEA_EDGE_PUNCT_RE, '')
+function cleanIdeaTitleText(raw: string): string {
+  const flat = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (flat === '') return ''
+  let cleaned = flat.replace(IDEA_EDGE_PUNCT_RE, '')
+  const withoutPrefix = cleaned.replace(IDEA_PREFIX_RE, '').replace(IDEA_EDGE_PUNCT_RE, '')
+  if (withoutPrefix.length >= 2) cleaned = withoutPrefix
+  return cleaned
+}
+
+function normalizeIdeaInputForTitle(text: string): {
+  cleaned: string
+  nonEmptyLineCount: number
+  firstClause: string
+} {
+  const mdLines = stripIdeaMarkdownPreservingLines(text)
+  const rawLines = mdLines
+    .split('\n')
+    .map((line) => line.replace(/\t+/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((line) => line !== '')
+  const cleaned = cleanIdeaTitleText(mdLines)
+  if (cleaned === '') {
+    return { cleaned: '', nonEmptyLineCount: 0, firstClause: '' }
+  }
+  let sourceForClauses = mdLines.trim().replace(IDEA_EDGE_PUNCT_RE, '')
+  const strippedLeading = sourceForClauses.replace(IDEA_PREFIX_RE, '').replace(IDEA_EDGE_PUNCT_RE, '')
+  if (strippedLeading.length >= 2) sourceForClauses = strippedLeading
+  let firstClause = ''
+  for (const part of sourceForClauses.split(IDEA_SENTENCE_SPLIT_RE)) {
+    const seg = cleanIdeaTitleText(part)
+    if (seg !== '') {
+      firstClause = seg
+      break
     }
-    if (cleaned !== '') return cleaned
+  }
+  return {
+    cleaned,
+    nonEmptyLineCount: rawLines.length,
+    firstClause,
+  }
+}
+
+/** 阶段 1（0ms / 0-Token 兜底）：从首条用户输入或首附件提炼 4–18 字可读主题 */
+export function deriveFallbackIdeaTitle(text: string, stagedFiles?: readonly string[]): string {
+  const { cleaned, firstClause } = normalizeIdeaInputForTitle(text)
+  if (cleaned !== '') {
+    if (cleaned.length <= IDEA_TITLE_MAX_LEN) return cleaned
+    if (firstClause.length >= 4 && firstClause.length <= IDEA_TITLE_MAX_LEN) return firstClause
+    const truncated = cleaned.slice(0, IDEA_TITLE_MAX_LEN).replace(IDEA_EDGE_PUNCT_RE, '')
+    if (truncated !== '') return truncated
+    return cleaned.slice(0, IDEA_TITLE_MAX_LEN)
   }
 
   if (Array.isArray(stagedFiles) && stagedFiles.length > 0) {
@@ -388,9 +431,26 @@ export function deriveFallbackIdeaTitle(text: string, stagedFiles?: readonly str
     const fileBase = first.split('/').pop() ?? ''
     const dot = fileBase.lastIndexOf('.')
     const stem = (dot > 0 ? fileBase.slice(0, dot) : fileBase).replace(IDEA_EDGE_PUNCT_RE, '').trim()
-    if (stem !== '') return stem.slice(0, 16)
+    if (stem !== '') {
+      const sliced = stem.slice(0, IDEA_TITLE_MAX_LEN).replace(IDEA_EDGE_PUNCT_RE, '')
+      return sliced !== '' ? sliced : stem.slice(0, IDEA_TITLE_MAX_LEN)
+    }
   }
   return ''
+}
+
+/** 按需 LLM 标题精炼决策器：短句、极短寒暄与纯附件直接 0-Token 沿用阶段 1 标题 */
+export function shouldRefineIdeaTitleWithLlm(params: {
+  userText: string
+  stage1Title: string
+  stagedFiles?: readonly string[]
+}): boolean {
+  const { cleaned, nonEmptyLineCount } = normalizeIdeaInputForTitle(params.userText)
+  if (cleaned === '') return false
+  if (cleaned.length < 4) return false
+  if (cleaned.length > IDEA_TITLE_MAX_LEN) return true
+  if (nonEmptyLineCount >= 2 && cleaned.length >= 12) return true
+  return false
 }
 
 /** 清洗阶段 2 LLM 生成的主题标题（2–24 字，去引号/前缀/末尾标点） */
@@ -411,12 +471,74 @@ export function cleanGeneratedIdeaTitle(raw: string): string {
   return s.length >= 2 ? s : ''
 }
 
+type TitleLlmService = {
+  resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<unknown> | unknown
+  prepareCall?: (
+    config: { provider: string; model: string; maxTokens: number; reasoningEffort?: string },
+    signal?: AbortSignal,
+  ) => Promise<{
+    config: Record<string, unknown>
+    stream: (options: Record<string, unknown>) => AsyncIterable<unknown>
+  }>
+}
+
+/** 标题总结专用思考档探测：优先取模型支持的最低思考档，绝不透传主会话高思考档 */
+async function resolveTitleReasoningEffort(
+  llm: TitleLlmService,
+  provider: string,
+  model: string,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (typeof llm.resolveModelInfo !== 'function') return undefined
+  let info: unknown
+  try {
+    info = await new Promise<unknown>((resolveP, rejectP) => {
+      let settled = false
+      const timer = setTimeout(() => {
+        if (!settled) { settled = true; rejectP(new Error('resolveModelInfo timeout')) }
+      }, 2000)
+      if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref()
+      }
+      Promise.resolve()
+        .then(() => llm.resolveModelInfo!(provider, model, signal))
+        .then(
+          (v) => { if (!settled) { settled = true; clearTimeout(timer); resolveP(v) } },
+          (e) => { if (!settled) { settled = true; clearTimeout(timer); rejectP(e) } },
+        )
+    })
+  } catch {
+    return undefined
+  }
+  if (info == null || typeof info !== 'object') return undefined
+  const reasoning = (info as { reasoning?: { efforts?: unknown[] } | null }).reasoning
+  if (reasoning == null || typeof reasoning !== 'object' || !Array.isArray(reasoning.efforts)) {
+    return undefined
+  }
+  const supported: string[] = []
+  for (const item of reasoning.efforts) {
+    const id = typeof item === 'string'
+      ? item.trim()
+      : (item != null && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'
+        ? String((item as { id: string }).id).trim()
+        : '')
+    if (id !== '' && !supported.includes(id)) supported.push(id)
+  }
+  if (supported.length === 0) return undefined
+  for (const candidate of TITLE_LOW_EFFORT_ORDER) {
+    if (supported.includes(candidate)) return candidate
+  }
+  return undefined
+}
+
 /** 阶段 2（非阻塞异步精炼）：首轮回复完成后通过宿主原生 llm.prepareCall + stream 生成 6–14 字中文主题 */
 async function refineIdeaTitleWithLlm(params: {
   project: string
   threadId: string
   threadsFile?: string
   isHome?: boolean
+  effStateDir?: string
+  effDataRoot?: string
   userText: string
   replyText: string
   stagedFiles: readonly string[]
@@ -425,16 +547,12 @@ async function refineIdeaTitleWithLlm(params: {
   deps: DriverDeps
 }): Promise<void> {
   const { project, threadId, threadsFile, isHome, userText, replyText, stagedFiles, agent, agentOptions, deps } = params
-  const llm = deps.resolve('llm') as {
-    prepareCall?: (
-      config: { provider: string; model: string; maxTokens: number; reasoningEffort?: string },
-      signal?: AbortSignal,
-    ) => Promise<{
-      config: Record<string, unknown>
-      stream: (options: Record<string, unknown>) => AsyncIterable<unknown>
-    }>
-  } | undefined
+  const llm = deps.resolve('llm') as TitleLlmService | undefined
   if (llm == null || typeof llm.prepareCall !== 'function') return
+
+  const inflightKey = `${project}\0${threadId}`
+  if (inFlightIdeaTitleThreads.has(inflightKey)) return
+  inFlightIdeaTitleThreads.add(inflightKey)
 
   const ac = new AbortController()
   const timer = setTimeout(() => { try { ac.abort() } catch { /* ignore */ } }, 10_000)
@@ -443,12 +561,13 @@ async function refineIdeaTitleWithLlm(params: {
   }
 
   try {
-    const effort = agentOptions.reasoningEffort
+    const effort = await resolveTitleReasoningEffort(llm, agentOptions.provider, agentOptions.model, ac.signal)
+    const maxTokens = effort != null && effort !== 'off' ? 128 : 64
     const prepared = await llm.prepareCall(
       {
         provider: agentOptions.provider,
         model: agentOptions.model,
-        maxTokens: 48,
+        maxTokens,
         ...(effort != null ? { reasoningEffort: effort } : {}),
       },
       ac.signal,
@@ -457,7 +576,7 @@ async function refineIdeaTitleWithLlm(params: {
 
     const system = '你是对话主题总结助手。请根据用户首条消息和助手首轮回复，总结一个 6-14 字的中文简洁主题标题。要求：仅输出标题文本本身，不要引号、书名号、句号、序号或任何前缀说明。'
     const fileNote = stagedFiles.length > 0 ? `\n关联附件：${stagedFiles.slice(0, 5).join('、')}` : ''
-    const promptBody = `用户消息：${userText.slice(0, 400) || '（仅发送附件）'}${fileNote}\n\n助手回复：${replyText.slice(0, 600)}`
+    const promptBody = `用户消息：${userText.slice(0, 240) || '（仅发送附件）'}${fileNote}\n\n助手回复：${replyText.slice(0, 200)}`
     const messages = [buildDshUserMessage(promptBody, 'user')]
 
     let collected = ''
@@ -498,8 +617,11 @@ async function refineIdeaTitleWithLlm(params: {
       }
     }
 
+    const effStateDir = String(params.effStateDir ?? deps.stateDir ?? '').trim()
+      || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
+    const effDataRoot = String(params.effDataRoot ?? deps.dataRoot ?? '').trim()
+
     if (sawUsage) {
-      const effStateDir = String(deps.stateDir ?? '').trim() || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
       if (effStateDir !== '') {
         let projName = isHome === true ? HOME_BILLING_PROJECT_NAME : ''
         if (!isHome && project !== '' && project !== HOME_IM_SCOPE) {
@@ -532,12 +654,19 @@ async function refineIdeaTitleWithLlm(params: {
     })
     if (applied) {
       nameIdeaSession(deps, agent, refined, isHome === true)
+      if (isHome === true && effStateDir !== '' && effDataRoot !== '') {
+        try { mirrorHomeThreadsToShared(effStateDir, effDataRoot) } catch { /* ignore */ }
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+      } else if (isHome !== true && project !== '' && project !== HOME_IM_SCOPE) {
+        try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
+      }
       emitImEvent(project, { type: 'thread_updated', threadId })
     }
   } catch (e) {
     deps.log('idea title llm refine skipped', { threadId, error: e instanceof Error ? e.message : String(e) })
   } finally {
     clearTimeout(timer)
+    inFlightIdeaTitleThreads.delete(inflightKey)
   }
 }
 
@@ -568,9 +697,16 @@ export async function sendImSessionMessage(
   const existingIdea = opts.kind === 'idea'
     ? (readIdeaThreads(storeProject, threadsFile).find((t) => t.id === opts.threadId) ?? null)
     : null
+  const initialSid = String(opts.sessionId ?? '').trim()
+  const existingIdeaHasSession = existingIdea != null && existingIdea.sessionId.trim() !== ''
   const shouldAutoTitle = existingIdea != null
+    && !existingIdeaHasSession
+    && initialSid === ''
     && opts.threadId !== HOME_ASSISTANT_THREAD_ID
     && isIdeaTitleAutoCandidate(existingIdea)
+  const needsStaleTitleAutoHeal = existingIdea != null
+    && existingIdeaHasSession
+    && existingIdea.titleAuto === true
   const effDataRoot = String(opts.dataRoot ?? deps.dataRoot ?? '').trim()
   const stagedOrigByRaw = new Map<string, ResolvedImOriginalAttachment>()
   for (const raw of staged) {
@@ -610,7 +746,6 @@ export async function sendImSessionMessage(
     stateDir: effStateDir,
   })
 
-  const initialSid = String(opts.sessionId ?? '').trim()
   let sid = initialSid
   let agent: Record<string, unknown> | null = null
   let needsContinuationContext = false
@@ -736,7 +871,8 @@ export async function sendImSessionMessage(
             updateIdeaThread(storeProject, opts.threadId, {
               sessionId: sid,
               lastPreview: userVisibleText.slice(0, 120),
-              ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+              ...(shouldAutoTitle ? { ...(stage1Title !== '' ? { title: stage1Title } : {}), titleAuto: false } : {}),
+              ...(needsStaleTitleAutoHeal ? { titleAuto: false } : {}),
               model: agentOptions.model,
               llmProvider: agentOptions.provider,
               ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
@@ -925,7 +1061,8 @@ export async function sendImSessionMessage(
         updateIdeaThread(storeProject, opts.threadId, {
           sessionId: sid,
           lastPreview: userVisibleText.slice(0, 120),
-          ...(stage1Title !== '' ? { title: stage1Title, titleAuto: true } : {}),
+          ...(shouldAutoTitle ? { ...(stage1Title !== '' ? { title: stage1Title } : {}), titleAuto: false } : {}),
+          ...(needsStaleTitleAutoHeal ? { titleAuto: false } : {}),
           ...(opts.model !== undefined ? { model: opts.model } : {}),
           ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
           ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
@@ -1034,6 +1171,7 @@ export async function sendImSessionMessage(
       protectedProjectRoots: [...projectSet.values()],
       protectedAssetRoots: assetRoots,
       ...(sessionCwd != null && sessionCwd !== '' ? { sessionCwd } : {}),
+      ...(effDataRoot !== '' ? { dataRoot: effDataRoot } : {}),
       scopeProject: storeProject,
       threadId: opts.threadId,
     })
@@ -1164,15 +1302,25 @@ export async function sendImSessionMessage(
           status: 'done',
           message: assistantMsg,
         })
-        if (opts.kind === 'idea' && shouldAutoTitle) {
+        if (
+          opts.kind === 'idea'
+          && shouldAutoTitle
+          && shouldRefineIdeaTitleWithLlm({
+            userText: userVisibleText,
+            stage1Title,
+            stagedFiles: stagedDisplayForTitle,
+          })
+        ) {
           void refineIdeaTitleWithLlm({
             project: storeProject,
             threadId: opts.threadId,
             threadsFile,
             isHome,
+            effStateDir,
+            effDataRoot,
             userText: userVisibleText,
             replyText,
-            stagedFiles: staged,
+            stagedFiles: stagedDisplayForTitle,
             agent,
             agentOptions,
             deps,

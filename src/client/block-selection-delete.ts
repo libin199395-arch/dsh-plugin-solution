@@ -13,6 +13,7 @@ import {
   formatBlockWithStyle,
   parseEditableBlocks,
   replaceBlockSlice,
+  stripOrphanPendingTipsWhenBodyEmpty,
   type EditableBlock,
   type EditableCaptionBlock,
   type EditableCodeBlock,
@@ -72,6 +73,19 @@ export interface PreviewSelectionTarget {
   isInsideSingleEditable: boolean
 }
 
+export interface PreviewHeadingHit {
+  nodeId: string
+  wholeHeading: boolean
+}
+
+export interface PreviewSelectionWithNodes {
+  targets: PreviewSelectionTarget[]
+  headingHits: PreviewHeadingHit[]
+  nonTextNodeIds: string[]
+  /** 选区是否跨越多于一个节点（综合正文、章节大标题与非文本/图节点） */
+  crossNode: boolean
+}
+
 export interface PreviewSelectionResolveOptions {
   /** 判断节点是否为可编辑文本节点（过滤非文本节点与封面） */
   isTextNode?: (nodeId: string) => boolean
@@ -94,6 +108,12 @@ export interface PreviewSelBarState {
   nodeId: string
   text: string
   deleteTargets: PreviewSelectionTarget[]
+  headingHits?: PreviewHeadingHit[]
+  nonTextNodeIds?: string[]
+  crossNode?: boolean
+  plannedDeleteModules?: number
+  plannedDeleteNodes?: number
+  plannedDeleteTotal?: number
   totalBlocks: number
   nodeCount: number
   canPolishOrComment: boolean
@@ -852,18 +872,23 @@ export function deleteSelectionRangeFromMarkdown(
 /** 批量执行多章节节点的选区删除（纯函数，供全文预览与单元测试复用） */
 export function applyMultiNodeSelectionDeletes(
   inputs: ReadonlyArray<MultiNodeDeleteInput>,
+  opts?: { stripOrphanPendingTips?: boolean },
 ): MultiNodeDeleteChange[] {
+  const stripOrphan = opts?.stripOrphanPendingTips === true
   const out: MultiNodeDeleteChange[] = []
   for (const item of inputs) {
     const blocks = parseEditableBlocks(item.md)
     const res = deleteSelectionRangeFromMarkdown(item.md, blocks, item.spec)
-    if (res.changed && res.next !== item.md) {
-      out.push({
-        nodeId: item.nodeId,
-        beforeMd: item.md,
-        afterMd: res.next,
-        deletedBlocks: res.deletedBlocks,
-      })
+    if (res.changed) {
+      const finalMd = stripOrphan ? stripOrphanPendingTipsWhenBodyEmpty(res.next) : res.next
+      if (finalMd !== item.md) {
+        out.push({
+          nodeId: item.nodeId,
+          beforeMd: item.md,
+          afterMd: finalMd,
+          deletedBlocks: res.deletedBlocks,
+        })
+      }
     }
   }
   return out
@@ -1322,7 +1347,7 @@ export function resolveBlockEditorSelection(
 interface PreviewCandidateUnit {
   nodeId: string
   blockIdx: number
-  kindHint: 'text' | 'heading' | 'caption' | 'table' | 'image' | 'other'
+  kindHint: 'text' | 'heading' | 'caption' | 'table' | 'image' | 'nodeHeading' | 'other'
   /** 用于相交测试的元素（如表格体 <table>、图片 <img> 或段落 <div>） */
   hitEl: Element
   /** 用于测量可见字符偏移的元素 */
@@ -1342,6 +1367,7 @@ function inferPreviewKindHint(el: Element, block?: EditableBlock | null): Previe
     if (block.kind === 'image') return 'image'
     return 'other'
   }
+  if (el.getAttribute('data-node-heading') === '1') return 'nodeHeading'
   if (el.classList.contains('sw-ap-h')) return 'heading'
   if (el.classList.contains('sw-ap-cap')) return 'caption'
   if (el.classList.contains('sw-ap-p')) return 'text'
@@ -1353,6 +1379,7 @@ function inferPreviewKindHint(el: Element, block?: EditableBlock | null): Previe
 function collectPreviewCandidateUnits(
   canvasEl: HTMLElement,
   opts?: PreviewSelectionResolveOptions,
+  includeNodeStructure = false,
 ): PreviewCandidateUnit[] {
   const units: PreviewCandidateUnit[] = []
   const blocksCache = new Map<string, readonly EditableBlock[] | null>()
@@ -1481,26 +1508,39 @@ function collectPreviewCandidateUnits(
       return
     }
 
-    // 3. 静态预览图片容器（figure.sw-ap-fig：图片主体 + 可选图注 figcaption.sw-ap-cap[data-block-idx]）
+    // 3. 静态预览图片容器（figure.sw-ap-fig：独立图节点无 data-block-idx；正文内嵌图带 data-block-idx + 可选图注）
     if (el.classList.contains('sw-ap-fig')) {
       const nid = el.getAttribute('data-node-id') ?? ''
       if (nid === '' || nid === '__cover__') return
-      if (opts?.isTextNode != null && !opts.isTextNode(nid)) return
       const imgIdxAttr = el.getAttribute('data-block-idx')
-      const imgEl = el.querySelector('img, .sw-md-img-vector')
-      if (imgIdxAttr != null) {
-        const imgIdx = Number(imgIdxAttr)
-        if (Number.isInteger(imgIdx) && imgIdx >= 0) {
+      if (imgIdxAttr == null) {
+        // 挂在章节树中的独立图节点（kind === 'figure'）：不因 isTextNode === false 跳过
+        if (includeNodeStructure) {
           units.push({
             nodeId: nid,
-            blockIdx: imgIdx,
+            blockIdx: -1,
             kindHint: 'image',
-            hitEl: imgEl ?? el,
-            contentEl: imgEl ?? el,
+            hitEl: el,
+            contentEl: el,
             paraOffset: 0,
             isInlineEditor: false,
           })
         }
+        return
+      }
+      if (opts?.isTextNode != null && !opts.isTextNode(nid)) return
+      const imgEl = el.querySelector('img, .sw-md-img-vector')
+      const imgIdx = Number(imgIdxAttr)
+      if (Number.isInteger(imgIdx) && imgIdx >= 0) {
+        units.push({
+          nodeId: nid,
+          blockIdx: imgIdx,
+          kindHint: 'image',
+          hitEl: imgEl ?? el,
+          contentEl: imgEl ?? el,
+          paraOffset: 0,
+          isInlineEditor: false,
+        })
       }
       for (let i = 0; i < el.children.length; i += 1) {
         const ch = el.children[i]
@@ -1523,6 +1563,23 @@ function collectPreviewCandidateUnits(
             }
           }
         }
+      }
+      return
+    }
+
+    // 3.5 章节结构大标题（[data-node-id][data-node-heading="1"]，不因 isTextNode === false 跳过，供整章/整节删除规划）
+    if (includeNodeStructure && el.getAttribute('data-node-heading') === '1') {
+      const nid = el.getAttribute('data-node-id') ?? ''
+      if (nid !== '' && nid !== '__cover__') {
+        units.push({
+          nodeId: nid,
+          blockIdx: -1,
+          kindHint: 'nodeHeading',
+          hitEl: el,
+          contentEl: el,
+          paraOffset: 0,
+          isInlineEditor: false,
+        })
       }
       return
     }
@@ -1562,34 +1619,11 @@ function collectPreviewCandidateUnits(
 }
 
 function isUnitTextLike(u: PreviewCandidateUnit): boolean {
-  return u.kindHint === 'text' || u.kindHint === 'heading' || u.kindHint === 'caption'
+  return u.kindHint === 'text' || u.kindHint === 'heading' || u.kindHint === 'caption' || u.kindHint === 'nodeHeading'
 }
 
-/**
- * 全文预览编辑态 DOM Range → 多节点选区目标解析器：
- *  - 同时兼容静态预览块与挂载中的内联编辑块（含从内联编辑块拖出到静态块的跨块选区）；
- *  - 自动跳过封面 `__cover__`、无 `data-block-idx` 的章节结构大标题、目录/图表目录与非文本节点；
- *  - 按 `nodeId` 分组产出有序目标列表，表格单格局部选区自动过滤防误删。
- */
-export function resolvePreviewSelectionTargets(
-  canvasEl: HTMLElement,
-  range: Range,
-  activeEditBlock?: { nodeId: string; blockIdx: number } | null,
-  opts?: PreviewSelectionResolveOptions,
-): PreviewSelectionTarget[] {
-  if (range.collapsed) return []
-  void activeEditBlock
-
-  const candidates = collectPreviewCandidateUnits(canvasEl, opts)
-  const hits: PreviewCandidateUnit[] = []
-  for (const unit of candidates) {
-    if (rangeIntersectsElement(range, unit.hitEl)) {
-      hits.push(unit)
-    }
-  }
-  if (hits.length === 0) return []
-
-  // 裁掉浏览器三击/拖选尾部落在下一块开头 0 偏移的虚假命中
+function trimPreviewBoundaryHits(hits: PreviewCandidateUnit[], range: Range): void {
+  // 裁掉浏览器三击/拖选尾部落在下一块（含下一章大标题）开头 0 偏移的虚假命中
   while (hits.length > 1) {
     const tail = hits[hits.length - 1]
     if (isUnitTextLike(tail) && isBoundaryZeroAtStart(tail.contentEl, range)) {
@@ -1610,10 +1644,19 @@ export function resolvePreviewSelectionTargets(
     }
     break
   }
+}
 
+function buildPreviewBodyTargets(
+  hits: PreviewCandidateUnit[],
+  canvasEl: HTMLElement,
+  range: Range,
+  opts?: PreviewSelectionResolveOptions,
+  hasStructuralHits = false,
+): PreviewSelectionTarget[] {
+  if (hits.length === 0) return []
   const startCe = closestContentEditable(range.startContainer, canvasEl)
   const endCe = closestContentEditable(range.endContainer, canvasEl)
-  const rangeInsideSingleEditable = startCe != null && startCe === endCe
+  const rangeInsideSingleEditable = !hasStructuralHits && startCe != null && startCe === endCe
 
   // 按 nodeId 分组（保持文档出现顺序）
   const groupedOrder: string[] = []
@@ -1755,4 +1798,108 @@ export function resolvePreviewSelectionTargets(
   }
 
   return out
+}
+
+/**
+ * 全文预览编辑态 DOM Range → 多节点选区目标解析器（仅正文块，保持既有签名与语义 100% 不变）：
+ *  - 同时兼容静态预览块与挂载中的内联编辑块（含从内联编辑块拖出到静态块的跨块选区）；
+ *  - 自动跳过封面 `__cover__`、无 `data-block-idx` 的章节结构大标题、目录/图表目录与非文本节点；
+ *  - 按 `nodeId` 分组产出有序目标列表，表格单格局部选区自动过滤防误删。
+ */
+export function resolvePreviewSelectionTargets(
+  canvasEl: HTMLElement,
+  range: Range,
+  activeEditBlock?: { nodeId: string; blockIdx: number } | null,
+  opts?: PreviewSelectionResolveOptions,
+): PreviewSelectionTarget[] {
+  if (range.collapsed) return []
+  void activeEditBlock
+
+  const candidates = collectPreviewCandidateUnits(canvasEl, opts, false)
+  const hits: PreviewCandidateUnit[] = []
+  for (const unit of candidates) {
+    if (rangeIntersectsElement(range, unit.hitEl)) {
+      hits.push(unit)
+    }
+  }
+  if (hits.length === 0) return []
+  trimPreviewBoundaryHits(hits, range)
+  return buildPreviewBodyTargets(hits, canvasEl, range, opts, false)
+}
+
+/**
+ * 全文预览编辑态 DOM Range → 正文块 + 章节结构大标题 + 独立图节点联合解析器：
+ *  - 在保留正文块级解析精度的同时，同步识别命中的 `[data-node-heading="1"]` 章节大标题
+ *    以及挂在章节树下的独立图节点（`.sw-ap-fig` 无 `data-block-idx`）；
+ *  - 沿用起止边界 0 偏移/末尾裁切规则，避免拖选止于下一章标题开头或起于上一章标题末尾时误伤邻章。
+ */
+export function resolvePreviewSelectionWithNodes(
+  canvasEl: HTMLElement,
+  range: Range,
+  activeEditBlock?: { nodeId: string; blockIdx: number } | null,
+  opts?: PreviewSelectionResolveOptions,
+): PreviewSelectionWithNodes {
+  if (range.collapsed) {
+    return { targets: [], headingHits: [], nonTextNodeIds: [], crossNode: false }
+  }
+  void activeEditBlock
+
+  const candidates = collectPreviewCandidateUnits(canvasEl, opts, true)
+  const hits: PreviewCandidateUnit[] = []
+  for (const unit of candidates) {
+    if (rangeIntersectsElement(range, unit.hitEl)) {
+      hits.push(unit)
+    }
+  }
+  if (hits.length === 0) {
+    return { targets: [], headingHits: [], nonTextNodeIds: [], crossNode: false }
+  }
+
+  trimPreviewBoundaryHits(hits, range)
+
+  const headingHits: PreviewHeadingHit[] = []
+  const headingSeen = new Set<string>()
+  const nonTextNodeIds: string[] = []
+  const nonTextSeen = new Set<string>()
+  const bodyHits: PreviewCandidateUnit[] = []
+
+  for (const u of hits) {
+    if (u.kindHint === 'nodeHeading') {
+      if (headingSeen.has(u.nodeId)) continue
+      const measured = measureVisibleTextInElement(u.contentEl)
+      const rawS = u.contentEl.contains(range.startContainer) || u.contentEl === range.startContainer
+        ? measureVisibleOffsetInElement(u.contentEl, range.startContainer, range.startOffset)
+        : 0
+      const rawE = u.contentEl.contains(range.endContainer) || u.contentEl === range.endContainer
+        ? measureVisibleOffsetInElement(u.contentEl, range.endContainer, range.endOffset)
+        : measured.length
+      if (measured.length > 0 && rawE <= rawS) continue
+      const wholeHeading = measured.length === 0 ? true : (rawS <= 0 && rawE >= measured.length)
+      headingSeen.add(u.nodeId)
+      headingHits.push({ nodeId: u.nodeId, wholeHeading })
+      continue
+    }
+    if (u.blockIdx < 0) {
+      if (!nonTextSeen.has(u.nodeId)) {
+        nonTextSeen.add(u.nodeId)
+        nonTextNodeIds.push(u.nodeId)
+      }
+      continue
+    }
+    bodyHits.push(u)
+  }
+
+  const hasStructuralHits = headingHits.length > 0 || nonTextNodeIds.length > 0
+  const targets = buildPreviewBodyTargets(bodyHits, canvasEl, range, opts, hasStructuralHits)
+  const allNodeIds = new Set<string>()
+  for (const t of targets) allNodeIds.add(t.nodeId)
+  for (const h of headingHits) allNodeIds.add(h.nodeId)
+  for (const id of nonTextNodeIds) allNodeIds.add(id)
+
+  return {
+    targets,
+    headingHits,
+    nonTextNodeIds,
+    crossNode: allNodeIds.size > 1,
+  }
 }

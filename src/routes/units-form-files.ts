@@ -1603,7 +1603,11 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           for (const n of related) {
             const outAbs = outputAbs(project, n.output)
             if (outAbs === '' || !existsSync(outAbs)) continue
-            ensureFirstVersion(project, n)
+            ensureFirstVersion(
+              project,
+              n,
+              prevBuf != null && prevBuf.length > 0 ? { mediaChanges: [{ rel: relOut, nextBuf: prevBuf }] } : undefined,
+            )
             const arch = archiveVersion(project, n, 'manual', n.attempts ?? 0, {
               force: true,
               note: editNote,

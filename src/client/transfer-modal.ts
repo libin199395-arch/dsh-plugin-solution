@@ -241,7 +241,7 @@ export function TransferModal(props: {
   const [renameTag, setRenameTag] = useState('')
   const [inspectKey, setInspectKey] = useState('')
   const [diffTab, setDiffTab] = useState<DiffTabId>('prompt')
-  const [syncSkillsToHost, setSyncSkillsToHost] = useState(true)
+  const [syncSkillsToHost, setSyncSkillsToHost] = useState(false)
   const [overwriteSkills, setOverwriteSkills] = useState(false)
 
   // 项目导入导出状态
@@ -645,7 +645,7 @@ export function TransferModal(props: {
                           checked: syncSkillsToHost,
                           onChange: (e: { target: { checked: boolean } }) => setSyncSkillsToHost(e.target.checked),
                         }),
-                        h('span', null, '同步注册到本机 DSH 技能目录（推荐）'),
+                        h('span', null, '同时复制到本机全局 DSH 技能目录（通常无需勾选，工作台默认直读私有目录）'),
                       ),
                       (dryRun.skills ?? []).some((sk) => sk.inHost || sk.inDataRoot)
                         ? h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer' } },

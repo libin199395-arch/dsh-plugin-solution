@@ -24,7 +24,7 @@ import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
 import { foldEvents } from './usage.js'
 import { findSessionLog, readCatalog, readSessionLog } from './sessionlog.js'
-import { denialOf, imChatGuardDenialOf, imChatGuardOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
+import { denialOf, extractWriteToolPaths, imChatGuardDenialOf, imChatGuardOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
 import {
   extractScopeChildId,
   getSharedPrefixForChild,
@@ -574,17 +574,7 @@ export function createHostSpeechToText(
   }
 }
 
-const DRAFT_LINT_WRITE_TOOLS = new Set(['write', 'write_file', 'edit', 'edit_file'])
-
-function extractWritePathArg(rawArgs: unknown): string {
-  if (rawArgs == null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) return ''
-  const rec = rawArgs as Record<string, unknown>
-  for (const k of ['file_path', 'path', 'Path', 'TargetFile', 'filePath']) {
-    const v = rec[k]
-    if (typeof v === 'string' && v.trim() !== '') return v.trim()
-  }
-  return ''
-}
+const DRAFT_LINT_WRITE_TOOLS = new Set(['write', 'write_file', 'edit', 'edit_file', 'apply_patch'])
 
 export interface PostExecuteDecisionLike {
   kind: 'accept' | 'block'
@@ -622,14 +612,31 @@ export function createDraftPostExecuteHandler(
       const scope = readScopeOf(cid)
       if (scope == null || scope.spec.readOnly === true) return decision
 
-      const rawTarget = extractWritePathArg(execObj.arguments)
-      if (rawTarget === '') return decision
-      const absTarget = isAbsolute(rawTarget) ? rawTarget : resolvePath(scope.project, rawTarget)
-      if (!isScopeTargetMdPath(scope, absTarget)) return decision
-      if (!existsSync(absTarget)) return decision
+      const rawArgs = execObj.arguments != null && typeof execObj.arguments === 'object' && !Array.isArray(execObj.arguments)
+        ? execObj.arguments as Record<string, unknown>
+        : null
+      if (rawArgs == null) return decision
+      const rawTargets = extractWriteToolPaths(toolName, rawArgs)
+      if (rawTargets.length === 0) return decision
 
-      const md = readFileSync(absTarget, 'utf8')
-      const issues = lintWrittenDraft(md)
+      const seenTargets = new Set<string>()
+      const issues: ReturnType<typeof lintWrittenDraft> = []
+      const seenIssueKeys = new Set<string>()
+      for (const rawTarget of rawTargets) {
+        const absTarget = isAbsolute(rawTarget) ? rawTarget : resolvePath(scope.project, rawTarget)
+        const targetKey = absTarget.replace(/\\/g, '/').toLowerCase()
+        if (seenTargets.has(targetKey)) continue
+        seenTargets.add(targetKey)
+        if (!isScopeTargetMdPath(scope, absTarget)) continue
+        if (!existsSync(absTarget)) continue
+        const md = readFileSync(absTarget, 'utf8')
+        for (const item of lintWrittenDraft(md)) {
+          const ik = `${item.code}\n${item.message}`
+          if (seenIssueKeys.has(ik)) continue
+          seenIssueKeys.add(ik)
+          issues.push(item)
+        }
+      }
       if (issues.length === 0) return decision
       if (!tryConsumeDraftLintHint(cid)) return decision
 

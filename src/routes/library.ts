@@ -554,6 +554,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               tags: body.tags,
               prompt: body.prompt,
               acceptance: body.acceptance,
+              output: body.output,
               figures: body.figures,
               skills: body.skills,
               mode: body.mode,

@@ -16,7 +16,7 @@
 import { isAbsolute, posix as pathPosix, resolve, win32 as pathWin32 } from 'node:path'
 
 import { outputAbs, projectKey } from './artifact.js'
-import { canRead, canWrite, scopeOf, type ScopeSpec } from './scope.js'
+import { canRead, canWrite, resolvePrivateSkillMd, scopeOf, type ScopeSpec } from './scope.js'
 import type { Unit } from './schema.js'
 
 /** 单会话写后即时自检提示上限（防止模型反复修稿陷入死循环） */
@@ -92,6 +92,8 @@ export interface BuildScopeInput {
   includeUpstreams?: boolean
   /** F-13：true = 只读模式（审稿子代理：清空写范围与技能，禁写与 shell） */
   readOnly?: boolean
+  /** 私有工作台数据根目录（可选；用于放行 `<dataRoot>/skills/<name>`） */
+  dataRoot?: string
 }
 
 export function buildReadScope(input: BuildScopeInput): ReadScope {
@@ -115,6 +117,7 @@ export function buildReadScope(input: BuildScopeInput): ReadScope {
       redo: input.redo,
       includeUpstreams: input.includeUpstreams,
       readOnly: input.readOnly,
+      dataRoot: input.dataRoot,
     }),
     targetMdPaths: [...mdSet.values()],
     draftLintHints: 0,
@@ -125,8 +128,8 @@ export function buildReadScope(input: BuildScopeInput): ReadScope {
 
 /** 读类工具（read_image 也要拦） */
 const READ_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'glob', 'grep', 'list', 'ls'])
-/** 写类工具 */
-const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit'])
+/** 写类工具（含 write_file / edit_file 别名与 apply_patch 补丁写入工具） */
+const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'write_file', 'edit_file', 'apply_patch'])
 /** shell 类：只做路径预检，不做沙箱 */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'shell'])
 /** 跨项目工作台聊天工具（共 16 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
@@ -149,6 +152,129 @@ const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_import_project',
 ])
 
+const WRITE_PATH_KEYS = ['file_path', 'path', 'Path', 'TargetFile', 'filePath'] as const
+const PATCH_TEXT_KEYS = ['input', 'patch', 'patchText', 'diff'] as const
+const CODEX_PATCH_HEADER_RE = /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$/i
+const CODEX_PATCH_MARKER_RE = /^\*\*\*\s+(?:Begin Patch|End Patch|Update File:|Add File:|Delete File:|Move to:)/i
+const UNIFIED_MINUS_RE = /^---\s+(.+?)\s*$/
+const UNIFIED_PLUS_RE = /^\+\+\+\s+(.+?)\s*$/
+const DIFF_BOUNDARY_RE = /^(?:diff\s+--git\s+|Index:\s+|={10,})/
+
+function cleanExtractedWritePath(raw: string, stripDiffPrefix = false): string {
+  let s = String(raw ?? '').trim()
+  if (stripDiffPrefix) {
+    const tabIdx = s.indexOf('\t')
+    if (tabIdx >= 0) s = s.slice(0, tabIdx).trim()
+  }
+  s = s.replace(/^["']|["']$/g, '').trim()
+  if (s === '' || s === '/dev/null') return ''
+  if (stripDiffPrefix) {
+    s = s.replace(/^[ab][\\/]/, '').trim()
+  }
+  return s === '' || s === '/dev/null' ? '' : s
+}
+
+function collectPatchTexts(args: Record<string, unknown>): string[] {
+  const out: string[] = []
+  for (const k of PATCH_TEXT_KEYS) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim() !== '') out.push(v)
+  }
+  return out
+}
+
+/**
+ * 从 `apply_patch`（及常规写工具）入参中提取全部受影响的目标文件路径（去空白、去引号、去重）：
+ *  - 支持常规路径字段：`file_path` / `path` / `Path` / `TargetFile` / `filePath`；
+ *  - 支持补丁文本字段：`input` / `patch` / `patchText` / `diff`；
+ *  - 识别 Codex / DSH 补丁头（`*** Update File:` / `Add File:` / `Delete File:` / `Move to:`）
+ *    以及标准 unified diff 头（`--- a/<path>` / `+++ b/<path>`，自动剥离 `a/`/`b/` 与制表符时间戳，忽略 `/dev/null`）。
+ */
+export function extractPatchTargetPaths(args: Record<string, unknown>): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: string, stripDiffPrefix = false): void => {
+    const clean = cleanExtractedWritePath(raw, stripDiffPrefix)
+    if (clean === '') return
+    const key = clean.replace(/\\/g, '/').toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(clean)
+  }
+
+  for (const k of WRITE_PATH_KEYS) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim() !== '') push(v, false)
+  }
+
+  for (const text of collectPatchTexts(args)) {
+    const lines = text.split(/\r?\n/)
+    const isCodexPatch = lines.some((l) => CODEX_PATCH_MARKER_RE.test(l.trim()))
+    let inHunk = false
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      const codex = CODEX_PATCH_HEADER_RE.exec(line.trim())
+      if (codex != null) {
+        push(codex[1], false)
+        inHunk = false
+        continue
+      }
+      if (DIFF_BOUNDARY_RE.test(line)) {
+        inHunk = false
+        continue
+      }
+      if (line.startsWith('@@')) {
+        inHunk = true
+        continue
+      }
+      if (isCodexPatch) continue
+      const minus = UNIFIED_MINUS_RE.exec(line)
+      if (minus != null) {
+        const nextLine = i + 1 < lines.length ? lines[i + 1] : ''
+        const nextPlus = UNIFIED_PLUS_RE.exec(nextLine)
+        if (!inHunk || nextPlus != null) {
+          push(minus[1], true)
+          if (nextPlus != null) {
+            push(nextPlus[1], true)
+            i += 1
+          }
+          inHunk = false
+        }
+        continue
+      }
+      if (!inHunk) {
+        const plus = UNIFIED_PLUS_RE.exec(line)
+        if (plus != null) {
+          push(plus[1], true)
+        }
+      }
+    }
+  }
+
+  return out
+}
+
+/** 统一提取写工具本次调用触及的全部目标路径（`apply_patch` 解析补丁正文；常规写工具提取路径字段） */
+export function extractWriteToolPaths(toolName: string, args: Record<string, unknown>): string[] {
+  const norm = String(toolName ?? '').trim().toLowerCase()
+  if (norm === 'apply_patch') {
+    return extractPatchTargetPaths(args)
+  }
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const k of WRITE_PATH_KEYS) {
+    const v = args[k]
+    if (typeof v !== 'string') continue
+    const clean = cleanExtractedWritePath(v, false)
+    if (clean === '') continue
+    const key = clean.replace(/\\/g, '/').toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(clean)
+  }
+  return out
+}
+
 function pickPath(args: Record<string, unknown>): string {
   for (const k of ['file_path', 'path']) {
     const v = args[k]
@@ -166,16 +292,303 @@ export function shellPathsOf(command: string, cwd: string): string[] {
     out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
   }
   // 优先抽取引号包裹的 Windows 绝对路径（兼容含空格目录如 "C:\Program Files\...\python.exe"），并禁止跨越第二个盘符冒号
-  const rest = command.replace(
-    /(?:"([A-Za-z]:[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:[\\/][^"'`|&;<>:]+)')/g,
-    (_m, dq: string | undefined, sq: string | undefined) => {
-      add(dq ?? sq ?? '')
-      return ' '
-    },
-  )
+  const rest = command
+    .replace(
+      /(?:"([A-Za-z]:[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:[\\/][^"'`|&;<>:]+)')/g,
+      (_m, dq: string | undefined, sq: string | undefined) => {
+        add(dq ?? sq ?? '')
+        return ' '
+      },
+    )
+    .replace(
+      /(?:"(\.\.[\\/][^"'`|&;<>]*)"|'(\.\.[\\/][^"'`|&;<>]*)')/g,
+      (_m, dq: string | undefined, sq: string | undefined) => {
+        add(dq ?? sq ?? '')
+        return ' '
+      },
+    )
   for (const m of rest.matchAll(/[A-Za-z]:[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
-  for (const m of rest.matchAll(/(?:^|[\s"'=(])(\.\.[\\/][^\s"'`|&;<>)]*)/g)) add(m[1])
+  if (cwd.startsWith('/')) {
+    for (const m of rest.matchAll(/(?:^|[\s"'=(,:>])(\/[^\s"'`|&;<>),]+)/g)) add(m[1])
+  }
+  for (const m of rest.matchAll(/(?:^|[\s"'=(,:])(\.\.[\\/][^\s"'`|&;<>),]*)/g)) add(m[1])
+  for (const m of rest.matchAll(/(?:^|[\s"'=(,:])(\.\.)(?=$|[\s"'`|&;<>),])/g)) {
+    out.push(resolve(cwd, m[1]))
+  }
   return [...new Set(out)]
+}
+
+/** 典型只读列目录命令（无路径参数时默认列 cwd） */
+const SHELL_DIR_LIST_CMDS: ReadonlySet<string> = new Set([
+  'get-childitem',
+  'gci',
+  'ls',
+  'dir',
+  'tree',
+])
+
+/** 典型只读查文件/搜索内容/查路径命令 */
+const SHELL_READ_FILE_CMDS: ReadonlySet<string> = new Set([
+  'get-content',
+  'gc',
+  'cat',
+  'type',
+  'head',
+  'tail',
+  'more',
+  'less',
+  'select-string',
+  'sls',
+  'findstr',
+  'grep',
+  'rg',
+  'get-item',
+  'gi',
+  'test-path',
+  'resolve-path',
+])
+
+/** 参数位置出现 `.` / `./` / `.\` 明确指向目录路径（非正则 pattern）的命令 */
+const SHELL_DOT_PATH_CMDS: ReadonlySet<string> = new Set([
+  ...SHELL_DIR_LIST_CMDS,
+  'get-item',
+  'gi',
+  'test-path',
+  'resolve-path',
+])
+
+interface ShellClauseItem {
+  text: string
+  piped: boolean
+}
+
+/**
+ * 引号感知地拆分 shell 子句与管道段（支持 `;`、`|`、`&&`、`||`、换行），
+ * 并递归收集未加引号的 `$(...)` / `(...)` 子表达式，避免拆断 `python -c "a; b"` 内的字符串。
+ */
+function collectShellClauses(command: string): ShellClauseItem[] {
+  const out: ShellClauseItem[] = []
+  let inSingle = false
+  let inDouble = false
+  let doubleIsWinPath = false
+  let start = 0
+  let nextPiped = false
+
+  const pushSlice = (raw: string, piped: boolean): void => {
+    const trimmed = raw.trim()
+    if (trimmed !== '') out.push({ text: trimmed, piped })
+  }
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inDouble) {
+      if (!doubleIsWinPath && ch === '\\' && i + 1 < command.length) {
+        i += 1
+        continue
+      }
+      if (ch === '"') {
+        inDouble = false
+        doubleIsWinPath = false
+      }
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      continue
+    }
+    if (ch === '"') {
+      inDouble = true
+      const ahead = command.slice(i + 1)
+      doubleIsWinPath = /^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|(?:\.plan-board|素材库|_源|成果)(?:[\\/]|"))/.test(ahead)
+      continue
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushSlice(command.slice(start, i), nextPiped)
+      start = i + 1
+      nextPiped = false
+      continue
+    }
+    if (ch === '|') {
+      const isOr = command[i + 1] === '|'
+      pushSlice(command.slice(start, i), nextPiped)
+      if (isOr) i += 1
+      start = i + 1
+      nextPiped = !isOr
+      continue
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      pushSlice(command.slice(start, i), nextPiped)
+      i += 1
+      start = i + 1
+      nextPiped = false
+      continue
+    }
+    // 识别未加引号的子表达式 $(...) / @(...) / (...)（排除紧跟标识符的函数调用 foo(...)）
+    if (ch === '(') {
+      const prev = i > 0 ? command[i - 1] : ''
+      const isGroupOpener = prev === '' || /[\s$@=;|&(]/.test(prev)
+      if (isGroupOpener) {
+        let depth = 1
+        let subSingle = false
+        let subDouble = false
+        let j = i + 1
+        for (; j < command.length && depth > 0; j += 1) {
+          const c = command[j]
+          if (subSingle) {
+            if (c === "'") subSingle = false
+            continue
+          }
+          if (subDouble) {
+            if (c === '\\' && j + 1 < command.length) {
+              j += 1
+              continue
+            }
+            if (c === '"') subDouble = false
+            continue
+          }
+          if (c === "'") subSingle = true
+          else if (c === '"') subDouble = true
+          else if (c === '(') depth += 1
+          else if (c === ')') depth -= 1
+        }
+        if (depth === 0) {
+          const inner = command.slice(i + 1, j - 1)
+          for (const sub of collectShellClauses(inner)) out.push(sub)
+          i = j - 1
+        }
+      }
+    }
+  }
+  pushSlice(command.slice(start), nextPiped)
+  return out
+}
+
+function extractClauseCommand(clause: string): { cmd: string; rest: string } | null {
+  let s = clause.trim()
+  if (s === '') return null
+  s = s.replace(/^\$[A-Za-z_][A-Za-z0-9_]*\s*=\s*/, '').trim()
+  while (/^(?:\$\(|@\(|[({&!])/.test(s)) {
+    s = s.replace(/^(?:\$\(|@\(|[({&!])\s*/, '')
+  }
+  while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/.test(s)) {
+    s = s.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/, '')
+  }
+  const m = /^(?:"([^"]+)"|'([^']+)'|([^\s;|&()]+))([\s\S]*)$/.exec(s)
+  if (m == null) return null
+  const token = (m[1] ?? m[2] ?? m[3] ?? '').trim().toLowerCase()
+  if (token === '') return null
+  return { cmd: token, rest: m[4] ?? '' }
+}
+
+/**
+ * 提取 shell 命令中指向项目受控区的相对路径片段（支持带引号/不带引号、正/反斜杠、可选前导 `./`），
+ * 包括 `.plan-board/...`、`素材库/...`、`_源`、`_源/...`、`成果`、`成果/...`，以及列目录/查路径命令参数位置的 `./` 或 `.`。
+ * 解析为基于 `cwd` 的绝对路径并去重。
+ */
+export function shellProjectRelPathsOf(command: string, cwd: string): string[] {
+  const src = String(command ?? '')
+  if (src.trim() === '') return []
+  const out: string[] = []
+  const add = (p: string): void => {
+    const clean = p.trim().replace(/[),.;"'`]+$/, '').replace(/[\\/]+$/, '')
+    if (clean === '') return
+    out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
+  }
+  // 1) 引号包裹的项目受控相对路径（支持含空格文件名，兼容 python -c "open('_源/...')" 嵌套引号）
+  const masked = src
+    .replace(
+      /"((?:\.[\\/])?(?:\.plan-board|素材库|_源|成果)(?:[\\/][^"'`|&;<>]*)?)"/g,
+      (_m, p: string) => {
+        add(p)
+        return ' '
+      },
+    )
+    .replace(
+      /'((?:\.[\\/])?(?:\.plan-board|素材库|_源|成果)(?:[\\/][^"'`|&;<>]*)?)'/g,
+      (_m, p: string) => {
+        add(p)
+        return ' '
+      },
+    )
+  // 2) 未加引号（或转义引号内）的项目受控相对路径
+  for (const m of masked.matchAll(
+    /(?:^|[\s"'=(,:>])((?:\.[\\/])?(?:\.plan-board|素材库|_源|成果)(?:[\\/][^\s"'`|&;<>),]*)?)(?=$|[\s"'`|&;<>),])/g,
+  )) {
+    add(m[1])
+  }
+  // 3) 列目录/查路径命令参数位置的 `./` / `.\` / `.`
+  for (const clause of collectShellClauses(src)) {
+    const parsed = extractClauseCommand(clause.text)
+    if (parsed == null || !SHELL_DOT_PATH_CMDS.has(parsed.cmd)) continue
+    if (/(?:^|[\s=:,])(?:"\.[\\/]?"|'\.[\\/]?')|(?<=^|[\s=:,])\.[\\/]?(?=$|[\s,)])/.test(parsed.rest)) {
+      out.push(resolve(cwd))
+    }
+  }
+  return [...new Set(out)]
+}
+
+/**
+ * 判 `absPath` 是否属于受控项目内禁止被 shell 旁路偷读的受保护读源：
+ *  1. `_源/项目信息清单.md` 与 `_源/表单_*.md`（表单产物）；
+ *  2. `_源/内容源/节/*.md`（及兼容 `_源/节/*.md`，不含 `.work/` 的章节正文）；
+ *  3. `.plan-board/` 与 `素材库/` 下任意文件或目录。
+ */
+export function isProtectedProjectReadSource(project: string, absPath: string): boolean {
+  const projRaw = String(project ?? '').trim()
+  const absRaw = String(absPath ?? '').trim()
+  if (projRaw === '' || absRaw === '') return false
+  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const root = norm(projRaw)
+  const target = norm(absRaw)
+  if (!target.startsWith(root + '/')) return false
+  const rel = target.slice(root.length + 1)
+  if (rel === '_源/项目信息清单.md' || /^_源\/表单_[^/]+\.md$/.test(rel)) return true
+  if (/^_源\/(?:内容源\/)?节\/[^/]+\.md$/.test(rel)) return true
+  if (rel === '.plan-board' || rel.startsWith('.plan-board/')) return true
+  if (rel === '素材库' || rel.startsWith('素材库/')) return true
+  return false
+}
+
+/** 规则 A：校验命令中命中的只读列举/读取子句，所有路径严格要求命中 `canRead`（不因 `canWrite(projectRoot)` 豁免） */
+function shellReadCommandDenialOf(scope: ReadScope, command: string, cwd: string): string | undefined {
+  for (const clause of collectShellClauses(command)) {
+    const parsed = extractClauseCommand(clause.text)
+    if (parsed == null) continue
+    const isDirList = SHELL_DIR_LIST_CMDS.has(parsed.cmd)
+    const isReadFile = SHELL_READ_FILE_CMDS.has(parsed.cmd)
+    if (!isDirList && !isReadFile) continue
+    const clausePaths = [
+      ...new Set([
+        ...shellPathsOf(clause.text, cwd),
+        ...shellProjectRelPathsOf(clause.text, cwd),
+      ]),
+    ]
+    if (isDirList && clausePaths.length === 0) {
+      const cwdAbs = resolve(cwd)
+      if (!canRead(scope.spec, cwdAbs)) {
+        return scope.spec.denyText + '（禁止列举工作目录）：' + cwdAbs
+      }
+      continue
+    }
+    if (!clause.piped && parsed.cmd === 'rg' && clausePaths.length === 0) {
+      const cwdAbs = resolve(cwd)
+      if (!canRead(scope.spec, cwdAbs)) {
+        return scope.spec.denyText + '（禁止搜索工作目录）：' + cwdAbs
+      }
+      continue
+    }
+    for (const abs of clausePaths) {
+      if (isTrustedRuntimeExecutable(abs)) continue
+      if (!canRead(scope.spec, abs)) {
+        return scope.spec.denyText + '（只读命令越界）：' + abs
+      }
+    }
+  }
+  return undefined
 }
 
 /** Windows 受信任运行时/系统可执行扩展名 */
@@ -252,7 +665,7 @@ export interface DenialInput {
  *  4. `pwsh`：命令里出现范围外路径就拒（脚本内部仍拦不住）。
  */
 export function denialOf(scope: ReadScope, input: DenialInput): string | undefined {
-  const name = String(input.name ?? '')
+  const name = String(input.name ?? '').trim().toLowerCase()
   const args = input.args != null && typeof input.args === 'object' && !Array.isArray(input.args)
     ? input.args as Record<string, unknown>
     : {}
@@ -268,6 +681,10 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
     if (skill === '') return undefined
     if (!scope.spec.skills.includes(skill)) {
       return '技能不在本节白名单：' + skill + '（本节只允许：' + (scope.spec.skills.join('、') || '（无）') + '）'
+    }
+    const privMd = scope.spec.privateSkillFiles?.[skill]
+    if (typeof privMd === 'string' && privMd !== '') {
+      return `技能「${skill}」已存在工作台私有版本，禁止调用全局 skill 工具加载旧副本；请直接使用 read 工具读取：${privMd}`
     }
     return undefined
   }
@@ -285,11 +702,18 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
 
   if (WRITE_TOOLS.has(name)) {
     if (scope.spec.readOnly === true) return '只读审稿模式禁止写入（' + name + '）'
-    const raw = pickPath(args)
-    if (raw === '') return undefined
-    const abs = isAbsolute(raw) ? raw : resolve(cwd, raw)
-    if (!canWrite(scope.spec, abs)) {
-      return '写范围外：本节只允许写项目目录内（且禁止写 .plan-board/、素材库/）：' + abs
+    const paths = extractWriteToolPaths(name, args)
+    if (paths.length === 0) {
+      if (name === 'apply_patch' && collectPatchTexts(args).length > 0) {
+        return '写范围外：apply_patch 补丁未解析出合法目标文件路径，已拒绝执行（防畸形补丁头绕过写范围校验）'
+      }
+      return undefined
+    }
+    for (const raw of paths) {
+      const abs = isAbsolute(raw) ? raw : resolve(cwd, raw)
+      if (!canWrite(scope.spec, abs)) {
+        return '写范围外：本节只允许写项目目录内（且禁止写 .plan-board/、素材库/）：' + abs
+      }
     }
     return undefined
   }
@@ -297,9 +721,16 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
   if (SHELL_TOOLS.has(name)) {
     if (scope.spec.readOnly === true) return '只读审稿模式禁止执行 shell 命令（' + name + '）'
     const command = typeof args.command === 'string' ? args.command : ''
-    // 2026-11-26：技能引擎（Copy-Item / python）要写项目内目录或图 → 可读或可写任一放行
-    for (const abs of shellPathsOf(command, cwd)) {
+    // 规则 A：只读列举/读取命令严格按 canRead 校验，不再因 canWrite(projectRoot) 放行
+    const readCmdDenial = shellReadCommandDenialOf(scope, command, cwd)
+    if (readCmdDenial != null) return readCmdDenial
+    // 规则 B + 常规路径预检（绝对路径 + .. 路径 + 项目受控区相对路径）
+    const allPaths = [...new Set([...shellPathsOf(command, cwd), ...shellProjectRelPathsOf(command, cwd)])]
+    for (const abs of allPaths) {
       if (isTrustedRuntimeExecutable(abs)) continue
+      if (isProtectedProjectReadSource(scope.project, abs) && !canRead(scope.spec, abs)) {
+        return scope.spec.denyText + '（命令里出现未授权受保护读源）：' + abs
+      }
       if (!canRead(scope.spec, abs) && !canWrite(scope.spec, abs)) {
         return scope.spec.denyText + '（命令里出现）：' + abs
       }
@@ -321,6 +752,8 @@ export interface ImChatGuard {
   scopeProject?: string
   /** 当前 IM 会话线程 ID（如 idea:xxx / home:xxx / unit:xxx） */
   threadId?: string
+  /** 工作台私有数据根目录（存在私有技能时拦截全局 skill 工具并引导改用 solution_read_skill） */
+  dataRoot?: string
 }
 
 /** sessionId → IM 助手轻护栏；未登记 = 普通对话，完全不拦 */
@@ -473,25 +906,41 @@ function imShellPathsOf(command: string, cwd: string): string[] {
  *  3. 拦截 `pwsh` / `bash` / `shell` 同时命中受保护路径与写/删/覆盖特征的命令，只读查看命令放行。
  */
 export function imChatGuardDenialOf(guard: ImChatGuard, input: DenialInput): string | undefined {
-  const name = String(input.name ?? '').trim()
+  const name = String(input.name ?? '').trim().toLowerCase()
   if (name === '' || name.startsWith('solution_') || READ_TOOLS.has(name)) {
-    return undefined
-  }
-  if (!WRITE_TOOLS.has(name) && !SHELL_TOOLS.has(name)) {
     return undefined
   }
 
   const args = input.args != null && typeof input.args === 'object' && !Array.isArray(input.args)
     ? input.args as Record<string, unknown>
     : {}
+
+  if (name === 'skill') {
+    const skill = typeof args.name === 'string' ? args.name.trim() : ''
+    if (skill !== '' && typeof guard.dataRoot === 'string' && guard.dataRoot.trim() !== '') {
+      const privMd = resolvePrivateSkillMd(skill, guard.dataRoot)
+      if (privMd !== '') {
+        return `技能「${skill}」在方案工作台私有目录中已有最新版本，请改用 solution_read_skill(name="${skill}") 读取，禁止通过全局 skill 工具加载旧副本`
+      }
+    }
+    return undefined
+  }
+
+  if (!WRITE_TOOLS.has(name) && !SHELL_TOOLS.has(name)) {
+    return undefined
+  }
+
   const cwd = String(input.cwd ?? '').trim() || String(guard.sessionCwd ?? '').trim()
 
   if (WRITE_TOOLS.has(name)) {
-    const raw = pickPath(args)
-    if (raw === '') return undefined
-    const abs = isAbsolute(raw) ? raw : (cwd !== '' ? resolve(cwd, raw) : resolve(raw))
-    const hit = matchProtectedPath(guard, abs)
-    return hit != null ? formatImGuardDenial(hit) : undefined
+    const paths = extractWriteToolPaths(name, args)
+    if (paths.length === 0) return undefined
+    for (const raw of paths) {
+      const abs = isAbsolute(raw) ? raw : (cwd !== '' ? resolve(cwd, raw) : resolve(raw))
+      const hit = matchProtectedPath(guard, abs)
+      if (hit != null) return formatImGuardDenial(hit)
+    }
+    return undefined
   }
 
   if (SHELL_TOOLS.has(name)) {

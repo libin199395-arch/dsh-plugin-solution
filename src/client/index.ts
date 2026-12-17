@@ -35,7 +35,7 @@ import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIB
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
-import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, respId, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
+import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
@@ -778,10 +778,11 @@ function Work(props: {
               + skippedTail(j.skipped))
           }
         }
-        if (sub === '/unit/edit') props.toast('已保存 ' + respId(j))
-        if (sub === '/unit/move') props.toast('已移动 ' + respId(j))
-        if (sub === '/unit/add') props.toast('已添加 ' + respId(j))
-        if (sub === '/unit/remove') props.toast('已删除 ' + respId(j))
+        if (sub === '/unit/edit' || sub === '/unit/move' || sub === '/unit/add' || sub === '/unit/remove') {
+          const verb = sub === '/unit/edit' ? '已保存' : sub === '/unit/move' ? '已移动' : sub === '/unit/add' ? '已添加' : '已删除'
+          const title = resolveNodeToastTitle(j, body, state?.nodes ?? [])
+          props.toast(title !== '' ? verb + '「' + title + '」' : verb)
+        }
         if (sub === '/unit/reclaim') {
           const rec = Array.isArray(j.reclaimed) ? j.reclaimed.map(String) : []
           props.toast(rec.length === 0 ? '没有超租约的节' : '已重置 ' + rec.length + ' 个：' + rec.join('、'))

@@ -262,27 +262,27 @@ export function importProjectZip(
     writeFileSyncRetry(boardHit.path, JSON.stringify(boardHit.board, null, 2))
   }
 
-  // 3. 仅运行时技能兜底：按「仅补缺、绝不覆盖本地」注册缺失技能
-  const syncSkillsToHost = opts.syncSkillsToHost !== false
+  // 3. 仅运行时技能兜底：默认仅落盘工作台私有 `<dataRoot>/skills/`（仅补缺、绝不覆盖本地）；显式 syncSkillsToHost: true 时才额外复制到全局目录
+  const syncSkillsToHost = opts.syncSkillsToHost === true
   const hostSkillsRoot = resolveHostSkillsRoot(opts.hostSkillsRoot)
   const dataSkillsBase = join(dataRoot, 'skills')
   const bundledProjectSkills = collectBundledSkills(files, 'project-skills/')
   const installedSkills: string[] = []
   const missingSkills: string[] = []
 
-  if (syncSkillsToHost) {
-    for (const [skillName, skillEntries] of [...bundledProjectSkills.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      let installed = false
-      const dataSkillDir = join(dataSkillsBase, skillName)
-      if (!isExistingDir(dataSkillDir)) {
-        for (const { relParts, buf } of skillEntries) {
-          const dest = join(dataSkillDir, ...relParts)
-          if (!isInsideDir(dataSkillsBase, dest)) continue
-          mkdirSync(dirname(dest), { recursive: true })
-          writeFileSyncRetry(dest, buf)
-          installed = true
-        }
+  for (const [skillName, skillEntries] of [...bundledProjectSkills.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    let installed = false
+    const dataSkillDir = join(dataSkillsBase, skillName)
+    if (!isExistingDir(dataSkillDir)) {
+      for (const { relParts, buf } of skillEntries) {
+        const dest = join(dataSkillDir, ...relParts)
+        if (!isInsideDir(dataSkillsBase, dest)) continue
+        mkdirSync(dirname(dest), { recursive: true })
+        writeFileSyncRetry(dest, buf)
+        installed = true
       }
+    }
+    if (syncSkillsToHost) {
       const hostSkillDir = join(hostSkillsRoot, skillName)
       if (!isExistingDir(hostSkillDir)) {
         for (const { relParts, buf } of skillEntries) {
@@ -293,8 +293,8 @@ export function importProjectZip(
           installed = true
         }
       }
-      if (installed) installedSkills.push(skillName)
     }
+    if (installed) installedSkills.push(skillName)
   }
 
   for (const reqSkill of manifest.requiredSkills ?? []) {

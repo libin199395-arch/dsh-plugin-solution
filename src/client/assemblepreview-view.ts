@@ -24,14 +24,16 @@ import { ConfirmDialog, HScrollBar, MdTableModal, UiIcon } from './ui-shared.js'
 import { replaceAllLiteral } from './search-modal.js'
 import { countLiteralOccurrences, pushBatchHistory, replaceHitInMarkdown, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { VersionNoteModal } from './version-note.js'
+import { PreviewSaveGuardModal } from './preview-save-guard-modal.js'
+import type { PendingDeleteSummary } from './preview-node-delete.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import type { DocPreviewResult, DocPreviewSpec } from '../docgen.js'
+import type { DocPreviewResult, DocPreviewSpec, DocPreviewTocItem } from '../docgen.js'
 import { A4_H, A4_W, computeCaretOffsetFromPoint, headingPrefixFor, type BodyPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, type NodeDraft, ZOOM_STEPS } from './assemblepreview-actions.js'
-import type { PreviewSelBarState, PreviewSelectionTarget } from './block-selection-delete.js'
+import type { PreviewSelBarState, PreviewSelectionWithNodes } from './block-selection-delete.js'
 
-export function renderAssemblePreviewModalView(ctx: { activateSingleBlock: (nodeId: string, blockIdx: number, caretOffset: number | null, tableCell: { r: number; c: number } | null, anchorEl?: HTMLElement | null, clientY?: number) => boolean; activeBlockHostPageIdx: any; activeDraft: InlineDraft | null; activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; applyPolishResult: (resultText: string) => Promise<void>; applyStaticCtxDirective: any; canRedo: any; canUndo: any; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; clearSelectionTracking: () => void; closeGuardOpen: boolean; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtDelConfirmKey: string; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; collapseTocStep: () => void; collapsedToc: Set<string>; commentChapterLabel: (c: ProjectCommentView) => string; commentPanel: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null; commentsDrawerMode: boolean; commentsLoading: boolean; commentsOpen: boolean; copySelection: (text: string) => void; coverDraft: any; ctxCanConfirm: any; ctxMenu: {
+export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nodeId: string, anchorEl?: HTMLElement | null, clientY?: number) => void; activateSingleBlock: (nodeId: string, blockIdx: number, caretOffset: number | null, tableCell: { r: number; c: number } | null, anchorEl?: HTMLElement | null, clientY?: number) => boolean; activeBlockHostPageIdx: any; activeDraft: InlineDraft | null; activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; applyPolishResult: (resultText: string) => Promise<void>; applyStaticCtxDirective: any; canRedo: any; canUndo: any; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; clearSelectionTracking: () => void; closeGuardOpen: boolean; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtDelConfirmKey: string; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; collapseTocStep: () => void; collapsedToc: Set<string>; commentChapterLabel: (c: ProjectCommentView) => string; commentPanel: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null; commentsDrawerMode: boolean; commentsLoading: boolean; commentsOpen: boolean; convertEmptyDraftsToDelete: () => void; copySelection: (text: string) => void; coverDraft: any; ctxCanConfirm: any; ctxMenu: {
     x: number
     y: number
     nodeId: string
@@ -41,24 +43,24 @@ export function renderAssemblePreviewModalView(ctx: { activateSingleBlock: (node
     fromToolbarMore?: boolean
     blockIdx?: number | null
     isNodeHeading?: boolean
-  } | null; ctxMenuRef: { current: HTMLDivElement | null }; ctxNode: any; curPage: number; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; deletePreviewSelectionTargets: (targets: ReadonlyArray<PreviewSelectionTarget>) => Promise<boolean>; deleteProjectCommentItem: (c: ProjectCommentView) => Promise<void>; dialogRef: { current: HTMLDivElement | null }; dirtyCount: any; discardAllDrafts: () => void; docFormat: DocFormatRecord | null; draftsRef: { current: Record<string, InlineDraft> }; editCoverOpen: boolean; editNode: { nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null; editingInnerElsRef: { current: Map<number, HTMLDivElement> }; editingInnerHeights: Record<number, number>; editingTitle: {
+  } | null; ctxMenuRef: { current: HTMLDivElement | null }; ctxNode: any; curPage: number; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; deletePreviewSelection: (resolved: PreviewSelectionWithNodes) => Promise<boolean>; deleteProjectCommentItem: (c: ProjectCommentView) => Promise<void>; dialogRef: { current: HTMLDivElement | null }; dirtyCount: any; dirtyDrafts: InlineDraft[]; discardAllDrafts: () => void; dismissErrorBar: () => void; docFormat: DocFormatRecord | null; draftsRef: { current: Record<string, InlineDraft> }; editCoverOpen: boolean; editNode: { nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null; editingInnerElsRef: { current: Map<number, HTMLDivElement> }; editingInnerHeights: Record<number, number>; editingTitle: {
     nodeId: string
     origTitle: string
     draft: string
     saving: boolean
-  } | null; effectiveLayout: PreviewLayoutMode; err: string; executeSaveAllDrafts: any; exitActiveBlockEdit: () => void; expandTocStep: () => void; filteredProjectComments: any; findCase: boolean; findHits: PreviewFindHit[]; findIdx: number; findInRef: { current: HTMLInputElement | null }; findOpen: boolean; findQuery: string; findQueryRef: { current: string }; findReplaceBusy: boolean; findReplaceConfirm: {
+  } | null; effectiveLayout: PreviewLayoutMode; effectiveTocItems: DocPreviewTocItem[]; emptyDraftNodeIds: string[]; err: string; executeSaveAllDrafts: any; exitActiveBlockEdit: () => void; expandTocStep: () => void; filteredProjectComments: any; findCase: boolean; findHits: PreviewFindHit[]; findIdx: number; findInRef: { current: HTMLInputElement | null }; findOpen: boolean; findQuery: string; findQueryRef: { current: string }; findReplaceBusy: boolean; findReplaceConfirm: {
     unitIds: string[]
     nodeCount: number
     query: string
     replacement: string
   } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hfEdit: | null
-    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; kbBottomOffset: number; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; performRedo: () => void; performUndo: () => void; polishPanel: {
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; kbBottomOffset: number; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; performRedo: () => void; performUndo: () => void; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveAllErr: string; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -124,8 +126,8 @@ export function renderAssemblePreviewModalView(ctx: { activateSingleBlock: (node
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRibbonSlotEl: (value: (HTMLDivElement | null) | ((prev: HTMLDivElement | null) => HTMLDivElement | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number }): any {
-  const { activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelectionTargets, deleteProjectCommentItem, dialogRef, dirtyCount, discardAllDrafts, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, formatBusy, formatList, frozenDraftRef, fullscreen, handleContextMenu, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
+  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRibbonSlotEl: (value: (HTMLDivElement | null) | ((prev: HTMLDivElement | null) => HTMLDivElement | null)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number }): any {
+  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, formatBusy, formatList, frozenDraftRef, fullscreen, handleContextMenu, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
 const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + findHits.length) % findHits.length
   const curFindHit = safeFindIdx >= 0 ? findHits[safeFindIdx] : null
 
@@ -788,7 +790,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
             )
             : null
           return h('div', { className: 'sw-ap-ribbon', role: 'region', 'aria-label': '直编格式与保存功能区' },
-            h('div', { className: 'sw-ap-ribbon-track' },
+            h('div', { className: 'sw-ap-ribbon-scroll' },
               h('div', {
                 className: 'sw-ribbon-slot sw-ap-ribbon-slot',
                 ref: setRibbonSlotEl,
@@ -797,56 +799,52 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               !hasRibbonHost
                 ? (titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' }))
                 : null,
-              h('div', { className: 'sw-ap-ribbon-acts' },
-                h('span', { className: 'sw-ribbon-div', 'aria-hidden': 'true' }),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: !canUndo || savingAll,
-                  title: '撤销上一步编辑（Ctrl+Z）',
-                  onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                  onClick: performUndo,
-                }, '↶ 撤销'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: !canRedo || savingAll,
-                  title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
-                  onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                  onClick: performRedo,
-                }, '↷ 重做'),
-                dirtyCount > 0
-                  ? h('span', { className: 'sw-ap-draft-pill' }, '未保存 ' + String(dirtyCount) + ' 处')
-                  : null,
-                activeDraft != null && activeDraft.err !== ''
-                  ? h('span', { className: 'sw-ap-inline-bar-err', title: activeDraft.err }, activeDraft.err)
-                  : null,
-                saveAllErr !== '' ? h('span', { className: 'sw-ap-inline-bar-err', title: saveAllErr }, saveAllErr) : null,
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: savingAll || (dirtyCount === 0 && !canUndo && !canRedo),
-                  title: '放弃所有未保存的封面与正文改动',
-                  onClick: discardAllDrafts,
-                }, '放弃修改'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn pri',
-                  disabled: savingAll || dirtyCount === 0,
-                  title: '保存已修改的封面与正文节点（Ctrl+S）',
-                  onClick: () => { requestSaveAllDrafts() },
-                }, savingAll ? '保存中…' : (dirtyCount > 0 ? '保存修改 (' + String(dirtyCount) + ')' : '保存修改')),
-              ),
+            ),
+            h('div', { className: 'sw-ap-ribbon-acts' },
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: !canUndo || savingAll,
+                title: '撤销上一步编辑（Ctrl+Z）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: performUndo,
+              }, '↶ 撤销'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: !canRedo || savingAll,
+                title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: performRedo,
+              }, '↷ 重做'),
+              dirtyCount > 0
+                ? h('span', { className: 'sw-ap-draft-pill' + (pendingDeleteCount > 0 ? ' has-del' : '') },
+                  '未保存 ' + String(dirtyCount) + ' 处' + (pendingDeleteCount > 0 ? '（含删 ' + String(pendingDeleteCount) + ' 节）' : ''),
+                )
+                : null,
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: savingAll || (dirtyCount === 0 && !canUndo && !canRedo),
+                title: '放弃所有未保存的封面与正文改动',
+                onClick: discardAllDrafts,
+              }, '放弃修改'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: savingAll || dirtyCount === 0,
+                title: '保存已修改的封面与正文节点（Ctrl+S）',
+                onClick: () => { requestSaveAllDrafts() },
+              }, savingAll ? '保存中…' : (dirtyCount > 0 ? '保存修改 (' + String(dirtyCount) + ')' : '保存修改')),
             ),
           )
         })()
-        : (dirtyCount > 0 || saveAllErr !== ''
+        : (dirtyCount > 0
           ? h('div', { className: 'sw-ap-draftbar', role: 'region', 'aria-label': '未保存改动操作栏' },
-            dirtyCount > 0
-              ? h('span', { className: 'sw-ap-draft-pill' }, '未保存 ' + String(dirtyCount) + ' 处')
-              : null,
+            h('span', { className: 'sw-ap-draft-pill' + (pendingDeleteCount > 0 ? ' has-del' : '') },
+              '未保存 ' + String(dirtyCount) + ' 处' + (pendingDeleteCount > 0 ? '（含删 ' + String(pendingDeleteCount) + ' 节）' : ''),
+            ),
             h('span', { className: 'sw-grow' }),
-            saveAllErr !== '' ? h('span', { className: 'sw-ap-inline-bar-err', title: saveAllErr }, saveAllErr) : null,
             h('button', {
               type: 'button',
               className: 'sw-mini',
@@ -863,6 +861,38 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
             }, savingAll ? '保存中…' : (dirtyCount > 0 ? '保存修改 (' + String(dirtyCount) + ')' : '保存修改')),
           )
           : null),
+    // 独立、可换行、可关闭的错误提示条（绝不挤占 40px 功能区右侧操作按钮）
+    (() => {
+      const saveErrText = saveAllErr.trim()
+      const activeDraftErr = activeDraft != null ? activeDraft.err.trim() : ''
+      const errBarText = saveErrText !== '' && activeDraftErr !== '' && saveErrText !== activeDraftErr
+        ? saveErrText + '；' + activeDraftErr
+        : (saveErrText !== '' ? saveErrText : activeDraftErr)
+      if (errBarText === '') return null
+      return h('div', { className: 'sw-ap-errbar', role: 'alert' },
+        h('div', { className: 'sw-ap-errbar-msg' }, errBarText),
+        h('div', { className: 'sw-ap-errbar-acts' },
+          saveErrText !== '' && emptyDraftNodeIds.length > 0
+            ? h('button', {
+              type: 'button',
+              className: 'sw-ap-errbar-del',
+              disabled: savingAll,
+              title: '将正文为空的 ' + String(emptyDraftNodeIds.length) + ' 个章节加入待删除并打开删除确认弹窗',
+              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+              onClick: convertEmptyDraftsToDelete,
+            }, '转为删除空节' + (emptyDraftNodeIds.length > 1 ? ' (' + String(emptyDraftNodeIds.length) + ')' : ''))
+            : null,
+          h('button', {
+            type: 'button',
+            className: 'sw-ap-errbar-close',
+            title: '关闭错误提示',
+            'aria-label': '关闭错误提示',
+            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+            onClick: dismissErrorBar,
+          }, '×'),
+        ),
+      )
+    })(),
     // 主体：左侧目录（<900px 自动收起并以浮层抽屉覆盖）+ 右侧仿真 A4 画布
     h('div', { className: 'sw-ap-main' + (tocDrawerMode ? ' is-toc-drawer' : '') + (commentsDrawerMode ? ' is-cmt-drawer' : '') },
       tocOpen && tocDrawerMode
@@ -875,7 +905,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
       tocOpen
         ? h('aside', { className: 'sw-ap-toc' + (tocDrawerMode ? ' is-drawer' : '') },
           h('div', { className: 'sw-ap-toc-h' },
-            h('span', { className: 'sw-ap-toc-ht' }, '文档目录' + (data != null ? '（' + String(data.tocItems.length) + '）' : '')),
+            h('span', { className: 'sw-ap-toc-ht' }, '文档目录' + (data != null ? '（' + String(effectiveTocItems.length) + '）' : '')),
             data != null && tocMeta.hasChildrenSet.size > 0
               ? h('div', { className: 'sw-ap-toc-hacts' },
                 h('button', {
@@ -954,12 +984,12 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 h('span', { className: 'sw-ap-tocilbl' }, docFormat?.toc?.listOfTablesTitle?.trim() || '表目录'),
               )
               : null,
-            (firstCoverPage != null || firstTocPage != null || firstLofPage != null || firstLotPage != null) && data != null && data.tocItems.length > 0
+            (firstCoverPage != null || firstTocPage != null || firstLofPage != null || firstLotPage != null) && data != null && effectiveTocItems.length > 0
               ? h('div', { className: 'sw-ap-toc-sep' })
               : null,
-            data == null || data.tocItems.length === 0
+            data == null || effectiveTocItems.length === 0
               ? h('div', { className: 'sw-dim', style: { padding: '12px' } }, loading ? '加载中…' : '暂无目录项')
-              : data.tocItems.map((it) => {
+              : effectiveTocItems.map((it) => {
                 if (isTocHiddenByAncestor(it.id)) return null
                 const hasChildren = tocMeta.hasChildrenSet.has(it.id)
                 const isCollapsed = hasChildren && collapsedToc.has(it.id)
@@ -1274,6 +1304,10 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                       } else {
                         const blockEl = rawTarget?.closest<HTMLElement>('p, h1, h2, h3, h4, h5, h6, li, .sw-ap-p, .sw-ap-h, .sw-ap-cap, .sw-ap-emptysec')
                         const anchor = blockEl != null && (target === blockEl || target.contains(blockEl)) ? blockEl : target
+                        if (anchor.classList.contains('sw-ap-emptysec') && !(reviewMode && reviewDisplay === 'markup')) {
+                          activateEmptySection(nid, anchor, e.clientY)
+                          return
+                        }
                         const q = (anchor.textContent ?? '').trim().slice(0, 32)
                         if (parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
                           const measureEl = anchor.classList.contains('sw-ap-h')
@@ -1711,13 +1745,18 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         const cleanSel = selBar.text.trim()
         const canDeleteNow = viewMode === 'edit'
           && !(reviewMode && reviewDisplay === 'markup')
-          && selBar.deleteTargets.length > 0
+          && (selBar.deleteTargets.length > 0 || (selBar.plannedDeleteTotal ?? 0) > 0)
         const showPolishComment = selBar.canPolishOrComment && st != null && st.isText && cleanSel !== ''
         if (!showPolishComment && !canDeleteNow) return null
         const secTitle = st != null ? ((st.headingNum !== '' ? st.headingNum + ' ' : '') + st.title) : ''
-        const summaryLabel = selBar.nodeCount > 1
-          ? '已选 ' + String(selBar.nodeCount) + ' 节 · ' + String(selBar.totalBlocks) + ' 块'
-          : '已选 ' + String(selBar.totalBlocks) + ' 块'
+        const delParts: string[] = []
+        if ((selBar.plannedDeleteModules ?? 0) > 0) delParts.push(String(selBar.plannedDeleteModules) + ' 章')
+        if ((selBar.plannedDeleteNodes ?? 0) > 0) delParts.push(String(selBar.plannedDeleteNodes) + ' 节')
+        const summaryLabel = delParts.length > 0
+          ? (selBar.nodeCount > 0 ? '已选 ' + String(selBar.nodeCount) + ' 节（含删 ' + delParts.join(' ') + '）' : '将删除 ' + delParts.join(' '))
+          : (selBar.nodeCount > 1
+            ? '已选 ' + String(selBar.nodeCount) + ' 节 · ' + String(selBar.totalBlocks) + ' 块'
+            : '已选 ' + String(selBar.totalBlocks) + ' 块')
         return h('div', {
           className: 'sw-sel-fab',
           role: 'toolbar',
@@ -1809,7 +1848,12 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               onPointerDown: (e: { preventDefault(): void }) => e.preventDefault(),
               onClick: (e: { stopPropagation(): void }) => {
                 e.stopPropagation()
-                void deletePreviewSelectionTargets(selBar.deleteTargets)
+                void deletePreviewSelection({
+                  targets: selBar.deleteTargets,
+                  headingHits: selBar.headingHits ?? [],
+                  nonTextNodeIds: selBar.nonTextNodeIds ?? [],
+                  crossNode: selBar.crossNode === true,
+                })
               },
             }, showPolishComment ? '🗑 删除' : '🗑 删除选中')
             : null,
@@ -2037,7 +2081,32 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         },
       })
       : null,
-    // 统一版本备注确认弹窗（仅在包含正文节点变动时弹出，仅改封面直接保存）
+    // 强防呆保存确认弹窗（仅当存在待删除章/节点时弹出）
+    saveDeleteGuard != null && pendingDeleteSummary.totalCount > 0
+      ? h(PreviewSaveGuardModal, {
+        summary: pendingDeleteSummary,
+        textChangeTitles: dirtyDrafts
+          .filter((d): d is NodeDraft => d.kind === 'node')
+          .map((d) => {
+            const label = (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title
+            return d.md.trim() === '' ? label + '（清空正文）' : label
+          }),
+        hasCoverChange: dirtyDrafts.some((d) => d.kind === 'cover'),
+        busy: savingAll,
+        onCancel: () => { if (!savingAll) setSaveDeleteGuard(null) },
+        onUndoDeletes: () => { if (!savingAll) undoPendingDeletes() },
+        onConfirm: (note: string) => {
+          const closeAfter = saveDeleteGuard.closeAfter
+          void executeSaveAllDrafts(note).then((ok) => {
+            if (ok) {
+              setSaveDeleteGuard(null)
+              if (closeAfter) props.onClose()
+            }
+          })
+        },
+      })
+      : null,
+    // 统一版本备注确认弹窗（仅在包含正文节点变动且无待删节点时弹出，仅改封面直接保存）
     saveNoteModal != null
       ? h(VersionNoteModal, {
         title: '保存修改',

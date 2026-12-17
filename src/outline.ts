@@ -27,6 +27,8 @@ export interface OutlineItem {
   canceled?: boolean
   /** true = 父模块直属导语正文节点（合稿与编号归属父标题本身，不额外生成下级子标题） */
   lead?: boolean
+  /** 同名独子合并时被折叠的父模块 ID（仅在合并后的 task 条目上出现） */
+  mergedParentId?: string
 }
 
 export interface OutlineOptions {
@@ -117,7 +119,7 @@ function collectOutline(
     if (!hasMoreChildren) {
       if (norm(next.title) === norm(mod.title)) {
         const { lead: _dropLead, ...rest } = next
-        out[i] = { ...rest, level: mod.level }
+        out[i] = { ...rest, level: mod.level, mergedParentId: mod.id }
         mergedModByTask.set(next.id, mod.id)
         out.splice(i + 1, 1)
       } else if (next.lead === true) {

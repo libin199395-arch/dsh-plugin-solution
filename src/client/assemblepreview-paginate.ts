@@ -469,12 +469,21 @@ export function paginateDocPreview(
       const isNodeHeading = b.sourceNodeId != null && b.anchorId == null && !seenNodeHeading.has(b.sourceNodeId)
       if (isNodeHeading && b.sourceNodeId != null) seenNodeHeading.add(b.sourceNodeId)
       flatItems.push({ ...b, isNodeHeading })
-      // 若该节是任务节点且暂无正文（且草稿未投射新正文），紧随标题后显示轻提示
+      // 若该节是任务节点且当前无可见正文块（含原本有产物但被草稿删空或仅剩纯空白段），紧随标题后显示可点击空节占位行
       if (isNodeHeading && b.sourceNodeId != null) {
         const st = nodeStates[b.sourceNodeId]
-        const nextBlk = spec.blocks[i + 1]
-        const hasProjectedBody = nextBlk != null && nextBlk.sourceNodeId === b.sourceNodeId
-        if (st != null && st.kind === 'task' && !st.hasOutput && !hasProjectedBody) {
+        let hasProjectedBody = false
+        for (let j = i + 1; j < spec.blocks.length; j += 1) {
+          const nextBlk = spec.blocks[j]
+          if (nextBlk.sourceNodeId !== b.sourceNodeId) break
+          if (nextBlk.kind === 'para' && nextBlk.text.trim() === '') continue
+          if (nextBlk.kind === 'pagebreak' || nextBlk.kind === 'orientation') continue
+          if (nextBlk.kind === 'heading' && nextBlk.text.trim() === '' && (nextBlk.headingNum == null || nextBlk.headingNum === '')) continue
+          if (nextBlk.kind === 'table' && nextBlk.rows.length === 0) continue
+          hasProjectedBody = true
+          break
+        }
+        if (st != null && st.kind === 'task' && (st.isText !== false || !st.hasOutput) && !hasProjectedBody) {
           flatItems.push({ kind: 'emptyHint', sourceNodeId: b.sourceNodeId, sourceTitle: b.sourceTitle })
         }
       }

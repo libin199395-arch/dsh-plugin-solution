@@ -12,6 +12,17 @@ import {
   InfoHelpButton, PROMPT_CATS, acceptanceItems, promptRows, safeFileBase, splitProductPath,
   type PromptParts,
 } from './ui-shared-base.js'
+import {
+  calcProductStemWidthCh, formatMaterialSourceLabel, productStemMirrorText,
+  sanitizeMainOutputStem, trimProductPathStem,
+  type MaterialSourceNodeLike,
+} from './material-source-label.js'
+
+export {
+  calcProductStemWidthCh, formatMaterialSourceLabel, productStemMirrorText,
+  sanitizeMainOutputStem, trimProductPathStem,
+  type MaterialSourceNodeLike,
+}
 
 export type InstalledSkill = { name: string; title?: string; source?: 'asset' | 'host' | 'both' }
 
@@ -158,15 +169,18 @@ export function SkillsEditor(props: {
 export type ProductRow = { rid: number; dir: string; stem: string; ext: string; path: string }
 
 /**
- * 共享产物编辑行（单行紧凑键值架构）：「节点配置」（读写 unit.products）与「节点管理」（读写 def.figures）共用。
- * 主产物只读胶囊；附加产物用稳定行号 rid 作 key（行内改名不失焦、删除中间行不串位）。
+ * 共享产物编辑行（单行紧凑键值架构）：「节点配置」（读写 unit.output / unit.products）与「节点管理」（读写 def.output / def.figures）共用。
+ * 主产物支持直接改文件名（带 `主` 徽标、无删除按钮；系统主信息表传 `lockMainOutput: true` 保持只读）；
+ * 附加产物用稳定行号 rid 作 key（行内改名不失焦、删除中间行不串位）。
  */
 export function ProductsEditor(props: {
   mainOutput: string
   extras: string[]
   onChangeExtras: (next: string[]) => void
-  /** 仅主产物为空且允许回填主产物时传入（节点配置）；节点管理主产物只读不传 */
+  /** 允许修改主产物文件名或主产物为空时回填主产物路径 */
   onSetMainOutput?: (rel: string) => void
+  /** true = 锁定主产物只读（用于系统主信息表如 `_源/项目信息清单.md`，防止误改破坏变量池） */
+  lockMainOutput?: boolean
   /** 新增产物时的默认文件基名（如 `<id>_<title>`） */
   baseName: string
   /** 切换节点时变化，用于重置行 key */
@@ -175,14 +189,28 @@ export function ProductsEditor(props: {
   const ridSeq = useRef(0)
   const prevReset = useRef(props.resetKey)
   const rowsRef = useRef<ProductRow[]>([])
+  const lastValidExtraStemsRef = useRef<Map<number, string>>(new Map())
+
+  const hasOut = props.mainOutput.trim() !== ''
+  const outParts = splitProductPath(props.mainOutput)
+  const canEditMain = hasOut && props.onSetMainOutput != null && props.lockMainOutput !== true
+  const [mainDraft, setMainDraft] = useState<string>(outParts.stem)
+  const lastValidMainStemRef = useRef<string>(outParts.stem.trim())
+  useEffect(() => {
+    setMainDraft(outParts.stem)
+    if (outParts.stem.trim() !== '') lastValidMainStemRef.current = outParts.stem.trim()
+  }, [props.mainOutput, props.resetKey])
 
   const buildRow = (p: string, reuseRid?: number): ProductRow => {
     const s = splitProductPath(p)
-    return { rid: reuseRid ?? ++ridSeq.current, dir: s.dir, stem: s.stem, ext: s.ext, path: p }
+    const rid = reuseRid ?? ++ridSeq.current
+    if (s.stem.trim() !== '') lastValidExtraStemsRef.current.set(rid, s.stem.trim())
+    return { rid, dir: s.dir, stem: s.stem, ext: s.ext, path: p }
   }
 
   if (prevReset.current !== props.resetKey) {
     prevReset.current = props.resetKey
+    lastValidExtraStemsRef.current = new Map()
     rowsRef.current = props.extras.map((p) => buildRow(p))
   } else {
     const cur = rowsRef.current
@@ -198,17 +226,66 @@ export function ProductsEditor(props: {
   }
   const rows = rowsRef.current
 
-  const hasOut = props.mainOutput.trim() !== ''
-  const outParts = splitProductPath(props.mainOutput)
+  /** 主产物改名（过滤路径分隔符与非法字符，保留原目录与扩展名；输入清空时暂不回传空文件名） */
+  const handleMainStemInput = (raw: string): void => {
+    const nextStem = sanitizeMainOutputStem(raw)
+    setMainDraft(nextStem)
+    if (nextStem.trim() !== '') {
+      lastValidMainStemRef.current = nextStem.trim()
+      props.onSetMainOutput?.(outParts.dir + nextStem + outParts.ext)
+    }
+  }
+  /** 主产物输入框失焦：自动清理首尾空格；若被清空则恢复上次合法非空文件名 */
+  const handleMainStemBlur = (): void => {
+    const trimmed = mainDraft.trim()
+    if (trimmed === '') {
+      const fallback = lastValidMainStemRef.current || outParts.stem.trim()
+      setMainDraft(fallback)
+      if (fallback !== '') props.onSetMainOutput?.(outParts.dir + fallback + outParts.ext)
+      return
+    }
+    if (trimmed !== mainDraft || outParts.dir + trimmed + outParts.ext !== props.mainOutput) {
+      setMainDraft(trimmed)
+      lastValidMainStemRef.current = trimmed
+      props.onSetMainOutput?.(outParts.dir + trimmed + outParts.ext)
+    }
+  }
 
   /** 附加产物改名（只改文件名，目录/扩展名与行 key 不动） */
   const setProductName = (i: number, stem: string): void => {
+    const target = rows[i]
+    if (target != null && stem.trim() !== '') {
+      lastValidExtraStemsRef.current.set(target.rid, stem.trim())
+    }
     const next = rows.map((r, idx) => (idx !== i ? r : { ...r, stem, path: r.dir + stem + r.ext }))
     rowsRef.current = next
     props.onChangeExtras(next.map((r) => r.path))
   }
+  /** 附加产物输入框失焦：清理首尾多余空格；若清空则恢复上次合法非空文件名 */
+  const handleExtraStemBlur = (i: number): void => {
+    const target = rows[i]
+    if (target == null) return
+    const trimmed = target.stem.trim()
+    if (trimmed === '') {
+      const fallback = lastValidExtraStemsRef.current.get(target.rid) ?? ''
+      if (fallback !== '' && fallback !== target.stem) {
+        const next = rows.map((r, idx) => (idx !== i ? r : { ...r, stem: fallback, path: r.dir + fallback + r.ext }))
+        rowsRef.current = next
+        props.onChangeExtras(next.map((r) => r.path))
+      }
+      return
+    }
+    if (trimmed !== target.stem) {
+      lastValidExtraStemsRef.current.set(target.rid, trimmed)
+      const next = rows.map((r, idx) => (idx !== i ? r : { ...r, stem: trimmed, path: r.dir + trimmed + r.ext }))
+      rowsRef.current = next
+      props.onChangeExtras(next.map((r) => r.path))
+    }
+  }
   /** 删除附加产物（主产物不在这里删） */
   const removeProduct = (i: number): void => {
+    const removed = rows[i]
+    if (removed != null) lastValidExtraStemsRef.current.delete(removed.rid)
     const next = rows.filter((_, idx) => idx !== i)
     rowsRef.current = next
     props.onChangeExtras(next.map((r) => r.path))
@@ -229,7 +306,9 @@ export function ProductsEditor(props: {
     if (!hasOut && props.onSetMainOutput != null) {
       props.onSetMainOutput(rel)
     } else {
-      const next = [...rows, { rid: ++ridSeq.current, dir, stem, ext, path: rel }]
+      const rid = ++ridSeq.current
+      if (stem.trim() !== '') lastValidExtraStemsRef.current.set(rid, stem.trim())
+      const next = [...rows, { rid, dir, stem, ext, path: rel }]
       rowsRef.current = next
       props.onChangeExtras(next.map((r) => r.path))
     }
@@ -238,33 +317,58 @@ export function ProductsEditor(props: {
   return h('div', { className: 'sw-nlm-infrow' },
     h('span', {
       className: 'sw-nlm-infk',
-      title: '路径由系统默认（.svg 放 _源/图/）；名称可改、可删；列出的产物完工必检，未列不限制。',
+      title: '路径由系统默认（.svg 放 _源/图/）；名称可改，附加产物可删；列出的产物完工必检，未列不限制。',
     }, '产物'),
     h('div', { className: 'sw-nlm-infv' },
       hasOut
-        ? h('span', {
-          key: 'main',
-          className: 'sw-nlm-pchip ro',
-          title: '主产物（只读）：' + (outParts.dir !== '' ? outParts.dir : '') + outParts.stem + outParts.ext,
-        },
-          h('span', { className: 'sw-nlm-pchip-tag' }, '主'),
-          h('span', { className: 'sw-nlm-pchip-name' }, outParts.stem + outParts.ext),
-        )
+        ? (canEditMain
+          ? h('span', {
+            key: 'main',
+            className: 'sw-nlm-pchip edit main',
+            title: '主产物 · 目录：' + (outParts.dir === '' ? '（无目录）' : outParts.dir) + ' · 点击名称可直接修改文件名',
+          },
+            h('span', { className: 'sw-nlm-pchip-tag' }, '主'),
+            h('span', { className: 'sw-nlm-pchip-sizer' },
+              h('span', { className: 'sw-nlm-pchip-mirror', 'aria-hidden': 'true' }, productStemMirrorText(mainDraft)),
+              h('input', {
+                className: 'sw-nlm-pchip-in',
+                value: mainDraft,
+                'aria-label': '主产物文件名',
+                title: '只改文件名，目录与扩展名保持不变',
+                onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                onInput: (e: { target: { value: string } }) => handleMainStemInput(e.target.value),
+                onBlur: () => handleMainStemBlur(),
+              }),
+            ),
+            outParts.ext !== '' ? h('span', { className: 'sw-nlm-pchip-ext' }, outParts.ext) : null,
+          )
+          : h('span', {
+            key: 'main',
+            className: 'sw-nlm-pchip ro',
+            title: (props.lockMainOutput === true ? '系统主信息表主产物（只读）：' : '主产物（只读）：')
+              + (outParts.dir !== '' ? outParts.dir : '') + outParts.stem + outParts.ext,
+          },
+            h('span', { className: 'sw-nlm-pchip-tag' }, '主'),
+            h('span', { className: 'sw-nlm-pchip-name' }, outParts.stem + outParts.ext),
+          ))
         : null,
       ...rows.map((r, i) => h('span', {
         key: 'extra:' + String(r.rid),
         className: 'sw-nlm-pchip edit',
         title: '目录：' + (r.dir === '' ? '（无目录）' : r.dir) + ' · 点击名称可直接修改',
       },
-        h('input', {
-          className: 'sw-nlm-pchip-in',
-          value: r.stem,
-          size: Math.max(6, Math.min(28, r.stem.length + 2)),
-          'aria-label': '产物名称',
-          title: '只改文件名，扩展名/目录不动',
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          onInput: (e: { target: { value: string } }) => setProductName(i, e.target.value),
-        }),
+        h('span', { className: 'sw-nlm-pchip-sizer' },
+          h('span', { className: 'sw-nlm-pchip-mirror', 'aria-hidden': 'true' }, productStemMirrorText(r.stem)),
+          h('input', {
+            className: 'sw-nlm-pchip-in',
+            value: r.stem,
+            'aria-label': '产物名称',
+            title: '只改文件名，扩展名/目录不动',
+            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+            onInput: (e: { target: { value: string } }) => setProductName(i, e.target.value),
+            onBlur: () => handleExtraStemBlur(i),
+          }),
+        ),
         h('span', { className: 'sw-nlm-pchip-ext' }, r.ext),
         h('button', {
           type: 'button',

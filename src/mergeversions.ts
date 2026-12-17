@@ -14,11 +14,12 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, extname, join, resolve } from 'node:path'
 import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { outputAbs } from './artifact.js'
+import { collectExistingUnitMedia, extractMarkdownImageRels, isInside } from './editmedia.js'
 import type { Board } from './schema.js'
-import { isSafeVersionId, archiveVersion } from './versions.js'
+import { isSafeVersionId, archiveVersion, type MediaChangeInput } from './versions.js'
 
 /** 合稿版本默认上限（老板拍板：20） */
 export const MERGE_VERSION_LIMIT = 20
@@ -42,6 +43,16 @@ export interface MergeNodeRef {
   sha1: string
 }
 
+/** 合稿版本关联的内嵌图片快照 */
+export interface MergeMediaSnapshot {
+  /** 项目内相对路径（正斜杠，如 `_源/图/架构图.svg`） */
+  rel: string
+  /** 合稿版本目录内相对路径（如 `媒体/m0_12345678.svg`） */
+  file: string
+  /** 媒体字节 sha1（40 位小写十六进制） */
+  sha1: string
+}
+
 export interface MergeVersionEntry {
   n: number
   at: string
@@ -59,6 +70,8 @@ export interface MergeVersionEntry {
   docBase?: string
   /** 与哪一版内容相同（合稿正文 sha1 相同；缺省 = 内容有变化） */
   sameAs?: number
+  /** 本版合稿引用的项目内图片快照（缺省 = 无图片或历史旧版，100% 兼容旧 meta.json） */
+  mediaSnapshots?: MergeMediaSnapshot[]
 }
 
 export interface MergeIndex {
@@ -67,6 +80,31 @@ export interface MergeIndex {
 }
 
 const sha1Of = (buf: Buffer): string => createHash('sha1').update(buf).digest('hex')
+
+const MERGE_MEDIA_FILE_RE = /^媒体\/m\d+_[0-9a-f]{8}\.[a-z0-9]{1,10}$/i
+
+function normalizeMergeMediaRel(raw: string): string {
+  const s = raw.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (s === '' || s.startsWith('/') || /^[a-zA-Z]:/.test(s) || /[\u0000-\u001f]/.test(s)) return ''
+  const parts = s.split('/')
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return ''
+  return parts.join('/')
+}
+
+function parseMergeMediaSnapshots(raw: unknown): MergeMediaSnapshot[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: MergeMediaSnapshot[] = []
+  for (const item of raw) {
+    if (item == null || typeof item !== 'object' || Array.isArray(item)) continue
+    const r = item as Record<string, unknown>
+    const rel = typeof r.rel === 'string' ? normalizeMergeMediaRel(r.rel) : ''
+    const file = typeof r.file === 'string' ? r.file.trim().replace(/\\/g, '/') : ''
+    const sha1 = typeof r.sha1 === 'string' ? r.sha1.trim().toLowerCase() : ''
+    if (rel === '' || !MERGE_MEDIA_FILE_RE.test(file) || !/^[0-9a-f]{8,40}$/.test(sha1)) continue
+    out.push({ rel, file, sha1 })
+  }
+  return out.length > 0 ? out : undefined
+}
 
 /** 宽松解析一条版本记录：坏一条不该让整页版本读不出 */
 function parseEntry(raw: unknown): MergeVersionEntry | null {
@@ -109,6 +147,8 @@ function parseEntry(raw: unknown): MergeVersionEntry | null {
   if (typeof r.docBase === 'string' && r.docBase.trim() !== '') entry.docBase = r.docBase
   const sameAs = Number(r.sameAs)
   if (Number.isInteger(sameAs) && sameAs >= 1) entry.sameAs = sameAs
+  const mediaSnapshots = parseMergeMediaSnapshots(r.mediaSnapshots)
+  if (mediaSnapshots !== undefined) entry.mediaSnapshots = mediaSnapshots
   return entry
 }
 
@@ -262,9 +302,29 @@ export function archiveMergeVersion(dialog: string, input: ArchiveMergeInput): A
   const n = index.versions.reduce((m, v) => (v.n > m ? v.n : m), 0) + 1
   const at = input.now ?? new Date().toISOString()
 
-  // 组成 + 各节快照
+  // 组成 + 各节快照 + 正文引用的项目内图片快照
   const nodes: MergeNodeRef[] = []
   const snapshots: Array<{ id: string; bytes: Buffer }> = []
+  const seenMedia = new Set<string>()
+  const mediaPlans: Array<{ rel: string; file: string; sha1: string; buf: Buffer }> = []
+  const collectMediaFrom = (mdText: string, extraOutputs?: readonly string[]): void => {
+    for (const item of collectExistingUnitMedia(dialog, mdText, extraOutputs)) {
+      const rel = normalizeMergeMediaRel(item.rel)
+      if (rel === '') continue
+      const key = rel.toLowerCase()
+      if (seenMedia.has(key)) continue
+      try {
+        const mBuf = readFileSync(item.abs)
+        if (mBuf.length === 0) continue
+        seenMedia.add(key)
+        const mSha1 = sha1Of(mBuf)
+        const rawExt = extname(rel).toLowerCase()
+        const mExt = /^\.[a-z0-9]{1,10}$/.test(rawExt) ? rawExt : '.bin'
+        const file = '媒体/m' + String(mediaPlans.length) + '_' + mSha1.slice(0, 8) + mExt
+        mediaPlans.push({ rel, file, sha1: mSha1, buf: mBuf })
+      } catch { /* 单张图读失败不挡整册归档 */ }
+    }
+  }
   for (const node of input.board.nodes) {
     if (node.type !== 'task') continue
     if (node.figure === true || node.form != null) continue
@@ -280,8 +340,14 @@ export function archiveMergeVersion(dialog: string, input: ArchiveMergeInput): A
       if (bytes.toString('utf8').trim() === '') continue
       nodes.push({ id: node.id, n: node.outputVersion?.n ?? 0, sha1: sha1Of(bytes) })
       snapshots.push({ id: node.id, bytes })
+      const extraOutputs = [
+        ...(Array.isArray(node.figures) ? node.figures : []),
+        ...(Array.isArray(node.products) ? node.products : []),
+      ]
+      collectMediaFrom(bytes.toString('utf8'), extraOutputs)
     } catch { /* 单节读失败不挡整册归档 */ }
   }
+  collectMediaFrom(mergedBuf.toString('utf8'))
 
   const mergedSha1 = sha1Of(mergedBuf)
   const previous = [...index.versions].reverse().find((v) => v.mergedSha1 === mergedSha1)
@@ -300,6 +366,9 @@ export function archiveMergeVersion(dialog: string, input: ArchiveMergeInput): A
   }
   if (input.docBase != null && input.docBase.trim() !== '') entry.docBase = input.docBase
   if (previous != null) entry.sameAs = previous.n
+  if (mediaPlans.length > 0) {
+    entry.mediaSnapshots = mediaPlans.map(({ rel, file, sha1 }) => ({ rel, file, sha1 }))
+  }
 
   const dir = mergeDir(dialog, n)
   try {
@@ -308,6 +377,10 @@ export function archiveMergeVersion(dialog: string, input: ArchiveMergeInput): A
     writeFileSyncRetry(join(dir, '排版规格.json'), specBuf)
     writeFileSyncRetry(join(dir, '成品.docx'), docxBuf)
     for (const s of snapshots) writeFileSyncRetry(mergeNodePath(dialog, n, s.id), s.bytes)
+    if (mediaPlans.length > 0) {
+      mkdirSync(join(dir, '媒体'), { recursive: true })
+      for (const m of mediaPlans) writeFileSyncRetry(join(dir, m.file), m.buf)
+    }
     writeFileSyncRetry(join(dir, 'meta.json'), JSON.stringify(entry, null, 2), 'utf8')
   } catch (e) {
     return fail('写合稿版本文件失败：' + (e instanceof Error ? e.message : String(e)))
@@ -418,6 +491,65 @@ export function restoreMergeVersion(
   const dryRun = opts.dryRun === true
   const entry = findMergeVersion(dialog, n)
   if (entry == null) return { ok: false, dryRun, n, items: [], error: '合稿版本 v' + String(n) + ' 不存在' }
+
+  // 预读本版合稿关联的媒体快照（先核验路径边界与快照文件，再记录改前 prevBuf 供失败回滚与节点 archiveVersion 补存）
+  interface MergeMediaPlan {
+    rel: string
+    mediaAbs: string
+    snapBuf: Buffer
+    prevBuf: Buffer | null
+    changed: boolean
+  }
+  const vDir = mergeDir(dialog, n)
+  const dialogRoot = resolve(dialog)
+  const mediaPlans: MergeMediaPlan[] = []
+  const mediaByKey = new Map<string, MergeMediaPlan>()
+  for (const ms of entry.mediaSnapshots ?? []) {
+    const rel = normalizeMergeMediaRel(ms.rel)
+    if (rel === '') continue
+    const mediaAbs = resolve(dialogRoot, rel)
+    if (!isInside(dialogRoot, mediaAbs) || mediaAbs === dialogRoot) continue
+    const snapAbs = resolve(vDir, ms.file)
+    if (!isInside(vDir, snapAbs) || !existsSync(snapAbs)) continue
+    let snapBuf: Buffer
+    try {
+      if (!statSync(snapAbs).isFile()) continue
+      snapBuf = readFileSync(snapAbs)
+      if (snapBuf.length === 0) continue
+    } catch { continue }
+    let prevBuf: Buffer | null = null
+    try {
+      if (existsSync(mediaAbs) && statSync(mediaAbs).isFile()) prevBuf = readFileSync(mediaAbs)
+    } catch { prevBuf = null }
+    const changed = prevBuf == null || sha1Of(prevBuf) !== sha1Of(snapBuf)
+    const plan: MergeMediaPlan = { rel, mediaAbs, snapBuf, prevBuf, changed }
+    mediaPlans.push(plan)
+    mediaByKey.set(rel.toLowerCase(), plan)
+  }
+
+  // 非预演：先将合稿版本关联的历史插图原子写回磁盘；任一写入失败即全量回滚已写媒体
+  const prevMediaBuffers = new Map<string, Buffer>()
+  if (!dryRun && mediaPlans.length > 0) {
+    const writtenMedia: Array<{ mediaAbs: string; prevBuf: Buffer | null }> = []
+    try {
+      for (const mp of mediaPlans) {
+        if (mp.prevBuf != null && mp.prevBuf.length > 0) prevMediaBuffers.set(mp.rel, mp.prevBuf)
+        if (!mp.changed) continue
+        mkdirSync(dirnameOf(mp.mediaAbs), { recursive: true })
+        writeFileAtomic(mp.mediaAbs, mp.snapBuf)
+        writtenMedia.push({ mediaAbs: mp.mediaAbs, prevBuf: mp.prevBuf })
+      }
+    } catch (e) {
+      for (const wm of writtenMedia) {
+        try {
+          if (wm.prevBuf != null) writeFileAtomic(wm.mediaAbs, wm.prevBuf)
+          else rmSync(wm.mediaAbs, { force: true })
+        } catch { /* 尽力还原 */ }
+      }
+      return { ok: false, dryRun, n, items: [], error: '还原合稿版本媒体快照失败：' + (e instanceof Error ? e.message : String(e)) }
+    }
+  }
+
   const items: MergeRestoreItem[] = []
   for (const ref of entry.nodes) {
     const node = board.nodes.find((x) => x.id === ref.id)
@@ -432,20 +564,56 @@ export function restoreMergeVersion(
     if (abs === '') { items.push({ ...base, action: 'skip', reason: '产物路径为空或越界' }); continue }
     let current: Buffer | null = null
     try { if (existsSync(abs)) current = readFileSync(abs) } catch { current = null }
-    if (current != null && sha1Of(current) === sha1Of(snap.bytes)) {
+
+    const nodeMediaPlans: MergeMediaPlan[] = []
+    if (mediaByKey.size > 0) {
+      const seenNodeMedia = new Set<string>()
+      const rawRels = [
+        ...extractMarkdownImageRels(snap.bytes.toString('utf8')),
+        ...(Array.isArray(node.figures) ? node.figures : []),
+        ...(Array.isArray(node.products) ? node.products : []),
+      ]
+      for (const rawRel of rawRels) {
+        const normRel = normalizeMergeMediaRel(rawRel)
+        if (normRel === '') continue
+        const key = normRel.toLowerCase()
+        if (seenNodeMedia.has(key)) continue
+        const hit = mediaByKey.get(key)
+        if (hit != null) {
+          seenNodeMedia.add(key)
+          nodeMediaPlans.push(hit)
+        }
+      }
+    }
+    const mdChanged = current == null || sha1Of(current) !== sha1Of(snap.bytes)
+    const mediaChanged = nodeMediaPlans.some((mp) => mp.changed)
+    if (!mdChanged && !mediaChanged) {
       items.push({ ...base, action: 'unchanged' })
       continue
     }
     if (dryRun) { items.push({ ...base, action: 'write' }); continue }
     try {
       mkdirSync(dirnameOf(abs), { recursive: true })
-      writeFileSyncRetry(abs, snap.bytes)
+      writeFileAtomic(abs, snap.bytes)
     } catch (e) {
       items.push({ ...base, action: 'skip', reason: '写产物失败：' + (e instanceof Error ? e.message : String(e)) })
       continue
     }
-    const arch = archiveVersion(dialog, node, 'restore', node.attempts ?? 0, { force: true })
+    const mediaChanges: MediaChangeInput[] = nodeMediaPlans.map((mp) => ({
+      rel: mp.rel,
+      prevBuf: mp.prevBuf,
+      nextBuf: mp.snapBuf,
+    }))
+    const arch = archiveVersion(dialog, node, 'restore', node.attempts ?? 0, {
+      force: true,
+      ...(mediaChanges.length > 0 ? { mediaChanges } : {}),
+      ...(prevMediaBuffers.size > 0 ? { prevMediaBuffers } : {}),
+    })
     if (!arch.ok) {
+      try {
+        if (current != null) writeFileAtomic(abs, current)
+        else rmSync(abs, { force: true })
+      } catch { /* 尽力还原 */ }
       items.push({ ...base, action: 'skip', reason: '已写回但归档版本失败：' + String(arch.error) })
       continue
     }

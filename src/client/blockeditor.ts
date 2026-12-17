@@ -15,7 +15,7 @@ import { DocInsertToolbar, RibbonPlaceholderBar, useFloatingBarClamp } from './u
 import { LONG_PRESS_DELAY_MS, clampCtxMenuPos, isLongPressMoveExceeded, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { deleteSelectionRangeFromMarkdown, resolveBlockEditorSelection, type BlockEditorSelBarState, type BlockSelectionSpec } from './block-selection-delete.js'
-import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, splitEditableBlocksIntoSheets, splitParagraphWithDirectives, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
+import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, splitEditableBlocksIntoSheets, splitParagraphWithDirectives, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
 
@@ -308,11 +308,16 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const isSingleBlockMode = props.onlyBlockIndex != null && props.onlyBlockIndex >= 0
   const isSingleBlockModeRef = useRef(isSingleBlockMode)
   isSingleBlockModeRef.current = isSingleBlockMode
-  const singleBlockIdx = isSingleBlockMode && props.onlyBlockIndex! < blocks.length ? props.onlyBlockIndex! : null
-  // 当激活块下标越界（如外部删减文本后），自动收起激活态；单块模式下锁定为 singleBlockIdx
+  const hidePendingTips = props.hidePendingTips === true
+  const rawSingleBlockIdx = isSingleBlockMode && props.onlyBlockIndex! < blocks.length ? props.onlyBlockIndex! : null
+  const singleBlockIdx = rawSingleBlockIdx != null && !(hidePendingTips && blocks[rawSingleBlockIdx]?.kind === 'pendingTip')
+    ? rawSingleBlockIdx
+    : null
+  const isEffectivelyEmpty = blocks.length === 0 || (hidePendingTips && blocks.every((b) => b.kind === 'pendingTip'))
+  // 当激活块下标越界（如外部删减文本后）或落入被隐藏的 pendingTip，自动收起激活态；单块模式下锁定为 singleBlockIdx
   const safeActiveIdx = isSingleBlockMode
     ? singleBlockIdx
-    : (activeIdx != null && activeIdx >= 0 && activeIdx < blocks.length ? activeIdx : null)
+    : (activeIdx != null && activeIdx >= 0 && activeIdx < blocks.length && !(hidePendingTips && blocks[activeIdx]?.kind === 'pendingTip') ? activeIdx : null)
   const safeActiveIdxRef = useRef<number | null>(safeActiveIdx)
   safeActiveIdxRef.current = safeActiveIdx
 
@@ -321,12 +326,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (isSingleBlockMode) props.onActiveBlockIndexChange?.(next)
   }
 
-  // 单块模式下若目标块下标因外部撤销/删除越界，安全通知外层退出聚焦而不崩溃
+  // 单块模式下若目标块下标因外部撤销/删除越界或落入被隐藏的 pendingTip，安全通知外层退出聚焦而不崩溃
   useEffect(() => {
-    if (isSingleBlockMode && singleBlockIdx == null && blocks.length > 0) {
+    if (isSingleBlockMode && singleBlockIdx == null && !isEffectivelyEmpty) {
       props.onActiveBlockIndexChange?.(null)
     }
-  }, [isSingleBlockMode, singleBlockIdx, blocks.length])
+  }, [isSingleBlockMode, singleBlockIdx, isEffectivelyEmpty])
 
   // 响应外部强制失活序号（如全局预览点击标题进入原地改名时收起下方段落的悬浮工具栏）
   useEffect(() => {
@@ -868,7 +873,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const onDown = (e: MouseEvent): void => {
       const t = e.target as HTMLElement | null
       if (t == null) return
-      if (t.closest('.sw-be-item, .sw-ribbon-slot, .sw-ribbon-bar, .sw-ed-ribbon, .sw-ap-ribbon, .sw-be-dock, .sw-flt-dropmenu, .sw-flt-color-pop, .sw-be-ctx, .sw-ap-polish, .sw-sel-fab, .sw-tbl-bar, .sw-sheet-f, .sw-ap-editft') != null) return
+      if (t.closest('.sw-be-item, .sw-ribbon-slot, .sw-ribbon-bar, .sw-ed-ribbon, .sw-ap-ribbon, .sw-ap-errbar, .sw-be-dock, .sw-flt-dropmenu, .sw-flt-color-pop, .sw-be-ctx, .sw-ap-polish, .sw-sel-fab, .sw-tbl-bar, .sw-sheet-f, .sw-ap-editft') != null) return
       if (isSingleBlockMode && t.closest('[data-block-idx], .sw-ap-h-editable, .sw-ap-emptysec, .sw-ap-pagegap') != null) return
       if (t.closest('.sw-edpane-prev, .sw-ap-canvas, .sw-be-sheets, .sw-be') != null) {
         selectActiveIdx(null)
@@ -1293,20 +1298,17 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         if (sel != null && sel.rangeCount > 0 && sel.isCollapsed) {
           const range = sel.getRangeAt(0)
           if (richEl.contains(range.startContainer)) {
-            const isNavTextKind = (bk: EditableBlock['kind']): boolean =>
-              bk === 'paragraph' || bk === 'heading' || bk === 'caption' || bk === 'code' || bk === 'pendingTip'
             if (k === 'arrowup') {
               const pre = document.createRange()
               pre.setStart(richEl, 0)
               pre.setEnd(range.startContainer, range.startOffset)
               if (pre.toString().length === 0) {
-                for (let k = safeActiveIdx - 1; k >= 0; k -= 1) {
-                  if (isNavTextKind(blocks[k].kind)) {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    selectActiveIdx(k)
-                    return
-                  }
+                const prevIdx = findAdjacentNavigableBlockIndex(blocks, safeActiveIdx, -1, { hidePendingTips })
+                if (prevIdx != null) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  selectActiveIdx(prevIdx)
+                  return
                 }
               }
             } else {
@@ -1314,14 +1316,13 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
               post.setStart(range.endContainer, range.endOffset)
               post.setEnd(richEl, richEl.childNodes.length)
               if (post.toString().length === 0) {
-                for (let k = safeActiveIdx + 1; k < blocks.length; k += 1) {
-                  if (isNavTextKind(blocks[k].kind)) {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    pendingCaretOffsetRef.current = { blockIdx: k, offset: 0 }
-                    selectActiveIdx(k)
-                    return
-                  }
+                const nextIdx = findAdjacentNavigableBlockIndex(blocks, safeActiveIdx, 1, { hidePendingTips })
+                if (nextIdx != null) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  pendingCaretOffsetRef.current = { blockIdx: nextIdx, offset: 0 }
+                  selectActiveIdx(nextIdx)
+                  return
                 }
               }
             }
@@ -1445,8 +1446,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return () => { if (props.flushRef != null) props.flushRef.current = null }
   })
 
-  // 空正文入口
-  if (blocks.length === 0) {
+  // 空正文入口（开启 hidePendingTips 时仅含 pendingTip 也视作空正文，绝不暴露提示块编辑框）
+  const renderEmptyBodyView = (): unknown => {
     const emptyInsertBar = h(DocInsertToolbar, {
       btnClassName: 'sw-be-btn',
       hidePageDirectives: true,
@@ -1483,6 +1484,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       ),
     )
   }
+  if (blocks.length === 0) return renderEmptyBodyView()
+  if (isEffectivelyEmpty) return renderEmptyBodyView()
 
   return renderNonEmptyBlockEditorView({ activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
 }

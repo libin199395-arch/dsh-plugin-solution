@@ -20,7 +20,7 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
-import { INFO_LIST_REL } from './form.js'
+import { formOutputRel } from './form.js'
 import { extractKnowledgeIdFromMaterialPath, knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import { extractOriginalIdFromMaterialPath } from './originals.js'
 import type { Unit } from './schema.js'
@@ -48,6 +48,8 @@ export interface ScopeSpec {
   writeDenyRoots: string[]
   /** 本节允许的技能名（同时用于 skill 工具白名单） */
   skills: string[]
+  /** 命中工作台私有版本的技能映射（skillName -> 私有 SKILL.md 绝对路径）；存在时禁止调用全局 skill 工具 */
+  privateSkillFiles?: Record<string, string>
   /** F-13：只读模式（审稿子代理：清空写范围与技能，禁写与 shell） */
   readOnly?: boolean
   /** 拒绝文案（与 allow 同源，别另写一句） */
@@ -68,15 +70,38 @@ export interface ScopeInput {
   includeUpstreams?: boolean
   /** F-13：true = 只读模式（审稿子代理：禁写、禁 shell、清空技能） */
   readOnly?: boolean
+  /** 私有工作台数据根目录（可选；用于放行 `<dataRoot>/skills/<name>`） */
+  dataRoot?: string
 }
 
 /** 技能根目录（与宿主约定一致；宿主设了 `DSH_HOME` 就跟随它，否则 `~/.dsh`） */
 export const SKILLS_ROOT = join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'skills')
 
-const skillDirOf = (name: string): string => {
+/** 解析工作台私有技能的 SKILL.md 绝对路径；不存在或参数非法时返回空串 */
+export function resolvePrivateSkillMd(name: string, dataRoot?: string): string {
   const n = String(name ?? '').trim()
-  if (n === '' || /[\\/]/.test(n) || n.includes('..')) return ''
-  return join(SKILLS_ROOT, n)
+  const dr = String(dataRoot ?? '').trim()
+  if (n === '' || dr === '' || /[\\/]/.test(n) || n.includes('..')) return ''
+  const md = resolve(dr, 'skills', n, 'SKILL.md')
+  return existsSync(md) ? md : ''
+}
+
+/**
+ * 解析单个声明技能允许读取的目录列表：
+ * - 若 `<dataRoot>/skills/<name>`（或其下 `SKILL.md`）存在，仅放行私有目录，从权限层彻底隔绝全局同名旧副本；
+ * - 否则回退放行宿主默认 `<SKILLS_ROOT>/<name>`（向下兼容纯全局技能）。
+ */
+export function skillDirsOf(name: string, dataRoot?: string): string[] {
+  const n = String(name ?? '').trim()
+  if (n === '' || /[\\/]/.test(n) || n.includes('..')) return []
+  const dr = String(dataRoot ?? '').trim()
+  if (dr !== '') {
+    const privDir = resolve(dr, 'skills', n)
+    if (resolvePrivateSkillMd(n, dr) !== '' || existsSync(privDir)) {
+      return [privDir]
+    }
+  }
+  return [resolve(SKILLS_ROOT, n)]
 }
 
 /** 本节临时目录：产物同目录下的 `.work/`（合稿跳过、成功后清理） */
@@ -99,7 +124,7 @@ export function outputInsideProject(project: string, output: string | undefined)
   return a.startsWith(r + '/')
 }
 
-/** deps 产物路径（与 packet 同口径：表单节点 → 项目信息清单；其它 → 自己的 output） */
+/** deps 产物路径（与 packet 同口径：表单节点 → formOutputRel；其它 → 自己的 output） */
 export function upstreamPathsOf(project: string, unit: Pick<Unit, 'deps'>, nodes: ScopeInput['nodes']): Array<{ id: string; abs: string }> {
   const byId = new Map(nodes.map((n) => [n.id, n]))
   const out: Array<{ id: string; abs: string }> = []
@@ -107,7 +132,7 @@ export function upstreamPathsOf(project: string, unit: Pick<Unit, 'deps'>, nodes
   for (const id of unit.deps ?? []) {
     const dep = byId.get(id)
     if (dep == null || dep.type !== 'task') continue
-    const abs = dep.form != null ? outputAbs(project, INFO_LIST_REL) : outputAbs(project, String(dep.output ?? ''))
+    const abs = dep.form != null ? outputAbs(project, formOutputRel(dep)) : outputAbs(project, String(dep.output ?? ''))
     if (abs === '') continue
     const key = abs.toLowerCase()
     if (seen.has(key)) continue
@@ -155,12 +180,21 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
    * 不再展开 SKILL.md 里的 `../<兄弟技能>/`，避免一个技能把读取范围带到别的技能目录。
    */
   const skillDirs: string[] = []
+  const seenSkillDir = new Set<string>()
   const skillNameSet = new Set<string>()
+  const privateSkillFiles: Record<string, string> = {}
   for (const name of skills) {
-    const dir = skillDirOf(name)
-    if (dir === '') continue
+    const dirs = skillDirsOf(name, input.dataRoot)
+    if (dirs.length === 0) continue
     skillNameSet.add(name)
-    if (!skillDirs.includes(dir)) skillDirs.push(dir)
+    const privMd = resolvePrivateSkillMd(name, input.dataRoot)
+    if (privMd !== '') privateSkillFiles[name] = privMd
+    for (const dir of dirs) {
+      const key = dir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+      if (seenSkillDir.has(key)) continue
+      seenSkillDir.add(key)
+      skillDirs.push(dir)
+    }
   }
 
   // 附属产物（图等）：与 output 一样算本节产物，读写都放行
@@ -226,6 +260,7 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     writeFiles,
     writeDenyRoots,
     skills: readOnly ? [] : [...skillNameSet],
+    ...(!readOnly && Object.keys(privateSkillFiles).length > 0 ? { privateSkillFiles } : {}),
     ...(readOnly ? { readOnly: true } : {}),
     denyText,
   }

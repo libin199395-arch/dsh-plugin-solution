@@ -1032,6 +1032,7 @@ export function FormDesignerModal(props: {
   )
 
   const flatOrder = groups.flatMap((g) => g.items.map((it) => it.idx))
+  const subTitle = (props.nodeTitle || draft.title || '').trim()
 
   return h(Sheet, {
     key: 'fdm-' + props.unitId,
@@ -1048,8 +1049,9 @@ export function FormDesignerModal(props: {
         h('span', { className: 'sw-fdm-hdt' }, '表单设计器'),
         h('span', { className: 'sw-fdm-scope' + (props.scope === 'project' ? ' proj' : '') },
           props.scope === 'project' ? '项目副本 · 仅影响本项目，保留已填数据' : '节点库全局'),
-        h('span', { className: 'sw-fdm-sub', title: props.unitId + (props.nodeTitle ? ' · ' + props.nodeTitle : '') },
-          props.unitId + (props.nodeTitle ? ' · ' + props.nodeTitle : '')),
+        subTitle !== ''
+          ? h('span', { className: 'sw-fdm-sub', title: subTitle }, subTitle)
+          : null,
         h('div', { className: 'sw-fdm-hdacts' },
           h('button', {
             type: 'button',

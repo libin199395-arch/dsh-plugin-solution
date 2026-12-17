@@ -87,6 +87,8 @@ export interface ImProcessStepView {
 export interface ImProcessGroupView {
   key: string
   stepCount: number
+  /** 工具调用总次数（当单步并行发起多个工具调用时会大于 stepCount） */
+  toolCallCount?: number
   summaryText: string
   hasError: boolean
   steps: ImProcessStepView[]
@@ -196,16 +198,35 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
     }
 
     const allTools = processSteps.flatMap((s) => s.tools)
-    const stepCount = allTools.length > 0 ? allTools.length : processSteps.length
+    const distinctSteps = new Set<number>()
+    let toolsWithoutStep = 0
+    for (const t of allTools) {
+      if (typeof t.step === 'number' && Number.isFinite(t.step) && t.step > 0) {
+        distinctSteps.add(Math.floor(t.step))
+      } else {
+        toolsWithoutStep += 1
+      }
+    }
+    const toolCallCount = allTools.length
+    const stepCount = allTools.length > 0
+      ? (distinctSteps.size > 0 ? distinctSteps.size + toolsWithoutStep : allTools.length)
+      : processSteps.length
     const uniqueLabels = [...new Set(allTools.map((t) => doneLabelOfImTool(t)))]
     const labelPreview = uniqueLabels.length > 0
       ? uniqueLabels.slice(0, 5).join('、') + (uniqueLabels.length > 5 ? ' 等' : '')
       : ''
+    const hasParallelCalls = toolCallCount > stepCount
+    const summaryBase = hasParallelCalls
+      ? `执行过程 · 共 ${stepCount} 步（${toolCallCount} 次工具调用）`
+      : `执行过程 · 共 ${stepCount} 步`
     const process: ImProcessGroupView | undefined = processSteps.length > 0
       ? {
         key: 'proc:' + run[0].id,
         stepCount,
-        summaryText: `执行过程 · 共 ${stepCount} 步` + (labelPreview !== '' ? `（${labelPreview}）` : ''),
+        toolCallCount,
+        summaryText: labelPreview !== ''
+          ? (hasParallelCalls ? `${summaryBase}：${labelPreview}` : `${summaryBase}（${labelPreview}）`)
+          : summaryBase,
         hasError: allTools.some((t) => t.ok === false),
         steps: processSteps,
       }
@@ -338,10 +359,16 @@ function formatToolStepDetailLine(t: ImToolSummaryView, fallbackStep: number): s
 function formatProcessQuoteLines(process: ImProcessGroupView): string[] {
   const allTools = process.steps.flatMap((s) => s.tools)
   const uniqueLabels = [...new Set(allTools.map((t) => doneLabelOfImTool(t)))]
+  const toolCallCount = typeof process.toolCallCount === 'number' && Number.isFinite(process.toolCallCount) && process.toolCallCount > 0
+    ? Math.floor(process.toolCallCount)
+    : allTools.length
+  const stepHeading = toolCallCount > process.stepCount
+    ? `执行过程 · 共 ${process.stepCount} 步（${toolCallCount} 次工具调用）`
+    : `执行过程 · 共 ${process.stepCount} 步`
   const lines: string[] = [
     uniqueLabels.length > 0
-      ? `> 执行过程 · 共 ${process.stepCount} 步：${uniqueLabels.join('、')}`
-      : `> 执行过程 · 共 ${process.stepCount} 步`,
+      ? `> ${stepHeading}：${uniqueLabels.join('、')}`
+      : `> ${stepHeading}`,
   ]
   for (const t of allTools) {
     if (t.ok === false) {
@@ -350,7 +377,7 @@ function formatProcessQuoteLines(process: ImProcessGroupView): string[] {
     }
   }
   const hasTarget = allTools.some((t) => typeof t.target === 'string' && t.target.trim() !== '')
-  if (allTools.length > 0 && (hasTarget || process.stepCount >= 4)) {
+  if (allTools.length > 0 && (hasTarget || process.stepCount >= 4 || toolCallCount >= 4)) {
     const countEntries = collectToolCountEntries(undefined, allTools)
     if (countEntries.some(([, n]) => n >= 2)) {
       lines.push(`> 工具频次：${countEntries.map(([k, v]) => `${k} ×${v}`).join('、')}`)
@@ -487,7 +514,7 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
     }
     if (liveRecentTools.length > 0) {
       const slice = liveRecentTools.slice(-30)
-      const offset = liveRecentTools.length - slice.length
+      const offset = Math.max(liveRecentTools.length, liveDisplayStep) - slice.length
       traceLines.push(`> 最近步骤明细（共 ${slice.length} 条）：`)
       for (let i = 0; i < slice.length; i += 1) {
         traceLines.push(`> ${formatToolStepDetailLine(slice[i], offset + i + 1)}`)

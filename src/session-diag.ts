@@ -200,11 +200,14 @@ export function isReadscopeDenialText(text: string): boolean {
   return s !== '' && READSCOPE_DENIAL_RE.test(s)
 }
 
+/** 单轮连续运行空转提醒步数阈值（放宽至 35 步，避免带绘图/表格技能的 26–30 步健康任务被误判） */
+export const STEP_SPIN_THRESHOLD = 35
+
 /**
  * 纯函数三色归因与熔断判定：
  *  - `[工作台/沙箱]`（高危，触发立即熔断）：FS_SANDBOX_DENIED / SANDBOX_ESCALATION_REJECTED / 意外越界工作目录；
  *  - `[取材闸门/配置]`（告警）：readscope 连续拦截 >= 2 次，或请求头实际模型/推理等级与节点配置不一致；
- *  - `[模型/网络]`（提示）：RATE_LIMIT / 429 / 网络断连 / 同类工具连续报错 >= 3 次 / 空转 >= 25 步。
+ *  - `[模型/网络]`（提示）：RATE_LIMIT / 429 / 网络断连 / 同类工具连续报错 >= 3 次 / 空转 >= STEP_SPIN_THRESHOLD（35）步。
  */
 export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | null {
   const at = toIsoTime(input.at)
@@ -214,6 +217,11 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
   const hasError = input.isError === true || errorCode !== ''
   const combined = errorCode !== '' ? `${errorCode}\n${resultText}` : resultText
   const step = typeof input.step === 'number' && Number.isFinite(input.step) ? Math.floor(input.step) : undefined
+
+  // 受控子代理通过 structured_output 正常交卷完成，不再对收尾步触发异常告警（尤其是 STEP_SPIN_LIMIT）
+  if (toolName.toLowerCase() === 'structured_output' && !hasError) {
+    return null
+  }
 
   // 1) [工作台/沙箱] —— 高危，立即熔断（基于文本的沙箱判定仅在真实报错时执行，避免扫描正常读出的文档内容）
   if (hasError && SANDBOX_DENIED_RE.test(combined)) {
@@ -379,7 +387,7 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
     }
   }
 
-  if (step != null && step >= 25) {
+  if (step != null && step >= STEP_SPIN_THRESHOLD) {
     const spinDetail = formatSpinTraceDetail({
       toolCounts: input.toolCounts,
       recentTools: input.recentTools,
@@ -1209,6 +1217,8 @@ export function extractChatMessagesFromEvents(
   const toolCallById = new Map<string, ChatToolSummary>()
   const toolCounts: Record<string, number> = {}
   const allRecentTools: ChatToolSummary[] = []
+  /** 单条助手消息最多保留的工具摘要条数（足够覆盖完整单轮执行，避免导出执行过程与全量统计打架） */
+  const MAX_MSG_TOOLS = 200
   let pendingTools: ChatToolSummary[] = []
   let pendingUiActions: ChatUiAction[] = []
   let msgSeq = 0
@@ -1253,7 +1263,7 @@ export function extractChatMessagesFromEvents(
         const t = numVal(data.turn)
         if (t > turns) turns = t
         const spinStep = currentStep || steps
-        if (spinStep >= 25) {
+        if (spinStep >= STEP_SPIN_THRESHOLD) {
           recordAlert(inspectToolResultAnomaly({
             step: spinStep,
             projectDir: opts?.projectDir,
@@ -1343,7 +1353,10 @@ export function extractChatMessagesFromEvents(
         const phase = toolPhaseLabel(name)
         const doneLabel = toolDoneLabel(name)
         const toolNameKey = name || 'tool'
-        const toolStep = numVal(data.step) || currentStep || steps || undefined
+        const callStep = numVal(data.step)
+        if (callStep > currentStep) currentStep = callStep
+        if (callStep > steps) steps = callStep
+        const toolStep = callStep || currentStep || steps || undefined
         const target = summarizeToolArgs(name, data.args ?? data.arguments ?? data.input, opts?.projectDir)
         lastPhase = phase
         const summary: ChatToolSummary = {
@@ -1406,6 +1419,11 @@ export function extractChatMessagesFromEvents(
           if (extractedActions.length > 0) {
             pendingUiActions = mergeUniqueUiActions(pendingUiActions, extractedActions)
           }
+        }
+        // 受控子代理通过 structured_output 正常交卷完成时，自动清除瞬时 info 级告警（含 STEP_SPIN_LIMIT / 已恢复的连续工具报错），不再补打空转告警
+        if (toolName.toLowerCase() === 'structured_output' && !isError && errorCode === '') {
+          clearTransientInfoAlert()
+          continue
         }
         const meta = data.meta as { cwd?: unknown } | undefined
         const cwd = typeof meta?.cwd === 'string' ? meta.cwd : undefined
@@ -1476,7 +1494,7 @@ export function extractChatMessagesFromEvents(
           if (text.trim() !== '') clearTransientInfoAlert()
           msgSeq += 1
           const id = typeof msgObj.id === 'string' && msgObj.id !== '' ? msgObj.id : `a-${msgSeq}`
-          const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-30) : undefined
+          const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-MAX_MSG_TOOLS) : undefined
           const attachedActions = pendingUiActions.length > 0 ? pendingUiActions.slice(-12) : undefined
           pendingTools = []
           pendingUiActions = []
@@ -1485,7 +1503,7 @@ export function extractChatMessagesFromEvents(
           const prev = messages[messages.length - 1]
           const isPureToolMsg = text.trim() === '' && (attachedTools != null || attachedActions != null)
           if (isPureToolMsg && prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
-            if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-30)
+            if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-MAX_MSG_TOOLS)
             if (attachedActions != null) prev.uiActions = mergeUniqueUiActions(prev.uiActions, attachedActions)
           } else {
             messages.push({
@@ -1513,7 +1531,7 @@ export function extractChatMessagesFromEvents(
   if (pendingTools.length > 0 || pendingUiActions.length > 0) {
     const prev = messages[messages.length - 1]
     if (prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
-      if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-30)
+      if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-MAX_MSG_TOOLS)
       if (pendingUiActions.length > 0) prev.uiActions = mergeUniqueUiActions(prev.uiActions, pendingUiActions)
     } else {
       msgSeq += 1
@@ -1522,7 +1540,7 @@ export function extractChatMessagesFromEvents(
         role: 'assistant',
         text: '',
         at: '',
-        ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-30) } : {}),
+        ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-MAX_MSG_TOOLS) } : {}),
         ...(pendingUiActions.length > 0 ? { uiActions: pendingUiActions.slice(-12) } : {}),
       })
     }

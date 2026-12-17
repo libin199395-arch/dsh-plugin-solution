@@ -12,6 +12,10 @@ export interface HistoryChange {
 
 export interface HistoryEntry {
   changes: HistoryChange[]
+  /** 操作前的待删除节点 ID 集合（含连章/节点删除的原子撤销记录） */
+  beforeDeletedIds?: string[]
+  /** 操作后的待删除节点 ID 集合 */
+  afterDeletedIds?: string[]
   ts: number
   label?: string
 }
@@ -21,6 +25,18 @@ export interface HistoryApplyResult<T extends { md: string }> {
   nextDrafts: Record<string, T>
   appliedKeys: string[]
   focusKey: string
+  /** 若该条历史记录包含待删节点集合变更，返回恢复/重放后的待删节点 ID 列表 */
+  nextDeletedIds?: string[]
+}
+
+function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false
+  const s = new Set(a)
+  if (s.size !== b.length) return false
+  for (const id of b) {
+    if (!s.has(id)) return false
+  }
+  return true
 }
 
 /** 压入单节点编辑历史（500ms 内同键无标签连续输入自动合并为 1 条） */
@@ -39,6 +55,8 @@ export function pushSingleHistory(
     && top.changes.length === 1
     && top.changes[0].key === key
     && top.label == null
+    && top.beforeDeletedIds == null
+    && top.afterDeletedIds == null
     && now - top.ts < 500
   ) {
     top.changes[0].afterMd = afterMd
@@ -50,26 +68,35 @@ export function pushSingleHistory(
   return true
 }
 
-/** 压入原子批量历史条目（单处替换 / 替换本节 / 全部替换各占 1 条完整记录） */
+/** 压入原子批量历史条目（支持纯正文批量改动、纯删节点、或正文+删节点联合原子记录） */
 export function pushBatchHistory(
   undoStack: HistoryEntry[],
   changes: HistoryChange[],
   label?: string,
   now = Date.now(),
   maxSize = 200,
+  deletedDelta?: { before: readonly string[]; after: readonly string[] },
 ): boolean {
   const valid = changes.filter((c) => c.beforeMd !== c.afterMd)
-  if (valid.length === 0) return false
+  const beforeDel = deletedDelta != null
+    ? [...new Set(deletedDelta.before.filter((s) => s !== ''))]
+    : undefined
+  const afterDel = deletedDelta != null
+    ? [...new Set(deletedDelta.after.filter((s) => s !== ''))]
+    : undefined
+  const hasDeletedChange = beforeDel != null && afterDel != null && !sameIdSet(beforeDel, afterDel)
+  if (valid.length === 0 && !hasDeletedChange) return false
   undoStack.push({
     changes: valid,
     ts: now,
     ...(label != null && label !== '' ? { label } : {}),
+    ...(hasDeletedChange ? { beforeDeletedIds: beforeDel, afterDeletedIds: afterDel } : {}),
   })
   if (undoStack.length > maxSize) undoStack.shift()
   return true
 }
 
-/** 原子撤销栈顶一条记录（恢复 entry.changes 中所有节点至 beforeMd） */
+/** 原子撤销栈顶一条记录（同步恢复 entry.changes 正文与待删除节点集合） */
 export function applyHistoryUndo<T extends { md: string }>(
   undoStack: HistoryEntry[],
   redoStack: HistoryEntry[],
@@ -86,7 +113,9 @@ export function applyHistoryUndo<T extends { md: string }>(
     nextDrafts[ch.key] = { ...cur, md: ch.beforeMd }
     appliedKeys.push(ch.key)
   }
-  if (appliedKeys.length > 0) {
+  const hasDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
+  const nextDeletedIds = hasDeletedDelta ? [...(entry.beforeDeletedIds ?? [])] : undefined
+  if (appliedKeys.length > 0 || hasDeletedDelta) {
     redoStack.push(entry)
   }
   return {
@@ -94,10 +123,11 @@ export function applyHistoryUndo<T extends { md: string }>(
     nextDrafts,
     appliedKeys,
     focusKey: appliedKeys[0] ?? '',
+    ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
   }
 }
 
-/** 原子重做栈顶一条记录（重放 entry.changes 中所有节点至 afterMd） */
+/** 原子重做栈顶一条记录（同步重放 entry.changes 正文与待删除节点集合） */
 export function applyHistoryRedo<T extends { md: string }>(
   undoStack: HistoryEntry[],
   redoStack: HistoryEntry[],
@@ -114,7 +144,9 @@ export function applyHistoryRedo<T extends { md: string }>(
     nextDrafts[ch.key] = { ...cur, md: ch.afterMd }
     appliedKeys.push(ch.key)
   }
-  if (appliedKeys.length > 0) {
+  const hasDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
+  const nextDeletedIds = hasDeletedDelta ? [...(entry.afterDeletedIds ?? [])] : undefined
+  if (appliedKeys.length > 0 || hasDeletedDelta) {
     undoStack.push(entry)
   }
   return {
@@ -122,6 +154,7 @@ export function applyHistoryRedo<T extends { md: string }>(
     nextDrafts,
     appliedKeys,
     focusKey: appliedKeys[0] ?? '',
+    ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
   }
 }
 

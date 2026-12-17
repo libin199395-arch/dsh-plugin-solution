@@ -391,9 +391,11 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         const recalc = recalculateMarkdownTables(body.text)
         const text = recalc.text
         const note = typeof body.note === 'string' ? body.note : undefined
-        // P2-9：空白产物与"没产出"同义（合稿/确认都按未产出处理），人工保存一律拒绝，
-        // 避免写出一份 0 字节正文再归档成空版本。
-        if (text.trim() === '') return sendErr(res, 400, '产物内容为空，不能保存')
+        const allowEmpty = body.allowEmpty === true
+        const isEmptyText = text.replace(/^\uFEFF/, '').trim() === ''
+        // P2-9：默认禁止意外空白保存（避免写出一份 0 字节正文再归档成空版本）；
+        // 仅当调用方显式传入 allowEmpty: true 时，才走「清空回归空白待写节」原子分支。
+        if (isEmptyText && !allowEmpty) return sendErr(res, 400, '产物内容为空，不能保存')
         const textBytes = Buffer.byteLength(text, 'utf8')
         if (textBytes > 8 * 1024 * 1024) {
           return sendErr(res, 413, '产物正文超长：' + String(textBytes) + ' 字节，上限 8MB')
@@ -409,7 +411,7 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
           const node = loaded.board.nodes.find((x) => x.id === id)
           if (node == null) return sendErr(res, 404, '节点不存在：' + id)
           if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
-          // B4：正在生成中不许人工保存正文 —— 与回滚同一口径（否则同一产物两个写手）
+          // B4：正在生成中不许人工保存/清空正文 —— 与回滚同一口径（否则同一产物两个写手）
           if (node.status === 'doing') return sendErr(res, 409, '正在生成中，等结算后再改')
           const outAbs = outputAbs(project, node.output)
           // T-09：同上 —— 越界与未声明都按 400 拒掉，绝不落到 conversation 目录之外
@@ -421,6 +423,48 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
               if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)
               else if (!hadPrev && existsSync(outAbs)) rmSync(outAbs, { force: true })
             } catch { /* 尽力回滚 */ }
+          }
+          if (isEmptyText && allowEmpty) {
+            // 历史版本零丢失保底：清空磁盘旧产物前，先确保原有非空内容（含媒体快照）已归档进 .versions/<id>/
+            if (hadPrev && prevBuf != null && prevBuf.length > 0) {
+              try {
+                const first = ensureFirstVersion(project, node)
+                if (first != null && !first.ok) {
+                  deps.log('clear-artifact ensureFirstVersion failed id=' + id + ': ' + String(first.error))
+                  return sendErr(res, 500, '归档旧版本失败，未清空产物：' + String(first.error))
+                }
+              } catch (e) {
+                deps.log('clear-artifact ensureFirstVersion crashed id=' + id + ': ' + errText(e))
+                return sendErr(res, 500, '归档旧版本异常，未清空产物：' + errText(e))
+              }
+            }
+            if (existsSync(outAbs)) {
+              try {
+                rmSync(outAbs, { force: true })
+              } catch (e) {
+                return sendErr(res, 500, '移除产物文件失败：' + errText(e))
+              }
+            }
+            const at = new Date().toISOString()
+            const wasConfirmed = node.confirmed === true
+            node.status = 'planned'
+            node.phase = undefined
+            node.owner = null
+            node.lease = null
+            node.lastReject = null
+            node.confirmed = false
+            node.confirmedVersion = undefined
+            node.reconfirm = wasConfirmed ? 'content' : 'none'
+            node.review = null
+            node.updatedAt = at
+            try {
+              save(project, loaded.board, { actor: 'human:clear-artifact' })
+            } catch (e) {
+              rollbackArtifact()
+              return sendErr(res, 500, '板子保存失败，已回滚产物：' + errText(e))
+            }
+            appendEvent(project, { kind: 'unit_cleared', id, ...(note ? { note } : {}) })
+            return sendJson(res, 200, { ok: true, cleared: true, output: node.output })
           }
           try {
             mkdirSync(dirname(outAbs), { recursive: true })

@@ -20,6 +20,7 @@ export interface VersionPreviewRow {
 }
 
 const PREVIEWABLE_IMAGE_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|bmp|emf|wmf)(?:[?#].*)?$/i
+const CLIENT_IMAGE_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|bmp|tif|tiff|emf|wmf)$/i
 
 /** 判断产物路径是否为版本管理支持直接内嵌画布预览的图片/SVG 格式 */
 export function isPreviewableImageOutput(output: string | undefined): boolean {
@@ -60,9 +61,9 @@ export function versionMediaUrl(
 }
 
 /**
- * 收集版本 `targetN` 在整条版本链上的有效媒体快照映射（key 为规范化后的小写 rel）：
- * 优先取 `targetN` 本身；缺失时先向下取最近一版（< targetN），再向上兼容取最早一版（> targetN），
- * 与服务端 `GET /unit/version/media` 回退口径 100% 一致。
+ * 收集版本 `targetN` 在版本链上的有效媒体快照映射（key 为规范化后的小写 rel）：
+ * 仅允许取 `targetN` 本身或更早版本（`v.n < targetN`，从近到远），严禁拿未来版本（`v.n > targetN`）冒充旧版快照，
+ * 与服务端 `GET /unit/version/media` 口径 100% 一致。
  */
 export function collectVersionMediaMap(
   versions: VersionPreviewRow[],
@@ -81,9 +82,140 @@ export function collectVersionMediaMap(
   if (exact != null) putFrom(exact)
   const earlier = versions.filter((v) => v.n < targetN).sort((a, b) => b.n - a.n)
   for (const row of earlier) putFrom(row)
-  const later = versions.filter((v) => v.n > targetN).sort((a, b) => a.n - b.n)
-  for (const row of later) putFrom(row)
   return map
+}
+
+function normalizeClientProjectImageRel(raw: string): string {
+  let s = String(raw ?? '').trim()
+  if (s === '') return ''
+  if (/^(?:https?:|data:|mailto:|ftp:|file:|#)/i.test(s) || /^(?:\\\\|\/\/)/.test(s)) return ''
+  s = s.replace(/[?#].*$/, '').trim()
+  if (s === '') return ''
+  if (s.includes('%')) {
+    try { s = decodeURIComponent(s) } catch { /* 保留原串 */ }
+  }
+  if (/[\u0000-\u001f]/.test(s)) return ''
+  if (/^(?:https?:|data:|mailto:|ftp:|file:|#)/i.test(s)) return ''
+  if (/^(?:\\\\|\/\/)/.test(s) || s.startsWith('/') || /^[a-zA-Z]:/.test(s)) return ''
+  const unified = s.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const rawSegs = unified.split('/')
+  if (rawSegs.some((seg) => seg === '..')) return ''
+  const parts = rawSegs.filter((seg) => seg !== '' && seg !== '.')
+  if (parts.length === 0) return ''
+  const rel = parts.join('/')
+  return CLIENT_IMAGE_EXT_RE.test(rel) ? rel : ''
+}
+
+function extractClientLineImageTargets(line: string): string[] {
+  const found: Array<{ pos: number; raw: string }> = []
+  let i = 0
+  while (i < line.length) {
+    const idx = line.indexOf('![', i)
+    if (idx < 0) break
+    const rb = line.indexOf(']', idx + 2)
+    if (rb < 0) break
+    if (line[rb + 1] !== '(') {
+      i = idx + 2
+      continue
+    }
+    let p = rb + 2
+    while (p < line.length && (line[p] === ' ' || line[p] === '\t')) p += 1
+    if (p < line.length && line[p] === '<') {
+      const gt = line.indexOf('>', p + 1)
+      if (gt < 0) { i = p + 1; continue }
+      const rawTarget = line.slice(p + 1, gt).trim()
+      const rp = line.indexOf(')', gt + 1)
+      if (rawTarget !== '') found.push({ pos: idx, raw: rawTarget })
+      i = rp >= 0 ? rp + 1 : gt + 1
+      continue
+    }
+    let q = p
+    let depth = 0
+    let quote: '' | '"' | "'" = ''
+    while (q < line.length) {
+      const ch = line[q]
+      if (quote !== '') {
+        if (ch === '\\' && q + 1 < line.length) { q += 2; continue }
+        if (ch === quote) quote = ''
+        q += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") { quote = ch; q += 1; continue }
+      if (ch === '(') { depth += 1; q += 1; continue }
+      if (ch === ')') {
+        if (depth === 0) break
+        depth -= 1
+        q += 1
+        continue
+      }
+      q += 1
+    }
+    if (q < line.length && line[q] === ')') {
+      const inner = line.slice(p, q).trim()
+      const titleMatch = /\s+(?:"[^"]*"|'[^']*')$/.exec(inner)
+      const rawTarget = titleMatch != null ? inner.slice(0, titleMatch.index).trim() : inner
+      if (rawTarget !== '') found.push({ pos: idx, raw: rawTarget })
+      i = q + 1
+    } else {
+      i = p
+    }
+  }
+  const imgTagRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi
+  let m: RegExpExecArray | null
+  while ((m = imgTagRe.exec(line)) != null) {
+    const rawTarget = (m[1] ?? m[2] ?? m[3] ?? '').trim()
+    if (rawTarget !== '') found.push({ pos: m.index, raw: rawTarget })
+  }
+  found.sort((a, b) => a.pos - b.pos)
+  return found.map((x) => x.raw)
+}
+
+/**
+ * 检测历史旧版（`0 < targetN < latestN`）正文中引用的项目内图片，有哪些在 `<= targetN` 的版本链中缺少媒体快照。
+ * 用于前端对存量无快照旧版给出诚实轻提示，同时不误报最新版本或已留存快照的版本。
+ */
+export function findUnarchivedImageRels(
+  md: string,
+  targetN: number,
+  latestN: number,
+  versions: VersionPreviewRow[],
+): string[] {
+  if (targetN <= 0 || latestN <= 0 || targetN >= latestN) return []
+  const text = String(md ?? '')
+  if (text.trim() === '') return []
+
+  const lines = text.split(/\r?\n/)
+  const refs: string[] = []
+  const seen = new Set<string>()
+  let fenceChar: '' | '`' | '~' = ''
+  let fenceLen = 0
+  for (const line of lines) {
+    if (fenceChar !== '') {
+      const trimmed = line.trim()
+      if (trimmed.length >= fenceLen && trimmed === fenceChar.repeat(trimmed.length)) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+    const openMatch = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (openMatch != null) {
+      fenceChar = openMatch[1][0] as '`' | '~'
+      fenceLen = openMatch[1].length
+      continue
+    }
+    for (const raw of extractClientLineImageTargets(line)) {
+      const rel = normalizeClientProjectImageRel(raw)
+      if (rel === '') continue
+      const key = rel.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      refs.push(rel)
+    }
+  }
+  if (refs.length === 0) return []
+  const snapMap = collectVersionMediaMap(versions, targetN)
+  return refs.filter((rel) => !snapMap.has(normalizeClientMediaRel(rel).toLowerCase()))
 }
 
 /**

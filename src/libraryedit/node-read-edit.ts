@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { NODE_EXTENDED_REASONING_EFFORTS, NODE_INDEX_SCHEMA, checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, normalizeNodeTags, parseNodeDef, renderNodeDefJson, type NodeDef, type NodeLibraryIssue, type NodeReasoningEffort } from '../nodes.js'
 import { SNIPPET_DIR_NAME, SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
-import { checkReservedFormKeys, parseModelField, parseUnitForm, type UnitForm } from '../schema.js'
+import { checkReservedFormKeys, isProjectInfoForm, parseModelField, parseUnitForm, type UnitForm } from '../schema.js'
 
 export const NODE_PROMPT_MAX_CHARS = 200_000
 /** 标题上限：与项目面板的标题输入一致，不让人把整段提示词塞进标题 */
@@ -121,6 +121,8 @@ export interface ScenarioNodeEditInput {
   prompt?: unknown
   /** 未提供 = 不改；字符串按行拆，数组直接收 */
   acceptance?: unknown
+  /** 未提供 = 不改；主产物相对路径（系统主信息表禁止修改） */
+  output?: unknown
   /** 未提供 = 不改；字符串按行拆，数组直接收；空数组 = 清空 */
   figures?: unknown
   /** 未提供 = 不改；字符串数组，空数组 = 清空（删除 def.skills） */
@@ -502,6 +504,24 @@ export function parseAcceptance(raw: unknown): string[] | undefined {
   return out
 }
 
+/** 严格解析请求里的主产物路径 output（undefined = 不改） */
+function parseOutput(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') throw new LibraryEditError(400, '主产物路径（output）必须是字符串')
+  const s = raw.trim().replace(/\\/g, '/')
+  if (s === '' || s.startsWith('/') || /^[A-Za-z]:/.test(s) || s.includes('..')) {
+    throw new LibraryEditError(400, '主产物路径必须是非空相对路径（不能绝对、不能含 ..）：' + s)
+  }
+  const slash = s.lastIndexOf('/')
+  const base = slash >= 0 ? s.slice(slash + 1) : s
+  const dot = base.lastIndexOf('.')
+  const stem = dot > 0 ? base.slice(0, dot) : base
+  if (base === '' || base === '.' || base === '..' || stem.trim() === '' || /[\\/:*?"<>|]/.test(base)) {
+    throw new LibraryEditError(400, '主产物文件名不能为空或含非法字符：' + s)
+  }
+  return s
+}
+
 /** 严格解析请求里的 figures（undefined = 不改；字符串按行拆，数组原样收；空数组 = 清空） */
 function parseFigures(raw: unknown): string[] | undefined {
   if (raw === undefined) return undefined
@@ -703,6 +723,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const tagsReq = parseTagsInput(input.tags, '节点 ' + key)
   const promptReq = parsePrompt(input.prompt)
   const acceptanceReq = parseAcceptance(input.acceptance)
+  const outputReq = parseOutput(input.output)
   const figuresReq = parseFigures(input.figures)
   const skillsReq = parseSkills(input.skills)
   const modeReq = parseMode(input.mode)
@@ -765,6 +786,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     && tagsReq === undefined
     && promptReq === undefined
     && acceptanceReq === undefined
+    && outputReq === undefined
     && figuresReq === undefined
     && skillsReq === undefined
     && modeReq === undefined
@@ -775,7 +797,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     && reasoningEffortReq === undefined
     && actionReq === undefined
   ) {
-    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / figures / skills / mode / templateText / form / llmProvider / model / reasoningEffort / action 至少给一个）')
+    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / output / figures / skills / mode / templateText / form / llmProvider / model / reasoningEffort / action 至少给一个）')
   }
 
   const nodesDir = input.nodesDir
@@ -796,6 +818,12 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const beforeIndexTexts = new Set(checkNodeIndex(lib.index, lib.defs).map(issueText))
   const def = lib.defs.find((d) => d.key === key)
   if (def == null) throw new LibraryEditError(404, '节点库里没有这个 key：' + key)
+  if (outputReq !== undefined) {
+    const defOutNorm = def.output.trim().replace(/\\/g, '/')
+    if ((isProjectInfoForm(def.id, def.form as Pick<UnitForm, 'role'> | undefined) || defOutNorm === '_源/项目信息清单.md') && outputReq !== defOutNorm) {
+      throw new LibraryEditError(400, '系统主信息表的主产物路径不可修改')
+    }
+  }
   if (def.form != null && (modeReq !== undefined || templateReq !== undefined)) {
     throw new LibraryEditError(400, '表单节点暂不支持切换类型或编辑固定模板')
   }
@@ -874,7 +902,11 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const currentMd = currentMdBuf !== null ? currentMdBuf.toString('utf8') : ''
   const nextTitle = titleReq !== undefined ? titleReq : def.title
   const nextAcceptance = acceptanceReq !== undefined ? acceptanceReq : [...def.acceptance]
+  const nextOutput = outputReq !== undefined ? outputReq : def.output
   const nextFigures = figuresReq !== undefined ? figuresReq : (def.figures ?? [])
+  if (outputReq !== undefined && nextFigures.some((f) => f.trim().replace(/\\/g, '/').toLowerCase() === nextOutput.toLowerCase())) {
+    throw new LibraryEditError(400, '主产物路径不能与附加产物相同：' + nextOutput)
+  }
   const prevSkills = def.skills ?? []
   const nextSkills = skillsReq !== undefined ? skillsReq : prevSkills
   const prevMode = def.mode ?? null
@@ -895,6 +927,9 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   if (writeMd && (normalizedPrompt as string) !== currentMd) changed.push('prompt')
   if (acceptanceReq !== undefined && (nextAcceptance.length !== def.acceptance.length || nextAcceptance.some((x, i) => x !== def.acceptance[i]))) {
     changed.push('acceptance')
+  }
+  if (outputReq !== undefined && nextOutput !== def.output) {
+    changed.push('output')
   }
   const prevTags = Array.isArray(def.tags) ? def.tags : []
   const nextTags = tagsReq !== undefined ? tagsReq : prevTags
@@ -1066,6 +1101,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   if (nextTags.length === 0) delete rawDef.tags
   else rawDef.tags = nextTags
   rawDef.acceptance = nextAcceptance
+  rawDef.output = nextOutput
   if (nextMode !== null) rawDef.mode = nextMode
   else delete rawDef.mode
   if (nextCmd !== '') rawDef.cmd = nextCmd

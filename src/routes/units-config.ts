@@ -6,9 +6,11 @@
  * /unit/template/preview、/content/status、/content/diff、/content/merge、
  * /content/batch-reset、/unit/add、/unit/remove、/unit/complete。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
+import { outputAbs } from '../artifact.js'
+import { renameSyncRetry } from '../fsretry.js'
 import { hasFreezeEvidence, isProjectInfoForm, type Board, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { SKILLS_ROOT } from '../scope.js'
@@ -24,7 +26,7 @@ import {
 } from '../briefkit.js'
 import { applyHunks, contentDiffOf, contentStatusOf, sha1OfText } from '../contentlink.js'
 import { completeHumanUnits } from '../review.js'
-import { addUnit, applyUnitEdit, removeUnit, type NewUnit, type UnitPatch } from '../edit.js'
+import { addUnit, applyUnitEdit, deriveRenamedOutputRel, removeUnit, removeUnitsBatch, type NewUnit, type UnitPatch } from '../edit.js'
 import {
   INSTRUCTION_MAX_BYTES, instructionPath, isSafeInstructionId,
   readInstructionText, removeInstructionText, writeInstructionText,
@@ -91,8 +93,74 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const seen = loaded.board.version
           const targetBefore = loaded.board.nodes.find((n) => n.id === id)
           const oldTitle = targetBefore?.title ?? ''
-          const r = applyUnitEdit(loaded.board, id, fields)
+          const oldOut = targetBefore?.output ?? ''
+          const oldOutNorm = oldOut.trim().replace(/\\/g, '/')
+          const isInfoNode = targetBefore != null && (isProjectInfoForm(targetBefore.id, targetBefore.form) || oldOutNorm === INFO_LIST_REL)
+
+          // 系统主信息表主产物路径保持只读，防止破坏封面/模板变量池
+          if (isInfoNode && typeof fields.output === 'string' && fields.output.trim().replace(/\\/g, '/') !== oldOutNorm) {
+            return sendErr(res, 400, '系统主信息表的主产物路径不可修改')
+          }
+
+          // 节点改名且未显式指定 output 时，若原主产物名由旧标题派生则自动安全跟随改名
+          let effectiveFields: UnitPatch = fields
+          if (
+            typeof fields.title === 'string'
+            && fields.title.trim() !== ''
+            && fields.output === undefined
+            && targetBefore != null
+            && targetBefore.type === 'task'
+            && targetBefore.status !== 'doing'
+            && !isInfoNode
+            && oldOutNorm !== ''
+          ) {
+            const usedOutputs = new Set<string>()
+            for (const other of loaded.board.nodes) {
+              if (other.id !== id && typeof other.output === 'string' && other.output.trim() !== '') {
+                usedOutputs.add(other.output.trim().replace(/\\/g, '/').toLowerCase())
+              }
+              for (const p of other.products ?? []) {
+                if (typeof p === 'string' && p.trim() !== '') {
+                  usedOutputs.add(p.trim().replace(/\\/g, '/').toLowerCase())
+                }
+              }
+            }
+            const autoOut = deriveRenamedOutputRel({
+              id,
+              oldTitle,
+              newTitle: fields.title,
+              output: oldOut,
+              isProjectInfo: isInfoNode,
+              usedOutputs,
+            })
+            if (autoOut != null) {
+              effectiveFields = { ...fields, output: autoOut }
+            }
+          }
+
+          const r = applyUnitEdit(loaded.board, id, effectiveFields)
           if (r.changed.length === 0) return sendErr(res, 400, (r.skipped[0]?.reason ?? '没有改动') + '', { skipped: r.skipped })
+
+          // 若主产物相对路径发生变更且磁盘上已有旧产物文件：先校验目标不冲突再原子搬家，落盘失败回滚
+          const nodeAfterEdit = loaded.board.nodes.find((n) => n.id === id)
+          const newOutNorm = (nodeAfterEdit?.output ?? '').trim().replace(/\\/g, '/')
+          let renamedDisk: { from: string; to: string } | null = null
+          if (oldOutNorm !== '' && newOutNorm !== '' && oldOutNorm !== newOutNorm) {
+            const oldAbs = outputAbs(project, oldOutNorm)
+            const newAbs = outputAbs(project, newOutNorm)
+            if (oldAbs !== '' && newAbs !== '' && oldAbs.toLowerCase() !== newAbs.toLowerCase() && existsSync(oldAbs)) {
+              if (existsSync(newAbs)) {
+                return sendErr(res, 409, '目标文件名在磁盘上已存在，请换一个名称：' + newOutNorm)
+              }
+              try {
+                mkdirSync(dirname(newAbs), { recursive: true })
+                renameSyncRetry(oldAbs, newAbs)
+                renamedDisk = { from: oldAbs, to: newAbs }
+              } catch (e) {
+                return sendErr(res, 500, '同步重命名产物文件失败：' + errText(e))
+              }
+            }
+          }
 
           // 全文预览原地改名：同名独子 task 改标题时，同锁内同步更新父模块标题，避免合并展示的标题裂成两级
           let syncedParentId: string | undefined
@@ -118,8 +186,21 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             }
           }
 
-          const saved = save(project, loaded.board, { actor: 'human:edit', expectVersion: seen })
-          appendEvent(project, { kind: 'board_edit', id, fields: Object.keys(fields), version: saved.version })
+          let saved: ReturnType<typeof save>
+          try {
+            saved = save(project, loaded.board, { actor: 'human:edit', expectVersion: seen })
+          } catch (e) {
+            if (renamedDisk != null) {
+              try {
+                if (existsSync(renamedDisk.to) && !existsSync(renamedDisk.from)) {
+                  renameSyncRetry(renamedDisk.to, renamedDisk.from)
+                }
+              } catch { /* rollback best-effort */ }
+            }
+            throw e
+          }
+          invalidateStateSnapshot(project)
+          appendEvent(project, { kind: 'board_edit', id, fields: Object.keys(effectiveFields), version: saved.version })
           const node = loaded.board.nodes.find((n) => n.id === id)
           return sendJson(res, 200, { ok: true, node, skipped: r.skipped, ...(syncedParentId != null ? { syncedParentId } : {}) })
         })
@@ -1337,6 +1418,32 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const saved = save(project, loaded.board, { actor: 'human:remove' })
           appendEvent(project, { kind: 'board_edit', id, mode: 'remove', version: saved.version })
           return sendJson(res, 200, { ok: true, removed: r.removed ?? [id], skipped: r.skipped })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/units/batch-remove',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        const rawIds = Array.isArray(body.ids)
+          ? (body.ids as unknown[]).filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
+          : []
+        if (rawIds.length === 0) return sendErr(res, 400, '需要 ids（非空节点 id 数组）')
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再删除：', { errors: loaded.errors })
+          const r = removeUnitsBatch(loaded.board, rawIds)
+          const removed = r.removed ?? r.changed
+          if (removed.length === 0) {
+            return sendErr(res, 400, r.skipped[0]?.reason ?? '批量删除失败', { skipped: r.skipped })
+          }
+          const saved = save(project, loaded.board, { actor: 'human:batch-remove' })
+          appendEvent(project, { kind: 'board_edit', id: removed[0], ids: removed, mode: 'batch-remove', version: saved.version })
+          return sendJson(res, 200, { ok: true, removed, skipped: r.skipped })
         })
       },
     },

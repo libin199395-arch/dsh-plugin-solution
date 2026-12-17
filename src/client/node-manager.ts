@@ -10,6 +10,7 @@ import type {
   ScenarioView, TemplateVarView, UnitForm,
 } from '../api.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { isProjectInfoForm } from '../formschema.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import {
   FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, PROMPT_CATS,
@@ -20,7 +21,7 @@ import {
 } from './ui-shared.js'
 import {
   AcceptanceEditor, ModelEffortPicker, ProductsEditor, PromptSectionsEditor, SkillsEditor,
-  buildNodeDispatchPromptPreview, resolveModelDisplayName, useAvailableModels, useInstalledSkills,
+  buildNodeDispatchPromptPreview, resolveModelDisplayName, trimProductPathStem, useAvailableModels, useInstalledSkills,
 } from './node-config-editors.js'
 import {
   BatchDeleteNodesModal, BatchEditNodesModal, aggregateBatchPreviewSummaries,
@@ -172,6 +173,8 @@ export function NodeLibManager(props: {
   // F-06：非受控提示词 textarea 仅在「脏/干净」布尔翻转时更新 state，避免逐键重渲染又能立即启用「保存」按钮
   const [promptDirty, setPromptDirty] = useState(false)
   const [accept, setAccept] = useState('')
+  /** 主产物（output）：通过共享 ProductsEditor 读写，保存到节点库的 output（主信息表保持只读） */
+  const [mainOutput, setMainOutput] = useState('')
   /** 附加产物（figures）：通过共享 ProductsEditor 读写，保存到节点库的 figures */
   const [figures, setFigures] = useState<string[]>([])
   /** 默认技能（skills）：通过共享 SkillsEditor 读写，保存到节点库的 skills */
@@ -238,11 +241,11 @@ export function NodeLibManager(props: {
   const installedSkills = useInstalledSkills(true)
   const availableModels = useAvailableModels(true)
   const [baseline, setBaseline] = useState<{
-    title: string; tags: string[]; prompt: string; acceptance: string[]; figures: string[]; skills: string[]
+    title: string; tags: string[]; prompt: string; acceptance: string[]; output: string; figures: string[]; skills: string[]
     llmProvider: string; model: string; reasoningEffort: string; action: string
     mode: 'generated' | 'fixed'; templateText: string; formJson: string
   }>({
-    title: '', tags: [], prompt: '', acceptance: [], figures: [], skills: [], llmProvider: '', model: '', reasoningEffort: '', action: '', mode: 'generated', templateText: '', formJson: '',
+    title: '', tags: [], prompt: '', acceptance: [], output: '', figures: [], skills: [], llmProvider: '', model: '', reasoningEffort: '', action: '', mode: 'generated', templateText: '', formJson: '',
   })
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
@@ -276,7 +279,8 @@ export function NodeLibManager(props: {
         if (templateText !== baseline.templateText) out.push('templateText')
       } else {
         if (promptDirty || serializedPrompt() !== baseline.prompt) out.push('prompt')
-        if (!sameList(figures.map((x) => x.trim()), baseline.figures)) out.push('figures')
+        if (trimProductPathStem(mainOutput) !== baseline.output.trim()) out.push('output')
+        if (!sameList(figures.map(trimProductPathStem), baseline.figures)) out.push('figures')
         if (!sameList(skills, baseline.skills)) out.push('skills')
         if (llmProvider !== baseline.llmProvider) out.push('llmProvider')
         if (model !== baseline.model) out.push('model')
@@ -296,7 +300,7 @@ export function NodeLibManager(props: {
     if (f.includes('form')) parts.push('表单结构')
     if (f.includes('mode')) parts.push('节点类型')
     if (f.includes('templateText')) parts.push('固定模板')
-    if (f.includes('figures')) parts.push('产物')
+    if (f.includes('output') || f.includes('figures')) parts.push('产物')
     if (f.includes('skills')) parts.push('技能')
     if (f.includes('model') || f.includes('llmProvider')) parts.push('模型')
     if (f.includes('reasoningEffort')) parts.push('思考深度')
@@ -390,6 +394,7 @@ export function NodeLibManager(props: {
       setPromptSeq((x) => x + 1)
       setPromptDirty(false)
       setAccept(formatAcceptance((d.def.acceptance ?? []).join('\n')))
+      setMainOutput(d.def.output)
       setFigures([...(d.def.figures ?? [])])
       setSkills([...(d.def.skills ?? [])])
       const initProvider = typeof d.def.llmProvider === 'string' ? d.def.llmProvider : ''
@@ -415,6 +420,7 @@ export function NodeLibManager(props: {
         tags: initTags,
         prompt: serializePromptParts(seed),
         acceptance: [...(d.def.acceptance ?? [])],
+        output: d.def.output,
         figures: [...(d.def.figures ?? [])],
         skills: [...(d.def.skills ?? [])],
         llmProvider: initProvider,
@@ -545,7 +551,15 @@ export function NodeLibManager(props: {
       props.toast('没有改动')
       return true
     }
-    const cleanedFigures = figures.map((x) => x.trim())
+    const cleanedOutput = trimProductPathStem(mainOutput)
+    if (fields.includes('output')) {
+      const s = splitProductPath(cleanedOutput)
+      if (cleanedOutput === '' || s.stem.trim() === '' || /[\\/:*?"<>|]/.test(s.stem) || s.stem.includes('..')) {
+        setSaveErr('主产物名称不能为空、不能含非法字符或 ..：' + cleanedOutput)
+        return false
+      }
+    }
+    const cleanedFigures = figures.map(trimProductPathStem)
     if (fields.includes('figures')) {
       const badFig = cleanedFigures.find((p) => {
         const s = splitProductPath(p)
@@ -575,6 +589,7 @@ export function NodeLibManager(props: {
       if (!isBoqSplitNode && (fields.includes('templateText') || (fields.includes('mode') && nodeMode === 'fixed'))) body.templateText = templateText
       if (fields.includes('prompt')) body.prompt = serializedPrompt()
       if (fields.includes('acceptance')) body.acceptance = acceptanceItems(accept)
+      if (fields.includes('output')) body.output = cleanedOutput
       if (fields.includes('figures')) body.figures = cleanedFigures
       if (fields.includes('skills')) body.skills = skills
       if (fields.includes('model') || fields.includes('llmProvider')) {
@@ -597,6 +612,7 @@ export function NodeLibManager(props: {
       }
       const nextBase = {
         title: title.trim(), tags: [...tags], prompt: serializedPrompt(), acceptance: acceptanceItems(accept),
+        output: cleanedOutput,
         figures: cleanedFigures, skills: [...skills],
         llmProvider: model === '' ? '' : llmProvider,
         model,
@@ -613,6 +629,7 @@ export function NodeLibManager(props: {
           title: nextBase.title,
           tags: [...nextBase.tags],
           acceptance: [...nextBase.acceptance],
+          output: nextBase.output,
           figures: [...nextBase.figures],
           skills: [...nextBase.skills],
           llmProvider: nextBase.llmProvider === '' ? null : nextBase.llmProvider,
@@ -1413,9 +1430,11 @@ export function NodeLibManager(props: {
             showInfoBody
               ? h('div', { style: { display: 'flex', flexDirection: 'column', borderTop: '1px solid #f1f5f9' } },
                 h(ProductsEditor, {
-                  mainOutput: d.output,
+                  mainOutput,
                   extras: figures,
                   onChangeExtras: setFigures,
+                  onSetMainOutput: setMainOutput,
+                  lockMainOutput: isProjectInfoForm(d.id, formDraft) || d.output.trim().replace(/\\/g, '/') === '_源/项目信息清单.md',
                   baseName: d.id + '_' + (title.trim() || d.title),
                   resetKey: d.key,
                 }),

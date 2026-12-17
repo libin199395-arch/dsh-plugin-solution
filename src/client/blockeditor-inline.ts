@@ -86,6 +86,8 @@ export interface RenderedBlockEditorProps {
   deactivateSeq?: number
   /** 可选：轻量提示回调（用于右键 AI 润色反馈） */
   toast?: (s: string) => void
+  /** 可选：隐藏【待确认】提示块（全局合稿预览传入 true：不渲染、不可键盘跳转、不进入编辑态；单节详情页默认 false） */
+  hidePendingTips?: boolean
   /** 可选：编辑态纸面实时分页与横/纵向视觉渲染（合稿预览就地直编 / 独立正文编辑弹窗传入） */
   paperVisual?: {
     enabled: boolean

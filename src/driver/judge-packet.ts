@@ -2,12 +2,12 @@
  * 派工池核算与产物验收（schedule 层）：槽位与派工计划计算、写后磁盘越界审计、产物判分、脚本节点结算与提示词派工包组装。
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
-import { writeFileSyncRetry } from '../fsretry.js'
+import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
-import { imageExtOf, isImagePath, isInside } from '../editmedia.js'
+import { collectExistingUnitMedia, imageExtOf, isImagePath, isInside } from '../editmedia.js'
 import {
   extractKnowledgeIdFromMaterialPath,
   knowledgeAssetsDir,
@@ -39,7 +39,7 @@ import { acquireLease } from '../lease.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { existingMaterials, finalMaterialsOf, resolveMaterials } from '../materials.js'
 import { currentBaselineRef } from '../manifest.js'
-import { archiveVersion } from '../versions.js'
+import { archiveVersion, isFileArtifactOutput } from '../versions.js'
 import { concurrencyOf, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
 
 /** 当前写手池与宿主名额是否仍有空槽可立刻并发派 */
@@ -936,6 +936,7 @@ export async function settleScripted(
   deps: DriverDeps,
   outcome: ScriptedOutcome,
   elapsedMs: number,
+  prevMedia?: ReadonlyMap<string, Buffer> | null,
 ): Promise<UnitResult> {
   if (outcome.ok) recalcArtifactFormulasIfNeeded(project, u.output, deps, u.id)
   const judged = outcome.ok
@@ -961,7 +962,10 @@ export async function settleScripted(
       // R5：归档前按 node.deps 抄下游这次读到的上游版本（上游没登记就记 n=0/sha1=''）。
       // 脚本是确定性的，保持原语义「结算即确认」——归档后把确认锁到这一版（而不是当成人待确认）。
       const upstream = upstreamRefsOf(cur, node.deps ?? [])
-      const arch = archiveVersion(project, node, 'ok', node.attempts ?? 1, upstream)
+      const arch = archiveVersion(project, node, 'ok', node.attempts ?? 1, {
+        upstream,
+        ...(prevMedia != null && prevMedia.size > 0 ? { prevMediaBuffers: prevMedia } : {}),
+      })
       if (!arch.ok) deps.log('scripted version archive failed', { id: node.id, error: arch.error })
       node.confirmed = true
       node.confirmedVersion = node.outputVersion?.n
@@ -1226,6 +1230,53 @@ export async function blockBeforeDispatch(project: string, id: string, runId: st
     log('block-before-dispatch failed', { id, error: e instanceof Error ? e.message : String(e) })
   }
   appendEvent(project, { kind, id, runId, reason })
+}
+
+/**
+ * 派工/脚本重生成前备份本节正文引用的项目内图片与附属图片字节，供：
+ *  1. 结算时传给 `archiveVersion(..., { prevMediaBuffers })`，自动补存上一版缺失的 `mediaSnapshots`；
+ *  2. 中止或脚本失败时调用 `restorePrevMedia` 原子还原，防止旧图被半成品覆盖。
+ */
+export function stashPrevMedia(project: string, u: Unit): Map<string, Buffer> {
+  const out = new Map<string, Buffer>()
+  const extraOutputs = [
+    ...(Array.isArray(u.figures) ? u.figures : []),
+    ...(Array.isArray(u.products) ? u.products : []),
+  ]
+  let prevMd = ''
+  if (!isFileArtifactOutput(u.output)) {
+    const abs = outputAbs(project, u.output)
+    if (abs !== '' && existsSync(abs)) {
+      try {
+        if (statSync(abs).isFile()) prevMd = readFileSync(abs, 'utf8')
+      } catch { prevMd = '' }
+    }
+  }
+  const mediaList = collectExistingUnitMedia(project, prevMd, extraOutputs)
+  for (const item of mediaList) {
+    try {
+      const buf = readFileSync(item.abs)
+      if (buf.length > 0) out.set(item.rel, buf)
+    } catch { /* 单张旧图读不到不阻断派工 */ }
+  }
+  return out
+}
+
+/** 中止/失败时将派工前拍下的旧图字节原子写回磁盘原路径 */
+export function restorePrevMedia(project: string, prevMedia: ReadonlyMap<string, Buffer> | null | undefined): void {
+  if (prevMedia == null || prevMedia.size === 0) return
+  const root = resolve(project)
+  for (const [rawRel, buf] of prevMedia.entries()) {
+    if (buf == null || buf.length === 0) continue
+    const rel = String(rawRel ?? '').trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+    if (rel === '' || rel.startsWith('/') || /^[a-zA-Z]:/.test(rel) || /(?:^|\/)\.\.(?:\/|$)/.test(rel)) continue
+    const abs = resolve(root, rel)
+    if (!isInside(root, abs) || abs === root) continue
+    try {
+      mkdirSync(dirname(abs), { recursive: true })
+      writeFileAtomic(abs, buf)
+    } catch { /* 放不回去也不该让这一轮崩 */ }
+  }
 }
 
 /** 中止：把备份**复制**回原路径（备份留作凭据）；本来没有产物就把半成品删掉（"中止 = 回到中止前"） */

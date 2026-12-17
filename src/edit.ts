@@ -117,14 +117,105 @@ function relPathIssue(p: string, label: string): string {
   return ''
 }
 
-/** 找同一产物路径的**别的** task 单元（空路径不算占用）；没有返回 null */
+/** 找同一产物路径的**别的** task 单元（空路径不算占用，大小写不敏感）；没有返回 null */
 function outputOwner(board: Board, out: string, exceptId: string): string | null {
   if (out === '') return null
+  const want = out.toLowerCase()
   for (const n of board.nodes) {
     if (n.id === exceptId || n.type !== 'task') continue
-    if (normOutput(n.output ?? '') === out) return n.id
+    if (normOutput(n.output ?? '').toLowerCase() === want) return n.id
   }
   return null
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function normOutputStem(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/[\s_]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase()
+}
+
+function sanitizeDerivedStem(raw: string): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/^[._\s]+|[._\s]+$/g, '')
+    .slice(0, 80)
+    .trim()
+}
+
+/**
+ * 节点改名时按需推导新的主产物相对路径（保守判定、零误伤）：
+ * - 系统主信息表、空产物、标题未变 → 返回 null；
+ * - 仅当原文件名 stem 属于旧标题派生形态（`<oldTitle>` 或 `<id>[_<num>]_<oldTitle>`）才跟随改名；
+ * - 专属业务文件名（如 `投资概算表.xlsx`）返回 null，不擅自改动；
+ * - 跟随改名后生成干净的新文件名（不再附带旧 ID 前缀），遇同项目占用自动按 `_2`、`_3`... 避让。
+ */
+export function deriveRenamedOutputRel(input: {
+  id: string
+  oldTitle: string
+  newTitle: string
+  output: string
+  isProjectInfo?: boolean
+  usedOutputs: ReadonlySet<string>
+}): string | null {
+  const normOut = normOutput(input.output)
+  if (input.isProjectInfo === true || normOut === '' || normOut === '_源/项目信息清单.md') return null
+  const oldTitle = String(input.oldTitle ?? '').trim()
+  const newTitle = String(input.newTitle ?? '').trim()
+  if (oldTitle === '' || newTitle === '' || oldTitle === newTitle) return null
+
+  const slash = normOut.lastIndexOf('/')
+  const dir = slash >= 0 ? normOut.slice(0, slash + 1) : ''
+  const file = slash >= 0 ? normOut.slice(slash + 1) : normOut
+  const dot = file.lastIndexOf('.')
+  const hasExt = dot > 0
+  const stem = hasExt ? file.slice(0, dot) : file
+  const ext = hasExt ? file.slice(dot) : ''
+  if (stem.trim() === '') return null
+
+  const oldNorm = normOutputStem(oldTitle)
+  if (oldNorm === '') return null
+
+  let matched = normOutputStem(stem) === oldNorm
+  if (!matched) {
+    const idTrim = String(input.id ?? '').trim()
+    if (idTrim !== '') {
+      const prefixRe = new RegExp('^' + escapeRegExp(idTrim) + '(?:_\\d+)?_', 'i')
+      if (prefixRe.test(stem)) {
+        const stripped = stem.replace(prefixRe, '')
+        matched = normOutputStem(stripped) === oldNorm
+      }
+    }
+  }
+  if (!matched) return null
+
+  const safeNew = sanitizeDerivedStem(newTitle)
+  if (safeNew === '') return null
+
+  const usedLower = new Set<string>()
+  for (const u of input.usedOutputs) {
+    const nu = normOutput(u).toLowerCase()
+    if (nu !== '') usedLower.add(nu)
+  }
+
+  let cand = dir + safeNew + ext
+  let seq = 2
+  while (usedLower.has(cand.toLowerCase()) && seq < 1000) {
+    cand = dir + safeNew + '_' + String(seq) + ext
+    seq += 1
+  }
+  if (usedLower.has(cand.toLowerCase())) return null
+  if (cand === normOut) return null
+  return cand
 }
 
 /**
@@ -196,6 +287,9 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     }
     const owner = outputOwner(board, out, id)
     if (owner != null) return fail(id, '与 ' + owner + ' 共用产物路径')
+    if (out !== '' && patch.products === undefined && (node.products ?? []).some((p) => normOutput(p).toLowerCase() === out!.toLowerCase())) {
+      return fail(id, '主产物不能与附加产物相同：' + out)
+    }
   }
   const parentGiven = patch.parent !== undefined
   const nextParent = parentGiven ? (patch.parent === '' ? null : (patch.parent as string | null)) : (node.parent ?? null)
@@ -673,4 +767,69 @@ export function removeUnit(board: Board, id: string, opts?: { force?: boolean })
   }
 
   return { changed: [id], skipped, removed: removedIds }
+}
+
+/**
+ * 原子批量删除节点（面向全文预览选区连章/节删除等批量场景）：
+ *  1. 前置原子校验：若 ids 全部不存在，或包含任意 status === 'doing' 的节点，整批拒绝且零改动；
+ *  2. 拓扑安全防连坐：严禁级联删除不在 ids 名单内的后代节点（如未展示的表单/过程/交付物或未选中子节）；
+ *     - 非 module 节点在名单内 → 允许删除；
+ *     - module 节点在名单内 → 仅当旗下所有后代均已进入可删集合时允许删除，否则自动保留章外壳并在 skipped 说明；
+ *  3. 同步摘除幸存节点中指向被删节点的悬空 deps，避免产生 lint 错误。
+ */
+export function removeUnitsBatch(board: Board, ids: readonly string[]): EditResult {
+  const uniqueIds = [...new Set(ids.map((s) => String(s ?? '').trim()).filter((s) => s !== ''))]
+  if (uniqueIds.length === 0) return { changed: [], removed: [], skipped: [{ id: '', reason: '需要至少一个待删除节点 ID' }] }
+
+  const byId = new Map<string, Unit>(board.nodes.map((n) => [n.id, n]))
+  const presentIds = uniqueIds.filter((id) => byId.has(id))
+  if (presentIds.length === 0) return { changed: [], removed: [], skipped: [{ id: uniqueIds[0], reason: '待删除节点均不存在' }] }
+
+  const doingIds = presentIds.filter((id) => byId.get(id)?.status === 'doing')
+  if (doingIds.length > 0) {
+    return {
+      changed: [],
+      removed: [],
+      skipped: [{
+        id: doingIds[0],
+        reason: '以下节点正在运行中（' + doingIds.join('、') + '），不能直接删除，请先中止',
+      }],
+    }
+  }
+
+  // 循环剥离仍存在“名单外子节点”的 module（支持多层嵌套自底向上收敛）
+  const deletable = new Set<string>(presentIds)
+  const skipped: EditSkip[] = []
+  let pruned = true
+  while (pruned) {
+    pruned = false
+    for (const id of [...deletable]) {
+      const u = byId.get(id)
+      if (u == null || u.type !== 'module') continue
+      const hasRetainedChild = board.nodes.some((n) => n.parent === id && !deletable.has(n.id))
+      if (hasRetainedChild) {
+        deletable.delete(id)
+        skipped.push({ id, reason: '该章下仍有未选中的子节点或表单/过程节点，已保留章外壳' })
+        pruned = true
+      }
+    }
+  }
+
+  const removedIds = presentIds.filter((id) => deletable.has(id))
+  if (removedIds.length === 0) {
+    return { changed: [], removed: [], skipped }
+  }
+
+  // ---- 写回段 ----
+  board.nodes = board.nodes.filter((n) => !deletable.has(n.id))
+
+  for (const n of board.nodes) {
+    const deps = Array.isArray(n.deps) ? n.deps : []
+    const hit = deps.filter((d) => deletable.has(d))
+    if (hit.length === 0) continue
+    n.deps = deps.filter((d) => !deletable.has(d))
+    skipped.push({ id: n.id, reason: '已从依赖里摘掉被删单元：' + hit.join('、') })
+  }
+
+  return { changed: removedIds, removed: removedIds, skipped }
 }

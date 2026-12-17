@@ -5,12 +5,13 @@ import { API, apiGet, apiPost } from './http.js'
 import type { MdTable } from './mdtable.js'
 import type { CachedTextSelection } from './ctxmenu-pos.js'
 import { insertBlockAfter, replaceBlockSlice, type FocusTableHint, type BlockImageUploadTarget, type EditableBlock } from './blockeditor.js'
-import { applyStaticBlockDirective, parseEditableBlocks, removeDirectiveBlockSmart, splitParagraphWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta } from './blockparse.js'
+import { applyStaticBlockDirective, hasVisiblePreviewBody, parseEditableBlocks, removeDirectiveBlockSmart, splitParagraphWithDirectives, stripOrphanPendingTipsWhenBodyEmpty, wrapBlockWithDirectives, type BlockStyleMeta } from './blockparse.js'
 import type { FormVarMenuField } from './unified-toolbar.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { renderCoverTable, type CoverPreviewLineLite } from './cover-render.js'
 import type { CoverTableBlock, CoverTableStyle, ProjectFormCatalogLite } from './coverblock.js'
-import type { HistoryEntry } from './preview-find-replace.js'
+import { pushBatchHistory, type HistoryEntry } from './preview-find-replace.js'
+import { findEmptyDraftTargets } from './preview-node-delete.js'
 import type { DocPreviewResult } from '../docgen.js'
 import type { BodyPage } from './assemblepreview-paginate.js'
 import type { PreviewSelBarState } from './block-selection-delete.js'
@@ -91,14 +92,14 @@ export type ActiveEditBlockState = {
     seq: number
   }
 
-export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; activeEditBlockRef: { current: ActiveEditBlockState | null }; activeEditorFlushRef: { current: (() => void) | null }; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; headerFormLoadedRef: { current: boolean }; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; openReqSeqRef: { current: number }; pendingDraftSyncKeysRef: { current: Set<string> }; pendingDraftSyncTimerRef: any; pendingInlineScrollRef: { current: {
+export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; activeEditBlockRef: { current: ActiveEditBlockState | null }; activeEditorFlushRef: { current: (() => void) | null }; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; headerFormLoadedRef: { current: boolean }; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; openReqSeqRef: { current: number }; pendingDeleteIdsRef: { current: Set<string> }; pendingDraftSyncKeysRef: { current: Set<string> }; pendingDraftSyncTimerRef: any; pendingInlineScrollRef: { current: {
     nodeId: string
     scrollTop: number
     origClientY: number
     query: string
     tableHint?: FocusTableHint | null
-  } | null }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: (PreviewSelBarState | null) | ((prev: PreviewSelBarState | null) => PreviewSelBarState | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] } }) {
-  const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setSaveAllErr, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef } = ctx
+  } | null }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setPendingDeleteIds: (value: (Set<string>) | ((prev: Set<string>) => Set<string>)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: (PreviewSelBarState | null) | ((prev: PreviewSelBarState | null) => PreviewSelBarState | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: (key: string, nextMd: string, recordHistory?: boolean, deferCommit?: boolean) => void }) {
+  const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd } = ctx
 const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     const existing = draftsRef.current[nodeId]
     if (existing != null && existing.kind === 'node' && !existing.loading) return existing
@@ -175,6 +176,45 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     setActiveDraftKey(nodeId)
     setActiveEditBlock({ nodeId, blockIdx, caretOffset, tableCell, seq: nextSeq })
     return true
+  }
+
+  /**
+   * 点击空节占位行 `.sw-ap-emptysec` 入口：
+   * 先自愈清理存量孤立【待确认】块（记入 undo 历史可撤销），再按剩余块数决定：
+   *  - 0 块：干净展开单块空节编写入口（.sw-be-empty）；
+   *  - 含分页/横版等控制块：打开整节编辑器，避免 onlyBlockIndex=0 卡死在控制块上。
+   */
+  const activateEmptySection = (
+    nodeId: string,
+    anchorEl?: HTMLElement | null,
+    clientY?: number,
+  ): void => {
+    const d = ensureNodeDraftSync(nodeId)
+    if (d == null) {
+      void openInlineNode(nodeId, '', anchorEl, clientY, null)
+      return
+    }
+    const latestDraft = draftsRef.current[nodeId]
+    const latestMd = latestDraft?.kind === 'node' ? latestDraft.md : d.md
+    let cleanedMd = latestMd
+    if (!hasVisiblePreviewBody(latestMd)) {
+      cleanedMd = stripOrphanPendingTipsWhenBodyEmpty(latestMd)
+      if (cleanedMd !== latestMd) {
+        updateDraftMd(nodeId, cleanedMd, true, false)
+      }
+    }
+    const cleanedBlocks = parseEditableBlocks(cleanedMd)
+    if (cleanedBlocks.length === 0) {
+      activateSingleBlock(nodeId, 0, null, null, anchorEl, clientY)
+    } else {
+      if (activeEditBlockRef.current != null) {
+        activeEditorFlushRef.current?.()
+        flushPendingDraftSync()
+        frozenDraftRef.current = null
+        setActiveEditBlock(null)
+      }
+      void openInlineNode(nodeId, '', anchorEl, clientY, null)
+    }
   }
 
   const openInlineNode = async (
@@ -367,21 +407,28 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     // 先把当前激活编辑块尚未失焦/尚未同步的 DOM 输入刷入 draftsRef.current，彻底消除竞态丢改动
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
-    const targets = Object.values(draftsRef.current).filter((d) => !d.loading && d.md !== d.origMd)
-    if (targets.length === 0) {
+    const delSet = pendingDeleteIdsRef.current
+    const deleteIds = [...delSet]
+    const targets = Object.values(draftsRef.current).filter(
+      (d) => !d.loading && d.md !== d.origMd && !(d.kind === 'node' && delSet.has(d.nodeId)),
+    )
+    if (targets.length === 0 && deleteIds.length === 0) {
       props.toast('暂无需要保存的改动')
       return true
     }
     setSavingAll(true)
     setSaveAllErr('')
     let savedCount = 0
+    let removedCount = 0
+    let deleteFailed = false
+    let preservedShellNote = ''
     const failedKeys = new Set<string>()
     const errors: string[] = []
     const sharedNote = noteOverride.trim()
     for (const d of targets) {
-      if (d.md.trim() === '') {
+      if (d.kind === 'cover' && d.md.trim() === '') {
         failedKeys.add(d.key)
-        errors.push((d.kind === 'cover' ? '封面' : d.title) + '：内容为空')
+        errors.push('封面：内容为空')
         continue
       }
       try {
@@ -399,10 +446,12 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
           savedCount += 1
         } else {
           const trimmedNote = sharedNote !== '' ? sharedNote : d.note.trim()
-          const j = await apiPost<{ ok?: boolean; unchanged?: boolean; n?: number; error?: string }>(API + '/unit/artifact', {
+          const isClearEmpty = d.md.trim() === ''
+          const j = await apiPost<{ ok?: boolean; unchanged?: boolean; cleared?: boolean; n?: number; error?: string }>(API + '/unit/artifact', {
             dialog: props.dir,
             id: d.nodeId,
-            text: d.md,
+            text: isClearEmpty ? '' : d.md,
+            ...(isClearEmpty ? { allowEmpty: true } : {}),
             ...(trimmedNote !== '' ? { note: trimmedNote } : {}),
           })
           if (j.ok !== true) {
@@ -417,16 +466,54 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
         errors.push((d.kind === 'cover' ? '封面' : d.title) + '：' + (e instanceof Error ? e.message : String(e)))
       }
     }
-    if (failedKeys.size === 0) {
+    if (deleteIds.length > 0 && failedKeys.size === 0) {
+      try {
+        const j = await apiPost<{
+          ok?: boolean
+          removed?: string[]
+          skipped?: Array<{ id: string; reason: string }>
+          error?: string
+        }>(API + '/units/batch-remove', {
+          dialog: props.dir,
+          ids: deleteIds,
+        })
+        if (j.ok !== true) {
+          deleteFailed = true
+          errors.push('删除节点失败：' + String(j.error ?? '未知错误'))
+        } else {
+          removedCount = Array.isArray(j.removed) ? j.removed.length : deleteIds.length
+          const shellSkips = (j.skipped ?? []).filter((s) => s.reason.includes('保留章外壳'))
+          if (shellSkips.length > 0) {
+            preservedShellNote = '（有 ' + String(shellSkips.length) + ' 个章含隐藏子节点，已保留章外壳）'
+          }
+        }
+      } catch (e) {
+        deleteFailed = true
+        errors.push('删除节点失败：' + (e instanceof Error ? e.message : String(e)))
+      }
+    } else if (deleteIds.length > 0 && failedKeys.size > 0) {
+      deleteFailed = true
+    }
+
+    if (failedKeys.size === 0 && !deleteFailed) {
       captureExitAnchor(activeDraftKey)
       frozenDraftRef.current = null
       setActiveEditBlock(null)
       setDrafts({})
       setActiveDraftKey('')
+      pendingDeleteIdsRef.current = new Set()
+      setPendingDeleteIds(new Set())
+      setSaveDeleteGuard(null)
       undoStackRef.current = []
       redoStackRef.current = []
       setHistVer((v) => v + 1)
-      props.toast('已全部保存 ' + String(savedCount) + ' 处修改并刷新预览')
+      if (removedCount > 0 && savedCount > 0) {
+        props.toast('已保存 ' + String(savedCount) + ' 处修改并删除 ' + String(removedCount) + ' 个节点' + preservedShellNote)
+      } else if (removedCount > 0) {
+        props.toast('已删除 ' + String(removedCount) + ' 个节点并刷新大纲' + preservedShellNote)
+      } else {
+        props.toast('已全部保存 ' + String(savedCount) + ' 处修改并刷新预览')
+      }
     } else {
       setDrafts((prev) => {
         const next: Record<string, InlineDraft> = {}
@@ -435,29 +522,39 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
         }
         return next
       })
+      if (!deleteFailed && deleteIds.length > 0) {
+        pendingDeleteIdsRef.current = new Set()
+        setPendingDeleteIds(new Set())
+      }
       setSaveAllErr(errors.join('；'))
-      if (savedCount > 0) props.toast('已保存 ' + String(savedCount) + ' 处，另有 ' + String(failedKeys.size) + ' 处保存失败')
+      if (savedCount > 0 || removedCount > 0) {
+        props.toast('部分操作已完成，另有错误：' + errors[0])
+      }
     }
     setSavingAll(false)
-    if (savedCount > 0) {
+    if (savedCount > 0 || removedCount > 0) {
       await loadPreview(true)
       props.onRefresh()
     }
-    return failedKeys.size === 0
+    return failedKeys.size === 0 && !deleteFailed
   }
 
   /**
    * 统一保存入口（草稿条「保存修改」、Ctrl+S、关闭确认「保存并关闭」共用）：
    * - 先同步刷出当前激活块的未提交输入；
-   * - 若包含正文节点改动，弹出全站统一的 VersionNoteModal 填写/确认版本备注后再保存；
+   * - 若包含待删章/节点，弹出专属强防呆确认弹窗 PreviewSaveGuardModal；
+   * - 若仅包含正文节点改动，弹出全站统一的 VersionNoteModal 填写/确认版本备注后再保存；
    * - 若仅修改封面无正文节点变动，直接保存无需弹备注框。
    */
   const requestSaveAllDrafts = (opts?: { closeAfter?: boolean }): void => {
     if (savingAll) return
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
-    const targets = Object.values(draftsRef.current).filter((d) => !d.loading && d.md !== d.origMd)
-    if (targets.length === 0) {
+    const delSet = pendingDeleteIdsRef.current
+    const targets = Object.values(draftsRef.current).filter(
+      (d) => !d.loading && d.md !== d.origMd && !(d.kind === 'node' && delSet.has(d.nodeId)),
+    )
+    if (targets.length === 0 && delSet.size === 0) {
       if (opts?.closeAfter === true) {
         setCloseGuardOpen(false)
         props.onClose()
@@ -466,10 +563,27 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       }
       return
     }
+    const emptyTargets = findEmptyDraftTargets(draftsRef.current, delSet)
+    const emptyCovers = emptyTargets.filter((t) => t.kind === 'cover')
+    if (emptyCovers.length > 0) {
+      setCloseGuardOpen(false)
+      setSaveAllErr('封面内容为空，无法保存为空文件（请补充封面内容，或撤销/放弃修改）')
+      return
+    }
+    setSaveAllErr('')
+    if (delSet.size > 0) {
+      setCloseGuardOpen(false)
+      setSaveDeleteGuard({ closeAfter: opts?.closeAfter === true })
+      return
+    }
     const hasNodeChanges = targets.some((d) => d.kind === 'node')
     if (hasNodeChanges) {
       const sub = targets
-        .map((d) => (d.kind === 'cover' ? '封面' : ((d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title)))
+        .map((d) => {
+          if (d.kind === 'cover') return '封面'
+          const label = (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title
+          return d.md.trim() === '' ? label + '（清空正文）' : label
+        })
         .join('、')
       setCloseGuardOpen(false)
       setSaveNoteModal({ sub, closeAfter: opts?.closeAfter === true })
@@ -481,6 +595,52 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
         props.onClose()
       }
     })
+  }
+
+  const convertEmptyDraftsToDelete = (): void => {
+    if (savingAll) return
+    activeEditorFlushRef.current?.()
+    flushPendingDraftSync()
+    const emptyTargets = findEmptyDraftTargets(draftsRef.current, pendingDeleteIdsRef.current)
+    const emptyNodeIds = emptyTargets
+      .filter((t): t is { key: string; kind: 'node'; nodeId: string; label: string } => t.kind === 'node' && t.nodeId != null)
+      .map((t) => t.nodeId)
+    if (emptyNodeIds.length === 0) {
+      setSaveAllErr('')
+      return
+    }
+    const beforeDel = [...pendingDeleteIdsRef.current]
+    const nextDel = new Set<string>(beforeDel)
+    const nodeStates = dataRef.current?.nodeStates ?? {}
+    for (const id of emptyNodeIds) {
+      nextDel.add(id)
+      const mergedParentId = nodeStates[id]?.mergedParentId
+      if (mergedParentId != null && mergedParentId !== '') {
+        nextDel.add(mergedParentId)
+      }
+    }
+    pushBatchHistory(undoStackRef.current, [], '空节转为待删除', Date.now(), 200, {
+      before: beforeDel,
+      after: [...nextDel],
+    })
+    redoStackRef.current = []
+    pendingDeleteIdsRef.current = nextDel
+    setPendingDeleteIds(nextDel)
+    if (activeEditBlockRef.current != null && nextDel.has(activeEditBlockRef.current.nodeId)) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+    }
+    if (activeDraftKey !== '' && nextDel.has(activeDraftKey)) {
+      setActiveDraftKey('')
+    }
+    setHistVer((v) => v + 1)
+    if (emptyTargets.some((t) => t.kind === 'cover')) {
+      setSaveAllErr('空章节已转为待删除；封面内容仍为空，请补充封面内容后再保存')
+    } else {
+      setSaveAllErr('')
+      setCloseGuardOpen(false)
+      setSaveDeleteGuard({ closeAfter: false })
+    }
   }
 
   const discardAllDrafts = (): void => {
@@ -495,6 +655,9 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     setActiveEditBlock(null)
     setDrafts({})
     setActiveDraftKey('')
+    pendingDeleteIdsRef.current = new Set()
+    setPendingDeleteIds(new Set())
+    setSaveDeleteGuard(null)
     setSaveAllErr('')
     undoStackRef.current = []
     redoStackRef.current = []
@@ -517,7 +680,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       lastSelectionRef.current = { text: live, scopeId: nodeId, at: Date.now() }
     }
   }
-  return { activateSingleBlock, clearSelectionTracking, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, openInlineCover, openInlineNode, requestSaveAllDrafts, snapshotSelectionForNode }
+  return { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, openInlineCover, openInlineNode, requestSaveAllDrafts, snapshotSelectionForNode }
 }
 
 export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; activeEditorFlushRef: { current: (() => void) | null }; clearSelectionTracking: () => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitle: {

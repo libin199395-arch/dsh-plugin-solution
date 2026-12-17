@@ -21,6 +21,7 @@ import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
 import { dirname, extname, join, resolve } from 'node:path'
 import type { Board, Unit, UpstreamRef } from './schema.js'
 import { outputAbs, withinDialog } from './artifact.js'
+import { collectExistingUnitMedia, extractMarkdownImageRels } from './editmedia.js'
 
 /** 每节点最多保留的版本数（老板拍板：30） */
 export const VERSION_LIMIT = 30
@@ -130,6 +131,8 @@ export interface ArchiveOptions {
   note?: string
   /** 本次归档关联的媒体变更（改图归档 / 回滚还原用） */
   mediaChanges?: MediaChangeInput[]
+  /** 写手/脚本覆写磁盘图片前提前拍下的旧图字节（供 current 缺少快照时自动抢救补存） */
+  prevMediaBuffers?: ReadonlyMap<string, Buffer> | ReadonlyArray<{ rel: string; buf: Buffer }>
   /** 本次归档关联的表单结构化 JSON 变更（表单提交 / 回滚还原用） */
   formChange?: FormChangeInput
 }
@@ -194,6 +197,47 @@ function normalizeMediaRel(raw: string): string {
 function mediaExtOf(rel: string): string {
   const rawExt = extname(rel).toLowerCase()
   return /^\.[a-z0-9]{1,10}$/.test(rawExt) ? rawExt : '.bin'
+}
+
+function unitExtraOutputs(node: Pick<Unit, 'figures' | 'products'>): string[] {
+  return [
+    ...(Array.isArray(node.figures) ? node.figures : []),
+    ...(Array.isArray(node.products) ? node.products : []),
+  ]
+}
+
+function normalizePrevMediaBuffers(
+  raw?: ArchiveOptions['prevMediaBuffers'],
+): Map<string, { rel: string; buf: Buffer }> {
+  const out = new Map<string, { rel: string; buf: Buffer }>()
+  if (raw == null) return out
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item == null || item.buf == null || item.buf.length === 0) continue
+      const rel = normalizeMediaRel(item.rel)
+      if (rel === '') continue
+      out.set(rel.toLowerCase(), { rel, buf: item.buf })
+    }
+    return out
+  }
+  const mapLike = raw as ReadonlyMap<string, Buffer>
+  for (const [rawRel, buf] of mapLike.entries()) {
+    if (buf == null || buf.length === 0) continue
+    const rel = normalizeMediaRel(rawRel)
+    if (rel === '') continue
+    out.set(rel.toLowerCase(), { rel, buf })
+  }
+  return out
+}
+
+function findMediaSnapByRel(
+  snaps: VersionMediaSnapshot[] | undefined,
+  rel: string,
+): VersionMediaSnapshot | undefined {
+  if (snaps == null || snaps.length === 0) return undefined
+  const key = normalizeMediaRel(rel).toLowerCase()
+  if (key === '') return undefined
+  return snaps.find((s) => normalizeMediaRel(s.rel).toLowerCase() === key)
 }
 
 /** 媒体快照安全解析：仅保留合法条目，100% 向后兼容旧 index.json */
@@ -427,30 +471,103 @@ export function archiveVersion(
   const index = loadedIndex.index
   const currentN = currentOf(node, index.versions)
   const current = index.versions.find((v) => v.n === currentN)
-  if (opts.force !== true && current != null && current.sha1 === sha1) {
-    // 内容没变：不新建版本，attempt/at 也不改（老板拍板：只在事件里记"内容未变"）
-    // 但若传入了新的 upstream，必须刷新指针与索引里的 upstream，否则下游永久卡在「依赖发生变化」。
-    const upstreamCopy = cloneRefs(upstream)
-    if (node.outputVersion == null) {
-      node.outputVersion = {
-        n: current.n,
-        sha1: current.sha1,
-        at: current.at,
-        attempt: current.attempt,
-        bytes: current.bytes,
-        ...(current.upstream !== undefined ? { upstream: cloneRefs(current.upstream) } : {}),
-      }
-    }
-    if (upstreamCopy !== undefined) {
-      node.outputVersion.upstream = cloneRefs(upstreamCopy)
-      current.upstream = upstreamCopy
+
+  const prevMediaMap = normalizePrevMediaBuffers(opts.prevMediaBuffers)
+  const mergedMediaByKey = new Map<string, MediaChangeInput>()
+  const mergedMediaOrder: string[] = []
+  const putMergedMedia = (mc: MediaChangeInput): void => {
+    const rel = normalizeMediaRel(mc.rel)
+    if (rel === '' || mc.nextBuf == null || mc.nextBuf.length === 0) return
+    const key = rel.toLowerCase()
+    const prevHit = prevMediaMap.get(key)
+    const prevBuf = mc.prevBuf != null && mc.prevBuf.length > 0 ? mc.prevBuf : prevHit?.buf
+    if (!mergedMediaByKey.has(key)) mergedMediaOrder.push(key)
+    mergedMediaByKey.set(key, { rel, prevBuf, nextBuf: mc.nextBuf })
+  }
+
+  // 文本类产物自动抓取正文中引用的项目内图片（与节点附属产物），保证重生成覆写同名图时每版独立留存快照
+  if (!isFileArtifactOutput(node.output)) {
+    const autoMedia = collectExistingUnitMedia(dialog, buf.toString('utf8'), unitExtraOutputs(node))
+    for (const item of autoMedia) {
       try {
-        writeVersionIndex(dialog, node.id, { versions: index.versions })
-      } catch (e) {
-        return fail('写版本索引失败：' + (e instanceof Error ? e.message : String(e)))
+        const nextBuf = readFileSync(item.abs)
+        if (nextBuf.length > 0) putMergedMedia({ rel: item.rel, nextBuf })
+      } catch { /* 读不到单张图不阻断主产物归档 */ }
+    }
+  }
+  // 显式传入的 mediaChanges 优先级高于自动抓取（且保留本次改动但新正文已不引用的旧图）
+  for (const mc of opts.mediaChanges ?? []) putMergedMedia(mc)
+  const mergedMedia: MediaChangeInput[] = mergedMediaOrder
+    .map((k) => mergedMediaByKey.get(k))
+    .filter((x): x is MediaChangeInput => x != null)
+
+  const dir = versionsDir(dialog, node.id)
+  if (opts.force !== true && current != null && current.sha1 === sha1) {
+    // 检查本版合并后的全部引用媒体是否与 current.mediaSnapshots 完全一致；
+    // 若重画了同名图（即使 .md 文本一字未改），必须新建版本记录新旧图快照，不得走 unchanged 早退。
+    let mediaChanged = false
+    const backfillUnchanged: Array<{ rel: string; buf: Buffer }> = []
+    for (const mc of mergedMedia) {
+      const nextSha = sha1Of(mc.nextBuf)
+      const curSnap = findMediaSnapByRel(current.mediaSnapshots, mc.rel)
+      if (curSnap != null) {
+        if (curSnap.sha1 !== nextSha) {
+          mediaChanged = true
+          break
+        }
+      } else if (mc.prevBuf != null && mc.prevBuf.length > 0 && sha1Of(mc.prevBuf) === nextSha) {
+        backfillUnchanged.push({ rel: mc.rel, buf: mc.nextBuf })
+      } else {
+        mediaChanged = true
+        break
       }
     }
-    return { ok: true, n: current.n, sha1, bytes: current.bytes, at: current.at, unchanged: true, pruned: [] }
+
+    if (!mediaChanged) {
+      // 内容与全部引用媒体指纹均未变：不新建版本，attempt/at 也不改（老板拍板：只在事件里记"内容未变"）
+      // 但若传入了新的 upstream，必须刷新指针与索引里的 upstream，否则下游永久卡在「依赖发生变化」。
+      const upstreamCopy = cloneRefs(upstream)
+      if (node.outputVersion == null) {
+        node.outputVersion = {
+          n: current.n,
+          sha1: current.sha1,
+          at: current.at,
+          attempt: current.attempt,
+          bytes: current.bytes,
+          ...(current.upstream !== undefined ? { upstream: cloneRefs(current.upstream) } : {}),
+        }
+      }
+      let indexDirty = false
+      if (backfillUnchanged.length > 0) {
+        try {
+          mkdirSync(dir, { recursive: true })
+          for (const bf of backfillUnchanged) {
+            const prevSnaps = current.mediaSnapshots ?? []
+            if (findMediaSnapByRel(prevSnaps, bf.rel) != null) continue
+            const bfSha = sha1Of(bf.buf)
+            const bfFile = 'v' + String(current.n) + '_m' + String(prevSnaps.length) + '_' + bfSha.slice(0, 8) + mediaExtOf(bf.rel)
+            writeFileSyncRetry(join(dir, bfFile), bf.buf)
+            current.mediaSnapshots = [...prevSnaps, { rel: bf.rel, file: bfFile, sha1: bfSha }]
+            indexDirty = true
+          }
+        } catch (e) {
+          return fail('写版本媒体快照失败：' + (e instanceof Error ? e.message : String(e)))
+        }
+      }
+      if (upstreamCopy !== undefined) {
+        node.outputVersion.upstream = cloneRefs(upstreamCopy)
+        current.upstream = upstreamCopy
+        indexDirty = true
+      }
+      if (indexDirty) {
+        try {
+          writeVersionIndex(dialog, node.id, { versions: index.versions })
+        } catch (e) {
+          return fail('写版本索引失败：' + (e instanceof Error ? e.message : String(e)))
+        }
+      }
+      return { ok: true, n: current.n, sha1, bytes: current.bytes, at: current.at, unchanged: true, pruned: [] }
+    }
   }
 
   const n = index.versions.reduce((m, v) => (v.n > m ? v.n : m), 0) + 1
@@ -470,32 +587,47 @@ export function archiveVersion(
   if (upstreamCopy !== undefined) entry.upstream = upstreamCopy
   const note = normalizeVersionNote(opts.note)
   if (note !== undefined) entry.note = note
-  const dir = versionsDir(dialog, node.id)
   try {
     mkdirSync(dir, { recursive: true })
     writeFileSyncRetry(join(dir, entry.file), buf)
-    if (opts.mediaChanges != null && opts.mediaChanges.length > 0) {
+    const ensureCurrentMediaBackfill = (rel: string, prevBuf: Buffer | null | undefined): void => {
+      if (current == null || prevBuf == null || prevBuf.length === 0) return
+      const prevSnaps = current.mediaSnapshots ?? []
+      if (findMediaSnapByRel(prevSnaps, rel) != null) return
+      const prevSha = sha1Of(prevBuf)
+      const prevFile = 'v' + String(current.n) + '_m' + String(prevSnaps.length) + '_' + prevSha.slice(0, 8) + mediaExtOf(rel)
+      writeFileSyncRetry(join(dir, prevFile), prevBuf)
+      current.mediaSnapshots = [...prevSnaps, { rel, file: prevFile, sha1: prevSha }]
+    }
+    if (mergedMedia.length > 0) {
       const nextSnaps: VersionMediaSnapshot[] = []
-      for (const mc of opts.mediaChanges) {
+      for (const mc of mergedMedia) {
         const rel = normalizeMediaRel(mc.rel)
         if (rel === '') continue
         const mExt = mediaExtOf(rel)
         // 若改图前已有当前版本且该版尚未留存该 rel 的快照，补存 prevBuf 以便回滚还原旧图
-        if (current != null && mc.prevBuf != null && mc.prevBuf.length > 0) {
-          const prevSnaps = current.mediaSnapshots ?? []
-          if (!prevSnaps.some((s) => s.rel === rel)) {
-            const prevSha = sha1Of(mc.prevBuf)
-            const prevFile = 'v' + String(current.n) + '_m' + String(prevSnaps.length) + '_' + prevSha.slice(0, 8) + mExt
-            writeFileSyncRetry(join(dir, prevFile), mc.prevBuf)
-            current.mediaSnapshots = [...prevSnaps, { rel, file: prevFile, sha1: prevSha }]
-          }
-        }
+        ensureCurrentMediaBackfill(rel, mc.prevBuf)
         const nextSha = sha1Of(mc.nextBuf)
         const nextFile = 'v' + String(n) + '_m' + String(nextSnaps.length) + '_' + nextSha.slice(0, 8) + mExt
         writeFileSyncRetry(join(dir, nextFile), mc.nextBuf)
         nextSnaps.push({ rel, file: nextFile, sha1: nextSha })
       }
       if (nextSnaps.length > 0) entry.mediaSnapshots = nextSnaps
+    }
+    // 若旧版 current 正文中引用过某图（且改前 prevMediaBuffers 里留有旧字节），即使新版正文不再引用该图，也补存进 current 以便无损回滚
+    if (current != null && prevMediaMap.size > 0 && !isFileArtifactOutput(node.output)) {
+      const curFileAbs = versionFilePath(dialog, node.id, current)
+      let curMd = ''
+      try {
+        if (existsSync(curFileAbs) && statSync(curFileAbs).isFile()) curMd = readFileSync(curFileAbs, 'utf8')
+      } catch { curMd = '' }
+      const curReferenced = [...extractMarkdownImageRels(curMd), ...unitExtraOutputs(node)]
+      for (const rawOldRel of curReferenced) {
+        const oldRel = normalizeMediaRel(rawOldRel)
+        if (oldRel === '') continue
+        const prevHit = prevMediaMap.get(oldRel.toLowerCase())
+        if (prevHit != null) ensureCurrentMediaBackfill(oldRel, prevHit.buf)
+      }
     }
     if (opts.formChange != null && opts.formChange.nextBuf.length > 0) {
       // 若提交/回滚前已有当前版本且该版尚未留存 formSnapshot，补存 prevBuf 以便存量 v1 无损回滚
@@ -562,7 +694,11 @@ export function archiveVersion(
  * 已经有序（哪怕只有 0 条）或产物不在 → 返回 null（0 条 + 无产物 = 空链，不造空版本）。
  * **不动确认状态**：这不是"内容变了"，只是把早就存在的那份内容登记进版本链。
  */
-export function ensureFirstVersion(dialog: string, node: Unit): ArchiveResult | null {
+export function ensureFirstVersion(
+  dialog: string,
+  node: Unit,
+  opts?: { mediaChanges?: MediaChangeInput[] },
+): ArchiveResult | null {
   if (!isSafeVersionId(node.id)) return null
   if (readVersionIndex(dialog, node.id).versions.length > 0) return null
   const abs = artifactOf(dialog, node)
@@ -579,6 +715,7 @@ export function ensureFirstVersion(dialog: string, node: Unit): ArchiveResult | 
   }
   return archiveVersion(dialog, node, 'ok', node.attempts ?? 0, {
     clearConfirm: false,
+    ...(opts?.mediaChanges != null && opts.mediaChanges.length > 0 ? { mediaChanges: opts.mediaChanges } : {}),
     ...(formChange != null ? { formChange } : {}),
   })
 }

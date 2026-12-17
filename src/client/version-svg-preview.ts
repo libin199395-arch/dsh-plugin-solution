@@ -17,6 +17,7 @@ export {
   buildVersionMediaSha1Map,
   collectVersionMediaMap,
   createVersionImageResolver,
+  findUnarchivedImageRels,
   hasImageMediaSha1Diff,
   isPreviewableImageOutput,
   isSvgOutput,

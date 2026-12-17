@@ -70,9 +70,10 @@ const AUTO_PLACEHOLDER_TITLE_RE = /^(?:新日常会话|新项目会话|新工作
 
 /** 判断一条日常会话是否处于允许自动总结主题的状态 */
 export function isIdeaTitleAutoCandidate(
-  thread: Pick<ImIdeaThread, 'title' | 'titleAuto' | 'titleLocked'> & { id?: string },
+  thread: Pick<ImIdeaThread, 'title' | 'titleAuto' | 'titleLocked'> & { id?: string; sessionId?: string },
 ): boolean {
   if (thread.id === HOME_ASSISTANT_THREAD_ID) return false
+  if (typeof thread.sessionId === 'string' && thread.sessionId.trim() !== '') return false
   if (thread.titleLocked === true) return false
   if (thread.titleAuto === true) return true
   return AUTO_PLACEHOLDER_TITLE_RE.test(String(thread.title ?? '').trim())

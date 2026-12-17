@@ -13,7 +13,7 @@ import {
 } from './ui-shared.js'
 import {
   AcceptanceEditor, ModelEffortPicker, ProductsEditor, PromptSectionsEditor, SkillsEditor,
-  buildNodeDispatchPromptPreview, useAvailableModels, useInstalledSkills,
+  buildNodeDispatchPromptPreview, formatMaterialSourceLabel, trimProductPathStem, useAvailableModels, useInstalledSkills,
 } from './node-config-editors.js'
 import { displayHeadingNum } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
@@ -31,6 +31,7 @@ import {
   type ProjectCommentView,
 } from './comments-shared.js'
 import { actionRoleOf, defaultActionSentence } from '../actionsentence.js'
+import { isProjectInfoForm } from '../formschema.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 
 /** 就地编辑的草稿：字段一律按字符串存（就是输入框里的原样），提交时再转成契约类型 */
@@ -223,6 +224,8 @@ export type UnitPanelProps = {
   onAuditRetry?: () => void
   /** 合稿标题层级编号（纯展示用，来自 /state headingNums.detail） */
   headingNum?: string
+  /** 全部节点的合稿标题层级编号映射（供参考素材来源标签拼接 `来自 2.3 节名`） */
+  headingNums?: Record<string, string>
   /**
    * 当前项目生效的全局格式（2026-12-03，方案 A）：透传给 UnitContent → ArtPreview，
    * 让节点正文预览按最终合稿的字体/字号/行距/缩进/表格边框与表头底纹渲染。缺省 = 原阅读样式。
@@ -511,6 +514,8 @@ export type UnitConfigSheetProps = {
   dir: string
   isForm: boolean
   mats: MaterialCard[]
+  nodes?: Array<{ id: string; title: string; parent?: string | null }>
+  headingNums?: Record<string, string>
   matUrl: (name: string) => string
   toast: (s: string) => void
   saving: boolean
@@ -671,6 +676,8 @@ export function UnitConfigSheet(p: UnitConfigSheetProps): unknown {
               n,
               isForm: p.isForm,
               mats: p.mats,
+              nodes: p.nodes,
+              headingNums: p.headingNums,
               matUrl: p.matUrl,
               toast: p.toast,
               onPreview: p.onPreview,
@@ -695,6 +702,8 @@ function UnitLocalFilesBlock(props: {
   n: Node
   isForm: boolean
   mats: MaterialCard[]
+  nodes?: Array<{ id: string; title: string; parent?: string | null }>
+  headingNums?: Record<string, string>
   matUrl: (name: string) => string
   toast: (s: string) => void
   onPreview: (name: string) => void
@@ -757,7 +766,7 @@ function UnitLocalFilesBlock(props: {
                 url: props.matUrl(m.name),
                 exists: m.exists,
                 version: m.version,
-                source: src != null ? '来自 ' + src.nodeId : '未登记来源',
+                source: formatMaterialSourceLabel(src?.nodeId, props.nodes ?? [], props.headingNums),
                 tip: matTip(m),
                 onPreview: () => props.onPreview(m.name),
                 onRemove: () => { void props.onRemoveInput(libKey) },
@@ -1284,7 +1293,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     const c = edit.cur
     const fields: UnitPatch = {}
     if (c.title.trim() !== o.title.trim()) fields.title = c.title.trim()
-    if (c.output.trim() !== o.output.trim()) fields.output = c.output.trim()
+    const nextOut = trimProductPathStem(c.output)
+    if (nextOut !== o.output.trim()) fields.output = nextOut
     if (!sameList(splitIds(c.deps), splitIds(o.deps))) fields.deps = splitIds(c.deps)
     if (!sameList(acceptanceItems(c.acceptance), acceptanceItems(o.acceptance))) fields.acceptance = acceptanceItems(c.acceptance)
     if (c.mode !== o.mode) fields.mode = c.mode as UnitPatch['mode']
@@ -1303,8 +1313,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (c.effort !== o.effort) fields.reasoningEffort = c.effort === '' ? null : (c.effort as UnitPatch['reasoningEffort'])
     // 动作说明（2026-11-24）：空 = 删掉覆盖，回到默认句
     if (c.actionText.trim() !== o.actionText.trim()) fields.actionText = c.actionText.trim() === '' ? '' : c.actionText
-    // 附加产物（2026-11-25）：一行一个；顺序无关，按集合比
-    if (!sameList(splitLines(c.products), splitLines(o.products))) fields.products = splitLines(c.products)
+    // 附加产物（2026-11-25）：一行一个；顺序无关，按集合比（同步清理文件名首尾多余空格）
+    const nextProds = splitLines(c.products).map(trimProductPathStem)
+    if (!sameList(nextProds, splitLines(o.products))) fields.products = nextProds
     // 技能白名单（2026-11-24）：从只读改成可改，比较时按集合语义（顺序无关）
     if (!sameList(splitIds(c.skills), splitIds(o.skills))) fields.skills = splitIds(c.skills)
     return fields
@@ -1327,7 +1338,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     const parts: string[] = []
     if (instrDirty) parts.push('内容有 ' + String(chars) + ' 字未保存')
     if (tplDirty) parts.push('固定模板有改动未保存')
-    if (relDirty) parts.push('技能/开头提示词/模型/推理等级有改动未保存')
+    if (relDirty) parts.push('产物/技能/开头提示词/模型/推理等级有改动未保存')
     return parts.join('，')
   }
   /** 关闭节点配置：有脏先问（弹层内确认条），无脏直接关 */
@@ -1511,7 +1522,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         cmp.key == null
           ? h('div', { className: 'sw-warn', role: 'alert' },
             '这一节在节点库里没有对应定义（id 与库里的 id 不一致，或本来就是手工新建的）。'
-            + '库侧为空——不再用节卡顶替；这一节没有提示词，开工时会被拦下。')
+            + '库侧为空，这一节暂无写作提示词，开工时会被拦下。')
           : null,
         h('div', { className: 'sw-cat-cmps' },
           ...(cmpRows == null || cmpRows.length === 0
@@ -1612,7 +1623,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             ? null
             : h('div', { className: 'sw-warn', role: 'alert' },
               '这一节没有提示词：' + instrMissing
-              + '（这里不会再拿节卡顶替；要么按库补定义，要么在下面写一份。）'),
+              + '（请在节点库补充定义，或直接在下方编写本节提示词。）'),
           h(PromptSectionsEditor, {
             previewOpen: dispatchPreviewOpen,
             previewText: dispatchPreviewText,
@@ -1656,6 +1667,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       extras: edit.cur.products === '' ? [] : edit.cur.products.split('\n'),
       onChangeExtras: (next) => setField('products', next.join('\n')),
       onSetMainOutput: (rel) => setField('output', rel),
+      lockMainOutput: isProjectInfoForm(n.id, n.form) || edit.orig.output.trim().replace(/\\/g, '/') === '_源/项目信息清单.md',
       baseName: n.id + '_' + n.title,
       resetKey: n.id + ':' + String(configOpen),
     }),
@@ -2001,7 +2013,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       })
       : configOpen && edit != null
         ? h(UnitConfigSheet, {
-        n, dir: props.dir, isForm, mats, matUrl, toast: props.toast,
+        n, dir: props.dir, isForm, mats, nodes: props.nodes, headingNums: props.headingNums, matUrl, toast: props.toast,
         saving, instrBusy: instrBusy || tplBusy, busy: props.busy, askClose,
         basicBlock,
         instrHead: isBoqSplitScript

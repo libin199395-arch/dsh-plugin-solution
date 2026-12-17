@@ -23,9 +23,9 @@ import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
 import { knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import { existingMaterials, resolveMaterials } from './materials.js'
-import { INFO_LIST_REL } from './form.js'
+import { formOutputRel } from './form.js'
 import { isFreezeUnit, isRegenReasons } from './gatelogic.js'
-import { scopeOf, workDirOf } from './scope.js'
+import { resolvePrivateSkillMd, scopeOf, workDirOf } from './scope.js'
 import { actionRoleOf, defaultActionSentence } from './actionsentence.js'
 
 export interface PacketInput {
@@ -171,7 +171,7 @@ export type DepKind = '正文' | '表单' | '清单' | '图'
  * 上游依赖 → 「标题 + 绝对路径 + 类型」（只给路径，不给摘要；老板拍板）。
  *
  * 路径按**节点类型**解析，不只看 `output`：
- *  - 表单节点（有 form）→ `_源/项目信息清单.md`（`form.INFO_LIST_REL`，全仓唯一口径）；
+ *  - 表单节点（有 form）→ `formOutputRel(dep)`（与 `scope.ts` 唯一同源：优先自身 `output`，空时 `q20` 回退 `_源/项目信息清单.md`，其它独立表单回退 `_源/表单_<id>.md`）；
  *  - 清单节点（q10，`isFreezeUnit`）→ **它自己的 `output`**（2026-11-22 起产物是 `.xlsx`，
  *    不再固定 md，所以这里跟随节点声明，不再写死 `MANIFEST_REL`）；
  *  - 图节点 / 其它任务节点 → 自己的 `output`。
@@ -192,8 +192,7 @@ export function upstreamsOf(
     let path = ''
     let kind: DepKind = '正文'
     if (dep.form != null) {
-      const depOut = (dep.output ?? '').trim()
-      path = outputAbs(dialog, depOut !== '' ? depOut : INFO_LIST_REL)
+      path = outputAbs(dialog, formOutputRel(dep))
       kind = '表单'
     } else if (isFreezeUnit(dep)) {
       path = outputAbs(dialog, dep.output)
@@ -346,18 +345,27 @@ function skillsBlockOf(unit: Unit, dataRoot?: string): string {
   if (action === 'copy') return '（copy 动作只复制定稿，不读技能目录）'
   const skills = (unit.skills ?? []).map((x) => String(x ?? '').trim()).filter((x) => x !== '')
   if (skills.length === 0) return '（未选择技能：不读技能目录）'
-  const localHints: string[] = []
-  if (dataRoot != null && dataRoot.trim() !== '') {
-    for (const s of skills) {
-      const localSkillMd = join(dataRoot.trim(), 'skills', s, 'SKILL.md')
-      if (existsSync(localSkillMd)) {
-        localHints.push(`${s} → ${localSkillMd}`)
-      }
-    }
+  const privateItems: Array<{ name: string; md: string }> = []
+  const globalNames: string[] = []
+  for (const s of skills) {
+    const privMd = resolvePrivateSkillMd(s, dataRoot)
+    if (privMd !== '') privateItems.push({ name: s, md: privMd })
+    else globalNames.push(s)
   }
-  const base = '必须先调用 ' + skills.join('、') + ' 技能（通过 skill 工具加载其规则，并严格按技能里的脚本/引擎产出，禁止跳过技能自行手写替代）。'
-  if (localHints.length === 0) return base
-  return base + '\n私有技能目录优先：' + localHints.join('；')
+  const parts: string[] = []
+  if (privateItems.length > 0) {
+    parts.push(
+      '必须先使用 read 工具直接读取以下工作台私有技能的 SKILL.md 规则文件，并严格按该私有技能目录内的脚本/引擎产出（不要调用全局 skill 工具，禁止跳过技能自行手写替代）：\n'
+      + privateItems.map((it) => `- ${it.name} → ${it.md}`).join('\n'),
+    )
+  }
+  if (globalNames.length > 0) {
+    parts.push(
+      '必须先调用 ' + globalNames.join('、') + ' 技能（通过 skill 工具加载其规则，并严格按技能里的脚本/引擎产出，禁止跳过技能自行手写替代）。',
+    )
+  }
+  parts.push('验收产物与图表时，请将多项检查合并在单条脚本或单次命令中完成，避免连续拆分多条零散查询命令浪费步数。')
+  return parts.join('\n')
 }
 
 /**
@@ -410,6 +418,7 @@ function materialsBlockOf(
   redo: boolean,
   mats: readonly { abs: string }[],
   sharedPrefixNodeIds?: ReadonlySet<string>,
+  dataRoot?: string,
 ): string {
   const spec = scopeOf({
     project,
@@ -417,6 +426,7 @@ function materialsBlockOf(
     nodes: board.nodes,
     materials: mats.map((m) => m.abs),
     redo,
+    dataRoot,
   })
   const lines: string[] = []
   let i = 0
@@ -457,6 +467,7 @@ function materialsBlockOf(
   const noMaterials = spec.must.materials.length === 0 && spec.must.prev == null && spec.must.upstreams.length === 0
   if (lines.length === 0) lines.push('（无）')
   lines.push('可读范围 = 上面这些 + 本节产物 + 本节 `.work/` + 本节技能目录（选了技能才有）；其余会被工具拒绝。')
+  lines.push('当前工作目录为项目根目录；禁止用命令列举或试探素材清单之外的项目目录与文件，引用路径请直接使用上面给出的绝对路径或相对于项目根目录的路径，不要使用「..」猜测相对路径。')
   if (noMaterials) {
     lines.push('当前未关联任何外部素材或上游产物：严禁调用 bash/glob/read 探索项目其他目录，严禁调用跨项目工作台工具；若正文所需口径或数据缺失，请直接按格式要求用【待确认】标注并尽快写出本节正文落盘。')
   }
@@ -518,7 +529,7 @@ export function buildRenderContext(input: PacketInput): RenderContext {
     products: productsBlockOf(unit, dialog),
     workDir: workDirTextOf(unit, dialog),
     skillsBlock: skillsBlockOf(unit, input.dataRoot),
-    materialsBlock: materialsBlockOf(unit, board, dialog, redo, mats, input.sharedPrefixNodeIds),
+    materialsBlock: materialsBlockOf(unit, board, dialog, redo, mats, input.sharedPrefixNodeIds, input.dataRoot),
     exceptions,
     outDir: defaultOutDir(dialog, unit.title),
     promptSections: compactPromptSections(brief?.prompt ?? ''),
@@ -595,7 +606,7 @@ export function renderPacket(input: PacketInput, opts: { snapshot?: boolean } = 
     if (snap != null) {
       ctx.materialSnapshot = snap.dir
       ctx.materials = snap.files.map((f) => f.abs)
-      ctx.materialsBlock = materialsBlockOf(input.unit, input.board, input.dialog, redo, snap.files, input.sharedPrefixNodeIds)
+      ctx.materialsBlock = materialsBlockOf(input.unit, input.board, input.dialog, redo, snap.files, input.sharedPrefixNodeIds, input.dataRoot)
     }
   }
   return buildPacket({ promptTemplate: input.promptTemplate, ctx })

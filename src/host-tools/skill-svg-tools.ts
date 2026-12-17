@@ -751,7 +751,11 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
               for (const n of related) {
                 const outAbs = outputAbs(projectDir, n.output)
                 if (outAbs === '' || !existsSync(outAbs)) continue
-                const first = ensureFirstVersion(projectDir, n)
+                const first = ensureFirstVersion(
+                  projectDir,
+                  n,
+                  prevBuf != null && prevBuf.length > 0 ? { mediaChanges: [{ rel: targetRel, nextBuf: prevBuf }] } : undefined,
+                )
                 const beforeList = listVersions(projectDir, n.id)
                 const beforeN = beforeList.versions.length > 0
                   ? beforeList.versions[beforeList.versions.length - 1].n

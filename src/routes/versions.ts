@@ -603,13 +603,6 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           }
         }
         if (snap == null) {
-          const later = list.versions.filter((v) => v.n > n).sort((a, b) => a.n - b.n)
-          for (const v of later) {
-            const hit = matchSnap(v.mediaSnapshots)
-            if (hit != null) { snap = hit; break }
-          }
-        }
-        if (snap == null) {
           return sendErr(res, 404, '版本 v' + String(n) + ' 中没有该图片的快照：' + normRel)
         }
         const vDir = resolvePath(versionsDir(project, id))

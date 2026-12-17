@@ -986,8 +986,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       )
     }
 
-    // 6. 【待确认】提示块就地编辑（绝不静默丢弃）
+    // 6. 【待确认】提示块就地编辑（绝不静默丢弃；合稿预览 hidePendingTips=true 时不渲染、不可编辑）
     if (b.kind === 'pendingTip') {
+      if (props.hidePendingTips === true) return null
       return h('div', { className: 'sw-be-item active sw-be-tip-active', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('textarea', {
@@ -1262,9 +1263,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
   }
 
   const activeBlk = safeActiveIdx != null ? (blocks[safeActiveIdx] ?? null) : null
+  const hideTips = props.hidePendingTips === true
   const renderedBlocks = isSingleBlockMode
-    ? (activeBlk != null && safeActiveIdx != null ? [renderActiveEditor(activeBlk, safeActiveIdx)] : [])
-    : blocks.map((b, idx) => (idx === safeActiveIdx ? renderActiveEditor(b, idx) : renderStaticBlock(b, idx)))
+    ? (activeBlk != null && safeActiveIdx != null && !(hideTips && activeBlk.kind === 'pendingTip') ? [renderActiveEditor(activeBlk, safeActiveIdx)] : [])
+    : blocks.map((b, idx) => (hideTips && b.kind === 'pendingTip' ? null : (idx === safeActiveIdx ? renderActiveEditor(b, idx) : renderStaticBlock(b, idx))))
   const insertAnchorBlk = activeBlk ?? (blocks.length > 0 ? blocks[blocks.length - 1] : null)
   const insertAnchorIdx = safeActiveIdx ?? (blocks.length > 0 ? blocks.length - 1 : null)
 

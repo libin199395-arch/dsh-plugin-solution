@@ -23,10 +23,10 @@ import { toBoardPatch } from '../statemachine.js'
 import { reclaimIfExpired } from '../lease.js'
 import { appendEvent, appendSession, load, save, withLock, writeRun } from '../store.js'
 import { existingMaterials, resolveMaterials } from '../materials.js'
-import { archiveVersion } from '../versions.js'
+import { archiveVersion, ensureFirstVersion } from '../versions.js'
 import { deleteImHistorySnapshot, persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, concurrencyOf, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
-import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, disposeActivationSafe, driverWithRunOptions, interruptChildSafe, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, settleScripted, slotsOf, stashPrev, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
+import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, copyBaseline, crossRefOf, disposeActivationSafe, driverWithRunOptions, interruptChildSafe, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, restorePrevMedia, settleScripted, slotsOf, stashPrev, stashPrevMedia, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
 
 /** 将因满槽暂未并发起飞的指定单元记入项目级待派队列 */
 export function enqueuePendingUnits(project: string, ids: string[], deps: DriverDeps): string[] {
@@ -732,6 +732,17 @@ async function wave(
     }
     dispatched.push(u.id)
     appendEvent(project, { kind: 'claim', id: u.id, runId, scripted: true })
+    // 已有产物但尚无版本链的老节点，派工前先锁定 v1 与旧图快照
+    try {
+      await withLock(project, () => {
+        const cur = load(project).board
+        const node = cur.nodes.find((n) => n.id === u.id)
+        if (node == null) return
+        const first = ensureFirstVersion(project, node)
+        if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
+      })
+    } catch { /* 补建 v1 失败不阻断脚本执行 */ }
+    const prevScriptedMedia = stashPrevMedia(project, u)
     const t0 = Date.now()
     let outcome: ScriptedOutcome
     try {
@@ -763,7 +774,11 @@ async function wave(
         outputAbs: '',
       }
     }
-    results.push(await settleScripted(project, u, runId, deps, outcome, Date.now() - t0))
+    const scriptedRes = await settleScripted(project, u, runId, deps, outcome, Date.now() - t0, prevScriptedMedia)
+    if (!scriptedRes.ok || isAbortRequested(project)) {
+      restorePrevMedia(project, prevScriptedMedia)
+    }
+    results.push(scriptedRes)
   }
 
   if (abortedByUser) {
@@ -901,6 +916,7 @@ async function wave(
    * 中止时再挪回来，保证"中止 = 回到中止前"。
    */
   const prevBackup = new Map<string, string | null>()
+  const prevMediaBackup = new Map<string, Map<string, Buffer>>()
 
   // T-25：整波共用一份事件快照（派工包里的"节点交代"从这里取，不再每节全量读盘）
   const notesOf = notesCacheOf(project)
@@ -947,8 +963,19 @@ async function wave(
 
       // 产物目录必须先建好：否则子代理写文件会失败，却仍可能报 completed（踩过）
       try { mkdirSync(dirname(join(project, (u.output ?? '').replace(/\\/g, '/'))), { recursive: true }) } catch { /* 忽略 */ }
+      // 已有产物但尚无版本链的老节点，派工前先锁定 v1（含旧图快照），避免重生成覆盖后丢失初版
+      try {
+        await withLock(project, () => {
+          const cur = load(project).board
+          const node = cur.nodes.find((n) => n.id === u.id)
+          if (node == null) return
+          const first = ensureFirstVersion(project, node)
+          if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
+        })
+      } catch { /* 补建 v1 失败不阻断派工 */ }
       // 旧产物复制进 prev/：本轮没写成功就不会被当成"写完"（否则打回重跑会假通过）；原件保留
       prevBackup.set(u.id, stashPrev(project, u))
+      prevMediaBackup.set(u.id, stashPrevMedia(project, u))
       // 派工段逐步打点：宿主服务抛的错往往只有一句 "Cannot read properties of undefined"，
       // 不带是哪一步、哪个节点，实机排障根本看不出（§90）。这里把 stage 写进错误与事件。
       // Prompt 143：派工与写后审计基准时间之前幂等预热本节素材/上游中的 .xlsx 预解析侧车（失败静默跳过，绝不阻断派工）
@@ -1011,7 +1038,7 @@ async function wave(
       // F-13：在 startActivation 前预构 scope；续聊已知 childId 时提前登记，消除启动空窗
       const mats = existingMaterials(resolveMaterials(project, u, { board, scenario })).map((m) => m.abs)
       const redo = humanReject
-      const writeScope = buildReadScope({ project, unit: u, nodes: board.nodes, materials: mats, redo })
+      const writeScope = buildReadScope({ project, unit: u, nodes: board.nodes, materials: mats, redo, dataRoot: deps.dataRoot })
       const sharedBinding = useSharedPrefix && sharedPrefixBundle != null
         ? {
             prefixHash: sharedPrefixBundle.prefixHash,
@@ -1242,7 +1269,10 @@ async function wave(
       }
       // 2026-11-26（配了必检、多写不拦）：取消写后审计 auditWrites 对合格节点的失败/blocked 拦截，
       // 结算只看 judge（主产物/products/figures 存在且非空）与跨对话引用检查；写手允许在项目内自由落盘多图或辅助文件。
-      if (wasAborted) restorePrev(project, job.u.id, prevBackup.get(job.u.id) ?? null)
+      if (wasAborted) {
+        restorePrev(project, job.u.id, prevBackup.get(job.u.id) ?? null)
+        restorePrevMedia(project, prevMediaBackup.get(job.u.id))
+      }
       await withLock(project, () => {
         const cur = load(project).board
         const node = cur.nodes.find((n) => n.id === job.u.id)
@@ -1269,7 +1299,11 @@ async function wave(
           // 内容与当前版本相同则只留事件（"内容未变"），不新建、不改 attempt/at。
           // R5：归档前按 node.deps 抄本次读到的上游版本（n=0/sha1='' = 上游未登记版本）。
           const upstream = upstreamRefsOf(cur, node.deps ?? [])
-          const arch = archiveVersion(project, node, 'ok', attempts, upstream)
+          const prevMedia = prevMediaBackup.get(job.u.id)
+          const arch = archiveVersion(project, node, 'ok', attempts, {
+            upstream,
+            ...(prevMedia != null && prevMedia.size > 0 ? { prevMediaBuffers: prevMedia } : {}),
+          })
           if (!arch.ok) deps.log('version archive failed', { id: node.id, error: arch.error })
           if (arch.ok) {
             appendEvent(project, {
@@ -1557,6 +1591,7 @@ export async function runScopedSubagent(
         redo: true,
         includeUpstreams: true,
         readOnly: false,
+        dataRoot: deps.dataRoot,
       })
 
   const preset = opts.readOnly && deps.reviewerPreset != null && deps.reviewerPreset !== ''

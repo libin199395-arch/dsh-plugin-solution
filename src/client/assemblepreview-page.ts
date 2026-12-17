@@ -410,6 +410,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           deactivateSeq: editorDeactivateSeq,
           toolbarPortalTarget: isAct ? ribbonSlotEl : null,
           toast: props.toast,
+          hidePendingTips: true,
           focusQuery: isAct ? d.focusQuery : '',
           focusTableHint: isAct ? (d.focusTableHint ?? null) : null,
           focusSeq: isAct ? d.focusSeq : 0,
@@ -472,6 +473,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         deactivateSeq: editorDeactivateSeq,
         toolbarPortalTarget: ribbonSlotEl,
         toast: props.toast,
+        hidePendingTips: true,
         onlyBlockIndex: target.blockIdx,
         focusCaretOffset: target.caretOffset,
         initialTableCell: target.tableCell,
@@ -864,10 +866,12 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           key: k,
           className: 'sw-ap-h sw-ap-h' + String(Math.min(6, it.level)) + (isHl ? ' hl' : '') + (canEditTitle && !isEditingThisTitle ? ' sw-ap-h-editable' : '') + (isEditingThisTitle ? ' sw-ap-h-editing' : ''),
           'data-node-id': nid,
+          'data-node-heading': it.isNodeHeading === true ? '1' : undefined,
           'data-block-idx': it.isNodeHeading !== true && it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
           title: canEditTitle && !isEditingThisTitle ? '点击原地修改标题名称' : undefined,
           onClick: canEditTitle && !isEditingThisTitle
             ? (e: { stopPropagation(): void }) => {
+              if (typeof window !== 'undefined' && (window.getSelection?.()?.toString().trim() ?? '') !== '') return
               e.stopPropagation()
               activeEditorFlushRef.current?.()
               if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
@@ -952,7 +956,8 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         )
       }
       if (it.kind === 'emptyHint') {
-        return h('div', { key: k, className: 'sw-ap-emptysec', 'data-node-id': nid, 'data-block-idx': '0' }, '（本节暂无正文）')
+        const emptyHintText = viewMode === 'edit' ? '（本节暂无正文，点击此处输入内容）' : '（本节暂无正文）'
+        return h('div', { key: k, className: 'sw-ap-emptysec', 'data-node-id': nid, 'data-block-idx': '0' }, emptyHintText)
       }
       if (it.kind === 'para') {
         const nodeOpenCmts = viewMode !== 'edit' && nid != null ? (openCommentsByNode.get(nid) ?? []) : []
@@ -1533,10 +1538,11 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
   const coverDraft = drafts.__cover__?.kind === 'cover' ? drafts.__cover__ : null
   const mountCoverEditor = coverDraft != null && (activeDraftKey === '__cover__' || (!coverDraft.loading && coverDraft.md !== coverDraft.origMd))
   const mountedNodeIds = new Set<string>()
+  const isReviewMarkup = reviewMode && reviewDisplay === 'markup'
   for (const d of Object.values(drafts)) {
     if (d.kind === 'node' && (
-      (activeDraftKey === d.key && activeEditBlock == null)
-      || (reviewMode && reviewDisplay === 'markup' && !d.loading && d.md !== d.origMd)
+      (activeDraftKey === d.key && activeEditBlock == null && !isReviewMarkup && d.md.trim() !== '')
+      || (isReviewMarkup && !d.loading && (d.md !== d.origMd || (activeDraftKey === d.key && activeEditBlock == null && d.md.trim() !== '')))
     )) {
       mountedNodeIds.add(d.nodeId)
     }

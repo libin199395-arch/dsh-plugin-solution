@@ -1557,6 +1557,74 @@ export function buildDirectiveInsertionForBlock(
 }
 
 /**
+ * 从 `fromIdx + dir` 开始按方向查找下一个可键盘导航的文本类块下标：
+ * 默认包含 `paragraph` / `heading` / `caption` / `code` / `pendingTip`；
+ * 开启 `opts.hidePendingTips === true` 时自动跳过所有 `pendingTip` 块。
+ */
+export function findAdjacentNavigableBlockIndex(
+  blocks: readonly EditableBlock[],
+  fromIdx: number,
+  dir: -1 | 1,
+  opts?: { hidePendingTips?: boolean },
+): number | null {
+  const hideTips = opts?.hidePendingTips === true
+  for (let k = fromIdx + dir; k >= 0 && k < blocks.length; k += dir) {
+    const bk = blocks[k].kind
+    if (
+      bk === 'paragraph'
+      || bk === 'heading'
+      || bk === 'caption'
+      || bk === 'code'
+      || (!hideTips && bk === 'pendingTip')
+    ) {
+      return k
+    }
+  }
+  return null
+}
+
+/** 判断节点 Markdown 是否存在至少一个合稿预览可见正文块（与 paginateDocPreview 同口径） */
+export function hasVisiblePreviewBody(md: string): boolean {
+  const blocks = parseEditableBlocks(md)
+  for (const b of blocks) {
+    if (b.kind === 'pendingTip' || b.kind === 'pagebreak' || b.kind === 'orientation') continue
+    if (b.kind === 'paragraph') {
+      if (b.text.trim() !== '') return true
+      continue
+    }
+    if (b.kind === 'heading') {
+      if (b.text.trim() !== '') return true
+      continue
+    }
+    if (b.kind === 'table') {
+      if (b.headers.length > 0 || b.rows.length > 0) return true
+      continue
+    }
+    return true
+  }
+  return false
+}
+
+/**
+ * 当节点已无任何合稿预览可见正文时，清理残留的孤立【待确认】块（保留 pagebreak/orientation 控制块）；
+ * 若仍有任意可见正文，则原样返回 md，绝不误删【待确认】。
+ */
+export function stripOrphanPendingTipsWhenBodyEmpty(md: string): string {
+  if (hasVisiblePreviewBody(md)) return md
+  const blocks = parseEditableBlocks(md)
+  const tipIndices: number[] = []
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (blocks[i].kind === 'pendingTip') tipIndices.push(i)
+  }
+  if (tipIndices.length === 0) return md
+  let next = md
+  for (let k = tipIndices.length - 1; k >= 0; k -= 1) {
+    next = deleteBlockSlice(next, blocks[tipIndices[k]])
+  }
+  return next.trim() === '' ? '' : next
+}
+
+/**
  * 将文本节点原始 Markdown 投射为预览块列表，并为每个业务块精确标注 `sourceBlockIdx`（与 `parseEditableBlocks(md)` 0-based 下标 1:1 对齐）。
  * 自动保留原节点首条大纲主标题、`headingNum`、已解析图片路径与 `svgText` 检索索引；
  * 若节点 Markdown 开头存在连续的前导分页/方向控制块，将其提升到节点自身主标题之前（与 `docgen.buildDocSpec` 口径一致）。

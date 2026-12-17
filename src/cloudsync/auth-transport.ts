@@ -52,7 +52,7 @@ const directHttpAgent = new http.Agent({
   maxSockets: 20,
 })
 
-export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'knowledge', 'originals', 'shared'] as const
+export const ASSET_SYNC_DIRS = ['scenarios', 'library', 'formats', 'covers', 'deliverables', 'ppt-themes', 'knowledge', 'originals', 'shared', 'skills'] as const
 
 const OAUTH_SCOPE = 'Files.ReadWrite offline_access User.Read'
 const OAUTH_DEVICE_CODE_URL = 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode'
@@ -1584,6 +1584,10 @@ const ASSETS_SKIP_NAMES = new Set([
   '.DS_Store',
   'node_modules',
   '.git',
+  '__pycache__',
+  '.pytest_cache',
+  '.venv',
+  'venv',
   SYNC_MANIFEST_NAME,
 ])
 
@@ -1627,7 +1631,7 @@ export function shouldSkipAssetEntry(relPosix: string, isDir = false): boolean {
     const seg = parts[i]
     if (ASSETS_SKIP_NAMES.has(seg)) return true
     const isSegFile = !isDir && i === parts.length - 1
-    if (isSegFile && (seg.includes('.tmp.') || seg.includes('.bak'))) return true
+    if (isSegFile && (seg.includes('.tmp.') || seg.includes('.bak') || /\.(?:pyc|pyo)$/i.test(seg))) return true
   }
   return false
 }
