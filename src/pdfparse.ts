@@ -707,12 +707,13 @@ function getPageResourcesDict(pageObj: PdfIndirectObj, objs: ReadonlyMap<number,
 
 /* ---------------- 公开入口 ---------------- */
 
-export function parsePdfBuffer(buf: Buffer): ParsePdfResult {
+export function parsePdfBuffer(buf: Buffer, opts?: { maxBytes?: number }): ParsePdfResult {
+  const maxBytes = typeof opts?.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : MAX_PDF_BYTES
   if (!Buffer.isBuffer(buf) || buf.length === 0) {
     return { ok: false, error: 'PDF 文件是空的' }
   }
-  if (buf.length > MAX_PDF_BYTES) {
-    return { ok: false, error: `PDF 文件超过 30MB 上限（当前 ${buf.length} 字节）` }
+  if (buf.length > maxBytes) {
+    return { ok: false, error: `PDF 文件超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限（当前 ${buf.length} 字节）` }
   }
   const head = buf.subarray(0, Math.min(buf.length, 1024)).toString('latin1')
   if (!head.includes('%PDF-')) {
@@ -806,17 +807,18 @@ export function parsePdfBuffer(buf: Buffer): ParsePdfResult {
   }
 }
 
-export function parsePdfFile(filePath: string): ParsePdfResult {
+export function parsePdfFile(filePath: string, opts?: { maxBytes?: number }): ParsePdfResult {
+  const maxBytes = typeof opts?.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : MAX_PDF_BYTES
   try {
     if (!existsSync(filePath)) return { ok: false, error: '文件不存在：' + filePath }
     const st = statSync(filePath)
     if (!st.isFile()) return { ok: false, error: '目标路径不是文件：' + filePath }
     if (st.size <= 0) return { ok: false, error: 'PDF 文件是空的：' + filePath }
-    if (st.size > MAX_PDF_BYTES) {
-      return { ok: false, error: `PDF 文件超过 30MB 上限（当前 ${st.size} 字节）` }
+    if (st.size > maxBytes) {
+      return { ok: false, error: `PDF 文件超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限（当前 ${st.size} 字节）` }
     }
     const buf = readFileSync(filePath)
-    return parsePdfBuffer(buf)
+    return parsePdfBuffer(buf, { maxBytes })
   } catch (e) {
     return { ok: false, error: '读取 PDF 文件失败：' + (e instanceof Error ? e.message : String(e)) }
   }

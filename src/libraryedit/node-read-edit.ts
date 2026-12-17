@@ -297,7 +297,18 @@ export async function ensureNodeLibraryBootstrap(nodesDir: string, manifestFile?
     const lib = await loadNodeLibrary(nodesDir)
     const diskByKey = new Map(lib.defs.map((d) => [d.key, d]))
     const diskKeys = [...diskByKey.keys()].sort()
-    const nodes: Record<string, { version: string; title: string; jsonSha1: string; mdSha1: string }> = {}
+    const nodes: Record<
+      string,
+      {
+        version: string
+        title: string
+        kind: NodeDef['kind']
+        card: string
+        mode: NodeDef['mode'] | null
+        jsonSha1: string
+        mdSha1: string
+      }
+    > = {}
     const lines: string[] = []
     let mdCount = 0
     for (const k of diskKeys) {
@@ -305,7 +316,15 @@ export async function ensureNodeLibraryBootstrap(nodesDir: string, manifestFile?
       const jSha = sha1Of(readFileSync(absOf(nodesDir, keyToRelPath(k))))
       const mSha = d.content !== undefined ? d.content.sha1 : ''
       if (mSha !== '') mdCount += 1
-      nodes[k] = { version: d.version, title: d.title, jsonSha1: jSha, mdSha1: mSha }
+      nodes[k] = {
+        version: d.version,
+        title: d.title,
+        kind: d.kind,
+        card: d.card ?? '',
+        mode: d.mode ?? null,
+        jsonSha1: jSha,
+        mdSha1: mSha,
+      }
       lines.push(k + '\t' + d.version + '\t' + jSha)
     }
     const manifestObj = {

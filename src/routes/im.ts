@@ -32,11 +32,13 @@ import {
   abortImSession,
   abortUnit,
   clearUnitAlert,
+  disposeImSessionHandle,
   emitImEvent,
   getImPendingMessages,
   getImSessionError,
   getLiveProgress,
   getLiveSessionEvents,
+  getProjectAnomalyCount,
   getUnitAlert,
   getUnitLiveProgress,
   isImSessionBusy,
@@ -72,6 +74,13 @@ import {
   shouldMergeHistorySnapshotForSession,
   type ImHistorySnapshot,
 } from '../imhistory.js'
+import {
+  deleteImSessionSeed,
+  fallbackHomeImSeedsDir,
+  projectImSeedsDir,
+  readImSessionSeed,
+  sharedHomeImSeedsDir,
+} from '../imseeds.js'
 import { isSafeInstructionId } from '../instruction.js'
 import {
   isSafeKnowledgeId,
@@ -96,6 +105,7 @@ import { parseImOriginalRef, resolveImOriginalAttachment } from '../originals.js
 import {
   attachmentBaseName,
   extractChatMessagesFromEvents,
+  extractFullToolCallDetail,
   formatDesensitizedDiagSummary,
   formatLivePhase,
   matchPendingToPersisted,
@@ -346,6 +356,22 @@ function imScopeFromBody(body: Record<string, unknown>): string {
   const raw = a !== '' ? a : b
   if (raw === HOME_IM_SCOPE) return HOME_IM_SCOPE
   return raw !== '' && !isUncPath(raw) && isAbsolute(raw) ? raw : ''
+}
+
+function readThreadSeedEvents(
+  deps: RouteDeps,
+  scopeProject: string,
+  isHome: boolean,
+  threadId: string,
+  expectedSessionId?: string,
+): readonly unknown[] {
+  if (!isHome) {
+    return readImSessionSeed(projectImSeedsDir(scopeProject), threadId, expectedSessionId)?.events ?? []
+  }
+  const sharedSeed = readImSessionSeed(sharedHomeImSeedsDir(assetRootOf(deps)), threadId, expectedSessionId)
+  if (sharedSeed != null && sharedSeed.events.length > 0) return sharedSeed.events
+  const fallbackSeed = readImSessionSeed(fallbackHomeImSeedsDir(deps.stateDir), threadId, expectedSessionId)
+  return fallbackSeed?.events ?? []
 }
 
 function readThreadHistorySnapshot(
@@ -1316,6 +1342,9 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         }
 
         const taskNodes = board == null ? [] : board.nodes.filter((n) => n.type === 'task' && !isDeliverableNode(board.nodes, n))
+        if (!isHome && board != null) {
+          getProjectAnomalyCount(project, taskNodes)
+        }
         for (const n of taskNodes) {
           const isInf = inflightIds.has(n.id)
           const status = unitImStatus(project, n, isInf)
@@ -1394,6 +1423,67 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
       },
     },
 
+    /* 2b. GET /im/tool-output?project=<dir|__home__>&threadId=<id>&callId=<cid>&name=<name>&step=<n> */
+    {
+      match: (method, sub) => method === 'GET' && sub === '/im/tool-output',
+      run: async (_req, res, u) => {
+        const project = imScopeFromUrl(u)
+        const threadId = (u.searchParams.get('threadId') ?? u.searchParams.get('id') ?? '').trim()
+        const callId = (u.searchParams.get('callId') ?? '').trim()
+        const name = (u.searchParams.get('name') ?? '').trim()
+        const stepRaw = (u.searchParams.get('step') ?? '').trim()
+        if (project === '' || threadId === '') {
+          return sendErr(res, 400, '需要 project 与 threadId 查询参数')
+        }
+        if (callId === '' && name === '') {
+          return sendErr(res, 400, '需要 callId 或 name 查询参数')
+        }
+        const scopeErr = checkStrictScopeMismatch(project, threadId)
+        if (scopeErr != null) return sendErr(res, 400, scopeErr)
+
+        const { scopeProject, isHome, homeMeta } = resolveScopeWithMeta(project)
+        let targetSid = ''
+        if (isIdeaOrHomeThreadId(threadId)) {
+          const idea = readIdeaThreads(scopeProject, homeMeta?.threadsFile).find((t) => t.id === threadId)
+          if (idea == null) return sendErr(res, 404, '该条历史记录未保留原始完整返回（仅含预览摘要）')
+          targetSid = idea.sessionId
+        } else if (isHome) {
+          return sendErr(res, 404, '该条历史记录未保留原始完整返回（仅含预览摘要）')
+        } else {
+          let loaded
+          try { loaded = load(project) } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+          const node = parseUnitIdFromThreadId(threadId, loaded.board.nodes)
+          if (node == null) return sendErr(res, 404, '该条历史记录未保留原始完整返回（仅含预览摘要）')
+          targetSid = threadId.startsWith('review:')
+            ? String(node.review?.childId ?? '').trim()
+            : String(node.childId ?? '').trim()
+        }
+
+        let rawEvents: readonly unknown[] = targetSid !== '' ? readEventsForSession(deps, targetSid) : []
+        if (rawEvents.length === 0) {
+          rawEvents = readThreadSeedEvents(deps, scopeProject, isHome, threadId, targetSid || undefined)
+        }
+        if (rawEvents.length === 0) {
+          return sendErr(res, 404, '该条历史记录未保留原始完整返回（仅含预览摘要）')
+        }
+        const stepParsed = stepRaw !== '' ? Number(stepRaw) : NaN
+        const step = Number.isFinite(stepParsed) && stepParsed > 0 ? Math.floor(stepParsed) : undefined
+        const detail = extractFullToolCallDetail(rawEvents, {
+          ...(callId !== '' ? { callId } : {}),
+          ...(name !== '' ? { name } : {}),
+          ...(step !== undefined ? { step } : {}),
+          ...(isHome ? {} : { projectDir: scopeProject }),
+        })
+        if (detail == null) {
+          return sendErr(res, 404, '该条历史记录未保留原始完整返回（仅含预览摘要）')
+        }
+        return sendJson(res, 200, { ok: true, detail })
+      },
+    },
+
     /* 2. GET /im/messages?project=<dir|__home__>&threadId=<id> */
     {
       match: (method, sub) => method === 'GET' && sub === '/im/messages',
@@ -1411,7 +1501,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (isIdeaOrHomeThreadId(threadId)) {
           const idea = readIdeaThreads(scopeProject, homeMeta?.threadsFile).find((t) => t.id === threadId)
           if (idea == null) return sendErr(res, 404, '日常会话不存在：' + threadId)
-          const rawEvents = idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
+          let rawEvents: readonly unknown[] = idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
+          if (rawEvents.length === 0) {
+            rawEvents = readThreadSeedEvents(deps, scopeProject, isHome, idea.id, idea.sessionId || undefined)
+          }
           const extracted = extractChatMessagesFromEvents(rawEvents, {
             ...(isHome ? {} : { projectDir: scopeProject }),
             expectedModel: idea.model ?? undefined,
@@ -1480,7 +1573,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const staleReview = isStaleRunningReview(project, node)
           const reviewState = staleReview ? 'error' : String(node.review?.state ?? '')
           const status = reviewState === 'running' ? 'review' : 'done'
-          const rawEvents = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
+          let rawEvents: readonly unknown[] = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
+          if (rawEvents.length === 0) {
+            rawEvents = readThreadSeedEvents(deps, project, false, 'review:' + node.id, reviewSid || undefined)
+          }
           const extracted = extractChatMessagesFromEvents(rawEvents, { projectDir: project })
           const snapshot = readThreadHistorySnapshot(deps, project, false, 'review:' + node.id)
           const useSnapshot = shouldMergeHistorySnapshotForSession({
@@ -1615,7 +1711,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           })
         }
 
-        const rawEvents = sid !== '' ? readEventsForSession(deps, sid) : []
+        let rawEvents: readonly unknown[] = sid !== '' ? readEventsForSession(deps, sid) : []
+        if (rawEvents.length === 0) {
+          rawEvents = readThreadSeedEvents(deps, project, false, fullThreadId, sid || undefined)
+        }
         const extracted = extractChatMessagesFromEvents(rawEvents, {
           projectDir: project,
           expectedModel: node.model ?? undefined,
@@ -1779,9 +1878,14 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const { scopeProject, isHome, homeMeta } = resolveScopeWithMeta(project)
         const threadsFile = homeMeta?.threadsFile
         const lockKey = threadsFile ?? scopeProject
-        const r = await withLock(lockKey, () => deleteIdeaThread(scopeProject, threadId, threadsFile))
-        if (!r.ok) {
-          return sendErr(res, r.code === 'FORBIDDEN' ? 403 : 404, r.error)
+        const delOutcome = await withLock(lockKey, () => {
+          const existing = readIdeaThreads(scopeProject, threadsFile).find((t) => t.id === threadId)
+          const deletedSessionId = String(existing?.sessionId ?? '').trim()
+          const r = deleteIdeaThread(scopeProject, threadId, threadsFile)
+          return { r, deletedSessionId }
+        })
+        if (!delOutcome.r.ok) {
+          return sendErr(res, delOutcome.r.code === 'FORBIDDEN' ? 403 : 404, delOutcome.r.error)
         }
         clearPendingConfirmsForThread(scopeProject, threadId)
         if (isHome) {
@@ -1789,11 +1893,19 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps), threadId)
             deleteImHistorySnapshot(sharedHomeImHistoryDir(assetRootOf(deps)), threadId)
             deleteImHistorySnapshot(fallbackHomeImHistoryDir(deps.stateDir), threadId)
+            deleteImSessionSeed(sharedHomeImSeedsDir(assetRootOf(deps)), threadId)
+            deleteImSessionSeed(fallbackHomeImSeedsDir(deps.stateDir), threadId)
           } catch { /* ignore */ }
           try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
         } else {
           try { deleteImHistorySnapshot(projectImHistoryDir(scopeProject), threadId) } catch { /* ignore */ }
+          try { deleteImSessionSeed(projectImSeedsDir(scopeProject), threadId) } catch { /* ignore */ }
           try { deps.cloudDaemon?.notifyLocalProjectWrite(scopeProject) } catch { /* ignore */ }
+        }
+        if (delOutcome.deletedSessionId !== '') {
+          try {
+            await disposeImSessionHandle(delOutcome.deletedSessionId)
+          } catch { /* 句柄释放异常不阻断删除响应 */ }
         }
         emitImEvent(scopeProject, { type: 'thread_updated', threadId })
         return sendJson(res, 200, { ok: true, threadId })
@@ -2380,11 +2492,64 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
       },
     },
 
-    /* 7.75. GET /im/pending-approvals（全工作台待审批会话汇总，按最早待审批时间升序） */
+    /* 7.75. GET /im/pending-approvals（全工作台待审批会话汇总，按最早待审批时间升序，自动剔除并清理已不存在的孤儿会话） */
     {
       match: (method, sub) => method === 'GET' && sub === '/im/pending-approvals',
       run: async (_req, res) => {
-        const items = listPendingApprovals()
+        const rawItems = listPendingApprovals()
+        const homeThreadsFile = homeScopeMeta(deps).threadsFile
+        let homeThreadIds: Set<string> | null = null
+        const projectIdeaIdsCache = new Map<string, Set<string>>()
+        const projectUnitIdsCache = new Map<string, Set<string> | null>()
+
+        const isThreadAlive = (project: string, threadId: string): boolean => {
+          const tid = String(threadId ?? '').trim()
+          if (tid === '') return false
+          if (project === HOME_IM_SCOPE) {
+            if (homeThreadIds == null) {
+              homeThreadIds = new Set(readIdeaThreads(HOME_IM_SCOPE, homeThreadsFile).map((t) => t.id))
+            }
+            return homeThreadIds.has(tid)
+          }
+          if (!existsSync(project)) return false
+          if (tid.startsWith('idea:')) {
+            let set = projectIdeaIdsCache.get(project)
+            if (set == null) {
+              set = new Set(readIdeaThreads(project).map((t) => t.id))
+              projectIdeaIdsCache.set(project, set)
+            }
+            return set.has(tid)
+          }
+          if (tid.startsWith('unit:') || tid.startsWith('review:')) {
+            const unitId = tid.startsWith('unit:') ? tid.slice('unit:'.length) : tid.slice('review:'.length)
+            if (unitId === '') return false
+            let unitSet = projectUnitIdsCache.get(project)
+            if (unitSet === undefined) {
+              try {
+                const board = load(project).board
+                unitSet = new Set(
+                  board.nodes
+                    .filter((n) => n.type === 'task' && n.status !== 'canceled')
+                    .map((n) => n.id),
+                )
+              } catch {
+                unitSet = null
+              }
+              projectUnitIdsCache.set(project, unitSet)
+            }
+            return unitSet != null && unitSet.has(unitId)
+          }
+          return false
+        }
+
+        const items: typeof rawItems = []
+        for (const it of rawItems) {
+          if (!isThreadAlive(it.project, it.threadId)) {
+            clearPendingConfirmsForThread(it.project, it.threadId)
+            continue
+          }
+          items.push(it)
+        }
         let totalActions = 0
         for (const it of items) totalActions += it.count
         res.writeHead(200, {

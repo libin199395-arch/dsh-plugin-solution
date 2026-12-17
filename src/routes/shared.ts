@@ -17,7 +17,7 @@ import { docHiddenIds, loadFrameworkLibrary, parseFramework, type Framework } fr
 import { parseLibraryManifest, type LibraryManifest } from '../lock.js'
 import { cardDirAbs } from '../packet.js'
 import { SNIPPET_DIR_NAME, listTemplateVars, resolveSnippetDir, type TemplateVarItem } from '../snippet.js'
-import { MATERIAL_HINTS } from '../api.js'
+import { MATERIAL_HINTS, type HostIsolationPolicyPatch } from '../api.js'
 import type { DriverDeps, WaveResult } from '../driver.js'
 import type { ExportPdfOpts } from '../pdfexport.js'
 import type { Board, Unit } from '../schema.js'
@@ -300,6 +300,14 @@ export interface RouteDeps {
   dshHome?: string
   /** 读取单个会话的原始 JSONL 事件数组（供 IM 消息中心读取历史对话与指标；单测可注入替身） */
   readSessionEvents?: (sessionId: string) => unknown[]
+  /** 实时探测宿主注册表与预设作用域中的工具清单（供 GET/POST /host-isolation 展示可用宿主工具） */
+  listHostTools?: () =>
+    | Array<{ name: string; description?: string }>
+    | Promise<Array<{ name: string; description?: string }>>
+  /** 安全探测宿主 tools 服务公开方法名列表（供 GET/POST /host-isolation 附带脱敏运行诊断） */
+  listToolsServiceMethods?: () => string[]
+  /** 插件静态配置传入的宿主工具权限默认基线覆盖 */
+  hostIsolationDefaultsOverride?: HostIsolationPolicyPatch
   /**
    * 读一个子代理会话的 token 用量（宿主 sessionQuery）；宿主没给就不显示数字，接口照样回 ok。
    * `catalog`：从锚点会话（`wb-run-<runId>`）的日志里读「子会话 → 派工标签」，历史补账用。

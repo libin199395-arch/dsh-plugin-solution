@@ -16,9 +16,30 @@ import { readProjects, rememberProject } from './routes/dialogs.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
 import { formatDraftLintFeedback, lintWrittenDraft } from './draft-lint.js'
-import { registerSolutionHostTools, type HostToolsRegistryLike } from './host-tools.js'
-import { ensureUnifiedWorkspace, inspectWorkspaceRegistryMethods, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from './workspaces.js'
-import { buildDshUserMessage, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
+import { initConfirmStore, registerSolutionHostTools, type HostToolsDeps, type HostToolsRegistryLike } from './host-tools.js'
+import {
+  SCOPED_CLEAN_PROMPT_SECTION_NAME,
+  TRANSITIONAL_SUBAGENT_OUTPUT_TOOLS,
+  clearAllPluginSessions,
+  clearObservedHostTools,
+  collectToolsFromService,
+  createHostIsolationAssembleHandler,
+  createHostIsolationPreStepHandler,
+  getHostIsolationPolicy,
+  hostIsolationToolDenialOf,
+  inspectServicePublicMethods,
+  isSessionScopedBuiltinTool,
+  isSolutionHostTool,
+  loadHostIsolationPolicyFromDisk,
+  onHostIsolationPolicyChange,
+  recordObservedHostTools,
+  safeGetScopedService,
+  sanitizePromptTemplateBraces,
+  setGlobalSolutionToolsRegistered,
+} from './host-isolation.js'
+import type { HostIsolationPolicyPatch } from './api.js'
+import { workspaceBridge } from './workspaces.js'
+import { buildDshUserMessage, cleanupLegacySharedAnchorState, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
@@ -80,6 +101,8 @@ export interface Config {
    * `<dataRoot>/scenarios/`、`<dataRoot>/library/`、`<dataRoot>/shared/`。
    */
   dataRoot: string
+  /** 可选静态宿主工具权限隔离基线覆盖（优先级：默认基线 < hostIsolation < host-isolation.json） */
+  hostIsolation?: HostIsolationPolicyPatch
 }
 
 const DEFAULTS: Config = {
@@ -102,6 +125,7 @@ const DEFAULTS: Config = {
   reviewEnabled: true,
   reviewerPreset: '',
   dataRoot: '',
+  hostIsolation: undefined,
 }
 
 type HostCtx = Context & {
@@ -687,8 +711,15 @@ export function createSharedPrefixAssembleHandler(
       const binding = getSharedPrefixForChild(cid)
       if (binding == null || binding.text === '') return assembled
       const sections = Array.isArray(assembled.sections) ? assembled.sections : []
-      const nextSection = { name: SHARED_PREFIX_SECTION_NAME, text: binding.text }
+      const sanitizedPrefix = sanitizePromptTemplateBraces(binding.text)
+      if (sections.some((s) => s?.name === SCOPED_CLEAN_PROMPT_SECTION_NAME && typeof s.text === 'string' && s.text.includes(sanitizedPrefix))) {
+        return assembled
+      }
       const existingIdx = sections.findIndex((s) => s?.name === SHARED_PREFIX_SECTION_NAME)
+      if (existingIdx >= 0 && sections[existingIdx]?.text === binding.text) {
+        return assembled
+      }
+      const nextSection = { name: SHARED_PREFIX_SECTION_NAME, text: binding.text }
       const nextSections = existingIdx >= 0
         ? sections.map((s, idx) => (idx === existingIdx ? nextSection : s))
         : [...sections, nextSection]
@@ -762,18 +793,18 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   const projectRoot = cfg.projectRoot !== '' ? expandPath(cfg.projectRoot) : join(dataRoot, 'projects')
   try { mkdirSync(projectRoot, { recursive: true }) } catch { /* 建失败不阻断装配 */ }
   /**
-   * Prompt 186：默认 `anchorCwd` 收口至 `projectRoot` 并幂等注册唯一「方案工作台」工作区，
-   * 将所有项目父锚点（仍保持普通根会话、绝不标 `origin:'subagent'`）统一收拢，清零左侧「未分组」。
+   * Prompt 399：默认会话工作目录收口至 `projectRoot`（不再向宿主自动创建假「方案工作台」工作区）；
    * 若配置里显式给了 `sessionCwd` 则尊重外部覆盖。
    */
   const anchorCwd = cfg.sessionCwd !== '' ? expandPath(cfg.sessionCwd) : projectRoot
-  const shouldRegisterUnifiedWorkspace = cfg.sessionCwd === '' || resolvePath(anchorCwd) === resolvePath(projectRoot)
 
   const log = (msg: string, data?: Record<string, unknown>): void => {
     try { ctx.logger?.info?.('[dsh-plugin-solution] ' + msg + (data == null ? '' : ' ' + JSON.stringify(data))) } catch { /* ignore */ }
   }
 
   try { mkdirSync(stateDir, { recursive: true }) } catch { /* 建目录失败不阻断装配 */ }
+  cleanupLegacySharedAnchorState(stateDir)
+  const initialIsolationPolicy = loadHostIsolationPolicyFromDisk(stateDir, cfg.hostIsolation)
 
   const tryGetSvc = (target: unknown, name: string): unknown => {
     if (target == null || typeof target !== 'object') return undefined
@@ -787,6 +818,8 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   }
 
   let injectedSpeechToText: unknown
+  let injectedAgents: unknown
+  let injectedAgentPresets: unknown
   try {
     ctx.inject(['speechToText'], (sttSub) => {
       const found = tryGetSvc(sttSub, 'speechToText')
@@ -797,9 +830,21 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       }
     })
   } catch { /* 旧宿主未提供 speechToText 注入时静默降级 */ }
+  try {
+    ctx.inject(['agentPresets'], (apSub) => {
+      const found = tryGetSvc(apSub, 'agentPresets')
+      injectedAgentPresets = found
+      log('agentPresets service injected', { available: found != null })
+      return () => {
+        if (injectedAgentPresets === found) injectedAgentPresets = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 agentPresets 注入时静默降级 */ }
 
   const resolve = (name: string): unknown => {
     if (name === 'speechToText' && injectedSpeechToText != null) return injectedSpeechToText
+    if (name === 'agents' && injectedAgents != null) return injectedAgents
+    if (name === 'agentPresets' && injectedAgentPresets != null) return injectedAgentPresets
     const direct = tryGetSvc(ctx, name)
     if (direct != null) return direct
     const root = (ctx as unknown as { root?: unknown }).root
@@ -810,48 +855,82 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     return undefined
   }
 
-  /** Prompt 186 / 301：幂等注册唯一「方案工作台」统一工作区并记录一次 workspaceRegistry 公开方法探测日志 */
-  let workspaceMethodsLogged = false
-  const registerUnifiedWorkspace = (resolver: (n: string) => unknown): void => {
-    if (!shouldRegisterUnifiedWorkspace) return
-    if (!workspaceMethodsLogged) {
-      const methods = inspectWorkspaceRegistryMethods(resolver)
-      if (methods.length > 0) {
-        workspaceMethodsLogged = true
-        log('workspaceRegistry methods', { methods })
-      }
-    }
-    void ensureUnifiedWorkspace(workspaceBridge(resolver), anchorCwd, UNIFIED_WORKSPACE_TITLE)
-      .then((ws) => {
-        if (ws != null) log('unified workspace ready', { id: ws.id, title: ws.title, path: ws.path })
-      })
-      .catch(() => { /* 静默降级，不阻断启动 */ })
-  }
-  try {
-    ctx.inject(['workspaceRegistry'], (wsub) => {
-      const resolveFromWsub = (n: string): unknown => {
-        const s = wsub as unknown as { get?: (x: string) => unknown }
-        if (typeof s.get === 'function') {
-          try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
-        }
-        return resolve(n)
-      }
-      registerUnifiedWorkspace(resolveFromWsub)
-    })
-  } catch { /* 旧宿主未暴露 workspaceRegistry 注入时由 webServer / driver 兜底 */ }
-
   /**
-   * 子代理取材范围闸门（2026-11-22）+ Prompt 188 / Prompt 196 / Prompt 197 方案工作台原生聊天工具注册与写手静默隔离：
-   *  - driver 派工时登记 childId → 允许的路径，在 read / glob / grep / write / edit / pwsh 及全部 9 个跨项目聊天工具上拦；
-   *  - 宿主暴露 `tools.register` 时默认注册 9 个原生工作台工具并在卸载时逐一 dispose，受控写手/审稿子代理调用时自动拒绝。
+   * 子代理取材范围闸门（2026-11-22）+ Prompt 188 / Prompt 196 / Prompt 197 / Prompt 404：
+   *  - driver 派工时登记 childId → 允许的路径，在 read / glob / grep / write / edit / pwsh 及跨项目聊天工具上拦截；
+   *  - 默认仅在工作台 IM 助手 `setup(agentCtx)` 局部注册 16 个 `solution_*` 工具，宿主普通聊天与写手/审稿天生 0 个；
+   *  - 支持通过「插件配置 → 仅在工作台内提供工作台工具」开关热切换全局注册/注销。
    */
   let cloudDaemonRef: ReturnType<typeof createCloudSyncDaemon> | null = null
   let driverDepsRef: DriverDeps | null = null
+  const solutionHostToolsDeps: HostToolsDeps = {
+    stateDir,
+    dataRoot,
+    dialogsRoot,
+    projectRoot,
+    scenarioRoots: effectiveScenarioRoots,
+    workspaces: workspaceBridge(resolve),
+    get driver() {
+      return driverDepsRef ?? undefined
+    },
+    usage: {
+      read: async (sessionId: string) => {
+        const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+        const events = readSessionLog(dshHome, sessionId)
+        if (events.length === 0) return null
+        return foldEvents(events, Date.now())
+      },
+    },
+    cloudDaemon: {
+      notifyLocalProjectWrite: (projectDir: string) => {
+        cloudDaemonRef?.notifyLocalProjectWrite(projectDir)
+      },
+      notifyLocalAssetsWrite: () => {
+        cloudDaemonRef?.notifyLocalAssetsWrite()
+      },
+    },
+    resolveScenario: (board: Board): Scenario | null => resolveBoardScenario(board, effectiveScenarioRoots),
+    log,
+  }
+  initConfirmStore(solutionHostToolsDeps)
+
+  let globalToolsRef: HostToolsRegistryLike | null = null
+  let offGlobalSolutionTools: (() => void) | null = null
+  const disposeGlobalSolutionTools = (): void => {
+    if (offGlobalSolutionTools != null) {
+      const off = offGlobalSolutionTools
+      offGlobalSolutionTools = null
+      try { off() } catch { /* 卸载幂等 */ }
+    }
+    setGlobalSolutionToolsRegistered(false)
+  }
+  const syncGlobalSolutionTools = (hideInHostChat: boolean): void => {
+    if (hideInHostChat) {
+      disposeGlobalSolutionTools()
+      return
+    }
+    if (offGlobalSolutionTools != null) {
+      setGlobalSolutionToolsRegistered(true)
+      return
+    }
+    const targetTools = globalToolsRef ?? (resolve('tools') as HostToolsRegistryLike | undefined)
+    if (targetTools == null || typeof targetTools.register !== 'function') {
+      setGlobalSolutionToolsRegistered(false)
+      return
+    }
+    offGlobalSolutionTools = registerSolutionHostTools(targetTools, solutionHostToolsDeps)
+    setGlobalSolutionToolsRegistered(true)
+  }
+  const offPolicyChange = onHostIsolationPolicyChange((nextPolicy) => {
+    syncGlobalSolutionTools(nextPolicy.hideSolutionToolsInHostChat)
+  })
+
   try {
     ctx.inject(['tools'], (tsub) => {
       const tools = (tsub as unknown as {
         tools?: HostToolsRegistryLike & { guard?: (fn: (exec: unknown) => string | undefined) => () => void }
       }).tools
+      globalToolsRef = tools ?? null
       const disposers: Array<() => void> = []
 
       if (tools?.guard == null) {
@@ -861,6 +940,17 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
           const e = exec as { name?: unknown; arguments?: unknown; agent?: { id?: unknown; cwd?: unknown }; cwd?: unknown }
           const cid = String(e.agent?.id ?? '')
           const toolName = String(e.name ?? '')
+          if (toolName.trim() !== '') {
+            recordObservedHostTools([{ name: toolName }])
+          }
+          const isoReason = hostIsolationToolDenialOf({ sessionId: cid, agent: e.agent, toolName })
+          if (isoReason != null) {
+            log('host-isolation guard blocked', { sessionId: cid, tool: toolName, reason: isoReason })
+            if (readScopeOf(cid) != null && cid !== '') {
+              try { recordReadscopeDenial(cid, toolName, isoReason, e.arguments) } catch { /* 静默降级 */ }
+            }
+            return isoReason
+          }
           const scope = readScopeOf(cid)
           if (scope != null) {
             const reason = denialOf(scope, { name: toolName, args: e.arguments })
@@ -890,39 +980,11 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
         log('read-scope guard registered（read/glob/grep 按派工范围放行）')
       }
 
-      const offChatTools = registerSolutionHostTools(tools, {
-        stateDir,
-        dataRoot,
-        dialogsRoot,
-        projectRoot,
-        scenarioRoots: effectiveScenarioRoots,
-        workspaces: workspaceBridge(resolve),
-        get driver() {
-          return driverDepsRef ?? undefined
-        },
-        usage: {
-          read: async (sessionId: string) => {
-            const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-            const events = readSessionLog(dshHome, sessionId)
-            if (events.length === 0) return null
-            return foldEvents(events, Date.now())
-          },
-        },
-        cloudDaemon: {
-          notifyLocalProjectWrite: (projectDir: string) => {
-            cloudDaemonRef?.notifyLocalProjectWrite(projectDir)
-          },
-          notifyLocalAssetsWrite: () => {
-            cloudDaemonRef?.notifyLocalAssetsWrite()
-          },
-        },
-        resolveScenario: (board: Board): Scenario | null => resolveBoardScenario(board, effectiveScenarioRoots),
-        log,
-      })
-      disposers.push(offChatTools)
+      syncGlobalSolutionTools(getHostIsolationPolicy().hideSolutionToolsInHostChat)
 
-      if (disposers.length === 0) return
       return () => {
+        disposeGlobalSolutionTools()
+        if (globalToolsRef === tools) globalToolsRef = null
         for (let i = disposers.length - 1; i >= 0; i -= 1) {
           try { disposers[i]() } catch { /* 卸载幂等 */ }
         }
@@ -931,6 +993,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   } catch (e) {
     log('tools 注入注册失败', { error: e instanceof Error ? e.message : String(e) })
   }
+  syncGlobalSolutionTools(initialIsolationPolicy.hideSolutionToolsInHostChat)
 
   /**
    * Prompt 174：按能力探测优雅订阅宿主 `tools/result` 与 `session/event` 事件，
@@ -953,22 +1016,156 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       // Prompt 189：订阅 tools/post-execute 瀑布钩子，写手落盘后零 Token 即时自检引导原地自修
       const offPostExec = bus.on('tools/post-execute', createDraftPostExecuteHandler(log) as (...args: unknown[]) => unknown)
       if (typeof offPostExec === 'function') imEventOffs.push(offPostExec)
-      // Prompt 190：订阅 system-prompt/assemble 瀑布钩子，为命中公共底座的写手子代理注入字节级稳定前置 KV 缓存
-      const offSysPrompt = bus.on('system-prompt/assemble', createSharedPrefixAssembleHandler(log) as (...args: unknown[]) => unknown)
-      if (typeof offSysPrompt === 'function') {
-        setSharedPrefixHookActive(true)
-        let released = false
-        imEventOffs.push(() => {
-          if (!released) {
-            released = true
-            setSharedPrefixHookActive(false)
-          }
-          offSysPrompt()
-        })
-      }
     }
   } catch {
     /* 旧宿主未暴露事件总线时静默降级，不影响既有功能 */
+  }
+
+  /**
+   * Prompt 190 + Prompt 397 + Prompt 401：
+   *  - 优先通过 `ctx.inject(['systemPrompt'], ...)` 与 `ctx.inject(['agents'], ...)` 在对应服务 Cordis 域内
+   *    挂载 `system-prompt/assemble` 与 `agent/pre-step` 全局瀑布钩子，确保宿主普通聊天与外部会话稳定命中；
+   *  - 若 `ctx.inject` 同步阶段未回调（旧宿主或极简单测替身），先在 `ctx.on` 挂载兜底，待服务注入完成后
+   *    平滑移交且保证唯一挂载与卸载幂等。
+   */
+  const sharedPrefixAssemble = createSharedPrefixAssembleHandler(log)
+  const hostIsolationAssemble = createHostIsolationAssembleHandler(log)
+  const combinedSysPromptAssemble = (async (
+    assembly: PromptAssemblyLike,
+    context: unknown,
+    next: () => Promise<PromptAssemblyLike>,
+  ) => (
+    await hostIsolationAssemble(assembly, context, () => sharedPrefixAssemble(assembly, context, next))
+  )) as (...args: unknown[]) => unknown
+
+  const mountedSysPromptBuses = new WeakSet<object>()
+  let sysPromptActiveCount = 0
+  let sysPromptActiveFlag = false
+  const bumpSysPromptActive = (delta: number): void => {
+    sysPromptActiveCount = Math.max(0, sysPromptActiveCount + delta)
+    if (sysPromptActiveCount > 0 && !sysPromptActiveFlag) {
+      sysPromptActiveFlag = true
+      setSharedPrefixHookActive(true)
+    } else if (sysPromptActiveCount === 0 && sysPromptActiveFlag) {
+      sysPromptActiveFlag = false
+      setSharedPrefixHookActive(false)
+    }
+  }
+
+  const mountSysPromptHook = (targetBus: unknown): (() => void) | null => {
+    if (targetBus == null || typeof targetBus !== 'object') return null
+    if (mountedSysPromptBuses.has(targetBus)) return null
+    const bus = targetBus as {
+      on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
+    }
+    if (typeof bus.on !== 'function') return null
+    const off = bus.on('system-prompt/assemble', combinedSysPromptAssemble)
+    mountedSysPromptBuses.add(targetBus)
+    bumpSysPromptActive(1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      mountedSysPromptBuses.delete(targetBus)
+      bumpSysPromptActive(-1)
+      if (typeof off === 'function') {
+        try { off() } catch { /* 卸载幂等 */ }
+      }
+    }
+  }
+
+  let injectedSysPromptMounted = false
+  let fallbackSysPromptOff: (() => void) | null = null
+  const disposeFallbackSysPrompt = (): void => {
+    if (fallbackSysPromptOff == null) return
+    const fn = fallbackSysPromptOff
+    fallbackSysPromptOff = null
+    fn()
+  }
+
+  try {
+    ctx.inject(['systemPrompt'], (spSub) => {
+      disposeFallbackSysPrompt()
+      const offSub = mountSysPromptHook(spSub)
+      if (offSub == null) return
+      injectedSysPromptMounted = true
+      const cleanup = (): void => {
+        injectedSysPromptMounted = false
+        offSub()
+      }
+      imEventOffs.push(cleanup)
+      return cleanup
+    })
+  } catch { /* 注入异常时走下方 ctx.on 兜底 */ }
+
+  if (!injectedSysPromptMounted) {
+    try {
+      const offFallback = mountSysPromptHook(ctx)
+      if (offFallback != null) {
+        fallbackSysPromptOff = offFallback
+        imEventOffs.push(disposeFallbackSysPrompt)
+      }
+    } catch { /* 旧宿主无 on 时静默降级 */ }
+  }
+
+  const hostIsolationPreStep = createHostIsolationPreStepHandler(log) as (...args: unknown[]) => unknown
+  const mountedPreStepBuses = new WeakSet<object>()
+  const mountPreStepHook = (targetBus: unknown): (() => void) | null => {
+    if (targetBus == null || typeof targetBus !== 'object') return null
+    if (mountedPreStepBuses.has(targetBus)) return null
+    const bus = targetBus as {
+      on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
+    }
+    if (typeof bus.on !== 'function') return null
+    const off = bus.on('agent/pre-step', hostIsolationPreStep)
+    mountedPreStepBuses.add(targetBus)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      mountedPreStepBuses.delete(targetBus)
+      if (typeof off === 'function') {
+        try { off() } catch { /* 卸载幂等 */ }
+      }
+    }
+  }
+
+  let injectedPreStepMounted = false
+  let fallbackPreStepOff: (() => void) | null = null
+  const disposeFallbackPreStep = (): void => {
+    if (fallbackPreStepOff == null) return
+    const fn = fallbackPreStepOff
+    fallbackPreStepOff = null
+    fn()
+  }
+
+  try {
+    ctx.inject(['agents'], (agSub) => {
+      const foundAgents = tryGetSvc(agSub, 'agents')
+      if (foundAgents != null) injectedAgents = foundAgents
+      disposeFallbackPreStep()
+      const offSub = mountPreStepHook(agSub)
+      if (offSub != null) injectedPreStepMounted = true
+      const cleanup = (): void => {
+        if (foundAgents != null && injectedAgents === foundAgents) injectedAgents = undefined
+        if (offSub != null) {
+          injectedPreStepMounted = false
+          offSub()
+        }
+      }
+      imEventOffs.push(cleanup)
+      return cleanup
+    })
+  } catch { /* 注入异常时走下方 ctx.on 兜底 */ }
+
+  if (!injectedPreStepMounted) {
+    try {
+      const offFallback = mountPreStepHook(ctx)
+      if (offFallback != null) {
+        fallbackPreStepOff = offFallback
+        imEventOffs.push(disposeFallbackPreStep)
+      }
+    } catch { /* 旧宿主无 on 时静默降级 */ }
   }
 
   /**
@@ -1059,6 +1256,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     if (ws == null) throw new Error('dsh-plugin-solution 需要 webServer 服务（web profile 才提供）')
     const resolveFromSub = (n: string): unknown => {
       if (n === 'speechToText' && injectedSpeechToText != null) return injectedSpeechToText
+      if (n === 'agentPresets' && injectedAgentPresets != null) return injectedAgentPresets
       const fromSub = tryGetSvc(sub, n)
       if (fromSub != null) return fromSub
       return resolve(n)
@@ -1069,9 +1267,9 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       available: hostSpeechToText.isAvailable(),
       diag: hostSpeechToText.diagnose?.() ?? '',
     })
-    registerUnifiedWorkspace(resolveFromSub)
     const hostDriverDeps: DriverDeps = {
       resolve: (n) => {
+        if (n === 'agentPresets' && injectedAgentPresets != null) return injectedAgentPresets
         const s = sub as unknown as { get?: (x: string) => unknown }
         if (typeof s.get === 'function') {
           try { const v = s.get(n); if (v != null) return v } catch { /* 继续 */ }
@@ -1110,6 +1308,11 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
         },
       },
       listProtectedProjects: () => readProjects(stateDir).map((p) => p.path),
+      directAgent: true,
+      registerImSessionTools: (agentCtx: unknown) => {
+        const t = safeGetScopedService<HostToolsRegistryLike>(agentCtx, 'tools')
+        if (t != null) registerSolutionHostTools(t, solutionHostToolsDeps)
+      },
     }
     driverDepsRef = hostDriverDeps
     const off = mountRoutes(ws as never, {
@@ -1127,6 +1330,101 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       readSessionEvents: (sessionId: string) => {
         const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
         return readSessionLog(dshHome, sessionId)
+      },
+      hostIsolationDefaultsOverride: cfg.hostIsolation,
+      listToolsServiceMethods: () => inspectServicePublicMethods(resolveFromSub('tools')),
+      listHostTools: async () => {
+        try {
+          const t = resolveFromSub('tools')
+          if (t == null || typeof t !== 'object') return []
+          const byName = new Map<string, { name: string; description?: string }>()
+          const absorb = (
+            entries: ReadonlyArray<{ name: string; description?: string }>,
+            agentLike?: unknown,
+          ): void => {
+            for (const item of entries) {
+              const toolName = item.name.trim()
+              if (toolName === '') continue
+              const lower = toolName.toLowerCase()
+              if (isSolutionHostTool(lower) || TRANSITIONAL_SUBAGENT_OUTPUT_TOOLS.has(lower)) continue
+              if (agentLike != null && isSessionScopedBuiltinTool(undefined, lower, agentLike)) continue
+              const desc = typeof item.description === 'string' && item.description.trim() !== ''
+                ? item.description.trim()
+                : undefined
+              const prev = byName.get(lower)
+              if (prev != null) {
+                if (prev.description == null && desc != null) {
+                  byName.set(lower, { name: prev.name, description: desc })
+                }
+                continue
+              }
+              byName.set(lower, desc != null ? { name: toolName, description: desc } : { name: toolName })
+            }
+          }
+          try { absorb(collectToolsFromService(t)) } catch { /* 忽略全局枚举异常 */ }
+          const agentsSvc = resolveFromSub('agents') as { list?: () => unknown } | undefined
+          if (agentsSvc != null && typeof agentsSvc.list === 'function') {
+            try {
+              const liveAgents = agentsSvc.list()
+              const iterable = Array.isArray(liveAgents)
+                ? liveAgents
+                : (liveAgents instanceof Map
+                  ? [...liveAgents.values()]
+                  : (liveAgents != null
+                    && typeof liveAgents === 'object'
+                    && typeof (liveAgents as { [Symbol.iterator]?: unknown })[Symbol.iterator] === 'function'
+                    ? [...(liveAgents as Iterable<unknown>)]
+                    : []))
+              for (const ag of iterable) {
+                if (ag == null) continue
+                try { absorb(collectToolsFromService(t, ag), ag) } catch { /* 单个活体 agent 探测失败不阻断其余 */ }
+              }
+            } catch { /* 忽略 agents.list 异常 */ }
+          }
+          const presetsSvc = resolveFromSub('agentPresets') as {
+            acquireScope?: (id?: string) => Promise<unknown> | unknown
+          } | undefined
+          if (presetsSvc != null && typeof presetsSvc.acquireScope === 'function') {
+            let lease: unknown = null
+            const cleanPreset = String(cfg.agentPreset ?? '').trim()
+            try {
+              if (cleanPreset !== '') {
+                try {
+                  lease = await presetsSvc.acquireScope(cleanPreset)
+                } catch {
+                  lease = await presetsSvc.acquireScope()
+                }
+              } else {
+                lease = await presetsSvc.acquireScope()
+              }
+              if (lease != null && typeof lease === 'object') {
+                const leaseKey = (lease as { key?: unknown }).key
+                if (leaseKey != null) {
+                  try {
+                    absorb(collectToolsFromService(t, leaseKey))
+                  } catch { /* 忽略预设作用域工具枚举异常 */ }
+                }
+              }
+            } catch { /* 忽略 acquireScope 失败，不影响其余工具探测来源 */ } finally {
+              if (lease != null && typeof lease === 'object') {
+                const asyncDisp = (lease as { [Symbol.asyncDispose]?: unknown })[Symbol.asyncDispose]
+                const syncDisp = (lease as { dispose?: unknown }).dispose
+                if (typeof asyncDisp === 'function') {
+                  try {
+                    await (asyncDisp as () => Promise<unknown> | unknown).call(lease)
+                  } catch { /* 忽略租约异步释放异常 */ }
+                } else if (typeof syncDisp === 'function') {
+                  try {
+                    await (syncDisp as () => Promise<unknown> | unknown).call(lease)
+                  } catch { /* 忽略租约释放异常 */ }
+                }
+              }
+            }
+          }
+          return [...byName.values()]
+        } catch {
+          return []
+        }
       },
       /**
        * 工作区桥（v0.26.0）：新建项目时注册工作区 / 关联已有工作区时按 id 找路径。
@@ -1177,9 +1475,13 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   })
 
   return () => {
+    try { offPolicyChange() } catch { /* 卸载幂等 */ }
+    disposeGlobalSolutionTools()
     for (const offEv of imEventOffs) {
       try { offEv() } catch { /* 卸载幂等 */ }
     }
     try { cloudDaemon.stop() } catch { /* 卸载幂等 */ }
+    clearAllPluginSessions()
+    clearObservedHostTools()
   }
 }

@@ -14,7 +14,7 @@ import { bundleProjectKnowledgeSnapshots } from '../knowledge.js'
 import { parseScenario, scenarioIdOf } from '../scenario.js'
 import { isDeliverableNode, type Board } from '../schema.js'
 import { buildZip, parseZip, type ZipEntryInput } from '../zip.js'
-import { collectBundledSkills, collectSkillNamesFromCmd, type ConflictStrategy, findSkillDir, isExistingDir, isInsideDir, isLocalProjectRuntimeFile, type ProjectImportResult, type ProjectPackManifest, readBoardJsonOf, resolveHostSkillsRoot, SAFE_SKILL_NAME_RE, walkFiles } from './scenario-transfer.js'
+import { collectBundledSkills, collectSkillNamesFromCmd, type ConflictStrategy, findSkillDir, isExistingDir, isInsideDir, isLocalProjectRuntimeFile, type ProjectImportResult, type ProjectPackManifest, readBoardJsonOf, replaceSkillDirClean, resolveHostSkillsRoot, SAFE_SKILL_NAME_RE, walkFiles } from './scenario-transfer.js'
 
 /** 导出 100% 自包含的项目 `.zip` 交接包（纯内存固化格式快照 + 封面快照 + 运行时技能兜底，不修改源项目磁盘） */
 export function exportProjectZip(
@@ -262,8 +262,10 @@ export function importProjectZip(
     writeFileSyncRetry(boardHit.path, JSON.stringify(boardHit.board, null, 2))
   }
 
-  // 3. 仅运行时技能兜底：默认仅落盘工作台私有 `<dataRoot>/skills/`（仅补缺、绝不覆盖本地）；显式 syncSkillsToHost: true 时才额外复制到全局目录
+  // 3. 仅运行时技能兜底：默认仅落盘工作台私有 `<dataRoot>/skills/`（仅补缺、绝不覆盖本地）；
+  //    显式 overwriteSkills: true 时整目录安全替换清除旧冗余文件；显式 syncSkillsToHost: true 时额外同步到全局目录
   const syncSkillsToHost = opts.syncSkillsToHost === true
+  const overwriteSkills = opts.overwriteSkills === true
   const hostSkillsRoot = resolveHostSkillsRoot(opts.hostSkillsRoot)
   const dataSkillsBase = join(dataRoot, 'skills')
   const bundledProjectSkills = collectBundledSkills(files, 'project-skills/')
@@ -273,7 +275,9 @@ export function importProjectZip(
   for (const [skillName, skillEntries] of [...bundledProjectSkills.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     let installed = false
     const dataSkillDir = join(dataSkillsBase, skillName)
-    if (!isExistingDir(dataSkillDir)) {
+    if (overwriteSkills) {
+      if (replaceSkillDirClean(dataSkillsBase, skillName, skillEntries)) installed = true
+    } else if (!isExistingDir(dataSkillDir)) {
       for (const { relParts, buf } of skillEntries) {
         const dest = join(dataSkillDir, ...relParts)
         if (!isInsideDir(dataSkillsBase, dest)) continue
@@ -284,7 +288,9 @@ export function importProjectZip(
     }
     if (syncSkillsToHost) {
       const hostSkillDir = join(hostSkillsRoot, skillName)
-      if (!isExistingDir(hostSkillDir)) {
+      if (overwriteSkills) {
+        if (replaceSkillDirClean(hostSkillsRoot, skillName, skillEntries)) installed = true
+      } else if (!isExistingDir(hostSkillDir)) {
         for (const { relParts, buf } of skillEntries) {
           const dest = join(hostSkillDir, ...relParts)
           if (!isInsideDir(hostSkillsRoot, dest)) continue

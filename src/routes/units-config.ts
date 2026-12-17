@@ -6,14 +6,21 @@
  * /unit/template/preview、/content/status、/content/diff、/content/merge、
  * /content/batch-reset、/unit/add、/unit/remove、/unit/complete。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
 import { outputAbs } from '../artifact.js'
 import { renameSyncRetry } from '../fsretry.js'
 import { hasFreezeEvidence, isProjectInfoForm, type Board, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
-import { SKILLS_ROOT } from '../scope.js'
+import { clearUnitAlert } from '../driver.js'
+import {
+  adoptHostSkill,
+  deletePrivateSkill,
+  listSkillCatalog,
+  readSkillFileList,
+  resolveSkillSource,
+} from '../transfer.js'
 import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import {
   briefOf,
@@ -26,7 +33,7 @@ import {
 } from '../briefkit.js'
 import { applyHunks, contentDiffOf, contentStatusOf, sha1OfText } from '../contentlink.js'
 import { completeHumanUnits } from '../review.js'
-import { addUnit, applyUnitEdit, deriveRenamedOutputRel, removeUnit, removeUnitsBatch, type NewUnit, type UnitPatch } from '../edit.js'
+import { addUnit, applyUnitEdit, batchEditUnitDeps, deriveRenamedOutputRel, removeUnit, removeUnitsBatch, type NewUnit, type UnitPatch } from '../edit.js'
 import {
   INSTRUCTION_MAX_BYTES, instructionPath, isSafeInstructionId,
   readInstructionText, removeInstructionText, writeInstructionText,
@@ -373,56 +380,65 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
       match: (method, sub) => method === 'GET' && sub === '/skills',
       run: async (_req, res) => {
         try {
-          const readTitle = (mdPath: string): string => {
-            try {
-              const md = readFileSync(mdPath, 'utf8')
-              const m = md.match(/^#\s+(.+)$/m)
-              return m == null ? '' : String(m[1]).trim()
-            } catch {
-              return ''
-            }
-          }
-          const scanSkillsDir = (rootDir: string): Map<string, string> => {
-            const out = new Map<string, string>()
-            if (!rootDir || !existsSync(rootDir)) return out
-            try {
-              for (const e of readdirSync(rootDir, { withFileTypes: true })) {
-                if (!e.isDirectory()) continue
-                const mdPath = join(rootDir, e.name, 'SKILL.md')
-                if (!existsSync(mdPath)) continue
-                out.set(e.name, readTitle(mdPath))
-              }
-            } catch { /* 目录不可读时静默跳过 */ }
-            return out
-          }
-
-          const assetSkillsDir = join(assetRootOf(deps), 'skills')
-          const hostSkillsDir = (typeof deps.hostSkillsRoot === 'string' && deps.hostSkillsRoot.trim() !== '')
-            ? deps.hostSkillsRoot.trim()
-            : SKILLS_ROOT
-
-          const assetMap = scanSkillsDir(assetSkillsDir)
-          const hostMap = scanSkillsDir(hostSkillsDir)
-
-          const merged = new Map<string, { name: string; title: string; source: 'asset' | 'host' | 'both' }>()
-          for (const [name, title] of assetMap.entries()) {
-            const inHost = hostMap.has(name)
-            const fallbackTitle = inHost ? (hostMap.get(name) ?? '') : ''
-            merged.set(name, {
-              name,
-              title: title !== '' ? title : fallbackTitle,
-              source: inHost ? 'both' : 'asset',
-            })
-          }
-          for (const [name, title] of hostMap.entries()) {
-            if (merged.has(name)) continue
-            merged.set(name, { name, title, source: 'host' })
-          }
-
-          const skills = [...merged.values()].sort((a, b) => a.name.localeCompare(b.name))
+          const skills = listSkillCatalog(assetRootOf(deps), { hostSkillsRoot: deps.hostSkillsRoot })
           return sendJson(res, 200, { ok: true, skills })
         } catch (e) {
           return sendJson(res, 200, { ok: true, skills: [], error: e instanceof Error ? e.message : String(e) })
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/skills/files',
+      run: async (_req, res, u) => {
+        const name = (u.searchParams.get('name') ?? '').trim()
+        if (name === '') return sendErr(res, 400, '需要 name（技能目录名）')
+        try {
+          const dataRoot = assetRootOf(deps)
+          const opts = { hostSkillsRoot: deps.hostSkillsRoot }
+          const files = readSkillFileList(dataRoot, name, opts)
+          const source = resolveSkillSource(dataRoot, name, opts) ?? 'asset'
+          return sendJson(res, 200, { ok: true, name, source, files })
+        } catch (e) {
+          const status = (e as { status?: number }).status === 404 ? 404 : 400
+          return sendErr(res, status, errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/skills/adopt',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const name = typeof body.name === 'string' ? body.name.trim() : ''
+        if (name === '') return sendErr(res, 400, '需要 name（技能目录名）')
+        try {
+          const result = adoptHostSkill(assetRootOf(deps), name, deps.hostSkillsRoot)
+          if (result.adopted) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          }
+          return sendJson(res, 200, { ok: true, ...result })
+        } catch (e) {
+          const status = (e as { status?: number }).status === 404 ? 404 : 400
+          return sendErr(res, status, errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/skills/delete',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const name = typeof body.name === 'string' ? body.name.trim() : ''
+        if (name === '') return sendErr(res, 400, '需要 name（技能目录名）')
+        try {
+          const result = deletePrivateSkill(assetRootOf(deps), name)
+          try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          return sendJson(res, 200, { ok: true, ...result })
+        } catch (e) {
+          const status = (e as { status?: number }).status === 404 ? 404 : 400
+          return sendErr(res, status, errText(e))
         }
       },
     },
@@ -1416,8 +1432,10 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const r = removeUnit(loaded.board, id, { force: body.force === true })
           if (r.changed.length === 0) return sendErr(res, 400, r.skipped[0]?.reason ?? '删除失败', { skipped: r.skipped })
           const saved = save(project, loaded.board, { actor: 'human:remove' })
+          const removedIds = r.removed ?? [id]
+          for (const rid of removedIds) clearUnitAlert(project, rid)
           appendEvent(project, { kind: 'board_edit', id, mode: 'remove', version: saved.version })
-          return sendJson(res, 200, { ok: true, removed: r.removed ?? [id], skipped: r.skipped })
+          return sendJson(res, 200, { ok: true, removed: removedIds, skipped: r.skipped })
         })
       },
     },
@@ -1442,8 +1460,55 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             return sendErr(res, 400, r.skipped[0]?.reason ?? '批量删除失败', { skipped: r.skipped })
           }
           const saved = save(project, loaded.board, { actor: 'human:batch-remove' })
+          for (const rid of removed) clearUnitAlert(project, rid)
           appendEvent(project, { kind: 'board_edit', id: removed[0], ids: removed, mode: 'batch-remove', version: saved.version })
           return sendJson(res, 200, { ok: true, removed, skipped: r.skipped })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/units/batch-deps',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (!Array.isArray(body.updates) || body.updates.length === 0) {
+          return sendErr(res, 400, '需要 updates（非空依赖修改数组）')
+        }
+        const updates: Array<{ id: string; deps: string[] }> = []
+        for (const raw of body.updates as unknown[]) {
+          if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) {
+            return sendErr(res, 400, 'updates 每项必须为 { id, deps } 对象')
+          }
+          const rec = raw as { id?: unknown; deps?: unknown }
+          const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+          if (id === '' || !Array.isArray(rec.deps)) {
+            return sendErr(res, 400, 'updates 每项必须包含非空字符串 id 与 deps 数组')
+          }
+          const depsList: string[] = []
+          for (const d of rec.deps) {
+            if (typeof d !== 'string') return sendErr(res, 400, 'deps 数组元素必须为字符串')
+            depsList.push(d)
+          }
+          updates.push({ id, deps: depsList })
+        }
+        return await withLock(project, () => {
+          const loaded = load(project)
+          if (loaded.errors.length > 0) {
+            return sendErr(res, 409, '节点表校验未通过，先修这些再配置依赖：', { code: 'BOARD_INVALID', errors: loaded.errors })
+          }
+          const seen = loaded.board.version
+          const r = batchEditUnitDeps(loaded.board, updates)
+          if (r.changed.length === 0) {
+            return sendErr(res, 400, r.skipped[0]?.reason ?? '没有依赖改动', { skipped: r.skipped })
+          }
+          const saved = save(project, loaded.board, { actor: 'human:batch-deps', expectVersion: seen })
+          invalidateStateSnapshot(project)
+          appendEvent(project, { kind: 'board_edit', id: r.changed[0], ids: r.changed, mode: 'batch-deps', version: saved.version })
+          try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
+          return sendJson(res, 200, { ok: true, changed: r.changed, version: saved.version })
         })
       },
     },

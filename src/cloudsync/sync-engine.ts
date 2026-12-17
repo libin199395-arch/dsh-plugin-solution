@@ -8,12 +8,22 @@ import { mirrorLegacyAsrConfigToShared } from '../asr.js'
 import { safeNamePart } from '../cover.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { mirrorHomeThreadsToShared, projectImHistoryDir, readImHistorySnapshot, sharedHomeImHistoryDir, sharedHomeImThreadsFile, syncHomeThreadsFromShared, writeImHistorySnapshot } from '../imhistory.js'
+import { persistImSessionSeed, projectImSeedsDir, sharedHomeImSeedsDir } from '../imseeds.js'
 import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from '../imstore.js'
 import type { Board } from '../schema.js'
 import { extractChatMessagesFromEvents } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
 import { buildZip, parseZip } from '../zip.js'
-import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_CONCURRENCY, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+
+type SettledBox<T> = { ok: true; value: T } | { ok: false; error: unknown }
+
+function settlePromise<T>(p: Promise<T>): Promise<SettledBox<T>> {
+  return p.then(
+    (value): SettledBox<T> => ({ ok: true, value }),
+    (error): SettledBox<T> => ({ ok: false, error }),
+  )
+}
 
 /** 汇总本地项目、云端项目与全局资产库的同步状态总览 */
 export async function getCloudOverview(opts: {
@@ -21,16 +31,23 @@ export async function getCloudOverview(opts: {
   dataRoot: string
   projectRoot: string
   fetchFn?: FetchFn
+  retryBaseDelayMs?: number
 }): Promise<CloudOverviewResult> {
   const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn)
   const cfg = readAuthConfig(opts.stateDir)
   const remoteRoot = cfg.remoteRoot
   const proxyUrl = cfg.proxyUrl
+  const baseDelayMs = opts.retryBaseDelayMs
 
   // 1. 并行启动远端项目目录列举与资产库 manifest 拉取，同时在本地完成项目与资产库扫描（哈希缓存毫秒级）
+  // 在同一微任务立即挂上 settlePromise，彻底消灭任意一方提前 reject 或提前跳出导致的悬空 Promise / unhandledRejection
   const remoteProjectsDir = `${remoteRoot}/projects`
-  const remoteEntriesPromise = listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl)
-  const remoteAssetsPromise = fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl)
+  const remoteEntriesPromise = settlePromise(
+    listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl, baseDelayMs),
+  )
+  const remoteAssetsPromise = settlePromise(
+    fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl, undefined, baseDelayMs),
+  )
 
   const localMap = new Map<string, {
     projectName: string
@@ -61,16 +78,22 @@ export async function getCloudOverview(opts: {
   const assetsState = readLocalSyncStateFile(assetsSyncStatePath(opts.stateDir))
 
   // 2. 高并发（OVERVIEW_MANIFEST_CONCURRENCY）拉取全部远端项目 manifest，并与远端资产库 manifest 并行收口
-  const remoteEntries = await remoteEntriesPromise
+  const remoteEntriesBox = await remoteEntriesPromise
+  if (!remoteEntriesBox.ok) {
+    throw remoteEntriesBox.error
+  }
+  const remoteEntries = remoteEntriesBox.value
   const remoteFolderNames = (remoteEntries ?? []).filter((e) => e.isFolder).map((e) => e.name)
   const remoteMap = new Map<string, SyncManifest>()
-  const [, remoteAssetsManifest] = await Promise.all([
-    runWithConcurrency(remoteFolderNames, OVERVIEW_MANIFEST_CONCURRENCY, async (name) => {
-      const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl)
-      if (manifest != null) remoteMap.set(name, manifest)
-    }),
-    remoteAssetsPromise,
-  ])
+  await runWithConcurrency(remoteFolderNames, OVERVIEW_MANIFEST_CONCURRENCY, async (name) => {
+    const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl, undefined, baseDelayMs)
+    if (manifest != null) remoteMap.set(name, manifest)
+  })
+  const remoteAssetsBox = await remoteAssetsPromise
+  if (!remoteAssetsBox.ok) {
+    throw remoteAssetsBox.error
+  }
+  const remoteAssetsManifest = remoteAssetsBox.value
 
   // 3. 合并计算项目状态
   const allNames = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort((a, b) => a.localeCompare(b, 'zh-CN'))
@@ -738,8 +761,8 @@ export async function deleteRemoteProject(opts: {
   }
 }
 
-/** 推送项目前补齐存量本机历史日志到 `.plan-board/im-history/`（失败静默跳过，绝不阻塞同步） */
-function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string): void {
+/** 推送项目前补齐存量本机历史日志到 `.plan-board/im-history/` 与 `.plan-board/im-seeds/`（失败静默跳过，绝不阻塞同步） */
+export function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string): void {
   try {
     const home = (dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
     const historyDir = projectImHistoryDir(projectDir)
@@ -806,11 +829,21 @@ function backfillProjectImHistorySnapshots(projectDir: string, dshHome?: string)
         }
       } catch { /* 单条补齐失败静默跳过 */ }
     }
+    const seedsDir = projectImSeedsDir(projectDir)
+    for (const c of candidates) {
+      try {
+        persistImSessionSeed(seedsDir, {
+          threadId: c.threadId,
+          sessionId: c.sessionId,
+          dshHome: home,
+        })
+      } catch { /* 单条种子补齐失败静默跳过 */ }
+    }
   } catch { /* 整体失败静默跳过 */ }
 }
 
-/** 推送全局资产库前补齐存量首页会话清单与本机历史日志到 `<dataRoot>/shared/im-home/`（失败静默跳过） */
-function backfillHomeImHistorySnapshots(stateDir: string, dataRoot: string, dshHome?: string): void {
+/** 推送全局资产库前补齐存量首页会话清单、本机历史日志与原生种子到 `<dataRoot>/shared/im-home/`（失败静默跳过） */
+export function backfillHomeImHistorySnapshots(stateDir: string, dataRoot: string, dshHome?: string): void {
   try {
     const sd = String(stateDir ?? '').trim()
     const dr = String(dataRoot ?? '').trim()
@@ -842,6 +875,17 @@ function backfillHomeImHistorySnapshots(stateDir: string, dataRoot: string, dshH
           })
         }
       } catch { /* 单条补齐失败静默跳过 */ }
+    }
+    const seedsDir = sharedHomeImSeedsDir(dr)
+    for (const t of threads) {
+      if (t.sessionId === '') continue
+      try {
+        persistImSessionSeed(seedsDir, {
+          threadId: t.id,
+          sessionId: t.sessionId,
+          dshHome: home,
+        })
+      } catch { /* 单条首页种子补齐失败静默跳过 */ }
     }
   } catch { /* 整体失败静默跳过 */ }
 }

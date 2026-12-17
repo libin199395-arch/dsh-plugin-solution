@@ -44,6 +44,15 @@ export interface AuditCheck {
   error?: string
 }
 
+/** 参考依据条目（兼容纯路径字符串与携带标题/预解析侧车的结构化条目） */
+export interface AuditRefItem {
+  path: string
+  /** 上游节点中文标题（可选，用于与审核清单中的章节/节点名直接对应） */
+  title?: string
+  /** .xlsx 等二进制表格对应的预解析 Markdown 侧车绝对路径（可选） */
+  sidecar?: string
+}
+
 export interface AuditPromptInput {
   /** @deprecated 兼容旧签名，不再输出到 prompt */
   dialogName?: string
@@ -55,10 +64,10 @@ export interface AuditPromptInput {
   outputAbs: string
   /** 附加产物 / 图产物绝对路径（products + figures） */
   extraOutputs?: readonly string[]
-  /** 本节素材路径（只读参考） */
-  materials?: readonly string[]
-  /** 上游依赖产物只读路径 */
-  upstreams?: readonly string[]
+  /** 本节素材路径（只读参考，兼容 string 与 AuditRefItem） */
+  materials?: ReadonlyArray<string | AuditRefItem>
+  /** 上游依赖产物只读路径（兼容 string 与 AuditRefItem） */
+  upstreams?: ReadonlyArray<string | AuditRefItem>
   /** 用户补充交代（优先级高于审核清单） */
   notes?: readonly string[]
   /** 审核清单（Unit.acceptance） */
@@ -92,13 +101,44 @@ function cleanList(items: readonly string[] | undefined): string[] {
   return out
 }
 
+function cleanRefList(items: ReadonlyArray<string | AuditRefItem> | undefined): AuditRefItem[] {
+  if (!Array.isArray(items)) return []
+  const out: AuditRefItem[] = []
+  const byPath = new Map<string, AuditRefItem>()
+  for (const raw of items) {
+    let path = ''
+    let title = ''
+    let sidecar = ''
+    if (typeof raw === 'string') {
+      path = raw.trim()
+    } else if (raw != null && typeof raw === 'object') {
+      path = String(raw.path ?? '').trim()
+      title = typeof raw.title === 'string' ? raw.title.trim() : ''
+      sidecar = typeof raw.sidecar === 'string' ? raw.sidecar.trim() : ''
+    }
+    if (path === '') continue
+    const prev = byPath.get(path)
+    if (prev != null) {
+      if (prev.title == null && title !== '') prev.title = title
+      if (prev.sidecar == null && sidecar !== '') prev.sidecar = sidecar
+      continue
+    }
+    const entry: AuditRefItem = { path }
+    if (title !== '') entry.title = title
+    if (sidecar !== '') entry.sidecar = sidecar
+    byPath.set(path, entry)
+    out.push(entry)
+  }
+  return out
+}
+
 /**
  * 拼 AI审核 prompt：只读边界 + 产物 + 参考依据（按需）+ 用户补充交代（按需）+ 审核清单 + 输出要求。
  */
 export function buildAuditPrompt(input: AuditPromptInput): string {
   const extraOutputs = cleanList(input.extraOutputs).filter((p) => p !== input.outputAbs)
-  const materials = cleanList(input.materials)
-  const upstreams = cleanList(input.upstreams)
+  const materials = cleanRefList(input.materials)
+  const upstreams = cleanRefList(input.upstreams)
   const notes = cleanList(input.notes)
 
   const lines: string[] = [
@@ -106,6 +146,7 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
     '',
     '【边界】',
     '- 只读审核：不创建、不覆盖、不删除文件；不改节点状态；不执行写入或修改操作。',
+    '- 严格只读下方已列出的产物与参考依据，禁止使用 glob/grep 试探或猜测未列出的路径；审核清单涉及未提供参考时直接标「无法核对（缺参考）」。',
     '',
   ]
 
@@ -119,8 +160,22 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
 
   if (materials.length > 0 || upstreams.length > 0) {
     lines.push('', '【参考依据（只读，按需核对）】')
-    for (const m of materials) lines.push('- 本节素材：' + m)
-    for (const u of upstreams) lines.push('- 上游产物：' + u)
+    for (const m of materials) {
+      lines.push('- 本节素材：' + m.path)
+      if (m.sidecar != null && m.sidecar !== '') {
+        lines.push('  └─ 表格预解析文本：' + m.sidecar + '（只读审稿请直接 read 此文本，不要直接 read .xlsx 二进制文件）')
+      }
+    }
+    for (const u of upstreams) {
+      lines.push(
+        u.title != null && u.title !== ''
+          ? `- 上游产物（${u.title}）：${u.path}`
+          : '- 上游产物：' + u.path,
+      )
+      if (u.sidecar != null && u.sidecar !== '') {
+        lines.push('  └─ 表格预解析文本：' + u.sidecar + '（只读审稿请直接 read 此文本，不要直接 read .xlsx 二进制文件）')
+      }
+    }
   }
 
   if (notes.length > 0) {

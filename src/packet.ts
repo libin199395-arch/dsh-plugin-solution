@@ -327,10 +327,10 @@ function productsBlockOf(unit: Unit, dialog: string): string {
 
 /**
  * 段 2.5【过程文件】（2026-11-25，老板：从第一段挪到产物后面）：
- * 只给一条实际存储路径 —— 本节产物同目录的 `.work/`（与 `scope.ts` 的放行范围一致）。
+ * 只给一条实际存储路径 —— 本节产物同目录的 `.work/<unitId>/`（与 `scope.ts` 的放行范围一致）。
  */
 function workDirTextOf(unit: Unit, dialog: string): string {
-  const dir = workDirOf(dialog, unit.output)
+  const dir = workDirOf(dialog, unit.output, unit.id)
   if (dir === '') return '（未配置产物路径）'
   return dir.endsWith(sep) ? dir : dir + sep
 }

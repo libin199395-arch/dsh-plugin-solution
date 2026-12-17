@@ -150,6 +150,8 @@ export interface Review {
   versionSha?: string
   /** 本次 AI 审核子代理会话 id（进行中即写入，结算后保留，供「打开会话」查看） */
   childId?: string
+  /** 简短脱敏失败原因（仅在 state === 'error' 时落盘，供节点审核条直接展示） */
+  readonly error?: string
 }
 
 /**

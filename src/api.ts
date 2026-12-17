@@ -1929,3 +1929,64 @@ export interface OriginalExportsListResponse {
   items: ProjectExportedFileItem[]
   projects: Array<{ dir: string; name: string; count: number }>
 }
+
+/** 可配置宿主工具白名单的插件会话角色 */
+export type HostIsolationConfigurableRole = 'im' | 'writer' | 'reviewer' | 'text_only'
+
+/** 插件双向沙箱隔离与宿主工具权限策略 */
+export interface HostIsolationPolicy {
+  version: 1
+  /** 宿主外部普通聊天窗口是否反向隐藏全部 16 个 solution_* 工具（默认 true） */
+  hideSolutionToolsInHostChat: boolean
+  /** 插件内部会话是否剥离宿主全局 AGENTS.md 与 skill-catalog（默认 true） */
+  stripHostGlobalInstructions: boolean
+  /** 分角色允许进入插件的宿主工具白名单（不含 solution_*；im 角色始终自动拥有 16 个 solution_*） */
+  allowedHostTools: Record<HostIsolationConfigurableRole, string[]>
+}
+
+/** 宿主工具隔离策略局部更新补丁 */
+export interface HostIsolationPolicyPatch {
+  hideSolutionToolsInHostChat?: boolean
+  stripHostGlobalInstructions?: boolean
+  allowedHostTools?: Partial<Record<HostIsolationConfigurableRole, string[]>>
+}
+
+/** 宿主外部工具自然能力 6 分类 */
+export type HostToolCategory = 'files' | 'exec' | 'web' | 'agent' | 'system' | 'other'
+
+/** 宿主实时探测或观测到的外部工具元信息 */
+export interface HostObservedToolInfo {
+  name: string
+  description?: string
+  category: HostToolCategory
+  source: 'registry' | 'observed' | 'default'
+}
+
+/** 插件隔离与作用域运行态轻量诊断（零隐私：仅计数、布尔态、方法名与脱敏摘要） */
+export interface HostIsolationDiagnostics {
+  globalSolutionToolsRegistered: boolean
+  sysPromptAssembleHits: number
+  preStepHits: number
+  presetMountSuccess?: number
+  presetMountFailures?: number
+  lastPresetMountError?: string
+  restrictSuccess: number
+  restrictFailures: number
+  lastRestrictError?: string
+  lastRestrictMode?: 'allow' | 'deny'
+  lastRestrictAllowed?: string[]
+  lastPostCreateDiscovered?: string[]
+  lastAssembleTools?: string[]
+  cleanPromptInstalled: number
+  observedToolsCount: number
+  toolsServiceMethods: string[]
+}
+
+/** GET / POST /host-isolation 统一响应 */
+export interface HostIsolationResponse {
+  ok: true
+  policy: HostIsolationPolicy
+  defaults: HostIsolationPolicy
+  availableHostTools: HostObservedToolInfo[]
+  diagnostics?: HostIsolationDiagnostics
+}

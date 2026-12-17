@@ -126,13 +126,10 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
 }
 
 /**
- * 向宿主 `tools` 服务注册全部 16 个原生工具，并返回幂等卸载函数。
- * 旧宿主未提供 `tools.register` 时静默降级，不阻塞插件加载。
+ * 初始化待确认审批持久化路径：
+ * 即便全局层未注册 16 个 `solution_*` 工具（默认仅在 IM 助手局部注册），插件启动时也保持审批落盘就绪。
  */
-export function registerSolutionHostTools(
-  tools: HostToolsRegistryLike | null | undefined,
-  deps: HostToolsDeps,
-): () => void {
+export function initConfirmStore(deps: HostToolsDeps): void {
   const dataRoot = String(deps.dataRoot ?? '').trim()
   const stateDir = String(deps.stateDir ?? '').trim()
   const confirmStorePath = dataRoot !== ''
@@ -146,6 +143,18 @@ export function registerSolutionHostTools(
         : undefined,
     })
   }
+}
+
+/**
+ * 向宿主 `tools` 服务注册全部 16 个原生工具，并返回幂等卸载函数。
+ *  - 若目标 `tools` 中已存在同名工具（`tools.get?.(def.name) != null`）自动跳过，防全局开关热切换期间重复注册抛错；
+ *  - 旧宿主未提供 `tools.register` 时静默降级，不阻塞插件加载。
+ */
+export function registerSolutionHostTools(
+  tools: HostToolsRegistryLike | null | undefined,
+  deps: HostToolsDeps,
+): () => void {
+  initConfirmStore(deps)
 
   if (tools == null || typeof tools.register !== 'function') {
     deps.log?.('tools 服务未暴露 register()：跳过方案工作台原生聊天工具注册（静默降级）')
@@ -154,7 +163,14 @@ export function registerSolutionHostTools(
 
   const defs = createSolutionHostTools(deps)
   const disposers: Array<() => void> = []
+  let skippedExisting = 0
   for (const def of defs) {
+    try {
+      if (typeof tools.get === 'function' && tools.get(def.name) != null) {
+        skippedExisting += 1
+        continue
+      }
+    } catch { /* 查询异常时继续尝试注册 */ }
     try {
       const off = tools.register(def)
       if (typeof off === 'function') disposers.push(off)
@@ -167,6 +183,7 @@ export function registerSolutionHostTools(
   }
   deps.log?.('solution host chat tools registered', {
     count: disposers.length,
+    ...(skippedExisting > 0 ? { skippedExisting } : {}),
     tools: defs.map((d) => d.name),
   })
 

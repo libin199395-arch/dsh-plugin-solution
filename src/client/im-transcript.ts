@@ -8,6 +8,7 @@
  */
 
 export interface ImToolSummaryView {
+  callId?: string
   name: string
   phase: string
   doneLabel?: string
@@ -16,6 +17,190 @@ export interface ImToolSummaryView {
   at?: string
   ok: boolean
   brief?: string
+  argsText?: string
+  resultText?: string
+  resultChars?: number
+  resultTruncated?: boolean
+  durationMs?: number
+}
+
+export interface ReadableToolArgRow {
+  label: string
+  value: string
+  isMultiline?: boolean
+}
+
+export interface ReadableToolArgsResult {
+  rows: ReadableToolArgRow[]
+  rawJson?: string
+}
+
+const TOOL_ARG_MODE_LABELS: Record<string, string> = {
+  patch: '增量修订 (patch)',
+  replace: '全文替换 (replace)',
+  full: '全文读取 (full)',
+  outline: '大纲目录 (outline)',
+}
+
+const TOOL_ARG_KEY_LABELS: Record<string, { label: string; isPath?: boolean; isMultiline?: boolean }> = {
+  file_path: { label: '文件', isPath: true },
+  path: { label: '文件', isPath: true },
+  filePath: { label: '文件', isPath: true },
+  file: { label: '文件', isPath: true },
+  unit: { label: '章节' },
+  unitId: { label: '章节' },
+  project: { label: '项目', isPath: true },
+  mode: { label: '方式' },
+  pattern: { label: '匹配' },
+  query: { label: '关键词' },
+  sectionQuery: { label: '关键词' },
+  note: { label: '备注' },
+  action: { label: '操作' },
+  command: { label: '命令' },
+  cmd: { label: '命令' },
+  url: { label: '网址' },
+  name: { label: '名称' },
+  old_string: { label: '原内容', isMultiline: true },
+  new_string: { label: '替换为', isMultiline: true },
+  content: { label: '写入内容', isMultiline: true },
+}
+
+function cleanReadableSlash(raw: string): string {
+  return raw.replace(/\\/g, '/')
+}
+
+function isReadableNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v)
+}
+
+/**
+ * 将工具入参 JSON 转为易读的中文键值对；
+ * 简单平铺参数只返回干净 `rows` 不重复输出 `rawJson`，含复杂数组/嵌套对象时才附带 `rawJson` 供折叠查看；
+ * 非 JSON 字符串安全降级为单行展示。
+ */
+export function formatToolArgsReadable(argsText?: string): ReadableToolArgsResult {
+  const trimmed = String(argsText ?? '').trim()
+  if (trimmed === '' || trimmed === '{}' || trimmed === '[]') {
+    return { rows: [] }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return {
+      rows: [{
+        label: '参数',
+        value: trimmed,
+        ...(trimmed.includes('\n') ? { isMultiline: true } : {}),
+      }],
+    }
+  }
+  if (parsed == null) return { rows: [] }
+  if (Array.isArray(parsed)) {
+    if (parsed.length === 0) return { rows: [] }
+    return {
+      rows: [{ label: '参数列表', value: `共 ${parsed.length} 项` }],
+      rawJson: JSON.stringify(parsed, null, 2),
+    }
+  }
+  if (typeof parsed !== 'object') {
+    return { rows: [{ label: '参数', value: String(parsed) }] }
+  }
+
+  const obj = parsed as Record<string, unknown>
+  const entries = Object.entries(obj)
+  if (entries.length === 0) return { rows: [] }
+
+  const rows: ReadableToolArgRow[] = []
+  let hasComplex = false
+  const hasOffset = isReadableNum(obj.offset)
+  const hasLimit = isReadableNum(obj.limit)
+  let rangeEmitted = false
+
+  for (const [key, val] of entries) {
+    if (val === undefined) continue
+    if (key === 'offset' || key === 'limit') {
+      if (hasOffset && hasLimit) {
+        if (!rangeEmitted) {
+          rows.push({ label: '行范围', value: `第 ${obj.offset} 行起，最多 ${obj.limit} 行` })
+          rangeEmitted = true
+        }
+        continue
+      }
+      if (key === 'offset' && hasOffset) {
+        rows.push({ label: '起始行', value: `第 ${val} 行` })
+        continue
+      }
+      if (key === 'limit' && hasLimit) {
+        rows.push({ label: '行数上限', value: `${val} 行` })
+        continue
+      }
+    }
+
+    if (key === 'edits' && Array.isArray(val)) {
+      hasComplex = true
+      rows.push({ label: '修改项', value: `共 ${val.length} 处修订` })
+      continue
+    }
+
+    const meta = TOOL_ARG_KEY_LABELS[key]
+    const label = meta?.label ?? key
+
+    if (key === 'content' && typeof val === 'string') {
+      const normalized = val.replace(/\r\n?/g, '\n')
+      const preview = normalized.length > 160
+        ? normalized.slice(0, 160).trimEnd() + '...'
+        : normalized
+      rows.push({
+        label,
+        value: `共 ${normalized.length.toLocaleString('en-US')} 字\n${preview}`,
+        isMultiline: true,
+      })
+      continue
+    }
+
+    if (key === 'mode' && typeof val === 'string') {
+      const mapped = TOOL_ARG_MODE_LABELS[val.trim()]
+      rows.push({ label, value: mapped ?? val })
+      continue
+    }
+
+    if (Array.isArray(val)) {
+      hasComplex = true
+      const simpleScalars = val.length > 0 && val.length <= 5 && val.every((item) => typeof item === 'string' || typeof item === 'number')
+      const text = simpleScalars
+        ? val.map((item) => (meta?.isPath ? cleanReadableSlash(String(item)) : String(item))).join('、')
+        : `共 ${val.length} 项`
+      rows.push({ label, value: text })
+      continue
+    }
+
+    if (val !== null && typeof val === 'object') {
+      hasComplex = true
+      const subKeys = Object.keys(val as Record<string, unknown>)
+      rows.push({ label, value: `包含 ${subKeys.length} 项子配置` })
+      continue
+    }
+
+    if (typeof val === 'boolean') {
+      rows.push({ label, value: val ? '是' : '否' })
+      continue
+    }
+
+    const strVal = val === null ? '空' : String(val)
+    const finalVal = meta?.isPath ? cleanReadableSlash(strVal) : strVal
+    const isMultiline = meta?.isMultiline === true || finalVal.includes('\n')
+    rows.push({
+      label,
+      value: finalVal,
+      ...(isMultiline ? { isMultiline: true } : {}),
+    })
+  }
+
+  return {
+    rows,
+    ...(hasComplex ? { rawJson: JSON.stringify(parsed, null, 2) } : {}),
+  }
 }
 
 export interface ImLiveProgressView {
@@ -70,6 +255,7 @@ export interface ImMessageView {
   id: string
   role: 'user' | 'assistant' | 'system'
   text: string
+  thinking?: string
   at: string
   attachments?: ImAttachmentView[]
   tools?: ImToolSummaryView[]
@@ -81,6 +267,7 @@ export interface ImMessageView {
 export interface ImProcessStepView {
   id: string
   text: string
+  thinking?: string
   tools: ImToolSummaryView[]
 }
 
@@ -171,9 +358,11 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
       for (let j = 0; j < run.length - 1; j += 1) {
         const m = run[j]
         if (hasTools(m) || (j + 1 < run.length && hasToolsFrom[j + 1])) {
+          const stepThinking = typeof m.thinking === 'string' && m.thinking.trim() !== '' ? m.thinking.trim() : undefined
           processSteps.push({
             id: m.id,
             text: m.text.trim(),
+            ...(stepThinking !== undefined ? { thinking: stepThinking } : {}),
             tools: hasTools(m) ? [...m.tools!] : [],
           })
         } else {
@@ -189,9 +378,11 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
       }
     } else {
       for (const m of run) {
+        const stepThinking = typeof m.thinking === 'string' && m.thinking.trim() !== '' ? m.thinking.trim() : undefined
         processSteps.push({
           id: m.id,
           text: m.text.trim(),
+          ...(stepThinking !== undefined ? { thinking: stepThinking } : {}),
           tools: hasTools(m) ? [...m.tools!] : [],
         })
       }
@@ -303,6 +494,8 @@ export interface ImTranscriptInput {
   diagnosis?: ImTranscriptDiagnosisInput | null
   streamError?: string | null
   isRunning?: boolean
+  /** 是否在导出记录中展开输出思考过程与工具入参/返回明细（默认 true） */
+  includeProcessDetails?: boolean
 }
 
 function fmtTranscriptLocalTime(iso?: string): string {
@@ -344,6 +537,53 @@ function collectToolCountEntries(
     .slice(0, 8)
 }
 
+const TRANSCRIPT_DETAIL_TRUNCATE_SUFFIX = '…（已截断）'
+const TRANSCRIPT_MAX_TOOL_DETAIL_CHARS = 2000
+
+function formatToolDurationTag(durationMs?: number): string {
+  if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) return ''
+  const ms = Math.round(durationMs)
+  if (ms < 1000) return ` (${ms}ms)`
+  return ` (${(ms / 1000).toFixed(ms < 10000 ? 1 : 0).replace(/\.0$/, '')}s)`
+}
+
+function sanitizeMarkdownQuoteBody(rawText: string, maxChars: number): string {
+  let s = String(rawText ?? '').replace(/\r\n?/g, '\n').trim()
+  if (s === '') return ''
+  // 防止内容中的三反引号破坏外部 Markdown 块结构
+  s = s.replace(/```/g, '`\u200b``')
+  if (s.length > maxChars) {
+    s = maxChars > TRANSCRIPT_DETAIL_TRUNCATE_SUFFIX.length
+      ? s.slice(0, maxChars - TRANSCRIPT_DETAIL_TRUNCATE_SUFFIX.length) + TRANSCRIPT_DETAIL_TRUNCATE_SUFFIX
+      : s.slice(0, maxChars)
+  }
+  return s
+}
+
+function formatThinkingQuoteLines(thinking: string): string[] {
+  const clean = sanitizeMarkdownQuoteBody(thinking, 8000)
+  if (clean === '') return []
+  const rawLines = clean.split('\n')
+  if (rawLines.length === 1) {
+    return [`> 思考过程：${rawLines[0]}`]
+  }
+  return ['> 思考过程：', ...rawLines.map((l) => (l === '' ? '>' : `> ${l}`))]
+}
+
+function appendQuotedToolDetail(lines: string[], label: string, rawText: string, maxChars: number): void {
+  const clean = sanitizeMarkdownQuoteBody(rawText, maxChars)
+  if (clean === '') return
+  const bodyLines = clean.split('\n')
+  if (bodyLines.length === 1 && bodyLines[0].length <= 120) {
+    lines.push(`>   ${label}：${bodyLines[0]}`)
+    return
+  }
+  lines.push(`>   ${label}：`)
+  for (const line of bodyLines) {
+    lines.push(line === '' ? '>' : `>     ${line}`)
+  }
+}
+
 function formatToolStepDetailLine(t: ImToolSummaryView, fallbackStep: number): string {
   const stepTag = typeof t.step === 'number' && Number.isFinite(t.step) && t.step > 0
     ? `#${Math.floor(t.step)}`
@@ -352,11 +592,12 @@ function formatToolStepDetailLine(t: ImToolSummaryView, fallbackStep: number): s
   const target = String(t.target ?? '').trim()
   const call = target !== '' ? `${name}(${target})` : name
   const mark = t.ok === false ? '✗' : '✓'
+  const dur = formatToolDurationTag(t.durationMs)
   const brief = String(t.brief ?? '').trim()
-  return `${stepTag} ${call} ${mark}${brief !== '' ? ` ${brief}` : ''}`
+  return `${stepTag} ${call} ${mark}${dur}${brief !== '' ? ` ${brief}` : ''}`
 }
 
-function formatProcessQuoteLines(process: ImProcessGroupView): string[] {
+function formatProcessQuoteLines(process: ImProcessGroupView, includeDetails: boolean): string[] {
   const allTools = process.steps.flatMap((s) => s.tools)
   const uniqueLabels = [...new Set(allTools.map((t) => doneLabelOfImTool(t)))]
   const toolCallCount = typeof process.toolCallCount === 'number' && Number.isFinite(process.toolCallCount) && process.toolCallCount > 0
@@ -377,16 +618,42 @@ function formatProcessQuoteLines(process: ImProcessGroupView): string[] {
     }
   }
   const hasTarget = allTools.some((t) => typeof t.target === 'string' && t.target.trim() !== '')
-  if (allTools.length > 0 && (hasTarget || process.stepCount >= 4 || toolCallCount >= 4)) {
+  const hasToolDetails = includeDetails && allTools.some(
+    (t) => (typeof t.argsText === 'string' && t.argsText.trim() !== '')
+      || (typeof t.resultText === 'string' && t.resultText.trim() !== ''),
+  )
+  const hasThinking = includeDetails && process.steps.some(
+    (s) => typeof s.thinking === 'string' && s.thinking.trim() !== '',
+  )
+  if (allTools.length > 0 && (hasTarget || hasToolDetails || process.stepCount >= 4 || toolCallCount >= 4)) {
     const countEntries = collectToolCountEntries(undefined, allTools)
     if (countEntries.some(([, n]) => n >= 2)) {
       lines.push(`> 工具频次：${countEntries.map(([k, v]) => `${k} ×${v}`).join('、')}`)
     }
-    const slice = allTools.slice(-15)
-    const offset = allTools.length - slice.length
     lines.push('> 最近步骤明细：')
-    for (let i = 0; i < slice.length; i += 1) {
-      lines.push(`> ${formatToolStepDetailLine(slice[i], offset + i + 1)}`)
+    let toolIdx = 0
+    for (const step of process.steps) {
+      if (includeDetails && typeof step.thinking === 'string' && step.thinking.trim() !== '') {
+        lines.push(...formatThinkingQuoteLines(step.thinking))
+      }
+      for (const t of step.tools) {
+        toolIdx += 1
+        lines.push(`> ${formatToolStepDetailLine(t, toolIdx)}`)
+        if (includeDetails) {
+          if (typeof t.argsText === 'string' && t.argsText.trim() !== '') {
+            appendQuotedToolDetail(lines, '入参', t.argsText, TRANSCRIPT_MAX_TOOL_DETAIL_CHARS)
+          }
+          if (typeof t.resultText === 'string' && t.resultText.trim() !== '') {
+            appendQuotedToolDetail(lines, '返回', t.resultText, TRANSCRIPT_MAX_TOOL_DETAIL_CHARS)
+          }
+        }
+      }
+    }
+  } else if (hasThinking) {
+    for (const step of process.steps) {
+      if (typeof step.thinking === 'string' && step.thinking.trim() !== '') {
+        lines.push(...formatThinkingQuoteLines(step.thinking))
+      }
     }
   }
   return lines
@@ -421,6 +688,7 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
 
   if (msgs.length === 0 && errText === '' && !hasDiag && !hasLiveTrace) return ''
 
+  const includeDetails = input.includeProcessDetails !== false
   const blocks = groupImMessagesForRender(msgs, input.isRunning === true)
   const title = String(input.title ?? '').trim() || '未命名会话'
 
@@ -480,7 +748,10 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
       const tm = fmtTranscriptLocalTime(block.msg.at)
       const part: string[] = [`## 助手${tm !== '' ? `（${tm}）` : ''}`]
       if (block.process != null) {
-        part.push(formatProcessQuoteLines(block.process).join('\n'))
+        part.push(formatProcessQuoteLines(block.process, includeDetails).join('\n'))
+      }
+      if (includeDetails && typeof block.msg.thinking === 'string' && block.msg.thinking.trim() !== '') {
+        part.push(formatThinkingQuoteLines(block.msg.thinking).join('\n'))
       }
       const body = String(block.msg.text ?? '').trim()
       if (body !== '') part.push(body)
@@ -491,7 +762,7 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
     // process_only（进行中或无终答的纯过程块；仅运行中末尾块标「进行中」，已完工写手会话标「执行过程」）
     const isActiveTailProcess = input.isRunning === true && blockIdx === blocks.length - 1
     const part: string[] = [isActiveTailProcess ? '## 助手（进行中）' : '## 助手（执行过程）']
-    part.push(formatProcessQuoteLines(block.process).join('\n'))
+    part.push(formatProcessQuoteLines(block.process, includeDetails).join('\n'))
     const stepTexts = block.process.steps
       .map((s) => String(s.text ?? '').trim())
       .filter((t) => t !== '')
@@ -513,11 +784,19 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
       traceLines.push(`> 工具频次：${liveCountEntries.map(([k, v]) => `${k} ×${v}`).join('、')}`)
     }
     if (liveRecentTools.length > 0) {
-      const slice = liveRecentTools.slice(-30)
-      const offset = Math.max(liveRecentTools.length, liveDisplayStep) - slice.length
-      traceLines.push(`> 最近步骤明细（共 ${slice.length} 条）：`)
-      for (let i = 0; i < slice.length; i += 1) {
-        traceLines.push(`> ${formatToolStepDetailLine(slice[i], offset + i + 1)}`)
+      const offset = Math.max(liveRecentTools.length, liveDisplayStep) - liveRecentTools.length
+      traceLines.push(`> 最近步骤明细（共 ${liveRecentTools.length} 条）：`)
+      for (let i = 0; i < liveRecentTools.length; i += 1) {
+        const t = liveRecentTools[i]
+        traceLines.push(`> ${formatToolStepDetailLine(t, offset + i + 1)}`)
+        if (includeDetails) {
+          if (typeof t.argsText === 'string' && t.argsText.trim() !== '') {
+            appendQuotedToolDetail(traceLines, '入参', t.argsText, TRANSCRIPT_MAX_TOOL_DETAIL_CHARS)
+          }
+          if (typeof t.resultText === 'string' && t.resultText.trim() !== '') {
+            appendQuotedToolDetail(traceLines, '返回', t.resultText, TRANSCRIPT_MAX_TOOL_DETAIL_CHARS)
+          }
+        }
       }
     }
     if (traceLines.length > 0) part.push(traceLines.join('\n'))

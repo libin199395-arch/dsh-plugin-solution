@@ -45,6 +45,7 @@ export interface HostToolsDeps {
 }
 
 export interface HostToolsRegistryLike {
+  get?(name: string, scope?: unknown): unknown
   register?(definition: ToolDefinition): () => void
 }
 

@@ -41,11 +41,16 @@ import { existingMaterials, finalMaterialsOf, resolveMaterials } from '../materi
 import { currentBaselineRef } from '../manifest.js'
 import { archiveVersion, isFileArtifactOutput } from '../versions.js'
 import { concurrencyOf, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
+import { shouldUseDirectAgent } from './direct-agent.js'
 
-/** 当前写手池与宿主名额是否仍有空槽可立刻并发派 */
+/** 当前写手池（旧模式兼顾宿主名额）是否仍有空槽可立刻并发派 */
 export function hasWriteCapacity(project: string, deps: DriverDeps): boolean {
   const slots = slotsOf(project, deps)
   const conc = concurrencyOf(project, deps)
+  if (shouldUseDirectAgent(deps)) {
+    const writeMax = Number.isFinite(slots.write) ? Math.max(0, Math.floor(slots.write)) : 0
+    return Math.max(0, writeMax - conc.writing) > 0
+  }
   return waveCapacity({ slots, writing: conc.writing, reviewing: conc.reviewing }) > 0
 }
 
@@ -1341,7 +1346,7 @@ export function packet(project: string, board: Board, u: Unit, notes: readonly R
 
 export interface Activation {
   childId: unknown
-  result: Promise<{ stopReason: string; structured?: unknown }>
+  result: Promise<{ stopReason: string; structured?: unknown; error?: string }>
   dispose(): Promise<void>
 }
 

@@ -16,6 +16,7 @@ import { AssemblePreviewModal } from './assemblepreview.js'
 import { ChapterKnowledgeModal, KnowledgeReplaceUnitModal, ProjectKnowledgeModal, type KnowledgeReplaceUnitCandidate } from './knowledge-project-modals.js'
 import { OriginalsManagerModal } from './originals-manager.js'
 import { RunScopeModal } from './run-scope-modal.js'
+import { ProjectDepsModal } from './project-deps-modal.js'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
 import { CSS } from './styles/index.js'
@@ -257,6 +258,13 @@ function Work(props: {
   const [removing, setRemoving] = useState(false)
   /** 2026-11-26：右键菜单直达删除弹窗时的预填项（关闭时清空） */
   const [removeInit, setRemoveInit] = useState<{ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null>(null)
+  /** Prompt 388：项目级「依赖配置」弹窗状态与初始聚焦节点 */
+  const [depsModalOpen, setDepsModalOpen] = useState(false)
+  const [depsModalInitId, setDepsModalInitId] = useState<string | null>(null)
+  const openDepsConfig = (unitId: string): void => {
+    setDepsModalInitId(unitId.trim() !== '' ? unitId.trim() : null)
+    setDepsModalOpen(true)
+  }
   /** 2026-11-26：目录树右键快捷菜单状态 + DOM 引用 */
   const [ctxMenu, setCtxMenu] = useState<CtxMenuState | null>(null)
   const ctxMenuRef = useRef<HTMLDivElement | null>(null)
@@ -994,6 +1002,7 @@ function Work(props: {
   onImBridgeRef.current = props.onImBridge
   const imReady = state != null
   const imAnomalyCount = state?.stats?.anomalyCount ?? 0
+  const imFirstAnomalyUnitId = (state?.units ?? []).find((u) => u.liveAlert != null)?.id ?? ''
   const imRunningCount = imReady ? all.filter((n) => n.status === 'doing' || n.stage === 'writing').length : 0
   useEffect(() => {
     onImBridgeRef.current?.({
@@ -1001,6 +1010,7 @@ function Work(props: {
       nodes: imReady ? all : [],
       selectedUnitId: sel ?? '',
       anomalyCount: imAnomalyCount,
+      firstAnomalyUnitId: imFirstAnomalyUnitId,
       runningCount: imRunningCount,
       onDockLayoutChange: (next) => imBridgeCbRef.current.onDockLayoutChange(next),
       onFocusUnit: (uid) => imBridgeCbRef.current.onFocusUnit(uid),
@@ -1009,7 +1019,7 @@ function Work(props: {
       onRerunUnit: (uid) => imBridgeCbRef.current.onRerunUnit(uid),
       onRefreshState: () => imBridgeCbRef.current.onRefreshState(),
     })
-  }, [path, imReady, all, sel, imAnomalyCount, imRunningCount])
+  }, [path, imReady, all, sel, imAnomalyCount, imFirstAnomalyUnitId, imRunningCount])
   useEffect(() => () => {
     onImBridgeRef.current?.(null)
   }, [])
@@ -1095,7 +1105,7 @@ function Work(props: {
     }
     setKbReplaceTarget({ chapterTitle, candidateUnits: list })
   }
-  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onManageChapterKnowledge: openChapterKb, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
+  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onManageChapterKnowledge: openChapterKb, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
     className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls + (imDockWidth > 0 ? ' sw-im-docked' : ''),
@@ -1473,6 +1483,13 @@ function Work(props: {
                       onClick: () => setRemoving(true),
                     }, h(UiIcon, { name: 'trash' }), '删除'),
                     h('button', {
+                      type: 'button',
+                      className: 'sw-mini',
+                      disabled: busy || state == null || all.length === 0,
+                      title: '集中查看和调整本项目节点的前置依赖（支持整章批量编排与实时开工波次预览，不影响全局场景模板）',
+                      onClick: () => openDepsConfig(selNode?.id ?? all[0]?.id ?? ''),
+                    }, h(UiIcon, { name: 'settings' }), '依赖配置'),
+                    h('button', {
                       className: 'sw-mini',
                       disabled: busy || state == null || all.length === 0 || matchLibLoading,
                       title: '按章节同名一键匹配节点库写作指令、技能与验收标准（本地直接执行，不影响已有正文与确认状态）',
@@ -1537,7 +1554,7 @@ function Work(props: {
               ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onManageChapterKnowledge: openChapterKb, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onManageChapterKnowledge: openChapterKb, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
       ...renderWorkOutlineDrawerNode({ collapsed, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
@@ -1684,6 +1701,23 @@ function Work(props: {
           void post('/run', isAll ? {} : { ids: selectedIds })
         },
         onClose: () => setRunScopeOpen(false),
+      })
+      : null,
+    depsModalOpen
+      ? h(ProjectDepsModal, {
+        key: 'proj-deps-modal',
+        dir: path,
+        projectName: state?.plan?.name ?? props.name,
+        mods,
+        nodes: all,
+        headingNums: state?.headingNums,
+        initialUnitId: depsModalInitId,
+        toast: props.toast,
+        onSaved: async () => {
+          await refreshAfterLocalMutation()
+          await reloadAudit()
+        },
+        onClose: () => { setDepsModalOpen(false); setDepsModalInitId(null) },
       })
       : null,
   )
@@ -2218,6 +2252,10 @@ function Dock(props?: { sessionId?: string }): unknown {
               const proj = allProjects.find((p) => sameProjDir(p.dir, earliest.project))
               open(proj?.dir ?? earliest.project, proj?.name || dialogName(earliest.project))
               openIm(earliest.threadId)
+              return
+            }
+            if ((activeWorkIm?.anomalyCount ?? 0) > 0 && (activeWorkIm?.firstAnomalyUnitId ?? '') !== '') {
+              openIm('unit:' + activeWorkIm!.firstAnomalyUnitId!)
               return
             }
             openIm('')

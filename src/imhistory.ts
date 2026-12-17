@@ -26,6 +26,7 @@ import {
   stripInternalAttachmentBlock,
   type ChatMessageAttachment,
   type ChatMessageItem,
+  type ChatToolSummary,
   type ChatUiAction,
   type SessionMetrics,
 } from './session-diag.js'
@@ -33,6 +34,10 @@ import { readSessionLog } from './sessionlog.js'
 
 export const MAX_IM_HISTORY_MESSAGES = 200
 export const MAX_IM_HISTORY_TEXT_LEN = 32768
+const MAX_IM_HISTORY_THINKING_LEN = 4000
+const MAX_IM_HISTORY_TOOL_ARGS_LEN = 1500
+const MAX_IM_HISTORY_TOOL_RESULT_LEN = 300
+const HISTORY_TRUNCATE_SUFFIX = '…（已截断）'
 const MAX_CONTINUATION_TURNS = 8
 const MAX_CONTINUATION_CHARS = 4000
 const MAX_CONTINUATION_ITEM_CHARS = 1000
@@ -163,7 +168,65 @@ function sanitizeAttachments(raw: readonly ChatMessageAttachment[] | undefined):
   return out.length > 0 ? out : undefined
 }
 
-function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | null {
+function capHistoryDetailText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.replace(/\r\n?/g, '\n').trim()
+  if (s === '') return undefined
+  if (s.length <= maxLen) return s
+  return maxLen > HISTORY_TRUNCATE_SUFFIX.length
+    ? s.slice(0, maxLen - HISTORY_TRUNCATE_SUFFIX.length) + HISTORY_TRUNCATE_SUFFIX
+    : s.slice(0, maxLen)
+}
+
+function sanitizeHistoryTools(raw: readonly ChatToolSummary[] | undefined): ChatToolSummary[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: ChatToolSummary[] = []
+  for (const t of raw) {
+    if (t == null || typeof t !== 'object') continue
+    const name = typeof t.name === 'string' && t.name.trim() !== '' ? t.name.trim() : 'tool'
+    const phase = typeof t.phase === 'string' ? t.phase : ''
+    const argsText = capHistoryDetailText(t.argsText, MAX_IM_HISTORY_TOOL_ARGS_LEN)
+    const rawResult = typeof t.resultText === 'string' ? t.resultText.replace(/\r\n?/g, '\n').trim() : ''
+    let resultText: string | undefined
+    let resultTruncated = t.resultTruncated === true
+    let resultChars = typeof t.resultChars === 'number' && Number.isFinite(t.resultChars) && t.resultChars > 0
+      ? Math.floor(t.resultChars)
+      : undefined
+    if (rawResult !== '') {
+      if (rawResult.length > MAX_IM_HISTORY_TOOL_RESULT_LEN) {
+        resultText = rawResult.slice(0, MAX_IM_HISTORY_TOOL_RESULT_LEN).trimEnd()
+        resultTruncated = true
+        if (resultChars == null || resultChars < rawResult.length) {
+          resultChars = rawResult.length
+        }
+      } else {
+        resultText = rawResult
+      }
+    }
+    const durationMs = typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs >= 0
+      ? Math.round(t.durationMs)
+      : undefined
+    out.push({
+      ...(typeof t.callId === 'string' && t.callId.trim() !== '' ? { callId: t.callId.trim() } : {}),
+      name,
+      phase,
+      ...(typeof t.doneLabel === 'string' && t.doneLabel.trim() !== '' ? { doneLabel: t.doneLabel.trim() } : {}),
+      ...(typeof t.target === 'string' && t.target.trim() !== '' ? { target: t.target.trim() } : {}),
+      ...(typeof t.step === 'number' && Number.isFinite(t.step) ? { step: Math.floor(t.step) } : {}),
+      ...(typeof t.at === 'string' && t.at !== '' ? { at: t.at } : {}),
+      ok: t.ok !== false,
+      ...(typeof t.brief === 'string' && t.brief.trim() !== '' ? { brief: t.brief.trim() } : {}),
+      ...(argsText !== undefined ? { argsText } : {}),
+      ...(resultText !== undefined ? { resultText } : {}),
+      ...(resultChars !== undefined ? { resultChars } : {}),
+      ...(resultTruncated ? { resultTruncated: true } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+export function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | null {
   if (msg == null || typeof msg !== 'object') return null
   const role = msg.role === 'user' || msg.role === 'assistant' || msg.role === 'system' ? msg.role : null
   if (role == null) return null
@@ -174,20 +237,32 @@ function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | null {
   if (text.length > MAX_IM_HISTORY_TEXT_LEN) {
     text = text.slice(0, MAX_IM_HISTORY_TEXT_LEN)
   }
+  const thinking = role === 'assistant'
+    ? capHistoryDetailText(msg.thinking, MAX_IM_HISTORY_THINKING_LEN)
+    : undefined
   const attachments = sanitizeAttachments(msg.attachments)
-  if (text.trim() === '' && (attachments == null || attachments.length === 0)) {
+  const tools = sanitizeHistoryTools(msg.tools)
+  const hasUiActions = Array.isArray(msg.uiActions) && msg.uiActions.length > 0
+  if (
+    text.trim() === ''
+    && thinking === undefined
+    && (attachments == null || attachments.length === 0)
+    && (tools == null || tools.length === 0)
+    && !hasUiActions
+  ) {
     return null
   }
   return {
     id: typeof msg.id === 'string' ? msg.id : '',
     role,
     text,
+    ...(thinking !== undefined ? { thinking } : {}),
     at: typeof msg.at === 'string' ? msg.at : '',
     ...(typeof msg.turn === 'number' && Number.isFinite(msg.turn) ? { turn: msg.turn } : {}),
     ...(typeof msg.step === 'number' && Number.isFinite(msg.step) ? { step: msg.step } : {}),
     ...(attachments != null ? { attachments } : {}),
-    ...(Array.isArray(msg.tools) && msg.tools.length > 0 ? { tools: msg.tools } : {}),
-    ...(Array.isArray(msg.uiActions) && msg.uiActions.length > 0 ? { uiActions: msg.uiActions } : {}),
+    ...(tools != null ? { tools } : {}),
+    ...(hasUiActions ? { uiActions: msg.uiActions } : {}),
     ...(typeof msg.model === 'string' && msg.model.trim() !== '' ? { model: msg.model.trim() } : {}),
     ...(msg.isNote === true ? { isNote: true } : {}),
   }
@@ -278,9 +353,20 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
     ...(existing.id === '' && incoming.id !== '' ? { id: incoming.id } : {}),
     ...(existing.at === '' && incoming.at !== '' ? { at: incoming.at } : {}),
     ...(existing.model == null && incoming.model != null ? { model: incoming.model } : {}),
-    ...((existing.tools == null || existing.tools.length === 0) && incoming.tools != null && incoming.tools.length > 0
-      ? { tools: incoming.tools }
+    ...((existing.thinking == null || existing.thinking === '') && incoming.thinking != null && incoming.thinking !== ''
+      ? { thinking: incoming.thinking }
       : {}),
+    ...((() => {
+      const a = existing.tools ?? []
+      const b = incoming.tools ?? []
+      if (a.length === 0 && b.length === 0) return {}
+      if (a.length === 0) return { tools: b }
+      if (b.length === 0) return {}
+      const aRich = a.some((t) => t.argsText != null || t.resultText != null || t.durationMs != null)
+      const bRich = b.some((t) => t.argsText != null || t.resultText != null || t.durationMs != null)
+      if (!aRich && bRich && b.length >= a.length) return { tools: b }
+      return {}
+    })()),
     ...((() => {
       const a = existing.uiActions ?? []
       const b = incoming.uiActions ?? []

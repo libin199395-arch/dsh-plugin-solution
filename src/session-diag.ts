@@ -437,12 +437,12 @@ export function desensitizePaths(text: string, projectDir?: string): string {
     }
   }
 
-  // Windows 用户主目录路径 C:\Users\<user>\... 或 C:/Users/<user>/...
-  out = out.replace(/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"'`<>|)\],;]+/gi, '<home>')
+  // Windows 用户主目录路径 C:\Users\<user>\... 或 C:/Users/<user>/...（前置非字母数字边界 + 排除 URL 协议）
+  out = out.replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)[^\\/\s"'`<>|)\],;]+/gi, '<home>')
   // macOS / Linux 用户主目录路径
   out = out.replace(/(?:\/Users|\/home)\/[^/\s"'`<>|)\],;]+/g, '<home>')
-  // 剩余 Windows 盘符绝对路径（保留最后一层文件名以便排障，剥离盘符和中间目录）
-  out = out.replace(/[A-Za-z]:(?:\\\\|\\|\/)[^\s"'`<>|)\],;]+/g, (m) => {
+  // 剩余 Windows 盘符绝对路径（保留最后一层文件名以便排障，剥离盘符和中间目录；排除 URL 协议如 file:/// / http(s)://）
+  out = out.replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)(?:\\\\|\\|\/)[^\s"'`<>|)\],;]+/g, (m) => {
     const segs = m.split(/[\\/]+/).filter(Boolean)
     const last = segs.length > 1 ? segs[segs.length - 1] : ''
     return last !== '' && !/^[A-Za-z]:$/.test(last) ? `<path>/${last}` : '<path>'
@@ -510,6 +510,9 @@ export function formatDesensitizedDiagSummary(
 
 /* ---------------- 4. 会话日志轻量消息流提取 ---------------- */
 
+export const DEFAULT_TOOL_RESULT_PREVIEW_CHARS = 300
+const MAX_FULL_TOOL_OUTPUT_CHARS = 512_000
+
 export interface ChatToolSummary {
   callId?: string
   name: string
@@ -520,6 +523,22 @@ export interface ChatToolSummary {
   at?: string
   ok: boolean
   brief?: string
+  argsText?: string
+  resultText?: string
+  resultChars?: number
+  resultTruncated?: boolean
+  durationMs?: number
+}
+
+export interface FullToolCallDetail {
+  callId?: string
+  name: string
+  ok: boolean
+  durationMs?: number
+  argsText: string
+  resultText: string
+  resultChars: number
+  resultLines: number
 }
 
 const TOOL_ARG_PRIORITY = [
@@ -617,6 +636,89 @@ export function summarizeToolArgs(toolName: string, rawArgs: unknown, projectDir
   return primaryClean
 }
 
+const TRUNCATE_SUFFIX = '…（已截断）'
+const MAX_THINKING_CHARS = 8000
+
+function truncateDetailText(text: string, maxChars: number): string {
+  const limit = typeof maxChars === 'number' && Number.isFinite(maxChars) ? Math.floor(maxChars) : 0
+  if (limit <= 0) return ''
+  if (text.length <= limit) return text
+  if (limit <= TRUNCATE_SUFFIX.length) return text.slice(0, limit)
+  return text.slice(0, limit - TRUNCATE_SUFFIX.length) + TRUNCATE_SUFFIX
+}
+
+/** 格式化工具调用入参为可读且路径脱敏的多行明细（空对象返回空串，默认上限 2,000 字符） */
+export function formatToolArgsDetail(rawArgs: unknown, projectDir?: string, maxChars = 2000): string {
+  if (rawArgs == null) return ''
+  let formatted = ''
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (trimmed === '' || trimmed === '{}' || trimmed === '[]') return ''
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        if (parsed == null) return ''
+        if (Array.isArray(parsed)) {
+          if (parsed.length === 0) return ''
+          formatted = JSON.stringify(parsed, null, 2)
+        } else if (typeof parsed === 'object') {
+          if (Object.keys(parsed as Record<string, unknown>).length === 0) return ''
+          formatted = JSON.stringify(parsed, null, 2)
+        } else {
+          formatted = String(parsed)
+        }
+      } catch {
+        formatted = trimmed
+      }
+    } else {
+      formatted = trimmed
+    }
+  } else if (typeof rawArgs === 'object') {
+    if (Array.isArray(rawArgs)) {
+      if (rawArgs.length === 0) return ''
+    } else if (Object.keys(rawArgs as Record<string, unknown>).length === 0) {
+      return ''
+    }
+    try {
+      formatted = JSON.stringify(rawArgs, null, 2)
+    } catch {
+      formatted = String(rawArgs)
+    }
+  } else {
+    formatted = String(rawArgs).trim()
+  }
+  const normalized = formatted.replace(/\r\n?/g, '\n').trim()
+  if (normalized === '' || normalized === '{}' || normalized === '[]') return ''
+  const safe = desensitizePaths(normalized, projectDir).trim()
+  return truncateDetailText(safe, maxChars)
+}
+
+/** 格式化工具返回文本为路径脱敏的多行明细（成功与失败均保留，默认上限 4,000 字符） */
+export function formatToolResultDetail(rawText: string, projectDir?: string, maxChars = 4000): string {
+  const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n').trim()
+  if (normalized === '') return ''
+  const safe = desensitizePaths(normalized, projectDir).trim()
+  return truncateDetailText(safe, maxChars)
+}
+
+/** 格式化聊天流内联工具返回精简预览（默认 300 字，不拼硬截断后缀，同步返回完整字数与截断标记） */
+function formatToolResultPreview(
+  rawText: string,
+  projectDir?: string,
+  maxChars = DEFAULT_TOOL_RESULT_PREVIEW_CHARS,
+): { text: string; resultChars: number; truncated: boolean } {
+  const normalized = String(rawText ?? '').replace(/\r\n?/g, '\n').trim()
+  if (normalized === '') return { text: '', resultChars: 0, truncated: false }
+  const safe = desensitizePaths(normalized, projectDir).trim()
+  const resultChars = safe.length
+  if (resultChars === 0) return { text: '', resultChars: 0, truncated: false }
+  if (resultChars <= maxChars) {
+    return { text: safe, resultChars, truncated: false }
+  }
+  const preview = safe.slice(0, maxChars).trimEnd()
+  return { text: preview, resultChars, truncated: true }
+}
+
 /** 输出两段简洁空转诊断文本：工具调用频次（前 8 项）+ 最近步骤明细 */
 export function formatSpinTraceDetail(opts: {
   toolCounts?: Readonly<Record<string, number>>
@@ -702,6 +804,7 @@ export interface ChatMessageItem {
   id: string
   role: 'user' | 'assistant' | 'system'
   text: string
+  thinking?: string
   at: string
   turn?: number
   step?: number
@@ -969,10 +1072,15 @@ export function matchPendingToPersisted(
 
 const numVal = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0)
 
-export function extractContentParts(content: unknown): { text: string; attachments: Array<{ name: string; bytes?: number }> } {
-  if (typeof content === 'string') return { text: content, attachments: [] }
-  if (!Array.isArray(content)) return { text: '', attachments: [] }
+export function extractContentParts(content: unknown): {
+  text: string
+  thinking: string
+  attachments: Array<{ name: string; bytes?: number }>
+} {
+  if (typeof content === 'string') return { text: content, thinking: '', attachments: [] }
+  if (!Array.isArray(content)) return { text: '', thinking: '', attachments: [] }
   const texts: string[] = []
+  const thinkings: string[] = []
   const attachments: Array<{ name: string; bytes?: number }> = []
   const byKey = new Map<string, { name: string; bytes?: number }>()
   for (const item of content) {
@@ -980,11 +1088,29 @@ export function extractContentParts(content: unknown): { text: string; attachmen
     const b = item as {
       type?: unknown
       text?: unknown
+      thinking?: unknown
+      reasoning?: unknown
+      content?: unknown
       attachment?: { name?: unknown; bytes?: unknown; mediaType?: unknown }
       name?: unknown
     }
     if (b.type === 'text' && typeof b.text === 'string' && b.text !== '') {
       texts.push(b.text)
+    } else if (b.type === 'tool-result') {
+      const inner = extractContentParts(b.content)
+      if (inner.text !== '') texts.push(inner.text)
+    } else if (b.type === 'reasoning') {
+      const rawThought = typeof b.text === 'string'
+        ? b.text
+        : (typeof b.reasoning === 'string' ? b.reasoning : '')
+      const cleanedThought = rawThought.replace(/\r\n?/g, '\n').trim()
+      if (cleanedThought !== '') thinkings.push(cleanedThought)
+    } else if (b.type === 'thinking') {
+      const rawThought = typeof b.thinking === 'string'
+        ? b.thinking
+        : (typeof b.text === 'string' ? b.text : '')
+      const cleanedThought = rawThought.replace(/\r\n?/g, '\n').trim()
+      if (cleanedThought !== '') thinkings.push(cleanedThought)
     } else if (b.type === 'file' || b.type === 'image') {
       const rawName = typeof b.attachment?.name === 'string' && b.attachment.name.trim() !== ''
         ? b.attachment.name.trim()
@@ -1010,7 +1136,12 @@ export function extractContentParts(content: unknown): { text: string; attachmen
       }
     }
   }
-  return { text: texts.join('\n').trim(), attachments }
+  const joinedThinking = thinkings.join('\n\n').trim()
+  return {
+    text: texts.join('\n').trim(),
+    thinking: joinedThinking !== '' ? truncateDetailText(joinedThinking, MAX_THINKING_CHARS) : '',
+    attachments,
+  }
 }
 
 const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_view', 'open_manager', 'confirm_action'])
@@ -1215,6 +1346,7 @@ export function extractChatMessagesFromEvents(
   let detectedAlert: DiagAlert | null = null
 
   const toolCallById = new Map<string, ChatToolSummary>()
+  const toolCallStartMsById = new Map<string, number>()
   const toolCounts: Record<string, number> = {}
   const allRecentTools: ChatToolSummary[] = []
   /** 单条助手消息最多保留的工具摘要条数（足够覆盖完整单轮执行，避免导出执行过程与全量统计打架） */
@@ -1357,7 +1489,9 @@ export function extractChatMessagesFromEvents(
         if (callStep > currentStep) currentStep = callStep
         if (callStep > steps) steps = callStep
         const toolStep = callStep || currentStep || steps || undefined
-        const target = summarizeToolArgs(name, data.args ?? data.arguments ?? data.input, opts?.projectDir)
+        const rawArgs = data.args ?? data.arguments ?? data.input
+        const target = summarizeToolArgs(name, rawArgs, opts?.projectDir)
+        const argsText = formatToolArgsDetail(rawArgs, opts?.projectDir)
         lastPhase = phase
         const summary: ChatToolSummary = {
           ...(callId !== '' ? { callId } : {}),
@@ -1365,11 +1499,15 @@ export function extractChatMessagesFromEvents(
           phase,
           doneLabel,
           ...(target !== '' ? { target } : {}),
+          ...(argsText !== '' ? { argsText } : {}),
           ...(toolStep != null ? { step: toolStep } : {}),
           ...(at !== '' ? { at } : {}),
           ok: true,
         }
-        if (callId !== '') toolCallById.set(callId, summary)
+        if (callId !== '') {
+          toolCallById.set(callId, summary)
+          if (evTime > 0) toolCallStartMsById.set(callId, evTime)
+        }
         pendingTools.push(summary)
         toolCounts[toolNameKey] = (toolCounts[toolNameKey] ?? 0) + 1
         allRecentTools.push(summary)
@@ -1381,11 +1519,28 @@ export function extractChatMessagesFromEvents(
         const msg = (data.message != null && typeof data.message === 'object'
           ? data.message
           : data) as Record<string, unknown>
-        const callId = typeof msg.toolCallId === 'string'
+        const msgSource = msg.source != null && typeof msg.source === 'object'
+          ? (msg.source as Record<string, unknown>)
+          : null
+        const firstToolResultBlock = Array.isArray(msg.content)
+          ? (msg.content.find((b) => b != null && typeof b === 'object' && (b as { type?: unknown }).type === 'tool-result') as Record<string, unknown> | undefined)
+          : undefined
+        const callId = typeof msg.toolCallId === 'string' && msg.toolCallId !== ''
           ? msg.toolCallId
-          : (typeof data.callId === 'string' ? data.callId : '')
-        const isError = msg.isError === true || data.isError === true || msg.ok === false || data.ok === false
-        const rawCode = msg.errorCode ?? data.errorCode
+          : (typeof msgSource?.callId === 'string' && msgSource.callId !== ''
+            ? msgSource.callId
+            : (typeof firstToolResultBlock?.toolCallId === 'string' && firstToolResultBlock.toolCallId !== ''
+              ? firstToolResultBlock.toolCallId
+              : (typeof data.callId === 'string' ? data.callId : '')))
+        const isError = msg.isError === true
+          || firstToolResultBlock?.isError === true
+          || data.isError === true
+          || msg.ok === false
+          || data.ok === false
+        const dataErrObj = data.error != null && typeof data.error === 'object'
+          ? (data.error as Record<string, unknown>)
+          : null
+        const rawCode = msg.errorCode ?? data.errorCode ?? dataErrObj?.code
         const rawCodeStr = typeof rawCode === 'string' ? rawCode.trim() : ''
         const errorCode = rawCodeStr !== '' && rawCodeStr !== '0' && rawCodeStr.toUpperCase() !== 'OK' ? rawCodeStr : ''
         const { text: resultText } = extractContentParts(msg.content ?? data.text ?? data.error)
@@ -1393,6 +1548,20 @@ export function extractChatMessagesFromEvents(
         const toolName = tracked?.name ?? (typeof data.name === 'string' ? data.name : '')
         if (tracked != null) {
           tracked.ok = !isError
+          const preview = formatToolResultPreview(resultText, opts?.projectDir, DEFAULT_TOOL_RESULT_PREVIEW_CHARS)
+          if (preview.resultChars > 0) {
+            tracked.resultText = preview.text
+            tracked.resultChars = preview.resultChars
+            if (preview.truncated) {
+              tracked.resultTruncated = true
+            } else {
+              delete tracked.resultTruncated
+            }
+          }
+          const callStartMs = callId !== '' ? toolCallStartMsById.get(callId) : undefined
+          if (callStartMs != null && evTime > 0 && evTime >= callStartMs) {
+            tracked.durationMs = Math.round(evTime - callStartMs)
+          }
           if (isError && resultText !== '') {
             const firstLine = resultText.split(/\r?\n/).find((l) => l.trim() !== '') ?? resultText.split(/\r?\n/)[0] ?? ''
             const cleanBrief = desensitizePaths(firstLine.trim(), opts?.projectDir).replace(/\s+/g, ' ').trim()
@@ -1481,7 +1650,10 @@ export function extractChatMessagesFromEvents(
             totalGenMs += durMs
           }
         }
-        const { text } = extractContentParts(msgObj.content ?? data.text)
+        const { text, thinking: rawThinking } = extractContentParts(msgObj.content ?? data.text)
+        const thinking = rawThinking !== ''
+          ? truncateDetailText(desensitizePaths(rawThinking, opts?.projectDir).trim(), MAX_THINKING_CHARS)
+          : ''
 
         // 若没有独立 step/start，则按 assistant/message 补计步数
         const evStep = numVal(data.step)
@@ -1489,7 +1661,7 @@ export function extractChatMessagesFromEvents(
         if (evTurn > turns) turns = evTurn
         if (steps === 0 || (evStep > steps)) steps = Math.max(steps, evStep || (steps + 1))
 
-        if (text !== '' || pendingTools.length > 0 || pendingUiActions.length > 0) {
+        if (text !== '' || thinking !== '' || pendingTools.length > 0 || pendingUiActions.length > 0) {
           // 若早期出现过非熔断瞬时 info 级工具提示，但后续步骤恢复正常并产出有效助手正文，自动清除残留轻告警
           if (text.trim() !== '') clearTransientInfoAlert()
           msgSeq += 1
@@ -1498,11 +1670,17 @@ export function extractChatMessagesFromEvents(
           const attachedActions = pendingUiActions.length > 0 ? pendingUiActions.slice(-12) : undefined
           pendingTools = []
           pendingUiActions = []
-          // Prompt 239：仅当上一条本身是纯工具消息（无正文）时才合并后续纯工具摘要；
-          // 若上一条已有正文（如调工具前的过渡句），新推纯工具消息以严格保留真实时间顺序
+          // Prompt 239：仅当上一条本身是纯工具消息（无正文且无思考）时才合并后续纯工具摘要；
+          // 若上一条已有正文或思考，新推纯工具消息以严格保留真实时间顺序
           const prev = messages[messages.length - 1]
-          const isPureToolMsg = text.trim() === '' && (attachedTools != null || attachedActions != null)
-          if (isPureToolMsg && prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
+          const isPureToolMsg = text.trim() === '' && thinking === '' && (attachedTools != null || attachedActions != null)
+          if (
+            isPureToolMsg
+            && prev != null
+            && prev.role === 'assistant'
+            && prev.text.trim() === ''
+            && (prev.thinking == null || prev.thinking === '')
+          ) {
             if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-MAX_MSG_TOOLS)
             if (attachedActions != null) prev.uiActions = mergeUniqueUiActions(prev.uiActions, attachedActions)
           } else {
@@ -1510,6 +1688,7 @@ export function extractChatMessagesFromEvents(
               id,
               role: 'assistant',
               text: isPureToolMsg ? '' : text,
+              ...(thinking !== '' ? { thinking } : {}),
               at,
               ...(evTurn > 0 ? { turn: evTurn } : (currentTurn > 0 ? { turn: currentTurn } : {})),
               ...(evStep > 0 ? { step: evStep } : (currentStep > 0 ? { step: currentStep } : {})),
@@ -1573,5 +1752,167 @@ export function extractChatMessagesFromEvents(
     },
     ...(lastPhase !== '' ? { lastPhase } : {}),
     detectedAlert,
+  }
+}
+
+/**
+ * 从原生会话事件流按需提取单条工具调用的 100% 完整未截断明细（仅设 512,000 字符防 OOM 硬顶）。
+ * 优先按 `callId` 精确匹配；无 `callId` 或未命中时按 `name` + `step` 兜底匹配。
+ */
+export function extractFullToolCallDetail(
+  events: readonly unknown[],
+  query: {
+    callId?: string
+    name?: string
+    step?: number
+    projectDir?: string
+  },
+): FullToolCallDetail | null {
+  if (!Array.isArray(events) || events.length === 0) return null
+  const wantCallId = String(query.callId ?? '').trim()
+  const wantName = String(query.name ?? '').trim()
+  const wantStep = typeof query.step === 'number' && Number.isFinite(query.step) && query.step > 0
+    ? Math.floor(query.step)
+    : undefined
+  if (wantCallId === '' && wantName === '') return null
+
+  interface TrackedCall {
+    callId: string
+    name: string
+    step?: number
+    callTime: number
+    resultTime: number
+    rawArgs: unknown
+    rawResultText: string
+    ok: boolean
+    hasResult: boolean
+  }
+
+  const allCalls: TrackedCall[] = []
+  const byCallId = new Map<string, TrackedCall>()
+  let currentStep = 0
+  let steps = 0
+
+  for (const raw of events) {
+    if (raw == null || typeof raw !== 'object') continue
+    const e = raw as { type?: unknown; time?: unknown; data?: Record<string, unknown> }
+    const type = typeof e.type === 'string' ? e.type : ''
+    const data = e.data != null && typeof e.data === 'object' ? e.data : null
+    if (data == null) continue
+    const evTime = typeof e.time === 'number' && Number.isFinite(e.time) ? e.time : 0
+
+    if (type === 'step/start') {
+      const s = numVal(data.step)
+      if (s > 0) {
+        currentStep = s
+        if (s > steps) steps = s
+      }
+      continue
+    }
+
+    if (type === 'tool/call') {
+      const name = typeof data.name === 'string' && data.name.trim() !== '' ? data.name.trim() : 'tool'
+      const callId = typeof data.callId === 'string' ? data.callId.trim() : ''
+      const callStep = numVal(data.step)
+      if (callStep > currentStep) currentStep = callStep
+      if (callStep > steps) steps = callStep
+      const effStep = callStep || currentStep || steps || undefined
+      const rec: TrackedCall = {
+        callId,
+        name,
+        step: effStep,
+        callTime: evTime,
+        resultTime: 0,
+        rawArgs: data.args ?? data.arguments ?? data.input,
+        rawResultText: '',
+        ok: true,
+        hasResult: false,
+      }
+      allCalls.push(rec)
+      if (callId !== '') byCallId.set(callId, rec)
+      continue
+    }
+
+    if (type === 'tool/result') {
+      const msg = (data.message != null && typeof data.message === 'object'
+        ? data.message
+        : data) as Record<string, unknown>
+      const msgSource = msg.source != null && typeof msg.source === 'object'
+        ? (msg.source as Record<string, unknown>)
+        : null
+      const firstToolResultBlock = Array.isArray(msg.content)
+        ? (msg.content.find((b) => b != null && typeof b === 'object' && (b as { type?: unknown }).type === 'tool-result') as Record<string, unknown> | undefined)
+        : undefined
+      const callId = typeof msg.toolCallId === 'string' && msg.toolCallId.trim() !== ''
+        ? msg.toolCallId.trim()
+        : (typeof msgSource?.callId === 'string' && msgSource.callId.trim() !== ''
+          ? msgSource.callId.trim()
+          : (typeof firstToolResultBlock?.toolCallId === 'string' && firstToolResultBlock.toolCallId.trim() !== ''
+            ? firstToolResultBlock.toolCallId.trim()
+            : (typeof data.callId === 'string' ? data.callId.trim() : '')))
+      const isError = msg.isError === true
+        || firstToolResultBlock?.isError === true
+        || data.isError === true
+        || msg.ok === false
+        || data.ok === false
+      const { text: resultText } = extractContentParts(msg.content ?? data.text ?? data.error)
+
+      let target: TrackedCall | undefined = callId !== '' ? byCallId.get(callId) : undefined
+      if (target == null) {
+        const resName = typeof data.name === 'string' ? data.name.trim() : ''
+        const resStep = numVal(data.step) || currentStep || steps || undefined
+        for (let i = allCalls.length - 1; i >= 0; i -= 1) {
+          const cand = allCalls[i]
+          if (cand.hasResult) continue
+          if (resName !== '' && cand.name !== resName) continue
+          if (resStep != null && cand.step != null && cand.step !== resStep) continue
+          target = cand
+          break
+        }
+      }
+      if (target != null) {
+        target.ok = !isError
+        target.rawResultText = resultText
+        target.resultTime = evTime
+        target.hasResult = true
+      }
+    }
+  }
+
+  let matched: TrackedCall | undefined
+  if (wantCallId !== '') {
+    matched = byCallId.get(wantCallId)
+  }
+  if (matched == null && wantName !== '') {
+    if (wantStep != null) {
+      matched = allCalls.find((c) => c.name === wantName && c.step === wantStep)
+    }
+    if (matched == null) {
+      matched = allCalls.find((c) => c.name === wantName)
+    }
+  }
+  if (matched == null) return null
+
+  const argsText = formatToolArgsDetail(matched.rawArgs, query.projectDir, MAX_FULL_TOOL_OUTPUT_CHARS)
+  const normalizedResult = matched.rawResultText.replace(/\r\n?/g, '\n').trim()
+  const safeResult = normalizedResult !== '' ? desensitizePaths(normalizedResult, query.projectDir).trim() : ''
+  const resultChars = safeResult.length
+  const resultText = resultChars > MAX_FULL_TOOL_OUTPUT_CHARS
+    ? safeResult.slice(0, MAX_FULL_TOOL_OUTPUT_CHARS)
+    : safeResult
+  const resultLines = resultText === '' ? 0 : resultText.split('\n').length
+  const durationMs = matched.callTime > 0 && matched.resultTime >= matched.callTime
+    ? Math.round(matched.resultTime - matched.callTime)
+    : undefined
+
+  return {
+    ...(matched.callId !== '' ? { callId: matched.callId } : {}),
+    name: matched.name,
+    ok: matched.ok,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    argsText,
+    resultText,
+    resultChars,
+    resultLines,
   }
 }

@@ -897,16 +897,28 @@ export async function runWithConcurrency<T, R>(
   if (items.length === 0) return []
   const limit = Math.max(1, Math.min(concurrency, items.length))
   const results = new Array<R>(items.length)
+  const firstError: { has: boolean; err: unknown } = { has: false, err: undefined }
   let nextIdx = 0
   const runners = Array.from({ length: limit }, async () => {
-    while (nextIdx < items.length) {
-      assertNotAborted(signal)
-      const idx = nextIdx
-      nextIdx += 1
-      results[idx] = await worker(items[idx], idx)
+    while (nextIdx < items.length && !firstError.has) {
+      try {
+        assertNotAborted(signal)
+        const idx = nextIdx
+        nextIdx += 1
+        results[idx] = await worker(items[idx], idx)
+      } catch (err) {
+        if (!firstError.has) {
+          firstError.has = true
+          firstError.err = err
+        }
+        return
+      }
     }
   })
-  await Promise.all(runners)
+  await Promise.allSettled(runners)
+  if (firstError.has) {
+    throw firstError.err
+  }
   return results
 }
 
@@ -1754,8 +1766,9 @@ export async function fetchRemoteManifest(
   fetchFn?: FetchFn,
   proxyUrl?: string,
   signal?: AbortSignal,
+  baseDelayMs?: number,
 ): Promise<SyncManifest | null> {
-  const buf = await downloadFile(token, `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`, fetchFn, proxyUrl, undefined, signal)
+  const buf = await downloadFile(token, `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`, fetchFn, proxyUrl, baseDelayMs, signal)
   if (buf == null) return null
   try {
     const raw = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')) as unknown

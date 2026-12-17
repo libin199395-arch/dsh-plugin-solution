@@ -6,9 +6,11 @@ import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { CoverLibraryModal } from './cover-manager.js'
 import { DeliverableLibraryModal } from './deliverable-lib-manager.js'
 import { FormatLibraryModal } from './format-manager.js'
+import { SkillManagerModal } from './skill-manager.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal, cloudIconSvg } from './cloudsync-modal.js'
 import { BillingModal } from './billing-modal.js'
+import { PluginConfigModal } from './plugin-config-modal.js'
 import {
   CLOUD_AUTO_STATE_POLL_MS,
   cloudDotClass,
@@ -191,6 +193,7 @@ export function Entry(props: {
   const [coverLibFocusId, setCoverLibFocusId] = useState('')
   const [formatLib, setFormatLib] = useState(false)
   const [deliverableLib, setDeliverableLib] = useState(false)
+  const [skillLib, setSkillLib] = useState(false)
   const [transferOpen, setTransferOpen] = useState(false)
   const [billingOpen, setBillingOpen] = useState(false)
   const [cloudOpen, setCloudOpen] = useState(false)
@@ -202,20 +205,8 @@ export function Entry(props: {
   const cloudMountedRef = useRef(true)
   /** 首页「导入已有方案」两步弹窗 */
   const [importProjOpen, setImportProjOpen] = useState(false)
-  /**
-   * 2026-11-24（老板：池子配置挪到首页）：写手 / 审稿 / 宿主三槽的首页弹窗。
-   * 数据仍是项目级 `slots.json`；弹窗一次列全部项目，保存逐项目 POST /slots。
-   */
-  const [poolOpen, setPoolOpen] = useState(false)
-  const [poolLoading, setPoolLoading] = useState(false)
-  const [poolBusy, setPoolBusy] = useState(false)
-  const [poolErr, setPoolErr] = useState('')
-  const [poolDefaults, setPoolDefaults] = useState<{ write: number; review: number; host: number } | null>(null)
-  const [poolRows, setPoolRows] = useState<Array<{
-    dir: string; name: string; write: string; review: string; host: string
-  }>>([])
-  /** 打开时的值：保存只提交改过的项目/键，没动的行不写额外覆盖 */
-  const [poolBase, setPoolBase] = useState<Record<string, { write: string; review: string; host: string }>>({})
+  /** 首页「插件配置」弹窗（整合双向隔离边界、外部工具权限与项目写手/审稿并发） */
+  const [pluginConfigOpen, setPluginConfigOpen] = useState(false)
   /** v0.25.0：待删除的场景（二次确认弹层）+ 失败原因 */
   const [scnDel, setScnDel] = useState<ScenarioView | null>(null)
   const [scnDelErr, setScnDelErr] = useState('')
@@ -229,6 +220,7 @@ export function Entry(props: {
   useMobileBackHandler(todoCtrl.todoDrawerOpen, todoCtrl.closeTodoDrawer, '关闭待办', MOBILE_BACK_PRIORITY.PANE)
   useMobileBackHandler(memoCtrl.memoDrawerOpen, memoCtrl.closeMemoDrawer, '关闭便签', MOBILE_BACK_PRIORITY.PANE)
   useMobileBackHandler(billingOpen, () => setBillingOpen(false), '关闭账单', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(pluginConfigOpen, () => setPluginConfigOpen(false), '关闭插件配置', MOBILE_BACK_PRIORITY.MODAL)
   const lastHandledMgrSeqRef = useRef(0)
 
   /**
@@ -831,91 +823,6 @@ export function Entry(props: {
     } finally { setBusy(false) }
   }
 
-  /**
-   * 打开首页「池子」弹窗（2026-11-24，老板：这个配置挪到首页）。
-   * 一次读全部项目（GET /slots），每行预填生效值；保存逐项目 POST /slots（下一波生效）。
-   */
-  const openPools = async (): Promise<void> => {
-    setPoolOpen(true)
-    setPoolLoading(true)
-    setPoolBusy(false)
-    setPoolErr('')
-    setPoolDefaults(null)
-    setPoolRows([])
-    try {
-      const j = await apiGet<{
-        ok?: boolean
-        defaults?: { write: number; review: number; host: number }
-        projects?: Array<{ dir: string; name: string; slots: { write: number; review: number; host: number } }>
-        error?: string
-      }>(API + '/slots')
-      if (j.ok !== true) { setPoolErr(String(j.error ?? '读取并发配置失败')); return }
-      setPoolDefaults(j.defaults ?? null)
-      const rows = (Array.isArray(j.projects) ? j.projects : []).map((p) => ({
-        dir: p.dir,
-        name: p.name,
-        write: String(p.slots?.write ?? ''),
-        review: String(p.slots?.review ?? ''),
-        host: String(p.slots?.host ?? ''),
-      }))
-      setPoolRows(rows)
-      const base: Record<string, { write: string; review: string; host: string }> = {}
-      for (const r of rows) base[r.dir] = { write: r.write, review: r.review, host: r.host }
-      setPoolBase(base)
-    } catch (e) {
-      setPoolErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setPoolLoading(false)
-    }
-  }
-
-  const savePools = async (): Promise<void> => {
-    if (poolBusy) return
-    // 先把所有行校验一遍，别写一半再报错
-    for (const row of poolRows) {
-      for (const key of ['write', 'review', 'host'] as const) {
-        const v = row[key].trim()
-        if (v === '') continue
-        if (!/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 64) {
-          setPoolErr('「' + row.name + '」的' + (key === 'write' ? '写手' : key === 'review' ? '审稿' : '宿主') + '槽要填 1–64 的整数（或留空跟随插件配置）')
-          return
-        }
-      }
-    }
-    setPoolBusy(true)
-    setPoolErr('')
-    const num = (v: string): number | null => (v.trim() === '' ? null : Number(v))
-    let ok = 0
-    let failed = 0
-    let unchanged = 0
-    for (const row of poolRows) {
-      const base = poolBase[row.dir] ?? { write: '', review: '', host: '' }
-      const patch: Partial<Record<'write' | 'review' | 'host', number | null>> = {}
-      for (const key of ['write', 'review', 'host'] as const) {
-        if (row[key] === base[key]) continue
-        patch[key] = num(row[key])
-      }
-      if (Object.keys(patch).length === 0) { unchanged += 1; continue }
-      try {
-        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/slots', { dialog: row.dir, slots: patch })
-        if (j.ok === true) ok += 1
-        else failed += 1
-      } catch { failed += 1 }
-    }
-    setPoolBusy(false)
-    if (ok === 0 && failed === 0) {
-      props.toast('并发设置没有改动')
-      setPoolOpen(false)
-      return
-    }
-    props.toast('并发调整已保存 ' + String(ok) + ' 个项目'
-      + (failed > 0 ? '，' + String(failed) + ' 个失败' : '')
-      + (unchanged > 0 ? '（' + String(unchanged) + ' 个没改）' : '')
-      + '，下一波生效')
-    if (failed > 0) setPoolErr(String(failed) + ' 个项目保存失败：数字要 1–64；项目被删/挪走也会失败')
-    else setPoolOpen(false)
-  }
-
   // v0.45.1：场景编辑改成弹窗（从「场景管理」里点「编辑结构」进入），不再整页替换入口屏
 
   // 场景筛选选项：基于全量项目统计数量，有项目场景优先、0 项目场景置灰排后
@@ -1032,9 +939,10 @@ export function Entry(props: {
     { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', tabletOverflow: true, title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
     { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
     { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', tabletOverflow: true, title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
+    { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', tabletOverflow: true, title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
     { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', tabletOverflow: true, title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
     { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
-    { id: 'pools', label: '并发设置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', tabletOverflow: true, disabled: loading || dialogs.length === 0, title: dialogs.length === 0 ? '先建一个项目' : '并发设置：写手 / 审稿 / 宿主三个槽（存各项目设置，下一波生效）', onClick: () => { void openPools() } },
+    { id: 'plugin-config', label: '插件配置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', tabletOverflow: true, title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限', onClick: () => setPluginConfigOpen(true) },
   ]
 
   return h('div', { className: 'sw-entry' },
@@ -1119,6 +1027,15 @@ export function Entry(props: {
         h('button', {
           type: 'button',
           className: 'sw-home-navbtn is-tablet-overflow',
+          title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能',
+          onClick: () => setSkillLib(true),
+        },
+          navIcon('M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z'),
+          h('span', null, '技能管理'),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'sw-home-navbtn is-tablet-overflow',
           title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）',
           onClick: () => setTransferOpen(true),
         },
@@ -1149,14 +1066,11 @@ export function Entry(props: {
         h('button', {
           type: 'button',
           className: 'sw-home-navbtn is-tablet-overflow',
-          disabled: loading || dialogs.length === 0,
-          title: dialogs.length === 0
-            ? '先建一个项目'
-            : '并发设置：写手 / 审稿 / 宿主三个槽（存各项目设置，下一波生效）',
-          onClick: () => { void openPools() },
+          title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限',
+          onClick: () => setPluginConfigOpen(true),
         },
           navIcon('M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3'),
-          h('span', null, '并发设置'),
+          h('span', null, '插件配置'),
         ),
         h(HomeTopbarMoreMenu, { items: topbarMoreItems, mode: 'tablet' }),
         props.onChangeThemePref != null
@@ -1755,6 +1669,13 @@ export function Entry(props: {
         toast: props.toast,
       })
       : null,
+    skillLib
+      ? h(SkillManagerModal, {
+        key: 'skill-lib',
+        onClose: () => setSkillLib(false),
+        toast: props.toast,
+      })
+      : null,
     transferOpen
       ? h(TransferModal, {
         key: 'transfer-modal',
@@ -1811,56 +1732,12 @@ export function Entry(props: {
         toast: props.toast,
       })
       : null,
-    // 2026-11-24（老板：池子配置挪到首页）：三槽按项目列出来，弹窗里改、逐项目保存
-    poolOpen
-      ? h(Sheet, {
-        key: 'home-pools',
-        title: '并发设置',
-        sub: '写手 / 审稿 / 宿主三个槽 · 按项目保存，下一波生效',
-        wide: true,
-        onClose: () => { if (!poolBusy) setPoolOpen(false) },
-        footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '留空 = 跟随插件配置；宿主槽要与 DSH 设置里的子代理上限一致。'),
-          h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-btn', disabled: poolBusy, onClick: () => setPoolOpen(false) }, '取消'),
-          h('button', {
-            className: 'sw-btn pri',
-            disabled: poolBusy || poolLoading || poolRows.length === 0,
-            title: '逐个写进各项目的 .plan-board/slots.json（下一波生效）',
-            onClick: () => { void savePools() },
-          }, poolBusy ? '保存中…' : '保存'),
-        ),
-      },
-        h('div', { className: 'sw-form' },
-          h('div', { className: 'sw-form-hint' },
-            poolDefaults == null
-              ? '插件默认值读取中…'
-              : '插件默认：写手 ' + String(poolDefaults.write) + ' / 审稿 ' + String(poolDefaults.review)
-                + ' / 宿主 ' + String(poolDefaults.host) + '。留空 = 跟随插件配置。'),
-          poolLoading
-            ? h('div', { className: 'sw-hint' }, '正在读项目…')
-            : poolRows.length === 0
-              ? h('div', { className: 'sw-hint' }, '还没有项目')
-              : h('div', { className: 'sw-pool-list' },
-                ...poolRows.map((row) => h('div', { className: 'sw-pool-row', key: row.dir },
-                  h('div', { className: 'sw-pool-main' },
-                    h('div', { className: 'sw-pool-name', title: row.dir }, row.name),
-                    h('div', { className: 'sw-hint', style: { wordBreak: 'break-all' } }, row.dir)),
-                  ...(['write', 'review', 'host'] as const).map((key) => h('label', { className: 'sw-pool-f', key },
-                    key === 'write' ? '写手' : key === 'review' ? '审稿' : '宿主',
-                    h('input', {
-                      className: 'sw-input sw-pool-n', type: 'number', min: 1, max: 64,
-                      'aria-label': row.name + ' ' + (key === 'write' ? '写手槽' : key === 'review' ? '审稿槽' : '宿主槽'),
-                      value: row[key],
-                      onInput: (e: { target: { value: string } }) => setPoolRows((cur) => cur.map((x) => (
-                        x.dir === row.dir ? { ...x, [key]: e.target.value } : x
-                      ))),
-                    }),
-                  )),
-                ))),
-          poolErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, poolErr),
-        ),
-      )
+    pluginConfigOpen
+      ? h(PluginConfigModal, {
+        key: 'home-plugin-config',
+        onClose: () => setPluginConfigOpen(false),
+        toast: props.toast,
+      })
       : null,
     // Prompt 121-6：项目卡片 ⋯ / 右键上下文菜单（重命名 / 切换解绑场景 / 导出交接包 / 删除项目）
     cardMenu == null

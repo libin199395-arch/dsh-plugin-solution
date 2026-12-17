@@ -833,3 +833,95 @@ export function removeUnitsBatch(board: Board, ids: readonly string[]): EditResu
 
   return { changed: removedIds, removed: removedIds, skipped }
 }
+
+/**
+ * 批量原子修改节点前置依赖（项目级「依赖配置」弹窗专用）：
+ *  1. 全图预检（只读；任一项不合法则整批拒绝、板子零改动）：
+ *     - 同 id 重复出现以最后一项为准；
+ *     - 校验目标节点存在且非 module；
+ *     - 每项 deps 去重并过滤空白，校验上游存在、非自依赖且非 module；
+ *     - 构造叠加本次全部 updates 后的全图依赖视图，逐节点调用 reachesSelf 判环（拦截跨节点互环）。
+ *  2. 写回段：仅对依赖列表真正发生变化的节点写回 deps 与 updatedAt。
+ */
+export function batchEditUnitDeps(
+  board: Board,
+  updates: ReadonlyArray<{ id: string; deps: readonly string[] }>,
+  now?: string,
+): EditResult {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    return fail('', '需要至少一项依赖修改')
+  }
+
+  const byId = new Map<string, Unit>(board.nodes.map((n) => [n.id, n]))
+  const labelOf = (unitId: string): string => {
+    const title = byId.get(unitId)?.title?.trim() ?? ''
+    return title !== '' ? '「' + title + '」' : unitId
+  }
+
+  // 同 id 重复出现以最后一项为准
+  const latestById = new Map<string, readonly string[]>()
+  for (const item of updates) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : ''
+    if (id === '') return fail('', '存在空的节点 ID')
+    if (!Array.isArray(item.deps)) return fail(id, labelOf(id) + ' 的依赖列表格式非法')
+    latestById.set(id, item.deps)
+  }
+
+  // ---- 全图预检（只读，零改动）----
+  const normalized = new Map<string, string[]>()
+  for (const [id, rawDeps] of latestById.entries()) {
+    const node = byId.get(id)
+    if (node == null) return fail(id, '节点不存在：' + id)
+    if (node.type === 'module') return fail(id, '模块节点' + labelOf(id) + '不支持配置前置依赖')
+
+    const seen = new Set<string>()
+    const clean: string[] = []
+    for (const raw of rawDeps) {
+      const d = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim()
+      if (d === '' || seen.has(d)) continue
+      seen.add(d)
+      clean.push(d)
+    }
+
+    for (const d of clean) {
+      if (d === id) return fail(id, labelOf(id) + '不能依赖自己')
+      const depNode = byId.get(d)
+      if (depNode == null) return fail(id, labelOf(id) + '的前置依赖不存在：' + d)
+      if (depNode.type === 'module') return fail(id, labelOf(id) + '不能依赖模块节点' + labelOf(d))
+    }
+
+    normalized.set(id, clean)
+  }
+
+  // 叠加全部待更新依赖后的全图视图，防止跨节点互环（如 A→B 与 B→A 同批提交）
+  const mergedDepsOf = (unitId: string): string[] => (
+    normalized.get(unitId) ?? (byId.get(unitId)?.deps ?? [])
+  )
+
+  for (const [id, nextDeps] of normalized.entries()) {
+    if (!reachesSelf(nextDeps, id, mergedDepsOf)) continue
+    const culprit = nextDeps.find((d) => reachesSelf([d], id, mergedDepsOf))
+    const reason = culprit != null
+      ? labelOf(id) + '与' + labelOf(culprit) + '存在循环依赖，无法保存'
+      : labelOf(id) + '会形成循环依赖，无法保存'
+    return fail(id, reason)
+  }
+
+  // ---- 写回段（仅写回真正发生变化的节点）----
+  const at = now ?? new Date().toISOString()
+  const changed: string[] = []
+  for (const [id, nextDeps] of normalized.entries()) {
+    const node = byId.get(id)!
+    const prevDeps = Array.isArray(node.deps) ? node.deps : []
+    const same = prevDeps.length === nextDeps.length && prevDeps.every((d, i) => d === nextDeps[i])
+    if (same) continue
+    node.deps = [...nextDeps]
+    node.updatedAt = at
+    changed.push(id)
+  }
+
+  if (changed.length === 0) {
+    return { changed: [], skipped: [{ id: '', reason: '没有依赖改动' }] }
+  }
+  return { changed, skipped: [] }
+}

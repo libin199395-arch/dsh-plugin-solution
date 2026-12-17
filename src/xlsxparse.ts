@@ -551,12 +551,13 @@ function parseWorksheetXml(
 }
 
 /** 解析 `.xlsx` Buffer 为结构化工作簿对象（零第三方依赖、零子进程） */
-export function parseXlsxBuffer(buf: Buffer): XlsxWorkbook {
+export function parseXlsxBuffer(buf: Buffer, opts?: { maxBytes?: number }): XlsxWorkbook {
+  const maxBytes = typeof opts?.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : MAX_XLSX_BYTES
   if (!Buffer.isBuffer(buf) || buf.length === 0) {
     throw new XlsxParseError('表格文件内容为空，无法解析')
   }
-  if (buf.length > MAX_XLSX_BYTES) {
-    throw new XlsxParseError(`表格文件体积超过 ${Math.round(MAX_XLSX_BYTES / 1024 / 1024)} MB 上限，已拒绝解析`)
+  if (buf.length > maxBytes) {
+    throw new XlsxParseError(`表格文件体积超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限，已拒绝解析`)
   }
 
   let entries: Map<string, Buffer>
@@ -621,7 +622,8 @@ export function parseXlsxBuffer(buf: Buffer): XlsxWorkbook {
 }
 
 /** 从磁盘文件解析 `.xlsx`（先检体积再读盘，防止超大文件占满内存） */
-export function parseXlsxFile(filePath: string): XlsxWorkbook {
+export function parseXlsxFile(filePath: string, opts?: { maxBytes?: number }): XlsxWorkbook {
+  const maxBytes = typeof opts?.maxBytes === 'number' && opts.maxBytes > 0 ? opts.maxBytes : MAX_XLSX_BYTES
   if (!existsSync(filePath)) {
     throw new XlsxParseError('表格文件不存在：' + filePath)
   }
@@ -634,8 +636,8 @@ export function parseXlsxFile(filePath: string): XlsxWorkbook {
   if (!st.isFile()) {
     throw new XlsxParseError('路径不是常规文件：' + filePath)
   }
-  if (st.size > MAX_XLSX_BYTES) {
-    throw new XlsxParseError(`表格文件体积（${(st.size / 1024 / 1024).toFixed(1)} MB）超过 ${Math.round(MAX_XLSX_BYTES / 1024 / 1024)} MB 上限，已拒绝解析`)
+  if (st.size > maxBytes) {
+    throw new XlsxParseError(`表格文件体积（${(st.size / 1024 / 1024).toFixed(1)} MB）超过 ${Math.round(maxBytes / 1024 / 1024)} MB 上限，已拒绝解析`)
   }
   let buf: Buffer
   try {
@@ -643,7 +645,7 @@ export function parseXlsxFile(filePath: string): XlsxWorkbook {
   } catch (e) {
     throw new XlsxParseError('读取表格文件失败：' + (e instanceof Error ? e.message : String(e)))
   }
-  return parseXlsxBuffer(buf)
+  return parseXlsxBuffer(buf, { maxBytes })
 }
 
 /* ================================ Markdown 可读文本渲染 ================================ */

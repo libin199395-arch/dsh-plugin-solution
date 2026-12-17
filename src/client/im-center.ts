@@ -17,7 +17,7 @@ export { collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments }
 import { hasActiveWorkspaceModalOverlay } from './im-dock-state.js'
 export { hasActiveWorkspaceModalOverlay }
 import { useAvailableModels } from './node-config-editors.js'
-import type { Node } from './ui-shared.js'
+import { Sheet, type Node } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { buildImCenterActionsBlock1, buildImCenterActionsBlock2, buildImCenterActionsBlock3, buildImCenterActionsBlock4, buildImCenterActionsBlock5 } from './im-center-actions.js'
 import { renderImCenterModalNode } from './im-center-view.js'
@@ -26,6 +26,7 @@ import {
   doneLabelOfImTool,
   fmtAttachBytes,
   formatImTranscriptMarkdown,
+  formatToolArgsReadable,
   groupImMessages,
   groupImMessagesForRender,
   type ChatUiActionView,
@@ -38,12 +39,15 @@ import {
   type ImToolSummaryView,
   type ImTranscriptDiagnosisInput,
   type ImTranscriptInput,
+  type ReadableToolArgRow,
+  type ReadableToolArgsResult,
 } from './im-transcript.js'
 export {
   displayAttachFileName,
   doneLabelOfImTool,
   fmtAttachBytes,
   formatImTranscriptMarkdown,
+  formatToolArgsReadable,
   groupImMessages,
   groupImMessagesForRender,
   type ChatUiActionView,
@@ -56,6 +60,8 @@ export {
   type ImToolSummaryView,
   type ImTranscriptDiagnosisInput,
   type ImTranscriptInput,
+  type ReadableToolArgRow,
+  type ReadableToolArgsResult,
 }
 
 export interface ImAlertView {
@@ -1060,17 +1066,45 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
 
   const [copiedTranscript, setCopiedTranscript] = useState(false)
   const copiedTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [toolOutputModal, setToolOutputModal] = useState<{
+    tool: ImToolSummaryView
+    loading: boolean
+    error: string
+    detail: {
+      callId?: string
+      name: string
+      ok: boolean
+      durationMs?: number
+      argsText: string
+      resultText: string
+      resultChars: number
+      resultLines: number
+    } | null
+    copied: boolean
+  } | null>(null)
+  const toolOutputReqSeqRef = useRef(0)
+  const toolOutputCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
     setCopiedTranscript(false)
     if (copiedTranscriptTimerRef.current != null) {
       clearTimeout(copiedTranscriptTimerRef.current)
       copiedTranscriptTimerRef.current = null
     }
+    toolOutputReqSeqRef.current += 1
+    setToolOutputModal(null)
+    if (toolOutputCopyTimerRef.current != null) {
+      clearTimeout(toolOutputCopyTimerRef.current)
+      toolOutputCopyTimerRef.current = null
+    }
   }, [activeId, scopeDir])
   useEffect(() => () => {
     if (copiedTranscriptTimerRef.current != null) {
       clearTimeout(copiedTranscriptTimerRef.current)
       copiedTranscriptTimerRef.current = null
+    }
+    if (toolOutputCopyTimerRef.current != null) {
+      clearTimeout(toolOutputCopyTimerRef.current)
+      toolOutputCopyTimerRef.current = null
     }
   }, [])
 
@@ -1447,6 +1481,12 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
+      if (toolOutputModal != null) {
+        e.stopPropagation()
+        toolOutputReqSeqRef.current += 1
+        setToolOutputModal(null)
+        return
+      }
       if (scopeMenuOpen) {
         e.stopPropagation()
         setScopeMenuOpen(false)
@@ -1482,7 +1522,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [scopeMenuOpen, previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, origPopOpen, pinnedWindow, vp.w])
+  }, [toolOutputModal, scopeMenuOpen, previewImg, confirmDeleteId, deletingThreadId, plusOpen, libPopOpen, origPopOpen, pinnedWindow, vp.w])
 
   // 点击外部关闭 + 号浮层 / 附件快选浮层
   useEffect(() => {
@@ -1723,6 +1763,154 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
 
   const { imgLightboxPortal, libPortal, origPortal } = buildImCenterActionsBlock5({ filteredLibFiles, filteredOrigItems, fmtAttachBytes, imOrigNameByRef, libFiles, libLoading, libPopOpen, libPopRef, libSearch, openOrLocateImAttachment, origItems, origLoading, origPopOpen, origPopRef, origSearch, plusPos, previewImg, previewImgErr, setLibPopOpen, setLibSearch, setOrigPopOpen, setOrigSearch, setPreviewImg, setPreviewImgErr, setStagedFiles, stagedBytesRef, stagedFiles, triggerImAttachmentDownload })
 
+  const closeToolOutputModal = (): void => {
+    toolOutputReqSeqRef.current += 1
+    setToolOutputModal(null)
+    if (toolOutputCopyTimerRef.current != null) {
+      clearTimeout(toolOutputCopyTimerRef.current)
+      toolOutputCopyTimerRef.current = null
+    }
+  }
+
+  const openToolOutputModal = (tool: ImToolSummaryView): void => {
+    const tid = activeIdRef.current || activeId
+    const reqDir = scopeDirRef.current || scopeDir
+    const seq = ++toolOutputReqSeqRef.current
+    setToolOutputModal({ tool, loading: true, error: '', detail: null, copied: false })
+    const qs = new URLSearchParams({ project: reqDir, threadId: tid })
+    if (typeof tool.callId === 'string' && tool.callId.trim() !== '') qs.set('callId', tool.callId.trim())
+    if (typeof tool.name === 'string' && tool.name.trim() !== '') qs.set('name', tool.name.trim())
+    if (typeof tool.step === 'number' && Number.isFinite(tool.step) && tool.step > 0) qs.set('step', String(Math.floor(tool.step)))
+    void apiGet<{
+      ok: boolean
+      detail?: {
+        callId?: string
+        name: string
+        ok: boolean
+        durationMs?: number
+        argsText: string
+        resultText: string
+        resultChars: number
+        resultLines: number
+      }
+      error?: string
+    }>(API + '/im/tool-output?' + qs.toString())
+      .then((res) => {
+        if (toolOutputReqSeqRef.current !== seq) return
+        if (res != null && res.ok === true && res.detail != null) {
+          setToolOutputModal((prev) => (prev != null ? { ...prev, loading: false, error: '', detail: res.detail! } : null))
+        } else {
+          setToolOutputModal((prev) => (prev != null ? {
+            ...prev,
+            loading: false,
+            error: (typeof res?.error === 'string' && res.error.trim() !== '') ? res.error : '该条历史记录未保留原始完整返回（仅含预览摘要）',
+          } : null))
+        }
+      })
+      .catch((err) => {
+        if (toolOutputReqSeqRef.current !== seq) return
+        const msg = err instanceof Error && err.message.trim() !== ''
+          ? err.message
+          : '加载完整输出失败，请稍后重试'
+        setToolOutputModal((prev) => (prev != null ? { ...prev, loading: false, error: msg } : null))
+      })
+  }
+
+  const copyToolOutputFull = (): void => {
+    const fullText = toolOutputModal?.detail?.resultText ?? toolOutputModal?.tool.resultText ?? ''
+    if (fullText === '') return
+    void copyPlainText(fullText).then((ok) => {
+      if (!ok) return
+      setToolOutputModal((prev) => (prev != null ? { ...prev, copied: true } : null))
+      if (toolOutputCopyTimerRef.current != null) clearTimeout(toolOutputCopyTimerRef.current)
+      toolOutputCopyTimerRef.current = setTimeout(() => {
+        toolOutputCopyTimerRef.current = null
+        setToolOutputModal((prev) => (prev != null ? { ...prev, copied: false } : null))
+      }, 1800)
+    })
+  }
+
+  const toolOutputPortal = (() => {
+    if (toolOutputModal == null) return null
+    const { tool, loading, error, detail: fullDetail, copied } = toolOutputModal
+    const toolLabel = doneLabelOfImTool(tool)
+    const toolRawName = (fullDetail?.name ?? tool.name ?? 'tool').trim() || 'tool'
+    const isErr = (fullDetail?.ok ?? tool.ok) === false
+    const durMs = fullDetail?.durationMs ?? tool.durationMs
+    const durText = typeof durMs === 'number' && Number.isFinite(durMs) && durMs >= 0
+      ? (durMs < 1000 ? `${Math.round(durMs)}ms` : `${(durMs / 1000).toFixed(1).replace(/\.0$/, '')}s`)
+      : ''
+    const totalChars = fullDetail?.resultChars ?? tool.resultChars ?? (tool.resultText?.length ?? 0)
+    const totalLines = fullDetail?.resultLines ?? 0
+    const parsedArgs = formatToolArgsReadable(fullDetail?.argsText ?? tool.argsText)
+    const canCopy = !loading && ((fullDetail?.resultText ?? '') !== '' || (tool.resultText ?? '') !== '')
+    const sheetEl = h(Sheet, {
+      title: `${toolLabel} · ${toolRawName}`,
+      wide: true,
+      wrapClassName: 'sw-sheetwrap-over sw-im-tool-sheetwrap',
+      wrapStyle: { zIndex: 12100 },
+      className: 'sw-im-tool-sheet',
+      onClose: closeToolOutputModal,
+      footer: h('div', { className: 'sw-im-tool-modal-foot' },
+        h('button', {
+          type: 'button',
+          className: 'sw-btn sw-btn-pri',
+          disabled: !canCopy,
+          onClick: copyToolOutputFull,
+        }, copied ? '已复制全文 ✓' : '复制全文'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          onClick: closeToolOutputModal,
+        }, '关闭'),
+      ),
+    },
+      h('div', { className: 'sw-im-tool-modal-meta' },
+        h('span', { className: 'sw-im-tool-stat' + (isErr ? ' is-err' : ' is-ok') }, isErr ? '失败' : '成功'),
+        durText !== '' ? h('span', { className: 'sw-im-tool-modal-pill' }, `耗时 ${durText}`) : null,
+        totalChars > 0
+          ? h('span', { className: 'sw-im-tool-modal-pill' },
+            `共 ${totalChars.toLocaleString('en-US')} 字` + (totalLines > 0 ? ` · ${totalLines.toLocaleString('en-US')} 行` : ''),
+          )
+          : null,
+      ),
+      parsedArgs.rows.length > 0
+        ? h('details', { className: 'sw-im-tool-modal-args' },
+          h('summary', { className: 'sw-im-tool-modal-args-sum' }, `调用入参（${parsedArgs.rows.length} 项）`),
+          h('div', { className: 'sw-im-arg-list is-modal' },
+            ...parsedArgs.rows.map((row, idx) => h('div', { key: String(idx), className: 'sw-im-arg-row' + (row.isMultiline ? ' is-multi' : '') },
+              h('span', { className: 'sw-im-arg-k' }, row.label),
+              h('span', { className: 'sw-im-arg-v' + (row.isMultiline ? ' is-multi' : '') }, row.value),
+            )),
+            parsedArgs.rawJson != null
+              ? h('details', { className: 'sw-im-arg-raw' },
+                h('summary', { className: 'sw-im-arg-raw-sum' }, '查看原始参数'),
+                h('pre', { className: 'sw-im-tool-code' }, parsedArgs.rawJson),
+              )
+              : null,
+          ),
+        )
+        : null,
+      h('div', { className: 'sw-im-tool-modal-body' },
+        loading
+          ? h('div', { className: 'sw-im-tool-modal-state' }, '正在读取完整返回内容…')
+          : error !== ''
+            ? h('div', { className: 'sw-im-tool-modal-errwrap' },
+              h('div', { className: 'sw-im-tool-modal-err' }, error),
+              (tool.resultText ?? '').trim() !== ''
+                ? h('pre', { className: 'sw-im-tool-modal-pre' }, tool.resultText)
+                : null,
+            )
+            : (fullDetail?.resultText ?? '') !== ''
+              ? h('pre', { className: 'sw-im-tool-modal-pre' }, fullDetail!.resultText)
+              : h('div', { className: 'sw-im-tool-modal-state' }, '（该调用无返回正文）'),
+      ),
+    )
+    return typeof document !== 'undefined' && document.body != null
+      ? createPortal(sheetEl as unknown as Parameters<typeof createPortal>[0], document.body)
+      : sheetEl
+  })()
+
   const modalInlineStyle = useMemo((): Record<string, string> | undefined => {
     if (!isDesktop || maximized) return undefined
     if (dockedRight) {
@@ -1741,7 +1929,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   }, [isDesktop, maximized, dockedRight, clampedCustom, clampedOffset])
   useMobileBackHandler(!isDesktop && mobileView === 'chat', () => setMobileView('list'), '返回会话列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
-  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, triggerUiAction, uiActionLabelOf, uploading })
+  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, groupImMessagesForRender, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading })
 
   return typeof document !== 'undefined' && document.body != null
     ? createPortal(modalNode, document.body)

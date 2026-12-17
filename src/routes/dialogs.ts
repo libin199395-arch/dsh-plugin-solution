@@ -12,7 +12,7 @@ import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../clo
 import { applyScenarioKnowledgeToProject } from '../knowledge.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
-import { isRunning, isSameOrAncestorDir } from '../driver.js'
+import { disposeImHandlesForProject, isRunning, isSameOrAncestorDir } from '../driver.js'
 import { parseScenario, resolveBoardScenario, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
 import { applyUpgrade, diffUpgrade, UpgradeInputError, type UpgradeApplyInput, type UpgradeContext } from '../upgrade.js'
 import type { Framework } from '../framework.js'
@@ -1479,6 +1479,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           const deleteCloud = body.deleteCloud === true
           await forgetProject(deps.stateDir, project)
           invalidateStateSnapshot(project)
+          try {
+            await disposeImHandlesForProject(project)
+          } catch { /* 句柄释放异常不阻断删除响应 */ }
           deps.cloudDaemon?.markProjectDeletedLocally(folderName)
           let deletedCloud = false
           let cloudDeleteWarning: string | undefined

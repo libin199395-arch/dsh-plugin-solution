@@ -40,7 +40,7 @@ import {
   type ImportCreateItem,
 } from '../projectimport.js'
 import { parseScenario, scanScenarioRoots, type Scenario } from '../scenario.js'
-import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE, type WorkspaceBridge } from '../workspaces.js'
+import type { WorkspaceBridge } from '../workspaces.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import {
   errText, isUncPath, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
@@ -790,11 +790,6 @@ export async function executeImportCreateProject(
     }
   } catch { /* 静默容错，不阻断导入建项目主流程 */ }
 
-  if (opts.workspaces != null && (opts.baseDir ?? '').trim() !== '') {
-    try {
-      await ensureUnifiedWorkspace(opts.workspaces, opts.baseDir!, UNIFIED_WORKSPACE_TITLE)
-    } catch { /* 工作区注册失败不阻断建项目 */ }
-  }
   if (opts.cloudDaemon != null) {
     try {
       opts.cloudDaemon.notifyLocalProjectWrite(dir)

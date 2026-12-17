@@ -18,7 +18,7 @@ import {
   tailRuns, withLock,
 } from '../store.js'
 import {
-  abortUnit, abortWave, allDispatchIds, canUnblockForDispatch, driverWithRunOptions,
+  abortUnit, abortWave, allDispatchIds, canUnblockForDispatch, clearUnitAlert, driverWithRunOptions,
   enqueuePendingUnits, extractSubagentText, hasWriteCapacity, isAutoRunning, isRunning,
   isSharedAnchorSessionId, isUnitBusy, liveReviewChildIds, retryReview, runScopedSubagent,
   runWave, slotsOf,
@@ -36,6 +36,7 @@ import { resolveFrom, type Scenario } from '../scenario.js'
 import { outputAbs } from '../packet.js'
 import { isRegenReasons } from '../gatelogic.js'
 import { deleteImHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
+import { deleteImSessionSeed, projectImSeedsDir } from '../imseeds.js'
 import { reclaimUnits, rejectUnits, signUnits } from '../review.js'
 import {
   emptyUsage, emptyUsageCache, parseUsageCache, unitOfLabel, usageFileOf,
@@ -641,6 +642,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           if (!hasFreezeEvidence(node)) delete node.baseline
           node.updatedAt = new Date().toISOString()
           const saved = save(project, loaded.board, { actor: 'human:retry' })
+          clearUnitAlert(project, id)
           appendEvent(project, { kind: 'board_edit', id, fields: ['status'], note: '重试（blocked → planned）', version: saved.version })
           return sendJson(res, 200, { ok: true, id, status: node.status, attempts: node.attempts ?? 0 })
         })
@@ -904,14 +906,20 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           const regen = body.regen === true || isRegenReasons(reasons)
           if (regen) {
             const histDir = projectImHistoryDir(project)
+            const seedsDir = projectImSeedsDir(project)
             for (const id of r.changed) {
               const n = loaded.board.nodes.find((x) => x.id === id)
               if (n != null) delete n.confirmedVersion
               deleteImHistorySnapshot(histDir, 'unit:' + id)
               deleteImHistorySnapshot(histDir, 'review:' + id)
+              deleteImSessionSeed(seedsDir, 'unit:' + id)
+              deleteImSessionSeed(seedsDir, 'review:' + id)
             }
           }
-          if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:reject' })
+          if (r.changed.length > 0) {
+            save(project, loaded.board, { actor: 'human:reject' })
+            for (const id of r.changed) clearUnitAlert(project, id)
+          }
           if (regen && r.changed.length > 0) {
             deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
           }
@@ -971,7 +979,10 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           // 正在跑的不碰：回收只清"没人管"的占用，要停下来用 /abort
           const liveIds = inflight(project).map((x) => x.id)
           const r = reclaimUnits(loaded.board, { liveIds })
-          if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:reclaim' })
+          if (r.changed.length > 0) {
+            save(project, loaded.board, { actor: 'human:reclaim' })
+            for (const id of r.changed) clearUnitAlert(project, id)
+          }
           appendEvent(project, { kind: 'lease_reclaim', ids: r.changed, skipped: r.skipped, by: 'human' })
           return sendJson(res, 200, { ok: true, reclaimed: r.changed, skipped: r.skipped })
         })

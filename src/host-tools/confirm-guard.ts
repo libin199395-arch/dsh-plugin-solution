@@ -9,10 +9,7 @@ import { writeFileAtomic } from '../fsretry.js'
 import { imChatGuardOf, imChatTurnOf, imThreadActiveSessionOf, imThreadTurnOf } from '../readscope.js'
 import type { ChatUiAction } from '../session-diag.js'
 
-const LIBRARY_CONFIRM_TTL_MS = 10 * 60 * 1000
 const LIBRARY_CONFIRM_MAX_ENTRIES = 200
-/** 允许用户在待确认卡片出现后穿插追问的最大轮次数（超过 3 轮或超 TTL 才自动失效） */
-const LIBRARY_CONFIRM_MAX_FOLLOWUP_TURNS = 3
 export const BATCH_CREATE_NODES_MAX = 200
 
 export interface PendingConfirmCommitResult {
@@ -30,7 +27,6 @@ export interface PendingLibraryConfirm {
   issuedTurn: number
   issuedThreadTurn?: number
   createdAt: number
-  expiresAt: number
   scopeProject?: string
   threadId?: string
   action?: string
@@ -212,14 +208,14 @@ export function getPendingConfirmStatus(tokenRaw: string): {
   const pending = pendingLibraryConfirms[token]
   if (pending != null && typeof pending.commit === 'function') {
     if (isPendingConfirmSuperseded(pending)) {
-      return { status: 'expired', message: '已有新消息，该待确认操作已自动失效' }
+      return { status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效' }
     }
     return {
       status: 'pending',
       ...(pending.preview != null && pending.preview !== '' ? { preview: pending.preview } : {}),
     }
   }
-  return { status: 'expired', message: '该确认操作已过期或服务已重启，请重新发起' }
+  return { status: 'expired', message: '服务已重启或该操作已失效，请重新发起' }
 }
 
 export async function executePendingConfirmAction(tokenRaw: string): Promise<{
@@ -247,11 +243,11 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   pruneExpiredLibraryConfirms()
   const entry = pendingLibraryConfirms[token]
   if (entry == null || typeof entry.commit !== 'function') {
-    return { ok: false, status: 'expired', message: '该确认操作已过期或已失效，请重新让助手生成预览' }
+    return { ok: false, status: 'expired', message: '服务已重启或该操作已失效，请重新发起' }
   }
   if (isPendingConfirmSuperseded(entry)) {
     if (entry.running !== true) delete pendingLibraryConfirms[token]
-    return { ok: false, status: 'expired', message: '已有新消息，该待确认操作已自动失效，请按最新回复重新确认' }
+    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效，请重新发起' }
   }
   if (entry.running === true) {
     return { ok: false, status: 'error', message: '该操作正在执行中，请稍候' }
@@ -310,11 +306,11 @@ export function cancelPendingConfirmAction(tokenRaw: string): {
   pruneExpiredLibraryConfirms()
   const entry = pendingLibraryConfirms[token]
   if (entry == null) {
-    return { ok: false, status: 'expired', message: '该确认操作已过期或不存在' }
+    return { ok: false, status: 'expired', message: '服务已重启或该操作已失效' }
   }
   if (isPendingConfirmSuperseded(entry)) {
     if (entry.running !== true) delete pendingLibraryConfirms[token]
-    return { ok: false, status: 'expired', message: '已有新消息，该待确认操作已自动失效' }
+    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效' }
   }
   if (entry.running === true) {
     return { ok: false, status: 'expired', message: '该操作已在执行中，无法取消' }
@@ -357,14 +353,11 @@ function pruneSiblingThreadConfirms(entry: PendingLibraryConfirm): void {
   }
 }
 
+/** 判断待确认操作是否因所属会话重建而失效（不设时间超时或穿插追问轮次上限） */
 function isPendingConfirmSuperseded(v: PendingLibraryConfirm): boolean {
-  const curTurn = v.sessionKey !== '__global__' ? imChatTurnOf(v.sessionKey) : 0
-  if (curTurn > 0 && v.issuedTurn > 0 && curTurn > v.issuedTurn + LIBRARY_CONFIRM_MAX_FOLLOWUP_TURNS) return true
   if (v.scopeProject != null && v.scopeProject !== '' && v.threadId != null && v.threadId !== '') {
     const activeSess = imThreadActiveSessionOf(v.scopeProject, v.threadId)
     if (activeSess !== '' && v.sessionKey !== '__global__' && activeSess !== v.sessionKey) return true
-    const curThreadTurn = imThreadTurnOf(v.scopeProject, v.threadId)
-    if (curThreadTurn > 0 && (v.issuedThreadTurn ?? 0) > 0 && curThreadTurn > (v.issuedThreadTurn ?? 0) + LIBRARY_CONFIRM_MAX_FOLLOWUP_TURNS) return true
   }
   return false
 }
@@ -386,11 +379,11 @@ export function clearPendingConfirmsForThread(scopeProject: string, threadId: st
   return removed
 }
 
-function pruneExpiredLibraryConfirms(now = Date.now()): void {
+function pruneExpiredLibraryConfirms(): void {
   const keys = Object.keys(pendingLibraryConfirms)
   for (const k of keys) {
     const v = pendingLibraryConfirms[k]
-    if (v == null || v.expiresAt <= now) {
+    if (v == null) {
       delete pendingLibraryConfirms[k]
       continue
     }
@@ -399,10 +392,15 @@ function pruneExpiredLibraryConfirms(now = Date.now()): void {
     }
   }
   const remain = Object.keys(pendingLibraryConfirms)
-  while (remain.length > LIBRARY_CONFIRM_MAX_ENTRIES) {
-    const oldest = remain.shift()
-    if (oldest == null) break
+  if (remain.length <= LIBRARY_CONFIRM_MAX_ENTRIES) return
+  remain.sort((a, b) => (pendingLibraryConfirms[a]?.createdAt ?? 0) - (pendingLibraryConfirms[b]?.createdAt ?? 0))
+  const excess = remain.length - LIBRARY_CONFIRM_MAX_ENTRIES
+  let removed = 0
+  for (const oldest of remain) {
+    if (removed >= excess) break
+    if (pendingLibraryConfirms[oldest]?.running === true) continue
     delete pendingLibraryConfirms[oldest]
+    removed += 1
   }
 }
 
@@ -415,7 +413,7 @@ function libraryPayloadFingerprint(action: string, payload: unknown): string {
 
 function issueLibraryConfirmToken(sessionKey: string, action: string, fingerprint: string, issuedTurn: number): string {
   const now = Date.now()
-  pruneExpiredLibraryConfirms(now)
+  pruneExpiredLibraryConfirms()
   const guard = sessionKey !== '__global__' ? imChatGuardOf(sessionKey) : null
   const issuedThreadTurn = guard?.scopeProject != null && guard.scopeProject !== '' && guard?.threadId != null && guard.threadId !== ''
     ? imThreadTurnOf(guard.scopeProject, guard.threadId)
@@ -438,14 +436,13 @@ function issueLibraryConfirmToken(sessionKey: string, action: string, fingerprin
     issuedTurn,
     ...(issuedThreadTurn > 0 ? { issuedThreadTurn } : {}),
     createdAt: now,
-    expiresAt: now + LIBRARY_CONFIRM_TTL_MS,
     ...(guard?.scopeProject != null && guard.scopeProject !== '' ? { scopeProject: guard.scopeProject } : {}),
     ...(guard?.threadId != null && guard.threadId !== '' ? { threadId: guard.threadId } : {}),
   }
   return token
 }
 
-/** 汇总所有尚未过期且未被人新消息顶掉的待审批对话，严格按最早产生时间（earliestAt）升序排列 */
+/** 汇总所有仍有效的待审批对话，严格按最早产生时间（earliestAt）升序排列 */
 export function listPendingApprovals(): PendingApprovalThreadItem[] {
   pruneExpiredLibraryConfirms()
   const byKey = new Map<string, PendingApprovalThreadItem>()
@@ -458,7 +455,7 @@ export function listPendingApprovals(): PendingApprovalThreadItem[] {
     if (project === '' || threadId === '') continue
     const mapKey = project + '\n' + threadId
     const prev = byKey.get(mapKey)
-    const at = typeof v.createdAt === 'number' && v.createdAt > 0 ? v.createdAt : (v.expiresAt - LIBRARY_CONFIRM_TTL_MS)
+    const at = typeof v.createdAt === 'number' && v.createdAt > 0 ? v.createdAt : Date.now()
     if (prev == null) {
       byKey.set(mapKey, { project, threadId, count: 1, earliestAt: at })
     } else {

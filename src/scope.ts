@@ -104,12 +104,18 @@ export function skillDirsOf(name: string, dataRoot?: string): string[] {
   return [resolve(SKILLS_ROOT, n)]
 }
 
-/** 本节临时目录：产物同目录下的 `.work/`（合稿跳过、成功后清理） */
-export function workDirOf(project: string, output: string | undefined): string {
+/** 本节临时目录：产物同目录下的 `.work/<unitId>/`（未传合法 unitId 时回退 `.work/`；合稿跳过、成功后清理） */
+export function workDirOf(project: string, output: string | undefined, unitId?: string): string {
   const rel = String(output ?? '').trim()
   if (rel === '') return ''
   const abs = outputAbs(project, rel)
-  return abs === '' ? '' : join(dirname(abs), '.work')
+  if (abs === '') return ''
+  const base = join(dirname(abs), '.work')
+  const safeUnitId = String(unitId ?? '').trim()
+  if (safeUnitId === '' || /[\\/]/.test(safeUnitId) || safeUnitId.includes('..')) {
+    return base
+  }
+  return join(base, safeUnitId)
 }
 
 /** 产物必须落在项目内（绝对路径也不行） */
@@ -145,7 +151,7 @@ export function upstreamPathsOf(project: string, unit: Pick<Unit, 'deps'>, nodes
 export function scopeOf(input: ScopeInput): ScopeSpec {
   const project = input.project
   const output = outputAbs(project, String(input.unit.output ?? ''))
-  const work = workDirOf(project, input.unit.output)
+  const work = workDirOf(project, input.unit.output, input.unit.id)
 
   const materials: ScopeEntry[] = (input.materials ?? [])
     .map((x) => String(x ?? '').trim())
@@ -250,7 +256,7 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     : [join(projectRoot, '.plan-board'), join(projectRoot, '素材库')]
 
   const denyText = readOnly
-    ? '审稿只读范围外：只允许读「本节产物 / 本节材料」'
+    ? '审稿只读范围外：只允许读「本节生成内容 / 上游依赖产物 / 本节关联素材」（请勿继续搜索其他路径，缺参考直接标「无法核对（缺参考）」）'
     : '取材范围外：本节只允许读「本节产物 / .work / 本节材料 / 上一版（仅打回）/ 上游依赖产物 / 本节技能目录」（请勿继续重试搜索其他路径，直接基于已有信息写作并将缺失项写入【待确认】）'
   return {
     must: { materials, prev, upstreams },

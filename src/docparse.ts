@@ -9,9 +9,11 @@
  *  5. 30MB 体积保护与空/损坏文件明确报错。
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
+import { parseZipSelected } from './zip.js'
 
 export const MAX_DOC_BYTES = 30 * 1024 * 1024
-const MAX_DOCX_ZIP_SNIFF_BYTES = 200 * 1024 * 1024
+export const MAX_OOXML_TEXT_BYTES = 200 * 1024 * 1024
+const MAX_DOCX_ZIP_SNIFF_BYTES = MAX_OOXML_TEXT_BYTES
 
 export interface ParsedDocResult {
   ok: true
@@ -932,5 +934,465 @@ export function parseDocFile(filePath: string): ParseDocResult {
     return parseDocBuffer(buf)
   } catch (e) {
     return { ok: false, error: '读取 .doc 文件失败：' + (e instanceof Error ? e.message : String(e)) }
+  }
+}
+
+/* ---------------- 5. 纯 TS .docx / .pptx 轻量文本与表格提取（OOXML） ---------------- */
+
+export type ExtractOoxmlMarkdownResult =
+  | { ok: true; text: string; warnings: string[] }
+  | { ok: false; error: string }
+
+function findZipEntryCI(entries: ReadonlyMap<string, Buffer>, targetPath: string): Buffer | undefined {
+  const exact = entries.get(targetPath)
+  if (exact != null) return exact
+  const lower = targetPath.toLowerCase()
+  for (const [k, v] of entries) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+/** 剥离 `<mc:AlternateContent>` 中的 `<mc:Fallback>` 分支，避免同一文本框被重复提取两次 */
+function stripAlternateContentFallbacks(xml: string): string {
+  return xml.replace(/<mc:AlternateContent\b[\s\S]*?<\/mc:AlternateContent>/gi, (block) => {
+    const choiceMatch = /<mc:Choice\b[^>]*>([\s\S]*?)<\/mc:Choice>/i.exec(block)
+    if (choiceMatch != null) return choiceMatch[1]
+    const fallbackMatch = /<mc:Fallback\b[^>]*>([\s\S]*?)<\/mc:Fallback>/i.exec(block)
+    return fallbackMatch != null ? fallbackMatch[1] : block
+  })
+}
+
+/**
+ * 寻找从 `startPos` 开始的同名平衡 XML 元素闭标签结束位置（支持同类嵌套，如嵌套表格或文本框内段落）。
+ * 返回闭标签之后的索引；找不到返回 `-1`。
+ */
+function findBalancedElementEnd(xml: string, tagName: string, startPos: number): number {
+  const openTagEnd = xml.indexOf('>', startPos)
+  if (openTagEnd < 0) return -1
+  if (xml[openTagEnd - 1] === '/') return openTagEnd + 1
+
+  const re = new RegExp(`<(/?)${tagName}(?=[\\s/>])[^>]*>`, 'gi')
+  re.lastIndex = openTagEnd + 1
+  let depth = 1
+  let m: RegExpExecArray | null
+  while ((m = re.exec(xml)) !== null) {
+    const isClose = m[1] === '/'
+    const isSelfClose = !isClose && m[0].endsWith('/>')
+    if (isSelfClose) continue
+    depth += isClose ? -1 : 1
+    if (depth === 0) return re.lastIndex
+  }
+  return -1
+}
+
+/** 收集片段内按出现顺序排列的直接平衡子元素（跳过嵌套在同类型元素内部的子元素） */
+function extractBalancedElements(xml: string, tagName: string): string[] {
+  const out: string[] = []
+  const openRe = new RegExp(`<${tagName}(?=[\\s/>])[^>]*>`, 'gi')
+  let pos = 0
+  while (pos < xml.length) {
+    openRe.lastIndex = pos
+    const m = openRe.exec(xml)
+    if (m == null) break
+    const endPos = findBalancedElementEnd(xml, tagName, m.index)
+    if (endPos < 0) break
+    out.push(xml.slice(m.index, endPos))
+    pos = endPos
+  }
+  return out
+}
+
+/** 收集 `<w:body>` 或 `<w:txbxContent>` 内按真实出现顺序排列的顶层 `<w:p>` 与 `<w:tbl>`（透穿 `<w:sdt>` 等包装） */
+function extractOrderedWordBlocks(xml: string): Array<{ kind: 'p' | 'tbl'; xml: string }> {
+  const out: Array<{ kind: 'p' | 'tbl'; xml: string }> = []
+  const tokenRe = /<w:(tbl|p)(?=[\s/>])[^>]*>/gi
+  let pos = 0
+  while (pos < xml.length) {
+    tokenRe.lastIndex = pos
+    const m = tokenRe.exec(xml)
+    if (m == null) break
+    const kind = m[1].toLowerCase() === 'tbl' ? 'tbl' : 'p'
+    const tagName = kind === 'tbl' ? 'w:tbl' : 'w:p'
+    const endPos = findBalancedElementEnd(xml, tagName, m.index)
+    if (endPos < 0) break
+    out.push({ kind, xml: xml.slice(m.index, endPos) })
+    pos = endPos
+  }
+  return out
+}
+
+function parseDocxHeadingStyleMap(stylesXml: string | undefined): Map<string, number> {
+  const map = new Map<string, number>()
+  if (stylesXml == null || stylesXml === '') return map
+  const styles = extractBalancedElements(stylesXml, 'w:style')
+  for (const stXml of styles) {
+    const idMatch = /\bw:styleId\s*=\s*["']([^"']+)["']/i.exec(stXml)
+    if (idMatch == null) continue
+    const styleId = idMatch[1].trim().toLowerCase()
+    if (styleId === '') continue
+    const outlineMatch = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(stXml)
+    if (outlineMatch != null) {
+      const lvl = Number.parseInt(outlineMatch[1], 10) + 1
+      if (lvl >= 1 && lvl <= 6) {
+        map.set(styleId, lvl)
+        continue
+      }
+    }
+    const nameMatch = /<w:name\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(stXml)
+    const styleName = (nameMatch?.[1] ?? '').trim()
+    const hMatch = /^(?:heading|标题)\s*([1-6])$/i.exec(styleName)
+    if (hMatch != null) {
+      map.set(styleId, Number.parseInt(hMatch[1], 10))
+    } else if (/^title$/i.test(styleName)) {
+      map.set(styleId, 1)
+    } else if (/^subtitle$/i.test(styleName)) {
+      map.set(styleId, 2)
+    }
+  }
+  return map
+}
+
+function detectDocxParagraphHeadingLevel(
+  pXml: string,
+  headingStyles: ReadonlyMap<string, number>,
+): number {
+  const pPrMatch = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i.exec(pXml)
+  if (pPrMatch == null) return 0
+  const pPr = pPrMatch[1]
+  const outlineMatch = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPr)
+  if (outlineMatch != null) {
+    const lvl = Number.parseInt(outlineMatch[1], 10) + 1
+    if (lvl >= 1 && lvl <= 6) return lvl
+  }
+  const styleMatch = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)
+  if (styleMatch == null) return 0
+  const rawStyle = styleMatch[1].trim()
+  const mapped = headingStyles.get(rawStyle.toLowerCase())
+  if (mapped != null) return mapped
+  const directMatch = /^(?:heading|标题)\s*([1-6])$/i.exec(rawStyle)
+  if (directMatch != null) return Number.parseInt(directMatch[1], 10)
+  if (/^title$/i.test(rawStyle)) return 1
+  if (/^subtitle$/i.test(rawStyle)) return 2
+  return 0
+}
+
+function extractWordInlineText(pXmlWithoutTextboxes: string): string {
+  // 去掉已删除修订（<w:del>）和域指令（<w:instrText>）
+  const cleaned = pXmlWithoutTextboxes
+    .replace(/<w:del\b[\s\S]*?<\/w:del>/gi, '')
+    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/gi, '')
+  const parts: string[] = []
+  const tokenRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr)\b[^>]*\/?>/gi
+  let m: RegExpExecArray | null
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    if (m[1] !== undefined) {
+      parts.push(decodeHtmlEntities(m[1]))
+    } else {
+      const kind = (m[2] ?? '').toLowerCase()
+      parts.push(kind === 'tab' ? '\t' : '\n')
+    }
+  }
+  return parts
+    .join('')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .trim()
+}
+
+function renderDocxTableToMarkdown(
+  tblXml: string,
+  headingStyles: ReadonlyMap<string, number>,
+): string {
+  const trList = extractBalancedElements(tblXml, 'w:tr')
+  const rows: string[][] = []
+  for (const trXml of trList) {
+    const tcList = extractBalancedElements(trXml, 'w:tc')
+    const cells: string[] = []
+    for (const tcXml of tcList) {
+      const tcPrMatch = /<w:tcPr\b[^>]*>([\s\S]*?)<\/w:tcPr>/i.exec(tcXml)
+      const tcPr = tcPrMatch?.[1] ?? ''
+      const gridSpanMatch = /<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)
+      const span = Math.max(1, Math.min(32, gridSpanMatch != null ? Number.parseInt(gridSpanMatch[1], 10) || 1 : 1))
+      const vMergeMatch = /<w:vMerge\b([^>]*)\/?>/i.exec(tcPr)
+      const isVMergeContinue = vMergeMatch != null && !/\bw:val\s*=\s*["']restart["']/i.test(vMergeMatch[1])
+
+      let cellText = ''
+      if (!isVMergeContinue) {
+        const innerLines = renderDocxContainerBlocks(tcXml, headingStyles, true)
+        cellText = innerLines.join(' ').replace(/\s+/g, ' ').trim()
+      }
+      cells.push(cellText)
+      for (let s = 1; s < span; s += 1) cells.push('')
+    }
+    if (cells.length > 0) rows.push(cells)
+  }
+  return formatMarkdownTable(rows)
+}
+
+function renderDocxContainerBlocks(
+  containerXml: string,
+  headingStyles: ReadonlyMap<string, number>,
+  insideCell = false,
+): string[] {
+  const blocks: string[] = []
+  const items = extractOrderedWordBlocks(containerXml)
+  for (const item of items) {
+    if (item.kind === 'tbl') {
+      const mdTbl = renderDocxTableToMarkdown(item.xml, headingStyles)
+      if (mdTbl !== '') blocks.push(mdTbl)
+      continue
+    }
+
+    // 分离文本框内容，防止文本框内段落与外层段落粘连或丢失
+    const txbxContents = extractBalancedElements(item.xml, 'w:txbxContent')
+    let outerXml = item.xml
+    for (const txbx of txbxContents) {
+      outerXml = outerXml.replace(txbx, '')
+    }
+
+    const text = extractWordInlineText(outerXml)
+    if (text !== '') {
+      const lvl = insideCell ? 0 : detectDocxParagraphHeadingLevel(outerXml, headingStyles)
+      if (lvl > 0 && !text.includes('\n')) {
+        blocks.push(`${'#'.repeat(lvl)} ${text}`)
+      } else {
+        blocks.push(text)
+      }
+    }
+
+    for (const txbx of txbxContents) {
+      const subBlocks = renderDocxContainerBlocks(txbx, headingStyles, insideCell)
+      for (const sb of subBlocks) {
+        if (sb !== '') blocks.push(sb)
+      }
+    }
+  }
+  return blocks
+}
+
+/**
+ * 纯 TS 轻量 `.docx` 文本与表格提取（`parseZipSelected` 跳过 `word/media/` 大图，支持最高 200 MB）：
+ * 按文档真实出现顺序还原标题、正文段落、表格（含 `gridSpan`/`vMerge`）与文本框内容。
+ */
+export function extractDocxBufferToMarkdown(buf: Buffer): ExtractOoxmlMarkdownResult {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    return { ok: false, error: '文件为空，无法解析 .docx' }
+  }
+  if (buf.length > MAX_OOXML_TEXT_BYTES) {
+    return { ok: false, error: `文件超过 200MB 上限（当前 ${buf.length} 字节）` }
+  }
+  if (buf.length < 4 || !buf.subarray(0, 4).equals(ZIP_MAGIC)) {
+    return { ok: false, error: '该文件不是合法的 .docx（缺少 ZIP 魔数头）' }
+  }
+
+  let entries: Map<string, Buffer>
+  try {
+    entries = parseZipSelected(buf, (name) => {
+      const lower = name.toLowerCase()
+      return lower === 'word/document.xml'
+        || lower === 'word/styles.xml'
+        || /^word\/(?:header|footer)\d*\.xml$/.test(lower)
+    })
+  } catch (e) {
+    return { ok: false, error: '解析 .docx ZIP 容器失败：' + (e instanceof Error ? e.message : String(e)) }
+  }
+
+  const docBuf = findZipEntryCI(entries, 'word/document.xml')
+  if (docBuf == null) {
+    return { ok: false, error: '不是合法的 .docx（缺少 word/document.xml）' }
+  }
+
+  const stylesBuf = findZipEntryCI(entries, 'word/styles.xml')
+  const headingStyles = parseDocxHeadingStyleMap(stylesBuf?.toString('utf8'))
+
+  const rawDocXml = stripAlternateContentFallbacks(
+    docBuf.toString('utf8').replace(/<!--[\s\S]*?-->/g, ''),
+  )
+  const bodyMatch = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/i.exec(rawDocXml)
+  const bodyXml = bodyMatch != null ? bodyMatch[1] : rawDocXml
+  const blocks = renderDocxContainerBlocks(bodyXml, headingStyles, false)
+  const warnings: string[] = []
+
+  // 若主正文为空，尝试从页眉/页脚兜底提取非纯数字可读文本
+  if (blocks.length === 0) {
+    const hfEntries = [...entries.entries()]
+      .filter(([k]) => /^word\/(?:header|footer)\d*\.xml$/i.test(k))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    for (const [, hfBuf] of hfEntries) {
+      const hfXml = stripAlternateContentFallbacks(hfBuf.toString('utf8').replace(/<!--[\s\S]*?-->/g, ''))
+      const hfBlocks = renderDocxContainerBlocks(hfXml, headingStyles, false)
+        .filter((line) => !/^\d+$/.test(line.trim()))
+      for (const b of hfBlocks) blocks.push(b)
+    }
+    if (blocks.length > 0) {
+      warnings.push('文档正文为空，已从页眉/页脚提取可读文本')
+    }
+  }
+
+  const text = blocks.join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
+  if (text === '') {
+    return { ok: false, error: '该 .docx 未提取到可读正文或表格内容（可能为纯图片文档）' }
+  }
+  return { ok: true, text, warnings }
+}
+
+export function extractDocxTextToMarkdown(filePath: string): ExtractOoxmlMarkdownResult {
+  try {
+    if (!existsSync(filePath)) return { ok: false, error: '文件不存在：' + filePath }
+    const st = statSync(filePath)
+    if (!st.isFile()) return { ok: false, error: '目标路径不是文件：' + filePath }
+    if (st.size <= 0) return { ok: false, error: '文件是空的：' + filePath }
+    if (st.size > MAX_OOXML_TEXT_BYTES) {
+      return { ok: false, error: `文件超过 200MB 上限（当前 ${st.size} 字节）` }
+    }
+    return extractDocxBufferToMarkdown(readFileSync(filePath))
+  } catch (e) {
+    return { ok: false, error: '读取 .docx 文件失败：' + (e instanceof Error ? e.message : String(e)) }
+  }
+}
+
+function extractDrawingParagraphText(pXml: string): string {
+  const parts: string[] = []
+  const tokenRe = /<a:t(?:\s[^>]*)?>([\s\S]*?)<\/a:t>|<a:(br|tab)\b[^>]*\/?>/gi
+  let m: RegExpExecArray | null
+  while ((m = tokenRe.exec(pXml)) !== null) {
+    if (m[1] !== undefined) {
+      parts.push(decodeHtmlEntities(m[1]))
+    } else {
+      parts.push((m[2] ?? '').toLowerCase() === 'tab' ? '\t' : '\n')
+    }
+  }
+  return parts
+    .join('')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .trim()
+}
+
+function renderPptxTableToMarkdown(tblXml: string): string {
+  const trList = extractBalancedElements(tblXml, 'a:tr')
+  const rows: string[][] = []
+  for (const trXml of trList) {
+    const tcList = extractBalancedElements(trXml, 'a:tc')
+    const cells: string[] = []
+    for (const tcXml of tcList) {
+      const pList = extractBalancedElements(tcXml, 'a:p')
+      const lines = pList.map(extractDrawingParagraphText).filter((s) => s !== '')
+      cells.push(lines.join(' ').replace(/\s+/g, ' ').trim())
+    }
+    if (cells.length > 0) rows.push(cells)
+  }
+  return formatMarkdownTable(rows)
+}
+
+function extractPptxSlideBlocks(slideXml: string): string[] {
+  const cleaned = stripAlternateContentFallbacks(slideXml.replace(/<!--[\s\S]*?-->/g, ''))
+  const blocks: string[] = []
+  const tables = extractBalancedElements(cleaned, 'a:tbl')
+  let withoutTables = cleaned
+  for (let i = 0; i < tables.length; i += 1) {
+    withoutTables = withoutTables.replace(tables[i], `\n__PPTX_TBL_${i}__\n`)
+  }
+
+  // 按表格与普通段落混合顺序输出
+  const segments = withoutTables.split(/(__PPTX_TBL_\d+__)/)
+  for (const seg of segments) {
+    const tblTok = /^__PPTX_TBL_(\d+)__$/.exec(seg)
+    if (tblTok != null) {
+      const mdTbl = renderPptxTableToMarkdown(tables[Number(tblTok[1])])
+      if (mdTbl !== '') blocks.push(mdTbl)
+      continue
+    }
+    const pList = extractBalancedElements(seg, 'a:p')
+    for (const pXml of pList) {
+      const line = extractDrawingParagraphText(pXml)
+      if (line !== '') blocks.push(line)
+    }
+  }
+  return blocks
+}
+
+/**
+ * 纯 TS 轻量 `.pptx` 文本、表格与演讲备注提取（`parseZipSelected` 跳过 `ppt/media/` 大图，支持最高 200 MB）。
+ */
+export function extractPptxBufferToMarkdown(buf: Buffer): ExtractOoxmlMarkdownResult {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) {
+    return { ok: false, error: '文件为空，无法解析 .pptx' }
+  }
+  if (buf.length > MAX_OOXML_TEXT_BYTES) {
+    return { ok: false, error: `文件超过 200MB 上限（当前 ${buf.length} 字节）` }
+  }
+  if (buf.length < 4 || !buf.subarray(0, 4).equals(ZIP_MAGIC)) {
+    return { ok: false, error: '该文件不是合法的 .pptx（缺少 ZIP 魔数头）' }
+  }
+
+  let entries: Map<string, Buffer>
+  try {
+    entries = parseZipSelected(buf, (name) => {
+      const lower = name.toLowerCase()
+      return /^ppt\/slides\/slide\d+\.xml$/.test(lower)
+        || /^ppt\/notesslides\/notesslide\d+\.xml$/.test(lower)
+    })
+  } catch (e) {
+    return { ok: false, error: '解析 .pptx ZIP 容器失败：' + (e instanceof Error ? e.message : String(e)) }
+  }
+
+  const slides: Array<{ num: number; buf: Buffer }> = []
+  const notesByNum = new Map<number, Buffer>()
+  for (const [key, data] of entries) {
+    const slideM = /^ppt\/slides\/slide(\d+)\.xml$/i.exec(key)
+    if (slideM != null) {
+      slides.push({ num: Number.parseInt(slideM[1], 10), buf: data })
+      continue
+    }
+    const noteM = /^ppt\/notesslides\/notesslide(\d+)\.xml$/i.exec(key)
+    if (noteM != null) {
+      notesByNum.set(Number.parseInt(noteM[1], 10), data)
+    }
+  }
+  if (slides.length === 0) {
+    return { ok: false, error: '不是合法的 .pptx（未找到任何 ppt/slides/slide*.xml 幻灯片）' }
+  }
+
+  slides.sort((a, b) => a.num - b.num)
+  const sections: string[] = []
+  for (const slide of slides) {
+    const slideBlocks = extractPptxSlideBlocks(slide.buf.toString('utf8'))
+    const noteBuf = notesByNum.get(slide.num)
+    let noteText = ''
+    if (noteBuf != null) {
+      const noteLines = extractPptxSlideBlocks(noteBuf.toString('utf8'))
+        .filter((line) => line !== String(slide.num))
+      noteText = noteLines.join('\n').trim()
+    }
+    const pageLines: string[] = [`## 第 ${slide.num} 页`]
+    if (slideBlocks.length > 0) {
+      pageLines.push(...slideBlocks)
+    } else {
+      pageLines.push('（该页无可提取文本）')
+    }
+    if (noteText !== '') {
+      pageLines.push(`> 演讲备注：${noteText.replace(/\n+/g, ' ')}`)
+    }
+    sections.push(pageLines.join('\n\n'))
+  }
+
+  const text = sections.join('\n\n').replace(/\n{3,}/g, '\n\n').trim()
+  return { ok: true, text, warnings: [] }
+}
+
+export function extractPptxTextToMarkdown(filePath: string): ExtractOoxmlMarkdownResult {
+  try {
+    if (!existsSync(filePath)) return { ok: false, error: '文件不存在：' + filePath }
+    const st = statSync(filePath)
+    if (!st.isFile()) return { ok: false, error: '目标路径不是文件：' + filePath }
+    if (st.size <= 0) return { ok: false, error: '文件是空的：' + filePath }
+    if (st.size > MAX_OOXML_TEXT_BYTES) {
+      return { ok: false, error: `文件超过 200MB 上限（当前 ${st.size} 字节）` }
+    }
+    return extractPptxBufferToMarkdown(readFileSync(filePath))
+  } catch (e) {
+    return { ok: false, error: '读取 .pptx 文件失败：' + (e instanceof Error ? e.message : String(e)) }
   }
 }

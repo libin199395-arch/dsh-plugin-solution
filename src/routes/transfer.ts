@@ -17,11 +17,14 @@ import {
   exportFormatZip,
   exportProjectZip,
   exportScenarioZip,
+  exportSkillZip,
   importCoverZip,
   importDeliverableZip,
   importFormatZip,
   importProjectZip,
+  importSkillZip,
   type ConflictStrategy,
+  type SkillImportStrategy,
 } from '../transfer.js'
 import { rememberProject } from './dialogs.js'
 import {
@@ -57,6 +60,11 @@ function parseExportIds(u: URL): string[] | undefined {
   return out.length > 0 ? out : undefined
 }
 
+function parseBoolQuery(u: URL, key: string): boolean {
+  const v = (u.searchParams.get(key) ?? '').trim().toLowerCase()
+  return v === '1' || v === 'true'
+}
+
 function sendZipDownload(res: { writeHead(status: number, headers: Record<string, string>): void; end(data?: Buffer | string): void }, zip: Buffer, fname: string): void {
   res.writeHead(200, {
     'Content-Type': 'application/zip',
@@ -69,12 +77,13 @@ async function readTemplateZipUpload(
   req: Req,
   u: URL,
   label: string,
-): Promise<{ ok: true; buf: Buffer; overwrite: boolean } | { ok: false; status: number; error: string; extra?: Record<string, unknown> }> {
+): Promise<{ ok: true; buf: Buffer; overwrite: boolean; strategy?: string } | { ok: false; status: number; error: string; extra?: Record<string, unknown> }> {
   const ct = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'].trim().toLowerCase() : ''
   const isBinary = ct.includes('application/zip') || ct.includes('application/octet-stream')
   if (!sameOrigin(req, { allowBinary: isBinary })) {
     return { ok: false, status: 403, error: '跨站请求被拒绝' }
   }
+  const queryStrategy = (u.searchParams.get('strategy') ?? '').trim().toLowerCase()
   if (isBinary) {
     const rawLen = Number(req.headers['content-length'])
     if (Number.isFinite(rawLen) && rawLen > MAX_TEMPLATE_ZIP_BYTES) {
@@ -92,14 +101,16 @@ async function readTemplateZipUpload(
     if (buf == null || buf.length === 0) return { ok: false, status: 400, error: '未收到有效的 ZIP 文件内容' }
     const ow = (u.searchParams.get('overwrite') ?? '').trim().toLowerCase()
     const overwrite = ow === '1' || ow === 'true'
-    return { ok: true, buf, overwrite }
+    return { ok: true, buf, overwrite, ...(queryStrategy !== '' ? { strategy: queryStrategy } : {}) }
   }
 
   const body = await readBody(req, MAX_TEMPLATE_ZIP_BYTES)
   if (body == null) return { ok: false, status: 400, error: 'JSON 体非法或超过 80MB 上限' }
   try {
     const buf = decodeBase64Zip(body.dataBase64 ?? body.data)
-    return { ok: true, buf, overwrite: body.overwrite === true }
+    const bodyStrategy = typeof body.strategy === 'string' ? body.strategy.trim().toLowerCase() : ''
+    const strategy = bodyStrategy !== '' ? bodyStrategy : queryStrategy
+    return { ok: true, buf, overwrite: body.overwrite === true, ...(strategy !== '' ? { strategy } : {}) }
   } catch (e) {
     return { ok: false, status: 400, error: errText(e) }
   }
@@ -210,6 +221,9 @@ export function createTransferHandlers(deps: RouteDeps): RouteHandler[] {
             syncSkillsToHost,
             overwriteSkills,
           })
+          if ((result.writtenSkills?.length ?? 0) > 0) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          }
           return sendJson(res, 200, { ok: true, ...result })
         } catch (e) {
           return sendErr(res, 400, '导入场景包失败：' + errText(e))
@@ -266,10 +280,17 @@ export function createTransferHandlers(deps: RouteDeps): RouteHandler[] {
             const rawRoot = (u.searchParams.get('projectRoot') ?? '').trim()
             if (rawRoot !== '' && isUncPath(rawRoot)) return sendErr(res, 400, 'projectRoot 不能为网络共享路径')
             const projectRoot = rawRoot !== '' ? rawRoot : join(dataRoot, 'projects')
+            const overwriteSkills = parseBoolQuery(u, 'overwriteSkills')
+            const syncSkillsToHost = parseBoolQuery(u, 'syncSkillsToHost')
             const result = importProjectZip(buf, projectRoot, dataRoot, {
               projectName,
               hostSkillsRoot: deps.hostSkillsRoot,
+              overwriteSkills,
+              syncSkillsToHost,
             })
+            if ((result.installedSkills?.length ?? 0) > 0) {
+              try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+            }
             try { rememberProject(deps.stateDir, result.projectDir, result.projectName) } catch { /* ignore */ }
             return sendJson(res, 200, { ok: true, ...result })
           } catch (e) {
@@ -286,11 +307,18 @@ export function createTransferHandlers(deps: RouteDeps): RouteHandler[] {
           const projectRoot = (typeof body.projectRoot === 'string' && body.projectRoot.trim() !== '')
             ? body.projectRoot.trim()
             : join(dataRoot, 'projects')
+          const overwriteSkills = body.overwriteSkills === true || parseBoolQuery(u, 'overwriteSkills')
+          const syncSkillsToHost = body.syncSkillsToHost === true || parseBoolQuery(u, 'syncSkillsToHost')
           const result = importProjectZip(buf, projectRoot, dataRoot, {
             projectName,
             scenarioResolutions,
             hostSkillsRoot: deps.hostSkillsRoot,
+            overwriteSkills,
+            syncSkillsToHost,
           })
+          if ((result.installedSkills?.length ?? 0) > 0) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          }
           try { rememberProject(deps.stateDir, result.projectDir, result.projectName) } catch { /* ignore */ }
           return sendJson(res, 200, { ok: true, ...result })
         } catch (e) {
@@ -379,6 +407,46 @@ export function createTransferHandlers(deps: RouteDeps): RouteHandler[] {
           return sendJson(res, 200, { ok: true, ...result })
         } catch (e) {
           return sendErr(res, 400, '导入配套材料模板包失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/transfer/skill/export',
+      run: async (_req, res, u) => {
+        try {
+          const ids = parseExportIds(u)
+          const { zip, manifest } = exportSkillZip(dataRoot, ids, { hostSkillsRoot: deps.hostSkillsRoot })
+          const stem = manifest.items.length === 1
+            ? (safeNamePart(manifest.items[0].id) || 'skill')
+            : `skills-${manifest.items.length}`
+          sendZipDownload(res, zip, `${stem}.skill.zip`)
+        } catch (e) {
+          const status = (e as { status?: number }).status === 404 ? 404 : 400
+          return sendErr(res, status, '导出技能包失败：' + errText(e))
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/transfer/skill/import',
+      run: async (req, res, u) => {
+        const up = await readTemplateZipUpload(req, u, '技能包')
+        if (!up.ok) return sendErr(res, up.status, up.error, up.extra)
+        try {
+          const rawStrategy = up.strategy
+          const strategy: SkillImportStrategy | undefined =
+            rawStrategy === 'overwrite' || rawStrategy === 'skip' || rawStrategy === 'rename'
+              ? rawStrategy
+              : undefined
+          const result = importSkillZip(dataRoot, up.buf, {
+            ...(strategy != null ? { strategy } : {}),
+            overwrite: up.overwrite,
+          })
+          if (result.imported.length > 0) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+          }
+          return sendJson(res, 200, { ok: true, ...result })
+        } catch (e) {
+          return sendErr(res, 400, '导入技能包失败：' + errText(e))
         }
       },
     },

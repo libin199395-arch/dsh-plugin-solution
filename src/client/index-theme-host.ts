@@ -500,6 +500,7 @@ export interface WorkImBridge {
   nodes: Node[]
   selectedUnitId: string
   anomalyCount: number
+  firstAnomalyUnitId?: string
   runningCount: number
   onDockLayoutChange: (next: ImDockLayoutState) => void
   onFocusUnit: (uid: string, keepOpen?: boolean) => void

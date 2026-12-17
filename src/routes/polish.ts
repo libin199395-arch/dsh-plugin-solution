@@ -16,7 +16,8 @@ import {
   stripPolishFences,
   writePolishPresets,
 } from '../polish.js'
-import { driverWithRunOptions, extractSubagentText, runScopedSubagent } from '../driver.js'
+import { cancelDirectAgent, driverWithRunOptions, extractSubagentText, runScopedSubagent, shouldUseDirectAgent, startDirectAgentActivation } from '../driver.js'
+import { registerPluginSession, unregisterPluginSession } from '../host-isolation.js'
 import { runQuickLlmText } from '../quickllm.js'
 import { load } from '../store.js'
 import {
@@ -41,40 +42,60 @@ async function runDirectPolish(
   cwd: string,
   prompt: string,
   timeoutMs = 45_000,
-): Promise<{ ok: boolean; structured?: unknown; text?: string; error?: string }> {
-  const sub = deps.driver.resolve('subagents') as SubagentsServiceLite | undefined
-  if (sub == null || typeof sub.startActivation !== 'function') {
+): Promise<{ ok: boolean; structured?: unknown; text?: string; childId?: string; error?: string }> {
+  const direct = shouldUseDirectAgent(deps.driver)
+  const sub = direct ? undefined : (deps.driver.resolve('subagents') as SubagentsServiceLite | undefined)
+  if (!direct && (sub == null || typeof sub.startActivation !== 'function')) {
     return { ok: false, error: '当前宿主未提供 AI 子代理服务，无法执行润色' }
   }
   const preset = deps.driver.reviewerPreset != null && deps.driver.reviewerPreset !== ''
     ? deps.driver.reviewerPreset
     : deps.driver.agentPreset
+  const polishAgentOptions = {
+    provider: deps.driver.llmProvider ?? '',
+    model: deps.driver.model ?? '',
+    reasoningEffort: 'low' as const,
+  }
   const fields: Record<string, unknown> = {
     agentPreset: preset,
-    agentOptions: {
-      provider: deps.driver.llmProvider ?? '',
-      model: deps.driver.model ?? '',
-      reasoningEffort: 'low',
-    },
+    agentOptions: polishAgentOptions,
     cwd,
     prompt: [{ type: 'text', text: prompt }],
     outputSchema: POLISH_OUTPUT_SCHEMA,
   }
   const ac = new AbortController()
-  let act: { result: Promise<unknown>; dispose(): Promise<void> } | null = null
+  let act: { childId?: unknown; result: Promise<unknown>; dispose(): Promise<void> } | null = null
+  let childId = ''
   let timer: ReturnType<typeof setTimeout> | null = null
   try {
-    act = await sub.startActivation({
-      provider: 'spawn',
-      label: 'ai-polish',
-      delivery: 'caller',
-      signal: ac.signal,
-      ...fields,
-      request: fields,
-    })
+    act = direct
+      ? await startDirectAgentActivation({
+        deps: deps.driver,
+        role: 'text_only',
+        sessionIdPrefix: 'wb-p-',
+        cwd,
+        agentPreset: preset,
+        agentOptions: polishAgentOptions,
+        prompt,
+        outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+        signal: ac.signal,
+      })
+      : await sub!.startActivation!({
+        provider: 'spawn',
+        label: 'ai-polish',
+        delivery: 'caller',
+        signal: ac.signal,
+        ...fields,
+        request: fields,
+      })
+    childId = String(act?.childId ?? '').trim()
+    if (childId !== '') {
+      registerPluginSession(childId, 'text_only')
+    }
     const raw = await new Promise<unknown>((resolve, reject) => {
       timer = setTimeout(() => {
         try { ac.abort() } catch { /* ignore */ }
+        if (childId !== '') cancelDirectAgent(childId, 'user')
         reject(new Error('AI 润色超时，请稍后重试'))
       }, timeoutMs)
       act!.result.then(
@@ -88,15 +109,17 @@ async function runDirectPolish(
     if (text == null || text.trim() === '') {
       deps.log('ai-polish direct returned no text: keys=' + Object.keys(rec).join(','))
     }
-    return { ok: true, structured, text }
+    return { ok: true, structured, text, ...(childId !== '' ? { childId } : {}) }
   } catch (e) {
     try { ac.abort() } catch { /* ignore */ }
+    if (childId !== '') cancelDirectAgent(childId, 'user')
     return { ok: false, error: errText(e) }
   } finally {
     if (timer != null) clearTimeout(timer)
     if (act != null) {
       try { await act.dispose() } catch { /* ignore */ }
     }
+    if (childId !== '') unregisterPluginSession(childId)
   }
 }
 
@@ -169,10 +192,22 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
           return sendJson(res, 200, { ok: true, text: stripPolishFences(quick.text), channel: 'quickllm' })
         }
 
-        // 回退既有 subagents 通道，保证 100% 向后兼容
+        // 回退既有 subagents 通道，保证 100% 向后兼容；直连模式统一走 text_only 的 wb-p-* 极简会话
         const prompt = buildPolishPrompt(selectedText, instruction)
         let r: { ok: boolean; structured?: unknown; text?: string; childId?: string; error?: string }
-        if (dialog !== '' && existsSync(dialog)) {
+        if (shouldUseDirectAgent(effDriver)) {
+          const polishCwd = dialog !== '' && existsSync(dialog) ? dialog : assetRoot
+          r = await runDirectPolish({ ...deps, driver: effDriver }, polishCwd, prompt)
+          if (r.childId != null && r.childId !== '') {
+            recordSubagentBillingAsync(deps, {
+              childId: r.childId,
+              category: 'polish',
+              project: dialog || undefined,
+              projectName: board?.plan.name || undefined,
+              label: 'AI 润色',
+            })
+          }
+        } else if (dialog !== '' && existsSync(dialog)) {
           if (board != null) {
             r = await runScopedSubagent(dialog, board, effDriver, {
               label: 'ai-polish',

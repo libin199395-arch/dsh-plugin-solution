@@ -1,7 +1,7 @@
 /**
  * 调度内核运行态底座（schedule 层）：依赖契约、工作区锚点会话缓存、并发状态表、中止控制器与实时遥测/SSE 事件总线。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { writeFileSyncRetry } from '../fsretry.js'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -11,15 +11,18 @@ import type { Scenario } from '../scenario.js'
 import { notesOfEvents } from '../packet.js'
 import type { RenderNote } from '../render.js'
 import { clearDialog, inflight, requestAbort, requestUnitAbort } from '../control.js'
+import { clearAllPluginSessions, pluginSessionRoleOf, registerPluginSession, unregisterPluginSession } from '../host-isolation.js'
+import { clearImChatGuard, clearReadScope, imChatGuardOf, readScopeOf } from '../readscope.js'
+import { HOME_IM_SCOPE } from '../imstore.js'
 import type { AuditCheck } from '../aicheck.js'
 import { hostFree, hostLimitOf } from '../slots.js'
 import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
 import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js'
-import { attachMaterials, type AttachBlock, type AttachOutcome } from '../attach.js'
+import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachOutcome } from '../attach.js'
 import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
 import { costOf, isPeak, priceTierOf } from '../usage.js'
-import { attachSessionToUnifiedWorkspace, ensureUnifiedWorkspace, normalizeWorkspacePath, UNIFIED_WORKSPACE_TITLE, workspaceBridge } from '../workspaces.js'
+import { normalizeWorkspacePath } from '../workspaces.js'
 
 export interface DriverDeps {
   /** 从宿主 ctx 取名服务（agents / subagents） */
@@ -67,6 +70,10 @@ export interface DriverDeps {
   }
   /** Prompt 268：读取已登记项目目录列表（用于 IM 助手轻护栏，避免 schedule 层值依赖 adapter 层） */
   listProtectedProjects?: () => string[]
+  /** Prompt 398：是否强制启用直连对话驱动器（真实宿主设为 true；未传时按能力探测平滑兼容旧离线单测替身） */
+  directAgent?: boolean
+  /** Prompt 404：仅用于工作台 IM 助手（im 角色）在 setup(agentCtx) 中局部注册 16 个 solution_* 工具（由 bootstrap 层注入，保持 schedule 不依赖 adapter） */
+  registerImSessionTools?: (agentCtx: unknown) => void
 }
 
 export interface UnitResult {
@@ -219,8 +226,6 @@ export const anchors = new Map<string, CachedAnchor>()
 export const sharedAnchors = new Map<string, CachedAnchor>()
 /** `ensureAnchor` 并发单飞（single-flight），避免并发波次同时 `agents.create` 创建重复锚点 */
 const anchorPending = new Map<string, Promise<{ ok: true; anchorAgent: unknown } | { ok: false; error: string }>>()
-/** 宿主暂未暴露运行期工作区挂接能力时仅记一次日志，避免刷屏 */
-let anchorAttachUnsupportedLogged = false
 /** F-13：在飞写手的 AbortController（键统一走 projectKey → unitId），中止/超时立即触发 ac.abort() */
 const inflightControllers = new Map<string, Map<string, AbortController>>()
 
@@ -254,14 +259,48 @@ function abortControllers(project: string, unitId?: string): void {
   }
 }
 
+export interface DirectAgentControl {
+  cancel: (cause: unknown) => void
+  dispose: () => Promise<void>
+  agent?: unknown
+}
+
+/** 进程内活体直连对话代理取消/释放表（childId → cancel/dispose），彻底脱离父调度锚点 */
+export const activeDirectAgents = new Map<string, DirectAgentControl>()
+
+/** 取消在飞直连代理；命中返回 true，未命中返回 false（交由旧 subagents.interrupt 兜底） */
+export function cancelDirectAgent(
+  childId: string,
+  kind: 'user' | 'hook' | 'parent' = 'user',
+  reason?: string,
+): boolean {
+  const id = String(childId ?? '').trim()
+  if (id === '') return false
+  const entry = activeDirectAgents.get(id)
+  if (entry == null) return false
+  try {
+    entry.cancel(kind === 'hook' ? { kind: 'hook', reason: reason ?? 'sentinel' } : { kind })
+  } catch { /* 忽略取消异常 */ }
+  return true
+}
+
+/** 卸载兜底：取消并释放全部残留活体直连对话代理 */
+export async function disposeAllDirectAgents(): Promise<void> {
+  const snapshot = [...activeDirectAgents.entries()]
+  activeDirectAgents.clear()
+  for (const [, entry] of snapshot) {
+    try { entry.cancel({ kind: 'disposed' }) } catch { /* 忽略 */ }
+    try { await entry.dispose() } catch { /* 忽略 */ }
+  }
+}
+
 /** 插件卸载时统一释放（对共享锚点句柄做去重，避免多次 dispose） */
 export async function disposeAnchors(): Promise<void> {
   pendingUnitQueue.clear()
   anchorPending.clear()
-  anchorAttachUnsupportedLogged = false
-  for (const [k, h] of imAgentHandles) {
-    try { await h.dispose?.() } catch { /* 忽略 */ }
-    imAgentHandles.delete(k)
+  await disposeAllDirectAgents()
+  for (const k of [...imAgentHandles.keys()]) {
+    await disposeImSessionHandle(k)
   }
   imActiveSessions.clear()
   imAbortedSessions.clear()
@@ -281,6 +320,7 @@ export async function disposeAnchors(): Promise<void> {
     }
     sharedAnchors.delete(ck)
   }
+  clearAllPluginSessions()
 }
 
 /**
@@ -393,10 +433,18 @@ export async function abortWave(project: string, deps: DriverDeps): Promise<Abor
   // 中断要带"祖代 agent"；句柄里取不到 agent 时只停派新单元（别把 undefined 传给宿主）
   const anchorAgent = agentOfHandle(anchor)
   let n = 0
+  let missingFallbackLogged = false
   for (const item of list) {
+    if (cancelDirectAgent(item.childId, 'user')) {
+      n += 1
+      continue
+    }
     if (sub?.interrupt == null || anchorAgent == null) {
-      deps.log('abort: 缺少 interrupt 能力，只停派新单元', { runId: 'abort', project })
-      break
+      if (!missingFallbackLogged) {
+        missingFallbackLogged = true
+        deps.log('abort: 缺少 interrupt 能力，只停派新单元', { runId: 'abort', project })
+      }
+      continue
     }
     try {
       sub.interrupt(item.childId, { kind: 'ancestor', agent: anchorAgent })
@@ -412,7 +460,7 @@ export async function abortWave(project: string, deps: DriverDeps): Promise<Abor
 export interface UnitAbortResult { ok: boolean; aborted: boolean; error?: string }
 
 /**
- * 中止**单个节点**（V1.0）：只置这个节点的标记 + interrupt 它自己的子代理。
+ * 中止**单个节点**（V1.0）：只置这个节点的标记 + 中断它自己的子代理。
  * 同一轮其它节点照常跑；结算时按 wasAborted 分支回 planned/rework（attempts 回退）。
  */
 export async function abortUnit(project: string, id: string, deps: DriverDeps): Promise<UnitAbortResult> {
@@ -420,6 +468,10 @@ export async function abortUnit(project: string, id: string, deps: DriverDeps): 
   if (item == null) return { ok: false, aborted: false, error: '这一节没在跑' }
   requestUnitAbort(project, id)
   abortControllers(project, id)
+  if (cancelDirectAgent(item.childId, 'user')) {
+    deps.log('abort unit requested (direct)', { id, childId: item.childId })
+    return { ok: true, aborted: true }
+  }
   const sub = deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
   const anchorAgent = agentOfHandle(anchors.get(projectKey(project))?.handle ?? null)
   if (sub?.interrupt == null || anchorAgent == null) {
@@ -531,8 +583,16 @@ export async function attachFor(
 ): Promise<AttachOutcome> {
   try {
     const mats = existingMaterials(resolveMaterials(project, u, opts))
+    // Prompt 405：直连模式下内置 read 已支持纯 TS 直读 .docx/.doc/.xlsx/.pdf/.pptx，
+    // 仅将图片素材提交给 attachMaterials 挂载多模态图像块，避免文档类生成 <home>/.dsh/attachments 影子路径诱发越界试探。
+    const targetMats = deps.directAgent === true
+      ? mats.filter((m) => imageMediaTypeOf(m.name) != null)
+      : mats
+    if (deps.directAgent === true && targetMats.length === 0) {
+      return { blocks: [], attached: [], degraded: [] }
+    }
     const out = await attachMaterials({
-      materials: mats.map((m) => ({ abs: m.abs, name: m.name })),
+      materials: targetMats.map((m) => ({ abs: m.abs, name: m.name })),
       resolve: deps.resolve,
       onIssue: (x) => {
         appendEvent(project, { kind: 'attach', id: u.id, name: x.name, reason: x.reason, error: x.error === true })
@@ -604,6 +664,20 @@ interface SharedAnchorRecord {
   sessionId: string
   cwd: string
   updatedAt: string
+}
+
+/** Prompt 399：静默清理插件自有 `<stateDir>/shared-anchor.json` 历史索引（绝不触碰宿主 `<DSH_HOME>/sessions/`） */
+export function cleanupLegacySharedAnchorState(stateDir: string): boolean {
+  const dir = String(stateDir ?? '').trim()
+  if (dir === '') return false
+  const file = join(dir, SHARED_ANCHOR_STATE_FILE)
+  try {
+    if (!existsSync(file)) return false
+    rmSync(file, { force: true })
+    return true
+  } catch {
+    return false
+  }
 }
 
 function readSharedAnchorState(stateDir?: string): SharedAnchorRecord | null {
@@ -699,24 +773,6 @@ function resolveLiveAgent(
     }
   } catch { /* 没有 get 就用句柄里的 agent */ }
   return anchorAgent
-}
-
-async function tryAttachSharedAnchorToWorkspace(
-  deps: DriverDeps,
-  anchorCwd: string,
-  sessionId: string,
-): Promise<void> {
-  const attached = await attachSessionToUnifiedWorkspace(
-    workspaceBridge(deps.resolve),
-    anchorCwd,
-    sessionId,
-    UNIFIED_WORKSPACE_TITLE,
-    deps.log,
-  )
-  if (!attached && !anchorAttachUnsupportedLogged) {
-    anchorAttachUnsupportedLogged = true
-    deps.log('anchor workspace attach unsupported by host', { sessionId })
-  }
 }
 
 function resolveValidDefaultAnchor(project: string, deps: DriverDeps): string {
@@ -847,7 +903,10 @@ async function ensureAnchorInner(
         if (sharedAgent != null) {
           anchors.set(pk, cachedShared)
           const sid = resolveAnchorSessionId(cachedShared)
-          if (sid !== '') writeProjectWorkbenchAnchor(project, sid, cachedShared.cwd)
+          if (sid !== '') {
+            registerPluginSession(sid, 'anchor')
+            writeProjectWorkbenchAnchor(project, sid, cachedShared.cwd)
+          }
           deps.log('shared anchor reused', { sessionId: sid, cwd: cachedShared.cwd })
           return { ok: true, anchorAgent: sharedAgent }
         }
@@ -862,6 +921,7 @@ async function ensureAnchorInner(
         && normalizeWorkspacePath(saved.cwd) === normalizeWorkspacePath(validDefaultAnchor)
         && typeof agents.resume === 'function'
       ) {
+        registerPluginSession(saved.sessionId, 'anchor')
         try {
           const resumed = await agents.resume({
             resumeSessionId: saved.sessionId,
@@ -871,21 +931,26 @@ async function ensureAnchorInner(
           const exposedCwd = extractExposedAnchorCwd(resumed, resumedAgent)
           const cwdMatches = exposedCwd === '' || normalizeWorkspacePath(exposedCwd) === normalizeWorkspacePath(validDefaultAnchor)
           if (resumedAgent != null && cwdMatches) {
+            const resumedSid = String((resumedAgent as { id?: unknown }).id ?? '').trim()
+            if (resumedSid !== '' && resumedSid !== saved.sessionId) {
+              registerPluginSession(resumedSid, 'anchor')
+            }
             nameAnchorSession(deps, resumed, project, board, SHARED_ANCHOR_TITLE)
             const entry: CachedAnchor = { handle: resumed, cwd: validDefaultAnchor, sessionId: saved.sessionId }
             sharedAnchors.set(ck, entry)
             anchors.set(pk, entry)
-            await tryAttachSharedAnchorToWorkspace(deps, validDefaultAnchor, saved.sessionId)
             writeProjectWorkbenchAnchor(project, saved.sessionId, validDefaultAnchor)
             deps.log('shared anchor resumed', { sessionId: saved.sessionId, cwd: validDefaultAnchor })
             return { ok: true, anchorAgent: resumedAgent }
           }
+          unregisterPluginSession(saved.sessionId)
           try { await (resumed as { dispose?: () => Promise<void> })?.dispose?.() } catch { /* 忽略 */ }
           deps.log('shared_anchor_resume_fallback', {
             sessionId: saved.sessionId,
             reason: resumedAgent == null ? 'no-agent' : 'cwd-mismatch',
           })
         } catch (e) {
+          unregisterPluginSession(saved.sessionId)
           deps.log('shared_anchor_resume_fallback', {
             sessionId: saved.sessionId,
             error: e instanceof Error ? e.message : String(e),
@@ -893,22 +958,31 @@ async function ensureAnchorInner(
         }
       }
 
-      const wsBridge = workspaceBridge(deps.resolve)
-      await ensureUnifiedWorkspace(wsBridge, validDefaultAnchor, UNIFIED_WORKSPACE_TITLE)
       const anchorSessionId = SHARED_ANCHOR_PREFIX + runId
-      const created = await agents.create({
-        sessionId: anchorSessionId,
-        meta: { cwd: validDefaultAnchor, agentPreset: deps.agentPreset },
-        agentOptions: agentOptionsOf(deps, null),
-      })
+      registerPluginSession(anchorSessionId, 'anchor')
+      let created: { agent: unknown; dispose(): Promise<void> }
+      try {
+        created = await agents.create({
+          sessionId: anchorSessionId,
+          meta: { cwd: validDefaultAnchor, agentPreset: deps.agentPreset },
+          agentOptions: agentOptionsOf(deps, null),
+        })
+      } catch (createErr) {
+        unregisterPluginSession(anchorSessionId)
+        throw createErr
+      }
       const createdAgent = resolveLiveAgent(agents, created)
       if (createdAgent == null) {
+        unregisterPluginSession(anchorSessionId)
         const keys = Object.keys((created ?? {}) as object).join(',')
         appendEvent(project, { kind: 'anchor_create_unusable', sessionId: anchorSessionId, keys, runId })
         return { ok: false, error: '建锚点失败：agents.create 没返回 agent（返回键：' + keys + '）' }
       }
+      const createdSid = String((createdAgent as { id?: unknown }).id ?? '').trim()
+      if (createdSid !== '' && createdSid !== anchorSessionId) {
+        registerPluginSession(createdSid, 'anchor')
+      }
       nameAnchorSession(deps, created, project, board, SHARED_ANCHOR_TITLE)
-      await tryAttachSharedAnchorToWorkspace(deps, validDefaultAnchor, anchorSessionId)
       writeSharedAnchorState(deps.stateDir, anchorSessionId, validDefaultAnchor)
       writeProjectWorkbenchAnchor(project, anchorSessionId, validDefaultAnchor)
       const entry: CachedAnchor = { handle: created, cwd: validDefaultAnchor, sessionId: anchorSessionId }
@@ -940,16 +1014,28 @@ async function ensureAnchorInner(
     }
 
     const anchorSessionId = 'wb-' + runId
-    const anchor = await agents.create({
-      sessionId: anchorSessionId,
-      meta: { cwd: anchorCwd, agentPreset: deps.agentPreset },
-      agentOptions: agentOptionsOf(deps, null),
-    })
+    registerPluginSession(anchorSessionId, 'anchor')
+    let anchor: { agent: unknown; dispose(): Promise<void> }
+    try {
+      anchor = await agents.create({
+        sessionId: anchorSessionId,
+        meta: { cwd: anchorCwd, agentPreset: deps.agentPreset },
+        agentOptions: agentOptionsOf(deps, null),
+      })
+    } catch (createErr) {
+      unregisterPluginSession(anchorSessionId)
+      throw createErr
+    }
     const anchorAgent = resolveLiveAgent(agents, anchor)
     if (anchorAgent == null) {
+      unregisterPluginSession(anchorSessionId)
       const keys = Object.keys((anchor ?? {}) as object).join(',')
       appendEvent(project, { kind: 'anchor_create_unusable', sessionId: anchorSessionId, keys, runId })
       return { ok: false, error: '建锚点失败：agents.create 没返回 agent（返回键：' + keys + '）' }
+    }
+    const actualAnchorSid = String((anchorAgent as { id?: unknown }).id ?? '').trim()
+    if (actualAnchorSid !== '' && actualAnchorSid !== anchorSessionId) {
+      registerPluginSession(actualAnchorSid, 'anchor')
     }
     nameAnchorSession(deps, anchor, project, board)
     writeProjectWorkbenchAnchor(project, anchorSessionId, anchorCwd)
@@ -1019,10 +1105,14 @@ export interface ActiveChildMeta {
   totalGenMs: number
   totalGenOut: number
   abortedBySentinel?: boolean
+  /** 是否已收到宿主真实 step/start 事件（收到后禁止用并行 toolCalls 虚增 step） */
+  hasStepEvents?: boolean
 }
 
 export const activeChildMeta = new Map<string, ActiveChildMeta>()
 const unitAlertByKey = new Map<string, LiveProgressAlert>()
+/** 记录每个 childId 归属的 (projectKey, unitId)，保证 unregisterLiveChild 后清理告警仍能命中残留 liveProgressByChild 条目 */
+const liveChildOwner = new Map<string, { projectKey: string; unitId?: string }>()
 const liveProgressStamp = new Map<string, number>()
 
 export interface ImPushEvent {
@@ -1044,12 +1134,177 @@ export interface ImPushEvent {
   updatedAt: number
 }
 
+export interface ImAgentHandleEntry {
+  agent: unknown
+  dispose?: () => Promise<void>
+  projectKey?: string
+  threadId?: string
+  lastUsedAt?: number
+}
+
+export const DEFAULT_MAX_IM_HANDLES = 10
+export const DEFAULT_IM_HANDLE_IDLE_MS = 30 * 60 * 1000
+
 const imListeners = new Map<string, Set<(ev: ImPushEvent) => void>>()
 const imPendingMessages = new Map<string, ChatMessageItem[]>()
-export const imAgentHandles = new Map<string, { agent: unknown; dispose?: () => Promise<void> }>()
+export const imAgentHandles = new Map<string, ImAgentHandleEntry>()
 export const imActiveSessions = new Set<string>()
 export const imAbortedSessions = new Set<string>()
 export const imSessionErrors = new Map<string, string>()
+
+function normalizeImScopeProjectKey(project?: string): string | undefined {
+  const raw = String(project ?? '').trim()
+  if (raw === '') return undefined
+  if (raw === HOME_IM_SCOPE) return HOME_IM_SCOPE
+  return projectKey(raw)
+}
+
+/** 登记或刷新交互型 IM / 节点追问内存会话句柄及其活跃时间与归属作用域 */
+export function touchImAgentHandle(
+  sessionId: string,
+  entry: { agent: unknown; dispose?: () => Promise<void>; project?: string; threadId?: string; now?: number },
+): void {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return
+  const prev = imAgentHandles.get(sid)
+  const normalizedProject = normalizeImScopeProjectKey(entry.project) ?? prev?.projectKey
+  const threadId = String(entry.threadId ?? '').trim() || prev?.threadId
+  const dispose = entry.dispose ?? prev?.dispose
+  const lastUsedAt = typeof entry.now === 'number' && Number.isFinite(entry.now) ? entry.now : Date.now()
+  imAgentHandles.set(sid, {
+    agent: entry.agent,
+    ...(dispose != null ? { dispose } : {}),
+    ...(normalizedProject != null ? { projectKey: normalizedProject } : {}),
+    ...(threadId != null ? { threadId } : {}),
+    lastUsedAt,
+  })
+}
+
+/** 释放单条 IM / 节点追问内存句柄并清理全部关联运行态（带超时护栏，永不抛错） */
+export async function disposeImSessionHandle(sessionId: string, timeoutMs = 5000): Promise<boolean> {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return false
+  const entry = imAgentHandles.get(sid)
+  const hasState = entry != null
+    || imActiveSessions.has(sid)
+    || imAbortedSessions.has(sid)
+    || imSessionErrors.has(sid)
+    || imPendingMessages.has(sid)
+    || activeChildMeta.has(sid)
+    || liveProgressByChild.has(sid)
+    || imChatGuardOf(sid) != null
+    || readScopeOf(sid) != null
+    || pluginSessionRoleOf(sid) != null
+  if (!hasState) return false
+
+  imAgentHandles.delete(sid)
+  imAbortedSessions.add(sid)
+
+  if (entry?.agent != null && typeof entry.agent === 'object') {
+    const ag = entry.agent as { cancel?: (cause: unknown) => unknown }
+    if (typeof ag.cancel === 'function') {
+      try { ag.cancel({ kind: 'disposed' }) } catch { /* 忽略取消异常 */ }
+    }
+  }
+
+  if (typeof entry?.dispose === 'function') {
+    const disposePromise = Promise.resolve().then(() => entry.dispose!())
+    disposePromise.catch(() => { /* 超时后异步拒绝静默吞掉 */ })
+    try {
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Promise.race([
+            disposePromise,
+            new Promise<void>((resolveP) => {
+              timer = setTimeout(resolveP, timeoutMs)
+              timer.unref?.()
+            }),
+          ])
+        } finally {
+          if (timer != null) clearTimeout(timer)
+        }
+      } else {
+        await disposePromise
+      }
+    } catch { /* 捕获 dispose 异常不抛 */ }
+  }
+
+  imActiveSessions.delete(sid)
+  imAbortedSessions.delete(sid)
+  imSessionErrors.delete(sid)
+  imPendingMessages.delete(sid)
+  clearImChatGuard(sid)
+  clearReadScope(sid)
+  unregisterPluginSession(sid)
+  unregisterLiveChild(sid)
+  return true
+}
+
+/** 按项目批量释放全部归属于该项目的 IM / 节点追问内存句柄（绝不误伤首页 __home__ 与其他项目） */
+export async function disposeImHandlesForProject(project: string): Promise<number> {
+  const raw = String(project ?? '').trim()
+  if (raw === '' || raw === HOME_IM_SCOPE) return 0
+  const targetPk = projectKey(raw)
+  if (targetPk === '') return 0
+  const targets: string[] = []
+  for (const [sid, entry] of imAgentHandles.entries()) {
+    if (entry.projectKey === HOME_IM_SCOPE) continue
+    if (entry.projectKey === targetPk) targets.push(sid)
+  }
+  if (targets.length === 0) return 0
+  const settled = await Promise.all(targets.map((sid) => disposeImSessionHandle(sid)))
+  return settled.filter(Boolean).length
+}
+
+/** 按空闲超时与 LRU 上限自动驱逐空闲 IM 句柄（铁律：绝不驱逐运行中会话或受保护会话） */
+export async function evictIdleImHandles(opts?: {
+  maxKeep?: number
+  idleMs?: number
+  now?: number
+  protectSessionIds?: ReadonlySet<string>
+}): Promise<string[]> {
+  if (imAgentHandles.size === 0) return []
+  const now = opts?.now ?? Date.now()
+  const maxKeep = Math.max(1, opts?.maxKeep ?? DEFAULT_MAX_IM_HANDLES)
+  const idleMs = Math.max(0, opts?.idleMs ?? DEFAULT_IM_HANDLE_IDLE_MS)
+  const protect = opts?.protectSessionIds
+  const isProtected = (sid: string): boolean => (
+    imActiveSessions.has(sid) || (protect != null && protect.has(sid))
+  )
+
+  const candidates = new Set<string>()
+  const remainingEvictable: Array<{ sid: string; lastUsedAt: number }> = []
+
+  // 第一轮：收集所有达到空闲超时阈值的可驱逐会话
+  for (const [sid, entry] of imAgentHandles.entries()) {
+    if (isProtected(sid)) continue
+    const lastUsed = typeof entry.lastUsedAt === 'number' && Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0
+    if (idleMs > 0 && now - lastUsed >= idleMs) {
+      candidates.add(sid)
+    } else {
+      remainingEvictable.push({ sid, lastUsedAt: lastUsed })
+    }
+  }
+
+  // 第二轮：剔除首轮候选后若仍超出 maxKeep，按最久未用优先继续驱逐
+  if (imAgentHandles.size - candidates.size > maxKeep && remainingEvictable.length > 0) {
+    remainingEvictable.sort((a, b) => a.lastUsedAt - b.lastUsedAt)
+    const needEvict = imAgentHandles.size - candidates.size - maxKeep
+    for (let i = 0; i < needEvict && i < remainingEvictable.length; i += 1) {
+      candidates.add(remainingEvictable[i].sid)
+    }
+  }
+
+  if (candidates.size === 0) return []
+  const evicted: string[] = []
+  for (const sid of candidates) {
+    if (isProtected(sid)) continue
+    const disposed = await disposeImSessionHandle(sid)
+    if (disposed) evicted.push(sid)
+  }
+  return evicted
+}
 
 /** 供 `/im/messages` 读取会话最近一次异步调用失败原因（下次重新发送时自动清空） */
 export function getImSessionError(sessionId: string): string {
@@ -1082,6 +1337,11 @@ export function getLiveSessionEvents(
   const handle = imAgentHandles.get(sid)
   if (handle != null) {
     const evs = readEventsFromAgent(handle.agent)
+    if (evs != null) return evs
+  }
+  const direct = activeDirectAgents.get(sid)
+  if (direct?.agent != null) {
+    const evs = readEventsFromAgent(direct.agent)
     if (evs != null) return evs
   }
   if (deps != null && typeof deps.resolve === 'function') {
@@ -1336,11 +1596,16 @@ export function registerLiveChild(
     lastStepStartMs: Date.now(),
     totalGenMs: 0,
     totalGenOut: 0,
+    hasStepEvents: false,
   })
   if (meta.unitId != null && meta.unitId !== '' && meta.role === 'write') {
     unitAlertByKey.delete(unitAlertKey(meta.project, meta.unitId))
   }
   const now = Date.now()
+  liveChildOwner.set(cid, {
+    projectKey: projectKey(meta.project),
+    ...(meta.unitId != null && meta.unitId !== '' ? { unitId: meta.unitId } : {}),
+  })
   liveProgressByChild.set(cid, {
     step: 0,
     toolCalls: 0,
@@ -1375,8 +1640,9 @@ export function unregisterLiveChild(childId: string): void {
   activeChildMeta.delete(cid)
   const entry = liveProgressByChild.get(cid)
   // 无熔断告警时清掉运行态，避免已结束节点继续展示旧步骤；有告警时保留供界面诊断查看
-  if (entry != null && entry.alert == null) {
+  if (entry == null || entry.alert == null) {
     liveProgressByChild.delete(cid)
+    liveChildOwner.delete(cid)
   }
   if (meta != null) {
     bumpLiveStamp(meta.project)
@@ -1420,25 +1686,106 @@ export function getUnitAlert(project: string, unitId: string, childId?: string |
   return null
 }
 
-export function clearUnitAlert(project: string, unitId: string): void {
-  unitAlertByKey.delete(unitAlertKey(project, unitId))
-  const pk = projectKey(project)
-  for (const [cid, entry] of liveProgressByChild) {
-    if (entry.alert == null) continue
-    const meta = activeChildMeta.get(cid)
-    if (meta != null && projectKey(meta.project) === pk && meta.unitId === unitId) {
-      delete entry.alert
+function clearLiveProgressAlertsForUnit(
+  pk: string,
+  unitId: string,
+  onlyNonAbort: boolean,
+  extraChildId?: string | null,
+): boolean {
+  let cleared = false
+  const tryClearChild = (cid: string): void => {
+    const entry = liveProgressByChild.get(cid)
+    if (entry?.alert == null) return
+    if (onlyNonAbort && entry.alert.shouldAbort === true) return
+    delete entry.alert
+    cleared = true
+    if (!activeChildMeta.has(cid)) {
+      liveProgressByChild.delete(cid)
+      liveChildOwner.delete(cid)
     }
   }
+  const extraCid = String(extraChildId ?? '').trim()
+  if (extraCid !== '') tryClearChild(extraCid)
+  for (const [cid, entry] of [...liveProgressByChild.entries()]) {
+    if (entry.alert == null) continue
+    const meta = activeChildMeta.get(cid)
+    const owner = liveChildOwner.get(cid)
+    const matchedMeta = meta != null && projectKey(meta.project) === pk && meta.unitId === unitId
+    const matchedOwner = owner != null && owner.projectKey === pk && owner.unitId === unitId
+    if (matchedMeta || matchedOwner) {
+      tryClearChild(cid)
+    }
+  }
+  return cleared
+}
+
+export function clearUnitAlert(project: string, unitId: string): void {
+  unitAlertByKey.delete(unitAlertKey(project, unitId))
+  clearLiveProgressAlertsForUnit(projectKey(project), unitId, false)
   bumpLiveStamp(project)
   emitImEvent(project, { type: 'thread_updated', threadId: 'unit:' + unitId, unitId })
 }
 
-export function getProjectAnomalyCount(project: string): number {
-  const prefix = projectKey(project) + '::'
+/** 节点正常结算/审稿通过时清理非熔断（!shouldAbort）瞬时告警，避免角标残留 */
+export function clearUnitTransientAlert(project: string, unitId: string, childId?: string | null): boolean {
+  const uKey = unitAlertKey(project, unitId)
+  const stored = unitAlertByKey.get(uKey)
+  let cleared = false
+  if (stored != null && !stored.shouldAbort) {
+    unitAlertByKey.delete(uKey)
+    cleared = true
+  }
+  if (clearLiveProgressAlertsForUnit(projectKey(project), unitId, true, childId)) {
+    cleared = true
+  }
+  if (cleared) {
+    bumpLiveStamp(project)
+    emitImEvent(project, { type: 'thread_updated', threadId: 'unit:' + unitId, unitId })
+  }
+  return cleared
+}
+
+export function getProjectAnomalyCount(
+  project: string,
+  activeUnits?: ReadonlyArray<{ id: string; status?: string | null; childId?: string | null }>,
+): number {
+  const pk = projectKey(project)
+  const prefix = pk + '::'
+  if (activeUnits == null) {
+    let count = 0
+    for (const k of unitAlertByKey.keys()) {
+      if (k.startsWith(prefix)) count += 1
+    }
+    return count
+  }
+  const byId = new Map<string, { id: string; status?: string | null; childId?: string | null }>()
+  for (const u of activeUnits) {
+    if (u != null && typeof u.id === 'string' && u.id !== '') byId.set(u.id, u)
+  }
   let count = 0
-  for (const k of unitAlertByKey.keys()) {
-    if (k.startsWith(prefix)) count += 1
+  for (const [k, alert] of [...unitAlertByKey.entries()]) {
+    if (!k.startsWith(prefix)) continue
+    const unitId = k.slice(prefix.length)
+    const unit = byId.get(unitId)
+    // 自动清理已从板子移除、已取消、或已正常 done 且非熔断级（!shouldAbort）的陈旧瞬时告警
+    if (unit == null || unit.status === 'canceled') {
+      unitAlertByKey.delete(k)
+      clearLiveProgressAlertsForUnit(pk, unitId, false, unit?.childId)
+      continue
+    }
+    if (unit.status === 'done' && !alert.shouldAbort) {
+      unitAlertByKey.delete(k)
+      clearLiveProgressAlertsForUnit(pk, unitId, true, unit.childId)
+      continue
+    }
+    count += 1
+  }
+  for (const unit of byId.values()) {
+    if (unit.status === 'canceled') {
+      clearLiveProgressAlertsForUnit(pk, unit.id, false, unit.childId)
+    } else if (unit.status === 'done') {
+      clearLiveProgressAlertsForUnit(pk, unit.id, true, unit.childId)
+    }
   }
   return count
 }
@@ -1521,16 +1868,19 @@ function applyAlertToChild(cid: string, meta: ActiveChildMeta, entry: LiveProgre
       category: alert.category,
     })
     if (meta.role === 'write' && meta.unitId != null && meta.unitId !== '') {
+      cancelDirectAgent(cid, 'hook', alert.code || 'sentinel')
       void abortUnit(meta.project, meta.unitId, meta.deps).catch(() => { /* 静默兜底 */ })
     } else {
       try { meta.ac?.abort() } catch { /* ignore */ }
-      try {
-        const sub = meta.deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
-        const anchorAgent = agentOfHandle(anchors.get(projectKey(meta.project))?.handle ?? null)
-        if (sub?.interrupt != null && anchorAgent != null) {
-          sub.interrupt(cid, { kind: 'ancestor', agent: anchorAgent })
-        }
-      } catch { /* ignore */ }
+      if (!cancelDirectAgent(cid, 'hook', alert.code || 'sentinel')) {
+        try {
+          const sub = meta.deps.resolve('subagents') as { interrupt?: (id: string, authority: unknown) => void } | undefined
+          const anchorAgent = agentOfHandle(anchors.get(projectKey(meta.project))?.handle ?? null)
+          if (sub?.interrupt != null && anchorAgent != null) {
+            sub.interrupt(cid, { kind: 'ancestor', agent: anchorAgent })
+          }
+        } catch { /* ignore */ }
+      }
     }
   }
 }
@@ -1578,6 +1928,14 @@ function resolveChildIdFromHostEvent(ev: Record<string, unknown>): string {
 const LIVE_RECENT_TOOLS_LIMIT = 30
 /** 标记已在实时轨迹中回填结果的条目（WeakSet 避免污染 JSON 序列化字段） */
 const settledLiveTools = new WeakSet<ChatToolSummary>()
+/** recordReadscopeDenial 与随后宿主 tools/result 去重窗口（毫秒） */
+const READSCOPE_DENIAL_DEDUPE_WINDOW_MS = 10_000
+/** 标记由 recordReadscopeDenial 写入的拒单条目，供随后的 tools/result 复用并去重 */
+const readscopeDenialRecords = new WeakMap<ChatToolSummary, { atMs: number; toolName: string; matchedHostResult: boolean }>()
+
+function effectiveDisplayStep(meta: ActiveChildMeta, entry: LiveProgressEntry): number {
+  return meta.hasStepEvents ? entry.step : Math.max(entry.step, entry.toolCalls ?? 0)
+}
 
 function firstLineBriefForLive(raw: string, projectDir?: string, maxLen = 160): string {
   const s = String(raw ?? '').trim()
@@ -1675,16 +2033,36 @@ export function recordReadscopeDenial(childId: string, toolName: string, reason:
   const brief = firstLineBriefForLive(reason, meta.project, 160)
   entry.lastTool = cleanName
   entry.updatedAt = now
-  pushRecentLiveTool(entry, {
-    name: cleanName,
-    phase: toolPhaseLabel(cleanName),
-    doneLabel: toolDoneLabel(cleanName),
-    ...(target !== '' ? { target } : {}),
-    ...(entry.step > 0 ? { step: entry.step } : {}),
-    at: new Date(now).toISOString(),
-    ok: false,
-    ...(brief !== '' ? { brief } : {}),
-  }, true, true)
+  const list = entry.recentTools
+  let denialItem: ChatToolSummary | undefined
+  if (list != null && list.length > 0) {
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (!settledLiveTools.has(list[i]) && list[i].name.toLowerCase() === cleanName.toLowerCase()) {
+        denialItem = list[i]
+        break
+      }
+    }
+  }
+  if (denialItem != null) {
+    denialItem.ok = false
+    if (brief !== '') denialItem.brief = brief
+    if (denialItem.target == null && target !== '') denialItem.target = target
+    if (denialItem.step == null && entry.step > 0) denialItem.step = entry.step
+    settledLiveTools.add(denialItem)
+  } else {
+    denialItem = {
+      name: cleanName,
+      phase: toolPhaseLabel(cleanName),
+      doneLabel: toolDoneLabel(cleanName),
+      ...(target !== '' ? { target } : {}),
+      ...(entry.step > 0 ? { step: entry.step } : {}),
+      at: new Date(now).toISOString(),
+      ok: false,
+      ...(brief !== '' ? { brief } : {}),
+    }
+    pushRecentLiveTool(entry, denialItem, true, true)
+  }
+  readscopeDenialRecords.set(denialItem, { atMs: now, toolName: cleanName.toLowerCase(), matchedHostResult: false })
   liveProgressByChild.set(cid, entry)
   const alert = inspectToolResultAnomaly({
     toolName: cleanName,
@@ -1741,24 +2119,47 @@ export function recordHostToolResult(raw: unknown): void {
     entry.phaseText = toolPhaseLabel(toolName)
   }
   entry.toolCalls = (entry.toolCalls ?? 0) + 1
-  if (entry.step < entry.toolCalls) entry.step = entry.toolCalls
-  const displayStep = Math.max(entry.step, entry.toolCalls)
+  if (!meta.hasStepEvents && entry.step < entry.toolCalls) entry.step = entry.toolCalls
+  const displayStep = effectiveDisplayStep(meta, entry)
   entry.updatedAt = now
   const target = rawArgs !== undefined ? summarizeToolArgs(toolName, rawArgs, meta.project) : ''
   const brief = isError ? firstLineBriefForLive(resultText || errorCode, meta.project, 160) : ''
-  settleOrPushLiveTool(entry, {
-    callId,
-    name: toolName || entry.lastTool || 'tool',
-    target,
-    step: entry.step || undefined,
-    at: new Date(now).toISOString(),
-    isError,
-    brief,
-  })
+  const isReadscopeDenial = isError && isReadscopeDenialText(resultText)
+  const resolvedName = toolName || entry.lastTool || 'tool'
+  const resolvedNameLower = resolvedName.toLowerCase()
+  let dedupedReadscopeDenial = false
+  if (isReadscopeDenial && entry.recentTools != null && entry.recentTools.length > 0) {
+    for (let i = entry.recentTools.length - 1; i >= 0; i -= 1) {
+      const cand = entry.recentTools[i]
+      const rec = readscopeDenialRecords.get(cand)
+      if (rec == null || rec.matchedHostResult) continue
+      if (rec.toolName !== resolvedNameLower) continue
+      if (now - rec.atMs > READSCOPE_DENIAL_DEDUPE_WINDOW_MS) continue
+      if (cand.callId != null && cand.callId !== '' && callId !== '' && cand.callId !== callId) continue
+      rec.matchedHostResult = true
+      if (callId !== '' && (cand.callId == null || cand.callId === '')) cand.callId = callId
+      if (brief !== '') cand.brief = brief
+      if (cand.target == null && target !== '') cand.target = target
+      if (cand.step == null && entry.step > 0) cand.step = entry.step
+      dedupedReadscopeDenial = true
+      break
+    }
+  }
+  if (!dedupedReadscopeDenial) {
+    settleOrPushLiveTool(entry, {
+      callId,
+      name: resolvedName,
+      target,
+      step: entry.step || undefined,
+      at: new Date(now).toISOString(),
+      isError,
+      brief,
+    })
+  }
   liveProgressByChild.set(cid, entry)
 
-  if (isError && isReadscopeDenialText(resultText)) {
-    meta.readscopeDenials += 1
+  if (isReadscopeDenial) {
+    if (!dedupedReadscopeDenial) meta.readscopeDenials += 1
   } else if (!isError) {
     meta.readscopeDenials = 0
   }
@@ -1772,6 +2173,32 @@ export function recordHostToolResult(raw: unknown): void {
   } else {
     meta.consecutiveToolErrors = 0
     meta.lastErrorTool = ''
+  }
+
+  // 受控子代理通过 structured_output 正常交卷时，自动清除非熔断瞬时告警（含 entry.alert 与 unitAlertByKey）且不再触发新告警检测
+  if (toolName.toLowerCase() === 'structured_output' && !isError && errorCode === '') {
+    if (entry.alert != null && !entry.alert.shouldAbort) {
+      delete entry.alert
+    }
+    if (meta.unitId != null && meta.unitId !== '') {
+      const uKey = unitAlertKey(meta.project, meta.unitId)
+      const curUnitAlert = unitAlertByKey.get(uKey)
+      if (curUnitAlert != null && !curUnitAlert.shouldAbort) {
+        unitAlertByKey.delete(uKey)
+      }
+    }
+    bumpLiveStamp(meta.project)
+    emitImEvent(meta.project, {
+      type: 'progress',
+      threadId: meta.threadId,
+      ...(meta.unitId != null ? { unitId: meta.unitId } : {}),
+      childId: cid,
+      step: displayStep,
+      phaseText: entry.phaseText,
+      livePhase: formatLivePhase(displayStep, entry.phaseText),
+      updatedAt: now,
+    })
+    return
   }
 
   bumpLiveStamp(meta.project)
@@ -1829,6 +2256,7 @@ export function recordHostSessionEvent(raw: unknown): void {
     entry.updatedAt = now
     changed = true
   } else if (type === 'step/start') {
+    meta.hasStepEvents = true
     const s = typeof data.step === 'number' && Number.isFinite(data.step) ? Math.floor(data.step) : (entry.step + 1)
     entry.step = Math.max(entry.step + 1, s)
     meta.lastStepStartMs = now
@@ -1898,7 +2326,7 @@ export function recordHostSessionEvent(raw: unknown): void {
     if (now - entry.updatedAt >= 400) {
       if (entry.lastTool === '') entry.phaseText = '正在生成回复'
       entry.updatedAt = now
-      const displayStep = Math.max(entry.step, entry.toolCalls ?? 0)
+      const displayStep = effectiveDisplayStep(meta, entry)
       liveProgressByChild.set(cid, entry)
       emitImEvent(meta.project, {
         type: 'progress',
@@ -1985,7 +2413,7 @@ export function recordHostSessionEvent(raw: unknown): void {
   }
 
   if (changed) {
-    const displayStep = Math.max(entry.step, entry.toolCalls ?? 0)
+    const displayStep = effectiveDisplayStep(meta, entry)
     liveProgressByChild.set(cid, entry)
     bumpLiveStamp(meta.project)
     emitImEvent(meta.project, {

@@ -243,6 +243,8 @@ export type UnitPanelProps = {
   outlineOpen?: boolean
   /** 调整所属章知识库绑定回调 */
   onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
+  /** 打开项目级「依赖配置」弹窗并定位到指定节点 */
+  onOpenDepsConfig?: (unitId: string) => void
 }
 
 /** 详情栏标题行 + 主按钮行（v0.26.4：从 UnitPanel 抽出，纯搬运 —— DOM 结构、类名、文案、顺序都不变） */
@@ -1661,8 +1663,51 @@ export function UnitPanel(props: UnitPanelProps): unknown {
 
   /* ---------- 节点配置（与节点管理统一三块架构）：基本信息 / 提示词 / AI审查 ---------- */
 
-  const basicRows = edit == null || isFixedDraft ? null : h('div', { className: 'sw-block-b sw-nlm-infobody' },
-    h(ProductsEditor, {
+  const depPoolById = new Map((props.depsPool ?? []).map((u) => [u.id, u]))
+  const nodeTitleById = new Map((props.nodes ?? []).map((u) => [u.id, u.title]))
+  const curNodeDeps = Array.isArray(n.deps) ? n.deps : []
+  const depsRow = h('div', { className: 'sw-nlm-infrow sw-pdeps-infrow' },
+    h('span', {
+      className: 'sw-nlm-infk',
+      title: '本节的前置依赖节点；仅作用于当前项目，可在项目级「依赖配置」中集中编排',
+    }, '前置依赖'),
+    h('div', { className: 'sw-nlm-infv sw-pdeps-infv' },
+      h('div', { className: 'sw-pdeps-infpills' },
+        curNodeDeps.length === 0
+          ? h('span', { className: 'sw-pdeps-infnone' }, '无前置依赖')
+          : curNodeDeps.map((depId) => {
+            const depUnit = depPoolById.get(depId)
+            const title = depUnit?.title ?? nodeTitleById.get(depId)
+            const missing = title == null
+            const rawNum = props.headingNums?.[depId]
+            const hnum = !missing ? displayHeadingNum(rawNum, title, false) : ''
+            const label = missing ? '悬空依赖（已不存在）' : (hnum !== '' ? hnum + ' ' + title : title)
+            return h('span', {
+              key: 'updep-' + depId,
+              className: 'sw-pdeps-infpill' + (missing ? ' is-missing' : ''),
+              title: missing ? '前置依赖节点已不存在，可点击右侧「配置依赖」清理' : label,
+            }, label)
+          }),
+      ),
+      props.onOpenDepsConfig == null
+        ? null
+        : h('button', {
+          type: 'button',
+          className: 'sw-mini sw-pdeps-infbtn',
+          title: '打开项目级「依赖配置」弹窗并定位到本节',
+          onClick: () => {
+            if (dirtyKind() == null) {
+              setEdit(null)
+              setConfigOpen(false)
+            }
+            props.onOpenDepsConfig?.(n.id)
+          },
+        }, '配置依赖'),
+    ),
+  )
+
+  const basicRows = edit == null ? null : h('div', { className: 'sw-block-b sw-nlm-infobody' },
+    isFixedDraft ? null : h(ProductsEditor, {
       mainOutput: edit.cur.output,
       extras: edit.cur.products === '' ? [] : edit.cur.products.split('\n'),
       onChangeExtras: (next) => setField('products', next.join('\n')),
@@ -1671,7 +1716,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       baseName: n.id + '_' + n.title,
       resetKey: n.id + ':' + String(configOpen),
     }),
-    h(SkillsEditor, {
+    isFixedDraft ? null : h(SkillsEditor, {
       key: 'skills',
       value: splitIds(edit.cur.skills),
       onChange: (next) => setField('skills', next.join('、')),
@@ -1679,7 +1724,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       error: installedSkills.error,
       resetKey: n.id + ':' + String(configOpen),
     }),
-    h('div', { className: 'sw-nlm-infrow' },
+    isFixedDraft ? null : h('div', { className: 'sw-nlm-infrow' },
       h('span', {
         className: 'sw-nlm-infk',
         title: '为本节指定独立模型与推理等级；未显式设置时跟随系统默认配置',
@@ -1710,6 +1755,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         }),
       ),
     ),
+    depsRow,
   )
   const basicBlock = h('div', { className: 'sw-block sw-nlm-infoblock' },
     h('div', { className: 'sw-block-h' },
@@ -1870,7 +1916,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           summary = '审核中…'
         } else if (st === 'error') {
           tone = 'warn'
-          summary = '审核失败'
+          summary = rv?.error != null && rv.error.trim() !== ''
+            ? '审核失败：' + rv.error.trim()
+            : '审核失败'
         } else if (st === 'skipped') {
           tone = 'muted'
           summary = rv?.reason === 'no-points'

@@ -40,6 +40,7 @@ import { createUnitsFormFilesHandlers } from './routes/units-form-files.js'
 import { createTableXlsxHandlers } from './routes/table-xlsx.js'
 import { createImHandlers } from './routes/im.js'
 import { createBillingHandlers } from './routes/billing.js'
+import { createHostIsolationHandlers } from './routes/host-isolation.js'
 
 interface WebServer {
   register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: Req, res: Res) => void | Promise<void> }): () => void
@@ -80,6 +81,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/knowledge/rewrite',
   '/originals/open-file',
   '/originals/export-open-file',
+  '/host-isolation',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -230,6 +232,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createTableXlsxHandlers(),
     ...createImHandlers({ deps: effDeps }),
     ...createBillingHandlers(effDeps),
+    ...createHostIsolationHandlers(effDeps),
   ]
 
   const off = ws.register({

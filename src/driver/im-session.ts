@@ -7,16 +7,32 @@ import { randomUUID, createHash } from 'node:crypto'
 import { projectKey } from '../artifact.js'
 import type { Unit, ReasoningEffort } from '../schema.js'
 import { inflight } from '../control.js'
-import { clearImChatGuard, setImChatGuard } from '../readscope.js'
+import { buildReadScope, clearImChatGuard, clearReadScope, readScopeOf, setImChatGuard, setReadScope } from '../readscope.js'
+import {
+  applyScopedToolRestriction,
+  attachScopedHostIsolation,
+  collectToolsFromService,
+  installScopedCleanSystemPrompt,
+  markScopedBuiltinTools,
+  mountAgentPresetForSession,
+  pluginSessionRoleOf,
+  registerPluginSession,
+  safeGetScopedService,
+  safeScopeKeyOf,
+  unregisterPluginSession,
+  type PluginSessionRole,
+} from '../host-isolation.js'
+import { installMissingBuiltinFsTools } from './builtin-fs-tools.js'
 import { appendEvent, load, save, withLock } from '../store.js'
-import { LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, shareLibraryInputs } from '../materials.js'
+import { existingMaterials, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from '../materials.js'
 import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
 import { attachmentBaseName, extractChatMessagesFromEvents, matchPendingToPersisted, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
 import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
+import { persistImSessionSeed, readImSessionSeed, resolveImSeedsDir } from '../imseeds.js'
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
-import { activeChildMeta, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, unregisterLiveChild } from './runtime-state.js'
+import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
 import { extractSubagentText } from './wave-runner.js'
 
 export interface SaveUnitNoteResult {
@@ -161,7 +177,7 @@ export async function steerRunningUnit(
   const agents = deps.resolve('agents') as { get?(id: string): unknown } | undefined
   let liveAgent: { steer?: (msg: unknown) => Promise<unknown> | unknown } | null = null
   try {
-    const raw = agents?.get?.(item.childId)
+    const raw = agents?.get?.(item.childId) ?? activeDirectAgents.get(item.childId)?.agent
     const unwrapped = raw != null && typeof raw === 'object' ? (agentOfHandle(raw) ?? raw) : null
     if (unwrapped != null && typeof unwrapped === 'object') {
       liveAgent = unwrapped as { steer?: (msg: unknown) => Promise<unknown> | unknown }
@@ -311,6 +327,8 @@ export interface SendImSessionOptions {
   readSessionEvents?: (sessionId: string) => readonly unknown[]
   /** 可选自定义历史快照目录（缺省自动按项目/首页域推导） */
   historyDir?: string
+  /** 可选自定义原生会话种子目录（缺省自动按项目/首页域推导） */
+  seedsDir?: string
   /** 可选全局数据根目录（首页域用于写入 `<dataRoot>/shared/im-home/history/` 与镜像清单） */
   dataRoot?: string
   /** 可选落盘后回调（用于触发防抖自动云同步） */
@@ -322,20 +340,6 @@ export interface SendImSessionResult {
   mode: 'chat'
   sessionId: string
   error?: string
-}
-
-/** 读取项目当前父锚点会话 ID（优先内存中活跃锚点，其次 `.plan-board/workbench.json`） */
-function readProjectAnchorId(project: string): string {
-  const mem = agentOfHandle(anchors.get(projectKey(project))?.handle ?? null) as { id?: unknown } | null
-  if (typeof mem?.id === 'string' && mem.id.trim() !== '') return mem.id.trim()
-  try {
-    const wbFile = join(project, '.plan-board', 'workbench.json')
-    const st = JSON.parse(readFileSync(wbFile, 'utf8')) as { anchorSessionId?: unknown }
-    if (typeof st?.anchorSessionId === 'string' && st.anchorSessionId.trim() !== '') {
-      return st.anchorSessionId.trim()
-    }
-  } catch { /* 尚无 workbench.json 或坏文件时静默忽略 */ }
-  return ''
 }
 
 /** 给日常会话/工作台助手子会话写入可读标题，确保宿主会话视图不会显示「未命名」（失败静默跳过） */
@@ -745,11 +749,186 @@ export async function sendImSessionMessage(
     dataRoot: effDataRoot,
     stateDir: effStateDir,
   })
+  const seedsDir = String(opts.seedsDir ?? '').trim() || resolveImSeedsDir({
+    project: opts.project,
+    isHome,
+    dataRoot: effDataRoot,
+    stateDir: effStateDir,
+  })
 
+  const sessionRole: PluginSessionRole = opts.kind === 'unit' ? 'writer' : 'im'
+  const imSessionCwd = isHome
+    ? resolve(
+      (opts.agentCwd ?? '').trim() !== ''
+        ? opts.agentCwd!.trim()
+        : (deps.anchorCwd || deps.dataRoot || process.cwd()),
+    )
+    : resolve(opts.project)
+  const imToolRole: 'im' | 'writer' = opts.kind === 'unit' ? 'writer' : 'im'
+  const buildImSetup = (
+    targetId: string,
+    onCapturedCtx?: (ctx: unknown) => void,
+  ) => async (agentCtx: unknown): Promise<void> => {
+    onCapturedCtx?.(agentCtx)
+    try {
+      await mountAgentPresetForSession({
+        agentCtx,
+        presetId: deps.agentPreset,
+        role: sessionRole,
+        resolveService: deps.resolve,
+        sessionId: targetId,
+        log: deps.log,
+      })
+    } catch (err) {
+      deps.log('im-session setup mountAgentPresetForSession failed', {
+        sessionId: targetId,
+        role: sessionRole,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    try {
+      attachScopedHostIsolation(agentCtx, targetId, sessionRole, deps.log, { deferRestrict: true })
+    } catch (err) {
+      deps.log('im-session setup attachScopedHostIsolation failed', {
+        sessionId: targetId,
+        role: sessionRole,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    if (sessionRole === 'im') {
+      try {
+        if (typeof deps.registerImSessionTools === 'function') {
+          const toolsSvc = safeGetScopedService(agentCtx, 'tools')
+          const scopeKey = safeScopeKeyOf(agentCtx)
+          const beforeNames = new Set(
+            toolsSvc != null
+              ? collectToolsFromService(toolsSvc, scopeKey).map((t) => t.name.toLowerCase())
+              : [],
+          )
+          deps.registerImSessionTools(agentCtx)
+          if (toolsSvc != null && agentCtx != null && typeof agentCtx === 'object') {
+            const addedNames = collectToolsFromService(toolsSvc, scopeKey)
+              .map((t) => t.name.toLowerCase())
+              .filter((n) => !beforeNames.has(n))
+            if (addedNames.length > 0) {
+              markScopedBuiltinTools(agentCtx, addedNames, targetId)
+            }
+          }
+        }
+      } catch (err) {
+        deps.log('im-session setup registerImSessionTools failed', {
+          sessionId: targetId,
+          role: sessionRole,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    } else if (sessionRole === 'writer') {
+      try {
+        installScopedCleanSystemPrompt(agentCtx, targetId, sessionRole, deps.log)
+      } catch (err) {
+        deps.log('im-session setup installScopedCleanSystemPrompt failed', {
+          sessionId: targetId,
+          role: sessionRole,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+    try {
+      installMissingBuiltinFsTools({
+        agentCtx,
+        cwd: imSessionCwd,
+        role: imToolRole,
+        sessionId: targetId,
+        log: deps.log,
+        preferPluginOverride: imToolRole === 'writer',
+      })
+    } catch (err) {
+      deps.log('im-session setup installMissingBuiltinFsTools failed', {
+        sessionId: targetId,
+        role: imToolRole,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
   let sid = initialSid
   let agent: Record<string, unknown> | null = null
+  let restoredFromSeed = false
   let needsContinuationContext = false
   let continuationSnapshot: ImHistorySnapshot | null = null
+
+  const tryRestoreFromSeed = async (
+    targetSid: string,
+  ): Promise<{ agent: Record<string, unknown>; sid: string } | null> => {
+    if (targetSid === '' || seedsDir === '' || typeof agents.create !== 'function') return null
+    const loadedSeed = readImSessionSeed(seedsDir, opts.threadId, targetSid)
+    if (loadedSeed == null || loadedSeed.events.length === 0) return null
+    const hadRoleBeforeSeed = pluginSessionRoleOf(targetSid) != null
+    registerPluginSession(targetSid, sessionRole)
+    let seedCapturedCtx: unknown = undefined
+    try {
+      const handle = await agents.create({
+        sessionId: targetSid,
+        seed: loadedSeed.events,
+        meta: {
+          cwd: imSessionCwd,
+          agentPreset: deps.agentPreset,
+          origin: 'subagent',
+          delegationDepth: 1,
+          seedLength: loadedSeed.events.length,
+        },
+        agentOptions,
+        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }),
+      })
+      const extracted = agentOfHandle(handle)
+      if (extracted != null) {
+        const restoredAgent = extracted as Record<string, unknown>
+        const actualSid = String(restoredAgent.id ?? targetSid).trim() || targetSid
+        if (actualSid !== targetSid) {
+          if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
+            unregisterPluginSession(targetSid)
+          }
+          registerPluginSession(actualSid, sessionRole)
+        }
+        try {
+          const readyCtx = seedCapturedCtx ?? (restoredAgent as { ctx?: unknown }).ctx
+          applyScopedToolRestriction(readyCtx, actualSid, sessionRole, deps.log)
+        } catch (restrictErr) {
+          deps.log('im-session post-seed-restore applyScopedToolRestriction failed', {
+            sessionId: actualSid,
+            role: sessionRole,
+            error: restrictErr instanceof Error ? restrictErr.message : String(restrictErr),
+          })
+        }
+        const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
+        touchImAgentHandle(actualSid, { agent: restoredAgent, dispose, project: storeProject, threadId: opts.threadId })
+        void evictIdleImHandles({ protectSessionIds: new Set([actualSid]) }).catch(() => {})
+        deps.log('im session restored from cloud seed', {
+          threadId: opts.threadId,
+          sessionId: actualSid,
+          seedEvents: loadedSeed.events.length,
+        })
+        return { agent: restoredAgent, sid: actualSid }
+      }
+      if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
+        unregisterPluginSession(targetSid)
+      }
+      deps.log('im session seed restore failed, falling back to snapshot continuation', {
+        threadId: opts.threadId,
+        sessionId: targetSid,
+        error: '宿主未返回有效 agent',
+      })
+    } catch (seedErr) {
+      if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
+        unregisterPluginSession(targetSid)
+      }
+      deps.log('im session seed restore failed, falling back to snapshot continuation', {
+        threadId: opts.threadId,
+        sessionId: targetSid,
+        error: seedErr instanceof Error ? seedErr.message : String(seedErr),
+      })
+    }
+    return null
+  }
 
   const canRecreateUnitSession = (): boolean => {
     if (opts.kind !== 'unit' || typeof agents.create !== 'function') return false
@@ -778,28 +957,89 @@ export async function sendImSessionMessage(
       const live = typeof agents.get === 'function' ? agents.get(sid) : null
       if (live != null && typeof live === 'object') {
         agent = (agentOfHandle(live) ?? live) as Record<string, unknown>
+        registerPluginSession(sid, sessionRole)
+        const liveDispose = (live as { dispose?: () => Promise<void> } | null)?.dispose
+        touchImAgentHandle(sid, {
+          agent,
+          ...(typeof liveDispose === 'function' ? { dispose: liveDispose } : {}),
+          project: storeProject,
+          threadId: opts.threadId,
+        })
       } else if (imAgentHandles.has(sid)) {
-        agent = imAgentHandles.get(sid)!.agent as Record<string, unknown>
+        const existingHandle = imAgentHandles.get(sid)!
+        agent = existingHandle.agent as Record<string, unknown>
+        registerPluginSession(sid, sessionRole)
+        touchImAgentHandle(sid, {
+          agent,
+          dispose: existingHandle.dispose,
+          project: storeProject,
+          threadId: opts.threadId,
+        })
       } else if (typeof agents.resume === 'function') {
+        const resumeTargetId = sid
+        const hadRoleBeforeResume = pluginSessionRoleOf(resumeTargetId) != null
+        registerPluginSession(resumeTargetId, sessionRole)
+        let resumeCapturedCtx: unknown = undefined
         try {
-          const handle = await agents.resume({ resumeSessionId: sid, agentOptions })
+          const handle = await agents.resume({
+            resumeSessionId: resumeTargetId,
+            agentOptions,
+            setup: buildImSetup(resumeTargetId, (ctx) => { resumeCapturedCtx = ctx }),
+          })
           const extracted = agentOfHandle(handle)
           if (extracted != null) {
             agent = extracted as Record<string, unknown>
+            const actualSid = String(agent.id ?? resumeTargetId).trim() || resumeTargetId
+            if (actualSid !== resumeTargetId) {
+              if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
+                unregisterPluginSession(resumeTargetId)
+              }
+              registerPluginSession(actualSid, sessionRole)
+              sid = actualSid
+            }
+            try {
+              const readyCtx = resumeCapturedCtx ?? (agent as { ctx?: unknown }).ctx
+              applyScopedToolRestriction(readyCtx, sid, sessionRole, deps.log)
+            } catch (restrictErr) {
+              deps.log('im-session post-resume applyScopedToolRestriction failed', {
+                sessionId: sid,
+                role: sessionRole,
+                error: restrictErr instanceof Error ? restrictErr.message : String(restrictErr),
+              })
+            }
             const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
-            imAgentHandles.set(sid, { agent, dispose })
-          } else if (opts.kind === 'idea') {
-            deps.log('idea session resume returned no agent, recreating', { sessionId: sid })
-            continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
-            needsContinuationContext = true
-            sid = ''
-          } else if (canRecreateUnitSession()) {
-            deps.log('unit session resume returned no agent, recreating for cross-device continuation', { sessionId: sid, unitId: opts.unitId })
-            needsContinuationContext = true
-            sid = ''
+            touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId })
+            void evictIdleImHandles({ protectSessionIds: new Set([sid]) }).catch(() => {})
+          } else {
+            if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
+              unregisterPluginSession(resumeTargetId)
+            }
+            const seeded = await tryRestoreFromSeed(resumeTargetId)
+            if (seeded != null) {
+              agent = seeded.agent
+              sid = seeded.sid
+              restoredFromSeed = true
+            } else if (opts.kind === 'idea') {
+              deps.log('idea session resume returned no agent, recreating', { sessionId: sid })
+              continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+              needsContinuationContext = true
+              sid = ''
+            } else if (canRecreateUnitSession()) {
+              deps.log('unit session resume returned no agent, recreating for cross-device continuation', { sessionId: sid, unitId: opts.unitId })
+              needsContinuationContext = true
+              sid = ''
+            }
           }
         } catch (e) {
-          if (opts.kind === 'idea') {
+          if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
+            unregisterPluginSession(resumeTargetId)
+          }
+          const seeded = await tryRestoreFromSeed(resumeTargetId)
+          if (seeded != null) {
+            agent = seeded.agent
+            sid = seeded.sid
+            restoredFromSeed = true
+          } else if (opts.kind === 'idea') {
             deps.log('idea session resume failed, recreating', {
               sessionId: sid,
               error: e instanceof Error ? e.message : String(e),
@@ -819,13 +1059,20 @@ export async function sendImSessionMessage(
             throw e
           }
         }
-      } else if (opts.kind === 'idea') {
-        continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
-        needsContinuationContext = true
-        sid = ''
-      } else if (canRecreateUnitSession()) {
-        needsContinuationContext = true
-        sid = ''
+      } else {
+        const seeded = await tryRestoreFromSeed(sid)
+        if (seeded != null) {
+          agent = seeded.agent
+          sid = seeded.sid
+          restoredFromSeed = true
+        } else if (opts.kind === 'idea') {
+          continuationSnapshot = readImHistorySnapshot(historyDir, opts.threadId)
+          needsContinuationContext = true
+          sid = ''
+        } else if (canRecreateUnitSession()) {
+          needsContinuationContext = true
+          sid = ''
+        }
       }
     } else if (opts.kind === 'unit' && canRecreateUnitSession()) {
       needsContinuationContext = true
@@ -835,35 +1082,58 @@ export async function sendImSessionMessage(
       if (typeof agents.create !== 'function') {
         return { ok: false, mode: 'chat', sessionId: sid, error: '宿主未提供 agents.create 能力' }
       }
-      const parentAnchorId = isHome ? '' : readProjectAnchorId(opts.project)
       const idPrefix = opts.kind === 'unit' ? 'im-unit-' : (isHome ? 'im-home-' : 'im-idea-')
       const proposedId = sid !== '' ? sid : (idPrefix + randomUUID().slice(0, 12))
-      const sessionCwd = isHome
-        ? resolve(
-          (opts.agentCwd ?? '').trim() !== ''
-            ? opts.agentCwd!.trim()
-            : (deps.anchorCwd || deps.dataRoot || process.cwd()),
-        )
-        : resolve(opts.project)
-      const handle = await agents.create({
-        sessionId: proposedId,
-        meta: {
-          cwd: sessionCwd,
-          agentPreset: deps.agentPreset,
-          origin: 'subagent',
-          delegationDepth: 1,
-          ...(parentAnchorId !== '' ? { parentSession: parentAnchorId } : {}),
-        },
-        agentOptions,
-      })
+      const hadRoleBeforeCreate = pluginSessionRoleOf(proposedId) != null
+      registerPluginSession(proposedId, sessionRole)
+      let createCapturedCtx: unknown = undefined
+      let handle: unknown
+      try {
+        handle = await agents.create({
+          sessionId: proposedId,
+          meta: {
+            cwd: imSessionCwd,
+            agentPreset: deps.agentPreset,
+            origin: 'subagent',
+            delegationDepth: 1,
+          },
+          agentOptions,
+          setup: buildImSetup(proposedId, (ctx) => { createCapturedCtx = ctx }),
+        })
+      } catch (createErr) {
+        if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
+          unregisterPluginSession(proposedId)
+        }
+        throw createErr
+      }
       const extracted = agentOfHandle(handle)
       if (extracted == null) {
+        if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
+          unregisterPluginSession(proposedId)
+        }
         return { ok: false, mode: 'chat', sessionId: '', error: '创建项目会话失败：宿主未返回有效 agent' }
       }
       agent = extracted as Record<string, unknown>
       sid = String(agent.id ?? proposedId)
+      if (sid !== proposedId) {
+        if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
+          unregisterPluginSession(proposedId)
+        }
+        registerPluginSession(sid, sessionRole)
+      }
+      try {
+        const readyCtx = createCapturedCtx ?? (agent as { ctx?: unknown }).ctx
+        applyScopedToolRestriction(readyCtx, sid, sessionRole, deps.log)
+      } catch (restrictErr) {
+        deps.log('im-session post-create applyScopedToolRestriction failed', {
+          sessionId: sid,
+          role: sessionRole,
+          error: restrictErr instanceof Error ? restrictErr.message : String(restrictErr),
+        })
+      }
       const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
-      imAgentHandles.set(sid, { agent, dispose })
+      touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId })
+      void evictIdleImHandles({ protectSessionIds: new Set([sid]) }).catch(() => {})
       if (opts.kind === 'idea') {
         nameIdeaSession(deps, handle, effectiveTitle, isHome)
         try {
@@ -1005,7 +1275,7 @@ export async function sendImSessionMessage(
     ? buildCrossDeviceContinuationPrompt(continuationSnapshot, baseUserPrompt)
     : { prompt: baseUserPrompt, injectedTurns: 0 }
   const existingAgentEvents = (agent as { session?: { events?: unknown } })?.session?.events
-  const isFirstAssistantTurn = !Array.isArray(existingAgentEvents) || existingAgentEvents.length === 0
+  const isFirstAssistantTurn = !restoredFromSeed && (!Array.isArray(existingAgentEvents) || existingAgentEvents.length === 0)
   const modelPrompt = isFirstAssistantTurn && (isHome || opts.kind === 'idea')
     ? prependWorkbenchHandbook(continuationBuilt.prompt)
     : continuationBuilt.prompt
@@ -1131,8 +1401,10 @@ export async function sendImSessionMessage(
 
   imAbortedSessions.delete(sid)
   imActiveSessions.add(sid)
-  // Prompt 268：为工作台助手（IM）会话登记轻量安全护栏，防止绕过工作台工具直改项目数据与资产库
-  {
+  registerPluginSession(sid, sessionRole)
+  let mountedTempUnitReadScope = false
+  // Prompt 268 / Prompt 397：仅 idea/home 助手会话挂载 imChatGuard；unit:<unitId> 写手追问按写手角色挂载本节点 readScope
+  if (opts.kind === 'idea') {
     const projectSet = new Map<string, string>()
     const addProjectRoot = (raw: string | undefined): void => {
       const p = String(raw ?? '').trim()
@@ -1175,6 +1447,30 @@ export async function sendImSessionMessage(
       scopeProject: storeProject,
       threadId: opts.threadId,
     })
+  } else if (opts.kind === 'unit' && readScopeOf(sid) == null && !isHome && opts.project !== '') {
+    const targetUnitId = (opts.unitId ?? '').trim()
+      || (opts.threadId.startsWith('unit:') ? opts.threadId.slice(5).trim() : '')
+    if (targetUnitId !== '') {
+      try {
+        const board = load(opts.project).board
+        const node = board.nodes.find((n) => n.id === targetUnitId)
+        if (node != null) {
+          const scenario = deps.resolveScenario?.(board) ?? null
+          const mats = existingMaterials(resolveMaterials(opts.project, node, { board, scenario })).map((m) => m.abs)
+          const scope = buildReadScope({
+            project: opts.project,
+            unit: node,
+            nodes: board.nodes,
+            materials: mats,
+            redo: true,
+            includeUpstreams: true,
+            dataRoot: effDataRoot || undefined,
+          })
+          setReadScope(sid, scope)
+          mountedTempUnitReadScope = true
+        }
+      } catch { /* 读取板子或挂载 readScope 失败不阻断追问 */ }
+    }
   }
   registerLiveChild(sid, {
     project: storeProject,
@@ -1356,6 +1652,16 @@ export async function sendImSessionMessage(
             ...(continuedFrom != null ? { continuedFrom } : {}),
           })
         }
+        if (seedsDir !== '' && sid !== '') {
+          try {
+            persistImSessionSeed(seedsDir, {
+              threadId: opts.threadId,
+              sessionId: sid,
+              memoryEvents: readAgentEvents(),
+              log: deps.log,
+            })
+          } catch { /* 种子落盘失败不阻断对话 */ }
+        }
         if (isHome && effStateDir !== '' && effDataRoot !== '') {
           mirrorHomeThreadsToShared(effStateDir, effDataRoot)
         }
@@ -1395,8 +1701,10 @@ export async function sendImSessionMessage(
       } catch { /* 清理 pending 失败不影响收尾 */ }
       imActiveSessions.delete(sid)
       imAbortedSessions.delete(sid)
-      clearImChatGuard(sid)
+      if (opts.kind === 'idea') clearImChatGuard(sid)
+      if (mountedTempUnitReadScope) clearReadScope(sid)
       unregisterLiveChild(sid)
+      void evictIdleImHandles({ protectSessionIds: new Set([sid]) }).catch(() => {})
     })
 
   return { ok: true, mode: 'chat', sessionId: sid }

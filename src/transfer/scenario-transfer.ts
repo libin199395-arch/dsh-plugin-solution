@@ -1,13 +1,13 @@
 /**
  * 场景包（.scenario.zip）导出、跨设备语义差异预演、冲突策略合并落盘与节点库索引自愈重建（adapter 层）。
  */
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path'
 import { safeNamePart } from '../cover.js'
 import { parseFramework, type Framework } from '../framework.js'
-import { writeFileSyncRetry } from '../fsretry.js'
+import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { allocShortNodeId } from '../libraryedit.js'
 import { MAX_NODE_TAG_LEN, NODE_INDEX_SCHEMA, NodeLibraryError, checkNodeIndex, keyToRelPath, normalizeNodeTags, parseNodeDef, parseNodeIndex, type NodeDef, type NodeIndex, type NodeIndexEntry } from '../nodes.js'
 import { parseScenario, scenarioIdOf } from '../scenario.js'
@@ -318,6 +318,88 @@ export function findSkillDir(skillName: string, dataRoot: string, extraRoots: st
     if (existsSync(dir) && statSync(dir).isDirectory()) return dir
   }
   return null
+}
+
+/**
+ * 整目录安全替换技能目录（暂存写入 → 旧目录备份改名 → 暂存目录切正 → 清理备份；失败自动回滚）：
+ *  - 严格校验 `SAFE_SKILL_NAME_RE` 与 `isInsideDir`，阻断路径穿越；
+ *  - 保证最终目标目录中只保留本次新文件，旧版已删除的冗余文件 100% 彻底清除，且永不留下半残状态。
+ */
+export function replaceSkillDirClean(
+  baseDir: string,
+  skillName: string,
+  entries: ReadonlyArray<{ relParts: string[]; buf: Buffer }>,
+): boolean {
+  const cleanName = String(skillName ?? '').trim()
+  if (cleanName === '' || cleanName === '.' || cleanName === '..' || !SAFE_SKILL_NAME_RE.test(cleanName)) {
+    return false
+  }
+  const absBase = resolve(baseDir)
+  const targetDir = resolve(absBase, cleanName)
+  if (!isInsideDir(absBase, targetDir)) return false
+
+  const safeEntries: Array<{ relParts: string[]; buf: Buffer }> = []
+  for (const item of entries) {
+    if (!Array.isArray(item.relParts) || item.relParts.length === 0) continue
+    let bad = false
+    for (const seg of item.relParts) {
+      if (
+        seg === ''
+        || seg === '.'
+        || seg === '..'
+        || seg.includes(':')
+        || seg.includes('\0')
+        || seg.includes('/')
+        || seg.includes('\\')
+      ) {
+        bad = true
+        break
+      }
+    }
+    if (bad) continue
+    const finalDest = resolve(targetDir, ...item.relParts)
+    if (!isInsideDir(targetDir, finalDest) || !isInsideDir(absBase, finalDest)) continue
+    safeEntries.push({ relParts: item.relParts, buf: item.buf })
+  }
+  if (safeEntries.length === 0) return false
+
+  mkdirSync(absBase, { recursive: true })
+  const tag = randomBytes(4).toString('hex')
+  const stageDir = resolve(absBase, `.tmp-skill-${cleanName}-${tag}`)
+  const backupDir = resolve(absBase, `.bak-skill-${cleanName}-${tag}`)
+  if (!isInsideDir(absBase, stageDir) || !isInsideDir(absBase, backupDir)) return false
+
+  let backedUp = false
+  try {
+    mkdirSync(stageDir, { recursive: true })
+    for (const { relParts, buf } of safeEntries) {
+      const stageDest = resolve(stageDir, ...relParts)
+      if (!isInsideDir(stageDir, stageDest)) continue
+      mkdirSync(dirname(stageDest), { recursive: true })
+      writeFileSyncRetry(stageDest, buf)
+    }
+
+    if (existsSync(targetDir)) {
+      renameSyncRetry(targetDir, backupDir)
+      backedUp = true
+    }
+    renameSyncRetry(stageDir, targetDir)
+
+    if (backedUp && existsSync(backupDir)) {
+      try {
+        rmSync(backupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 })
+      } catch { /* best-effort cleanup */ }
+    }
+    return true
+  } catch (err) {
+    if (backedUp && existsSync(backupDir) && !existsSync(targetDir)) {
+      try { renameSyncRetry(backupDir, targetDir) } catch { /* best-effort rollback */ }
+    }
+    if (existsSync(stageDir)) {
+      try { rmSync(stageDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }) } catch { /* ignore */ }
+    }
+    throw err
+  }
 }
 
 const VALID_MODE_SOURCES = new Set<NodeIndexEntry['modeSource']>(['board', '卡头', '缺'])
@@ -1681,15 +1763,19 @@ export function applyScenarioImport(
   for (const [skillName, entries] of bundledSkills.entries()) {
     let wroteAnyData = false
     let skippedAnyData = false
-    for (const { relParts, buf } of entries) {
-      const dest = join(dataSkillsBase, skillName, ...relParts)
-      if (!isInsideDir(dataSkillsBase, dest)) continue
-      if (overwriteSkills || !existsSync(dest)) {
-        mkdirSync(dirname(dest), { recursive: true })
-        writeFileSyncRetry(dest, buf)
-        wroteAnyData = true
-      } else {
-        skippedAnyData = true
+    if (overwriteSkills) {
+      if (replaceSkillDirClean(dataSkillsBase, skillName, entries)) wroteAnyData = true
+    } else {
+      for (const { relParts, buf } of entries) {
+        const dest = join(dataSkillsBase, skillName, ...relParts)
+        if (!isInsideDir(dataSkillsBase, dest)) continue
+        if (!existsSync(dest)) {
+          mkdirSync(dirname(dest), { recursive: true })
+          writeFileSyncRetry(dest, buf)
+          wroteAnyData = true
+        } else {
+          skippedAnyData = true
+        }
       }
     }
     if (wroteAnyData) writtenSkillSet.add(skillName)
@@ -1697,15 +1783,19 @@ export function applyScenarioImport(
     let wroteAnyHost = false
     let skippedAnyHost = false
     if (syncSkillsToHost) {
-      for (const { relParts, buf } of entries) {
-        const dest = join(hostSkillsRoot, skillName, ...relParts)
-        if (!isInsideDir(hostSkillsRoot, dest)) continue
-        if (overwriteSkills || !existsSync(dest)) {
-          mkdirSync(dirname(dest), { recursive: true })
-          writeFileSyncRetry(dest, buf)
-          wroteAnyHost = true
-        } else {
-          skippedAnyHost = true
+      if (overwriteSkills) {
+        if (replaceSkillDirClean(hostSkillsRoot, skillName, entries)) wroteAnyHost = true
+      } else {
+        for (const { relParts, buf } of entries) {
+          const dest = join(hostSkillsRoot, skillName, ...relParts)
+          if (!isInsideDir(hostSkillsRoot, dest)) continue
+          if (!existsSync(dest)) {
+            mkdirSync(dirname(dest), { recursive: true })
+            writeFileSyncRetry(dest, buf)
+            wroteAnyHost = true
+          } else {
+            skippedAnyHost = true
+          }
         }
       }
       if (wroteAnyHost) registeredSkillSet.add(skillName)

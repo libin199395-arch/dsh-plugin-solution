@@ -207,8 +207,10 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     return cid !== '' ? { ...base, childId: cid } : base
   }
   const mainNodes = b.nodes.filter((n) => !isDeliverableNode(b.nodes, n))
-  const units = mainNodes
-    .filter((n) => n.type === 'task')
+  const taskNodes = mainNodes.filter((n) => n.type === 'task')
+  // 先按当前有效任务节点清理陈旧/已删/已正常 done 的非熔断瞬时告警，保证 stats.anomalyCount 与面板可见 liveAlert 100% 一致
+  const anomalyCount = getProjectAnomalyCount(project, taskNodes)
+  const units = taskNodes
     .map((n) => ({
       id: n.id, title: n.title, status: n.status, phase: n.phase ?? null, stage: displayStage(n),
       mode: n.mode ?? null, config: n.config ?? '', answer: n.answer ?? null,
@@ -223,7 +225,10 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
         const lp = (n.status === 'doing' || reviewRunning)
           ? getUnitLiveProgress(project, n.id, n.childId)
           : null
-        const alert = getUnitAlert(project, n.id, n.childId)
+        const rawAlert = getUnitAlert(project, n.id, n.childId)
+        const alert = rawAlert != null && (n.status === 'canceled' || (n.status === 'done' && !rawAlert.shouldAbort))
+          ? null
+          : rawAlert
         return {
           ...(lp != null ? { livePhase: formatLivePhase(lp.step, lp.phaseText) } : {}),
           ...(alert != null ? { liveAlert: alert } : {}),
@@ -309,8 +314,8 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       scripted: scriptedAll.length, scriptedDone: scriptedAll.filter((n) => n.status === 'done').length,
       // 吃的是旧口径的 done 节点数（面板红点/提示用；0 表示全库都对得上当前基线）
       staleCount: units.filter((x) => x.stale).length,
-      // Prompt 174：哨兵异常/熔断告警计数
-      anomalyCount: getProjectAnomalyCount(project),
+      // Prompt 174 / 395：哨兵异常/熔断告警计数（已按当前板有效任务节点过滤并清理陈旧瞬时告警）
+      anomalyCount,
     },
     units,
     // 全部主方案节点（含模块，已彻底排除独立配套材料节点及其专属模块）：面板用来还原"模块 → 节"的层级

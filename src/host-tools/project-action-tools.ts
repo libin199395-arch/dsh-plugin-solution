@@ -28,7 +28,6 @@ import { BOQ_SPLIT_CMD } from '../scripted.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { buildScriptVars, isSafeTemplateId, removeProjectTemplateText, TEMPLATE_MAX_BYTES, writeProjectTemplateText } from '../snippet.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
-import { ensureUnifiedWorkspace, UNIFIED_WORKSPACE_TITLE } from '../workspaces.js'
 import { agentCwdOf, allocDeliverableId, assertNotScopedSubagent, collectModuleTasks, ensureHostDeliverableModule, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, inspectFixedTemplateSummary, listRegisteredProjects, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveScenarioByQuery, resolveUnitInBoard, safeDeliverableFilePart, scenarioCandidateSchema, scenarioDefaultInfo, textBlock, toUnitCandidate, uiActionSchema, unitCandidateSchema } from './shared.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import { handleProjectExtraAction, isProjectExtraAction } from './project-extra-actions.js'
@@ -301,11 +300,6 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
       })
       if (!created.ok) return { ok: false, error: created.error }
 
-      if (deps.workspaces != null) {
-        try {
-          await ensureUnifiedWorkspace(deps.workspaces, baseDir, UNIFIED_WORKSPACE_TITLE)
-        } catch { /* 工作区注册失败不阻断建项目 */ }
-      }
       try {
         deps.cloudDaemon?.notifyLocalProjectWrite(dir)
       } catch { /* 云同步通知失败不影响本地创建 */ }

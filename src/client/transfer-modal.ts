@@ -249,6 +249,7 @@ export function TransferModal(props: {
   const [includeHistory, setIncludeHistory] = useState(false)
   const [projZipFile, setProjZipFile] = useState<File | null>(null)
   const [projTargetName, setProjTargetName] = useState('')
+  const [projOverwriteSkills, setProjOverwriteSkills] = useState(false)
 
   const handlePickScenarioZip = async (file: File | null): Promise<void> => {
     if (file == null) return
@@ -374,7 +375,8 @@ export function TransferModal(props: {
     setErr('')
     try {
       const res = await fetch(
-        API + '/transfer/project/import?projectName=' + encodeURIComponent(projTargetName.trim()),
+        API + '/transfer/project/import?projectName=' + encodeURIComponent(projTargetName.trim())
+          + (projOverwriteSkills ? '&overwriteSkills=1' : ''),
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/zip' },
@@ -401,7 +403,9 @@ export function TransferModal(props: {
       const installed = Array.isArray(j.installedSkills) ? j.installedSkills : []
       const missing = Array.isArray(j.missingSkills) ? j.missingSkills : []
       const notes: string[] = []
-      if (installed.length > 0) notes.push('已补齐缺失技能：' + installed.join('、'))
+      if (installed.length > 0) {
+        notes.push((projOverwriteSkills ? '已同步/覆盖技能：' : '已补齐缺失技能：') + installed.join('、'))
+      }
       if (missing.length > 0) notes.push('本机仍缺技能：' + missing.join('、'))
       props.toast('已导入项目「' + String(j.projectName ?? '') + '」' + (notes.length > 0 ? '（' + notes.join('；') + '）' : '（未改动本机全局库）'))
       props.onImportedProject?.(j.projectDir, j.projectName ?? '')
@@ -654,7 +658,7 @@ export function TransferModal(props: {
                             checked: overwriteSkills,
                             onChange: (e: { target: { checked: boolean } }) => setOverwriteSkills(e.target.checked),
                           }),
-                          h('span', null, '覆盖本机已有同名技能'),
+                          h('span', null, '覆盖本机已有同名技能（整目录替换，清除旧版冗余文件）'),
                         )
                         : null,
                     ),
@@ -917,6 +921,15 @@ export function TransferModal(props: {
                   disabled: busy || projZipFile == null,
                   onClick: () => { void doImportProject() },
                 }, busy ? '导入中…' : '导入并打开项目'),
+              ),
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: '#334155' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: projOverwriteSkills,
+                  disabled: busy,
+                  onChange: (e: { target: { checked: boolean } }) => setProjOverwriteSkills(e.target.checked),
+                }),
+                h('span', null, '覆盖本机已有同名技能（整目录替换，清除旧版冗余文件）'),
               ),
             ),
           )

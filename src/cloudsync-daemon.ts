@@ -312,6 +312,18 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     }
   }
 
+  const runSafely = (task: () => Promise<void>): void => {
+    try {
+      void task().catch((e) => {
+        lastError = errMessage(e)
+        opts.log?.('cloudsync-daemon unexpected error: ' + lastError)
+      })
+    } catch (e) {
+      lastError = errMessage(e)
+      opts.log?.('cloudsync-daemon unexpected error: ' + lastError)
+    }
+  }
+
   const scheduleNextPoll = (): void => {
     pollTimer = clearTimer(pollTimer)
     if (stopped || !autoStart) return
@@ -323,7 +335,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     const delay = pollBackoffMs[idx] ?? pollIntervalMs
     pollTimer = setTimeout(() => {
       pollTimer = null
-      void syncAllCycle()
+      runSafely(syncAllCycle)
     }, Math.max(10, delay))
   }
 
@@ -348,7 +360,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         afterRunTimer = clearTimer(afterRunTimer)
         afterRunTimer = setTimeout(() => {
           afterRunTimer = null
-          void flushPending()
+          runSafely(flushPending)
         }, Math.max(0, afterRunPushMs))
       }
       if (waitingRunKeys.size > 0) {
@@ -363,7 +375,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     debounceTimer = clearTimer(debounceTimer)
     debounceTimer = setTimeout(() => {
       debounceTimer = null
-      void flushPending()
+      runSafely(flushPending)
     }, Math.max(0, debouncePushMs))
   }
 
@@ -371,7 +383,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     if (stopped || manualWaitTimer != null) return
     manualWaitTimer = setTimeout(() => {
       manualWaitTimer = null
-      void flushPending()
+      runSafely(flushPending)
     }, Math.max(10, Math.min(runningRecheckMs, 3_000)))
   }
 
@@ -655,61 +667,62 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   }
 
   const flushPending = async (): Promise<void> => {
-    if (stopped) return
-    const st = readStatus()
-    connected = st.connected
-    autoSync = st.autoSync
-    if (!connected || !autoSync) return
-    if (pendingProjects.size === 0 && !pendingAssets) return
-
-    if (isManualBusy()) {
-      scheduleManualWaitFlush()
-      return
-    }
-    if (syncing) {
-      recheckPendingAfterCycle = true
-      return
-    }
-
-    const readyProjects: Array<{ key: string; dir: string; name: string }> = []
+    let enteredSyncing = false
     let hasRunning = false
-    for (const [key, entry] of [...pendingProjects.entries()]) {
-      if (!existsSync(entry.dir)) {
-        pendingProjects.delete(key)
-        waitingRunKeys.delete(key)
-        continue
-      }
-      if (hasConflict('project', entry.name)) {
-        pendingProjects.delete(key)
-        waitingRunKeys.delete(key)
-        continue
-      }
-      if (opts.isProjectRunning(entry.dir)) {
-        waitingRunKeys.add(key)
-        hasRunning = true
-        continue
-      }
-      waitingRunKeys.delete(key)
-      readyProjects.push({ key, dir: entry.dir, name: entry.name })
-    }
-
-    const shouldPushAssets = pendingAssets && !hasConflict('assets')
-    if (pendingAssets && hasConflict('assets')) {
-      pendingAssets = false
-    }
-
-    if (readyProjects.length === 0 && !shouldPushAssets) {
-      if (hasRunning) scheduleRunningRecheck()
-      return
-    }
-
-    syncing = true
-    const pushedNames: string[] = []
-    let assetsPushed = false
-    let hadError = false
-    let errText: string | null = null
-
     try {
+      if (stopped) return
+      const st = readStatus()
+      connected = st.connected
+      autoSync = st.autoSync
+      if (!connected || !autoSync) return
+      if (pendingProjects.size === 0 && !pendingAssets) return
+
+      if (isManualBusy()) {
+        scheduleManualWaitFlush()
+        return
+      }
+      if (syncing) {
+        recheckPendingAfterCycle = true
+        return
+      }
+
+      const readyProjects: Array<{ key: string; dir: string; name: string }> = []
+      for (const [key, entry] of [...pendingProjects.entries()]) {
+        if (!existsSync(entry.dir)) {
+          pendingProjects.delete(key)
+          waitingRunKeys.delete(key)
+          continue
+        }
+        if (hasConflict('project', entry.name)) {
+          pendingProjects.delete(key)
+          waitingRunKeys.delete(key)
+          continue
+        }
+        if (opts.isProjectRunning(entry.dir)) {
+          waitingRunKeys.add(key)
+          hasRunning = true
+          continue
+        }
+        waitingRunKeys.delete(key)
+        readyProjects.push({ key, dir: entry.dir, name: entry.name })
+      }
+
+      const shouldPushAssets = pendingAssets && !hasConflict('assets')
+      if (pendingAssets && hasConflict('assets')) {
+        pendingAssets = false
+      }
+
+      if (readyProjects.length === 0 && !shouldPushAssets) {
+        return
+      }
+
+      syncing = true
+      enteredSyncing = true
+      const pushedNames: string[] = []
+      let assetsPushed = false
+      let hadError = false
+      let errText: string | null = null
+
       for (const item of readyProjects) {
         if (stopped || isManualBusy()) {
           if (!stopped && isManualBusy()) scheduleManualWaitFlush()
@@ -794,16 +807,21 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
           pushRetryTimer = clearTimer(pushRetryTimer)
           pushRetryTimer = setTimeout(() => {
             pushRetryTimer = null
-            void flushPending()
+            runSafely(flushPending)
           }, Math.max(10, delay))
         }
       } else {
         lastError = null
         pushRetryCount = 0
       }
+    } catch (e) {
+      lastError = errMessage(e)
+      opts.log?.('cloudsync-daemon flushPending failed: ' + lastError)
     } finally {
-      syncing = false
-      currentAction = null
+      if (enteredSyncing) {
+        syncing = false
+        currentAction = null
+      }
       if (hasRunning && !stopped) scheduleRunningRecheck()
     }
   }
@@ -918,7 +936,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     if (autoStart) {
       startupTimer = setTimeout(() => {
         startupTimer = null
-        void syncAllCycle()
+        runSafely(syncAllCycle)
       }, Math.max(0, startupDelayMs))
     }
   }
@@ -973,7 +991,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   if (autoStart && connected && autoSync) {
     startupTimer = setTimeout(() => {
       startupTimer = null
-      void syncAllCycle()
+      runSafely(syncAllCycle)
     }, Math.max(0, startupDelayMs))
   }
 

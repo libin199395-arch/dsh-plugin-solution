@@ -132,6 +132,27 @@ const READ_TOOLS: ReadonlySet<string> = new Set(['read', 'read_image', 'glob', '
 const WRITE_TOOLS: ReadonlySet<string> = new Set(['write', 'edit', 'write_file', 'edit_file', 'apply_patch'])
 /** shell 类：只做路径预检，不做沙箱 */
 const SHELL_TOOLS: ReadonlySet<string> = new Set(['pwsh', 'bash', 'shell'])
+/** 代码执行类工具（Prompt 390）：与 shell 同口径拦截只读审稿执行并做写手/IM 路径预检 */
+const CODE_EXEC_TOOLS: ReadonlySet<string> = new Set([
+  'cua_run_code',
+  'run_code',
+  'execute_code',
+  'code_interpreter',
+])
+const CODE_EXEC_SCRIPT_KEYS = ['code', 'script', 'command', 'source'] as const
+
+function isCuaTool(name: string): boolean {
+  return name.startsWith('cua_')
+}
+
+function extractCodeExecText(args: Record<string, unknown>): string {
+  const parts: string[] = []
+  for (const k of CODE_EXEC_SCRIPT_KEYS) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim() !== '') parts.push(v)
+  }
+  return parts.join('\n')
+}
 /** 跨项目工作台聊天工具（共 16 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
 const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_list_projects',
@@ -150,6 +171,21 @@ const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_library_action',
   'solution_read_attachment',
   'solution_import_project',
+])
+/** 多代理协同/等待工具（Prompt 396）：禁止受控写手与只读审稿子代理调用，防止等待兄弟节点挂起空耗 */
+const FORBIDDEN_SUBAGENT_COORD_TOOLS: ReadonlySet<string> = new Set([
+  'wait_agent',
+  'list_agents',
+  'spawn_agent',
+  'create_agent',
+  'close_agent',
+  'kill_agent',
+  'interrupt_agent',
+  'read_agent',
+  'get_agent',
+  'agent_status',
+  'delegate',
+  'subagent',
 ])
 
 const WRITE_PATH_KEYS = ['file_path', 'path', 'Path', 'TargetFile', 'filePath'] as const
@@ -291,10 +327,10 @@ export function shellPathsOf(command: string, cwd: string): string[] {
     if (clean === '') return
     out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
   }
-  // 优先抽取引号包裹的 Windows 绝对路径（兼容含空格目录如 "C:\Program Files\...\python.exe"），并禁止跨越第二个盘符冒号
+  // 优先抽取引号包裹的 Windows 绝对路径（兼容含空格目录如 "C:\Program Files\...\python.exe"），并禁止跨越第二个盘符冒号或误吃 URL 协议（://）
   const rest = command
     .replace(
-      /(?:"([A-Za-z]:[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:[\\/][^"'`|&;<>:]+)')/g,
+      /(?:"([A-Za-z]:(?!\/\/)[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:(?!\/\/)[\\/][^"'`|&;<>:]+)')/g,
       (_m, dq: string | undefined, sq: string | undefined) => {
         add(dq ?? sq ?? '')
         return ' '
@@ -307,9 +343,12 @@ export function shellPathsOf(command: string, cwd: string): string[] {
         return ' '
       },
     )
-  for (const m of rest.matchAll(/[A-Za-z]:[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
+  // 前置非字母数字边界 + 排除 `://` URL 协议（避免从 file:/// / http:// / https:// / ws:// 误截 e:///、p://、s://，同时保留 file:///E:/secret/a.txt 中的真实盘符路径 E:/secret/a.txt）
+  for (const m of rest.matchAll(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
   if (cwd.startsWith('/')) {
-    for (const m of rest.matchAll(/(?:^|[\s"'=(,:>])(\/[^\s"'`|&;<>),]+)/g)) add(m[1])
+    for (const m of rest.matchAll(/(?:^|[\s"'=(,:>])(\/[^\s"'`|&;<>),]+)/g)) {
+      if (!m[1].startsWith('//')) add(m[1])
+    }
   }
   for (const m of rest.matchAll(/(?:^|[\s"'=(,:])(\.\.[\\/][^\s"'`|&;<>),]*)/g)) add(m[1])
   for (const m of rest.matchAll(/(?:^|[\s"'=(,:])(\.\.)(?=$|[\s"'`|&;<>),])/g)) {
@@ -531,6 +570,16 @@ export function shellProjectRelPathsOf(command: string, cwd: string): string[] {
   return [...new Set(out)]
 }
 
+function isInsideOrEqual(rootDir: string, targetPath: string): boolean {
+  const rootRaw = String(rootDir ?? '').trim()
+  const targetRaw = String(targetPath ?? '').trim()
+  if (rootRaw === '' || targetRaw === '') return false
+  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const root = norm(rootRaw)
+  const target = norm(targetRaw)
+  return target === root || target.startsWith(root + '/')
+}
+
 /**
  * 判 `absPath` 是否属于受控项目内禁止被 shell 旁路偷读的受保护读源：
  *  1. `_源/项目信息清单.md` 与 `_源/表单_*.md`（表单产物）；
@@ -648,6 +697,24 @@ export function isTrustedRuntimeExecutable(absPath: string): boolean {
   return false
 }
 
+function shellOrCodeCommandDenialOf(scope: ReadScope, command: string, cwd: string): string | undefined {
+  // 规则 A：只读列举/读取命令严格按 canRead 校验，不再因 canWrite(projectRoot) 放行
+  const readCmdDenial = shellReadCommandDenialOf(scope, command, cwd)
+  if (readCmdDenial != null) return readCmdDenial
+  // 规则 B + 常规路径预检（绝对路径 + .. 路径 + 项目受控区相对路径）
+  const allPaths = [...new Set([...shellPathsOf(command, cwd), ...shellProjectRelPathsOf(command, cwd)])]
+  for (const abs of allPaths) {
+    if (isTrustedRuntimeExecutable(abs)) continue
+    if (isProtectedProjectReadSource(scope.project, abs) && !canRead(scope.spec, abs)) {
+      return scope.spec.denyText + '（命令里出现未授权受保护读源）：' + abs
+    }
+    if (!canRead(scope.spec, abs) && !canWrite(scope.spec, abs)) {
+      return scope.spec.denyText + '（命令里出现）：' + abs
+    }
+  }
+  return undefined
+}
+
 export interface DenialInput {
   name: string
   args: unknown
@@ -670,6 +737,10 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
     ? input.args as Record<string, unknown>
     : {}
   const cwd = String(input.cwd ?? '').trim() === '' ? scope.project : String(input.cwd)
+
+  if (FORBIDDEN_SUBAGENT_COORD_TOOLS.has(name)) {
+    return '受控写手/审稿子代理禁止调用多代理协同/等待工具（' + name + '）；请勿等待其他节点，直接基于当前已授权素材与上游产物完成本节（缺失项写入【待确认】）并尽快通过 structured_output 提交'
+  }
 
   if (SOLUTION_CHAT_TOOLS.has(name)) {
     return '受控写手/审稿子代理禁止调用跨项目工作台聊天工具（' + name + '），请仅使用派工范围内的读写工具'
@@ -721,20 +792,34 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
   if (SHELL_TOOLS.has(name)) {
     if (scope.spec.readOnly === true) return '只读审稿模式禁止执行 shell 命令（' + name + '）'
     const command = typeof args.command === 'string' ? args.command : ''
-    // 规则 A：只读列举/读取命令严格按 canRead 校验，不再因 canWrite(projectRoot) 放行
-    const readCmdDenial = shellReadCommandDenialOf(scope, command, cwd)
-    if (readCmdDenial != null) return readCmdDenial
-    // 规则 B + 常规路径预检（绝对路径 + .. 路径 + 项目受控区相对路径）
-    const allPaths = [...new Set([...shellPathsOf(command, cwd), ...shellProjectRelPathsOf(command, cwd)])]
-    for (const abs of allPaths) {
-      if (isTrustedRuntimeExecutable(abs)) continue
-      if (isProtectedProjectReadSource(scope.project, abs) && !canRead(scope.spec, abs)) {
-        return scope.spec.denyText + '（命令里出现未授权受保护读源）：' + abs
+    const workdirArg = typeof args.workdir === 'string' ? args.workdir.trim() : ''
+    const cwdArg = typeof args.cwd === 'string' ? args.cwd.trim() : ''
+    const rawWorkdir = workdirArg !== '' ? workdirArg : cwdArg
+    if (rawWorkdir !== '') {
+      const effectiveCwd = isAbsolute(rawWorkdir) ? resolve(rawWorkdir) : resolve(cwd, rawWorkdir)
+      const outsideProjectAndScope = !isInsideOrEqual(scope.project, effectiveCwd)
+        && !canRead(scope.spec, effectiveCwd)
+        && !canWrite(scope.spec, effectiveCwd)
+      const protectedUnread = isProtectedProjectReadSource(scope.project, effectiveCwd)
+        && !canRead(scope.spec, effectiveCwd)
+      if (outsideProjectAndScope || protectedUnread) {
+        return scope.spec.denyText + '（工作目录越界）：' + effectiveCwd
       }
-      if (!canRead(scope.spec, abs) && !canWrite(scope.spec, abs)) {
-        return scope.spec.denyText + '（命令里出现）：' + abs
-      }
+      return shellOrCodeCommandDenialOf(scope, command, effectiveCwd)
     }
+    return shellOrCodeCommandDenialOf(scope, command, cwd)
+  }
+
+  if (CODE_EXEC_TOOLS.has(name) || isCuaTool(name)) {
+    if (scope.spec.readOnly === true) {
+      return '只读审稿模式禁止执行代码/命令行工具（' + name + '），请直接使用 read 读取产物与预解析参考文本'
+    }
+    if (!CODE_EXEC_TOOLS.has(name)) {
+      return '受控写手子代理禁止调用桌面/GUI 工具（' + name + '），请仅使用派工范围内的读写与命令工具'
+    }
+    const script = extractCodeExecText(args)
+    if (script === '') return undefined
+    return shellOrCodeCommandDenialOf(scope, script, cwd)
   }
   return undefined
 }
@@ -888,6 +973,12 @@ function imShellPathsOf(command: string, cwd: string): string[] {
     if (clean === '') return
     out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
   }
+  for (const m of command.matchAll(/"((?:\.[\\/])?(?:\.plan-board|_源|成果)(?:[\\/][^"'`|&;<>]*)?)"/g)) {
+    add(m[1])
+  }
+  for (const m of command.matchAll(/'((?:\.[\\/])?(?:\.plan-board|_源|成果)(?:[\\/][^"'`|&;<>]*)?)'/g)) {
+    add(m[1])
+  }
   for (const m of command.matchAll(/(?:^|[\s"'=(>])((?:\.[\\/])?(?:\.plan-board|_源|成果)(?:[\\/][^\s"'`|&;<>)]*)?)/g)) {
     add(m[1])
   }
@@ -926,7 +1017,8 @@ export function imChatGuardDenialOf(guard: ImChatGuard, input: DenialInput): str
     return undefined
   }
 
-  if (!WRITE_TOOLS.has(name) && !SHELL_TOOLS.has(name)) {
+  const isCodeExec = CODE_EXEC_TOOLS.has(name) || isCuaTool(name)
+  if (!WRITE_TOOLS.has(name) && !SHELL_TOOLS.has(name) && !isCodeExec) {
     return undefined
   }
 
@@ -948,6 +1040,16 @@ export function imChatGuardDenialOf(guard: ImChatGuard, input: DenialInput): str
     if (command.trim() === '' || !IM_SHELL_WRITE_RE.test(command)) return undefined
     const baseCwd = cwd !== '' ? cwd : process.cwd()
     for (const abs of imShellPathsOf(command, baseCwd)) {
+      const hit = matchProtectedPath(guard, abs)
+      if (hit != null) return formatImGuardDenial(hit)
+    }
+  }
+
+  if (isCodeExec) {
+    const script = extractCodeExecText(args)
+    if (script === '') return undefined
+    const baseCwd = cwd !== '' ? cwd : process.cwd()
+    for (const abs of imShellPathsOf(script, baseCwd)) {
       const hit = matchProtectedPath(guard, abs)
       if (hit != null) return formatImGuardDenial(hit)
     }

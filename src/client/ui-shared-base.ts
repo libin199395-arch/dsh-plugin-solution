@@ -32,7 +32,7 @@ export type Node = {
   rejectBy?: string
   /** AI 审核结果（2026-11-17：详情页逐点展示 where / issue / fix；ai 只作老数据兜底） */
   review?: {
-    pass?: boolean; at?: string | null; state?: string; reason?: string; childId?: string
+    pass?: boolean; at?: string | null; state?: string; reason?: string; childId?: string; error?: string
     items: Array<{ where?: string; issue: string; fix?: string }>
   } | null
   /** 悬空依赖（v0.22.3，/state units[].depsMissing）：客户端只读显示，绝不自动改 deps */
