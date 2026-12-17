@@ -14,7 +14,102 @@ import type { Board } from '../schema.js'
 import { extractChatMessagesFromEvents } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
 import { buildZip, parseZip } from '../zip.js'
-import { assertNotAborted, assetsSyncStatePath, type CloudOverviewResult, CloudSyncError, collectAssetFiles, collectProjectFiles, computeProjectSyncStatus, defaultDeviceName, deleteRemoteFile, downloadFile, emitProgress, encodeGraphPath, ensureValidAccessToken, type FetchFn, fetchRemoteManifest, formatGraphError, formatNetworkError, getCloudStatus, GRAPH_BASE, hashManifestFiles, isInsideDir, listRemoteFolder, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, type ProjectOverviewItem, projectSyncStatePath, type PullAssetsResult, type PullProjectResult, type PushAssetsResult, type PushProjectResult, readAuthConfig, readBoardJsonOf, readBoardVersionOf, readLocalSyncStateFile, requestWithRetry, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, uploadFile, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { assertNotAborted, assetsSyncStatePath, CloudSyncError, collectAssetFiles, collectProjectFiles, defaultDeviceName, emitProgress, type FetchFn, formatNetworkError, getCloudStatus, hashManifestFiles, isInsideDir, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, projectSyncStatePath, readBoardJsonOf, readBoardVersionOf, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { cloudDeleteFile, cloudDeleteFolder, cloudDownloadFile, cloudFetchRemoteManifest, cloudListFolder, cloudRenameFolder, type CloudSession, cloudUploadFile, computeProjectSyncStatus, readLocalSyncStateForTarget, resolveCloudSession, sessionTargetOf } from './provider-transport.js'
+
+export interface ProjectOverviewItem {
+  projectName: string
+  displayName: string
+  projectDir: string | null
+  status: SyncStatus
+  localVersion: number | null
+  remoteVersion: number | null
+  baseVersion: number | null
+  lastSyncAt: string | null
+  remoteUpdatedAt: string | null
+  remoteDeviceName: string | null
+  pendingRemoteRenameFrom?: string
+}
+
+export interface AssetsOverview {
+  status: SyncStatus
+  localFileCount: number
+  remoteFileCount: number
+  localVersion: number | null
+  remoteVersion: number | null
+  lastSyncAt: string | null
+  remoteUpdatedAt: string | null
+  remoteDeviceName: string | null
+}
+
+export interface CloudOverviewResult {
+  remoteRoot: string
+  projects: ProjectOverviewItem[]
+  assets: AssetsOverview
+}
+
+export interface SyncConflictResult {
+  ok: false
+  conflict: true
+  reason: 'remote_newer' | 'local_newer'
+  localVersion: number
+  remoteVersion: number
+  baseVersion: number
+}
+
+export interface PushProjectSuccess {
+  ok: true
+  projectDir: string
+  projectName: string
+  uploaded: number
+  deleted: number
+  skipped: number
+  uploadedFiles: string[]
+  deletedFiles: string[]
+  boardVersion: number
+  updatedAt: string
+}
+
+export type PushProjectResult = PushProjectSuccess | SyncConflictResult
+
+export interface PullProjectSuccess {
+  ok: true
+  projectDir: string
+  projectName: string
+  downloaded: number
+  deleted: number
+  skipped: number
+  downloadedFiles: string[]
+  deletedFiles: string[]
+  boardVersion: number
+}
+
+export type PullProjectResult = PullProjectSuccess | SyncConflictResult
+
+export interface PushAssetsSuccess {
+  ok: true
+  uploaded: number
+  deleted: number
+  skipped: number
+  uploadedFiles: string[]
+  deletedFiles: string[]
+  boardVersion: number
+  updatedAt: string
+}
+
+export type PushAssetsResult = PushAssetsSuccess | SyncConflictResult
+
+export interface PullAssetsSuccess {
+  ok: true
+  downloaded: number
+  deleted: number
+  skipped: number
+  downloadedFiles: string[]
+  deletedFiles: string[]
+  boardVersion: number
+}
+
+export type PullAssetsResult = PullAssetsSuccess | SyncConflictResult
 
 type SettledBox<T> = { ok: true; value: T } | { ok: false; error: unknown }
 
@@ -33,20 +128,19 @@ export async function getCloudOverview(opts: {
   fetchFn?: FetchFn
   retryBaseDelayMs?: number
 }): Promise<CloudOverviewResult> {
-  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn)
-  const cfg = readAuthConfig(opts.stateDir)
-  const remoteRoot = cfg.remoteRoot
-  const proxyUrl = cfg.proxyUrl
+  const session = await resolveCloudSession(opts.stateDir, opts.fetchFn, opts.retryBaseDelayMs)
+  const target = sessionTargetOf(session)
+  const remoteRoot = session.remoteRoot
   const baseDelayMs = opts.retryBaseDelayMs
 
   // 1. 并行启动远端项目目录列举与资产库 manifest 拉取，同时在本地完成项目与资产库扫描（哈希缓存毫秒级）
   // 在同一微任务立即挂上 settlePromise，彻底消灭任意一方提前 reject 或提前跳出导致的悬空 Promise / unhandledRejection
   const remoteProjectsDir = `${remoteRoot}/projects`
   const remoteEntriesPromise = settlePromise(
-    listRemoteFolder(token, remoteProjectsDir, opts.fetchFn, proxyUrl, baseDelayMs),
+    cloudListFolder(session, remoteProjectsDir, opts.fetchFn, baseDelayMs),
   )
   const remoteAssetsPromise = settlePromise(
-    fetchRemoteManifest(token, `${remoteRoot}/assets`, opts.fetchFn, proxyUrl, undefined, baseDelayMs),
+    cloudFetchRemoteManifest(session, `${remoteRoot}/assets`, opts.fetchFn, undefined, baseDelayMs),
   )
 
   const localMap = new Map<string, {
@@ -68,14 +162,14 @@ export async function getCloudOverview(opts: {
         displayName: info.displayName,
         projectDir: resolve(dir),
         version: info.version,
-        syncState: readLocalSyncStateFile(projectSyncStatePath(dir)),
+        syncState: readLocalSyncStateForTarget(projectSyncStatePath(dir), target),
       })
     }
   }
   const localAssetFiles = collectAssetFiles(opts.dataRoot)
   const localAssetCount = Object.keys(localAssetFiles).length
   const localAssetsHash = hashManifestFiles(localAssetFiles)
-  const assetsState = readLocalSyncStateFile(assetsSyncStatePath(opts.stateDir))
+  const assetsState = readLocalSyncStateForTarget(assetsSyncStatePath(opts.stateDir), target)
 
   // 2. 高并发（OVERVIEW_MANIFEST_CONCURRENCY）拉取全部远端项目 manifest，并与远端资产库 manifest 并行收口
   const remoteEntriesBox = await remoteEntriesPromise
@@ -86,7 +180,7 @@ export async function getCloudOverview(opts: {
   const remoteFolderNames = (remoteEntries ?? []).filter((e) => e.isFolder).map((e) => e.name)
   const remoteMap = new Map<string, SyncManifest>()
   await runWithConcurrency(remoteFolderNames, OVERVIEW_MANIFEST_CONCURRENCY, async (name) => {
-    const manifest = await fetchRemoteManifest(token, `${remoteProjectsDir}/${name}`, opts.fetchFn, proxyUrl, undefined, baseDelayMs)
+    const manifest = await cloudFetchRemoteManifest(session, `${remoteProjectsDir}/${name}`, opts.fetchFn, undefined, baseDelayMs)
     if (manifest != null) remoteMap.set(name, manifest)
   })
   const remoteAssetsBox = await remoteAssetsPromise
@@ -168,17 +262,16 @@ export interface HybridPushPlanResult {
 }
 
 async function executeHybridPush(opts: {
-  token: string
+  session: CloudSession
   scopeRemotePath: string
   baseDir: string
   localFiles: Record<string, SyncFileEntry>
   remoteManifest: SyncManifest | null
   fetchFn?: FetchFn
-  proxyUrl?: string
   onProgress?: (p: SyncProgressEvent) => void
   signal?: AbortSignal
 }): Promise<HybridPushPlanResult> {
-  const { token, scopeRemotePath, baseDir, localFiles, remoteManifest, fetchFn, proxyUrl, onProgress, signal } = opts
+  const { session, scopeRemotePath, baseDir, localFiles, remoteManifest, fetchFn, onProgress, signal } = opts
   assertNotAborted(signal)
 
   const remoteFiles = remoteManifest?.files ?? {}
@@ -298,7 +391,7 @@ async function executeHybridPush(opts: {
 
   if (needsBundleUpload && bundleBuf != null) {
     assertNotAborted(signal)
-    await uploadFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, bundleBuf, fetchFn, proxyUrl, undefined, signal)
+    await cloudUploadFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, bundleBuf, fetchFn, undefined, signal)
     doneTasks += 1
     bytesDone += bundleBuf.length
     emitProgress(onProgress, {
@@ -315,7 +408,7 @@ async function executeHybridPush(opts: {
     assertNotAborted(signal)
     const full = join(baseDir, ...rel.split('/'))
     const buf = readFileSync(full)
-    await uploadFile(token, `${scopeRemotePath}/files/${rel}`, buf, fetchFn, proxyUrl, undefined, signal)
+    await cloudUploadFile(session, `${scopeRemotePath}/files/${rel}`, buf, fetchFn, undefined, signal)
     doneTasks += 1
     bytesDone += buf.length
     emitProgress(onProgress, {
@@ -330,7 +423,7 @@ async function executeHybridPush(opts: {
 
   await runWithConcurrency(largeToDelete, SYNC_UPLOAD_CONCURRENCY, async (rel) => {
     assertNotAborted(signal)
-    await deleteRemoteFile(token, `${scopeRemotePath}/files/${rel}`, fetchFn, proxyUrl, undefined, signal)
+    await cloudDeleteFile(session, `${scopeRemotePath}/files/${rel}`, fetchFn, undefined, signal)
     doneTasks += 1
     emitProgress(onProgress, {
       phase: 'transferring',
@@ -344,7 +437,7 @@ async function executeHybridPush(opts: {
 
   if (needDeleteOldBundle) {
     assertNotAborted(signal)
-    await deleteRemoteFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, proxyUrl, undefined, signal)
+    await cloudDeleteFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, undefined, signal)
     doneTasks += 1
     emitProgress(onProgress, {
       phase: 'transferring',
@@ -374,7 +467,7 @@ export interface HybridPullResult {
 }
 
 async function executeHybridPull(opts: {
-  token: string
+  session: CloudSession
   scopeRemotePath: string
   baseDir: string
   localFiles: Record<string, SyncFileEntry>
@@ -382,12 +475,11 @@ async function executeHybridPull(opts: {
   shouldSkipFile: (relPosix: string, isDir: boolean) => boolean
   missingLabel: string
   fetchFn?: FetchFn
-  proxyUrl?: string
   onProgress?: (p: SyncProgressEvent) => void
   signal?: AbortSignal
 }): Promise<HybridPullResult> {
   const {
-    token,
+    session,
     scopeRemotePath,
     baseDir,
     localFiles,
@@ -395,7 +487,6 @@ async function executeHybridPull(opts: {
     shouldSkipFile,
     missingLabel,
     fetchFn,
-    proxyUrl,
     onProgress,
     signal,
   } = opts
@@ -452,7 +543,7 @@ async function executeHybridPull(opts: {
     let bundleBuf: Buffer | null = null
     if (needsBundleDownload) {
       assertNotAborted(signal)
-      bundleBuf = await downloadFile(token, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, proxyUrl, undefined, signal)
+      bundleBuf = await cloudDownloadFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, undefined, signal)
       if (bundleBuf == null) {
         throw new CloudSyncError(`云端缺少小文件合包：${SMALL_BUNDLE_NAME}`, 'REMOTE_FILE_MISSING', 502)
       }
@@ -478,7 +569,7 @@ async function executeHybridPull(opts: {
       const remoteObjPath = validRemoteFiles[rel].storage === 'blob'
         ? `${scopeRemotePath}/files/${rel}`
         : `${scopeRemotePath}/${rel}`
-      const buf = await downloadFile(token, remoteObjPath, fetchFn, proxyUrl, undefined, signal)
+      const buf = await cloudDownloadFile(session, remoteObjPath, fetchFn, undefined, signal)
       if (buf == null) {
         throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
       }
@@ -553,7 +644,7 @@ async function executeHybridPull(opts: {
       if (!isInsideDir(baseDir, destAbs)) {
         throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
       }
-      const buf = await downloadFile(token, `${scopeRemotePath}/${rel}`, fetchFn, proxyUrl, undefined, signal)
+      const buf = await cloudDownloadFile(session, `${scopeRemotePath}/${rel}`, fetchFn, undefined, signal)
       if (buf == null) {
         throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
       }
@@ -611,9 +702,13 @@ export async function renameRemoteProject(opts: {
   conflict?: boolean
   error?: string
 }> {
-  if (getCloudStatus(opts.stateDir).connected !== true) {
+  const status = getCloudStatus(opts.stateDir)
+  if (status.connected !== true) {
     return { ok: true, skipped: true, reason: 'not_connected' }
   }
+  const activeTarget = status.provider === 'huawei-obs'
+    ? { provider: 'huawei-obs' as const, obsBucket: status.obs?.bucket ?? '' }
+    : { provider: 'onedrive' as const }
 
   let oldSafe: string
   let newSafe: string
@@ -634,7 +729,7 @@ export async function renameRemoteProject(opts: {
     if (opts.projectDir == null || opts.projectDir.trim() === '') return
     try {
       const syncFile = projectSyncStatePath(resolve(opts.projectDir))
-      const existing = readLocalSyncStateFile(syncFile)
+      const existing = readLocalSyncStateForTarget(syncFile, activeTarget)
       if (existing != null && existing.pendingRemoteRenameFrom != null) {
         const { pendingRemoteRenameFrom: _drop, ...rest } = existing
         writeLocalSyncStateFile(syncFile, rest)
@@ -646,7 +741,7 @@ export async function renameRemoteProject(opts: {
     if (opts.projectDir == null || opts.projectDir.trim() === '') return
     try {
       const syncFile = projectSyncStatePath(resolve(opts.projectDir))
-      const existing = readLocalSyncStateFile(syncFile)
+      const existing = readLocalSyncStateForTarget(syncFile, activeTarget)
       if (existing == null) return
       const originOld = existing.pendingRemoteRenameFrom || oldSafe
       if (originOld === newSafe) {
@@ -660,45 +755,31 @@ export async function renameRemoteProject(opts: {
 
   try {
     assertNotAborted(opts.signal)
-    const token = await ensureValidAccessToken(
+    const session = await resolveCloudSession(
       opts.stateDir,
       opts.fetchFn,
       opts.fetchFn != null ? 0 : undefined,
       opts.signal,
     )
-    const cfg = readAuthConfig(opts.stateDir)
-    const oldRemotePath = `${cfg.remoteRoot}/projects/${oldSafe}`
-    const encodedOldRemotePath = encodeGraphPath(oldRemotePath)
-    const url = `${GRAPH_BASE}/me/drive/root:/${encodedOldRemotePath}`
-    const res = await requestWithRetry(
-      url,
-      {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ name: newSafe }),
-      },
+    const oldRemotePath = `${session.remoteRoot}/projects/${oldSafe}`
+    const newRemotePath = `${session.remoteRoot}/projects/${newSafe}`
+    const res = await cloudRenameFolder(
+      session,
+      oldRemotePath,
+      newRemotePath,
       opts.fetchFn,
       opts.fetchFn != null ? 0 : undefined,
-      cfg.proxyUrl,
       opts.signal,
     )
-    if (res.status === 200 || res.ok) {
+    if (res.ok) {
       clearPendingFlag()
-      return { ok: true, renamed: true }
+      return res
     }
-    if (res.status === 404) {
-      clearPendingFlag()
-      return { ok: true, skipped: true, reason: 'remote_not_found' }
+    if (res.conflict) {
+      return res
     }
-    if (res.status === 409) {
-      return { ok: false, conflict: true, error: '云盘中已存在同名目录，请前往云同步检查' }
-    }
-    const err = await formatGraphError(res, '云盘目录重命名')
     markPendingFlag()
-    return { ok: false, error: err.message }
+    return res
   } catch (e) {
     markPendingFlag()
     const msg = e instanceof CloudSyncError
@@ -716,7 +797,7 @@ export interface DeleteRemoteProjectResult {
   clearedLocalSyncState: boolean
 }
 
-/** 删除 OneDrive 云端单个项目备份目录（Graph DELETE 移入 OneDrive 回收站；404 视为已删除），并清理本地云同步基线 */
+/** 删除云端单个项目备份目录（OneDrive 移入回收站 / OBS 批量删前缀；404 或空前缀视为已删除），并清理本地云同步基线 */
 export async function deleteRemoteProject(opts: {
   stateDir: string
   projectName: string
@@ -726,19 +807,17 @@ export async function deleteRemoteProject(opts: {
 }): Promise<DeleteRemoteProjectResult> {
   assertNotAborted(opts.signal)
   const safeName = validateProjectName(opts.projectName)
-  const token = await ensureValidAccessToken(
+  const session = await resolveCloudSession(
     opts.stateDir,
     opts.fetchFn,
     opts.fetchFn != null ? 0 : undefined,
     opts.signal,
   )
-  const cfg = readAuthConfig(opts.stateDir)
-  const remotePath = `${cfg.remoteRoot}/projects/${safeName}`
-  const deleted = await deleteRemoteFile(
-    token,
+  const remotePath = `${session.remoteRoot}/projects/${safeName}`
+  const deleted = await cloudDeleteFolder(
+    session,
     remotePath,
     opts.fetchFn,
-    cfg.proxyUrl,
     opts.fetchFn != null ? 0 : undefined,
     opts.signal,
   )
@@ -746,7 +825,7 @@ export async function deleteRemoteProject(opts: {
   if (typeof opts.projectDir === 'string' && opts.projectDir.trim() !== '') {
     try {
       const syncFile = projectSyncStatePath(resolve(opts.projectDir))
-      if (existsSync(syncFile)) {
+      if (existsSync(syncFile) && readLocalSyncStateForTarget(syncFile, sessionTargetOf(session)) != null) {
         rmSync(syncFile, { force: true })
         clearedLocalSyncState = true
       }
@@ -911,14 +990,13 @@ export async function pushProject(opts: {
   const projectName = validateProjectName(safeNamePart(rawName) || rawName)
 
   emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
-  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
-  const cfg = readAuthConfig(opts.stateDir)
-  const remoteRoot = cfg.remoteRoot
-  const proxyUrl = cfg.proxyUrl
+  const session = await resolveCloudSession(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const target = sessionTargetOf(session)
+  const remoteRoot = session.remoteRoot
   const scopeRemotePath = `${remoteRoot}/projects/${projectName}`
 
   const { version: localVersion, displayName: localDisplayName } = readBoardVersionOf(projectDir)
-  let localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+  let localState = readLocalSyncStateForTarget(projectSyncStatePath(projectDir), target)
   const pendingFrom = localState?.pendingRemoteRenameFrom?.trim() ?? ''
   if (pendingFrom !== '' && pendingFrom !== projectName) {
     const renameRes = await renameRemoteProject({
@@ -931,11 +1009,11 @@ export async function pushProject(opts: {
     })
     assertNotAborted(opts.signal)
     if (renameRes.ok) {
-      localState = readLocalSyncStateFile(projectSyncStatePath(projectDir))
+      localState = readLocalSyncStateForTarget(projectSyncStatePath(projectDir), target)
     }
   }
   const baseVersion = localState?.baseBoardVersion ?? 0
-  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  const remoteManifest = await cloudFetchRemoteManifest(session, scopeRemotePath, opts.fetchFn, opts.signal)
 
   if (!opts.force && remoteManifest != null) {
     const remoteUpdatedChanged = localState == null || localState.remoteUpdatedAt !== remoteManifest.updatedAt
@@ -955,13 +1033,12 @@ export async function pushProject(opts: {
   backfillProjectImHistorySnapshots(projectDir, opts.dshHome)
   const localFiles = collectProjectFiles(projectDir)
   const pushed = await executeHybridPush({
-    token,
+    session,
     scopeRemotePath,
     baseDir: projectDir,
     localFiles,
     remoteManifest,
     fetchFn: opts.fetchFn,
-    proxyUrl,
     onProgress: opts.onProgress,
     signal: opts.signal,
   })
@@ -982,18 +1059,18 @@ export async function pushProject(opts: {
     bundleFileCount: pushed.bundleFileCount,
     files: pushed.manifestFiles,
   }
-  await uploadFile(
-    token,
+  await cloudUploadFile(
+    session,
     `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
     Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
     opts.fetchFn,
-    proxyUrl,
     undefined,
     opts.signal,
   )
 
   writeLocalSyncStateFile(projectSyncStatePath(projectDir), {
     schema: LOCAL_SYNC_STATE_SCHEMA,
+    ...target,
     baseBoardVersion: localVersion,
     remoteUpdatedAt: updatedAt,
     lastSyncAt: updatedAt,
@@ -1039,13 +1116,12 @@ export async function pullProject(opts: {
   }
 
   emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
-  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
-  const cfg = readAuthConfig(opts.stateDir)
-  const remoteRoot = cfg.remoteRoot
-  const proxyUrl = cfg.proxyUrl
+  const session = await resolveCloudSession(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const target = sessionTargetOf(session)
+  const remoteRoot = session.remoteRoot
   const scopeRemotePath = `${remoteRoot}/projects/${projectName}`
 
-  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  const remoteManifest = await cloudFetchRemoteManifest(session, scopeRemotePath, opts.fetchFn, opts.signal)
   if (remoteManifest == null) {
     throw new CloudSyncError(`云端找不到项目「${projectName}」的同步清单`, 'REMOTE_NOT_FOUND', 404)
   }
@@ -1053,7 +1129,7 @@ export async function pullProject(opts: {
   const localExists = existsSync(targetDir) && statSync(targetDir).isDirectory()
   if (localExists && !opts.force) {
     const { version: localVersion, hasBoard } = readBoardVersionOf(targetDir)
-    const localState = readLocalSyncStateFile(projectSyncStatePath(targetDir))
+    const localState = readLocalSyncStateForTarget(projectSyncStatePath(targetDir), target)
     const baseVersion = localState?.baseBoardVersion ?? 0
     if (hasBoard && localVersion > baseVersion) {
       return {
@@ -1072,7 +1148,7 @@ export async function pullProject(opts: {
   const localFiles = collectProjectFiles(targetDir)
 
   const pulled = await executeHybridPull({
-    token,
+    session,
     scopeRemotePath,
     baseDir: targetDir,
     localFiles,
@@ -1080,7 +1156,6 @@ export async function pullProject(opts: {
     shouldSkipFile: shouldSkipProjectEntry,
     missingLabel: '云端缺少清单声明的文件',
     fetchFn: opts.fetchFn,
-    proxyUrl,
     onProgress: opts.onProgress,
     signal: opts.signal,
   })
@@ -1101,6 +1176,7 @@ export async function pullProject(opts: {
   const finalFiles = collectProjectFiles(targetDir)
   writeLocalSyncStateFile(projectSyncStatePath(targetDir), {
     schema: LOCAL_SYNC_STATE_SCHEMA,
+    ...target,
     baseBoardVersion: finalBoardVersion,
     remoteUpdatedAt: remoteManifest.updatedAt,
     lastSyncAt: new Date().toISOString(),
@@ -1136,16 +1212,15 @@ export async function pushAssets(opts: {
   assertNotAborted(opts.signal)
   const dataRoot = resolve(opts.dataRoot)
   emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
-  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
-  const cfg = readAuthConfig(opts.stateDir)
-  const remoteRoot = cfg.remoteRoot
-  const proxyUrl = cfg.proxyUrl
+  const session = await resolveCloudSession(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const target = sessionTargetOf(session)
+  const remoteRoot = session.remoteRoot
   const scopeRemotePath = `${remoteRoot}/assets`
 
   const stateFile = assetsSyncStatePath(opts.stateDir)
-  const localState = readLocalSyncStateFile(stateFile)
+  const localState = readLocalSyncStateForTarget(stateFile, target)
   const baseVersion = localState?.baseBoardVersion ?? 0
-  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  const remoteManifest = await cloudFetchRemoteManifest(session, scopeRemotePath, opts.fetchFn, opts.signal)
 
   if (!opts.force && remoteManifest != null) {
     const remoteUpdatedChanged = localState == null || localState.remoteUpdatedAt !== remoteManifest.updatedAt
@@ -1166,13 +1241,12 @@ export async function pushAssets(opts: {
   mirrorLegacyAsrConfigToShared(opts.stateDir, dataRoot)
   const localFiles = collectAssetFiles(dataRoot)
   const pushed = await executeHybridPush({
-    token,
+    session,
     scopeRemotePath,
     baseDir: dataRoot,
     localFiles,
     remoteManifest,
     fetchFn: opts.fetchFn,
-    proxyUrl,
     onProgress: opts.onProgress,
     signal: opts.signal,
   })
@@ -1196,18 +1270,18 @@ export async function pushAssets(opts: {
     bundleFileCount: pushed.bundleFileCount,
     files: pushed.manifestFiles,
   }
-  await uploadFile(
-    token,
+  await cloudUploadFile(
+    session,
     `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
     Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
     opts.fetchFn,
-    proxyUrl,
     undefined,
     opts.signal,
   )
 
   writeLocalSyncStateFile(stateFile, {
     schema: LOCAL_SYNC_STATE_SCHEMA,
+    ...target,
     baseBoardVersion: nextVersion,
     remoteUpdatedAt: updatedAt,
     lastSyncAt: updatedAt,
@@ -1240,19 +1314,18 @@ export async function pullAssets(opts: {
   assertNotAborted(opts.signal)
   const dataRoot = resolve(opts.dataRoot)
   emitProgress(opts.onProgress, { phase: 'scanning', done: 0, total: 1, detail: '正在扫描并比对指纹…' })
-  const token = await ensureValidAccessToken(opts.stateDir, opts.fetchFn, undefined, opts.signal)
-  const cfg = readAuthConfig(opts.stateDir)
-  const remoteRoot = cfg.remoteRoot
-  const proxyUrl = cfg.proxyUrl
+  const session = await resolveCloudSession(opts.stateDir, opts.fetchFn, undefined, opts.signal)
+  const target = sessionTargetOf(session)
+  const remoteRoot = session.remoteRoot
   const scopeRemotePath = `${remoteRoot}/assets`
 
-  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, opts.fetchFn, proxyUrl, opts.signal)
+  const remoteManifest = await cloudFetchRemoteManifest(session, scopeRemotePath, opts.fetchFn, opts.signal)
   if (remoteManifest == null) {
     throw new CloudSyncError('云端尚无全局资产库同步清单', 'REMOTE_NOT_FOUND', 404)
   }
 
   const stateFile = assetsSyncStatePath(opts.stateDir)
-  const localState = readLocalSyncStateFile(stateFile)
+  const localState = readLocalSyncStateForTarget(stateFile, target)
   const localFiles = collectAssetFiles(dataRoot)
   const localHash = hashManifestFiles(localFiles)
 
@@ -1285,7 +1358,7 @@ export async function pullAssets(opts: {
   mkdirSync(dataRoot, { recursive: true })
 
   const pulled = await executeHybridPull({
-    token,
+    session,
     scopeRemotePath,
     baseDir: dataRoot,
     localFiles,
@@ -1293,7 +1366,6 @@ export async function pullAssets(opts: {
     shouldSkipFile: shouldSkipAssetEntry,
     missingLabel: '云端缺少资产文件',
     fetchFn: opts.fetchFn,
-    proxyUrl,
     onProgress: opts.onProgress,
     signal: opts.signal,
   })
@@ -1306,6 +1378,7 @@ export async function pullAssets(opts: {
   const finalFiles = collectAssetFiles(dataRoot)
   writeLocalSyncStateFile(stateFile, {
     schema: LOCAL_SYNC_STATE_SCHEMA,
+    ...target,
     baseBoardVersion: remoteManifest.boardVersion,
     remoteUpdatedAt: remoteManifest.updatedAt,
     lastSyncAt: new Date().toISOString(),

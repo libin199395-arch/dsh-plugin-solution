@@ -1,11 +1,24 @@
 /**
- * OneDrive 增量云同步弹层（基于 Sheet + ConfirmDialog，全端自适应桌面/平板/手机）：
- *  - 顶部连接状态区：未连接态（Client ID + 云端根目录 + 折叠 3 行注册指引 + Device Code 8 位大号设备码自动轮询）
- *    与已连接态（账号展示 + 刷新状态 + 更改设置 + 退出登录）；
- *  - 区块一：项目同步（本地与云端合并列表、6 态状态胶囊、版本/时间对比、行级推送/拉取、409 冲突二次确认弹窗）；
+ * 多云增量云同步弹层（支持 Microsoft OneDrive 与华为云 OBS，基于 Sheet + ConfirmDialog，全端自适应）：
+ *  - 顶部连接状态区：未连接/更改设置态提供双云分段切换器（OneDrive 设备码授权 / 华为云 OBS AK+SK 直连测试），
+ *    已连接态展示当前厂商徽章、账号或桶信息、云端目录路径、自动同步开关与刷新/设置/断开操作；
+ *  - 区块一：项目同步（本地与云端合并列表、6 态状态胶囊、版本/时间对比、行级推送/拉取/删云端、409 冲突确认）；
  *  - 区块二：全局资产库同步（scenarios / library / formats / covers / deliverables / shared 紧凑摘要与一键推拉）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  type CloudProviderId,
+  HUAWEI_OBS_ENDPOINT_PRESETS,
+  cloudModalCacheKey,
+  cloudProviderFullLabel,
+  cloudProviderLabel,
+  formatCloudRootDisplay,
+  formatDeleteRemoteNotice,
+  matchObsPreset,
+  normalizeCloudProvider,
+  normalizeObsEndpointText,
+  validateObsFormInput,
+} from './cloudsync-config-logic.js'
 import { API, apiGet, apiPost } from './http.js'
 import { ConfirmDialog, InfoHelpButton, Sheet, fmtLocalFull } from './ui-shared.js'
 
@@ -22,15 +35,25 @@ interface CloudAccount {
   email?: string
 }
 
+interface ObsStatusPayload {
+  endpoint?: string
+  bucket?: string
+  accessKeyId?: string
+  hasSecretKey?: boolean
+  verifiedAt?: string | null
+}
+
 interface CloudStatusResponse {
   ok?: boolean
   error?: string
+  provider?: CloudProviderId
   clientId?: string
   remoteRoot?: string
   proxyUrl?: string
   autoSync?: boolean
   connected?: boolean
   account?: CloudAccount | null
+  obs?: ObsStatusPayload | null
   updatedAt?: string | null
 }
 
@@ -87,16 +110,22 @@ interface CloudOverviewResponse {
 }
 
 interface CachedCloudModalState {
+  cacheKey: string
+  provider: CloudProviderId
   connected: boolean
   account: CloudAccount | null
   clientId: string
   remoteRoot: string
   proxyUrl: string
   autoSync: boolean
+  obsEndpoint: string
+  obsBucket: string
+  obsAccessKeyId: string
+  obsHasSavedSecret: boolean
   overview: { projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null
 }
 
-/** 模块级轻缓存（按 remoteRoot 隔离）：二次打开云同步弹窗零白屏秒开 */
+/** 模块级轻缓存（按 provider / endpoint / bucket / remoteRoot 隔离）：二次打开云同步弹窗零白屏秒开 */
 let lastCloudModalCache: CachedCloudModalState | null = null
 
 interface SyncActionResponse {
@@ -328,12 +357,26 @@ export function cloudIconSvg(size = 16, className?: string): unknown {
 
 export function CloudSyncModal(props: CloudSyncModalProps): unknown {
   const [loadingStatus, setLoadingStatus] = useState(() => lastCloudModalCache == null)
+  const [provider, setProvider] = useState<CloudProviderId>(() => lastCloudModalCache?.provider ?? 'onedrive')
+  const [formProvider, setFormProvider] = useState<CloudProviderId>(() => lastCloudModalCache?.provider ?? 'onedrive')
   const [connected, setConnected] = useState(() => lastCloudModalCache?.connected === true)
   const [account, setAccount] = useState<CloudAccount | null>(() => lastCloudModalCache?.account ?? null)
   const [clientId, setClientId] = useState(() => lastCloudModalCache?.clientId ?? '')
   const [remoteRoot, setRemoteRoot] = useState(() => lastCloudModalCache?.remoteRoot || 'DSH-方案工作台')
   const [proxyUrl, setProxyUrl] = useState(() => lastCloudModalCache?.proxyUrl ?? '')
   const [autoSync, setAutoSync] = useState(() => lastCloudModalCache?.autoSync ?? true)
+  const [obsEndpoint, setObsEndpoint] = useState(() => lastCloudModalCache?.obsEndpoint ?? '')
+  const [obsBucket, setObsBucket] = useState(() => lastCloudModalCache?.obsBucket ?? '')
+  const [obsAccessKeyId, setObsAccessKeyId] = useState(() => lastCloudModalCache?.obsAccessKeyId ?? '')
+  const [obsSecretAccessKey, setObsSecretAccessKey] = useState('')
+  const [obsHasSavedSecret, setObsHasSavedSecret] = useState(() => lastCloudModalCache?.obsHasSavedSecret === true)
+  const [obsShowSecret, setObsShowSecret] = useState(false)
+  const [savedObs, setSavedObs] = useState<{ endpoint: string; bucket: string; accessKeyId: string }>(() => ({
+    endpoint: lastCloudModalCache?.obsEndpoint ?? '',
+    bucket: lastCloudModalCache?.obsBucket ?? '',
+    accessKeyId: lastCloudModalCache?.obsAccessKeyId ?? '',
+  }))
+  const [connectingObs, setConnectingObs] = useState(false)
   const [savingAutoSync, setSavingAutoSync] = useState(false)
   const [editingCfg, setEditingCfg] = useState(false)
   const [savingCfg, setSavingCfg] = useState(false)
@@ -395,9 +438,16 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
 
   const updateOverviewCache = (nextOverview: { projects: ProjectOverviewItem[]; assets: AssetsOverview | null } | null, nextRemoteRoot?: string): void => {
     if (lastCloudModalCache != null) {
+      const mergedRoot = nextRemoteRoot || lastCloudModalCache.remoteRoot
       lastCloudModalCache = {
         ...lastCloudModalCache,
-        ...(nextRemoteRoot ? { remoteRoot: nextRemoteRoot } : {}),
+        remoteRoot: mergedRoot,
+        cacheKey: cloudModalCacheKey({
+          provider: lastCloudModalCache.provider,
+          remoteRoot: mergedRoot,
+          obsEndpoint: lastCloudModalCache.obsEndpoint,
+          obsBucket: lastCloudModalCache.obsBucket,
+        }),
         overview: nextOverview,
       }
     }
@@ -551,39 +601,63 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           setErr(String(j.error ?? '读取云同步配置失败'))
           return
         }
+        const nextProvider = normalizeCloudProvider(j.provider)
         const isConn = j.connected === true
         const nextAuto = j.autoSync !== false
         const nextRoot = typeof j.remoteRoot === 'string' && j.remoteRoot !== '' ? j.remoteRoot : 'DSH-方案工作台'
         const nextClientId = typeof j.clientId === 'string' ? j.clientId : ''
         const nextProxy = typeof j.proxyUrl === 'string' ? j.proxyUrl : ''
-        const sameRootCachedOv = lastCloudModalCache != null && lastCloudModalCache.remoteRoot === nextRoot
+        const nextObsEndpoint = typeof j.obs?.endpoint === 'string' ? j.obs.endpoint : ''
+        const nextObsBucket = typeof j.obs?.bucket === 'string' ? j.obs.bucket : ''
+        const nextObsAk = typeof j.obs?.accessKeyId === 'string' ? j.obs.accessKeyId : ''
+        const nextObsHasSk = j.obs?.hasSecretKey === true
+        const nextCacheKey = cloudModalCacheKey({
+          provider: nextProvider,
+          remoteRoot: nextRoot,
+          obsEndpoint: nextObsEndpoint,
+          obsBucket: nextObsBucket,
+        })
+        const sameTargetCachedOv = lastCloudModalCache != null && lastCloudModalCache.cacheKey === nextCacheKey
           ? lastCloudModalCache.overview
           : null
 
+        setProvider(nextProvider)
+        setFormProvider(nextProvider)
         setConnected(isConn)
         setAccount(j.account ?? null)
         setClientId(nextClientId)
         setRemoteRoot(nextRoot)
         setProxyUrl(nextProxy)
         setAutoSync(nextAuto)
+        setObsEndpoint(nextObsEndpoint)
+        setObsBucket(nextObsBucket)
+        setObsAccessKeyId(nextObsAk)
+        setObsHasSavedSecret(nextObsHasSk)
+        setSavedObs({ endpoint: nextObsEndpoint, bucket: nextObsBucket, accessKeyId: nextObsAk })
         statusCbRef.current?.(isConn)
         autoSyncCbRef.current?.(nextAuto)
 
         lastCloudModalCache = {
+          cacheKey: nextCacheKey,
+          provider: nextProvider,
           connected: isConn,
           account: j.account ?? null,
           clientId: nextClientId,
           remoteRoot: nextRoot,
           proxyUrl: nextProxy,
           autoSync: nextAuto,
-          overview: isConn ? sameRootCachedOv : null,
+          obsEndpoint: nextObsEndpoint,
+          obsBucket: nextObsBucket,
+          obsAccessKeyId: nextObsAk,
+          obsHasSavedSecret: nextObsHasSk,
+          overview: isConn ? sameTargetCachedOv : null,
         }
 
         if (!isConn) {
           setOverview(null)
           return
         }
-        if (sameRootCachedOv == null) {
+        if (sameTargetCachedOv == null) {
           setOverview(null)
           setLoadingOverview(true)
         }
@@ -604,7 +678,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
             void loadOverview({ forceRefresh: true, silent: true })
           }
         } else {
-          void loadOverview({ forceRefresh: true, silent: sameRootCachedOv != null })
+          void loadOverview({ forceRefresh: true, silent: sameTargetCachedOv != null })
         }
       } catch (e) {
         if (alive && !unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
@@ -640,8 +714,12 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
             setDeviceFlow(null)
             setPollHint('')
             setEditingCfg(false)
+            setProvider('onedrive')
+            setFormProvider('onedrive')
             setConnected(true)
             setAccount(j.account ?? null)
+            setOverview(null)
+            lastCloudModalCache = null
             statusCbRef.current?.(true)
             props.toast('已连接 OneDrive' + (j.account?.displayName ? '（' + j.account.displayName + '）' : ''))
             void loadOverview({ forceRefresh: true })
@@ -742,22 +820,112 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     }
   }
 
+  const handleConnectObs = async (): Promise<void> => {
+    const check = validateObsFormInput({
+      endpoint: obsEndpoint,
+      bucket: obsBucket,
+      accessKeyId: obsAccessKeyId,
+      secretAccessKey: obsSecretAccessKey,
+      hasSavedSecret: obsHasSavedSecret,
+    })
+    if (!check.ok) {
+      setErr(check.error)
+      return
+    }
+    setConnectingObs(true)
+    setErr('')
+    clearPollTimer()
+    setDeviceFlow(null)
+    setPollHint('')
+    try {
+      const payload: Record<string, string> = {
+        endpoint: obsEndpoint.trim(),
+        bucket: obsBucket.trim(),
+        accessKeyId: obsAccessKeyId.trim(),
+        remoteRoot: remoteRoot.trim() || 'DSH-方案工作台',
+        proxyUrl: proxyUrl.trim(),
+      }
+      if (obsSecretAccessKey !== '') {
+        payload.secretAccessKey = obsSecretAccessKey
+      }
+      const j = await apiPost<CloudStatusResponse>(API + '/cloud/obs/connect', payload)
+      if (unmountedRef.current) return
+      if (j.ok !== true) {
+        setErr(String(j.error ?? '连接华为云 OBS 失败'))
+        return
+      }
+      const nextEp = typeof j.obs?.endpoint === 'string' ? j.obs.endpoint : normalizeObsEndpointText(obsEndpoint)
+      const nextBk = typeof j.obs?.bucket === 'string' ? j.obs.bucket : obsBucket.trim()
+      const nextAk = typeof j.obs?.accessKeyId === 'string' ? j.obs.accessKeyId : obsAccessKeyId.trim()
+      const nextRoot = typeof j.remoteRoot === 'string' && j.remoteRoot !== '' ? j.remoteRoot : (remoteRoot.trim() || 'DSH-方案工作台')
+      const nextProxy = typeof j.proxyUrl === 'string' ? j.proxyUrl : proxyUrl.trim()
+      const nextAuto = j.autoSync !== false
+
+      setProvider('huawei-obs')
+      setFormProvider('huawei-obs')
+      setConnected(true)
+      setAccount(j.account ?? { displayName: '华为云 OBS · ' + nextBk, email: nextEp })
+      setRemoteRoot(nextRoot)
+      setProxyUrl(nextProxy)
+      setAutoSync(nextAuto)
+      setObsEndpoint(nextEp)
+      setObsBucket(nextBk)
+      setObsAccessKeyId(nextAk)
+      setObsSecretAccessKey('')
+      setObsShowSecret(false)
+      setObsHasSavedSecret(j.obs?.hasSecretKey !== false)
+      setSavedObs({ endpoint: nextEp, bucket: nextBk, accessKeyId: nextAk })
+      setEditingCfg(false)
+      setOverview(null)
+      lastCloudModalCache = {
+        cacheKey: cloudModalCacheKey({ provider: 'huawei-obs', remoteRoot: nextRoot, obsEndpoint: nextEp, obsBucket: nextBk }),
+        provider: 'huawei-obs',
+        connected: true,
+        account: j.account ?? { displayName: '华为云 OBS · ' + nextBk, email: nextEp },
+        clientId,
+        remoteRoot: nextRoot,
+        proxyUrl: nextProxy,
+        autoSync: nextAuto,
+        obsEndpoint: nextEp,
+        obsBucket: nextBk,
+        obsAccessKeyId: nextAk,
+        obsHasSavedSecret: j.obs?.hasSecretKey !== false,
+        overview: null,
+      }
+      statusCbRef.current?.(true)
+      autoSyncCbRef.current?.(nextAuto)
+      props.toast('已连接华为云 OBS（' + nextBk + '）')
+      void loadOverview({ forceRefresh: true })
+    } catch (e) {
+      if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (!unmountedRef.current) setConnectingObs(false)
+    }
+  }
+
   const handleSaveConfig = async (): Promise<void> => {
     setSavingCfg(true)
     setErr('')
     try {
-      const j = await apiPost<CloudStatusResponse>(API + '/cloud/config', {
-        clientId: clientId.trim(),
+      const body: Record<string, unknown> = {
+        provider: formProvider,
         remoteRoot: remoteRoot.trim() || 'DSH-方案工作台',
         proxyUrl: proxyUrl.trim(),
-      })
+      }
+      if (formProvider === 'onedrive') {
+        body.clientId = clientId.trim()
+      }
+      const j = await apiPost<CloudStatusResponse>(API + '/cloud/config', body)
       if (unmountedRef.current) return
       if (j.ok !== true) {
         setErr(String(j.error ?? '保存配置失败'))
         return
       }
+      const nextProvider = normalizeCloudProvider(j.provider ?? formProvider)
       const isConn = j.connected === true
       const nextAuto = j.autoSync !== false
+      setProvider(nextProvider)
+      setFormProvider(nextProvider)
       setConnected(isConn)
       setAccount(j.account ?? null)
       if (typeof j.remoteRoot === 'string') setRemoteRoot(j.remoteRoot)
@@ -782,20 +950,25 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     setDeviceFlow(null)
     setPollHint('')
     setErr('')
+    const prevProvider = provider
     try {
       const j = await apiPost<CloudStatusResponse>(API + '/cloud/auth/logout', {})
       if (unmountedRef.current) return
       if (j.ok !== true) {
-        setErr(String(j.error ?? '退出登录失败'))
+        setErr(String(j.error ?? (prevProvider === 'huawei-obs' ? '断开连接失败' : '退出登录失败')))
         return
       }
       setConnected(false)
       setAccount(null)
       setOverview(null)
+      if (prevProvider === 'huawei-obs') {
+        setObsSecretAccessKey('')
+        setObsHasSavedSecret(false)
+      }
       lastCloudModalCache = null
       setEditingCfg(false)
       statusCbRef.current?.(false)
-      props.toast('已退出 OneDrive 登录')
+      props.toast(prevProvider === 'huawei-obs' ? '已断开华为云 OBS 连接' : '已退出 OneDrive 登录')
     } catch (e) {
       if (!unmountedRef.current) setErr(e instanceof Error ? e.message : String(e))
     }
@@ -961,7 +1134,9 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
       toastRef.current(
         j.deleted === false
           ? `云端已无「${title}」备份，列表已刷新`
-          : `已删除云端项目备份：「${title}」（可在 OneDrive 回收站找回）`,
+          : (provider === 'huawei-obs'
+            ? `已删除华为云 OBS 云端项目备份：「${title}」`
+            : `已删除云端项目备份：「${title}」（可在 OneDrive 回收站找回）`),
       )
       onSyncedRef.current?.({
         kind: 'project',
@@ -1003,127 +1178,298 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
     props.onClose()
   }
 
-  const anyBusy = busyKey !== '' || startingAuth || savingCfg
+  const anyBusy = busyKey !== '' || startingAuth || savingCfg || connectingObs
+  const providerName = cloudProviderLabel(provider)
+  const formLocked = startingAuth || savingCfg || connectingObs || deviceFlow != null
+  const obsCredsDirty =
+    normalizeObsEndpointText(obsEndpoint) !== normalizeObsEndpointText(savedObs.endpoint)
+    || obsBucket.trim() !== savedObs.bucket.trim()
+    || obsAccessKeyId.trim() !== savedObs.accessKeyId.trim()
+    || obsSecretAccessKey !== ''
 
-  const renderConfigForm = (isEditingConnected: boolean): unknown => h('div', { className: 'sw-cs-cfg' },
-    h('div', { className: 'sw-cs-cfg-head' },
-      h('span', { className: 'sw-cs-cfg-title' }, isEditingConnected ? '更改 OneDrive 同步设置' : '连接 Microsoft OneDrive'),
-      h('button', {
-        type: 'button',
-        className: 'sw-cs-guide-btn',
-        onClick: () => setGuideOpen((v) => !v),
-      }, guideOpen ? '收起指引 ▴' : '如何获取 Client ID？ ▾'),
-    ),
-    guideOpen
-      ? h('ol', { className: 'sw-cs-guide' },
-        h('li', null, '打开 Azure 门户 →「应用注册」→ 新建注册（支持个人微软账号与组织账号）。'),
-        h('li', null, '进入「身份验证」→ 开启「允许公共客户端流（Device Code Flow）」并保存。'),
-        h('li', null, '在「概述」页复制「应用程序(客户端) ID」，粘贴到下方输入框即可连接。'),
-      )
-      : null,
-    h('div', { className: 'sw-cs-form-grid' },
-      h('label', { className: 'sw-cs-field' },
-        h('span', { className: 'sw-cs-lbl' }, 'Client ID（应用客户端 ID）'),
-        h('input', {
-          type: 'text',
-          className: 'sw-in',
-          placeholder: '例如：00000000-0000-0000-0000-000000000000',
-          value: clientId,
-          disabled: startingAuth || savingCfg || deviceFlow != null,
-          onChange: (e: { target: { value: string } }) => setClientId(e.target.value),
-        }),
+  const switchFormProvider = (next: CloudProviderId): void => {
+    if (formLocked || next === formProvider) return
+    setFormProvider(next)
+    setGuideOpen(false)
+    setErr('')
+  }
+
+  const renderConfigForm = (isEditingConnected: boolean): unknown => {
+    const isObsForm = formProvider === 'huawei-obs'
+    const isEditingSameProvider = isEditingConnected && formProvider === provider
+    const formTitle = isEditingSameProvider
+      ? `更改 ${cloudProviderLabel(formProvider)} 同步设置`
+      : `连接 ${cloudProviderFullLabel(formProvider)}`
+    const guideBtnLabel = guideOpen
+      ? '收起指引 ▴'
+      : (isObsForm ? '如何获取华为云 OBS 配置？ ▾' : '如何获取 Client ID？ ▾')
+
+    return h('div', { className: 'sw-cs-cfg' },
+      h('div', { className: 'sw-cs-provider-tabs', role: 'tablist', 'aria-label': '选择云存储服务' },
+        h('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': formProvider === 'onedrive',
+          className: 'sw-cs-provider-tab' + (formProvider === 'onedrive' ? ' active' : ''),
+          disabled: formLocked,
+          onClick: () => switchFormProvider('onedrive'),
+        }, 'Microsoft OneDrive'),
+        h('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': formProvider === 'huawei-obs',
+          className: 'sw-cs-provider-tab' + (formProvider === 'huawei-obs' ? ' active' : ''),
+          disabled: formLocked,
+          onClick: () => switchFormProvider('huawei-obs'),
+        }, '华为云 OBS'),
       ),
-      h('label', { className: 'sw-cs-field' },
-        h('span', { className: 'sw-cs-lbl' }, '云端根目录（OneDrive 内文件夹名）'),
-        h('input', {
-          type: 'text',
-          className: 'sw-in',
-          placeholder: 'DSH-方案工作台',
-          value: remoteRoot,
-          disabled: startingAuth || savingCfg || deviceFlow != null,
-          onChange: (e: { target: { value: string } }) => setRemoteRoot(e.target.value),
-        }),
+      h('div', { className: 'sw-cs-cfg-head' },
+        h('span', { className: 'sw-cs-cfg-title' }, formTitle),
+        h('button', {
+          type: 'button',
+          className: 'sw-cs-guide-btn',
+          onClick: () => setGuideOpen((v) => !v),
+        }, guideBtnLabel),
       ),
-    ),
-    h('label', { className: 'sw-cs-field' },
-      h('span', { className: 'sw-cs-lbl' }, 'HTTP 代理（可选，如 http://127.0.0.1:7890）'),
-      h('input', {
-        type: 'text',
-        className: 'sw-in',
-        placeholder: '留空自动检测系统 HTTPS_PROXY / HTTP_PROXY 或直连',
-        value: proxyUrl,
-        disabled: startingAuth || savingCfg || deviceFlow != null,
-        onChange: (e: { target: { value: string } }) => setProxyUrl(e.target.value),
-      }),
-    ),
-    deviceFlow != null
-      ? h('div', { className: 'sw-cs-device', role: 'status' },
-        h('div', { className: 'sw-cs-device-h' }, '请在浏览器中输入以下 8 位设备码完成授权'),
-        h('div', { className: 'sw-cs-code-row' },
-          h('code', { className: 'sw-cs-code' }, deviceFlow.userCode),
-          h('div', { className: 'sw-cs-code-acts' },
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              onClick: () => {
-                void copyText(deviceFlow.userCode).then((ok) => {
-                  props.toast(ok ? '已复制设备码：' + deviceFlow.userCode : '复制失败，请手动选中复制')
-                })
-              },
-            }, '复制设备码'),
-            h('a', {
-              className: 'sw-btn pri sw-cs-linkbtn',
-              href: deviceFlow.verificationUri,
-              target: '_blank',
-              rel: 'noopener',
-            }, '打开微软授权页 ↗'),
+      guideOpen
+        ? (isObsForm
+          ? h('ol', { className: 'sw-cs-guide' },
+            h('li', null, '登录华为云控制台 → 对象存储服务 OBS → 创建私有桶并记录桶名与访问域名。'),
+            h('li', null, '右上角「我的凭证」→「访问密钥」新增并下载 AK / SK。'),
+            h('li', null, '填入下方表单并点击「测试并连接」即可启用多端增量同步。'),
+          )
+          : h('ol', { className: 'sw-cs-guide' },
+            h('li', null, '打开 Azure 门户 →「应用注册」→ 新建注册（支持个人微软账号与组织账号）。'),
+            h('li', null, '进入「身份验证」→ 开启「允许公共客户端流（Device Code Flow）」并保存。'),
+            h('li', null, '在「概述」页复制「应用程序(客户端) ID」，粘贴到下方输入框即可连接。'),
+          ))
+        : null,
+      isObsForm
+        ? [
+          h('div', { key: 'obs-grid-1', className: 'sw-cs-form-grid' },
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, '常用区域预设'),
+              h('select', {
+                className: 'sw-in',
+                value: matchObsPreset(obsEndpoint),
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => {
+                  const val = e.target.value
+                  if (val !== 'custom') setObsEndpoint(val)
+                },
+              }, HUAWEI_OBS_ENDPOINT_PRESETS.map((p) => h('option', { key: p.value, value: p.value }, p.label))),
+            ),
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, '桶名称（Bucket）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: '例如：my-solution-bucket',
+                value: obsBucket,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setObsBucket(e.target.value),
+              }),
+            ),
           ),
-        ),
-        h('div', { className: 'sw-cs-poll-row' },
-          h('span', { className: 'sw-cs-poll-hint' }, pollHint || '正在等待微软授权…'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            onClick: handleCancelAuth,
-          }, '取消登录'),
-        ),
-      )
-      : h('div', { className: 'sw-cs-cfg-acts' },
-        isEditingConnected
-          ? [
-            h('button', {
-              key: 'cancel-cfg',
-              type: 'button',
-              className: 'sw-btn',
-              disabled: savingCfg,
-              onClick: () => setEditingCfg(false),
-            }, '取消'),
-            h('button', {
-              key: 'save-cfg',
-              type: 'button',
-              className: 'sw-btn pri',
-              disabled: savingCfg,
-              onClick: () => { void handleSaveConfig() },
-            }, savingCfg ? '保存中…' : '保存设置'),
-          ]
-          : h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            disabled: startingAuth || clientId.trim() === '',
-            onClick: () => { void handleStartAuth() },
-          }, startingAuth ? '正在获取设备码…' : '连接 OneDrive'),
-      ),
-  )
+          h('label', { key: 'obs-ep', className: 'sw-cs-field' },
+            h('span', { className: 'sw-cs-lbl' }, '访问域名（Endpoint）'),
+            h('input', {
+              type: 'text',
+              className: 'sw-in',
+              placeholder: 'obs.cn-north-4.myhuaweicloud.com',
+              value: obsEndpoint,
+              disabled: formLocked,
+              onChange: (e: { target: { value: string } }) => setObsEndpoint(e.target.value),
+            }),
+          ),
+          h('div', { key: 'obs-grid-2', className: 'sw-cs-form-grid' },
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, 'Access Key ID（AK）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: '请输入华为云访问密钥 ID',
+                value: obsAccessKeyId,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setObsAccessKeyId(e.target.value),
+              }),
+            ),
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, 'Secret Access Key（SK）'),
+              h('div', { className: 'sw-cs-secret-row' },
+                h('input', {
+                  type: obsShowSecret ? 'text' : 'password',
+                  className: 'sw-in sw-cs-secret-in',
+                  autoComplete: 'off',
+                  placeholder: obsHasSavedSecret ? '已保存密钥，留空保持不变' : '请输入华为云私有访问密钥',
+                  value: obsSecretAccessKey,
+                  disabled: formLocked,
+                  onChange: (e: { target: { value: string } }) => setObsSecretAccessKey(e.target.value),
+                }),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini sw-cs-secret-toggle',
+                  disabled: formLocked,
+                  onClick: () => setObsShowSecret((v) => !v),
+                }, obsShowSecret ? '隐藏' : '显示'),
+              ),
+            ),
+          ),
+          h('div', { key: 'obs-grid-3', className: 'sw-cs-form-grid' },
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, '云端根目录（对象前缀）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: 'DSH-方案工作台',
+                value: remoteRoot,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setRemoteRoot(e.target.value),
+              }),
+            ),
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, 'HTTP 代理（可选，如 http://127.0.0.1:7890）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: '留空自动检测系统代理或直连',
+                value: proxyUrl,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setProxyUrl(e.target.value),
+              }),
+            ),
+          ),
+          h('div', { key: 'obs-acts', className: 'sw-cs-cfg-acts' },
+            isEditingConnected
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn',
+                disabled: savingCfg || connectingObs,
+                onClick: () => { setEditingCfg(false); setFormProvider(provider); setErr('') },
+              }, '取消')
+              : null,
+            isEditingSameProvider && !obsCredsDirty
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: savingCfg,
+                onClick: () => { void handleSaveConfig() },
+              }, savingCfg ? '保存中…' : '保存设置')
+              : h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: connectingObs,
+                onClick: () => { void handleConnectObs() },
+              }, connectingObs
+                ? '正在测试连接…'
+                : (isEditingSameProvider ? '保存并验证连接' : '测试并连接华为云 OBS')),
+          ),
+        ]
+        : [
+          h('div', { key: 'od-grid', className: 'sw-cs-form-grid' },
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, 'Client ID（应用客户端 ID）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: '例如：00000000-0000-0000-0000-000000000000',
+                value: clientId,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setClientId(e.target.value),
+              }),
+            ),
+            h('label', { className: 'sw-cs-field' },
+              h('span', { className: 'sw-cs-lbl' }, '云端根目录（OneDrive 内文件夹名）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-in',
+                placeholder: 'DSH-方案工作台',
+                value: remoteRoot,
+                disabled: formLocked,
+                onChange: (e: { target: { value: string } }) => setRemoteRoot(e.target.value),
+              }),
+            ),
+          ),
+          h('label', { key: 'od-proxy', className: 'sw-cs-field' },
+            h('span', { className: 'sw-cs-lbl' }, 'HTTP 代理（可选，如 http://127.0.0.1:7890）'),
+            h('input', {
+              type: 'text',
+              className: 'sw-in',
+              placeholder: '留空自动检测系统 HTTPS_PROXY / HTTP_PROXY 或直连',
+              value: proxyUrl,
+              disabled: formLocked,
+              onChange: (e: { target: { value: string } }) => setProxyUrl(e.target.value),
+            }),
+          ),
+          deviceFlow != null
+            ? h('div', { key: 'od-device', className: 'sw-cs-device', role: 'status' },
+              h('div', { className: 'sw-cs-device-h' }, '请在浏览器中输入以下 8 位设备码完成授权'),
+              h('div', { className: 'sw-cs-code-row' },
+                h('code', { className: 'sw-cs-code' }, deviceFlow.userCode),
+                h('div', { className: 'sw-cs-code-acts' },
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-btn',
+                    onClick: () => {
+                      void copyText(deviceFlow.userCode).then((ok) => {
+                        props.toast(ok ? '已复制设备码：' + deviceFlow.userCode : '复制失败，请手动选中复制')
+                      })
+                    },
+                  }, '复制设备码'),
+                  h('a', {
+                    className: 'sw-btn pri sw-cs-linkbtn',
+                    href: deviceFlow.verificationUri,
+                    target: '_blank',
+                    rel: 'noopener',
+                  }, '打开微软授权页 ↗'),
+                ),
+              ),
+              h('div', { className: 'sw-cs-poll-row' },
+                h('span', { className: 'sw-cs-poll-hint' }, pollHint || '正在等待微软授权…'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  onClick: handleCancelAuth,
+                }, '取消登录'),
+              ),
+            )
+            : h('div', { key: 'od-acts', className: 'sw-cs-cfg-acts' },
+              isEditingConnected
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: savingCfg || startingAuth,
+                  onClick: () => { setEditingCfg(false); setFormProvider(provider); setErr('') },
+                }, '取消')
+                : null,
+              isEditingSameProvider
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-btn pri',
+                  disabled: savingCfg,
+                  onClick: () => { void handleSaveConfig() },
+                }, savingCfg ? '保存中…' : '保存设置')
+                : h('button', {
+                  type: 'button',
+                  className: 'sw-btn pri',
+                  disabled: startingAuth || clientId.trim() === '',
+                  onClick: () => { void handleStartAuth() },
+                }, startingAuth ? '正在获取设备码…' : '连接 OneDrive'),
+            ),
+        ],
+    )
+  }
 
   const renderConnectedHeader = (): unknown => h('div', { className: 'sw-cs-conn-bar' },
     h('div', { className: 'sw-cs-acc' },
       h('span', { className: 'sw-cs-dot-ok', 'aria-hidden': 'true' }),
       h('div', { className: 'sw-cs-acc-info' },
         h('div', { className: 'sw-cs-acc-name' },
-          h('strong', null, account?.displayName || '已连接 OneDrive'),
+          h('span', { className: 'sw-cs-provider-badge' + (provider === 'huawei-obs' ? ' obs' : '') }, providerName),
+          h('strong', null, account?.displayName || ('已连接 ' + providerName)),
           account?.email ? h('span', { className: 'sw-cs-acc-mail' }, account.email) : null,
         ),
-        h('div', { className: 'sw-cs-acc-root' }, '云端目录：OneDrive / ' + remoteRoot),
+        h('div', { className: 'sw-cs-acc-root' }, '云端目录：' + formatCloudRootDisplay(provider, remoteRoot, obsBucket)),
       ),
     ),
     h('div', { className: 'sw-cs-conn-acts' },
@@ -1137,14 +1483,23 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         type: 'button',
         className: 'sw-mini',
         disabled: anyBusy,
-        onClick: () => setEditingCfg((v) => !v),
+        onClick: () => {
+          setEditingCfg((v) => {
+            const next = !v
+            if (next) {
+              setFormProvider(provider)
+              setGuideOpen(false)
+            }
+            return next
+          })
+        },
       }, editingCfg ? '收起设置' : '更改设置'),
       h('button', {
         type: 'button',
         className: 'sw-mini danger',
         disabled: anyBusy,
         onClick: () => { void handleLogout() },
-      }, '退出登录'),
+      }, provider === 'huawei-obs' ? '断开连接' : '退出登录'),
     ),
   )
 
@@ -1187,14 +1542,14 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           type: 'button',
           className: 'sw-btn sw-cs-actbtn' + (item.status === 'local_ahead' || item.status === 'local_only' ? ' pri' : ''),
           disabled: !canPush || anyBusy,
-          title: canPush ? '增量推送变更文件到 OneDrive' : '本机尚未拉取该项目',
+          title: canPush ? `增量推送变更文件到 ${providerName}` : '本机尚未拉取该项目',
           onClick: () => { void runProjectSync(item, 'push', false) },
         }, pushing ? '推送中…' : '推送 ↑'),
         h('button', {
           type: 'button',
           className: 'sw-btn sw-cs-actbtn' + (item.status === 'remote_ahead' || item.status === 'remote_only' ? ' pri' : ''),
           disabled: !canPull || anyBusy,
-          title: canPull ? '从 OneDrive 增量拉取最新内容到本机' : '云端尚无该项目',
+          title: canPull ? `从 ${providerName} 增量拉取最新内容到本机` : '云端尚无该项目',
           onClick: () => { void runProjectSync(item, 'pull', false) },
         }, pulling ? '拉取中…' : '拉取 ↓'),
         canDeleteRemote
@@ -1202,9 +1557,13 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
             type: 'button',
             className: 'sw-btn sw-cs-actbtn sw-cs-delbtn',
             disabled: anyBusy,
-            title: item.projectDir != null
-              ? '仅删除 OneDrive 云端备份（移入 OneDrive 回收站），不影响本机项目文件'
-              : '删除 OneDrive 上残留的云端项目备份（移入 OneDrive 回收站）',
+            title: provider === 'huawei-obs'
+              ? (item.projectDir != null
+                ? '仅删除华为云 OBS 云端备份对象，不影响本机项目文件'
+                : '直接删除华为云 OBS 上残留的云端备份对象')
+              : (item.projectDir != null
+                ? '仅删除 OneDrive 云端备份（移入 OneDrive 回收站），不影响本机项目文件'
+                : '删除 OneDrive 上残留的云端项目备份（移入 OneDrive 回收站）'),
             onClick: () => { setErr(''); setConfirmDeleteItem(item) },
           }, deleting ? '删除中…' : '删除云端')
           : null,
@@ -1243,12 +1602,12 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
 
   return h('div', null,
     h(Sheet, {
-      title: 'OneDrive 云同步',
+      title: '云同步',
       className: 'sw-cloudsync-sheet',
       headAction: h(InfoHelpButton, {
         title: '云同步说明',
         items: [
-          '按文件指纹秒级增量同步，桌面 / 平板 / 手机全端通用。',
+          '支持 Microsoft OneDrive 与华为云 OBS，按文件指纹秒级增量同步，桌面 / 平板 / 手机全端通用。',
           '开启自动同步后，打开项目自动拉取更新，改完停手 15 秒或 AI 跑完后静默推送，遇冲突暂停绝不覆盖。',
         ],
       }),
@@ -1261,7 +1620,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         // 顶部连接状态区
         h('section', { className: 'sw-cs-card sw-cs-conn' },
           loadingStatus
-            ? h('div', { className: 'sw-cs-empty' }, '正在读取 OneDrive 连接状态…')
+            ? h('div', { className: 'sw-cs-empty' }, '正在读取云同步连接状态…')
             : (connected
               ? [
                 h('div', { key: 'conn-hd' }, renderConnectedHeader()),
@@ -1303,7 +1662,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
                 ),
               ),
               loadingOverview && overview == null
-                ? h('div', { className: 'sw-cs-empty' }, '正在比对本机与 OneDrive 项目版本…')
+                ? h('div', { className: 'sw-cs-empty' }, `正在比对本机与 ${providerName} 项目版本…`)
                 : (sortedProjects.length === 0
                   ? h('div', { className: 'sw-cs-empty' }, '本机和云端均暂无项目，先在首页创建一个项目即可一键同步。')
                   : h('div', { className: 'sw-cs-list' }, sortedProjects.map((it) => renderProjectRow(it)))),
@@ -1346,7 +1705,7 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
                     type: 'button',
                     className: 'sw-btn sw-cs-actbtn',
                     disabled: anyBusy || loadingOverview || (assetsOv?.remoteVersion == null),
-                    title: assetsOv?.remoteVersion == null ? '云端尚无全局资产库备份' : '从 OneDrive 增量拉取全局资产库',
+                    title: assetsOv?.remoteVersion == null ? '云端尚无全局资产库备份' : `从 ${providerName} 增量拉取全局资产库`,
                     onClick: () => { void runAssetsSync('pull', false) },
                   }, busyKey === 'assets:pull' ? '拉取中…' : '拉取资产库 ↓'),
                 ),
@@ -1406,9 +1765,13 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
         onConfirm: () => { void runDeleteRemoteProject(confirmDeleteItem) },
         body: h('div', { className: 'sw-cs-conflict-body' },
           h('p', { className: 'sw-cs-conflict-desc' },
-            confirmDeleteItem.projectDir != null
-              ? `将从 OneDrive 云盘（OneDrive / ${remoteRoot}/projects/${confirmDeleteItem.projectName}）移除该项目的云端备份（移入 OneDrive 回收站）。本机项目文件与编排进度均完整保留，不受影响。`
-              : `该项目当前仅保存在 OneDrive 云端（OneDrive / ${remoteRoot}/projects/${confirmDeleteItem.projectName}）。确认后将从云盘移除该备份（移入 OneDrive 回收站，如误删可在 OneDrive 回收站恢复）。`,
+            formatDeleteRemoteNotice(
+              provider,
+              remoteRoot,
+              confirmDeleteItem.projectName,
+              confirmDeleteItem.projectDir != null,
+              obsBucket,
+            ),
           ),
         ),
       })

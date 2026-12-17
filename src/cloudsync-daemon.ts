@@ -11,6 +11,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 import {
+  type CloudProviderId,
   CloudSyncError,
   formatNetworkError,
   getCloudOverview,
@@ -34,6 +35,7 @@ export interface CloudSyncConflictItem {
 }
 
 export interface CloudAutoSyncState {
+  provider: CloudProviderId
   connected: boolean
   autoSync: boolean
   syncing: boolean
@@ -250,16 +252,20 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     manualWaitTimer = clearTimer(manualWaitTimer)
   }
 
-  const readStatus = (): { connected: boolean; autoSync: boolean } => {
+  const readStatus = (): { provider: CloudProviderId; connected: boolean; autoSync: boolean } => {
     try {
       const st = getCloudStatus(opts.stateDir)
-      return { connected: st.connected === true, autoSync: st.autoSync !== false }
+      return {
+        provider: st.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive',
+        connected: st.connected === true,
+        autoSync: st.autoSync !== false,
+      }
     } catch {
-      return { connected: false, autoSync: true }
+      return { provider: 'onedrive', connected: false, autoSync: true }
     }
   }
 
-  let { connected, autoSync } = readStatus()
+  let { provider, connected, autoSync } = readStatus()
 
   const isManualBusy = (): boolean => manualSyncCount > 0 || opts.isManualSyncBusy()
 
@@ -912,6 +918,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   const onConfigChanged = (): void => {
     if (stopped) return
     const st = readStatus()
+    provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
     startupTimer = clearTimer(startupTimer)
@@ -968,9 +975,11 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
 
   const getState = (): CloudAutoSyncState => {
     const st = readStatus()
+    provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
     return {
+      provider,
       connected,
       autoSync,
       syncing,

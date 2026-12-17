@@ -1486,8 +1486,10 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           let deletedCloud = false
           let cloudDeleteWarning: string | undefined
           if (deleteCloud) {
+            const cloudSt = getCloudStatus(deps.stateDir)
+            const cloudProviderName = cloudSt.provider === 'huawei-obs' ? '华为云 OBS' : 'OneDrive'
             try {
-              if (getCloudStatus(deps.stateDir).connected) {
+              if (cloudSt.connected) {
                 deps.cloudDaemon?.beginManualSync()
                 try {
                   const cloudRes = await deleteRemoteProject({
@@ -1507,7 +1509,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
                 }
               }
             } catch (e) {
-              cloudDeleteWarning = '本地已删除，但清理 OneDrive 云端备份失败（可稍后在「云同步」中手动删除）：' + errText(e)
+              cloudDeleteWarning = `本地已删除，但清理 ${cloudProviderName} 云端备份失败（可稍后在「云同步」中手动删除）：` + errText(e)
             }
           }
           deps.log('dialog delete ' + project + ' board=' + String(removed) + ' folder=' + String(deletedFolder)

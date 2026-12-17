@@ -1,9 +1,12 @@
 /**
- * OneDrive 自动同步前端展示纯函数（零定时器、零网络副作用）。
+ * 多云自动同步前端展示纯函数（零定时器、零网络副作用、零运行期相对导入）。
  *
  * 自动同步的防抖推送、周期巡检、AI 运行避让与冲突刹车已全部迁移至后端常驻服务（`src/cloudsync-daemon.ts`）；
  * 前端首页与工作台统一轮询 `GET /cloud/auto-state`，本模块仅负责把后端快照映射为状态灯、tooltip 与冲突提示文案。
  */
+import type { CloudProviderId } from './cloudsync-config-logic.js'
+
+export type { CloudProviderId }
 
 export const CLOUD_AUTO_STATE_POLL_MS = 5_000
 
@@ -25,6 +28,7 @@ export interface CloudConflictItem {
 
 /** 后端 `GET /cloud/auto-state` 返回的状态快照 */
 export interface CloudAutoStateSnapshot {
+  provider: CloudProviderId
   connected: boolean
   autoSync: boolean
   syncing: boolean
@@ -51,6 +55,7 @@ export type CloudConflictBannerInfo = {
 
 export function createEmptyCloudAutoState(): CloudAutoStateSnapshot {
   return {
+    provider: 'onedrive',
     connected: false,
     autoSync: true,
     syncing: false,
@@ -95,6 +100,7 @@ export function parseCloudAutoState(raw: Record<string, unknown> | null | undefi
     }
   }
   return {
+    provider: raw.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive',
     connected: raw.connected === true,
     autoSync: raw.autoSync !== false,
     syncing: raw.syncing === true,
@@ -163,6 +169,7 @@ export function cloudDotClass(tone: CloudDotTone): string {
 
 /** 生成首页/工作台云同步按钮的中文 tooltip 文案 */
 export function formatCloudButtonTitle(opts: {
+  provider?: CloudProviderId
   connected: boolean
   tone: CloudDotTone
   lastSyncAt?: string | null
@@ -175,36 +182,38 @@ export function formatCloudButtonTitle(opts: {
   lastError?: string | null
 }): string {
   if (!opts.connected) {
-    return 'OneDrive 云同步：跨设备增量同步当前项目与全局资产库'
+    return '云同步：跨设备增量同步当前项目与全局资产库'
   }
+  const pLabel = opts.provider === 'huawei-obs' ? '华为云 OBS' : 'OneDrive'
+  const prefix = `${pLabel} 云同步`
   const timePart = opts.lastSyncAt ? ` · 最近同步 ${opts.lastSyncAt}` : ''
   const autoPart = opts.autoSync === false ? '（自动同步已关闭）' : ''
   const errText = typeof opts.lastError === 'string' ? opts.lastError.trim() : ''
   const errPart = errText !== '' ? `（上次自动同步失败：${errText}，点开可手动重试）` : ''
   if (opts.tone === 'syncing') {
     const act = typeof opts.currentAction === 'string' && opts.currentAction.trim() !== '' ? opts.currentAction.trim() : '正在静默同步…'
-    return `OneDrive 云同步：${act}`
+    return `${prefix}：${act}`
   }
   if (opts.tone === 'conflict') {
     const cnt = opts.conflictCount != null && opts.conflictCount > 0 ? ` ${opts.conflictCount} 处` : ''
-    return `OneDrive 云同步：检测到${cnt}双向改动冲突，请点开处理${timePart}`
+    return `${prefix}：检测到${cnt}双向改动冲突，请点开处理${timePart}`
   }
   if (opts.tone === 'remote_ahead') {
     const cnt = opts.pendingRemoteCount != null && opts.pendingRemoteCount > 0
       ? `（${opts.pendingRemoteCount} 个项目有更新）`
       : ''
-    return `OneDrive 云同步：云端有更新待同步${cnt}${timePart}${errPart}`
+    return `${prefix}：云端有更新待同步${cnt}${timePart}${errPart}`
   }
   if (opts.tone === 'pending' || opts.pendingPush === true) {
     const pCnt = opts.pendingCount ?? 0
     if (pCnt > 0 || opts.pendingPush === true) {
       const base = opts.autoSync === false
-        ? `OneDrive 云同步：有本地未同步改动${autoPart}（点击可立即同步）`
-        : 'OneDrive 云同步：有本地待同步改动，后端将在停手后自动推送（点击可立即同步）'
+        ? `${prefix}：有本地未同步改动${autoPart}（点击可立即同步）`
+        : `${prefix}：有本地待同步改动，后端将在停手后自动推送（点击可立即同步）`
       return `${base}${errPart}${timePart}`
     }
-    return `OneDrive 云同步：自动同步存在待处理异常${errPart}${timePart}`
+    return `${prefix}：自动同步存在待处理异常${errPart}${timePart}`
   }
-  if (opts.tone === 'local_ahead') return `OneDrive 云同步：本地有待推送改动${autoPart}${errPart}${timePart}`
-  return `OneDrive 云同步：已与云端同步${autoPart}${errPart}${timePart}`
+  if (opts.tone === 'local_ahead') return `${prefix}：本地有待推送改动${autoPart}${errPart}${timePart}`
+  return `${prefix}：已与云端同步${autoPart}${errPart}${timePart}`
 }

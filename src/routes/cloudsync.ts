@@ -1,31 +1,36 @@
 /**
- * OneDrive 增量云同步 HTTP 路由：
- *  - GET  /cloud/status        查看当前配置与登录状态（严禁返回 accessToken / refreshToken）
+ * 多云增量云同步 HTTP 路由（支持 Microsoft OneDrive 与华为云 OBS）：
+ *  - GET  /cloud/status        查看当前配置与登录状态（严禁返回 accessToken / refreshToken / secretAccessKey）
  *  - GET  /cloud/auto-state    查看后端常驻自动同步服务状态快照（状态灯/冲突/最近推拉）
- *  - POST /cloud/config        保存 clientId 与 remoteRoot
- *  - POST /cloud/auth/start    启动 Device Code Flow 登录
- *  - POST /cloud/auth/poll     轮询一次授权结果
- *  - POST /cloud/auth/logout   退出登录（保留 clientId 与 remoteRoot）
+ *  - POST /cloud/config        保存 provider / clientId / obs / remoteRoot / proxyUrl / autoSync
+ *  - POST /cloud/obs/connect   校验并连接华为云 OBS
+ *  - POST /cloud/auth/start    启动 OneDrive Device Code Flow 登录
+ *  - POST /cloud/auth/poll     轮询一次 OneDrive 授权结果
+ *  - POST /cloud/auth/logout   断开当前云存储连接
  *  - GET  /cloud/overview      本地与云端项目及全局资产库同步状态对比
  *  - GET  /cloud/progress      查看当前活动同步任务实时进度快照
  *  - POST /cloud/cancel        中止当前活动同步任务
  *  - POST /cloud/project/push  增量推送单个项目（冲突返回 409）
  *  - POST /cloud/project/pull  增量拉取单个项目到 projectRoot（冲突返回 409；成功登记项目并清快照）
+ *  - POST /cloud/project/delete 删除云端单个项目备份
  *  - POST /cloud/assets/push   增量推送全局资产库（冲突返回 409）
  *  - POST /cloud/assets/pull   增量拉取全局资产库（冲突返回 409）
  */
 import { basename, isAbsolute, join, resolve } from 'node:path'
 
 import {
+  type CloudProviderId,
   CloudSyncError,
   type CloudOverviewResult,
   checkProjectCloudStatus,
+  connectHuaweiObs,
   deleteRemoteProject,
-  disconnectOneDrive,
+  disconnectCloud,
   formatNetworkError,
   getCloudOverview,
   getCloudStatus,
   isInsideDir,
+  type OneDrivePublicStatus,
   pollDeviceLogin,
   pullAssets,
   pullProject,
@@ -109,12 +114,15 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
   let taskSeq = 0
 
   const OVERVIEW_CACHE_TTL_MS = 60_000
-  let overviewCache: { result: CloudOverviewResult; fetchedAt: number; remoteRoot: string } | null = null
+  let overviewCache: { result: CloudOverviewResult; fetchedAt: number; cacheKey: string } | null = null
   let overviewInFlight: {
-    remoteRoot: string
+    cacheKey: string
     promise: Promise<{ result: CloudOverviewResult; fetchedAt: number }>
   } | null = null
   let overviewEpoch = 0
+
+  const overviewCacheKeyOf = (st: OneDrivePublicStatus): string =>
+    `${st.provider}|${st.obs?.endpoint ?? ''}|${st.obs?.bucket ?? ''}|${st.remoteRoot}`
 
   const invalidateOverviewCache = (): void => {
     overviewEpoch += 1
@@ -195,12 +203,14 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
         const st = getCloudStatus(deps.stateDir)
         return sendJson(res, 200, {
           ok: true,
+          provider: st.provider,
           clientId: st.clientId,
           remoteRoot: st.remoteRoot,
           proxyUrl: st.proxyUrl,
           autoSync: st.autoSync,
           connected: st.connected,
           account: st.account,
+          obs: st.obs,
           updatedAt: st.updatedAt,
         })
       },
@@ -224,6 +234,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
         const st = getCloudStatus(deps.stateDir)
         return sendJson(res, 200, {
           ok: true,
+          provider: st.provider,
           connected: st.connected,
           autoSync: st.autoSync,
           syncing: activeSnap != null,
@@ -248,16 +259,54 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         try {
+          const provider = typeof body.provider === 'string' ? (body.provider as CloudProviderId) : undefined
           const clientId = typeof body.clientId === 'string' ? body.clientId : undefined
           const remoteRoot = typeof body.remoteRoot === 'string' ? body.remoteRoot : undefined
           const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
           const autoSync = typeof body.autoSync === 'boolean' ? body.autoSync : undefined
-          const st = saveCloudConfig(deps.stateDir, { clientId, remoteRoot, proxyUrl, autoSync })
+          const rawObs = body.obs != null && typeof body.obs === 'object' && !Array.isArray(body.obs)
+            ? body.obs as Record<string, unknown>
+            : undefined
+          const obs = rawObs != null
+            ? {
+                ...(typeof rawObs.endpoint === 'string' ? { endpoint: rawObs.endpoint } : {}),
+                ...(typeof rawObs.bucket === 'string' ? { bucket: rawObs.bucket } : {}),
+                ...(typeof rawObs.accessKeyId === 'string' ? { accessKeyId: rawObs.accessKeyId } : {}),
+                ...(typeof rawObs.secretAccessKey === 'string' ? { secretAccessKey: rawObs.secretAccessKey } : {}),
+              }
+            : undefined
+          const st = saveCloudConfig(deps.stateDir, { provider, clientId, remoteRoot, proxyUrl, autoSync, obs })
           invalidateOverviewCache()
           daemon?.onConfigChanged()
           return sendJson(res, 200, { ok: true, ...st })
         } catch (e) {
           return sendCloudError(res, e, '保存云同步配置失败')
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/cloud/obs/connect',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        try {
+          const endpoint = typeof body.endpoint === 'string' ? body.endpoint : undefined
+          const bucket = typeof body.bucket === 'string' ? body.bucket : undefined
+          const accessKeyId = typeof body.accessKeyId === 'string' ? body.accessKeyId : undefined
+          const secretAccessKey = typeof body.secretAccessKey === 'string' ? body.secretAccessKey : undefined
+          const remoteRoot = typeof body.remoteRoot === 'string' ? body.remoteRoot : undefined
+          const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
+          const st = await connectHuaweiObs(
+            deps.stateDir,
+            { endpoint, bucket, accessKeyId, secretAccessKey, remoteRoot, proxyUrl },
+            fetchFn,
+          )
+          invalidateOverviewCache()
+          daemon?.onConfigChanged()
+          return sendJson(res, 200, { ok: true, ...st })
+        } catch (e) {
+          return sendCloudError(res, e, '连接华为云 OBS 失败')
         }
       },
     },
@@ -305,12 +354,12 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
       run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         try {
-          const st = disconnectOneDrive(deps.stateDir)
+          const st = disconnectCloud(deps.stateDir)
           invalidateOverviewCache()
           daemon?.onConfigChanged()
           return sendJson(res, 200, { ok: true, ...st })
         } catch (e) {
-          return sendCloudError(res, e, '退出 OneDrive 登录失败')
+          return sendCloudError(res, e, '断开云端连接失败')
         }
       },
     },
@@ -320,12 +369,12 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
         try {
           const forceRefresh = u.searchParams.get('refresh') === '1' || u.searchParams.get('refresh') === 'true'
           const curStatus = getCloudStatus(deps.stateDir)
-          const remoteRootKey = curStatus.remoteRoot
+          const cacheKey = overviewCacheKeyOf(curStatus)
 
           if (
             !forceRefresh
             && overviewCache != null
-            && overviewCache.remoteRoot === remoteRootKey
+            && overviewCache.cacheKey === cacheKey
             && (Date.now() - overviewCache.fetchedAt) < OVERVIEW_CACHE_TTL_MS
           ) {
             return sendJson(res, 200, {
@@ -337,7 +386,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           }
 
           let flight = overviewInFlight
-          if (flight == null || flight.remoteRoot !== remoteRootKey) {
+          if (flight == null || flight.cacheKey !== cacheKey) {
             const startEpoch = overviewEpoch
             const promise = getCloudOverview({
               stateDir: deps.stateDir,
@@ -347,7 +396,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
             }).then((result) => {
               const fetchedAt = Date.now()
               if (overviewEpoch === startEpoch) {
-                overviewCache = { result, fetchedAt, remoteRoot: result.remoteRoot }
+                overviewCache = { result, fetchedAt, cacheKey }
               }
               return { result, fetchedAt }
             }).finally(() => {
@@ -355,7 +404,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
                 overviewInFlight = null
               }
             })
-            flight = { remoteRoot: remoteRootKey, promise }
+            flight = { cacheKey, promise }
             overviewInFlight = flight
           }
 
@@ -503,7 +552,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           })
           return sendJson(res, 200, result)
         } catch (e) {
-          return sendCloudError(res, e, '推送项目到 OneDrive 失败')
+          return sendCloudError(res, e, '推送项目到云端失败')
         }
       },
     },
@@ -543,7 +592,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           })
           return sendJson(res, 200, result)
         } catch (e) {
-          return sendCloudError(res, e, '从 OneDrive 拉取项目失败')
+          return sendCloudError(res, e, '从云端拉取项目失败')
         }
       },
     },
@@ -597,7 +646,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           deps.log('cloud project delete ' + result.remotePath + ' deleted=' + String(result.deleted))
           return sendJson(res, 200, result)
         } catch (e) {
-          return sendCloudError(res, e, '删除 OneDrive 云端项目失败')
+          return sendCloudError(res, e, '删除云端项目失败')
         } finally {
           daemon?.endManualSync()
         }

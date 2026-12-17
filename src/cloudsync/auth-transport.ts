@@ -8,7 +8,6 @@ import * as https from 'node:https'
 import { hostname } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import * as tls from 'node:tls'
-import { safeNamePart } from '../cover.js'
 import { writeFileAtomic } from '../fsretry.js'
 import type { Board } from '../schema.js'
 
@@ -69,12 +68,31 @@ const MAX_REDIRECTS = 5
  * 类型定义
  * ============================================================================ */
 
+export type CloudProviderId = 'onedrive' | 'huawei-obs'
+
+export interface ObsAuthConfig {
+  endpoint: string
+  bucket: string
+  accessKeyId: string
+  secretAccessKey: string
+  verifiedAt?: string
+}
+
+export interface ObsPublicConfig {
+  endpoint: string
+  bucket: string
+  accessKeyId: string
+  hasSecretKey: boolean
+  verifiedAt: string | null
+}
+
 export interface OneDriveAccount {
   displayName?: string
   email?: string
 }
 
 export interface OneDriveAuthConfig {
+  provider?: CloudProviderId
   clientId: string
   remoteRoot: string
   proxyUrl?: string
@@ -83,17 +101,20 @@ export interface OneDriveAuthConfig {
   refreshToken?: string
   expiresAt?: number
   account?: OneDriveAccount
+  obs?: ObsAuthConfig
   updatedAt?: string
 }
 
-/** 对外公开的云同步配置状态（严禁包含 accessToken / refreshToken） */
+/** 对外公开的云同步配置状态（严禁包含 accessToken / refreshToken / secretAccessKey） */
 export interface OneDrivePublicStatus {
+  provider: CloudProviderId
   clientId: string
   remoteRoot: string
   proxyUrl: string
   autoSync: boolean
   connected: boolean
   account: OneDriveAccount | null
+  obs: ObsPublicConfig | null
   updatedAt: string | null
 }
 
@@ -159,6 +180,8 @@ export interface SyncProgressEvent {
 
 export interface LocalSyncState {
   schema: typeof LOCAL_SYNC_STATE_SCHEMA
+  provider?: CloudProviderId
+  obsBucket?: string
   baseBoardVersion: number
   remoteUpdatedAt: string
   lastSyncAt: string
@@ -175,31 +198,6 @@ export type SyncStatus =
   | 'local_only'
   | 'remote_only'
 
-export interface ProjectOverviewItem {
-  projectName: string
-  displayName: string
-  projectDir: string | null
-  status: SyncStatus
-  localVersion: number | null
-  remoteVersion: number | null
-  baseVersion: number | null
-  lastSyncAt: string | null
-  remoteUpdatedAt: string | null
-  remoteDeviceName: string | null
-  pendingRemoteRenameFrom?: string
-}
-
-export interface AssetsOverview {
-  status: SyncStatus
-  localFileCount: number
-  remoteFileCount: number
-  localVersion: number | null
-  remoteVersion: number | null
-  lastSyncAt: string | null
-  remoteUpdatedAt: string | null
-  remoteDeviceName: string | null
-}
-
 export interface ProjectCloudCheckResult {
   projectName: string
   status: SyncStatus
@@ -210,75 +208,6 @@ export interface ProjectCloudCheckResult {
   remoteUpdatedAt: string | null
   remoteDeviceName: string | null
 }
-
-export interface CloudOverviewResult {
-  remoteRoot: string
-  projects: ProjectOverviewItem[]
-  assets: AssetsOverview
-}
-
-export interface SyncConflictResult {
-  ok: false
-  conflict: true
-  reason: 'remote_newer' | 'local_newer'
-  localVersion: number
-  remoteVersion: number
-  baseVersion: number
-}
-
-export interface PushProjectSuccess {
-  ok: true
-  projectDir: string
-  projectName: string
-  uploaded: number
-  deleted: number
-  skipped: number
-  uploadedFiles: string[]
-  deletedFiles: string[]
-  boardVersion: number
-  updatedAt: string
-}
-
-export type PushProjectResult = PushProjectSuccess | SyncConflictResult
-
-export interface PullProjectSuccess {
-  ok: true
-  projectDir: string
-  projectName: string
-  downloaded: number
-  deleted: number
-  skipped: number
-  downloadedFiles: string[]
-  deletedFiles: string[]
-  boardVersion: number
-}
-
-export type PullProjectResult = PullProjectSuccess | SyncConflictResult
-
-export interface PushAssetsSuccess {
-  ok: true
-  uploaded: number
-  deleted: number
-  skipped: number
-  uploadedFiles: string[]
-  deletedFiles: string[]
-  boardVersion: number
-  updatedAt: string
-}
-
-export type PushAssetsResult = PushAssetsSuccess | SyncConflictResult
-
-export interface PullAssetsSuccess {
-  ok: true
-  downloaded: number
-  deleted: number
-  skipped: number
-  downloadedFiles: string[]
-  deletedFiles: string[]
-  boardVersion: number
-}
-
-export type PullAssetsResult = PullAssetsSuccess | SyncConflictResult
 
 export class CloudSyncError extends Error {
   code: string
@@ -948,11 +877,28 @@ function authFilePath(stateDir: string): string {
   return join(stateDir, AUTH_FILE_NAME)
 }
 
-function writeAuthFile(stateDir: string, cfg: OneDriveAuthConfig): void {
+export function writeAuthFile(stateDir: string, cfg: OneDriveAuthConfig): void {
   mkdirSync(stateDir, { recursive: true })
   const file = authFilePath(stateDir)
   const proxyUrl = normalizeProxyUrl(cfg.proxyUrl)
+  const hasObs = cfg.obs != null && (
+    cfg.obs.endpoint !== ''
+    || cfg.obs.bucket !== ''
+    || cfg.obs.accessKeyId !== ''
+    || cfg.obs.secretAccessKey !== ''
+    || Boolean(cfg.obs.verifiedAt)
+  )
+  const obsPayload: ObsAuthConfig | undefined = hasObs && cfg.obs != null
+    ? {
+        endpoint: cfg.obs.endpoint,
+        bucket: cfg.obs.bucket,
+        accessKeyId: cfg.obs.accessKeyId,
+        secretAccessKey: cfg.obs.secretAccessKey,
+        ...(cfg.obs.verifiedAt ? { verifiedAt: cfg.obs.verifiedAt } : {}),
+      }
+    : undefined
   const payload: OneDriveAuthConfig = {
+    ...(cfg.provider != null ? { provider: cfg.provider } : {}),
     clientId: cfg.clientId,
     remoteRoot: normalizeRemoteRoot(cfg.remoteRoot),
     ...(proxyUrl !== '' ? { proxyUrl } : {}),
@@ -961,6 +907,7 @@ function writeAuthFile(stateDir: string, cfg: OneDriveAuthConfig): void {
     ...(cfg.refreshToken ? { refreshToken: cfg.refreshToken } : {}),
     ...(typeof cfg.expiresAt === 'number' && Number.isFinite(cfg.expiresAt) ? { expiresAt: cfg.expiresAt } : {}),
     ...(cfg.account != null ? { account: cfg.account } : {}),
+    ...(obsPayload != null ? { obs: obsPayload } : {}),
     updatedAt: cfg.updatedAt ?? new Date().toISOString(),
   }
   writeFileAtomic(file, JSON.stringify(payload, null, 2) + '\n', 'utf8')
@@ -977,6 +924,9 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown
     if (!isPlainObject(raw)) return { clientId: '', remoteRoot: DEFAULT_REMOTE_ROOT, autoSync: true }
+    const provider: CloudProviderId | undefined = raw.provider === 'huawei-obs'
+      ? 'huawei-obs'
+      : (raw.provider === 'onedrive' ? 'onedrive' : undefined)
     const clientId = typeof raw.clientId === 'string' ? raw.clientId.trim() : ''
     let remoteRoot = DEFAULT_REMOTE_ROOT
     if (typeof raw.remoteRoot === 'string' && raw.remoteRoot.trim() !== '') {
@@ -994,7 +944,30 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
           ...(typeof accountRaw.email === 'string' && accountRaw.email.trim() !== '' ? { email: accountRaw.email.trim() } : {}),
         }
       : undefined
+    let obs: ObsAuthConfig | undefined
+    if (isPlainObject(raw.obs)) {
+      let endpoint = ''
+      if (typeof raw.obs.endpoint === 'string' && raw.obs.endpoint.trim() !== '') {
+        try { endpoint = normalizeObsEndpoint(raw.obs.endpoint) } catch { endpoint = raw.obs.endpoint.trim() }
+      }
+      const bucket = typeof raw.obs.bucket === 'string' ? raw.obs.bucket.trim() : ''
+      const accessKeyId = typeof raw.obs.accessKeyId === 'string' ? raw.obs.accessKeyId.trim() : ''
+      const secretAccessKey = typeof raw.obs.secretAccessKey === 'string' ? raw.obs.secretAccessKey : ''
+      const verifiedAt = typeof raw.obs.verifiedAt === 'string' && raw.obs.verifiedAt.trim() !== ''
+        ? raw.obs.verifiedAt.trim()
+        : undefined
+      if (endpoint !== '' || bucket !== '' || accessKeyId !== '' || secretAccessKey !== '' || verifiedAt != null) {
+        obs = {
+          endpoint,
+          bucket,
+          accessKeyId,
+          secretAccessKey,
+          ...(verifiedAt != null ? { verifiedAt } : {}),
+        }
+      }
+    }
     return {
+      ...(provider != null ? { provider } : {}),
       clientId,
       remoteRoot,
       ...(proxyUrl !== '' ? { proxyUrl } : {}),
@@ -1003,6 +976,7 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
       ...(typeof raw.refreshToken === 'string' && raw.refreshToken !== '' ? { refreshToken: raw.refreshToken } : {}),
       ...(typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) ? { expiresAt: raw.expiresAt } : {}),
       ...(account != null ? { account } : {}),
+      ...(obs != null ? { obs } : {}),
       ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
     }
   } catch {
@@ -1010,31 +984,84 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
   }
 }
 
-function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
+export function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
+  const provider: CloudProviderId = cfg.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  const obsPublic: ObsPublicConfig | null = cfg.obs != null
+    ? {
+        endpoint: cfg.obs.endpoint,
+        bucket: cfg.obs.bucket,
+        accessKeyId: cfg.obs.accessKeyId,
+        hasSecretKey: Boolean(cfg.obs.secretAccessKey),
+        verifiedAt: cfg.obs.verifiedAt ?? null,
+      }
+    : null
+  if (provider === 'huawei-obs') {
+    const connected = Boolean(
+      cfg.obs?.endpoint
+      && cfg.obs?.bucket
+      && cfg.obs?.accessKeyId
+      && cfg.obs?.secretAccessKey
+      && cfg.obs?.verifiedAt,
+    )
+    return {
+      provider,
+      clientId: cfg.clientId,
+      remoteRoot: cfg.remoteRoot,
+      proxyUrl: cfg.proxyUrl ?? '',
+      autoSync: cfg.autoSync !== false,
+      connected,
+      account: connected
+        ? { displayName: '华为云 OBS · ' + cfg.obs!.bucket, email: cfg.obs!.endpoint }
+        : null,
+      obs: obsPublic,
+      updatedAt: cfg.updatedAt ?? null,
+    }
+  }
   const hasToken = Boolean(cfg.refreshToken)
     || Boolean(cfg.accessToken && (cfg.expiresAt == null || cfg.expiresAt > Date.now()))
   return {
+    provider,
     clientId: cfg.clientId,
     remoteRoot: cfg.remoteRoot,
     proxyUrl: cfg.proxyUrl ?? '',
     autoSync: cfg.autoSync !== false,
     connected: hasToken,
     account: cfg.account ?? null,
+    obs: obsPublic,
     updatedAt: cfg.updatedAt ?? null,
   }
 }
 
-/** 读取公开配置与连接状态（严禁暴露 accessToken / refreshToken） */
+/** 读取公开配置与连接状态（严禁暴露 accessToken / refreshToken / secretAccessKey） */
 export function getCloudStatus(stateDir: string): OneDrivePublicStatus {
   return toPublicStatus(readAuthConfig(stateDir))
 }
 
-/** 保存 clientId、remoteRoot、可选 proxyUrl 与 autoSync（clientId 变更时自动清理旧 Token） */
+/** 保存多云配置（切换 provider 时保留另一厂商已保存字段；变更核心凭据时自动失效旧认证状态） */
 export function saveCloudConfig(
   stateDir: string,
-  input: { clientId?: string; remoteRoot?: string; proxyUrl?: string; autoSync?: boolean },
+  input: {
+    provider?: CloudProviderId
+    clientId?: string
+    remoteRoot?: string
+    proxyUrl?: string
+    autoSync?: boolean
+    obs?: {
+      endpoint?: string
+      bucket?: string
+      accessKeyId?: string
+      secretAccessKey?: string
+    }
+  },
 ): OneDrivePublicStatus {
   const prev = readAuthConfig(stateDir)
+  let nextProvider = prev.provider
+  if (input.provider !== undefined) {
+    if (input.provider !== 'onedrive' && input.provider !== 'huawei-obs') {
+      throw new CloudSyncError('不支持的云存储类型：' + String(input.provider), 'INVALID_PROVIDER', 400)
+    }
+    nextProvider = input.provider
+  }
   const nextClientId = input.clientId !== undefined ? String(input.clientId).trim() : prev.clientId
   const nextRemoteRoot = input.remoteRoot !== undefined
     ? normalizeRemoteRoot(input.remoteRoot)
@@ -1044,7 +1071,42 @@ export function saveCloudConfig(
     : (prev.proxyUrl ?? '')
   const nextAutoSync = typeof input.autoSync === 'boolean' ? input.autoSync : prev.autoSync
   const clientChanged = prev.clientId !== '' && nextClientId !== prev.clientId
+
+  let nextObs: ObsAuthConfig | undefined = prev.obs
+  if (input.obs !== undefined) {
+    const prevObs = prev.obs
+    const nextEndpoint = input.obs.endpoint !== undefined
+      ? (input.obs.endpoint.trim() === '' ? '' : normalizeObsEndpoint(input.obs.endpoint))
+      : (prevObs?.endpoint ?? '')
+    const nextBucket = input.obs.bucket !== undefined
+      ? (input.obs.bucket.trim() === '' ? '' : validateObsBucket(input.obs.bucket))
+      : (prevObs?.bucket ?? '')
+    const nextAccessKeyId = input.obs.accessKeyId !== undefined
+      ? String(input.obs.accessKeyId).trim()
+      : (prevObs?.accessKeyId ?? '')
+    const nextSecretAccessKey = input.obs.secretAccessKey !== undefined
+      ? String(input.obs.secretAccessKey)
+      : (prevObs?.secretAccessKey ?? '')
+    const obsChanged = nextEndpoint !== (prevObs?.endpoint ?? '')
+      || nextBucket !== (prevObs?.bucket ?? '')
+      || nextAccessKeyId !== (prevObs?.accessKeyId ?? '')
+      || nextSecretAccessKey !== (prevObs?.secretAccessKey ?? '')
+    const nextVerifiedAt = (!obsChanged && nextSecretAccessKey !== '') ? prevObs?.verifiedAt : undefined
+    if (nextEndpoint !== '' || nextBucket !== '' || nextAccessKeyId !== '' || nextSecretAccessKey !== '' || nextVerifiedAt != null) {
+      nextObs = {
+        endpoint: nextEndpoint,
+        bucket: nextBucket,
+        accessKeyId: nextAccessKeyId,
+        secretAccessKey: nextSecretAccessKey,
+        ...(nextVerifiedAt != null ? { verifiedAt: nextVerifiedAt } : {}),
+      }
+    } else {
+      nextObs = undefined
+    }
+  }
+
   const next: OneDriveAuthConfig = {
+    ...(nextProvider != null ? { provider: nextProvider } : {}),
     clientId: nextClientId,
     remoteRoot: nextRemoteRoot,
     ...(nextProxyUrl !== '' ? { proxyUrl: nextProxyUrl } : {}),
@@ -1053,25 +1115,50 @@ export function saveCloudConfig(
     ...(!clientChanged && prev.refreshToken ? { refreshToken: prev.refreshToken } : {}),
     ...(!clientChanged && prev.expiresAt != null ? { expiresAt: prev.expiresAt } : {}),
     ...(!clientChanged && prev.account != null ? { account: prev.account } : {}),
+    ...(nextObs != null ? { obs: nextObs } : {}),
     updatedAt: new Date().toISOString(),
   }
   writeAuthFile(stateDir, next)
   return toPublicStatus(next)
 }
 
-/** 断开 OneDrive 连接：清除 Token 与账号信息，保留 clientId、remoteRoot、proxyUrl 与 autoSync 以便重新登录 */
+/** 按当前激活 provider 断开云端连接（保留非敏感配置与另一厂商凭据） */
 export function disconnectOneDrive(stateDir: string): OneDrivePublicStatus {
   const prev = readAuthConfig(stateDir)
+  const activeProvider: CloudProviderId = prev.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  if (activeProvider === 'huawei-obs') {
+    const nextObs: ObsAuthConfig | undefined = prev.obs != null
+      ? {
+          endpoint: prev.obs.endpoint,
+          bucket: prev.obs.bucket,
+          accessKeyId: prev.obs.accessKeyId,
+          secretAccessKey: '',
+        }
+      : undefined
+    const next: OneDriveAuthConfig = {
+      ...prev,
+      provider: 'huawei-obs',
+      ...(nextObs != null ? { obs: nextObs } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    writeAuthFile(stateDir, next)
+    return toPublicStatus(next)
+  }
   const next: OneDriveAuthConfig = {
+    ...(prev.provider != null ? { provider: prev.provider } : {}),
     clientId: prev.clientId,
     remoteRoot: prev.remoteRoot,
     ...(prev.proxyUrl ? { proxyUrl: prev.proxyUrl } : {}),
     autoSync: prev.autoSync,
+    ...(prev.obs != null ? { obs: prev.obs } : {}),
     updatedAt: new Date().toISOString(),
   }
   writeAuthFile(stateDir, next)
   return toPublicStatus(next)
 }
+
+/** `disconnectOneDrive` 的多云语义别名 */
+export const disconnectCloud = disconnectOneDrive
 
 async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
   try {
@@ -1196,6 +1283,7 @@ export async function pollDeviceLogin(
   } catch { /* 拉取资料失败不阻断登录成功 */ }
 
   writeAuthFile(stateDir, {
+    provider: 'onedrive',
     clientId,
     remoteRoot,
     ...(proxyUrl !== '' ? { proxyUrl } : {}),
@@ -1204,6 +1292,7 @@ export async function pollDeviceLogin(
     ...(refreshToken ? { refreshToken } : {}),
     expiresAt,
     account,
+    ...(prev.obs != null ? { obs: prev.obs } : {}),
     updatedAt: new Date().toISOString(),
   })
   return { status: 'connected', account }
@@ -1731,8 +1820,16 @@ export function readLocalSyncStateFile(file: string): LocalSyncState | null {
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as unknown
     if (!isPlainObject(raw)) return null
+    const provider: CloudProviderId | undefined = raw.provider === 'huawei-obs'
+      ? 'huawei-obs'
+      : (raw.provider === 'onedrive' ? 'onedrive' : undefined)
+    const obsBucket = typeof raw.obsBucket === 'string' && raw.obsBucket.trim() !== ''
+      ? raw.obsBucket.trim()
+      : undefined
     return {
       schema: LOCAL_SYNC_STATE_SCHEMA,
+      ...(provider != null ? { provider } : {}),
+      ...(obsBucket != null ? { obsBucket } : {}),
       baseBoardVersion: typeof raw.baseBoardVersion === 'number' && Number.isFinite(raw.baseBoardVersion) ? raw.baseBoardVersion : 0,
       remoteUpdatedAt: typeof raw.remoteUpdatedAt === 'string' ? raw.remoteUpdatedAt : '',
       lastSyncAt: typeof raw.lastSyncAt === 'string' ? raw.lastSyncAt : '',
@@ -1745,6 +1842,72 @@ export function readLocalSyncStateFile(file: string): LocalSyncState | null {
   } catch {
     return null
   }
+}
+
+/**
+ * 校验并规范化华为云 OBS Endpoint：
+ *  - 去除首尾空白、自动剥离 `https://` 或 `http://` 前缀与尾部 `/`；
+ *  - 禁止包含路径、查询串、空格或非法字符；
+ *  - 支持公有云标准域名（如 `obs.cn-north-4.myhuaweicloud.com`）与自定义 HTTPS 域名（允许可选 `:port`）。
+ */
+export function normalizeObsEndpoint(raw: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  const stripped = trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  if (stripped === '') {
+    throw new CloudSyncError('华为云 OBS Endpoint 不能为空', 'INVALID_OBS_CONFIG', 400)
+  }
+  if (/[\s/?#@\\\u0000-\u001f]/.test(stripped)) {
+    throw new CloudSyncError(
+      '华为云 OBS Endpoint 不能包含路径、空格或非法字符（示例：obs.cn-north-4.myhuaweicloud.com）：' + raw,
+      'INVALID_OBS_CONFIG',
+      400,
+    )
+  }
+  const m = /^([a-zA-Z0-9.-]+)(?::(\d{1,5}))?$/.exec(stripped)
+  if (m == null) {
+    throw new CloudSyncError(
+      '华为云 OBS Endpoint 域名格式非法（示例：obs.cn-north-4.myhuaweicloud.com）：' + raw,
+      'INVALID_OBS_CONFIG',
+      400,
+    )
+  }
+  const host = m[1].toLowerCase()
+  const portStr = m[2]
+  if (host.length > 253 || host.startsWith('.') || host.endsWith('.') || host.includes('..')) {
+    throw new CloudSyncError('华为云 OBS Endpoint 域名格式非法：' + raw, 'INVALID_OBS_CONFIG', 400)
+  }
+  for (const label of host.split('.')) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      throw new CloudSyncError('华为云 OBS Endpoint 域名格式非法：' + raw, 'INVALID_OBS_CONFIG', 400)
+    }
+  }
+  if (portStr !== undefined) {
+    const port = Number(portStr)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new CloudSyncError('华为云 OBS Endpoint 端口号非法（有效范围 1–65535）：' + raw, 'INVALID_OBS_CONFIG', 400)
+    }
+    return `${host}:${port}`
+  }
+  return host
+}
+
+/** 校验华为云 OBS 桶名规范（3–63 位小写字母、数字、`-`、`.`，首尾为字母或数字，不含 `..` 且非 IPv4） */
+export function validateObsBucket(raw: string): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (
+    s.length < 3
+    || s.length > 63
+    || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(s)
+    || s.includes('..')
+    || /^\d+(?:\.\d+){3}$/.test(s)
+  ) {
+    throw new CloudSyncError(
+      '华为云 OBS 桶名不合法（需 3–63 位小写字母、数字、- 或 .，首尾为字母或数字，不能含连续 .. 或为 IPv4）：' + raw,
+      'INVALID_OBS_CONFIG',
+      400,
+    )
+  }
+  return s
 }
 
 export function writeLocalSyncStateFile(file: string, state: LocalSyncState): void {
@@ -1760,15 +1923,7 @@ export function assetsSyncStatePath(stateDir: string): string {
   return join(stateDir, ASSETS_SYNC_STATE_FILE)
 }
 
-export async function fetchRemoteManifest(
-  token: string,
-  scopeRemotePath: string,
-  fetchFn?: FetchFn,
-  proxyUrl?: string,
-  signal?: AbortSignal,
-  baseDelayMs?: number,
-): Promise<SyncManifest | null> {
-  const buf = await downloadFile(token, `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`, fetchFn, proxyUrl, baseDelayMs, signal)
+export function parseSyncManifestBuffer(buf: Buffer | null): SyncManifest | null {
   if (buf == null) return null
   try {
     const raw = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')) as unknown
@@ -1806,74 +1961,14 @@ export async function fetchRemoteManifest(
   }
 }
 
-/* ============================================================================
- * 状态总览 / 增量推送 / 增量拉取
- * ============================================================================ */
-
-export function computeProjectSyncStatus(
-  hasLocal: boolean,
-  hasRemote: boolean,
-  localVersion: number,
-  remoteManifest: SyncManifest | null,
-  localState: LocalSyncState | null,
-): SyncStatus {
-  if (hasLocal && !hasRemote) return 'local_only'
-  if (!hasLocal && hasRemote) return 'remote_only'
-  if (!hasLocal && !hasRemote) return 'synced'
-  const remoteVersion = remoteManifest?.boardVersion ?? 0
-  const remoteUpdatedAt = remoteManifest?.updatedAt ?? ''
-  if (localState == null) return 'conflict'
-  const localAhead = localVersion > localState.baseBoardVersion
-  const remoteAhead = remoteVersion > localState.baseBoardVersion
-    || (remoteUpdatedAt !== '' && localState.remoteUpdatedAt !== '' && remoteUpdatedAt !== localState.remoteUpdatedAt)
-  if (localAhead && remoteAhead) return 'conflict'
-  if (localAhead) return 'local_ahead'
-  if (remoteAhead) return 'remote_ahead'
-  return 'synced'
-}
-
-/**
- * 极轻量单项目云端状态检查：仅发起 1 次 GET 读取远端 `<remoteRoot>/projects/<项目名>/.sync-manifest.json`，
- * 不扫描其他项目与资产库，对比本地 board.version 与 sync-state.json 的 baseBoardVersion。
- */
-export async function checkProjectCloudStatus(
-  stateDir: string,
-  projectDir: string,
+export async function fetchRemoteManifest(
+  token: string,
+  scopeRemotePath: string,
   fetchFn?: FetchFn,
-  projectNameOverride?: string,
-): Promise<ProjectCloudCheckResult> {
-  const dir = resolve(projectDir)
-  const localDirExists = existsSync(dir) && statSync(dir).isDirectory()
-  const boardInfo = localDirExists
-    ? readBoardVersionOf(dir)
-    : { version: 0, displayName: basename(dir), hasBoard: false }
-  const hasLocal = localDirExists && boardInfo.hasBoard
-  const localState = localDirExists ? readLocalSyncStateFile(projectSyncStatePath(dir)) : null
-
-  const rawName = (projectNameOverride ?? '').trim() || basename(dir)
-  const projectName = validateProjectName(safeNamePart(rawName) || rawName)
-
-  const token = await ensureValidAccessToken(stateDir, fetchFn)
-  const cfg = readAuthConfig(stateDir)
-  const scopeRemotePath = `${cfg.remoteRoot}/projects/${projectName}`
-  const remoteManifest = await fetchRemoteManifest(token, scopeRemotePath, fetchFn, cfg.proxyUrl)
-
-  const status = computeProjectSyncStatus(
-    hasLocal,
-    remoteManifest != null,
-    boardInfo.version,
-    remoteManifest,
-    localState,
-  )
-
-  return {
-    projectName,
-    status,
-    localVersion: hasLocal ? boardInfo.version : null,
-    remoteVersion: remoteManifest != null ? remoteManifest.boardVersion : null,
-    baseVersion: localState?.baseBoardVersion ?? null,
-    lastSyncAt: localState?.lastSyncAt || null,
-    remoteUpdatedAt: remoteManifest?.updatedAt || null,
-    remoteDeviceName: remoteManifest?.deviceName || null,
-  }
+  proxyUrl?: string,
+  signal?: AbortSignal,
+  baseDelayMs?: number,
+): Promise<SyncManifest | null> {
+  const buf = await downloadFile(token, `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`, fetchFn, proxyUrl, baseDelayMs, signal)
+  return parseSyncManifestBuffer(buf)
 }

@@ -1217,6 +1217,7 @@ function Work(props: {
             h('button', {
               className: 'sw-btn sw-h1-tool sw-h1-cloud',
               title: formatCloudButtonTitle({
+                provider: cloudAuto.provider,
                 connected: cloudAuto.connected,
                 tone: cloudToneOfAutoState(cloudAuto),
                 lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,

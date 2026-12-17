@@ -9,6 +9,7 @@ import { FormatLibraryModal } from './format-manager.js'
 import { SkillManagerModal } from './skill-manager.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal, cloudIconSvg } from './cloudsync-modal.js'
+import { cloudProviderLabel } from './cloudsync-config-logic.js'
 import { BillingModal } from './billing-modal.js'
 import { PluginConfigModal } from './plugin-config-modal.js'
 import {
@@ -273,15 +274,16 @@ export function Entry(props: {
       const next = parseCloudAutoState(raw)
       setCloudAuto(next)
 
+      const providerLabel = cloudProviderLabel(next.provider)
       if (cloudPullSeqInitRef.current === null) {
         cloudPullSeqInitRef.current = next.lastPullSeq
       } else if (next.lastPullSeq > cloudPullSeqInitRef.current) {
         cloudPullSeqInitRef.current = next.lastPullSeq
         void load()
         if (next.lastPulledProjects.length > 0) {
-          props.toast('☁ 已自动从 OneDrive 同步：' + next.lastPulledProjects.join('、'))
+          props.toast(`☁ 已自动从 ${providerLabel} 同步：` + next.lastPulledProjects.join('、'))
         } else if (next.lastPullAssetsAt != null) {
-          props.toast('☁ 已自动从 OneDrive 同步全局资产库')
+          props.toast(`☁ 已自动从 ${providerLabel} 同步全局资产库`)
         }
       }
 
@@ -290,8 +292,8 @@ export function Entry(props: {
       } else if (next.lastPushAt != null && next.lastPushAt !== cloudPushAtInitRef.current) {
         cloudPushAtInitRef.current = next.lastPushAt
         props.toast(next.lastPushedSummary
-          ? `☁ 已自动同步到 OneDrive（${next.lastPushedSummary}）`
-          : '☁ 已自动同步到 OneDrive')
+          ? `☁ 已自动同步到 ${providerLabel}（${next.lastPushedSummary}）`
+          : `☁ 已自动同步到 ${providerLabel}`)
       }
     } catch { /* 离线或网络波动时静默跳过，不阻塞首页 */ }
   }
@@ -765,9 +767,10 @@ export function Entry(props: {
       setDelDlg(null)
       setDelFolder(false)
       setDelCloud(false)
+      const cloudLabel = cloudProviderLabel(cloudAuto.provider)
       const cloudNote = j.cloudDeleteWarning
         ? '（' + j.cloudDeleteWarning + '）'
-        : (withCloud ? (j.deletedCloud ? '（已同步移除 OneDrive 云端备份）' : '（云端无对应备份）') : '')
+        : (withCloud ? (j.deletedCloud ? `（已同步移除 ${cloudLabel} 云端备份）` : '（云端无对应备份）') : '')
       props.toast(
         (j.deletedFolder === true
           ? '已彻底删除项目与本地文件夹：' + d.name
@@ -920,6 +923,7 @@ export function Entry(props: {
 
   const mk = buildMark(build)
   const cloudBtnTitle = formatCloudButtonTitle({
+    provider: cloudAuto.provider,
     connected: cloudAuto.connected,
     tone: cloudToneOfAutoState(cloudAuto),
     lastSyncAt: cloudAuto.lastSyncAt ? fmtLocalFull(cloudAuto.lastSyncAt) : null,
@@ -2041,10 +2045,12 @@ export function Entry(props: {
               : '将从工作台移除该项目并清除编排进度与运行记录，不可恢复。',
             h('br'),
             delCloud && cloudAuto.connected
-              ? '将同时移除 OneDrive 云盘中的同名项目备份（移入 OneDrive 回收站）。'
+              ? (cloudAuto.provider === 'huawei-obs'
+                ? '将同时删除华为云 OBS 桶中的同名项目备份对象（若桶未开启多版本控制则无法恢复）。'
+                : '将同时移除 OneDrive 云盘中的同名项目备份（移入 OneDrive 回收站，可找回）。')
               : (delFolder
-                ? '未勾选删除云端备份时，OneDrive 云盘备份会保留且不会自动拉回（后续也可在「云同步」中随时删除）。'
-                : '本地文件夹中的正文、成品文档与参考素材都会保留；未勾选删除云端备份时，云盘备份会保留且不会自动拉回。'),
+                ? `未勾选删除云端备份时，${cloudProviderLabel(cloudAuto.provider)} 云端备份会保留且不会自动拉回（后续也可在「云同步」中随时删除）。`
+                : '本地文件夹中的正文、成品文档与参考素材都会保留；未勾选删除云端备份时，云端备份会保留且不会自动拉回。'),
           ),
           h('div', { className: 'sw-hint', style: { wordBreak: 'break-all' } }, delDlg.dir),
           h(
@@ -2075,7 +2081,9 @@ export function Entry(props: {
               h(
                 'span',
                 { style: delCloud ? { color: 'var(--sw-danger, #dc2626)', fontWeight: 600 } : undefined },
-                '同时删除 OneDrive 云端项目备份（移入 OneDrive 回收站）',
+                cloudAuto.provider === 'huawei-obs'
+                  ? '同时删除华为云 OBS 云端项目备份（直接删除对象，未开多版本不可恢复）'
+                  : '同时删除 OneDrive 云端项目备份（移入 OneDrive 回收站）',
               ),
             )
             : null,

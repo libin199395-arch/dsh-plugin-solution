@@ -1438,6 +1438,12 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-cs-ver,
 [data-sw-theme="dark"] .sw-cs-conflict-desc{color:#d4d4d8}
 [data-sw-theme="dark"] .sw-cs-switch{background:#3f3f46}
+[data-sw-theme="dark"] .sw-cs-provider-tabs{background:#141416;border-color:#2a2a2f}
+[data-sw-theme="dark"] .sw-cs-provider-tab{color:#a1a1aa}
+[data-sw-theme="dark"] .sw-cs-provider-tab:hover:not(:disabled){color:#f4f4f5;background:rgba(255,255,255,.06)}
+[data-sw-theme="dark"] .sw-cs-provider-tab.active{background:#27272a;color:#93c5fd;border-color:#3b82f6;box-shadow:none}
+[data-sw-theme="dark"] .sw-cs-provider-badge{background:rgba(59,130,246,.16);color:#93c5fd;border-color:rgba(59,130,246,.35)}
+[data-sw-theme="dark"] .sw-cs-provider-badge.obs{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.35)}
 
 /* ---- 10. 节点库管理、场景编辑、表单设计、搜索、日志、导入与交接弹窗 ---- */
 [data-sw-theme="dark"] .sw-nlm-left,

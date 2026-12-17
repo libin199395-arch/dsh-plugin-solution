@@ -4,6 +4,7 @@
 import { createElement as h } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { parseCloudAutoState, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
+import { cloudProviderLabel } from './cloudsync-config-logic.js'
 import { dialogName, writeCurrent, type FilterKey } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
@@ -151,6 +152,7 @@ const loadUsage = async (): Promise<number> => {
       const curDisplayName = props.name.trim().toLowerCase()
       const curNormPath = normPath(path)
 
+      const providerLabel = cloudProviderLabel(next.provider)
       if (cloudPullSeqInitRef.current === null) {
         cloudPullSeqInitRef.current = next.lastPullSeq
       } else if (next.lastPullSeq > cloudPullSeqInitRef.current) {
@@ -161,7 +163,7 @@ const loadUsage = async (): Promise<number> => {
         })
         if (hitCur) {
           void refresh()
-          props.toast('☁ 已自动从 OneDrive 同步当前项目最新内容')
+          props.toast(`☁ 已自动从 ${providerLabel} 同步当前项目最新内容`)
         }
       }
 
@@ -170,8 +172,8 @@ const loadUsage = async (): Promise<number> => {
       } else if (next.lastPushAt != null && next.lastPushAt !== cloudPushAtInitRef.current) {
         cloudPushAtInitRef.current = next.lastPushAt
         props.toast(next.lastPushedSummary
-          ? `☁ 已自动同步到 OneDrive（${next.lastPushedSummary}）`
-          : '☁ 已自动同步到 OneDrive')
+          ? `☁ 已自动同步到 ${providerLabel}（${next.lastPushedSummary}）`
+          : `☁ 已自动同步到 ${providerLabel}`)
       }
     } catch { /* 离线或网络波动时静默跳过 */ }
   }

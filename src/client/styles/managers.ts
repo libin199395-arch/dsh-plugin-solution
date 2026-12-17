@@ -1783,7 +1783,9 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-cs-acc{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
 .sw-cs-dot-ok{width:9px;height:9px;border-radius:99px;background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.16);flex:none}
 .sw-cs-acc-info{min-width:0;display:flex;flex-direction:column;gap:2px}
-.sw-cs-acc-name{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;font-size:14px;color:var(--sw-ink)}
+.sw-cs-acc-name{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:14px;color:var(--sw-ink)}
+.sw-cs-provider-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:99px;font-size:11.5px;font-weight:600;line-height:18px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;flex:none;white-space:nowrap}
+.sw-cs-provider-badge.obs{background:#fef2f2;color:#b91c1c;border-color:#fecaca}
 .sw-cs-acc-mail{font-size:12.5px;color:var(--sw-mut);word-break:break-all}
 .sw-cs-acc-root{font-size:12px;color:#475569;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-cs-conn-acts{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -1803,6 +1805,14 @@ textarea.sw-input{height:auto;padding:7px 10px}
 .sw-cs-conflict-bar-x:hover{background:#fef3c7}
 .sw-cs-cfg-wrap{margin-top:12px;padding-top:12px;border-top:1px dashed var(--sw-line)}
 .sw-cs-cfg{display:flex;flex-direction:column;gap:10px}
+.sw-cs-provider-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:3px;border-radius:9px;background:#e2e8f0;border:1px solid #cbd5e1}
+.sw-cs-provider-tab{height:32px;padding:0 10px;border:1px solid transparent;border-radius:7px;background:transparent;color:#475569;font:inherit;font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background-color .14s,color .14s,border-color .14s,box-shadow .14s}
+.sw-cs-provider-tab:hover:not(:disabled){color:#0f172a;background:rgba(255,255,255,.55)}
+.sw-cs-provider-tab.active{background:#fff;color:#1d4ed8;border-color:#bfdbfe;font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.08)}
+.sw-cs-provider-tab:disabled{opacity:.6;cursor:default}
+.sw-cs-secret-row{display:flex;align-items:center;gap:6px;min-width:0}
+.sw-cs-secret-in{flex:1;min-width:0}
+.sw-cs-secret-toggle{flex:none;height:32px;padding:0 10px}
 .sw-cs-cfg-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .sw-cs-cfg-title{font-size:14px;font-weight:600;color:var(--sw-ink)}
 .sw-cs-guide-btn{border:none;background:transparent;color:#2563eb;font:inherit;font-size:12.5px;cursor:pointer;padding:2px 4px;border-radius:5px}
@@ -1884,6 +1894,7 @@ textarea.sw-input{height:auto;padding:7px 10px}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h{padding-top:calc(8px + env(safe-area-inset-top, 0px))}
   .sw-sheet.sw-kb-sheet>.sw-sheet-b{padding-bottom:env(safe-area-inset-bottom, 0px)}
   .sw-sheet.sw-cloudsync-sheet{width:100vw;max-width:100vw;height:100vh;max-height:100vh;border-radius:0}
+  .sw-cs-form-grid{grid-template-columns:minmax(0,1fr)}
   /* 运行日志手机竖屏：两行卡片（第 1 行节点名+状态/结果徽章；第 2 行时间·耗时·理由摘要）+ 展开区铺满 */
   .sw-log .sw-lhead{display:none}
   .sw-lrow-h.sw-lgrid-units{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:7px 8px;min-height:0}
