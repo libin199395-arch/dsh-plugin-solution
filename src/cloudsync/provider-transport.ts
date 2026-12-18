@@ -55,6 +55,15 @@ import {
   obsUploadFile,
   verifyObsConnection,
 } from './obs-transport.js'
+import {
+  HWDRIVE_DEFAULT_DOMAIN,
+  hwDriveDeleteFile,
+  hwDriveDownloadFile,
+  hwDriveListFolder,
+  hwDriveRenameFolder,
+  hwDriveUploadFile,
+  refreshHwDriveAccessToken,
+} from './hwdrive-transport.js'
 import { recordObsTraffic } from './obs-billing.js'
 
 /** 华为云 OBS `.sync-manifest.json` ETag 缓存上限（超出按最老条目逐出） */
@@ -282,6 +291,7 @@ export function clearObsManifestCacheForTest(): void {
 export type CloudSession =
   | { provider: 'onedrive'; token: string; remoteRoot: string; proxyUrl?: string }
   | { provider: 'huawei-obs'; obs: ObsAuthConfig; remoteRoot: string; proxyUrl?: string; stateDir?: string }
+  | { provider: 'huawei-drive'; token: string; domain: string; remoteRoot: string; proxyUrl?: string }
 
 function obsMetricsHook(stateDir: string | undefined, bucket: string): ObsRequestOptions['onMetrics'] {
   if (typeof stateDir !== 'string' || stateDir.trim() === '') return undefined
@@ -321,9 +331,13 @@ export interface CloudRenameFolderResult {
 }
 
 export function sessionTargetOf(session: CloudSession): CloudTargetDescriptor {
-  return session.provider === 'huawei-obs'
-    ? { provider: 'huawei-obs', obsBucket: session.obs.bucket }
-    : { provider: 'onedrive' }
+  if (session.provider === 'huawei-obs') {
+    return { provider: 'huawei-obs', obsBucket: session.obs.bucket }
+  }
+  if (session.provider === 'huawei-drive') {
+    return { provider: 'huawei-drive' }
+  }
+  return { provider: 'onedrive' }
 }
 
 /** 校验本地 sync-state.json 基线是否属于当前激活的云目标（防跨云盘 / 跨桶基线串台） */
@@ -332,7 +346,9 @@ export function isLocalSyncStateForTarget(
   target: { provider: CloudProviderId; obsBucket?: string },
 ): boolean {
   if (state == null) return false
-  const stateProvider: CloudProviderId = state.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  const stateProvider: CloudProviderId = state.provider === 'huawei-obs'
+    ? 'huawei-obs'
+    : (state.provider === 'huawei-drive' ? 'huawei-drive' : 'onedrive')
   const stateBucket = stateProvider === 'huawei-obs' ? (state.obsBucket ?? '') : ''
   const targetBucket = target.provider === 'huawei-obs' ? (target.obsBucket ?? '') : ''
   return stateProvider === target.provider && stateBucket === targetBucket
@@ -427,7 +443,7 @@ export async function connectHuaweiObs(
   return toPublicStatus(next)
 }
 
-/** 解析当前激活的云同步会话（OneDrive 自动续期 Token，华为云 OBS 校验已验证凭据） */
+/** 解析当前激活的云同步会话（OneDrive / 华为云空间自动续期 Token，华为云 OBS 校验已验证凭据） */
 export async function resolveCloudSession(
   stateDir: string,
   fetchFn?: FetchFn,
@@ -447,6 +463,17 @@ export async function resolveCloudSession(
       remoteRoot: cfg.remoteRoot,
       stateDir,
       ...(cfg.proxyUrl ? { proxyUrl: cfg.proxyUrl } : {}),
+    }
+  }
+  if (cfg.provider === 'huawei-drive') {
+    const token = await refreshHwDriveAccessToken(stateDir, fetchFn, retryDelayMs, signal)
+    const latest = readAuthConfig(stateDir)
+    return {
+      provider: 'huawei-drive',
+      token,
+      domain: latest.hwDrive?.domain || HWDRIVE_DEFAULT_DOMAIN,
+      remoteRoot: latest.remoteRoot,
+      ...(latest.proxyUrl ? { proxyUrl: latest.proxyUrl } : {}),
     }
   }
   const token = await ensureValidAccessToken(stateDir, fetchFn, retryDelayMs, signal)
@@ -489,6 +516,14 @@ export async function cloudUploadFile(
     }
     return uploaded
   }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveUploadFile(session.token, session.domain, remotePath, buf, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
+    })
+  }
   return uploadFile(session.token, remotePath, buf, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
 
@@ -506,6 +541,14 @@ export async function cloudDownloadFile(
       baseDelayMs,
       signal,
       onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
+    })
+  }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveDownloadFile(session.token, session.domain, remotePath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
     })
   }
   return downloadFile(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs, signal)
@@ -531,6 +574,14 @@ export async function cloudDeleteFile(
     } catch { /* ignore */ }
     return deleted
   }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveDeleteFile(session.token, session.domain, remotePath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
+    })
+  }
   return deleteRemoteFile(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
 
@@ -548,6 +599,14 @@ export async function cloudListFolder(
       baseDelayMs,
       signal,
       onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
+    })
+  }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveListFolder(session.token, session.domain, remotePath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
     })
   }
   return listRemoteFolder(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs)
@@ -625,6 +684,14 @@ export async function cloudDeleteFolder(
     invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, remoteDirPath)
     return deleted
   }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveDeleteFile(session.token, session.domain, remoteDirPath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
+    })
+  }
   return deleteRemoteFile(session.token, remoteDirPath, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
 
@@ -654,6 +721,14 @@ export async function cloudRenameFolder(
       invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, newDirPath)
       throw err
     }
+  }
+  if (session.provider === 'huawei-drive') {
+    return hwDriveRenameFolder(session.token, session.domain, oldDirPath, newDirPath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
+    })
   }
   assertNotAborted(signal)
   const cleanNew = newDirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')

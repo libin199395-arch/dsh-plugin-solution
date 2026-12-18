@@ -268,7 +268,7 @@ export async function getCloudOverview(opts: {
 
 /**
  * 按云厂商分流小文件合包阈值：
- * - `onedrive`：保持 256 KiB（`SMALL_FILE_THRESHOLD`），`< 256 KiB` 走 `small-bundle.zip` 减少 Graph API 请求次数；
+ * - `onedrive` / `huawei-drive`：保持 256 KiB（`SMALL_FILE_THRESHOLD`），`< 256 KiB` 走 `small-bundle.zip` 降低云盘 API 请求频率；
  * - `huawei-obs`：阈值为 `0`，全部文件一律以 `storage: 'blob'` 独立存放于 `files/<rel>`，避免改单个小文件触发整包重下流量放大。
  */
 export function smallFileThresholdForProvider(provider: CloudProviderId): number {
@@ -736,7 +736,9 @@ export async function renameRemoteProject(opts: {
   }
   const activeTarget = status.provider === 'huawei-obs'
     ? { provider: 'huawei-obs' as const, obsBucket: status.obs?.bucket ?? '' }
-    : { provider: 'onedrive' as const }
+    : (status.provider === 'huawei-drive'
+      ? { provider: 'huawei-drive' as const }
+      : { provider: 'onedrive' as const })
 
   let oldSafe: string
   let newSafe: string

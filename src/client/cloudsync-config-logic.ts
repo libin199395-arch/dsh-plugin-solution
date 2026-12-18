@@ -3,7 +3,9 @@
  * 提供云服务元数据、华为云 OBS 常用区域预设、表单即时校验、缓存隔离键与动态中文文案。
  */
 
-export type CloudProviderId = 'onedrive' | 'huawei-obs'
+export type CloudProviderId = 'onedrive' | 'huawei-obs' | 'huawei-drive'
+
+export const HWDRIVE_DEFAULT_REDIRECT_URI = 'http://127.0.0.1:53682/callback'
 
 export interface ObsEndpointPreset {
   value: string
@@ -23,17 +25,23 @@ export const HUAWEI_OBS_ENDPOINT_PRESETS: readonly ObsEndpointPreset[] = [
 ] as const
 
 export function normalizeCloudProvider(raw: unknown): CloudProviderId {
-  return raw === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  if (raw === 'huawei-obs') return 'huawei-obs'
+  if (raw === 'huawei-drive') return 'huawei-drive'
+  return 'onedrive'
 }
 
-/** 短名称：'OneDrive' / '华为云 OBS' */
+/** 短名称：'OneDrive' / '华为云 OBS' / '华为云空间' */
 export function cloudProviderLabel(provider?: CloudProviderId | null): string {
-  return provider === 'huawei-obs' ? '华为云 OBS' : 'OneDrive'
+  if (provider === 'huawei-obs') return '华为云 OBS'
+  if (provider === 'huawei-drive') return '华为云空间'
+  return 'OneDrive'
 }
 
-/** 完整名称：'Microsoft OneDrive' / '华为云 OBS' */
+/** 完整名称：'Microsoft OneDrive' / '华为云 OBS' / '华为云空间' */
 export function cloudProviderFullLabel(provider?: CloudProviderId | null): string {
-  return provider === 'huawei-obs' ? '华为云 OBS' : 'Microsoft OneDrive'
+  if (provider === 'huawei-obs') return '华为云 OBS'
+  if (provider === 'huawei-drive') return '华为云空间'
+  return 'Microsoft OneDrive'
 }
 
 /** 云端根目录展示文案 */
@@ -47,10 +55,13 @@ export function formatCloudRootDisplay(
     const bucket = (obsBucket ?? '').trim()
     return bucket !== '' ? `华为云 OBS · ${bucket} / ${root}` : `华为云 OBS / ${root}`
   }
+  if (provider === 'huawei-drive') {
+    return `华为云空间（应用数据区） / ${root}`
+  }
   return `OneDrive / ${root}`
 }
 
-/** 区分回收站与对象直删语义的云端删除二次确认提示 */
+/** 区分回收站、对象直删与应用数据区移除语义的云端删除二次确认提示 */
 export function formatDeleteRemoteNotice(
   provider: CloudProviderId,
   remoteRoot: string,
@@ -65,6 +76,12 @@ export function formatDeleteRemoteNotice(
       return `将直接删除华为云 OBS 桶内对应前缀（${fullPath}）下的云端备份对象（若桶未开启多版本控制则无法恢复）。本机项目文件与编排进度均完整保留，不受影响。`
     }
     return `该项目当前仅保存在华为云 OBS 云端（${fullPath}）。确认后将直接删除桶内对应前缀下的云端备份对象（若桶未开启多版本控制则无法恢复），本机项目文件不受影响。`
+  }
+  if (provider === 'huawei-drive') {
+    if (hasLocalDir) {
+      return `将从华为云空间应用数据区（${fullPath}）移除该项目的云端备份（云端删除后不可在常规网盘目录找回）。本机项目文件与编排进度均完整保留，不受影响。`
+    }
+    return `该项目当前仅保存在华为云空间应用数据区（${fullPath}）。确认后将从华为云空间应用数据区移除该项目的云端备份（云端删除后不可在常规网盘目录找回），本机项目文件不受影响。`
   }
   if (hasLocalDir) {
     return `将从 OneDrive 云盘（${fullPath}）移除该项目的云端备份（移入 OneDrive 回收站，可找回）。本机项目文件与编排进度均完整保留，不受影响。`
@@ -161,16 +178,76 @@ export function validateObsFormInput(input: ObsFormInput): ObsFormValidationResu
   return { ok: true }
 }
 
-/** 生成云同步弹窗轻缓存隔离键（切换云服务 / 桶 / 域名 / 根目录时自动隔离） */
+export interface HwDriveFormInput {
+  clientId: string
+  clientSecret: string
+  redirectUri?: string
+  hasSavedSecret?: boolean
+}
+
+/** 华为云空间授权表单即时校验 */
+export function validateHwDriveFormInput(input: HwDriveFormInput): ObsFormValidationResult {
+  const cid = typeof input.clientId === 'string' ? input.clientId.trim() : ''
+  if (cid === '') {
+    return { ok: false, error: '请填写华为云空间应用 Client ID' }
+  }
+  const secret = typeof input.clientSecret === 'string' ? input.clientSecret : ''
+  if (secret.trim() === '' && input.hasSavedSecret !== true) {
+    return { ok: false, error: '请填写华为云空间应用 Client Secret' }
+  }
+  const rawRedirect = input.redirectUri === undefined
+    ? HWDRIVE_DEFAULT_REDIRECT_URI
+    : (typeof input.redirectUri === 'string' ? input.redirectUri.trim() : '')
+  if (rawRedirect === '') {
+    return { ok: false, error: '请填写回调地址 redirect_uri（需以 http:// 或 https:// 开头）' }
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(rawRedirect)
+  } catch {
+    return { ok: false, error: '回调地址格式不正确（需以 http:// 或 https:// 开头，例如 http://127.0.0.1:53682/callback）' }
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.hostname.trim() === '') {
+    return { ok: false, error: '回调地址仅支持 http:// 或 https:// 协议' }
+  }
+  return { ok: true }
+}
+
+function formatQuotaSizeBytes(bytes: number): string {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx += 1
+  }
+  if (idx === 0) return `${Math.round(val)} B`
+  return `${Number(val.toFixed(1))} ${units[idx]}`
+}
+
+/** 格式化华为云空间容量配额（如 `'已用 12.4 GB / 200 GB'`，无有效数据时返回 `''`） */
+export function formatHwDriveQuota(quota?: { usedSpace?: number; userCapacity?: number } | null): string {
+  if (quota == null) return ''
+  const used = Number(quota.usedSpace)
+  const cap = Number(quota.userCapacity)
+  if (!Number.isFinite(used) || used < 0 || !Number.isFinite(cap) || cap <= 0) {
+    return ''
+  }
+  return `已用 ${formatQuotaSizeBytes(used)} / ${formatQuotaSizeBytes(cap)}`
+}
+
+/** 生成云同步弹窗轻缓存隔离键（切换云服务 / 桶 / 域名 / 华为应用 ID / 根目录时自动隔离） */
 export function cloudModalCacheKey(opts: {
   provider?: CloudProviderId | null
   remoteRoot?: string | null
   obsEndpoint?: string | null
   obsBucket?: string | null
+  hwDriveClientId?: string | null
 }): string {
   const provider = normalizeCloudProvider(opts.provider)
   const root = (opts.remoteRoot ?? '').trim() || 'DSH-方案工作台'
   const ep = provider === 'huawei-obs' ? normalizeObsEndpointText(opts.obsEndpoint ?? '') : ''
   const bucket = provider === 'huawei-obs' ? (opts.obsBucket ?? '').trim() : ''
-  return `${provider}|${ep}|${bucket}|${root}`
+  const hwCid = provider === 'huawei-drive' ? (opts.hwDriveClientId ?? '').trim() : ''
+  return `${provider}|${ep}|${bucket}|${hwCid}|${root}`
 }

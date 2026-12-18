@@ -95,6 +95,7 @@ export interface ManualSyncClearInfo {
 export interface CloudSyncDaemon {
   getState(): CloudAutoSyncState
   syncAllCycle(): Promise<void>
+  triggerSyncNow(): boolean
   flushPending(): Promise<void>
   notifyLocalProjectWrite(projectDir: string): void
   notifyLocalAssetsWrite(): void
@@ -139,45 +140,105 @@ function errMessage(e: unknown): string {
   return String(e || '自动同步失败')
 }
 
-function isFatalNetworkOrAuthError(e: unknown): boolean {
-  if (e instanceof CloudSyncError) {
-    return e.code === 'CLOUD_NOT_CONNECTED'
-      || e.code === 'CLOUD_AUTH_EXPIRED'
-      || e.code === 'NETWORK_ERROR'
-      || e.code === 'SYNC_ABORTED'
+const LEGACY_ONEDRIVE_DELETED_SCOPE = 'onedrive'
+const CIRCUIT_BREAKER_THRESHOLD = 3
+
+/** 按当前激活云存储目标计算 `cloud-deleted-projects.json` 隔离作用域键 */
+export function cloudTargetScopeKeyOf(status: {
+  provider?: CloudProviderId | null
+  remoteRoot?: string | null
+  obs?: { endpoint?: string | null; bucket?: string | null } | null
+  hwDrive?: { clientId?: string | null } | null
+}): string {
+  const root = typeof status.remoteRoot === 'string' && status.remoteRoot.trim() !== ''
+    ? status.remoteRoot.trim()
+    : 'DSH-方案工作台'
+  if (status.provider === 'huawei-obs') {
+    const ep = typeof status.obs?.endpoint === 'string' ? status.obs.endpoint.trim().toLowerCase() : ''
+    const bucket = typeof status.obs?.bucket === 'string' ? status.obs.bucket.trim() : ''
+    return `huawei-obs::${ep}::${bucket}::${root}`
   }
-  return true
+  if (status.provider === 'huawei-drive') {
+    const cid = typeof status.hwDrive?.clientId === 'string' ? status.hwDrive.clientId.trim() : ''
+    return `huawei-drive::${cid}::${root}`
+  }
+  return `onedrive::${root}`
 }
 
-function readDeletedProjects(file: string): Set<string> {
-  const out = new Set<string>()
-  if (!existsSync(file)) return out
+function isImmediateAbortError(e: unknown): boolean {
+  return e instanceof CloudSyncError && (e.code === 'CLOUD_NOT_CONNECTED' || e.code === 'SYNC_ABORTED')
+}
+
+function circuitBreakerKindOf(e: unknown): 'NETWORK_ERROR' | 'CLOUD_AUTH_EXPIRED' | null {
+  if (e instanceof CloudSyncError) {
+    if (e.code === 'NETWORK_ERROR') return 'NETWORK_ERROR'
+    if (e.code === 'CLOUD_AUTH_EXPIRED') return 'CLOUD_AUTH_EXPIRED'
+    return null
+  }
+  return 'NETWORK_ERROR'
+}
+
+function readDeletedProjectScopes(file: string): Map<string, Set<string>> {
+  const scopes = new Map<string, Set<string>>()
+  if (!existsSync(file)) return scopes
   try {
     const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
     if (Array.isArray(raw)) {
+      const legacy = new Set<string>()
       for (const item of raw) {
-        if (typeof item === 'string' && item.trim() !== '') out.add(item.trim())
+        if (typeof item === 'string' && item.trim() !== '') legacy.add(item.trim())
       }
-      return out
+      if (legacy.size > 0) scopes.set(LEGACY_ONEDRIVE_DELETED_SCOPE, legacy)
+      return scopes
     }
     if (raw != null && typeof raw === 'object') {
-      const list = (raw as { projects?: unknown }).projects
-      if (Array.isArray(list)) {
-        for (const item of list) {
-          if (typeof item === 'string' && item.trim() !== '') out.add(item.trim())
+      const rec = raw as { scopes?: unknown; projects?: unknown }
+      if (rec.scopes != null && typeof rec.scopes === 'object' && !Array.isArray(rec.scopes)) {
+        for (const [k, v] of Object.entries(rec.scopes as Record<string, unknown>)) {
+          if (k.trim() === '' || !Array.isArray(v)) continue
+          const set = new Set<string>()
+          for (const item of v) {
+            if (typeof item === 'string' && item.trim() !== '') set.add(item.trim())
+          }
+          if (set.size > 0) scopes.set(k, set)
         }
+        return scopes
+      }
+      if (Array.isArray(rec.projects)) {
+        const legacy = new Set<string>()
+        for (const item of rec.projects) {
+          if (typeof item === 'string' && item.trim() !== '') legacy.add(item.trim())
+        }
+        if (legacy.size > 0) scopes.set(LEGACY_ONEDRIVE_DELETED_SCOPE, legacy)
       }
     }
   } catch { /* 损坏文件按空列表处理，不阻断服务 */ }
-  return out
+  return scopes
 }
 
-function writeDeletedProjects(file: string, dir: string, names: Set<string>): void {
+function writeDeletedProjectScopes(
+  file: string,
+  dir: string,
+  scopes: Map<string, Set<string>>,
+  activeScopeKey: string,
+): void {
   try {
     mkdirSync(dir, { recursive: true })
-    const sorted = [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+    const serialized: Record<string, string[]> = {}
+    for (const key of [...scopes.keys()].sort()) {
+      const set = scopes.get(key)
+      if (set == null || set.size === 0) continue
+      serialized[key] = [...set].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+    }
+    const activeNames = new Set<string>()
+    for (const item of scopes.get(activeScopeKey) ?? []) activeNames.add(item)
+    if (activeScopeKey.startsWith('onedrive::')) {
+      for (const item of scopes.get(LEGACY_ONEDRIVE_DELETED_SCOPE) ?? []) activeNames.add(item)
+    }
+    const activeSorted = [...activeNames].sort((a, b) => a.localeCompare(b, 'zh-CN'))
     writeFileSyncRetry(file, JSON.stringify({
-      projects: sorted,
+      scopes: serialized,
+      projects: activeSorted,
       updatedAt: new Date().toISOString(),
     }, null, 2) + '\n', 'utf8')
   } catch { /* 落盘失败不抛异常影响主请求 */ }
@@ -212,7 +273,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     : DEFAULT_PUSH_RETRY_DELAYS_MS
 
   const deletedFile = join(opts.stateDir, CLOUD_DELETED_PROJECTS_FILE)
-  const deletedProjects = readDeletedProjects(deletedFile)
+  const deletedScopes = readDeletedProjectScopes(deletedFile)
 
   let stopped = false
   let manualSyncCount = 0
@@ -261,28 +322,43 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     manualWaitTimer = clearTimer(manualWaitTimer)
   }
 
-  const readStatus = (): { provider: CloudProviderId; connected: boolean; autoSync: boolean } => {
+  const readStatus = (): { provider: CloudProviderId; connected: boolean; autoSync: boolean; scopeKey: string } => {
     try {
       const st = getCloudStatus(opts.stateDir)
+      const nextProvider: CloudProviderId = st.provider === 'huawei-obs'
+        ? 'huawei-obs'
+        : (st.provider === 'huawei-drive' ? 'huawei-drive' : 'onedrive')
       return {
-        provider: st.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive',
+        provider: nextProvider,
         connected: st.connected === true,
         autoSync: st.autoSync !== false,
+        scopeKey: cloudTargetScopeKeyOf({ ...st, provider: nextProvider }),
       }
     } catch {
-      return { provider: 'onedrive', connected: false, autoSync: true }
+      return { provider: 'onedrive', connected: false, autoSync: true, scopeKey: cloudTargetScopeKeyOf({ provider: 'onedrive' }) }
     }
   }
 
-  let { provider, connected, autoSync } = readStatus()
+  let { provider, connected, autoSync, scopeKey } = readStatus()
 
   const isManualBusy = (): boolean => manualSyncCount > 0 || opts.isManualSyncBusy()
 
-  const isDeletedName = (name: string): boolean => {
+  const getDeletedScopeKeys = (activeScope: string): string[] => (
+    activeScope.startsWith('onedrive::')
+      ? [activeScope, LEGACY_ONEDRIVE_DELETED_SCOPE]
+      : [activeScope]
+  )
+
+  const isDeletedName = (name: string, scopeOverride?: string): boolean => {
     const want = nameKey(name)
     if (want === '') return false
-    for (const item of deletedProjects) {
-      if (nameKey(item) === want) return true
+    const activeScope = scopeOverride ?? readStatus().scopeKey
+    for (const sk of getDeletedScopeKeys(activeScope)) {
+      const set = deletedScopes.get(sk)
+      if (set == null) continue
+      for (const item of set) {
+        if (nameKey(item) === want) return true
+      }
     }
     return false
   }
@@ -418,13 +494,14 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     }, Math.max(10, Math.min(runningRecheckMs, 3_000)))
   }
 
-  const syncAllCycle = async (): Promise<void> => {
+  const syncAllCycle = async (cycleOpts?: { forceManualTrigger?: boolean }): Promise<void> => {
     if (stopped) return
     const st = readStatus()
     provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
-    if (!connected || !autoSync) return
+    scopeKey = st.scopeKey
+    if (!connected || (!autoSync && cycleOpts?.forceManualTrigger !== true)) return
     if (isManualBusy() || syncing) {
       if (autoStart) scheduleNextPoll()
       return
@@ -437,8 +514,44 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     let assetsPulled = false
     let assetsPushed = false
     const nextConflicts: CloudSyncConflictItem[] = []
+    const partialErrors: string[] = []
     let partialError: string | null = null
     let abortedEarly = false
+    let circuitBroken = false
+    let consecutiveFatalKind: 'NETWORK_ERROR' | 'CLOUD_AUTH_EXPIRED' | null = null
+    let consecutiveFatalCount = 0
+
+    const recordScopedError = (label: string, e: unknown, countForBreaker: boolean): boolean => {
+      if (isImmediateAbortError(e)) throw e
+      partialErrors.push(`「${label}」同步失败：${errMessage(e)}`)
+      partialError = partialErrors.length === 1
+        ? partialErrors[0]
+        : `${partialErrors[0]}（本轮共 ${partialErrors.length} 项失败）`
+      if (!countForBreaker) return false
+      const kind = circuitBreakerKindOf(e)
+      if (kind != null) {
+        if (kind === consecutiveFatalKind) {
+          consecutiveFatalCount += 1
+        } else {
+          consecutiveFatalKind = kind
+          consecutiveFatalCount = 1
+        }
+        if (consecutiveFatalCount >= CIRCUIT_BREAKER_THRESHOLD) {
+          circuitBroken = true
+          abortedEarly = true
+          return true
+        }
+      } else {
+        consecutiveFatalKind = null
+        consecutiveFatalCount = 0
+      }
+      return false
+    }
+
+    const resetBreaker = (): void => {
+      consecutiveFatalKind = null
+      consecutiveFatalCount = 0
+    }
 
     try {
       const overview = await getCloudOverview({
@@ -484,8 +597,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               try { opts.onAssetsPulled?.() } catch { /* ignore */ }
             }
           } catch (e) {
-            if (isFatalNetworkOrAuthError(e)) throw e
-            partialError = errMessage(e)
+            recordScopedError('全局资产库', e, false)
           }
         } else if (a.status === 'local_ahead' || a.status === 'local_only') {
           if (a.localFileCount > 0) {
@@ -510,8 +622,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
                 pendingAssets = false
               }
             } catch (e) {
-              if (isFatalNetworkOrAuthError(e)) throw e
-              partialError = errMessage(e)
+              recordScopedError('全局资产库', e, false)
             }
           }
         } else {
@@ -568,6 +679,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               force: false,
               fetchFn: opts.fetchFn,
             })
+            resetBreaker()
             if (!res.ok) {
               nextConflicts.push({
                 scope: 'project',
@@ -582,14 +694,13 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               try { opts.onProjectPulled?.(res.projectDir, res.projectName) } catch { /* ignore */ }
             }
           } catch (e) {
-            if (isFatalNetworkOrAuthError(e)) throw e
-            partialError = errMessage(e)
+            if (recordScopedError(item.projectName, e, true)) break
           }
           continue
         }
 
         if (item.status === 'remote_only') {
-          if (isDeletedName(item.projectName) || pendingRenameOldNames.has(nameKey(item.projectName))) {
+          if (isDeletedName(item.projectName, scopeKey) || pendingRenameOldNames.has(nameKey(item.projectName))) {
             // 防删除/改名复活：本地主动删除或已被重命名认领的旧项目名绝不自动拉回
             continue
           }
@@ -602,6 +713,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               force: false,
               fetchFn: opts.fetchFn,
             })
+            resetBreaker()
             if (!res.ok) {
               nextConflicts.push({
                 scope: 'project',
@@ -616,15 +728,14 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               try { opts.onProjectPulled?.(res.projectDir, res.projectName) } catch { /* ignore */ }
             }
           } catch (e) {
-            if (isFatalNetworkOrAuthError(e)) throw e
-            partialError = errMessage(e)
+            if (recordScopedError(item.projectName, e, true)) break
           }
           continue
         }
 
         if (item.status === 'local_ahead' || item.status === 'local_only') {
-          // 若用户主动删除了云端备份且本机尚未发生新改动/手动重推，避免后台巡检立即静默重新上传
-          if (item.status === 'local_only' && isDeletedName(item.projectName)) continue
+          // 若用户主动删除了当前云目标上的云端备份且本机尚未发生新改动/手动重推，避免后台巡检立即静默重新上传
+          if (item.status === 'local_only' && isDeletedName(item.projectName, scopeKey)) continue
           if (item.projectDir == null || !existsSync(item.projectDir)) continue
           currentAction = '正在推送项目：' + item.projectName
           try {
@@ -635,6 +746,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               force: false,
               fetchFn: opts.fetchFn,
             })
+            resetBreaker()
             if (!res.ok) {
               nextConflicts.push({
                 scope: 'project',
@@ -649,8 +761,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               removePendingProject(item.projectDir, item.projectName)
             }
           } catch (e) {
-            if (isFatalNetworkOrAuthError(e)) throw e
-            partialError = errMessage(e)
+            if (recordScopedError(item.projectName, e, true)) break
           }
           continue
         }
@@ -676,7 +787,12 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
       const nowIso = new Date().toISOString()
       lastSyncAt = nowIso
       lastError = partialError
-      consecutivePollFailures = 0
+      const anySucceeded = pulledNames.length > 0 || pushedNames.length > 0 || assetsPulled || assetsPushed
+      if (circuitBroken && !anySucceeded) {
+        consecutivePollFailures += 1
+      } else {
+        consecutivePollFailures = 0
+      }
 
       const hadActivity = pulledNames.length > 0
         || pushedNames.length > 0
@@ -942,9 +1058,16 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   const markProjectDeletedLocally = (projectName: string): void => {
     const clean = typeof projectName === 'string' ? projectName.trim() : ''
     if (clean === '') return
-    if (!isDeletedName(clean)) {
-      deletedProjects.add(clean)
-      writeDeletedProjects(deletedFile, opts.stateDir, deletedProjects)
+    const activeScope = readStatus().scopeKey
+    scopeKey = activeScope
+    if (!isDeletedName(clean, activeScope)) {
+      let set = deletedScopes.get(activeScope)
+      if (set == null) {
+        set = new Set<string>()
+        deletedScopes.set(activeScope, set)
+      }
+      set.add(clean)
+      writeDeletedProjectScopes(deletedFile, opts.stateDir, deletedScopes, activeScope)
     }
     removePendingProject(undefined, clean)
     removeConflict('project', clean)
@@ -953,16 +1076,23 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   const clearDeletedProject = (projectName: string): void => {
     const clean = typeof projectName === 'string' ? projectName.trim() : ''
     if (clean === '') return
+    const activeScope = readStatus().scopeKey
+    scopeKey = activeScope
     const want = nameKey(clean)
     let removed = false
-    for (const item of [...deletedProjects]) {
-      if (nameKey(item) === want) {
-        deletedProjects.delete(item)
-        removed = true
+    for (const sk of getDeletedScopeKeys(activeScope)) {
+      const set = deletedScopes.get(sk)
+      if (set == null) continue
+      for (const item of [...set]) {
+        if (nameKey(item) === want) {
+          set.delete(item)
+          removed = true
+        }
       }
+      if (set.size === 0) deletedScopes.delete(sk)
     }
     if (removed) {
-      writeDeletedProjects(deletedFile, opts.stateDir, deletedProjects)
+      writeDeletedProjectScopes(deletedFile, opts.stateDir, deletedScopes, activeScope)
     }
   }
 
@@ -972,6 +1102,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
+    scopeKey = st.scopeKey
     startupTimer = clearTimer(startupTimer)
     pollTimer = clearTimer(pollTimer)
     pushRetryTimer = clearTimer(pushRetryTimer)
@@ -998,6 +1129,24 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         runSafely(syncAllCycle)
       }, Math.max(0, startupDelayMs))
     }
+  }
+
+  const triggerSyncNow = (): boolean => {
+    if (stopped) return false
+    const st = readStatus()
+    provider = st.provider
+    connected = st.connected
+    autoSync = st.autoSync
+    scopeKey = st.scopeKey
+    if (!connected || syncing || isManualBusy()) return false
+    startupTimer = clearTimer(startupTimer)
+    pollTimer = clearTimer(pollTimer)
+    debounceTimer = clearTimer(debounceTimer)
+    pushRetryTimer = clearTimer(pushRetryTimer)
+    consecutivePollFailures = 0
+    consecutiveIdlePolls = 0
+    runSafely(() => syncAllCycle({ forceManualTrigger: true }))
+    return true
   }
 
   const onManualSyncResult = (info: ManualSyncClearInfo): void => {
@@ -1060,6 +1209,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   return {
     getState,
     syncAllCycle,
+    triggerSyncNow,
     flushPending,
     notifyLocalProjectWrite,
     notifyLocalAssetsWrite,

@@ -2047,7 +2047,9 @@ export function Entry(props: {
             delCloud && cloudAuto.connected
               ? (cloudAuto.provider === 'huawei-obs'
                 ? '将同时删除华为云 OBS 桶中的同名项目备份对象（若桶未开启多版本控制则无法恢复）。'
-                : '将同时移除 OneDrive 云盘中的同名项目备份（移入 OneDrive 回收站，可找回）。')
+                : (cloudAuto.provider === 'huawei-drive'
+                  ? '将同时移除华为云空间应用数据区中的同名项目备份（云端删除后不可在常规网盘目录找回）。'
+                  : '将同时移除 OneDrive 云盘中的同名项目备份（移入 OneDrive 回收站，可找回）。'))
               : (delFolder
                 ? `未勾选删除云端备份时，${cloudProviderLabel(cloudAuto.provider)} 云端备份会保留且不会自动拉回（后续也可在「云同步」中随时删除）。`
                 : '本地文件夹中的正文、成品文档与参考素材都会保留；未勾选删除云端备份时，云端备份会保留且不会自动拉回。'),
@@ -2083,7 +2085,9 @@ export function Entry(props: {
                 { style: delCloud ? { color: 'var(--sw-danger, #dc2626)', fontWeight: 600 } : undefined },
                 cloudAuto.provider === 'huawei-obs'
                   ? '同时删除华为云 OBS 云端项目备份（直接删除对象，未开多版本不可恢复）'
-                  : '同时删除 OneDrive 云端项目备份（移入 OneDrive 回收站）',
+                  : (cloudAuto.provider === 'huawei-drive'
+                    ? '同时删除华为云空间云端项目备份（从应用数据区移除，不可找回）'
+                    : '同时删除 OneDrive 云端项目备份（移入 OneDrive 回收站）'),
               ),
             )
             : null,

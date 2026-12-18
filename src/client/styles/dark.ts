@@ -1463,6 +1463,13 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-cs-provider-tab.active{background:#27272a;color:#93c5fd;border-color:#3b82f6;box-shadow:none}
 [data-sw-theme="dark"] .sw-cs-provider-badge{background:rgba(59,130,246,.16);color:#93c5fd;border-color:rgba(59,130,246,.35)}
 [data-sw-theme="dark"] .sw-cs-provider-badge.obs{background:rgba(239,68,68,.16);color:#fca5a5;border-color:rgba(239,68,68,.35)}
+[data-sw-theme="dark"] .sw-cs-provider-badge.hwdrive{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.35)}
+[data-sw-theme="dark"] .sw-cs-acc-quota{background:#27272a;color:#d4d4d8;border-color:#3f3f46}
+[data-sw-theme="dark"] .sw-cs-hw-fallback{border-top-color:#3f3f46}
+[data-sw-theme="dark"] .sw-cs-hw-fallback-lbl{color:#d4d4d8}
+[data-sw-theme="dark"] .sw-cs-bg-bar.syncing{background:rgba(59,130,246,.14);border-color:rgba(59,130,246,.32);color:#93c5fd}
+[data-sw-theme="dark"] .sw-cs-bg-bar.err{background:rgba(245,158,11,.14);border-color:rgba(245,158,11,.35);color:#fcd34d}
+[data-sw-theme="dark"] .sw-cs-bg-dot{background:#60a5fa}
 
 /* ---- 10. 节点库管理、场景编辑、表单设计、搜索、日志、导入与交接弹窗 ---- */
 [data-sw-theme="dark"] .sw-nlm-left,

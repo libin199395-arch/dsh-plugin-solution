@@ -10,6 +10,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import * as tls from 'node:tls'
 import { writeFileAtomic } from '../fsretry.js'
 import type { Board } from '../schema.js'
+import type { HwDriveAuthConfig, HwDrivePublicConfig, HwDriveStorageQuota } from './hwdrive-transport.js'
 
 export type FetchFn = (url: string, init?: RequestInit) => Promise<Response>
 
@@ -68,7 +69,10 @@ const MAX_REDIRECTS = 5
  * 类型定义
  * ============================================================================ */
 
-export type CloudProviderId = 'onedrive' | 'huawei-obs'
+export type CloudProviderId = 'onedrive' | 'huawei-obs' | 'huawei-drive'
+
+const HWDRIVE_DEFAULT_DOMAIN_FALLBACK = 'driveapis.cloud.huawei.com.cn'
+const HWDRIVE_DEFAULT_REDIRECT_FALLBACK = 'http://127.0.0.1:53682/callback'
 
 export interface ObsAuthConfig {
   endpoint: string
@@ -102,10 +106,11 @@ export interface OneDriveAuthConfig {
   expiresAt?: number
   account?: OneDriveAccount
   obs?: ObsAuthConfig
+  hwDrive?: HwDriveAuthConfig
   updatedAt?: string
 }
 
-/** 对外公开的云同步配置状态（严禁包含 accessToken / refreshToken / secretAccessKey） */
+/** 对外公开的云同步配置状态（严禁包含 accessToken / refreshToken / secretAccessKey / clientSecret） */
 export interface OneDrivePublicStatus {
   provider: CloudProviderId
   clientId: string
@@ -115,6 +120,7 @@ export interface OneDrivePublicStatus {
   connected: boolean
   account: OneDriveAccount | null
   obs: ObsPublicConfig | null
+  hwDrive: HwDrivePublicConfig | null
   updatedAt: string | null
 }
 
@@ -641,6 +647,7 @@ export async function defaultNodeFetch(
 ): Promise<Response> {
   const effectiveProxy = resolveEffectiveProxyUrl(proxyUrl)
   const signal = init.signal ?? undefined
+  const manualRedirect = init.redirect === 'manual'
   let currentUrl = url
   let method = (init.method ?? 'GET').toUpperCase()
   let headers = normalizeHeadersRecord(init.headers)
@@ -659,7 +666,7 @@ export async function defaultNodeFetch(
     )
     const loc = typeof res.headers.location === 'string' ? res.headers.location.trim() : ''
     const isRedirect = (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308) && loc !== ''
-    if (!isRedirect || hop === MAX_REDIRECTS) {
+    if (!isRedirect || manualRedirect || hop === MAX_REDIRECTS) {
       return makeStandardResponse(res.status, res.statusText, res.headers, res.body)
     }
 
@@ -897,6 +904,27 @@ export function writeAuthFile(stateDir: string, cfg: OneDriveAuthConfig): void {
         ...(cfg.obs.verifiedAt ? { verifiedAt: cfg.obs.verifiedAt } : {}),
       }
     : undefined
+  const hasHwDrive = cfg.hwDrive != null && (
+    cfg.hwDrive.clientId !== ''
+    || cfg.hwDrive.clientSecret !== ''
+    || cfg.hwDrive.redirectUri !== ''
+    || Boolean(cfg.hwDrive.accessToken)
+    || Boolean(cfg.hwDrive.refreshToken)
+  )
+  const hwDrivePayload: HwDriveAuthConfig | undefined = hasHwDrive && cfg.hwDrive != null
+    ? {
+        clientId: cfg.hwDrive.clientId,
+        clientSecret: cfg.hwDrive.clientSecret,
+        redirectUri: cfg.hwDrive.redirectUri || HWDRIVE_DEFAULT_REDIRECT_FALLBACK,
+        ...(cfg.hwDrive.domain ? { domain: cfg.hwDrive.domain } : {}),
+        ...(cfg.hwDrive.accessToken ? { accessToken: cfg.hwDrive.accessToken } : {}),
+        ...(cfg.hwDrive.refreshToken ? { refreshToken: cfg.hwDrive.refreshToken } : {}),
+        ...(typeof cfg.hwDrive.expiresAt === 'number' && Number.isFinite(cfg.hwDrive.expiresAt) ? { expiresAt: cfg.hwDrive.expiresAt } : {}),
+        ...(cfg.hwDrive.account != null ? { account: cfg.hwDrive.account } : {}),
+        ...(cfg.hwDrive.storageQuota != null ? { storageQuota: cfg.hwDrive.storageQuota } : {}),
+        ...(cfg.hwDrive.updatedAt ? { updatedAt: cfg.hwDrive.updatedAt } : {}),
+      }
+    : undefined
   const payload: OneDriveAuthConfig = {
     ...(cfg.provider != null ? { provider: cfg.provider } : {}),
     clientId: cfg.clientId,
@@ -908,6 +936,7 @@ export function writeAuthFile(stateDir: string, cfg: OneDriveAuthConfig): void {
     ...(typeof cfg.expiresAt === 'number' && Number.isFinite(cfg.expiresAt) ? { expiresAt: cfg.expiresAt } : {}),
     ...(cfg.account != null ? { account: cfg.account } : {}),
     ...(obsPayload != null ? { obs: obsPayload } : {}),
+    ...(hwDrivePayload != null ? { hwDrive: hwDrivePayload } : {}),
     updatedAt: cfg.updatedAt ?? new Date().toISOString(),
   }
   writeFileAtomic(file, JSON.stringify(payload, null, 2) + '\n', 'utf8')
@@ -926,7 +955,9 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
     if (!isPlainObject(raw)) return { clientId: '', remoteRoot: DEFAULT_REMOTE_ROOT, autoSync: true }
     const provider: CloudProviderId | undefined = raw.provider === 'huawei-obs'
       ? 'huawei-obs'
-      : (raw.provider === 'onedrive' ? 'onedrive' : undefined)
+      : (raw.provider === 'huawei-drive'
+        ? 'huawei-drive'
+        : (raw.provider === 'onedrive' ? 'onedrive' : undefined))
     const clientId = typeof raw.clientId === 'string' ? raw.clientId.trim() : ''
     let remoteRoot = DEFAULT_REMOTE_ROOT
     if (typeof raw.remoteRoot === 'string' && raw.remoteRoot.trim() !== '') {
@@ -966,6 +997,49 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
         }
       }
     }
+    let hwDrive: HwDriveAuthConfig | undefined
+    if (isPlainObject(raw.hwDrive)) {
+      const h = raw.hwDrive
+      const hwClientId = typeof h.clientId === 'string' ? h.clientId.trim() : ''
+      const hwClientSecret = typeof h.clientSecret === 'string' ? h.clientSecret : ''
+      const hwRedirectUri = typeof h.redirectUri === 'string' && h.redirectUri.trim() !== ''
+        ? h.redirectUri.trim()
+        : HWDRIVE_DEFAULT_REDIRECT_FALLBACK
+      const hwDomain = typeof h.domain === 'string' && h.domain.trim() !== '' ? h.domain.trim() : undefined
+      const hwAccess = typeof h.accessToken === 'string' && h.accessToken !== '' ? h.accessToken : undefined
+      const hwRefresh = typeof h.refreshToken === 'string' && h.refreshToken !== '' ? h.refreshToken : undefined
+      const hwExpires = typeof h.expiresAt === 'number' && Number.isFinite(h.expiresAt) ? h.expiresAt : undefined
+      const hwAccRaw = isPlainObject(h.account) ? h.account : null
+      const hwAccount: OneDriveAccount | undefined = hwAccRaw != null
+        ? {
+            ...(typeof hwAccRaw.displayName === 'string' && hwAccRaw.displayName.trim() !== '' ? { displayName: hwAccRaw.displayName.trim() } : {}),
+            ...(typeof hwAccRaw.email === 'string' && hwAccRaw.email.trim() !== '' ? { email: hwAccRaw.email.trim() } : {}),
+          }
+        : undefined
+      let hwQuota: HwDriveStorageQuota | undefined
+      if (isPlainObject(h.storageQuota)) {
+        const usedSpace = Number(h.storageQuota.usedSpace)
+        const userCapacity = Number(h.storageQuota.userCapacity)
+        if (Number.isFinite(usedSpace) && usedSpace >= 0 && Number.isFinite(userCapacity) && userCapacity >= 0) {
+          hwQuota = { usedSpace, userCapacity }
+        }
+      }
+      const hwUpdatedAt = typeof h.updatedAt === 'string' && h.updatedAt.trim() !== '' ? h.updatedAt.trim() : undefined
+      if (hwClientId !== '' || hwClientSecret !== '' || hwAccess != null || hwRefresh != null || typeof h.redirectUri === 'string') {
+        hwDrive = {
+          clientId: hwClientId,
+          clientSecret: hwClientSecret,
+          redirectUri: hwRedirectUri,
+          ...(hwDomain != null ? { domain: hwDomain } : {}),
+          ...(hwAccess != null ? { accessToken: hwAccess } : {}),
+          ...(hwRefresh != null ? { refreshToken: hwRefresh } : {}),
+          ...(hwExpires != null ? { expiresAt: hwExpires } : {}),
+          ...(hwAccount != null ? { account: hwAccount } : {}),
+          ...(hwQuota != null ? { storageQuota: hwQuota } : {}),
+          ...(hwUpdatedAt != null ? { updatedAt: hwUpdatedAt } : {}),
+        }
+      }
+    }
     return {
       ...(provider != null ? { provider } : {}),
       clientId,
@@ -977,6 +1051,7 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
       ...(typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) ? { expiresAt: raw.expiresAt } : {}),
       ...(account != null ? { account } : {}),
       ...(obs != null ? { obs } : {}),
+      ...(hwDrive != null ? { hwDrive } : {}),
       ...(typeof raw.updatedAt === 'string' ? { updatedAt: raw.updatedAt } : {}),
     }
   } catch {
@@ -984,8 +1059,25 @@ export function readAuthConfig(stateDir: string): OneDriveAuthConfig {
   }
 }
 
+function normalizeHwRedirectInline(raw?: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (trimmed === '') return HWDRIVE_DEFAULT_REDIRECT_FALLBACK
+  let u: URL
+  try {
+    u = new URL(trimmed)
+  } catch {
+    throw new CloudSyncError('华为云空间回调地址格式非法（必须以 http:// 或 https:// 开头）：' + trimmed, 'INVALID_HWDRIVE_CONFIG', 400)
+  }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.hostname.trim() === '') {
+    throw new CloudSyncError('华为云空间回调地址仅支持 http:// 或 https:// 协议：' + trimmed, 'INVALID_HWDRIVE_CONFIG', 400)
+  }
+  return u.toString()
+}
+
 export function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
-  const provider: CloudProviderId = cfg.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  const provider: CloudProviderId = cfg.provider === 'huawei-obs'
+    ? 'huawei-obs'
+    : (cfg.provider === 'huawei-drive' ? 'huawei-drive' : 'onedrive')
   const obsPublic: ObsPublicConfig | null = cfg.obs != null
     ? {
         endpoint: cfg.obs.endpoint,
@@ -993,6 +1085,24 @@ export function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
         accessKeyId: cfg.obs.accessKeyId,
         hasSecretKey: Boolean(cfg.obs.secretAccessKey),
         verifiedAt: cfg.obs.verifiedAt ?? null,
+      }
+    : null
+  const hwConnected = Boolean(
+    cfg.hwDrive?.clientId
+    && cfg.hwDrive?.clientSecret
+    && (cfg.hwDrive?.refreshToken
+      || (cfg.hwDrive?.accessToken && (cfg.hwDrive.expiresAt == null || cfg.hwDrive.expiresAt > Date.now()))),
+  )
+  const hwDrivePublic: HwDrivePublicConfig | null = cfg.hwDrive != null
+    ? {
+        clientId: cfg.hwDrive.clientId,
+        hasClientSecret: Boolean(cfg.hwDrive.clientSecret),
+        redirectUri: cfg.hwDrive.redirectUri || HWDRIVE_DEFAULT_REDIRECT_FALLBACK,
+        domain: cfg.hwDrive.domain || HWDRIVE_DEFAULT_DOMAIN_FALLBACK,
+        connected: hwConnected,
+        account: hwConnected ? (cfg.hwDrive.account ?? { displayName: '华为云空间' }) : null,
+        storageQuota: hwConnected ? (cfg.hwDrive.storageQuota ?? null) : null,
+        updatedAt: cfg.hwDrive.updatedAt ?? null,
       }
     : null
   if (provider === 'huawei-obs') {
@@ -1014,6 +1124,21 @@ export function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
         ? { displayName: '华为云 OBS · ' + cfg.obs!.bucket, email: cfg.obs!.endpoint }
         : null,
       obs: obsPublic,
+      hwDrive: hwDrivePublic,
+      updatedAt: cfg.updatedAt ?? null,
+    }
+  }
+  if (provider === 'huawei-drive') {
+    return {
+      provider,
+      clientId: cfg.clientId,
+      remoteRoot: cfg.remoteRoot,
+      proxyUrl: cfg.proxyUrl ?? '',
+      autoSync: cfg.autoSync !== false,
+      connected: hwConnected,
+      account: hwConnected ? (cfg.hwDrive?.account ?? { displayName: '华为云空间' }) : null,
+      obs: obsPublic,
+      hwDrive: hwDrivePublic,
       updatedAt: cfg.updatedAt ?? null,
     }
   }
@@ -1028,6 +1153,7 @@ export function toPublicStatus(cfg: OneDriveAuthConfig): OneDrivePublicStatus {
     connected: hasToken,
     account: cfg.account ?? null,
     obs: obsPublic,
+    hwDrive: hwDrivePublic,
     updatedAt: cfg.updatedAt ?? null,
   }
 }
@@ -1052,12 +1178,18 @@ export function saveCloudConfig(
       accessKeyId?: string
       secretAccessKey?: string
     }
+    hwDrive?: {
+      clientId?: string
+      clientSecret?: string
+      redirectUri?: string
+      domain?: string
+    }
   },
 ): OneDrivePublicStatus {
   const prev = readAuthConfig(stateDir)
   let nextProvider = prev.provider
   if (input.provider !== undefined) {
-    if (input.provider !== 'onedrive' && input.provider !== 'huawei-obs') {
+    if (input.provider !== 'onedrive' && input.provider !== 'huawei-obs' && input.provider !== 'huawei-drive') {
       throw new CloudSyncError('不支持的云存储类型：' + String(input.provider), 'INVALID_PROVIDER', 400)
     }
     nextProvider = input.provider
@@ -1105,6 +1237,40 @@ export function saveCloudConfig(
     }
   }
 
+  let nextHwDrive: HwDriveAuthConfig | undefined = prev.hwDrive
+  if (input.hwDrive !== undefined) {
+    const prevHw = prev.hwDrive
+    const nextHwClientId = input.hwDrive.clientId !== undefined
+      ? String(input.hwDrive.clientId).trim()
+      : (prevHw?.clientId ?? '')
+    const nextHwClientSecret = input.hwDrive.clientSecret !== undefined && input.hwDrive.clientSecret !== ''
+      ? String(input.hwDrive.clientSecret)
+      : (prevHw?.clientSecret ?? '')
+    const nextHwRedirectUri = input.hwDrive.redirectUri !== undefined
+      ? normalizeHwRedirectInline(input.hwDrive.redirectUri)
+      : (prevHw?.redirectUri || HWDRIVE_DEFAULT_REDIRECT_FALLBACK)
+    const nextHwDomain = input.hwDrive.domain !== undefined
+      ? String(input.hwDrive.domain).trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase()
+      : (prevHw?.domain ?? '')
+    const hwClientChanged = (prevHw?.clientId ?? '') !== '' && nextHwClientId !== (prevHw?.clientId ?? '')
+    if (nextHwClientId !== '' || nextHwClientSecret !== '' || input.hwDrive.redirectUri !== undefined || prevHw != null) {
+      nextHwDrive = {
+        clientId: nextHwClientId,
+        clientSecret: nextHwClientSecret,
+        redirectUri: nextHwRedirectUri,
+        ...(!hwClientChanged && nextHwDomain !== '' ? { domain: nextHwDomain } : {}),
+        ...(!hwClientChanged && prevHw?.accessToken ? { accessToken: prevHw.accessToken } : {}),
+        ...(!hwClientChanged && prevHw?.refreshToken ? { refreshToken: prevHw.refreshToken } : {}),
+        ...(!hwClientChanged && prevHw?.expiresAt != null ? { expiresAt: prevHw.expiresAt } : {}),
+        ...(!hwClientChanged && prevHw?.account != null ? { account: prevHw.account } : {}),
+        ...(!hwClientChanged && prevHw?.storageQuota != null ? { storageQuota: prevHw.storageQuota } : {}),
+        ...(!hwClientChanged && prevHw?.updatedAt ? { updatedAt: prevHw.updatedAt } : {}),
+      }
+    } else {
+      nextHwDrive = undefined
+    }
+  }
+
   const next: OneDriveAuthConfig = {
     ...(nextProvider != null ? { provider: nextProvider } : {}),
     clientId: nextClientId,
@@ -1116,6 +1282,7 @@ export function saveCloudConfig(
     ...(!clientChanged && prev.expiresAt != null ? { expiresAt: prev.expiresAt } : {}),
     ...(!clientChanged && prev.account != null ? { account: prev.account } : {}),
     ...(nextObs != null ? { obs: nextObs } : {}),
+    ...(nextHwDrive != null ? { hwDrive: nextHwDrive } : {}),
     updatedAt: new Date().toISOString(),
   }
   writeAuthFile(stateDir, next)
@@ -1125,7 +1292,9 @@ export function saveCloudConfig(
 /** 按当前激活 provider 断开云端连接（保留非敏感配置与另一厂商凭据） */
 export function disconnectOneDrive(stateDir: string): OneDrivePublicStatus {
   const prev = readAuthConfig(stateDir)
-  const activeProvider: CloudProviderId = prev.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive'
+  const activeProvider: CloudProviderId = prev.provider === 'huawei-obs'
+    ? 'huawei-obs'
+    : (prev.provider === 'huawei-drive' ? 'huawei-drive' : 'onedrive')
   if (activeProvider === 'huawei-obs') {
     const nextObs: ObsAuthConfig | undefined = prev.obs != null
       ? {
@@ -1144,6 +1313,23 @@ export function disconnectOneDrive(stateDir: string): OneDrivePublicStatus {
     writeAuthFile(stateDir, next)
     return toPublicStatus(next)
   }
+  if (activeProvider === 'huawei-drive') {
+    const nextHwDrive: HwDriveAuthConfig | undefined = prev.hwDrive != null
+      ? {
+          clientId: prev.hwDrive.clientId,
+          clientSecret: prev.hwDrive.clientSecret,
+          redirectUri: prev.hwDrive.redirectUri || HWDRIVE_DEFAULT_REDIRECT_FALLBACK,
+        }
+      : undefined
+    const next: OneDriveAuthConfig = {
+      ...prev,
+      provider: 'huawei-drive',
+      ...(nextHwDrive != null ? { hwDrive: nextHwDrive } : { hwDrive: undefined }),
+      updatedAt: new Date().toISOString(),
+    }
+    writeAuthFile(stateDir, next)
+    return toPublicStatus(next)
+  }
   const next: OneDriveAuthConfig = {
     ...(prev.provider != null ? { provider: prev.provider } : {}),
     clientId: prev.clientId,
@@ -1151,6 +1337,7 @@ export function disconnectOneDrive(stateDir: string): OneDrivePublicStatus {
     ...(prev.proxyUrl ? { proxyUrl: prev.proxyUrl } : {}),
     autoSync: prev.autoSync,
     ...(prev.obs != null ? { obs: prev.obs } : {}),
+    ...(prev.hwDrive != null ? { hwDrive: prev.hwDrive } : {}),
     updatedAt: new Date().toISOString(),
   }
   writeAuthFile(stateDir, next)
@@ -1293,6 +1480,7 @@ export async function pollDeviceLogin(
     expiresAt,
     account,
     ...(prev.obs != null ? { obs: prev.obs } : {}),
+    ...(prev.hwDrive != null ? { hwDrive: prev.hwDrive } : {}),
     updatedAt: new Date().toISOString(),
   })
   return { status: 'connected', account }
@@ -1822,7 +2010,9 @@ export function readLocalSyncStateFile(file: string): LocalSyncState | null {
     if (!isPlainObject(raw)) return null
     const provider: CloudProviderId | undefined = raw.provider === 'huawei-obs'
       ? 'huawei-obs'
-      : (raw.provider === 'onedrive' ? 'onedrive' : undefined)
+      : (raw.provider === 'huawei-drive'
+        ? 'huawei-drive'
+        : (raw.provider === 'onedrive' ? 'onedrive' : undefined))
     const obsBucket = typeof raw.obsBucket === 'string' && raw.obsBucket.trim() !== ''
       ? raw.obsBucket.trim()
       : undefined

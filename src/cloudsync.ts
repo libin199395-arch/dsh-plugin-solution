@@ -1,5 +1,5 @@
 /**
- * 多云混合增量云同步引擎公共门面（adapter 层，支持 Microsoft OneDrive 与华为云 OBS，具体实现拆入 `src/cloudsync/*.ts`）。
+ * 多云混合增量云同步引擎公共门面（adapter 层，支持 Microsoft OneDrive、华为云 OBS 与华为云空间，具体实现拆入 `src/cloudsync/*.ts`）。
  */
 export {
   assertNotAborted,
@@ -122,6 +122,46 @@ export {
   validateObsBucket,
   verifyObsConnection,
 } from './cloudsync/obs-transport.js'
+export {
+  buildHwDriveAuthorizeUrl,
+  clearHwDriveIdCacheForTest,
+  exchangeHwDriveAuthCode,
+  extractHwDriveAuthCode,
+  fetchHwDriveAbout,
+  HWDRIVE_AUTH_URL,
+  HWDRIVE_DEFAULT_DOMAIN,
+  HWDRIVE_DEFAULT_REDIRECT_URI,
+  HWDRIVE_FOLDER_MIME,
+  HWDRIVE_MULTIPART_LIMIT,
+  HWDRIVE_RESUME_CHUNK_SIZE,
+  HWDRIVE_SCOPE,
+  HWDRIVE_TOKEN_URL,
+  type HwDriveAboutResult,
+  type HwDriveAuthConfig,
+  hwDriveDeleteFile,
+  hwDriveDownloadFile,
+  hwDriveEnsureFolderPath,
+  type HwDriveFileItem,
+  hwDriveListChildren,
+  hwDriveListFolder,
+  type HwDriveLoopbackListenerOptions,
+  type HwDriveLoopbackListenerResult,
+  type HwDrivePublicConfig,
+  type HwDriveResume308Info,
+  hwDriveRenameFolder,
+  type HwDriveRenameFolderResult,
+  type HwDriveRequestOptions,
+  type HwDriveStorageQuota,
+  hwDriveUploadFile,
+  isTrustedHwDriveUploadUrl,
+  mapHwDriveRemotePath,
+  normalizeHwDriveDomain,
+  normalizeHwDriveRedirectUri,
+  parseHwDriveResume308Body,
+  refreshHwDriveAccessToken,
+  startHwDriveLoopbackListener,
+  stopAllHwDriveLoopbackListeners,
+} from './cloudsync/hwdrive-transport.js'
 export {
   checkProjectCloudStatus,
   clearObsManifestCacheForTest,

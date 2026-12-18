@@ -1501,7 +1501,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           let cloudDeleteWarning: string | undefined
           if (deleteCloud) {
             const cloudSt = getCloudStatus(deps.stateDir)
-            const cloudProviderName = cloudSt.provider === 'huawei-obs' ? '华为云 OBS' : 'OneDrive'
+            const cloudProviderName = cloudSt.provider === 'huawei-obs'
+              ? '华为云 OBS'
+              : (cloudSt.provider === 'huawei-drive' ? '华为云空间' : 'OneDrive')
             try {
               if (cloudSt.connected) {
                 deps.cloudDaemon?.beginManualSync()

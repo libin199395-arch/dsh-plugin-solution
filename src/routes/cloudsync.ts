@@ -1,24 +1,29 @@
 /**
- * 多云增量云同步 HTTP 路由（支持 Microsoft OneDrive 与华为云 OBS）：
- *  - GET  /cloud/status        查看当前配置与登录状态（严禁返回 accessToken / refreshToken / secretAccessKey）
- *  - GET  /cloud/auto-state    查看后端常驻自动同步服务状态快照（状态灯/冲突/最近推拉）
- *  - POST /cloud/config        保存 provider / clientId / obs / remoteRoot / proxyUrl / autoSync
- *  - POST /cloud/obs/connect   校验并连接华为云 OBS
- *  - POST /cloud/auth/start    启动 OneDrive Device Code Flow 登录
- *  - POST /cloud/auth/poll     轮询一次 OneDrive 授权结果
- *  - POST /cloud/auth/logout   断开当前云存储连接
- *  - GET  /cloud/overview      本地与云端项目及全局资产库同步状态对比
- *  - GET  /cloud/progress      查看当前活动同步任务实时进度快照
- *  - POST /cloud/cancel        中止当前活动同步任务
- *  - POST /cloud/project/push  增量推送单个项目（冲突返回 409）
- *  - POST /cloud/project/pull  增量拉取单个项目到 projectRoot（冲突返回 409；成功登记项目并清快照）
- *  - POST /cloud/project/delete 删除云端单个项目备份
- *  - POST /cloud/assets/push   增量推送全局资产库（冲突返回 409）
- *  - POST /cloud/assets/pull   增量拉取全局资产库（冲突返回 409）
+ * 多云增量云同步 HTTP 路由（支持 Microsoft OneDrive、华为云 OBS 与华为云空间）：
+ *  - GET  /cloud/status               查看当前配置与登录状态（严禁返回 accessToken / refreshToken / secretAccessKey / clientSecret）
+ *  - GET  /cloud/auto-state           查看后端常驻自动同步服务状态快照（状态灯/冲突/最近推拉）
+ *  - POST /cloud/config               保存 provider / clientId / obs / hwDrive / remoteRoot / proxyUrl / autoSync
+ *  - POST /cloud/obs/connect          校验并连接华为云 OBS
+ *  - POST /cloud/hwdrive/auth/start   发起华为云空间 OAuth 2.0 授权并启动可选本机回环回调监听
+ *  - POST /cloud/hwdrive/auth/exchange 使用授权码或回调链接换取华为云空间访问令牌
+ *  - POST /cloud/auth/start           启动 OneDrive Device Code Flow 登录
+ *  - POST /cloud/auth/poll            轮询一次 OneDrive 授权结果
+ *  - POST /cloud/auth/logout          断开当前云存储连接
+ *  - GET  /cloud/overview             本地与云端项目及全局资产库同步状态对比
+ *  - GET  /cloud/progress             查看当前活动同步任务实时进度快照
+ *  - POST /cloud/sync-now             立即触发一轮后台自动同步
+ *  - POST /cloud/cancel               中止当前活动同步任务
+ *  - POST /cloud/project/push         增量推送单个项目（冲突返回 409）
+ *  - POST /cloud/project/pull         增量拉取单个项目到 projectRoot（冲突返回 409；成功登记项目并清快照）
+ *  - POST /cloud/project/delete       删除云端单个项目备份
+ *  - POST /cloud/assets/push          增量推送全局资产库（冲突返回 409）
+ *  - POST /cloud/assets/pull          增量拉取全局资产库（冲突返回 409）
  */
+import { randomBytes } from 'node:crypto'
 import { basename, isAbsolute, join, resolve } from 'node:path'
 
 import {
+  buildHwDriveAuthorizeUrl,
   type CloudProviderId,
   CloudSyncError,
   type CloudOverviewResult,
@@ -26,18 +31,22 @@ import {
   connectHuaweiObs,
   deleteRemoteProject,
   disconnectCloud,
+  exchangeHwDriveAuthCode,
   formatNetworkError,
   getCloudOverview,
   getCloudStatus,
   isInsideDir,
+  normalizeHwDriveRedirectUri,
   type OneDrivePublicStatus,
   pollDeviceLogin,
   pullAssets,
   pullProject,
   pushAssets,
   pushProject,
+  readAuthConfig,
   saveCloudConfig,
   startDeviceLogin,
+  startHwDriveLoopbackListener,
   type SyncConflictResult,
   type SyncProgressEvent,
   type SyncProgressPhase,
@@ -122,7 +131,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
   let overviewEpoch = 0
 
   const overviewCacheKeyOf = (st: OneDrivePublicStatus): string =>
-    `${st.provider}|${st.obs?.endpoint ?? ''}|${st.obs?.bucket ?? ''}|${st.remoteRoot}`
+    `${st.provider}|${st.obs?.endpoint ?? ''}|${st.obs?.bucket ?? ''}|${st.hwDrive?.clientId ?? ''}|${st.remoteRoot}`
 
   const invalidateOverviewCache = (): void => {
     overviewEpoch += 1
@@ -211,6 +220,7 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           connected: st.connected,
           account: st.account,
           obs: st.obs,
+          hwDrive: st.hwDrive,
           updatedAt: st.updatedAt,
         })
       },
@@ -275,7 +285,18 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
                 ...(typeof rawObs.secretAccessKey === 'string' ? { secretAccessKey: rawObs.secretAccessKey } : {}),
               }
             : undefined
-          const st = saveCloudConfig(deps.stateDir, { provider, clientId, remoteRoot, proxyUrl, autoSync, obs })
+          const rawHwDrive = body.hwDrive != null && typeof body.hwDrive === 'object' && !Array.isArray(body.hwDrive)
+            ? body.hwDrive as Record<string, unknown>
+            : undefined
+          const hwDrive = rawHwDrive != null
+            ? {
+                ...(typeof rawHwDrive.clientId === 'string' ? { clientId: rawHwDrive.clientId } : {}),
+                ...(typeof rawHwDrive.clientSecret === 'string' ? { clientSecret: rawHwDrive.clientSecret } : {}),
+                ...(typeof rawHwDrive.redirectUri === 'string' ? { redirectUri: rawHwDrive.redirectUri } : {}),
+                ...(typeof rawHwDrive.domain === 'string' ? { domain: rawHwDrive.domain } : {}),
+              }
+            : undefined
+          const st = saveCloudConfig(deps.stateDir, { provider, clientId, remoteRoot, proxyUrl, autoSync, obs, hwDrive })
           invalidateOverviewCache()
           daemon?.onConfigChanged()
           return sendJson(res, 200, { ok: true, ...st })
@@ -307,6 +328,107 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           return sendJson(res, 200, { ok: true, ...st })
         } catch (e) {
           return sendCloudError(res, e, '连接华为云 OBS 失败')
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/cloud/hwdrive/auth/start',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        try {
+          const prev = readAuthConfig(deps.stateDir)
+          const clientId = (typeof body.clientId === 'string' ? body.clientId : (prev.hwDrive?.clientId ?? '')).trim()
+          if (clientId === '') {
+            throw new CloudSyncError('请先填写华为云空间应用 Client ID', 'INVALID_HWDRIVE_CONFIG', 400)
+          }
+          const clientSecret = typeof body.clientSecret === 'string' && body.clientSecret !== ''
+            ? body.clientSecret
+            : (prev.hwDrive?.clientSecret ?? '')
+          if (clientSecret === '') {
+            throw new CloudSyncError('请先填写华为云空间应用 Client Secret', 'INVALID_HWDRIVE_CONFIG', 400)
+          }
+          const redirectUri = normalizeHwDriveRedirectUri(
+            typeof body.redirectUri === 'string' ? body.redirectUri : prev.hwDrive?.redirectUri,
+          )
+          const remoteRoot = typeof body.remoteRoot === 'string' ? body.remoteRoot : undefined
+          const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
+
+          saveCloudConfig(deps.stateDir, {
+            ...(remoteRoot !== undefined ? { remoteRoot } : {}),
+            ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+            hwDrive: { clientId, clientSecret, redirectUri },
+          })
+
+          const state = randomBytes(16).toString('hex')
+          const authUrl = buildHwDriveAuthorizeUrl({ clientId, redirectUri, state })
+          const listener = await startHwDriveLoopbackListener({
+            redirectUri,
+            expectedState: state,
+            onCode: async (code) => {
+              await exchangeHwDriveAuthCode(deps.stateDir, {
+                code,
+                clientId,
+                clientSecret,
+                redirectUri,
+                remoteRoot,
+                proxyUrl,
+              }, fetchFn)
+              invalidateOverviewCache()
+              daemon?.onConfigChanged()
+            },
+          })
+
+          return sendJson(res, 200, {
+            ok: true,
+            authUrl,
+            state,
+            redirectUri,
+            localCallbackActive: listener.active,
+          })
+        } catch (e) {
+          return sendCloudError(res, e, '启动华为云空间授权失败')
+        }
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/cloud/hwdrive/auth/exchange',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        try {
+          const codeOrUrl = typeof body.codeOrUrl === 'string'
+            ? body.codeOrUrl
+            : (typeof body.code === 'string' ? body.code : '')
+          const expectedState = typeof body.state === 'string' && body.state.trim() !== ''
+            ? body.state.trim()
+            : undefined
+          const clientId = typeof body.clientId === 'string' ? body.clientId : undefined
+          const clientSecret = typeof body.clientSecret === 'string' ? body.clientSecret : undefined
+          const redirectUri = typeof body.redirectUri === 'string' ? body.redirectUri : undefined
+          const remoteRoot = typeof body.remoteRoot === 'string' ? body.remoteRoot : undefined
+          const proxyUrl = typeof body.proxyUrl === 'string' ? body.proxyUrl : undefined
+
+          const st = await exchangeHwDriveAuthCode(
+            deps.stateDir,
+            {
+              codeOrUrl,
+              expectedState,
+              clientId,
+              clientSecret,
+              redirectUri,
+              remoteRoot,
+              proxyUrl,
+            },
+            fetchFn,
+          )
+          invalidateOverviewCache()
+          daemon?.onConfigChanged()
+          return sendJson(res, 200, { ok: true, ...st })
+        } catch (e) {
+          return sendCloudError(res, e, '华为云空间授权换取令牌失败')
         }
       },
     },
@@ -424,6 +546,18 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
       match: (method, sub) => method === 'GET' && sub === '/cloud/progress',
       run: (_req, res) => {
         return sendJson(res, 200, { ok: true, active: getLatestActiveSnapshot() })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/cloud/sync-now',
+      run: (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const triggered = daemon != null ? daemon.triggerSyncNow() : false
+        return sendJson(res, 200, {
+          ok: true,
+          triggered,
+          state: daemon != null ? daemon.getState() : null,
+        })
       },
     },
     {

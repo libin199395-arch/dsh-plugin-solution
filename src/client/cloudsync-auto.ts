@@ -99,8 +99,11 @@ export function parseCloudAutoState(raw: Record<string, unknown> | null | undefi
       })
     }
   }
+  const provider: CloudProviderId = raw.provider === 'huawei-obs'
+    ? 'huawei-obs'
+    : (raw.provider === 'huawei-drive' ? 'huawei-drive' : 'onedrive')
   return {
-    provider: raw.provider === 'huawei-obs' ? 'huawei-obs' : 'onedrive',
+    provider,
     connected: raw.connected === true,
     autoSync: raw.autoSync !== false,
     syncing: raw.syncing === true,
@@ -184,7 +187,9 @@ export function formatCloudButtonTitle(opts: {
   if (!opts.connected) {
     return '云同步：跨设备增量同步当前项目与全局资产库'
   }
-  const pLabel = opts.provider === 'huawei-obs' ? '华为云 OBS' : 'OneDrive'
+  const pLabel = opts.provider === 'huawei-obs'
+    ? '华为云 OBS'
+    : (opts.provider === 'huawei-drive' ? '华为云空间' : 'OneDrive')
   const prefix = `${pLabel} 云同步`
   const timePart = opts.lastSyncAt ? ` · 最近同步 ${opts.lastSyncAt}` : ''
   const autoPart = opts.autoSync === false ? '（自动同步已关闭）' : ''
