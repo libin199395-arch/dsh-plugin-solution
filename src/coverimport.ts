@@ -124,6 +124,17 @@ const escapeText = (s: string): string => (/^[【〖\\]/.test(s) ? '\\' + s : s)
 /** 规范化一段文字（与 textOf 同口径） */
 const normalizeText = (raw: string): string => raw.replace(/\t/g, ' ').replace(/\s+/g, ' ').trim()
 
+/** 规范化含软换行的段落文本：保留段内 `\n`（后续编码为 `<br>`），仅折叠同行内制表符与多余横向空白 */
+const normalizeTextWithSoftBreaks = (raw: string): string => raw
+  .replace(/\r\n?/g, '\n')
+  .split('\n')
+  .map((seg) => seg.replace(/\t/g, ' ').replace(/[ \u00a0\f\v]+/g, ' ').trim())
+  .join('\n')
+  .replace(/^\n+|\n+$/g, '')
+
+/** 将段内软换行规范并编码为封面 MD 的 `<br>` 标记 */
+const normalizeAndEncodeCoverSoftBreaks = (raw: string): string => normalizeTextWithSoftBreaks(raw).replace(/\n/g, '<br>')
+
 interface DocxZip {
   readBuf: (entryName: string) => Buffer | null
   readText: (entryName: string) => string | null
@@ -836,21 +847,26 @@ function parseXmlParaBreaks(pXml: string): XmlParaBreakInfo {
   let textBuf = ''
   let breakCount = 0
   const flushText = (): void => {
-    const t = normalizeText(textBuf)
+    const t = normalizeAndEncodeCoverSoftBreaks(textBuf)
     textBuf = ''
     if (t !== '') events.push({ kind: 'text', text: t })
   }
 
-  const tokenRe = /<w:br\b[^>]*\bw:type\s*=\s*["']page["'][^>]*\/?>|<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>|<w:(?:drawing|pict)\b[^>]*>[\s\S]*?<\/w:(?:drawing|pict)>/gi
+  const tokenRe = /<w:br\b([^>]*)\/?>|<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>|<w:(?:drawing|pict)\b[^>]*>[\s\S]*?<\/w:(?:drawing|pict)>/gi
   let m: RegExpExecArray | null
   while ((m = tokenRe.exec(content)) != null) {
     const tok = m[0]
     if (/^<w:br\b/i.test(tok)) {
-      flushText()
-      events.push({ kind: 'break' })
-      breakCount += 1
+      const brType = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(m[1] ?? '')?.[1] ?? '').toLowerCase()
+      if (brType === 'page') {
+        flushText()
+        events.push({ kind: 'break' })
+        breakCount += 1
+      } else if (brType === '' || brType === 'textwrapping') {
+        textBuf += '\n'
+      }
     } else if (/^<w:t\b/i.test(tok)) {
-      textBuf += decodeXmlText(m[1] ?? '')
+      textBuf += decodeXmlText(m[2] ?? '')
     } else if (/^<w:tab\b/i.test(tok)) {
       textBuf += ' '
     } else {
@@ -996,13 +1012,19 @@ function extractParaPlainText(pXml: string): string {
     .replace(/<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/g, '')
     .replace(/<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/g, '')
   let buf = ''
-  const tRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>|<w:br\b[^>]*\/?>/gi
+  const tRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>|<w:br\b([^>]*)\/?>/gi
   let tm: RegExpExecArray | null
   while ((tm = tRe.exec(cleanP)) != null) {
-    if (/^<w:t\b/i.test(tm[0])) buf += decodeXmlText(tm[1] ?? '')
-    else buf += ' '
+    if (/^<w:t\b/i.test(tm[0])) {
+      buf += decodeXmlText(tm[1] ?? '')
+    } else if (/^<w:br\b/i.test(tm[0])) {
+      const brType = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(tm[2] ?? '')?.[1] ?? '').toLowerCase()
+      if (brType === '' || brType === 'textwrapping') buf += '\n'
+    } else {
+      buf += ' '
+    }
   }
-  return normalizeText(buf)
+  return normalizeAndEncodeCoverSoftBreaks(buf)
 }
 
 /** 递归提取嵌套子表各行文本（同行单元格空格隔开，多行按行数组返回以供 `<br>` 连接） */
@@ -1178,7 +1200,7 @@ function itemsFromOfficePara(p: Rec): { items: ParaItem[]; breakCount: number; p
   let sawStructured = false
   let textBuf = ''
   const flushText = (): void => {
-    const t = normalizeText(textBuf)
+    const t = normalizeAndEncodeCoverSoftBreaks(textBuf)
     textBuf = ''
     if (t !== '') items.push({ kind: 'text', text: t })
   }

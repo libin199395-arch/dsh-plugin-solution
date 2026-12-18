@@ -221,6 +221,8 @@ export interface OoxmlImageBlock extends ImageSizeSpec {
   path: string
   caption?: string
   align?: 'left' | 'center' | 'right'
+  /** 显式 OOXML `<a:srcRect>` 无损裁切比例（0..100000；最高优先级，来自原 Word 导入或显式指令） */
+  crop?: ImageCropRect
   /** 来源章节节点 ID（用于合稿插图跳过时精确定位） */
   sourceNodeId?: string
   /** 来源章节标题（含编号时如 `2.1 建设内容`；封面插图为 `'封面'`） */
@@ -265,6 +267,8 @@ export interface OoxmlCoverLineSpec extends CoverLineSpec, ImageSizeSpec {
   linePt?: number
   lineRule?: 'auto' | 'exact' | 'atLeast'
   margins?: Partial<PageMarginsCm>
+  /** 封面插图显式 `<a:srcRect>` 无损裁切比例（0..100000） */
+  crop?: ImageCropRect
   table?: {
     rows: string[][]
     cells?: OoxmlTableCellSpec[][]
@@ -347,6 +351,8 @@ export interface OoxmlBuildOptions {
   rasterizeSvg?: (svgBytes: Uint8Array, widthPx: number, heightPx: number, key: string) => Uint8Array | null
   /** 可选回调：当图片缺失、无法解析或跳过时通知调用方（不再静默吞掉丢图） */
   onImageSkipped?: (path: string, reason: string, meta?: OoxmlImageSkippedMeta) => void
+  /** 可选回调：为无显式裁切的图片补充像素级非对称白边裁切（优先级：block.crop > resolveImageCrop > parsed.crop） */
+  resolveImageCrop?: (imgPath: string, bytes: Uint8Array, parsed: ImageInfo) => ImageCropRect | undefined
 }
 
 /* ================================ 常量与换算 ================================ */
@@ -429,11 +435,153 @@ export function escXml(s: string): string {
 
 /* ================================ 图片尺寸解析 ================================ */
 
+/** OOXML `<a:srcRect>` 无损裁边比例（单位：1/100000，范围 0..100000） */
+export interface ImageCropRect {
+  l: number
+  t: number
+  r: number
+  b: number
+}
+
 export interface ImageInfo {
   ext: 'png' | 'jpeg' | 'gif' | 'svg' | 'emf' | 'wmf' | 'bmp'
   contentType: string
   widthPx: number
   heightPx: number
+  crop?: ImageCropRect
+  /** 仅当 parseImageInfo 已对 widthPx/heightPx 扣减过 crop 时记录未裁切原尺寸，供显式裁切覆写时无损重算 */
+  rawWidthPx?: number
+  rawHeightPx?: number
+}
+
+/** 按最终生效的 effectiveCrop 计算图片用于排版宽高比的像素尺寸（杜绝重复扣减或压扁变形） */
+export function resolveCroppedImageDims(
+  info: ImageInfo,
+  effectiveCrop: ImageCropRect | undefined,
+): { widthPx: number; heightPx: number } {
+  if (effectiveCrop == null) {
+    return {
+      widthPx: info.rawWidthPx ?? info.widthPx,
+      heightPx: info.rawHeightPx ?? info.heightPx,
+    }
+  }
+  if (info.crop != null && effectiveCrop === info.crop) {
+    return { widthPx: info.widthPx, heightPx: info.heightPx }
+  }
+  const baseW = info.rawWidthPx ?? info.widthPx
+  const baseH = info.rawHeightPx ?? info.heightPx
+  const effWFrac = (100_000 - effectiveCrop.l - effectiveCrop.r) / 100_000
+  const effHFrac = (100_000 - effectiveCrop.t - effectiveCrop.b) / 100_000
+  if (effWFrac <= 0 || effHFrac <= 0) return { widthPx: baseW, heightPx: baseH }
+  return {
+    widthPx: Math.max(1, Math.round(baseW * effWFrac)),
+    heightPx: Math.max(1, Math.round(baseH * effHFrac)),
+  }
+}
+
+/**
+ * 纯二进制检测标准 EMF 文件的 `rclFrame` 相对真实绘制边界 `rclBounds` 是否存在显著水平非对称空白，
+ * 若命中则返回安全的 OOXML `<a:srcRect>` 无损裁边参数（单位 1/100000，四边各留 1% 呼吸边距）；
+ * 对非 EMF、头字段缺失、严重越界（> ±3%）、对称留白或正常填满画布的 EMF 一律返回 `undefined`（零误裁）。
+ */
+export function computeEmfAsymmetricCrop(bytes: Uint8Array): ImageCropRect | undefined {
+  if (
+    bytes.length < 88 ||
+    bytes[40] !== 0x20 || bytes[41] !== 0x45 || bytes[42] !== 0x4d || bytes[43] !== 0x46
+  ) {
+    return undefined
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (dv.getUint32(0, true) !== 1) return undefined
+
+  const cbSize = dv.getUint32(4, true)
+  const bLeft = dv.getInt32(8, true)
+  const bTop = dv.getInt32(12, true)
+  const bRight = dv.getInt32(16, true)
+  const bBottom = dv.getInt32(20, true)
+  const fLeft = dv.getInt32(24, true)
+  const fTop = dv.getInt32(28, true)
+  const fRight = dv.getInt32(32, true)
+  const fBottom = dv.getInt32(36, true)
+  const devCx = dv.getInt32(72, true)
+  const devCy = dv.getInt32(76, true)
+  const mmCx = dv.getInt32(80, true)
+  const mmCy = dv.getInt32(84, true)
+
+  const frameW = fRight - fLeft
+  const frameH = fBottom - fTop
+  const boundsW = bRight - bLeft
+  const boundsH = bBottom - bTop
+  if (frameW <= 0 || frameH <= 0 || boundsW <= 0 || boundsH <= 0) return undefined
+  if (devCx <= 0 || devCy <= 0) return undefined
+
+  // 优先读取 EMF v2+ 的 szlMicrometers（偏移 100..107，微米）降低整数毫米舍入误差，否则回退 szlMillimeters
+  let scaleX = 0
+  let scaleY = 0
+  if (bytes.length >= 108 && cbSize >= 108) {
+    const umCx = dv.getInt32(100, true)
+    const umCy = dv.getInt32(104, true)
+    if (umCx > 0 && umCy > 0) {
+      scaleX = (umCx / 10) / devCx
+      scaleY = (umCy / 10) / devCy
+    }
+  }
+  if (scaleX <= 0 || scaleY <= 0) {
+    if (mmCx <= 0 || mmCy <= 0) return undefined
+    scaleX = (mmCx * 100) / devCx
+    scaleY = (mmCy * 100) / devCy
+  }
+
+  const bLeftMm100 = bLeft * scaleX
+  const bRightMm100 = bRight * scaleX
+  const bTopMm100 = bTop * scaleY
+  const bBottomMm100 = bBottom * scaleY
+
+  if (bRightMm100 <= bLeftMm100 || bBottomMm100 <= bTopMm100) return undefined
+  // 允许 ±3% 整数毫米舍入与 rclBounds 闭区间 +1px 误差，严重越界则判定异常坐标系放弃裁切
+  const tolX = frameW * 0.03
+  const tolY = frameH * 0.03
+  if (
+    bLeftMm100 < fLeft - tolX ||
+    bRightMm100 > fRight + tolX ||
+    bTopMm100 < fTop - tolY ||
+    bBottomMm100 > fBottom + tolY
+  ) {
+    return undefined
+  }
+
+  const clampedLeft = Math.max(fLeft, Math.min(fRight, bLeftMm100))
+  const clampedRight = Math.max(fLeft, Math.min(fRight, bRightMm100))
+  const clampedTop = Math.max(fTop, Math.min(fBottom, bTopMm100))
+  const clampedBottom = Math.max(fTop, Math.min(fBottom, bBottomMm100))
+  if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) return undefined
+
+  const leftMarginRatio = (clampedLeft - fLeft) / frameW
+  const rightMarginRatio = (fRight - clampedRight) / frameW
+  const topMarginRatio = (clampedTop - fTop) / frameH
+  const bottomMarginRatio = (fBottom - clampedBottom) / frameH
+
+  if (
+    leftMarginRatio + rightMarginRatio >= 0.95 ||
+    topMarginRatio + bottomMarginRatio >= 0.95
+  ) {
+    return undefined
+  }
+  if (
+    Math.abs(leftMarginRatio - rightMarginRatio) < 0.08 ||
+    Math.max(leftMarginRatio, rightMarginRatio) < 0.12
+  ) {
+    return undefined
+  }
+
+  const l = Math.round(Math.max(0, leftMarginRatio - 0.01) * 100_000)
+  const t = Math.round(Math.max(0, topMarginRatio - 0.01) * 100_000)
+  const r = Math.round(Math.max(0, rightMarginRatio - 0.01) * 100_000)
+  const b = Math.round(Math.max(0, bottomMarginRatio - 0.01) * 100_000)
+
+  if (l + r >= 95_000 || t + b >= 95_000) return undefined
+  if (l <= 0 && t <= 0 && r <= 0 && b <= 0) return undefined
+  return { l, t, r, b }
 }
 
 const UTF8_DEC = new TextDecoder('utf-8', { fatal: false })
@@ -618,7 +766,24 @@ export function parseImageInfo(bytes: Uint8Array): ImageInfo | null {
           heightPx = 600
         }
       }
-      return { ext: 'emf', contentType: 'image/x-emf', widthPx, heightPx }
+      const rawWidthPx = widthPx
+      const rawHeightPx = heightPx
+      const crop = computeEmfAsymmetricCrop(bytes)
+      if (crop != null) {
+        const effWFrac = (100_000 - crop.l - crop.r) / 100_000
+        const effHFrac = (100_000 - crop.t - crop.b) / 100_000
+        if (effWFrac > 0 && effHFrac > 0) {
+          widthPx = Math.max(1, Math.round(rawWidthPx * effWFrac))
+          heightPx = Math.max(1, Math.round(rawHeightPx * effHFrac))
+        }
+      }
+      return {
+        ext: 'emf',
+        contentType: 'image/x-emf',
+        widthPx,
+        heightPx,
+        ...(crop != null ? { crop, rawWidthPx, rawHeightPx } : {}),
+      }
     }
   }
   // WMF (Aldus Placeable Metafile): length>=22, key=0x9AC6CDD7@0..3 (uint32 LE)
@@ -1109,6 +1274,7 @@ export interface RunStyleOpts {
   underline?: boolean
   strike?: boolean
   color?: string
+  lang?: { val: string; eastAsia: string }
 }
 
 function buildRFontsXml(eastAsia: string, westFont: string): string {
@@ -1132,6 +1298,9 @@ export function buildRPrXml(opts: RunStyleOpts): string {
     parts.push(`<w:sz w:val="${hpt}"/><w:szCs w:val="${hpt}"/>`)
   }
   if (opts.underline === true) parts.push('<w:u w:val="single"/>')
+  if (opts.lang != null) {
+    parts.push(`<w:lang w:val="${escXml(opts.lang.val)}" w:eastAsia="${escXml(opts.lang.eastAsia)}"/>`)
+  }
   return parts.length > 0 ? `<w:rPr>${parts.join('')}</w:rPr>` : ''
 }
 

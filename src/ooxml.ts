@@ -7,6 +7,7 @@ export {
   buildSpacingXml,
   cmToEmu,
   cmToTwips,
+  computeEmfAsymmetricCrop,
   COVER_WORD_LH_RATIO,
   CT_NS,
   DEFAULT_BODY_FONT,
@@ -18,6 +19,7 @@ export {
   getFallback1x1Png,
   HEADING_FALLBACKS,
   type HeadingNumberingPreset,
+  type ImageCropRect,
   type ImageInfo,
   type ImageSizeSpec,
   type InlineRun,
@@ -60,6 +62,7 @@ export {
   ptToTwips,
   R_NS,
   REL_NS,
+  resolveCroppedImageDims,
   resolveImageSizeCm,
   type RunStyleOpts,
   type TableStylePreset,
@@ -90,10 +93,14 @@ export {
   PackageBuilder,
   type RelEntry,
   resolveHeadingStyles,
+  safeImageMaxHeightCm,
   type SectionChunk,
   type SectionProps,
   tableStyleIdFor,
 } from './ooxml/styles-parts.js'
+export {
+  computePngAsymmetricCrop,
+} from './ooxml/png-crop.js'
 export {
   buildDocx,
   type TocEntryItem,

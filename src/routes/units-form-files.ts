@@ -1638,7 +1638,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         })
       },
     },
-    /** Prompt 266：在线读取 .xlsx 节点产物结构化网格（严格同级白名单与 realpath 防逃逸校验） */
+    /** Prompt 266 / Prompt 431：在线读取 .xlsx 节点产物或独立项目表格结构化网格（严格白名单与 realpath 防逃逸校验） */
     {
       match: (method, sub) => method === 'GET' && sub === '/unit/xlsx',
       run: async (_req, res, u) => {
@@ -1646,19 +1646,49 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         if (project === '') return sendErr(res, 400, '需要 project/dialog（项目目录绝对路径）')
         if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
         const id = (u.searchParams.get('id') ?? '').trim()
-        if (id === '') return sendErr(res, 400, '需要 id（节点 ID）')
+        const fileRelRaw = (u.searchParams.get('fileRel') ?? '').trim()
+        if (id === '' && fileRelRaw === '') return sendErr(res, 400, '需要 id（节点 ID）或 fileRel（项目内 _源/... 或 成果/... 相对路径）')
 
         let loaded
         try { loaded = load(project) } catch (e) { return sendErr(res, 500, '读取项目板失败：' + errText(e)) }
-        const node = loaded.board.nodes.find((n) => n.id === id)
-        if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-        const rel = String(node.output ?? '').trim().replace(/\\/g, '/')
-        if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
-          return sendErr(res, 400, '该节点产物不是 .xlsx 文件：' + (rel || '（空）'))
-        }
         const root = resolvePath(project)
-        const abs = resolvePath(outputAbs(project, rel))
-        if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) {
+        let node: Unit | null = null
+        let rel = ''
+        let abs = ''
+        let allowedRoot = root
+
+        if (id !== '') {
+          const hit = loaded.board.nodes.find((n) => n.id === id)
+          if (hit == null) return sendErr(res, 404, '节点不存在：' + id)
+          node = hit
+          rel = String(node.output ?? '').trim().replace(/\\/g, '/')
+          if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
+            return sendErr(res, 400, '该节点产物不是 .xlsx 文件：' + (rel || '（空）'))
+          }
+          abs = resolvePath(outputAbs(project, rel))
+        } else {
+          if (isUncPath(fileRelRaw) || isAbsolute(fileRelRaw) || /^[A-Za-z]:[\\/]/.test(fileRelRaw)) {
+            return sendErr(res, 403, '路径非法：fileRel 仅支持项目内 _源/... 或 成果/... 相对路径')
+          }
+          const normRel = fileRelRaw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/')
+          if (normRel.split('/').some((s) => s === '..') || !normRel.toLowerCase().endsWith('.xlsx')) {
+            return sendErr(res, 400, 'fileRel 必须为合法的项目内 .xlsx 相对路径：' + fileRelRaw)
+          }
+          const topSeg = normRel.split('/')[0] ?? ''
+          if (topSeg !== '_源' && topSeg !== '成果') {
+            return sendErr(res, 403, '仅允许读取项目内 _源/ 或 成果/ 目录下的 .xlsx 文件')
+          }
+          rel = normRel
+          allowedRoot = resolvePath(join(project, topSeg))
+          abs = resolvePath(join(project, normRel))
+          const normKey = normRel.toLowerCase()
+          node = loaded.board.nodes.find(
+            (n) => n.type === 'task' && n.status !== 'canceled'
+              && String(n.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === normKey,
+          ) ?? null
+        }
+
+        if (!withinDir(abs, root) || !withinDir(abs, allowedRoot) || normPathOf(abs) === normPathOf(root)) {
           return sendErr(res, 403, '路径越界：仅允许读取项目目录内的 .xlsx 产物')
         }
         const relFromRoot = relativePath(root, abs).replace(/\\/g, '/')
@@ -1670,8 +1700,9 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         if (st == null || !st.isFile()) return sendErr(res, 404, 'Excel 文件不存在：' + rel)
         try {
           const realRoot = realpathSync(root)
+          const realAllowed = realpathSync(allowedRoot)
           const realAbs = realpathSync(abs)
-          if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) {
+          if (!withinDir(realAbs, realRoot) || !withinDir(realAbs, realAllowed) || normPathOf(realAbs) === normPathOf(realRoot)) {
             return sendErr(res, 403, '路径越界：禁止通过符号链接读取项目外文件')
           }
           const realRel = relativePath(realRoot, realAbs).replace(/\\/g, '/')
@@ -1696,6 +1727,9 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               raw: c.raw,
               text: c.text,
               ...(c.formula != null ? { formula: c.formula } : {}),
+              ...(c.fill != null ? { fill: c.fill } : {}),
+              ...(c.fontColor != null ? { fontColor: c.fontColor } : {}),
+              ...(c.bold === true ? { bold: true } : {}),
             })),
           ),
         }))
@@ -1704,8 +1738,8 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           const wb = parseXlsxFile(abs)
           return sendJson(res, 200, {
             ok: true,
-            id: node.id,
-            title: node.title,
+            ...(node != null ? { id: node.id } : {}),
+            title: node != null ? node.title : baseName(rel),
             outputRel: rel,
             sheets: serializeWb(wb),
           })
@@ -1714,7 +1748,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         }
       },
     },
-    /** Prompt 266：工作台 0 Token 原位保真编辑 .xlsx 节点产物（自动备份基线、归档版本、取消确认、刷新侧车并触发云同步） */
+    /** Prompt 266 / Prompt 431：工作台 0 Token 原位保真编辑 .xlsx 节点产物或独立项目表格（自动版本归档、刷新侧车并触发云同步） */
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/xlsx/edit',
       run: async (req, res) => {
@@ -1725,7 +1759,8 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         if (project === '') return sendErr(res, 400, '需要 project/dialog（项目目录绝对路径）')
         if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (id === '') return sendErr(res, 400, '需要 id（节点 ID）')
+        const fileRelRaw = typeof body.fileRel === 'string' ? body.fileRel.trim() : ''
+        if (id === '' && fileRelRaw === '') return sendErr(res, 400, '需要 id（节点 ID）或 fileRel（项目内 _源/... 或 成果/... 相对路径）')
         const operations = Array.isArray(body.operations) ? (body.operations as XlsxEditOp[]) : []
         if (operations.length === 0) return sendErr(res, 400, 'operations 不能为空')
         const note = typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim().slice(0, 120) : '工作台在线编辑 Excel'
@@ -1744,6 +1779,9 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               raw: c.raw,
               text: c.text,
               ...(c.formula != null ? { formula: c.formula } : {}),
+              ...(c.fill != null ? { fill: c.fill } : {}),
+              ...(c.fontColor != null ? { fontColor: c.fontColor } : {}),
+              ...(c.bold === true ? { bold: true } : {}),
             })),
           ),
         }))
@@ -1751,15 +1789,44 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         try {
           const out = await withLock(project, () => {
             const loaded = load(project)
-            const node = loaded.board.nodes.find((n) => n.id === id)
-            if (node == null) return { errCode: 404 as const, error: '节点不存在：' + id }
-            const rel = String(node.output ?? '').trim().replace(/\\/g, '/')
-            if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
-              return { errCode: 400 as const, error: '该节点产物不是 .xlsx 文件：' + (rel || '（空）') }
-            }
             const root = resolvePath(project)
-            const abs = resolvePath(outputAbs(project, rel))
-            if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) {
+            let node: Unit | null = null
+            let rel = ''
+            let abs = ''
+            let allowedRoot = root
+
+            if (id !== '') {
+              const hit = loaded.board.nodes.find((n) => n.id === id)
+              if (hit == null) return { errCode: 404 as const, error: '节点不存在：' + id }
+              node = hit
+              rel = String(node.output ?? '').trim().replace(/\\/g, '/')
+              if (rel === '' || !rel.toLowerCase().endsWith('.xlsx')) {
+                return { errCode: 400 as const, error: '该节点产物不是 .xlsx 文件：' + (rel || '（空）') }
+              }
+              abs = resolvePath(outputAbs(project, rel))
+            } else {
+              if (isUncPath(fileRelRaw) || isAbsolute(fileRelRaw) || /^[A-Za-z]:[\\/]/.test(fileRelRaw)) {
+                return { errCode: 403 as const, error: '路径非法：fileRel 仅支持项目内 _源/... 或 成果/... 相对路径' }
+              }
+              const normRel = fileRelRaw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/')
+              if (normRel.split('/').some((s) => s === '..') || !normRel.toLowerCase().endsWith('.xlsx')) {
+                return { errCode: 400 as const, error: 'fileRel 必须为合法的项目内 .xlsx 相对路径：' + fileRelRaw }
+              }
+              const topSeg = normRel.split('/')[0] ?? ''
+              if (topSeg !== '_源' && topSeg !== '成果') {
+                return { errCode: 403 as const, error: '仅允许编辑项目内 _源/ 或 成果/ 目录下的 .xlsx 文件' }
+              }
+              rel = normRel
+              allowedRoot = resolvePath(join(project, topSeg))
+              abs = resolvePath(join(project, normRel))
+              const normKey = normRel.toLowerCase()
+              node = loaded.board.nodes.find(
+                (n) => n.type === 'task' && n.status !== 'canceled'
+                  && String(n.output ?? '').trim().replace(/\\/g, '/').toLowerCase() === normKey,
+              ) ?? null
+            }
+
+            if (!withinDir(abs, root) || !withinDir(abs, allowedRoot) || normPathOf(abs) === normPathOf(root)) {
               return { errCode: 403 as const, error: '路径越界：仅允许编辑项目目录内的 .xlsx 产物' }
             }
             const relFromRoot = relativePath(root, abs).replace(/\\/g, '/')
@@ -1770,8 +1837,9 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               return { errCode: 404 as const, error: 'Excel 文件不存在：' + rel }
             }
             const realRoot = realpathSync(root)
+            const realAllowed = realpathSync(allowedRoot)
             const realAbs = realpathSync(abs)
-            if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) {
+            if (!withinDir(realAbs, realRoot) || !withinDir(realAbs, realAllowed) || normPathOf(realAbs) === normPathOf(realRoot)) {
               return { errCode: 403 as const, error: '路径越界：禁止通过符号链接编辑项目外文件' }
             }
             const realRel = relativePath(realRoot, realAbs).replace(/\\/g, '/')
@@ -1779,30 +1847,36 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               return { errCode: 403 as const, error: '禁止编辑内部状态目录 .plan-board/ 下的文件' }
             }
 
-            ensureFirstVersion(project, node)
+            if (node != null) ensureFirstVersion(project, node)
             const edited = editXlsxFile(abs, operations, { dryRun: false })
-            const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note })
-            if (node.confirmed === true) {
-              node.confirmed = false
-              node.updatedAt = new Date().toISOString()
-              save(project, loaded.board, { actor: 'human:edit-xlsx' })
+            let version: number | null = null
+            if (node != null) {
+              const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note })
+              version = arch.ok ? arch.n : null
+              if (node.confirmed === true) {
+                node.confirmed = false
+                node.updatedAt = new Date().toISOString()
+                save(project, loaded.board, { actor: 'human:edit-xlsx' })
+              }
             }
             try {
               ensureXlsxSidecar(project, abs)
             } catch { /* 侧车刷新失败不阻断保存 */ }
             return {
               errCode: null,
+              nodeId: node?.id ?? '',
               rel,
-              version: arch.ok ? arch.n : null,
+              version,
               edited,
             }
           })
 
           if (out.errCode != null) return sendErr(res, out.errCode, out.error)
           invalidateStateSnapshot(project)
+          try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
           return sendJson(res, 200, {
             ok: true,
-            id,
+            ...(out.nodeId !== '' ? { id: out.nodeId } : {}),
             outputRel: out.rel,
             version: out.version,
             modifiedSheets: out.edited.modifiedSheets,

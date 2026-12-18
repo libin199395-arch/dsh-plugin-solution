@@ -5,8 +5,8 @@ import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocCaptionStyle, DocSpec, DocStyle, DocTableTextStyle } from '../docgen.js'
 import type { CellBorderSide, TableCellBorders, TableColAlign } from '../tablemerge.js'
-import { buildRPrXml, buildSpacingXml, cmToEmu, cmToTwips, COVER_WORD_LH_RATIO, DEFAULT_BODY_FONT, DEFAULT_MARGINS, DEFAULT_WEST_FONT, defaultCompress, escXml, type HeadingNumberingPreset, type ImageSizeSpec, mapAlign, normalizeHexColor, type OoxmlBlock, type OoxmlBuildOptions, type OoxmlCoverLineSpec, type OoxmlDocSpec, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlHeadingBlock, type OoxmlImageSkippedMeta, type OoxmlParaBlock, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTableCellSpec, type OoxmlTocStyles, packZip, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, ptToTwips, R_NS, resolveImageSizeCm, type RunStyleOpts, type TableStylePreset, type TextAlign, type TocTabLeader, UTF8_ENC, W_NS, type ZipInputEntry } from './types-media.js'
-import { attachSectPrToSection, buildBackgroundAnchorXml, buildFieldXml, buildInlineDrawingXml, buildNumberingXml, buildRevisionRunsXml, buildSectPrXml, buildSettingsXml, buildStylesXml, buildTextRunsXml, contentHeightCmOf, contentWidthCmOf, formatHeadingNumPrefix, type MediaAsset, PackageBuilder, type RelEntry, resolveHeadingStyles, type SectionChunk, type SectionProps, tableStyleIdFor } from './styles-parts.js'
+import { buildRPrXml, buildSpacingXml, cmToEmu, cmToTwips, COVER_WORD_LH_RATIO, DEFAULT_BODY_FONT, DEFAULT_MARGINS, DEFAULT_WEST_FONT, defaultCompress, escXml, type HeadingNumberingPreset, type ImageCropRect, type ImageSizeSpec, mapAlign, normalizeHexColor, type OoxmlBlock, type OoxmlBuildOptions, type OoxmlCoverLineSpec, type OoxmlDocSpec, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlHeadingBlock, type OoxmlImageSkippedMeta, type OoxmlParaBlock, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTableCellSpec, type OoxmlTocStyles, packZip, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, ptToTwips, R_NS, resolveCroppedImageDims, resolveImageSizeCm, type RunStyleOpts, type TableStylePreset, type TextAlign, type TocTabLeader, UTF8_ENC, W_NS, type ZipInputEntry } from './types-media.js'
+import { attachSectPrToSection, buildBackgroundAnchorXml, buildFieldXml, buildInlineDrawingXml, buildNumberingXml, buildRevisionRunsXml, buildSectPrXml, buildSettingsXml, buildStylesXml, buildTextRunsXml, contentWidthCmOf, formatHeadingNumPrefix, type MediaAsset, PackageBuilder, type RelEntry, resolveHeadingStyles, safeImageMaxHeightCm, type SectionChunk, type SectionProps, tableStyleIdFor } from './styles-parts.js'
 
 /* ================================ 段落、表格、题注、目录构建 ================================ */
 
@@ -30,6 +30,7 @@ function buildParaXml(
     snapToGrid?: boolean
     pageBreakBefore?: boolean
     keepNext?: boolean
+    wordWrap?: boolean
     defaultSizeForIndent?: number
     revisions?: OoxmlRevisionSegment[]
     revCounter?: { n: number }
@@ -40,6 +41,7 @@ function buildParaXml(
   if (opts.styleId != null) pPrParts.push(`<w:pStyle w:val="${opts.styleId}"/>`)
   if (opts.keepNext === true) pPrParts.push('<w:keepNext/>')
   if (opts.pageBreakBefore === true) pPrParts.push('<w:pageBreakBefore/>')
+  if (opts.wordWrap === false) pPrParts.push('<w:wordWrap w:val="0"/>')
   if (opts.snapToGrid === false) pPrParts.push('<w:snapToGrid w:val="0"/>')
   else if (opts.snapToGrid === true) pPrParts.push('<w:snapToGrid w:val="1"/>')
   const sp = buildSpacingXml({
@@ -91,6 +93,7 @@ function buildCaptionXml(
   numberingMode: 'seq' | 'chapter' | 'field',
   captionStyle: DocCaptionStyle | undefined,
   westFont: string,
+  pageBreakBefore?: boolean,
 ): string {
   const font = captionStyle?.font ?? '黑体'
   const capWest = captionStyle?.westFont ?? westFont
@@ -98,7 +101,8 @@ function buildCaptionXml(
   const rPr = buildRPrXml({ font, westFont: capWest, size, bold: captionStyle?.bold })
   const styleId = label === '图' ? 'FigureCaption' : 'TableCaption'
   const keepNext = label === '表' ? '<w:keepNext/>' : ''
-  const pPr = `<w:pPr><w:pStyle w:val="${styleId}"/>${keepNext}<w:ind w:firstLine="0" w:firstLineChars="0"/></w:pPr>`
+  const pbb = pageBreakBefore === true ? '<w:pageBreakBefore/>' : ''
+  const pPr = `<w:pPr><w:pStyle w:val="${styleId}"/>${keepNext}${pbb}<w:ind w:firstLine="0" w:firstLineChars="0"/></w:pPr>`
 
   if (numberingMode === 'field') {
     const styleRef = buildFieldXml('STYLEREF 1 \\s', String(Math.max(1, chapterNum)), rPr)
@@ -215,6 +219,7 @@ function buildTableXml(
     headerAlign?: TextAlign
     align?: TextAlign
     rowShading?: Array<string | null | undefined>
+    pageBreakBefore?: boolean
   },
   contentWidthCm: number,
   tableText: DocTableTextStyle | undefined,
@@ -411,6 +416,7 @@ function buildTableXml(
         lineRule: tableText?.lineRule,
         firstLineIndent: 0,
         snapToGrid: false,
+        pageBreakBefore: tbl.pageBreakBefore === true && r === 0 && c === 0 ? true : undefined,
         revisions: cell.vmerge === 'continue' ? undefined : cell.revisions,
         revCounter,
         revMeta,
@@ -596,7 +602,21 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   const loadImage = options.loadImage
   const rasterizeSvg = options.rasterizeSvg
   const onImageSkipped = options.onImageSkipped
+  const resolveImageCrop = options.resolveImageCrop
   const compress = options.compress ?? defaultCompress
+
+  const resolveEffectiveImage = (
+    imgPath: string,
+    imgBytes: Uint8Array,
+    asset: MediaAsset,
+    explicitCrop?: ImageCropRect,
+  ): { crop?: ImageCropRect; dims: { widthPx: number; heightPx: number } } => {
+    const crop = explicitCrop
+      ?? resolveImageCrop?.(imgPath, imgBytes, asset.info)
+      ?? asset.info.crop
+    const dims = resolveCroppedImageDims(asset.info, crop)
+    return { crop, dims }
+  }
 
   const ooxmlSpec = spec as OoxmlDocSpec
   const bodyStyle: DocStyle = {
@@ -808,26 +828,27 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
                 coverHeaderParas.push(`<w:p><w:r>${drawing}</w:r></w:p>`)
                 continue
               }
-              const { widthCm: reqW, heightCm: reqH } = resolveImageSizeCm(line, asset.info, coverContentW, 4)
+              const { crop: effectiveCrop, dims: effDims } = resolveEffectiveImage(line.image, imgBytes, asset, line.crop)
+              const { widthCm: reqW, heightCm: reqH } = resolveImageSizeCm(line, effDims, coverContentW, 4)
               const jc = mapAlign(line.align ?? 'center') ?? 'center'
               if (role === 'header') {
                 const rId = addPartImageRel(coverHeaderRels, asset)
                 const svgRId = asset.svgAsset != null ? addPartImageRel(coverHeaderRels, asset.svgAsset) : undefined
-                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverHeaderImg', svgRId, line.rotate)
-                coverHeaderParas.push(`<w:p><w:pPr><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
+                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverHeaderImg', svgRId, line.rotate, effectiveCrop)
+                coverHeaderParas.push(`<w:p><w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
                 continue
               }
               if (role === 'footer') {
                 const rId = addPartImageRel(coverFooterRels, asset)
                 const svgRId = asset.svgAsset != null ? addPartImageRel(coverFooterRels, asset.svgAsset) : undefined
-                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverFooterImg', svgRId, line.rotate)
-                coverFooterParas.push(`<w:p><w:pPr><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
+                const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverFooterImg', svgRId, line.rotate, effectiveCrop)
+                coverFooterParas.push(`<w:p><w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
                 continue
               }
               // body 封面插图
               const rId = pkg.ensureDocImageRel(asset)
               const svgRId = asset.svgAsset != null ? pkg.ensureDocImageRel(asset.svgAsset) : undefined
-              const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverImg', svgRId, line.rotate)
+              const drawing = buildInlineDrawingXml(pkg.allocDocPrId(), rId, cmToEmu(reqW), cmToEmu(reqH), 'CoverImg', svgRId, line.rotate, effectiveCrop)
               coverElements.push(`<w:p><w:pPr><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`)
               continue
             }
@@ -905,6 +926,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           lineRule: spacing.lineRule,
           firstLineIndent: line.firstLineIndent ?? 0,
           snapToGrid: false,
+          wordWrap: false,
           pageBreakBefore: line.pageBreakBefore,
         }),
       )
@@ -984,10 +1006,14 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       }
     }
 
+    let pendingPageBreakBefore = false
+
     for (let bi = 0; bi < rawBodyBlocks.length; bi += 1) {
     const rawBlock = rawBodyBlocks[bi]
     const block = rawBlock as OoxmlBlock
     if (block.kind === 'section') {
+      const hadPendingBreak = pendingPageBreakBefore
+      pendingPageBreakBefore = false
       const nextMargins: PageMarginsCm = {
         top: block.margins?.top ?? baseMargins.top,
         bottom: block.margins?.bottom ?? baseMargins.bottom,
@@ -1002,7 +1028,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const nextPageNum: PageNumberFormat = block.pageNumber ?? (spec.footer?.pageNumber === false ? 'none' : 'decimal')
       const nextFooterRId = block.footer === false || nextPageNum === 'none' ? emptyFooterRId : bodyFooterRId
 
-      if (currentSec.elements.length > 0) startEstNewPage()
+      if (currentSec.elements.length > 0 && !hadPendingBreak) startEstNewPage()
       currentSec = {
         props: {
           size: block.size ?? baseSize,
@@ -1020,16 +1046,20 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     }
 
     if (block.kind === 'pagebreak') {
-      currentSec.elements.push('<w:p><w:r><w:br w:type="page"/></w:r></w:p>')
-      startEstNewPage()
+      if (currentSec.elements.length > 0 && !pendingPageBreakBefore) {
+        pendingPageBreakBefore = true
+        startEstNewPage()
+      }
       continue
     }
 
     if (block.kind === 'orientation') {
+      const hadPendingBreak = pendingPageBreakBefore
+      pendingPageBreakBefore = false
       if (currentSec.elements.length === 0) {
         currentSec.props.orientation = block.orientation
       } else {
-        startEstNewPage()
+        if (!hadPendingBreak) startEstNewPage()
         currentSec = {
           props: {
             ...currentSec.props,
@@ -1049,7 +1079,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       if (lv === 1) {
         // 第 1 章之后遇到 1 级章标题：若开启章前分页/章间分节（默认开启），自动拆分独立节并延续页码
         if (chapterCounter >= 1 && hStyle.pageBreakBefore !== false && currentSec.elements.length > 0) {
-          startEstNewPage()
+          if (!pendingPageBreakBefore) startEstNewPage()
           currentSec = {
             props: {
               ...currentSec.props,
@@ -1064,6 +1094,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           figCounter = 0
           tblCounter = 0
         }
+      }
+      let needBreak = false
+      if (lv === 1 && currentSec.elements.length === 0) {
+        pendingPageBreakBefore = false
+      } else {
+        needBreak = pendingPageBreakBefore
+        pendingPageBreakBefore = false
       }
       const hSize = block.size ?? hStyle.size
       const hHeightPt = hSize * (block.lineSpacing ?? 1.4) + 16
@@ -1083,6 +1120,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         ...(block.color != null ? { color: block.color } : {}),
         ...(block.lineSpacing != null ? { lineSpacing: block.lineSpacing } : {}),
         ...(block.align != null ? { align: block.align } : {}),
+        ...(needBreak ? { pageBreakBefore: true } : {}),
         revisions: (block as OoxmlHeadingBlock).revisions,
         revCounter,
         revMeta,
@@ -1116,8 +1154,11 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const pSize = block.size ?? bodyStyle.size
       const pLine = block.lineSpacing ?? bodyStyle.line ?? bodyExt.lineSpacing ?? 1.5
       const charsPerLine = Math.max(12, Math.floor((contentWidthCmOf(currentSec.props) * 28.346) / Math.max(8, pSize)))
+      const needBreak = paraLines.length > 0 ? pendingPageBreakBefore : false
+      if (paraLines.length > 0) pendingPageBreakBefore = false
       for (let pi = 0; pi < paraLines.length; pi += 1) {
-        if (pi === 0 && block.pageBreakBefore === true) startEstNewPage()
+        const effBreak = pi === 0 && (block.pageBreakBefore === true || needBreak)
+        if (effBreak && !needBreak) startEstNewPage()
         currentSec.elements.push(
           buildParaXml(paraLines[pi], {
             styleId: 'BodyTextCustom',
@@ -1141,7 +1182,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
               : undefined,
             firstLineIndent: block.firstLineIndent,
             snapToGrid: block.snapToGrid ?? false,
-            pageBreakBefore: pi === 0 ? block.pageBreakBefore : undefined,
+            pageBreakBefore: effBreak ? true : undefined,
             defaultSizeForIndent: bodyStyle.size,
             revisions: paraRevisions,
             revCounter,
@@ -1178,12 +1219,15 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         onImageSkipped?.(block.path, '图片格式不受支持或字节损坏', skipMeta)
         continue
       }
+      const { crop: effectiveCrop, dims: effDims } = resolveEffectiveImage(block.path, imgBytes, asset, block.crop)
       const rId = pkg.ensureDocImageRel(asset)
       const svgRId = asset.svgAsset != null ? pkg.ensureDocImageRel(asset.svgAsset) : undefined
       const hasCap = block.caption != null && block.caption.trim() !== ''
       const matchedRule = matchStandalonePageRule('image', block.caption, block.path, ooxmlSpec.imagePageRules)
 
       if (matchedRule != null && matchedRule.ownPage !== false) {
+        const hadPendingBreak = pendingPageBreakBefore
+        pendingPageBreakBefore = false
         const ruleSize = matchedRule.size
         const ruleOrient = matchedRule.orientation
         const ruleMargins: PageMarginsCm = {
@@ -1208,19 +1252,18 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec.props = imgSecProps
           targetSec = currentSec
         } else {
-          startEstNewPage()
+          if (!hadPendingBreak) startEstNewPage()
           targetSec = { props: imgSecProps, elements: [] }
           sections.push(targetSec)
         }
         const paperBaseW = ruleSize === 'A3' ? 29.7 : 21.0
         const paperBaseH = ruleSize === 'A3' ? 42.0 : 29.7
         const paperW = ruleOrient === 'landscape' ? paperBaseH : paperBaseW
-        const paperH = ruleOrient === 'landscape' ? paperBaseW : paperBaseH
         const availW = Math.max(8, paperW - ruleMargins.left - ruleMargins.right)
-        const availH = Math.max(8, paperH - ruleMargins.top - ruleMargins.bottom - (hasCap ? 2.2 : 1.0))
+        const availH = safeImageMaxHeightCm(imgSecProps, hasCap)
         const isQuarterRule = block.rotate === 90 || block.rotate === 270
-        const effRuleW = isQuarterRule ? asset.info.heightPx : asset.info.widthPx
-        const effRuleH = isQuarterRule ? asset.info.widthPx : asset.info.heightPx
+        const effRuleW = isQuarterRule ? effDims.heightPx : effDims.widthPx
+        const effRuleH = isQuarterRule ? effDims.widthPx : effDims.heightPx
         const ratio = effRuleH > 0 ? effRuleW / effRuleH : 4 / 3
         let reqW = availW
         let reqH = reqW / Math.max(0.1, ratio)
@@ -1236,10 +1279,11 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           `Figure_${pkg.media.length}`,
           svgRId,
           block.rotate,
+          effectiveCrop,
         )
         const topSpacePt = Math.max(0, Math.round(((availH - reqH) / 2) * 28.346))
         targetSec.elements.push(
-          `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:spacing w:before="${Math.round(topSpacePt * 20)}" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="center"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
+          `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:snapToGrid w:val="0"/><w:spacing w:before="${Math.round(topSpacePt * 20)}" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="center"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
         )
         if (hasCap) {
           figCounter += 1
@@ -1275,15 +1319,17 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         continue
       }
 
+      const needBreak = pendingPageBreakBefore
+      pendingPageBreakBefore = false
       const maxW = contentWidthCmOf(currentSec.props)
-      const maxH = Math.max(8, contentHeightCmOf(currentSec.props) - 2.2)
-      const imgSizeSpec: ImageSizeSpec =
-        block.maxHeight == null && block.height == null
-          ? { ...block, maxHeight: maxH }
-          : block
+      const pageSafeMaxH = safeImageMaxHeightCm(currentSec.props, hasCap)
+      const effMaxH = block.maxHeight != null && block.maxHeight > 0
+        ? Math.min(block.maxHeight, pageSafeMaxH)
+        : pageSafeMaxH
+      const imgSizeSpec: ImageSizeSpec = { ...block, maxHeight: effMaxH }
       const { widthCm: reqW, heightCm: reqH } = resolveImageSizeCm(
         imgSizeSpec,
-        asset.info,
+        effDims,
         maxW,
         maxW,
       )
@@ -1298,9 +1344,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         `Figure_${pkg.media.length}`,
         svgRId,
         block.rotate,
+        effectiveCrop,
       )
       currentSec.elements.push(
-        `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:spacing w:before="120" w:after="60" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
+        `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}${needBreak ? '<w:pageBreakBefore/>' : ''}<w:snapToGrid w:val="0"/><w:spacing w:before="120" w:after="60" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${jc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
       )
       if (hasCap) {
         figCounter += 1
@@ -1326,6 +1373,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const hasCap = block.caption != null && block.caption.trim() !== ''
       const matchedRule = matchStandalonePageRule('table', block.caption, undefined, ooxmlSpec.imagePageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
+        const hadPendingBreak = pendingPageBreakBefore
+        pendingPageBreakBefore = false
         const ruleSize = matchedRule.size
         const ruleOrient = matchedRule.orientation
         const ruleMargins: PageMarginsCm = {
@@ -1350,7 +1399,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec.props = tblSecProps
           targetSec = currentSec
         } else {
-          startEstNewPage()
+          if (!hadPendingBreak) startEstNewPage()
           targetSec = { props: tblSecProps, elements: [] }
           sections.push(targetSec)
         }
@@ -1415,11 +1464,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         }
         continue
       }
+      const needBreak = pendingPageBreakBefore
+      pendingPageBreakBefore = false
       if (hasCap) {
         ensureSpaceOrFlip(56)
         tblCounter += 1
         const capText = block.caption!.trim()
-        let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.tableCaption ?? spec.styles?.caption, westFont)
+        let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.tableCaption ?? spec.styles?.caption, westFont, needBreak)
         if (tocEnabled && ooxmlSpec.toc?.listOfTables === true) {
           const bm = allocBookmark('_Lot')
           capXml = wrapParaWithBookmark(capXml, bm.id, bm.name)
@@ -1447,6 +1498,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           headerAlign: block.headerAlign,
           align: block.align,
           rowShading: block.rowShading,
+          pageBreakBefore: !hasCap && needBreak ? true : undefined,
         },
         contentWidthCmOf(currentSec.props),
         spec.styles?.tableText,
@@ -1460,6 +1512,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         currentSec.elements.push('<w:p><w:pPr><w:spacing w:before="0" w:after="80" w:line="120" w:lineRule="exact"/></w:pPr></w:p>')
         const estRowCount = block.cells != null ? block.cells.length : block.rows.length
         consumeEstHeight(estRowCount * 24 + (hasCap ? 26 : 10))
+      } else if (!hasCap && needBreak) {
+        pendingPageBreakBefore = true
       }
     }
   }

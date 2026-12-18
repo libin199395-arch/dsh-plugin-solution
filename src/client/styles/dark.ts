@@ -934,7 +934,7 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-im-uiact.is-cancel{color:#a1a1aa}
 [data-sw-theme="dark"] .sw-im-uiact.is-cancel:hover{background:rgba(239,68,68,.18);border-color:rgba(239,68,68,.38);color:#fca5a5}
 [data-sw-theme="dark"] .sw-im-confirm-badge.is-confirmed{background:rgba(16,185,129,.16);border:1px solid rgba(16,185,129,.35);color:#6ee7b7}
-[data-sw-theme="dark"] .sw-im-confirm-badge.is-cancelled,[data-sw-theme="dark"] .sw-im-confirm-badge.is-expired{background:#232327;border:1px solid #35353c;color:#9a9aa3}
+[data-sw-theme="dark"] .sw-im-confirm-badge.is-cancelled,[data-sw-theme="dark"] .sw-im-confirm-badge.is-superseded,[data-sw-theme="dark"] .sw-im-confirm-badge.is-expired{background:#232327;border:1px solid #35353c;color:#9a9aa3}
 [data-sw-theme="dark"] .sw-im-confirm-card{background:#1d1e24;border-color:#2e3748}
 [data-sw-theme="dark"] .sw-im-confirm-card-title{color:#ececf1}
 [data-sw-theme="dark"] .sw-im-confirm-card-toggle{color:#60a5fa}

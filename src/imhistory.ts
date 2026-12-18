@@ -109,22 +109,23 @@ const WORKBENCH_HANDBOOK_END_MARKER = '【认知手册结束，以下为用户�
 const WORKBENCH_HANDBOOK_PREFIX_RE = /^【方案工作台全景认知手册 · 系统前置背景】[\s\S]*?【认知手册结束，以下为用户本轮消息】\s*/
 
 export const WORKBENCH_HANDBOOK_TEXT = [
-  '你是「方案工作台」助手，以自然语言安全高效操控工作台。',
+  '你是「方案工作台」助手，用自然语言安全高效操控工作台。',
   '',
-  '一、主链路三层模型',
-  '1. 去项目特征：场景与节点库面向复用，须剥离个案抽象为通用章节节点；① 引用范例标「范例：」；② 仅明确要求专项场景才保留专有节点。',
-  '2. 节点库三形态：最小单元（group/tags），选型：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，标准 Markdown，支持 {{变量|兜底}}、{{变量#br=字位}} 与 {{ai:槽位|指引|deps=...}}，禁【段落|...】）、生成（generated）。生成提示词用标准五栏：## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】（独占一行，【格式要求】保底 6 条排版协议，配 2–5 条 acceptance）。',
-  '3. 场景库与工作台：场景管章树、绑定、前置、DAG 依赖及默认格式/封面；项目支持前置基线、set_unit_template、全局知识库与全局原件库继承、并行/单节生成、初审与合稿。',
+  '一、三层模型',
+  '1. 去项目特征：场景/节点库面向复用，须剥离个案抽象为通用节点；① 引用范例标「范例：」；② 仅专项要求保留专有节点。',
+  '2. 节点三形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，Markdown，支持 {{变量|兜底}}、#br=、{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(保底6条)/【内容长短】/【下游关键信息整理】/【其他要求】+ 2–5 条 acceptance）。',
+  '3. 场景与项目：管章树、前置、DAG 依赖及默认格式/封面；支持 set_unit_template、全局知识库与全局原件库继承、并行生成、初审与合稿。',
   '',
   '二、核心能力',
-  '- 正文/表格/知识库/原件/版本：Markdown/公式重算、.xlsx、全局知识库与全局原件库、素材、版本对比回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
-  '- 排版/封面/模板/PPT/出稿：封面库（#br=）、固定模板 {{ai:...}}、格式库、配套材料与 PPT（.pptx）、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
+  '- 正文/表格/资产：Markdown/公式重算、.xlsx、全局知识库/原件库、素材、版本回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
+  '- 排版/出稿：封面库、格式库、配套材料与 PPT（.pptx）、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
   '',
-  '三、工具边界与作业纪律',
-  '- 搭体系：先 solution_library_query(kind="node_guide") 看标杆 → 去项目特征抽象 → 无场景先 create_scenario → 分批（10–25 节）batch_create_nodes / batch_update_nodes → query(kind="nodes",tag="场景名",limit=200) 取 key → 1 次 update_scenario_framework 落定章树绑定与依赖。',
-  '- 建项目开工 4 步：① solution_create_project（有参考附件传 materialFiles 入项目 素材库/；需写手读取时通过 materialUnits 或 attach_material 传 units/chapter 显式绑定到对应节点 inputs）→ ② 1 次 fill_form 自动分派填齐全部前置表单（含 tables，确认无误可 submit=true 提交）→ ③ 确认表单与素材绑定就绪再 start_run → ④ start_run 启动后即汇报进度收尾，不在后台生成中途补填表单。',
-  '- PPT/技能/SVG/待办：PPT 走 create_deliverable(ppt)→read_ppt→edit_ppt；技能查 solution_read_skill；.svg 用 solution_edit_svg；待办便签用 solution_personal_notes；禁绕过 solution_* 直改数据。',
-  '- 审批纪律：明确写意图本轮直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 内部令牌，严禁未确认前声称已完成；获 confirmToken 即结束并提示点按钮；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；若有后续步骤请直接继续，已全部完成请简明收尾。',
+  '三、工具与纪律',
+  '- 搭体系：solution_library_query(kind="node_guide") → 去项目特征抽象 → create_scenario → 分批 batch_create_nodes / batch_update_nodes → query 取 key → update_scenario_framework 落定章树与依赖。',
+  '- 建项目 4 步：① solution_create_project（附件传 materialFiles 入 素材库/；需写手读取时通过 materialUnits 或 attach_material 绑节点 inputs）→ ② fill_form 填齐前置表单（可 submit=true）→ ③ 确认就绪再 start_run → ④ 启动后即汇报，不在生成中途补填表单。',
+  '- 工具分工：PPT 用 create_deliverable(ppt)→read_ppt→edit_ppt；.xlsx 用 solution_edit_xlsx：改已有表须原位编辑绑定文件（禁另建“评审稿/修订稿/增补稿”散落副本），仅节点无 .xlsx 时传 unit+createIfMissing=true 新建绑定；原位支持 set_cell/set_range/insert_rows/delete_rows/merge_cells/unmerge_cells/rename_sheet/add_sheet（增删行自动顺移合并区、复制样式并联动跨表公式）；技能用 solution_read_skill；SVG 用 solution_edit_svg；待办用 solution_personal_notes；检索正文用 solution_search_units；项目封面用 solution_project_action(read_cover / edit_cover)（不动全局库）；禁绕过 solution_* 直改。',
+  '- 大胆原位修订原则：solution_edit_xlsx / solution_edit_unit 均经审批卡确认且落盘自动归档版本可随时回滚，无改坏风险；用户本轮显式修订指令高于历史素材或默认“不改不并”口径，要求原表调整或总投资不变融入新内容时，须直接在原分项表与总表完成配平且公式自洽的原位方案（禁仅加孤立备忘表或改表注敷衍），并在审批说明列明调整依据。',
+  '- 审批纪律：明确写意图本轮直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 令牌，严禁未确认前宣称已完成；多项独立写操作可同轮一次出审批卡（各自获 confirmToken 并合并为审批清单）后统一结束回复提示一键确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；有后续步骤请直接继续，完成请简明收尾。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -270,6 +271,7 @@ export function sanitizeHistoryMessage(msg: ChatMessageItem): ChatMessageItem | 
 
 function confirmStatusRank(status: ChatUiAction['confirmStatus']): number {
   if (status === 'confirmed' || status === 'cancelled') return 4
+  if (status === 'superseded') return 3
   if (status === 'expired') return 2
   if (status === 'pending') return 1
   return 0
@@ -280,6 +282,7 @@ function uiActionDedupKey(item: ChatUiAction): string {
     item.kind,
     item.project ?? '',
     item.unitId ?? '',
+    item.fileRel ?? '',
     item.deliverableId ?? '',
     item.view ?? '',
     item.manager ?? '',
@@ -506,21 +509,54 @@ export function mergeImHistoryMessages(
     }
   }
 
-  if (out.length > 1) {
-    const parsed = out.map((m, idx) => ({
-      m,
-      idx,
-      ts: m.at !== '' ? Date.parse(m.at) : NaN,
-    }))
-    if (parsed.every((p) => Number.isFinite(p.ts))) {
-      parsed.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx))
-      for (let i = 0; i < parsed.length; i += 1) out[i] = parsed[i].m
+  const sorted = sortMergedHistoryMessages(out)
+  return sorted.length > MAX_IM_HISTORY_MESSAGES
+    ? sorted.slice(sorted.length - MAX_IM_HISTORY_MESSAGES)
+    : sorted
+}
+
+/**
+ * 合并历史消息稳定时序排序：
+ *  - 所有携带有效 `at` 时间戳的消息严格按时间戳升序稳定排列（同毫秒保持原相对顺序）；
+ *  - 若混入极少数无时间戳条目（`at === ''`），将其锚定在原先紧邻的前驱消息之后（或队首），
+ *    绝不因单条缺时间戳就放弃整组消息的时间排序，彻底消除旧气泡排在新确认消息之后的时间倒挂。
+ */
+export function sortMergedHistoryMessages(messages: readonly ChatMessageItem[]): ChatMessageItem[] {
+  if (messages.length <= 1) return [...messages]
+  const parsed = messages.map((m, idx) => ({
+    m,
+    idx,
+    ts: m.at !== '' ? Date.parse(m.at) : NaN,
+  }))
+  const timed = parsed.filter((p) => Number.isFinite(p.ts))
+  if (timed.length <= 1) return [...messages]
+
+  const headTimeless: ChatMessageItem[] = []
+  const afterAnchor = new Map<number, ChatMessageItem[]>()
+  let lastTimedOrigIdx = -1
+  for (const p of parsed) {
+    if (Number.isFinite(p.ts)) {
+      lastTimedOrigIdx = p.idx
+    } else if (lastTimedOrigIdx < 0) {
+      headTimeless.push(p.m)
+    } else {
+      const bucket = afterAnchor.get(lastTimedOrigIdx)
+      if (bucket != null) bucket.push(p.m)
+      else afterAnchor.set(lastTimedOrigIdx, [p.m])
     }
   }
 
-  return out.length > MAX_IM_HISTORY_MESSAGES
-    ? out.slice(out.length - MAX_IM_HISTORY_MESSAGES)
-    : out
+  timed.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx))
+
+  const result: ChatMessageItem[] = [...headTimeless]
+  for (const p of timed) {
+    result.push(p.m)
+    const attached = afterAnchor.get(p.idx)
+    if (attached != null) {
+      for (const item of attached) result.push(item)
+    }
+  }
+  return result
 }
 
 function hasValidMetrics(m: SessionMetrics | null | undefined): m is SessionMetrics {
@@ -626,7 +662,7 @@ export function deleteImHistorySnapshot(historyDir: string, threadId: string): v
 }
 
 /**
- * 原地补丁历史快照中的 `confirm_action` 终态（`confirmed` / `cancelled`）并可选去重追加后续跳转按钮。
+ * 原地补丁历史快照中的 `confirm_action` 终态（`confirmed` / `cancelled` / `superseded`）并可选去重追加后续跳转按钮。
  * 优先定位 `threadId` 对应文件；未传或未命中时按最近修改时间倒序扫描 `historyDir` 内 `.json` 快照文件。
  * 仅在实际发生变更并原子落盘后返回 `true`。
  */
@@ -634,7 +670,7 @@ export function patchConfirmActionInHistory(
   historyDir: string,
   token: string,
   patch: {
-    status: 'confirmed' | 'cancelled'
+    status: 'confirmed' | 'cancelled' | 'superseded'
     message?: string
     followUiAction?: ChatUiAction
   },
@@ -669,12 +705,14 @@ export function patchConfirmActionInHistory(
         if (act.kind !== 'confirm_action' || String(act.confirmToken ?? '').trim() !== tok) return act
         msgHit = true
         found = true
-        const prevTerminal = act.confirmStatus === 'confirmed' || act.confirmStatus === 'cancelled'
-        const nextStatus = prevTerminal ? act.confirmStatus : patch.status
+        const prevRank = confirmStatusRank(act.confirmStatus)
+        const patchRank = confirmStatusRank(patch.status)
+        const shouldUpgrade = patchRank > prevRank
+        const nextStatus = shouldUpgrade ? patch.status : act.confirmStatus
         const prevResult = typeof act.confirmResult === 'string' && act.confirmResult.trim() !== '' ? act.confirmResult : undefined
-        const nextResult = prevTerminal
-          ? (prevResult ?? (act.confirmStatus === patch.status ? patchMsg : undefined))
-          : (patchMsg ?? prevResult)
+        const nextResult = shouldUpgrade
+          ? (patchMsg ?? (act.confirmStatus === 'pending' || act.confirmStatus == null ? prevResult : undefined))
+          : (prevResult ?? (act.confirmStatus === patch.status ? patchMsg : undefined))
         if (nextStatus !== act.confirmStatus || nextResult !== act.confirmResult) {
           msgChanged = true
           changed = true

@@ -11,7 +11,7 @@ import { dirname, extname, join, resolve as resolvePath } from 'node:path'
 
 import { outputAbs, withinDialog } from '../artifact.js'
 import { parseDocx } from '../docimport.js'
-import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
+import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { driverWithRunOptions, extractSubagentText, runScopedSubagent } from '../driver.js'
 import { INFO_LIST_REL } from '../form.js'
 import { recalculateMarkdownTables } from '../formula.js'
@@ -337,7 +337,7 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
           if (!isRaw && !wantRaw && isEmfOrWmfExt(ext)) {
             const cacheDir = join(baseDir, EMF_PREVIEW_DIR_NAME)
             const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
-            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            const pngEtag = 'W/"emf-png-' + EMF_PREVIEW_CACHE_VERSION + '-' + emfSha1 + '"'
             if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
               res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'no-cache' })
               res.end('')

@@ -41,6 +41,7 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   solution_list_projects: '正在查询项目列表',
   solution_project_snapshot: '正在读取项目快照',
   solution_read_unit: '正在读取节点正文',
+  solution_search_units: '正在检索项目正文',
   solution_edit_unit: '正在修订节点正文',
   solution_edit_xlsx: '正在编辑 Excel 表格',
   solution_edit_svg: '正在编辑 SVG 矢量图',
@@ -773,11 +774,12 @@ export function formatSpinTraceDetail(opts: {
 }
 
 export interface ChatUiAction {
-  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager' | 'confirm_action'
+  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_xlsx' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
   unitId?: string
+  fileRel?: string
   deliverableId?: string
   view?: 'project' | 'deliverables' | 'versions' | 'assemble'
   manager?: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
@@ -789,7 +791,7 @@ export interface ChatUiAction {
   confirmPreview?: string
   confirmSummary?: string
   confirmDetails?: string[]
-  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   confirmResult?: string
 }
 
@@ -1144,10 +1146,10 @@ export function extractContentParts(content: unknown): {
   }
 }
 
-const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_view', 'open_manager', 'confirm_action'])
+const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_xlsx', 'open_view', 'open_manager', 'confirm_action'])
 const UI_ACTION_VIEWS = new Set(['project', 'deliverables', 'versions', 'assemble'])
 const UI_ACTION_MANAGERS = new Set(['scenarios', 'nodes', 'covers', 'formats', 'deliverables'])
-const UI_ACTION_CONFIRM_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'expired'])
+const UI_ACTION_CONFIRM_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'superseded', 'expired'])
 
 function strField(obj: Record<string, unknown>, key: string): string | undefined {
   const v = obj[key]
@@ -1166,6 +1168,7 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   const project = strField(o, 'project')
   const name = strField(o, 'name')
   const unitId = strField(o, 'unitId')
+  const fileRel = strField(o, 'fileRel')
   const deliverableId = strField(o, 'deliverableId')
   const view = strField(o, 'view')
   const manager = strField(o, 'manager')
@@ -1189,6 +1192,7 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   if (project != null) out.project = project
   if (name != null) out.name = name
   if (unitId != null) out.unitId = unitId
+  if (fileRel != null) out.fileRel = fileRel
   if (deliverableId != null) out.deliverableId = deliverableId
   if (view != null && UI_ACTION_VIEWS.has(view)) out.view = view as ChatUiAction['view']
   if (manager != null && UI_ACTION_MANAGERS.has(manager)) out.manager = manager as ChatUiAction['manager']
@@ -1219,6 +1223,7 @@ export function mergeUniqueUiActions(
       item.kind,
       item.project ?? '',
       item.unitId ?? '',
+      item.fileRel ?? '',
       item.deliverableId ?? '',
       item.view ?? '',
       item.manager ?? '',

@@ -224,11 +224,12 @@ export interface ImLiveProgressView {
 }
 
 export interface ChatUiActionView {
-  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_view' | 'open_manager' | 'confirm_action'
+  kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_xlsx' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
   unitId?: string
+  fileRel?: string
   deliverableId?: string
   view?: 'project' | 'deliverables' | 'versions' | 'assemble'
   manager?: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
@@ -240,7 +241,7 @@ export interface ChatUiActionView {
   confirmPreview?: string
   confirmSummary?: string
   confirmDetails?: string[]
-  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   confirmResult?: string
 }
 

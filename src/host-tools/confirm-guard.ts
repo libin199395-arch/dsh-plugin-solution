@@ -45,7 +45,7 @@ export interface PendingApprovalThreadItem {
 }
 
 export interface ResolvedConfirmRecord {
-  status: 'confirmed' | 'cancelled'
+  status: 'confirmed' | 'cancelled' | 'superseded'
   message: string
   uiAction?: ChatUiAction
   at: number
@@ -61,7 +61,7 @@ let onConfirmStoreWritten: (() => void) | null = null
 function sanitizeResolvedConfirmRecord(raw: unknown): ResolvedConfirmRecord | null {
   if (raw == null || typeof raw !== 'object') return null
   const o = raw as Record<string, unknown>
-  const status = o.status === 'confirmed' || o.status === 'cancelled' ? o.status : null
+  const status = o.status === 'confirmed' || o.status === 'cancelled' || o.status === 'superseded' ? o.status : null
   if (status == null) return null
   const message = typeof o.message === 'string' ? o.message : ''
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0
@@ -110,7 +110,9 @@ function loadConfirmStoreFromDisk(filePath: string): void {
       const clean = sanitizeResolvedConfirmRecord(val)
       if (clean == null) continue
       const prev = resolvedConfirmRecords[tok]
-      if (prev == null || clean.at >= prev.at) {
+      const prevFinal = prev?.status === 'confirmed' || prev?.status === 'cancelled'
+      const cleanFinal = clean.status === 'confirmed' || clean.status === 'cancelled'
+      if (prev == null || (cleanFinal && !prevFinal) || (cleanFinal === prevFinal && clean.at >= prev.at)) {
         resolvedConfirmRecords[tok] = clean
       }
     }
@@ -171,7 +173,11 @@ export function resetConfirmStoreForTest(): void {
   for (const k of Object.keys(pendingLibraryConfirms)) delete pendingLibraryConfirms[k]
 }
 
-function recordResolvedConfirm(token: string, status: 'confirmed' | 'cancelled', message: string, uiAction?: ChatUiAction): void {
+function recordResolvedConfirm(token: string, status: 'confirmed' | 'cancelled' | 'superseded', message: string, uiAction?: ChatUiAction): void {
+  const prev = resolvedConfirmRecords[token]
+  if (status === 'superseded' && (prev?.status === 'confirmed' || prev?.status === 'cancelled')) {
+    return
+  }
   const now = Date.now()
   resolvedConfirmRecords[token] = {
     status,
@@ -183,8 +189,29 @@ function recordResolvedConfirm(token: string, status: 'confirmed' | 'cancelled',
   persistConfirmStoreToDisk()
 }
 
+function recordSupersededConfirms(tokens: readonly string[], message = '已由新方案替代'): void {
+  if (tokens.length === 0) return
+  const now = Date.now()
+  let changed = false
+  for (const raw of tokens) {
+    const token = String(raw ?? '').trim()
+    if (token === '') continue
+    const prev = resolvedConfirmRecords[token]
+    if (prev?.status === 'confirmed' || prev?.status === 'cancelled') continue
+    resolvedConfirmRecords[token] = {
+      status: 'superseded',
+      message,
+      at: now,
+    }
+    changed = true
+  }
+  if (!changed) return
+  pruneResolvedConfirmRecords()
+  persistConfirmStoreToDisk()
+}
+
 export function getPendingConfirmStatus(tokenRaw: string): {
-  status: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  status: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   message?: string
   preview?: string
   uiAction?: ChatUiAction
@@ -220,7 +247,7 @@ export function getPendingConfirmStatus(tokenRaw: string): {
 
 export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   ok: boolean
-  status: 'confirmed' | 'cancelled' | 'expired' | 'error'
+  status: 'confirmed' | 'cancelled' | 'superseded' | 'expired' | 'error'
   message: string
   uiAction?: ChatUiAction
 }> {
@@ -285,7 +312,7 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
 
 export function cancelPendingConfirmAction(tokenRaw: string): {
   ok: boolean
-  status: 'cancelled' | 'confirmed' | 'expired'
+  status: 'cancelled' | 'confirmed' | 'superseded' | 'expired'
   message: string
 } {
   const token = String(tokenRaw ?? '').trim()
@@ -340,6 +367,7 @@ function pruneSiblingThreadConfirms(entry: PendingLibraryConfirm): void {
   }
   const targetProjNorm = normConfirmScopeProject(entry.scopeProject)
   const targetTid = entry.threadId.trim()
+  const supersededTokens: string[] = []
   for (const otherKey of Object.keys(pendingLibraryConfirms)) {
     const other = pendingLibraryConfirms[otherKey]
     if (other == null || other.running === true) continue
@@ -349,7 +377,11 @@ function pruneSiblingThreadConfirms(entry: PendingLibraryConfirm): void {
     const samePayload = other.fingerprint === entry.fingerprint
     if (olderSession || olderTurn || samePayload) {
       delete pendingLibraryConfirms[otherKey]
+      supersededTokens.push(otherKey)
     }
+  }
+  if (supersededTokens.length > 0) {
+    recordSupersededConfirms(supersededTokens, '已由新方案替代')
   }
 }
 
@@ -418,7 +450,8 @@ function issueLibraryConfirmToken(sessionKey: string, action: string, fingerprin
   const issuedThreadTurn = guard?.scopeProject != null && guard.scopeProject !== '' && guard?.threadId != null && guard.threadId !== ''
     ? imThreadTurnOf(guard.scopeProject, guard.threadId)
     : 0
-  // 同一会话内重复生成相同载荷、或在新轮次针对同一 action 签发修订提案时，清理旧未运行令牌，避免残留幽灵角标
+  // 同一会话内重复生成相同载荷、或在新轮次针对同一 action 签发修订提案时，清理旧未运行令牌并记录为 superseded，避免残留幽灵角标或误报已过期
+  const supersededTokens: string[] = []
   for (const k of Object.keys(pendingLibraryConfirms)) {
     const prev = pendingLibraryConfirms[k]
     if (prev == null || prev.running === true || prev.sessionKey !== sessionKey) continue
@@ -426,7 +459,11 @@ function issueLibraryConfirmToken(sessionKey: string, action: string, fingerprin
     const newerTurnSameAction = action !== '' && prev.action === action && prev.issuedTurn > 0 && issuedTurn > prev.issuedTurn
     if (samePayload || newerTurnSameAction) {
       delete pendingLibraryConfirms[k]
+      supersededTokens.push(k)
     }
+  }
+  if (supersededTokens.length > 0) {
+    recordSupersededConfirms(supersededTokens, '已由新方案替代')
   }
   const token = 'lct-' + randomBytes(6).toString('hex')
   pendingLibraryConfirms[token] = {
@@ -539,10 +576,10 @@ export function formatConfirmPendingFooter(confirmToken?: string): string {
   if (tok !== '') {
     return [
       `[内部调用参数，严禁展示给用户] confirmToken=${tok}`,
-      '系统已在界面自动渲染「确认执行 / 取消」审批卡片按钮。请立刻结束本轮回复，简明说明以上待确认改动并提示用户点击「确认执行」按钮即可落盘：',
+      '系统已在界面自动渲染「确认执行 / 取消」审批卡片按钮。若本轮任务仅此 1 项待确认写操作，或本轮全部待确认写操作均已发起，请结束本轮回复，简明说明待确认改动并提示用户点击「确认执行」按钮即可落盘；若本轮任务包含多个互不依赖的待确认写操作（如同时修订多个节点正文、修改项目封面或填写表单），鼓励在同一轮内一次性调用全部写工具生成待确认方案，界面会自动合并为「审批清单」供用户一键「全部确认执行」，待全部方案准备完毕后再统一结束本轮回复：',
       '1. confirmToken 仅供工具内部调用，严禁在回复用户的正文中打印或提及 lct-... 令牌字符串；',
       '2. 严禁在用户尚未点击确认前声称“已建好 / 已写入 / 已完成”，必须明确表述为“已准备好待确认方案，请点击确认执行”；',
-      '3. 严禁在同一轮内自行调用 confirmed=true（后端会拦截同轮自批）。',
+      '3. 严禁在同一轮内对已签发项自行调用 confirmed=true（后端会拦截同轮自批）。',
     ].join('\n')
   }
   return '请先简明说明以上待确认改动并等待用户确认，严禁在未确认前声称“已建好 / 已写入 / 已完成”，获明确同意后再传 confirmed=true 执行。'

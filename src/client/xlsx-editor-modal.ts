@@ -11,6 +11,10 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
+import { resolveCellDisplayColors } from './xlsx-cell-colors.js'
+
+export { resolveCellDisplayColors } from './xlsx-cell-colors.js'
 
 export interface ClientXlsxMerge {
   s: { r: number; c: number }
@@ -26,6 +30,9 @@ export interface ClientXlsxCell {
   raw: string | number | boolean | null
   text: string
   formula?: string
+  fill?: string
+  fontColor?: string
+  bold?: boolean
 }
 
 export interface ClientXlsxSheet {
@@ -38,7 +45,8 @@ export interface ClientXlsxSheet {
 
 export interface XlsxEditorModalProps {
   dir: string
-  nodeId: string
+  nodeId?: string
+  fileRel?: string
   title: string
   outputRel: string
   toast: (msg: string) => void
@@ -47,9 +55,16 @@ export interface XlsxEditorModalProps {
 }
 
 type PendingOp =
-  | { op: 'set_cell'; sheet: string; cell: string; value?: string | number | boolean | null; formula?: string }
+  | { op: 'set_cell'; sheet: string; cell: string; value?: string | number | boolean | null; formula?: string; fill?: string; fontColor?: string; bold?: boolean }
+  | { op: 'style_range'; sheet: string; range: string; fill?: string; fontColor?: string; bold?: boolean }
   | { op: 'insert_rows'; sheet: string; atRow: number; count: number }
   | { op: 'delete_rows'; sheet: string; startRow: number; count: number }
+
+function readIsDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false
+  if (document.documentElement?.getAttribute('data-sw-theme') === 'dark') return true
+  return document.querySelector('[data-sw-theme="dark"]') != null
+}
 
 function colLetters(index: number): string {
   let n = index + 1
@@ -95,28 +110,38 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const [formulaInput, setFormulaInput] = useState('')
   const [pendingOps, setPendingOps] = useState<PendingOp[]>([])
   const [dirtyCellKeys, setDirtyCellKeys] = useState<Set<string>>(() => new Set())
+  const [openingLocal, setOpeningLocal] = useState(false)
+  const [isDark, setIsDark] = useState<boolean>(() => readIsDarkTheme())
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
+  const effectiveNodeId = String(props.nodeId ?? '').trim()
+  const effectiveFileRel = (String(props.fileRel ?? '').trim() || String(props.outputRel ?? '').trim()).replace(/\\/g, '/')
 
-  const loadWorkbook = async (): Promise<void> => {
+  const loadWorkbook = async (): Promise<boolean> => {
     setLoading(true)
     setError('')
     try {
+      const queryPart = effectiveNodeId !== ''
+        ? '&id=' + encodeURIComponent(effectiveNodeId)
+        : '&fileRel=' + encodeURIComponent(effectiveFileRel)
       const j = await apiGet<{
         ok?: boolean
         sheets?: ClientXlsxSheet[]
         error?: string
-      }>(API + '/unit/xlsx?project=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(props.nodeId))
+      }>(API + '/unit/xlsx?project=' + encodeURIComponent(props.dir) + queryPart)
       if (j.ok !== true || !Array.isArray(j.sheets)) {
         setError(j.error || '加载 Excel 失败')
         setSheets([])
+        return false
       } else {
         setSheets(j.sheets)
         setActiveIdx((prev) => (prev < j.sheets!.length ? prev : 0))
         setPendingOps([])
         setDirtyCellKeys(new Set())
+        return true
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
+      return false
     } finally {
       setLoading(false)
     }
@@ -124,11 +149,29 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
 
   useEffect(() => {
     void loadWorkbook()
-  }, [props.dir, props.nodeId])
+  }, [props.dir, effectiveNodeId, effectiveFileRel])
+
+  useEffect(() => {
+    const syncTheme = (): void => setIsDark(readIsDarkTheme())
+    syncTheme()
+    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return
+    const obs = new MutationObserver(syncTheme)
+    if (document.documentElement != null) {
+      obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-sw-theme'] })
+    }
+    const rootEl = document.querySelector('.sw-root')
+    if (rootEl != null) {
+      obs.observe(rootEl, { attributes: true, attributeFilter: ['data-sw-theme'] })
+    }
+    return () => obs.disconnect()
+  }, [])
 
   useEffect(() => {
     const onKey = (ev: KeyboardEvent): void => {
       if (ev.key === 'Escape' && !inlineEditing) {
+        if (typeof document !== 'undefined' && document.querySelector('.sw-im-mask:not(.is-pinned)') != null) {
+          return
+        }
         props.onClose()
       }
     }
@@ -236,6 +279,9 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         raw: parsed.formula != null ? null : (parsed.value ?? null),
         text: displayText,
         ...(parsed.formula != null ? { formula: parsed.formula.replace(/^=/, '') } : {}),
+        ...(prev?.fill != null ? { fill: prev.fill } : {}),
+        ...(prev?.fontColor != null ? { fontColor: prev.fontColor } : {}),
+        ...(prev?.bold === true ? { bold: true } : {}),
       })
       return {
         ...sh,
@@ -325,7 +371,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         error?: string
       }>(API + '/unit/xlsx/edit', {
         project: props.dir,
-        id: props.nodeId,
+        ...(effectiveNodeId !== '' ? { id: effectiveNodeId } : { fileRel: effectiveFileRel }),
         operations: pendingOps,
         note: '工作台在线编辑 Excel',
       })
@@ -349,12 +395,121 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     }
   }
 
+  const handleOpenLocalFile = async (): Promise<void> => {
+    if (openingLocal || effectiveFileRel === '') return
+    setOpeningLocal(true)
+    try {
+      const targetPath = joinClientPath(props.dir, effectiveFileRel)
+      const j = await apiPost<{ ok?: boolean; via?: string; path?: string; error?: string }>(API + '/unit/open-file', {
+        dialog: props.dir,
+        path: targetPath,
+        clientBridge: hasDshmFilePreviewBridge(),
+      })
+      if (j.ok !== true) {
+        props.toast(String(j.error ?? '打开本地文件失败'))
+        return
+      }
+      if (j.via === 'dshm-bridge') {
+        const r = invokeDshmFilePreview(typeof j.path === 'string' && j.path !== '' ? j.path : targetPath)
+        if (!r.ok) { props.toast(r.error); return }
+        props.toast('正在打开系统预览')
+      }
+    } catch (e) {
+      props.toast('打开失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setOpeningLocal(false)
+    }
+  }
+
+  const handleToggleHighlight = (): void => {
+    if (activeSheet == null) return
+    const { r, c } = selected
+    const ref = colLetters(c) + String(r + 1)
+    const prev = cellMap.get(`${r}:${c}`)
+    const hasFill = prev?.fill != null && prev.fill !== ''
+    const nextFill = hasFill ? 'none' : '#FFFF00'
+    const op: PendingOp = {
+      op: 'style_range',
+      sheet: activeSheet.name,
+      range: ref,
+      fill: nextFill,
+    }
+    setPendingOps((prevOps) => {
+      const next = [...prevOps]
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        const it = next[i]
+        if (it.op === 'insert_rows' || it.op === 'delete_rows') break
+        if (it.op === 'style_range' && it.sheet === op.sheet && it.range === op.range && it.fontColor === undefined && it.bold === undefined) {
+          next[i] = op
+          return next
+        }
+      }
+      next.push(op)
+      return next
+    })
+    setDirtyCellKeys((prevSet) => {
+      const next = new Set(prevSet)
+      next.add(`${activeSheet.name}!${ref}`)
+      return next
+    })
+    setSheets((prevSheets) => prevSheets.map((sh, idx) => {
+      if (idx !== activeIdx) return sh
+      const existingIdx = sh.cells.findIndex((x) => x.r === r && x.c === c)
+      const nextCells = [...sh.cells]
+      if (existingIdx >= 0) {
+        const cur = nextCells[existingIdx]
+        if (nextFill === 'none') {
+          const { fill: _drop, ...rest } = cur
+          nextCells[existingIdx] = rest
+        } else {
+          nextCells[existingIdx] = { ...cur, fill: nextFill }
+        }
+      } else if (nextFill !== 'none') {
+        nextCells.push({
+          ref,
+          r,
+          c,
+          t: 'empty',
+          raw: null,
+          text: '',
+          fill: nextFill,
+        })
+      }
+      return {
+        ...sh,
+        rowsCount: Math.max(sh.rowsCount, r + 1),
+        colsCount: Math.max(sh.colsCount, c + 1),
+        cells: nextCells,
+      }
+    }))
+  }
+
+  const handleRefresh = async (): Promise<void> => {
+    if (loading || saving) return
+    if (pendingOps.length > 0) {
+      const ok = typeof window !== 'undefined' && typeof window.confirm === 'function'
+        ? window.confirm('当前有未保存的表格修改，刷新将放弃未保存更改并重新加载最新文件，确定继续吗？')
+        : true
+      if (!ok) return
+    }
+    setInlineEditing(false)
+    const loaded = await loadWorkbook()
+    if (loaded) {
+      props.toast('已刷新表格最新内容')
+    }
+  }
+
   const selRef = colLetters(selected.c) + String(selected.r + 1)
+  const selCell = cellMap.get(`${selected.r}:${selected.c}`)
+  const selHasFill = selCell?.fill != null && selCell.fill !== ''
 
   const overlayStyle = {
     position: 'fixed' as const,
-    inset: 0,
-    zIndex: 1200,
+    top: 0,
+    left: 0,
+    bottom: 0,
+    right: 'var(--sw-im-dock-w, 0px)',
+    zIndex: 45,
     background: 'rgba(15, 23, 42, 0.56)',
     display: 'flex',
     alignItems: 'center',
@@ -362,7 +517,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     padding: '16px',
   }
   const dialogStyle = {
-    width: 'min(1180px, 96vw)',
+    width: 'min(1180px, 100%)',
     height: 'min(820px, 90vh)',
     background: 'var(--sw-card, var(--sw-bg, #ffffff))',
     color: 'var(--sw-ink, #1e293b)',
@@ -420,6 +575,27 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
           title: '删除当前选中行（第 ' + String(selected.r + 1) + ' 行）',
           onClick: () => handleDeleteRow(selected.r + 1),
         }, '删当前行'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: loading || saving || activeSheet == null,
+          title: selHasFill ? `清除 ${selRef} 单元格底色` : `将 ${selRef} 单元格标为黄色`,
+          onClick: handleToggleHighlight,
+        }, selHasFill ? '清色' : '标黄'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: loading || saving,
+          title: '重新读取磁盘最新表格内容',
+          onClick: () => { void handleRefresh() },
+        }, '刷新'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: openingLocal || effectiveFileRel === '',
+          title: '用系统默认程序（Excel / WPS）打开此表格文件',
+          onClick: () => { void handleOpenLocalFile() },
+        }, openingLocal ? '打开中…' : '打开本地文件'),
         h('button', {
           type: 'button',
           className: 'sw-btn pri',
@@ -604,20 +780,26 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
                     const ref = colLetters(c) + String(r + 1)
                     const isDirty = dirtyCellKeys.has(`${activeSheet.name}!${ref}`)
                     const hasFormula = cell?.formula != null && cell.formula !== ''
+                    const displayColors = resolveCellDisplayColors(cell?.fill, cell?.fontColor, isDark)
+                    const cellBg = displayColors.background != null
+                      ? displayColors.background
+                      : (isDirty
+                        ? 'rgba(245, 158, 11, 0.14)'
+                        : (hasFormula ? 'rgba(59, 130, 246, 0.06)' : 'var(--sw-card, var(--sw-bg))'))
                     return h('td', {
                       key: 'cell-' + key,
                       ...(span != null && span.rowSpan > 1 ? { rowSpan: span.rowSpan } : {}),
                       ...(span != null && span.colSpan > 1 ? { colSpan: span.colSpan } : {}),
                       title: hasFormula ? `公式：=${cell!.formula}` : ref,
                       style: {
+                        position: 'relative' as const,
                         padding: isSel && inlineEditing ? '0' : '4px 8px',
                         border: cellBorder,
                         outline: isSel ? '2px solid var(--sw-pri, #2563eb)' : 'none',
                         outlineOffset: '-2px',
-                        background: isDirty
-                          ? 'rgba(245, 158, 11, 0.14)'
-                          : (hasFormula ? 'rgba(59, 130, 246, 0.06)' : 'var(--sw-card, var(--sw-bg))'),
-                        color: 'var(--sw-ink)',
+                        background: cellBg,
+                        color: displayColors.color,
+                        ...(cell?.bold === true ? { fontWeight: 600 } : {}),
                         maxWidth: '280px',
                         whiteSpace: 'pre-wrap' as const,
                         wordBreak: 'break-word' as const,
@@ -637,6 +819,21 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
                         setInlineEditing(true)
                       },
                     },
+                      isDirty && displayColors.background != null
+                        ? h('span', {
+                          'aria-hidden': 'true',
+                          style: {
+                            position: 'absolute' as const,
+                            top: 0,
+                            left: 0,
+                            width: 0,
+                            height: 0,
+                            borderTop: '7px solid #d97706',
+                            borderRight: '7px solid transparent',
+                            pointerEvents: 'none' as const,
+                          },
+                        })
+                        : null,
                       isSel && inlineEditing
                         ? h('input', {
                           ref: inlineInputRef,

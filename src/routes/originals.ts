@@ -23,7 +23,7 @@ import type {
 import { DELIVERABLE_OUT_REL } from '../deliverable.js'
 import { parseDocx } from '../docimport.js'
 import { parseDocBuffer } from '../docparse.js'
-import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
+import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
   archiveAndSaveUploadedKnowledge,
@@ -813,7 +813,7 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
           if (!wantDownload && wantPreview && isEmfOrWmfExt(item.ext)) {
             const cacheDir = join(originalItemDir(dataRoot, item.id), EMF_PREVIEW_DIR_NAME)
             const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
-            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            const pngEtag = 'W/"emf-png-' + EMF_PREVIEW_CACHE_VERSION + '-' + emfSha1 + '"'
             if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
               res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'no-cache' })
               res.end('')

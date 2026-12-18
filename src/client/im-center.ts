@@ -96,7 +96,7 @@ export interface ImThreadView {
 }
 
 export interface ConfirmLocalEntry {
-  status: 'confirmed' | 'cancelled' | 'expired'
+  status: 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   message?: string
   uiAction?: ChatUiActionView
 }
@@ -186,7 +186,7 @@ export function formatConfirmActionTitle(
   return label !== '' ? label : '待确认操作'
 }
 
-export type SerialConfirmItemOutcome = 'confirmed' | 'cancelled' | 'expired' | 'error'
+export type SerialConfirmItemOutcome = 'confirmed' | 'cancelled' | 'superseded' | 'expired' | 'error'
 
 export interface ConfirmAutoReceiptOption {
   enabled: boolean
@@ -226,6 +226,7 @@ export interface SerialConfirmBatchResult {
   total: number
   confirmed: number
   cancelled: number
+  superseded: number
   expired: number
   failed: number
   results: Array<{ token: string; outcome: SerialConfirmItemOutcome }>
@@ -233,7 +234,7 @@ export interface SerialConfirmBatchResult {
 
 /**
  * 纯函数：按顺序串行执行多个待确认动作（避免并发写冲突）；
- * 任一项失败或已过期时记录并继续处理剩余项，不阻断查看其余项结果。
+ * 任一项失败、已替代或已过期时记录并继续处理剩余项，不阻断查看其余项结果。
  */
 export async function runSerialConfirmBatch(
   tokens: readonly string[],
@@ -252,6 +253,7 @@ export async function runSerialConfirmBatch(
   const total = uniqueTokens.length
   let confirmed = 0
   let cancelled = 0
+  let superseded = 0
   let expired = 0
   let failed = 0
   const results: Array<{ token: string; outcome: SerialConfirmItemOutcome }> = []
@@ -265,12 +267,13 @@ export async function runSerialConfirmBatch(
     }
     if (outcome === 'confirmed') confirmed += 1
     else if (outcome === 'cancelled') cancelled += 1
+    else if (outcome === 'superseded') superseded += 1
     else if (outcome === 'expired') expired += 1
     else failed += 1
     results.push({ token, outcome })
     onProgress?.(i + 1, total, token, outcome)
   }
-  return { total, confirmed, cancelled, expired, failed, results }
+  return { total, confirmed, cancelled, superseded, expired, failed, results }
 }
 
 interface ImMetricsView {
@@ -532,6 +535,11 @@ export function uiActionLabelOf(action: ChatUiActionView): string {
   if (action.kind === 'confirm_action') return '确认执行'
   if (action.kind === 'open_project') return `进入《${action.name || '项目'}》工作台 →`
   if (action.kind === 'open_unit') return nodeTag !== '' ? `定位到节点（${nodeTag}） →` : '定位到目标节点查看修改 →'
+  if (action.kind === 'open_xlsx') {
+    const rel = typeof action.fileRel === 'string' ? action.fileRel.trim().replace(/\\/g, '/') : ''
+    const fileName = rel !== '' ? (rel.split('/').pop() || rel) : ''
+    return fileName !== '' ? `在线查看/编辑「${fileName}」` : '在线查看/编辑 Excel →'
+  }
   if (action.kind === 'open_deliverable') return '打开配套材料 →'
   if (action.kind === 'open_view') {
     const viewMap: Record<string, string> = {

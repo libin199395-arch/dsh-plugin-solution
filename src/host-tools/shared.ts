@@ -25,7 +25,7 @@ import { extractTemplateVars, previewVars, type VarTable } from '../snippet.js'
 import type { Event } from '../store.js'
 import type { UsageEntry } from '../usage.js'
 import type { WorkspaceBridge } from '../workspaces.js'
-import { renderXlsxForEdit } from '../xlsxedit.js'
+import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile } from '../xlsxparse.js'
 
 export interface HostToolsDeps {
@@ -66,6 +66,7 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_edit_svg',
   'solution_read_skill',
   'solution_personal_notes',
+  'solution_search_units',
 ] as const
 
 export interface ProjectCandidate {
@@ -884,14 +885,44 @@ export interface UnitOutputReadResult {
   imageInfo?: ImageMeta
 }
 
-function readUnitOutputByAbs(rel: string, abs: string): UnitOutputReadResult {
+export interface ReadUnitXlsxOptions {
+  sheet?: string
+  rowStart?: number
+  maxRows?: number
+  tailRows?: number
+  search?: string
+}
+
+function readUnitOutputByAbs(rel: string, abs: string, xlsxOpts?: ReadUnitXlsxOptions): UnitOutputReadResult {
   const ext = extname(abs).replace(/^\./, '').toLowerCase()
   if (ext === 'xlsx') {
     try {
       const wb = parseXlsxFile(abs)
       const sheetLines = wb.sheets.map((sh, idx) =>
         `- [${idx + 1}] ${sh.name}（${Math.max(0, sh.maxRow + 1)} 行 × ${Math.max(0, sh.maxCol + 1)} 列${sh.merges.length > 0 ? `，合并区 ${sh.merges.length} 处` : ''}）`)
-      const tableMd = renderXlsxForEdit(wb, { maxRowsPerSheet: 150, maxChars: 36000 })
+      const searchKw = String(xlsxOpts?.search ?? '').trim()
+      const maxRowsPerSheet = typeof xlsxOpts?.maxRows === 'number' && Number.isFinite(xlsxOpts.maxRows)
+        ? Math.max(10, Math.min(500, Math.floor(xlsxOpts.maxRows)))
+        : 150
+      const startRow = typeof xlsxOpts?.rowStart === 'number' && Number.isFinite(xlsxOpts.rowStart)
+        ? Math.max(1, Math.floor(xlsxOpts.rowStart))
+        : undefined
+      const tailRows = typeof xlsxOpts?.tailRows === 'number' && Number.isFinite(xlsxOpts.tailRows) && xlsxOpts.tailRows > 0
+        ? Math.min(500, Math.floor(xlsxOpts.tailRows))
+        : undefined
+      const sheetFilter = typeof xlsxOpts?.sheet === 'string' && xlsxOpts.sheet.trim() !== ''
+        ? xlsxOpts.sheet.trim()
+        : undefined
+
+      const tableMd = searchKw !== ''
+        ? searchXlsxWorkbook(wb, searchKw, { maxMatches: 80, maxChars: 36000 }).markdown
+        : renderXlsxForEdit(wb, {
+          maxRowsPerSheet,
+          maxChars: 36000,
+          ...(sheetFilter != null ? { sheetFilter } : {}),
+          ...(startRow != null ? { startRow } : {}),
+          ...(tailRows != null ? { tailRows } : {}),
+        })
       const text = [
         `[Excel 表格产物：${rel}]`,
         `工作表清单（共 ${wb.sheets.length} 张）：`,
@@ -899,7 +930,7 @@ function readUnitOutputByAbs(rel: string, abs: string): UnitOutputReadResult {
         '',
         tableMd,
         '',
-        '> 提示：如需原位修改本 Excel 表格（保留原样式、公式与合并区），请调用 `solution_edit_xlsx` 工具。',
+        '> 提示：大表可用 sheet / rowStart / maxRows / tailRows / search 精读或检索；如需原位修改（保留原样式、公式与合并区），请调用 `solution_edit_xlsx` 工具。',
       ].join('\n')
       return { rel, abs, exists: true, text, kind: 'text' }
     } catch (e) {
@@ -951,19 +982,19 @@ function readUnitOutputByAbs(rel: string, abs: string): UnitOutputReadResult {
   return { rel, abs, exists: true, text: readFileSync(abs, 'utf8'), kind: 'text' }
 }
 
-export function readUnitOutputText(projectDir: string, unit: Unit): UnitOutputReadResult {
+export function readUnitOutputText(projectDir: string, unit: Unit, xlsxOpts?: ReadUnitXlsxOptions): UnitOutputReadResult {
   const rel = (unit.output ?? '').trim().replace(/\\/g, '/')
   const abs = rel !== '' ? outputAbs(projectDir, rel) : ''
   if (abs !== '' && existsSync(abs)) {
     try {
-      return readUnitOutputByAbs(rel || formOutputRel(unit), abs)
+      return readUnitOutputByAbs(rel || formOutputRel(unit), abs, xlsxOpts)
     } catch { /* fall through */ }
   }
   if (unit.form != null) {
     const fAbs = formOutputAbs(projectDir, unit)
     if (existsSync(fAbs)) {
       try {
-        return readUnitOutputByAbs(formOutputRel(unit), fAbs)
+        return readUnitOutputByAbs(formOutputRel(unit), fAbs, xlsxOpts)
       } catch { /* fall through */ }
     }
   }
@@ -1148,6 +1179,7 @@ export const uiActionSchema = {
     project: { type: 'string' },
     name: { type: 'string' },
     unitId: { type: 'string' },
+    fileRel: { type: 'string' },
     deliverableId: { type: 'string' },
     view: { type: 'string' },
     manager: { type: 'string' },
@@ -1527,6 +1559,16 @@ export function resolveWhitelistedAttachment(
       try {
         const subdirs = readdirSync(root.dir, { withFileTypes: true })
           .filter((d) => d.isDirectory() && d.name !== '_im' && !d.name.startsWith('.'))
+          .sort((a, b) => a.name.localeCompare(b.name))
+        for (const sub of subdirs) {
+          const subHit = makeHit(root, resolvePath(join(root.dir, sub.name, relCand)))
+          if (subHit != null) return subHit
+        }
+      } catch { /* 忽略子目录枚举失败 */ }
+    } else if (root.source === 'project-artifact' && !relCand.includes('/') && relCand.toLowerCase().endsWith('.xlsx')) {
+      try {
+        const subdirs = readdirSync(root.dir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
           .sort((a, b) => a.name.localeCompare(b.name))
         for (const sub of subdirs) {
           const subHit = makeHit(root, resolvePath(join(root.dir, sub.name, relCand)))

@@ -1,8 +1,8 @@
 /**
  * 工作台助手项目检视与批注验算工具：项目列表、目录树快照、节点/章正文读取、节点补充记录追加与表格公式纯 TS 验算。
  */
-import { existsSync, readFileSync } from 'node:fs'
-import { basename, join, resolve as resolvePath } from 'node:path'
+import { existsSync } from 'node:fs'
+import { basename } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { imageMediaTypeOf } from '../attach.js'
@@ -10,24 +10,19 @@ import { emitImEvent, saveUnitNoteEntry } from '../driver.js'
 import { formOutputRel, readFormDraft, readFormFullValues } from '../form.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { recalculateMarkdownTables } from '../formula.js'
-import { resolveNodesDir } from '../libview.js'
+import { readInstructionText } from '../instruction.js'
+import { libraryTemplateOf, openLibraryWithFallback, templatePromptOf, type LibraryView } from '../libview.js'
 import { resolveMaterials } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
-import { cardDirAbs } from '../packet.js'
-import { resolvePluginRootFrom } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario } from '../scenario.js'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
-import {
-  listTemplateVars,
-  loadSnippetIndex,
-  readProjectTemplateText,
-  resolveSnippetDir,
-  SNIPPET_DIR_NAME,
-} from '../snippet.js'
+import { listTemplateVars } from '../snippet.js'
 import { load, readAllEvents } from '../store.js'
-import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema, type UnitOutputReadResult } from './shared.js'
+import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
 import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { hydrateCoverFieldOptions } from './project-form-materials.js'
+import { listProjectWorkspaceFiles, readUnitOutputOrFixedTemplate } from './project-search-tools.js'
 
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
@@ -131,7 +126,7 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要，以及当前项目真实可用模板变量目录（templateVars）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树。只读。',
+    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/ 与 _源/ 文件清单。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
       query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
@@ -258,6 +253,22 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
               },
             },
           },
+          workspaceFiles: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                rel: { type: 'string', required: true },
+                bytes: { type: 'integer', required: true },
+                isSummary: { type: 'boolean' },
+                count: { type: 'integer' },
+                label: { type: 'string' },
+              },
+            },
+          },
+          workspaceFilesTotal: { type: 'integer' },
+          workspaceFilesTruncated: { type: 'boolean' },
         },
       },
       render: (_args, value) => {
@@ -305,6 +316,21 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           lines.push('', `## 可用模板变量目录（共 ${value.templateVars.length} 项）`)
           for (const v of value.templateVars) {
             lines.push(`- ${v.label}（{{${v.key}}}）：${v.currentValue !== '' ? v.currentValue : '（未填）'}`)
+          }
+        }
+
+        if (value.workspaceFiles != null && value.workspaceFiles.length > 0) {
+          const total = value.workspaceFilesTotal ?? value.workspaceFiles.length
+          lines.push('', `## 项目文件与素材清单（展示 ${value.workspaceFiles.length}${value.workspaceFilesTruncated ? ` / 共 ${total}` : ''} 项）`)
+          for (const wf of value.workspaceFiles) {
+            if (wf.isSummary === true && wf.label) {
+              lines.push(`- ${wf.label}`)
+            } else {
+              lines.push(`- ${wf.rel}（${wf.bytes} B）`)
+            }
+          }
+          if (value.workspaceFilesTruncated === true) {
+            lines.push(`> [文件清单已截断] 共 ${total} 项，仅展示前 ${value.workspaceFiles.length} 项。`)
           }
         }
 
@@ -548,6 +574,8 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           currentValue: v.currentValue.length > 60 ? v.currentValue.slice(0, 60) + '…' : v.currentValue,
         }))
 
+      const wsFiles = listProjectWorkspaceFiles(projectDir)
+
       return {
         ok: true,
         project: projectDir,
@@ -560,9 +588,141 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         pendingOrUnconfirmed,
         formSummary,
         templateVars,
+        ...(wsFiles.files.length > 0 ? {
+          workspaceFiles: wsFiles.files,
+          workspaceFilesTotal: wsFiles.totalCount,
+          workspaceFilesTruncated: wsFiles.truncated,
+        } : {}),
       }
     },
   })
+}
+
+const unitSpecSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    mode: { type: 'string', required: true },
+    deps: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          title: { type: 'string', required: true },
+          status: { type: 'string', required: true },
+          confirmed: { type: 'boolean', required: true },
+        },
+      },
+    },
+    output: { type: 'string', required: true },
+    skills: { type: 'array', required: true, items: { type: 'string' } },
+    acceptance: { type: 'array', required: true, items: { type: 'string' } },
+    promptSummary: { type: 'string', required: true },
+    promptTruncated: { type: 'boolean' },
+  },
+} as const
+
+const formSpecSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', required: true },
+    intro: { type: 'string' },
+    materials: { type: 'string' },
+    fields: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          key: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          type: { type: 'string', required: true },
+          required: { type: 'boolean', required: true },
+          unit: { type: 'string' },
+          options: { type: 'array', items: { type: 'string' } },
+          value: { type: 'string', required: true },
+          valueSource: { type: 'string', required: true },
+        },
+      },
+    },
+    tableFields: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          key: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          required: { type: 'boolean', required: true },
+          rowCount: { type: 'integer', required: true },
+          valueSource: { type: 'string', required: true },
+          columns: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                key: { type: 'string', required: true },
+                label: { type: 'string', required: true },
+                type: { type: 'string', required: true },
+                required: { type: 'boolean', required: true },
+                unit: { type: 'string' },
+                options: { type: 'array', items: { type: 'string' } },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const
+
+interface UnitSpecView {
+  mode: string
+  deps: Array<{ id: string; title: string; status: string; confirmed: boolean }>
+  output: string
+  skills: string[]
+  acceptance: string[]
+  promptSummary: string
+  promptTruncated?: boolean
+}
+
+interface FormSpecView {
+  title: string
+  intro?: string
+  materials?: string
+  fields: Array<{
+    key: string
+    label: string
+    type: string
+    required: boolean
+    unit?: string
+    options?: string[]
+    value: string
+    valueSource: string
+  }>
+  tableFields: Array<{
+    key: string
+    label: string
+    required: boolean
+    rowCount: number
+    valueSource: string
+    columns: Array<{
+      key: string
+      label: string
+      type: string
+      required: boolean
+      unit?: string
+      options?: string[]
+    }>
+  }>
 }
 
 const moduleSectionSchema = {
@@ -580,6 +740,8 @@ const moduleSectionSchema = {
     truncated: { type: 'boolean', required: true },
     notesCount: { type: 'integer', required: true },
     materialsCount: { type: 'integer', required: true },
+    unitSpec: unitSpecSchema,
+    formSpec: formSpecSchema,
   },
 } as const
 
@@ -603,91 +765,190 @@ const batchReadItemSchema = {
     truncated: { type: 'boolean' },
     notesCount: { type: 'integer' },
     materialsCount: { type: 'integer' },
+    unitSpec: unitSpecSchema,
+    formSpec: formSpecSchema,
     sections: { type: 'array', items: moduleSectionSchema },
   },
 } as const
 
-function resolveFixedUnitTemplateFallback(
+function buildUnitSpecView(
   projectDir: string,
   board: Board,
   unit: Unit,
   deps: HostToolsDeps,
-): { source: '项目覆盖' | '节点库片段' | '内联模板'; text: string } | null {
-  if (unit.mode !== 'fixed') return null
+  opts: {
+    promptMaxChars: number
+    boardById: ReadonlyMap<string, Unit>
+    libCache: { loaded: boolean; lib: LibraryView | null }
+  },
+): UnitSpecView {
+  const mode: 'form' | 'fixed' | 'generated' = unit.form != null
+    ? 'form'
+    : (unit.mode === 'fixed' ? 'fixed' : 'generated')
+  const depItems = (unit.deps ?? []).map((depId) => {
+    const d = opts.boardById.get(depId)
+    return d != null
+      ? { id: d.id, title: d.title, status: d.status, confirmed: d.confirmed === true }
+      : { id: depId, title: '（未找到）', status: 'missing', confirmed: false }
+  })
+  const output = (unit.output ?? '').trim() || (unit.form != null ? formOutputRel(unit) : '')
+  const skills = Array.isArray(unit.skills)
+    ? unit.skills.map((s) => String(s ?? '').trim()).filter((s) => s !== '')
+    : []
+  const acceptance = Array.isArray(unit.acceptance)
+    ? unit.acceptance.map((a) => String(a ?? '').trim()).filter((a) => a !== '').slice(0, 8)
+    : []
 
-  // 1) 优先项目级固定模板覆盖文件
-  try {
-    const overrideText = readProjectTemplateText(projectDir, unit.id)
-    if (overrideText != null && overrideText.trim() !== '') {
-      return { source: '项目覆盖', text: overrideText }
-    }
-  } catch { /* 读取失败继续回落 */ }
-
-  // 2) 其次按 cmd: snippet:<id> 读取节点库/模板片段目录
-  const cmd = (unit.cmd ?? '').trim()
-  if (cmd.startsWith('snippet:')) {
-    const snippetId = cmd.slice('snippet:'.length).trim()
-    if (snippetId !== '') {
-      const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
-      const cardDir = sc != null ? cardDirAbs(sc) : (deps.driver?.cardDir ?? '')
-      let sDir = resolveSnippetDir({
-        scenario: sc,
-        cardDir,
-        configured: deps.driver?.snippetDir,
-      }).dir
-      if (sDir === '') {
+  let rawPrompt = ''
+  if (unit.form == null) {
+    try {
+      const custom = readInstructionText(projectDir, unit.id)
+      if (custom != null && custom.trim() !== '') rawPrompt = custom.trim()
+    } catch { /* ignore */ }
+    if (rawPrompt === '') {
+      if (!opts.libCache.loaded) {
+        opts.libCache.loaded = true
         try {
-          const nodesDir = resolveNodesDir({
-            scenario: sc,
-            scenarioRoots: deps.scenarioRoots,
-            dataRoot: deps.dataRoot,
-            pluginNodesDir: join(resolvePluginRootFrom(import.meta.url), 'library', 'nodes'),
-          })
-          if (nodesDir !== '') {
-            const sib = resolvePath(nodesDir, '..', SNIPPET_DIR_NAME)
-            if (existsSync(sib)) sDir = sib
-          }
+          const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+          opts.libCache.lib = openLibraryWithFallback(sc, deps.scenarioRoots, deps.dataRoot)
+        } catch {
+          opts.libCache.lib = null
+        }
+      }
+      if (opts.libCache.lib != null) {
+        try {
+          const tpl = libraryTemplateOf(opts.libCache.lib, unit.id)
+          const rendered = templatePromptOf(tpl.template).trim()
+          if (rendered !== '') rawPrompt = rendered
         } catch { /* ignore */ }
       }
-      if (sDir !== '') {
-        try {
-          const idx = loadSnippetIndex(sDir)
-          const ent = idx.byId.get(snippetId)
-          if (ent != null) {
-            const libText = readFileSync(ent.file, 'utf8').replace(/^\uFEFF/, '')
-            if (libText.trim() !== '') {
-              return { source: '节点库片段', text: libText }
-            }
-          }
-        } catch { /* 片段索引或文件不可读时继续兜底 unit.config */ }
-      }
+    }
+    if (rawPrompt === '' && unit.mode !== 'fixed' && typeof unit.config === 'string' && unit.config.trim() !== '') {
+      rawPrompt = unit.config.trim()
     }
   }
 
-  // 3) 兜底内联模板 unit.config
-  if (typeof unit.config === 'string' && unit.config.trim() !== '') {
-    return { source: '内联模板', text: unit.config }
+  const promptTruncated = rawPrompt.length > opts.promptMaxChars
+  const promptSummary = promptTruncated ? rawPrompt.slice(0, opts.promptMaxChars) + '…' : rawPrompt
+
+  return {
+    mode,
+    deps: depItems,
+    output,
+    skills,
+    acceptance,
+    promptSummary,
+    ...(promptTruncated ? { promptTruncated: true } : {}),
   }
-  return null
 }
 
-function readUnitOutputOrFixedTemplate(
-  projectDir: string,
-  board: Board,
-  unit: Unit,
-  deps: HostToolsDeps,
-): { out: UnitOutputReadResult; templateSource?: string } {
-  const out = readUnitOutputText(projectDir, unit)
-  if (out.exists && out.text.trim() !== '') return { out }
-  const tpl = resolveFixedUnitTemplateFallback(projectDir, board, unit, deps)
-  if (tpl == null) return { out }
-  return {
-    out: {
-      ...out,
-      text: `尚未生成成品，以下为当前生效固定模板正文（来源：${tpl.source}）：\n\n${tpl.text}`,
-    },
-    templateSource: tpl.source,
+function buildFormSpecView(projectDir: string, unit: Unit, deps: HostToolsDeps): FormSpecView | undefined {
+  if (unit.form == null || !Array.isArray(unit.form.fields) || unit.form.fields.length === 0) return undefined
+  const full = readFormFullValues(projectDir, unit.form, unit.id, formOutputRel(unit))
+  const draft = readFormDraft(projectDir, unit.id)
+  const curCover = String(draft?.values?.['cover.type'] ?? full.values['cover.type'] ?? '')
+  const hydrated = hydrateCoverFieldOptions(deps, unit.form, curCover)
+
+  const fields: FormSpecView['fields'] = []
+  const tableFields: FormSpecView['tableFields'] = []
+  for (const f of hydrated.fields) {
+    if (f.type === 'table') {
+      const subRows = full.tables[f.key] ?? []
+      const hasDraftTable = draft?.tables != null && Object.prototype.hasOwnProperty.call(draft.tables, f.key)
+      const draftRows = hasDraftTable ? (draft!.tables![f.key] ?? []) : []
+      const effectiveRows = hasDraftTable ? draftRows : subRows
+      const valueSource: '已提交' | '草稿' | '未填' = effectiveRows.length === 0
+        ? '未填'
+        : (hasDraftTable ? '草稿' : '已提交')
+      tableFields.push({
+        key: f.key,
+        label: f.label,
+        required: f.required === true,
+        rowCount: effectiveRows.length,
+        valueSource,
+        columns: (f.columns ?? []).map((c) => ({
+          key: c.key,
+          label: c.label,
+          type: c.type,
+          required: c.required === true,
+          ...(c.unit ? { unit: c.unit } : {}),
+          ...(Array.isArray(c.options) && c.options.length > 0 ? { options: c.options } : {}),
+        })),
+      })
+    } else {
+      const subVal = String(full.values[f.key] ?? '').trim()
+      const hasDraftKey = draft?.values != null && Object.prototype.hasOwnProperty.call(draft.values, f.key)
+      const draftVal = hasDraftKey ? String(draft!.values[f.key] ?? '').trim() : ''
+      const effectiveVal = hasDraftKey ? draftVal : subVal
+      const valueSource: '已提交' | '草稿' | '未填' = effectiveVal === ''
+        ? '未填'
+        : (hasDraftKey && (draftVal !== subVal || subVal === '') ? '草稿' : '已提交')
+      fields.push({
+        key: f.key,
+        label: f.label,
+        type: f.type,
+        required: f.required === true,
+        ...(f.unit ? { unit: f.unit } : {}),
+        ...(Array.isArray(f.options) && f.options.length > 0 ? { options: f.options } : {}),
+        value: effectiveVal,
+        valueSource,
+      })
+    }
   }
+  return {
+    title: hydrated.title,
+    ...(hydrated.intro ? { intro: hydrated.intro } : {}),
+    ...(hydrated.materials ? { materials: hydrated.materials } : {}),
+    fields,
+    tableFields,
+  }
+}
+
+function renderUnitSpecLines(spec: UnitSpecView, headingPrefix = '##'): string[] {
+  const modeLabel = spec.mode === 'form' ? '表单（form）' : (spec.mode === 'fixed' ? '固定模板（fixed）' : 'AI 生成（generated）')
+  const depsText = spec.deps.length > 0
+    ? spec.deps.map((d) => `${d.id}（${d.title}，${d.status}${d.confirmed ? '/已确认' : ''}）`).join('、')
+    : '无'
+  const lines = [
+    `${headingPrefix} 节点规格`,
+    `- 执行模式：${modeLabel}`,
+    `- 前置依赖：${depsText}`,
+    ...(spec.output !== '' ? [`- 产物路径：${spec.output}`] : []),
+    ...(spec.skills.length > 0 ? [`- 绑定技能：${spec.skills.join('、')}`] : []),
+  ]
+  if (spec.acceptance.length > 0) {
+    lines.push('- 验收标准：')
+    for (const a of spec.acceptance) lines.push(`  - ${a}`)
+  }
+  if (spec.promptSummary !== '') {
+    lines.push(`- 写作提示词摘要${spec.promptTruncated ? '（已截断）' : ''}：`, spec.promptSummary)
+  }
+  return lines
+}
+
+function renderFormSpecLines(fs: FormSpecView, headingPrefix = '##'): string[] {
+  const lines = [`${headingPrefix} 表单结构与当前值（${fs.title}）`]
+  if (fs.intro) lines.push(`- 说明：${fs.intro}`)
+  if (fs.materials) lines.push(`- 配套材料提示：${fs.materials}`)
+  if (fs.fields.length > 0) {
+    lines.push(`- 标量字段（${fs.fields.length} 项）：`)
+    for (const f of fs.fields) {
+      const reqTag = f.required ? '必填' : '选填'
+      const unitTag = f.unit ? `，单位：${f.unit}` : ''
+      const optsTag = f.options != null && f.options.length > 0 ? `，选项：${f.options.join(' / ')}` : ''
+      const valText = f.value !== '' ? `${f.value}（${f.valueSource}）` : '（未填）'
+      lines.push(`  - ${f.label}（\`${f.key}\`，${f.type}，${reqTag}${unitTag}${optsTag}）：${valText}`)
+    }
+  }
+  if (fs.tableFields.length > 0) {
+    lines.push(`- 动态表格字段（${fs.tableFields.length} 张）：`)
+    for (const tf of fs.tableFields) {
+      const reqTag = tf.required ? '必填' : '选填'
+      const cols = tf.columns.map((c) => `${c.label}(${c.key}${c.type !== 'text' ? `:${c.type}` : ''}${c.required ? '*' : ''})`).join('、')
+      lines.push(`  - ${tf.label}（\`${tf.key}\`，${reqTag}，当前 ${tf.rowCount} 行/${tf.valueSource}）｜ 列：${cols}`)
+    }
+  }
+  return lines
 }
 
 export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
@@ -703,6 +964,12 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         description: '可选（与 unit 至少传一个）：批量读取多个节点或章节（最多 12 项，每项支持 ID / 章节编号 / 编号+标题 / 模糊标题），按总字数预算共享 maxChars',
       },
       maxChars: { type: 'integer', description: '可选：正文总最大返回字符数，默认 16000，范围 200–40000' },
+      includeSpec: { type: 'boolean', description: '可选：是否附带节点规格（模式、前置依赖状态、产物路径、绑定技能、验收标准与提示词摘录）；默认 false，但目标为表单节点或尚无已生成正文时会自动开启' },
+      sheet: { type: 'string', description: '可选（仅单节读取 .xlsx 产物时生效）：按工作表名模糊匹配或 1 起序号筛选单张工作表' },
+      rowStart: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：1 起 Excel 行号，读取大表指定行区间' },
+      maxRows: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：单表最大返回行数，默认 150，范围 10–500' },
+      tailRows: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：直读每张匹配工作表的首行表头与末尾 N 个非空行，便于查看总计/合计行与公式' },
+      search: { type: 'string', description: '可选（仅单节读取 .xlsx 产物时生效）：跨该 .xlsx 全部工作表按关键词搜索单元格文本与公式并带行号坐标返回' },
     },
     output: {
       schema: {
@@ -725,6 +992,8 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           content: { type: 'string' },
           totalChars: { type: 'integer' },
           truncated: { type: 'boolean' },
+          unitSpec: unitSpecSchema,
+          formSpec: formSpecSchema,
           image: imageAttachmentRefSchema,
           imageInfo: imageMetaSchema,
           sections: { type: 'array', items: moduleSectionSchema },
@@ -789,12 +1058,20 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           totalChars: number
           truncated: boolean
           notesCount: number
+          unitSpec?: UnitSpecView
+          formSpec?: FormSpecView
         }): string[] => {
           const numPart = sec.headingNum != null && sec.headingNum !== '' ? `${sec.headingNum} ` : ''
           const meta = `${sec.status}${sec.confirmed ? '/已确认' : ''}${sec.notesCount > 0 ? `/补充${sec.notesCount}` : ''}`
           const out = [`### ${numPart}${sec.title}（${sec.unitId}，${meta}）`]
+          if (sec.unitSpec != null) {
+            out.push(...renderUnitSpecLines(sec.unitSpec, '####'))
+          }
+          if (sec.formSpec != null) {
+            out.push(...renderFormSpecLines(sec.formSpec, '####'))
+          }
           if (sec.content === '') {
-            out.push('（当前暂无已生成正文）')
+            out.push(sec.formSpec != null ? '（表单尚未正式提交，暂无已生成正文）' : '（当前暂无已生成正文）')
           } else {
             out.push(sec.content)
             if (sec.truncated) {
@@ -855,6 +1132,8 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
                 totalChars: it.totalChars ?? 0,
                 truncated: it.truncated === true,
                 notesCount: it.notesCount ?? 0,
+                unitSpec: it.unitSpec as UnitSpecView | undefined,
+                formSpec: it.formSpec as FormSpecView | undefined,
               }))
             }
           }
@@ -870,6 +1149,12 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           `- 状态：${value.status ?? ''}${value.confirmed ? '（已确认）' : ''}`,
           ...(value.outputRel ? [`- 产物路径：${value.outputRel}`] : []),
         ]
+        if (value.unitSpec != null) {
+          lines.push('', ...renderUnitSpecLines(value.unitSpec as UnitSpecView, '##'))
+        }
+        if (value.formSpec != null) {
+          lines.push('', ...renderFormSpecLines(value.formSpec as FormSpecView, '##'))
+        }
         const mats = value.materials ?? []
         if (mats.length > 0) {
           lines.push('', `## 关联素材（${mats.length} 项）`)
@@ -922,6 +1207,9 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
       }
       const board = loaded.board
       const nums = headingNumbersOf(board)
+      const boardById = new Map(board.nodes.map((n) => [n.id, n]))
+      const libCache: { loaded: boolean; lib: LibraryView | null } = { loaded: false, lib: null }
+      const wantSpecExplicit = args.includeSpec === true
       const maxChars = Math.max(200, Math.min(40_000, Math.floor(args.maxChars ?? 16_000)))
       const notesByUnit = collectActiveNotesByUnit(readAllEvents(projectDir))
       const countNotes = (u: Unit): number => {
@@ -929,6 +1217,17 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         const boardNote = typeof u.note === 'string' ? u.note.trim() : ''
         if (boardNote !== '' && !list.some((n) => n.text === boardNote)) return list.length + 1
         return list.length
+      }
+      const resolveSpecsFor = (u: Unit, bodyText: string, promptMaxChars: number): { unitSpec?: UnitSpecView; formSpec?: FormSpecView } => {
+        const formSpec = buildFormSpecView(projectDir, u, deps)
+        const needSpec = wantSpecExplicit || formSpec != null || bodyText.trim() === ''
+        const unitSpec = needSpec
+          ? buildUnitSpecView(projectDir, board, u, deps, { promptMaxChars, boardById, libCache })
+          : undefined
+        return {
+          ...(unitSpec != null ? { unitSpec } : {}),
+          ...(formSpec != null ? { formSpec } : {}),
+        }
       }
 
       const batchRaw = Array.isArray(args.units)
@@ -1023,6 +1322,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
               grandTotalChars += len
               if (trunc) { modTrunc = true; anyTruncated = true }
               const shNum = headingNumOf(nums, slot.unit.id)
+              const specs = resolveSpecsFor(slot.unit, slot.text, 400)
               return {
                 unitId: slot.unit.id,
                 ...(shNum !== '' ? { headingNum: shNum } : {}),
@@ -1035,6 +1335,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
                 truncated: trunc,
                 notesCount: slot.notesCount,
                 materialsCount: slot.materialsCount,
+                ...specs,
               }
             })
             return {
@@ -1057,6 +1358,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           const content = trunc ? slot.text.slice(0, lim) : slot.text
           grandTotalChars += len
           if (trunc) anyTruncated = true
+          const specs = resolveSpecsFor(entry.node, slot.text, 400)
           return {
             query: entry.query,
             ok: true,
@@ -1072,6 +1374,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
             truncated: trunc,
             notesCount: slot.notesCount,
             materialsCount: slot.materialsCount,
+            ...specs,
           }
         })
 
@@ -1129,6 +1432,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           totalChars += len
           if (trunc) anyTruncated = true
           const shNum = headingNumOf(nums, slot.unit.id)
+          const specs = resolveSpecsFor(slot.unit, slot.text, 400)
           return {
             unitId: slot.unit.id,
             ...(shNum !== '' ? { headingNum: shNum } : {}),
@@ -1141,6 +1445,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
             truncated: trunc,
             notesCount: slot.notesCount,
             materialsCount: slot.materialsCount,
+            ...specs,
           }
         })
         return {
@@ -1157,7 +1462,14 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      const { out, templateSource } = readUnitOutputOrFixedTemplate(projectDir, board, target, deps)
+      const xlsxOpts = {
+        ...(typeof args.sheet === 'string' && args.sheet.trim() !== '' ? { sheet: args.sheet.trim() } : {}),
+        ...(typeof args.rowStart === 'number' && Number.isFinite(args.rowStart) ? { rowStart: args.rowStart } : {}),
+        ...(typeof args.maxRows === 'number' && Number.isFinite(args.maxRows) ? { maxRows: args.maxRows } : {}),
+        ...(typeof args.tailRows === 'number' && Number.isFinite(args.tailRows) ? { tailRows: args.tailRows } : {}),
+        ...(typeof args.search === 'string' && args.search.trim() !== '' ? { search: args.search.trim() } : {}),
+      }
+      const { out, templateSource } = readUnitOutputOrFixedTemplate(projectDir, board, target, deps, xlsxOpts)
       let unitImage: NormalizedImageRef | undefined
       let extraImageNotice = ''
       if (out.kind === 'raster-image' && out.exists && out.abs !== '') {
@@ -1193,6 +1505,8 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         notes.push({ at: target.updatedAt ?? '', text: boardNote, attachments: [] })
       }
 
+      const specs = resolveSpecsFor(target, fullOutText, 1200)
+
       return {
         ok: true,
         project: projectDir,
@@ -1206,6 +1520,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         content,
         totalChars,
         truncated,
+        ...specs,
         ...(unitImage != null ? { image: unitImage } : {}),
         ...(out.imageInfo != null ? { imageInfo: out.imageInfo } : {}),
         materials,

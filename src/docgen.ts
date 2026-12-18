@@ -32,7 +32,7 @@ import {
   type DocFormatRecord,
 } from './formatlib.js'
 import { collectProjectFormCatalog, type CollectFormCatalogOpts } from './cover.js'
-import { buildDocx, type OoxmlBlock, type OoxmlDocSpec, type OoxmlHeaderConfig, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTableCellSpec } from './ooxml.js'
+import { buildDocx, type ImageCropRect, type OoxmlBlock, type OoxmlDocSpec, type OoxmlHeaderConfig, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTableCellSpec } from './ooxml.js'
 import { renderVars, SnippetError, type VarTable } from './snippet.js'
 import {
   parseTableMerges,
@@ -204,7 +204,7 @@ export type DocBlock =
     header?: boolean
     caption?: string
   }
-  | { kind: 'image'; path: string; caption?: string; width?: number; svgText?: string; rotate?: 0 | 90 | 180 | 270; sourceNodeId?: string; sourceTitle?: string }
+  | { kind: 'image'; path: string; caption?: string; width?: number; widthPx?: number; heightPx?: number; svgText?: string; rotate?: 0 | 90 | 180 | 270; crop?: ImageCropRect; sourceNodeId?: string; sourceTitle?: string }
   | { kind: 'pagebreak' }
   | { kind: 'orientation'; orientation: 'portrait' | 'landscape' }
 
@@ -1233,6 +1233,7 @@ function parseInlineFmtDirective(raw: string): {
   lineSpacing?: number
   color?: string
   rotate?: 0 | 90 | 180 | 270
+  crop?: ImageCropRect
 } {
   const m = /^<!--\s*fmt:\s*([^>]+?)\s*-->\s*/i.exec(raw)
   if (m == null) return { text: raw }
@@ -1243,6 +1244,7 @@ function parseInlineFmtDirective(raw: string): {
   let lineSpacing: number | undefined
   let color: string | undefined
   let rotate: 0 | 90 | 180 | 270 | undefined
+  let crop: ImageCropRect | undefined
   for (const part of m[1].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
@@ -1272,6 +1274,14 @@ function parseInlineFmtDirective(raw: string): {
         const mod = ((Math.round(n / 90) * 90) % 360 + 360) % 360
         if (mod === 90 || mod === 180 || mod === 270) rotate = mod
       }
+    } else if (k === 'crop') {
+      const nums = v.split(',').map((s) => Number(s.trim()))
+      if (nums.length === 4 && nums.every((n) => Number.isFinite(n))) {
+        const [cl, ct, cr, cb] = nums.map((n) => (n > 0 ? Math.round(n) : 0))
+        if ((cl > 0 || ct > 0 || cr > 0 || cb > 0) && cl + cr < 95_000 && ct + cb < 95_000) {
+          crop = { l: cl, t: ct, r: cr, b: cb }
+        }
+      }
     }
   }
   return {
@@ -1283,6 +1293,7 @@ function parseInlineFmtDirective(raw: string): {
     ...(lineSpacing != null ? { lineSpacing } : {}),
     ...(color != null ? { color } : {}),
     ...(rotate != null ? { rotate } : {}),
+    ...(crop != null ? { crop } : {}),
   }
 }
 
@@ -1382,8 +1393,9 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
   let pendingFigureCaption = ''
   /** 上一个落盘的 image 块是否已绑定过 `〖图〗` 标记，防止连续两张图时第二张图的上方 `〖图〗` 误覆盖第一张图 */
   let lastImageBoundByMark = false
-  /** 独立一行 `<!-- fmt: rotate=N -->` 留给紧随其后的下一张图 */
+  /** 独立一行 `<!-- fmt: rotate=N; crop=... -->` 留给紧随其后的下一张图 */
   let pendingImageRotate: 0 | 90 | 180 | 270 | undefined
+  let pendingImageCrop: ImageCropRect | undefined
   /** `<!-- 表格|框线=...|字号=...|列宽=...|行高=... -->`（兼容旧 `【表格|...】`）元数据行，等紧随其后的管道表认领 */
   let pendingTableMeta: {
     style?: 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
@@ -1511,9 +1523,10 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
     // 只认独占一行：行内图片仍按普通正文处理（Markdown 里一行多图的情况极少，不猜）。
     if (!inFence) {
       const imgFmt = parseInlineFmtDirective(line)
-      if (imgFmt.text.trim() === '' && imgFmt.rotate != null && i + 1 < lines.length && MD_IMAGE_RE.test(lines[i + 1])) {
+      if (imgFmt.text.trim() === '' && (imgFmt.rotate != null || imgFmt.crop != null) && i + 1 < lines.length && MD_IMAGE_RE.test(lines[i + 1])) {
         flush()
-        pendingImageRotate = imgFmt.rotate
+        if (imgFmt.rotate != null) pendingImageRotate = imgFmt.rotate
+        if (imgFmt.crop != null) pendingImageCrop = imgFmt.crop
         continue
       }
       const mi = MD_IMAGE_RE.exec(imgFmt.text)
@@ -1522,12 +1535,15 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         const useCaption = pendingFigureCaption
         pendingFigureCaption = ''
         const rot = imgFmt.rotate ?? pendingImageRotate
+        const crop = imgFmt.crop ?? pendingImageCrop
         pendingImageRotate = undefined
+        pendingImageCrop = undefined
         blocks.push({
           kind: 'image',
           path: mi[2].trim(),
           ...(useCaption !== '' ? { caption: useCaption } : {}),
           ...(rot != null && rot !== 0 ? { rotate: rot } : {}),
+          ...(crop != null ? { crop } : {}),
         })
         lastImageBoundByMark = false
         continue
@@ -2249,6 +2265,7 @@ export function docSpecToOoxmlSpec(
         maxHeight: format.image.maxHeight,
         align: format.image.align,
         ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
+        ...(b.crop != null ? { crop: b.crop } : {}),
         ...(b.sourceNodeId != null ? { sourceNodeId: b.sourceNodeId } : {}),
         ...(b.sourceTitle != null ? { sourceTitle: b.sourceTitle } : {}),
       })
@@ -2285,12 +2302,14 @@ export function docSpecToOoxmlSpec(
       return line
     }
     if (line.blank === true) {
+      const eff = resolveCoverTextStyle(line, null)
       return {
         ...line,
-        font: line.font ?? format.body.font,
-        westFont: line.westFont ?? format.body.westFont,
-        size: line.size ?? format.body.size,
-        lineSpacing: line.lineSpacing ?? format.body.lineSpacing ?? 1.5,
+        font: eff.font,
+        westFont: eff.westFont,
+        size: eff.size,
+        lineSpacing: eff.lineSpacing,
+        firstLineIndent: 0,
       }
     }
     if (line.level != null) {
@@ -2326,12 +2345,12 @@ export function docSpecToOoxmlSpec(
       })
       return { ...line, ...eff }
     }
-    const eff = resolveCoverTextStyle(line, {
-      ...format.body,
-      align: 'left',
-      firstLineIndent: 0,
-    })
-    return { ...line, ...eff }
+    const eff = resolveCoverTextStyle(line, null)
+    return {
+      ...line,
+      ...eff,
+      firstLineIndent: line.firstLineIndent != null && line.firstLineIndent > 0 ? line.firstLineIndent : 0,
+    }
   })
 
   const bodyLineRule = format.body.lineRule ?? format.body.lineSpacingRule

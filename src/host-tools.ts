@@ -12,6 +12,7 @@ import { buildImportProjectTool, buildReadAttachmentTool } from './host-tools/at
 import { buildEditUnitTool, buildEditXlsxTool } from './host-tools/unit-edit-tools.js'
 import { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
 import { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
+import { buildSearchUnitsTool } from './host-tools/project-search-tools.js'
 export {
   agentCwdOf,
   allocateCharBudgets,
@@ -97,13 +98,45 @@ export {
 } from './host-tools/project-read-tools.js'
 export { buildLibraryActionTool, buildLibraryQueryTool } from './host-tools/library-tools.js'
 export { buildCreateProjectTool, buildProjectActionTool } from './host-tools/project-action-tools.js'
-export { buildImportProjectTool, buildReadAttachmentTool } from './host-tools/attachment-import-tools.js'
-export { buildEditUnitTool, buildEditXlsxTool } from './host-tools/unit-edit-tools.js'
+export {
+  buildImportProjectConfirmPresentation,
+  buildImportProjectTool,
+  buildReadAttachmentTool,
+  type ImportProjectConfirmPresentation,
+  type ImportProjectConfirmPresentationInput,
+} from './host-tools/attachment-import-tools.js'
+export {
+  buildCreatedXlsxBuffer,
+  buildEditUnitTool,
+  buildEditXlsxTool,
+  type CreateXlsxSheetInput,
+} from './host-tools/unit-edit-tools.js'
 export { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
 export { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
+export {
+  buildSearchUnitsTool,
+  listProjectWorkspaceFiles,
+  type ProjectUnitSearchHit,
+  type ProjectUnitSearchOptions,
+  type ProjectUnitSearchResult,
+  type ProjectWorkspaceFileItem,
+  type ProjectWorkspaceFilesResult,
+  searchProjectUnitsContent,
+} from './host-tools/project-search-tools.js'
+export {
+  handleProjectCoverAction,
+  isProjectCoverAction,
+  isProjectCoverReadOnlyAction,
+  type ProjectCoverActionArgs,
+  type ProjectCoverActionContext,
+  type ProjectCoverActionName,
+  type ProjectCoverEditItem,
+  type ProjectCoverReadView,
+  validateProjectCoverMarkdownSafe,
+} from './host-tools/project-cover-actions.js'
 
 
-/** 构造方案工作台全部 16 个 DSH 原生工具定义 */
+/** 构造方案工作台全部 17 个 DSH 原生工具定义 */
 export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   return [
     buildListProjectsTool(deps),
@@ -122,6 +155,7 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
     wrapConfirmableTool(buildEditSvgTool(deps)),
     buildReadSkillTool(deps),
     wrapConfirmableTool(buildPersonalNotesTool(deps)),
+    buildSearchUnitsTool(deps),
   ]
 }
 

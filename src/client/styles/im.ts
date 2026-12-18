@@ -422,9 +422,9 @@ export const IM_CSS = `
 .sw-im-uiact.is-cancel{color:#64748b}
 .sw-im-uiact.is-cancel:hover{background:#fef2f2;border-color:#fecaca;color:#dc2626}
 .sw-im-uiact:disabled{opacity:.55;cursor:not-allowed}
-.sw-im-confirm-badge{display:inline-flex;align-items:center;height:28px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap}
+.sw-im-confirm-badge{display:inline-block;max-width:100%;height:28px;line-height:26px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-sizing:border-box;vertical-align:middle}
 .sw-im-confirm-badge.is-confirmed{background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
-.sw-im-confirm-badge.is-cancelled,.sw-im-confirm-badge.is-expired{background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b}
+.sw-im-confirm-badge.is-cancelled,.sw-im-confirm-badge.is-superseded,.sw-im-confirm-badge.is-expired{background:#f1f5f9;border:1px solid #cbd5e1;color:#64748b}
 .sw-im-batch-bar{flex-basis:100%;display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding-bottom:6px;margin-bottom:2px;border-bottom:1px dashed #e2e8f0}
 .sw-im-expired-wrap{flex-basis:100%;display:flex;flex-direction:column;gap:6px;margin-top:2px}
 .sw-im-expired-toggle{align-self:flex-start;display:inline-flex;align-items:center;height:26px;padding:0 10px;border:1px solid #e2e8f0;border-radius:7px;background:#f8fafc;color:#64748b;font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
@@ -456,7 +456,7 @@ export const IM_CSS = `
 .sw-im-row-ok{height:26px;padding:0 9px;background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8;font-size:12px}
 .sw-im-row-ok:hover:not(:disabled){background:#dbeafe;border-color:#93c5fd;color:#1e40af}
 .sw-im-confirm-row-acts .sw-im-uiact.is-cancel{height:26px;padding:0 9px;font-size:12px}
-.sw-im-confirm-row-acts .sw-im-confirm-badge{height:24px;padding:0 8px;font-size:12px}
+.sw-im-confirm-row-acts .sw-im-confirm-badge{height:24px;line-height:22px;padding:0 8px;font-size:12px}
 .sw-im-confirm-row-details{flex:0 0 calc(100% - 31px);width:calc(100% - 31px);max-width:calc(100% - 31px);min-width:0;margin:4px 0 2px 31px;box-sizing:border-box}
 .sw-im-confirm-group-more{width:100%;border:none;border-top:1px solid #e2e8f0;background:#f8fafc;color:#2563eb;font:inherit;font-size:12px;font-weight:500;padding:7px 10px;cursor:pointer;text-align:center;transition:background .12s ease,color .12s ease}
 .sw-im-confirm-group-more:hover{background:#eff6ff;color:#1d4ed8}

@@ -29,6 +29,7 @@ import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { parseInlineRichRuns, FORMAT_CHANGED_EVENT, invalidateEffectiveFormatCache, loadEffectiveFormat } from './doc-render.js'
 import { stampName } from './unit-content.js'
+import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
@@ -2040,6 +2041,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   /** Prompt 253 + 全场景并排升级：顶层统一维护右贴边分栏宽度，同步驱动 .sw-root、首页、全站 Sheet 与 Portal 顶层弹层 */
   const imDockLayoutRef = useRef<ImDockLayoutState>({ active: false, width: 0 })
   const [projManagerReq, setProjManagerReq] = useState<EntryOpenManagerReq | null>(null)
+  const [openXlsxReq, setOpenXlsxReq] = useState<{ dir: string; fileRel: string; title: string } | null>(null)
   const applyRootDockLayout = (next: ImDockLayoutState): void => {
     const normalized: ImDockLayoutState = next.active && next.width > 0
       ? { active: true, width: Math.round(next.width) }
@@ -2061,6 +2063,21 @@ function Dock(props?: { sessionId?: string }): unknown {
 
   /** Prompt 202 / Prompt 245 / Prompt 253 + 全场景并排：统一处理「工作台助手」返回的 uiActions 一键跳转 */
   const handleUiAction = (action: ChatUiActionView): void => {
+    if (action.kind === 'open_xlsx') {
+      const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
+      const fileRel = (action.fileRel ?? '').trim().replace(/\\/g, '/')
+      if (projDir === '' || fileRel === '') return
+      setHomeRefreshSeq((s) => s + 1)
+      void syncDialogsToTabs()
+      if (!sameProjDir(dialogRef.current, projDir)) {
+        const matched = allProjects.find((p) => sameProjDir(p.dir, projDir))
+        const projName = (action.name ?? '').trim() || matched?.name || dialogName(projDir)
+        openFromEntry(projDir, projName)
+      }
+      const fileName = fileRel.split('/').pop() || fileRel
+      setOpenXlsxReq({ dir: projDir, fileRel, title: fileName })
+      return
+    }
     if (action.kind === 'open_unit') {
       setProjManagerReq(null)
       const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
@@ -2343,6 +2360,19 @@ function Dock(props?: { sessionId?: string }): unknown {
             }
             openIm('')
           },
+        })
+        : null,
+      openXlsxReq != null
+        ? h(XlsxEditorModal, {
+          dir: openXlsxReq.dir,
+          fileRel: openXlsxReq.fileRel,
+          outputRel: openXlsxReq.fileRel,
+          title: openXlsxReq.title,
+          toast,
+          onSaved: () => {
+            activeWorkIm?.onRefreshState()
+          },
+          onClose: () => setOpenXlsxReq(null),
         })
         : null,
       toastMsg === '' ? null : h('div', { className: 'sw-toast' }, toastMsg),

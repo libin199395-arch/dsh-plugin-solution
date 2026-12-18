@@ -501,7 +501,7 @@ export async function handleAttachMaterialAction(ctx: {
   }
 }
 
-function hydrateCoverFieldOptions(deps: HostToolsDeps, form: UnitForm, currentValue: string): UnitForm {
+export function hydrateCoverFieldOptions(deps: HostToolsDeps, form: UnitForm, currentValue: string): UnitForm {
   const hasCover = form.fields.some((f) => f.key === 'cover.type')
   if (!hasCover) return form
   let names: string[] = []
@@ -540,6 +540,42 @@ interface FormFillPlan {
   filledLabels: string[]
   filledTablesSummary: Array<{ key: string; label: string; rowCount: number }>
   missingRequiredFields: string[]
+}
+
+/** 预览期评估 submit=true 时的前置依赖阻塞与字段校验问题，避免确认后静默退回草稿 */
+function evaluateFormSubmitPreview(
+  deps: HostToolsDeps,
+  board: Board,
+  orderedPlans: readonly FormFillPlan[],
+): { previewWarnings: string[]; submittableCount: number } {
+  const boardById = new Map(board.nodes.map((n) => [n.id, n]))
+  const willSubmitIds = new Set<string>()
+  const previewWarnings: string[] = []
+  for (const p of orderedPlans) {
+    const blocked = (p.node.deps ?? [])
+      .map((depId) => {
+        if (willSubmitIds.has(depId)) return ''
+        const d = boardById.get(depId)
+        if (d == null) return `${depId}（依赖不存在）`
+        if (d.status === 'done' || d.status === 'canceled') return ''
+        return `${d.title}（${d.id}，${displayStage(d)}）`
+      })
+      .filter((x) => x !== '')
+    const formWithCover = hydrateCoverFieldOptions(
+      deps,
+      p.form,
+      String(p.mergedValues['cover.type'] ?? ''),
+    )
+    const check = validateFormValues(formWithCover, p.mergedValues, p.mergedTables)
+    if (blocked.length > 0) {
+      previewWarnings.push(`表单「${p.node.title}」前置依赖未完成（${blocked.join('、')}），本次确认将先保存为草稿，待前置节点完成后再正式提交`)
+    } else if (!check.ok) {
+      previewWarnings.push(`表单「${p.node.title}」校验未通过（${check.issues.map((x) => x.error).join('；')}），本次确认将先保存为草稿`)
+    } else {
+      willSubmitIds.add(p.node.id)
+    }
+  }
+  return { previewWarnings, submittableCount: willSubmitIds.size }
 }
 
 /**
@@ -909,6 +945,9 @@ export async function handleFillFormAction(ctx: {
   const summaryJoined = summaryParts.join(' + ')
 
   if (!fillGuard.ok) {
+    const { previewWarnings, submittableCount } = wantSubmit
+      ? evaluateFormSubmitPreview(ctx.deps, ctx.board, orderedPlans)
+      : { previewWarnings: [] as string[], submittableCount: 0 }
     const confirmDetails: string[] = [`项目：${ctx.projectName}`]
     if (orderedPlans.length === 1) {
       const p = orderedPlans[0]
@@ -936,20 +975,30 @@ export async function handleFillFormAction(ctx: {
         confirmDetails.push(`【${p.node.title}（${p.node.id}）】${sub.join(' + ')}${missPart}`)
       }
     }
+    for (const w of previewWarnings) {
+      confirmDetails.push(`预警：${w}`)
+    }
     confirmDetails.push(
       wantSubmit
-        ? '说明：确认后将写入并正式提交表单产出 _源/*.md（若某表必填项未齐，将自动退回保存为草稿）'
+        ? (previewWarnings.length > 0
+          ? '说明：因存在前置依赖未完成或字段校验未通过项，对应表单本次确认将先保存为草稿，待条件满足后再正式提交'
+          : '说明：确认后将写入并正式提交表单产出 _源/*.md（若某表必填项未齐或前置未完成，将自动退回保存为草稿）')
         : '说明：仅写入表单草稿，未提及的已有字段与动态表格均原样保留、不自动锁定确认',
     )
 
     const targetDesc = orderedPlans.length === 1
       ? `表单「${orderedPlans[0].node.title}」`
       : `${orderedPlans.length} 张前置表单（${orderedPlans.map((p) => p.node.title).join('、')}）`
-    const modeDesc = wantSubmit ? '并正式提交确认' : '草稿（不清空其他字段/表格、不自动锁定确认）'
-    const preview = `将把 ${summaryJoined} 写入项目《${ctx.projectName}》${targetDesc}${modeDesc}${confirmBlockSuffix(fillGuard)}`
+    const modeDesc = wantSubmit
+      ? (previewWarnings.length > 0 && submittableCount === 0
+        ? '（暂不满足提交条件，本次确认将先保存为草稿）'
+        : '并正式提交确认')
+      : '草稿（不清空其他字段/表格、不自动锁定确认）'
+    const warningTail = previewWarnings.length > 0 ? `；预警：${previewWarnings.join('；')}` : ''
+    const preview = `将把 ${summaryJoined} 写入项目《${ctx.projectName}》${targetDesc}${modeDesc}${warningTail}${confirmBlockSuffix(fillGuard)}`
     const confirmSummary = orderedPlans.length === 1
-      ? `${wantSubmit ? '写入并提交' : '写入'}表单「${orderedPlans[0].node.title}」${wantSubmit ? '' : '草稿'}（${summaryJoined}）`.slice(0, 80)
-      : `${wantSubmit ? '批量填报并提交' : '批量写入'} ${orderedPlans.length} 张表单（${summaryJoined}）`.slice(0, 80)
+      ? `${wantSubmit && submittableCount > 0 ? '写入并提交' : '写入'}表单「${orderedPlans[0].node.title}」${wantSubmit && submittableCount > 0 ? '' : '草稿'}（${summaryJoined}）`.slice(0, 80)
+      : `${wantSubmit && submittableCount > 0 ? '批量填报并提交' : '批量写入'} ${orderedPlans.length} 张表单（${summaryJoined}）`.slice(0, 80)
 
     return {
       ok: true,
@@ -962,6 +1011,7 @@ export async function handleFillFormAction(ctx: {
       filledFields: allFilledLabels,
       ...(allFilledTables.length > 0 ? { filledTables: allFilledTables } : {}),
       missingRequiredFields: allMissingRequired,
+      ...(previewWarnings.length > 0 ? { warnings: previewWarnings } : {}),
       filledForms: orderedPlans.map((p) => ({
         unitId: p.node.id,
         title: p.node.title,
@@ -973,7 +1023,7 @@ export async function handleFillFormAction(ctx: {
       preview,
       uiAction: {
         kind: 'confirm_action',
-        label: wantSubmit ? '确认写入并提交表单' : '确认写入草稿',
+        label: wantSubmit && submittableCount > 0 ? '确认写入并提交表单' : '确认写入草稿',
         confirmToken: fillGuard.confirmToken,
         confirmSummary,
         confirmDetails,
@@ -1150,11 +1200,14 @@ export async function handleFillFormAction(ctx: {
   const targetDesc = orderedPlans.length === 1
     ? `表单「${orderedPlans[0].node.title}」`
     : `${orderedPlans.length} 张前置表单（${orderedPlans.map((p) => p.node.title).join('、')}）`
+  const warningReason = warnings.length > 0 ? `（原因：${warnings.join('；')}）` : ''
   const preview = submittedFormUnits.length === orderedPlans.length && wantSubmit
     ? `已将 ${summaryJoined} 写入并正式提交确认 ${targetDesc}（已生成 _源/*.md，下游写手与固定模板立即可读）`
     : submittedFormUnits.length > 0
-      ? `已写入 ${targetDesc}（其中 ${submittedFormUnits.length} 张已正式提交确认，其余因必填项未齐/前置未就绪已暂存草稿）`
-      : `已将 ${summaryJoined} 写入${targetDesc}草稿（尚未锁定确认，可继续核对修改）`
+      ? `已写入 ${targetDesc}（其中 ${submittedFormUnits.length} 张已正式提交确认，其余已暂存草稿）${warningReason}`
+      : warnings.length > 0
+        ? `已将 ${summaryJoined} 写入${targetDesc}草稿${warningReason}`
+        : `已将 ${summaryJoined} 写入${targetDesc}草稿（尚未锁定确认，可继续核对修改）`
 
   return {
     ok: true,

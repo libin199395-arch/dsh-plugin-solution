@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, 
 import { basename, dirname, extname, join, posix } from 'node:path'
 
 import { parseZip } from './zip.js'
+import { parseXlsxCellStyles, type XlsxParsedCellStyle } from './xlsxstyle.js'
 import {
   colIndexToLetters,
   formatCellCoord,
@@ -64,6 +65,12 @@ export interface XlsxCell {
   text: string
   /** 公式原文（若有） */
   formula?: string
+  /** 显式单元格纯色背景（`#RRGGBB`） */
+  fill?: string
+  /** 显式字体颜色（`#RRGGBB`） */
+  fontColor?: string
+  /** 是否加粗 */
+  bold?: boolean
 }
 
 export interface XlsxRow {
@@ -342,7 +349,7 @@ function parseSharedStrings(xml: string | null): string[] {
 function parseWorkbookRels(relsXml: string | null): Map<string, string> {
   const map = new Map<string, string>()
   if (!relsXml) return map
-  const relRe = /<Relationship\b([^>]*)\/?\s*>/g
+  const relRe = /<(?:[A-Za-z0-9_]+:)?Relationship\b([^>]*)\/?\s*>/g
   let m: RegExpExecArray | null
   while ((m = relRe.exec(relsXml)) != null) {
     const attrs = parseXmlAttrs(m[1])
@@ -358,6 +365,7 @@ function parseWorksheetXml(
   meta: { name: string; sheetId: string; path: string },
   sharedStrings: readonly string[],
   dateStyleFlags: readonly boolean[],
+  cellStyles: readonly XlsxParsedCellStyle[],
   date1904: boolean,
 ): XlsxSheet {
   if (!/<(?:[A-Za-z0-9_]+:)?worksheet\b/.test(xml)) {
@@ -504,7 +512,9 @@ function parseWorksheetXml(
           }
         }
 
-        if (t !== 'empty' || formula != null || deferredSharedSi != null) {
+        const cellStyle = styleIdx >= 0 && styleIdx < cellStyles.length ? cellStyles[styleIdx] : undefined
+        const hasExplicitFill = cellStyle?.fill != null
+        if (t !== 'empty' || formula != null || deferredSharedSi != null || hasExplicitFill) {
           const cellObj: XlsxCell = {
             ref,
             r: coord.r,
@@ -513,6 +523,9 @@ function parseWorksheetXml(
             raw,
             text,
             ...(formula != null ? { formula } : {}),
+            ...(cellStyle?.fill != null ? { fill: cellStyle.fill } : {}),
+            ...(cellStyle?.fontColor != null ? { fontColor: cellStyle.fontColor } : {}),
+            ...(cellStyle?.bold === true ? { bold: true } : {}),
           }
           cells.set(coord.c, cellObj)
           if (deferredSharedSi != null) {
@@ -587,7 +600,9 @@ export function parseXlsxBuffer(buf: Buffer, opts?: { maxBytes?: number }): Xlsx
   const sharedStrings = parseSharedStrings(ssBuf != null ? ssBuf.toString('utf8') : null)
 
   const stylesBuf = getZipEntryCI(entries, 'xl/styles.xml')
-  const dateStyleFlags = parseDateStyleFlags(stylesBuf != null ? stylesBuf.toString('utf8') : null)
+  const stylesXmlText = stylesBuf != null ? stylesBuf.toString('utf8') : null
+  const dateStyleFlags = parseDateStyleFlags(stylesXmlText)
+  const cellStyles = parseXlsxCellStyles(stylesXmlText)
 
   const sheetsBlock = /<(?:[A-Za-z0-9_]+:)?sheets\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z0-9_]+:)?sheets>/.exec(wbXml)
   if (sheetsBlock == null) {
@@ -615,7 +630,7 @@ export function parseXlsxBuffer(buf: Buffer, opts?: { maxBytes?: number }): Xlsx
       throw new XlsxParseError(`缺少工作表部件：${def.path}（工作表「${def.name}」）`)
     }
     const sXml = sBuf.toString('utf8')
-    sheets.push(parseWorksheetXml(sXml, def, sharedStrings, dateStyleFlags, date1904))
+    sheets.push(parseWorksheetXml(sXml, def, sharedStrings, dateStyleFlags, cellStyles, date1904))
   }
 
   return { sheets, date1904 }

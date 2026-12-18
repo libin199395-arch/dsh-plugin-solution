@@ -587,7 +587,7 @@ export const MANAGERS_CSS = `
 .sw-covtbl{width:100%;border-collapse:collapse;margin:0;font-family:宋体,SimSun,"Microsoft YaHei",sans-serif;font-size:10.5pt;line-height:1.48;color:#111827}
 .sw-covtbl th,.sw-covtbl td{box-sizing:border-box;border:1px solid #000;padding:3pt 5.4pt;vertical-align:middle;word-break:break-word;white-space:pre-wrap}
 .sw-covtbl th{font-weight:400;background:transparent}
-.sw-covtbl.noborder th,.sw-covtbl.noborder td{border:none;background:transparent;padding:2pt 4pt;font-weight:400;font-size:14pt;font-family:黑体,SimHei,"Microsoft YaHei",sans-serif}
+.sw-covtbl.noborder th,.sw-covtbl.noborder td{border:none;background:transparent;padding:2pt 4pt;font-weight:400}
 .sw-input.sw-covmd{font-family:var(--sw-font-mono);font-size:13px;line-height:1.6;min-height:420px;width:100%;box-sizing:border-box;resize:vertical}
 .sw-covwarn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;border-radius:8px;padding:7px 10px;font-size:12.5px;line-height:1.55}
 .sw-covimport{display:flex;flex-direction:column;gap:8px;border:1px solid #e5e7eb;border-radius:8px;padding:10px;background:#f8fafc}

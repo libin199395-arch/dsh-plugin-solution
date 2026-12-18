@@ -1016,12 +1016,12 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
 
 export interface HealedConfirmPatch {
   token: string
-  status: 'confirmed' | 'cancelled'
+  status: 'confirmed' | 'cancelled' | 'superseded'
   message?: string
   followUiAction?: ChatUiAction
 }
 
-/** 统一补齐审批按钮状态（严守单调终态原则：绝不允许 expired / pending 覆写已固化的 confirmed / cancelled） */
+/** 统一补齐审批按钮状态（严守单调终态原则：confirmed/cancelled 不降级，superseded 不被 pending/expired 降级但可升级至 confirmed/cancelled） */
 export function enrichConfirmUiActions(
   acts: readonly ChatUiAction[] | undefined,
   _superseded = false,
@@ -1037,7 +1037,7 @@ export function enrichConfirmUiActions(
       const live = getPendingConfirmStatus(token)
       const isPersistedTerminal = act.confirmStatus === 'confirmed' || act.confirmStatus === 'cancelled'
       if (isPersistedTerminal) {
-        if (live.status === 'expired' || live.status === 'pending') {
+        if (live.status === 'expired' || live.status === 'pending' || live.status === 'superseded') {
           out.push(act)
         } else {
           const sameTerminal = live.status === act.confirmStatus
@@ -1055,6 +1055,41 @@ export function enrichConfirmUiActions(
           if (sameTerminal && live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action') {
             followUps.push(live.uiAction)
           }
+        }
+      } else if (act.confirmStatus === 'superseded') {
+        if (live.status === 'pending' || live.status === 'expired') {
+          out.push(act)
+        } else if (live.status === 'superseded') {
+          const curRes = typeof act.confirmResult === 'string' ? act.confirmResult.trim() : ''
+          const liveMsg = typeof live.message === 'string' ? live.message.trim() : ''
+          const richerMsg = liveMsg !== '' && (curRes === '' || liveMsg.length > curRes.length)
+            ? live.message
+            : undefined
+          if (richerMsg !== undefined && richerMsg !== act.confirmResult) {
+            changed = true
+            out.push({ ...act, confirmResult: richerMsg })
+          } else {
+            out.push(act)
+          }
+        } else {
+          changed = true
+          out.push({
+            ...act,
+            confirmStatus: live.status,
+            ...(live.message != null ? { confirmResult: live.message } : {}),
+          })
+          const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
+            ? live.uiAction
+            : undefined
+          if (followAct != null) {
+            followUps.push(followAct)
+          }
+          onHealedTerminal?.({
+            token,
+            status: live.status,
+            ...(live.message != null && live.message.trim() !== '' ? { message: live.message } : {}),
+            ...(followAct != null ? { followUiAction: followAct } : {}),
+          })
         }
       } else {
         // Prompt 361：严格以 getPendingConfirmStatus(token) 真实状态为准，不再因差 1 句追问强行将有效待确认按钮标灰
@@ -1074,7 +1109,7 @@ export function enrichConfirmUiActions(
         if (followAct != null) {
           followUps.push(followAct)
         }
-        if (live.status === 'confirmed' || live.status === 'cancelled') {
+        if (live.status === 'confirmed' || live.status === 'cancelled' || live.status === 'superseded') {
           onHealedTerminal?.({
             token,
             status: live.status,
@@ -1093,6 +1128,7 @@ export function enrichConfirmUiActions(
       a.kind,
       a.project ?? '',
       a.unitId ?? '',
+      a.fileRel ?? '',
       a.deliverableId ?? '',
       a.view ?? '',
       a.manager ?? '',
@@ -1110,6 +1146,7 @@ export function enrichConfirmUiActions(
       f.kind,
       f.project ?? '',
       f.unitId ?? '',
+      f.fileRel ?? '',
       f.deliverableId ?? '',
       f.view ?? '',
       f.manager ?? '',
@@ -2598,7 +2635,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const threadId = String(body.threadId ?? '').trim()
 
         const persistConfirmDecisionToHistory = (
-          patch: { status: 'confirmed' | 'cancelled'; message?: string; followUiAction?: ChatUiAction },
+          patch: { status: 'confirmed' | 'cancelled' | 'superseded'; message?: string; followUiAction?: ChatUiAction },
         ): void => {
           if (rawProject === '') return
           const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
@@ -2624,8 +2661,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
 
         if (decision === 'cancel') {
           const canceled = cancelPendingConfirmAction(token)
-          if (canceled.status === 'cancelled') {
-            persistConfirmDecisionToHistory({ status: 'cancelled', message: canceled.message })
+          if (canceled.status === 'cancelled' || canceled.status === 'superseded') {
+            persistConfirmDecisionToHistory({ status: canceled.status, message: canceled.message })
           }
           if (rawProject !== '') {
             const { scopeProject } = resolveEffectiveScope(rawProject)
@@ -2644,6 +2681,11 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             message: result.message,
             ...(result.uiAction != null ? { followUiAction: result.uiAction } : {}),
           })
+        } else if (result.status === 'superseded') {
+          persistConfirmDecisionToHistory({
+            status: 'superseded',
+            message: result.message,
+          })
         }
         if (result.ok && rawProject !== '') {
           const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
@@ -2652,6 +2694,12 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             type: 'thread_updated',
             ...(threadId !== '' ? { threadId } : {}),
             boardChanged: true,
+          })
+        } else if (result.status === 'superseded' && rawProject !== '') {
+          const { scopeProject } = resolveEffectiveScope(rawProject)
+          emitImEvent(scopeProject, {
+            type: 'thread_updated',
+            ...(threadId !== '' ? { threadId } : {}),
           })
         }
         return sendJson(res, 200, result)

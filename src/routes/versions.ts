@@ -20,7 +20,7 @@ import {
 } from '../mergeversions.js'
 import { buildDocx, type OoxmlDocSpec } from '../ooxml.js'
 import { preRasterizeSpecSvgs } from '../svgraster.js'
-import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, rasterizeEmfToPng } from '../emfraster.js'
+import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, rasterizeEmfToPng } from '../emfraster.js'
 import type { DocSpec } from '../docgen.js'
 import { formDraftFile, formOutputRel, readFormFullValues, summaryOf, writeStoredFormData } from '../form.js'
 import { parseInfoList } from '../snippet.js'
@@ -312,7 +312,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             const rawBuf = readFileSync(abs)
             const cacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
             const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, rawBuf)
-            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            const pngEtag = 'W/"emf-png-' + EMF_PREVIEW_CACHE_VERSION + '-' + emfSha1 + '"'
             if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
               res.writeHead(304, { etag: pngEtag, 'cache-control': 'private, no-cache' })
               res.end('')
@@ -506,7 +506,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           if (!wantRaw && isEmfOrWmfExt(ext)) {
             const cacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
             const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
-            const pngEtag = 'W/"emf-png-' + emfSha1 + '"'
+            const pngEtag = 'W/"emf-png-' + EMF_PREVIEW_CACHE_VERSION + '-' + emfSha1 + '"'
             const pngHeaders: Record<string, string> = {
               'cache-control': 'private, no-cache',
               etag: pngEtag,

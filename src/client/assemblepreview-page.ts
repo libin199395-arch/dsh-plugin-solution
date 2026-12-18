@@ -11,16 +11,16 @@ import { compareTexts, diffSegments } from './redline.js'
 import { RenderedBlockEditor, type BlockImageUploadTarget } from './blockeditor.js'
 import { parseEditableBlocks } from './blockparse.js'
 import { HeaderFieldInsertMenu, type FormVarMenuField } from './unified-toolbar.js'
-import { cssFontFamily, formatPageNumByFmt, renderInlineRich, resolveFormatImageStyle } from './doc-render.js'
+import { cssFontFamily, formatPageNumByFmt, headingPrefixOf, renderInlineRich } from './doc-render.js'
 import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchWarningChapter } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM, COVER_A4_MAX_IMG_CM, COVER_A4_W_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
+import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM, COVER_A4_MAX_IMG_CM, COVER_A4_W_CM, COVER_STD_MARGINS_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
 import { RotatedImage } from './ui-shared.js'
 import { countLiteralOccurrences } from './preview-find-replace.js'
 import type { DocHeadingStyle, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
-import { effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
+import { effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
 
 export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; activeStaticNodeId: string; canvasRef: { current: HTMLDivElement | null }; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtPulseTimerRef: any; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; commentsDrawerMode: boolean; ctxMenu: {
@@ -546,7 +546,15 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     if (page.kind === 'cover') {
       const landscape = page.orientation === 'landscape'
       const paperWCm = landscape ? COVER_A4_H_CM : COVER_A4_W_CM
-      const maxImgCm = landscape ? COVER_A4_LANDSCAPE_MAX_IMG_CM : COVER_A4_MAX_IMG_CM
+      const hasExplicitMargins = page.margins != null
+        && (page.margins.top != null || page.margins.bottom != null || page.margins.left != null || page.margins.right != null)
+      const covTop = page.margins?.top ?? COVER_STD_MARGINS_CM.top
+      const covBot = page.margins?.bottom ?? COVER_STD_MARGINS_CM.bottom
+      const covLeft = page.margins?.left ?? COVER_STD_MARGINS_CM.left
+      const covRight = page.margins?.right ?? COVER_STD_MARGINS_CM.right
+      const maxImgCm = hasExplicitMargins
+        ? Math.max(4, Number((paperWCm - covLeft - covRight).toFixed(2)))
+        : (landscape ? COVER_A4_LANDSCAPE_MAX_IMG_CM : COVER_A4_MAX_IMG_CM)
       const bgImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'background')
       const hdrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'header')
       const ftrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'footer')
@@ -555,6 +563,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       return h('div', {
         className: 'sw-covpage' + (landscape ? ' landscape' : ''),
         'data-node-id': '__cover__',
+        style: { padding: `${covTop}cm ${covRight}cm ${covBot}cm ${covLeft}cm` },
       },
         ...bgImages.map((l, i) => (
           l.imageUrl != null && l.imageUrl !== ''
@@ -578,7 +587,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               return h('div', {
                 key: 'hdr-' + String(i),
                 className: 'sw-covhdr-img',
-                style: l.align != null ? { textAlign: l.align } : undefined,
+                style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
                   ? h(RotatedImage, { src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
@@ -596,7 +605,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               return h('div', {
                 key: 'ftr-' + String(i),
                 className: 'sw-covftr-img',
-                style: l.align != null ? { textAlign: l.align } : undefined,
+                style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
                   ? h(RotatedImage, { src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
@@ -607,7 +616,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         h('div', { className: 'sw-covbody' },
           ...bodyLines.map((l, i) => {
             if (l.kind === 'blank') {
-              const blankSt = resolveCoverTextStyle(l, docFormat?.body)
+              const blankSt = resolveCoverTextStyle(l, null)
               return h('div', {
                 key: 'cb-' + String(i),
                 className: 'sw-covblank',
@@ -620,7 +629,54 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 },
               }, '\u00a0')
             }
-            if (l.kind === 'table') return renderCoverSimTable(l, i, undefined, landscape)
+            if (l.kind === 'table') return renderCoverSimTable(l, i, undefined, landscape, maxImgCm)
+            if (l.kind === 'heading') {
+              const lv = Math.max(1, Math.min(9, l.level ?? 1))
+              const fmtH = docFormat?.headings.find((x) => x.level === lv) ?? docFormat?.headings[lv - 1]
+              const prefix = docFormat?.headingNumbering
+                ? headingPrefixOf(docFormat.headingNumbering, lv, Array.from({ length: lv }, () => 1))
+                : ''
+              const hText = prefix !== '' ? stripLeadingHeadingNumber(String(l.text ?? '')) : String(l.text ?? '')
+              const normHText = hText.replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n')
+              return h('div', {
+                key: 'ch-' + String(i),
+                className: 'sw-covline',
+                style: {
+                  fontFamily: cssFontFamily(l.font ?? fmtH?.font ?? docFormat?.body.font, l.westFont ?? fmtH?.westFont ?? docFormat?.body.westFont),
+                  fontSize: String(l.size ?? fmtH?.size ?? Math.max(12, 22 - (lv - 1) * 2)) + 'pt',
+                  fontWeight: (l.bold ?? fmtH?.bold ?? true) ? 700 : 400,
+                  ...(l.italic ? { fontStyle: 'italic' } : {}),
+                  ...(l.color != null && l.color !== '' ? { color: l.color } : {}),
+                  textAlign: (l.align === 'both' ? 'justify' : l.align) ?? (fmtH?.align === 'both' ? 'justify' : fmtH?.align) ?? 'left',
+                  textIndent: '0',
+                  lineHeight: l.lineSpacing != null
+                    ? coverWordLineHeight(l.lineSpacing)
+                    : coverWordLineHeight(fmtH?.lineSpacing ?? 1.25),
+                  marginTop: String(l.spaceBefore ?? fmtH?.spaceBefore ?? 10) + 'pt',
+                  marginBottom: String(l.spaceAfter ?? fmtH?.spaceAfter ?? 6) + 'pt',
+                },
+              }, prefix !== '' ? [prefix, renderInlineRich(normHText)] : renderInlineRich(normHText))
+            }
+            if (l.kind === 'figureCaption' || l.kind === 'tableCaption') {
+              const cap = l.kind === 'figureCaption' ? docFormat?.figureCaption : docFormat?.tableCaption
+              const normCapText = String(l.text ?? '').replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n')
+              return h('div', {
+                key: 'cc-' + String(i),
+                className: 'sw-covline',
+                style: {
+                  fontFamily: cssFontFamily(l.font ?? cap?.font ?? docFormat?.body.font, l.westFont ?? cap?.westFont ?? docFormat?.body.westFont),
+                  fontSize: String(l.size ?? cap?.size ?? 10.5) + 'pt',
+                  fontWeight: (l.bold ?? cap?.bold) ? 700 : 400,
+                  ...(l.italic ? { fontStyle: 'italic' } : {}),
+                  ...(l.color != null && l.color !== '' ? { color: l.color } : {}),
+                  textAlign: (l.align === 'both' ? 'justify' : l.align) ?? (cap?.align === 'both' ? 'justify' : cap?.align) ?? 'center',
+                  textIndent: '0',
+                  lineHeight: coverWordLineHeight(l.lineSpacing ?? 1.15),
+                  marginTop: String(l.spaceBefore ?? cap?.spaceBefore ?? 4) + 'pt',
+                  marginBottom: String(l.spaceAfter ?? cap?.spaceAfter ?? 6) + 'pt',
+                },
+              }, renderInlineRich(normCapText))
+            }
             if (l.kind === 'image') {
               const imgW = typeof l.width === 'number' && Number.isFinite(l.width) && l.width > 0
                 ? Math.min(l.width, maxImgCm)
@@ -628,20 +684,21 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               return h('div', {
                 key: 'ci-' + String(i),
                 className: 'sw-covimg',
-                style: l.align != null ? { textAlign: l.align } : undefined,
+                style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
                   ? h(RotatedImage, { src: l.imageUrl, alt: '封面图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[图片] ' + String(l.image ?? ''))),
               )
             }
-            const st = resolveCoverTextStyle(l, docFormat?.body)
+            const st = resolveCoverTextStyle(l, null)
+            const textAlign = st.align === 'both' ? 'justify' : st.align
             const explicitIndent = typeof (l as { firstLineIndent?: number }).firstLineIndent === 'number'
               && Number.isFinite((l as { firstLineIndent?: number }).firstLineIndent)
               && ((l as { firstLineIndent?: number }).firstLineIndent as number) > 0
               ? ((l as { firstLineIndent?: number }).firstLineIndent as number)
               : 0
-            const rawText = String(l.text ?? '')
+            const rawText = String(l.text ?? '').replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n')
             const hasVisibleSpaces = /[ \u00a0\u3000]/.test(rawText)
             const needsMinHeight = rawText === '' || rawText.trim() === ''
             const displayText = rawText === ''
@@ -658,14 +715,14 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 fontWeight: st.bold ? 700 : 400,
                 ...(st.italic ? { fontStyle: 'italic' } : {}),
                 ...(st.color != null ? { color: st.color } : {}),
-                ...(explicitIndent > 0 ? { textIndent: String(explicitIndent) + 'em' } : {}),
+                textIndent: explicitIndent > 0 ? String(explicitIndent) + 'em' : '0',
                 ...(needsMinHeight ? { minHeight: '1em' } : {}),
-                textAlign: st.align,
+                textAlign,
                 lineHeight: coverWordLineHeight(st.lineSpacing),
                 marginTop: String(st.spaceBefore) + 'pt',
                 marginBottom: String(st.spaceAfter) + 'pt',
               },
-            }, displayText)
+            }, displayText === '\u00a0' ? '\u00a0' : renderInlineRich(displayText))
           }),
         ),
       )
@@ -1008,7 +1065,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
         const isStandalone = page.standaloneImage === true
         const imgFmt = !isStandalone
-          ? resolveFormatImageStyle(docFormat?.image, { landscape: page.orientation === 'landscape' })
+          ? resolvePreviewImageMaxHeightPx(docFormat?.image, page.orientation === 'landscape')
           : null
         const figCapAlign = docFormat?.figureCaption?.align === 'justify' ? 'center' : (docFormat?.figureCaption?.align ?? 'center')
         const svgHitCount = activeQ !== '' && it.svgText != null && it.svgText !== ''

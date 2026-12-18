@@ -995,6 +995,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         a.kind,
                         a.project ?? '',
                         a.unitId ?? '',
+                        a.fileRel ?? '',
                         a.deliverableId ?? '',
                         a.view ?? '',
                         a.manager ?? '',
@@ -1020,7 +1021,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         aIdx: number
                         tok: string
                         localState: ConfirmLocalEntry | undefined
-                        status: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+                        status: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
                         details: string[]
                         titleText: string
                       }
@@ -1046,7 +1047,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                               h('button', {
                                 key: 'confirm-follow-' + tok + '-' + String(aIdx),
                                 type: 'button',
-                                className: 'sw-im-uiact' + (followAct.kind === 'open_project' || followAct.kind === 'open_unit' ? ' is-pri' : ''),
+                                className: 'sw-im-uiact' + (followAct.kind === 'open_project' || followAct.kind === 'open_unit' || followAct.kind === 'open_xlsx' ? ' is-pri' : ''),
                                 onClick: () => { triggerUiAction(followAct) },
                               }, uiActionLabelOf(followAct)),
                             )
@@ -1057,7 +1058,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           h('button', {
                             key: act.kind + '-' + String(aIdx),
                             type: 'button',
-                            className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' ? ' is-pri' : ''),
+                            className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' || act.kind === 'open_xlsx' ? ' is-pri' : ''),
                             onClick: () => { triggerUiAction(act) },
                           }, uiActionLabelOf(act)),
                         )
@@ -1117,7 +1118,9 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         } else {
                           const statusPrefix = item.status === 'confirmed'
                             ? '✓ 已确认执行'
-                            : (item.status === 'cancelled' ? '已取消' : '已过期，请重新发起')
+                            : (item.status === 'cancelled'
+                              ? '已取消'
+                              : (item.status === 'superseded' ? '已由新方案替代' : '已过期，请重新发起'))
                           const hasShortTitle = item.titleText !== '' && item.titleText !== '确认执行' && item.titleText !== '待确认操作'
                           const badgeText = hasShortTitle ? `${statusPrefix} · ${item.titleText}` : statusPrefix
                           const badgeEl = h('span', {
@@ -1135,11 +1138,14 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         const totalCount = confirmEntries.length
                         const pendingCount = confirmEntries.filter((e) => e.status === 'pending').length
                         const expiredCount = confirmEntries.filter((e) => e.status === 'expired').length
+                        const supersededCount = confirmEntries.filter((e) => e.status === 'superseded').length
                         const groupTitle = pendingCount > 0
                           ? `待确认操作 · 待处理 ${pendingCount} / 共 ${totalCount} 项`
                           : (expiredCount === totalCount
                             ? `审批清单 · 已过期（${totalCount}/${totalCount}）`
-                            : `✓ 已全部处理（${totalCount}/${totalCount}）`)
+                            : (supersededCount === totalCount
+                              ? `审批清单 · 已由新方案替代（${totalCount}/${totalCount}）`
+                              : `✓ 已全部处理（${totalCount}/${totalCount}）`))
                         const GROUP_PREVIEW_LIMIT = 5
                         const groupExpanded = expandedConfirmGroupMap[msgKey] === true
                         const visibleEntries = !groupExpanded && totalCount > GROUP_PREVIEW_LIMIT
@@ -1193,7 +1199,9 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                 const detailOpen = expandedConfirmDetailMap[detailKey] === true
                                 const statusLabel = item.status === 'confirmed'
                                   ? '✓ 已确认'
-                                  : (item.status === 'cancelled' ? '已取消' : '已过期')
+                                  : (item.status === 'cancelled'
+                                    ? '已取消'
+                                    : (item.status === 'superseded' ? '已替代' : '已过期'))
                                 const remainingPendingCount = confirmEntries.filter((e) => e.status === 'pending' && e.tok !== item.tok).length
                                 return h('div', { key: 'confirm-row-' + item.tok + '-' + String(item.aIdx), className: 'sw-im-confirm-row' },
                                   h('div', { className: 'sw-im-confirm-row-main' },

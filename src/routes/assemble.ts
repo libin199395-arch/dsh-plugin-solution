@@ -16,7 +16,8 @@ import { archiveMergeVersion, listMergeVersions, readMergeNodeSnapshot } from '.
 import { listVersions, readVersion } from '../versions.js'
 import { extractSvgTextNodes } from '../search.js'
 import { buildDocPreviewSpec, buildDocSpec, docSpecToOoxmlSpec, planDocGen, resolveEffectiveFormat, resolveHeaderForFormat, type DocProfile } from '../docgen.js'
-import { buildDocx } from '../ooxml.js'
+import { buildDocx, computePngAsymmetricCrop, parseImageInfo, type ImageCropRect, type ImageInfo, type OoxmlDocSpec } from '../ooxml.js'
+import { detectEmfFrameAsymmetricCrops, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isCropProbeImageExt, isEmfOrWmfExt, type DetectEmfCropItem } from '../emfraster.js'
 import { preRasterizeSpecSvgs } from '../svgraster.js'
 import { checkTargetPdfWritable, exportDocxToPdf, pdfPathForDocx, refreshDocxToc } from '../pdfexport.js'
 import { buildOutline, filterBoardForAssemble, renderMergedMd, renderOutlineMd } from '../outline.js'
@@ -650,12 +651,75 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                 : resolvedCover.lines,
             )
             : []
-          // 为 .svg 图片块附带提取好的纯文本 svgText，供全局预览 Ctrl+F 命中图内可见文字
+          // 为图片块附带真实像素尺寸 widthPx / heightPx（分页器按真实宽高比估算高度，防高图跨页裁切丢块），
+          // 并为 .svg 图片块附带提取好的纯文本 svgText，供全局预览 Ctrl+F 命中图内可见文字
+          const MAX_PREVIEW_IMG_BYTES = 20 * 1024 * 1024
+          const resolvePreviewImageAbs = (normRel: string): string | null => {
+            const direct = isAbsolute(normRel) ? resolvePath(normRel) : resolvePath(project, normRel)
+            if (withinDialog(project, direct) && existsSync(direct)) return direct
+            const base = baseName(normRel)
+            if (base !== '' && base !== '.' && base !== '..') {
+              for (const cand of [
+                resolvePath(join(project, '_源', '媒体', base)),
+                resolvePath(join(project, '_源', '图', base)),
+                resolvePath(join(project, '素材库', '_im', base)),
+                resolvePath(join(project, '素材库', base)),
+              ]) {
+                if (withinDialog(project, cand) && existsSync(cand)) return cand
+              }
+            }
+            return null
+          }
+          const imageDimCache = new Map<string, { widthPx: number; heightPx: number } | null>()
           const svgTextCache = new Map<string, string>()
+          const emfCacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
           for (const blk of result.spec.blocks) {
-            if (blk.kind !== 'image' || !/\.svg$/i.test(blk.path)) continue
+            if (blk.kind !== 'image') continue
             const normRel = blk.path.replace(/\\/g, '/')
             const key = process.platform === 'win32' ? normRel.toLowerCase() : normRel
+
+            let dim = imageDimCache.get(key)
+            if (dim === undefined) {
+              dim = null
+              const imgAbs = resolvePreviewImageAbs(normRel)
+              if (imgAbs != null && withinDialog(project, imgAbs)) {
+                try {
+                  const st = statSync(imgAbs)
+                  if (st.isFile() && st.size > 0 && st.size <= MAX_PREVIEW_IMG_BYTES) {
+                    if (isEmfOrWmfExt(imgAbs)) {
+                      const rawBuf = readFileSync(imgAbs)
+                      let info = null
+                      const { path: cachePath } = emfPreviewCachePath(emfCacheDir, rawBuf)
+                      if (existsSync(cachePath)) {
+                        try {
+                          const cst = statSync(cachePath)
+                          if (cst.isFile() && cst.size > 0 && cst.size <= MAX_PREVIEW_IMG_BYTES) {
+                            info = parseImageInfo(readFileSync(cachePath))
+                          }
+                        } catch { info = null }
+                      }
+                      if (info == null) info = parseImageInfo(rawBuf)
+                      if (info != null && info.widthPx > 0 && info.heightPx > 0) {
+                        dim = { widthPx: info.widthPx, heightPx: info.heightPx }
+                      }
+                    } else if (/\.(?:png|jpe?g|gif|bmp|svg)$/i.test(imgAbs)) {
+                      const buf = readFileSync(imgAbs)
+                      const info = parseImageInfo(buf)
+                      if (info != null && info.widthPx > 0 && info.heightPx > 0) {
+                        dim = { widthPx: info.widthPx, heightPx: info.heightPx }
+                      }
+                    }
+                  }
+                } catch { dim = null }
+              }
+              imageDimCache.set(key, dim)
+            }
+            if (dim != null) {
+              blk.widthPx = dim.widthPx
+              blk.heightPx = dim.heightPx
+            }
+
+            if (!/\.svg$/i.test(blk.path)) continue
             let txt = svgTextCache.get(key)
             if (txt === undefined) {
               const svgAbs = resolvePath(project, normRel)
@@ -868,16 +932,92 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
               const msg = `${prefix}插图跳过（${imgPath}）：${reason}`
               if (!skippedImages.includes(msg)) skippedImages.push(msg)
             }
+            const buildResolveImageCrop = async (targetSpec: OoxmlDocSpec) => {
+              const probeItems: DetectEmfCropItem[] = []
+              const seenProbeKeys = new Set<string>()
+              const collectCandidate = (imgPath: string | undefined, explicitCrop?: ImageCropRect): void => {
+                if (imgPath == null || imgPath.trim() === '' || explicitCrop != null) return
+                if (!isCropProbeImageExt(imgPath) || seenProbeKeys.has(imgPath)) return
+                seenProbeKeys.add(imgPath)
+                const raw = loadImgFn(imgPath)
+                if (raw == null || raw.length === 0) return
+                const absPath = isAbsolute(imgPath) ? imgPath : join(project, imgPath)
+                probeItems.push({ key: imgPath, absPath, bytes: raw })
+              }
+              if (targetSpec.cover?.enabled === true) {
+                for (const ln of targetSpec.cover.lines ?? []) {
+                  collectCandidate(ln.image, ln.crop)
+                }
+              }
+              for (const blk of targetSpec.blocks ?? []) {
+                if (blk.kind === 'image') {
+                  collectCandidate(blk.path, 'crop' in blk ? blk.crop : undefined)
+                }
+              }
+              const emfCropCacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
+              const probeCropMap = probeItems.length > 0
+                ? await detectEmfFrameAsymmetricCrops(probeItems, emfCropCacheDir, {
+                  spawn: deps.spawn,
+                  platform: deps.platform,
+                  log: deps.log,
+                })
+                : new Map<string, ImageCropRect>()
+              const pngCropCache = new Map<string, ImageCropRect | undefined>()
+              const croppedExtByPath = new Map<string, string>()
+              const recordHit = (imgPath: string, parsed: ImageInfo): void => {
+                if (croppedExtByPath.has(imgPath)) return
+                const rawExt = extname(imgPath.replace(/[?#].*$/, '')).toLowerCase()
+                const ext = rawExt !== '' ? rawExt : '.' + parsed.ext
+                croppedExtByPath.set(imgPath, ext)
+              }
+              const resolveImageCrop = (imgPath: string, bytes: Uint8Array, parsed: ImageInfo): ImageCropRect | undefined => {
+                const probeHit = probeCropMap.get(imgPath)
+                if (probeHit != null) {
+                  recordHit(imgPath, parsed)
+                  return probeHit
+                }
+                if (parsed.ext === 'png') {
+                  let detected: ImageCropRect | undefined
+                  if (pngCropCache.has(imgPath)) {
+                    detected = pngCropCache.get(imgPath)
+                  } else {
+                    detected = computePngAsymmetricCrop(bytes)
+                    pngCropCache.set(imgPath, detected)
+                  }
+                  if (detected != null) recordHit(imgPath, parsed)
+                  return detected
+                }
+                return undefined
+              }
+              const logSummary = (): void => {
+                if (croppedExtByPath.size === 0) return
+                const extCounts = new Map<string, number>()
+                for (const ext of croppedExtByPath.values()) {
+                  extCounts.set(ext, (extCounts.get(ext) ?? 0) + 1)
+                }
+                const dist = [...extCounts.entries()]
+                  .sort((a, b) => a[0].localeCompare(b[0]))
+                  .map(([ext, n]) => `${ext}=${String(n)}`)
+                  .join(', ')
+                deps.log(`assemble auto-crop: ${String(croppedExtByPath.size)} image(s) (${dist})`)
+              }
+              return { resolveImageCrop, logSummary }
+            }
             try {
-              const svgPngMap = await preRasterizeSpecSvgs(ooxmlSpec, loadImgFn, {
-                cacheDir: svgCacheDir,
-                log: deps.log,
-              })
+              const [svgPngMap, cropResolver] = await Promise.all([
+                preRasterizeSpecSvgs(ooxmlSpec, loadImgFn, {
+                  cacheDir: svgCacheDir,
+                  log: deps.log,
+                }),
+                buildResolveImageCrop(ooxmlSpec),
+              ])
               const buf = buildDocx(ooxmlSpec, {
                 loadImage: loadImgFn,
                 rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
+                resolveImageCrop: cropResolver.resolveImageCrop,
                 onImageSkipped,
               })
+              cropResolver.logSummary()
               mkdirSync(dirname(outAbs), { recursive: true })
               writeFileSyncRetry(outAbs, Buffer.from(buf))
               if (trackChanges && revAbs != null && revBaselineReader != null) {
@@ -892,13 +1032,17 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                   revisionMeta: { author: revisionAuthor, date: new Date().toISOString().replace(/\.\d+Z$/, 'Z') },
                 })
                 const revOoxmlSpec = docSpecToOoxmlSpec(revSpec, runFormat, project, targetBoard, headerOpts)
-                const revSvgPngMap = await preRasterizeSpecSvgs(revOoxmlSpec, loadImgFn, {
-                  cacheDir: svgCacheDir,
-                  log: deps.log,
-                })
+                const [revSvgPngMap, revCropResolver] = await Promise.all([
+                  preRasterizeSpecSvgs(revOoxmlSpec, loadImgFn, {
+                    cacheDir: svgCacheDir,
+                    log: deps.log,
+                  }),
+                  buildResolveImageCrop(revOoxmlSpec),
+                ])
                 const revBuf = buildDocx(revOoxmlSpec, {
                   loadImage: loadImgFn,
                   rasterizeSvg: (_b, _w, _h, key) => revSvgPngMap.get(key) ?? null,
+                  resolveImageCrop: revCropResolver.resolveImageCrop,
                   onImageSkipped,
                 })
                 writeFileSyncRetry(revAbs, Buffer.from(revBuf))

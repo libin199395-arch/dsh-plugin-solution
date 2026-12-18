@@ -19,7 +19,7 @@ import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from '../routes/s
 import type { Scenario } from '../scenario.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { boardFile } from '../store.js'
-import { renderXlsxForEdit } from '../xlsxedit.js'
+import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
@@ -191,7 +191,7 @@ function parsePageNumberQuery(queryRaw: string): number | null {
 export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_attachment',
-    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（最高 200MB，自动跳过大图媒体仅极速提取正文、表格与目录结构；默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与最高 200MB 改后缀 .docx 全部变体）、.xlsx（工作表清单与 Markdown 表格）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif（解析格式与像素尺寸，在宿主支持时直接回传多模态原图图像块供看图）与 .svg（解析画布尺寸与可读文字节点）。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号匹配与正文关键词智能降级检索。严格限定在 home-im-uploads 与当前项目素材库白名单内。',
+    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（最高 200MB，自动跳过大图媒体仅极速提取正文、表格与目录结构；默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与最高 200MB 改后缀 .docx 全部变体）、.xlsx（工作表清单与带坐标 Markdown 表格；sectionQuery 未命中工作表名时自动降级全工作簿单元格关键词检索，亦支持只读解析当前项目 _源/...xlsx 与 成果/...xlsx）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif 与 .svg。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号/表名匹配与正文/单元格关键词智能降级检索。严格限定在 home-im-uploads、当前项目素材库及项目 _源/成果 .xlsx 白名单内。',
     parameters: {
       file: { type: 'string', required: true, description: '附件文件名、相对路径或上传消息里的路径' },
       project: { type: 'string', description: '关联方案项目名称或路径标识（省略时自动按当前会话目录匹配）' },
@@ -201,6 +201,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         description: "可选（仅影响 .docx）：'full'（默认，全量无损读取含文首条款/表格/文本框，兼容无标题文档）或 'outline'（沿用方案建树口径跳过封面/目录前置内容）",
       },
       sectionQuery: { type: 'string', description: '可选：按章节号/标题/页号精准读取；对 .xlsx 按工作表名或 1 起序号筛选；标题未命中时自动降级为全文关键词/条款号段落检索' },
+      rowStart: { type: 'integer', description: '可选（仅 .xlsx）：1 起 Excel 行号，读取大表指定行区间（与首行表头一并返回）' },
+      maxRows: { type: 'integer', description: '可选（仅 .xlsx）：单表最大返回行数（范围 10–2000；省略时单表精准读取默认 2000 行，整本多表浏览默认 200 行）' },
+      tailRows: { type: 'integer', description: '可选（仅 .xlsx）：大于 0 时直读每张匹配工作表的首行表头 + 末尾 N 个非空行（便于查看底部合计行）' },
       offset: { type: 'integer', description: '可选：分页续读起始字符偏移量（非负整数，默认 0）；当上次返回 truncated=true 时传入 nextOffset 续读后文' },
       maxChars: { type: 'integer', description: '返回正文的最大字符数（默认 12000，范围 500–40000）' },
     },
@@ -324,6 +327,15 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         : 0
       const offset = Math.max(0, offsetRaw)
       const sectionQuery = String(args.sectionQuery ?? '').trim()
+      const xlsxRowStart = typeof args.rowStart === 'number' && Number.isFinite(args.rowStart) && args.rowStart >= 1
+        ? Math.floor(args.rowStart)
+        : undefined
+      const xlsxMaxRows = typeof args.maxRows === 'number' && Number.isFinite(args.maxRows) && args.maxRows > 0
+        ? Math.max(10, Math.min(2000, Math.floor(args.maxRows)))
+        : undefined
+      const xlsxTailRows = typeof args.tailRows === 'number' && Number.isFinite(args.tailRows) && args.tailRows > 0
+        ? Math.max(1, Math.min(500, Math.floor(args.tailRows)))
+        : undefined
 
       const readAsDocx = async (extraWarnings: string[] = []) => {
         const pr = await parseDocx({
@@ -700,6 +712,23 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               return sh.name.toLowerCase() === qLower || sh.name.toLowerCase().includes(qLower)
             })
             if (filtered.length === 0) {
+              const kwRes = searchXlsxWorkbook(wb, sectionQuery, {
+                maxMatches: 80,
+                maxChars: Math.max(offset + maxChars + 2000, 40000),
+              })
+              if (kwRes.matchCount > 0) {
+                const page = sliceWithOffset(kwRes.markdown, offset, maxChars)
+                return {
+                  ok: true,
+                  fileName,
+                  ext,
+                  source,
+                  displayPath,
+                  bytes,
+                  sheets,
+                  ...page,
+                }
+              }
               return {
                 ok: true,
                 fileName,
@@ -712,12 +741,20 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 offset: 0,
                 remainingChars: 0,
                 truncated: false,
-                content: `未找到匹配「${sectionQuery}」的工作表，请参考上方工作表清单重试。`,
+                content: `未找到匹配「${sectionQuery}」的工作表或单元格内容，请参考上方工作表清单重试。`,
               }
             }
             selectedWb = { ...wb, sheets: filtered }
           }
-          const fullMd = renderXlsxForEdit(selectedWb, { maxChars: Math.max(offset + maxChars + 2000, 120000), maxRowsPerSheet: 200 })
+          const isSingleSheetView = selectedWb.sheets.length === 1
+          const effMaxRowsPerSheet = xlsxMaxRows ?? (isSingleSheetView ? 2000 : 200)
+          const renderMaxChars = Math.max(offset + maxChars + 2000, isSingleSheetView ? 200000 : 120000)
+          const fullMd = renderXlsxForEdit(selectedWb, {
+            maxChars: renderMaxChars,
+            maxRowsPerSheet: effMaxRowsPerSheet,
+            ...(xlsxRowStart != null ? { startRow: xlsxRowStart } : {}),
+            ...(xlsxTailRows != null ? { tailRows: xlsxTailRows } : {}),
+          })
           void renderXlsxToMarkdown
           const page = sliceWithOffset(fullMd, offset, maxChars)
           return {
@@ -954,6 +991,104 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
+export interface ImportProjectConfirmPresentationInput {
+  mode: 'scenario' | 'original'
+  name: string
+  fileName: string
+  scenario?: string
+  sectionsCount: number
+  matchedDoneNodes: number
+  pendingNodes: number
+  maxTreeDepth?: number
+  foldedSubheadingsCount?: number
+  libMatchedSections?: number
+  prereqNodesCount?: number
+  prereqSourceLabel?: string
+  explicitMaxTreeDepth?: boolean
+}
+
+export interface ImportProjectConfirmPresentation {
+  confirmSummary: string
+  confirmDetails: string[]
+  preview: string
+}
+
+/**
+ * 构造导入建项审批卡片摘要、核对明细与预览文本：
+ *  - `confirmSummary` 永远将最终项目名置顶（最长 80 字，项目名绝不被长源文件名挤掉）；
+ *  - 若项目名较长导致整体超 80 字，优先保留完整项目名并缩短/省略尾部括注（仅项目名本身超 72 字时末尾裁剪）。
+ */
+export function buildImportProjectConfirmPresentation(
+  input: ImportProjectConfirmPresentationInput,
+): ImportProjectConfirmPresentation {
+  const name = String(input.name ?? '').trim()
+  const fileName = String(input.fileName ?? '').trim()
+  const scenario = String(input.scenario ?? '').trim()
+  const sectionsCount = input.sectionsCount
+  const matchedDoneNodes = input.matchedDoneNodes
+  const pendingNodes = input.pendingNodes
+  const maxTreeDepth = input.maxTreeDepth ?? 4
+  const folded = input.foldedSubheadingsCount ?? 0
+  const libMatched = input.libMatchedSections ?? 0
+  const prereqCount = input.prereqNodesCount ?? 0
+  const prereqSourceLabel = String(input.prereqSourceLabel ?? '').trim()
+
+  const summaryBase = name.length > 72
+    ? `导入创建项目「${name.slice(0, 71)}…」`
+    : `导入创建项目「${name}」`
+  let confirmSummary = summaryBase
+  if (name.length <= 72) {
+    if (input.mode === 'original') {
+      const candidate = `${summaryBase}（原目录 ${sectionsCount} 节）`
+      if (candidate.length <= 80) confirmSummary = candidate
+    } else {
+      const fullCandidate = `${summaryBase}（场景：${scenario}，${sectionsCount} 节）`
+      const shortCandidate = `${summaryBase}（${sectionsCount} 节）`
+      if (fullCandidate.length <= 80) confirmSummary = fullCandidate
+      else if (shortCandidate.length <= 80) confirmSummary = shortCandidate
+    }
+  }
+
+  const depthPrefix = input.explicitMaxTreeDepth
+    ? `目录拆至第 ${maxTreeDepth} 级`
+    : `目录默认拆至第 ${maxTreeDepth} 级`
+  const modeDetail = input.mode === 'original'
+    ? `按原文档目录直接建树（${depthPrefix}${folded > 0 ? `，无损折入 ${folded} 个深层子标题` : ''}）`
+    : `按场景匹配（${scenario}）`
+
+  const confirmDetails: string[] = [
+    `项目名称：${name}`,
+    `来源文档：${fileName}`,
+    `导入模式：${modeDetail}`,
+    `章节统计：共识别 ${sectionsCount} 节（直接标为已完成 ${matchedDoneNodes} 节，待生成 ${pendingNodes} 节）`,
+  ]
+  if (input.mode === 'original' && libMatched > 0) {
+    confirmDetails.push(`节点库匹配：命中 ${libMatched} 节同名节点库提示词`)
+  }
+  if (prereqCount > 0) {
+    confirmDetails.push(`前置环节：带入 ${prereqCount} 项${prereqSourceLabel !== '' ? `（${prereqSourceLabel}）` : ''}`)
+  }
+
+  const foldHint = input.mode === 'original' && folded > 0
+    ? `；${depthPrefix}，共有 ${folded} 个深层子标题已完整识别并无损折入对应上级节点正文（导出 Word 仍保留原层级）`
+    : ''
+  const libHint = input.mode === 'original'
+    ? `，命中 ${libMatched} 节同名节点库提示词`
+    : ''
+  const prereqHint = prereqCount > 0
+    ? `，并带入前置环节 ${prereqCount} 项（${prereqSourceLabel}）`
+    : ''
+  const preview = input.mode === 'original'
+    ? `将创建项目《${name}》（按原文档目录直接导入《${fileName}》，共识别 ${sectionsCount} 节，直接标为已完成 ${matchedDoneNodes} 节，待生成 ${pendingNodes} 节${libHint}${prereqHint}${foldHint}）`
+    : `将创建项目《${name}》（按场景《${scenario}》导入《${fileName}》，识别 ${sectionsCount} 节，自动匹配直标已完成 ${matchedDoneNodes} 节，待生成 ${pendingNodes} 节）`
+
+  return {
+    confirmSummary,
+    confirmDetails,
+    preview,
+  }
+}
+
 /** Prompt 204 工具 11：受控导入已有方案建项目（强制 confirmed===true 才落盘） */
 export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
@@ -1156,21 +1291,21 @@ export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             dirForBuild: dir,
             nodesDir,
           })
-          const depthPrefix = args.maxTreeDepth === undefined
-            ? `目录默认拆至第 ${summary.maxTreeDepth ?? 4} 级`
-            : `目录拆至第 ${summary.maxTreeDepth ?? 4} 级`
-          const foldHint = mode === 'original' && (summary.foldedSubheadingsCount ?? 0) > 0
-            ? `；${depthPrefix}，共有 ${summary.foldedSubheadingsCount} 个深层子标题已完整识别并无损折入对应上级节点正文（导出 Word 仍保留原层级）`
-            : ''
-          const libHint = mode === 'original'
-            ? `，命中 ${summary.libMatchedSections} 节同名节点库提示词`
-            : ''
-          const prereqHint = (summary.prereqNodesCount ?? 0) > 0
-            ? `，并带入前置环节 ${summary.prereqNodesCount} 项（${prereqSourceLabel}）`
-            : ''
-          const preview = mode === 'original'
-            ? `将按原文档目录直接导入《${fileName}》并创建项目《${summary.name}》（共识别 ${summary.sectionsCount} 节，直接标为已完成 ${summary.matchedDoneNodes} 节，待生成 ${summary.pendingNodes} 节${libHint}${prereqHint}${foldHint}）`
-            : `将按场景《${summary.scenario}》导入《${fileName}》并创建项目《${summary.name}》（识别 ${summary.sectionsCount} 节，自动匹配直标已完成 ${summary.matchedDoneNodes} 节，待生成 ${summary.pendingNodes} 节）`
+          const presentation = buildImportProjectConfirmPresentation({
+            mode,
+            name: summary.name,
+            fileName,
+            scenario: summary.scenario,
+            sectionsCount: summary.sectionsCount,
+            matchedDoneNodes: summary.matchedDoneNodes,
+            pendingNodes: summary.pendingNodes,
+            maxTreeDepth: summary.maxTreeDepth,
+            foldedSubheadingsCount: summary.foldedSubheadingsCount,
+            libMatchedSections: summary.libMatchedSections,
+            prereqNodesCount: summary.prereqNodesCount,
+            prereqSourceLabel,
+            explicitMaxTreeDepth: args.maxTreeDepth !== undefined,
+          })
           return {
             ok: true,
             needsConfirmation: true,
@@ -1191,7 +1326,16 @@ export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
             unmatchedWithBodyCount: summary.unmatchedWithBodyCount,
             unmatchedTitles: summary.unmatchedTitles,
             unmatchedSummary: summary.unmatchedSummary,
-            preview: preview + confirmBlockSuffix(importGuard),
+            preview: presentation.preview + confirmBlockSuffix(importGuard),
+            uiAction: {
+              kind: 'confirm_action',
+              label: '确认执行',
+              confirmToken: importGuard.confirmToken,
+              confirmSummary: presentation.confirmSummary,
+              confirmPreview: presentation.preview.slice(0, 160),
+              confirmDetails: presentation.confirmDetails,
+              confirmStatus: 'pending',
+            },
           }
         }
 

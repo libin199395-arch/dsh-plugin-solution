@@ -212,7 +212,7 @@ export function renderCoverTable(
             : (cell.shading != null && cell.shading !== ''
               ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
               : 'transparent')
-          const rawCellText = cell.text ?? ''
+          const rawCellText = String(cell.text ?? '').replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n')
           const cellDisplay = rawCellText === ''
             ? '\u00a0'
             : rawCellText.endsWith('\n')
@@ -476,7 +476,7 @@ export function CoverPageCard(props: {
           }
           const st = resolveCoverTextStyle(l, props.format?.body ?? null)
           const textAlign = st.align === 'both' ? 'justify' : st.align
-          const rawText = String(l.text ?? '')
+          const rawText = String(l.text ?? '').replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n')
           const hasVisibleSpaces = /[ \u00a0\u3000]/.test(rawText)
           const needsMinHeight = rawText === '' || rawText.trim() === ''
           const displayText = rawText === ''

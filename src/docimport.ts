@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node
 import { join } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { writeFileSyncRetry } from './fsretry.js'
+import type { ImageCropRect } from './ooxml.js'
 import { setCellShading } from './tablemerge.js'
 import { parseZipSelected } from './zip.js'
 
@@ -47,6 +48,8 @@ export interface ImportedImage {
   relId?: string
   /** 顺时针旋转角（0/90/180/270；来自 DrawingML <a:xfrm rot> 或 VML rotation） */
   rotate?: 0 | 90 | 180 | 270
+  /** 原 Word 裁切比例（0..100000；来自 DrawingML <a:srcRect> 或 VML crop*） */
+  crop?: ImageCropRect
 }
 
 export interface ImportedComment {
@@ -864,6 +867,7 @@ interface RawXmlPic {
   width?: string
   height?: string
   rotate?: 0 | 90 | 180 | 270
+  crop?: ImageCropRect
 }
 
 function normalizeDocImportRotate(deg: number): 0 | 90 | 180 | 270 {
@@ -872,9 +876,46 @@ function normalizeDocImportRotate(deg: number): 0 | 90 | 180 | 270 {
   return mod === 90 || mod === 180 || mod === 270 ? mod : 0
 }
 
-function formatImportedImageMd(alt: string, relPath: string, rotate?: 0 | 90 | 180 | 270): string {
+function sanitizeImportedCrop(l: number, t: number, r: number, b: number): ImageCropRect | undefined {
+  const nl = Number.isFinite(l) && l > 0 ? Math.round(l) : 0
+  const nt = Number.isFinite(t) && t > 0 ? Math.round(t) : 0
+  const nr = Number.isFinite(r) && r > 0 ? Math.round(r) : 0
+  const nb = Number.isFinite(b) && b > 0 ? Math.round(b) : 0
+  if (nl === 0 && nt === 0 && nr === 0 && nb === 0) return undefined
+  if (nl + nr >= 95_000 || nt + nb >= 95_000) return undefined
+  return { l: nl, t: nt, r: nr, b: nb }
+}
+
+function parseVmlCropVal(raw: string | undefined): number {
+  if (raw == null) return 0
+  const s = raw.trim().toLowerCase()
+  if (s === '') return 0
+  if (s.endsWith('f')) {
+    const n = Number(s.slice(0, -1))
+    return Number.isFinite(n) && n > 0 ? Math.round((n / 65536) * 100_000) : 0
+  }
+  if (s.endsWith('%')) {
+    const n = Number(s.slice(0, -1))
+    return Number.isFinite(n) && n > 0 ? Math.round((n / 100) * 100_000) : 0
+  }
+  const n = Number(s)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n <= 1 ? Math.round(n * 100_000) : Math.round(n)
+}
+
+function formatImportedImageMd(
+  alt: string,
+  relPath: string,
+  rotate?: 0 | 90 | 180 | 270,
+  crop?: ImageCropRect,
+): string {
   const safeAlt = alt.replace(/[[\]]/g, ' ')
-  const prefix = rotate === 90 || rotate === 180 || rotate === 270 ? '<!-- fmt: rotate=' + String(rotate) + ' -->' : ''
+  const parts: string[] = []
+  if (rotate === 90 || rotate === 180 || rotate === 270) parts.push('rotate=' + String(rotate))
+  if (crop != null && (crop.l > 0 || crop.t > 0 || crop.r > 0 || crop.b > 0)) {
+    parts.push(`crop=${crop.l},${crop.t},${crop.r},${crop.b}`)
+  }
+  const prefix = parts.length > 0 ? '<!-- fmt: ' + parts.join('; ') + ' -->' : ''
   return prefix + '![' + safeAlt + '](' + relPath + ')'
 }
 
@@ -895,19 +936,40 @@ function extractInlinePictures(xml: string): RawXmlPic[] {
       const rotate = rotRaw != null ? normalizeDocImportRotate(Number(rotRaw) / 60_000) : 0
       const visCx = (rotate === 90 || rotate === 270) && cy > 0 ? cy : cx
       const visCy = (rotate === 90 || rotate === 270) && cx > 0 ? cx : cy
+      const srcRectAttrs = /<a:srcRect\b([^>]*)\/?>/i.exec(blk)?.[1] ?? ''
+      let crop: ImageCropRect | undefined
+      if (srcRectAttrs !== '') {
+        const cl = Number(/\bl\s*=\s*["'](-?\d+)["']/i.exec(srcRectAttrs)?.[1] ?? '0')
+        const ct = Number(/\bt\s*=\s*["'](-?\d+)["']/i.exec(srcRectAttrs)?.[1] ?? '0')
+        const cr = Number(/\br\s*=\s*["'](-?\d+)["']/i.exec(srcRectAttrs)?.[1] ?? '0')
+        const cb = Number(/\bb\s*=\s*["'](-?\d+)["']/i.exec(srcRectAttrs)?.[1] ?? '0')
+        crop = sanitizeImportedCrop(cl, ct, cr, cb)
+      }
       out.push({
         rId: blip[1],
         ...(visCx > 0 ? { width: String(Math.round((visCx / 360_000) * 10) / 10) + 'cm' } : {}),
         ...(visCy > 0 ? { height: String(Math.round((visCy / 360_000) * 10) / 10) + 'cm' } : {}),
         ...(rotate !== 0 ? { rotate } : {}),
+        ...(crop != null ? { crop } : {}),
       })
     } else {
-      const img = /<v:imagedata\b[^>]*\b(?:r:id|o:relid)\s*=\s*["']([^"']+)["']/i.exec(blk)
-      if (img != null) {
+      const imgTag = /<v:imagedata\b([^>]*)\/?>/i.exec(blk)
+      const imgAttrs = imgTag?.[1] ?? ''
+      const imgRel = /\b(?:r:id|o:relid)\s*=\s*["']([^"']+)["']/i.exec(imgAttrs)
+      if (imgRel != null) {
         const shapeStyle = /<v:shape\b[^>]*\bstyle\s*=\s*["']([^"']+)["']/i.exec(blk)?.[1] ?? ''
         const vmlRot = /(?:^|;)\s*rotation\s*:\s*([+-]?\d+(?:\.\d+)?)\s*(?:deg|°|fd)?/i.exec(shapeStyle)?.[1]
         const rotate = vmlRot != null ? normalizeDocImportRotate(Number(vmlRot)) : 0
-        out.push({ rId: img[1], ...(rotate !== 0 ? { rotate } : {}) })
+        const cl = parseVmlCropVal(/\bcropleft\s*=\s*["']([^"']+)["']/i.exec(imgAttrs)?.[1])
+        const ct = parseVmlCropVal(/\bcroptop\s*=\s*["']([^"']+)["']/i.exec(imgAttrs)?.[1])
+        const cr = parseVmlCropVal(/\bcropright\s*=\s*["']([^"']+)["']/i.exec(imgAttrs)?.[1])
+        const cb = parseVmlCropVal(/\bcropbottom\s*=\s*["']([^"']+)["']/i.exec(imgAttrs)?.[1])
+        const crop = sanitizeImportedCrop(cl, ct, cr, cb)
+        out.push({
+          rId: imgRel[1],
+          ...(rotate !== 0 ? { rotate } : {}),
+          ...(crop != null ? { crop } : {}),
+        })
       }
     }
   }
@@ -1888,6 +1950,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           ...(rp.width != null ? { width: rp.width } : {}),
           ...(rp.height != null ? { height: rp.height } : {}),
           ...(rp.rotate != null && rp.rotate !== 0 ? { rotate: rp.rotate } : {}),
+          ...(rp.crop != null ? { crop: rp.crop } : {}),
         })
       }
       return out
@@ -1998,7 +2061,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           if (tblPics.length > 0) {
             for (const p of tblPics) {
               imgs.push(p)
-              body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate))
+              body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate, p.crop))
             }
             warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
           }
@@ -2036,7 +2099,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         if (tblPics.length > 0) {
           for (const p of tblPics) {
             imgs.push(p)
-            body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate))
+            body.push(formatImportedImageMd(p.alt, p.relPath, p.rotate, p.crop))
           }
           warns.push('表格内含 ' + String(tblPics.length) + ' 张嵌图，已提取到表格下方，请核对位置')
         }
@@ -2098,7 +2161,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           for (const p of pics) {
             p.alt = alt
             imgs.push(p)
-            body.push(formatImportedImageMd(alt, p.relPath, p.rotate))
+            body.push(formatImportedImageMd(alt, p.relPath, p.rotate, p.crop))
           }
           continue
         }

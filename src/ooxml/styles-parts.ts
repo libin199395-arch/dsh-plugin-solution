@@ -2,7 +2,7 @@
  * OOXML 文本 Run 序列化、文档与表格样式表（styles.xml / numbering.xml）及 PackageBuilder 部件关系管理器（docout 层）。
  */
 import type { DocCaptionStyle, DocHeadingStyle, DocStyle, DocTableTextStyle } from '../docgen.js'
-import { A_NS, buildRPrXml, buildSpacingXml, cmToTwips, CT_NS, DEFAULT_BODY_FONT, DEFAULT_HEADING_FONT, DEFAULT_WEST_FONT, escXml, getFallback1x1Png, HEADING_FALLBACKS, type HeadingNumberingPreset, type ImageInfo, mapAlign, normalizeHexColor, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTocLevelStyle, type OoxmlTocStyles, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, parseImageInfo, parseInlineRichText, PIC_NS, R_NS, REL_NS, type RunStyleOpts, type TableStylePreset, W_NS, WP_NS } from './types-media.js'
+import { A_NS, buildRPrXml, buildSpacingXml, cmToTwips, CT_NS, DEFAULT_BODY_FONT, DEFAULT_HEADING_FONT, DEFAULT_WEST_FONT, escXml, getFallback1x1Png, HEADING_FALLBACKS, type HeadingNumberingPreset, type ImageCropRect, type ImageInfo, mapAlign, normalizeHexColor, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTocLevelStyle, type OoxmlTocStyles, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, parseImageInfo, parseInlineRichText, PIC_NS, R_NS, REL_NS, type RunStyleOpts, type TableStylePreset, W_NS, WP_NS } from './types-media.js'
 
 export function buildTextRunsXml(text: string, base: RunStyleOpts, asDel = false): string {
   const runs = parseInlineRichText(text)
@@ -238,6 +238,12 @@ export function buildStylesXml(
   const bodyWest = body.westFont || DEFAULT_WEST_FONT
   const bodySize = body.size || 12
   const bodyRPr = buildRPrXml({ font: bodyFont, westFont: bodyWest, size: bodySize })
+  const defaultBodyRPr = buildRPrXml({
+    font: bodyFont,
+    westFont: bodyWest,
+    size: bodySize,
+    lang: { val: 'en-US', eastAsia: 'zh-CN' },
+  })
   const bodyExt = body as DocStyle & { spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
   const bodyBefore = body.before ?? bodyExt.spaceBefore ?? 0
   const bodyAfter = body.after ?? bodyExt.spaceAfter ?? 0
@@ -314,7 +320,7 @@ export function buildStylesXml(
     `<w:next w:val="Normal"/>` +
     `<w:uiPriority w:val="35"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/><w:spacing w:before="80" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${capAlign}"/></w:pPr>` +
+    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/><w:spacing w:before="80" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${capAlign}"/></w:pPr>` +
     buildRPrXml({ font: capFont, westFont: capWest, size: capSize, bold: caption?.bold }) +
     `</w:style>`
 
@@ -334,7 +340,7 @@ export function buildStylesXml(
     `<w:basedOn w:val="Caption"/>` +
     `<w:next w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:snapToGrid w:val="0"/>${figSpacing}<w:ind w:firstLine="0"/><w:jc w:val="${figAlign}"/></w:pPr>` +
+    `<w:pPr><w:snapToGrid w:val="0"/>${figSpacing}<w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${figAlign}"/></w:pPr>` +
     buildRPrXml({ font: figFont, westFont: figWest, size: figSize, bold: figBold }) +
     `</w:style>`
 
@@ -354,7 +360,7 @@ export function buildStylesXml(
     `<w:basedOn w:val="Caption"/>` +
     `<w:next w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/>${tblCapSpacing}<w:ind w:firstLine="0"/><w:jc w:val="${tblCapAlign}"/></w:pPr>` +
+    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/>${tblCapSpacing}<w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${tblCapAlign}"/></w:pPr>` +
     buildRPrXml({ font: tblCapFont, westFont: tblCapWest, size: tblCapSize, bold: tblCapBold }) +
     `</w:style>`
 
@@ -376,14 +382,14 @@ export function buildStylesXml(
     `<w:name w:val="header"/>` +
     `<w:basedOn w:val="Normal"/>` +
     `<w:uiPriority w:val="99"/>` +
-    `<w:pPr>${hdrBdr}<w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${hdrJc}"/></w:pPr>` +
+    `<w:pPr>${hdrBdr}<w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${hdrJc}"/></w:pPr>` +
     buildRPrXml({ font: hdrFont, westFont: hdrWest, size: hdrSize }) +
     `</w:style>` +
     `<w:style w:type="paragraph" w:styleId="Footer">` +
     `<w:name w:val="footer"/>` +
     `<w:basedOn w:val="Normal"/>` +
     `<w:uiPriority w:val="99"/>` +
-    `<w:pPr><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="${ftrJc}"/></w:pPr>` +
+    `<w:pPr><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${ftrJc}"/></w:pPr>` +
     buildRPrXml({ font: ftrFont, westFont: ftrWest, size: ftrSize }) +
     `</w:style>`
 
@@ -404,7 +410,7 @@ export function buildStylesXml(
     `<w:next w:val="Normal"/>` +
     `<w:uiPriority w:val="39"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/>${thSpacing}<w:ind w:firstLine="0"/><w:jc w:val="${thJc}"/></w:pPr>` +
+    `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/>${thSpacing}<w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${thJc}"/></w:pPr>` +
     buildRPrXml({
       font: thCfg?.font ?? '黑体',
       westFont: thCfg?.westFont ?? bodyWest,
@@ -485,14 +491,14 @@ export function buildStylesXml(
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
     `<w:styles xmlns:w="${W_NS}">` +
     `<w:docDefaults>` +
-    `<w:rPrDefault>${bodyRPr}</w:rPrDefault>` +
-    `<w:pPrDefault><w:pPr><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
+    `<w:rPrDefault>${defaultBodyRPr}</w:rPrDefault>` +
+    `<w:pPrDefault><w:pPr><w:kinsoku/><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
     `</w:docDefaults>` +
     `<w:style w:type="paragraph" w:default="1" w:styleId="Normal">` +
     `<w:name w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:widowControl w:val="0"/><w:snapToGrid w:val="0"/>${normalSpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
-    bodyRPr +
+    `<w:pPr><w:widowControl w:val="0"/><w:kinsoku/><w:snapToGrid w:val="0"/>${normalSpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
+    defaultBodyRPr +
     `</w:style>` +
     bodyTextStyle +
     headingXml +
@@ -675,7 +681,17 @@ export function buildSettingsXml(trackRevisions = false): string {
     `<w:defaultTabStop w:val="420"/>` +
     `<w:characterSpacingControl w:val="compressPunctuation"/>` +
     `<w:updateFields w:val="true"/>` +
-    `<w:compat><w:doNotExpandShiftReturn/></w:compat>` +
+    `<w:compat>` +
+    `<w:spaceForUL/>` +
+    `<w:balanceSingleByteDoubleByteWidth/>` +
+    `<w:doNotLeaveBackslashAlone/>` +
+    `<w:ulTrailSpace/>` +
+    `<w:doNotExpandShiftReturn/>` +
+    `<w:adjustLineHeightInTable/>` +
+    `<w:useFELayout/>` +
+    `<w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>` +
+    `</w:compat>` +
+    `<w:themeFontLang w:val="en-US" w:eastAsia="zh-CN"/>` +
     `</w:settings>`
   )
 }
@@ -705,6 +721,7 @@ export function buildInlineDrawingXml(
   name: string,
   svgRId?: string,
   rotateDeg?: 0 | 90 | 180 | 270,
+  srcRect?: ImageCropRect,
 ): string {
   const safeName = escXml(name)
   const rot = rotateDeg === 90 || rotateDeg === 180 || rotateDeg === 270 ? rotateDeg : 0
@@ -714,6 +731,9 @@ export function buildInlineDrawingXml(
   const padX = isQuarter ? Math.max(0, Math.round((cxEmu - extCx) / 2)) : 0
   const padY = isQuarter ? Math.max(0, Math.round((cyEmu - extCy) / 2)) : 0
   const xfrmOpen = rot !== 0 ? `<a:xfrm rot="${rot * 60_000}">` : `<a:xfrm>`
+  const srcRectXml = srcRect != null && (srcRect.l > 0 || srcRect.t > 0 || srcRect.r > 0 || srcRect.b > 0)
+    ? `<a:srcRect l="${Math.max(0, Math.round(srcRect.l))}" t="${Math.max(0, Math.round(srcRect.t))}" r="${Math.max(0, Math.round(srcRect.r))}" b="${Math.max(0, Math.round(srcRect.b))}"/>`
+    : ''
   return (
     `<w:drawing>` +
     `<wp:inline distT="0" distB="0" distL="0" distR="0" xmlns:wp="${WP_NS}" xmlns:a="${A_NS}" xmlns:pic="${PIC_NS}">` +
@@ -725,7 +745,7 @@ export function buildInlineDrawingXml(
     `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
     `<pic:pic>` +
     `<pic:nvPicPr><pic:cNvPr id="${docPrId}" name="${safeName}"/><pic:cNvPicPr/></pic:nvPicPr>` +
-    `<pic:blipFill>${buildBlipXml(rId, svgRId)}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+    `<pic:blipFill>${buildBlipXml(rId, svgRId)}${srcRectXml}<a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
     `<pic:spPr>` +
     `${xfrmOpen}<a:off x="0" y="0"/><a:ext cx="${extCx}" cy="${extCy}"/></a:xfrm>` +
     `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>` +
@@ -981,6 +1001,18 @@ export function contentHeightCmOf(sec: SectionProps): number {
   return Math.max(8, dim.h - sec.margins.top - sec.margins.bottom)
 }
 
+/**
+ * 计算当前节单张插图的安全最大净高（cm）：
+ *  - 当节存在页眉/页脚时，按 Word `w:header="851"` / `w:footer="992"` 与页眉横线/页码的实际占位做有效上下边距保底；
+ *  - 为图段落段前/段后距、字体基线、题注与网格容差预留安全余量，杜绝高图顶穿页底触发空白页。
+ */
+export function safeImageMaxHeightCm(sec: SectionProps, hasCaption: boolean): number {
+  const dim = paperSizeCm(sec.size, sec.orientation)
+  const effTop = Math.max(sec.margins.top, sec.headerRId != null ? 2.1 : sec.margins.top)
+  const effBottom = Math.max(sec.margins.bottom, sec.footerRId != null ? 2.2 : sec.margins.bottom)
+  return Math.max(8, dim.h - effTop - effBottom - (hasCaption ? 2.4 : 1.5))
+}
+
 export function buildSectPrXml(sec: SectionProps): string {
   const parts: string[] = []
   if (sec.headerRId != null) {
@@ -1011,7 +1043,7 @@ export function attachSectPrToSection(elements: string[], sectPrXml: string): st
   const carrier =
     `<w:p><w:pPr>` +
     `<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/>` +
-    `<w:ind w:firstLine="0"/>` +
+    `<w:ind w:firstLine="0" w:firstLineChars="0"/>` +
     `<w:jc w:val="left"/>` +
     `${sectPrXml}` +
     `</w:pPr></w:p>`

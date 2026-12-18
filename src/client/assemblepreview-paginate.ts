@@ -10,7 +10,7 @@ import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import {
   coverWordLineHeight, splitCoverPages,
-  type CoverPreviewCellLite, type CoverPreviewLineLite,
+  type CoverPageMargins, type CoverPreviewCellLite, type CoverPreviewLineLite,
 } from './cover-render.js'
 import type {
   CoverLineSpec,
@@ -27,6 +27,79 @@ export const A4_W = 794
 export const A4_H = 1123
 export const CM_PX = 37.795
 export const PT_PX = 96 / 72
+export const PREVIEW_IMG_CSS_MAX_H_PORTRAIT = 760
+export const PREVIEW_IMG_CSS_MAX_H_LANDSCAPE = 520
+
+/**
+ * 统一解析普通正文预览图的显示上限与对齐样式（分页器与渲染器唯一真源，杜绝渲染高度反超估算高度）。
+ */
+export function resolvePreviewImageMaxHeightPx(
+  imgCfg: DocFormatRecord['image'] | null | undefined,
+  landscape: boolean,
+): {
+  widthPct: number
+  effMaxH: number
+  align: 'left' | 'center' | 'right'
+  imgStyle: Record<string, string | number>
+} {
+  const imgFmt = resolveFormatImageStyle(imgCfg, { landscape })
+  const cssMaxH = landscape ? PREVIEW_IMG_CSS_MAX_H_LANDSCAPE : PREVIEW_IMG_CSS_MAX_H_PORTRAIT
+  const effMaxH = Math.min(imgFmt.maxHeightPx, cssMaxH)
+  return {
+    widthPct: imgFmt.widthPct,
+    effMaxH,
+    align: imgFmt.align,
+    imgStyle: {
+      ...imgFmt.imgStyle,
+      maxHeight: String(effMaxH) + 'px',
+    },
+  }
+}
+
+/**
+ * 精确估算合稿全文预览中普通图片块（含 2px 边框、图注多行高度、figure 上下 margin 与安全余量）占用高度（px）。
+ * 保证估算值不低于浏览器实际渲染高度，彻底杜绝高竖图/方图跨页处后续标题或正文被 overflow:hidden 裁切消失。
+ */
+export function estimatePreviewImageBlockHeight(
+  item: {
+    widthPx?: number
+    heightPx?: number
+    rotate?: 0 | 90 | 180 | 270
+    captionLabel?: string
+  },
+  opts: {
+    contentW: number
+    contentH: number
+    landscape: boolean
+    formatImage?: DocFormatRecord['image'] | null
+  },
+): number {
+  const { contentW, contentH, landscape, formatImage } = opts
+  const { widthPct, effMaxH } = resolvePreviewImageMaxHeightPx(formatImage, landscape)
+  const figW = Math.round(contentW * (widthPct / 100))
+  const isQuarter = item.rotate === 90 || item.rotate === 270
+  let ratio: number
+  if (
+    typeof item.widthPx === 'number' && Number.isFinite(item.widthPx) && item.widthPx > 0
+    && typeof item.heightPx === 'number' && Number.isFinite(item.heightPx) && item.heightPx > 0
+  ) {
+    const effW = isQuarter ? item.heightPx : item.widthPx
+    const effH = isQuarter ? item.widthPx : item.heightPx
+    ratio = effH / effW
+  } else {
+    ratio = isQuarter ? (1 / 0.85) : 0.85
+  }
+  const imgH = Math.min(effMaxH, Math.ceil(figW * ratio)) + 2
+  let capH = 0
+  const capText = (item.captionLabel ?? '').trim()
+  if (capText !== '') {
+    const capFontPx = 10.5 * PT_PX
+    const capLines = Math.max(1, Math.ceil((visualTextWeight(capText) * capFontPx) / Math.max(120, contentW)))
+    capH = Math.ceil(capLines * capFontPx * 1.45) + 8
+  }
+  const total = imgH + capH + 20 + 8
+  return Math.min(contentH, total)
+}
 
 /**
  * 合稿全文预览里的标题前缀：优先按「当前生效格式」的编号预设渲染，
@@ -43,20 +116,40 @@ export function headingPrefixFor(docFormat: DocFormatRecord | null, level: numbe
   return prefix === '' ? raw + ' ' : prefix
 }
 
-export function splitCoverPreviewPages(lines: CoverPreviewLineLite[]): Array<{ lines: CoverPreviewLineLite[]; orientation: 'portrait' | 'landscape' }> {
+export function splitCoverPreviewPages(
+  lines: CoverPreviewLineLite[],
+): Array<{ lines: CoverPreviewLineLite[]; orientation: 'portrait' | 'landscape'; margins?: CoverPageMargins }> {
   return splitCoverPages(lines).filter((p) => p.lines.length > 0)
 }
 
 export function fallbackCoverLinesFromSpec(specLines: CoverLineSpec[], dir: string): CoverPreviewLineLite[] {
   const out: CoverPreviewLineLite[] = []
   for (const ln of specLines) {
-    if (ln.pageBreakBefore === true) out.push({ kind: 'pagebreak', orientation: ln.orientation })
-    if (ln.orientation != null && ln.pageBreakBefore !== true && ln.blank !== true && ln.image == null && ln.table == null && ln.text === '') {
-      out.push({ kind: 'orientation', orientation: ln.orientation })
+    if (ln.pageBreakBefore === true) {
+      out.push({
+        kind: 'pagebreak',
+        orientation: ln.orientation,
+        ...(ln.margins != null ? { margins: ln.margins } : {}),
+      })
+    }
+    if ((ln.orientation != null || ln.margins != null) && ln.pageBreakBefore !== true && ln.blank !== true && ln.image == null && ln.table == null && ln.text === '') {
+      out.push({
+        kind: ln.margins != null && ln.orientation == null ? 'section' : 'orientation',
+        ...(ln.orientation != null ? { orientation: ln.orientation } : {}),
+        ...(ln.margins != null ? { margins: ln.margins } : {}),
+      })
       continue
     }
     if (ln.blank === true) {
-      out.push({ kind: 'blank', spaceBefore: ln.spaceBefore, spaceAfter: ln.spaceAfter, lineSpacing: ln.lineSpacing })
+      out.push({
+        kind: 'blank',
+        font: ln.font,
+        westFont: ln.westFont,
+        size: ln.size,
+        spaceBefore: ln.spaceBefore,
+        spaceAfter: ln.spaceAfter,
+        lineSpacing: ln.lineSpacing,
+      })
       continue
     }
     if (ln.image != null && ln.image !== '') {
@@ -79,7 +172,46 @@ export function fallbackCoverLinesFromSpec(specLines: CoverLineSpec[], dir: stri
         rows: ln.table.rows,
         cells: ln.table.cells as CoverPreviewCellLite[][] | undefined,
         colAligns: ln.table.colAligns,
+        colWidths: ln.table.colWidths,
+        rowHeights: ln.table.rowHeights?.map((rh) => rh ?? null),
         borderless: ln.table.borderless,
+        tableStyle: ln.table.style,
+        fontSize: ln.table.fontSize,
+      })
+      continue
+    }
+    if (ln.level != null) {
+      out.push({
+        kind: 'heading',
+        level: ln.level,
+        text: ln.text,
+        font: ln.font,
+        westFont: ln.westFont,
+        size: ln.size,
+        bold: ln.bold,
+        italic: ln.italic,
+        color: ln.color,
+        align: ln.align,
+        spaceBefore: ln.spaceBefore,
+        spaceAfter: ln.spaceAfter,
+        lineSpacing: ln.lineSpacing,
+      })
+      continue
+    }
+    if (ln.captionKind === 'figureCaption' || ln.captionKind === 'tableCaption') {
+      out.push({
+        kind: ln.captionKind,
+        text: ln.text,
+        font: ln.font,
+        westFont: ln.westFont,
+        size: ln.size,
+        bold: ln.bold,
+        italic: ln.italic,
+        color: ln.color,
+        align: ln.align,
+        spaceBefore: ln.spaceBefore,
+        spaceAfter: ln.spaceAfter,
+        lineSpacing: ln.lineSpacing,
       })
       continue
     }
@@ -96,6 +228,7 @@ export function fallbackCoverLinesFromSpec(specLines: CoverLineSpec[], dir: stri
       spaceBefore: ln.spaceBefore,
       spaceAfter: ln.spaceAfter,
       lineSpacing: ln.lineSpacing,
+      ...(ln.firstLineIndent != null ? { firstLineIndent: ln.firstLineIndent } : {}),
     })
   }
   return out
@@ -138,6 +271,7 @@ export interface CoverPage {
   kind: 'cover'
   pageNum: number
   orientation: 'portrait' | 'landscape'
+  margins?: CoverPageMargins
   lines: CoverPreviewLineLite[]
 }
 
@@ -443,7 +577,13 @@ export function paginateDocPreview(
       : fallbackCoverLinesFromSpec(spec.cover.lines, dir)
     if (rawCover.length > 0) {
       for (const cp of splitCoverPreviewPages(rawCover)) {
-        coverPages.push({ kind: 'cover', pageNum: 0, orientation: cp.orientation, lines: cp.lines })
+        coverPages.push({
+          kind: 'cover',
+          pageNum: 0,
+          orientation: cp.orientation,
+          ...(cp.margins != null ? { margins: cp.margins } : {}),
+          lines: cp.lines,
+        })
       }
     }
   }
@@ -588,13 +728,12 @@ export function paginateDocPreview(
     return Math.ceil(lines * sizePx * 1.45 + beforePx + afterPx)
   }
 
-  const estimateImageH = (item: Extract<BodyRenderItem, { kind: 'image' }>): number => {
-    const imgFmt = resolveFormatImageStyle(format?.image, { landscape: curOrientation === 'landscape' })
-    const figW = Math.round(contentW * (imgFmt.widthPct / 100))
-    const ratio = (item.rotate === 90 || item.rotate === 270) ? (1 / 0.65) : 0.65
-    const imgH = Math.min(imgFmt.maxHeightPx, Math.round(figW * ratio))
-    return Math.min(contentH - 20, imgH + (item.captionLabel != null ? 24 : 0) + 20)
-  }
+  const estimateImageH = (item: Extract<BodyRenderItem, { kind: 'image' }>): number => estimatePreviewImageBlockHeight(item, {
+    contentW,
+    contentH,
+    landscape: curOrientation === 'landscape',
+    formatImage: format?.image,
+  })
 
   /** 计算紧随整串连续标题后的首个内容块“最小起页高度”（至少 2 行正文，或表头 + 2 行数据） */
   const estimateFirstContentMinH = (nxt: BodyRenderItem | undefined): number => {

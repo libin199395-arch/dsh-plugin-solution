@@ -659,11 +659,11 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
         threadId: reqTid,
       }) as {
         ok?: boolean
-        status?: 'confirmed' | 'cancelled' | 'expired' | 'error'
+        status?: 'confirmed' | 'cancelled' | 'superseded' | 'expired' | 'error'
         message?: string
         uiAction?: ChatUiActionView
       }
-      if (resp.status === 'confirmed' || resp.status === 'cancelled' || resp.status === 'expired') {
+      if (resp.status === 'confirmed' || resp.status === 'cancelled' || resp.status === 'superseded' || resp.status === 'expired') {
         const finalStatus = resp.status
         const confirmedMsg = typeof resp.message === 'string' ? resp.message.trim() : ''
         setConfirmLocalMap((prev) => ({
@@ -682,6 +682,8 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
             props.toast(resp.message || '已确认并执行完成')
           } else if (finalStatus === 'cancelled') {
             props.toast('已取消本次操作')
+          } else if (finalStatus === 'superseded') {
+            props.toast(resp.message || '该操作已由新方案替代')
           } else {
             props.toast(resp.message || '该确认操作已过期，请重新发起')
           }
@@ -766,16 +768,22 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           void loadThreads()
         }
         const failCount = summary.failed + summary.expired
-        if (failCount === 0) {
+        if (failCount === 0 && summary.superseded === 0) {
           props.toast(`全部确认执行完成（共 ${summary.confirmed} 项）`)
+        } else if (failCount === 0 && summary.superseded > 0) {
+          props.toast(summary.confirmed > 0
+            ? `批量确认完成：成功 ${summary.confirmed} 项，已由新方案替代 ${summary.superseded} 项`
+            : `所选 ${summary.superseded} 项已由新方案替代，无需重复执行`)
         } else {
-          props.toast(`批量确认完成：成功 ${summary.confirmed} 项，失败/已过期 ${failCount} 项，请查看各项状态`)
+          const supersededPart = summary.superseded > 0 ? `，已由新方案替代 ${summary.superseded} 项` : ''
+          props.toast(`批量确认完成：成功 ${summary.confirmed} 项${supersededPart}，失败/已过期 ${failCount} 项，请查看各项状态`)
         }
         if (
           opts?.autoReceipt === true
           && summary.confirmed > 0
           && summary.failed === 0
           && summary.expired === 0
+          && summary.superseded === 0
           && !sendingRef.current
           && !isThinkingRef.current
           && !confirmReceiptBusyRef.current
@@ -797,10 +805,15 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
         }
       } else {
         const failCount = summary.failed + summary.expired
-        if (failCount === 0) {
+        if (failCount === 0 && summary.superseded === 0) {
           props.toast(`已全部取消（共 ${summary.cancelled} 项）`)
+        } else if (failCount === 0 && summary.superseded > 0) {
+          props.toast(summary.cancelled > 0
+            ? `批量取消完成：已取消 ${summary.cancelled} 项，已由新方案替代 ${summary.superseded} 项`
+            : `所选 ${summary.superseded} 项已由新方案替代`)
         } else {
-          props.toast(`批量取消完成：已取消 ${summary.cancelled} 项，其余 ${failCount} 项已过期或失败`)
+          const supersededPart = summary.superseded > 0 ? `，已由新方案替代 ${summary.superseded} 项` : ''
+          props.toast(`批量取消完成：已取消 ${summary.cancelled} 项${supersededPart}，其余 ${failCount} 项已过期或失败`)
         }
       }
     } finally {
@@ -1008,6 +1021,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       || act.kind === 'open_project'
       || act.kind === 'open_deliverable'
       || act.kind === 'open_view'
+      || act.kind === 'open_xlsx'
     ) {
       if (isDesktop) {
         enterRightDock('', true)
