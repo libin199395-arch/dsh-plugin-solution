@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } fr
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { mirrorLegacyAsrConfigToShared } from '../asr.js'
+import { mirrorLocalAiBillingToShared, mirrorLocalImBillingSnapshotsToShared } from '../billing.js'
 import { safeNamePart } from '../cover.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { mirrorHomeThreadsToShared, projectImHistoryDir, readImHistorySnapshot, sharedHomeImHistoryDir, sharedHomeImThreadsFile, syncHomeThreadsFromShared, writeImHistorySnapshot } from '../imhistory.js'
@@ -14,8 +15,9 @@ import type { Board } from '../schema.js'
 import { extractChatMessagesFromEvents } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
 import { buildZip, parseZip } from '../zip.js'
-import { assertNotAborted, assetsSyncStatePath, CloudSyncError, collectAssetFiles, collectProjectFiles, defaultDeviceName, emitProgress, type FetchFn, formatNetworkError, getCloudStatus, hashManifestFiles, isInsideDir, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, projectSyncStatePath, readBoardJsonOf, readBoardVersionOf, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { assertNotAborted, assetsSyncStatePath, type CloudProviderId, CloudSyncError, collectAssetFiles, collectProjectFiles, defaultDeviceName, emitProgress, type FetchFn, formatNetworkError, getCloudStatus, hashManifestFiles, isInsideDir, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, projectSyncStatePath, readBoardJsonOf, readBoardVersionOf, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
 import { cloudDeleteFile, cloudDeleteFolder, cloudDownloadFile, cloudFetchRemoteManifest, cloudListFolder, cloudRenameFolder, type CloudSession, cloudUploadFile, computeProjectSyncStatus, readLocalSyncStateForTarget, resolveCloudSession, sessionTargetOf } from './provider-transport.js'
+import { mirrorObsBillingToShared, syncObsBillingConfigFromShared, updateObsStorageEstimateFromManifests } from './obs-billing.js'
 
 export interface ProjectOverviewItem {
   projectName: string
@@ -189,6 +191,19 @@ export async function getCloudOverview(opts: {
   }
   const remoteAssetsManifest = remoteAssetsBox.value
 
+  // 华为云 OBS 巡检顺手基于全量 manifest 纯本地推导云端存储容量与对象数（0 额外请求、0 流出流量、不改写 shared/billing）
+  if (session.provider === 'huawei-obs') {
+    try {
+      const manifests: SyncManifest[] = [...remoteMap.values()]
+      if (remoteAssetsManifest != null) manifests.push(remoteAssetsManifest)
+      updateObsStorageEstimateFromManifests(opts.stateDir, {
+        bucket: session.obs.bucket,
+        remoteRoot,
+        manifests,
+      })
+    } catch { /* 容量推导异常绝不阻断云端总览 */ }
+  }
+
   // 3. 合并计算项目状态
   const allNames = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort((a, b) => a.localeCompare(b, 'zh-CN'))
   const projects: ProjectOverviewItem[] = allNames.map((projectName) => {
@@ -251,6 +266,22 @@ export async function getCloudOverview(opts: {
   }
 }
 
+/**
+ * 按云厂商分流小文件合包阈值：
+ * - `onedrive`：保持 256 KiB（`SMALL_FILE_THRESHOLD`），`< 256 KiB` 走 `small-bundle.zip` 减少 Graph API 请求次数；
+ * - `huawei-obs`：阈值为 `0`，全部文件一律以 `storage: 'blob'` 独立存放于 `files/<rel>`，避免改单个小文件触发整包重下流量放大。
+ */
+export function smallFileThresholdForProvider(provider: CloudProviderId): number {
+  return provider === 'huawei-obs' ? 0 : SMALL_FILE_THRESHOLD
+}
+
+function serializeSyncManifest(provider: CloudProviderId, manifest: SyncManifest): Buffer {
+  const text = provider === 'huawei-obs'
+    ? JSON.stringify(manifest)
+    : JSON.stringify(manifest, null, 2) + '\n'
+  return Buffer.from(text, 'utf8')
+}
+
 export interface HybridPushPlanResult {
   manifestFiles: Record<string, SyncFileEntry>
   bundleSha256?: string
@@ -259,6 +290,8 @@ export interface HybridPushPlanResult {
   uploadedFiles: string[]
   deletedFiles: string[]
   skipped: number
+  cleanupOldBundle: boolean
+  blobUploadedCount: number
 }
 
 async function executeHybridPush(opts: {
@@ -277,7 +310,8 @@ async function executeHybridPush(opts: {
   const remoteFiles = remoteManifest?.files ?? {}
   const isRemoteHybrid = remoteManifest?.mode === 'hybrid-zip'
 
-  // 1. 按 256 KiB 阈值拆分小文件（bundle）与大文件（blob），并统计真实业务文件变更数
+  // 1. 按云厂商合包阈值拆分小文件（bundle）与独立文件（blob），并统计真实业务文件变更数
+  const smallThreshold = smallFileThresholdForProvider(session.provider)
   const smallFiles: Record<string, SyncFileEntry> = {}
   const largeFiles: Record<string, SyncFileEntry> = {}
   const manifestFiles: Record<string, SyncFileEntry> = {}
@@ -285,7 +319,7 @@ async function executeHybridPush(opts: {
   let skipped = 0
 
   for (const [rel, entry] of Object.entries(localFiles)) {
-    const storage: SyncFileStorage = entry.size < SMALL_FILE_THRESHOLD ? 'bundle' : 'blob'
+    const storage: SyncFileStorage = smallThreshold > 0 && entry.size < smallThreshold ? 'bundle' : 'blob'
     const tagged: SyncFileEntry = { size: entry.size, sha256: entry.sha256, storage }
     manifestFiles[rel] = tagged
     if (storage === 'bundle') smallFiles[rel] = tagged
@@ -323,7 +357,11 @@ async function executeHybridPush(opts: {
   let bundleSize = 0
 
   if (smallKeys.length === 0) {
-    needDeleteOldBundle = isRemoteHybrid && ((remoteManifest?.bundleFileCount ?? 0) > 0 || Boolean(remoteManifest?.bundleSha256))
+    needDeleteOldBundle = isRemoteHybrid && (
+      (remoteManifest?.bundleFileCount ?? 0) > 0
+      || Boolean(remoteManifest?.bundleSha256)
+      || remoteBundleKeys.length > 0
+    )
   } else {
     const smallChanged = !isRemoteHybrid
       || !remoteManifest?.bundleSha256
@@ -368,15 +406,16 @@ async function executeHybridPush(opts: {
     .filter((rel) => !Object.prototype.hasOwnProperty.call(largeFiles, rel))
     .sort()
 
-  // 4. 执行传输：先传小文件合包（单次请求），再并发传大文件并清理远端移除的大文件
+  // 4. 执行传输：先传小文件合包（如有），再并发传独立文件并清理远端移除的独立文件
+  // 注意：废弃的旧 small-bundle.zip 绝不在此处提前删除，由调用方在新 .sync-manifest.json 上传成功后再尽力清理，确保断网/取消一致性
   const totalTasks = (needsBundleUpload ? 1 : 0)
     + largeToUpload.length
     + largeToDelete.length
-    + (needDeleteOldBundle ? 1 : 0)
   const bytesTotal = (needsBundleUpload && bundleBuf != null ? bundleBuf.length : 0)
     + largeToUpload.reduce((sum, rel) => sum + largeFiles[rel].size, 0)
   let doneTasks = 0
   let bytesDone = 0
+  let blobUploadedCount = 0
 
   if (totalTasks > 0) {
     emitProgress(onProgress, {
@@ -409,6 +448,7 @@ async function executeHybridPush(opts: {
     const full = join(baseDir, ...rel.split('/'))
     const buf = readFileSync(full)
     await cloudUploadFile(session, `${scopeRemotePath}/files/${rel}`, buf, fetchFn, undefined, signal)
+    blobUploadedCount += 1
     doneTasks += 1
     bytesDone += buf.length
     emitProgress(onProgress, {
@@ -435,20 +475,6 @@ async function executeHybridPush(opts: {
     })
   }, signal)
 
-  if (needDeleteOldBundle) {
-    assertNotAborted(signal)
-    await cloudDeleteFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, undefined, signal)
-    doneTasks += 1
-    emitProgress(onProgress, {
-      phase: 'transferring',
-      done: doneTasks,
-      total: totalTasks,
-      detail: `清理 ${SMALL_BUNDLE_NAME}`,
-      bytesDone,
-      bytesTotal,
-    })
-  }
-
   return {
     manifestFiles,
     ...(bundleSha256 ? { bundleSha256 } : {}),
@@ -457,6 +483,8 @@ async function executeHybridPush(opts: {
     uploadedFiles,
     deletedFiles,
     skipped,
+    cleanupOldBundle: needDeleteOldBundle,
+    blobUploadedCount,
   }
 }
 
@@ -1062,11 +1090,19 @@ export async function pushProject(opts: {
   await cloudUploadFile(
     session,
     `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
-    Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
+    serializeSyncManifest(session.provider, manifest),
     opts.fetchFn,
     undefined,
     opts.signal,
   )
+
+  if (pushed.cleanupOldBundle) {
+    try {
+      await cloudDeleteFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, opts.fetchFn, undefined, opts.signal)
+    } catch {
+      /* 新清单已生效，废弃 small-bundle.zip 清理偶发失败不阻断本次同步成功 */
+    }
+  }
 
   writeLocalSyncStateFile(projectSyncStatePath(projectDir), {
     schema: LOCAL_SYNC_STATE_SCHEMA,
@@ -1237,8 +1273,12 @@ export async function pushAssets(opts: {
   }
 
   assertNotAborted(opts.signal)
+  const resolvedDshHome = (opts.dshHome ?? '').trim() || (process.env.DSH_HOME ?? join(homedir(), '.dsh'))
   backfillHomeImHistorySnapshots(opts.stateDir, dataRoot, opts.dshHome)
   mirrorLegacyAsrConfigToShared(opts.stateDir, dataRoot)
+  try { mirrorLocalAiBillingToShared(opts.stateDir, dataRoot) } catch { /* 轻量 AI 账单镜像失败不阻塞资产推送 */ }
+  try { mirrorLocalImBillingSnapshotsToShared(opts.stateDir, dataRoot, { dshHome: resolvedDshHome }) } catch { /* IM 账单快照镜像失败不阻塞资产推送 */ }
+  try { mirrorObsBillingToShared(opts.stateDir, dataRoot) } catch { /* OBS 账单镜像失败不阻塞资产推送 */ }
   const localFiles = collectAssetFiles(dataRoot)
   const pushed = await executeHybridPush({
     session,
@@ -1253,7 +1293,11 @@ export async function pushAssets(opts: {
 
   assertNotAborted(opts.signal)
   emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
-  const changed = pushed.uploadedFiles.length > 0 || pushed.deletedFiles.length > 0 || remoteManifest == null
+  const changed = pushed.uploadedFiles.length > 0
+    || pushed.deletedFiles.length > 0
+    || pushed.cleanupOldBundle
+    || pushed.blobUploadedCount > 0
+    || remoteManifest == null
   const nextVersion = changed
     ? Math.max(remoteManifest?.boardVersion ?? 0, baseVersion) + 1
     : (remoteManifest?.boardVersion ?? baseVersion)
@@ -1273,11 +1317,19 @@ export async function pushAssets(opts: {
   await cloudUploadFile(
     session,
     `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
-    Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'),
+    serializeSyncManifest(session.provider, manifest),
     opts.fetchFn,
     undefined,
     opts.signal,
   )
+
+  if (pushed.cleanupOldBundle) {
+    try {
+      await cloudDeleteFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, opts.fetchFn, undefined, opts.signal)
+    } catch {
+      /* 新清单已生效，废弃 small-bundle.zip 清理偶发失败不阻断本次同步成功 */
+    }
+  }
 
   writeLocalSyncStateFile(stateFile, {
     schema: LOCAL_SYNC_STATE_SCHEMA,
@@ -1373,6 +1425,9 @@ export async function pullAssets(opts: {
   assertNotAborted(opts.signal)
   if (opts.stateDir.trim() !== '' && existsSync(sharedHomeImThreadsFile(dataRoot))) {
     try { syncHomeThreadsFromShared(opts.stateDir, dataRoot) } catch { /* 首页会话合并失败不阻塞资产拉取 */ }
+  }
+  if (opts.stateDir.trim() !== '') {
+    try { syncObsBillingConfigFromShared(opts.stateDir, dataRoot) } catch { /* OBS 计费配置合并失败不阻塞资产拉取 */ }
   }
   emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
   const finalFiles = collectAssetFiles(dataRoot)

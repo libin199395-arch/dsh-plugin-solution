@@ -96,6 +96,14 @@ const OBS_ERROR_HINTS: Record<string, string> = {
  * 类型定义
  * ============================================================================ */
 
+export interface ObsMetricsEvent {
+  op: 'upload' | 'download' | 'list' | 'delete' | 'copy' | 'verify'
+  reqClass: 'read' | 'write'
+  requests: number
+  egressBytes: number
+  ingressBytes: number
+}
+
 export interface ObsRequestOptions {
   fetchFn?: FetchFn
   proxyUrl?: string
@@ -105,6 +113,8 @@ export interface ObsRequestOptions {
   partSize?: number
   /** 仅用于单测覆盖直传上限（默认 OBS_SIMPLE_UPLOAD_LIMIT = 32 MiB） */
   simpleUploadLimit?: number
+  /** 可选流量与请求指标回调（收到真实 HTTP 响应后触发，内部异常静默忽略） */
+  onMetrics?: (ev: ObsMetricsEvent) => void
 }
 
 export interface SignObsRequestInput {
@@ -163,6 +173,11 @@ export interface ObsRenamePrefixResult {
   conflict?: boolean
   error?: string
 }
+
+export type ObsConditionalDownloadResult =
+  | { status: 'ok'; data: Buffer; etag?: string }
+  | { status: 'not_modified'; etag?: string }
+  | { status: 'not_found' }
 
 /* ============================================================================
  * RFC 3986 路径编码纯函数
@@ -519,9 +534,18 @@ async function sendSignedObsRequest(
     headers: signed.headers,
   }
   if (req.body !== undefined && req.body !== null) {
-    init.body = Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : req.body
+    init.body = typeof req.body === 'string' ? req.body : new Uint8Array(req.body)
   }
   return requestWithRetry(signed.url, init, opts.fetchFn, opts.baseDelayMs, opts.proxyUrl, opts.signal)
+}
+
+function emitObsMetrics(opts: ObsRequestOptions, ev: ObsMetricsEvent): void {
+  if (typeof opts.onMetrics !== 'function') return
+  try {
+    opts.onMetrics(ev)
+  } catch {
+    // 记账回调异常绝不影响云同步主流程
+  }
 }
 
 /* ============================================================================
@@ -539,6 +563,13 @@ export async function verifyObsConnection(
     query: { 'max-keys': 1 },
   }, opts)
   const text = await res.text()
+  emitObsMetrics(opts, {
+    op: 'verify',
+    reqClass: 'read',
+    requests: 1,
+    egressBytes: Buffer.byteLength(text, 'utf8'),
+    ingressBytes: 0,
+  })
   if (!res.ok || hasObsXmlError(text)) {
     throw toObsCloudSyncError(text, res.ok ? 502 : res.status, '连接华为云 OBS')
   }
@@ -577,8 +608,23 @@ export async function obsUploadFile(
       body: new Uint8Array(data),
     }, opts)
     if (!res.ok) {
-      throw toObsCloudSyncError(await res.text(), res.status, `上传对象 ${remotePath}`)
+      const errText = await res.text()
+      emitObsMetrics(opts, {
+        op: 'upload',
+        reqClass: 'write',
+        requests: 1,
+        egressBytes: Buffer.byteLength(errText, 'utf8'),
+        ingressBytes: data.length,
+      })
+      throw toObsCloudSyncError(errText, res.status, `上传对象 ${remotePath}`)
     }
+    emitObsMetrics(opts, {
+      op: 'upload',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: 0,
+      ingressBytes: data.length,
+    })
     const etag = res.headers.get('etag')?.trim()
     return { size: data.length, ...(etag ? { etag } : {}) }
   }
@@ -595,6 +641,13 @@ export async function obsUploadFile(
     },
   }, opts)
   const initText = await initRes.text()
+  emitObsMetrics(opts, {
+    op: 'upload',
+    reqClass: 'write',
+    requests: 1,
+    egressBytes: Buffer.byteLength(initText, 'utf8'),
+    ingressBytes: 0,
+  })
   if (!initRes.ok || hasObsXmlError(initText)) {
     throw toObsCloudSyncError(initText, initRes.ok ? 502 : initRes.status, `初始化分片上传 ${remotePath}`)
   }
@@ -614,8 +667,23 @@ export async function obsUploadFile(
         body: new Uint8Array(chunk),
       }, opts)
       if (!putRes.ok) {
-        throw toObsCloudSyncError(await putRes.text(), putRes.status, `分片上传 ${remotePath} (#${partNumber})`)
+        const errText = await putRes.text()
+        emitObsMetrics(opts, {
+          op: 'upload',
+          reqClass: 'write',
+          requests: 1,
+          egressBytes: Buffer.byteLength(errText, 'utf8'),
+          ingressBytes: chunk.length,
+        })
+        throw toObsCloudSyncError(errText, putRes.status, `分片上传 ${remotePath} (#${partNumber})`)
       }
+      emitObsMetrics(opts, {
+        op: 'upload',
+        reqClass: 'write',
+        requests: 1,
+        egressBytes: 0,
+        ingressBytes: chunk.length,
+      })
       const etag = putRes.headers.get('etag')?.trim() ?? ''
       if (etag === '') {
         throw new CloudSyncError(`华为云 OBS 分片上传响应缺少 ETag：${remotePath} (#${partNumber})`, 'OBS_ERROR', 502)
@@ -634,6 +702,13 @@ export async function obsUploadFile(
       body: new Uint8Array(completeXml),
     }, opts)
     const completeText = await completeRes.text()
+    emitObsMetrics(opts, {
+      op: 'upload',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: Buffer.byteLength(completeText, 'utf8'),
+      ingressBytes: completeXml.length,
+    })
     if (!completeRes.ok || hasObsXmlError(completeText)) {
       throw toObsCloudSyncError(completeText, completeRes.ok ? 502 : completeRes.status, `合并分片 ${remotePath}`)
     }
@@ -647,9 +722,82 @@ export async function obsUploadFile(
         encodedObjectKey: encodedKey,
         query: { uploadId },
       }, { fetchFn: opts.fetchFn, proxyUrl: opts.proxyUrl, baseDelayMs: opts.baseDelayMs })
+      emitObsMetrics(opts, {
+        op: 'upload',
+        reqClass: 'write',
+        requests: 1,
+        egressBytes: 0,
+        ingressBytes: 0,
+      })
     } catch { /* ignore cleanup error */ }
     throw err
   }
+}
+
+/**
+ * 条件下载 OBS 对象（支持标准 HTTP `If-None-Match` / `304 Not Modified`）：
+ *  - `304 Not Modified`：记 1 次读请求、0 字节流出流量，返回 `{ status: 'not_modified', etag }`；
+ *  - `404 Not Found`：记 1 次读请求、0 字节流出流量，返回 `{ status: 'not_found' }`；
+ *  - `2xx`：读取响应体并记录真实流出字节，返回 `{ status: 'ok', data, etag }`。
+ */
+export async function obsDownloadFileConditional(
+  obs: ObsAuthConfig,
+  remotePath: string,
+  opts: ObsRequestOptions & { ifNoneMatch?: string } = {},
+): Promise<ObsConditionalDownloadResult> {
+  assertNotAborted(opts.signal)
+  const encodedKey = encodeObsObjectKey(remotePath)
+  if (encodedKey === '') return { status: 'not_found' }
+  const ifNoneMatch = typeof opts.ifNoneMatch === 'string' ? opts.ifNoneMatch.trim() : ''
+  const res = await sendSignedObsRequest(obs, {
+    method: 'GET',
+    encodedObjectKey: encodedKey,
+    ...(ifNoneMatch !== '' ? { headers: { 'If-None-Match': ifNoneMatch } } : {}),
+  }, opts)
+  if (res.status === 304) {
+    emitObsMetrics(opts, {
+      op: 'download',
+      reqClass: 'read',
+      requests: 1,
+      egressBytes: 0,
+      ingressBytes: 0,
+    })
+    const etag = res.headers.get('etag')?.trim() || ifNoneMatch || undefined
+    return { status: 'not_modified', ...(etag ? { etag } : {}) }
+  }
+  if (res.status === 404) {
+    emitObsMetrics(opts, {
+      op: 'download',
+      reqClass: 'read',
+      requests: 1,
+      egressBytes: 0,
+      ingressBytes: 0,
+    })
+    return { status: 'not_found' }
+  }
+  if (!res.ok) {
+    const errText = await res.text()
+    emitObsMetrics(opts, {
+      op: 'download',
+      reqClass: 'read',
+      requests: 1,
+      egressBytes: Buffer.byteLength(errText, 'utf8'),
+      ingressBytes: 0,
+    })
+    throw toObsCloudSyncError(errText, res.status, `下载对象 ${remotePath}`)
+  }
+  const ab = await res.arrayBuffer()
+  const outBuf = Buffer.from(ab)
+  emitObsMetrics(opts, {
+    op: 'download',
+    reqClass: 'read',
+    requests: 1,
+    egressBytes: outBuf.length,
+    ingressBytes: 0,
+  })
+  assertNotAborted(opts.signal)
+  const etag = res.headers.get('etag')?.trim() || undefined
+  return { status: 'ok', data: outBuf, ...(etag ? { etag } : {}) }
 }
 
 /** 下载 OBS 对象；404 返回 `null` */
@@ -658,20 +806,8 @@ export async function obsDownloadFile(
   remotePath: string,
   opts: ObsRequestOptions = {},
 ): Promise<Buffer | null> {
-  assertNotAborted(opts.signal)
-  const encodedKey = encodeObsObjectKey(remotePath)
-  if (encodedKey === '') return null
-  const res = await sendSignedObsRequest(obs, {
-    method: 'GET',
-    encodedObjectKey: encodedKey,
-  }, opts)
-  if (res.status === 404) return null
-  if (!res.ok) {
-    throw toObsCloudSyncError(await res.text(), res.status, `下载对象 ${remotePath}`)
-  }
-  const ab = await res.arrayBuffer()
-  assertNotAborted(opts.signal)
-  return Buffer.from(ab)
+  const res = await obsDownloadFileConditional(obs, remotePath, opts)
+  return res.status === 'ok' ? res.data : null
 }
 
 /** 删除单个 OBS 对象；204/200 返回 `true`，404 返回 `false` */
@@ -687,10 +823,34 @@ export async function obsDeleteFile(
     method: 'DELETE',
     encodedObjectKey: encodedKey,
   }, opts)
-  if (res.status === 404) return false
-  if (!res.ok) {
-    throw toObsCloudSyncError(await res.text(), res.status, `删除对象 ${remotePath}`)
+  if (res.status === 404) {
+    emitObsMetrics(opts, {
+      op: 'delete',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: 0,
+      ingressBytes: 0,
+    })
+    return false
   }
+  if (!res.ok) {
+    const errText = await res.text()
+    emitObsMetrics(opts, {
+      op: 'delete',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: Buffer.byteLength(errText, 'utf8'),
+      ingressBytes: 0,
+    })
+    throw toObsCloudSyncError(errText, res.status, `删除对象 ${remotePath}`)
+  }
+  emitObsMetrics(opts, {
+    op: 'delete',
+    reqClass: 'write',
+    requests: 1,
+    egressBytes: 0,
+    ingressBytes: 0,
+  })
   return true
 }
 
@@ -722,9 +882,23 @@ export async function obsListFolder(
       query,
     }, opts)
     if (res.status === 404) {
+      emitObsMetrics(opts, {
+        op: 'list',
+        reqClass: 'read',
+        requests: 1,
+        egressBytes: 0,
+        ingressBytes: 0,
+      })
       return first ? null : items
     }
     const text = await res.text()
+    emitObsMetrics(opts, {
+      op: 'list',
+      reqClass: 'read',
+      requests: 1,
+      egressBytes: Buffer.byteLength(text, 'utf8'),
+      ingressBytes: 0,
+    })
     if (!res.ok || hasObsXmlError(text)) {
       throw toObsCloudSyncError(text, res.ok ? 502 : res.status, `列举目录 ${remotePath}`)
     }
@@ -762,15 +936,15 @@ export async function obsListFolder(
   return items
 }
 
-/** 不带 `delimiter` 循环列举指定前缀下全部对象键 */
-export async function obsListAllKeysByPrefix(
+/** 不带 `delimiter` 循环列举指定前缀下全部对象条目（含 key 与 size） */
+export async function obsListAllObjectsByPrefix(
   obs: ObsAuthConfig,
   prefix: string,
   opts: ObsRequestOptions = {},
-): Promise<string[]> {
+): Promise<ObsListObjectItem[]> {
   assertNotAborted(opts.signal)
   const cleanPrefix = String(prefix ?? '').replace(/\\/g, '/').replace(/^\/+/, '')
-  const keys: string[] = []
+  const objects: ObsListObjectItem[] = []
   let marker = ''
 
   while (true) {
@@ -784,15 +958,31 @@ export async function obsListAllKeysByPrefix(
       objectKey: '',
       query,
     }, opts)
-    if (res.status === 404) return keys
+    if (res.status === 404) {
+      emitObsMetrics(opts, {
+        op: 'list',
+        reqClass: 'read',
+        requests: 1,
+        egressBytes: 0,
+        ingressBytes: 0,
+      })
+      return objects
+    }
     const text = await res.text()
+    emitObsMetrics(opts, {
+      op: 'list',
+      reqClass: 'read',
+      requests: 1,
+      egressBytes: Buffer.byteLength(text, 'utf8'),
+      ingressBytes: 0,
+    })
     if (!res.ok || hasObsXmlError(text)) {
       throw toObsCloudSyncError(text, res.ok ? 502 : res.status, `列举前缀对象 ${prefix}`)
     }
 
     const parsed = parseObsListObjectsXml(text)
     for (const item of parsed.contents) {
-      keys.push(item.key)
+      objects.push(item)
     }
 
     if (!parsed.isTruncated) break
@@ -802,7 +992,17 @@ export async function obsListAllKeysByPrefix(
     marker = nextMarker
   }
 
-  return keys
+  return objects
+}
+
+/** 不带 `delimiter` 循环列举指定前缀下全部对象键 */
+export async function obsListAllKeysByPrefix(
+  obs: ObsAuthConfig,
+  prefix: string,
+  opts: ObsRequestOptions = {},
+): Promise<string[]> {
+  const objects = await obsListAllObjectsByPrefix(obs, prefix, opts)
+  return objects.map((item) => item.key)
 }
 
 async function deleteObsKeysInBatches(
@@ -826,6 +1026,13 @@ async function deleteObsKeysInBatches(
       body: new Uint8Array(xmlBuf),
     }, opts)
     const text = await res.text()
+    emitObsMetrics(opts, {
+      op: 'delete',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: Buffer.byteLength(text, 'utf8'),
+      ingressBytes: xmlBuf.length,
+    })
     if (!res.ok || hasObsXmlError(text)) {
       throw toObsCloudSyncError(text, res.ok ? 502 : res.status, action)
     }
@@ -877,6 +1084,13 @@ export async function obsRenamePrefix(
     query: { prefix: newPrefix, 'max-keys': 1 },
   }, opts)
   const checkText = await checkRes.text()
+  emitObsMetrics(opts, {
+    op: 'list',
+    reqClass: 'read',
+    requests: 1,
+    egressBytes: Buffer.byteLength(checkText, 'utf8'),
+    ingressBytes: 0,
+  })
   if (!checkRes.ok || hasObsXmlError(checkText)) {
     throw toObsCloudSyncError(checkText, checkRes.ok ? 502 : checkRes.status, `检查目标目录 ${newDirPath}`)
   }
@@ -902,6 +1116,13 @@ export async function obsRenamePrefix(
       },
     }, opts)
     const copyText = await copyRes.text()
+    emitObsMetrics(opts, {
+      op: 'copy',
+      reqClass: 'write',
+      requests: 1,
+      egressBytes: Buffer.byteLength(copyText, 'utf8'),
+      ingressBytes: 0,
+    })
     if (!copyRes.ok || hasObsXmlError(copyText)) {
       throw toObsCloudSyncError(copyText, copyRes.ok ? 502 : copyRes.status, `拷贝对象 ${oldKey} -> ${newKey}`)
     }

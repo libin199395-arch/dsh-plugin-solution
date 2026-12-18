@@ -10,8 +10,10 @@
  *
  * 同步计算 KV 缓存节省估算 `savedByCache`（按 `cacheRead` 的未命中价与命中价之差折算）。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
+import { writeFileAtomic } from './fsretry.js'
 import {
   PRICES,
   TOOL_CALL_PRICE,
@@ -100,6 +102,8 @@ export interface BillingRecord {
   toolCost: number
   /** 语音转文字（ASR）音频时长（毫秒，非语音记录省略或为 0） */
   audioMs?: number
+  /** 删除对话/项目归档时的原始会话 ID（用于幂等归档与防双算护栏） */
+  sourceSessionId?: string
 }
 
 export interface AppendBillingInput {
@@ -120,6 +124,7 @@ export interface AppendBillingInput {
   fetches?: number
   toolCost?: number
   audioMs?: number
+  sourceSessionId?: string
 }
 
 export interface BillingTotals {
@@ -232,6 +237,8 @@ export interface BillingSummary {
 
 export interface BuildBillingSummaryOptions {
   stateDir: string
+  /** 全局业务数据根（传入时启用 `<dataRoot>/shared/billing/` 多设备合账与跨电脑项目归并） */
+  dataRoot?: string
   range?: BillingRange
   /** 宿主 DSH_HOME 目录（用于定位并带 mtime/size 缓存读取会话日志） */
   dshHome?: string
@@ -276,6 +283,48 @@ export function isBillingCategory(raw: unknown): raw is BillingCategory {
 /** 轻量直连 JSONL 账本路径：`<stateDir>/ai-billing.jsonl` */
 export function billingFileOf(stateDir: string): string {
   return join(stateDir, 'ai-billing.jsonl')
+}
+
+const BILLING_DEVICE_ID_FILE = 'billing-device-id'
+const BILLING_DEVICE_ID_RE = /^dev-[0-9a-f]{12}$/i
+
+/**
+ * 匿名稳定设备标识（`dev-<12hex>`），持久化于 `<stateDir>/billing-device-id`。
+ * 不含主机名、用户名或路径等任何隐私信息；只读或写盘异常时退化为 stateDir 路径的 SHA-256 前 12 位。
+ */
+export function billingDeviceIdOf(stateDir: string): string {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  const fallback = (): string =>
+    'dev-' + createHash('sha256').update(resolve(dir || '.')).digest('hex').slice(0, 12)
+  if (dir === '') return fallback()
+  const file = join(dir, BILLING_DEVICE_ID_FILE)
+  try {
+    if (existsSync(file)) {
+      const saved = readFileSync(file, 'utf8').trim().toLowerCase()
+      if (BILLING_DEVICE_ID_RE.test(saved)) return saved
+    }
+    const fresh = 'dev-' + randomBytes(6).toString('hex')
+    mkdirSync(dir, { recursive: true })
+    writeFileAtomic(file, fresh + '\n', 'utf8')
+    return fresh
+  } catch {
+    return fallback()
+  }
+}
+
+/** 共享账单根目录：`<dataRoot>/shared/billing`（随全局资产库云同步） */
+export function sharedBillingDir(dataRoot: string): string {
+  return join(resolve(dataRoot), 'shared', 'billing')
+}
+
+/** 多设备 AI 轻量直连流水共享目录：`<dataRoot>/shared/billing/ai-devices` */
+export function sharedAiBillingDevicesDir(dataRoot: string): string {
+  return join(sharedBillingDir(dataRoot), 'ai-devices')
+}
+
+/** 多设备 IM 会话费用快照共享目录：`<dataRoot>/shared/billing/im-sessions` */
+export function sharedImBillingDevicesDir(dataRoot: string): string {
+  return join(sharedBillingDir(dataRoot), 'im-sessions')
 }
 
 /**
@@ -338,7 +387,11 @@ function inRange(at: number, range: BillingRange, startMs: number): boolean {
 }
 
 /** 追加一条轻量直连账单流水至 `<stateDir>/ai-billing.jsonl`（失败静默降级，绝不阻断主业务） */
-export function appendBillingRecord(stateDir: string, input: AppendBillingInput): BillingRecord | null {
+export function appendBillingRecord(
+  stateDir: string,
+  input: AppendBillingInput,
+  dataRoot?: string,
+): BillingRecord | null {
   const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
   if (dir === '') return null
   const at = typeof input.at === 'number' && Number.isFinite(input.at) && input.at > 0 ? Math.round(input.at) : Date.now()
@@ -380,6 +433,7 @@ export function appendBillingRecord(stateDir: string, input: AppendBillingInput)
   const toolCost = typeof input.toolCost === 'number' && Number.isFinite(input.toolCost) && input.toolCost >= 0
     ? roundMoney(input.toolCost)
     : roundMoney(searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0))
+  const sourceSessionId = typeof input.sourceSessionId === 'string' ? input.sourceSessionId.trim() : ''
 
   const record: BillingRecord = {
     at,
@@ -399,11 +453,15 @@ export function appendBillingRecord(stateDir: string, input: AppendBillingInput)
     fetches,
     toolCost,
     ...(audioMs > 0 ? { audioMs } : {}),
+    ...(sourceSessionId !== '' ? { sourceSessionId } : {}),
   }
   try {
     const file = billingFileOf(dir)
     mkdirSync(dirname(file), { recursive: true })
     appendFileSync(file, JSON.stringify(record) + '\n', 'utf8')
+    if (typeof dataRoot === 'string' && dataRoot.trim() !== '') {
+      mirrorLocalAiBillingToShared(dir, dataRoot)
+    }
     return record
   } catch {
     return null
@@ -418,11 +476,8 @@ interface LedgerCacheEntry {
 
 const ledgerCache = new Map<string, LedgerCacheEntry>()
 
-/** 读取 `<stateDir>/ai-billing.jsonl`（带 mtime/size 缓存，坏行静默跳过） */
-export function readBillingLedger(stateDir: string): BillingRecord[] {
-  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
-  if (dir === '') return []
-  const file = billingFileOf(dir)
+/** 读取单个 JSONL 账本文件（带 mtime/size 缓存，坏行静默跳过） */
+function readBillingJsonlFile(file: string): BillingRecord[] {
   if (!existsSync(file)) return []
   try {
     const st = statSync(file)
@@ -447,7 +502,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
           ? HOME_BILLING_PROJECT_NAME
           : (typeof o.projectName === 'string' && o.projectName.trim() !== ''
             ? o.projectName.trim()
-            : basename(project))
+            : remoteBaseName(rawProject || project))
         const label = typeof o.label === 'string' && o.label.trim() !== ''
           ? o.label.trim()
           : BILLING_CATEGORY_LABELS[category]
@@ -475,6 +530,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
         const toolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost >= 0
           ? o.toolCost
           : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0)
+        const sourceSessionId = typeof o.sourceSessionId === 'string' ? o.sourceSessionId.trim() : ''
         out.push({
           at,
           category,
@@ -493,11 +549,76 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
           fetches,
           toolCost,
           ...(audioMs > 0 ? { audioMs } : {}),
+          ...(sourceSessionId !== '' ? { sourceSessionId } : {}),
         })
       } catch { /* 坏行跳过 */ }
     }
-    if (ledgerCache.size > 32) ledgerCache.clear()
+    if (ledgerCache.size > 64) ledgerCache.clear()
     ledgerCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, records: out })
+    return out
+  } catch {
+    return []
+  }
+}
+
+/** 提取跨平台路径（兼容 `\` 与 `/`）的末段目录名 */
+function remoteBaseName(rawPath: string): string {
+  const cleaned = String(rawPath ?? '').trim().replace(/[\\/]+$/, '')
+  if (cleaned === '') return ''
+  const parts = cleaned.split(/[\\/]/).filter((p) => p !== '')
+  return parts.length > 0 ? parts[parts.length - 1] : ''
+}
+
+/** 读取 `<stateDir>/ai-billing.jsonl`（带 mtime/size 缓存，坏行静默跳过） */
+export function readBillingLedger(stateDir: string): BillingRecord[] {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') return []
+  return readBillingJsonlFile(billingFileOf(dir))
+}
+
+/**
+ * 将本机 `<stateDir>/ai-billing.jsonl` 按需原子镜像到 `<dataRoot>/shared/billing/ai-devices/<deviceId>.jsonl`。
+ * 源文件不存在/为空或与目标字节完全一致时跳过写盘，避免无效变更触发云同步。
+ */
+export function mirrorLocalAiBillingToShared(stateDir: string, dataRoot: string): boolean {
+  try {
+    const sDir = typeof stateDir === 'string' ? stateDir.trim() : ''
+    const dRoot = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+    if (sDir === '' || dRoot === '') return false
+    const src = billingFileOf(sDir)
+    if (!existsSync(src)) return false
+    const srcBuf = readFileSync(src)
+    if (srcBuf.length === 0) return false
+    const dstDir = sharedAiBillingDevicesDir(dRoot)
+    const dst = join(dstDir, `${billingDeviceIdOf(sDir)}.jsonl`)
+    if (existsSync(dst)) {
+      try {
+        if (readFileSync(dst).equals(srcBuf)) return false
+      } catch { /* 读目标失败时重写 */ }
+    }
+    mkdirSync(dstDir, { recursive: true })
+    writeFileAtomic(dst, srcBuf)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 扫描 `<dataRoot>/shared/billing/ai-devices/*.jsonl` 汇总全部设备直连记录（坏文件/坏行静默跳过） */
+export function readSharedBillingLedgers(dataRoot: string): BillingRecord[] {
+  const dRoot = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+  if (dRoot === '') return []
+  const dir = sharedAiBillingDevicesDir(dRoot)
+  if (!existsSync(dir)) return []
+  try {
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith('.jsonl'))
+      .sort()
+    const out: BillingRecord[] = []
+    for (const f of files) {
+      const records = readBillingJsonlFile(join(dir, f))
+      if (records.length > 0) out.push(...records)
+    }
     return out
   } catch {
     return []
@@ -506,7 +627,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
 
 /* ---------------- 来源 A：会话事件日志逐次折叠 + mtime/size 缓存 ---------------- */
 
-interface FoldedCallEvent {
+export interface FoldedCallEvent {
   at: number
   model: string
   in: number
@@ -519,6 +640,12 @@ interface FoldedCallEvent {
   searches: number
   fetches: number
   toolCost: number
+}
+
+export interface SharedImBillingSnapshot {
+  schema: 1
+  updatedAt: string
+  sessions: Record<string, FoldedCallEvent[]>
 }
 
 interface SessionFoldCacheEntry {
@@ -654,6 +781,174 @@ function readFoldedSessionCalls(
     } catch { /* ignore */ }
   }
   return []
+}
+
+function sumCallsTokens(calls: readonly FoldedCallEvent[]): number {
+  let sum = 0
+  for (const c of calls) sum += c.total
+  return sum
+}
+
+function isMoreCompleteCalls(candidate: readonly FoldedCallEvent[], current: readonly FoldedCallEvent[]): boolean {
+  if (candidate.length !== current.length) return candidate.length > current.length
+  return sumCallsTokens(candidate) > sumCallsTokens(current)
+}
+
+function normalizeFoldedCallEvent(raw: unknown): FoldedCallEvent | null {
+  if (raw == null || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const at = posInt(o.at)
+  const model = typeof o.model === 'string' ? o.model.trim() : ''
+  const inTok = posInt(o.in)
+  const cacheRead = posInt(o.cacheRead)
+  const cacheWrite = posInt(o.cacheWrite)
+  const outTok = posInt(o.out)
+  const total = inTok + cacheRead + cacheWrite + outTok || posInt(o.total)
+  const searches = posInt(o.searches)
+  const fetches = posInt(o.fetches)
+  const cost = posNum(o.cost)
+  const savedByCache = posNum(o.savedByCache)
+  const toolCost = posNum(o.toolCost)
+  if (total === 0 && searches === 0 && fetches === 0 && cost === 0 && toolCost === 0) return null
+  return {
+    at,
+    model,
+    in: inTok,
+    cacheRead,
+    cacheWrite,
+    out: outTok,
+    total,
+    cost,
+    savedByCache,
+    searches,
+    fetches,
+    toolCost,
+  }
+}
+
+/**
+ * 将本机全部已登记项目会话及首页工作台助手会话的折叠费用快照镜像至
+ * `<dataRoot>/shared/billing/im-sessions/<deviceId>.json`（内容未变化时跳过写盘）。
+ */
+export function mirrorLocalImBillingSnapshotsToShared(
+  stateDir: string,
+  dataRoot: string,
+  opts?: {
+    dshHome?: string
+    extraProjects?: Array<{ path: string; name?: string }>
+    readSessionEvents?: (sessionId: string) => unknown[]
+  },
+): boolean {
+  try {
+    const sDir = typeof stateDir === 'string' ? stateDir.trim() : ''
+    const dRoot = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+    if (sDir === '' || dRoot === '') return false
+
+    const projectDirs = new Map<string, string>()
+    for (const p of readRegisteredProjects(sDir)) {
+      projectDirs.set(dirKeyLocal(p.path), p.path)
+    }
+    for (const extra of opts?.extraProjects ?? []) {
+      const norm = normDirLocal(extra.path)
+      if (norm !== '' && !projectDirs.has(dirKeyLocal(norm))) {
+        projectDirs.set(dirKeyLocal(norm), norm)
+      }
+    }
+
+    const sessionMeta = new Map<string, number>()
+    for (const project of projectDirs.values()) {
+      if (!existsSync(project)) continue
+      for (const th of readIdeaThreads(project)) {
+        const sid = th.sessionId.trim()
+        if (sid === '') continue
+        const fallbackAt = parseIsoMs(th.updatedAt) || parseIsoMs(th.createdAt)
+        const prev = sessionMeta.get(sid) ?? 0
+        if (fallbackAt >= prev) sessionMeta.set(sid, fallbackAt)
+      }
+    }
+    const homeThreads = readIdeaThreads(HOME_IM_SCOPE, homeImThreadsFile(sDir))
+    for (const th of homeThreads) {
+      const sid = th.sessionId.trim()
+      if (sid === '') continue
+      const fallbackAt = parseIsoMs(th.updatedAt) || parseIsoMs(th.createdAt)
+      const prev = sessionMeta.get(sid) ?? 0
+      if (fallbackAt >= prev) sessionMeta.set(sid, fallbackAt)
+    }
+
+    const sortedIds = [...sessionMeta.keys()].sort()
+    const sessions: Record<string, FoldedCallEvent[]> = {}
+    let count = 0
+    for (const sid of sortedIds) {
+      const calls = readFoldedSessionCalls(sid, sessionMeta.get(sid) ?? 0, opts?.dshHome, opts?.readSessionEvents)
+      if (calls.length > 0) {
+        sessions[sid] = calls
+        count += 1
+      }
+    }
+    if (count === 0) return false
+
+    const dstDir = sharedImBillingDevicesDir(dRoot)
+    const dst = join(dstDir, `${billingDeviceIdOf(sDir)}.json`)
+    const nextSessionsJson = JSON.stringify(sessions)
+    if (existsSync(dst)) {
+      try {
+        const prev = JSON.parse(readFileSync(dst, 'utf8')) as { sessions?: unknown } | null
+        if (prev?.sessions != null && JSON.stringify(prev.sessions) === nextSessionsJson) {
+          return false
+        }
+      } catch { /* 旧文件损坏时重写 */ }
+    }
+
+    const payload: SharedImBillingSnapshot = {
+      schema: 1,
+      updatedAt: new Date().toISOString(),
+      sessions,
+    }
+    mkdirSync(dstDir, { recursive: true })
+    writeFileAtomic(dst, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 读取 `<dataRoot>/shared/billing/im-sessions/*.json` 合并各设备 IM 会话费用快照。
+ * 同一 `sessionId` 若存在于多设备快照中，优先保留事件条数更多（相同则总 Token 更大）的一份。
+ */
+export function readSharedImSessionCallsMap(dataRoot: string): Map<string, FoldedCallEvent[]> {
+  const out = new Map<string, FoldedCallEvent[]>()
+  const dRoot = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+  if (dRoot === '') return out
+  const dir = sharedImBillingDevicesDir(dRoot)
+  if (!existsSync(dir)) return out
+  try {
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .sort()
+    for (const f of files) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(dir, f), 'utf8')) as { sessions?: unknown } | null
+        const sessionsObj = parsed?.sessions
+        if (sessionsObj == null || typeof sessionsObj !== 'object' || Array.isArray(sessionsObj)) continue
+        for (const [rawSid, rawCalls] of Object.entries(sessionsObj as Record<string, unknown>)) {
+          const sid = rawSid.trim()
+          if (sid === '' || !Array.isArray(rawCalls)) continue
+          const calls: FoldedCallEvent[] = []
+          for (const item of rawCalls) {
+            const norm = normalizeFoldedCallEvent(item)
+            if (norm != null) calls.push(norm)
+          }
+          if (calls.length === 0) continue
+          const existing = out.get(sid)
+          if (existing == null || isMoreCompleteCalls(calls, existing)) {
+            out.set(sid, calls)
+          }
+        }
+      } catch { /* 坏文件静默跳过 */ }
+    }
+  } catch { /* ignore */ }
+  return out
 }
 
 function readRegisteredProjects(stateDir: string): Array<{ path: string; name: string; at: string }> {
@@ -947,6 +1242,19 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
   }
 
   const seenImSessions = new Set<string>()
+  const countedSessionIds = new Set<string>()
+  const sharedImCalls = typeof opts.dataRoot === 'string' && opts.dataRoot.trim() !== ''
+    ? readSharedImSessionCallsMap(opts.dataRoot)
+    : new Map<string, FoldedCallEvent[]>()
+
+  const resolveImSessionCalls = (sid: string, fallbackAt: number): FoldedCallEvent[] => {
+    const localCalls = readFoldedSessionCalls(sid, fallbackAt, opts.dshHome, opts.readSessionEvents)
+    const sharedCalls = sharedImCalls.get(sid)
+    if (sharedCalls != null && sharedCalls.length > 0 && isMoreCompleteCalls(sharedCalls, localCalls)) {
+      return sharedCalls
+    }
+    return localCalls
+  }
 
   // 1) 来源 A-1：全部已登记项目的 .plan-board/usage.json + im-threads.json
   for (const reg of projectMap.values()) {
@@ -979,6 +1287,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
         const cache = parseUsageCache(readFileSync(uFile, 'utf8'))
         for (const [sid, entry] of Object.entries(cache.sessions)) {
           if (entry.total <= 0 && entry.searches <= 0 && entry.fetches <= 0) continue
+          countedSessionIds.add(sid)
           const meta = sessionMetaById.get(sid)
           const at = entry.at > 0 ? entry.at : (meta?.at ?? 0)
           if (!inRange(at, range, startMs)) continue
@@ -1019,8 +1328,11 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
       if (sid === '' || seenImSessions.has(sid)) continue
       seenImSessions.add(sid)
       const fallbackAt = parseIsoMs(th.updatedAt) || parseIsoMs(th.createdAt)
-      const calls = readFoldedSessionCalls(sid, fallbackAt, opts.dshHome, opts.readSessionEvents)
+      const calls = resolveImSessionCalls(sid, fallbackAt)
       if (calls.length === 0) continue
+      if (calls.some((c) => c.total > 0 || c.searches > 0 || c.fetches > 0)) {
+        countedSessionIds.add(sid)
+      }
       const filtered = calls.filter((c) => inRange(c.at, range, startMs))
       if (filtered.length === 0) continue
       let inTok = 0; let cacheRead = 0; let cacheWrite = 0; let outTok = 0; let total = 0
@@ -1067,8 +1379,11 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     if (sid === '' || seenImSessions.has(sid)) continue
     seenImSessions.add(sid)
     const fallbackAt = parseIsoMs(th.updatedAt) || parseIsoMs(th.createdAt)
-    const calls = readFoldedSessionCalls(sid, fallbackAt, opts.dshHome, opts.readSessionEvents)
+    const calls = resolveImSessionCalls(sid, fallbackAt)
     if (calls.length === 0) continue
+    if (calls.some((c) => c.total > 0 || c.searches > 0 || c.fetches > 0)) {
+      countedSessionIds.add(sid)
+    }
     const filtered = calls.filter((c) => inRange(c.at, range, startMs))
     if (filtered.length === 0) continue
     let inTok = 0; let cacheRead = 0; let cacheWrite = 0; let outTok = 0; let total = 0
@@ -1106,18 +1421,70 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     }, { skipDaily: true, callWeight: Math.max(1, filtered.filter((c) => c.total > 0).length) })
   }
 
-  // 3) 来源 B：<stateDir>/ai-billing.jsonl（轻量直连调用流水）
-  for (const rec of readBillingLedger(opts.stateDir)) {
+  // 3) 来源 B：<stateDir>/ai-billing.jsonl + <dataRoot>/shared/billing/ai-devices/*.jsonl（轻量直连调用流水多端合账）
+  const localProjectByName = new Map<string, { path: string; name: string }>()
+  for (const reg of projectMap.values()) {
+    const exists = existsSync(reg.path)
+    const keys = [reg.name.trim().toLowerCase(), basename(reg.path).trim().toLowerCase()].filter((k) => k !== '')
+    for (const k of keys) {
+      const prev = localProjectByName.get(k)
+      if (prev == null || (!existsSync(prev.path) && exists)) {
+        localProjectByName.set(k, reg)
+      }
+    }
+  }
+
+  const localDirectRecords: BillingRecord[] = readBillingLedger(opts.stateDir)
+  const sharedDirectRecords: BillingRecord[] = typeof opts.dataRoot === 'string' && opts.dataRoot.trim() !== ''
+    ? readSharedBillingLedgers(opts.dataRoot)
+    : []
+  const directKeyOf = (rec: BillingRecord): string =>
+    `${rec.at}|${rec.category}|${rec.projectName}|${rec.label}|${rec.model}|${rec.total}|${roundMoney(rec.cost)}|${roundMoney(rec.toolCost)}|${posInt(rec.audioMs)}`
+
+  const localKeyCounts = new Map<string, number>()
+  const directRecords: BillingRecord[] = []
+  for (const rec of localDirectRecords) {
+    const k = directKeyOf(rec)
+    localKeyCounts.set(k, (localKeyCounts.get(k) ?? 0) + 1)
+    directRecords.push(rec)
+  }
+  const seenSharedOnlyKeys = new Set<string>()
+  for (const rec of sharedDirectRecords) {
+    const k = directKeyOf(rec)
+    const rem = localKeyCounts.get(k) ?? 0
+    if (rem > 0) {
+      localKeyCounts.set(k, rem - 1)
+      continue
+    }
+    if (seenSharedOnlyKeys.has(k)) continue
+    seenSharedOnlyKeys.add(k)
+    directRecords.push(rec)
+  }
+
+  for (const rec of directRecords) {
+    const srcSid = typeof rec.sourceSessionId === 'string' ? rec.sourceSessionId.trim() : ''
+    if (srcSid !== '' && countedSessionIds.has(srcSid)) continue
+
     if (!inRange(rec.at, range, startMs)) continue
     const isHome = rec.project === '' || rec.project === HOME_BILLING_PROJECT
-    const reg = isHome ? undefined : projectMap.get(dirKeyLocal(rec.project))
+    let targetProject = isHome ? HOME_BILLING_PROJECT : rec.project
+    let reg = isHome ? undefined : projectMap.get(dirKeyLocal(targetProject))
+    if (!isHome && reg == null && !existsSync(targetProject)) {
+      const byDisplay = localProjectByName.get(rec.projectName.trim().toLowerCase())
+      const byBase = localProjectByName.get(remoteBaseName(rec.project).toLowerCase())
+      const mapped = byDisplay ?? byBase
+      if (mapped != null) {
+        reg = mapped
+        targetProject = mapped.path
+      }
+    }
     const projectName = isHome
       ? HOME_BILLING_PROJECT_NAME
       : ((reg?.name && reg.name.trim() !== '' ? reg.name.trim() : '') || rec.projectName)
     addItem({
       at: rec.at,
       category: rec.category,
-      project: isHome ? HOME_BILLING_PROJECT : rec.project,
+      project: targetProject,
       projectName,
       isHome,
       label: rec.label,
@@ -1238,6 +1605,234 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
     byProject,
     daily,
     recent,
+  }
+}
+
+/* ---------------- 删除对话/项目前永久归档账单（幂等 + 绝不阻断主删除） ---------------- */
+
+export interface ArchiveImThreadBillingOptions {
+  stateDir: string
+  dataRoot?: string
+  thread: {
+    id: string
+    sessionId: string
+    title?: string | null
+    model?: string | null
+    createdAt?: string | null
+    updatedAt?: string | null
+  }
+  project: string
+  projectName: string
+  isHome: boolean
+  dshHome?: string
+  readSessionEvents?: (sessionId: string) => unknown[]
+}
+
+export interface ArchiveProjectBillingOptions {
+  stateDir: string
+  dataRoot?: string
+  projectDir: string
+  projectName?: string
+  dshHome?: string
+  readSessionEvents?: (sessionId: string) => unknown[]
+}
+
+function collectArchivedSourceSessionIds(stateDir: string): Set<string> {
+  const out = new Set<string>()
+  for (const r of readBillingLedger(stateDir)) {
+    const sid = typeof r.sourceSessionId === 'string' ? r.sourceSessionId.trim() : ''
+    if (sid !== '') out.add(sid)
+  }
+  return out
+}
+
+/**
+ * 删除 IM 对话前永久归档该会话的真实 AI 消费至 `<stateDir>/ai-billing.jsonl`：
+ *  - 优先读本机原始会话日志，缺失时自动回退共享 `shared/billing/im-sessions/` 快照；
+ *  - 按每条调用的原始时间戳归档，保证日柱状图与 `today / 7d / month / all` 口径精确一致；
+ *  - 严格按 `sourceSessionId` 幂等跳过，异常全程兜底绝不阻断对话删除。
+ */
+export function archiveImThreadBilling(opts: ArchiveImThreadBillingOptions): { archived: number } {
+  try {
+    const stateDir = typeof opts.stateDir === 'string' ? opts.stateDir.trim() : ''
+    const sid = String(opts.thread?.sessionId ?? '').trim()
+    if (stateDir === '' || sid === '') return { archived: 0 }
+
+    const existingSids = collectArchivedSourceSessionIds(stateDir)
+    if (existingSids.has(sid)) return { archived: 0 }
+
+    const fallbackAt = parseIsoMs(opts.thread.updatedAt ?? undefined) || parseIsoMs(opts.thread.createdAt ?? undefined)
+    let calls = readFoldedSessionCalls(sid, fallbackAt, opts.dshHome, opts.readSessionEvents)
+    const dataRoot = typeof opts.dataRoot === 'string' ? opts.dataRoot.trim() : ''
+    if (calls.length === 0 && dataRoot !== '') {
+      calls = readSharedImSessionCallsMap(dataRoot).get(sid) ?? []
+    }
+    const validCalls = calls.filter((c) => c.total > 0 || c.searches > 0 || c.fetches > 0)
+    if (validCalls.length === 0) return { archived: 0 }
+
+    const targetProject = opts.isHome ? HOME_BILLING_PROJECT : normDirLocal(opts.project)
+    let resolvedProjectName = opts.isHome
+      ? HOME_BILLING_PROJECT_NAME
+      : (typeof opts.projectName === 'string' ? opts.projectName.trim() : '')
+    if (!opts.isHome && targetProject !== '' && existsSync(targetProject)) {
+      if (resolvedProjectName === '' || resolvedProjectName === basename(targetProject)) {
+        try {
+          const bName = (load(targetProject).board?.plan?.name ?? '').trim()
+          if (bName !== '') resolvedProjectName = bName
+        } catch { /* ignore */ }
+      }
+    }
+    if (!opts.isHome && resolvedProjectName === '') {
+      resolvedProjectName = basename(targetProject)
+    }
+
+    const baseTitle = String(opts.thread.title ?? '').trim() || (opts.isHome ? '工作台助手对话' : '项目会话')
+    const label = baseTitle.endsWith('（已删对话）') ? baseTitle : `${baseTitle}（已删对话）`
+    const fallbackModel = typeof opts.thread.model === 'string' ? opts.thread.model.trim() : ''
+
+    let archived = 0
+    for (const c of validCalls) {
+      const rec = appendBillingRecord(stateDir, {
+        at: c.at > 0 ? c.at : (fallbackAt > 0 ? fallbackAt : Date.now()),
+        category: 'chat',
+        project: targetProject,
+        projectName: resolvedProjectName,
+        label,
+        model: c.model || fallbackModel,
+        in: c.in,
+        cacheRead: c.cacheRead,
+        cacheWrite: c.cacheWrite,
+        out: c.out,
+        total: c.total,
+        cost: c.cost,
+        savedByCache: c.savedByCache,
+        searches: c.searches,
+        fetches: c.fetches,
+        toolCost: c.toolCost,
+        sourceSessionId: sid,
+      })
+      if (rec != null) archived += 1
+    }
+
+    if (archived > 0 && dataRoot !== '') {
+      mirrorLocalAiBillingToShared(stateDir, dataRoot)
+    }
+    return { archived }
+  } catch {
+    return { archived: 0 }
+  }
+}
+
+/**
+ * 删除项目（`.plan-board` 或整项目目录）前，将该项目的 `.plan-board/usage.json` 与全部 `im-threads.json`
+ * 真实消耗按原始时间戳永久归档至 `<stateDir>/ai-billing.jsonl`（异常兜底绝不阻断删除）。
+ */
+export function archiveProjectBillingBeforeDelete(opts: ArchiveProjectBillingOptions): { archived: number } {
+  try {
+    const stateDir = typeof opts.stateDir === 'string' ? opts.stateDir.trim() : ''
+    const project = normDirLocal(opts.projectDir)
+    if (stateDir === '' || project === '' || !existsSync(project)) return { archived: 0 }
+
+    let board: Board | null = null
+    try { board = load(project).board } catch { board = null }
+    const projectName = (board?.plan?.name ?? '').trim()
+      || (typeof opts.projectName === 'string' ? opts.projectName.trim() : '')
+      || basename(project)
+
+    const unitById = new Map<string, Unit>()
+    const reviewChildIds = new Set<string>()
+    if (board != null) {
+      for (const n of board.nodes) {
+        unitById.set(n.id, n)
+        const rcid = typeof n.review?.childId === 'string' ? n.review.childId.trim() : ''
+        if (rcid !== '') reviewChildIds.add(rcid)
+      }
+    }
+
+    const sessionMetaById = new Map<string, { role: 'write' | 'review'; unitId: string; at: number }>()
+    for (const s of readSessions(project)) {
+      sessionMetaById.set(s.childId, { role: s.role, unitId: s.id, at: parseIsoMs(s.at) })
+    }
+
+    const existingSids = collectArchivedSourceSessionIds(stateDir)
+    let archived = 0
+
+    // 1) 归档 .plan-board/usage.json
+    const uFile = usageFileOf(project)
+    if (existsSync(uFile)) {
+      try {
+        const cache = parseUsageCache(readFileSync(uFile, 'utf8'))
+        for (const [sid, entry] of Object.entries(cache.sessions)) {
+          if (entry.total <= 0 && entry.searches <= 0 && entry.fetches <= 0) continue
+          if (existingSids.has(sid)) continue
+          const meta = sessionMetaById.get(sid)
+          const at = entry.at > 0 ? entry.at : (meta?.at ?? 0)
+          const ownerRaw = cache.owner[sid] ?? meta?.unitId ?? ''
+          const { category, unitId } = classifyUsageSession(
+            sid,
+            ownerRaw,
+            meta?.role,
+            reviewChildIds,
+            board?.nodes ?? [],
+            unitById,
+          )
+          const unit = unitId !== '' ? unitById.get(unitId) : undefined
+          const unitLabel = unit != null && unit.title.trim() !== ''
+            ? `${unit.title.trim()} (${unitId})`
+            : (unitId || sid)
+          const label = unitLabel.endsWith('（已删项目）') ? unitLabel : `${unitLabel}（已删项目）`
+          const model = primaryModelOf(entry.models)
+          const savedByCache = entrySavedByCache(entry)
+          const rec = appendBillingRecord(stateDir, {
+            at: at > 0 ? at : Date.now(),
+            category,
+            project,
+            projectName,
+            label,
+            model,
+            in: entry.in,
+            cacheRead: entry.cacheRead,
+            cacheWrite: entry.cacheWrite,
+            out: entry.out,
+            total: entry.total,
+            cost: entry.cost,
+            toolCost: entry.toolCost,
+            savedByCache,
+            searches: entry.searches,
+            fetches: entry.fetches,
+            sourceSessionId: sid,
+          })
+          if (rec != null) {
+            archived += 1
+            existingSids.add(sid)
+          }
+        }
+      } catch { /* usage.json 损坏时静默跳过 */ }
+    }
+
+    // 2) 归档项目全部 im-threads.json 会话
+    const dataRoot = typeof opts.dataRoot === 'string' ? opts.dataRoot.trim() : ''
+    const threads = readIdeaThreads(project)
+    for (const th of threads) {
+      const r = archiveImThreadBilling({
+        stateDir,
+        dataRoot: dataRoot !== '' ? dataRoot : undefined,
+        thread: th,
+        project,
+        projectName,
+        isHome: false,
+        dshHome: opts.dshHome,
+        readSessionEvents: opts.readSessionEvents,
+      })
+      archived += r.archived
+    }
+
+    if (archived > 0 && dataRoot !== '') {
+      mirrorLocalAiBillingToShared(stateDir, dataRoot)
+    }
+    return { archived }
+  } catch {
+    return { archived: 0 }
   }
 }
 

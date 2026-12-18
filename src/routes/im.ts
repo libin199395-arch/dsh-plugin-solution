@@ -26,6 +26,7 @@ import {
   resolve as resolvePath,
 } from 'node:path'
 import { inflight } from '../control.js'
+import { archiveImThreadBilling, HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME } from '../billing.js'
 import { cancelPendingConfirmAction, clearPendingConfirmsForThread, executePendingConfirmAction, getPendingConfirmStatus, listPendingApprovals } from '../host-tools.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
@@ -1881,8 +1882,23 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const delOutcome = await withLock(lockKey, () => {
           const existing = readIdeaThreads(scopeProject, threadsFile).find((t) => t.id === threadId)
           const deletedSessionId = String(existing?.sessionId ?? '').trim()
+          let archivedBilling = 0
+          if (existing != null) {
+            try {
+              archivedBilling = archiveImThreadBilling({
+                stateDir: deps.stateDir,
+                dataRoot: assetRootOf(deps),
+                thread: existing,
+                project: isHome ? HOME_BILLING_PROJECT : scopeProject,
+                projectName: isHome ? HOME_BILLING_PROJECT_NAME : baseName(scopeProject),
+                isHome,
+                dshHome: deps.dshHome,
+                readSessionEvents: deps.readSessionEvents,
+              }).archived
+            } catch { /* 账单归档异常不阻断对话删除 */ }
+          }
           const r = deleteIdeaThread(scopeProject, threadId, threadsFile)
-          return { r, deletedSessionId }
+          return { r, deletedSessionId, archivedBilling }
         })
         if (!delOutcome.r.ok) {
           return sendErr(res, delOutcome.r.code === 'FORBIDDEN' ? 403 : 404, delOutcome.r.error)
@@ -1901,6 +1917,9 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           try { deleteImHistorySnapshot(projectImHistoryDir(scopeProject), threadId) } catch { /* ignore */ }
           try { deleteImSessionSeed(projectImSeedsDir(scopeProject), threadId) } catch { /* ignore */ }
           try { deps.cloudDaemon?.notifyLocalProjectWrite(scopeProject) } catch { /* ignore */ }
+          if (delOutcome.archivedBilling > 0) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+          }
         }
         if (delOutcome.deletedSessionId !== '') {
           try {

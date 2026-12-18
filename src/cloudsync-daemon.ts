@@ -63,6 +63,8 @@ export interface CloudSyncDaemonIntervals {
   afterRunPushMs?: number
   /** 正常在线周期巡检间隔（默认 60000ms） */
   pollIntervalMs?: number
+  /** 华为云 OBS 连续空闲（>= 3 轮无变更）时的周期巡检间隔（默认 180000ms，即 3 分钟） */
+  obsIdlePollIntervalMs?: number
   /** 连续网络失败时的周期巡检退避阶梯（默认 [60s, 120s, 300s]） */
   pollBackoffMs?: readonly number[]
   /** 推送网络失败重试退避阶梯（默认 [15s, 30s, 60s]） */
@@ -112,6 +114,8 @@ const DEFAULT_DEBOUNCE_PUSH_MS = 15_000
 const DEFAULT_RUNNING_RECHECK_MS = 5_000
 const DEFAULT_AFTER_RUN_PUSH_MS = 3_000
 const DEFAULT_POLL_INTERVAL_MS = 60_000
+const DEFAULT_OBS_IDLE_POLL_INTERVAL_MS = 180_000
+const OBS_IDLE_POLL_THRESHOLD = 3
 const DEFAULT_POLL_BACKOFF_MS = [60_000, 120_000, 300_000] as const
 const DEFAULT_PUSH_RETRY_DELAYS_MS = [15_000, 30_000, 60_000] as const
 
@@ -194,6 +198,10 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   const runningRecheckMs = opts.intervals?.runningRecheckMs ?? DEFAULT_RUNNING_RECHECK_MS
   const afterRunPushMs = opts.intervals?.afterRunPushMs ?? DEFAULT_AFTER_RUN_PUSH_MS
   const pollIntervalMs = opts.intervals?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const obsIdlePollIntervalMs = opts.intervals?.obsIdlePollIntervalMs
+    ?? (opts.intervals?.pollIntervalMs != null
+      ? Math.max(pollIntervalMs, pollIntervalMs * 3)
+      : DEFAULT_OBS_IDLE_POLL_INTERVAL_MS)
   const pollBackoffMs: readonly number[] = opts.intervals?.pollBackoffMs != null && opts.intervals.pollBackoffMs.length > 0
     ? opts.intervals.pollBackoffMs
     : (opts.intervals?.pollIntervalMs != null
@@ -226,6 +234,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   let conflicts: CloudSyncConflictItem[] = []
 
   let consecutivePollFailures = 0
+  let consecutiveIdlePolls = 0
   let pushRetryCount = 0
   let recheckPendingAfterCycle = false
 
@@ -334,15 +343,31 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     pollTimer = clearTimer(pollTimer)
     if (stopped || !autoStart) return
     const st = readStatus()
+    provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
     if (!connected || !autoSync) return
-    const idx = Math.min(consecutivePollFailures, pollBackoffMs.length - 1)
-    const delay = pollBackoffMs[idx] ?? pollIntervalMs
+    let delay: number
+    if (consecutivePollFailures > 0) {
+      const idx = Math.min(consecutivePollFailures, pollBackoffMs.length - 1)
+      delay = pollBackoffMs[idx] ?? pollIntervalMs
+    } else if (provider === 'huawei-obs' && consecutiveIdlePolls >= OBS_IDLE_POLL_THRESHOLD) {
+      delay = obsIdlePollIntervalMs
+    } else {
+      delay = pollBackoffMs[0] ?? pollIntervalMs
+    }
     pollTimer = setTimeout(() => {
       pollTimer = null
       runSafely(syncAllCycle)
     }, Math.max(10, delay))
+  }
+
+  const resetIdlePollBackoff = (reschedule = false): void => {
+    const wasBackedOff = consecutiveIdlePolls >= OBS_IDLE_POLL_THRESHOLD
+    consecutiveIdlePolls = 0
+    if (reschedule && wasBackedOff && pollTimer != null && !stopped && autoStart && !syncing) {
+      scheduleNextPoll()
+    }
   }
 
   const scheduleRunningRecheck = (): void => {
@@ -396,6 +421,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
   const syncAllCycle = async (): Promise<void> => {
     if (stopped) return
     const st = readStatus()
+    provider = st.provider
     connected = st.connected
     autoSync = st.autoSync
     if (!connected || !autoSync) return
@@ -633,16 +659,37 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         removePendingProject(targetDir, item.projectName)
       }
 
+      const prevConflictsSig = conflicts
+        .map((c) => `${c.scope}:${c.name}:${c.localVersion}:${c.remoteVersion}:${c.baseVersion}`)
+        .sort()
+        .join('|')
       if (!abortedEarly) {
         conflicts = nextConflicts
       } else {
         for (const c of nextConflicts) upsertConflict(c)
       }
+      const nextConflictsSig = conflicts
+        .map((c) => `${c.scope}:${c.name}:${c.localVersion}:${c.remoteVersion}:${c.baseVersion}`)
+        .sort()
+        .join('|')
 
       const nowIso = new Date().toISOString()
       lastSyncAt = nowIso
       lastError = partialError
       consecutivePollFailures = 0
+
+      const hadActivity = pulledNames.length > 0
+        || pushedNames.length > 0
+        || assetsPulled
+        || assetsPushed
+        || nextConflictsSig !== prevConflictsSig
+        || partialError != null
+        || abortedEarly
+      if (st.provider === 'huawei-obs' && !hadActivity) {
+        consecutiveIdlePolls += 1
+      } else {
+        consecutiveIdlePolls = 0
+      }
 
       if (pulledNames.length > 0 || assetsPulled) {
         lastPullSeq += 1
@@ -660,6 +707,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     } catch (e) {
       lastError = errMessage(e)
       consecutivePollFailures += 1
+      consecutiveIdlePolls = 0
       opts.log?.('cloudsync-daemon cycle failed: ' + lastError)
     } finally {
       syncing = false
@@ -804,6 +852,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         lastSyncAt = nowIso
         lastPushAt = nowIso
         lastPushedSummary = summarizePush(pushedNames, assetsPushed)
+        resetIdlePollBackoff(true)
       }
       if (hadError) {
         lastError = errText
@@ -844,6 +893,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     if (isDeletedName(name)) clearDeletedProject(name)
     pendingProjects.set(key, { dir, name })
     pushRetryCount = 0
+    resetIdlePollBackoff(true)
 
     const st = readStatus()
     connected = st.connected
@@ -862,6 +912,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     if (stopped) return
     pendingAssets = true
     pushRetryCount = 0
+    resetIdlePollBackoff(true)
 
     const st = readStatus()
     connected = st.connected
@@ -939,6 +990,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
       return
     }
     consecutivePollFailures = 0
+    consecutiveIdlePolls = 0
     pushRetryCount = 0
     if (autoStart) {
       startupTimer = setTimeout(() => {
@@ -971,6 +1023,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
     lastSyncAt = nowIso
     lastError = null
     pushRetryCount = 0
+    resetIdlePollBackoff(true)
   }
 
   const getState = (): CloudAutoSyncState => {

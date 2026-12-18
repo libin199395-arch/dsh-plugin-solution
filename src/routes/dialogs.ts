@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { basename as baseName, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { archiveProjectBillingBeforeDelete } from '../billing.js'
 import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../cloudsync.js'
 import { applyScenarioKnowledgeToProject } from '../knowledge.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
@@ -1452,6 +1453,16 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               return sendErr(res, 400, '外部目录不支持一并删除本地文件夹，仅支持移出工作台')
             }
           }
+          let archivedBilling = 0
+          try {
+            archivedBilling = archiveProjectBillingBeforeDelete({
+              stateDir: deps.stateDir,
+              dataRoot: assetRootOf(deps),
+              projectDir: project,
+              dshHome: deps.dshHome,
+              readSessionEvents: deps.readSessionEvents,
+            }).archived
+          } catch { /* 账单归档异常不阻断项目删除 */ }
           const boardDir = join(project, '.plan-board')
           let removed = false
           let deletedFolder = false
@@ -1483,6 +1494,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             await disposeImHandlesForProject(project)
           } catch { /* 句柄释放异常不阻断删除响应 */ }
           deps.cloudDaemon?.markProjectDeletedLocally(folderName)
+          if (archivedBilling > 0) {
+            try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
+          }
           let deletedCloud = false
           let cloudDeleteWarning: string | undefined
           if (deleteCloud) {

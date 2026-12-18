@@ -1415,6 +1415,25 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-bill-row-link:hover{background:#222227}
 [data-sw-theme="dark"] .sw-bill-svg line{stroke:#2a2a2f !important}
 [data-sw-theme="dark"] .sw-bill-svg text{fill:#9a9aa3 !important}
+[data-sw-theme="dark"] .sw-bill-obs-badge{background:#141416;border-color:#2a2a2f;color:#d4d4d8}
+[data-sw-theme="dark"] .sw-bill-obs-badge.tier{background:#212125;color:#a1a1aa}
+[data-sw-theme="dark"] .sw-bill-obs-cell,
+[data-sw-theme="dark"] .sw-bill-obs-cfg{background:#141416;border-color:#2a2a2f;color:#ececf1}
+[data-sw-theme="dark"] .sw-bill-obs-cell-v{color:#f4f4f6}
+[data-sw-theme="dark"] .sw-bill-obs-cell-l,
+[data-sw-theme="dark"] .sw-bill-obs-cell-cost,
+[data-sw-theme="dark"] .sw-bill-obs-cfg-l,
+[data-sw-theme="dark"] .sw-bill-obs-field>span,
+[data-sw-theme="dark"] .sw-bill-obs-pack-top{color:#b4b4bd}
+[data-sw-theme="dark"] .sw-bill-obs-cell-sub,
+[data-sw-theme="dark"] .sw-bill-obs-foot{color:#9a9aa3}
+[data-sw-theme="dark"] .sw-bill-obs-pack-track{background:#2a2a2f}
+[data-sw-theme="dark"] .sw-bill-obs-over{color:#f87171}
+[data-sw-theme="dark"] .sw-bill-obs-field>input{background:#1b1b1e;border-color:#35353c;color:#f4f4f6}
+[data-sw-theme="dark"] .sw-bill-obs-field>input:focus{border-color:#60a5fa;box-shadow:0 0 0 2px rgba(96,165,250,.2)}
+[data-sw-theme="dark"] .sw-bill-obs-form-err{background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.35);color:#fca5a5}
+[data-sw-theme="dark"] .sw-bill-obs-save-btn{background:#2563eb;border-color:#2563eb;color:#fff}
+[data-sw-theme="dark"] .sw-bill-obs-save-btn:hover:not(:disabled){background:#1d4ed8;border-color:#1d4ed8}
 
 /* 云同步弹窗 */
 [data-sw-theme="dark"] .sw-cs-card,

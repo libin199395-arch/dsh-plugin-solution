@@ -9,7 +9,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { API, apiGet } from './http.js'
+import { API, apiGet, apiPost } from './http.js'
 import type {
   BillingCategory,
   BillingCategoryRow,
@@ -19,8 +19,14 @@ import type {
   BillingRecentItem,
   BillingSummary,
 } from '../billing.js'
+import type { ObsBillingConfig, ObsBillingSummary } from '../cloudsync.js'
+import { ObsBillingCard } from './obs-billing-card.js'
 
-export type BillingSummaryResponse = BillingSummary & { ok?: boolean; error?: string }
+export type BillingSummaryResponse = BillingSummary & {
+  ok?: boolean
+  error?: string
+  cloudObs?: ObsBillingSummary | null
+}
 
 const RANGE_OPTIONS: ReadonlyArray<{ id: BillingRange; label: string }> = [
   { id: 'today', label: '今日' },
@@ -227,14 +233,64 @@ export interface BillingModalProps {
 export function BillingModal(props: BillingModalProps): unknown {
   const [range, setRange] = useState<BillingRange>('month')
   const [tab, setTab] = useState<'projects' | 'recent'>('projects')
-  const [data, setData] = useState<BillingSummary | null>(null)
+  const [data, setData] = useState<BillingSummaryResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [exporting, setExporting] = useState(false)
+  const [obsRefreshing, setObsRefreshing] = useState(false)
+  const [obsSaving, setObsSaving] = useState(false)
   const maskDownRef = useRef(false)
   const mountedRef = useRef(true)
+  const rangeRef = useRef<BillingRange>(range)
+  rangeRef.current = range
   const onMonthCostRef = useRef(props.onMonthCost)
   onMonthCostRef.current = props.onMonthCost
+
+  const refreshObsStorage = async (silent: boolean): Promise<void> => {
+    setObsRefreshing(true)
+    try {
+      const res = await apiPost<{ ok?: boolean; error?: string; cloudObs?: ObsBillingSummary | null }>(
+        API + '/billing/obs-refresh-storage',
+        { range: rangeRef.current },
+      )
+      if (!mountedRef.current) return
+      if (res.ok !== true) {
+        if (!silent) props.toast(String(res.error ?? '校准华为云 OBS 容量失败'))
+        return
+      }
+      setData((prev) => (prev != null ? { ...prev, cloudObs: res.cloudObs ?? null } : prev))
+      if (!silent) props.toast('已校准华为云 OBS 云端容量')
+    } catch (e) {
+      if (!mountedRef.current) return
+      if (!silent) props.toast('校准华为云 OBS 容量失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      if (mountedRef.current) setObsRefreshing(false)
+    }
+  }
+
+  const saveObsConfig = async (patch: Partial<ObsBillingConfig>): Promise<boolean> => {
+    setObsSaving(true)
+    try {
+      const res = await apiPost<{ ok?: boolean; error?: string; cloudObs?: ObsBillingSummary | null }>(
+        API + '/billing/obs-config',
+        { ...patch, range: rangeRef.current },
+      )
+      if (!mountedRef.current) return false
+      if (res.ok !== true) {
+        props.toast(String(res.error ?? '保存华为云 OBS 计费配置失败'))
+        return false
+      }
+      setData((prev) => (prev != null ? { ...prev, cloudObs: res.cloudObs ?? null } : prev))
+      props.toast('华为云 OBS 计费配置已保存')
+      return true
+    } catch (e) {
+      if (!mountedRef.current) return false
+      props.toast('保存华为云 OBS 计费配置失败：' + (e instanceof Error ? e.message : String(e)))
+      return false
+    } finally {
+      if (mountedRef.current) setObsSaving(false)
+    }
+  }
 
   const fetchSummary = async (targetRange: BillingRange): Promise<void> => {
     setLoading(true)
@@ -418,6 +474,19 @@ export function BillingModal(props: BillingModalProps): unknown {
             ),
           ),
         ),
+
+        // 华为云 OBS 费用估算专卡（仅当已连接华为云 OBS 时渲染）
+        data?.cloudObs != null
+          ? h(ObsBillingCard, {
+            summary: data.cloudObs,
+            range,
+            refreshing: obsRefreshing,
+            saving: obsSaving,
+            formatCost: formatBillingCost,
+            onRefreshStorage: () => refreshObsStorage(false),
+            onSaveConfig: saveObsConfig,
+          })
+          : null,
 
         // 可视化双块（纯 CSS 横向占比 + 纯 SVG 柱状图）
         h('section', { className: 'sw-bill-charts', 'aria-label': '费用分布与趋势' },

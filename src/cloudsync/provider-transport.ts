@@ -2,9 +2,10 @@
  * 多云会话解析与统一远端原语分发层（adapter 层）：
  * 透明路由 Microsoft OneDrive（Graph API）与华为云 OBS（REST API + V2 签名）。
  */
-import { existsSync, statSync } from 'node:fs'
-import { basename, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { safeNamePart } from '../cover.js'
+import { writeFileAtomic } from '../fsretry.js'
 import {
   assertNotAborted,
   type CloudProviderId,
@@ -33,6 +34,7 @@ import {
   type RemoteDriveItem,
   requestWithRetry,
   SYNC_MANIFEST_NAME,
+  SYNC_MANIFEST_SCHEMA,
   type SyncManifest,
   type SyncStatus,
   toPublicStatus,
@@ -42,18 +44,257 @@ import {
   writeAuthFile,
 } from './auth-transport.js'
 import {
+  encodeObsObjectKey,
   obsDeleteFile,
   obsDeletePrefix,
   obsDownloadFile,
+  obsDownloadFileConditional,
   obsListFolder,
   obsRenamePrefix,
+  type ObsRequestOptions,
   obsUploadFile,
   verifyObsConnection,
 } from './obs-transport.js'
+import { recordObsTraffic } from './obs-billing.js'
+
+/** 华为云 OBS `.sync-manifest.json` ETag 缓存上限（超出按最老条目逐出） */
+export const OBS_MANIFEST_CACHE_MAX = 512
+
+/** 华为云 OBS manifest ETag 持久化缓存文件名（位于 `<stateDir>/obs-manifest-cache.json`） */
+export const OBS_MANIFEST_CACHE_FILE = 'obs-manifest-cache.json'
+
+const OBS_MANIFEST_CACHE_SCHEMA = 1
+const OBS_MANIFEST_CACHE_FLUSH_MS = 300
+
+interface ObsManifestCacheEntry {
+  etag: string
+  manifest: SyncManifest
+}
+
+interface ObsManifestCacheStore {
+  dir: string
+  loaded: boolean
+  dirty: boolean
+  entries: Map<string, ObsManifestCacheEntry>
+  timer: ReturnType<typeof setTimeout> | null
+}
+
+const obsManifestCacheStores = new Map<string, ObsManifestCacheStore>()
+let obsManifestCacheBeforeExitHooked = false
+
+function obsManifestStoreKey(stateDir: string | undefined): { key: string; dir: string } {
+  const dir = typeof stateDir === 'string' ? stateDir.trim() : ''
+  if (dir === '') return { key: '', dir: '' }
+  const abs = resolve(dir)
+  return { key: process.platform === 'win32' ? abs.toLowerCase() : abs, dir }
+}
+
+function isValidCachedManifest(raw: unknown): raw is SyncManifest {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const obj = raw as Record<string, unknown>
+  if (obj.schema !== SYNC_MANIFEST_SCHEMA) return false
+  if (typeof obj.boardVersion !== 'number' || !Number.isFinite(obj.boardVersion)) return false
+  if (typeof obj.updatedAt !== 'string') return false
+  if (obj.files == null || typeof obj.files !== 'object' || Array.isArray(obj.files)) return false
+  return true
+}
+
+function cloneSyncManifest(m: SyncManifest): SyncManifest {
+  const files: SyncManifest['files'] = {}
+  for (const [k, v] of Object.entries(m.files)) {
+    files[k] = { ...v }
+  }
+  return { ...m, files }
+}
+
+function ensureObsManifestCacheBeforeExitHook(): void {
+  if (obsManifestCacheBeforeExitHooked) return
+  obsManifestCacheBeforeExitHooked = true
+  try {
+    process.once('beforeExit', () => {
+      flushObsManifestCache()
+    })
+  } catch { /* ignore */ }
+}
+
+function ensureObsManifestStore(stateDir: string | undefined): ObsManifestCacheStore {
+  const { key, dir } = obsManifestStoreKey(stateDir)
+  let store = obsManifestCacheStores.get(key)
+  if (store == null) {
+    store = { dir, loaded: dir === '', dirty: false, entries: new Map(), timer: null }
+    obsManifestCacheStores.set(key, store)
+  }
+  if (!store.loaded && store.dir !== '') {
+    store.loaded = true
+    try {
+      const file = join(store.dir, OBS_MANIFEST_CACHE_FILE)
+      if (existsSync(file)) {
+        const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
+        if (raw != null && typeof raw === 'object' && !Array.isArray(raw)) {
+          const obj = raw as { schema?: unknown; entries?: unknown }
+          if (obj.schema === OBS_MANIFEST_CACHE_SCHEMA && obj.entries != null && typeof obj.entries === 'object' && !Array.isArray(obj.entries)) {
+            for (const [k, v] of Object.entries(obj.entries as Record<string, unknown>)) {
+              if (k === '' || v == null || typeof v !== 'object' || Array.isArray(v)) continue
+              const rec = v as { etag?: unknown; manifest?: unknown }
+              const etag = typeof rec.etag === 'string' ? rec.etag.trim() : ''
+              if (etag === '' || !isValidCachedManifest(rec.manifest)) continue
+              while (store.entries.size >= OBS_MANIFEST_CACHE_MAX) {
+                const oldest = store.entries.keys().next().value
+                if (oldest === undefined) break
+                store.entries.delete(oldest)
+              }
+              store.entries.set(k, { etag, manifest: cloneSyncManifest(rec.manifest) })
+            }
+          }
+        }
+      }
+    } catch { /* 磁盘缓存损坏或读取失败静默忽略 */ }
+  }
+  return store
+}
+
+function writeObsManifestStoreToDisk(store: ObsManifestCacheStore): void {
+  if (store.dir === '' || !store.dirty) return
+  store.dirty = false
+  try {
+    const entries: Record<string, ObsManifestCacheEntry> = {}
+    for (const [k, v] of store.entries.entries()) {
+      entries[k] = v
+    }
+    mkdirSync(store.dir, { recursive: true })
+    writeFileAtomic(
+      join(store.dir, OBS_MANIFEST_CACHE_FILE),
+      JSON.stringify({ schema: OBS_MANIFEST_CACHE_SCHEMA, entries }),
+      'utf8',
+    )
+  } catch { /* 持久化缓存失败不影响云同步主链路 */ }
+}
+
+function scheduleObsManifestCacheFlush(store: ObsManifestCacheStore): void {
+  if (store.dir === '') return
+  store.dirty = true
+  ensureObsManifestCacheBeforeExitHook()
+  if (store.timer != null) clearTimeout(store.timer)
+  store.timer = setTimeout(() => {
+    store.timer = null
+    writeObsManifestStoreToDisk(store)
+  }, OBS_MANIFEST_CACHE_FLUSH_MS)
+  store.timer.unref?.()
+}
+
+function obsManifestCacheKey(obs: ObsAuthConfig, remotePath: string): string {
+  return `${normalizeObsEndpoint(obs.endpoint)}::${obs.bucket}::${encodeObsObjectKey(remotePath)}`
+}
+
+function obsManifestPrefixKey(obs: ObsAuthConfig, remoteDirPath: string): string {
+  const encodedDir = encodeObsObjectKey(remoteDirPath)
+  const ep = normalizeObsEndpoint(obs.endpoint)
+  return encodedDir === '' ? `${ep}::${obs.bucket}::` : `${ep}::${obs.bucket}::${encodedDir}/`
+}
+
+function isSyncManifestRemotePath(remotePath: string): boolean {
+  const norm = String(remotePath ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  return norm === SYNC_MANIFEST_NAME || norm.endsWith('/' + SYNC_MANIFEST_NAME)
+}
+
+function getObsManifestCache(stateDir: string | undefined, key: string): ObsManifestCacheEntry | undefined {
+  return ensureObsManifestStore(stateDir).entries.get(key)
+}
+
+function setObsManifestCache(stateDir: string | undefined, key: string, etag: string, manifest: SyncManifest): void {
+  const cleanEtag = etag.trim()
+  if (cleanEtag === '') return
+  const store = ensureObsManifestStore(stateDir)
+  const prev = store.entries.get(key)
+  const unchanged = prev != null
+    && prev.etag === cleanEtag
+    && prev.manifest.updatedAt === manifest.updatedAt
+    && prev.manifest.boardVersion === manifest.boardVersion
+  if (prev != null) store.entries.delete(key)
+  while (store.entries.size >= OBS_MANIFEST_CACHE_MAX) {
+    const oldest = store.entries.keys().next().value
+    if (oldest === undefined) break
+    store.entries.delete(oldest)
+  }
+  store.entries.set(key, { etag: cleanEtag, manifest: cloneSyncManifest(manifest) })
+  if (!unchanged) {
+    scheduleObsManifestCacheFlush(store)
+  }
+}
+
+function deleteObsManifestCacheKey(stateDir: string | undefined, key: string): void {
+  const store = ensureObsManifestStore(stateDir)
+  if (store.entries.delete(key)) {
+    scheduleObsManifestCacheFlush(store)
+  }
+}
+
+function invalidateObsManifestCacheByPrefix(stateDir: string | undefined, obs: ObsAuthConfig, remoteDirPath: string): void {
+  try {
+    const store = ensureObsManifestStore(stateDir)
+    const prefix = obsManifestPrefixKey(obs, remoteDirPath)
+    const exactKey = obsManifestCacheKey(obs, remoteDirPath)
+    let removed = false
+    for (const key of [...store.entries.keys()]) {
+      if (key === exactKey || key.startsWith(prefix)) {
+        store.entries.delete(key)
+        removed = true
+      }
+    }
+    if (removed) scheduleObsManifestCacheFlush(store)
+  } catch { /* 清理阶段忽略非法路径或配置 */ }
+}
+
+/** 同步将待落盘的 OBS manifest ETag 缓存原子写入 `<stateDir>/obs-manifest-cache.json` */
+export function flushObsManifestCache(stateDir?: string): void {
+  if (typeof stateDir === 'string') {
+    const { key } = obsManifestStoreKey(stateDir)
+    if (key === '') return
+    const store = obsManifestCacheStores.get(key)
+    if (store == null) return
+    if (store.timer != null) {
+      clearTimeout(store.timer)
+      store.timer = null
+    }
+    writeObsManifestStoreToDisk(store)
+    return
+  }
+  for (const store of obsManifestCacheStores.values()) {
+    if (store.timer != null) {
+      clearTimeout(store.timer)
+      store.timer = null
+    }
+    writeObsManifestStoreToDisk(store)
+  }
+}
+
+/** 清空华为云 OBS manifest ETag 内存缓存与防抖定时器（不删除已落盘文件，供单测隔离与模拟重启使用） */
+export function clearObsManifestCacheForTest(): void {
+  for (const store of obsManifestCacheStores.values()) {
+    if (store.timer != null) {
+      clearTimeout(store.timer)
+      store.timer = null
+    }
+  }
+  obsManifestCacheStores.clear()
+}
 
 export type CloudSession =
   | { provider: 'onedrive'; token: string; remoteRoot: string; proxyUrl?: string }
-  | { provider: 'huawei-obs'; obs: ObsAuthConfig; remoteRoot: string; proxyUrl?: string }
+  | { provider: 'huawei-obs'; obs: ObsAuthConfig; remoteRoot: string; proxyUrl?: string; stateDir?: string }
+
+function obsMetricsHook(stateDir: string | undefined, bucket: string): ObsRequestOptions['onMetrics'] {
+  if (typeof stateDir !== 'string' || stateDir.trim() === '') return undefined
+  return (ev) => {
+    recordObsTraffic(stateDir, {
+      bucket,
+      reqClass: ev.reqClass,
+      requests: ev.requests,
+      egressBytes: ev.egressBytes,
+      ingressBytes: ev.ingressBytes,
+    })
+  }
+}
 
 export interface CloudTargetDescriptor {
   provider: CloudProviderId
@@ -167,6 +408,7 @@ export async function connectHuaweiObs(
     fetchFn,
     proxyUrl,
     baseDelayMs: input.retryDelayMs ?? (fetchFn != null ? 0 : undefined),
+    onMetrics: obsMetricsHook(stateDir, candidateObs.bucket),
   })
 
   const nowIso = new Date().toISOString()
@@ -203,6 +445,7 @@ export async function resolveCloudSession(
       provider: 'huawei-obs',
       obs,
       remoteRoot: cfg.remoteRoot,
+      stateDir,
       ...(cfg.proxyUrl ? { proxyUrl: cfg.proxyUrl } : {}),
     }
   }
@@ -225,12 +468,26 @@ export async function cloudUploadFile(
   signal?: AbortSignal,
 ): Promise<{ size: number; id?: string; etag?: string }> {
   if (session.provider === 'huawei-obs') {
-    return obsUploadFile(session.obs, remotePath, buf, {
+    const uploaded = await obsUploadFile(session.obs, remotePath, buf, {
       fetchFn,
       proxyUrl: session.proxyUrl,
       baseDelayMs,
       signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
     })
+    if (isSyncManifestRemotePath(remotePath)) {
+      const cacheKey = obsManifestCacheKey(session.obs, remotePath)
+      const dataBuf = Buffer.isBuffer(buf)
+        ? buf
+        : (buf instanceof Uint8Array ? Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength) : Buffer.from(buf, 'utf8'))
+      const parsed = parseSyncManifestBuffer(dataBuf)
+      if (parsed != null && uploaded.etag != null && uploaded.etag.trim() !== '') {
+        setObsManifestCache(session.stateDir, cacheKey, uploaded.etag, parsed)
+      } else {
+        deleteObsManifestCacheKey(session.stateDir, cacheKey)
+      }
+    }
+    return uploaded
   }
   return uploadFile(session.token, remotePath, buf, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
@@ -248,6 +505,7 @@ export async function cloudDownloadFile(
       proxyUrl: session.proxyUrl,
       baseDelayMs,
       signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
     })
   }
   return downloadFile(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs, signal)
@@ -261,12 +519,17 @@ export async function cloudDeleteFile(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (session.provider === 'huawei-obs') {
-    return obsDeleteFile(session.obs, remotePath, {
+    const deleted = await obsDeleteFile(session.obs, remotePath, {
       fetchFn,
       proxyUrl: session.proxyUrl,
       baseDelayMs,
       signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
     })
+    try {
+      deleteObsManifestCacheKey(session.stateDir, obsManifestCacheKey(session.obs, remotePath))
+    } catch { /* ignore */ }
+    return deleted
   }
   return deleteRemoteFile(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
@@ -284,6 +547,7 @@ export async function cloudListFolder(
       proxyUrl: session.proxyUrl,
       baseDelayMs,
       signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
     })
   }
   return listRemoteFolder(session.token, remotePath, fetchFn, session.proxyUrl, baseDelayMs)
@@ -296,14 +560,51 @@ export async function cloudFetchRemoteManifest(
   signal?: AbortSignal,
   baseDelayMs?: number,
 ): Promise<SyncManifest | null> {
-  const buf = await cloudDownloadFile(
-    session,
-    `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`,
+  const manifestPath = `${scopeRemotePath}/${SYNC_MANIFEST_NAME}`
+  if (session.provider !== 'huawei-obs') {
+    const buf = await cloudDownloadFile(session, manifestPath, fetchFn, baseDelayMs, signal)
+    return parseSyncManifestBuffer(buf)
+  }
+  const cacheKey = obsManifestCacheKey(session.obs, manifestPath)
+  const cached = getObsManifestCache(session.stateDir, cacheKey)
+  const res = await obsDownloadFileConditional(session.obs, manifestPath, {
     fetchFn,
+    proxyUrl: session.proxyUrl,
     baseDelayMs,
     signal,
-  )
-  return parseSyncManifestBuffer(buf)
+    ifNoneMatch: cached?.etag,
+    onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
+  })
+  if (res.status === 'not_modified') {
+    if (cached != null) {
+      const nextEtag = res.etag?.trim() || cached.etag
+      setObsManifestCache(session.stateDir, cacheKey, nextEtag, cached.manifest)
+      return cloneSyncManifest(cached.manifest)
+    }
+    const retryBuf = await obsDownloadFile(session.obs, manifestPath, {
+      fetchFn,
+      proxyUrl: session.proxyUrl,
+      baseDelayMs,
+      signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
+    })
+    return parseSyncManifestBuffer(retryBuf)
+  }
+  if (res.status === 'not_found') {
+    deleteObsManifestCacheKey(session.stateDir, cacheKey)
+    return null
+  }
+  const parsed = parseSyncManifestBuffer(res.data)
+  if (parsed == null) {
+    deleteObsManifestCacheKey(session.stateDir, cacheKey)
+    return null
+  }
+  if (res.etag != null && res.etag.trim() !== '') {
+    setObsManifestCache(session.stateDir, cacheKey, res.etag, parsed)
+  } else {
+    deleteObsManifestCacheKey(session.stateDir, cacheKey)
+  }
+  return cloneSyncManifest(parsed)
 }
 
 export async function cloudDeleteFolder(
@@ -314,12 +615,15 @@ export async function cloudDeleteFolder(
   signal?: AbortSignal,
 ): Promise<boolean> {
   if (session.provider === 'huawei-obs') {
-    return obsDeletePrefix(session.obs, remoteDirPath, {
+    const deleted = await obsDeletePrefix(session.obs, remoteDirPath, {
       fetchFn,
       proxyUrl: session.proxyUrl,
       baseDelayMs,
       signal,
+      onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
     })
+    invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, remoteDirPath)
+    return deleted
   }
   return deleteRemoteFile(session.token, remoteDirPath, fetchFn, session.proxyUrl, baseDelayMs, signal)
 }
@@ -333,12 +637,23 @@ export async function cloudRenameFolder(
   signal?: AbortSignal,
 ): Promise<CloudRenameFolderResult> {
   if (session.provider === 'huawei-obs') {
-    return obsRenamePrefix(session.obs, oldDirPath, newDirPath, {
-      fetchFn,
-      proxyUrl: session.proxyUrl,
-      baseDelayMs,
-      signal,
-    })
+    try {
+      const res = await obsRenamePrefix(session.obs, oldDirPath, newDirPath, {
+        fetchFn,
+        proxyUrl: session.proxyUrl,
+        baseDelayMs,
+        signal,
+        onMetrics: obsMetricsHook(session.stateDir, session.obs.bucket),
+      })
+      if (res.ok) {
+        invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, oldDirPath)
+        invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, newDirPath)
+      }
+      return res
+    } catch (err) {
+      invalidateObsManifestCacheByPrefix(session.stateDir, session.obs, newDirPath)
+      throw err
+    }
   }
   assertNotAborted(signal)
   const cleanNew = newDirPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
