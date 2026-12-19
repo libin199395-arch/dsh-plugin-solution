@@ -33,10 +33,12 @@ import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
+import { WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useHorizontalScrollEnhancer, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
+import { orderedModChildren } from '../headingnum.js'
 import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
@@ -100,7 +102,7 @@ function Work(props: {
   startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
-  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | ''
+  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
   startViewSeq?: number
   onOpenIm?: (threadId?: string) => void
   onImBridge?: (bridge: WorkImBridge | null) => void
@@ -287,8 +289,8 @@ function Work(props: {
   /** v0.45.18：暂停确认弹层（与「中止」同一套抽屉式，先说清后果再点） */
   const [pauseAsk, setPauseAsk] = useState(false)
   /** v0.45.21：合稿进度弹窗（进度取自轮询到的 state.lastAssemble） */
-  const [asmOpen, setAsmOpen] = useState(false)
-  const [asmMode, setAsmMode] = useState<'assemble' | 'history'>('assemble')
+  const [asmOpen, setAsmOpen] = useState(() => props.startView === 'assemble_history')
+  const [asmMode, setAsmMode] = useState<'assemble' | 'history'>(() => (props.startView === 'assemble_history' ? 'history' : 'assemble'))
   const [asmDefaultTrackChanges, setAsmDefaultTrackChanges] = useState(false)
   const [asmReqErr, setAsmReqErr] = useState('')
   const [asmPreviewOpen, setAsmPreviewOpen] = useState(() => props.startView === 'assemble')
@@ -397,7 +399,11 @@ function Work(props: {
   useEffect(() => {
     if (props.startView === 'versions') setVersionsOpen(true)
     else if (props.startView === 'assemble') setAsmPreviewOpen(true)
-    else if (props.startView === 'deliverables' || (props.startDeliverableId ?? '') !== '') {
+    else if (props.startView === 'assemble_history') {
+      setAsmDefaultTrackChanges(false)
+      setAsmMode('history')
+      setAsmOpen(true)
+    } else if (props.startView === 'deliverables' || (props.startDeliverableId ?? '') !== '') {
       if ((props.startDeliverableId ?? '') !== '') setDelivInitId(props.startDeliverableId!)
       setDelivOpen(true)
     }
@@ -419,6 +425,21 @@ function Work(props: {
     candidateUnits?: KnowledgeReplaceUnitCandidate[]
   } | null>(null)
   const [kbRevisedCount, setKbRevisedCount] = useState(0)
+  const [projectCoverSummary, setProjectCoverSummary] = useState<ProjectCoverSummary | null>(null)
+  const refreshProjectCoverSummary = (): void => {
+    if (path === '') return
+    void apiGet<{ ok?: boolean; current?: { id?: string; name?: string } | null; source?: 'project' | 'library' | 'preset' | 'none' }>(
+      API + '/cover?dialog=' + encodeURIComponent(path),
+    )
+      .then((j) => {
+        if (j?.ok !== true) return
+        setProjectCoverSummary({
+          name: String(j.current?.name ?? '').trim(),
+          source: j.source ?? 'none',
+        })
+      })
+      .catch(() => null)
+  }
   const refreshKbRevisedCount = (): void => {
     if (path === '') return
     void apiGet<{ ok?: boolean; revisedCount?: number }>(API + '/knowledge/project-status?dialog=' + encodeURIComponent(path))
@@ -427,7 +448,11 @@ function Work(props: {
   }
   useEffect(() => {
     refreshKbRevisedCount()
-    const onMut = (): void => refreshKbRevisedCount()
+    refreshProjectCoverSummary()
+    const onMut = (): void => {
+      refreshKbRevisedCount()
+      refreshProjectCoverSummary()
+    }
     if (typeof window !== 'undefined') window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMut)
     return () => { if (typeof window !== 'undefined') window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMut) }
   }, [path])
@@ -623,6 +648,7 @@ function Work(props: {
 
   const refreshAfterLocalMutation = (): Promise<void> => {
     setMediaRevSeq((n) => n + 1)
+    refreshProjectCoverSummary()
     void pollCloudAutoState()
     return refresh()
   }
@@ -819,7 +845,10 @@ function Work(props: {
     /** 当前基线版本：stats 给了就用 stats，否则取各节点 baseline 的最大值（拿不到 = 0，tooltip 不编数） */
     const curVer = currentBaselineVersion(units, state?.stats ?? null)
     const nodeDocById = new Map<string, boolean>()
-    for (const n of nodes) {
+    const orderById = new Map<string, number>()
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i]
+      orderById.set(n.id, i)
       if (n.doc === false) nodeDocById.set(n.id, false)
     }
     const toNode = (u: RUnit): Node => ({
@@ -876,6 +905,7 @@ function Work(props: {
       review: u.review ?? null,
       // R14：生成消耗（/unit/usage 按子代理会话统计；没有就不显示，不编 0）
       usage: usage[u.id],
+      ...(orderById.has(u.id) ? { boardOrder: orderById.get(u.id) } : {}),
     })
     const tasks = units.filter((u) => u.status !== 'canceled')
     const mods0 = nodes.filter((n) => n.type === 'module')
@@ -904,6 +934,7 @@ function Work(props: {
       id: m.id,
       title: m.title,
       ...(m.doc === false ? { doc: false } : {}),
+      ...(orderById.has(m.id) ? { boardOrder: orderById.get(m.id) } : {}),
       nodes: (tasksByParent.get(m.id) ?? []).map(toNode),
       children: (modsByParent.get(m.id) ?? []).map((c) => buildMod(c)),
     })
@@ -915,8 +946,12 @@ function Work(props: {
     return tidy
   }, [units, nodes, usage])
 
-  /** 全部节点（含子模块） */
-  const flatten = (ms: Mod[]): Node[] => ms.flatMap((m) => [...m.nodes, ...flatten(m.children)])
+  /** 全部节点（含子模块，按同级 boardOrder 归并展平以与大纲阅读顺序一致） */
+  const flatten = (ms: Mod[]): Node[] => ms.flatMap((m) =>
+    orderedModChildren(m.nodes, m.children).flatMap((entry) =>
+      entry.kind === 'node' ? [entry.item] : flatten([entry.item]),
+    ),
+  )
   const all = useMemo(() => flatten(mods), [mods])
   /** 2026-11-24：节点 id → 标题（行内「依赖节点：…」用；state 里是含模块的全量） */
   const titleById = useMemo(() => new Map((state?.nodes ?? []).map((n) => [n.id, n.title])), [state?.nodes])
@@ -952,12 +987,17 @@ function Work(props: {
    * 用户手选的不会被抢：sel 还在 all 里就直接返回（只有节点被删才重新挑）。
    */
   useEffect(() => {
+    if (sel === WORK_COVER_SEL_ID) return
     if (all.length === 0) return
     if (sel != null && all.some((n) => n.id === sel)) return
     if (sel == null && closedRef.current) return
     const targetStart = (props.startUnitId ?? '').trim()
     if (targetStart !== '' && all.some((n) => n.id === targetStart)) return
     const last = readSel(SEL_KEY + path)
+    if (last === WORK_COVER_SEL_ID) {
+      setSel(WORK_COVER_SEL_ID)
+      return
+    }
     const hit = last === '' ? null : (all.find((n) => n.id === last) ?? null)
     const pick = hit ?? all.find((n) => n.stage === 'rework') ?? all[0]
     if (pick == null) return
@@ -1106,7 +1146,21 @@ function Work(props: {
     }
     setKbReplaceTarget({ chapterTitle, candidateUnits: list })
   }
-  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onManageChapterKnowledge: openChapterKb, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
+  const handleProjectCoverChanged = (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }): void => {
+    setProjectCoverSummary(summary)
+    if (opts?.refreshWork === true) {
+      void refreshAfterLocalMutation()
+    }
+  }
+  const openAssemblePreviewFromCover = (): void => {
+    if (assembling) {
+      setAsmMode('assemble')
+      setAsmOpen(true)
+    } else {
+      setAsmPreviewOpen(true)
+    }
+  }
+  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
     className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls + (imDockWidth > 0 ? ' sw-im-docked' : ''),
@@ -1556,10 +1610,10 @@ function Work(props: {
               ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onManageChapterKnowledge: openChapterKb, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
-      ...renderWorkOutlineDrawerNode({ collapsed, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
+      ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
     // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
     ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
@@ -1567,6 +1621,7 @@ function Work(props: {
       ? h(AssemblePreviewModal, {
         key: 'asm-preview',
         dir: path,
+        projectName: state?.plan?.name ?? props.name,
         toast: props.toast,
         externalRev: mediaRevSeq,
         jumpTarget: asmPreviewJumpTarget,
@@ -1588,6 +1643,7 @@ function Work(props: {
       ? h(AssembleSheet, {
         key: 'asm',
         dir: path,
+        projectName: state?.plan?.name ?? props.name,
         asm: state?.lastAssemble ?? null,
         assembling,
         busy: pending['assemble'] === true,
@@ -1839,7 +1895,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [startLib, setStartLib] = useState(false)
   const [startDeliverableId, setStartDeliverableId] = useState('')
   const [startUnitId, setStartUnitId] = useState('')
-  const [startView, setStartView] = useState<'project' | 'deliverables' | 'versions' | 'assemble' | ''>('')
+  const [startView, setStartView] = useState<'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''>('')
   const [startViewSeq, setStartViewSeq] = useState(0)
   /** Prompt 202：全工作台唯一「工作台助手」顶层状态（跨首页 ↔ 项目不断线，仅主列工作台挂载） */
   const [imOpen, setImOpen] = useState(false)
@@ -1985,7 +2041,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   const openFromEntry = (
     dir: string,
     name: string,
-    opts?: { lib?: boolean; deliverableId?: string; unitId?: string; view?: 'project' | 'deliverables' | 'versions' | 'assemble' },
+    opts?: { lib?: boolean; deliverableId?: string; unitId?: string; view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' },
   ): void => {
     setStartDeliverableId(opts?.deliverableId ?? '')
     setStartUnitId(opts?.unitId ?? '')

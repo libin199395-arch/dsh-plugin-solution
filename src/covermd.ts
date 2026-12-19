@@ -162,7 +162,10 @@ export function resolveCoverTextStyle(
   bodyFallback?: CoverBodyFallback | null,
 ): ResolvedCoverTextStyle {
   const fbAlign = bodyFallback?.align === 'both' || bodyFallback?.align === 'justify' ? 'left' : bodyFallback?.align
-  const effIndent = line.firstLineIndent ?? bodyFallback?.firstLineIndent
+  const effAlign = line.align ?? fbAlign ?? 'left'
+  const effIndent = line.firstLineIndent !== undefined
+    ? line.firstLineIndent
+    : (effAlign !== 'center' && effAlign !== 'right' ? bodyFallback?.firstLineIndent : undefined)
   return {
     font: line.font ?? bodyFallback?.font ?? '仿宋',
     westFont: line.westFont ?? bodyFallback?.westFont ?? 'Times New Roman',
@@ -170,7 +173,7 @@ export function resolveCoverTextStyle(
     bold: line.bold ?? bodyFallback?.bold ?? false,
     italic: line.italic ?? false,
     ...(line.color != null && line.color !== '' ? { color: line.color } : {}),
-    align: line.align ?? fbAlign ?? 'left',
+    align: effAlign,
     lineSpacing: line.lineSpacing ?? bodyFallback?.lineSpacing ?? 1.5,
     spaceBefore: line.spaceBefore ?? bodyFallback?.spaceBefore ?? 0,
     spaceAfter: line.spaceAfter ?? bodyFallback?.spaceAfter ?? 0,

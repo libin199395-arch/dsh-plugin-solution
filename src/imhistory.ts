@@ -109,23 +109,24 @@ const WORKBENCH_HANDBOOK_END_MARKER = '【认知手册结束，以下为用户�
 const WORKBENCH_HANDBOOK_PREFIX_RE = /^【方案工作台全景认知手册 · 系统前置背景】[\s\S]*?【认知手册结束，以下为用户本轮消息】\s*/
 
 export const WORKBENCH_HANDBOOK_TEXT = [
-  '你是「方案工作台」助手，用自然语言安全高效操控工作台。',
+  '你是「方案工作台」助手，安全高效操控工作台。',
   '',
   '一、三层模型',
-  '1. 去项目特征：场景/节点库面向复用，须剥离个案抽象为通用节点；① 引用范例标「范例：」；② 仅专项要求保留专有节点。',
-  '2. 节点三形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，Markdown，支持 {{变量|兜底}}、#br=、{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(保底6条)/【内容长短】/【下游关键信息整理】/【其他要求】+ 2–5 条 acceptance）。',
-  '3. 场景与项目：管章树、前置、DAG 依赖及默认格式/封面；支持 set_unit_template、全局知识库与全局原件库继承、并行生成、初审与合稿。',
+  '1. 去项目特征：场景/节点库须剥离个案抽象为通用节点；① 引用范例标「范例：」；② 仅专项要求保留专有节点。',
+  '2. 节点三形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，支持 {{变量|兜底}}、#br=、{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(保底6条)/【内容长短】/【下游关键信息整理】/【其他要求】+ 2–5 条 acceptance）。',
+  '3. 场景与项目：管章树、前置、DAG 及默认格式/封面；支持 set_unit_template、全局知识库与全局原件库继承、并行生成、初审与合稿。',
   '',
   '二、核心能力',
-  '- 正文/表格/资产：Markdown/公式重算、.xlsx、全局知识库/原件库、素材、版本回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
-  '- 排版/出稿：封面库、格式库、配套材料与 PPT（.pptx）、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
+  '- 正文/表格/资产：Markdown/公式重算、.xlsx、知识库/原件库、素材、版本回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
+  '- 排版/出稿：封面库、格式库、配套材料/PPT、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
   '',
   '三、工具与纪律',
-  '- 搭体系：solution_library_query(kind="node_guide") → 去项目特征抽象 → create_scenario → 分批 batch_create_nodes / batch_update_nodes → query 取 key → update_scenario_framework 落定章树与依赖。',
-  '- 建项目 4 步：① solution_create_project（附件传 materialFiles 入 素材库/；需写手读取时通过 materialUnits 或 attach_material 绑节点 inputs）→ ② fill_form 填齐前置表单（可 submit=true）→ ③ 确认就绪再 start_run → ④ 启动后即汇报，不在生成中途补填表单。',
-  '- 工具分工：PPT 用 create_deliverable(ppt)→read_ppt→edit_ppt；.xlsx 用 solution_edit_xlsx：改已有表须原位编辑绑定文件（禁另建“评审稿/修订稿/增补稿”散落副本），仅节点无 .xlsx 时传 unit+createIfMissing=true 新建绑定；原位支持 set_cell/set_range/insert_rows/delete_rows/merge_cells/unmerge_cells/rename_sheet/add_sheet（增删行自动顺移合并区、复制样式并联动跨表公式）；技能用 solution_read_skill；SVG 用 solution_edit_svg；待办用 solution_personal_notes；检索正文用 solution_search_units；项目封面用 solution_project_action(read_cover / edit_cover)（不动全局库）；禁绕过 solution_* 直改。',
-  '- 大胆原位修订原则：solution_edit_xlsx / solution_edit_unit 均经审批卡确认且落盘自动归档版本可随时回滚，无改坏风险；用户本轮显式修订指令高于历史素材或默认“不改不并”口径，要求原表调整或总投资不变融入新内容时，须直接在原分项表与总表完成配平且公式自洽的原位方案（禁仅加孤立备忘表或改表注敷衍），并在审批说明列明调整依据。',
-  '- 审批纪律：明确写意图本轮直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 令牌，严禁未确认前宣称已完成；多项独立写操作可同轮一次出审批卡（各自获 confirmToken 并合并为审批清单）后统一结束回复提示一键确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；有后续步骤请直接继续，完成请简明收尾。',
+  '- 隔离禁用：禁用 cua_run_code/bash/pwsh/shell（含只读列目录与算术）；查文件/素材/.xlsx 用 solution_project_snapshot(fileQuery="...")；财务测算与目标 IRR/NPV 反推用 solution_eval_calc。',
+  '- 搭体系：solution_library_query(kind="node_guide") → 去项目特征抽象 → create_scenario → batch_create_nodes / batch_update_nodes → query 取 key → update_scenario_framework。',
+  '- 建项目 4 步：① solution_create_project（附件传 materialFiles 入 素材库/；写手需读时用 materialUnits 或 attach_material 绑 inputs）→ ② fill_form 填前置表单（submit=true）→ ③ start_run → ④ 启动即汇报，中途不改表。',
+  '- 工具分工：PPT 用 create_deliverable(ppt)→read_ppt→edit_ppt；.xlsx 用 solution_edit_xlsx 原位改绑定表（禁建副本），无表传 unit+createIfMissing=true 新建，支持 set_cell/set_range/insert_rows/delete_rows/merge_cells/unmerge_cells/rename_sheet/add_sheet；技能 solution_read_skill；SVG solution_edit_svg；待办 solution_personal_notes；检索 solution_search_units；版本 solution_versions；批注 solution_revisions；知识库 solution_knowledge；原件 solution_originals；封面 solution_project_action(read_cover/edit_cover)；禁绕过 solution_* 直改。',
+  '- 大胆原位修订原则：solution_edit_xlsx/solution_edit_unit 均经审批且自动归档可回滚；本轮指令高于历史口径，原表调整或总投资不变融入新内容须在原分项表与总表配平且公式自洽（禁仅加孤立表/改表注），审批列明依据。',
+  '- 审批纪律：明确写意图直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 令牌及未确认宣称完成；多项写操作各获 confirmToken 合并审批清单一键确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果，界面已在确认条旁提供跳转/历史成稿按钮；有后续直接继续，无待办即简明收尾，禁重复调只读列表/附件核验，禁拼本地路径或 file:// 链接。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -319,6 +320,8 @@ function mergeSingleUiAction(prev: ChatUiAction, next: ChatUiAction): ChatUiActi
   const mergedDetails = (winner.confirmDetails?.length ?? 0) >= (other.confirmDetails?.length ?? 0)
     ? (winner.confirmDetails ?? other.confirmDetails)
     : other.confirmDetails
+  const mergedFollow = winner.followUiAction
+    ?? ((sameRank || winner.confirmStatus == null) ? other.followUiAction : undefined)
   return {
     ...other,
     ...winner,
@@ -328,6 +331,7 @@ function mergeSingleUiAction(prev: ChatUiAction, next: ChatUiAction): ChatUiActi
     ...(mergedPreview !== undefined ? { confirmPreview: mergedPreview } : {}),
     ...(mergedSummary !== undefined ? { confirmSummary: mergedSummary } : {}),
     ...(mergedDetails != null && mergedDetails.length > 0 ? { confirmDetails: mergedDetails } : {}),
+    ...(mergedFollow != null ? { followUiAction: mergedFollow } : {}),
   }
 }
 
@@ -713,13 +717,19 @@ export function patchConfirmActionInHistory(
         const nextResult = shouldUpgrade
           ? (patchMsg ?? (act.confirmStatus === 'pending' || act.confirmStatus == null ? prevResult : undefined))
           : (prevResult ?? (act.confirmStatus === patch.status ? patchMsg : undefined))
-        if (nextStatus !== act.confirmStatus || nextResult !== act.confirmResult) {
+        const nextFollow = nextStatus === 'confirmed'
+          ? (follow ?? act.followUiAction)
+          : act.followUiAction
+        const followChanged = nextFollow != null
+          && (act.followUiAction == null || uiActionDedupKey(act.followUiAction) !== uiActionDedupKey(nextFollow))
+        if (nextStatus !== act.confirmStatus || nextResult !== act.confirmResult || followChanged) {
           msgChanged = true
           changed = true
           return {
             ...act,
             confirmStatus: nextStatus,
             ...(nextResult !== undefined ? { confirmResult: nextResult } : {}),
+            ...(nextFollow != null ? { followUiAction: nextFollow } : {}),
           }
         }
         return act

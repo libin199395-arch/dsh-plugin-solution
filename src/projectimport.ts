@@ -447,17 +447,6 @@ export function buildDefaultPrereqNodes(opts: { name?: string } = {}): Unit[] {
           hint: '用于封面标题与文档页眉',
         },
         {
-          key: 'cover.type',
-          label: '封面类型',
-          type: 'select',
-          required: true,
-          group: '封面与文档',
-          options: ['默认封面'],
-          default: '默认封面',
-          system: true,
-          hint: '选择合稿使用的封面样式（自动联动封面库）',
-        },
-        {
           key: 'project.schemeType',
           label: '方案类型',
           type: 'text',

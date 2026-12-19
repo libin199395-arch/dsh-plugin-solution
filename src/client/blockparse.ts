@@ -500,6 +500,24 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
 
   let paraStartIdx = -1
   let paraEndIdx = -1
+  type PendingBlockFmt = {
+    start: number
+    font?: string
+    size?: number
+    align?: BlockTextAlign
+    firstLineIndent?: number
+    lineSpacing?: number
+    color?: string
+  }
+  let pendingFmt: PendingBlockFmt | null = null
+  const hasBlockFmtFields = (p: ReturnType<typeof parseBlockStyleDirective>): boolean =>
+    p.font != null
+    || p.size != null
+    || p.align != null
+    || p.firstLineIndent != null
+    || p.lineSpacing != null
+    || p.color != null
+  const STANDALONE_FMT_RE = /^<!--\s*fmt:\s*[^>]+?\s*-->$/i
 
   const flushParagraph = (): void => {
     if (paraStartIdx < 0 || paraEndIdx < paraStartIdx) {
@@ -509,24 +527,47 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     }
     const start = lines[paraStartIdx].start
     const end = lines[paraEndIdx].end
-    const raw = rawText.slice(start, end)
+    const bodyRaw = rawText.slice(start, end)
     paraStartIdx = -1
     paraEndIdx = -1
-    if (raw.trim() !== '') {
-      const parsed = parseBlockStyleDirective(raw)
+    if (bodyRaw.trim() !== '') {
+      const parsed = parseBlockStyleDirective(bodyRaw)
+      if (parsed.text.trim() === '' && STANDALONE_FMT_RE.test(bodyRaw.trim())) {
+        if (hasBlockFmtFields(parsed)) {
+          pendingFmt = {
+            ...(pendingFmt ?? { start }),
+            ...(parsed.font != null ? { font: parsed.font } : {}),
+            ...(parsed.size != null ? { size: parsed.size } : {}),
+            ...(parsed.align != null ? { align: parsed.align } : {}),
+            ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
+            ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
+            ...(parsed.color != null ? { color: parsed.color } : {}),
+          }
+        }
+        return
+      }
+      const effStart = pendingFmt != null ? pendingFmt.start : start
+      const effRaw = rawText.slice(effStart, end)
+      const effFont = parsed.font ?? pendingFmt?.font
+      const effSize = parsed.size ?? pendingFmt?.size
+      const effAlign = parsed.align ?? pendingFmt?.align
+      const effIndent = parsed.firstLineIndent ?? pendingFmt?.firstLineIndent
+      const effLine = parsed.lineSpacing ?? pendingFmt?.lineSpacing
+      const effColor = parsed.color ?? pendingFmt?.color
+      pendingFmt = null
       out.push({
         kind: 'paragraph',
         id: nextId('p'),
-        start,
+        start: effStart,
         end,
-        raw,
+        raw: effRaw,
         text: parsed.text,
-        ...(parsed.font != null ? { font: parsed.font } : {}),
-        ...(parsed.size != null ? { size: parsed.size } : {}),
-        ...(parsed.align != null ? { align: parsed.align } : {}),
-        ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
-        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-        ...(parsed.color != null ? { color: parsed.color } : {}),
+        ...(effFont != null ? { font: effFont } : {}),
+        ...(effSize != null ? { size: effSize } : {}),
+        ...(effAlign != null ? { align: effAlign } : {}),
+        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
+        ...(effLine != null ? { lineSpacing: effLine } : {}),
+        ...(effColor != null ? { color: effColor } : {}),
       })
     }
   }
@@ -539,6 +580,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const fenceOpen = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (fenceOpen != null) {
       flushParagraph()
+      pendingFmt = null
       const fenceMark = fenceOpen[1]
       const fenceChar = fenceMark[0]
       const lang = fenceOpen[2].trim()
@@ -576,6 +618,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const trimmedDir = line.trim()
     if (/^<!--\s*pagebreak\s*-->$/i.test(trimmedDir)) {
       flushParagraph()
+      pendingFmt = null
       out.push({
         kind: 'pagebreak',
         id: nextId('pb'),
@@ -588,6 +631,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const orientMatch = /^<!--\s*orientation\s*:\s*(landscape|portrait)\s*-->$/i.exec(trimmedDir)
     if (orientMatch != null) {
       flushParagraph()
+      pendingFmt = null
       out.push({
         kind: 'orientation',
         id: nextId('ori'),
@@ -605,6 +649,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       const nextIm = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(lines[i + 1].text)
       if (nextIm != null) {
         flushParagraph()
+        pendingFmt = null
         const start = span.start
         const end = lines[i + 1].end
         out.push({
@@ -624,6 +669,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(imgFmtParsed.text)
     if (im != null) {
       flushParagraph()
+      pendingFmt = null
       out.push({
         kind: 'image',
         id: nextId('img'),
@@ -636,11 +682,28 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       })
       continue
     }
+    // 3.5 独占一行的 `<!-- fmt: ... -->`（不生成空段落，统一挂起到紧随其后的下一段正文或标题）
+    if (imgFmtParsed.text.trim() === '' && STANDALONE_FMT_RE.test(trimmedDir)) {
+      flushParagraph()
+      if (hasBlockFmtFields(imgFmtParsed)) {
+        pendingFmt = {
+          ...(pendingFmt ?? { start: span.start }),
+          ...(imgFmtParsed.font != null ? { font: imgFmtParsed.font } : {}),
+          ...(imgFmtParsed.size != null ? { size: imgFmtParsed.size } : {}),
+          ...(imgFmtParsed.align != null ? { align: imgFmtParsed.align } : {}),
+          ...(imgFmtParsed.firstLineIndent != null ? { firstLineIndent: imgFmtParsed.firstLineIndent } : {}),
+          ...(imgFmtParsed.lineSpacing != null ? { lineSpacing: imgFmtParsed.lineSpacing } : {}),
+          ...(imgFmtParsed.color != null ? { color: imgFmtParsed.color } : {}),
+        }
+      }
+      continue
+    }
 
     // 4. 题注标记独占一行（〖表〗…〖/表〗 / 〖图〗…〖/图〗 及方括号别名）
     const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
     if (cap != null) {
       flushParagraph()
+      pendingFmt = null
       out.push({
         kind: 'caption',
         id: nextId('cap'),
@@ -658,19 +721,26 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     if (hm != null) {
       flushParagraph()
       const parsed = parseBlockStyleDirective(hm[2])
+      const effStart = pendingFmt != null ? pendingFmt.start : span.start
+      const effFont = parsed.font ?? pendingFmt?.font
+      const effSize = parsed.size ?? pendingFmt?.size
+      const effAlign = parsed.align ?? pendingFmt?.align
+      const effLine = parsed.lineSpacing ?? pendingFmt?.lineSpacing
+      const effColor = parsed.color ?? pendingFmt?.color
+      pendingFmt = null
       out.push({
         kind: 'heading',
         id: nextId('h'),
-        start: span.start,
+        start: effStart,
         end: span.end,
-        raw: rawText.slice(span.start, span.end),
+        raw: rawText.slice(effStart, span.end),
         level: hm[1].length,
         text: parsed.text,
-        ...(parsed.font != null ? { font: parsed.font } : {}),
-        ...(parsed.size != null ? { size: parsed.size } : {}),
-        ...(parsed.align != null ? { align: parsed.align } : {}),
-        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-        ...(parsed.color != null ? { color: parsed.color } : {}),
+        ...(effFont != null ? { font: effFont } : {}),
+        ...(effSize != null ? { size: effSize } : {}),
+        ...(effAlign != null ? { align: effAlign } : {}),
+        ...(effLine != null ? { lineSpacing: effLine } : {}),
+        ...(effColor != null ? { color: effColor } : {}),
       })
       continue
     }
@@ -679,6 +749,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const tblMeta = parseTableMetaLine(line)
     if (tblMeta != null && i + 1 < lines.length && isTableAt(lines, i + 1)) {
       flushParagraph()
+      pendingFmt = null
       const tIdx = i + 1
       const headerRaw = splitPipeRow(lines[tIdx].text)
       const sepRaw = splitPipeRow(lines[tIdx + 1].text)
@@ -729,6 +800,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     // 6b. GFM 管道表
     if (isTableAt(lines, i)) {
       flushParagraph()
+      pendingFmt = null
       const headerRaw = splitPipeRow(line)
       const sepRaw = splitPipeRow(lines[i + 1].text)
       const dataRaw: string[][] = []
@@ -773,6 +845,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     // 7. 【待确认】开头段落（独立成块，避免编辑普通正文时被误删或吞并）
     if (PENDING_TIP_LINE_RE.test(line)) {
       flushParagraph()
+      pendingFmt = null
       out.push({
         kind: 'pendingTip',
         id: nextId('tip'),

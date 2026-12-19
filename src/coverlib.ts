@@ -449,7 +449,15 @@ export function saveProjectCover(
   type: string,
   md: string,
 ): { id: string; name: string; md: string } {
-  const entry = readCover(dataRoot, type)
+  const rawType = String(type ?? '').trim()
+  const prevJson = readCoverJson(project)
+  const prevType = String(prevJson?.type ?? '').trim()
+  const prevName = String(prevJson?.name ?? '').trim()
+  let entry = rawType !== '' ? readCover(dataRoot, rawType) : null
+  if (rawType === '' && entry == null) {
+    entry = (prevType !== '' ? readCover(dataRoot, prevType) : null)
+      ?? (prevName !== '' ? readCover(dataRoot, prevName) : null)
+  }
   let text = normalizeMd(md)
   if (parseCoverMd(text).lines.length === 0) throw new CoverLibError(400, '封面 MD 解析不出任何块（只有空行/注释不算）')
   if (entry != null) {
@@ -478,8 +486,18 @@ export function saveProjectCover(
   const file = join(project, ...COVER_MD_REL.split('/'))
   mkdirSync(join(project, '_源'), { recursive: true })
   writeFileSyncRetry(file, text, 'utf8')
-  const savedId = entry?.id ?? String(type ?? '').trim()
-  const savedName = entry?.name ?? ''
+  let savedId: string
+  let savedName: string
+  if (entry != null) {
+    savedId = entry.id
+    savedName = entry.name
+  } else if (rawType === '') {
+    savedId = prevType
+    savedName = prevName
+  } else {
+    savedId = rawType
+    savedName = prevType === rawType && prevName !== '' ? prevName : ''
+  }
   writeFileSyncRetry(join(project, ...COVER_REL.split('/')), JSON.stringify({
     type: savedId,
     ...(savedName !== '' ? { name: savedName } : {}),
@@ -609,7 +627,7 @@ export function resolveCoverPreview(project: string, dataRoot: string, type: str
   const projectMd = readProjectCoverMd(project)
   const want = String(type ?? '').trim()
   const projectKey = String(json?.name ?? '').trim() !== '' ? String(json!.name) : String(json?.type ?? '').trim()
-  const sameAsProject = projectMd != null && (want === '' || want === projectKey || want === json?.type || want === json?.name)
+  const sameAsProject = projectMd != null && (want === '' || projectKey === '' || want === projectKey || want === json?.type || want === json?.name)
   const { catalog, mergedVars } = mergeFormVars(project, vars)
   const expandAndRender = (md: string): { lines: CoverMdLine[]; warnings: string[] } => {
     const parsed = parseCoverMd(md)
@@ -620,10 +638,22 @@ export function resolveCoverPreview(project: string, dataRoot: string, type: str
   }
   if (sameAsProject) {
     const { lines, warnings } = expandAndRender(projectMd)
-    return { source: 'project', md: projectMd, lines, warnings, ...(json?.name != null ? { name: json.name } : {}), ...(json?.type != null ? { id: json.type } : {}) }
+    return {
+      source: 'project',
+      md: projectMd,
+      lines,
+      warnings,
+      ...(json?.name != null && json.name !== '' ? { name: json.name } : {}),
+      ...(json?.type != null && json.type !== '' ? { id: json.type } : {}),
+    }
   }
-  if (want !== '') {
-    const entry = readCover(dataRoot, want)
+  const lookupKey = want !== ''
+    ? want
+    : (projectMd == null
+      ? (projectKey !== '' ? projectKey : (json == null ? String(mergedVars['cover.type'] ?? '').trim() : ''))
+      : '')
+  if (lookupKey !== '') {
+    const entry = readCover(dataRoot, lookupKey)
     if (entry != null) {
       const { lines, warnings } = expandAndRender(entry.md)
       return { source: 'library', id: entry.id, name: entry.name, md: entry.md, lines, warnings }

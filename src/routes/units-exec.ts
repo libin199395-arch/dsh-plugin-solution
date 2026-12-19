@@ -120,6 +120,205 @@ function presetFileOf(scenario: Scenario | null, board: Board, explicit: string,
   return resolveFrom(scenario.dir, ref.file)
 }
 
+export type SignProjectUnitsResult =
+  | { ok: true; signed: string[]; skipped: Array<{ id: string; reason: string }>; retained: number }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 批量确认定稿并写入产物留底（sha1/bytes）与 `human_sign` 事件，供路由与助手同源调用 */
+export async function signProjectUnits(
+  project: string,
+  idsRaw: readonly string[],
+  opts?: { note?: string; by?: string; actor?: string },
+): Promise<SignProjectUnitsResult> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  const ids = idsRaw.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+  if (ids.length === 0) return { ok: false, code: 400, error: 'ids 不能为空' }
+  const note = typeof opts?.note === 'string' ? opts.note : ''
+  const by = typeof opts?.by === 'string' && opts.by.trim() !== '' ? opts.by.trim() : 'human'
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 409, error: '节点表校验未通过，先修这些再签：', extra: { code: 'BOARD_INVALID', errors: loaded.errors } }
+    }
+    const seen = loaded.board.version
+    const at = new Date().toISOString()
+    const retainBy: Record<string, UnitSnapshot> = {}
+    for (const id of new Set(ids)) {
+      const node = loaded.board.nodes.find((n) => n.id === id)
+      if (node == null || node.type !== 'task' || node.status === 'doing' || node.status === 'canceled') continue
+      let abs = ''
+      try { abs = outputAbs(project, node.output) } catch { abs = '' }
+      if (abs === '') continue
+      try {
+        if (!existsSync(abs) || !statSync(abs).isFile()) continue
+        const buf = readFileSync(abs)
+        retainBy[id] = {
+          at,
+          by,
+          n: node.outputVersion?.n ?? 0,
+          sha1: createHash('sha1').update(buf).digest('hex'),
+          bytes: buf.length,
+        }
+      } catch {
+        // 读不了/权限问题：该节点不写 retain，确认继续
+      }
+    }
+    const r = signUnits(loaded.board, ids, { note, by, retainBy })
+    if (r.changed.length > 0) {
+      save(project, loaded.board, { actor: opts?.actor ?? 'human:sign', expectVersion: seen })
+      invalidateStateSnapshot(project)
+    }
+    const retained = r.changed.filter((id) => retainBy[id] !== undefined).length
+    appendEvent(project, {
+      kind: 'human_sign', ids: r.changed, skipped: r.skipped, note,
+      retained, retainSkipped: new Set(ids).size - retained,
+    })
+    return { ok: true as const, signed: r.changed, skipped: r.skipped, retained }
+  })
+}
+
+export interface RejectProjectUnitsDeps {
+  driver?: RouteDeps['driver']
+  cloudDaemon?: Partial<Pick<NonNullable<RouteDeps['cloudDaemon']>, 'notifyLocalProjectWrite'>>
+}
+
+export type RejectProjectUnitsResult =
+  | {
+    ok: true
+    rejected: string[]
+    skipped: Array<{ id: string; reason: string }>
+    carried: string[]
+    autoRun: string[]
+    queued: boolean
+  }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 批量退回节点附修改意见，支持 regen 撤回确认与自动触发重跑，供路由与助手同源调用 */
+export async function rejectProjectUnits(
+  deps: RejectProjectUnitsDeps,
+  runs: Map<string, RunState> | null,
+  project: string,
+  idsRaw: readonly string[],
+  reasonsRaw: readonly string[],
+  opts?: { regen?: boolean; autoRun?: boolean; actor?: string },
+): Promise<RejectProjectUnitsResult> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  const ids = idsRaw.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+  const reasons = reasonsRaw.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+  if (ids.length === 0) return { ok: false, code: 400, error: 'ids 不能为空' }
+  if (reasons.length === 0) return { ok: false, code: 400, error: 'reasons 不能为空' }
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 409, error: '节点表校验未通过，先修这些再打回：', extra: { errors: loaded.errors } }
+    }
+    const before = new Map<string, { prevOutput: string; prevBytes?: number; evidence: string[] }>()
+    for (const n of loaded.board.nodes) {
+      if (!ids.includes(n.id)) continue
+      const abs = outputAbs(project, n.output)
+      let bytes: number | undefined
+      if (abs !== '' && existsSync(abs)) {
+        try { bytes = statSync(abs).size } catch { bytes = undefined }
+      }
+      before.set(n.id, { prevOutput: abs, prevBytes: bytes, evidence: rejectEvidenceOf(n) })
+    }
+    const r = rejectUnits(loaded.board, ids, reasons)
+    for (const id of r.changed) {
+      const n = loaded.board.nodes.find((x) => x.id === id)
+      const keep = before.get(id)
+      if (n == null || n.lastReject == null || keep == null) continue
+      if (keep.prevOutput !== '') n.lastReject.prevOutput = keep.prevOutput
+      if (keep.prevBytes != null) n.lastReject.prevBytes = keep.prevBytes
+      if (keep.evidence.length > 0) n.lastReject.prevEvidence = keep.evidence.slice(0, 30)
+    }
+    const regen = opts?.regen === true || isRegenReasons(reasons)
+    if (regen) {
+      const histDir = projectImHistoryDir(project)
+      const seedsDir = projectImSeedsDir(project)
+      for (const id of r.changed) {
+        const n = loaded.board.nodes.find((x) => x.id === id)
+        if (n != null) delete n.confirmedVersion
+        deleteImHistorySnapshot(histDir, 'unit:' + id)
+        deleteImHistorySnapshot(histDir, 'review:' + id)
+        deleteImSessionSeed(seedsDir, 'unit:' + id)
+        deleteImSessionSeed(seedsDir, 'review:' + id)
+      }
+    }
+    if (r.changed.length > 0) {
+      save(project, loaded.board, { actor: opts?.actor ?? 'human:reject' })
+      invalidateStateSnapshot(project)
+      for (const id of r.changed) clearUnitAlert(project, id)
+    }
+    if (regen && r.changed.length > 0) {
+      deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+    }
+    appendEvent(project, {
+      kind: 'human_reject',
+      ids: r.changed,
+      skipped: r.skipped,
+      reasons,
+      regen,
+      prev: [...before].map(([k, v]) => ({ id: k, prevOutput: v.prevOutput, evidence: v.evidence.length })),
+    })
+    let autoRun: string[] = []
+    let queued = false
+    if (opts?.autoRun === true && r.changed.length > 0 && deps.driver != null && !isAbortRequested(project)) {
+      const now = new Date().toISOString()
+      const drv = driverWithRunOptions(project, deps.driver)
+      const pools = allDispatchIds(loaded.board, drv, now)
+      const wanted = new Set(r.changed)
+      const scriptSet = new Set(pools.script)
+      autoRun = [...pools.generate, ...pools.script].filter((id) => wanted.has(id))
+      if (autoRun.length > 0) {
+        const hasScript = autoRun.some((id) => scriptSet.has(id))
+        if (hasScript || hasWriteCapacity(project, drv)) {
+          const pk = projectKey(project)
+          runs?.set(pk, { startedAt: now })
+          void runWave(project, Math.max(1, autoRun.length), drv, autoRun)
+            .then((x) => {
+              if (runs == null) return
+              const cur = runs.get(pk) ?? { startedAt: now }
+              runs.set(pk, { ...cur, runId: x.runId, finishedAt: new Date().toISOString(), result: x, error: x.error })
+            })
+            .catch((e: unknown) => {
+              if (runs == null) return
+              const cur = runs.get(pk) ?? { startedAt: now }
+              runs.set(pk, { ...cur, finishedAt: new Date().toISOString(), error: e instanceof Error ? e.message : String(e) })
+            })
+        } else {
+          queued = true
+          if (!isAutoRunning(project)) enqueuePendingUnits(project, autoRun, drv)
+        }
+      }
+    }
+    return {
+      ok: true as const,
+      rejected: r.changed,
+      skipped: r.skipped,
+      carried: [...before].filter(([, v]) => v.prevOutput !== '').map(([k]) => k),
+      autoRun,
+      queued,
+    }
+  })
+}
+
+/** 触发单节 AI 质量复核，供路由与助手同源调用 */
+export async function reviewProjectUnit(
+  driver: RouteDeps['driver'] | undefined,
+  project: string,
+  id: string,
+): Promise<{ ok: true; id: string } | { ok: false; code: number; error: string }> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  const cleanId = id.trim()
+  if (cleanId === '') return { ok: false, code: 400, error: '需要 id（要重试审稿的节点）' }
+  if (driver == null) return { ok: false, code: 409, error: '当前运行环境未启用 AI 审查执行引擎' }
+  const r = await retryReview(project, cleanId, driver)
+  if (!r.ok) return { ok: false, code: 409, error: r.error ?? '无法重试审稿' }
+  appendEvent(project, { kind: 'review_retry', id: cleanId })
+  invalidateStateSnapshot(project)
+  return { ok: true, id: cleanId }
+}
+
 export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
   const { deps, runs } = ctx
   return [
@@ -665,18 +864,15 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
     /** V1.0：手动重试一次审稿（skipped / error 的节点）。 */
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/review',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (id === '') return sendErr(res, 400, '需要 id（要重试审稿的节点）')
-        const r = await retryReview(project, id, deps.driver)
-        if (!r.ok) return sendErr(res, 409, r.error ?? '无法重试审稿')
-        appendEvent(project, { kind: 'review_retry', id })
-        return sendJson(res, 200, { ok: true, id })
+        const r = await reviewProjectUnit(deps.driver, project, id)
+        if (!r.ok) return sendErr(res, r.code, r.error)
+        return sendJson(res, 200, { ok: true, id: r.id })
       },
     },
     /** V1.0：只中止单个节点（写手 + 它的审稿），同一轮其它节点照跑。 */
@@ -814,154 +1010,40 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/sign',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map(String).filter((x) => x !== '') : []
-        if (ids.length === 0) return sendErr(res, 400, 'ids 不能为空')
         const note = typeof body.note === 'string' ? body.note : ''
         const by = typeof body.by === 'string' && body.by.trim() !== '' ? body.by.trim() : 'human'
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再签：', { code: 'BOARD_INVALID', errors: loaded.errors })
-          // T-11：确认会写 confirmed / retain / confirmedVersion，跨进程覆盖最伤，必须带版本校验
-          const seen = loaded.board.version
-          // R5 留底：确认前逐节点读产物算 sha1/bytes；单个节点失败只跳过该节点的留底，确认照常。
-          const at = new Date().toISOString()
-          const retainBy: Record<string, UnitSnapshot> = {}
-          for (const id of new Set(ids)) {
-            const node = loaded.board.nodes.find((n) => n.id === id)
-            if (node == null || node.type !== 'task' || node.status === 'doing' || node.status === 'canceled') continue
-            let abs = ''
-            try { abs = outputAbs(project, node.output) } catch { abs = '' }
-            if (abs === '') continue
-            try {
-              if (!existsSync(abs) || !statSync(abs).isFile()) continue
-              const buf = readFileSync(abs)
-              retainBy[id] = {
-                at,
-                by,
-                n: node.outputVersion?.n ?? 0,
-                sha1: createHash('sha1').update(buf).digest('hex'),
-                bytes: buf.length,
-              }
-            } catch {
-              // 读不了/权限问题：该节点不写 retain，确认继续
-            }
-          }
-          const r = signUnits(loaded.board, ids, { note, by, retainBy })
-          if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:sign', expectVersion: seen })
-          const retained = r.changed.filter((id) => retainBy[id] !== undefined).length
-          appendEvent(project, {
-            kind: 'human_sign', ids: r.changed, skipped: r.skipped, note,
-            retained, retainSkipped: new Set(ids).size - retained,
-          })
-          return sendJson(res, 200, { ok: true, signed: r.changed, skipped: r.skipped })
-        })
+        const r = await signProjectUnits(project, ids, { note, by })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, { ok: true, signed: r.signed, skipped: r.skipped })
       },
     },
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/reject',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map(String).filter((x) => x !== '') : []
         const reasons = Array.isArray(body.reasons) ? (body.reasons as unknown[]).map(String).filter((x) => x.trim() !== '') : []
-        if (ids.length === 0) return sendErr(res, 400, 'ids 不能为空')
-        if (reasons.length === 0) return sendErr(res, 400, 'reasons 不能为空')
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再打回：', { errors: loaded.errors })
-          // 打回前先把"上一版"与"不合格证据"固化下来：rejectUnits 会把 lastReject 整条换掉
-          const before = new Map<string, { prevOutput: string; prevBytes?: number; evidence: string[] }>()
-          for (const n of loaded.board.nodes) {
-            if (!ids.includes(n.id)) continue
-            const abs = outputAbs(project, n.output)
-            let bytes: number | undefined
-            if (abs !== '' && existsSync(abs)) {
-              try { bytes = statSync(abs).size } catch { bytes = undefined }
-            }
-            before.set(n.id, { prevOutput: abs, prevBytes: bytes, evidence: rejectEvidenceOf(n) })
-          }
-          const r = rejectUnits(loaded.board, ids, reasons)
-          for (const id of r.changed) {
-            const n = loaded.board.nodes.find((x) => x.id === id)
-            const keep = before.get(id)
-            if (n == null || n.lastReject == null || keep == null) continue
-            if (keep.prevOutput !== '') n.lastReject.prevOutput = keep.prevOutput
-            if (keep.prevBytes != null) n.lastReject.prevBytes = keep.prevBytes
-            if (keep.evidence.length > 0) n.lastReject.prevEvidence = keep.evidence.slice(0, 30)
-          }
-          /**
-           * v0.48.0：同一个接口也承担「反悔重新生成」——重新生成 = 撤回确认，
-           * 确认时锁定的版本（confirmedVersion）随之失效，否则面板会一边显示"待重生成"一边显示"已确认 vN"。
-           * 判定：客户端显式带 `regen:true`，或理由本身就是重新生成档（老客户端 / 脚本走的也是这条）。
-           */
-          const regen = body.regen === true || isRegenReasons(reasons)
-          if (regen) {
-            const histDir = projectImHistoryDir(project)
-            const seedsDir = projectImSeedsDir(project)
-            for (const id of r.changed) {
-              const n = loaded.board.nodes.find((x) => x.id === id)
-              if (n != null) delete n.confirmedVersion
-              deleteImHistorySnapshot(histDir, 'unit:' + id)
-              deleteImHistorySnapshot(histDir, 'review:' + id)
-              deleteImSessionSeed(seedsDir, 'unit:' + id)
-              deleteImSessionSeed(seedsDir, 'review:' + id)
-            }
-          }
-          if (r.changed.length > 0) {
-            save(project, loaded.board, { actor: 'human:reject' })
-            for (const id of r.changed) clearUnitAlert(project, id)
-          }
-          if (regen && r.changed.length > 0) {
-            deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
-          }
-          appendEvent(project, { kind: 'human_reject', ids: r.changed, skipped: r.skipped, reasons, regen, prev: [...before].map(([k, v]) => ({ id: k, prevOutput: v.prevOutput, evidence: v.evidence.length })) })
-          /**
-           * v0.24.9：打回 = 直接进生成队列 —— 不再让人再点一次「开工」。
-           * 空槽并发派 + 满槽自动排队续跑：写手池和宿主名额有余量时立刻并发启动，
-           * 无空槽时若无全量连跑则入队待续跑，确保绝不滞留在「待返工」。
-           * 人工/表单节点会被打回成 blocked，不在派工池里，所以这里只挑真正可派的。
-           */
-          let autoRun: string[] = []
-          let queued = false
-          // body.autoRun === true 才自动开跑（客户端打回时显式带；脚本/测试可关掉，保持确定性）
-          if (body.autoRun === true && r.changed.length > 0 && !isAbortRequested(project)) {
-            const now = new Date().toISOString()
-            // F-15：统一走 driverWithRunOptions + 全量排程（allDispatchIds），不被 slots.write 截断 want
-            const drv = driverWithRunOptions(project, deps.driver)
-            const pools = allDispatchIds(loaded.board, drv, now)
-            const wanted = new Set(r.changed)
-            const scriptSet = new Set(pools.script)
-            autoRun = [...pools.generate, ...pools.script].filter((id) => wanted.has(id))
-            if (autoRun.length > 0) {
-              const hasScript = autoRun.some((id) => scriptSet.has(id))
-              if (hasScript || hasWriteCapacity(project, drv)) {
-                const pk = projectKey(project)
-                runs.set(pk, { startedAt: now })
-                void runWave(project, Math.max(1, autoRun.length), drv, autoRun)
-                  .then((x) => {
-                    const cur = runs.get(pk) ?? { startedAt: now }
-                    runs.set(pk, { ...cur, runId: x.runId, finishedAt: new Date().toISOString(), result: x, error: x.error })
-                  })
-                  .catch((e: unknown) => {
-                    const cur = runs.get(pk) ?? { startedAt: now }
-                    runs.set(pk, { ...cur, finishedAt: new Date().toISOString(), error: e instanceof Error ? e.message : String(e) })
-                  })
-              } else {
-                queued = true
-                if (!isAutoRunning(project)) enqueuePendingUnits(project, autoRun, drv)
-              }
-            }
-          }
-          return sendJson(res, 200, { ok: true, rejected: r.changed, skipped: r.skipped, carried: [...before].filter(([, v]) => v.prevOutput !== '').map(([k]) => k), autoRun, queued })
+        const r = await rejectProjectUnits(deps, runs, project, ids, reasons, {
+          regen: body.regen === true,
+          autoRun: body.autoRun === true,
+        })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, {
+          ok: true,
+          rejected: r.rejected,
+          skipped: r.skipped,
+          carried: r.carried,
+          autoRun: r.autoRun,
+          queued: r.queued,
         })
       },
     },

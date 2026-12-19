@@ -17,6 +17,7 @@ import {
 import {
   findMergeVersion, listMergeVersions, mergeDocxAbs, mergeDocxBaseName,
   mergeMergedPath, mergeSpecPath, readMergeVersion, restoreMergeVersion,
+  type MergeRestoreItem, type MergeVersionEntry,
 } from '../mergeversions.js'
 import { buildDocx, type OoxmlDocSpec } from '../ooxml.js'
 import { preRasterizeSpecSvgs } from '../svgraster.js'
@@ -32,6 +33,464 @@ import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
 
 export interface VersionsCtx {
   deps: RouteDeps
+}
+
+export interface MergeNodeChangeItem {
+  id: string
+  title: string
+  fromN: number
+  toN: number
+  changed: boolean
+}
+
+export type DiffProjectMergeResult =
+  | {
+      ok: true
+      from: MergeVersionEntry
+      to: MergeVersionEntry
+      leftText: string
+      rightText: string
+      nodeChanges: MergeNodeChangeItem[]
+    }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：对比两版合稿快照的组成与正文差异（供 HTTP 路由与工作台助手共同调用） */
+export function diffProjectMergeVersions(project: string, from: number, to: number): DiffProjectMergeResult {
+  if (!Number.isInteger(from) || from < 1 || !Number.isInteger(to) || to < 1) {
+    return { ok: false, status: 400, error: '需要 from / to（版本号，从 1 开始）' }
+  }
+  const a = readMergeVersion(project, from)
+  if (!a.ok) return { ok: false, status: 404, error: '起始版本不可用：' + a.error }
+  const b = readMergeVersion(project, to)
+  if (!b.ok) return { ok: false, status: 404, error: '目标版本不可用：' + b.error }
+  const titles = new Map<string, string>()
+  try {
+    for (const node of load(project).board.nodes) titles.set(node.id, node.title)
+  } catch { /* 读不到板子不影响看两版正文差异 */ }
+  const nodeChanges: MergeNodeChangeItem[] = []
+  const seen = new Set<string>()
+  const push = (id: string): void => {
+    if (seen.has(id)) return
+    seen.add(id)
+    const fa = a.entry.nodes.find((x) => x.id === id)
+    const fb = b.entry.nodes.find((x) => x.id === id)
+    nodeChanges.push({
+      id,
+      title: titles.get(id) ?? id,
+      fromN: fa?.n ?? 0,
+      toN: fb?.n ?? 0,
+      changed: fa == null || fb == null || fa.n !== fb.n || fa.sha1 !== fb.sha1,
+    })
+  }
+  for (const x of a.entry.nodes) push(x.id)
+  for (const x of b.entry.nodes) push(x.id)
+  nodeChanges.sort((x, y) => Number(y.changed) - Number(x.changed) || x.id.localeCompare(y.id))
+  return {
+    ok: true,
+    from: a.entry,
+    to: b.entry,
+    leftText: a.text,
+    rightText: b.text,
+    nodeChanges,
+  }
+}
+
+export type RebuildProjectMergeResult =
+  | {
+      ok: true
+      output: string
+      name: string
+      absPath: string
+      bytes: number
+      stdout: string
+      stderr: string
+    }
+  | {
+      ok: false
+      status: number
+      error: string
+      code?: string
+      stdout?: string
+      stderr?: string
+    }
+
+/** 同源共享：按指定历史合稿快照重建导出 `.docx`（供 HTTP 路由与工作台助手共同调用） */
+export async function rebuildProjectMergeVersion(
+  project: string,
+  n: number,
+  opts?: { log?: (msg: string) => void },
+): Promise<RebuildProjectMergeResult> {
+  if (!Number.isInteger(n) || n < 1) {
+    return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
+  }
+  const entry = findMergeVersion(project, n)
+  if (entry == null) return { ok: false, status: 404, error: '合稿版本 v' + String(n) + ' 不存在' }
+  const specPath = mergeSpecPath(project, n)
+  const mergedPath = mergeMergedPath(project, n)
+  if (!existsSync(specPath) || !existsSync(mergedPath)) {
+    return { ok: false, status: 409, error: '版本 v' + String(n) + ' 的快照文件不完整（排版规格或合稿正文缺失），不能重出' }
+  }
+  const outPath = mergeDocxAbs(project, entry)
+  if (outPath === '') return { ok: false, status: 400, error: '成品路径越界：' + entry.docxName }
+  let r: { ok: boolean; code: number; bytes: number; stdout: string; stderr: string; error?: string }
+  try {
+    const spec = JSON.parse(readFileSync(specPath, 'utf8')) as OoxmlDocSpec | DocSpec
+    const loadImgFn = (imgPath: string): Buffer | null => {
+      const candidates = [
+        isAbsolute(imgPath) ? imgPath : join(project, imgPath),
+        outputAbs(project, imgPath),
+      ].filter(Boolean)
+      for (const p of candidates) {
+        if (existsSync(p)) {
+          try { return readFileSync(p) } catch { /* ignore */ }
+        }
+      }
+      return null
+    }
+    const svgPngMap = await preRasterizeSpecSvgs(spec, loadImgFn, {
+      cacheDir: join(project, '.plan-board', 'svg-cache'),
+      log: opts?.log,
+    })
+    const buf = buildDocx(spec, {
+      loadImage: loadImgFn,
+      rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
+    })
+    const outBuf = Buffer.from(buf)
+    mkdirSync(dirname(outPath), { recursive: true })
+    writeFileSyncRetry(outPath, outBuf)
+    r = { ok: true, code: 0, bytes: outBuf.byteLength, stdout: 'ooxml.ts 进程内重出完成', stderr: '' }
+  } catch (e) {
+    r = { ok: false, code: -1, bytes: 0, stdout: '', stderr: '', error: errText(e) }
+  }
+  appendEvent(project, { kind: 'merge_rebuild', n, ok: r.ok, output: entry.docxName, error: r.error })
+  if (!r.ok) {
+    return {
+      ok: false,
+      status: 500,
+      error: r.error ?? ('转换器退出码 ' + String(r.code)),
+      code: 'INTERNAL',
+      stdout: r.stdout.slice(0, 4000),
+      stderr: r.stderr.slice(0, 4000),
+    }
+  }
+  return {
+    ok: true,
+    output: entry.docxName,
+    name: mergeDocxBaseName(entry),
+    absPath: outPath,
+    bytes: r.bytes,
+    stdout: r.stdout.slice(0, 4000),
+    stderr: r.stderr.slice(0, 4000),
+  }
+}
+
+export type RestoreProjectMergeResult =
+  | {
+      ok: true
+      n: number
+      dryRun: boolean
+      items: MergeRestoreItem[]
+      counts: { write: number; unchanged: number; skip: number }
+    }
+  | {
+      ok: false
+      status: number
+      error: string
+      errors?: unknown[]
+      items?: MergeRestoreItem[]
+    }
+
+/** 同源共享：受控回滚至历史合稿快照（支持 dryRun 与可选 onlyUnitIds 子集回滚） */
+export async function restoreProjectMergeVersion(
+  project: string,
+  n: number,
+  opts?: { dryRun?: boolean; onlyUnitIds?: readonly string[] },
+): Promise<RestoreProjectMergeResult> {
+  if (!Number.isInteger(n) || n < 1) {
+    return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
+  }
+  const dryRun = opts?.dryRun === true
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, status: 409, error: '节点表校验未通过，先修这些再回退：', errors: loaded.errors }
+    }
+    const r = restoreMergeVersion(project, n, loaded.board, {
+      dryRun,
+      ...(opts?.onlyUnitIds != null && opts.onlyUnitIds.length > 0 ? { onlyUnitIds: opts.onlyUnitIds } : {}),
+    })
+    if (!r.ok) return { ok: false as const, status: 404, error: r.error ?? '回退失败' }
+    const written = r.items.filter((x) => x.action === 'write')
+    const unchanged = r.items.filter((x) => x.action === 'unchanged').length
+    const skipped = r.items.filter((x) => x.action === 'skip')
+    if (!dryRun && written.length > 0) {
+      try { save(project, loaded.board, { actor: 'human:merge-restore' }) } catch (e) {
+        return {
+          ok: false as const,
+          status: 500,
+          error: '已写回 ' + String(written.length) + ' 节，但板子保存失败：' + errText(e),
+          items: r.items,
+        }
+      }
+      for (const w of written) {
+        appendEvent(project, { kind: 'unit_version', id: w.id, outcome: 'restore', via: 'merge-restore', n })
+      }
+    }
+    if (!dryRun) appendEvent(project, { kind: 'merge_restore', n, written: written.map((x) => x.id), skipped: skipped.map((x) => x.id) })
+    return {
+      ok: true as const,
+      n,
+      dryRun,
+      items: r.items,
+      counts: { write: written.length, unchanged, skip: skipped.length },
+    }
+  })
+}
+
+export interface ProjectUnitVersionListItem {
+  n: number
+  sha1: string
+  bytes: number
+  at: string
+  attempt: number
+  outcome: string
+  note?: string
+  mediaSnapshots?: Array<{ rel: string; sha1: string }>
+}
+
+export type ListProjectUnitVersionsResult =
+  | {
+      ok: true
+      id: string
+      title: string
+      output?: string
+      isFile: boolean
+      isForm: boolean
+      current: number
+      confirmed: number | null
+      versions: ProjectUnitVersionListItem[]
+    }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：列出单节全部历史版本（支持懒补 v1） */
+export async function listProjectUnitVersions(project: string, id: string): Promise<ListProjectUnitVersionsResult> {
+  if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
+  if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    const node = loaded.board.nodes.find((n) => n.id === id)
+    if (node == null) return { ok: false as const, status: 404, error: '节点不存在：' + id }
+    if (node.type !== 'task') return { ok: false as const, status: 400, error: '模块没有生成内容版本：' + id }
+    let lazy = null
+    try {
+      lazy = ensureFirstVersion(project, node)
+    } catch (e) {
+      return { ok: false as const, status: 500, error: '补建 v1 失败：' + errText(e) }
+    }
+    if (lazy != null && lazy.ok && !lazy.unchanged) {
+      node.updatedAt = new Date().toISOString()
+      try {
+        save(project, loaded.board, { actor: 'human:version' })
+        appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true })
+      } catch (e) {
+        appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true, error: errText(e) })
+      }
+    }
+    const list = listVersions(project, id)
+    return {
+      ok: true as const,
+      id,
+      title: node.title,
+      output: node.output,
+      isFile: isFileArtifactOutput(node.output),
+      isForm: node.form != null,
+      current: node.outputVersion?.n ?? list.current,
+      confirmed: node.confirmedVersion ?? null,
+      versions: list.versions.map((v) => ({
+        n: v.n, sha1: v.sha1, bytes: v.bytes, at: v.at, attempt: v.attempt, outcome: v.outcome,
+        ...(v.note !== undefined ? { note: v.note } : {}),
+        ...(v.mediaSnapshots != null && v.mediaSnapshots.length > 0
+          ? { mediaSnapshots: v.mediaSnapshots.map((m) => ({ rel: m.rel, sha1: m.sha1 })) }
+          : {}),
+      })),
+    }
+  })
+}
+
+export type ReadProjectUnitVersionResult =
+  | {
+      ok: true
+      binary: boolean
+      n: number
+      sha1: string
+      bytes: number
+      at: string
+      outcome: string
+      note?: string
+      output?: string
+      text?: string
+    }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：读取单节指定历史版本正文（非文本返回 binary: true 元信息） */
+export async function readProjectUnitVersion(project: string, id: string, n: number): Promise<ReadProjectUnitVersionResult> {
+  if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
+  if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
+  if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    const node = loaded.board.nodes.find((x) => x.id === id)
+    if (node == null) return { ok: false as const, status: 404, error: '节点不存在：' + id }
+    const r = readVersionBytes(project, id, n)
+    if (!r.ok) return { ok: false as const, status: 404, error: r.error }
+    const isBinary = isFileArtifactOutput(node.output) || r.bytes.includes(0)
+    return {
+      ok: true as const,
+      binary: isBinary,
+      n: r.entry.n,
+      sha1: r.entry.sha1,
+      bytes: r.entry.bytes,
+      at: r.entry.at,
+      outcome: r.entry.outcome,
+      ...(r.entry.note !== undefined ? { note: r.entry.note } : {}),
+      output: node.output,
+      ...(isBinary ? {} : { text: r.bytes.toString('utf8') }),
+    }
+  })
+}
+
+export type RestoreProjectUnitVersionResult =
+  | {
+      ok: true
+      unchanged: boolean
+      from: number
+      to: number
+      n?: number
+      sha1?: string
+      bytes?: number
+      output?: string
+      pruned?: number[]
+      restoredMedia?: string[]
+    }
+  | { ok: false; status: number; error: string; errors?: unknown[] }
+
+/** 同源共享：将单节受控回滚至历史版本 n（写成新版本 outcome=restore，含表单节点同步还原逻辑） */
+export async function restoreProjectUnitVersion(
+  project: string,
+  id: string,
+  n: number,
+  opts?: { note?: string; scenarioRoots?: string[] },
+): Promise<RestoreProjectUnitVersionResult> {
+  if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
+  if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（要回滚到的版本号，从 1 开始）' }
+  if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  const rawNote = typeof opts?.note === 'string' ? opts.note.trim() : ''
+  const restoreNote = rawNote !== '' ? rawNote : ('回滚自 v' + String(n))
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, status: 409, error: '节点表校验未通过，先修这些再回滚：', errors: loaded.errors }
+    }
+    const node = loaded.board.nodes.find((x) => x.id === id)
+    if (node == null) return { ok: false as const, status: 404, error: '节点不存在：' + id }
+    if (node.type !== 'task') return { ok: false as const, status: 400, error: '模块没有生成内容版本：' + id }
+    if (node.status === 'doing') return { ok: false as const, status: 409, error: '正在生成中，等结算后再改' }
+    const rb = rollbackVersion(project, node, n, { note: restoreNote })
+    if (!rb.ok) return { ok: false as const, status: rb.status ?? 500, error: String(rb.error ?? '回滚失败') }
+    if (rb.unchanged) {
+      return {
+        ok: true as const,
+        unchanged: true,
+        from: rb.from,
+        to: rb.to,
+        output: node.output,
+      }
+    }
+    const now = new Date().toISOString()
+    if (node.form != null) {
+      try { rmSync(formDraftFile(project, id), { force: true }) } catch { /* 删不掉不影响回滚 */ }
+      if (rb.restoredFormSnapshot !== true) {
+        const abs = outputAbs(project, node.output)
+        if (abs !== '' && existsSync(abs)) {
+          try {
+            const parsed = parseInfoList(readFileSync(abs, 'utf8'))
+            writeStoredFormData(project, id, { at: now, values: parsed, tables: {} })
+          } catch { /* 读不到就不覆盖 */ }
+        }
+      }
+      const effForm = effectiveFormOf(scenarioOfBoard(loaded.board, opts?.scenarioRoots ?? []), node) ?? node.form
+      const full = readFormFullValues(project, effForm, id, formOutputRel(node))
+      node.answer = summaryOf(effForm, full.values, full.tables)
+    }
+    node.updatedAt = now
+    try {
+      save(project, loaded.board, { actor: 'human:restore' })
+    } catch (e) {
+      return { ok: false as const, status: 500, error: '内容已回滚并归档 v' + String(rb.to) + '，但板子保存失败：' + errText(e) }
+    }
+    appendEvent(project, { kind: 'unit_version_restore', id, from: n, to: rb.to })
+    return {
+      ok: true as const,
+      unchanged: false,
+      from: n,
+      to: rb.to,
+      n: rb.n,
+      sha1: rb.sha1,
+      bytes: rb.bytes,
+      output: node.output,
+      pruned: rb.pruned,
+      ...(rb.restoredMedia != null ? { restoredMedia: rb.restoredMedia } : {}),
+    }
+  })
+}
+
+export type UpdateProjectUnitVersionNoteResult =
+  | { ok: true; id: string; n: number; note: string }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：为单节指定历史版本补写或修改备注（空串表示清空备注） */
+export async function updateProjectUnitVersionNote(
+  project: string,
+  id: string,
+  n: number,
+  note: string,
+): Promise<UpdateProjectUnitVersionNoteResult> {
+  if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
+  if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
+  if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    const node = loaded.board.nodes.find((x) => x.id === id)
+    if (node == null) return { ok: false as const, status: 404, error: '节点不存在：' + id }
+    if (node.type !== 'task') return { ok: false as const, status: 400, error: '模块没有生成内容版本：' + id }
+    const r = updateVersionNote(project, id, n, note)
+    if (!r.ok) {
+      const status = r.error.includes('不存在') ? 404 : 500
+      return { ok: false as const, status, error: r.error }
+    }
+    appendEvent(project, { kind: 'unit_version_note', id, n: r.n, note: r.note })
+    return { ok: true as const, id, n: r.n, note: r.note }
+  })
 }
 
 export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
@@ -101,39 +560,12 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const from = Number(u.searchParams.get('from') ?? '')
         const to = Number(u.searchParams.get('to') ?? '')
         if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
-        if (!Number.isInteger(from) || from < 1 || !Number.isInteger(to) || to < 1) {
-          return sendErr(res, 400, '需要 from / to（版本号，从 1 开始）')
-        }
-        const a = readMergeVersion(project, from)
-        if (!a.ok) return sendErr(res, 404, '起始版本不可用：' + a.error)
-        const b = readMergeVersion(project, to)
-        if (!b.ok) return sendErr(res, 404, '目标版本不可用：' + b.error)
-        const titles = new Map<string, string>()
-        try {
-          for (const node of load(project).board.nodes) titles.set(node.id, node.title)
-        } catch { /* 读不到板子不影响看两版正文差异 */ }
-        const nodeChanges: Array<{ id: string; title: string; fromN: number; toN: number; changed: boolean }> = []
-        const seen = new Set<string>()
-        const push = (id: string): void => {
-          if (seen.has(id)) return
-          seen.add(id)
-          const fa = a.entry.nodes.find((x) => x.id === id)
-          const fb = b.entry.nodes.find((x) => x.id === id)
-          nodeChanges.push({
-            id,
-            title: titles.get(id) ?? id,
-            fromN: fa?.n ?? 0,
-            toN: fb?.n ?? 0,
-            changed: fa == null || fb == null || fa.n !== fb.n || fa.sha1 !== fb.sha1,
-          })
-        }
-        for (const x of a.entry.nodes) push(x.id)
-        for (const x of b.entry.nodes) push(x.id)
-        nodeChanges.sort((x, y) => Number(y.changed) - Number(x.changed) || x.id.localeCompare(y.id))
+        const r = diffProjectMergeVersions(project, from, to)
+        if (!r.ok) return sendErr(res, r.status, r.error)
         return sendJson(res, 200, {
-          ok: true, from: a.entry, to: b.entry,
-          leftText: a.text, rightText: b.text,
-          nodeChanges,
+          ok: true, from: r.from, to: r.to,
+          leftText: r.leftText, rightText: r.rightText,
+          nodeChanges: r.nodeChanges,
         })
       },
     },
@@ -150,55 +582,18 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const project = targetOf(body)
         const n = Number(body.n)
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
-        const entry = findMergeVersion(project, n)
-        if (entry == null) return sendErr(res, 404, '合稿版本 v' + String(n) + ' 不存在')
-        const specPath = mergeSpecPath(project, n)
-        const mergedPath = mergeMergedPath(project, n)
-        if (!existsSync(specPath) || !existsSync(mergedPath)) {
-          return sendErr(res, 409, '版本 v' + String(n) + ' 的快照文件不完整（排版规格或合稿正文缺失），不能重出')
-        }
-        const outPath = mergeDocxAbs(project, entry)
-        if (outPath === '') return sendErr(res, 400, '成品路径越界：' + entry.docxName)
-        let r: { ok: boolean; code: number; stdout: string; stderr: string; error?: string }
-        try {
-          const spec = JSON.parse(readFileSync(specPath, 'utf8')) as OoxmlDocSpec | DocSpec
-          const loadImgFn = (imgPath: string): Buffer | null => {
-            const candidates = [
-              isAbsolute(imgPath) ? imgPath : join(project, imgPath),
-              outputAbs(project, imgPath),
-            ].filter(Boolean)
-            for (const p of candidates) {
-              if (existsSync(p)) {
-                try { return readFileSync(p) } catch { /* ignore */ }
-              }
-            }
-            return null
-          }
-          const svgPngMap = await preRasterizeSpecSvgs(spec, loadImgFn, {
-            cacheDir: join(project, '.plan-board', 'svg-cache'),
-            log: deps.log,
-          })
-          const buf = buildDocx(spec, {
-            loadImage: loadImgFn,
-            rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
-          })
-          mkdirSync(dirname(outPath), { recursive: true })
-          writeFileSyncRetry(outPath, Buffer.from(buf))
-          r = { ok: true, code: 0, stdout: 'ooxml.ts 进程内重出完成', stderr: '' }
-        } catch (e) {
-          r = { ok: false, code: -1, stdout: '', stderr: '', error: errText(e) }
-        }
-        appendEvent(project, { kind: 'merge_rebuild', n, ok: r.ok, output: entry.docxName, error: r.error })
+        const r = await rebuildProjectMergeVersion(project, n, { log: deps.log })
         if (!r.ok) {
-          return sendJson(res, 500, {
-            ok: false, error: r.error ?? ('转换器退出码 ' + String(r.code)),
-            code: 'INTERNAL', stdout: r.stdout.slice(0, 4000), stderr: r.stderr.slice(0, 4000),
-          })
+          if (r.code != null) {
+            return sendJson(res, r.status, {
+              ok: false, error: r.error, code: r.code, stdout: r.stdout ?? '', stderr: r.stderr ?? '',
+            })
+          }
+          return sendErr(res, r.status, r.error)
         }
         return sendJson(res, 200, {
-          ok: true, output: entry.docxName, name: mergeDocxBaseName(entry),
-          stdout: r.stdout.slice(0, 4000), stderr: r.stderr.slice(0, 4000),
+          ok: true, output: r.output, name: r.name,
+          stdout: r.stdout, stderr: r.stderr,
         })
       },
     },
@@ -216,33 +611,17 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const n = Number(body.n)
         const dryRun = body.dryRun === true
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再回退：', { errors: loaded.errors })
-          const r = restoreMergeVersion(project, n, loaded.board, { dryRun })
-          if (!r.ok) return sendErr(res, 404, r.error ?? '回退失败')
-          const written = r.items.filter((x) => x.action === 'write')
-          const unchanged = r.items.filter((x) => x.action === 'unchanged').length
-          const skipped = r.items.filter((x) => x.action === 'skip')
-          if (!dryRun && written.length > 0) {
-            try { save(project, loaded.board, { actor: 'human:merge-restore' }) } catch (e) {
-              return sendErr(res, 500, '已写回 ' + String(written.length) + ' 节，但板子保存失败：' + errText(e), { items: r.items })
-            }
-            for (const w of written) {
-              appendEvent(project, { kind: 'unit_version', id: w.id, outcome: 'restore', via: 'merge-restore', n })
-            }
-          }
-          if (!dryRun) appendEvent(project, { kind: 'merge_restore', n, written: written.map((x) => x.id), skipped: skipped.map((x) => x.id) })
-          return sendJson(res, 200, {
-            ok: true, n, dryRun,
-            items: r.items,
-            counts: { write: written.length, unchanged, skip: skipped.length },
-          })
+        const r = await restoreProjectMergeVersion(project, n, { dryRun })
+        if (!r.ok) {
+          const extra: Record<string, unknown> = {}
+          if (r.errors != null) extra.errors = r.errors
+          if (r.items != null) extra.items = r.items
+          return sendErr(res, r.status, r.error, Object.keys(extra).length > 0 ? extra : undefined)
+        }
+        return sendJson(res, 200, {
+          ok: true, n: r.n, dryRun: r.dryRun,
+          items: r.items,
+          counts: r.counts,
         })
       },
     },
@@ -386,50 +765,16 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const project = projectOf(u)
         const id = u.searchParams.get('id') ?? ''
         if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
-        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
-        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          const node = loaded.board.nodes.find((n) => n.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
-          // 懒补 v1：没有索引但产物在 → 归档为 v1 并写指针（历史对话第一次打开历史时走这里）
-          let lazy = null
-          try {
-            lazy = ensureFirstVersion(project, node)
-          } catch (e) {
-            return sendErr(res, 500, '补建 v1 失败：' + errText(e))
-          }
-          if (lazy != null && lazy.ok && !lazy.unchanged) {
-            node.updatedAt = new Date().toISOString()
-            try {
-              save(project, loaded.board, { actor: 'human:version' })
-              appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true })
-            } catch (e) {
-              // 板子存不下不挡"看历史"：版本文件已经在磁盘，指针下次打开还能补
-              appendEvent(project, { kind: 'unit_version', id, n: lazy.n, outcome: 'ok', lazy: true, error: errText(e) })
-            }
-          }
-          const list = listVersions(project, id)
-          return sendJson(res, 200, {
-            ok: true, id,
-            output: node.output,
-            isFile: isFileArtifactOutput(node.output),
-            isForm: node.form != null,
-            current: node.outputVersion?.n ?? list.current,
-            confirmed: node.confirmedVersion ?? null,
-            versions: list.versions.map((v) => ({
-              n: v.n, sha1: v.sha1, bytes: v.bytes, at: v.at, attempt: v.attempt, outcome: v.outcome,
-              ...(v.note !== undefined ? { note: v.note } : {}),
-              ...(v.mediaSnapshots != null && v.mediaSnapshots.length > 0
-                ? { mediaSnapshots: v.mediaSnapshots.map((m) => ({ rel: m.rel, sha1: m.sha1 })) }
-                : {}),
-            })),
-          })
+        const r = await listProjectUnitVersions(project, id)
+        if (!r.ok) return sendErr(res, r.status, r.error)
+        return sendJson(res, 200, {
+          ok: true, id: r.id,
+          output: r.output,
+          isFile: r.isFile,
+          isForm: r.isForm,
+          current: r.current,
+          confirmed: r.confirmed,
+          versions: r.versions,
         })
       },
     },
@@ -440,27 +785,15 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const id = u.searchParams.get('id') ?? ''
         const n = Number(u.searchParams.get('n') ?? '')
         if (project === '') return sendErr(res, 400, '需要 dialog 查询参数（对话目录绝对路径）')
-        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
-        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
-        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          const node = loaded.board.nodes.find((x) => x.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          const r = readVersionBytes(project, id, n)
-          if (!r.ok) return sendErr(res, 404, r.error)
-          if (isFileArtifactOutput(node.output) || r.bytes.includes(0)) {
-            return sendJson(res, 200, {
-              ok: true, binary: true, n: r.entry.n, sha1: r.entry.sha1, bytes: r.entry.bytes, at: r.entry.at, output: node.output,
-            })
-          }
+        const r = await readProjectUnitVersion(project, id, n)
+        if (!r.ok) return sendErr(res, r.status, r.error)
+        if (r.binary) {
           return sendJson(res, 200, {
-            ok: true, n: r.entry.n, sha1: r.entry.sha1, bytes: r.entry.bytes, at: r.entry.at, text: r.bytes.toString('utf8'),
+            ok: true, binary: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, output: r.output,
           })
+        }
+        return sendJson(res, 200, {
+          ok: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, text: r.text ?? '',
         })
       },
     },
@@ -727,61 +1060,18 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const id = typeof body.id === 'string' ? body.id : ''
         const n = Number(body.n)
         const rawNote = typeof body.note === 'string' ? body.note.trim() : ''
-        const restoreNote = rawNote !== '' ? rawNote : ('回滚自 v' + String(n))
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
-        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（要回滚到的版本号，从 1 开始）')
-        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再回滚：', { errors: loaded.errors })
-          const node = loaded.board.nodes.find((x) => x.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
-          // B4：正在生成中 → 双写。子代理还在写产物，这里回滚/人工保存必然被它随后的写入覆盖，
-          // 归档出来的版本也是"半成品"。与打回 doing 同口径：等结算后再改。
-          if (node.status === 'doing') return sendErr(res, 409, '正在生成中，等结算后再改')
-          const rb = rollbackVersion(project, node, n, { note: restoreNote })
-          if (!rb.ok) return sendErr(res, rb.status ?? 500, String(rb.error ?? '回滚失败'))
-          if (rb.unchanged) {
-            return sendJson(res, 200, {
-              ok: true, unchanged: true, from: rb.from, to: rb.to, output: node.output,
-            })
-          }
-          const now = new Date().toISOString()
-          if (node.form != null) {
-            // 清除残留表单草稿，避免再次打开「填写表单」时被旧草稿覆盖
-            try { rmSync(formDraftFile(project, id), { force: true }) } catch { /* 删不掉不影响回滚 */ }
-            // 兼容无 formSnapshot 的存量老版本：从写回后的 Markdown 经 parseInfoList 还原标量真值
-            if (rb.restoredFormSnapshot !== true) {
-              const abs = outputAbs(project, node.output)
-              if (abs !== '' && existsSync(abs)) {
-                try {
-                  const parsed = parseInfoList(readFileSync(abs, 'utf8'))
-                  writeStoredFormData(project, id, { at: now, values: parsed, tables: {} })
-                } catch { /* 读不到就不覆盖 */ }
-              }
-            }
-            const effForm = effectiveFormOf(scenarioOfBoard(loaded.board, deps.scenarioRoots), node) ?? node.form
-            const full = readFormFullValues(project, effForm, id, formOutputRel(node))
-            node.answer = summaryOf(effForm, full.values, full.tables)
-          }
-          node.updatedAt = now
-          try {
-            save(project, loaded.board, { actor: 'human:restore' })
-          } catch (e) {
-            return sendErr(res, 500, '内容已回滚并归档 v' + String(rb.to) + '，但板子保存失败：' + errText(e))
-          }
-          appendEvent(project, { kind: 'unit_version_restore', id, from: n, to: rb.to })
+        const r = await restoreProjectUnitVersion(project, id, n, { note: rawNote, scenarioRoots: deps.scenarioRoots })
+        if (!r.ok) return sendErr(res, r.status, r.error, r.errors != null ? { errors: r.errors } : undefined)
+        if (r.unchanged) {
           return sendJson(res, 200, {
-            ok: true, unchanged: false, from: n, to: rb.to, n: rb.n,
-            sha1: rb.sha1, bytes: rb.bytes, output: node.output, pruned: rb.pruned,
-            ...(rb.restoredMedia != null ? { restoredMedia: rb.restoredMedia } : {}),
+            ok: true, unchanged: true, from: r.from, to: r.to, output: r.output,
           })
+        }
+        return sendJson(res, 200, {
+          ok: true, unchanged: false, from: r.from, to: r.to, n: r.n,
+          sha1: r.sha1, bytes: r.bytes, output: r.output, pruned: r.pruned,
+          ...(r.restoredMedia != null ? { restoredMedia: r.restoredMedia } : {}),
         })
       },
     },
@@ -798,30 +1088,13 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const id = typeof body.id === 'string' ? body.id : ''
         const n = Number(body.n)
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
-        if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
-        if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
         if (body.note !== undefined && typeof body.note !== 'string') {
           return sendErr(res, 400, 'note 必须是字符串')
         }
         const note = typeof body.note === 'string' ? body.note : ''
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          const node = loaded.board.nodes.find((x) => x.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块没有生成内容版本：' + id)
-          const r = updateVersionNote(project, id, n, note)
-          if (!r.ok) {
-            const status = r.error.includes('不存在') ? 404 : 500
-            return sendErr(res, status, r.error)
-          }
-          appendEvent(project, { kind: 'unit_version_note', id, n: r.n, note: r.note })
-          return sendJson(res, 200, { ok: true, id, n: r.n, note: r.note })
-        })
+        const r = await updateProjectUnitVersionNote(project, id, n, note)
+        if (!r.ok) return sendErr(res, r.status, r.error)
+        return sendJson(res, 200, { ok: true, id: r.id, n: r.n, note: r.note })
       },
     },
   ]

@@ -231,7 +231,7 @@ export interface ChatUiActionView {
   unitId?: string
   fileRel?: string
   deliverableId?: string
-  view?: 'project' | 'deliverables' | 'versions' | 'assemble'
+  view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
   manager?: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
   scenario?: string
   nodeKey?: string
@@ -243,6 +243,88 @@ export interface ChatUiActionView {
   confirmDetails?: string[]
   confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   confirmResult?: string
+  followUiAction?: ChatUiActionView
+}
+
+/**
+ * 纯函数：按目标定位维度生成 `ChatUiActionView` 的统一去重键，
+ * 供单条消息内联定位去重与跨确认回执去重共用。
+ */
+export function uiActionTargetKey(act: ChatUiActionView): string {
+  return JSON.stringify([
+    act.kind,
+    act.project ?? '',
+    act.unitId ?? '',
+    act.fileRel ?? '',
+    act.deliverableId ?? '',
+    act.view ?? '',
+    act.manager ?? '',
+    act.scenario ?? '',
+    act.nodeKey ?? '',
+    act.coverId ?? '',
+    act.templateId ?? '',
+  ])
+}
+
+/**
+ * 纯函数：精准识别前端 `buildConfirmReceiptMessage` 自动生成的确认回执用户消息：
+ *  - `已确认执行上述操作。`
+ *  - `已确认执行：<摘要>`
+ *  - `已确认执行以上 N 项操作[（展示前 M 项）]：\n- ...`
+ */
+export function isConfirmReceiptUserText(text: string): boolean {
+  const trimmed = String(text ?? '').trim()
+  if (trimmed === '') return false
+  if (trimmed === '已确认执行上述操作。') return true
+  if (/^已确认执行[：:]\s*\S/.test(trimmed)) return true
+  if (/^已确认执行以上\s*\d+\s*项操作(?:（展示前\s*\d+\s*项）)?[：:]/.test(trimmed)) return true
+  return false
+}
+
+/**
+ * 纯函数：解析单条审批项确认落盘后的行内定位/查看动作。
+ * 仅当有效状态为 `confirmed` 时返回非 `confirm_action` 的后续动作（优先 `localState.uiAction`，回退持久化的 `act.followUiAction`）。
+ */
+export function resolveConfirmFollowUiAction(
+  act: Pick<ChatUiActionView, 'kind' | 'confirmStatus' | 'followUiAction'>,
+  localState?: { status?: string; uiAction?: ChatUiActionView } | null,
+): ChatUiActionView | null {
+  const status = localState?.status ?? act.confirmStatus ?? 'pending'
+  if (status !== 'confirmed') return null
+  const cand = localState?.uiAction ?? act.followUiAction
+  if (cand == null || cand.kind === 'confirm_action') return null
+  return cand
+}
+
+/** 纯函数：为审批行内定位按钮生成紧凑高辨识文案（完整标签仍保留在按钮 title 中） */
+export function compactFollowActionLabel(act: ChatUiActionView): string {
+  if (act.kind === 'open_unit') return '查看修改 →'
+  if (act.kind === 'open_xlsx') return '打开表格 →'
+  if (act.kind === 'open_deliverable') return '打开材料 →'
+  if (act.kind === 'open_project') return '进入项目 →'
+  if (act.kind === 'open_view') {
+    const viewMap: Record<string, string> = {
+      assemble: '合稿预览 →',
+      assemble_history: '历史成稿 →',
+      versions: '版本历史 →',
+      deliverables: '配套材料 →',
+      project: '进入项目 →',
+    }
+    return viewMap[act.view ?? ''] ?? '打开视图 →'
+  }
+  if (act.kind === 'open_manager') {
+    const mgrMap: Record<string, string> = {
+      nodes: '节点库查看 →',
+      scenarios: '场景管理 →',
+      covers: '封面管理 →',
+      formats: '格式管理 →',
+      deliverables: '材料库 →',
+    }
+    return mgrMap[act.manager ?? ''] ?? '打开管理 →'
+  }
+  const raw = typeof act.label === 'string' ? act.label.trim() : ''
+  if (raw !== '' && raw.length <= 12) return raw
+  return '打开视图 →'
 }
 
 export interface ImAttachmentView {
@@ -286,6 +368,48 @@ export type ImRenderBlock =
   | { kind: 'user'; msg: ImMessageView }
   | { kind: 'assistant'; msg: ImMessageView; process?: ImProcessGroupView }
   | { kind: 'process_only'; process: ImProcessGroupView; uiActions?: ChatUiActionView[] }
+
+/**
+ * 纯函数：若当前渲染块紧跟在系统自动发出的确认回执（`isConfirmReceiptUserText`）之后，
+ * 向前收集紧邻上一轮助手回复中所有已确认 `confirm_action` 的 `followUiAction` 目标去重键，
+ * 供渲染层自动屏蔽与 `✓ 已确认执行` 同行按钮完全重复的独立跳转按钮。
+ */
+export function collectPrecedingReceiptFollowKeys(
+  blocks: readonly ImRenderBlock[],
+  blockIdx: number,
+  confirmLocalMap?: Readonly<Record<string, { status?: string; uiAction?: ChatUiActionView } | undefined>>,
+): Set<string> {
+  const keys = new Set<string>()
+  if (!Array.isArray(blocks) || blockIdx <= 0 || blockIdx >= blocks.length) return keys
+  if (blocks[blockIdx].kind === 'user') return keys
+
+  let uIdx = blockIdx - 1
+  while (uIdx >= 0 && blocks[uIdx].kind !== 'user') {
+    uIdx -= 1
+  }
+  if (uIdx < 0) return keys
+  const userBlock = blocks[uIdx]
+  if (userBlock.kind !== 'user' || !isConfirmReceiptUserText(userBlock.msg.text)) {
+    return keys
+  }
+
+  for (let i = uIdx - 1; i >= 0; i -= 1) {
+    const prev = blocks[i]
+    if (prev.kind === 'user') break
+    const acts = prev.kind === 'assistant' ? prev.msg.uiActions : prev.uiActions
+    if (!Array.isArray(acts) || acts.length === 0) continue
+    for (const act of acts) {
+      if (act.kind !== 'confirm_action') continue
+      const tok = typeof act.confirmToken === 'string' ? act.confirmToken.trim() : ''
+      const localState = tok !== '' && confirmLocalMap != null ? confirmLocalMap[tok] : undefined
+      const followAct = resolveConfirmFollowUiAction(act, localState)
+      if (followAct != null) {
+        keys.add(uiActionTargetKey(followAct))
+      }
+    }
+  }
+  return keys
+}
 
 /** 剥离 `_im/`、`<unitId>/`、`素材库/` 等相对前缀，仅保留展示用纯文件名 */
 export function displayAttachFileName(raw: string): string {

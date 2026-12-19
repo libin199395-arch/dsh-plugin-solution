@@ -25,6 +25,7 @@ import {
   ROUTE_PREFIX, assetRootOf, errText, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
 
 export interface CoversCtx {
   deps: RouteDeps
@@ -271,6 +272,8 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
         return await withLock(project, () => {
           try {
             const saved = saveProjectCover(project, assetRoot, type, md)
+            invalidateStateSnapshot(project)
+            try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
             const state = coverStateOf(project, assetRoot, saved.id !== '' ? saved.id : type)
             return sendJson(res, 200, { ok: true, saved, ...state, source: 'project' })
           } catch (e) {

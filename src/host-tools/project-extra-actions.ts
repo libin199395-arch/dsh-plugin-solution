@@ -4,6 +4,9 @@
  *  - 项目内轻量结构调整：`add_unit`（指定章下新增生成类/固定模板节）与 `update_unit_deps`（防成环更新前置依赖）。
  */
 import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { outputAbs } from '../artifact.js'
 import {
   extractAiSlots,
   generateDeliverableAiSlots,
@@ -15,8 +18,9 @@ import {
   type DeliverableAiRunner,
   type DeliverableItemView,
 } from '../deliverable.js'
-import { driverWithRunOptions, runScopedSubagent } from '../driver.js'
+import { driverWithRunOptions, emitImEvent, runScopedSubagent } from '../driver.js'
 import { addUnit, applyUnitEdit } from '../edit.js'
+import { writeFileAtomic } from '../fsretry.js'
 import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, writeInstructionText } from '../instruction.js'
 import { headingNumbersOf, type HeadingNumbers } from '../outline.js'
 import { recordSubagentBillingAsync } from '../routes/shared.js'
@@ -33,6 +37,7 @@ import {
 } from '../snippet.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { normalizeNodePromptMarkdown } from '../template.js'
+import { archiveVersion } from '../versions.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   collectModuleTasks,
@@ -54,10 +59,26 @@ export type ProjectExtraActionName =
   | 'add_unit'
   | 'update_unit_deps'
 
+export interface AddUnitChildInput {
+  title: string
+  mode?: 'fixed' | 'generated'
+  prompt?: string
+  content?: string
+  deps?: string[]
+  tags?: string[]
+}
+
 export interface ProjectExtraActionArgs {
   action: ProjectExtraActionName
   unit?: string
-  parent?: string
+  nodeType?: 'task' | 'module'
+  parent?: string | null
+  beforeUnit?: string
+  afterUnit?: string
+  insertPosition?: 'start' | 'end'
+  doc?: boolean
+  prepend?: boolean
+  children?: AddUnitChildInput[]
   title?: string
   prompt?: string
   content?: string
@@ -256,13 +277,164 @@ function resolveModuleInBoard(
   }
 }
 
-function allocNewUnitId(board: Board): string {
+const MAX_INITIAL_CONTENT_BYTES = 8 * 1024 * 1024
+const MAX_ADD_UNIT_CHILDREN = 20
+
+function allocNewUnitId(board: Board, prefix: 'n' | 'm' = 'n'): string {
   const used = new Set(board.nodes.map((n) => n.id))
   for (let i = 0; i < 256; i += 1) {
-    const cand = 'n-' + randomBytes(4).toString('hex')
+    const cand = `${prefix}-${randomBytes(4).toString('hex')}`
     if (!used.has(cand)) return cand
   }
-  return 'n-' + Date.now().toString(36)
+  return `${prefix}-${Date.now().toString(36)}`
+}
+
+interface PreparedAddUnitTaskSpec {
+  title: string
+  mode: 'generated' | 'fixed'
+  normalizedPrompt: string
+  rawContent: string
+  tplSummaryText?: string
+  depIds: string[]
+  tags: string[]
+}
+
+function cleanAddUnitTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.map((t) => String(t ?? '').trim()).filter((t) => t !== ''))].slice(0, 20)
+}
+
+function resolveAddUnitAnchor(
+  board: Board,
+  queryRaw: string,
+  nums: HeadingNumbers,
+  nodeType: 'task' | 'module',
+  hasExplicitParent: boolean,
+  explicitParentId: string | null,
+): { ok: true; node: Unit } | { ok: false; error: string; candidates: UnitCandidate[] } {
+  const hit = resolveNodeOrModuleInBoard(board, queryRaw, nums)
+  if (!hit.ok) return hit
+  let anchor = hit.node
+  // 若按编号/标题命中「同名独子合并章」下的唯一任务节，按父层上下文还原为父章模块，避免把插在 1.1 后误判为插到 1.1 内部
+  if (anchor.type === 'task' && anchor.parent != null && anchor.id.toLowerCase() !== queryRaw.trim().toLowerCase()) {
+    const pMod = board.nodes.find((n) => n.id === anchor.parent && n.type === 'module')
+    if (pMod != null && headingNumOf(nums, pMod.id) !== '' && headingNumOf(nums, pMod.id) === headingNumOf(nums, anchor.id)) {
+      const activeKids = board.nodes.filter((n) => n.parent === pMod.id && n.status !== 'canceled')
+      if (activeKids.length === 1 && activeKids[0].id === anchor.id) {
+        const parentMatchesMod = hasExplicitParent
+          && (pMod.parent ?? null) === explicitParentId
+          && (anchor.parent ?? null) !== explicitParentId
+        const implicitModAnchor = !hasExplicitParent && nodeType === 'module'
+        if (parentMatchesMod || implicitModAnchor) {
+          anchor = pMod
+        }
+      }
+    }
+  }
+  return { ok: true, node: anchor }
+}
+
+function prepareAddUnitTaskSpec(params: {
+  deps: HostToolsDeps
+  projectDir: string
+  board: Board
+  parentPreviewId: string
+  input: {
+    title?: unknown
+    mode?: unknown
+    prompt?: unknown
+    content?: unknown
+    deps?: unknown
+    tags?: unknown
+  }
+  labelPrefix?: string
+}): { ok: true; spec: PreparedAddUnitTaskSpec } | { ok: false; error: string; candidates?: UnitCandidate[] } {
+  const { deps, projectDir, board, parentPreviewId, input, labelPrefix = '' } = params
+  const title = String(input.title ?? '').trim().slice(0, 120)
+  if (title === '') {
+    return { ok: false, error: `${labelPrefix}需要提供非空的节点标题（title）` }
+  }
+  if (input.mode !== undefined && input.mode !== 'generated' && input.mode !== 'fixed') {
+    return { ok: false, error: `${labelPrefix}的 mode 仅支持 generated 或 fixed` }
+  }
+  const mode: 'generated' | 'fixed' = input.mode === 'fixed' ? 'fixed' : 'generated'
+  const rawPrompt = typeof input.prompt === 'string' ? input.prompt : ''
+  const rawContent = typeof input.content === 'string' ? input.content : ''
+
+  if (mode === 'fixed' && rawPrompt.trim() !== '' && rawContent.trim() === '') {
+    return { ok: false, error: `${labelPrefix}新增固定模板节点（mode="fixed"）时，请通过 content 传入模板正文而非 prompt` }
+  }
+
+  let normalizedPrompt = ''
+  if (mode === 'generated' && rawPrompt.trim() !== '') {
+    if (Buffer.byteLength(rawPrompt, 'utf8') > INSTRUCTION_MAX_BYTES) {
+      return { ok: false, error: `${labelPrefix}写作指令超长（上限 ${INSTRUCTION_MAX_BYTES} 字节）` }
+    }
+    normalizedPrompt = normalizeNodePromptMarkdown(rawPrompt, { ensureDefaultFormat: true })
+  }
+
+  if (mode === 'generated' && rawContent.trim() !== '') {
+    if (Buffer.byteLength(rawContent, 'utf8') > MAX_INITIAL_CONTENT_BYTES) {
+      return { ok: false, error: `${labelPrefix}初始正文超长（上限 ${MAX_INITIAL_CONTENT_BYTES} 字节）` }
+    }
+  }
+
+  let tplSummaryText: string | undefined
+  if (mode === 'fixed' && rawContent.trim() !== '') {
+    if (Buffer.byteLength(rawContent, 'utf8') > TEMPLATE_MAX_BYTES) {
+      return { ok: false, error: `${labelPrefix}固定模板正文超长（上限 ${TEMPLATE_MAX_BYTES} 字节）` }
+    }
+    const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+    const dummyUnit: Unit = {
+      id: 'n-preview',
+      type: 'task',
+      parent: parentPreviewId,
+      title,
+      status: 'planned',
+      mode: 'fixed',
+      deps: [],
+      acceptance: [],
+      scope: [],
+    }
+    const scriptVars = buildScriptVars({ project: projectDir, board, unit: dummyUnit, scenario: sc })
+    const precheck = inspectFixedTemplateSummary(rawContent, scriptVars)
+    if (!precheck.ok) {
+      return { ok: false, error: `${labelPrefix}固定模板语法错误：${precheck.error}` }
+    }
+    tplSummaryText = precheck.summaryText
+  }
+
+  let depIds: string[] = []
+  if (input.deps !== undefined) {
+    if (!Array.isArray(input.deps)) {
+      return { ok: false, error: `${labelPrefix}的 deps 必须是字符串数组` }
+    }
+    if (input.deps.length > 0) {
+      const dr = resolveUnitDepsList(board, input.deps.map((x) => String(x ?? '')), false)
+      if (!dr.ok) {
+        return { ok: false, error: `${labelPrefix}${dr.error}`, candidates: dr.candidates }
+      }
+      depIds = dr.ids
+    }
+  }
+
+  return {
+    ok: true,
+    spec: {
+      title,
+      mode,
+      normalizedPrompt,
+      rawContent,
+      tplSummaryText,
+      depIds,
+      tags: cleanAddUnitTags(input.tags),
+    },
+  }
+}
+
+function formatAnchorBrief(u: Unit, nums: HeadingNumbers): string {
+  const hNum = headingNumOf(nums, u.id)
+  return hNum !== '' ? `${hNum} ${u.title}` : u.title
 }
 
 function resolveUnitDepsList(
@@ -712,93 +884,270 @@ export async function handleProjectExtraAction(
     }
   }
 
-  // 4) add_unit（在指定章下轻量新增一节，两阶段确认）
+  // 4) add_unit（新增章/子章或任务节，支持定序、一步带初始子节与初始正文落盘，两阶段确认）
   if (action === 'add_unit') {
     const nums = headingNumbersOf(board)
-    const modHit = resolveModuleInBoard(board, args.parent ?? '', nums)
-    if (!modHit.ok) {
-      return { ok: false, action, project: projectDir, name: projectName, error: modHit.error, unitCandidates: modHit.candidates }
+    if (args.nodeType !== undefined && args.nodeType !== 'task' && args.nodeType !== 'module') {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'add_unit 的 nodeType 仅支持 task 或 module' }
     }
-    const parentMod = modHit.module
+    const nodeType: 'task' | 'module' = args.nodeType ?? 'task'
     const title = String(args.title ?? '').trim().slice(0, 120)
     if (title === '') {
-      return { ok: false, action, project: projectDir, name: projectName, error: 'add_unit 需要提供非空的节点标题（title）' }
-    }
-    const mode: 'generated' | 'fixed' = args.mode === 'fixed' ? 'fixed' : (args.mode === undefined || args.mode === 'generated' ? 'generated' : 'generated')
-    if (args.mode !== undefined && args.mode !== 'generated' && args.mode !== 'fixed') {
-      return { ok: false, action, project: projectDir, name: projectName, error: 'add_unit 的 mode 仅支持 generated 或 fixed' }
-    }
-
-    const rawPrompt = typeof args.prompt === 'string' ? args.prompt : ''
-    const rawContent = typeof args.content === 'string' ? args.content : ''
-    if (mode === 'fixed' && rawPrompt.trim() !== '' && rawContent.trim() === '') {
-      return { ok: false, action, project: projectDir, name: projectName, error: '新增固定模板节点（mode="fixed"）时，请通过 content 传入模板正文而非 prompt' }
-    }
-    if (mode === 'generated' && rawContent.trim() !== '' && rawPrompt.trim() === '') {
-      return { ok: false, action, project: projectDir, name: projectName, error: '新增生成类节点（mode="generated"）时，请通过 prompt 传入写作指令而非 content' }
-    }
-
-    let normalizedPrompt = ''
-    if (mode === 'generated' && rawPrompt.trim() !== '') {
-      if (Buffer.byteLength(rawPrompt, 'utf8') > INSTRUCTION_MAX_BYTES) {
-        return { ok: false, action, project: projectDir, name: projectName, error: `写作指令超长（上限 ${INSTRUCTION_MAX_BYTES} 字节）` }
+      return {
+        ok: false,
+        action,
+        project: projectDir,
+        name: projectName,
+        error: nodeType === 'module' ? 'add_unit 新建章/子章需要提供非空的标题（title）' : 'add_unit 需要提供非空的节点标题（title）',
       }
-      normalizedPrompt = normalizeNodePromptMarkdown(rawPrompt, { ensureDefaultFormat: true })
     }
 
-    let tplSummaryText: string | undefined
-    if (mode === 'fixed' && rawContent.trim() !== '') {
-      if (Buffer.byteLength(rawContent, 'utf8') > TEMPLATE_MAX_BYTES) {
-        return { ok: false, action, project: projectDir, name: projectName, error: `固定模板正文超长（上限 ${TEMPLATE_MAX_BYTES} 字节）` }
+    if (nodeType === 'task' && args.children !== undefined) {
+      return { ok: false, action, project: projectDir, name: projectName, error: '仅新建章/子章（nodeType="module"）时支持传入 children 初始子节清单' }
+    }
+    if (nodeType === 'module') {
+      if ((typeof args.prompt === 'string' && args.prompt.trim() !== '') || (typeof args.content === 'string' && args.content.trim() !== '')) {
+        return { ok: false, action, project: projectDir, name: projectName, error: '新建章/子章（nodeType="module"）不支持直接写 prompt 或 content，请通过 children 数组传入各子节的写作指令或初始正文' }
       }
-      const sc = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
-      const dummyUnit: Unit = {
-        id: 'n-preview',
-        type: 'task',
-        parent: parentMod.id,
-        title,
-        status: 'planned',
-        mode: 'fixed',
-        deps: [],
-        acceptance: [],
-        scope: [],
+      if (Array.isArray(args.deps) && args.deps.length > 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: '章/子章（nodeType="module"）不支持设置前置依赖 deps，请在各子节 children[].deps 中配置' }
       }
-      const scriptVars = buildScriptVars({ project: projectDir, board, unit: dummyUnit, scenario: sc })
-      const precheck = inspectFixedTemplateSummary(rawContent, scriptVars)
-      if (!precheck.ok) {
-        return { ok: false, action, project: projectDir, name: projectName, error: `固定模板语法错误：${precheck.error}` }
-      }
-      tplSummaryText = precheck.summaryText
     }
 
-    let resolvedDepIds: string[] = []
-    if (Array.isArray(args.deps) && args.deps.length > 0) {
-      const dr = resolveUnitDepsList(board, args.deps, false)
-      if (!dr.ok) {
-        return { ok: false, action, project: projectDir, name: projectName, error: dr.error, unitCandidates: dr.candidates }
-      }
-      resolvedDepIds = dr.ids
+    const beforeRaw = typeof args.beforeUnit === 'string' ? args.beforeUnit.trim() : ''
+    const afterRaw = typeof args.afterUnit === 'string' ? args.afterUnit.trim() : ''
+    if (beforeRaw !== '' && afterRaw !== '') {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'beforeUnit 与 afterUnit 不能同时指定，请二选一' }
     }
 
-    const cleanedTags = Array.isArray(args.tags)
-      ? [...new Set(args.tags.map((t) => String(t ?? '').trim()).filter((t) => t !== ''))].slice(0, 20)
-      : []
+    const posRaw = typeof args.insertPosition === 'string' ? args.insertPosition.trim() : ''
+    if (posRaw !== '' && posRaw !== 'start' && posRaw !== 'end') {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'insertPosition 仅支持 start 或 end' }
+    }
 
-    // 在板子副本上提前做结构与防成环校验
+    // 解析显式 parent
+    const hasExplicitParent = args.parent !== undefined
+    let explicitParentId: string | null = null
+    let explicitParentMod: Unit | null = null
+    if (hasExplicitParent) {
+      if (args.parent === null || String(args.parent).trim() === '') {
+        if (nodeType === 'task') {
+          return {
+            ok: false,
+            action,
+            project: projectDir,
+            name: projectName,
+            error: '新建任务节点（nodeType="task"）必须挂在已有章下，不能设为顶层；请指定 parent 父章，或先用 nodeType="module" 新建章',
+          }
+        }
+        explicitParentId = null
+        explicitParentMod = null
+      } else {
+        const modHit = resolveModuleInBoard(board, String(args.parent), nums)
+        if (!modHit.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, error: modHit.error, unitCandidates: modHit.candidates }
+        }
+        explicitParentMod = modHit.module
+        explicitParentId = modHit.module.id
+      }
+    }
+
+    // 解析 beforeUnit / afterUnit 参考节点
+    let beforeNode: Unit | null = null
+    let afterNode: Unit | null = null
+    if (beforeRaw !== '') {
+      const br = resolveAddUnitAnchor(board, beforeRaw, nums, nodeType, hasExplicitParent, explicitParentId)
+      if (!br.ok) {
+        return { ok: false, action, project: projectDir, name: projectName, error: 'beforeUnit 解析失败：' + br.error, unitCandidates: br.candidates }
+      }
+      beforeNode = br.node
+    }
+    if (afterRaw !== '') {
+      const ar = resolveAddUnitAnchor(board, afterRaw, nums, nodeType, hasExplicitParent, explicitParentId)
+      if (!ar.ok) {
+        return { ok: false, action, project: projectDir, name: projectName, error: 'afterUnit 解析失败：' + ar.error, unitCandidates: ar.candidates }
+      }
+      afterNode = ar.node
+    }
+    const anchorNode = beforeNode ?? afterNode
+
+    // 合并 parent 与参考节点层级校验 / 自动继承
+    let parentId: string | null = null
+    let parentMod: Unit | null = null
+    if (hasExplicitParent) {
+      parentId = explicitParentId
+      parentMod = explicitParentMod
+      if (anchorNode != null && (anchorNode.parent ?? null) !== parentId) {
+        const anchorParent = anchorNode.parent != null ? board.nodes.find((n) => n.id === anchorNode.parent) : null
+        const anchorLevelDesc = anchorParent != null ? `章「${anchorParent.title}（${anchorParent.id}）」下` : '顶层'
+        const targetLevelDesc = parentMod != null ? `章「${parentMod.title}（${parentMod.id}）」下` : '顶层'
+        return {
+          ok: false,
+          action,
+          project: projectDir,
+          name: projectName,
+          error: `指定的 parent（${targetLevelDesc}）与参考节点「${anchorNode.title}（${anchorNode.id}）」所在层级（${anchorLevelDesc}）不一致，无法插入`,
+        }
+      }
+    } else if (anchorNode != null) {
+      parentId = anchorNode.parent ?? null
+      if (nodeType === 'task' && parentId == null) {
+        return {
+          ok: false,
+          action,
+          project: projectDir,
+          name: projectName,
+          error: `参考节点「${anchorNode.title}（${anchorNode.id}）」位于顶层，任务节点（nodeType="task"）不能直接建在顶层；请先用 nodeType="module" 新建章，或显式指定 parent 父章`,
+        }
+      }
+      if (parentId != null) {
+        parentMod = board.nodes.find((n) => n.id === parentId && n.type === 'module') ?? null
+        if (parentMod == null) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `参考节点的父章（${parentId}）不存在` }
+        }
+      }
+    } else if (nodeType === 'task') {
+      const modHit = resolveModuleInBoard(board, '', nums)
+      if (!modHit.ok) {
+        return { ok: false, action, project: projectDir, name: projectName, error: modHit.error, unitCandidates: modHit.candidates }
+      }
+      parentMod = modHit.module
+      parentId = modHit.module.id
+    }
+
+    // 校验顶层前置章选项 doc / prepend
+    const isDocFalse = args.doc === false
+    const isPrepend = args.prepend === true
+    if (isDocFalse && (nodeType !== 'module' || parentId != null)) {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'doc=false 仅用于新建顶层前置章（nodeType="module" 且 parent 为空或 null）' }
+    }
+    if (isPrepend && (nodeType !== 'module' || parentId != null)) {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'prepend=true 仅用于新建顶层章（nodeType="module" 且 parent 为空或 null）' }
+    }
+    if (isPrepend && anchorNode != null) {
+      return { ok: false, action, project: projectDir, name: projectName, error: 'prepend=true 与 beforeUnit/afterUnit 不能同时指定' }
+    }
+
+    const effectiveInsertPosition = !isPrepend && anchorNode == null && posRaw !== '' ? posRaw : ''
+    const cleanedTags = cleanAddUnitTags(args.tags)
+
+    // 校验任务节点正文/模板/指令 或 模块附带 children[]
+    let singleTaskSpec: PreparedAddUnitTaskSpec | null = null
+    const preparedChildren: PreparedAddUnitTaskSpec[] = []
+
+    if (nodeType === 'task') {
+      const prep = prepareAddUnitTaskSpec({
+        deps,
+        projectDir,
+        board,
+        parentPreviewId: parentId ?? 'm-preview',
+        input: {
+          title,
+          mode: args.mode,
+          prompt: args.prompt,
+          content: args.content,
+          deps: args.deps,
+          tags: args.tags,
+        },
+        labelPrefix: 'add_unit ',
+      })
+      if (!prep.ok) {
+        return { ok: false, action, project: projectDir, name: projectName, error: prep.error, unitCandidates: prep.candidates }
+      }
+      singleTaskSpec = prep.spec
+    } else if (args.children !== undefined) {
+      if (!Array.isArray(args.children) || args.children.length === 0 || args.children.length > MAX_ADD_UNIT_CHILDREN) {
+        return {
+          ok: false,
+          action,
+          project: projectDir,
+          name: projectName,
+          error: `children 必须是包含 1–${MAX_ADD_UNIT_CHILDREN} 项的子节数组`,
+        }
+      }
+      for (let i = 0; i < args.children.length; i += 1) {
+        const rawChild = args.children[i]
+        if (rawChild == null || typeof rawChild !== 'object' || Array.isArray(rawChild)) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `第 ${i + 1} 个子节格式非法，必须为对象` }
+        }
+        const prep = prepareAddUnitTaskSpec({
+          deps,
+          projectDir,
+          board,
+          parentPreviewId: 'm-preview',
+          input: rawChild,
+          labelPrefix: `第 ${i + 1} 个子节`,
+        })
+        if (!prep.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, error: prep.error, unitCandidates: prep.candidates }
+        }
+        preparedChildren.push(prep.spec)
+      }
+    }
+
+    // 在板子副本上完整演练章 + 全部初始子节的结构、排序与防成环校验
     const probeBoard = structuredClone(board)
-    const probeId = allocNewUnitId(probeBoard)
-    const probeRes = addUnit(probeBoard, {
-      id: probeId,
-      type: 'task',
-      parent: parentMod.id,
-      title,
-      deps: resolvedDepIds,
-      mode,
-      ...(mode === 'fixed' ? { cmd: 'snippet:' + probeId } : {}),
-      ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),
-    })
-    if (probeRes.changed.length === 0) {
-      return { ok: false, action, project: projectDir, name: projectName, error: probeRes.skipped[0]?.reason ?? '新增节点预检未通过' }
+    if (nodeType === 'task' && singleTaskSpec != null) {
+      const probeId = allocNewUnitId(probeBoard, 'n')
+      const probeRes = addUnit(probeBoard, {
+        id: probeId,
+        type: 'task',
+        parent: parentId,
+        title: singleTaskSpec.title,
+        deps: singleTaskSpec.depIds,
+        mode: singleTaskSpec.mode,
+        ...(singleTaskSpec.mode === 'fixed' ? { cmd: 'snippet:' + probeId } : {}),
+        ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
+        ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+        ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+        ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+      })
+      if (probeRes.changed.length === 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: probeRes.skipped[0]?.reason ?? '新增节点预检未通过' }
+      }
+    } else {
+      const probeModId = allocNewUnitId(probeBoard, 'm')
+      const probeModRes = addUnit(probeBoard, {
+        id: probeModId,
+        type: 'module',
+        parent: parentId,
+        title,
+        ...(isDocFalse ? { doc: false } : {}),
+        ...(isPrepend ? { prepend: true } : {}),
+        ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),
+        ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+        ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+        ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+      })
+      if (probeModRes.changed.length === 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: probeModRes.skipped[0]?.reason ?? '新增章节预检未通过' }
+      }
+      let prevProbeChildId = ''
+      for (let i = 0; i < preparedChildren.length; i += 1) {
+        const c = preparedChildren[i]
+        const probeChildId = allocNewUnitId(probeBoard, 'n')
+        const probeChildRes = addUnit(probeBoard, {
+          id: probeChildId,
+          type: 'task',
+          parent: probeModId,
+          title: c.title,
+          deps: c.depIds,
+          mode: c.mode,
+          ...(c.mode === 'fixed' ? { cmd: 'snippet:' + probeChildId } : {}),
+          ...(c.tags.length > 0 ? { tags: c.tags } : {}),
+          ...(i === 0 ? { insertPosition: 'start' } : { insertAfter: prevProbeChildId }),
+        })
+        if (probeChildRes.changed.length === 0) {
+          return {
+            ok: false,
+            action,
+            project: projectDir,
+            name: projectName,
+            error: `第 ${i + 1} 个子节「${c.title}」预检未通过：${probeChildRes.skipped[0]?.reason ?? '未知错误'}`,
+          }
+        }
+        prevProbeChildId = probeChildId
+      }
     }
 
     const guard = checkLibraryConfirmGuard(
@@ -806,38 +1155,102 @@ export async function handleProjectExtraAction(
       'project:add_unit',
       {
         projectDir,
-        parentId: parentMod.id,
+        nodeType,
+        parentId: parentId ?? null,
+        beforeId: beforeNode?.id ?? '',
+        afterId: afterNode?.id ?? '',
+        insertPosition: effectiveInsertPosition,
+        doc: isDocFalse ? false : true,
+        prepend: isPrepend,
         title,
-        mode,
-        prompt: normalizedPrompt,
-        content: mode === 'fixed' ? rawContent : '',
-        deps: resolvedDepIds,
-        tags: cleanedTags,
+        mode: singleTaskSpec != null ? singleTaskSpec.mode : 'module',
+        prompt: singleTaskSpec?.normalizedPrompt ?? '',
+        content: singleTaskSpec?.rawContent ?? '',
+        deps: singleTaskSpec?.depIds ?? [],
+        tags: singleTaskSpec?.tags ?? cleanedTags,
+        children: preparedChildren.map((c) => ({
+          title: c.title,
+          mode: c.mode,
+          prompt: c.normalizedPrompt,
+          content: c.rawContent,
+          deps: c.depIds,
+          tags: c.tags,
+        })),
       },
       args.confirmed === true,
       args.confirmToken,
     )
+
+    const positionLabel = isPrepend
+      ? '置顶（最前面）'
+      : beforeNode != null
+        ? `紧邻 ${formatAnchorBrief(beforeNode, nums)} 之前`
+        : afterNode != null
+          ? `紧随 ${formatAnchorBrief(afterNode, nums)} 之后`
+          : effectiveInsertPosition === 'start'
+            ? '目标层级开头'
+            : '目标层级末尾'
+    const parentDesc = parentMod != null
+      ? `${formatAnchorBrief(parentMod, nums)}（${parentMod.id}）`
+      : '顶层（一级章）'
+
     if (!guard.ok) {
-      const kindLabel = mode === 'fixed' ? '固定模板节点（fixed）' : '生成类节点（generated）'
+      const kindLabel = nodeType === 'module'
+        ? (parentId == null ? (isDocFalse ? '顶层前置章' : '顶层一级章') : '子章')
+        : (singleTaskSpec!.mode === 'fixed' ? '固定模板节点（fixed）' : '生成类节点（generated）')
       const details: string[] = [
         `项目：${projectName}`,
-        `所属章节：${parentMod.title}（${parentMod.id}）`,
-        `新节标题：${title}`,
-        `节点形态：${kindLabel}`,
+        `新建类型：${kindLabel}`,
+        `目标父章：${parentDesc}`,
+        `插入位置：${positionLabel}`,
+        `${nodeType === 'module' ? '章节标题' : '新节标题'}：${title}`,
       ]
-      if (mode === 'generated' && normalizedPrompt !== '') {
-        details.push(`写作指令：${normalizedPrompt.length} 字（已自动补齐工作台格式协议）`)
+      if (singleTaskSpec != null) {
+        if (singleTaskSpec.mode === 'generated' && singleTaskSpec.normalizedPrompt !== '') {
+          details.push(`写作指令：${singleTaskSpec.normalizedPrompt.length} 字（已自动补齐工作台格式协议）`)
+        }
+        if (singleTaskSpec.mode === 'generated' && singleTaskSpec.rawContent.trim() !== '') {
+          details.push(`初始正文：${singleTaskSpec.rawContent.trim().length} 字（落盘后自动归档 v1 并标为已完成待确认态）`)
+        }
+        if (singleTaskSpec.mode === 'fixed' && singleTaskSpec.rawContent.trim() !== '') {
+          details.push(`固定模板：${singleTaskSpec.rawContent.trim().length} 字${singleTaskSpec.tplSummaryText ? `（${singleTaskSpec.tplSummaryText}）` : ''}`)
+        }
+        if (singleTaskSpec.depIds.length > 0) {
+          details.push(`前置依赖（${singleTaskSpec.depIds.length} 项）：${formatDepsSummary(board, singleTaskSpec.depIds)}`)
+        }
+        if (singleTaskSpec.tags.length > 0) {
+          details.push(`标签：${singleTaskSpec.tags.join('、')}`)
+        }
+      } else {
+        if (cleanedTags.length > 0) {
+          details.push(`标签：${cleanedTags.join('、')}`)
+        }
+        if (preparedChildren.length > 0) {
+          details.push(`附带初始子节（${preparedChildren.length} 个）：`)
+          for (let i = 0; i < Math.min(preparedChildren.length, 10); i += 1) {
+            const c = preparedChildren[i]
+            const cMeta: string[] = [c.mode === 'fixed' ? '固定模板' : '生成类']
+            if (c.mode === 'generated' && c.rawContent.trim() !== '') {
+              cMeta.push(`初始正文 ${c.rawContent.trim().length} 字`)
+            } else if (c.mode === 'fixed' && c.rawContent.trim() !== '') {
+              cMeta.push(`模板 ${c.rawContent.trim().length} 字${c.tplSummaryText ? `·${c.tplSummaryText}` : ''}`)
+            }
+            if (c.mode === 'generated' && c.normalizedPrompt !== '') {
+              cMeta.push(`指令 ${c.normalizedPrompt.length} 字`)
+            }
+            details.push(`  ${i + 1}. ${c.title}（${cMeta.join('，')}）`)
+          }
+          if (preparedChildren.length > 10) {
+            details.push(`  …等共 ${preparedChildren.length} 个子节`)
+          }
+        }
       }
-      if (mode === 'fixed' && rawContent.trim() !== '') {
-        details.push(`固定模板：${rawContent.trim().length} 字${tplSummaryText ? `（${tplSummaryText}）` : ''}`)
-      }
-      if (resolvedDepIds.length > 0) {
-        details.push(`前置依赖（${resolvedDepIds.length} 项）：${formatDepsSummary(board, resolvedDepIds)}`)
-      }
-      if (cleanedTags.length > 0) {
-        details.push(`标签：${cleanedTags.join('、')}`)
-      }
-      const preview = `将在项目《${projectName}》章节「${parentMod.title}」下新增${kindLabel}「${title}」${confirmBlockSuffix(guard)}`
+      const preview = nodeType === 'module'
+        ? `将在项目《${projectName}》${parentMod != null ? `章节「${parentMod.title}」下` : '顶层'}新建${kindLabel}「${title}」（${positionLabel}${preparedChildren.length > 0 ? `，含 ${preparedChildren.length} 个初始子节` : ''}）${confirmBlockSuffix(guard)}`
+        : `将在项目《${projectName}》章节「${parentMod!.title}」下新增${kindLabel}「${title}」（${positionLabel}${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? `，写入初始正文 ${singleTaskSpec!.rawContent.trim().length} 字` : ''}）${confirmBlockSuffix(guard)}`
+      const confirmSummary = nodeType === 'module'
+        ? `新建${kindLabel}「${title}」${preparedChildren.length > 0 ? `（含 ${preparedChildren.length} 个初始子节）` : ''}`.slice(0, 80)
+        : `在「${parentMod!.title}」下新增节点「${title}」`.slice(0, 80)
       return {
         ok: true,
         action,
@@ -848,9 +1261,9 @@ export async function handleProjectExtraAction(
         preview,
         uiAction: {
           kind: 'confirm_action',
-          label: '确认新增节点',
+          label: nodeType === 'module' ? '确认新增章节' : '确认新增节点',
           confirmToken: guard.confirmToken,
-          confirmSummary: `在「${parentMod.title}」下新增节点「${title}」`.slice(0, 80),
+          confirmSummary,
           confirmDetails: details,
           confirmPreview: preview.slice(0, 160),
           confirmStatus: 'pending',
@@ -864,44 +1277,223 @@ export async function handleProjectExtraAction(
         return { ok: false as const, error: '节点表校验未通过，无法新增节点' }
       }
       const b = fresh.board
-      const newId = allocNewUnitId(b)
+      if (parentId != null && !b.nodes.some((n) => n.id === parentId && n.type === 'module')) {
+        return { ok: false as const, error: `目标父章（${parentId}）已不存在，请刷新后重试` }
+      }
+      if (beforeNode != null && !b.nodes.some((n) => n.id === beforeNode!.id)) {
+        return { ok: false as const, error: `参考节点（${beforeNode.id}）已不存在，请刷新后重试` }
+      }
+      if (afterNode != null && !b.nodes.some((n) => n.id === afterNode!.id)) {
+        return { ok: false as const, error: `参考节点（${afterNode.id}）已不存在，请刷新后重试` }
+      }
+
       const sc = deps.resolveScenario?.(b) ?? resolveBoardScenario(b, deps.scenarioRoots)
-      let output = artifactPathOf(newId, title, sc?.units.output)
-      const usedOutputs = new Set(b.nodes.filter((n) => n.type === 'task').map((n) => (n.output ?? '').trim().replace(/\\/g, '/')))
-      if (output === '' || usedOutputs.has(output)) {
-        output = `_源/内容源/节/${newId}.md`
+      const usedOutputs = new Set(
+        b.nodes
+          .filter((n) => n.type === 'task')
+          .map((n) => (n.output ?? '').trim().replace(/\\/g, '/').toLowerCase())
+          .filter((p) => p !== ''),
+      )
+      const allocOutput = (uid: string, uTitle: string): string => {
+        let out = artifactPathOf(uid, uTitle, sc?.units.output).trim().replace(/\\/g, '/')
+        if (out === '' || usedOutputs.has(out.toLowerCase())) {
+          out = `_源/内容源/节/${uid}.md`
+        }
+        usedOutputs.add(out.toLowerCase())
+        return out
       }
-      const cmd = mode === 'fixed' ? 'snippet:' + newId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
-      const r = addUnit(b, {
-        id: newId,
-        type: 'task',
-        parent: parentMod.id,
-        title,
-        deps: resolvedDepIds,
-        output,
-        mode,
-        ...(cmd != null ? { cmd } : {}),
-        ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),
-      })
-      if (r.changed.length === 0) {
-        return { ok: false as const, error: r.skipped[0]?.reason ?? '新增节点失败' }
+
+      const writtenOutputFiles: string[] = []
+      const pendingEvents: Array<{ kind: string; [k: string]: unknown }> = []
+      const at = new Date().toISOString()
+
+      const rollbackWritten = (): void => {
+        for (const f of writtenOutputFiles) {
+          try { if (existsSync(f)) rmSync(f, { force: true }) } catch { /* ignore */ }
+        }
       }
-      if (mode === 'fixed' && rawContent.trim() !== '' && isSafeTemplateId(newId)) {
-        const bytes = writeProjectTemplateText(projectDir, newId, rawContent)
-        appendEvent(projectDir, { kind: 'unit_template', id: newId, bytes, mode: 'save' })
+
+      const applyTaskSideEffects = (taskNode: Unit, spec: PreparedAddUnitTaskSpec): { ok: true } | { ok: false; error: string } => {
+        if (spec.mode === 'fixed' && spec.rawContent.trim() !== '' && isSafeTemplateId(taskNode.id)) {
+          const bytes = writeProjectTemplateText(projectDir, taskNode.id, spec.rawContent)
+          pendingEvents.push({ kind: 'unit_template', id: taskNode.id, bytes, mode: 'save' })
+        }
+        if (spec.mode === 'generated' && spec.normalizedPrompt.trim() !== '' && isSafeInstructionId(taskNode.id)) {
+          const bytes = writeInstructionText(projectDir, taskNode.id, spec.normalizedPrompt)
+          pendingEvents.push({ kind: 'unit_instruction', id: taskNode.id, bytes, mode: 'save' })
+        }
+        if (spec.mode === 'generated' && spec.rawContent.trim() !== '') {
+          const outAbs = outputAbs(projectDir, taskNode.output ?? '')
+          if (outAbs == null) {
+            return { ok: false, error: `节点「${taskNode.title}」产物路径非法，无法写入初始正文` }
+          }
+          try {
+            mkdirSync(dirname(outAbs), { recursive: true })
+            writeFileAtomic(outAbs, spec.rawContent, 'utf8')
+            writtenOutputFiles.push(outAbs)
+          } catch (e) {
+            return { ok: false, error: `写入节点「${taskNode.title}」初始正文失败：${e instanceof Error ? e.message : String(e)}` }
+          }
+          const arch = archiveVersion(projectDir, taskNode, 'manual', 0, { note: '新建节点初始正文' })
+          if (!arch.ok) {
+            return { ok: false, error: `归档节点「${taskNode.title}」初始正文版本失败：${String(arch.error)}` }
+          }
+          const bytes = Buffer.byteLength(spec.rawContent, 'utf8')
+          taskNode.status = 'done'
+          taskNode.confirmed = false
+          taskNode.phase = undefined
+          taskNode.owner = null
+          taskNode.lease = null
+          taskNode.lastReject = null
+          taskNode.updatedAt = at
+          taskNode.evidence = Array.isArray(taskNode.evidence) ? taskNode.evidence : []
+          taskNode.evidence.push({ check: 'file', path: taskNode.output ?? '', ok: true, at, note: 'manual · ' + String(bytes) + 'B' })
+          pendingEvents.push({
+            kind: 'unit_version',
+            id: taskNode.id,
+            n: arch.n,
+            outcome: 'manual',
+            unchanged: arch.unchanged,
+            via: 'host-tool',
+          })
+        }
+        return { ok: true }
       }
-      if (mode === 'generated' && normalizedPrompt.trim() !== '' && isSafeInstructionId(newId)) {
-        const bytes = writeInstructionText(projectDir, newId, normalizedPrompt)
-        appendEvent(projectDir, { kind: 'unit_instruction', id: newId, bytes, mode: 'save' })
+
+      const createdNodes: Unit[] = []
+      let firstCreatedTask: Unit | null = null
+
+      try {
+        if (nodeType === 'task' && singleTaskSpec != null) {
+          const newId = allocNewUnitId(b, 'n')
+          const output = allocOutput(newId, singleTaskSpec.title)
+          const cmd = singleTaskSpec.mode === 'fixed' ? 'snippet:' + newId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
+          const r = addUnit(b, {
+            id: newId,
+            type: 'task',
+            parent: parentId,
+            title: singleTaskSpec.title,
+            deps: singleTaskSpec.depIds,
+            output,
+            mode: singleTaskSpec.mode,
+            ...(cmd != null ? { cmd } : {}),
+            ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
+            ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+            ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+            ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+          }, at)
+          if (r.changed.length === 0) {
+            return { ok: false as const, error: r.skipped[0]?.reason ?? '新增节点失败' }
+          }
+          const node = b.nodes.find((n) => n.id === newId)!
+          const side = applyTaskSideEffects(node, singleTaskSpec)
+          if (!side.ok) {
+            rollbackWritten()
+            return { ok: false as const, error: side.error }
+          }
+          createdNodes.push(node)
+          firstCreatedTask = node
+        } else {
+          const modId = allocNewUnitId(b, 'm')
+          const modRes = addUnit(b, {
+            id: modId,
+            type: 'module',
+            parent: parentId,
+            title,
+            ...(isDocFalse ? { doc: false } : {}),
+            ...(isPrepend ? { prepend: true } : {}),
+            ...(cleanedTags.length > 0 ? { tags: cleanedTags } : {}),
+            ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+            ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+            ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+          }, at)
+          if (modRes.changed.length === 0) {
+            return { ok: false as const, error: modRes.skipped[0]?.reason ?? '新增章节失败' }
+          }
+          const modNode = b.nodes.find((n) => n.id === modId)!
+          createdNodes.push(modNode)
+
+          let prevChildId = ''
+          for (let i = 0; i < preparedChildren.length; i += 1) {
+            const c = preparedChildren[i]
+            const childId = allocNewUnitId(b, 'n')
+            const output = allocOutput(childId, c.title)
+            const cmd = c.mode === 'fixed' ? 'snippet:' + childId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
+            const cRes = addUnit(b, {
+              id: childId,
+              type: 'task',
+              parent: modId,
+              title: c.title,
+              deps: c.depIds,
+              output,
+              mode: c.mode,
+              ...(cmd != null ? { cmd } : {}),
+              ...(c.tags.length > 0 ? { tags: c.tags } : {}),
+              ...(i === 0 ? { insertPosition: 'start' } : { insertAfter: prevChildId }),
+            }, at)
+            if (cRes.changed.length === 0) {
+              rollbackWritten()
+              return { ok: false as const, error: `新增第 ${i + 1} 个子节「${c.title}」失败：${cRes.skipped[0]?.reason ?? '未知错误'}` }
+            }
+            const childNode = b.nodes.find((n) => n.id === childId)!
+            const side = applyTaskSideEffects(childNode, c)
+            if (!side.ok) {
+              rollbackWritten()
+              return { ok: false as const, error: side.error }
+            }
+            createdNodes.push(childNode)
+            if (firstCreatedTask == null) firstCreatedTask = childNode
+            prevChildId = childId
+          }
+        }
+
+        const saved = save(projectDir, b, { actor: 'chat:tool-add-unit' })
+        for (const ev of pendingEvents) {
+          appendEvent(projectDir, ev)
+        }
+        for (const cn of createdNodes) {
+          appendEvent(projectDir, { kind: 'board_edit', id: cn.id, mode: 'add', version: saved.version })
+        }
+        invalidateStateSnapshot(projectDir)
+        const afterNums = headingNumbersOf(b)
+        const nodeById = new Map(b.nodes.map((n) => [n.id, n]))
+        return {
+          ok: true as const,
+          mainNode: createdNodes[0],
+          createdNodes,
+          firstCreatedTask,
+          afterNums,
+          nodeById,
+        }
+      } catch (e) {
+        rollbackWritten()
+        return { ok: false as const, error: '新增节点落盘失败：' + (e instanceof Error ? e.message : String(e)) }
       }
-      const saved = save(projectDir, b, { actor: 'chat:tool-add-unit' })
-      appendEvent(projectDir, { kind: 'board_edit', id: newId, mode: 'add', version: saved.version })
-      invalidateStateSnapshot(projectDir)
-      const node = b.nodes.find((n) => n.id === newId)!
-      return { ok: true as const, node }
     })
     if (!created.ok) return { ok: false, action, project: projectDir, name: projectName, error: created.error }
+    emitImEvent(projectDir, { type: 'thread_updated', boardChanged: true })
     try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
+
+    const mainNum = headingNumOf(created.afterNums, created.mainNode.id)
+    const mainLabel = `${mainNum !== '' ? mainNum + ' ' : ''}${title}（${created.mainNode.id}）`
+    const donePreview = nodeType === 'module'
+      ? `已在${parentMod != null ? `章节「${parentMod.title}」下` : '顶层'}新增${parentId == null ? (isDocFalse ? '前置章' : '一级章') : '子章'}「${mainLabel}」${preparedChildren.length > 0 ? `并同步创建 ${preparedChildren.length} 个初始子节` : ''}`
+      : `已在章节「${parentMod!.title}」下新增${singleTaskSpec!.mode === 'fixed' ? '固定模板' : '生成类'}节点「${mainLabel}」${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? '并落盘初始正文（v1，待确认）' : ''}`
+
+    const uiAction: ChatUiAction = created.firstCreatedTask != null
+      ? {
+        kind: 'open_unit',
+        label: `在工作台定位节点「${created.firstCreatedTask.title}」`,
+        project: projectDir,
+        name: projectName,
+        unitId: created.firstCreatedTask.id,
+      }
+      : {
+        kind: 'open_project',
+        label: `在工作台查看项目「${projectName}」`,
+        project: projectDir,
+        name: projectName,
+      }
 
     return {
       ok: true,
@@ -909,17 +1501,11 @@ export async function handleProjectExtraAction(
       needsConfirmation: false,
       project: projectDir,
       name: projectName,
-      unitId: created.node.id,
-      affectedCount: 1,
-      affectedUnits: [toUnitCandidate(created.node)],
-      preview: `已在章节「${parentMod.title}」下新增${mode === 'fixed' ? '固定模板' : '生成类'}节点「${title}」（${created.node.id}）`,
-      uiAction: {
-        kind: 'open_unit',
-        label: `在工作台定位节点「${title}」`,
-        project: projectDir,
-        name: projectName,
-        unitId: created.node.id,
-      },
+      unitId: created.mainNode.id,
+      affectedCount: created.createdNodes.length,
+      affectedUnits: created.createdNodes.map((n) => toUnitCandidate(n, created.nodeById, created.afterNums)),
+      preview: donePreview,
+      uiAction,
     }
   }
 

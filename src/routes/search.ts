@@ -22,9 +22,332 @@ import {
   errText, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
 
 export interface SearchCtx {
   deps: RouteDeps
+}
+
+export interface BatchReplaceProjectUnitsOpts {
+  query: string
+  replacement: string
+  unitIds: string[]
+  caseSensitive?: boolean
+  keepConfirmed?: boolean
+  includeSvg?: boolean
+  note?: string
+  actor?: string
+  log?: (msg: string) => void
+}
+
+export type BatchReplaceProjectUnitsResult =
+  | {
+    ok: true
+    replacedNodes: number
+    replacedCount: number
+    formulaFixed: number
+    details: SearchReplaceDetail[]
+    skipped: SearchReplaceSkipped[]
+  }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 跨多节一次性原子查找替换（自动补 v1 基线快照、归档新版本、重算 Markdown 表格公式，失败回滚） */
+export async function batchReplaceProjectUnits(
+  project: string,
+  opts: BatchReplaceProjectUnitsOpts,
+): Promise<BatchReplaceProjectUnitsResult> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  const query = typeof opts.query === 'string' ? opts.query.trim() : ''
+  if (query === '') return { ok: false, code: 400, error: '需要 query（搜索关键词）' }
+  if (query.length > 200) return { ok: false, code: 400, error: '搜索关键词过长（最多 200 字符）' }
+  if (typeof opts.replacement !== 'string') return { ok: false, code: 400, error: '需要 replacement（替换字符串，可为空串）' }
+  const replacement = opts.replacement
+  if (replacement.length > 2000) return { ok: false, code: 400, error: '替换内容过长（最多 2000 字符）' }
+  const caseSensitive = opts.caseSensitive === true
+  const keepConfirmed = opts.keepConfirmed === true
+  const includeSvg = opts.includeSvg === true
+  const rawNote = typeof opts.note === 'string' ? opts.note.trim() : ''
+  const versionNote = rawNote !== '' ? rawNote : ('全局替换：“' + query + '” → “' + replacement + '”')
+  const log = opts.log ?? (() => {})
+  const seenIds = new Set<string>()
+  const unitIds: string[] = []
+  for (const raw of Array.isArray(opts.unitIds) ? opts.unitIds : []) {
+    if (typeof raw !== 'string') continue
+    const id = raw.trim()
+    if (id === '' || seenIds.has(id)) continue
+    seenIds.add(id)
+    unitIds.push(id)
+  }
+  if (unitIds.length === 0) return { ok: false, code: 400, error: '需要 unitIds（至少选择一个节点）' }
+
+  return await withLock(project, () => {
+    let loaded
+    try { loaded = load(project) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, code: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 409, error: '节点表校验未通过，先修这些再替换：', extra: { errors: loaded.errors } }
+    }
+
+    const byId = new Map<string, Unit>()
+    for (const n of loaded.board.nodes) byId.set(n.id, n)
+    const hasCanceledAncestor = (node: Unit): boolean => {
+      let cur = node.parent ?? null
+      const visited = new Set<string>([node.id])
+      while (cur != null && cur !== '' && !visited.has(cur)) {
+        visited.add(cur)
+        const p = byId.get(cur)
+        if (p == null) break
+        if (p.status === 'canceled') return true
+        cur = p.parent ?? null
+      }
+      return false
+    }
+
+    const details: SearchReplaceDetail[] = []
+    const skipped: SearchReplaceSkipped[] = []
+    const written: Array<{ outAbs: string; prevBuf: Buffer }> = []
+    let replacedNodes = 0
+    let replacedCount = 0
+    let formulaFixed = 0
+
+    for (const id of unitIds) {
+      const node = byId.get(id)
+      if (node == null) { skipped.push({ id, reason: '节点不存在' }); continue }
+      if (node.type !== 'task') { skipped.push({ id, reason: '模块节点不支持正文替换' }); continue }
+      if (node.status === 'canceled' || hasCanceledAncestor(node)) { skipped.push({ id, reason: '节点已取消' }); continue }
+      if (!isSafeVersionId(id)) { skipped.push({ id, reason: '节点 id 非法' }); continue }
+      if (node.status === 'doing') { skipped.push({ id, reason: '正在生成中，已跳过' }); continue }
+
+      const outRel = (node.output ?? '').trim()
+      const outAbs = outputAbs(project, outRel)
+      if (outRel === '' || outAbs === '') { skipped.push({ id, reason: '未声明产物路径或路径越界' }); continue }
+
+      const isSvgOutput = /\.svg$/i.test(outRel)
+      if (isSvgOutput) {
+        if (!includeSvg) {
+          skipped.push({ id, reason: 'SVG 产物需勾选「同步替换 SVG 图内文字」' })
+          continue
+        }
+        if (!existsSync(outAbs)) { skipped.push({ id, reason: '产物文件不存在' }); continue }
+        let st
+        try { st = statSync(outAbs) } catch { st = null }
+        if (st == null || !st.isFile()) { skipped.push({ id, reason: '产物路径不是文件' }); continue }
+        if (st.size > SEARCH_MAX_BYTES) { skipped.push({ id, reason: 'SVG 产物超过 2MB 上限，已跳过' }); continue }
+
+        let prevBuf: Buffer
+        try { prevBuf = readFileSync(outAbs) } catch (e) { skipped.push({ id, reason: '读取原 SVG 失败：' + errText(e) }); continue }
+        const origXml = prevBuf.toString('utf8')
+        const svgRes = replaceSvgTextNodes(origXml, query, replacement, caseSensitive)
+        if (svgRes.count === 0) { skipped.push({ id, reason: '当前版本未命中关键词' }); continue }
+        if (svgRes.next === origXml) { skipped.push({ id, reason: '替换后内容无变化' }); continue }
+
+        const wasConfirmed = node.confirmed === true
+        try {
+          const first = ensureFirstVersion(project, node)
+          if (first != null && !first.ok) log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
+        } catch (e) {
+          log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
+        }
+        const rollbackOne = (): void => {
+          try { writeFileAtomic(outAbs, prevBuf) } catch { /* 尽力回滚 */ }
+        }
+        try {
+          mkdirSync(dirname(outAbs), { recursive: true })
+          writeFileAtomic(outAbs, svgRes.next, 'utf8')
+        } catch (e) {
+          skipped.push({ id, reason: '写 SVG 产物失败：' + errText(e) })
+          continue
+        }
+        const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note: versionNote })
+        if (!arch.ok) {
+          rollbackOne()
+          skipped.push({ id, reason: '归档版本失败，已回滚：' + String(arch.error) })
+          continue
+        }
+        if (keepConfirmed && wasConfirmed) {
+          node.confirmed = true
+          node.confirmedVersion = arch.n
+          node.reconfirm = 'none'
+        }
+        if (!arch.unchanged) node.updatedAt = new Date().toISOString()
+        written.push({ outAbs, prevBuf })
+        appendEvent(project, {
+          kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
+          source: 'search-replace', replacedCount: svgRes.count, svgReplacedCount: svgRes.count,
+        })
+        details.push({ id, title: node.title ?? '', count: svgRes.count, n: arch.n, svgReplacedCount: svgRes.count })
+        replacedNodes += 1
+        replacedCount += svgRes.count
+        continue
+      }
+
+      const r = readArtifact(project, outRel, { maxBytes: SEARCH_MAX_BYTES })
+      if (!r.ok) {
+        skipped.push({ id, reason: r.binary === true ? '二进制产物，已跳过' : (r.error || '产物文件不存在') })
+        continue
+      }
+      if (r.truncated === true) {
+        skipped.push({ id, reason: '产物文件超过 2MB 上限，已跳过' })
+        continue
+      }
+
+      const textRes = replaceTextOccurrences(r.text, query, replacement, caseSensitive)
+      const textChanged = textRes.count > 0 && textRes.next !== r.text
+      let finalText = textRes.next
+      let nodeFormulaFixed = 0
+      if (textChanged) {
+        const recalc = recalculateMarkdownTables(finalText)
+        finalText = recalc.text
+        nodeFormulaFixed = recalc.cellsFixed
+        if (finalText.trim() === '') { skipped.push({ id, reason: '替换后产物为空，已跳过' }); continue }
+        if (Buffer.byteLength(finalText, 'utf8') > 8 * 1024 * 1024) {
+          skipped.push({ id, reason: '替换后产物超过 8MB 上限，已跳过' })
+          continue
+        }
+      }
+
+      const svgPlans: Array<{ rel: string; abs: string; prevBuf: Buffer; nextBuf: Buffer; count: number }> = []
+      let svgReplacedCount = 0
+      if (includeSvg) {
+        const svgRels = extractReferencedSvgRels(r.text, project, outAbs)
+        for (const svgRel of svgRels) {
+          const svgAbs = resolvePath(project, svgRel)
+          if (!withinDialog(project, svgAbs) || !existsSync(svgAbs)) continue
+          let st
+          try { st = statSync(svgAbs) } catch { st = null }
+          if (st == null || !st.isFile() || st.size <= 0 || st.size > SEARCH_MAX_BYTES) continue
+          let svgPrevBuf: Buffer
+          try { svgPrevBuf = readFileSync(svgAbs) } catch { continue }
+          const svgXml = svgPrevBuf.toString('utf8')
+          const svgRes = replaceSvgTextNodes(svgXml, query, replacement, caseSensitive)
+          if (svgRes.count > 0 && svgRes.next !== svgXml) {
+            svgPlans.push({
+              rel: svgRel,
+              abs: svgAbs,
+              prevBuf: svgPrevBuf,
+              nextBuf: Buffer.from(svgRes.next, 'utf8'),
+              count: svgRes.count,
+            })
+            svgReplacedCount += svgRes.count
+          }
+        }
+      }
+
+      const count = (textChanged ? textRes.count : 0) + svgReplacedCount
+      if (count === 0) {
+        skipped.push({ id, reason: textRes.count > 0 ? '替换后内容无变化' : '当前版本未命中关键词' })
+        continue
+      }
+
+      let prevBuf: Buffer
+      try {
+        prevBuf = readFileSync(outAbs)
+      } catch (e) {
+        skipped.push({ id, reason: '读取原产物失败：' + errText(e) })
+        continue
+      }
+
+      const wasConfirmed = node.confirmed === true
+      try {
+        const first = ensureFirstVersion(project, node)
+        if (first != null && !first.ok) {
+          log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
+        }
+      } catch (e) {
+        log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
+      }
+
+      const writtenThisNode: Array<{ outAbs: string; prevBuf: Buffer }> = []
+      const rollbackOne = (): void => {
+        for (const w of writtenThisNode) {
+          try { writeFileAtomic(w.outAbs, w.prevBuf) } catch { /* 尽力回滚 */ }
+        }
+      }
+
+      try {
+        if (textChanged) {
+          mkdirSync(dirname(outAbs), { recursive: true })
+          writeFileAtomic(outAbs, finalText, 'utf8')
+          writtenThisNode.push({ outAbs, prevBuf })
+        }
+        for (const plan of svgPlans) {
+          mkdirSync(dirname(plan.abs), { recursive: true })
+          writeFileAtomic(plan.abs, plan.nextBuf)
+          writtenThisNode.push({ outAbs: plan.abs, prevBuf: plan.prevBuf })
+        }
+      } catch (e) {
+        rollbackOne()
+        skipped.push({ id, reason: '写产物失败：' + errText(e) })
+        continue
+      }
+
+      const mediaChanges: MediaChangeInput[] = svgPlans.map((p) => ({
+        rel: p.rel,
+        prevBuf: p.prevBuf,
+        nextBuf: p.nextBuf,
+      }))
+      const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, {
+        ...(svgPlans.length > 0 ? { force: true, mediaChanges } : {}),
+        note: versionNote,
+      })
+      if (!arch.ok) {
+        rollbackOne()
+        skipped.push({ id, reason: '归档版本失败，已回滚：' + String(arch.error) })
+        continue
+      }
+
+      if (keepConfirmed && wasConfirmed) {
+        node.confirmed = true
+        node.confirmedVersion = arch.n
+        node.reconfirm = 'none'
+      }
+
+      if (!arch.unchanged) {
+        node.updatedAt = new Date().toISOString()
+      }
+
+      for (const w of writtenThisNode) written.push(w)
+      appendEvent(project, {
+        kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
+        source: 'search-replace', replacedCount: count,
+        ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
+        ...(nodeFormulaFixed > 0 ? { formulaFixed: nodeFormulaFixed } : {}),
+      })
+      details.push({
+        id,
+        title: node.title ?? '',
+        count,
+        n: arch.n,
+        ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
+      })
+      replacedNodes += 1
+      replacedCount += count
+      formulaFixed += nodeFormulaFixed
+    }
+
+    if (replacedNodes > 0) {
+      try {
+        save(project, loaded.board, { actor: opts.actor ?? 'human:search-replace' })
+        invalidateStateSnapshot(project)
+      } catch (e) {
+        for (const w of written) {
+          try { writeFileAtomic(w.outAbs, w.prevBuf) } catch { /* 尽力回滚 */ }
+        }
+        return { ok: false as const, code: 500, error: '板子保存失败，已回滚产物：' + errText(e) }
+      }
+    }
+
+    return {
+      ok: true as const,
+      replacedNodes,
+      replacedCount,
+      formulaFixed,
+      details,
+      skipped,
+    }
+  })
 }
 
 export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
@@ -84,291 +407,28 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'POST' && sub === '/search/replace',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const query = typeof body.query === 'string' ? body.query.trim() : ''
-        if (query === '') return sendErr(res, 400, '需要 query（搜索关键词）')
-        if (query.length > 200) return sendErr(res, 400, '搜索关键词过长（最多 200 字符）')
-        if (typeof body.replacement !== 'string') return sendErr(res, 400, '需要 replacement（替换字符串，可为空串）')
-        const replacement = body.replacement
-        if (replacement.length > 2000) return sendErr(res, 400, '替换内容过长（最多 2000 字符）')
-        const caseSensitive = body.caseSensitive === true
-        const keepConfirmed = body.keepConfirmed === true
-        const includeSvg = body.includeSvg === true
-        const rawNote = typeof body.note === 'string' ? body.note.trim() : ''
-        const versionNote = rawNote !== '' ? rawNote : ('全局替换：“' + query + '” → “' + replacement + '”')
-        const rawIds = Array.isArray(body.unitIds) ? body.unitIds : []
-        const seenIds = new Set<string>()
-        const unitIds: string[] = []
-        for (const raw of rawIds) {
-          if (typeof raw !== 'string') continue
-          const id = raw.trim()
-          if (id === '' || seenIds.has(id)) continue
-          seenIds.add(id)
-          unitIds.push(id)
-        }
-        if (unitIds.length === 0) return sendErr(res, 400, '需要 unitIds（至少选择一个节点）')
-
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再替换：', { errors: loaded.errors })
-
-          const byId = new Map<string, Unit>()
-          for (const n of loaded.board.nodes) byId.set(n.id, n)
-          const hasCanceledAncestor = (node: Unit): boolean => {
-            let cur = node.parent ?? null
-            const visited = new Set<string>([node.id])
-            while (cur != null && cur !== '' && !visited.has(cur)) {
-              visited.add(cur)
-              const p = byId.get(cur)
-              if (p == null) break
-              if (p.status === 'canceled') return true
-              cur = p.parent ?? null
-            }
-            return false
-          }
-
-          const details: SearchReplaceDetail[] = []
-          const skipped: SearchReplaceSkipped[] = []
-          const written: Array<{ outAbs: string; prevBuf: Buffer }> = []
-          let replacedNodes = 0
-          let replacedCount = 0
-
-          for (const id of unitIds) {
-            const node = byId.get(id)
-            if (node == null) { skipped.push({ id, reason: '节点不存在' }); continue }
-            if (node.type !== 'task') { skipped.push({ id, reason: '模块节点不支持正文替换' }); continue }
-            if (node.status === 'canceled' || hasCanceledAncestor(node)) { skipped.push({ id, reason: '节点已取消' }); continue }
-            if (!isSafeVersionId(id)) { skipped.push({ id, reason: '节点 id 非法' }); continue }
-            if (node.status === 'doing') { skipped.push({ id, reason: '正在生成中，已跳过' }); continue }
-
-            const outRel = (node.output ?? '').trim()
-            const outAbs = outputAbs(project, outRel)
-            if (outRel === '' || outAbs === '') { skipped.push({ id, reason: '未声明产物路径或路径越界' }); continue }
-
-            const isSvgOutput = /\.svg$/i.test(outRel)
-            if (isSvgOutput) {
-              if (!includeSvg) {
-                skipped.push({ id, reason: 'SVG 产物需勾选「同步替换 SVG 图内文字」' })
-                continue
-              }
-              if (!existsSync(outAbs)) { skipped.push({ id, reason: '产物文件不存在' }); continue }
-              let st
-              try { st = statSync(outAbs) } catch { st = null }
-              if (st == null || !st.isFile()) { skipped.push({ id, reason: '产物路径不是文件' }); continue }
-              if (st.size > SEARCH_MAX_BYTES) { skipped.push({ id, reason: 'SVG 产物超过 2MB 上限，已跳过' }); continue }
-
-              let prevBuf: Buffer
-              try { prevBuf = readFileSync(outAbs) } catch (e) { skipped.push({ id, reason: '读取原 SVG 失败：' + errText(e) }); continue }
-              const origXml = prevBuf.toString('utf8')
-              const svgRes = replaceSvgTextNodes(origXml, query, replacement, caseSensitive)
-              if (svgRes.count === 0) { skipped.push({ id, reason: '当前版本未命中关键词' }); continue }
-              if (svgRes.next === origXml) { skipped.push({ id, reason: '替换后内容无变化' }); continue }
-
-              const wasConfirmed = node.confirmed === true
-              try {
-                const first = ensureFirstVersion(project, node)
-                if (first != null && !first.ok) deps.log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
-              } catch (e) {
-                deps.log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
-              }
-              const rollbackOne = (): void => {
-                try { writeFileAtomic(outAbs, prevBuf) } catch { /* 尽力回滚 */ }
-              }
-              try {
-                mkdirSync(dirname(outAbs), { recursive: true })
-                writeFileAtomic(outAbs, svgRes.next, 'utf8')
-              } catch (e) {
-                skipped.push({ id, reason: '写 SVG 产物失败：' + errText(e) })
-                continue
-              }
-              const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note: versionNote })
-              if (!arch.ok) {
-                rollbackOne()
-                skipped.push({ id, reason: '归档版本失败，已回滚：' + String(arch.error) })
-                continue
-              }
-              if (keepConfirmed && wasConfirmed) {
-                node.confirmed = true
-                node.confirmedVersion = arch.n
-                node.reconfirm = 'none'
-              }
-              if (!arch.unchanged) node.updatedAt = new Date().toISOString()
-              written.push({ outAbs, prevBuf })
-              appendEvent(project, {
-                kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
-                source: 'search-replace', replacedCount: svgRes.count, svgReplacedCount: svgRes.count,
-              })
-              details.push({ id, title: node.title ?? '', count: svgRes.count, n: arch.n, svgReplacedCount: svgRes.count })
-              replacedNodes += 1
-              replacedCount += svgRes.count
-              continue
-            }
-
-            const r = readArtifact(project, outRel, { maxBytes: SEARCH_MAX_BYTES })
-            if (!r.ok) {
-              skipped.push({ id, reason: r.binary === true ? '二进制产物，已跳过' : (r.error || '产物文件不存在') })
-              continue
-            }
-            if (r.truncated === true) {
-              skipped.push({ id, reason: '产物文件超过 2MB 上限，已跳过' })
-              continue
-            }
-
-            const textRes = replaceTextOccurrences(r.text, query, replacement, caseSensitive)
-            const textChanged = textRes.count > 0 && textRes.next !== r.text
-            if (textChanged) {
-              if (textRes.next.trim() === '') { skipped.push({ id, reason: '替换后产物为空，已跳过' }); continue }
-              if (Buffer.byteLength(textRes.next, 'utf8') > 8 * 1024 * 1024) {
-                skipped.push({ id, reason: '替换后产物超过 8MB 上限，已跳过' })
-                continue
-              }
-            }
-
-            const svgPlans: Array<{ rel: string; abs: string; prevBuf: Buffer; nextBuf: Buffer; count: number }> = []
-            let svgReplacedCount = 0
-            if (includeSvg) {
-              const svgRels = extractReferencedSvgRels(r.text, project, outAbs)
-              for (const svgRel of svgRels) {
-                const svgAbs = resolvePath(project, svgRel)
-                if (!withinDialog(project, svgAbs) || !existsSync(svgAbs)) continue
-                let st
-                try { st = statSync(svgAbs) } catch { st = null }
-                if (st == null || !st.isFile() || st.size <= 0 || st.size > SEARCH_MAX_BYTES) continue
-                let svgPrevBuf: Buffer
-                try { svgPrevBuf = readFileSync(svgAbs) } catch { continue }
-                const svgXml = svgPrevBuf.toString('utf8')
-                const svgRes = replaceSvgTextNodes(svgXml, query, replacement, caseSensitive)
-                if (svgRes.count > 0 && svgRes.next !== svgXml) {
-                  svgPlans.push({
-                    rel: svgRel,
-                    abs: svgAbs,
-                    prevBuf: svgPrevBuf,
-                    nextBuf: Buffer.from(svgRes.next, 'utf8'),
-                    count: svgRes.count,
-                  })
-                  svgReplacedCount += svgRes.count
-                }
-              }
-            }
-
-            const count = (textChanged ? textRes.count : 0) + svgReplacedCount
-            if (count === 0) {
-              skipped.push({ id, reason: textRes.count > 0 ? '替换后内容无变化' : '当前版本未命中关键词' })
-              continue
-            }
-
-            let prevBuf: Buffer
-            try {
-              prevBuf = readFileSync(outAbs)
-            } catch (e) {
-              skipped.push({ id, reason: '读取原产物失败：' + errText(e) })
-              continue
-            }
-
-            const wasConfirmed = node.confirmed === true
-            // 先懒补 v1，确保替换前内容一定留在版本链里，方便随时回滚
-            try {
-              const first = ensureFirstVersion(project, node)
-              if (first != null && !first.ok) {
-                deps.log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
-              }
-            } catch (e) {
-              deps.log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
-            }
-
-            const writtenThisNode: Array<{ outAbs: string; prevBuf: Buffer }> = []
-            const rollbackOne = (): void => {
-              for (const w of writtenThisNode) {
-                try { writeFileAtomic(w.outAbs, w.prevBuf) } catch { /* 尽力回滚 */ }
-              }
-            }
-
-            try {
-              if (textChanged) {
-                mkdirSync(dirname(outAbs), { recursive: true })
-                writeFileAtomic(outAbs, textRes.next, 'utf8')
-                writtenThisNode.push({ outAbs, prevBuf })
-              }
-              for (const plan of svgPlans) {
-                mkdirSync(dirname(plan.abs), { recursive: true })
-                writeFileAtomic(plan.abs, plan.nextBuf)
-                writtenThisNode.push({ outAbs: plan.abs, prevBuf: plan.prevBuf })
-              }
-            } catch (e) {
-              rollbackOne()
-              skipped.push({ id, reason: '写产物失败：' + errText(e) })
-              continue
-            }
-
-            const mediaChanges: MediaChangeInput[] = svgPlans.map((p) => ({
-              rel: p.rel,
-              prevBuf: p.prevBuf,
-              nextBuf: p.nextBuf,
-            }))
-            const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, {
-              ...(svgPlans.length > 0 ? { force: true, mediaChanges } : {}),
-              note: versionNote,
-            })
-            if (!arch.ok) {
-              rollbackOne()
-              skipped.push({ id, reason: '归档版本失败，已回滚：' + String(arch.error) })
-              continue
-            }
-
-            if (keepConfirmed && wasConfirmed) {
-              node.confirmed = true
-              node.confirmedVersion = arch.n
-              node.reconfirm = 'none'
-            }
-
-            if (!arch.unchanged) {
-              node.updatedAt = new Date().toISOString()
-            }
-
-            for (const w of writtenThisNode) written.push(w)
-            appendEvent(project, {
-              kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
-              source: 'search-replace', replacedCount: count,
-              ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
-            })
-            details.push({
-              id,
-              title: node.title ?? '',
-              count,
-              n: arch.n,
-              ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
-            })
-            replacedNodes += 1
-            replacedCount += count
-          }
-
-          if (replacedNodes > 0) {
-            try {
-              save(project, loaded.board, { actor: 'human:search-replace' })
-            } catch (e) {
-              for (const w of written) {
-                try { writeFileAtomic(w.outAbs, w.prevBuf) } catch { /* 尽力回滚 */ }
-              }
-              return sendErr(res, 500, '板子保存失败，已回滚产物：' + errText(e))
-            }
-          }
-
-          return sendJson(res, 200, {
-            ok: true,
-            replacedNodes,
-            replacedCount,
-            details,
-            skipped,
-          })
+        const r = await batchReplaceProjectUnits(project, {
+          query: typeof body.query === 'string' ? body.query : '',
+          replacement: typeof body.replacement === 'string' ? body.replacement : (body.replacement as string),
+          unitIds: Array.isArray(body.unitIds) ? (body.unitIds as string[]) : [],
+          caseSensitive: body.caseSensitive === true,
+          keepConfirmed: body.keepConfirmed === true,
+          includeSvg: body.includeSvg === true,
+          note: typeof body.note === 'string' ? body.note : undefined,
+          log: deps.log,
+        })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, {
+          ok: true,
+          replacedNodes: r.replacedNodes,
+          replacedCount: r.replacedCount,
+          details: r.details,
+          skipped: r.skipped,
         })
       },
     },

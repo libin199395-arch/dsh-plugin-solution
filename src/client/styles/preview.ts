@@ -824,6 +824,13 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-fmtsel{height:26px;max-width:148px;padding:0 4px;border:none;border-radius:0;background:transparent;color:#334155;font:inherit;font-size:12px;font-weight:500;cursor:pointer;outline:none}
 .sw-ap-fmtsel:hover:not(:disabled){color:#0f172a}
 .sw-ap-fmtsel:disabled{opacity:.5;cursor:not-allowed}
+.sw-ap-fmtcust{height:22px;padding:0 7px;margin-left:3px;border:none;border-left:1px solid #e2e8f0;border-radius:0 5px 5px 0;background:transparent;color:#2563eb;font:inherit;font-size:11.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:none;transition:background-color .12s,color .12s}
+.sw-ap-fmtcust:hover:not(:disabled){background:#eff6ff;color:#1d4ed8}
+.sw-ap-fmtcust.has-custom{color:#1d4ed8;font-weight:600}
+.sw-ap-fmtcust:disabled{opacity:.45;cursor:not-allowed}
+.sw-ap-fmtdot{display:inline-block;width:6px;height:6px;border-radius:999px;background:#2563eb;flex:none}
+.sw-asm-fmtcust{display:inline-flex;align-items:center;gap:4px;flex:none}
+.sw-asm-fmtcust.has-custom{border-color:#93c5fd;background:#eff6ff;color:#1d4ed8;font-weight:600}
 .sw-ap-warnwrap{position:relative}
 .sw-ap-warnbtn{background:#fffbeb;border-color:#fde68a;color:#b45309;font-weight:600}
 .sw-ap-warndrop{position:fixed;width:min(480px,80vw);max-height:52vh;overflow:auto;background:#fff;border:1px solid #fde68a;border-radius:8px;box-shadow:0 12px 28px rgba(15,23,42,.22);padding:8px;z-index:60;display:flex;flex-direction:column;gap:4px;white-space:normal;overflow-wrap:anywhere}

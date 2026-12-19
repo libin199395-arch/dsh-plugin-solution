@@ -520,7 +520,7 @@ function planEditUnitImages(
 export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
-    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行）、【不合并】（表头关闭该列自动纵向合并）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
+    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。正文排版指令（渲染与导出时自动解析不残留）：1）局部纸张方向与分页（独占一行）：`<!-- orientation: landscape -->` / `<!-- orientation: portrait -->` 将紧随其后的表格或内容切为 A4 横向页面并在结束后切回纵向（把当前项目特定几张宽表改为 A4 横向时的首选方案，零副作用、不影响其他章节与全局格式）；方向指令为跨节持续生效的状态机（一直有效直至遇到下一个方向指令，不会在节点边界自动重置）；置于某节正文首行时引擎会自动提升到该节自身标题前，若需将整章（含父章标题）连续设为横向，把 `<!-- orientation: landscape -->` 放到前一节正文末尾、把 `<!-- orientation: portrait -->` 放到本章末节末尾并移除章内各表独立方向标记即可；Word 切换纸张方向必然产生分节换页（nextPage），整章连续横向仅在章首/章尾切换一次，章内各表之间不再分页；`<!-- pagebreak -->` 在下一块前强制分页（导出为 w:pageBreakBefore，无多余空白页）；2）表级排版与公式指令（紧邻 Markdown 表格上方独占一行）：`<!-- 表格|框线=外双内单|字号=9|列宽=2.5,3,3|行高=20,- -->`（框线可选 外双内单|全网格|三线表|无边框，字号 6–72pt，列宽单位 cm，行高单位 pt 或 - 自动）；新建或整体更新投资估算表、财务分析表等计算表时，建议在表头上一行写入 `<!-- 表格|公式={"C5":"=SUM(C2:C4)"} -->` 元数据，后续仅调整原始参数即可由引擎自动重算合计、税费、IRR 与 NPV；3）段落/标题/图片行内样式：`<!-- fmt: font=黑体; size=14; align=center; indent=0; line=1.5; color=#1E3A8A -->`（置于段首或标题文字前），图片旋转与裁剪 `<!-- fmt: rotate=90; crop=l,t,r,b -->`（置于图片上方独立行或行内 `![...]` 前）；4）选型区分：单个或少量指定表格改横向优先直接用本工具插入 `<!-- orientation: landscape -->` / `<!-- orientation: portrait -->`；需按表名/图名关键词自动匹配整本或多项目复用的 A3/A4 横向规则时，改走格式库的 `image.pageRules`。全部支持的正文排版语法均已完整列于本工具说明中，严禁联网搜索或拉取源码确认语法。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行）、【不合并】（表头关闭该列自动纵向合并）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号（如 "4.4.3"）或节点标题' },
@@ -979,6 +979,11 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           unitId: node.id,
         }
 
+        const doneLabel = `${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）`
+        const donePreview = arch.unchanged
+          ? `节点「${doneLabel}」正文无变化（保持 v${arch.n}，${afterChars} 字）`
+          : `已修订「${doneLabel}」（v${fromVersion} → v${arch.n}，字数 ${beforeChars} → ${afterChars}）`
+
         return {
           ok: true as const,
           dryRun: false,
@@ -997,6 +1002,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           wasConfirmed,
           confirmed: node.confirmed === true,
           formulaFixed,
+          preview: donePreview,
           uiAction,
         }
       })

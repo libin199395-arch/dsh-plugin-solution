@@ -1046,14 +1046,22 @@ export function enrichConfirmUiActions(
           const richerMsg = sameTerminal && liveMsg !== '' && (curRes === '' || liveMsg.length > curRes.length)
             ? live.message
             : undefined
-          if (richerMsg !== undefined && richerMsg !== act.confirmResult) {
+          const liveFollow = sameTerminal && live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
+            ? live.uiAction
+            : undefined
+          const needFollow = liveFollow != null && act.followUiAction == null
+          if ((richerMsg !== undefined && richerMsg !== act.confirmResult) || needFollow) {
             changed = true
-            out.push({ ...act, confirmResult: richerMsg })
+            out.push({
+              ...act,
+              ...(richerMsg !== undefined ? { confirmResult: richerMsg } : {}),
+              ...(needFollow ? { followUiAction: liveFollow } : {}),
+            })
           } else {
             out.push(act)
           }
-          if (sameTerminal && live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action') {
-            followUps.push(live.uiAction)
+          if (liveFollow != null) {
+            followUps.push(liveFollow)
           }
         }
       } else if (act.confirmStatus === 'superseded') {
@@ -1073,14 +1081,15 @@ export function enrichConfirmUiActions(
           }
         } else {
           changed = true
+          const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
+            ? live.uiAction
+            : undefined
           out.push({
             ...act,
             confirmStatus: live.status,
             ...(live.message != null ? { confirmResult: live.message } : {}),
+            ...(followAct != null ? { followUiAction: followAct } : {}),
           })
-          const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
-            ? live.uiAction
-            : undefined
           if (followAct != null) {
             followUps.push(followAct)
           }
@@ -1095,17 +1104,19 @@ export function enrichConfirmUiActions(
         // Prompt 361：严格以 getPendingConfirmStatus(token) 真实状态为准，不再因差 1 句追问强行将有效待确认按钮标灰
         const effectiveStatus = live.status
         const effectiveMessage = live.message
-        if (effectiveStatus !== act.confirmStatus || (effectiveMessage != null && effectiveMessage !== act.confirmResult)) {
+        const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
+          ? live.uiAction
+          : undefined
+        const needFollow = followAct != null && act.followUiAction == null
+        if (effectiveStatus !== act.confirmStatus || (effectiveMessage != null && effectiveMessage !== act.confirmResult) || needFollow) {
           changed = true
         }
         out.push({
           ...act,
           confirmStatus: effectiveStatus,
           ...(effectiveMessage != null ? { confirmResult: effectiveMessage } : {}),
+          ...(followAct != null ? { followUiAction: followAct } : {}),
         })
-        const followAct = live.status === 'confirmed' && live.uiAction != null && live.uiAction.kind !== 'confirm_action'
-          ? live.uiAction
-          : undefined
         if (followAct != null) {
           followUps.push(followAct)
         }

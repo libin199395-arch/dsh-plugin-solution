@@ -3,7 +3,6 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
-import { listCovers, readCoverJson, readProjectCoverMd, resolveCoverPreview, saveProjectCover } from '../coverlib.js'
 import { emitImEvent } from '../driver.js'
 import {
   formDraftFile,
@@ -14,6 +13,7 @@ import {
   readFormFullValues,
   readStoredFormData,
   renderInfoList,
+  stripDeprecatedCoverField,
   summaryOf,
   validateFormValues,
   writeStoredFormData,
@@ -29,7 +29,6 @@ import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js
 import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   agentCwdOf,
-  hostAssetRootOf,
   resolveNodeOrModuleInBoard,
   resolveUnitInBoard,
   resolveWhitelistedAttachment,
@@ -212,7 +211,7 @@ export function listProjectFormNodes(board: Board): Unit[] {
 /** 提取项目全部前置表单的结构化描述（含每张表的标量字段与动态表格列定义） */
 export function describeProjectForms(board: Board): ProjectFormDescriptor[] {
   return listProjectFormNodes(board).map((fn) => {
-    const form = fn.form!
+    const form = stripDeprecatedCoverField(fn.form!)
     const fields: ProjectFormFieldDesc[] = []
     const tableFields: ProjectFormTableFieldDesc[] = []
     for (const f of form.fields) {
@@ -501,29 +500,12 @@ export async function handleAttachMaterialAction(ctx: {
   }
 }
 
-export function hydrateCoverFieldOptions(deps: HostToolsDeps, form: UnitForm, currentValue: string): UnitForm {
-  const hasCover = form.fields.some((f) => f.key === 'cover.type')
-  if (!hasCover) return form
-  let names: string[] = []
-  try {
-    names = listCovers(hostAssetRootOf(deps)).map((c) => c.name)
-  } catch { names = [] }
-  const cur = currentValue.trim()
-  if (cur !== '' && !names.includes(cur)) names.push(cur)
-  // 若封面库为空但表单自带 options，保留原 options 以兼容精简测试环境
-  const existingOpts = form.fields.find((f) => f.key === 'cover.type')?.options ?? []
-  const effectiveOpts = names.length > 0 ? names : existingOpts
-  return {
-    ...form,
-    fields: form.fields.map((f) => (f.key === 'cover.type' ? { ...f, options: effectiveOpts } : f)),
-  }
-}
-
 function formatFormsSchemaCatalog(allFormNodes: readonly Unit[]): string {
   const parts: string[] = []
   for (const fn of allFormNodes) {
-    const scalar = fn.form!.fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`)
-    const tbls = fn.form!.fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`)
+    const form = stripDeprecatedCoverField(fn.form!)
+    const scalar = form.fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`)
+    const tbls = form.fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`)
     const sub: string[] = []
     if (scalar.length > 0) sub.push(`标量：${scalar.slice(0, 12).join('、')}${scalar.length > 12 ? ' 等' : ''}`)
     if (tbls.length > 0) sub.push(`动态表格：${tbls.join('、')}`)
@@ -544,7 +526,6 @@ interface FormFillPlan {
 
 /** 预览期评估 submit=true 时的前置依赖阻塞与字段校验问题，避免确认后静默退回草稿 */
 function evaluateFormSubmitPreview(
-  deps: HostToolsDeps,
   board: Board,
   orderedPlans: readonly FormFillPlan[],
 ): { previewWarnings: string[]; submittableCount: number } {
@@ -561,12 +542,8 @@ function evaluateFormSubmitPreview(
         return `${d.title}（${d.id}，${displayStage(d)}）`
       })
       .filter((x) => x !== '')
-    const formWithCover = hydrateCoverFieldOptions(
-      deps,
-      p.form,
-      String(p.mergedValues['cover.type'] ?? ''),
-    )
-    const check = validateFormValues(formWithCover, p.mergedValues, p.mergedTables)
+    const form = stripDeprecatedCoverField(p.form)
+    const check = validateFormValues(form, p.mergedValues, p.mergedTables)
     if (blocked.length > 0) {
       previewWarnings.push(`表单「${p.node.title}」前置依赖未完成（${blocked.join('、')}），本次确认将先保存为草稿，待前置节点完成后再正式提交`)
     } else if (!check.ok) {
@@ -604,9 +581,24 @@ export async function handleFillFormAction(ctx: {
   const rawTables = ctx.rawTables != null && typeof ctx.rawTables === 'object' && !Array.isArray(ctx.rawTables)
     ? (ctx.rawTables as Record<string, unknown>)
     : null
-  const fieldEntries = rawFields != null ? Object.entries(rawFields) : []
+  const rawFieldEntries = rawFields != null ? Object.entries(rawFields) : []
+  const fieldEntries = rawFieldEntries.filter(([rawKey]) => rawKey.trim() !== 'cover.type')
+  const ignoredDeprecatedCover = fieldEntries.length < rawFieldEntries.length
   const tableEntries = rawTables != null ? Object.entries(rawTables) : []
   if (fieldEntries.length === 0 && tableEntries.length === 0) {
+    if (ignoredDeprecatedCover) {
+      return {
+        ok: true,
+        action,
+        needsConfirmation: false,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        filledFields: [],
+        missingRequiredFields: [],
+        filledForms: [],
+        preview: '封面已独立至目录树「文档封面」项，已静默忽略表单中的旧 cover.type 参数（如需修改封面请使用 read_cover / edit_cover）',
+      }
+    }
     return { ok: false, action, error: 'fill_form 需要提供非空的 fields 标量字段或 tables 动态表格数据' }
   }
 
@@ -615,13 +607,19 @@ export async function handleFillFormAction(ctx: {
     return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: '当前项目未找到可填写的表单节点' }
   }
 
-  const findScalarIn = (node: Unit, kClean: string) =>
-    node.form!.fields.find((f) => f.type !== 'table' && f.key === kClean)
-    ?? node.form!.fields.find((f) => f.type !== 'table' && f.label === kClean)
+  const strippedFormOf = (node: Unit): UnitForm => stripDeprecatedCoverField(node.form!)
 
-  const findTableIn = (node: Unit, tkClean: string) =>
-    node.form!.fields.find((f) => f.type === 'table' && f.key === tkClean)
-    ?? node.form!.fields.find((f) => f.type === 'table' && f.label === tkClean)
+  const findScalarIn = (node: Unit, kClean: string) => {
+    const form = strippedFormOf(node)
+    return form.fields.find((f) => f.type !== 'table' && f.key === kClean)
+      ?? form.fields.find((f) => f.type !== 'table' && f.label === kClean)
+  }
+
+  const findTableIn = (node: Unit, tkClean: string) => {
+    const form = strippedFormOf(node)
+    return form.fields.find((f) => f.type === 'table' && f.key === tkClean)
+      ?? form.fields.find((f) => f.type === 'table' && f.label === tkClean)
+  }
 
   const assignedFields = new Map<string, Array<{ key: string; label: string; value: string }>>()
   const assignedTables = new Map<string, Array<{ field: NonNullable<Unit['form']>['fields'][number]; rawRows: unknown }>>()
@@ -671,7 +669,7 @@ export async function handleFillFormAction(ctx: {
             error: `「${kClean}」是表单「${otherTableOwner.title}（${otherTableOwner.id}）」的动态表格字段，请改用 tables 参数并省略 unit 或指定 unit="${otherTableOwner.id}"`,
           }
         }
-        const avail = targetNode.form.fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（无标量字段）'
+        const avail = strippedFormOf(targetNode).fields.filter((f) => f.type !== 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（无标量字段）'
         return {
           ok: false,
           action,
@@ -701,7 +699,7 @@ export async function handleFillFormAction(ctx: {
             error: `动态表格「${tkClean}」不属于表单「${targetNode.title}（${targetNode.id}）」，它属于表单「${otherOwner.title}（${otherOwner.id}）」；请省略 unit 由系统自动分派多张表单，或指定 unit="${otherOwner.id}"`,
           }
         }
-        const avail = targetNode.form.fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（当前表单不含动态表格字段）'
+        const avail = strippedFormOf(targetNode).fields.filter((f) => f.type === 'table').map((f) => `${f.label}(${f.key})`).join('、') || '（当前表单不含动态表格字段）'
         return {
           ok: false,
           action,
@@ -726,12 +724,12 @@ export async function handleFillFormAction(ctx: {
       let hit: NonNullable<Unit['form']>['fields'][number] | undefined
       // 优先全项目精确 key 匹配，其次按中文 label 匹配
       for (const fn of allFormNodes) {
-        const f = fn.form!.fields.find((item) => item.type !== 'table' && item.key === kClean)
+        const f = strippedFormOf(fn).fields.find((item) => item.type !== 'table' && item.key === kClean)
         if (f != null) { owner = fn; hit = f; break }
       }
       if (owner == null) {
         for (const fn of allFormNodes) {
-          const f = fn.form!.fields.find((item) => item.type !== 'table' && item.label === kClean)
+          const f = strippedFormOf(fn).fields.find((item) => item.type !== 'table' && item.label === kClean)
           if (f != null) { owner = fn; hit = f; break }
         }
       }
@@ -798,10 +796,11 @@ export async function handleFillFormAction(ctx: {
     const tList = assignedTables.get(fn.id) ?? []
     if (fList.length === 0 && tList.length === 0) continue
 
-    const form = fn.form!
+    const form = strippedFormOf(fn)
     const full = readFormFullValues(ctx.projectDir, form, fn.id, formOutputRel(fn))
     const draft = readFormDraft(ctx.projectDir, fn.id)
     const mergedValues: Record<string, string> = { ...full.values, ...(draft?.values ?? {}) }
+    delete mergedValues['cover.type']
     const mergedTables: Record<string, Array<Record<string, string>>> = { ...full.tables, ...(draft?.tables ?? {}) }
     const filledLabels: string[] = []
 
@@ -946,7 +945,7 @@ export async function handleFillFormAction(ctx: {
 
   if (!fillGuard.ok) {
     const { previewWarnings, submittableCount } = wantSubmit
-      ? evaluateFormSubmitPreview(ctx.deps, ctx.board, orderedPlans)
+      ? evaluateFormSubmitPreview(ctx.board, orderedPlans)
       : { previewWarnings: [] as string[], submittableCount: 0 }
     const confirmDetails: string[] = [`项目：${ctx.projectName}`]
     if (orderedPlans.length === 1) {
@@ -1071,12 +1070,8 @@ export async function handleFillFormAction(ctx: {
           })
           .filter((x) => x !== '')
 
-        const formWithCover = hydrateCoverFieldOptions(
-          ctx.deps,
-          liveNode.form,
-          String(p.mergedValues['cover.type'] ?? ''),
-        )
-        const check = validateFormValues(formWithCover, p.mergedValues, p.mergedTables)
+        const effectiveForm = stripDeprecatedCoverField(liveNode.form)
+        const check = validateFormValues(effectiveForm, p.mergedValues, p.mergedTables)
 
         if (blocked.length > 0) {
           writeDraftFor(p)
@@ -1094,20 +1089,6 @@ export async function handleFillFormAction(ctx: {
             if (existsSync(fvFile) && statSync(fvFile).isFile()) prevFormBuf = readFileSync(fvFile)
           } catch { prevFormBuf = null }
 
-          const coverName = String(check.values['cover.type'] ?? '').trim()
-          if (coverName !== '') {
-            try {
-              const curName = String(readCoverJson(ctx.projectDir)?.name ?? '').trim()
-              const hasCopy = readProjectCoverMd(ctx.projectDir) != null
-              if (!hasCopy || curName !== coverName) {
-                const pv = resolveCoverPreview(ctx.projectDir, hostAssetRootOf(ctx.deps), coverName, check.values)
-                if (pv.source === 'library' && pv.md.trim() !== '') {
-                  saveProjectCover(ctx.projectDir, hostAssetRootOf(ctx.deps), pv.id ?? coverName, pv.md)
-                }
-              }
-            } catch { /* 封面实体化失败不阻断表单提交 */ }
-          }
-
           const hadArtifactBefore = existsSync(abs)
           liveNode.output = outRel
           if (hadArtifactBefore && listVersions(ctx.projectDir, liveNode.id).versions.length === 0) {
@@ -1117,7 +1098,7 @@ export async function handleFillFormAction(ctx: {
           writeStoredFormData(ctx.projectDir, liveNode.id, { at, values: check.values, tables: check.tables })
           mkdirSync(dirname(abs), { recursive: true })
           writeFileSyncRetry(abs, renderInfoList({
-            form: formWithCover,
+            form: effectiveForm,
             values: check.values,
             tables: check.tables,
             unitId: liveNode.id,
@@ -1138,7 +1119,7 @@ export async function handleFillFormAction(ctx: {
             ...(nextFormBuf != null && nextFormBuf.length > 0 ? { formChange: { prevBuf: prevFormBuf, nextBuf: nextFormBuf } } : {}),
           })
 
-          liveNode.answer = summaryOf(formWithCover, check.values, check.tables)
+          liveNode.answer = summaryOf(effectiveForm, check.values, check.tables)
           liveNode.output = outRel
           liveNode.status = 'done'
           liveNode.confirmed = true
@@ -1157,7 +1138,7 @@ export async function handleFillFormAction(ctx: {
           submittedFormUnits.push(liveNode.id)
           submittedEventPayloads.push({
             id: liveNode.id,
-            keys: formWithCover.fields.map((f) => f.key),
+            keys: effectiveForm.fields.map((f) => f.key),
             path: outRel,
             ...(arch.ok ? { outputVersion: arch.n } : {}),
           })

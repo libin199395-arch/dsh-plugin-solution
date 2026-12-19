@@ -8,6 +8,7 @@ import { FORMAT_CHANGED_EVENT, notifyFormatChanged } from './doc-render.js'
 import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-prune.js'
 import { AssembleXlsxTab } from './assemble-xlsx-tab.js'
 import { AssembleChapterPicker, buildAssemblableChapterTree, collectAssemblableLeafIds } from './assemble-chapter-picker.js'
+import { FormatLibraryModal } from './format-manager.js'
 import { ConfirmDialog, Sheet, fmtMin, fmtStamp, type Mod, type RState, type RUnit } from './ui-shared.js'
 import { matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
 
@@ -29,6 +30,7 @@ function writeAsmRefreshToc(v: boolean): void {
 
 export function AssembleSheet(props: {
   dir: string
+  projectName?: string
   asm: RState['lastAssemble']
   assembling: boolean
   busy: boolean
@@ -97,6 +99,8 @@ export function AssembleSheet(props: {
   const [formatId, setFormatId] = useState<string>('')
   const [formatList, setFormatList] = useState<Array<{ id: string; name: string }>>([])
   const [formatBusy, setFormatBusy] = useState<boolean>(false)
+  const [hasCustomFormat, setHasCustomFormat] = useState<boolean>(false)
+  const [formatModalOpen, setFormatModalOpen] = useState<boolean>(false)
   const [chapCustomized, setChapCustomized] = useState<boolean>(false)
   const [chapSelectedIds, setChapSelectedIds] = useState<Set<string>>(() => new Set())
   const [includeCover, setIncludeCover] = useState<boolean>(true)
@@ -158,8 +162,12 @@ export function AssembleSheet(props: {
       void apiGet<{ ok?: boolean; items?: Array<{ id: string; name: string }> }>(API + '/formats')
         .then((r) => { if (alive && Array.isArray(r.items)) setFormatList(r.items) })
         .catch(() => {})
-      void apiGet<{ ok?: boolean; effectiveFormatId?: string }>(API + '/assemble/format?dialog=' + encodeURIComponent(props.dir))
-        .then((r) => { if (alive && r.effectiveFormatId) setFormatId(r.effectiveFormatId) })
+      void apiGet<{ ok?: boolean; effectiveFormatId?: string; hasCustomOverrides?: boolean }>(API + '/assemble/format?dialog=' + encodeURIComponent(props.dir))
+        .then((r) => {
+          if (!alive) return
+          if (r.effectiveFormatId) setFormatId(r.effectiveFormatId)
+          setHasCustomFormat(r.hasCustomOverrides === true)
+        })
         .catch(() => {})
     }
     loadFormatMeta()
@@ -785,6 +793,7 @@ export function AssembleSheet(props: {
     sub: sheetSub,
     wrapClassName: props.overPreview ? 'sw-asm-over' : undefined,
     onClose: props.onClose,
+    onEscape: () => { if (!formatModalOpen) props.onClose() },
     footer: h('div', { className: 'sw-asm-fo' },
       isXlsxTab ? null : (isHistoryMode ? null : blockerBanner),
       h('div', { className: 'sw-sheet-f' },
@@ -907,6 +916,15 @@ export function AssembleSheet(props: {
                       : null,
                     ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name)),
                   )
+                  : null,
+                formatList.length > 0
+                  ? h('button', {
+                    type: 'button',
+                    className: 'sw-mini sw-asm-fmtcust' + (hasCustomFormat ? ' has-custom' : ''),
+                    title: '调整本项目专属排版格式，仅影响本项目，不改动全局格式库',
+                    disabled: props.busy || props.assembling || formatBusy,
+                    onClick: () => setFormatModalOpen(true),
+                  }, '定制', hasCustomFormat ? h('span', { className: 'sw-ap-fmtdot', 'aria-hidden': 'true' }) : null)
                   : null,
                 isHistoryMode && !props.assembling
                   ? h('button', {
@@ -1323,6 +1341,14 @@ export function AssembleSheet(props: {
           }
         },
         onConfirm: () => { void execDeleteFiles(delConfirmTargets, delConfirmPruneInfo) },
+      })
+      : null,
+    formatModalOpen
+      ? h(FormatLibraryModal, {
+        mode: 'project',
+        projectDir: props.dir,
+        projectName: props.projectName,
+        onClose: () => setFormatModalOpen(false),
       })
       : null,
   )

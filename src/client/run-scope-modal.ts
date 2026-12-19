@@ -4,6 +4,7 @@
  *  - 支持按章/节树形三态多选、关键词筛选、展开/收起，以及递归检测遗漏上游依赖并一键补选。
  */
 import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { orderedModChildren } from '../headingnum.js'
 import { chapterCheckStateOf } from './assemble-chapter-picker.js'
 import {
   buildRunnableChapterTree,
@@ -191,7 +192,9 @@ export function RunScopeModal(props: RunScopeModalProps): unknown {
       isFolded
         ? null
         : h('div', { className: 'sw-asm-chap-kids', role: 'group' },
-          ...mod.nodes.map((n) => {
+          ...orderedModChildren(mod.nodes, mod.children).map((entry) => {
+            if (entry.kind === 'mod') return renderMod(entry.item, depth + 1)
+            const n = entry.item
             const checked = selectedIds.has(n.id)
             const leafNum = props.headingNums?.[n.id] ?? ''
             const readiness = runnableLeafReadiness(n, nodeById)
@@ -225,7 +228,6 @@ export function RunScopeModal(props: RunScopeModalProps): unknown {
               h('span', { className: 'sw-asm-chap-st ' + stCls }, stText),
             )
           }),
-          ...mod.children.map((child) => renderMod(child, depth + 1)),
         ),
     )
   }

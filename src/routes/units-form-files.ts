@@ -36,10 +36,9 @@ import {
   LIB_INDEX_FILE, LIB_TRASH, MATERIAL_HOW, libraryDir, resolveLibraryKey, resolveMaterials,
 } from '../materials.js'
 import { classifyClipboard, clipboardScript, splitTextPaths } from '../clipboard.js'
-import { listCovers, readCoverJson, readProjectCoverMd, resolveCoverPreview, saveProjectCover } from '../coverlib.js'
 import {
   formDraftFile, formOutputAbs, formOutputRel, formValuesFile,
-  readFormDraft, readFormFullValues, readFormValues, readStoredFormData, renderInfoList, summaryOf,
+  readFormDraft, readFormFullValues, readStoredFormData, renderInfoList, stripDeprecatedCoverField, summaryOf,
   validateFormValues, writeStoredFormData,
 } from '../form.js'
 import {
@@ -48,7 +47,7 @@ import {
   snapshotFile, snapshotXlsxFile,
 } from '../manifest.js'
 import {
-  SAFE_OPEN_EXTS, assetRootOf, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
+  SAFE_OPEN_EXTS, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
   readBody, resolveDshmBridgeFilePath, sameOrigin, sendErr, sendJson, shareMaterialsOf, shouldUseClientBridge, storeStatus, targetOf, withinDir,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
@@ -120,38 +119,6 @@ function readSnapshotTable(project: string, version: number) {
 /** 板子里记的场景（按逻辑引用 id → name 实时解析，读不出来 → null）；表单/版本类端点共用 */
 export function scenarioOfBoard(board: Board, scenarioRoots: string[]): Scenario | null {
   return resolveBoardScenario(board, scenarioRoots)
-}
-
-/**
- * 封面库里的名称（v0.58.0）：表单 `cover.type` 的选项改成**动态**的封面库列表。
- * 库读不到就返回空数组（调用方回落表单自带的 options，旧行为不变）。
- */
-function coverNamesOf(dataRoot: string): string[] {
-  try { return listCovers(dataRoot).map((c) => c.name) } catch { return [] }
-}
-
-/**
- * 把生效表单里的 `cover.type` 选项换成封面库实时列表（服务端保证，不只靠界面）。
- *
- * 严格只取当前封面库列表 `names`，不再把节点库静态 JSON 里的 `field.options` 拼回去
- * （封面库删空时 `options` 就是 `[]`）；仅当当前项目已有落盘副本且其 `currentValue` 不在库中时
- * 放行这 1 个当前已选值，保证老项目修改其他字段不报错。
- */
-function withCoverOptions(form: UnitForm, names: string[], currentValue = ''): UnitForm {
-  const field = form.fields.find((f) => f.key === 'cover.type')
-  if (field == null) return form
-  const next = [...names]
-  const cur = currentValue.trim()
-  if (cur !== '' && !next.includes(cur)) next.push(cur)
-  return { ...form, fields: form.fields.map((f) => (f.key === 'cover.type' ? { ...f, options: next } : f)) }
-}
-
-/** 当前项目已落盘保存的封面名（仅当项目已有 `_源/封面.md` 副本时放行，避免删库后残留旧选项） */
-function savedProjectCoverName(project: string, listed: Record<string, string>): string {
-  if (readProjectCoverMd(project) == null) return ''
-  const fromList = String(listed['cover.type'] ?? '').trim()
-  if (fromList !== '') return fromList
-  return String(readCoverJson(project)?.name ?? '').trim()
 }
 
 /**
@@ -631,17 +598,17 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         if (node == null) return sendErr(res, 404, '节点不存在：' + id)
         if (node.form == null) return sendErr(res, 400, '节点 ' + id + ' 不是表单节点（没有 form）')
         // 2026-11-24：表单以节点库为准（改库后现有项目立刻看到新问题）；库读不到回落板子快照
-        // v0.58.0：封面类型选项换成**封面库当前列表**（导入新封面后不用重启就能选）
         const rawForm = effectiveFormOf(scenarioOfBoard(loaded.board, deps.scenarioRoots), node)
         if (rawForm == null) return sendErr(res, 400, '节点 ' + id + ' 不是表单节点（没有 form）')
+        const form = stripDeprecatedCoverField(rawForm)
         // 预填以**无损真值 JSON / 表单产物**为准，而不是解析 answer 文本
         const outRel = formOutputRel(node)
-        const storedFull = readFormFullValues(project, rawForm, id, outRel)
+        const storedFull = readFormFullValues(project, form, id, outRel)
         const listed = storedFull.values
-        const form = withCoverOptions(rawForm, coverNamesOf(assetRootOf(deps)), savedProjectCoverName(project, listed))
         // v0.39.0：上次没提交的草稿盖在真值预填上面（草稿优先）——关窗/切走再回来能接着填
         const draft = readFormDraft(project, id)
         const values: Record<string, string> = { ...listed, ...(draft?.values ?? {}) }
+        delete values['cover.type']
         const tables: Record<string, Array<Record<string, string>>> = { ...storedFull.tables, ...(draft?.tables ?? {}) }
         // v0.41.0：字段声明了 default（如运维费率取规范中间值）且前面几路都没有 → 带上默认值
         for (const f of form.fields) {
@@ -651,14 +618,6 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           }
           if (f.default == null || f.default === '') continue
           if (values[f.key] == null || String(values[f.key]).trim() === '') values[f.key] = f.default
-        }
-        // v0.58.0：封面类型没选过时，默认选封面库第一个（仅当本表单声明了 cover.type）
-        const coverField = form.fields.find((f) => f.key === 'cover.type')
-        if (coverField != null && (values['cover.type'] ?? '').trim() === '' && (coverField.options?.length ?? 0) > 0) {
-          const curName = String(readCoverJson(project)?.name ?? '').trim()
-          values['cover.type'] = curName !== '' && (coverField.options ?? []).includes(curName)
-            ? curName
-            : String(coverField.options?.[0])
         }
         // 打开弹窗就把「能不能提交」告诉前端（R1）：ok=false 时按钮禁用 + 顶部黄条，输入框不禁用
         const gateBlocked = blockedDepsOf(loaded.board, node)
@@ -734,8 +693,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           if (node.type !== 'task' || node.form == null) return sendErr(res, 400, '节点 ' + id + ' 不是表单节点（没有 form）')
           const outRel = formOutputRel(node)
           const rawForm = effectiveFormOf(scenarioOfBoard(loaded.board, deps.scenarioRoots), node) ?? node.form
-          const listed = readFormValues(project, rawForm, outRel, id)
-          const form = withCoverOptions(rawForm, coverNamesOf(assetRootOf(deps)), savedProjectCoverName(project, listed))
+          const form = stripDeprecatedCoverField(rawForm)
           // 前置闸门（R1，方案 §7.2）：放在查询/形态判定之后、validateFormValues **之前**
           const gateBlocked = blockedDepsOf(loaded.board, node)
           if (gateBlocked.length > 0) {
@@ -754,21 +712,6 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
             })
           }
           const at = new Date().toISOString()
-          const coverName = String(check.values['cover.type'] ?? '').trim()
-          if (coverName !== '') {
-            try {
-              const curName = String(readCoverJson(project)?.name ?? '').trim()
-              const hasCopy = readProjectCoverMd(project) != null
-              if (!hasCopy || curName !== coverName) {
-                const pv = resolveCoverPreview(project, assetRootOf(deps), coverName, check.values)
-                if (pv.source === 'library' && pv.md.trim() !== '') {
-                  saveProjectCover(project, assetRootOf(deps), pv.id ?? coverName, pv.md)
-                }
-              }
-            } catch (e) {
-              deps.log('cover materialize failed: ' + errText(e))
-            }
-          }
           const fvFile = formValuesFile(project, id)
           const prevStored = readStoredFormData(project, id)
           let prevFormBuf: Buffer | null = null

@@ -12,6 +12,7 @@ import {
   FormatLibError,
   hasEffectiveHeaderOverride,
   listFormats,
+  listProjectCustomSections,
   readDefaultFormat,
   readDefaultFormatId,
   readEffectiveFormatById,
@@ -24,6 +25,7 @@ import {
   writeProjectFormatId,
   writeProjectFormatOverrides,
   type DocFormatRecord,
+  type ProjectCustomFormatPatch,
 } from '../formatlib.js'
 import { extractFormatFromDocxBuffer, extractFormatFromDocxFile } from '../formatimport.js'
 import { docSpecToOoxmlSpec, resolveBaseFormat, resolveEffectiveFormat, resolveHeaderForFormat, type DocSpec } from '../docgen.js'
@@ -241,16 +243,21 @@ export function createFormatsHandlers(deps: RouteDeps): RouteHandler[] {
           undefined,
           scenario != null ? { resolveEffectiveForm: (_b, unit) => effectiveFormOf(scenario, unit) ?? unit.form ?? null } : undefined,
         )
-        const hasHeaderOverride = hasEffectiveHeaderOverride(readProjectFormatOverrides(project)?.header, baseFormat.header)
+        const overrides = readProjectFormatOverrides(project)
+        const hasHeaderOverride = hasEffectiveHeaderOverride(overrides?.header, baseFormat.header)
+        const customSections = listProjectCustomSections(overrides, baseFormat)
         sendJson(res, 200, {
           ok: true,
           projectFormatId,
           scenarioFormatId: scenarioFormatId ?? null,
           effectiveFormatId: effective.id,
           effectiveFormatName: effective.name,
+          baseFormat,
           effectiveFormat: effective,
           resolvedHeaderText: resolvedHeader?.text ?? '',
           hasHeaderOverride,
+          hasCustomOverrides: customSections.length > 0,
+          customSections,
         })
       },
     },
@@ -268,26 +275,34 @@ export function createFormatsHandlers(deps: RouteDeps): RouteHandler[] {
           scenario = resolveBoardScenario(board, deps.scenarioRoots)
           scenarioFormatId = scenario?.docFormatId
         } catch { /* ignore */ }
+        if (body?.resetOverrides === true) {
+          writeProjectFormatOverrides(project, { resetAll: true })
+        }
         if (body != null && 'formatId' in body) {
-          // 切换格式且未显式传入 header 时，自动清除旧项目级页眉覆盖，避免旧覆盖锁死新格式页眉
-          if (!('header' in body)) {
-            writeProjectFormatOverrides(project, { header: null })
+          // 切换格式且未显式传入 header/custom 时，自动清除旧项目专属覆写，避免旧定制锁死新模板
+          if (!('header' in body) && !('footer' in body) && !('custom' in body)) {
+            writeProjectFormatOverrides(project, { resetAll: true })
+          } else {
+            if (!('header' in body)) writeProjectFormatOverrides(project, { header: null })
+            if (!('custom' in body)) writeProjectFormatOverrides(project, { custom: null })
           }
           const formatId = typeof body.formatId === 'string' && body.formatId.trim() ? body.formatId.trim() : null
           const snapshot = formatId != null ? readEffectiveFormatById(assetRoot, formatId) : null
           writeProjectFormatId(project, formatId, snapshot)
         }
-        if (body != null && ('header' in body || 'footer' in body)) {
+        if (body != null && body.resetOverrides !== true && ('header' in body || 'footer' in body || 'custom' in body)) {
           const baseForWrite = resolveBaseFormat(assetRoot, project, scenarioFormatId)
           writeProjectFormatOverrides(
             project,
             {
               ...(body.header !== undefined ? { header: body.header as Partial<DocFormatRecord['header']> | null } : {}),
               ...(body.footer !== undefined ? { footer: body.footer as Partial<DocFormatRecord['footer']> | null } : {}),
+              ...(body.custom !== undefined ? { custom: body.custom as ProjectCustomFormatPatch | null } : {}),
             },
             baseForWrite,
           )
         }
+        try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
         const projectFormatId = readProjectFormatId(project)
         const baseFormat = resolveBaseFormat(assetRoot, project, scenarioFormatId)
         const effective = resolveEffectiveFormat(assetRoot, project, scenarioFormatId)
@@ -299,16 +314,21 @@ export function createFormatsHandlers(deps: RouteDeps): RouteHandler[] {
           undefined,
           scenario != null ? { resolveEffectiveForm: (_b, unit) => effectiveFormOf(scenario, unit) ?? unit.form ?? null } : undefined,
         )
-        const hasHeaderOverride = hasEffectiveHeaderOverride(readProjectFormatOverrides(project)?.header, baseFormat.header)
+        const overrides = readProjectFormatOverrides(project)
+        const hasHeaderOverride = hasEffectiveHeaderOverride(overrides?.header, baseFormat.header)
+        const customSections = listProjectCustomSections(overrides, baseFormat)
         sendJson(res, 200, {
           ok: true,
           projectFormatId,
           scenarioFormatId: scenarioFormatId ?? null,
           effectiveFormatId: effective.id,
           effectiveFormatName: effective.name,
+          baseFormat,
           effectiveFormat: effective,
           resolvedHeaderText: resolvedHeader?.text ?? '',
           hasHeaderOverride,
+          hasCustomOverrides: customSections.length > 0,
+          customSections,
         })
       },
     },

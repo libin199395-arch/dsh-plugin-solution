@@ -42,8 +42,10 @@ const BINARY_SKIP_EXTS = new Set([
   '.mp4', '.mov', '.mp3', '.wav', '.bin', '.exe', '.dll',
 ])
 
-const WORKSPACE_SCAN_ROOTS = ['素材库', '_源'] as const
+const WORKSPACE_SCAN_ROOTS = ['素材库', '成果', '_源'] as const
 const AGGREGATED_MEDIA_DIRS = new Set(['_源/媒体'])
+const EXCLUDED_WORKSPACE_DIR_NAMES = new Set(['.versions', '.plan-board', '合稿版本'])
+const HIGH_VALUE_FILE_EXTS = new Set(['.xlsx', '.xls', '.docx', '.doc', '.pdf', '.pptx', '.ppt', '.csv'])
 
 export function resolveFixedUnitTemplateFallback(
   projectDir: string,
@@ -153,6 +155,8 @@ export interface ProjectUnitSearchOptions {
 
 export interface ProjectUnitSearchResult {
   queries: string[]
+  droppedQueries?: string[]
+  warning?: string
   caseSensitive: boolean
   totalSearchedUnits: number
   totalMatchedUnits: number
@@ -231,7 +235,9 @@ function buildFormSearchableText(projectDir: string, unit: Unit): string {
   return lines.join('\n')
 }
 
-function normalizeSearchKeywords(opts: Pick<ProjectUnitSearchOptions, 'query' | 'queries'>): string[] {
+function normalizeSearchKeywords(
+  opts: Pick<ProjectUnitSearchOptions, 'query' | 'queries'>,
+): { keywords: string[]; dropped: string[] } {
   const raw: string[] = []
   if (typeof opts.query === 'string' && opts.query.trim() !== '') {
     raw.push(opts.query.trim())
@@ -242,14 +248,20 @@ function normalizeSearchKeywords(opts: Pick<ProjectUnitSearchOptions, 'query' | 
     }
   }
   const seen = new Set<string>()
-  const out: string[] = []
+  const keywords: string[] = []
+  const dropped: string[] = []
   for (const kw of raw) {
     if (seen.has(kw)) continue
     seen.add(kw)
-    out.push(kw)
-    if (out.length >= 8) break
+    if (keywords.length < 8) keywords.push(kw)
+    else dropped.push(kw)
   }
-  return out
+  return { keywords, dropped }
+}
+
+function buildDroppedKeywordsWarning(dropped: readonly string[]): string {
+  if (dropped.length === 0) return ''
+  return `注意：单次最多支持 8 个关键词，已忽略超出部分：${dropped.join('、')}（可分批补充检索）`
 }
 
 function matchTextWithSnippets(
@@ -321,7 +333,8 @@ export function searchProjectUnitsContent(
   deps: HostToolsDeps,
   opts: ProjectUnitSearchOptions,
 ): ProjectUnitSearchResult {
-  const keywords = normalizeSearchKeywords(opts)
+  const { keywords, dropped } = normalizeSearchKeywords(opts)
+  const droppedWarning = buildDroppedKeywordsWarning(dropped)
   const caseSensitive = opts.caseSensitive === true
   const includeForms = opts.includeForms !== false
   const maxMatches = Math.max(1, Math.min(80, Math.floor(opts.maxMatches ?? 30)))
@@ -379,6 +392,7 @@ export function searchProjectUnitsContent(
   const truncated = allHits.length > maxMatches
   return {
     queries: keywords,
+    ...(dropped.length > 0 ? { droppedQueries: dropped, warning: droppedWarning } : {}),
     caseSensitive,
     totalSearchedUnits,
     totalMatchedUnits: allHits.length,
@@ -437,12 +451,33 @@ function aggregateMediaDir(rootReal: string, dirAbs: string): { count: number; b
   return { count, bytes }
 }
 
-/** 扫描项目内只读白名单目录 `素材库/` 与 `_源/` 文件清单（严禁越界，聚合 `_源/媒体/`，总条目默认上限 40） */
+export interface ListProjectWorkspaceFilesOptions {
+  maxEntries?: number
+  limit?: number
+  query?: string
+}
+
+function workspaceFilePriority(rel: string): number {
+  const lower = rel.toLowerCase()
+  const ext = extname(lower)
+  const isHighExt = HIGH_VALUE_FILE_EXTS.has(ext)
+  if (rel.startsWith('素材库/')) return isHighExt ? 0 : 1
+  if (rel.startsWith('成果/')) return isHighExt ? 0 : 2
+  if (rel.startsWith('_源/表格/') || rel.startsWith('_源/建设内容/')) return isHighExt ? 1 : 3
+  if (isHighExt) return 2
+  if (ext === '.md') return 5
+  return 4
+}
+
+/** 扫描项目内只读白名单目录 `素材库/`、`成果/` 与 `_源/` 文件清单（严禁越界，自动排除 `.versions/` 与 `合稿版本/`，优先展示高价值业务文件，聚合 `_源/媒体/`，默认上限 40、最大 120） */
 export function listProjectWorkspaceFiles(
   projectDir: string,
-  opts?: { maxEntries?: number },
+  opts?: ListProjectWorkspaceFilesOptions,
 ): ProjectWorkspaceFilesResult {
-  const maxEntries = Math.max(1, Math.min(100, Math.floor(opts?.maxEntries ?? 40)))
+  const rawLimit = opts?.limit ?? opts?.maxEntries ?? 40
+  const maxEntries = Math.max(1, Math.min(120, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 40)))
+  const queryStr = typeof opts?.query === 'string' ? opts.query.trim() : ''
+  const queryLower = queryStr.toLowerCase()
   const projRoot = resolvePath(projectDir)
   if (!existsSync(projRoot)) {
     return { files: [], totalCount: 0, truncated: false }
@@ -457,6 +492,7 @@ export function listProjectWorkspaceFiles(
     try { entries = readdirSync(dirAbs, { withFileTypes: true }) } catch { return }
     for (const ent of entries) {
       if (isHiddenOrTempName(ent.name)) continue
+      if (ent.isDirectory() && EXCLUDED_WORKSPACE_DIR_NAMES.has(ent.name)) continue
       const abs = join(dirAbs, ent.name)
       const real = safeRealpath(abs)
       if (!isStrictlyWithinDir(rootReal, real)) continue
@@ -493,14 +529,20 @@ export function listProjectWorkspaceFiles(
     walk(subAbs, 0)
   }
 
-  summaries.sort((a, b) => a.rel.localeCompare(b.rel))
-  regularFiles.sort((a, b) => a.rel.localeCompare(b.rel))
+  const filteredSummaries = queryLower !== ''
+    ? summaries.filter((s) => s.rel.toLowerCase().includes(queryLower) || (s.label ?? '').toLowerCase().includes(queryLower))
+    : summaries
+  const filteredFiles = queryLower !== ''
+    ? regularFiles.filter((f) => f.rel.toLowerCase().includes(queryLower))
+    : regularFiles
 
-  const totalCount = summaries.length + regularFiles.length
+  filteredSummaries.sort((a, b) => a.rel.localeCompare(b.rel))
+  filteredFiles.sort((a, b) => workspaceFilePriority(a.rel) - workspaceFilePriority(b.rel) || a.rel.localeCompare(b.rel))
+
+  const totalCount = filteredSummaries.length + filteredFiles.length
   const truncated = totalCount > maxEntries
-  const fileBudget = Math.max(0, maxEntries - summaries.length)
-  const combined = [...regularFiles.slice(0, fileBudget), ...summaries]
-  combined.sort((a, b) => a.rel.localeCompare(b.rel))
+  const fileBudget = Math.max(0, maxEntries - filteredSummaries.length)
+  const combined = [...filteredFiles.slice(0, fileBudget), ...filteredSummaries.slice(0, maxEntries)]
 
   return {
     files: combined,
@@ -539,6 +581,8 @@ export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
           project: { type: 'string' },
           name: { type: 'string' },
           queries: { type: 'array', items: { type: 'string' } },
+          droppedQueries: { type: 'array', items: { type: 'string' } },
+          warning: { type: 'string' },
           totalSearchedUnits: { type: 'integer' },
           totalMatchedUnits: { type: 'integer' },
           truncated: { type: 'boolean' },
@@ -577,6 +621,14 @@ export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
           `- 关键词：${kws}`,
           `- 检索范围：共检索 ${value.totalSearchedUnits ?? 0} 个节点，命中 ${value.totalMatchedUnits ?? hits.length} 个节点${value.truncated ? `（展示前 ${hits.length} 个）` : ''}`,
         ]
+        const dropNotice = typeof value.warning === 'string' && value.warning.trim() !== ''
+          ? value.warning.trim()
+          : (Array.isArray(value.droppedQueries) && value.droppedQueries.length > 0
+            ? buildDroppedKeywordsWarning(value.droppedQueries)
+            : '')
+        if (dropNotice !== '') {
+          lines.push(`- ${dropNotice}`)
+        }
         if (hits.length === 0) {
           lines.push('', '未在项目正文或表单中匹配到相关内容。')
           return textBlock(lines.join('\n'))
@@ -598,7 +650,7 @@ export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
     isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_search_units', exec)
-      const keywords = normalizeSearchKeywords({ query: args.query, queries: args.queries })
+      const { keywords } = normalizeSearchKeywords({ query: args.query, queries: args.queries })
       if (keywords.length === 0) {
         return { ok: false, error: '需要提供非空的 query 或 queries 检索关键词（最多 8 个）' }
       }
@@ -621,7 +673,8 @@ export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
       const res = searchProjectUnitsContent(projectDir, loaded.board, deps, {
-        queries: keywords,
+        query: args.query,
+        queries: args.queries,
         caseSensitive: args.caseSensitive === true,
         includeForms: args.includeForms !== false,
         maxMatches: args.maxMatches,
@@ -632,6 +685,8 @@ export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
         project: projectDir,
         name: resolved.entry.name,
         queries: res.queries,
+        ...(res.droppedQueries != null && res.droppedQueries.length > 0 ? { droppedQueries: res.droppedQueries } : {}),
+        ...(res.warning != null && res.warning !== '' ? { warning: res.warning } : {}),
         totalSearchedUnits: res.totalSearchedUnits,
         totalMatchedUnits: res.totalMatchedUnits,
         truncated: res.truncated,

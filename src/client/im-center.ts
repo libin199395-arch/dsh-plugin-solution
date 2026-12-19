@@ -22,6 +22,8 @@ import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js
 import { buildImCenterActionsBlock1, buildImCenterActionsBlock2, buildImCenterActionsBlock3, buildImCenterActionsBlock4, buildImCenterActionsBlock5 } from './im-center-actions.js'
 import { renderImCenterModalNode } from './im-center-view.js'
 import {
+  collectPrecedingReceiptFollowKeys,
+  compactFollowActionLabel,
   displayAttachFileName,
   doneLabelOfImTool,
   fmtAttachBytes,
@@ -29,6 +31,9 @@ import {
   formatToolArgsReadable,
   groupImMessages,
   groupImMessagesForRender,
+  isConfirmReceiptUserText,
+  resolveConfirmFollowUiAction,
+  uiActionTargetKey,
   type ChatUiActionView,
   type ImAttachmentView,
   type ImLiveProgressView,
@@ -43,6 +48,8 @@ import {
   type ReadableToolArgsResult,
 } from './im-transcript.js'
 export {
+  collectPrecedingReceiptFollowKeys,
+  compactFollowActionLabel,
   displayAttachFileName,
   doneLabelOfImTool,
   fmtAttachBytes,
@@ -50,6 +57,9 @@ export {
   formatToolArgsReadable,
   groupImMessages,
   groupImMessagesForRender,
+  isConfirmReceiptUserText,
+  resolveConfirmFollowUiAction,
+  uiActionTargetKey,
   type ChatUiActionView,
   type ImAttachmentView,
   type ImLiveProgressView,
@@ -202,24 +212,29 @@ export interface ConfirmAutoReceiptOption {
 export function buildConfirmReceiptMessage(
   results: ReadonlyArray<{ title?: string; message?: string }>,
 ): string {
+  const genericMessages = new Set(['已确认并执行完成', '已确认并完成落盘'])
   const items: string[] = []
   const seen = new Set<string>()
+  let totalCount = 0
   for (const r of results) {
     const rawMsg = typeof r?.message === 'string' ? r.message.replace(/\s+/g, ' ').trim() : ''
     const rawTitle = typeof r?.title === 'string' ? r.title.replace(/\s+/g, ' ').trim() : ''
-    const preferred = rawMsg !== '' && rawMsg !== '已确认并执行完成'
+    const preferred = rawMsg !== '' && !genericMessages.has(rawMsg)
       ? rawMsg
       : (rawTitle !== '' ? rawTitle : rawMsg)
     if (preferred === '') continue
     const clipped = preferred.length > 120 ? preferred.slice(0, 119) + '…' : preferred
     if (seen.has(clipped)) continue
     seen.add(clipped)
-    items.push(clipped)
-    if (items.length >= 8) break
+    totalCount += 1
+    if (items.length < 8) items.push(clipped)
   }
-  if (items.length === 0) return '已确认执行上述操作。'
-  if (items.length === 1) return `已确认执行：${items[0]}`
-  return `已确认执行以上 ${items.length} 项操作：\n${items.map((line) => `- ${line}`).join('\n')}`
+  if (totalCount === 0) return '已确认执行上述操作。'
+  if (totalCount === 1) return `已确认执行：${items[0]}`
+  const header = totalCount > items.length
+    ? `已确认执行以上 ${totalCount} 项操作（展示前 ${items.length} 项）：`
+    : `已确认执行以上 ${totalCount} 项操作：`
+  return `${header}\n${items.map((line) => `- ${line}`).join('\n')}`
 }
 
 export interface SerialConfirmBatchResult {
@@ -547,6 +562,7 @@ export function uiActionLabelOf(action: ChatUiActionView): string {
       deliverables: '打开配套材料 →',
       versions: '查看版本历史 →',
       assemble: '前往合稿与排版 →',
+      assemble_history: '查看历史成稿 →',
     }
     return viewMap[action.view ?? ''] ?? '进入项目工作台 →'
   }

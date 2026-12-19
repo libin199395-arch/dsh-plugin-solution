@@ -506,6 +506,7 @@ label.sw-edit-l{cursor:pointer}
 .sw-sheetwrap{position:fixed;inset:0;background:rgba(16,24,40,.38);display:flex;align-items:center;justify-content:center;padding:24px;z-index:30}
 .sw-sheetwrap.sw-asm-over{z-index:52}
 .sw-sheetwrap.sw-artedit-over{z-index:55}
+.sw-sheetwrap.sw-fmt-over{z-index:62}
 .sw-sheetwrap.sw-svge-over{z-index:70}
 [data-sw-editing="1"]{visibility:hidden}
 .sw-sheet{width:min(780px,94vw);max-height:82vh;background:var(--sw-card);border-radius:12px;box-shadow:0 18px 48px rgba(16,24,40,.28);display:flex;flex-direction:column;overflow:hidden}

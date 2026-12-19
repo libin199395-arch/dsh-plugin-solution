@@ -79,217 +79,376 @@ function libraryAndLockOf(board: Board, scenarioRoots: string[]): {
   return { scenario, lib, lock, lockError }
 }
 
+export type EditProjectUnitResult =
+  | { ok: true; node?: Unit; skipped: Array<{ id: string; reason: string }>; syncedParentId?: string; oldOutput?: string; newOutput?: string; diskRenamed: boolean }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 编辑节点元数据（改标题时自动安全跟随重命名产物文件并在失败时回滚），供路由与助手同源调用 */
+export async function editProjectUnit(
+  project: string,
+  id: string,
+  fields: UnitPatch,
+  opts?: { syncMergedParent?: boolean; actor?: string },
+): Promise<EditProjectUnitResult> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  if (id === '') return { ok: false, code: 400, error: '需要 id（单元 id）' }
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 409, error: '节点表校验未通过，先修这些再编辑：', extra: { code: 'BOARD_INVALID', errors: loaded.errors } }
+    }
+    const seen = loaded.board.version
+    const targetBefore = loaded.board.nodes.find((n) => n.id === id)
+    const oldTitle = targetBefore?.title ?? ''
+    const oldOut = targetBefore?.output ?? ''
+    const oldOutNorm = oldOut.trim().replace(/\\/g, '/')
+    const isInfoNode = targetBefore != null && (isProjectInfoForm(targetBefore.id, targetBefore.form) || oldOutNorm === INFO_LIST_REL)
+
+    if (isInfoNode && typeof fields.output === 'string' && fields.output.trim().replace(/\\/g, '/') !== oldOutNorm) {
+      return { ok: false as const, code: 400, error: '系统主信息表的主产物路径不可修改' }
+    }
+
+    let effectiveFields: UnitPatch = fields
+    if (
+      typeof fields.title === 'string'
+      && fields.title.trim() !== ''
+      && fields.output === undefined
+      && targetBefore != null
+      && targetBefore.type === 'task'
+      && targetBefore.status !== 'doing'
+      && !isInfoNode
+      && oldOutNorm !== ''
+    ) {
+      const usedOutputs = new Set<string>()
+      for (const other of loaded.board.nodes) {
+        if (other.id !== id && typeof other.output === 'string' && other.output.trim() !== '') {
+          usedOutputs.add(other.output.trim().replace(/\\/g, '/').toLowerCase())
+        }
+        for (const p of other.products ?? []) {
+          if (typeof p === 'string' && p.trim() !== '') {
+            usedOutputs.add(p.trim().replace(/\\/g, '/').toLowerCase())
+          }
+        }
+      }
+      const autoOut = deriveRenamedOutputRel({
+        id,
+        oldTitle,
+        newTitle: fields.title,
+        output: oldOut,
+        isProjectInfo: isInfoNode,
+        usedOutputs,
+      })
+      if (autoOut != null) {
+        effectiveFields = { ...fields, output: autoOut }
+      }
+    }
+
+    const r = applyUnitEdit(loaded.board, id, effectiveFields)
+    if (r.changed.length === 0) {
+      return { ok: false as const, code: 400, error: (r.skipped[0]?.reason ?? '没有改动') + '', extra: { skipped: r.skipped } }
+    }
+
+    const nodeAfterEdit = loaded.board.nodes.find((n) => n.id === id)
+    const newOutNorm = (nodeAfterEdit?.output ?? '').trim().replace(/\\/g, '/')
+    let renamedDisk: { from: string; to: string } | null = null
+    if (oldOutNorm !== '' && newOutNorm !== '' && oldOutNorm !== newOutNorm) {
+      const oldAbs = outputAbs(project, oldOutNorm)
+      const newAbs = outputAbs(project, newOutNorm)
+      if (oldAbs !== '' && newAbs !== '' && oldAbs.toLowerCase() !== newAbs.toLowerCase() && existsSync(oldAbs)) {
+        if (existsSync(newAbs)) {
+          return { ok: false as const, code: 409, error: '目标文件名在磁盘上已存在，请换一个名称：' + newOutNorm }
+        }
+        try {
+          mkdirSync(dirname(newAbs), { recursive: true })
+          renameSyncRetry(oldAbs, newAbs)
+          renamedDisk = { from: oldAbs, to: newAbs }
+        } catch (e) {
+          return { ok: false as const, code: 500, error: '同步重命名产物文件失败：' + errText(e) }
+        }
+      }
+    }
+
+    let syncedParentId: string | undefined
+    if (
+      opts?.syncMergedParent === true
+      && typeof fields.title === 'string'
+      && fields.title.trim() !== ''
+      && targetBefore != null
+      && targetBefore.type !== 'module'
+      && targetBefore.parent != null
+      && targetBefore.parent !== ''
+    ) {
+      const norm = (s: string): string => s.replace(/\s+/g, '').trim()
+      const parentNode = loaded.board.nodes.find((n) => n.id === targetBefore.parent && n.type === 'module')
+      if (parentNode != null && norm(parentNode.title) === norm(oldTitle)) {
+        const activeChildren = loaded.board.nodes.filter(
+          (n) => n.parent === parentNode.id && n.status !== 'canceled',
+        )
+        if (activeChildren.length === 1 && activeChildren[0].id === id) {
+          parentNode.title = fields.title.trim()
+          syncedParentId = parentNode.id
+        }
+      }
+    }
+
+    let saved: ReturnType<typeof save>
+    try {
+      saved = save(project, loaded.board, { actor: opts?.actor ?? 'human:edit', expectVersion: seen })
+    } catch (e) {
+      if (renamedDisk != null) {
+        try {
+          if (existsSync(renamedDisk.to) && !existsSync(renamedDisk.from)) {
+            renameSyncRetry(renamedDisk.to, renamedDisk.from)
+          }
+        } catch { /* rollback best-effort */ }
+      }
+      throw e
+    }
+    invalidateStateSnapshot(project)
+    appendEvent(project, { kind: 'board_edit', id, fields: Object.keys(effectiveFields), version: saved.version })
+    const node = loaded.board.nodes.find((n) => n.id === id)
+    return {
+      ok: true as const,
+      node,
+      skipped: r.skipped,
+      ...(syncedParentId != null ? { syncedParentId } : {}),
+      ...(oldOutNorm !== '' ? { oldOutput: oldOutNorm } : {}),
+      ...(newOutNorm !== '' ? { newOutput: newOutNorm } : {}),
+      diskRenamed: renamedDisk != null,
+    }
+  })
+}
+
+export interface MoveProjectUnitOpts {
+  id: string
+  before?: string
+  after?: string
+  index?: number
+  parent?: string | null
+  hasParent?: boolean
+  actor?: string
+}
+
+export type MoveProjectUnitResult =
+  | { ok: true; id: string; parent: string | null; before: string; after?: string; version: number }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 调整章/节排序或移至目标父章（支持 before / after / 0-based index / parent 末尾），供路由与助手同源调用 */
+export async function moveProjectUnit(
+  project: string,
+  opts: MoveProjectUnitOpts,
+): Promise<MoveProjectUnitResult> {
+  if (project === '') return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  const id = typeof opts.id === 'string' ? opts.id.trim() : ''
+  if (id === '') return { ok: false, code: 400, error: '需要 id（单元 id）' }
+  const before = typeof opts.before === 'string' && opts.before.trim() !== '' ? opts.before.trim() : ''
+  const after = typeof opts.after === 'string' && opts.after.trim() !== '' ? opts.after.trim() : ''
+  const hasIndex = typeof opts.index === 'number' && Number.isFinite(opts.index)
+  const hasParent = opts.hasParent === true || opts.parent !== undefined
+  const parentIn = opts.parent === null ? null : (typeof opts.parent === 'string' ? opts.parent : undefined)
+  return await withLock(project, () => {
+    const loaded = load(project)
+    if (loaded.errors.length > 0) {
+      return { ok: false as const, code: 409, error: '节点表校验未通过，先修这些再移动：', extra: { errors: loaded.errors } }
+    }
+    const nodes = loaded.board.nodes
+    const node = nodes.find((n) => n.id === id)
+    if (node == null) return { ok: false as const, code: 404, error: '节点不存在：' + id }
+    if (before === id) return { ok: false as const, code: 400, error: '不能移到自己前面' }
+    if (after === id) return { ok: false as const, code: 400, error: '不能移到自己后面' }
+    const targetBefore = before !== '' ? nodes.find((n) => n.id === before) : null
+    if (before !== '' && targetBefore == null) return { ok: false as const, code: 404, error: '目标节点不存在：' + before }
+    const targetAfter = after !== '' ? nodes.find((n) => n.id === after) : null
+    if (after !== '' && targetAfter == null) return { ok: false as const, code: 404, error: '目标节点不存在：' + after }
+    if (targetBefore != null && parentIn !== undefined && parentIn !== (targetBefore.parent ?? null)) {
+      return { ok: false as const, code: 400, error: 'before 与 parent 不一致：' + before + ' 的父模块是 ' + String(targetBefore.parent ?? '（顶层）') }
+    }
+    if (targetAfter != null && parentIn !== undefined && parentIn !== (targetAfter.parent ?? null)) {
+      return { ok: false as const, code: 400, error: 'after 与 parent 不一致：' + after + ' 的父模块是 ' + String(targetAfter.parent ?? '（顶层）') }
+    }
+
+    let newParent: string | null
+    if (targetBefore != null) newParent = targetBefore.parent ?? null
+    else if (targetAfter != null) newParent = targetAfter.parent ?? null
+    else if (hasParent) newParent = parentIn ?? null
+    else if (hasIndex) newParent = node.parent ?? null
+    else return { ok: false as const, code: 400, error: '需要 before（插到谁前面）、after（插到谁后面）、index 或 parent（挂到哪个模块）' }
+
+    if (newParent != null && !nodes.some((n) => n.id === newParent && n.type === 'module')) {
+      return { ok: false as const, code: 404, error: '父模块不存在：' + newParent }
+    }
+    if (node.type === 'task' && newParent == null) {
+      return { ok: false as const, code: 400, error: '任务节点必须挂在模块下，不能移到顶层' }
+    }
+    if (node.type === 'module' && newParent != null) {
+      let cur: string | null = newParent
+      for (let i = 0; i < 200 && cur != null; i += 1) {
+        if (cur === id) return { ok: false as const, code: 400, error: '不能把模块移到自己的子孙下面' }
+        cur = nodes.find((n) => n.id === cur)?.parent ?? null
+      }
+    }
+
+    const from = nodes.indexOf(node)
+    nodes.splice(from, 1)
+
+    const isDescendantOf = (cand: Unit, ancId: string): boolean => {
+      let cur = cand.parent ?? null
+      for (let i = 0; i < 200 && cur != null; i += 1) {
+        if (cur === ancId) return true
+        cur = nodes.find((n) => n.id === cur)?.parent ?? null
+      }
+      return false
+    }
+
+    let at: number
+    if (targetBefore != null) {
+      const ti = nodes.indexOf(targetBefore)
+      at = ti >= 0 ? ti : nodes.length
+    } else if (targetAfter != null) {
+      const ti = nodes.indexOf(targetAfter)
+      let lastAfter = ti
+      if (ti >= 0 && targetAfter.type === 'module') {
+        for (let i = ti + 1; i < nodes.length; i += 1) {
+          if (isDescendantOf(nodes[i], targetAfter.id)) lastAfter = i
+        }
+      }
+      at = lastAfter >= 0 ? lastAfter + 1 : nodes.length
+    } else if (hasIndex) {
+      const siblings = nodes.filter((n) => (n.parent ?? null) === newParent && n.status !== 'canceled')
+      const idx = Math.max(0, Math.min(siblings.length, Math.trunc(opts.index!)))
+      if (idx < siblings.length) {
+        const anchor = siblings[idx]
+        const ai = nodes.indexOf(anchor)
+        at = ai >= 0 ? ai : nodes.length
+      } else {
+        let last = -1
+        for (let i = 0; i < nodes.length; i += 1) if ((nodes[i].parent ?? null) === newParent) last = i
+        if (last >= 0) at = last + 1
+        else if (newParent == null) at = nodes.length
+        else {
+          const mi = nodes.findIndex((n) => n.id === newParent)
+          at = mi >= 0 ? mi + 1 : nodes.length
+        }
+      }
+    } else {
+      let last = -1
+      for (let i = 0; i < nodes.length; i += 1) if ((nodes[i].parent ?? null) === newParent) last = i
+      if (last >= 0) at = last + 1
+      else if (newParent == null) at = nodes.length
+      else {
+        const mi = nodes.findIndex((n) => n.id === newParent)
+        at = mi >= 0 ? mi + 1 : nodes.length
+      }
+    }
+
+    node.parent = newParent
+    node.updatedAt = new Date().toISOString()
+    nodes.splice(at, 0, node)
+    const saved = save(project, loaded.board, { actor: opts.actor ?? 'human:move' })
+    invalidateStateSnapshot(project)
+    appendEvent(project, { kind: 'unit_move', id, parent: newParent, before, ...(after ? { after } : {}), version: saved.version })
+    return { ok: true as const, id, parent: newParent, before, ...(after ? { after } : {}), version: saved.version }
+  })
+}
+
+export type SetProjectUnitInstructionResult =
+  | { ok: true; source: 'custom'; bytes: number }
+  | { ok: true; source: 'template'; removed: boolean }
+  | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
+
+/** 写入或重置单项目节点写作指令（reset=true 或空串均恢复继承节点库指令），供路由与助手同源调用 */
+export async function setProjectUnitInstruction(
+  project: string,
+  id: string,
+  opts: { text?: string; reset?: boolean },
+): Promise<SetProjectUnitInstructionResult> {
+  if (project === '' || id === '') return { ok: false, code: 400, error: '需要 dialog、id' }
+  const isReset = opts.reset === true
+  const text = isReset ? '' : (typeof opts.text === 'string' ? opts.text : '')
+  if (!isReset && typeof opts.text !== 'string') {
+    return { ok: false, code: 400, error: '需要 text（字符串）：要保存的本节内容要求' }
+  }
+  const bytes = Buffer.byteLength(text, 'utf8')
+  if (bytes > INSTRUCTION_MAX_BYTES) {
+    return {
+      ok: false,
+      code: 400,
+      error: '本节内容要求超长：' + String(bytes) + ' 字节，上限 ' + String(INSTRUCTION_MAX_BYTES) + ' 字节（200KB）；请精简后再保存',
+      extra: { bytes, limit: INSTRUCTION_MAX_BYTES },
+    }
+  }
+  return await withLock(project, () => {
+    let node: Unit | undefined
+    try {
+      node = load(project).board.nodes.find((n) => n.id === id)
+    } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, code: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: e instanceof Error ? e.message : String(e) }
+    }
+    if (node == null) return { ok: false as const, code: 404, error: '节点不存在：' + id }
+    if (node.type !== 'task') return { ok: false as const, code: 400, error: '模块节点不能写本节内容要求（只有任务节点可以）：' + id }
+    if (!isSafeInstructionId(id)) {
+      return { ok: false as const, code: 400, error: '节点 id 含路径分隔符或非法字符，不能当文件名：' + id }
+    }
+    if (isReset || text.trim() === '') {
+      let removed = false
+      try {
+        removed = removeInstructionText(project, id)
+      } catch (e) {
+        return { ok: false as const, code: 500, error: (isReset ? '删除指令文件失败：' : '清空指令文件失败：') + errText(e) }
+      }
+      appendEvent(project, { kind: 'unit_instruction', id, bytes: 0, mode: 'reset', ...(isReset ? {} : { reason: 'blank' }) })
+      invalidateStateSnapshot(project)
+      return { ok: true as const, source: 'template' as const, removed }
+    }
+    let written = 0
+    try {
+      written = writeInstructionText(project, id, text)
+    } catch (e) {
+      return { ok: false as const, code: 500, error: '写指令文件失败：' + errText(e) }
+    }
+    appendEvent(project, { kind: 'unit_instruction', id, bytes: written, mode: 'save' })
+    invalidateStateSnapshot(project)
+    return { ok: true as const, source: 'custom' as const, bytes: written }
+  })
+}
+
 export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
   const { deps } = ctx
   return [
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/edit',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const id = typeof body.id === 'string' ? body.id : ''
-        if (id === '') return sendErr(res, 400, '需要 id（单元 id）')
         const fields = (body.fields ?? {}) as UnitPatch
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再编辑：', { code: 'BOARD_INVALID', errors: loaded.errors })
-          // T-11：记下"本次编辑基于哪一版板子"，save 时回读磁盘校验（跨进程并发写 → 409）
-          const seen = loaded.board.version
-          const targetBefore = loaded.board.nodes.find((n) => n.id === id)
-          const oldTitle = targetBefore?.title ?? ''
-          const oldOut = targetBefore?.output ?? ''
-          const oldOutNorm = oldOut.trim().replace(/\\/g, '/')
-          const isInfoNode = targetBefore != null && (isProjectInfoForm(targetBefore.id, targetBefore.form) || oldOutNorm === INFO_LIST_REL)
-
-          // 系统主信息表主产物路径保持只读，防止破坏封面/模板变量池
-          if (isInfoNode && typeof fields.output === 'string' && fields.output.trim().replace(/\\/g, '/') !== oldOutNorm) {
-            return sendErr(res, 400, '系统主信息表的主产物路径不可修改')
-          }
-
-          // 节点改名且未显式指定 output 时，若原主产物名由旧标题派生则自动安全跟随改名
-          let effectiveFields: UnitPatch = fields
-          if (
-            typeof fields.title === 'string'
-            && fields.title.trim() !== ''
-            && fields.output === undefined
-            && targetBefore != null
-            && targetBefore.type === 'task'
-            && targetBefore.status !== 'doing'
-            && !isInfoNode
-            && oldOutNorm !== ''
-          ) {
-            const usedOutputs = new Set<string>()
-            for (const other of loaded.board.nodes) {
-              if (other.id !== id && typeof other.output === 'string' && other.output.trim() !== '') {
-                usedOutputs.add(other.output.trim().replace(/\\/g, '/').toLowerCase())
-              }
-              for (const p of other.products ?? []) {
-                if (typeof p === 'string' && p.trim() !== '') {
-                  usedOutputs.add(p.trim().replace(/\\/g, '/').toLowerCase())
-                }
-              }
-            }
-            const autoOut = deriveRenamedOutputRel({
-              id,
-              oldTitle,
-              newTitle: fields.title,
-              output: oldOut,
-              isProjectInfo: isInfoNode,
-              usedOutputs,
-            })
-            if (autoOut != null) {
-              effectiveFields = { ...fields, output: autoOut }
-            }
-          }
-
-          const r = applyUnitEdit(loaded.board, id, effectiveFields)
-          if (r.changed.length === 0) return sendErr(res, 400, (r.skipped[0]?.reason ?? '没有改动') + '', { skipped: r.skipped })
-
-          // 若主产物相对路径发生变更且磁盘上已有旧产物文件：先校验目标不冲突再原子搬家，落盘失败回滚
-          const nodeAfterEdit = loaded.board.nodes.find((n) => n.id === id)
-          const newOutNorm = (nodeAfterEdit?.output ?? '').trim().replace(/\\/g, '/')
-          let renamedDisk: { from: string; to: string } | null = null
-          if (oldOutNorm !== '' && newOutNorm !== '' && oldOutNorm !== newOutNorm) {
-            const oldAbs = outputAbs(project, oldOutNorm)
-            const newAbs = outputAbs(project, newOutNorm)
-            if (oldAbs !== '' && newAbs !== '' && oldAbs.toLowerCase() !== newAbs.toLowerCase() && existsSync(oldAbs)) {
-              if (existsSync(newAbs)) {
-                return sendErr(res, 409, '目标文件名在磁盘上已存在，请换一个名称：' + newOutNorm)
-              }
-              try {
-                mkdirSync(dirname(newAbs), { recursive: true })
-                renameSyncRetry(oldAbs, newAbs)
-                renamedDisk = { from: oldAbs, to: newAbs }
-              } catch (e) {
-                return sendErr(res, 500, '同步重命名产物文件失败：' + errText(e))
-              }
-            }
-          }
-
-          // 全文预览原地改名：同名独子 task 改标题时，同锁内同步更新父模块标题，避免合并展示的标题裂成两级
-          let syncedParentId: string | undefined
-          if (
-            body.syncMergedParent === true
-            && typeof fields.title === 'string'
-            && fields.title.trim() !== ''
-            && targetBefore != null
-            && targetBefore.type !== 'module'
-            && targetBefore.parent != null
-            && targetBefore.parent !== ''
-          ) {
-            const norm = (s: string): string => s.replace(/\s+/g, '').trim()
-            const parentNode = loaded.board.nodes.find((n) => n.id === targetBefore.parent && n.type === 'module')
-            if (parentNode != null && norm(parentNode.title) === norm(oldTitle)) {
-              const activeChildren = loaded.board.nodes.filter(
-                (n) => n.parent === parentNode.id && n.status !== 'canceled',
-              )
-              if (activeChildren.length === 1 && activeChildren[0].id === id) {
-                parentNode.title = fields.title.trim()
-                syncedParentId = parentNode.id
-              }
-            }
-          }
-
-          let saved: ReturnType<typeof save>
-          try {
-            saved = save(project, loaded.board, { actor: 'human:edit', expectVersion: seen })
-          } catch (e) {
-            if (renamedDisk != null) {
-              try {
-                if (existsSync(renamedDisk.to) && !existsSync(renamedDisk.from)) {
-                  renameSyncRetry(renamedDisk.to, renamedDisk.from)
-                }
-              } catch { /* rollback best-effort */ }
-            }
-            throw e
-          }
-          invalidateStateSnapshot(project)
-          appendEvent(project, { kind: 'board_edit', id, fields: Object.keys(effectiveFields), version: saved.version })
-          const node = loaded.board.nodes.find((n) => n.id === id)
-          return sendJson(res, 200, { ok: true, node, skipped: r.skipped, ...(syncedParentId != null ? { syncedParentId } : {}) })
+        const r = await editProjectUnit(project, id, fields, { syncMergedParent: body.syncMergedParent === true })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, {
+          ok: true,
+          node: r.node,
+          skipped: r.skipped,
+          ...(r.syncedParentId != null ? { syncedParentId: r.syncedParentId } : {}),
         })
       },
     },
-    /**
-     * v0.25.0：树里拖动节点 —— 支持"同层上下调序"（之前只能跨层，因为只改 parent）。
-     * body: { id, before?: 节点id, parent?: 模块id|null }
-     *  - 带 before：插到那个节点前面（parent 跟着 before 走；跨层也能用）
-     *  - 只带 parent：挂到该模块末尾（原来的"拖到模块标题上"行为）
-     * 顺序 = board.nodes 数组顺序（树按数组顺序渲染），所以这里直接重排数组。
-     */
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/move',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const id = typeof body.id === 'string' ? body.id : ''
-        if (id === '') return sendErr(res, 400, '需要 id（单元 id）')
         const before = typeof body.before === 'string' && body.before !== '' ? body.before : ''
         const hasParent = body.parent === null || typeof body.parent === 'string'
         const parentIn = body.parent === null ? null : (typeof body.parent === 'string' ? body.parent : undefined)
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再移动：', { errors: loaded.errors })
-          const nodes = loaded.board.nodes
-          const node = nodes.find((n) => n.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (before === id) return sendErr(res, 400, '不能移到自己前面')
-          const target = before !== '' ? nodes.find((n) => n.id === before) : null
-          if (before !== '' && target == null) return sendErr(res, 404, '目标节点不存在：' + before)
-          if (target != null && parentIn !== undefined && parentIn !== (target.parent ?? null)) {
-            return sendErr(res, 400, 'before 与 parent 不一致：' + before + ' 的父模块是 ' + String(target.parent ?? '（顶层）'))
-          }
-          // 目标父模块：before 优先；否则用显式 parent
-          let newParent: string | null
-          if (target != null) newParent = target.parent ?? null
-          else if (hasParent) newParent = parentIn ?? null
-          else return sendErr(res, 400, '需要 before（插到谁前面）或 parent（挂到哪个模块）')
-          if (newParent != null && !nodes.some((n) => n.id === newParent && n.type === 'module')) {
-            return sendErr(res, 404, '父模块不存在：' + newParent)
-          }
-          // F-30：任务节点必须挂在模块下，不允许移到顶层 parent: null
-          if (node.type === 'task' && newParent == null) {
-            return sendErr(res, 400, '任务节点必须挂在模块下，不能移到顶层')
-          }
-          // 不能把模块挂到自己的子孙下（成环）
-          if (node.type === 'module' && newParent != null) {
-            let cur: string | null = newParent
-            for (let i = 0; i < 200 && cur != null; i++) {
-              if (cur === id) return sendErr(res, 400, '不能把模块移到自己的子孙下面')
-              cur = nodes.find((n) => n.id === cur)?.parent ?? null
-            }
-          }
-          // 先摘掉自己，再算插入位置（插在自己前面的情形也安全）
-          const from = nodes.indexOf(node)
-          nodes.splice(from, 1)
-          let at: number
-          if (target != null) {
-            const ti = nodes.indexOf(target)
-            at = ti >= 0 ? ti : nodes.length
-          } else {
-            // 挂到父模块末尾：最后一个同父节点的后面；没有就放到该模块（或其第一个子模块）后面
-            let last = -1
-            for (let i = 0; i < nodes.length; i++) if ((nodes[i].parent ?? null) === newParent) last = i
-            if (last >= 0) at = last + 1
-            else if (newParent == null) at = nodes.length
-            else {
-              const mi = nodes.findIndex((n) => n.id === newParent)
-              at = mi >= 0 ? mi + 1 : nodes.length
-            }
-          }
-          node.parent = newParent
-          node.updatedAt = new Date().toISOString()
-          nodes.splice(at, 0, node)
-          const saved = save(project, loaded.board, { actor: 'human:move' })
-          appendEvent(project, { kind: 'unit_move', id, parent: newParent, before, version: saved.version })
-          return sendJson(res, 200, { ok: true, id, parent: newParent, before, version: saved.version })
-        })
+        const r = await moveProjectUnit(project, { id, before, parent: parentIn, hasParent })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, { ok: true, id: r.id, parent: r.parent, before: r.before, version: r.version })
       },
     },
     {
@@ -749,91 +908,30 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/instruction',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
-        if (typeof body.text !== 'string') return sendErr(res, 400, '需要 text（字符串）：要保存的本节内容要求')
-        const text = body.text
-        const bytes = Buffer.byteLength(text, 'utf8')
-        if (bytes > INSTRUCTION_MAX_BYTES) {
-          return sendErr(res, 400, '本节内容要求超长：' + String(bytes) + ' 字节，上限 '
-            + String(INSTRUCTION_MAX_BYTES) + ' 字节（200KB）；请精简后再保存', { bytes, limit: INSTRUCTION_MAX_BYTES })
-        }
-        return await withLock(project, () => {
-          let node: Unit | undefined
-          try {
-            node = load(project).board.nodes.find((n) => n.id === id)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能写本节内容要求（只有任务节点可以）：' + id)
-          if (!isSafeInstructionId(id)) {
-            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
-          }
-          let written = 0
-          // 空白内容 = 恢复模板（v0.19.2 验收时统一语义）：保存空串不该留下"已自定义但派工不注入"的怪状态
-          if (text.trim() === '') {
-            let removed = false
-            try {
-              removed = removeInstructionText(project, id)
-            } catch (e) {
-              return sendErr(res, 500, '清空指令文件失败：' + errText(e))
-            }
-            appendEvent(project, { kind: 'unit_instruction', id, bytes: 0, mode: 'reset', reason: 'blank' })
-            invalidateStateSnapshot(project)
-            return sendJson(res, 200, { ok: true, source: 'template', removed })
-          }
-          try {
-            written = writeInstructionText(project, id, text)
-          } catch (e) {
-            return sendErr(res, 500, '写指令文件失败：' + errText(e))
-          }
-          // 只记事件：不动板子（它不是板子数据，node.updatedAt / board.version 都不改）
-          appendEvent(project, { kind: 'unit_instruction', id, bytes: written, mode: 'save' })
-          invalidateStateSnapshot(project)
-          return sendJson(res, 200, { ok: true, source: 'custom', bytes: written })
+        const r = await setProjectUnitInstruction(project, id, {
+          text: typeof body.text === 'string' ? body.text : undefined,
         })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, r)
       },
     },
     {
       match: (method, sub) => method === 'DELETE' && sub === '/unit/instruction',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
-        return await withLock(project, () => {
-          let node: Unit | undefined
-          try {
-            node = load(project).board.nodes.find((n) => n.id === id)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块节点不能写本节内容要求（只有任务节点可以）：' + id)
-          if (!isSafeInstructionId(id)) {
-            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
-          }
-          let removed = false
-          try {
-            removed = removeInstructionText(project, id)
-          } catch (e) {
-            return sendErr(res, 500, '删除指令文件失败：' + errText(e))
-          }
-          // 文件本来就不在也 200（removed:false）——"恢复模板"到这个节点已经是模板态
-          appendEvent(project, { kind: 'unit_instruction', id, bytes: 0, mode: 'reset' })
-          invalidateStateSnapshot(project)
-          return sendJson(res, 200, { ok: true, source: 'template', removed })
-        })
+        const r = await setProjectUnitInstruction(project, id, { reset: true })
+        if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        return sendJson(res, 200, r)
       },
     },
     {

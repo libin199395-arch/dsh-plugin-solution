@@ -6,6 +6,12 @@ import { isMobileOrTabletShareEnv } from './dshm-file.js'
 import { ArtPreview } from './mdview.js'
 import { ModelEffortPicker } from './node-config-editors.js'
 import { imRenderBlockKey, splitImHighlightSegments } from './im-search.js'
+import {
+  collectPrecedingReceiptFollowKeys,
+  compactFollowActionLabel,
+  resolveConfirmFollowUiAction,
+  uiActionTargetKey,
+} from './im-transcript.js'
 import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
 
 export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeThread: any; batchConfirmState: {
@@ -989,24 +995,12 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           : null,
                       )
                     }
-                    const renderUiActions = (acts?: ChatUiActionView[], msgKey = 'msg'): unknown => {
+                    const renderUiActions = (
+                      acts?: ChatUiActionView[],
+                      msgKey = 'msg',
+                      extraSkipShortcutKeys?: ReadonlySet<string>,
+                    ): unknown => {
                       if (!Array.isArray(acts) || acts.length === 0) return null
-                      const actionKeyOf = (a: ChatUiActionView): string => JSON.stringify([
-                        a.kind,
-                        a.project ?? '',
-                        a.unitId ?? '',
-                        a.fileRel ?? '',
-                        a.deliverableId ?? '',
-                        a.view ?? '',
-                        a.manager ?? '',
-                        a.scenario ?? '',
-                        a.nodeKey ?? '',
-                        a.coverId ?? '',
-                        a.templateId ?? '',
-                      ])
-                      const existingActionKeys = new Set(
-                        acts.filter((a) => a.kind !== 'confirm_action').map((a) => actionKeyOf(a)),
-                      )
                       const cls = classifyMessageUiActions(acts, confirmLocalMap)
                       const batchProg = batchConfirmState[msgKey]
                       const batchRunning = batchProg != null
@@ -1024,8 +1018,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         status: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
                         details: string[]
                         titleText: string
+                        followAct: ChatUiActionView | null
                       }
                       const confirmEntries: ConfirmEntry[] = []
+                      const inlineFollowKeys = new Set<string>()
+                      const otherActs: Array<{ act: ChatUiActionView; aIdx: number }> = []
 
                       acts.forEach((act, aIdx) => {
                         if (act.kind === 'confirm_action' && typeof act.confirmToken === 'string' && act.confirmToken.trim() !== '') {
@@ -1034,26 +1031,24 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           const status = localState?.status ?? act.confirmStatus ?? 'pending'
                           const details = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
                           const titleText = formatConfirmActionTitle(act)
-                          confirmEntries.push({ act, aIdx, tok, localState, status, details, titleText })
-                          const followAct = localState?.uiAction
-                          if (
-                            status === 'confirmed'
-                            && followAct != null
-                            && followAct.kind !== 'confirm_action'
-                            && !existingActionKeys.has(actionKeyOf(followAct))
-                          ) {
-                            existingActionKeys.add(actionKeyOf(followAct))
-                            shortcutEls.push(
-                              h('button', {
-                                key: 'confirm-follow-' + tok + '-' + String(aIdx),
-                                type: 'button',
-                                className: 'sw-im-uiact' + (followAct.kind === 'open_project' || followAct.kind === 'open_unit' || followAct.kind === 'open_xlsx' ? ' is-pri' : ''),
-                                onClick: () => { triggerUiAction(followAct) },
-                              }, uiActionLabelOf(followAct)),
-                            )
+                          const followAct = resolveConfirmFollowUiAction(act, localState)
+                          if (followAct != null) {
+                            inlineFollowKeys.add(uiActionTargetKey(followAct))
                           }
+                          confirmEntries.push({ act, aIdx, tok, localState, status, details, titleText, followAct })
                           return
                         }
+                        otherActs.push({ act, aIdx })
+                      })
+
+                      const seenShortcutKeys = new Set<string>(inlineFollowKeys)
+                      if (extraSkipShortcutKeys != null) {
+                        for (const k of extraSkipShortcutKeys) seenShortcutKeys.add(k)
+                      }
+                      for (const { act, aIdx } of otherActs) {
+                        const k = uiActionTargetKey(act)
+                        if (seenShortcutKeys.has(k)) continue
+                        seenShortcutKeys.add(k)
                         shortcutEls.push(
                           h('button', {
                             key: act.kind + '-' + String(aIdx),
@@ -1062,7 +1057,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                             onClick: () => { triggerUiAction(act) },
                           }, uiActionLabelOf(act)),
                         )
-                      })
+                      }
 
                       if (confirmEntries.length === 1) {
                         const item = confirmEntries[0]
@@ -1130,6 +1125,23 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           }, badgeText)
                           if (item.status === 'expired' && cls.shouldCollapseExpired) {
                             expiredEls.push(badgeEl)
+                          } else if (item.status === 'confirmed' && item.followAct != null) {
+                            const followAct = item.followAct
+                            els.push(
+                              h('div', {
+                                key: 'confirm-done-row-' + item.tok + '-' + String(item.aIdx),
+                                className: 'sw-im-confirm-single-done',
+                              },
+                                badgeEl,
+                                h('button', {
+                                  key: 'confirm-follow-' + item.tok + '-' + String(item.aIdx),
+                                  type: 'button',
+                                  className: 'sw-im-uiact sw-im-row-follow',
+                                  title: uiActionLabelOf(followAct),
+                                  onClick: () => { triggerUiAction(followAct) },
+                                }, compactFollowActionLabel(followAct)),
+                              ),
+                            )
                           } else {
                             els.push(badgeEl)
                           }
@@ -1249,10 +1261,22 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                           onClick: () => { void handleConfirmUiAction(item.tok, 'cancel') },
                                         }, '取消'),
                                       ]
-                                      : h('span', {
-                                        className: 'sw-im-confirm-badge is-' + item.status,
-                                        title: item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText,
-                                      }, statusLabel),
+                                      : [
+                                        h('span', {
+                                          key: 'row-badge-' + item.tok,
+                                          className: 'sw-im-confirm-badge is-' + item.status,
+                                          title: item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText,
+                                        }, statusLabel),
+                                        item.followAct != null
+                                          ? h('button', {
+                                            key: 'row-follow-' + item.tok,
+                                            type: 'button',
+                                            className: 'sw-im-uiact sw-im-row-follow',
+                                            title: uiActionLabelOf(item.followAct),
+                                            onClick: () => { triggerUiAction(item.followAct!) },
+                                          }, compactFollowActionLabel(item.followAct))
+                                          : null,
+                                      ],
                                   ),
                                   detailOpen && item.details.length > 0
                                     ? h('div', { className: 'sw-im-confirm-card-list sw-im-confirm-row-details' },
@@ -1308,12 +1332,14 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           ),
                         )
                       }
+                      if (els.length === 0) return null
                       return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
                     }
+                    const precedingFollowKeys = collectPrecedingReceiptFollowKeys(renderedBlocks, blockIdx, confirmLocalMap)
                     if (block.kind === 'process_only') {
                       return h('div', { key: block.process.key, 'data-im-block-key': bKey, className: 'sw-im-msg is-ai' + searchHitCls },
                         renderProcessBar(block.process),
-                        renderUiActions(block.uiActions, block.process.key),
+                        renderUiActions(block.uiActions, block.process.key, precedingFollowKeys),
                       )
                     }
                     const m = block.msg
@@ -1326,7 +1352,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           h(ArtPreview, { text: m.text, dir: isGlobalActive ? '' : props.dir }),
                         )
                         : null,
-                      renderUiActions(m.uiActions, m.id),
+                      renderUiActions(m.uiActions, m.id, precedingFollowKeys),
                       m.text !== ''
                         ? h('div', { className: 'sw-im-ai-acts' },
                           h('button', {

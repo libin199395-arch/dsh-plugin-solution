@@ -6,8 +6,6 @@ import { API, apiGet, apiPost } from './http.js'
 import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS, type AvailableModelsResponse, type AvailableModelView, type AvailableReasoningEffortView, type FormField, type FormFieldType, type FormTableColumn, type FormTableRow, type FormTables, type ReasoningEffortValue, type ScenarioView, type TemplateVarView, type UnitForm } from '../api.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { blockedLine, mergeValues, parseBlocked, parseGate, type BlockedUnit, type FormGate } from '../gatelogic.js'
-import type { CoverEntryView } from './cover-render.js'
-import { ProjectCoverModal } from './cover-manager.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import type { FixedTemplateEditorProps } from './template-visual-editor.js'
 import { FixedTemplateVisualEditor } from './template-workbench-modal.js'
@@ -1380,7 +1378,11 @@ export function FormModal(props: {
    * 2026-11-24：表单以**节点库**为准（服务端 GET /unit/form 回生效表单）。
    * 先用板子里的快照占位，读到库里的最新定义后替换 —— 改库不用逐个项目「采纳库变更」。
    */
-  const [form, setForm] = useState<UnitForm | null>(props.previewForm ?? props.n.form ?? null)
+  const stripFormCover = (f: UnitForm | null): UnitForm | null => {
+    if (f == null || !f.fields.some((x) => x.key === 'cover.type')) return f
+    return { ...f, fields: f.fields.filter((x) => x.key !== 'cover.type') }
+  }
+  const [form, setForm] = useState<UnitForm | null>(() => stripFormCover(props.previewForm ?? props.n.form ?? null))
   const [values, setValues] = useState<Record<string, string> | null>(() => {
     if (props.previewForm == null) return null
     const init: Record<string, string> = {}
@@ -1440,52 +1442,9 @@ export function FormModal(props: {
    * 所以这里不再需要"要不要放弃改动"的确认条 —— 关掉只是关窗，内容还在。
    */
   const [draftAt, setDraftAt] = useState('')
-  /**
-   * 封面状态（v0.58.0 / Prompt 131）：
-   *  - 表单里选封面（选项由服务端按封面库动态给）；
-   *  - 点「编辑封面…」挂载统一的 `ProjectCoverModal`（与封面管理 / 配套材料共用 `TemplateDocWorkbench`），
-   *    支持保存到本项目、从封面管理选用/拉取模板以及一键「存入模板库」回传全局封面管理。
-   */
-  type CoverStateResp = {
-    ok?: boolean; error?: string
-    covers?: CoverEntryView[]
-  }
-  const [covers, setCovers] = useState<CoverEntryView[]>([])
-  const [coversLoaded, setCoversLoaded] = useState(false)
-  const [coverOpen, setCoverOpen] = useState(false)
-  const [coverInitType, setCoverInitType] = useState('')
-
-  /** 封面保存后把表单里的封面类型同步成当前封面（名称是表单/清单里的契约） */
-  const syncCoverType = (name: string): void => {
-    if (name === '') return
-    touched.current = true
-    setValues((cur) => (cur == null ? cur : { ...cur, 'cover.type': name }))
-    setFieldErr((cur) => {
-      if (cur['cover.type'] == null) return cur
-      const next = { ...cur }
-      delete next['cover.type']
-      return next
-    })
-  }
-
-  // 打开表单时先拿一次封面列表（用于把 cover.type 的下拉选项换成真实封面列表）
-  useEffect(() => {
-    let alive = true
-    apiGet<CoverStateResp>(API + '/cover?dialog=' + encodeURIComponent(props.dir))
-      .then((j) => {
-        if (alive && j.ok === true && j.covers != null) {
-          setCovers(j.covers)
-          setCoversLoaded(true)
-        }
-      })
-      .catch(() => { /* 老服务端没有这个接口：沿用表单自带选项 */ })
-    return () => { alive = false }
-  }, [props.dir])
   const [draftSavedAt, setDraftSavedAt] = useState('')
   /** 只有用户真改过才写草稿：一打开就把预填值原样存一遍没有意义 */
   const touched = useRef(false)
-  /** 预填的原始值：判断"改没改过"的基线（预填失败时是空表） */
-  const baseRef = useRef<Record<string, string>>({})
   /** §⑦ 顺序网关：打开时拿一次 gate（后端没这字段 → null = 按放行处理，但控制台留 warn） */
   const [gate, setGate] = useState<FormGate | null>(null)
   /** 字段控件引用：提交失败后滚动/聚焦到第一个错项（按 key 存，不依赖渲染顺序） */
@@ -1498,8 +1457,8 @@ export function FormModal(props: {
     apiGet<{ ok?: boolean; form?: UnitForm; values?: Record<string, string>; tables?: FormTables; error?: string; gate?: unknown; draftAt?: string | null }>(API + '/unit/form?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(props.n.id))
       .then((j) => {
         if (!alive) return
-        if (j.ok !== true) { setPrefillErr(String(j.error ?? '读不到已有值')); setValues({}); setTables({}); baseRef.current = {}; return }
-        if (j.form != null) setForm(j.form)
+        if (j.ok !== true) { setPrefillErr(String(j.error ?? '读不到已有值')); setValues({}); setTables({}); return }
+        if (j.form != null) setForm(stripFormCover(j.form))
         const g = parseGate(j.gate)
         if (g == null) {
           console.warn('[solution] GET /unit/form 没有返回 gate 字段（后端可能还没实现顺序网关），按 gate.ok=true 继续；id=' + props.n.id)
@@ -1509,11 +1468,10 @@ export function FormModal(props: {
         }
         setValues(j.values ?? {})
         setTables(j.tables ?? {})
-        baseRef.current = { ...(j.values ?? {}) }
         if (typeof j.draftAt === 'string' && j.draftAt !== '') setDraftAt(j.draftAt)
       })
       .catch((e: unknown) => {
-        if (alive) { setPrefillErr(e instanceof Error ? e.message : String(e)); setValues({}); setTables({}); baseRef.current = {} }
+        if (alive) { setPrefillErr(e instanceof Error ? e.message : String(e)); setValues({}); setTables({}) }
       })
     return () => { alive = false }
   }, [props.dir, props.n.id, isPreview])
@@ -1608,19 +1566,7 @@ export function FormModal(props: {
     }
   }
 
-  /** F-23：select 合法选项（渲染与 localCheck 共用同一口径；封面库就绪后严格只取封面库，不再合并静态 f.options） */
-  const selectOptionsOf = (f: FormField, covers: ReadonlyArray<{ name: string }>, curVal = ''): string[] => {
-    if (f.key === 'cover.type' && coversLoaded) {
-      const names = covers.map((c) => c.name)
-      const savedCur = String(baseRef.current['cover.type'] ?? '').trim()
-      if (curVal !== '' && curVal === savedCur && !names.includes(curVal)) return [...names, curVal]
-      return names
-    }
-    if (f.key === 'cover.type' && curVal !== '') {
-      return [...new Set([...(f.options ?? []), curVal])]
-    }
-    return f.options ?? []
-  }
+  const selectOptionsOf = (f: FormField): string[] => f.options ?? []
 
   const setTableRows = (k: string, nextRows: FormTableRow[]): void => {
     touched.current = true
@@ -1686,7 +1632,7 @@ export function FormModal(props: {
         continue
       }
       if (f.type === 'select') {
-        const opts = selectOptionsOf(f, covers, f.key === 'cover.type' ? String(baseRef.current['cover.type'] ?? '') : '')
+        const opts = selectOptionsOf(f)
         if (!opts.includes(v)) { push(f, '请选择：' + opts.join(' / ')); continue }
       }
       if (f.pattern != null && !formPatternOk(f.pattern, v)) push(f, '「' + f.label + '」格式不对' + (f.hint != null ? '，' + f.hint : ''))
@@ -1869,11 +1815,7 @@ export function FormModal(props: {
       return h('textarea', { className: 'sw-input', rows: 3, value: v, placeholder: f.hint ?? '', ref, onInput, onBlur })
     }
     if (f.type === 'select') {
-      /**
-       * v0.58.0：封面类型的选项来自**封面库**（服务端 GET /cover）。
-       * 表单定义里的静态 options 作为兜底/历史项保留在后面（老项目可能还存着旧封面名）。
-       */
-      const opts = selectOptionsOf(f, covers, v)
+      const opts = selectOptionsOf(f)
       return h('select', {
         className: 'sw-input', value: v, ref, onBlur,
         onChange: (e: { target: { value: string } }) => setV(f.key, e.target.value),
@@ -1979,41 +1921,12 @@ export function FormModal(props: {
                 h('span', null, f.label, f.required === true ? h('span', { className: 'sw-req' }, ' *') : null),
                 f.unit == null ? null : h('span', { className: 'sw-funit' }, f.unit),
               ),
-              // 2026-11-24（老板：挪到右侧）：封面类型与「编辑封面…」同一行，按钮在输入框右边
-              f.key === 'cover.type'
-                ? h('div', { className: 'sw-frow' },
-                  h('div', { className: 'sw-frow-main' }, fieldCtrl(f)),
-                  h('button', {
-                    className: 'sw-mini sw-frow-btn', type: 'button',
-                    title: '打开统一项目封面工作台（支持编辑本项目副本、切换模板与存入模板库）',
-                    onClick: () => {
-                      setCoverInitType(String(values?.['cover.type'] ?? ''))
-                      setCoverOpen(true)
-                    },
-                  }, '编辑封面…'),
-                )
-                : fieldCtrl(f),
+              fieldCtrl(f),
               fieldErr[f.key] == null ? null : h('div', { className: 'sw-ferr', role: 'alert' }, fieldErr[f.key]),
             )
           })),
         )),
     ),
-    coverOpen
-      ? h(ProjectCoverModal, {
-        dir: props.dir,
-        initialType: coverInitType,
-        toast: props.toast,
-        onClose: () => setCoverOpen(false),
-        onSaved: (info) => {
-          if (info.covers.length > 0) { setCovers(info.covers); setCoversLoaded(true) }
-          if (info.name !== '') syncCoverType(info.name)
-        },
-        onCoversChanged: (list) => {
-          setCovers(list)
-          setCoversLoaded(true)
-        },
-      })
-      : null,
   )
 }
 

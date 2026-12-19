@@ -55,6 +55,11 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   solution_read_attachment: '正在解析附件',
   solution_import_project: '正在导入方案项目',
   solution_personal_notes: '正在处理待办与便签',
+  solution_eval_calc: '正在执行财务与公式计算',
+  solution_versions: '正在查阅或回滚版本',
+  solution_revisions: '正在处理审稿批注与修订',
+  solution_knowledge: '正在处理知识库与引用',
+  solution_originals: '正在处理原件库与成稿归档',
 }
 
 /** 将宿主工具名映射为克制简短的中文阶段提示 */
@@ -781,7 +786,7 @@ export interface ChatUiAction {
   unitId?: string
   fileRel?: string
   deliverableId?: string
-  view?: 'project' | 'deliverables' | 'versions' | 'assemble'
+  view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
   manager?: 'scenarios' | 'nodes' | 'covers' | 'formats' | 'deliverables'
   scenario?: string
   nodeKey?: string
@@ -793,6 +798,7 @@ export interface ChatUiAction {
   confirmDetails?: string[]
   confirmStatus?: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
   confirmResult?: string
+  followUiAction?: ChatUiAction
 }
 
 export interface ChatMessageAttachment {
@@ -1147,7 +1153,7 @@ export function extractContentParts(content: unknown): {
 }
 
 const UI_ACTION_KINDS = new Set(['open_project', 'open_deliverable', 'open_unit', 'open_xlsx', 'open_view', 'open_manager', 'confirm_action'])
-const UI_ACTION_VIEWS = new Set(['project', 'deliverables', 'versions', 'assemble'])
+const UI_ACTION_VIEWS = new Set(['project', 'deliverables', 'versions', 'assemble', 'assemble_history'])
 const UI_ACTION_MANAGERS = new Set(['scenarios', 'nodes', 'covers', 'formats', 'deliverables'])
 const UI_ACTION_CONFIRM_STATUSES = new Set(['pending', 'confirmed', 'cancelled', 'superseded', 'expired'])
 
@@ -1208,6 +1214,12 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
     out.confirmStatus = confirmStatus as ChatUiAction['confirmStatus']
   }
   if (confirmResult != null) out.confirmResult = confirmResult
+  if (kind === 'confirm_action' && o.followUiAction != null && typeof o.followUiAction === 'object' && !Array.isArray(o.followUiAction)) {
+    const normFollow = normalizeChatUiAction(o.followUiAction)
+    if (normFollow != null && normFollow.kind !== 'confirm_action') {
+      out.followUiAction = normFollow
+    }
+  }
   return out
 }
 

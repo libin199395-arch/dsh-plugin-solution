@@ -9,6 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os'
 import { dirname, extname, join, resolve as resolvePath } from 'node:path'
 
+import type { KnowledgeItemDetail } from '../api.js'
 import { outputAbs, withinDialog } from '../artifact.js'
 import { parseDocx } from '../docimport.js'
 import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
@@ -109,7 +110,7 @@ async function migrateKnowledgeAssetsToProjectMedia(opts: {
   kbId: string
   dialog: string
   markdown: string
-  deps: RouteDeps
+  deps: Partial<Pick<RouteDeps, 'spawn' | 'platform' | 'log'>>
 }): Promise<{ text: string; copiedImages: number }> {
   const assetsBaseAbs = resolvePath(knowledgeAssetsDir(opts.dataRoot, opts.kbId))
   const projectMediaDir = resolvePath(join(opts.dialog, '_源', '内容源', '媒体'))
@@ -278,6 +279,391 @@ function buildKnowledgeRewritePrompt(opts: {
     opts.snippet,
   )
   return parts.join('\n')
+}
+
+export interface ImportKnowledgeBufferOptions {
+  id?: string
+  title?: string
+  tags?: unknown
+  summary?: string
+  spawn?: RouteDeps['spawn']
+  platform?: RouteDeps['platform']
+  log?: RouteDeps['log']
+}
+
+export type ImportKnowledgeBufferResult =
+  | { ok: true; item: KnowledgeItemDetail; warnings: string[] }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：解析多格式文档缓冲（.docx/.doc/.pdf/.xlsx/.md/.txt/.csv）并写入全局知识库 */
+export async function importKnowledgeBufferToLibrary(
+  dataRoot: string,
+  fileName: string,
+  buf: Buffer,
+  opts: ImportKnowledgeBufferOptions = {},
+): Promise<ImportKnowledgeBufferResult> {
+  const cleanName = String(fileName ?? '').trim()
+  if (cleanName === '' || !Buffer.isBuffer(buf) || buf.length === 0) {
+    return { ok: false, status: 400, error: '缺少上传文件名或内容' }
+  }
+  const reqId = typeof opts.id === 'string' && isSafeKnowledgeId(opts.id.trim())
+    ? opts.id.trim()
+    : generateKnowledgeId('kb')
+
+  const syncRes = parseKnowledgeBufferSync(cleanName, buf)
+  if (!syncRes.ok) return { ok: false, status: 400, error: syncRes.error }
+
+  let markdown = syncRes.markdown ?? ''
+  const warnings: string[] = [...syncRes.warnings]
+  let tmpDir = ''
+  let tmpAssetsDir = ''
+
+  try {
+    if (syncRes.needsDocxParser === true) {
+      tmpDir = mkdtempSync(join(tmpdir(), 'dsh-kb-docx-'))
+      const tmpDocx = join(tmpDir, sanitizeFileName(cleanName, 'upload.docx'))
+      writeFileSyncRetry(tmpDocx, buf)
+      tmpAssetsDir = join(tmpDir, 'assets')
+      mkdirSync(tmpAssetsDir, { recursive: true })
+      const pr = await parseDocx({
+        docxPath: tmpDocx,
+        mediaDir: tmpAssetsDir,
+        mediaRel: 'assets',
+        includeFrontMatter: true,
+        allowNoHeadings: true,
+        includeTextBoxes: true,
+      })
+      if (!pr.ok) return { ok: false, status: 400, error: '解析 Word (.docx) 失败：' + pr.error }
+      const blocks = pr.parsed.sections.map((s) => {
+        const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+        const b = s.bodyMd.trim()
+        if (s.rawTitle.trim() === '') return b
+        return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
+      }).filter((x) => x !== '')
+      markdown = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
+      warnings.push(...pr.parsed.warnings)
+    }
+
+    if (markdown.trim() === '') {
+      return { ok: false, status: 400, error: '未能从该文档中提取出有效正文或表格内容' }
+    }
+
+    // 仅在正文校验通过后，才将提取出的临时媒体迁入目标条目 assets/，杜绝失败请求遗留孤儿目录
+    if (tmpAssetsDir !== '' && existsSync(tmpAssetsDir)) {
+      const extractedFiles = readdirSync(tmpAssetsDir).filter((f) => {
+        try { return !f.startsWith('.') && statSync(join(tmpAssetsDir, f)).isFile() } catch { return false }
+      })
+      if (extractedFiles.length > 0) {
+        const assetsDir = knowledgeAssetsDir(dataRoot, reqId)
+        mkdirSync(assetsDir, { recursive: true })
+        for (const f of extractedFiles) {
+          copyFileSync(join(tmpAssetsDir, f), join(assetsDir, f))
+        }
+        const emfItems = extractedFiles
+          .filter((f) => isEmfOrWmfExt(f))
+          .map((f) => ({
+            inputPath: join(assetsDir, f),
+            cacheDir: join(assetsDir, EMF_PREVIEW_DIR_NAME),
+          }))
+        if (emfItems.length > 0) {
+          try {
+            const ready = await preRasterizeEmfFiles(emfItems, {
+              spawn: opts.spawn,
+              platform: opts.platform,
+              log: opts.log,
+            })
+            const hasBin = extractedFiles.some((f) => f.toLowerCase().endsWith('.bin'))
+            if (ready >= emfItems.length && !hasBin) {
+              for (let wi = warnings.length - 1; wi >= 0; wi -= 1) {
+                if (warnings[wi].includes('EMF/WMF 矢量图')) warnings.splice(wi, 1)
+              }
+            }
+          } catch { /* 静默容错，不阻断知识库导入主流程 */ }
+        }
+      }
+    }
+
+    const detail = archiveAndSaveUploadedKnowledge(dataRoot, {
+      id: reqId,
+      title: typeof opts.title === 'string' && opts.title.trim() !== '' ? opts.title.trim() : undefined,
+      tags: opts.tags,
+      summary: typeof opts.summary === 'string' ? opts.summary : undefined,
+      fileName: cleanName,
+      markdown,
+    })
+    return { ok: true, item: detail, warnings: warnings.slice(0, 8) }
+  } catch (e) {
+    return { ok: false, status: 500, error: '解析导入知识文档失败：' + errText(e) }
+  } finally {
+    if (tmpDir !== '') {
+      try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
+}
+
+export interface RewriteKnowledgeForProjectOptions {
+  projectDir?: string
+  snippet: string
+  instruction?: string
+  unitId?: string
+  kbTitle?: string
+}
+
+export type RewriteKnowledgeForProjectResult =
+  | { ok: true; text: string; channel: 'quickllm' | 'subagent' }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：基于当前项目背景与知识库片段执行改写（优先 quickllm，回退受控只读子代理） */
+export async function rewriteKnowledgeForProject(
+  deps: Pick<RouteDeps, 'stateDir' | 'driver' | 'usage'>,
+  opts: RewriteKnowledgeForProjectOptions,
+): Promise<RewriteKnowledgeForProjectResult> {
+  const dialog = String(opts.projectDir ?? '').trim()
+  const snippet = String(opts.snippet ?? '').trim()
+  const instruction = typeof opts.instruction === 'string' && opts.instruction.trim() !== ''
+    ? opts.instruction.trim()
+    : '结合当前项目的名称、业主与建设目标，将该知识库现状/依据内容改写为贴合本项目的正式方案段落，保留客观真实数据与表格结构'
+  const unitId = String(opts.unitId ?? '').trim()
+  const kbTitle = String(opts.kbTitle ?? '').trim()
+
+  if (snippet === '') return { ok: false, status: 400, error: '待改写的知识库片段不能为空' }
+  if (snippet.length > 16_000) return { ok: false, status: 400, error: '单次改写片段过长（上限 16000 字），请先按小节截取' }
+  if (instruction.length > 1_000) return { ok: false, status: 400, error: '改写指令过长（上限 1000 字）' }
+  if (deps.driver == null) {
+    return { ok: false, status: 502, error: '当前环境未启用模型驱动，无法执行按知识库改写' }
+  }
+
+  let board: ReturnType<typeof load>['board'] | null = null
+  let projectName = ''
+  let unitTitle = ''
+  let projectInfoSummary = ''
+  if (dialog !== '' && existsSync(dialog)) {
+    try {
+      board = load(dialog).board
+      projectName = (board.plan?.name ?? '').trim()
+      if (unitId !== '') {
+        unitTitle = board.nodes.find((n) => n.id === unitId)?.title ?? ''
+      }
+      const infoPath = join(dialog, INFO_LIST_REL)
+      if (existsSync(infoPath)) {
+        projectInfoSummary = readFileSync(infoPath, 'utf8').replace(/^\uFEFF/, '').trim().slice(0, 3500)
+      }
+    } catch { /* ignore */ }
+  }
+
+  const prompt = buildKnowledgeRewritePrompt({
+    projectName,
+    unitTitle,
+    projectInfoSummary,
+    kbTitle,
+    snippet,
+    instruction,
+  })
+  const effDriver = dialog !== '' && board != null ? driverWithRunOptions(dialog, deps.driver) : deps.driver
+
+  const quick = await runQuickLlmText(effDriver, {
+    system: '你是政企信息化与工程咨询方案主笔。严格按用户提供的项目背景改写知识库片段，只输出纯 Markdown 正文或表格，不加多余解释或代码围栏。',
+    prompt,
+    maxTokens: Math.min(8192, Math.max(1200, snippet.length * 2)),
+    timeoutMs: 35_000,
+    billing: {
+      stateDir: deps.stateDir,
+      category: 'polish',
+      project: dialog || undefined,
+      projectName: projectName || undefined,
+      label: '知识库按项目改写',
+    },
+  })
+  if (quick.ok && quick.text.trim() !== '') {
+    return { ok: true, text: stripPolishFences(quick.text), channel: 'quickllm' }
+  }
+
+  if (dialog !== '' && board != null) {
+    const r = await runScopedSubagent(dialog, board, effDriver, {
+      label: 'kb-rewrite',
+      prompt,
+      readOnly: true,
+      outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+      timeoutMs: 45_000,
+    })
+    recordSubagentBillingAsync(deps, {
+      childId: r.childId,
+      category: 'polish',
+      project: dialog,
+      projectName: projectName || undefined,
+      label: '知识库按项目改写',
+    })
+    const structuredText = r.structured != null && typeof r.structured === 'object' && !Array.isArray(r.structured)
+      && typeof (r.structured as Record<string, unknown>).text === 'string'
+      ? String((r.structured as Record<string, unknown>).text)
+      : ''
+    const rawText = structuredText.trim() !== '' ? structuredText : (extractSubagentText(r) ?? '')
+    if (r.ok && rawText.trim() !== '') {
+      return { ok: true, text: stripPolishFences(rawText), channel: 'subagent' }
+    }
+    return { ok: false, status: 502, error: (r.error ?? 'AI 按项目改写未返回有效内容').replace(/宿主/g, '运行环境') }
+  }
+
+  const reasonText = quick.ok ? 'AI 未返回有效改写文本' : ('AI 改写不可用：' + quick.reason.replace(/宿主/g, '运行环境'))
+  return { ok: false, status: 502, error: reasonText }
+}
+
+export interface ReplaceUnitWithKnowledgeOptions {
+  unitId: string
+  kbId: string
+  customText?: string
+  sectionTitle?: string
+  deps: Partial<Pick<RouteDeps, 'spawn' | 'platform' | 'log'>>
+}
+
+export type ReplaceUnitWithKnowledgeResult =
+  | { ok: true; id: string; n: number; bytes: number; copiedImages: number; kbTitle: string }
+  | { ok: false; status: number; error: string; errors?: string[] }
+
+/** 同源共享：将知识库正文（或改写后正文）定向替换写入项目正文节点（自动留痕旧稿快照、迁移配图与重算公式） */
+export async function replaceProjectUnitWithKnowledge(
+  dataRoot: string,
+  dialog: string,
+  opts: ReplaceUnitWithKnowledgeOptions,
+): Promise<ReplaceUnitWithKnowledgeResult> {
+  const unitId = String(opts.unitId ?? '').trim()
+  const kbId = String(opts.kbId ?? '').trim()
+  const customText = opts.customText
+  const sectionTitle = String(opts.sectionTitle ?? '').trim()
+
+  if (dialog === '' || !existsSync(dialog)) return { ok: false, status: 400, error: '项目路径无效' }
+  if (unitId === '' || !isSafeVersionId(unitId)) return { ok: false, status: 400, error: '目标节点 ID 非法' }
+  if (!isSafeKnowledgeId(kbId)) return { ok: false, status: 400, error: '知识条目 ID 非法' }
+
+  return await withLock(dialog, async (): Promise<ReplaceUnitWithKnowledgeResult> => {
+    let loaded
+    try {
+      loaded = load(dialog)
+    } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false, status: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: errText(e) }
+    }
+    if (loaded.errors.length > 0) {
+      return { ok: false, status: 409, error: '节点表校验未通过，请先修复后再替换：', errors: loaded.errors }
+    }
+    const node = loaded.board.nodes.find((x) => x.id === unitId)
+    if (node == null) return { ok: false, status: 404, error: '目标节点不存在：' + unitId }
+    if (node.type !== 'task' || node.form != null || isDeliverableNode(loaded.board.nodes, node)) {
+      return { ok: false, status: 400, error: '仅支持替换普通正文节点，不支持章、表单或配套材料节点' }
+    }
+    if (node.status === 'doing') {
+      return { ok: false, status: 409, error: '正在生成中，等结算后再替换' }
+    }
+    const outAbs = outputAbs(dialog, node.output)
+    if (outAbs === '' || !withinDialog(dialog, outAbs)) {
+      return { ok: false, status: 400, error: '目标节点未声明有效产物路径或路径越界' }
+    }
+
+    const kbDetail = readKnowledgeItem(dataRoot, kbId)
+    if (kbDetail == null) return { ok: false, status: 404, error: '未找到知识库条目：' + kbId }
+    const rawMd = (customText !== undefined ? customText : kbDetail.content).replace(/\r\n?/g, '\n')
+    if (rawMd.trim() === '') return { ok: false, status: 400, error: '待替换的知识库正文为空' }
+    if (Buffer.byteLength(rawMd, 'utf8') > 8 * 1024 * 1024) {
+      return { ok: false, status: 413, error: '待替换的知识库正文超过 8MB 上限' }
+    }
+
+    const migrated = await migrateKnowledgeAssetsToProjectMedia({
+      dataRoot,
+      kbId,
+      dialog,
+      markdown: rawMd,
+      deps: opts.deps,
+    })
+    const finalMd = recalculateMarkdownTables(migrated.text).text
+    if (finalMd.trim() === '') return { ok: false, status: 400, error: '待替换的知识库正文为空' }
+
+    const hadPrev = existsSync(outAbs)
+    const prevBuf = hadPrev ? (() => { try { return readFileSync(outAbs) } catch { return null } })() : null
+    const rollbackArtifact = (): void => {
+      try {
+        if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)
+        else if (!hadPrev && existsSync(outAbs)) rmSync(outAbs, { force: true })
+      } catch { /* 尽力回滚 */ }
+    }
+
+    // 若替换前磁盘上已存在正文且与当前最新归档版本不一致，先补存一版 manual 快照防旧稿丢失
+    if (hadPrev && prevBuf != null && prevBuf.toString('utf8').trim() !== '') {
+      const prevSha1 = sha1OfBuffer(prevBuf)
+      const verList = listVersions(dialog, unitId)
+      const latestVer = verList.versions.find((v) => v.n === verList.current)
+        ?? verList.versions[verList.versions.length - 1]
+      if (latestVer == null || latestVer.sha1 !== prevSha1) {
+        const snap = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, {
+          clearConfirm: false,
+          note: '替换前原稿自动留痕',
+        })
+        if (!snap.ok) {
+          return { ok: false, status: 500, error: '备份替换前原稿版本失败：' + String(snap.error) }
+        }
+      }
+    }
+
+    try {
+      mkdirSync(dirname(outAbs), { recursive: true })
+      writeFileAtomic(outAbs, finalMd, 'utf8')
+    } catch (e) {
+      rollbackArtifact()
+      return { ok: false, status: 500, error: '写入目标章节正文失败：' + errText(e) }
+    }
+
+    const archNote = '从知识库替换：' + kbDetail.meta.title + (sectionTitle !== '' ? '（' + sectionTitle + '）' : '')
+    const arch = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, { note: archNote })
+    if (!arch.ok) {
+      rollbackArtifact()
+      return { ok: false, status: 500, error: '归档新版本失败，已回滚原文件：' + String(arch.error) }
+    }
+
+    const at = new Date().toISOString()
+    const needEvidence = node.status === 'planned'
+      || node.status === 'blocked'
+      || node.status === 'ready'
+      || !Array.isArray(node.evidence)
+      || node.evidence.length === 0
+    node.status = 'done'
+    node.confirmed = false
+    node.confirmedVersion = undefined
+    node.reconfirm = undefined
+    node.phase = undefined
+    node.owner = null
+    node.lease = null
+    node.lastReject = null
+    node.updatedAt = at
+    if (needEvidence) {
+      node.evidence = Array.isArray(node.evidence) ? node.evidence : []
+      node.evidence.push({ check: 'file', path: node.output ?? '', ok: true, at, note: 'knowledge:replace ' + kbId })
+    }
+
+    try {
+      save(dialog, loaded.board, { actor: 'human:kb-replace' })
+    } catch (e) {
+      rollbackArtifact()
+      return { ok: false, status: 500, error: '保存项目板失败，已回滚原文件：' + errText(e) }
+    }
+
+    appendEvent(dialog, {
+      kind: 'unit_version',
+      id: unitId,
+      n: arch.n,
+      outcome: 'manual',
+      via: 'knowledge_replace',
+      kbId,
+    })
+    invalidateStateSnapshot(dialog)
+
+    return {
+      ok: true,
+      id: unitId,
+      n: arch.n,
+      bytes: arch.bytes,
+      copiedImages: migrated.copiedImages,
+      kbTitle: kbDetail.meta.title,
+    }
+  })
 }
 
 export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
@@ -473,101 +859,18 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         const data = typeof body.data === 'string' ? body.data : ''
         if (fileName === '' || data === '') return sendErr(res, 400, '缺少上传文件名或内容')
 
-        try {
-          const buf = decodeBase64Payload(data)
-          const reqId = typeof body.id === 'string' && isSafeKnowledgeId(body.id.trim())
-            ? body.id.trim()
-            : generateKnowledgeId('kb')
-          const syncRes = parseKnowledgeBufferSync(fileName, buf)
-          if (!syncRes.ok) return sendErr(res, 400, syncRes.error)
-
-          let markdown = syncRes.markdown ?? ''
-          const warnings: string[] = [...syncRes.warnings]
-          let tmpDir = ''
-          let tmpAssetsDir = ''
-
-          try {
-            if (syncRes.needsDocxParser === true) {
-              tmpDir = mkdtempSync(join(tmpdir(), 'dsh-kb-docx-'))
-              const tmpDocx = join(tmpDir, sanitizeFileName(fileName, 'upload.docx'))
-              writeFileSyncRetry(tmpDocx, buf)
-              tmpAssetsDir = join(tmpDir, 'assets')
-              mkdirSync(tmpAssetsDir, { recursive: true })
-              const pr = await parseDocx({
-                docxPath: tmpDocx,
-                mediaDir: tmpAssetsDir,
-                mediaRel: 'assets',
-                includeFrontMatter: true,
-                allowNoHeadings: true,
-                includeTextBoxes: true,
-              })
-              if (!pr.ok) return sendErr(res, 400, '解析 Word (.docx) 失败：' + pr.error)
-              const blocks = pr.parsed.sections.map((s) => {
-                const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-                const b = s.bodyMd.trim()
-                if (s.rawTitle.trim() === '') return b
-                return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
-              }).filter((x) => x !== '')
-              markdown = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
-              warnings.push(...pr.parsed.warnings)
-            }
-
-            if (markdown === '') {
-              return sendErr(res, 400, '未能从该文档中提取出有效正文或表格内容')
-            }
-
-            // 仅在正文校验通过后，才将提取出的临时媒体迁入目标条目 assets/，杜绝失败请求遗留孤儿目录
-            if (tmpAssetsDir !== '' && existsSync(tmpAssetsDir)) {
-              const extractedFiles = readdirSync(tmpAssetsDir).filter((f) => {
-                try { return !f.startsWith('.') && statSync(join(tmpAssetsDir, f)).isFile() } catch { return false }
-              })
-              if (extractedFiles.length > 0) {
-                const assetsDir = knowledgeAssetsDir(dataRoot, reqId)
-                mkdirSync(assetsDir, { recursive: true })
-                for (const f of extractedFiles) {
-                  copyFileSync(join(tmpAssetsDir, f), join(assetsDir, f))
-                }
-                const emfItems = extractedFiles
-                  .filter((f) => isEmfOrWmfExt(f))
-                  .map((f) => ({
-                    inputPath: join(assetsDir, f),
-                    cacheDir: join(assetsDir, EMF_PREVIEW_DIR_NAME),
-                  }))
-                if (emfItems.length > 0) {
-                  try {
-                    const ready = await preRasterizeEmfFiles(emfItems, {
-                      spawn: deps.spawn,
-                      platform: deps.platform,
-                      log: deps.log,
-                    })
-                    const hasBin = extractedFiles.some((f) => f.toLowerCase().endsWith('.bin'))
-                    if (ready >= emfItems.length && !hasBin) {
-                      for (let wi = warnings.length - 1; wi >= 0; wi -= 1) {
-                        if (warnings[wi].includes('EMF/WMF 矢量图')) warnings.splice(wi, 1)
-                      }
-                    }
-                  } catch { /* 静默容错，不阻断知识库导入主流程 */ }
-                }
-              }
-            }
-
-            const detail = archiveAndSaveUploadedKnowledge(dataRoot, {
-              id: reqId,
-              title: typeof body.title === 'string' ? body.title : undefined,
-              tags: body.tags,
-              summary: typeof body.summary === 'string' ? body.summary : undefined,
-              fileName,
-              markdown,
-            })
-            sendJson(res, 200, { ok: true, item: detail, warnings: warnings.slice(0, 8) })
-          } finally {
-            if (tmpDir !== '') {
-              try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
-            }
-          }
-        } catch (e) {
-          sendErr(res, 500, '解析导入知识文档失败：' + errText(e))
-        }
+        const buf = decodeBase64Payload(data)
+        const imported = await importKnowledgeBufferToLibrary(dataRoot, fileName, buf, {
+          id: typeof body.id === 'string' ? body.id : undefined,
+          title: typeof body.title === 'string' ? body.title : undefined,
+          tags: body.tags,
+          summary: typeof body.summary === 'string' ? body.summary : undefined,
+          spawn: deps.spawn,
+          platform: deps.platform,
+          log: deps.log,
+        })
+        if (!imported.ok) return sendErr(res, imported.status, imported.error)
+        sendJson(res, 200, { ok: true, item: imported.item, warnings: imported.warnings })
       },
     },
     {
@@ -715,89 +1018,15 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         const rawBodyDialog = (typeof body.dialog === 'string' ? body.dialog.trim() : '') || (typeof body.project === 'string' ? body.project.trim() : '')
         const dialog = projectOf(u) || targetOf(body)
         if (rawBodyDialog !== '' && dialog === '') return sendErr(res, 400, '项目路径无效')
-        const snippet = typeof body.snippet === 'string' ? body.snippet.trim() : ''
-        const instruction = typeof body.instruction === 'string' && body.instruction.trim() !== ''
-          ? body.instruction.trim()
-          : '结合当前项目的名称、业主与建设目标，将该知识库现状/依据内容改写为贴合本项目的正式方案段落，保留客观真实数据与表格结构'
-        const unitId = typeof body.unitId === 'string' ? body.unitId.trim() : ''
-        const kbTitle = typeof body.kbTitle === 'string' ? body.kbTitle.trim() : ''
-
-        if (snippet === '') return sendErr(res, 400, '待改写的知识库片段不能为空')
-        if (snippet.length > 16_000) return sendErr(res, 400, '单次改写片段过长（上限 16000 字），请先按小节截取')
-        if (instruction.length > 1_000) return sendErr(res, 400, '改写指令过长（上限 1000 字）')
-
-        let board: ReturnType<typeof load>['board'] | null = null
-        let projectName = ''
-        let unitTitle = ''
-        let projectInfoSummary = ''
-        if (dialog !== '' && existsSync(dialog)) {
-          try {
-            board = load(dialog).board
-            projectName = (board.plan?.name ?? '').trim()
-            if (unitId !== '') {
-              unitTitle = board.nodes.find((n) => n.id === unitId)?.title ?? ''
-            }
-            const infoPath = join(dialog, INFO_LIST_REL)
-            if (existsSync(infoPath)) {
-              projectInfoSummary = readFileSync(infoPath, 'utf8').replace(/^\uFEFF/, '').trim().slice(0, 3500)
-            }
-          } catch { /* ignore */ }
-        }
-
-        const prompt = buildKnowledgeRewritePrompt({
-          projectName,
-          unitTitle,
-          projectInfoSummary,
-          kbTitle,
-          snippet,
-          instruction,
+        const resRewrite = await rewriteKnowledgeForProject(deps, {
+          projectDir: dialog,
+          snippet: typeof body.snippet === 'string' ? body.snippet : '',
+          instruction: typeof body.instruction === 'string' ? body.instruction : undefined,
+          unitId: typeof body.unitId === 'string' ? body.unitId : '',
+          kbTitle: typeof body.kbTitle === 'string' ? body.kbTitle : '',
         })
-        const effDriver = dialog !== '' && board != null ? driverWithRunOptions(dialog, deps.driver) : deps.driver
-
-        const quick = await runQuickLlmText(effDriver, {
-          system: '你是政企信息化与工程咨询方案主笔。严格按用户提供的项目背景改写知识库片段，只输出纯 Markdown 正文或表格，不加多余解释或代码围栏。',
-          prompt,
-          maxTokens: Math.min(8192, Math.max(1200, snippet.length * 2)),
-          timeoutMs: 35_000,
-          billing: {
-            stateDir: deps.stateDir,
-            category: 'polish',
-            project: dialog || undefined,
-            projectName: projectName || undefined,
-            label: '知识库按项目改写',
-          },
-        })
-        if (quick.ok && quick.text.trim() !== '') {
-          return sendJson(res, 200, { ok: true, text: stripPolishFences(quick.text), channel: 'quickllm' })
-        }
-
-        if (dialog !== '' && board != null) {
-          const r = await runScopedSubagent(dialog, board, effDriver, {
-            label: 'kb-rewrite',
-            prompt,
-            readOnly: true,
-            outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
-            timeoutMs: 45_000,
-          })
-          recordSubagentBillingAsync(deps, {
-            childId: r.childId,
-            category: 'polish',
-            project: dialog,
-            projectName: projectName || undefined,
-            label: '知识库按项目改写',
-          })
-          const structuredText = r.structured != null && typeof r.structured === 'object' && !Array.isArray(r.structured)
-            && typeof (r.structured as Record<string, unknown>).text === 'string'
-            ? String((r.structured as Record<string, unknown>).text)
-            : ''
-          const rawText = structuredText.trim() !== '' ? structuredText : (extractSubagentText(r) ?? '')
-          if (r.ok && rawText.trim() !== '') {
-            return sendJson(res, 200, { ok: true, text: stripPolishFences(rawText), channel: 'subagent' })
-          }
-          return sendErr(res, 502, r.error ?? 'AI 按项目改写未返回有效内容')
-        }
-
-        return sendErr(res, 502, quick.ok ? 'AI 未返回有效改写文本' : ('AI 改写不可用：' + quick.reason))
+        if (!resRewrite.ok) return sendErr(res, resRewrite.status, resRewrite.error)
+        return sendJson(res, 200, { ok: true, text: resRewrite.text, channel: resRewrite.channel })
       },
     },
     {
@@ -812,139 +1041,17 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         const customText = typeof body.text === 'string' ? body.text : undefined
         const sectionTitle = typeof body.sectionTitle === 'string' ? body.sectionTitle.trim() : ''
 
-        if (dialog === '' || !existsSync(dialog)) return sendErr(res, 400, '项目路径无效')
-        if (unitId === '' || !isSafeVersionId(unitId)) return sendErr(res, 400, '目标节点 ID 非法')
-        if (!isSafeKnowledgeId(kbId)) return sendErr(res, 400, '知识条目 ID 非法')
-
-        return await withLock(dialog, async () => {
-          let loaded
-          try {
-            loaded = load(dialog)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          if (loaded.errors.length > 0) {
-            return sendErr(res, 409, '节点表校验未通过，请先修复后再替换：', { errors: loaded.errors })
-          }
-          const node = loaded.board.nodes.find((x) => x.id === unitId)
-          if (node == null) return sendErr(res, 404, '目标节点不存在：' + unitId)
-          if (node.type !== 'task' || node.form != null || isDeliverableNode(loaded.board.nodes, node)) {
-            return sendErr(res, 400, '仅支持替换普通正文节点，不支持章、表单或配套材料节点')
-          }
-          if (node.status === 'doing') {
-            return sendErr(res, 409, '正在生成中，等结算后再替换')
-          }
-          const outAbs = outputAbs(dialog, node.output)
-          if (outAbs === '' || !withinDialog(dialog, outAbs)) {
-            return sendErr(res, 400, '目标节点未声明有效产物路径或路径越界')
-          }
-
-          const kbDetail = readKnowledgeItem(dataRoot, kbId)
-          if (kbDetail == null) return sendErr(res, 404, '未找到知识库条目：' + kbId)
-          const rawMd = (customText !== undefined ? customText : kbDetail.content).replace(/\r\n?/g, '\n')
-          if (rawMd.trim() === '') return sendErr(res, 400, '待替换的知识库正文为空')
-          if (Buffer.byteLength(rawMd, 'utf8') > 8 * 1024 * 1024) {
-            return sendErr(res, 413, '待替换的知识库正文超过 8MB 上限')
-          }
-
-          const migrated = await migrateKnowledgeAssetsToProjectMedia({
-            dataRoot,
-            kbId,
-            dialog,
-            markdown: rawMd,
-            deps,
-          })
-          const finalMd = recalculateMarkdownTables(migrated.text).text
-          if (finalMd.trim() === '') return sendErr(res, 400, '待替换的知识库正文为空')
-
-          const hadPrev = existsSync(outAbs)
-          const prevBuf = hadPrev ? (() => { try { return readFileSync(outAbs) } catch { return null } })() : null
-          const rollbackArtifact = (): void => {
-            try {
-              if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)
-              else if (!hadPrev && existsSync(outAbs)) rmSync(outAbs, { force: true })
-            } catch { /* 尽力回滚 */ }
-          }
-
-          // 若替换前磁盘上已存在正文且与当前最新归档版本不一致，先补存一版 manual 快照防旧稿丢失
-          if (hadPrev && prevBuf != null && prevBuf.toString('utf8').trim() !== '') {
-            const prevSha1 = sha1OfBuffer(prevBuf)
-            const verList = listVersions(dialog, unitId)
-            const latestVer = verList.versions.find((v) => v.n === verList.current)
-              ?? verList.versions[verList.versions.length - 1]
-            if (latestVer == null || latestVer.sha1 !== prevSha1) {
-              const snap = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, {
-                clearConfirm: false,
-                note: '替换前原稿自动留痕',
-              })
-              if (!snap.ok) {
-                return sendErr(res, 500, '备份替换前原稿版本失败：' + String(snap.error))
-              }
-            }
-          }
-
-          try {
-            mkdirSync(dirname(outAbs), { recursive: true })
-            writeFileAtomic(outAbs, finalMd, 'utf8')
-          } catch (e) {
-            rollbackArtifact()
-            return sendErr(res, 500, '写入目标章节正文失败：' + errText(e))
-          }
-
-          const archNote = '从知识库替换：' + kbDetail.meta.title + (sectionTitle !== '' ? '（' + sectionTitle + '）' : '')
-          const arch = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, { note: archNote })
-          if (!arch.ok) {
-            rollbackArtifact()
-            return sendErr(res, 500, '归档新版本失败，已回滚原文件：' + String(arch.error))
-          }
-
-          const at = new Date().toISOString()
-          const needEvidence = node.status === 'planned'
-            || node.status === 'blocked'
-            || node.status === 'ready'
-            || !Array.isArray(node.evidence)
-            || node.evidence.length === 0
-          node.status = 'done'
-          node.confirmed = false
-          node.confirmedVersion = undefined
-          node.reconfirm = undefined
-          node.phase = undefined
-          node.owner = null
-          node.lease = null
-          node.lastReject = null
-          node.updatedAt = at
-          if (needEvidence) {
-            node.evidence = Array.isArray(node.evidence) ? node.evidence : []
-            node.evidence.push({ check: 'file', path: node.output ?? '', ok: true, at, note: 'knowledge:replace ' + kbId })
-          }
-
-          try {
-            save(dialog, loaded.board, { actor: 'human:kb-replace' })
-          } catch (e) {
-            rollbackArtifact()
-            return sendErr(res, 500, '保存项目板失败，已回滚原文件：' + errText(e))
-          }
-
-          appendEvent(dialog, {
-            kind: 'unit_version',
-            id: unitId,
-            n: arch.n,
-            outcome: 'manual',
-            via: 'knowledge_replace',
-            kbId,
-          })
-          invalidateStateSnapshot(dialog)
-
-          return sendJson(res, 200, {
-            ok: true,
-            id: unitId,
-            n: arch.n,
-            bytes: arch.bytes,
-            copiedImages: migrated.copiedImages,
-            kbTitle: kbDetail.meta.title,
-          })
+        const replaced = await replaceProjectUnitWithKnowledge(dataRoot, dialog, {
+          unitId,
+          kbId,
+          customText,
+          sectionTitle,
+          deps,
         })
+        if (!replaced.ok) {
+          return sendErr(res, replaced.status, replaced.error, replaced.errors != null ? { errors: replaced.errors } : undefined)
+        }
+        return sendJson(res, 200, replaced)
       },
     },
   ]

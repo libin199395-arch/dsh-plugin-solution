@@ -5,12 +5,13 @@
  *  - 单文件与批量上传（50MB 上限 + 危险可执行后缀拦截）、元信息更新、删除、标签管理与一键转入知识库。
  */
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path'
 
 import type {
   ExportedOutputCategory,
+  KnowledgeItemDetail,
   OriginalExportsListResponse,
   OriginalFileKind,
   OriginalItemMeta,
@@ -26,13 +27,11 @@ import { parseDocBuffer } from '../docparse.js'
 import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
-  archiveAndSaveUploadedKnowledge,
-  generateKnowledgeId,
-  knowledgeAssetsDir,
   normalizeKnowledgeMarkdown,
   parseKnowledgeBufferSync,
   sanitizeFileName,
 } from '../knowledge.js'
+import { importKnowledgeBufferToLibrary } from './knowledge.js'
 import {
   MAX_ORIGINAL_BYTES,
   classifyOriginalKind,
@@ -212,7 +211,7 @@ export function resolveSafeProjectExportFile(
   }
 }
 
-function scanAllProjectExports(
+export function scanAllProjectExports(
   knownProjects: ReadonlyArray<{ dir: string; name: string }>,
 ): { items: ProjectExportedFileItem[]; projects: Array<{ dir: string; name: string; count: number }> } {
   const items: ProjectExportedFileItem[] = []
@@ -297,6 +296,292 @@ function scanAllProjectExports(
     (a, b) => (b.count - a.count) || a.name.localeCompare(b.name, 'zh-Hans-CN'),
   )
   return { items, projects }
+}
+
+export interface ListFilteredProjectExportsOptions {
+  query?: string
+  projectDir?: string
+  category?: string
+  kind?: string
+}
+
+/** 同源共享：扫描并按项目/分类/文件类型/关键字筛选已登记项目的导出成稿 */
+export function listFilteredProjectExports(
+  knownProjects: ReadonlyArray<{ dir: string; name: string }>,
+  opts: ListFilteredProjectExportsOptions = {},
+): { items: ProjectExportedFileItem[]; projects: Array<{ dir: string; name: string; count: number }> } {
+  const scanned = scanAllProjectExports(knownProjects)
+  const qLower = String(opts.query ?? '').trim().toLowerCase()
+  const projFilterRaw = String(opts.projectDir ?? '').trim()
+  const projFilterKey = projFilterRaw !== '' ? normPathOf(resolve(projFilterRaw)) : ''
+  const catFilter = String(opts.category ?? '').trim().toLowerCase()
+  const kindFilter = String(opts.kind ?? '').trim().toLowerCase()
+
+  const filtered = scanned.items.filter((it) => {
+    if (projFilterKey !== '' && normPathOf(resolve(it.projectDir)) !== projFilterKey) return false
+    if (catFilter !== '' && catFilter !== 'all' && it.category !== catFilter) return false
+    if (kindFilter !== '' && kindFilter !== 'all' && it.kind !== kindFilter) return false
+    if (qLower !== '') {
+      const hay = `${it.fileName} ${it.projectName} ${it.rel}`.toLowerCase()
+      const terms = qLower.split(/\s+/).filter(Boolean)
+      for (const t of terms) {
+        if (!hay.includes(t)) return false
+      }
+    }
+    return true
+  })
+  return { items: filtered, projects: scanned.projects }
+}
+
+export interface OriginalTextExtractResult {
+  supported: boolean
+  text: string
+  totalChars: number
+  offset: number
+  truncated: boolean
+  warnings: string[]
+  note?: string
+}
+
+/** 同源共享：纯 TS 解析原件文件正文文本摘录（支持 .md/.txt/.csv/.tsv/.docx/.doc/.xlsx/.pdf） */
+export async function extractOriginalReadableText(
+  fileAbs: string,
+  fileName: string,
+  opts: { maxChars?: number; offset?: number } = {},
+): Promise<OriginalTextExtractResult> {
+  const maxChars = Math.max(200, Math.min(40_000, Math.floor(opts.maxChars ?? 16_000)))
+  const rawOffset = Math.max(0, Math.floor(opts.offset ?? 0))
+  const buf = readFileSync(fileAbs)
+  const syncRes = parseKnowledgeBufferSync(fileName, buf)
+  if (!syncRes.ok) {
+    return {
+      supported: false,
+      text: '',
+      totalChars: 0,
+      offset: 0,
+      truncated: false,
+      warnings: [],
+      note: syncRes.error,
+    }
+  }
+  let fullText = syncRes.markdown ?? ''
+  const warnings = [...syncRes.warnings]
+  if (syncRes.needsDocxParser === true) {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-read-'))
+    try {
+      const tmpDocx = join(tmpDir, sanitizeFileName(fileName, 'source.docx'))
+      const tmpMedia = join(tmpDir, 'media')
+      mkdirSync(tmpMedia, { recursive: true })
+      writeFileSyncRetry(tmpDocx, buf)
+      const pr = await parseDocx({
+        docxPath: tmpDocx,
+        mediaDir: tmpMedia,
+        mediaRel: 'media',
+        includeFrontMatter: true,
+        allowNoHeadings: true,
+        includeTextBoxes: true,
+      })
+      if (!pr.ok) {
+        return {
+          supported: false,
+          text: '',
+          totalChars: 0,
+          offset: 0,
+          truncated: false,
+          warnings,
+          note: '解析 Word (.docx) 失败：' + pr.error,
+        }
+      }
+      const blocks = pr.parsed.sections.map((s) => {
+        const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+        const b = s.bodyMd.trim()
+        if (s.rawTitle.trim() === '') return b
+        return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
+      }).filter((x) => x !== '')
+      fullText = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
+      warnings.push(...pr.parsed.warnings)
+    } finally {
+      try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+  }
+
+  const totalChars = fullText.length
+  const safeOffset = Math.min(rawOffset, totalChars)
+  const sliced = fullText.slice(safeOffset, safeOffset + maxChars)
+  const truncated = safeOffset + sliced.length < totalChars
+  return {
+    supported: true,
+    text: sliced,
+    totalChars,
+    offset: safeOffset,
+    truncated,
+    warnings: warnings.slice(0, 8),
+  }
+}
+
+export type ConvertOriginalToKnowledgeResult =
+  | { ok: true; kbItem: KnowledgeItemDetail; original: OriginalItemMeta; warnings: string[] }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：将全局原件库指定条目提取转入全局知识库并回写关联标记 */
+export async function convertOriginalToKnowledge(
+  dataRoot: string,
+  originalId: string,
+  opts: {
+    title?: string
+    tags?: unknown
+    summary?: string
+    spawn?: RouteDeps['spawn']
+    platform?: RouteDeps['platform']
+    log?: RouteDeps['log']
+  } = {},
+): Promise<ConvertOriginalToKnowledgeResult> {
+  const id = String(originalId ?? '').trim()
+  if (!isSafeOriginalId(id)) return { ok: false, status: 400, error: '原件条目 ID 非法' }
+  const item = getOriginalMeta(dataRoot, id)
+  const fileAbs = resolveOriginalFilePath(dataRoot, id)
+  if (item == null || fileAbs == null) return { ok: false, status: 404, error: '未找到原件条目：' + id }
+
+  try {
+    const buf = readFileSync(fileAbs)
+    const kbTitle = typeof opts.title === 'string' && opts.title.trim() !== ''
+      ? opts.title.trim()
+      : item.title
+    const kbTags = opts.tags !== undefined ? opts.tags : item.tags
+    const imported = await importKnowledgeBufferToLibrary(dataRoot, item.fileName, buf, {
+      title: kbTitle,
+      tags: kbTags,
+      summary: typeof opts.summary === 'string' ? opts.summary : undefined,
+      spawn: opts.spawn,
+      platform: opts.platform,
+      log: opts.log,
+    })
+    if (!imported.ok) {
+      return {
+        ok: false,
+        status: imported.status,
+        error: imported.status === 400 && imported.error.includes('暂不支持的文件格式')
+          ? '该原件格式暂不支持转入知识库：' + imported.error
+          : imported.error,
+      }
+    }
+    const updatedOrig = updateOriginalMeta(dataRoot, item.id, {
+      convertedKbId: imported.item.meta.id,
+      convertedKbTitle: imported.item.meta.title,
+    })
+    return {
+      ok: true,
+      kbItem: imported.item,
+      original: updatedOrig ?? item,
+      warnings: imported.warnings,
+    }
+  } catch (e) {
+    return { ok: false, status: 500, error: '原件转入知识库失败：' + errText(e) }
+  }
+}
+
+export type SetProjectUnitOriginalRefsResult =
+  | { ok: true; unitId: string; ids: string[]; version: number; inputs: string[] }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：为项目指定节点挂载或更新全局原件引用（写入 `orig:<id>`） */
+export async function setProjectUnitOriginalRefs(
+  dataRoot: string,
+  dialog: string,
+  unitIdRaw: string,
+  rawIds: readonly unknown[],
+): Promise<SetProjectUnitOriginalRefsResult> {
+  const unitId = String(unitIdRaw ?? '').trim()
+  if (dialog === '' || !existsSync(dialog)) return { ok: false, status: 400, error: '项目路径无效' }
+  if (unitId === '') return { ok: false, status: 400, error: '缺少节点 ID' }
+
+  const cleanIds: string[] = []
+  const seen = new Set<string>()
+  for (const raw of rawIds) {
+    const s = String(raw ?? '').trim()
+    const id = parseOrigInputId(s) ?? s
+    if (!isSafeOriginalId(id) || seen.has(id)) continue
+    if (getOriginalMeta(dataRoot, id) == null) continue
+    seen.add(id)
+    cleanIds.push(id)
+  }
+
+  try {
+    const out = await withLock(dialog, () => {
+      const loaded = load(dialog)
+      if (loaded.errors.length > 0) {
+        return { ok: false as const, status: 400, error: '项目板校验失败：' + loaded.errors.join('；') }
+      }
+      const node = loaded.board.nodes.find((n) => n.id === unitId)
+      if (node == null) {
+        return { ok: false as const, status: 404, error: '未找到节点：' + unitId }
+      }
+      const kept = (node.inputs ?? []).filter((inp) => parseOrigInputId(String(inp)) == null)
+      node.inputs = [...kept, ...cleanIds.map(formatOrigInput)]
+      node.updatedAt = new Date().toISOString()
+      const saved = save(dialog, loaded.board, {
+        backupFrom: loaded.from,
+        actor: 'human:orig-refs',
+        expectVersion: loaded.board.version,
+      })
+      return { ok: true as const, version: saved.version, inputs: node.inputs }
+    })
+    if (!out.ok) return out
+    invalidateStateSnapshot(dialog)
+    return { ok: true, unitId, ids: cleanIds, version: out.version, inputs: out.inputs }
+  } catch (e) {
+    return { ok: false, status: 400, error: '更新节点原件关联失败：' + errText(e) }
+  }
+}
+
+export type ArchiveProjectExportToOriginalsResult =
+  | {
+    ok: true
+    item: OriginalItemMeta
+    resolved: SafeResolvedProjectExport
+    duplicateOf?: { id: string; title: string }
+  }
+  | { ok: false; status: number; error: string }
+
+/** 同源共享：将项目导出成品文件安全归档入全局原件库（强制成果目录边界校验） */
+export function archiveProjectExportToOriginals(
+  dataRoot: string,
+  knownProjects: ReadonlyArray<{ dir: string; name: string }>,
+  opts: {
+    projectDir: string
+    rel: string
+    title?: string
+    tags?: unknown
+    note?: string
+  },
+): ArchiveProjectExportToOriginalsResult {
+  const resolved = resolveSafeProjectExportFile(knownProjects, opts.projectDir, opts.rel)
+  if (!resolved.ok) return resolved
+  try {
+    const buf = readFileSync(resolved.file.abs)
+    if (buf.length === 0) return { ok: false, status: 400, error: '导出成稿内容为空，无法归档' }
+    if (buf.length > MAX_ORIGINAL_BYTES) {
+      return { ok: false, status: 413, error: `导出成稿超过 50MB 上限（当前 ${buf.length} 字节）` }
+    }
+    const catTag = resolved.file.category === 'assemble' ? '方案合稿' : '配套材料'
+    const defaultTags = [resolved.file.projectName, catTag]
+    const defaultNote = `来自项目「${resolved.file.projectName}」导出成稿`
+    const saved = saveOriginalUpload(dataRoot, {
+      fileName: resolved.file.fileName,
+      buffer: buf,
+      title: typeof opts.title === 'string' && opts.title.trim() !== '' ? opts.title.trim() : undefined,
+      tags: opts.tags !== undefined ? opts.tags : defaultTags,
+      note: typeof opts.note === 'string' && opts.note.trim() !== '' ? opts.note.trim() : defaultNote,
+    })
+    return {
+      ok: true,
+      item: saved.item,
+      resolved: resolved.file,
+      ...(saved.duplicateOf != null ? { duplicateOf: { id: saved.duplicateOf.id, title: saved.duplicateOf.title } } : {}),
+    }
+  } catch (e) {
+    return { ok: false, status: 400, error: '归档导出成稿到原件库失败：' + errText(e) }
+  }
 }
 
 async function buildOriginalFilePreview(opts: {
@@ -1135,115 +1420,21 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (!isSafeOriginalId(id)) return sendErr(res, 400, '原件条目 ID 非法')
-
-        const item = getOriginalMeta(dataRoot, id)
-        const fileAbs = resolveOriginalFilePath(dataRoot, id)
-        if (item == null || fileAbs == null) return sendErr(res, 404, '未找到原件条目：' + id)
-
-        try {
-          const buf = readFileSync(fileAbs)
-          const syncRes = parseKnowledgeBufferSync(item.fileName, buf)
-          if (!syncRes.ok) {
-            return sendErr(res, 400, '该原件格式暂不支持转入知识库：' + syncRes.error)
-          }
-
-          const reqKbId = generateKnowledgeId('kb')
-          let markdown = syncRes.markdown ?? ''
-          const warnings: string[] = [...syncRes.warnings]
-          let tmpDir = ''
-          let tmpAssetsDir = ''
-
-          try {
-            if (syncRes.needsDocxParser === true) {
-              tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-to-kb-'))
-              const tmpDocx = join(tmpDir, sanitizeFileName(item.fileName, 'source.docx'))
-              writeFileSyncRetry(tmpDocx, buf)
-              tmpAssetsDir = join(tmpDir, 'assets')
-              mkdirSync(tmpAssetsDir, { recursive: true })
-              const pr = await parseDocx({
-                docxPath: tmpDocx,
-                mediaDir: tmpAssetsDir,
-                mediaRel: 'assets',
-                includeFrontMatter: true,
-                allowNoHeadings: true,
-                includeTextBoxes: true,
-              })
-              if (!pr.ok) return sendErr(res, 400, '解析 Word (.docx) 原件失败：' + pr.error)
-              const blocks = pr.parsed.sections.map((s) => {
-                const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-                const b = s.bodyMd.trim()
-                if (s.rawTitle.trim() === '') return b
-                return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
-              }).filter((x) => x !== '')
-              markdown = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
-              warnings.push(...pr.parsed.warnings)
-            }
-
-            if (markdown.trim() === '') {
-              return sendErr(res, 400, '未能从该原件中提取出有效正文或表格内容')
-            }
-
-            if (tmpAssetsDir !== '' && existsSync(tmpAssetsDir)) {
-              const extractedFiles = readdirSync(tmpAssetsDir).filter((f) => {
-                try { return !f.startsWith('.') && statSync(join(tmpAssetsDir, f)).isFile() } catch { return false }
-              })
-              if (extractedFiles.length > 0) {
-                const assetsDir = knowledgeAssetsDir(dataRoot, reqKbId)
-                mkdirSync(assetsDir, { recursive: true })
-                for (const f of extractedFiles) {
-                  copyFileSync(join(tmpAssetsDir, f), join(assetsDir, f))
-                }
-                const emfItems = extractedFiles
-                  .filter((f) => isEmfOrWmfExt(f))
-                  .map((f) => ({
-                    inputPath: join(assetsDir, f),
-                    cacheDir: join(assetsDir, EMF_PREVIEW_DIR_NAME),
-                  }))
-                if (emfItems.length > 0) {
-                  try {
-                    await preRasterizeEmfFiles(emfItems, {
-                      spawn: deps.spawn,
-                      platform: deps.platform,
-                      log: deps.log,
-                    })
-                  } catch { /* 静默容错 */ }
-                }
-              }
-            }
-
-            const kbTitle = typeof body.title === 'string' && body.title.trim() !== ''
-              ? body.title.trim()
-              : item.title
-            const kbTags = body.tags !== undefined ? body.tags : item.tags
-
-            const kbDetail = archiveAndSaveUploadedKnowledge(dataRoot, {
-              id: reqKbId,
-              title: kbTitle,
-              tags: kbTags,
-              fileName: item.fileName,
-              markdown,
-            })
-
-            const updatedOrig = updateOriginalMeta(dataRoot, item.id, {
-              convertedKbId: kbDetail.meta.id,
-              convertedKbTitle: kbDetail.meta.title,
-            })
-
-            return sendJson(res, 200, {
-              ok: true,
-              kbItem: kbDetail,
-              original: updatedOrig ?? item,
-              warnings: warnings.slice(0, 8),
-            })
-          } finally {
-            if (tmpDir !== '') {
-              try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
-            }
-          }
-        } catch (e) {
-          sendErr(res, 500, '原件转入知识库失败：' + errText(e))
-        }
+        const converted = await convertOriginalToKnowledge(dataRoot, id, {
+          title: typeof body.title === 'string' ? body.title : undefined,
+          tags: body.tags,
+          summary: typeof body.summary === 'string' ? body.summary : undefined,
+          spawn: deps.spawn,
+          platform: deps.platform,
+          log: deps.log,
+        })
+        if (!converted.ok) return sendErr(res, converted.status, converted.error)
+        return sendJson(res, 200, {
+          ok: true,
+          kbItem: converted.kbItem,
+          original: converted.original,
+          warnings: converted.warnings,
+        })
       },
     },
     {
@@ -1254,45 +1445,10 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const dialog = projectOf(u) || targetOf(body)
         const unitId = typeof body.unitId === 'string' ? body.unitId.trim() : ''
-        if (dialog === '' || !existsSync(dialog)) return sendErr(res, 400, '项目路径无效')
-        if (unitId === '') return sendErr(res, 400, '缺少节点 ID')
         const rawIds = Array.isArray(body.ids) ? body.ids : []
-        const cleanIds: string[] = []
-        const seen = new Set<string>()
-        for (const raw of rawIds) {
-          const s = String(raw ?? '').trim()
-          const id = parseOrigInputId(s) ?? s
-          if (!isSafeOriginalId(id) || seen.has(id)) continue
-          if (getOriginalMeta(dataRoot, id) == null) continue
-          seen.add(id)
-          cleanIds.push(id)
-        }
-        try {
-          const out = await withLock(dialog, () => {
-            const loaded = load(dialog)
-            if (loaded.errors.length > 0) {
-              return { ok: false as const, code: 400, error: '项目板校验失败：' + loaded.errors.join('；') }
-            }
-            const node = loaded.board.nodes.find((n) => n.id === unitId)
-            if (node == null) {
-              return { ok: false as const, code: 404, error: '未找到节点：' + unitId }
-            }
-            const kept = (node.inputs ?? []).filter((inp) => parseOrigInputId(String(inp)) == null)
-            node.inputs = [...kept, ...cleanIds.map(formatOrigInput)]
-            node.updatedAt = new Date().toISOString()
-            const saved = save(dialog, loaded.board, {
-              backupFrom: loaded.from,
-              actor: 'human:orig-refs',
-              expectVersion: loaded.board.version,
-            })
-            return { ok: true as const, version: saved.version, inputs: node.inputs }
-          })
-          if (!out.ok) return sendErr(res, out.code, out.error)
-          invalidateStateSnapshot(dialog)
-          sendJson(res, 200, { ok: true, unitId, ids: cleanIds, version: out.version, inputs: out.inputs })
-        } catch (e) {
-          sendErr(res, 400, '更新节点原件关联失败：' + errText(e))
-        }
+        const out = await setProjectUnitOriginalRefs(dataRoot, dialog, unitId, rawIds)
+        if (!out.ok) return sendErr(res, out.status, out.error)
+        sendJson(res, 200, out)
       },
     },
     {
@@ -1301,32 +1457,16 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
         try {
           const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
           const known = dialogs.map((d) => ({ dir: d.dir, name: d.name }))
-          const scanned = scanAllProjectExports(known)
-
-          const qLower = (u.searchParams.get('q') ?? '').trim().toLowerCase()
-          const projFilterRaw = (u.searchParams.get('projectDir') ?? '').trim()
-          const projFilterKey = projFilterRaw !== '' ? normPathOf(resolve(projFilterRaw)) : ''
-          const catFilter = (u.searchParams.get('category') ?? '').trim().toLowerCase()
-          const kindFilter = (u.searchParams.get('kind') ?? '').trim().toLowerCase()
-
-          const filtered = scanned.items.filter((it) => {
-            if (projFilterKey !== '' && normPathOf(resolve(it.projectDir)) !== projFilterKey) return false
-            if (catFilter !== '' && catFilter !== 'all' && it.category !== catFilter) return false
-            if (kindFilter !== '' && kindFilter !== 'all' && it.kind !== kindFilter) return false
-            if (qLower !== '') {
-              const hay = `${it.fileName} ${it.projectName} ${it.rel}`.toLowerCase()
-              const terms = qLower.split(/\s+/).filter(Boolean)
-              for (const t of terms) {
-                if (!hay.includes(t)) return false
-              }
-            }
-            return true
+          const listed = listFilteredProjectExports(known, {
+            query: u.searchParams.get('q') ?? '',
+            projectDir: u.searchParams.get('projectDir') ?? '',
+            category: u.searchParams.get('category') ?? '',
+            kind: u.searchParams.get('kind') ?? '',
           })
-
           const payload: OriginalExportsListResponse = {
             ok: true,
-            items: filtered,
-            projects: scanned.projects,
+            items: listed.items,
+            projects: listed.projects,
           }
           sendJson(res, 200, payload)
         } catch (e) {
@@ -1396,33 +1536,23 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
         const dialog = targetOf(body)
         const rel = typeof body.rel === 'string' ? body.rel.trim() : ''
         const dialogs = listDialogs(deps.dialogsRoot ?? '', deps.stateDir, deps.workspaces, deps.projectRoot, deps.scenarioRoots)
-        const resolved = resolveSafeProjectExportFile(dialogs.map((d) => ({ dir: d.dir, name: d.name })), dialog, rel)
-        if (!resolved.ok) return sendErr(res, resolved.status, resolved.error)
-
-        try {
-          const buf = readFileSync(resolved.file.abs)
-          if (buf.length === 0) return sendErr(res, 400, '导出成稿内容为空，无法归档')
-          if (buf.length > MAX_ORIGINAL_BYTES) {
-            return sendErr(res, 413, `导出成稿超过 50MB 上限（当前 ${buf.length} 字节）`)
-          }
-          const catTag = resolved.file.category === 'assemble' ? '方案合稿' : '配套材料'
-          const defaultTags = [resolved.file.projectName, catTag]
-          const defaultNote = `来自项目「${resolved.file.projectName}」导出成稿`
-          const saved = saveOriginalUpload(dataRoot, {
-            fileName: resolved.file.fileName,
-            buffer: buf,
-            title: typeof body.title === 'string' && body.title.trim() !== '' ? body.title.trim() : undefined,
-            tags: body.tags !== undefined ? body.tags : defaultTags,
-            note: typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim() : defaultNote,
-          })
-          sendJson(res, 200, {
-            ok: true,
-            item: saved.item,
-            ...(saved.duplicateOf != null ? { duplicateOf: { id: saved.duplicateOf.id, title: saved.duplicateOf.title } } : {}),
-          })
-        } catch (e) {
-          sendErr(res, 400, '归档导出成稿到原件库失败：' + errText(e))
-        }
+        const archived = archiveProjectExportToOriginals(
+          dataRoot,
+          dialogs.map((d) => ({ dir: d.dir, name: d.name })),
+          {
+            projectDir: dialog,
+            rel,
+            title: typeof body.title === 'string' ? body.title : undefined,
+            tags: body.tags,
+            note: typeof body.note === 'string' ? body.note : undefined,
+          },
+        )
+        if (!archived.ok) return sendErr(res, archived.status, archived.error)
+        sendJson(res, 200, {
+          ok: true,
+          item: archived.item,
+          ...(archived.duplicateOf != null ? { duplicateOf: archived.duplicateOf } : {}),
+        })
       },
     },
     {

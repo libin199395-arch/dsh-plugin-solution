@@ -22,8 +22,8 @@ import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, removeInstructionText, writ
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { assetRootOf, deleteOutputFiles, errText, projectOf, readBody, recordSubagentBillingAsync, sameOrigin, sendErr, sendJson, targetOf, type RouteDeps, type RouteHandler } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
-import { assetMimeOf, attachPptThemeLogoUrls, collectPptFormVarsForRoute, DELIVERABLE_IMPORT_MAX_BYTES, DELIVERABLE_MODULE_ID, DELIVERABLE_TEMPLATE_MAX_BYTES, ensureDeliverableModule, listChapterCandidates, nextDeliverableId, parseDepsInput, PPT_UPLOAD_MAX_BYTES, preparePptxSvgAndLogos, previewGlobalDeliverableTemplate, readRawDocxBody, resolveSafeProjectImageAbs, safeReadPrompt, scanProjectPptImages } from './deliverables-helpers.js'
-export { assetMimeOf, attachPptThemeLogoUrls, type ChapterCandidate, collectPptFormVarsForRoute, DELIVERABLE_IMPORT_MAX_BYTES, DELIVERABLE_MODULE_ID, DELIVERABLE_TEMPLATE_MAX_BYTES, ensureDeliverableModule, listChapterCandidates, nextDeliverableId, parseDepsInput, PPT_UPLOAD_MAX_BYTES, preparePptxSvgAndLogos, previewGlobalDeliverableTemplate, type ProjectPptImageItem, readRawDocxBody, resolveSafeProjectImageAbs, safeReadPrompt, scanProjectPptImages } from './deliverables-helpers.js'
+import { assetMimeOf, attachPptThemeLogoUrls, collectPptFormVarsForRoute, DELIVERABLE_IMPORT_MAX_BYTES, DELIVERABLE_MODULE_ID, DELIVERABLE_TEMPLATE_MAX_BYTES, ensureDeliverableModule, exportDeliverableArtifact, listChapterCandidates, listDeliverableOutputFiles, nextDeliverableId, parseDepsInput, PPT_UPLOAD_MAX_BYTES, preparePptxSvgAndLogos, previewGlobalDeliverableTemplate, readRawDocxBody, resolveSafeProjectImageAbs, safeReadPrompt, scanProjectPptImages } from './deliverables-helpers.js'
+export { assetMimeOf, attachPptThemeLogoUrls, type ChapterCandidate, collectPptFormVarsForRoute, DELIVERABLE_IMPORT_MAX_BYTES, DELIVERABLE_MODULE_ID, DELIVERABLE_TEMPLATE_MAX_BYTES, type DeliverableOutputFileItem, ensureDeliverableModule, exportDeliverableArtifact, type ExportDeliverableArtifactDeps, type ExportDeliverableArtifactResult, listChapterCandidates, listDeliverableOutputFiles, type ListDeliverableOutputFilesResult, nextDeliverableId, parseDepsInput, PPT_UPLOAD_MAX_BYTES, preparePptxSvgAndLogos, previewGlobalDeliverableTemplate, type ProjectPptImageItem, readRawDocxBody, resolveSafeProjectImageAbs, safeReadPrompt, scanProjectPptImages } from './deliverables-helpers.js'
 
 export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
   const assetRoot = assetRootOf(deps)
@@ -763,20 +763,21 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog 与 id')
-        try {
-          const { board } = load(project)
-          const built = await buildDeliverableDocxAsync(board, project, assetRoot, id, { log: deps.log })
-          return sendJson(res, 200, {
-            ok: true,
-            docxPath: built.docxPath,
-            relPath: built.relPath,
-            size: built.bytes.byteLength,
-            warnings: built.warnings,
-          })
-        } catch (e) {
-          return sendErr(res, 500, '导出 Word 失败：' + errText(e))
-        }
+        const r = await exportDeliverableArtifact(
+          { assetRoot, scenarioRoots, spawn: deps.spawn, hostConvertPdf: deps.hostConvertPdf, log: deps.log },
+          project,
+          id,
+          'docx',
+        )
+        if (!r.ok) return sendErr(res, r.code, r.error)
+        if (r.format !== 'docx') return sendErr(res, 500, '导出 Word 结果异常')
+        return sendJson(res, 200, {
+          ok: true,
+          docxPath: r.docxPath,
+          relPath: r.relPath,
+          size: r.size,
+          warnings: r.warnings,
+        })
       },
     },
     {
@@ -787,26 +788,22 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog 与 id')
-        try {
-          const { board } = load(project)
-          const out = await exportDeliverablePdf(board, project, assetRoot, id, {
-            spawn: deps.spawn,
-            hostConvert: deps.hostConvertPdf,
-            cwd: project,
-            log: deps.log,
-          })
-          return sendJson(res, 200, {
-            ok: out.pdf.ok,
-            ...(out.pdf.ok ? { pdfPath: out.pdfPath, relPdf: out.relPdf } : {}),
-            engine: out.pdf.engine,
-            reason: out.pdf.ok ? undefined : out.pdf.reason,
-            error: out.pdf.ok ? undefined : out.pdf.error,
-            warnings: out.warnings,
-          })
-        } catch (e) {
-          return sendErr(res, 500, '导出 PDF 失败：' + errText(e))
-        }
+        const r = await exportDeliverableArtifact(
+          { assetRoot, scenarioRoots, spawn: deps.spawn, hostConvertPdf: deps.hostConvertPdf, log: deps.log },
+          project,
+          id,
+          'pdf',
+        )
+        if (!r.ok) return sendErr(res, r.code, r.error)
+        if (r.format !== 'pdf') return sendErr(res, 500, '导出 PDF 结果异常')
+        return sendJson(res, 200, {
+          ok: r.pdfOk,
+          ...(r.pdfOk ? { pdfPath: r.pdfPath, relPdf: r.relPdf } : {}),
+          engine: r.engine,
+          reason: r.reason,
+          error: r.error,
+          warnings: r.warnings,
+        })
       },
     },
     {
@@ -817,73 +814,23 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog 与 id')
-        return withLock(project, async () => {
-          try {
-            const { board } = load(project)
-            const unit = board.nodes.find((n) => n.id === id)
-            if (unit == null) return sendErr(res, 404, '找不到配套材料节点：' + id)
-            if (!isDeliverableUnit(board, unit)) return sendErr(res, 400, '该节点不是独立配套材料：' + id)
-            const st = readDeliverableState(project, id)
-            if (deliverableKindOf(project, unit, st) !== 'ppt') {
-              return sendErr(res, 400, '该配套材料不是 PPT 汇报类型：' + id)
-            }
-            let deck = readPptDeck(project, id, unit.title)
-            if (body.deck != null && typeof body.deck === 'object') {
-              deck = writePptDeck(project, id, normalizePptDeck(body.deck, unit.title))
-              if (deck.title.trim() !== '' && deck.title !== unit.title) {
-                unit.title = deck.title
-                unit.updatedAt = new Date().toISOString()
-                save(project, board, { actor: 'human:deliverable-export-pptx' })
-                invalidateStateSnapshot(project)
-              }
-            }
-            const formVars = collectPptFormVarsForRoute(project, board, deps.scenarioRoots, assetRoot)
-            const loadImage = (rel: string): Uint8Array | null => {
-              const hit = resolveSafeProjectImageAbs(project, rel)
-              if (hit == null) return null
-              try {
-                const buf = readFileSync(hit.abs)
-                return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-              } catch {
-                return null
-              }
-            }
-            const resolvedTheme = resolvePptTheme(assetRoot, deck.themeId)
-            const imageRels = deck.slides
-              .map((s) => s.image?.rel?.trim() ?? '')
-              .filter((r) => r !== '')
-            const { svgPngMap, logoOpts } = await preparePptxSvgAndLogos(
-              resolvedTheme,
-              imageRels,
-              loadImage,
-              join(project, '.plan-board', 'svg-cache'),
-            )
-            const bytes = generatePptxBuffer(deck, formVars, {
-              loadImage,
-              rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
-              themeSpec: resolvedTheme.spec,
-              ...logoOpts,
-            })
-            const stem = safeNamePart(deck.title || unit.title || id) || '汇报材料'
-            const fileName = stem + '.pptx'
-            const outDir = deliverableOutDir(project)
-            mkdirSync(outDir, { recursive: true })
-            const pptxPath = join(outDir, fileName)
-            writeFileAtomic(pptxPath, bytes)
-            const relPath = DELIVERABLE_OUT_REL + '/' + fileName
-            return sendJson(res, 200, {
-              ok: true,
-              pptxPath,
-              relPath,
-              fileName,
-              size: bytes.byteLength,
-              slides: deck.slides.length,
-              deck,
-            })
-          } catch (e) {
-            return sendErr(res, 500, '导出 PPTX 失败：' + errText(e))
-          }
+        const r = await exportDeliverableArtifact(
+          { assetRoot, scenarioRoots, spawn: deps.spawn, hostConvertPdf: deps.hostConvertPdf, log: deps.log },
+          project,
+          id,
+          'pptx',
+          { deck: body.deck },
+        )
+        if (!r.ok) return sendErr(res, r.code, r.error)
+        if (r.format !== 'pptx') return sendErr(res, 500, '导出 PPTX 结果异常')
+        return sendJson(res, 200, {
+          ok: true,
+          pptxPath: r.pptxPath,
+          relPath: r.relPath,
+          fileName: r.fileName,
+          size: r.size,
+          slides: r.slides,
+          deck: r.deck,
         })
       },
     },
@@ -891,53 +838,15 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
       match: (method, sub) => method === 'GET' && sub === '/deliverable/files',
       run: async (_req, res, u) => {
         const project = projectOf(u)
-        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const outDir = resolve(deliverableOutDir(project))
-        let dirExists = false
-        try { dirExists = existsSync(outDir) && statSync(outDir).isDirectory() } catch { dirExists = false }
-        if (!dirExists) {
-          return sendJson(res, 200, {
-            ok: true,
-            outDir,
-            dirExists: false,
-            dir: outDir,
-            exists: false,
-            files: [],
-          })
-        }
-        const rows: Array<{ name: string; ext: '.docx' | '.pdf' | '.pptx'; rel: string; abs: string; bytes: number; mtime: string; mtimeMs: number }> = []
-        try {
-          for (const name of readdirSync(outDir)) {
-            if (name.startsWith('~$') || name.startsWith('.')) continue
-            const ext = extname(name).toLowerCase()
-            if (ext !== '.docx' && ext !== '.pdf' && ext !== '.pptx') continue
-            const abs = join(outDir, name)
-            try {
-              const st = statSync(abs)
-              if (!st.isFile()) continue
-              rows.push({
-                name,
-                ext,
-                rel: DELIVERABLE_OUT_REL + '/' + name,
-                abs,
-                bytes: st.size,
-                mtime: st.mtime.toISOString(),
-                mtimeMs: st.mtimeMs,
-              })
-            } catch { /* skip unreadable */ }
-          }
-        } catch (e) {
-          return sendErr(res, 500, '读取配套材料成品目录失败：' + errText(e))
-        }
-        rows.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name, 'zh-Hans-CN')))
-        const files = rows.map(({ name, ext, rel, abs, bytes, mtime }) => ({ name, ext, rel, abs, bytes, mtime }))
+        const r = listDeliverableOutputFiles(project)
+        if (!r.ok) return sendErr(res, r.code, r.error)
         return sendJson(res, 200, {
           ok: true,
-          outDir,
-          dirExists: true,
-          dir: outDir,
-          exists: true,
-          files,
+          outDir: r.outDir,
+          dirExists: r.dirExists,
+          dir: r.outDir,
+          exists: r.dirExists,
+          files: r.files,
         })
       },
     },

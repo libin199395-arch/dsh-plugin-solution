@@ -42,7 +42,7 @@ import { ArtifactEditModal } from './artifact-edit.js'
 import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, UiIcon, useMobileNarrow, type Mod } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { VersionDiffModalHeader, useMediaQueryMatch } from './version-diff-header.js'
-import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
+import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem, orderedModChildren } from '../headingnum.js'
 import {
   computeModTreeFoldState, getModTreeFoldLabels, stepCollapseModTree, stepExpandModTree,
   type ModTreeFoldNode,
@@ -1107,11 +1107,13 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const statById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes])
   const hasTree = Array.isArray(props.mods) && props.mods.length > 0
 
+  type VcTreeLeaf = NodeStat & { readonly boardOrder?: number }
   type VcTreeMod = {
     id: string
     title: string
     doc?: boolean
-    leaves: NodeStat[]
+    readonly boardOrder?: number
+    leaves: VcTreeLeaf[]
     children: VcTreeMod[]
   }
 
@@ -1139,15 +1141,24 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       for (const m of list) {
         const mNum = treeNums?.[m.id] ?? ''
         const mHit = ancMatch || (k !== '' && (mNum + ' ' + m.title).toLowerCase().includes(k))
-        const leaves: NodeStat[] = []
+        const leaves: VcTreeLeaf[] = []
         for (const tn of m.nodes) {
           const st = statById.get(tn.id)
           if (st == null) continue
-          if (matchLeaf(st, mHit)) leaves.push(st)
+          if (matchLeaf(st, mHit)) {
+            leaves.push(tn.boardOrder != null ? { ...st, boardOrder: tn.boardOrder } : st)
+          }
         }
         const children = walk(m.children, mHit)
         if (leaves.length > 0 || children.length > 0) {
-          out.push({ id: m.id, title: m.title, doc: m.doc, leaves, children })
+          out.push({
+            id: m.id,
+            title: m.title,
+            doc: m.doc,
+            ...(m.boardOrder != null ? { boardOrder: m.boardOrder } : {}),
+            leaves,
+            children,
+          })
         }
       }
       return out
@@ -1968,8 +1979,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       isCollapsed
         ? null
         : h('div', { className: 'sw-vc-tkids' },
-          ...m.leaves.map((leaf) => renderLeafRow(leaf, level + 1)),
-          ...m.children.map((child) => renderTreeMod(child, level + 1)),
+          ...orderedModChildren(m.leaves, m.children).map((entry) =>
+            entry.kind === 'node'
+              ? renderLeafRow(entry.item, level + 1)
+              : renderTreeMod(entry.item, level + 1),
+          ),
         ),
     )
   }

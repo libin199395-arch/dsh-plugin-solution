@@ -15,11 +15,19 @@ import { findEmptyDraftTargets } from './preview-node-delete.js'
 import type { DocPreviewResult } from '../docgen.js'
 import type { BodyPage } from './assemblepreview-paginate.js'
 import type { PreviewSelBarState } from './block-selection-delete.js'
+export {
+  reconcileDraftsAfterExternalReload,
+  type ReconcilableCoverDraft,
+  type ReconcilableDraft,
+  type ReconcilableNodeDraft,
+  type ReconcileDraftsResult,
+} from './preview-draft-reconcile.js'
 
 export const ZOOM_STEPS = [0.35, 0.5, 0.65, 0.75, 0.9, 1, 1.25, 1.5, 1.75, 2]
 
 export interface AssemblePreviewModalProps {
   dir: string
+  projectName?: string
   toast: (s: string) => void
   /** 点「确认合稿」：叠加或进入现有 AssembleSheet（审阅模式下自动勾选修订留痕版） */
   onProceedAssemble: (opts?: { trackChanges?: boolean }) => void
@@ -351,7 +359,15 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     setDrafts((prev) => ({ ...prev, __cover__: initCover }))
     try {
       const [cj, catJ] = await Promise.all([
-        apiGet<{ ok?: boolean; md?: string; type?: string; id?: string; lines?: CoverPreviewLineLite[]; error?: string }>(
+        apiGet<{
+          ok?: boolean
+          md?: string
+          type?: string
+          id?: string
+          current?: { id?: string; name?: string } | null
+          lines?: CoverPreviewLineLite[]
+          error?: string
+        }>(
           API + '/cover?dialog=' + encodeURIComponent(props.dir),
         ),
         apiGet<{ ok?: boolean; fields?: ProjectFormCatalogLite['fields']; tables?: ProjectFormCatalogLite['tables'] }>(
@@ -387,7 +403,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
             loading: false,
             md,
             origMd: md,
-            coverType: String(cj.id ?? cj.type ?? ''),
+            coverType: String(cj.current?.id ?? cj.current?.name ?? cj.id ?? cj.type ?? ''),
             lines: Array.isArray(cj.lines) ? cj.lines : [],
             formCatalog: catalog,
           },
@@ -433,7 +449,12 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       }
       try {
         if (d.kind === 'cover') {
-          const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/cover', {
+          const j = await apiPost<{
+            ok?: boolean
+            error?: string
+            current?: { id?: string; name?: string } | null
+            saved?: { id?: string; name?: string }
+          }>(API + '/cover', {
             dialog: props.dir,
             type: d.coverType,
             md: d.md,
@@ -442,6 +463,21 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
             failedKeys.add(d.key)
             errors.push('封面：' + String(j.error ?? '保存失败'))
             continue
+          }
+          const nextCoverType = String(j.current?.id || j.current?.name || j.saved?.id || j.saved?.name || d.coverType || '')
+          if (nextCoverType !== d.coverType) {
+            const curCov = draftsRef.current.__cover__
+            if (curCov != null && curCov.kind === 'cover') {
+              draftsRef.current = {
+                ...draftsRef.current,
+                __cover__: { ...curCov, coverType: nextCoverType },
+              }
+            }
+            setDrafts((prev) => {
+              const cur = prev.__cover__
+              if (cur == null || cur.kind !== 'cover') return prev
+              return { ...prev, __cover__: { ...cur, coverType: nextCoverType } }
+            })
           }
           savedCount += 1
         } else {

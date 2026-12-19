@@ -9,6 +9,8 @@ import { outputAbs, projectKey, withinDialog } from '../artifact.js'
 import { limitsFrom, type AttachmentService, type ImageMediaType } from '../attach.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import type { DriverDeps } from '../driver.js'
+import type { ExportPdfOpts } from '../pdfexport.js'
+import type { SpawnFn } from '../spawn.js'
 import { addUnit } from '../edit.js'
 import { isInside } from '../editmedia.js'
 import { formOutputAbs, formOutputRel } from '../form.js'
@@ -31,15 +33,20 @@ import { parseXlsxFile } from '../xlsxparse.js'
 export interface HostToolsDeps {
   stateDir: string
   dataRoot?: string
+  sharedRoot?: string
   dialogsRoot: string
   projectRoot: string
   scenarioRoots: string[]
   workspaces?: WorkspaceBridge
   driver?: DriverDeps
+  spawn?: SpawnFn
+  hostConvertPdf?: ExportPdfOpts['hostConvert']
+  platform?: NodeJS.Platform
   usage?: {
     read: (sessionId: string) => Promise<UsageEntry | null>
   }
-  cloudDaemon?: Pick<CloudSyncDaemon, 'notifyLocalProjectWrite'> & Partial<Pick<CloudSyncDaemon, 'notifyLocalAssetsWrite'>>
+  cloudDaemon?: Pick<CloudSyncDaemon, 'notifyLocalProjectWrite'>
+    & Partial<Pick<CloudSyncDaemon, 'notifyLocalAssetsWrite' | 'onProjectRenamedLocally'>>
   resolveScenario?: (board: Board) => Scenario | null
   log?: (msg: string, data?: Record<string, unknown>) => void
 }
@@ -67,6 +74,11 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_read_skill',
   'solution_personal_notes',
   'solution_search_units',
+  'solution_eval_calc',
+  'solution_versions',
+  'solution_revisions',
+  'solution_knowledge',
+  'solution_originals',
 ] as const
 
 export interface ProjectCandidate {

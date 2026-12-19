@@ -37,7 +37,28 @@ import {
   projectCoverEditItemSchema,
   projectCoverReadSchema,
 } from './project-cover-actions.js'
+import {
+  formatPatchParamSchema,
+  handleProjectFormatAction,
+  isProjectFormatAction,
+  isProjectFormatReadOnlyAction,
+  projectFooterOverrideParamSchema,
+  projectFormatIdParamSchema,
+  projectFormatReadSchema,
+  projectHeaderOverrideParamSchema,
+  renderProjectFormatMarkdown,
+  type ProjectFormatReadView,
+} from './format-tools.js'
 import { handleProjectExtraAction, isProjectExtraAction } from './project-extra-actions.js'
+import {
+  batchReplaceDetailSchema,
+  handleProjectOpsAction,
+  isProjectOpsAction,
+  isProjectOpsReadOnlyAction,
+  outputFileSummarySchema,
+  projectMetaSummarySchema,
+  renderProjectOpsExtraLines,
+} from './project-ops-actions.js'
 import {
   describeProjectForms,
   formatUnsubmittedFormsWarning,
@@ -510,10 +531,23 @@ function resolveTargetPptDeliverable(
   return { ok: false, error: '该项目有多份 PPT 汇报材料，请明确传入 deliverableId 或 deliverableTitle：' + all.map((d) => d.id + '(' + d.title + ')').join('、') }
 }
 
+const addUnitChildItemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    title: { type: 'string', required: true, description: '子节标题（非空）' },
+    mode: { type: 'string', enum: ['generated', 'fixed'], description: '可选：子节执行方式（默认 generated 生成类，或 fixed 固定模板）' },
+    prompt: { type: 'string', description: '可选：生成类子节的写作指令' },
+    content: { type: 'string', description: '可选：固定模板正文（mode="fixed"）或生成类子节直接落盘的初始正文（mode="generated"，写入后自动归档 v1 并标为已完成待确认态）' },
+    deps: { type: 'array', items: { type: 'string' }, description: '可选：前置依赖节点 ID、章节编号或标题数组' },
+    tags: { type: 'array', items: { type: 'string' }, description: '可选：子节标签数组' },
+  },
+} as const
+
 export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_action',
-    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目指定章下新增一节：支持生成类 prompt 自动保底格式协议或固定模板 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_ppt 与 read_deliverable 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
+    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、read_format（只读查看当前项目生效合稿格式、绑定来源、已定制模块清单 customSections、页眉页脚覆盖、页面/正文/标题/表格/独立成页规则及全局可用格式清单）、edit_format（受控修改当前项目合稿格式绑定 formatId / resetFormat、通过 formatPatch 就地定制本项目任意版式模块（page/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/toc/header/footer）、或传 resetOverrides=true 一键恢复继承基准格式，仅影响本项目 _源/格式.json 绝不改动全局格式库）、assemble_doc（触发整册或 scopeUnits 局部合稿生成 Word，支持 autoSign 一键确认待定稿章节并合稿（默认 true，传 false 严格拦截）、trackChanges 修订留痕版、withPdf 同步转 PDF、refreshToc 校准目录页码、指定 formatId/includeCover/includeToc，或传 file 将已有合稿 Word 转为 PDF，支持裸文件名）、list_assembled_files（只读查看项目 成果/ 下已生成的合稿 Word/PDF/Excel 成品清单）、export_deliverable（exportFormat="list" 时只读查配套材料成品清单；为 docx/pdf/pptx 时导出对应配套材料成品）、update_project_meta（重命名项目与可选同步改目录、设置/清空分类与星标、切换/解绑场景）、rename_unit（修改章/节标题并安全跟随重命名任务节产物）、move_unit（按 parent/beforeUnit/afterUnit/index 调整章/节排序与归属）、set_unit_instruction（修改或 reset=true 重置单项目节点写作指令）、sign_units（批量确认定稿并写入产物留底，支持章名自动展开已完成节点）、reject_units（附原因批量退回节点并触发重跑）、review_unit（触发单节 AI 质量审查）、batch_replace（跨多节一次性原子查找替换、自动建版本快照并重算 Markdown 表格公式）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目新增章/子章或任务节：支持 nodeType="module"|"task"、beforeUnit/afterUnit/insertPosition 精确定位与 doc/prepend 前置章；需新建章/子章并带初始节点与正文时直接传 nodeType="module" + afterUnit/beforeUnit + children 一步完成；生成类节传入 content 可直接落盘初始正文并归档 v1、标为已完成待确认态，传 prompt 自动保底格式协议；固定模板节支持 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_format、read_ppt、read_deliverable、list_assembled_files 与 export_deliverable(exportFormat="list") 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
     parameters: {
       action: {
         type: 'string',
@@ -523,6 +557,19 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           'attach_material',
           'read_cover',
           'edit_cover',
+          'read_format',
+          'edit_format',
+          'assemble_doc',
+          'list_assembled_files',
+          'export_deliverable',
+          'update_project_meta',
+          'rename_unit',
+          'move_unit',
+          'set_unit_instruction',
+          'sign_units',
+          'reject_units',
+          'review_unit',
+          'batch_replace',
           'set_unit_template',
           'start_run',
           'run_unit',
@@ -541,21 +588,39 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         description: '项目内动作类型',
       },
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', description: '可选：目标节点 unitId 或节点标题（fill_form 省略时自动多表单分派；set_unit_template / run_unit / regen_unit / update_unit_deps 使用）' },
+      unit: { type: 'string', description: '可选：目标节点 unitId、章节编号或标题（fill_form 省略时自动多表单分派；rename_unit / move_unit / set_unit_instruction / review_unit / set_unit_template / run_unit / regen_unit / update_unit_deps 使用）' },
       files: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时要正规入库到项目 素材库/ 的白名单聊天上传参考文档文件名列表' },
-      units: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时同时把入库文件绑定到指定节点（节点 id 或标题列表）的取材清单 inputs；不传则仅放入项目素材库' },
+      units: { type: 'array', items: { type: 'string' }, description: '可选：attach_material / sign_units / reject_units / batch_replace 的目标节点列表（支持节点 ID/编号/标题或章名展开；batch_replace 省略时自动扫描全项目命中节点）' },
       chapter: { type: 'string', description: '可选：attach_material 时同时把入库文件绑定到指定章（模块 id 或标题）下全部任务节点的取材清单 inputs' },
       submit: { type: 'boolean', description: '可选：fill_form 时设为 true，经用户确认后直接正式提交表单产出 _源/*.md 并标为已完成确认态（必填项未齐时自动退回草稿并列出缺失项）；默认 false 仅写入草稿' },
-      parent: { type: 'string', description: '可选：add_unit 时的目标父章（支持章 ID、章节编号或章标题）' },
-      title: { type: 'string', description: '可选：add_unit 时的新节标题，或 edit_deliverable 时的新配套材料标题' },
-      prompt: { type: 'string', description: '可选：add_unit（mode="generated"）时的写作指令（自动规范化并保底工作台格式协议）' },
-      content: { type: 'string', description: '可选：set_unit_template / add_unit（mode="fixed"）时的固定模板正文、edit_deliverable 时的 Word 配套材料模板正文，或 edit_cover 时的全量项目封面 Markdown 正文（上限 200 KB）' },
+      nodeType: { type: 'string', enum: ['task', 'module'], description: '可选：add_unit 时的新建节点类型（task 任务节，默认；module 章或子章）' },
+      parent: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '可选：add_unit / move_unit 时的目标父章（支持章 ID、章节编号或章标题；add_unit 且 nodeType="module" 时省略或传 null/空串表示顶层一级章，传 beforeUnit/afterUnit 时可省略以自动继承参考节点父章；move_unit 移动章到顶层时传 null 或空串）' },
+      beforeUnit: { type: 'string', description: '可选：add_unit / move_unit 时将目标插到指定节点或章之前（支持 ID/编号/标题，与 afterUnit 互斥）' },
+      afterUnit: { type: 'string', description: '可选：add_unit / move_unit 时将目标插到指定节点或章之后（支持 ID/编号/标题，与 beforeUnit 互斥）' },
+      insertPosition: { type: 'string', enum: ['start', 'end'], description: '可选：add_unit 未传 beforeUnit/afterUnit 时的插入位置（start 置于目标层开头 / end 追加到目标层末尾，默认 end）' },
+      doc: { type: 'boolean', description: '可选：add_unit（nodeType="module" 建顶层前置章）时传 false 表示过程/前置章（不进正文目录与合稿）' },
+      prepend: { type: 'boolean', description: '可选：add_unit（nodeType="module" 建顶层前置章）时传 true 表示置顶插入' },
+      children: {
+        type: 'array',
+        items: addUnitChildItemSchema,
+        description: '可选：add_unit（nodeType="module"）建章/子章时一步附带的初始子节清单（1–20 项），同一审批卡内原子创建并支持为子节直接落盘初始正文',
+      },
+      index: { type: 'integer', description: '可选：move_unit 时在目标父章下的 0 起始插入序号' },
+      title: { type: 'string', description: '可选：add_unit / rename_unit 时的新标题，或 edit_deliverable 时的新配套材料标题' },
+      prompt: { type: 'string', description: '可选：add_unit（mode="generated"）或 set_unit_instruction 时的写作指令' },
+      content: { type: 'string', description: '可选：add_unit（mode="generated" 时直接落盘初始正文并归档 v1；mode="fixed" 时为固定模板正文）、set_unit_template 时的固定模板正文、edit_deliverable 时的 Word 配套材料模板正文，或 edit_cover 时的全量项目封面 Markdown 正文（上限 200 KB）' },
       edits: {
         type: 'array',
         items: projectCoverEditItemSchema,
         description: '可选：edit_cover 时的局部精确替换规则数组（推荐用于修改封面日期、单位名等局部文案而不破坏排版块，与 content 二选一）',
       },
       coverType: { type: 'string', description: '可选：read_cover / edit_cover 时指定基准全局封面模板名称或 ID（省略时自动沿用当前项目封面副本或表单选中的 cover.type）' },
+      formatId: projectFormatIdParamSchema,
+      resetFormat: { type: 'boolean', description: '可选：edit_format 时设为 true 以清除项目级绑定格式，恢复跟随场景/全局默认' },
+      formatPatch: formatPatchParamSchema,
+      resetOverrides: { type: 'boolean', description: '可选：edit_format 时设为 true 以一次性清空本项目全部专属格式定制（header/footer/custom），恢复完全继承基准格式' },
+      header: projectHeaderOverrideParamSchema,
+      footer: projectFooterOverrideParamSchema,
       mode: { type: 'string', enum: ['fixed', 'generated'], description: '可选：set_unit_template 或 add_unit 时的节点执行方式（fixed 固定模板 / generated 生成类）' },
       deps: { type: 'array', items: { type: 'string' }, description: '可选：add_unit / update_unit_deps / edit_deliverable 时的前置依赖节点 ID 或标题数组（空数组表示清空）' },
       tags: { type: 'array', items: { type: 'string' }, description: '可选：add_unit 时的新节标签数组' },
@@ -589,9 +654,33 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       slides: { type: 'array', items: pptSlideParamSchema, description: '可选：create_deliverable（deliverableKind="ppt"）一步成稿或 edit_ppt（replace_slides）时的完整幻灯片数组（1–40 页）' },
       allowLargeShrink: { type: 'boolean', description: '可选：replace_slides 时若页数锐减超过 70%（原页数 > 5）需显式传 true 放行' },
       confirmToken: { type: 'string', description: '可选：两阶段硬授权令牌（IM 会话内须原样传回上轮预览返回的 confirmToken）' },
-      view: { type: 'string', enum: ['project', 'deliverables', 'versions', 'assemble'], description: '可选：open_view 时的目标视图' },
+      view: { type: 'string', enum: ['project', 'deliverables', 'versions', 'assemble', 'assemble_history'], description: '可选：open_view 时的目标视图（assemble 为合稿预览，assemble_history 为历史成稿清单）' },
       overwriteCustom: { type: 'boolean', description: '可选：match_library 时是否覆盖已有用户手工定制指令（默认 false，跳过已有自定义指令的节点）' },
       addPrereqs: { type: 'boolean', description: '可选：match_library 时若项目缺失前置环节，是否同步无损补齐前置环节（默认 false，不改动已有正文与确认状态）' },
+      note: { type: 'string', description: '可选：sign_units 时的确认备注，或 batch_replace 时的版本历史备注' },
+      reasons: { type: 'array', items: { type: 'string' }, description: '可选：reject_units 时的退回修改原因列表（至少 1 条）' },
+      regen: { type: 'boolean', description: '可选：reject_units 时是否撤回已确认标记并清理对话历史（默认 false）' },
+      autoRun: { type: 'boolean', description: '可选：reject_units 时退回后是否自动触发重跑（默认 true）' },
+      file: { type: 'string', description: '可选：assemble_doc 时传入项目 成果/ 下已有 .docx 相对路径或裸文件名（如 V1.0_示例.docx）以直接转为 PDF' },
+      autoSign: { type: 'boolean', description: '可选：assemble_doc 时若合稿范围内存在未确认/待重确认且非生成中的章节，是否在用户点击确认执行时一并确认定稿后再合稿（默认 true，与工作台「一键全部确认并合稿」一致；传 false 则严格拦截）' },
+      trackChanges: { type: 'boolean', description: '可选：assemble_doc 时是否同步生成修订留痕版 Word（默认 false）' },
+      baseline: { type: 'string', description: '可选：assemble_doc 开启 trackChanges 时的对照基准（last_merge / node_prev / merge:<N>）' },
+      revisionAuthor: { type: 'string', description: '可选：assemble_doc 修订留痕作者名（默认 方案工作台）' },
+      withPdf: { type: 'boolean', description: '可选：assemble_doc 时是否同步导出 PDF（默认 false）' },
+      refreshToc: { type: 'boolean', description: '可选：assemble_doc 时是否调用外部引擎校准目录精确页码（默认 false）' },
+      includeCover: { type: 'boolean', description: '可选：assemble_doc 局部合稿时是否包含封面（默认 true）' },
+      includeToc: { type: 'boolean', description: '可选：assemble_doc 局部合稿时是否包含目录（默认 true）' },
+      exportFormat: { type: 'string', enum: ['docx', 'pdf', 'pptx', 'list'], description: '可选：export_deliverable 的导出格式（list 只读查成品清单，docx/pdf/pptx 导出对应成品）' },
+      projectName: { type: 'string', description: '可选：update_project_meta 时的新项目名称' },
+      renameDir: { type: 'boolean', description: '可选：update_project_meta 修改 projectName 时是否同步重命名项目目录（默认 true）' },
+      category: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '可选：update_project_meta 时的项目分类标签（传 null 或空串清空分类）' },
+      starred: { type: 'boolean', description: '可选：update_project_meta 时的星标置顶状态' },
+      scenario: { type: 'string', description: '可选：update_project_meta 时切换绑定的场景名称/ID（传空串解绑）' },
+      query: { type: 'string', description: '可选：batch_replace 时的查找关键词（非空，<= 200 字符）' },
+      replacement: { type: 'string', description: '可选：batch_replace 时的替换文本（允许空串，<= 2000 字符）' },
+      caseSensitive: { type: 'boolean', description: '可选：batch_replace 时是否区分大小写（默认 false）' },
+      includeSvg: { type: 'boolean', description: '可选：batch_replace 时是否同步替换引用或主产物 SVG 图内文字（默认 false）' },
+      keepConfirmed: { type: 'boolean', description: '可选：batch_replace 时对原已确认节点是否保留确认态（默认 false）' },
       confirmed: { type: 'boolean', description: '确认标志：写操作与调度操作须获用户明确同意后传 true；未传或 false 仅返回待确认预览' },
     },
     output: {
@@ -663,7 +752,19 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             },
           },
           deliverableId: { type: 'string' },
+          outputFile: { type: 'string' },
+          outputBytes: { type: 'integer' },
+          revisionOutput: { type: 'string' },
+          pdfOutput: { type: 'string' },
+          pdfStatus: { type: 'string' },
+          assembledFiles: { type: 'array', items: outputFileSummarySchema },
+          deliverableFiles: { type: 'array', items: outputFileSummarySchema },
+          projectMeta: projectMetaSummarySchema,
+          replacedCount: { type: 'integer' },
+          formulaFixed: { type: 'integer' },
+          replaceDetails: { type: 'array', items: batchReplaceDetailSchema },
           projectCover: projectCoverReadSchema,
+          projectFormat: projectFormatReadSchema,
           deliverable: {
             type: 'object',
             additionalProperties: false,
@@ -820,6 +921,10 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             lines.push('', `> ${pc.hint}`)
           }
         }
+        if (value.projectFormat != null) {
+          lines.push(renderProjectFormatMarkdown(value.projectFormat as unknown as ProjectFormatReadView))
+        }
+        lines.push(...renderProjectOpsExtraLines(value as unknown as Record<string, unknown>))
         if (value.deliverable != null) {
           const d = value.deliverable
           lines.push(`- Word 配套材料：《${d.title}》（${d.id}，状态：${d.status}，依赖：${d.deps.length > 0 ? d.deps.join('、') : '无'}）`)
@@ -873,7 +978,23 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
                 ? '已新增节点'
                 : value.action === 'update_unit_deps'
                   ? '已调整依赖节点'
-                  : '已派工节点'
+                  : value.action === 'sign_units'
+                    ? '已确认定稿节点'
+                    : value.action === 'reject_units'
+                      ? '已退回节点'
+                      : value.action === 'review_unit'
+                        ? '已触发审查节点'
+                        : value.action === 'rename_unit'
+                          ? '已重命名节点'
+                          : value.action === 'move_unit'
+                            ? '已调整位置节点'
+                            : value.action === 'set_unit_instruction'
+                              ? '已更新指令节点'
+                              : value.action === 'batch_replace'
+                                ? '已批量替换节点'
+                                : value.action === 'assemble_doc'
+                                  ? '已合稿节点'
+                                  : '已派工节点'
           lines.push(`- ${listLabel}（${value.affectedCount ?? value.affectedUnits.length} 项）：${value.affectedUnits.slice(0, 10).map((u) => `${u.unitId}(${u.title})`).join('、')}`)
         }
         if (value.action === 'start_run' && value.started === true) {
@@ -884,7 +1005,14 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
     },
     isConcurrencySafe: (args) => {
       const a = (args as { action?: string })?.action
-      return a === 'open_view' || a === 'read_ppt' || a === 'read_deliverable' || isProjectCoverReadOnlyAction(String(a ?? ''))
+      return (
+        a === 'open_view'
+        || a === 'read_ppt'
+        || a === 'read_deliverable'
+        || isProjectCoverReadOnlyAction(String(a ?? ''))
+        || isProjectFormatReadOnlyAction(String(a ?? ''))
+        || isProjectOpsReadOnlyAction(args as { action?: string; exportFormat?: string })
+      )
     },
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_project_action', exec)
@@ -909,6 +1037,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           deliverables: `打开「${projectName}」配套材料`,
           versions: `打开「${projectName}」版本管理`,
           assemble: `打开「${projectName}」合稿预览`,
+          assemble_history: `打开「${projectName}」历史成稿`,
         }
         const uiAction: ChatUiAction = view === 'project'
           ? { kind: 'open_project', label: viewLabel.project, project: projectDir, name: projectName }
@@ -949,14 +1078,39 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         ) as never
       }
 
-      // 1.5) 扩展项目动作（Word 配套材料读写生成 / 项目内加节与调依赖）
+      // 1.3) 项目级合稿格式读写（read_format 只读 / edit_format 受控写 _源/格式.json，绝不改动全局格式库）
+      if (isProjectFormatAction(action)) {
+        return await handleProjectFormatAction(
+          { deps, exec, projectDir, projectName, board },
+          {
+            action,
+            formatId: args.formatId,
+            resetFormat: args.resetFormat,
+            header: args.header,
+            footer: args.footer,
+            formatPatch: args.formatPatch,
+            resetOverrides: args.resetOverrides === true,
+            confirmed: args.confirmed === true,
+            confirmToken: args.confirmToken,
+          },
+        ) as never
+      }
+
+      // 1.5) 扩展项目动作（Word 配套材料读写生成 / 项目内建章加节与调依赖）
       if (isProjectExtraAction(action)) {
         return handleProjectExtraAction(
           { deps, exec, projectDir, projectName, board },
           {
             action,
             unit: args.unit,
+            nodeType: args.nodeType,
             parent: args.parent,
+            beforeUnit: args.beforeUnit,
+            afterUnit: args.afterUnit,
+            insertPosition: args.insertPosition,
+            doc: args.doc,
+            prepend: args.prepend,
+            children: args.children,
             title: args.title,
             prompt: args.prompt,
             content: args.content,
@@ -971,6 +1125,55 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             confirmToken: args.confirmToken,
           },
         )
+      }
+
+      // 1.6) P0 高频核心项目操作（合稿与成品 / 元数据 / 大纲与指令 / 审定与质量流 / 跨节批量替换）
+      if (isProjectOpsAction(action)) {
+        return await handleProjectOpsAction(
+          { deps, exec, projectDir, projectName, board },
+          {
+            action,
+            unit: args.unit,
+            units: args.units,
+            scopeUnits: args.scopeUnits,
+            parent: args.parent,
+            beforeUnit: args.beforeUnit,
+            afterUnit: args.afterUnit,
+            index: args.index,
+            title: args.title,
+            prompt: args.prompt,
+            reset: args.reset,
+            note: args.note,
+            reasons: args.reasons,
+            regen: args.regen,
+            autoRun: args.autoRun,
+            file: args.file,
+            autoSign: args.autoSign,
+            trackChanges: args.trackChanges,
+            baseline: args.baseline,
+            revisionAuthor: args.revisionAuthor,
+            withPdf: args.withPdf,
+            refreshToc: args.refreshToc,
+            formatId: typeof args.formatId === 'string' ? args.formatId : undefined,
+            includeCover: args.includeCover,
+            includeToc: args.includeToc,
+            exportFormat: args.exportFormat,
+            deliverableId: args.deliverableId,
+            deliverableTitle: args.deliverableTitle,
+            projectName: args.projectName,
+            renameDir: args.renameDir,
+            category: args.category,
+            starred: args.starred,
+            scenario: args.scenario,
+            query: args.query,
+            replacement: args.replacement,
+            caseSensitive: args.caseSensitive,
+            includeSvg: args.includeSvg,
+            keepConfirmed: args.keepConfirmed,
+            confirmed: args.confirmed === true,
+            confirmToken: args.confirmToken,
+          },
+        ) as never
       }
 
       // 2) attach_material（将白名单聊天附件正规入库至项目 素材库/ 并可选绑定到节点或章的 inputs）

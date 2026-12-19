@@ -64,7 +64,7 @@ import { ImportProjectModal } from './entry-import.js'
 export interface OpenProjectOpts {
   lib?: boolean
   deliverableId?: string
-  view?: 'project' | 'deliverables' | 'versions' | 'assemble'
+  view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
 }
 
 export interface EntryOpenManagerReq {

@@ -458,6 +458,300 @@ function buildInfo(): BuildInfo {
   return readBuildInfo()
 }
 
+export interface UpdateProjectMetaDeps {
+  stateDir: string
+  projectRoot: string
+  dialogsRoot: string
+  scenarioRoots: string[]
+  workspaces?: WorkspaceBridge
+  cloudFetch?: RouteDeps['cloudFetch']
+  cloudDaemon?: Partial<Pick<NonNullable<RouteDeps['cloudDaemon']>, 'notifyLocalProjectWrite' | 'onProjectRenamedLocally'>>
+  log?: (msg: string) => void
+}
+
+export interface UpdateProjectMetaInput {
+  name?: unknown
+  renameDir?: boolean
+  scenarioId?: unknown
+  starred?: unknown
+  category?: unknown
+  actor?: string
+}
+
+export type UpdateProjectMetaResult =
+  | {
+    ok: true
+    name: string
+    dir: string
+    oldDir: string
+    renamedDir: boolean
+    cloudRenamed: boolean
+    cloudRenameWarning?: string
+    dirRenameSkippedReason?: 'external_dir'
+    scenario: string
+    scenarioId: string
+    scenarioMissing: boolean
+    category: string
+    starred: boolean
+    starredAt?: string
+  }
+  | { ok: false; code: number; error: string }
+
+/** 更新项目元数据（名称与可选目录同步重命名、分类标签、星标、绑定/解绑场景），供路由与助手同源调用 */
+export async function updateProjectMeta(
+  deps: UpdateProjectMetaDeps,
+  rawDialog: string,
+  input: UpdateProjectMetaInput,
+): Promise<UpdateProjectMetaResult> {
+  if (rawDialog === '') return { ok: false, code: 400, error: '需要 dialog（项目目录绝对路径）' }
+  const dialog = normDir(rawDialog)
+  if (!existsSync(dialog)) return { ok: false, code: 404, error: '项目目录不存在：' + dialog }
+  const hasNameArg = input.name !== undefined
+  const nextName = typeof input.name === 'string' ? input.name.trim() : ''
+  const hasScenarioArg = input.scenarioId !== undefined
+  const hasStarredArg = input.starred !== undefined
+  const hasCategoryArg = input.category !== undefined
+  if (hasNameArg && nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
+    return { ok: false, code: 400, error: '项目名称不能为空' }
+  }
+  if (hasScenarioArg && typeof input.scenarioId !== 'string') {
+    return { ok: false, code: 400, error: 'scenarioId 必须是字符串' }
+  }
+  if (hasStarredArg && typeof input.starred !== 'boolean') {
+    return { ok: false, code: 400, error: 'starred 必须是布尔值' }
+  }
+  if (hasCategoryArg && input.category !== null && typeof input.category !== 'string') {
+    return { ok: false, code: 400, error: 'category 必须是字符串或 null' }
+  }
+  if (nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
+    return { ok: false, code: 400, error: '需要传入 name、scenarioId、starred 或 category' }
+  }
+  return await withLock(dialog, async () => {
+    if (!existsSync(boardFile(dialog))) return { ok: false as const, code: 404, error: '这个目录里没有项目板：' + dialog }
+    let loaded
+    try { loaded = load(dialog) } catch (e) {
+      const code = (e as { code?: string }).code
+      return { ok: false as const, code: code === 'BOARD_NOT_FOUND' ? 404 : 500, error: errText(e) }
+    }
+    const board = loaded.board
+
+    let nextScenario: Board['scenario'] | undefined | null = null
+    if (hasScenarioArg) {
+      const rawSid = String(input.scenarioId ?? '').trim()
+      if (rawSid === '') {
+        nextScenario = undefined
+      } else {
+        const scanned = scanScenarioRoots(deps.scenarioRoots).scenarios
+        const hit = scanned.find((s) => scenarioIdOf(s.dir) === rawSid)
+        if (hit == null) return { ok: false as const, code: 404, error: '找不到目标场景：' + rawSid }
+        let defaultPreset = hit.presets[0]?.name ?? ''
+        try {
+          const parsed = parseScenario(hit.dir)
+          if (parsed.board.default !== '') defaultPreset = parsed.board.default
+        } catch { /* 回退第一个预设 */ }
+        nextScenario = {
+          id: scenarioIdOf(hit.dir),
+          name: hit.name,
+          version: hit.version,
+          preset: board.scenario?.preset ?? defaultPreset,
+        }
+      }
+    }
+
+    let effectiveDir = dialog
+    let renamedDir = false
+    let dirRenameSkippedReason: 'external_dir' | undefined
+    const oldFolderName = baseName(dialog)
+    let targetFolderName = oldFolderName
+
+    if (nextName !== '' && input.renameDir !== false) {
+      if (isRunning(dialog)) {
+        return { ok: false as const, code: 409, error: '项目正在生成中，请先中止任务后再重命名' }
+      }
+      targetFolderName = safeDialogName(nextName).replace(/^[.\s]+|[.\s]+$/g, '')
+      const parentDir = normDir(dirname(dialog))
+      const parentKey = dirKey(parentDir)
+      const isManaged = (typeof deps.projectRoot === 'string' && deps.projectRoot.trim() !== '' && parentKey === dirKey(deps.projectRoot))
+        || (typeof deps.dialogsRoot === 'string' && deps.dialogsRoot.trim() !== '' && parentKey === dirKey(deps.dialogsRoot))
+      if (!isManaged) {
+        dirRenameSkippedReason = 'external_dir'
+      } else if (targetFolderName !== '' && targetFolderName !== oldFolderName) {
+        const targetDir = normDir(join(parentDir, targetFolderName))
+        const sameKeyCaseRename = dirKey(targetDir) === dirKey(dialog)
+        if (existsSync(targetDir) && !sameKeyCaseRename) {
+          return { ok: false as const, code: 409, error: '工作区中已存在同名目录「' + targetFolderName + '」，请换一个项目名称' }
+        }
+        try {
+          if (sameKeyCaseRename) {
+            const tmpDir = normDir(join(parentDir, targetFolderName + '.__renaming_' + randomBytes(4).toString('hex')))
+            renameSyncRetry(dialog, tmpDir)
+            try {
+              renameSyncRetry(tmpDir, targetDir)
+            } catch (e2) {
+              try { renameSyncRetry(tmpDir, dialog) } catch { /* 尽力回滚 */ }
+              throw e2
+            }
+          } else {
+            renameSyncRetry(dialog, targetDir)
+          }
+          effectiveDir = targetDir
+          renamedDir = true
+        } catch (e) {
+          const code = (e as { code?: string }).code
+          if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+            return { ok: false as const, code: 409, error: '项目目录正被其他程序占用（如 Word、WPS 或资源管理器），请关闭占用窗口后重试' }
+          }
+          return { ok: false as const, code: 500, error: '重命名项目目录失败：' + errText(e) }
+        }
+      }
+    }
+
+    if (nextName !== '') {
+      board.plan = { ...board.plan, name: nextName }
+    }
+    if (hasCategoryArg) {
+      const normCat = normalizeProjectCategory(input.category)
+      const nextPlan = { ...board.plan }
+      if (normCat !== '') nextPlan.category = normCat
+      else delete nextPlan.category
+      board.plan = nextPlan
+    }
+    if (hasStarredArg) {
+      const nextPlan = { ...board.plan }
+      if (input.starred === true) {
+        nextPlan.starred = true
+        nextPlan.starredAt = new Date().toISOString()
+      } else {
+        delete nextPlan.starred
+        delete nextPlan.starredAt
+      }
+      board.plan = nextPlan
+    }
+    if (nextScenario !== null) {
+      if (nextScenario === undefined) delete board.scenario
+      else board.scenario = nextScenario
+    }
+    const isLightMetaOnly = nextName === '' && nextScenario === null && (hasStarredArg || hasCategoryArg)
+    let prevMtime: Date | null = null
+    if (isLightMetaOnly) {
+      try { prevMtime = statSync(boardFile(effectiveDir)).mtime } catch { prevMtime = null }
+    }
+    save(effectiveDir, board, { actor: input.actor ?? 'solution:dialog_meta' })
+    if (prevMtime != null) {
+      try {
+        const { utimesSync } = await import('node:fs')
+        utimesSync(boardFile(effectiveDir), prevMtime, prevMtime)
+      } catch { /* ignore */ }
+    }
+
+    if (renamedDir) {
+      await forgetProject(deps.stateDir, dialog)
+      await rememberProjectAsync(deps.stateDir, effectiveDir, nextName || board.plan.name)
+      const wsFile = workspaceLinkFile(effectiveDir)
+      if (existsSync(wsFile)) {
+        try {
+          const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
+            workspaceId?: unknown
+            path?: unknown
+            title?: unknown
+            linkedAt?: unknown
+          }
+          const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
+          if (wsPath !== '' && dirKey(wsPath) === dirKey(dialog)) {
+            let wsId = typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : ''
+            try {
+              const synced = await deps.workspaces?.create(effectiveDir, nextName)
+              if (synced?.id) wsId = synced.id
+            } catch { /* 失败静默不阻断 */ }
+            writeFileSyncRetry(wsFile, JSON.stringify({
+              workspaceId: wsId,
+              path: effectiveDir,
+              title: nextName,
+              linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
+                ? rawWs.linkedAt
+                : new Date().toISOString(),
+            }, null, 2) + '\n', 'utf8')
+          }
+        } catch { /* 绑定文件异常不阻断重命名 */ }
+      }
+      invalidateStateSnapshot(dialog)
+      invalidateStateSnapshot(effectiveDir)
+    } else {
+      if (nextName !== '') {
+        await rememberProjectAsync(deps.stateDir, effectiveDir, nextName)
+        if (dirRenameSkippedReason === 'external_dir') {
+          const wsFile = workspaceLinkFile(effectiveDir)
+          if (existsSync(wsFile)) {
+            try {
+              const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
+                workspaceId?: unknown
+                path?: unknown
+                title?: unknown
+                linkedAt?: unknown
+              }
+              const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
+              if (wsPath !== '' && dirKey(wsPath) === dirKey(effectiveDir)) {
+                writeFileSyncRetry(wsFile, JSON.stringify({
+                  workspaceId: typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : '',
+                  path: wsPath,
+                  title: nextName,
+                  linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
+                    ? rawWs.linkedAt
+                    : new Date().toISOString(),
+                }, null, 2) + '\n', 'utf8')
+              }
+            } catch { /* 外部工作区绑定文件异常不阻断 */ }
+          }
+        }
+      }
+      invalidateStateSnapshot(effectiveDir)
+    }
+
+    let cloudRenamed = false
+    let cloudRenameWarning: string | undefined
+    if (renamedDir && targetFolderName !== '' && targetFolderName !== oldFolderName) {
+      const cloudRes = await renameRemoteProject({
+        stateDir: deps.stateDir,
+        oldProjectName: oldFolderName,
+        newProjectName: targetFolderName,
+        projectDir: effectiveDir,
+        fetchFn: deps.cloudFetch,
+      })
+      if (cloudRes.ok && cloudRes.renamed === true) {
+        cloudRenamed = true
+      } else if (!cloudRes.ok) {
+        cloudRenameWarning = cloudRes.error || '云盘目录重命名失败，将在下次云同步时自动重试'
+      }
+      deps.cloudDaemon?.onProjectRenamedLocally?.(dialog, oldFolderName, effectiveDir, targetFolderName)
+    } else {
+      try { deps.cloudDaemon?.notifyLocalProjectWrite?.(effectiveDir) } catch { /* ignore */ }
+    }
+
+    deps.log?.('dialog meta ' + effectiveDir
+      + (renamedDir ? ' (from ' + dialog + ')' : '')
+      + ' name=' + board.plan.name
+      + ' scenario=' + (board.scenario?.id ?? '')
+      + (cloudRenamed ? ' cloudRenamed=true' : '')
+      + (cloudRenameWarning ? ' cloudWarn=' + cloudRenameWarning : ''))
+    return {
+      ok: true as const,
+      name: board.plan.name,
+      dir: effectiveDir,
+      oldDir: dialog,
+      renamedDir,
+      cloudRenamed,
+      ...(cloudRenameWarning ? { cloudRenameWarning } : {}),
+      ...(dirRenameSkippedReason ? { dirRenameSkippedReason } : {}),
+      scenario: board.scenario?.name ?? '',
+      scenarioId: board.scenario?.id ?? '',
+      scenarioMissing: false,
+      category: normalizeProjectCategory(board.plan.category),
+      starred: board.plan.starred === true,
+      ...(board.plan.starred === true && typeof board.plan.starredAt === 'string' ? { starredAt: board.plan.starredAt } : {}),
+    }
+  })
+}
+
 export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
   const { deps } = ctx
   return [
@@ -1170,260 +1464,20 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
      */
     {
       match: (method, sub) => method === 'POST' && sub === '/dialog/meta',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const rawDialog = targetOf(body)
-        if (rawDialog === '') return sendErr(res, 400, '需要 dialog（项目目录绝对路径）')
-        const dialog = normDir(rawDialog)
-        if (!existsSync(dialog)) return sendErr(res, 404, '项目目录不存在：' + dialog)
-        const hasNameArg = body.name !== undefined
-        const nextName = typeof body.name === 'string' ? body.name.trim() : ''
-        const hasScenarioArg = body.scenarioId !== undefined
-        const hasStarredArg = body.starred !== undefined
-        const hasCategoryArg = body.category !== undefined
-        if (hasNameArg && nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
-          return sendErr(res, 400, '项目名称不能为空')
-        }
-        if (hasScenarioArg && typeof body.scenarioId !== 'string') {
-          return sendErr(res, 400, 'scenarioId 必须是字符串')
-        }
-        if (hasStarredArg && typeof body.starred !== 'boolean') {
-          return sendErr(res, 400, 'starred 必须是布尔值')
-        }
-        if (hasCategoryArg && body.category !== null && typeof body.category !== 'string') {
-          return sendErr(res, 400, 'category 必须是字符串或 null')
-        }
-        if (nextName === '' && !hasScenarioArg && !hasStarredArg && !hasCategoryArg) {
-          return sendErr(res, 400, '需要传入 name、scenarioId、starred 或 category')
-        }
-        return await withLock(dialog, async () => {
-          if (!existsSync(boardFile(dialog))) return sendErr(res, 404, '这个目录里没有项目板：' + dialog)
-          let loaded
-          try { loaded = load(dialog) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          const board = loaded.board
-
-          // 先解析并校验目标场景，避免目录改完才因场景不存在返回 404
-          let nextScenario: Board['scenario'] | undefined | null = null
-          if (hasScenarioArg) {
-            const rawSid = String(body.scenarioId ?? '').trim()
-            if (rawSid === '') {
-              nextScenario = undefined
-            } else {
-              const scanned = scanScenarioRoots(deps.scenarioRoots).scenarios
-              const hit = scanned.find((s) => scenarioIdOf(s.dir) === rawSid)
-              if (hit == null) return sendErr(res, 404, '找不到目标场景：' + rawSid)
-              let defaultPreset = hit.presets[0]?.name ?? ''
-              try {
-                const parsed = parseScenario(hit.dir)
-                if (parsed.board.default !== '') defaultPreset = parsed.board.default
-              } catch { /* 回退第一个预设 */ }
-              nextScenario = {
-                id: scenarioIdOf(hit.dir),
-                name: hit.name,
-                version: hit.version,
-                preset: board.scenario?.preset ?? defaultPreset,
-              }
-            }
-          }
-
-          let effectiveDir = dialog
-          let renamedDir = false
-          let dirRenameSkippedReason: 'external_dir' | undefined
-          const oldFolderName = baseName(dialog)
-          let targetFolderName = oldFolderName
-
-          if (nextName !== '' && body.renameDir !== false) {
-            if (isRunning(dialog)) {
-              return sendErr(res, 409, '项目正在生成中，请先中止任务后再重命名')
-            }
-            targetFolderName = safeDialogName(nextName).replace(/^[.\s]+|[.\s]+$/g, '')
-            const parentDir = normDir(dirname(dialog))
-            const parentKey = dirKey(parentDir)
-            const isManaged = (typeof deps.projectRoot === 'string' && deps.projectRoot.trim() !== '' && parentKey === dirKey(deps.projectRoot))
-              || (typeof deps.dialogsRoot === 'string' && deps.dialogsRoot.trim() !== '' && parentKey === dirKey(deps.dialogsRoot))
-            if (!isManaged) {
-              dirRenameSkippedReason = 'external_dir'
-            } else if (targetFolderName !== '' && targetFolderName !== oldFolderName) {
-              const targetDir = normDir(join(parentDir, targetFolderName))
-              const sameKeyCaseRename = dirKey(targetDir) === dirKey(dialog)
-              if (existsSync(targetDir) && !sameKeyCaseRename) {
-                return sendErr(res, 409, '工作区中已存在同名目录「' + targetFolderName + '」，请换一个项目名称')
-              }
-              try {
-                if (sameKeyCaseRename) {
-                  const tmpDir = normDir(join(parentDir, targetFolderName + '.__renaming_' + randomBytes(4).toString('hex')))
-                  renameSyncRetry(dialog, tmpDir)
-                  try {
-                    renameSyncRetry(tmpDir, targetDir)
-                  } catch (e2) {
-                    try { renameSyncRetry(tmpDir, dialog) } catch { /* 尽力回滚 */ }
-                    throw e2
-                  }
-                } else {
-                  renameSyncRetry(dialog, targetDir)
-                }
-                effectiveDir = targetDir
-                renamedDir = true
-              } catch (e) {
-                const code = (e as { code?: string }).code
-                if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
-                  return sendErr(res, 409, '项目目录正被其他程序占用（如 Word、WPS 或资源管理器），请关闭占用窗口后重试')
-                }
-                return sendErr(res, 500, '重命名项目目录失败：' + errText(e))
-              }
-            }
-          }
-
-          if (nextName !== '') {
-            board.plan = { ...board.plan, name: nextName }
-          }
-          if (hasCategoryArg) {
-            const normCat = normalizeProjectCategory(body.category)
-            const nextPlan = { ...board.plan }
-            if (normCat !== '') nextPlan.category = normCat
-            else delete nextPlan.category
-            board.plan = nextPlan
-          }
-          if (hasStarredArg) {
-            const nextPlan = { ...board.plan }
-            if (body.starred === true) {
-              nextPlan.starred = true
-              nextPlan.starredAt = new Date().toISOString()
-            } else {
-              delete nextPlan.starred
-              delete nextPlan.starredAt
-            }
-            board.plan = nextPlan
-          }
-          if (nextScenario !== null) {
-            if (nextScenario === undefined) delete board.scenario
-            else board.scenario = nextScenario
-          }
-          const isLightMetaOnly = nextName === '' && nextScenario === null && (hasStarredArg || hasCategoryArg)
-          let prevMtime: Date | null = null
-          if (isLightMetaOnly) {
-            try { prevMtime = statSync(boardFile(effectiveDir)).mtime } catch { prevMtime = null }
-          }
-          save(effectiveDir, board, { actor: 'solution:dialog_meta' })
-          if (prevMtime != null) {
-            // 仅切换星标或分类时保留原项目更新时间，取消星标后不打乱原有时间顺序
-            try {
-              const { utimesSync } = await import('node:fs')
-              utimesSync(boardFile(effectiveDir), prevMtime, prevMtime)
-            } catch { /* ignore */ }
-          }
-
-          if (renamedDir) {
-            await forgetProject(deps.stateDir, dialog)
-            await rememberProjectAsync(deps.stateDir, effectiveDir, nextName || board.plan.name)
-            const wsFile = workspaceLinkFile(effectiveDir)
-            if (existsSync(wsFile)) {
-              try {
-                const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
-                  workspaceId?: unknown
-                  path?: unknown
-                  title?: unknown
-                  linkedAt?: unknown
-                }
-                const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
-                if (wsPath !== '' && dirKey(wsPath) === dirKey(dialog)) {
-                  let wsId = typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : ''
-                  try {
-                    const synced = await deps.workspaces?.create(effectiveDir, nextName)
-                    if (synced?.id) wsId = synced.id
-                  } catch { /* 失败静默不阻断 */ }
-                  writeFileSyncRetry(wsFile, JSON.stringify({
-                    workspaceId: wsId,
-                    path: effectiveDir,
-                    title: nextName,
-                    linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
-                      ? rawWs.linkedAt
-                      : new Date().toISOString(),
-                  }, null, 2) + '\n', 'utf8')
-                }
-              } catch { /* 绑定文件异常不阻断重命名 */ }
-            }
-            invalidateStateSnapshot(dialog)
-            invalidateStateSnapshot(effectiveDir)
-          } else {
-            if (nextName !== '') {
-              await rememberProjectAsync(deps.stateDir, effectiveDir, nextName)
-              if (dirRenameSkippedReason === 'external_dir') {
-                const wsFile = workspaceLinkFile(effectiveDir)
-                if (existsSync(wsFile)) {
-                  try {
-                    const rawWs = JSON.parse(readFileSync(wsFile, 'utf8')) as {
-                      workspaceId?: unknown
-                      path?: unknown
-                      title?: unknown
-                      linkedAt?: unknown
-                    }
-                    const wsPath = typeof rawWs.path === 'string' ? rawWs.path : ''
-                    if (wsPath !== '' && dirKey(wsPath) === dirKey(effectiveDir)) {
-                      writeFileSyncRetry(wsFile, JSON.stringify({
-                        workspaceId: typeof rawWs.workspaceId === 'string' ? rawWs.workspaceId : '',
-                        path: wsPath,
-                        title: nextName,
-                        linkedAt: typeof rawWs.linkedAt === 'string' && rawWs.linkedAt !== ''
-                          ? rawWs.linkedAt
-                          : new Date().toISOString(),
-                      }, null, 2) + '\n', 'utf8')
-                    }
-                  } catch { /* 外部工作区绑定文件异常不阻断 */ }
-                }
-              }
-            }
-            invalidateStateSnapshot(effectiveDir)
-          }
-
-          let cloudRenamed = false
-          let cloudRenameWarning: string | undefined
-          if (renamedDir && targetFolderName !== '' && targetFolderName !== oldFolderName) {
-            const cloudRes = await renameRemoteProject({
-              stateDir: deps.stateDir,
-              oldProjectName: oldFolderName,
-              newProjectName: targetFolderName,
-              projectDir: effectiveDir,
-              fetchFn: deps.cloudFetch,
-            })
-            if (cloudRes.ok && cloudRes.renamed === true) {
-              cloudRenamed = true
-            } else if (!cloudRes.ok) {
-              cloudRenameWarning = cloudRes.error || '云盘目录重命名失败，将在下次云同步时自动重试'
-            }
-            deps.cloudDaemon?.onProjectRenamedLocally(dialog, oldFolderName, effectiveDir, targetFolderName)
-          } else {
-            try { deps.cloudDaemon?.notifyLocalProjectWrite(effectiveDir) } catch { /* ignore */ }
-          }
-
-          deps.log('dialog meta ' + effectiveDir
-            + (renamedDir ? ' (from ' + dialog + ')' : '')
-            + ' name=' + board.plan.name
-            + ' scenario=' + (board.scenario?.id ?? '')
-            + (cloudRenamed ? ' cloudRenamed=true' : '')
-            + (cloudRenameWarning ? ' cloudWarn=' + cloudRenameWarning : ''))
-          return sendJson(res, 200, {
-            ok: true,
-            name: board.plan.name,
-            dir: effectiveDir,
-            oldDir: dialog,
-            renamedDir,
-            cloudRenamed,
-            ...(cloudRenameWarning ? { cloudRenameWarning } : {}),
-            ...(dirRenameSkippedReason ? { dirRenameSkippedReason } : {}),
-            scenario: board.scenario?.name ?? '',
-            scenarioId: board.scenario?.id ?? '',
-            scenarioMissing: false,
-            category: normalizeProjectCategory(board.plan.category),
-            starred: board.plan.starred === true,
-            ...(board.plan.starred === true && typeof board.plan.starredAt === 'string' ? { starredAt: board.plan.starredAt } : {}),
-          })
+        const r = await updateProjectMeta(deps, rawDialog, {
+          name: body.name,
+          renameDir: body.renameDir !== false,
+          scenarioId: body.scenarioId,
+          starred: body.starred,
+          category: body.category,
         })
+        if (!r.ok) return sendErr(res, r.code, r.error)
+        return sendJson(res, 200, r)
       },
     },
     /**

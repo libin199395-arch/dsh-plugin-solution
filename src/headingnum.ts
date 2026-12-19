@@ -51,6 +51,60 @@ export interface HeadingNodeMetaLike {
   doc?: boolean
   deliverable?: boolean
   prelude?: boolean
+  readonly boardOrder?: number
+}
+
+export interface BoardOrderLike {
+  readonly boardOrder?: number
+}
+
+export type OrderedModChild<N extends BoardOrderLike, M extends BoardOrderLike> =
+  | { readonly kind: 'node'; readonly item: N }
+  | { readonly kind: 'mod'; readonly item: M }
+
+/**
+ * 归并同一父章下的直属任务节点（nodes）与子章模块（children）：
+ *  - 若任意子项带有有效有限数值 `boardOrder`，按 `boardOrder` 升序稳定归并（同值或缺失时保持原有 `nodes` 在前、`children` 在后）；
+ *  - 若全部子项均无 `boardOrder`，零开销保持原有 `[...nodes, ...children]` 顺序，100% 向后兼容。
+ */
+export function orderedModChildren<N extends BoardOrderLike, M extends BoardOrderLike>(
+  nodes: readonly N[] | undefined,
+  children: readonly M[] | undefined,
+): Array<OrderedModChild<N, M>> {
+  const leafList = nodes ?? []
+  const childList = children ?? []
+  let hasOrder = false
+  for (const n of leafList) {
+    if (typeof n.boardOrder === 'number' && Number.isFinite(n.boardOrder)) { hasOrder = true; break }
+  }
+  if (!hasOrder) {
+    for (const c of childList) {
+      if (typeof c.boardOrder === 'number' && Number.isFinite(c.boardOrder)) { hasOrder = true; break }
+    }
+  }
+  if (!hasOrder) {
+    const out: Array<OrderedModChild<N, M>> = []
+    for (const n of leafList) out.push({ kind: 'node', item: n })
+    for (const c of childList) out.push({ kind: 'mod', item: c })
+    return out
+  }
+  const tagged: Array<{ entry: OrderedModChild<N, M>; order: number; groupRank: number; idx: number }> = []
+  for (let i = 0; i < leafList.length; i += 1) {
+    const n = leafList[i]
+    const ord = typeof n.boardOrder === 'number' && Number.isFinite(n.boardOrder) ? n.boardOrder : Number.POSITIVE_INFINITY
+    tagged.push({ entry: { kind: 'node', item: n }, order: ord, groupRank: 0, idx: i })
+  }
+  for (let i = 0; i < childList.length; i += 1) {
+    const c = childList[i]
+    const ord = typeof c.boardOrder === 'number' && Number.isFinite(c.boardOrder) ? c.boardOrder : Number.POSITIVE_INFINITY
+    tagged.push({ entry: { kind: 'mod', item: c }, order: ord, groupRank: 1, idx: i })
+  }
+  tagged.sort((a, b) => {
+    if (a.order !== b.order) return a.order < b.order ? -1 : 1
+    if (a.groupRank !== b.groupRank) return a.groupRank - b.groupRank
+    return a.idx - b.idx
+  })
+  return tagged.map((t) => t.entry)
 }
 
 export interface HeadingTreeLeafLike extends HeadingNodeMetaLike {
@@ -139,21 +193,24 @@ export function computeTreeHeadingNumbers(
       return
     }
     let childIdx = 0
-    for (let i = 0; i < activeLeaves.length; i += 1) {
-      const leaf = activeLeaves[i]
-      const isLead = leaf.lead === true || (i === 0 && normTitle(leaf.title) === normTitle(m.title))
-      if (isLead) {
-        detail[leaf.id] = modNum
-        continue
+    const ordered = orderedModChildren(activeLeaves, activeChildren)
+    for (let i = 0; i < ordered.length; i += 1) {
+      const entry = ordered[i]
+      if (entry.kind === 'node') {
+        const leaf = entry.item
+        const isLead = leaf.lead === true || (i === 0 && normTitle(leaf.title) === normTitle(m.title))
+        if (isLead) {
+          detail[leaf.id] = modNum
+          continue
+        }
+        childIdx += 1
+        const leafNum = `${modNum}.${childIdx}`
+        tree[leaf.id] = leafNum
+        detail[leaf.id] = leafNum
+      } else {
+        childIdx += 1
+        walkMod(entry.item, `${modNum}.${childIdx}`)
       }
-      childIdx += 1
-      const leafNum = `${modNum}.${childIdx}`
-      tree[leaf.id] = leafNum
-      detail[leaf.id] = leafNum
-    }
-    for (const child of activeChildren) {
-      childIdx += 1
-      walkMod(child, `${modNum}.${childIdx}`)
     }
   }
 

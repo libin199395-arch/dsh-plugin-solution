@@ -24,6 +24,15 @@ import type { FormField, Unit, UnitForm } from './schema.js'
 /** 项目信息清单的相对路径（q20 默认产物与老项目兼容口径） */
 export const INFO_LIST_REL = '_源/项目信息清单.md'
 
+/**
+ * 剥离存量/老场景表单中残留的已废弃 `cover.type` 字段（封面已升级为目录树专属前置「文档封面」项）。
+ * 若表单不含该字段，原样返回。
+ */
+export function stripDeprecatedCoverField(form: UnitForm): UnitForm {
+  if (!form.fields.some((f) => f.key === 'cover.type')) return form
+  return { ...form, fields: form.fields.filter((f) => f.key !== 'cover.type') }
+}
+
 /** 清单文件绝对路径 */
 export function infoListAbs(project: string): string {
   return join(project, '_源', '项目信息清单.md')

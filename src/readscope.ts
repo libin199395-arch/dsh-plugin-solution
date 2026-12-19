@@ -153,12 +153,17 @@ function extractCodeExecText(args: Record<string, unknown>): string {
   }
   return parts.join('\n')
 }
-/** 跨项目工作台聊天工具（共 17 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
+/** 跨项目工作台聊天工具（共 22 个）：仅面向「项目会话 / 工作台助手」与普通聊天，禁止在飞写手/审稿受控子代理调用 */
 const SOLUTION_CHAT_TOOLS: ReadonlySet<string> = new Set([
   'solution_list_projects',
   'solution_project_snapshot',
   'solution_read_unit',
   'solution_search_units',
+  'solution_eval_calc',
+  'solution_versions',
+  'solution_revisions',
+  'solution_knowledge',
+  'solution_originals',
   'solution_edit_unit',
   'solution_edit_xlsx',
   'solution_edit_svg',

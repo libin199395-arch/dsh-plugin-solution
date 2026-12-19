@@ -6,7 +6,8 @@ import {
   STAGE_TEXT, elapsed, fmtCny, fmtMin, fmtNum, fmtTok, stageClass,
   type Mod, type Node, type Stage,
 } from './ui-shared.js'
-import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem } from '../headingnum.js'
+import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem, orderedModChildren } from '../headingnum.js'
+import { resolveCoverTreePlacement, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 export { clampCtxMenuPos } from './ctxmenu-pos.js'
 
 /** 项目筛选键：统计格点击与顶部下拉共用同一套（避免两处各写一份枚举） */
@@ -491,6 +492,8 @@ export function Tree(props: {
   onNodeContextMenu?: (n: Node, parentId: string | null, x: number, y: number) => void
   totalCostText?: string
   totalCostTitle?: string
+  /** 左侧目录树专属前置「文档封面」项配置（传 null/undefined 时不渲染） */
+  coverEntry?: { summary: ProjectCoverSummary | null; filtering?: boolean } | null
 }): unknown {
   const depth = props.depth ?? 0
   /** 2026-11-25：模块标题也支持双击改名 */
@@ -533,6 +536,42 @@ export function Tree(props: {
       : computeTreeHeadingNumbers(props.mods).tree),
     [props.headingNums, props.mods],
   )
+  const coverPlace = useMemo(
+    () => (props.coverEntry != null
+      ? resolveCoverTreePlacement(props.mods, props.coverEntry.filtering === true)
+      : { show: false, targetModId: null }),
+    [props.mods, props.coverEntry?.filtering, props.coverEntry != null],
+  )
+  const renderCoverRow = (indent: number, standalone = false): unknown => {
+    const covSum = props.coverEntry?.summary ?? null
+    const badgeText = covSum == null
+      ? '默认封面'
+      : (covSum.name !== '' ? covSum.name : (covSum.source === 'project' ? '已自定义' : '默认封面'))
+    return h('div', {
+      key: WORK_COVER_SEL_ID,
+      className: 'sw-node sw-node-cover'
+        + (standalone ? ' is-standalone' : '')
+        + (props.sel === WORK_COVER_SEL_ID ? ' on' : ''),
+      'data-node-id': WORK_COVER_SEL_ID,
+      draggable: false,
+      style: { paddingLeft: indent > 0 ? 'var(--sw-tree-indent, 16px)' : '0px' },
+      title: '文档封面：' + badgeText + (covSum?.source === 'project' ? '（项目独立副本）' : ''),
+      onClick: () => props.onPick(WORK_COVER_SEL_ID),
+    },
+      h('span', { className: 'sw-caret sw-caret-empty', 'aria-hidden': 'true' }),
+      h('span', { className: 'sw-ntwrap' },
+        h('span', { className: 'sw-nt' }, '文档封面'),
+      ),
+      h('span', { className: 'sw-trail' },
+        h('span', {
+          className: 'sw-ns sw-cover-tag' + (covSum?.source === 'project' ? ' is-project' : ''),
+        }, badgeText),
+        props.onNodeContextMenu != null
+          ? h('span', { className: 'sw-node-more sw-cover-more-spacer', 'aria-hidden': 'true' })
+          : null,
+      ),
+    )
+  }
   /** 一个模块 = 标题行 + 自己直属的节点 + 子模块（递归）；层数不限，像 Word 导航窗格 */
   const renderMod = (m: Mod, level: number, modIdx: number): unknown => {
     const isCollapsed = props.collapsed[m.id] === true
@@ -634,38 +673,50 @@ export function Tree(props: {
           )
         })(),
       ),
-      isCollapsed ? null : h('div', { className: 'sw-kids' },
-        ...m.nodes.map((n, i) => h(NodeRow, {
-          key: n.id, n, on: props.sel === n.id, onPick: () => props.onPick(n.id),
-          indent: level + 1, dragId,
-          headingNums: effectiveHeadingNums,
-          titleOf: props.titleOf,
-          showDeps: props.showDeps,
-          changedDeps: props.changedUpstreamMap?.[n.id],
-          onPickDep: props.onPick,
-          onRename: props.onRename,
-          renameTick: props.renameReq?.kind === 'unit' && props.renameReq.id === n.id ? props.renameReq.tick : 0,
-          onContextMenu: props.onNodeContextMenu == null
-            ? undefined
-            : (e) => props.onNodeContextMenu?.(n, m.id === '__other' ? null : m.id, e.clientX, e.clientY),
-          mark: place != null && place.id === n.id ? place.where : null,
-          onDragStartNode: (id: string) => { setDragId(id); setOverId(null) },
-          onDragOverRow: (id: string, where: 'before' | 'after') => { setPlace({ id, where }) },
-          onDragLeaveRow: (id: string) => setPlace((cur) => (cur != null && cur.id === id ? null : cur)),
-          onDropRow: (id: string, targetId: string, where: 'before' | 'after') => {
-            setPlace(null); setDragId(null); setOverId(null)
-            if (where === 'before') { props.onReorder?.(id, targetId); return }
-            // 插到下一行前面；没有下一行就挂到本模块末尾
-            const next = m.nodes[i + 1]
-            if (next != null) props.onReorder?.(id, next.id)
-            else props.onMove?.(id, m.id)
-          },
-        })),
-        ...m.children.map((c, ci) => renderMod(c, level + 1, ci)),
-      ),
+      isCollapsed ? null : (() => {
+        const orderedKids = orderedModChildren(m.nodes, m.children)
+        return h('div', { className: 'sw-kids' },
+          ...orderedKids.map((entry, idx) => {
+            if (entry.kind === 'mod') {
+              return renderMod(entry.item, level + 1, idx)
+            }
+            const n = entry.item
+            return h(NodeRow, {
+              key: n.id, n, on: props.sel === n.id, onPick: () => props.onPick(n.id),
+              indent: level + 1, dragId,
+              headingNums: effectiveHeadingNums,
+              titleOf: props.titleOf,
+              showDeps: props.showDeps,
+              changedDeps: props.changedUpstreamMap?.[n.id],
+              onPickDep: props.onPick,
+              onRename: props.onRename,
+              renameTick: props.renameReq?.kind === 'unit' && props.renameReq.id === n.id ? props.renameReq.tick : 0,
+              onContextMenu: props.onNodeContextMenu == null
+                ? undefined
+                : (e) => props.onNodeContextMenu?.(n, m.id === '__other' ? null : m.id, e.clientX, e.clientY),
+              mark: place != null && place.id === n.id ? place.where : null,
+              onDragStartNode: (id: string) => { setDragId(id); setOverId(null) },
+              onDragOverRow: (id: string, where: 'before' | 'after') => { setPlace({ id, where }) },
+              onDragLeaveRow: (id: string) => setPlace((cur) => (cur != null && cur.id === id ? null : cur)),
+              onDropRow: (id: string, targetId: string, where: 'before' | 'after') => {
+                setPlace(null); setDragId(null); setOverId(null)
+                if (where === 'before') { props.onReorder?.(id, targetId); return }
+                // 插到同级混排列表下一项前面；没有下一项就挂到本模块末尾
+                const next = orderedKids[idx + 1]
+                if (next != null) props.onReorder?.(id, next.item.id)
+                else props.onMove?.(id, m.id)
+              },
+            })
+          }),
+          coverPlace.show && coverPlace.targetModId === m.id ? renderCoverRow(level + 1, false) : null,
+        )
+      })(),
     )
   }
-  return h('div', { className: 'sw-tree', 'data-depth': String(depth) }, ...props.mods.map((m, idx) => renderMod(m, 0, idx)))
+  return h('div', { className: 'sw-tree', 'data-depth': String(depth) },
+    coverPlace.show && coverPlace.targetModId === null ? renderCoverRow(0, true) : null,
+    ...props.mods.map((m, idx) => renderMod(m, 0, idx)),
+  )
 }
 
 /** 逐级折叠树节点结构（最小接口，便于独立单测与 Mod 复用） */
@@ -800,6 +851,7 @@ export function OutlineDrawer(props: {
   onStepCollapse: () => void
   onPick: (id: string) => void
   onClose: () => void
+  coverSummary?: ProjectCoverSummary | null
 }): unknown {
   const [query, setQuery] = useState('')
   const [statusFlt, setStatusFlt] = useState<'' | 'todo' | 'toSign' | 'signed' | 'blocked'>('')
@@ -932,7 +984,7 @@ export function OutlineDrawer(props: {
         ),
       ),
       h('div', { className: 'sw-outline-body', ref: bodyRef },
-        shownMods.length === 0
+        shownMods.length === 0 && filtering
           ? h('div', { className: 'sw-outline-empty' }, '没有匹配的节点')
           : h(Tree, {
             mods: shownMods,
@@ -945,6 +997,7 @@ export function OutlineDrawer(props: {
             toggle: props.onToggle,
             headingNums: props.headingNums,
             showDeps: false,
+            coverEntry: { summary: props.coverSummary ?? null, filtering },
           }),
       ),
     ),

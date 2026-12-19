@@ -5,12 +5,14 @@
  *  - 局部选章时提供「包含封面」「包含目录」两颗紧凑开关，不覆盖整册成品与历史版本链。
  */
 import { createElement as h, useMemo, useState } from 'react'
+import { orderedModChildren } from '../headingnum.js'
 import { computeModTreeFoldState, getModTreeFoldLabels, stepCollapseModTree, stepExpandModTree } from './work-tree.js'
 import type { Mod, Node, RUnit } from './ui-shared.js'
 
 export interface AssemblableChapterMod {
   id: string
   title: string
+  readonly boardOrder?: number
   nodes: Node[]
   children: AssemblableChapterMod[]
   leafIds: string[]
@@ -34,12 +36,18 @@ export function buildAssemblableChapterTree(
       && n.status !== 'canceled',
     )
     const children = buildAssemblableChapterTree(m.children, canceledModIds)
-    const leafIds = [
-      ...nodes.map((n) => n.id),
-      ...children.flatMap((c) => c.leafIds),
-    ]
+    const leafIds = orderedModChildren(nodes, children).flatMap((entry) =>
+      entry.kind === 'node' ? [entry.item.id] : entry.item.leafIds,
+    )
     if (leafIds.length === 0) continue
-    out.push({ id: m.id, title: m.title, nodes, children, leafIds })
+    out.push({
+      id: m.id,
+      title: m.title,
+      ...(m.boardOrder != null ? { boardOrder: m.boardOrder } : {}),
+      nodes,
+      children,
+      leafIds,
+    })
   }
   return out
 }
@@ -81,8 +89,10 @@ function collectLeafNodes(tree: ReadonlyArray<AssemblableChapterMod>): Node[] {
   const out: Node[] = []
   const walk = (list: ReadonlyArray<AssemblableChapterMod>): void => {
     for (const m of list) {
-      out.push(...m.nodes)
-      walk(m.children)
+      for (const entry of orderedModChildren(m.nodes, m.children)) {
+        if (entry.kind === 'node') out.push(entry.item)
+        else walk([entry.item])
+      }
     }
   }
   walk(tree)
@@ -108,12 +118,18 @@ function filterChapterTreeByQuery(
     }
     const nodes = m.nodes.filter((n) => hitText(n.id, n.title))
     const children = filterChapterTreeByQuery(m.children, queryLower, headingNums)
-    const leafIds = [
-      ...nodes.map((n) => n.id),
-      ...children.flatMap((c) => c.leafIds),
-    ]
+    const leafIds = orderedModChildren(nodes, children).flatMap((entry) =>
+      entry.kind === 'node' ? [entry.item.id] : entry.item.leafIds,
+    )
     if (leafIds.length === 0) continue
-    out.push({ id: m.id, title: m.title, nodes, children, leafIds })
+    out.push({
+      id: m.id,
+      title: m.title,
+      ...(m.boardOrder != null ? { boardOrder: m.boardOrder } : {}),
+      nodes,
+      children,
+      leafIds,
+    })
   }
   return out
 }
@@ -271,7 +287,9 @@ export function AssembleChapterPicker(props: AssembleChapterPickerProps): unknow
       isFolded
         ? null
         : h('div', { className: 'sw-asm-chap-kids', role: 'group' },
-          ...mod.nodes.map((n) => {
+          ...orderedModChildren(mod.nodes, mod.children).map((entry) => {
+            if (entry.kind === 'mod') return renderMod(entry.item, depth + 1)
+            const n = entry.item
             const checked = props.selectedIds.has(n.id)
             const leafNum = props.headingNums?.[n.id] ?? ''
             const stMeta = statusMetaOf(n)
@@ -301,7 +319,6 @@ export function AssembleChapterPicker(props: AssembleChapterPickerProps): unknow
               h('span', { className: 'sw-asm-chap-st ' + stMeta.cls }, stMeta.text),
             )
           }),
-          ...mod.children.map((child) => renderMod(child, depth + 1)),
         ),
     )
   }

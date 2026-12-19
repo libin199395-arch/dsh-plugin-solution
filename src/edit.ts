@@ -679,17 +679,26 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
       if ((target.parent ?? null) !== (node.parent ?? null)) {
         return fail(id, '插入参考章与新章不在同一层级：' + afterId)
       }
-      // 插到目标章（及其紧随子项）之后、下一个同级模块之前
-      let insertAt = board.nodes.length
-      for (let i = targetIdx + 1; i < board.nodes.length; i += 1) {
-        const cur = board.nodes[i]
-        if (cur.type === target.type && (cur.parent ?? null) === (target.parent ?? null)) {
-          insertAt = i
-          break
+      // 对齐 moveProjectUnit 的后代扫描：目标为模块时定位其整棵子树末项，否则取目标自身下标
+      const isDescendantOf = (cand: Unit, ancId: string): boolean => {
+        let cur = cand.parent ?? null
+        const seen = new Set<string>()
+        for (let step = 0; step < 200 && cur != null; step += 1) {
+          if (cur === ancId) return true
+          if (seen.has(cur)) return false
+          seen.add(cur)
+          cur = byId.get(cur)?.parent ?? null
+        }
+        return false
+      }
+      let lastAfter = targetIdx
+      if (target.type === 'module') {
+        for (let i = targetIdx + 1; i < board.nodes.length; i += 1) {
+          if (isDescendantOf(board.nodes[i], target.id)) lastAfter = i
         }
       }
-      board.nodes.splice(insertAt, 0, node)
-    } else if (posMode === 'start' && type === 'module') {
+      board.nodes.splice(lastAfter + 1, 0, node)
+    } else if (posMode === 'start') {
       if (node.parent == null) {
         // 置于正文开头：排在所有前置章之后、第一个正文一级章之前
         const firstDocIdx = board.nodes.findIndex((n) => n.type === 'module' && (n.parent ?? null) === null && !isTopPrereqMod(n))

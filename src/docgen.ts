@@ -21,14 +21,13 @@ import { renderTemplate } from './render.js'
 import { affectedUnits } from './retain.js'
 import { isDeliverableNode, type Board, type Unit } from './schema.js'
 import {
+  applyProjectOverridesToFormat,
   buildBuiltinFormats,
   isValidFormatSnapshot,
   readDefaultFormat,
   readFormat,
   readProjectFormatOverrides,
   resolveEffectiveFormat as mergeFormatWithDefault,
-  sanitizeProjectFooterOverride,
-  sanitizeProjectHeaderOverride,
   type DocFormatRecord,
 } from './formatlib.js'
 import { collectProjectFormCatalog, type CollectFormCatalogOpts } from './cover.js'
@@ -1396,6 +1395,41 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
   /** 独立一行 `<!-- fmt: rotate=N; crop=... -->` 留给紧随其后的下一张图 */
   let pendingImageRotate: 0 | 90 | 180 | 270 | undefined
   let pendingImageCrop: ImageCropRect | undefined
+  /** 独立一行 `<!-- fmt: align=...; indent=... -->` 留给紧随其后的下一段正文或标题（绝不输出空段落） */
+  type PendingParaFmt = {
+    font?: string
+    size?: number
+    align?: 'left' | 'center' | 'right' | 'justify'
+    firstLineIndent?: number
+    lineSpacing?: number
+    color?: string
+  }
+  let pendingParaFmt: PendingParaFmt | null = null
+  const hasParaFmtFields = (p: ReturnType<typeof parseInlineFmtDirective>): boolean =>
+    p.font != null
+    || p.size != null
+    || p.align != null
+    || p.firstLineIndent != null
+    || p.lineSpacing != null
+    || p.color != null
+  const mergePendingParaFmt = (
+    base: PendingParaFmt | null,
+    next: ReturnType<typeof parseInlineFmtDirective>,
+  ): PendingParaFmt => ({
+    ...(base ?? {}),
+    ...(next.font != null ? { font: next.font } : {}),
+    ...(next.size != null ? { size: next.size } : {}),
+    ...(next.align != null ? { align: next.align } : {}),
+    ...(next.firstLineIndent != null ? { firstLineIndent: next.firstLineIndent } : {}),
+    ...(next.lineSpacing != null ? { lineSpacing: next.lineSpacing } : {}),
+    ...(next.color != null ? { color: next.color } : {}),
+  })
+  const consumePendingParaFmt = (inline: ReturnType<typeof parseInlineFmtDirective>): PendingParaFmt => {
+    const merged = mergePendingParaFmt(pendingParaFmt, inline)
+    pendingParaFmt = null
+    return merged
+  }
+  const STANDALONE_FMT_LINE_RE = /^<!--\s*fmt:\s*[^>]+?\s*-->$/i
   /** `<!-- 表格|框线=...|字号=...|列宽=...|行高=... -->`（兼容旧 `【表格|...】`）元数据行，等紧随其后的管道表认领 */
   let pendingTableMeta: {
     style?: 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
@@ -1413,6 +1447,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
     bufDegraded = false
     if (raw === '') return
     if (hadFence || hadDegraded) {
+      pendingParaFmt = null
       const parsed = parseInlineFmtDirective(raw)
       blocks.push({
         kind: 'para',
@@ -1426,20 +1461,26 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       })
       return
     }
-    // 正文换行统一拆为独立段落块，杜绝两端对齐段落因 <w:br/> 软回车被拉散
+    // 正文换行统一拆为独立段落块，杜绝两端对齐段落因 <w:br/> 软回车被拉散；
+    // 独立一行 `<!-- fmt: ... -->` 挂起到紧随其后的下一段正文或标题，绝不生成空段落
     for (const seg of raw.split(/\r?\n/)) {
       const trimmed = seg.trim()
       if (trimmed === '') continue
       const parsed = parseInlineFmtDirective(trimmed)
+      if (parsed.text.trim() === '' && (hasParaFmtFields(parsed) || STANDALONE_FMT_LINE_RE.test(trimmed))) {
+        if (hasParaFmtFields(parsed)) pendingParaFmt = mergePendingParaFmt(pendingParaFmt, parsed)
+        continue
+      }
+      const effFmt = consumePendingParaFmt(parsed)
       blocks.push({
         kind: 'para',
         text: applyInlineBold(parsed.text),
-        ...(parsed.font != null ? { font: parsed.font } : {}),
-        ...(parsed.size != null ? { size: parsed.size } : {}),
-        ...(parsed.align != null ? { align: parsed.align } : {}),
-        ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
-        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-        ...(parsed.color != null ? { color: parsed.color } : {}),
+        ...(effFmt.font != null ? { font: effFmt.font } : {}),
+        ...(effFmt.size != null ? { size: effFmt.size } : {}),
+        ...(effFmt.align != null ? { align: effFmt.align } : {}),
+        ...(effFmt.firstLineIndent != null ? { firstLineIndent: effFmt.firstLineIndent } : {}),
+        ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+        ...(effFmt.color != null ? { color: effFmt.color } : {}),
       })
     }
     const w = pipeBlockWarning(raw)
@@ -1463,12 +1504,14 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       const tm = MARK_TABLE.exec(line.trim())
       if (tm != null) {
         flush()
+        pendingParaFmt = null
         pendingTableCaption = tm[1].trim()
         continue
       }
       const fm = MARK_FIGURE.exec(line.trim())
       if (fm != null) {
         flush()
+        pendingParaFmt = null
         const name = fm[1].trim()
         const last = blocks[blocks.length - 1]
         if (last != null && last.kind === 'image' && !lastImageBoundByMark) {
@@ -1488,12 +1531,14 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       const trimmedLine = line.trim()
       if (/^<!--\s*pagebreak\s*-->$/i.test(trimmedLine)) {
         flush()
+        pendingParaFmt = null
         blocks.push({ kind: 'pagebreak' })
         continue
       }
       const om = /^<!--\s*orientation\s*:\s*(landscape|portrait)\s*-->$/i.exec(trimmedLine)
       if (om != null) {
         flush()
+        pendingParaFmt = null
         blocks.push({ kind: 'orientation', orientation: om[1].toLowerCase() as 'portrait' | 'landscape' })
         continue
       }
@@ -1505,16 +1550,19 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         const parsedTitle = parseInlineFmtDirective(m[2].trim())
         const title = parsedTitle.text.trim()
         if (title !== '') {
+          const effFmt = consumePendingParaFmt(parsedTitle)
           blocks.push({
             kind: 'heading',
             level: headingLevelOf(title, m[1].length, baseLevel),
             text: title,
-            ...(parsedTitle.font != null ? { font: parsedTitle.font } : {}),
-            ...(parsedTitle.size != null ? { size: parsedTitle.size } : {}),
-            ...(parsedTitle.align != null ? { align: parsedTitle.align } : {}),
-            ...(parsedTitle.lineSpacing != null ? { lineSpacing: parsedTitle.lineSpacing } : {}),
-            ...(parsedTitle.color != null ? { color: parsedTitle.color } : {}),
+            ...(effFmt.font != null ? { font: effFmt.font } : {}),
+            ...(effFmt.size != null ? { size: effFmt.size } : {}),
+            ...(effFmt.align != null ? { align: effFmt.align } : {}),
+            ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+            ...(effFmt.color != null ? { color: effFmt.color } : {}),
           })
+        } else {
+          pendingParaFmt = null
         }
         continue
       }
@@ -1525,6 +1573,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       const imgFmt = parseInlineFmtDirective(line)
       if (imgFmt.text.trim() === '' && (imgFmt.rotate != null || imgFmt.crop != null) && i + 1 < lines.length && MD_IMAGE_RE.test(lines[i + 1])) {
         flush()
+        pendingParaFmt = null
         if (imgFmt.rotate != null) pendingImageRotate = imgFmt.rotate
         if (imgFmt.crop != null) pendingImageCrop = imgFmt.crop
         continue
@@ -1532,6 +1581,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       const mi = MD_IMAGE_RE.exec(imgFmt.text)
       if (mi != null) {
         flush()
+        pendingParaFmt = null
         const useCaption = pendingFigureCaption
         pendingFigureCaption = ''
         const rot = imgFmt.rotate ?? pendingImageRotate
@@ -1611,6 +1661,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         }
         if (style != null || fontSize != null || colWidths != null || rowHeights != null) {
           flush()
+          pendingParaFmt = null
           pendingTableMeta = {
             ...(style != null ? { style } : {}),
             ...(fontSize != null ? { fontSize } : {}),
@@ -1621,6 +1672,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         }
         if (hasFormulaMeta) {
           flush()
+          pendingParaFmt = null
           continue
         }
       }
@@ -1637,6 +1689,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         continue
       }
       flush()
+      pendingParaFmt = null
       const prev = blocks[blocks.length - 1]
       if (pendingTableCaption !== '') {
         // v0.47：标记优先，不再靠"猜上一行"
@@ -1887,14 +1940,8 @@ export function resolveEffectiveFormat(
 ): DocFormatRecord {
   const overrides = readProjectFormatOverrides(project)
   const resolved = resolveBaseFormat(dataRoot, project, scenarioDocFormatId, overrideFormatId)
-  if (overrides == null || (overrides.header == null && overrides.footer == null)) return resolved
-  const cleanHeader = sanitizeProjectHeaderOverride(overrides.header)
-  const cleanFooter = sanitizeProjectFooterOverride(overrides.footer)
-  return {
-    ...resolved,
-    header: cleanHeader != null ? { ...resolved.header, ...cleanHeader } : resolved.header,
-    footer: cleanFooter != null ? { ...resolved.footer, ...cleanFooter } : resolved.footer,
-  }
+  if (overrides == null) return resolved
+  return applyProjectOverridesToFormat(resolved, overrides)
 }
 
 function tokenizeForDiff(text: string): string[] {

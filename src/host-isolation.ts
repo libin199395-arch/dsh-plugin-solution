@@ -927,7 +927,7 @@ export function hostIsolationToolDenialOf(params: {
         return '方案工作台隔离策略：工作台助手禁止调用宿主全局 skill 工具，请改用方案工作台私有技能工具 solution_read_skill（可在「插件配置」中调整）'
       }
       if (WRITE_FILE_TOOLS.has(lower) || EXEC_CATEGORY_TOOLS.has(lower) || lower.startsWith('job_')) {
-        return `方案工作台隔离策略：工作台助手默认未开放写文件/命令执行工具「${rawName}」，请改用对应的 solution_* 工作台工具（如 solution_edit_unit / solution_edit_xlsx / solution_edit_svg / solution_project_action），如需放开可在「插件配置」中调整`
+        return `方案工作台隔离策略：工作台助手默认未开放写文件/命令执行工具「${rawName}」，请改用对应的 solution_* 工作台工具（如 solution_project_snapshot / solution_eval_calc / solution_edit_unit / solution_edit_xlsx / solution_edit_svg / solution_project_action），如需放开可在「插件配置」中调整`
       }
       return `方案工作台隔离策略：工作台助手未开放宿主工具「${rawName}」，当前仅开放 solution_* 与白名单内宿主工具，可在「插件配置」中调整`
     }
@@ -1032,19 +1032,43 @@ export function createHostIsolationAssembleHandler(
   context: unknown,
   next: () => Promise<IsolationPromptAssemblyLike>,
 ) => Promise<IsolationPromptAssemblyLike> {
-  return async (_assembly, context, next) => {
+  return async (assembly, context, next) => {
     recordSysPromptAssembleHit()
+    const cid = extractScopeChildId(context)
+    const ctxRec = context != null && typeof context === 'object'
+      ? (context as { agent?: unknown; scope?: unknown })
+      : {}
+    const agentLike = ctxRec.agent ?? (ctxRec.scope != null && typeof ctxRec.scope === 'object' ? ctxRec.scope : undefined)
+    const ignoredBuiltins = getScopedBuiltinToolsForSession(cid, agentLike)
+
+    // 进入 next() 前先预过滤上游已组装工具列表（确保 cua_run_code 等未授权工具不会漏入下游拼装阶段）
+    try {
+      const preRole = resolvePluginSessionRole(cid, agentLike)
+      const prePolicy = getHostIsolationPolicy()
+      if (
+        assembly != null
+        && typeof assembly === 'object'
+        && Array.isArray(assembly.tools)
+        && (preRole != null || prePolicy.hideSolutionToolsInHostChat === true)
+      ) {
+        recordObservedHostTools(filterObservableHostTools(assembly.tools, ignoredBuiltins))
+        const preFiltered = assembly.tools.filter((tool) => {
+          const entry = extractToolEntry(tool)
+          const name = entry?.name ?? ''
+          if (preRole != null) return isToolAllowedForRole(preRole, name, prePolicy)
+          return !isSolutionHostTool(name)
+        })
+        if (preFiltered.length !== assembly.tools.length) {
+          assembly.tools = preFiltered
+        }
+      }
+    } catch { /* 预过滤异常不阻断 next() */ }
+
     const assembled = await next()
     try {
       if (assembled == null || typeof assembled !== 'object' || !Array.isArray(assembled.tools)) {
         return assembled
       }
-      const cid = extractScopeChildId(context)
-      const ctxRec = context != null && typeof context === 'object'
-        ? (context as { agent?: unknown; scope?: unknown })
-        : {}
-      const agentLike = ctxRec.agent ?? (ctxRec.scope != null && typeof ctxRec.scope === 'object' ? ctxRec.scope : undefined)
-      const ignoredBuiltins = getScopedBuiltinToolsForSession(cid, agentLike)
       recordObservedHostTools(filterObservableHostTools(assembled.tools, ignoredBuiltins))
 
       const role = resolvePluginSessionRole(cid, agentLike)

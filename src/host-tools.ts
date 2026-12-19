@@ -13,6 +13,11 @@ import { buildEditUnitTool, buildEditXlsxTool } from './host-tools/unit-edit-too
 import { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
 import { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
 import { buildSearchUnitsTool } from './host-tools/project-search-tools.js'
+import { buildEvalCalcTool } from './host-tools/calc-tools.js'
+import { buildVersionsTool } from './host-tools/version-tools.js'
+import { buildRevisionsTool } from './host-tools/revision-tools.js'
+import { buildKnowledgeTool } from './host-tools/knowledge-tools.js'
+import { buildOriginalsTool } from './host-tools/originals-tools.js'
 export {
   agentCwdOf,
   allocateCharBudgets,
@@ -134,9 +139,67 @@ export {
   type ProjectCoverReadView,
   validateProjectCoverMarkdownSafe,
 } from './host-tools/project-cover-actions.js'
+export {
+  handleLibraryFormatAction,
+  handleProjectFormatAction,
+  isLibraryFormatAction,
+  isProjectFormatAction,
+  isProjectFormatReadOnlyAction,
+  type LibraryFormatActionArgs,
+  type LibraryFormatActionName,
+  type ProjectFormatActionArgs,
+  type ProjectFormatActionContext,
+  type ProjectFormatActionName,
+  type ProjectFormatAvailableItem,
+  type ProjectFormatReadView,
+  queryLibraryFormats,
+  renderFormatDetailMarkdown,
+  renderProjectFormatMarkdown,
+  resolveFormatRecord,
+  type SerializedFormatDetail,
+  serializeFormatDetail,
+} from './host-tools/format-tools.js'
 
 
-/** 构造方案工作台全部 17 个 DSH 原生工具定义 */
+export {
+  buildEvalCalcTool,
+  CALC_MAX_EXPR_CHARS,
+  CALC_MAX_EXPRESSIONS,
+  CALC_MAX_ITERATIONS,
+  CALC_MAX_PERIODS,
+  evalCalcExpressions,
+  evalCalcGoalSeek,
+  evalCalcSeries,
+  type CalcEvalResult,
+  type CalcExpressionOutputItem,
+  type CalcExpressionSpec,
+  type CalcExpressionsResult,
+  type CalcGoalSeekResult,
+  type CalcGoalSeekSpec,
+  type CalcSeriesResult,
+  type CalcSeriesRowOutput,
+  type CalcSeriesRowSpec,
+  type CalcSummaryOutputItem,
+} from './host-tools/calc-tools.js'
+export {
+  handleProjectOpsAction,
+  isProjectOpsAction,
+  isProjectOpsReadOnlyAction,
+  renderProjectOpsExtraLines,
+  type BatchReplaceDetailItem,
+  type OutputFileSummaryItem,
+  type ProjectOpsActionArgs,
+  type ProjectOpsActionContext,
+  type ProjectOpsActionName,
+} from './host-tools/project-ops-actions.js'
+
+
+export { buildVersionsTool } from './host-tools/version-tools.js'
+export { buildRevisionsTool } from './host-tools/revision-tools.js'
+export { buildKnowledgeTool } from './host-tools/knowledge-tools.js'
+export { buildOriginalsTool } from './host-tools/originals-tools.js'
+
+/** 构造方案工作台全部 22 个 DSH 原生工具定义 */
 export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   return [
     buildListProjectsTool(deps),
@@ -156,6 +219,11 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
     buildReadSkillTool(deps),
     wrapConfirmableTool(buildPersonalNotesTool(deps)),
     buildSearchUnitsTool(deps),
+    buildEvalCalcTool(),
+    wrapConfirmableTool(buildVersionsTool(deps)),
+    wrapConfirmableTool(buildRevisionsTool(deps)),
+    wrapConfirmableTool(buildKnowledgeTool(deps)),
+    wrapConfirmableTool(buildOriginalsTool(deps)),
   ]
 }
 

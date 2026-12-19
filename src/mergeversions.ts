@@ -486,11 +486,39 @@ export function restoreMergeVersion(
   dialog: string,
   n: number,
   board: Board,
-  opts: { dryRun?: boolean } = {},
+  opts: { dryRun?: boolean; onlyUnitIds?: readonly string[] } = {},
 ): MergeRestoreResult {
   const dryRun = opts.dryRun === true
   const entry = findMergeVersion(dialog, n)
   if (entry == null) return { ok: false, dryRun, n, items: [], error: '合稿版本 v' + String(n) + ' 不存在' }
+
+  const onlySet = Array.isArray(opts.onlyUnitIds) && opts.onlyUnitIds.length > 0
+    ? new Set(opts.onlyUnitIds.map((x) => String(x ?? '').trim()).filter((x) => x !== ''))
+    : null
+  const targetRefs = onlySet != null
+    ? entry.nodes.filter((ref) => onlySet.has(ref.id))
+    : entry.nodes
+
+  // 若指定了子集节点，仅提取子集节点正文及附图涉及的媒体路径，避免覆写未选节点的媒体
+  let allowedMediaKeys: Set<string> | null = null
+  if (onlySet != null) {
+    allowedMediaKeys = new Set<string>()
+    for (const ref of targetRefs) {
+      const node = board.nodes.find((x) => x.id === ref.id)
+      if (node == null || node.type !== 'task' || node.figure === true || node.form != null || node.status === 'doing') continue
+      const snap = readMergeNodeSnapshot(dialog, n, ref.id)
+      if (!snap.ok) continue
+      const rawRels = [
+        ...extractMarkdownImageRels(snap.bytes.toString('utf8')),
+        ...(Array.isArray(node.figures) ? node.figures : []),
+        ...(Array.isArray(node.products) ? node.products : []),
+      ]
+      for (const rawRel of rawRels) {
+        const normRel = normalizeMergeMediaRel(rawRel)
+        if (normRel !== '') allowedMediaKeys.add(normRel.toLowerCase())
+      }
+    }
+  }
 
   // 预读本版合稿关联的媒体快照（先核验路径边界与快照文件，再记录改前 prevBuf 供失败回滚与节点 archiveVersion 补存）
   interface MergeMediaPlan {
@@ -507,6 +535,7 @@ export function restoreMergeVersion(
   for (const ms of entry.mediaSnapshots ?? []) {
     const rel = normalizeMergeMediaRel(ms.rel)
     if (rel === '') continue
+    if (allowedMediaKeys != null && !allowedMediaKeys.has(rel.toLowerCase())) continue
     const mediaAbs = resolve(dialogRoot, rel)
     if (!isInside(dialogRoot, mediaAbs) || mediaAbs === dialogRoot) continue
     const snapAbs = resolve(vDir, ms.file)
@@ -551,7 +580,7 @@ export function restoreMergeVersion(
   }
 
   const items: MergeRestoreItem[] = []
-  for (const ref of entry.nodes) {
+  for (const ref of targetRefs) {
     const node = board.nodes.find((x) => x.id === ref.id)
     if (node == null) { items.push({ id: ref.id, title: '', action: 'skip', reason: '节点已不存在' }); continue }
     const base = { id: node.id, title: node.title }

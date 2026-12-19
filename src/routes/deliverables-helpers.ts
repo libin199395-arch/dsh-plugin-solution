@@ -1,15 +1,22 @@
 /**
  * 配套材料与 PPT 汇报路由纯辅助函数集（adapter 层）：安全路径解析、主题图片探测、Word 正文提取与大纲预览拼装。
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { outputAbs } from '../artifact.js'
-import { expandFormTablesInCoverLines } from '../cover.js'
+import { expandFormTablesInCoverLines, safeNamePart } from '../cover.js'
 import { collectFormCatalogForRoute } from './covers.js'
 import { coverLineText, parseCoverMd, renderCoverLines, type CoverMdLine } from '../covermd.js'
-import { applyPptCoverVarAliases, collectPptFormVars, deliverableAssetsDir, isDeliverableUnit, pptDeckDir } from '../deliverable.js'
-import type { PptThemeSpec } from '../pptschema.js'
-import { resolveCustomPptThemeAsset, type ResolvedPptTheme } from '../pptthemelib.js'
+import {
+  applyPptCoverVarAliases, buildDeliverableDocxAsync, collectPptFormVars, DELIVERABLE_OUT_REL,
+  deliverableAssetsDir, deliverableKindOf, deliverableOutDir, exportDeliverablePdf,
+  isDeliverableUnit, pptDeckDir, readDeliverableState, readPptDeck, writePptDeck,
+} from '../deliverable.js'
+import { writeFileAtomic } from '../fsretry.js'
+import type { ExportPdfOpts } from '../pdfexport.js'
+import { normalizePptDeck, type PptDeck, type PptThemeSpec } from '../pptschema.js'
+import { resolveCustomPptThemeAsset, resolvePptTheme, type ResolvedPptTheme } from '../pptthemelib.js'
+import { generatePptxBuffer } from '../pptxgen.js'
 import { extractMarkdownImageRels } from '../pptai.js'
 import { preRasterizeSvgPaths } from '../svgraster.js'
 import { addUnit } from '../edit.js'
@@ -17,7 +24,10 @@ import { isSafeInstructionId, readInstructionText } from '../instruction.js'
 import { headingNumbersOf } from '../outline.js'
 import { resolveBoardScenario } from '../scenario.js'
 import type { Board, Unit } from '../schema.js'
-import { ROUTE_PREFIX, stampDocHidden, type Req } from './shared.js'
+import type { SpawnFn } from '../spawn.js'
+import { load, save, withLock } from '../store.js'
+import { errText, ROUTE_PREFIX, stampDocHidden, type Req } from './shared.js'
+import { invalidateStateSnapshot } from './state.js'
 
 export const DELIVERABLE_MODULE_ID = 'm_deliverables'
 const PPT_ASSET_EXTS = new Set(['.svg', '.png', '.jpg', '.jpeg'])
@@ -467,4 +477,223 @@ export function collectPptFormVarsForRoute(
     if (!enriched['project.name']) enriched['project.name'] = planName
   }
   return enriched
+}
+
+export interface DeliverableOutputFileItem {
+  name: string
+  ext: '.docx' | '.pdf' | '.pptx'
+  rel: string
+  abs: string
+  bytes: number
+  mtime: string
+}
+
+export type ListDeliverableOutputFilesResult =
+  | { ok: true; outDir: string; dirExists: boolean; files: DeliverableOutputFileItem[] }
+  | { ok: false; code: number; error: string }
+
+/** 扫描项目 `成果/配套材料/` 下已导出的 `.docx` / `.pdf` / `.pptx` 成品文件（按修改时间倒序） */
+export function listDeliverableOutputFiles(project: string): ListDeliverableOutputFilesResult {
+  if (project === '' || !existsSync(project)) {
+    return { ok: false, code: 400, error: '需要 dialog（对话目录绝对路径）' }
+  }
+  const outDir = resolve(deliverableOutDir(project))
+  let dirExists = false
+  try { dirExists = existsSync(outDir) && statSync(outDir).isDirectory() } catch { dirExists = false }
+  if (!dirExists) {
+    return { ok: true, outDir, dirExists: false, files: [] }
+  }
+  const rows: Array<DeliverableOutputFileItem & { mtimeMs: number }> = []
+  try {
+    for (const name of readdirSync(outDir)) {
+      if (name.startsWith('~$') || name.startsWith('.')) continue
+      const ext = extname(name).toLowerCase()
+      if (ext !== '.docx' && ext !== '.pdf' && ext !== '.pptx') continue
+      const abs = join(outDir, name)
+      try {
+        const st = statSync(abs)
+        if (!st.isFile()) continue
+        rows.push({
+          name,
+          ext,
+          rel: DELIVERABLE_OUT_REL + '/' + name,
+          abs,
+          bytes: st.size,
+          mtime: st.mtime.toISOString(),
+          mtimeMs: st.mtimeMs,
+        })
+      } catch { /* skip unreadable */ }
+    }
+  } catch (e) {
+    return { ok: false, code: 500, error: '读取配套材料成品目录失败：' + errText(e) }
+  }
+  rows.sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : a.name.localeCompare(b.name, 'zh-Hans-CN')))
+  const files: DeliverableOutputFileItem[] = rows.map(({ name, ext, rel, abs, bytes, mtime }) => ({ name, ext, rel, abs, bytes, mtime }))
+  return { ok: true, outDir, dirExists: true, files }
+}
+
+export interface ExportDeliverableArtifactDeps {
+  assetRoot: string
+  scenarioRoots: string[]
+  spawn?: SpawnFn
+  hostConvertPdf?: ExportPdfOpts['hostConvert']
+  log?: (msg: string) => void
+}
+
+export type ExportDeliverableArtifactResult =
+  | {
+    ok: true
+    format: 'docx'
+    docxPath: string
+    relPath: string
+    size: number
+    warnings: string[]
+  }
+  | {
+    ok: true
+    format: 'pdf'
+    pdfOk: boolean
+    pdfPath?: string
+    relPdf?: string
+    size?: number
+    engine?: string
+    reason?: string
+    error?: string
+    warnings: string[]
+  }
+  | {
+    ok: true
+    format: 'pptx'
+    pptxPath: string
+    relPath: string
+    fileName: string
+    size: number
+    slides: number
+    deck: PptDeck
+  }
+  | { ok: false; code: number; error: string }
+
+/** 统一导出单份配套材料成品（Word / PDF / PPTX），供 HTTP 路由与工作台助手同源调用 */
+export async function exportDeliverableArtifact(
+  deps: ExportDeliverableArtifactDeps,
+  project: string,
+  id: string,
+  format: 'docx' | 'pdf' | 'pptx',
+  opts?: { deck?: unknown; actor?: string },
+): Promise<ExportDeliverableArtifactResult> {
+  if (project === '' || id === '') {
+    return { ok: false, code: 400, error: '需要 dialog 与 id' }
+  }
+  if (format === 'docx') {
+    try {
+      const { board } = load(project)
+      const built = await buildDeliverableDocxAsync(board, project, deps.assetRoot, id, { log: deps.log })
+      return {
+        ok: true,
+        format: 'docx',
+        docxPath: built.docxPath,
+        relPath: built.relPath,
+        size: built.bytes.byteLength,
+        warnings: built.warnings,
+      }
+    } catch (e) {
+      return { ok: false, code: 500, error: '导出 Word 失败：' + errText(e) }
+    }
+  }
+  if (format === 'pdf') {
+    try {
+      const { board } = load(project)
+      const out = await exportDeliverablePdf(board, project, deps.assetRoot, id, {
+        spawn: deps.spawn,
+        hostConvert: deps.hostConvertPdf,
+        cwd: project,
+        log: deps.log,
+      })
+      let size: number | undefined
+      if (out.pdf.ok && out.pdfPath != null && existsSync(out.pdfPath)) {
+        try { size = statSync(out.pdfPath).size } catch { size = undefined }
+      }
+      return {
+        ok: true,
+        format: 'pdf',
+        pdfOk: out.pdf.ok,
+        ...(out.pdf.ok ? { pdfPath: out.pdfPath, relPdf: out.relPdf } : {}),
+        ...(size !== undefined ? { size } : {}),
+        engine: out.pdf.engine,
+        reason: out.pdf.ok ? undefined : out.pdf.reason,
+        error: out.pdf.ok ? undefined : out.pdf.error,
+        warnings: out.warnings,
+      }
+    } catch (e) {
+      return { ok: false, code: 500, error: '导出 PDF 失败：' + errText(e) }
+    }
+  }
+  return await withLock(project, async () => {
+    try {
+      const { board } = load(project)
+      const unit = board.nodes.find((n) => n.id === id)
+      if (unit == null) return { ok: false as const, code: 404, error: '找不到配套材料节点：' + id }
+      if (!isDeliverableUnit(board, unit)) return { ok: false as const, code: 400, error: '该节点不是独立配套材料：' + id }
+      const st = readDeliverableState(project, id)
+      if (deliverableKindOf(project, unit, st) !== 'ppt') {
+        return { ok: false as const, code: 400, error: '该配套材料不是 PPT 汇报类型：' + id }
+      }
+      let deck = readPptDeck(project, id, unit.title)
+      if (opts?.deck != null && typeof opts.deck === 'object') {
+        deck = writePptDeck(project, id, normalizePptDeck(opts.deck, unit.title))
+        if (deck.title.trim() !== '' && deck.title !== unit.title) {
+          unit.title = deck.title
+          unit.updatedAt = new Date().toISOString()
+          save(project, board, { actor: opts.actor ?? 'human:deliverable-export-pptx' })
+          invalidateStateSnapshot(project)
+        }
+      }
+      const formVars = collectPptFormVarsForRoute(project, board, deps.scenarioRoots, deps.assetRoot)
+      const loadImage = (rel: string): Uint8Array | null => {
+        const hit = resolveSafeProjectImageAbs(project, rel)
+        if (hit == null) return null
+        try {
+          const buf = readFileSync(hit.abs)
+          return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+        } catch {
+          return null
+        }
+      }
+      const resolvedTheme = resolvePptTheme(deps.assetRoot, deck.themeId)
+      const imageRels = deck.slides
+        .map((s) => s.image?.rel?.trim() ?? '')
+        .filter((r) => r !== '')
+      const { svgPngMap, logoOpts } = await preparePptxSvgAndLogos(
+        resolvedTheme,
+        imageRels,
+        loadImage,
+        join(project, '.plan-board', 'svg-cache'),
+      )
+      const bytes = generatePptxBuffer(deck, formVars, {
+        loadImage,
+        rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
+        themeSpec: resolvedTheme.spec,
+        ...logoOpts,
+      })
+      const stem = safeNamePart(deck.title || unit.title || id) || '汇报材料'
+      const fileName = stem + '.pptx'
+      const outDir = deliverableOutDir(project)
+      mkdirSync(outDir, { recursive: true })
+      const pptxPath = join(outDir, fileName)
+      writeFileAtomic(pptxPath, bytes)
+      const relPath = DELIVERABLE_OUT_REL + '/' + fileName
+      return {
+        ok: true as const,
+        format: 'pptx' as const,
+        pptxPath,
+        relPath,
+        fileName,
+        size: bytes.byteLength,
+        slides: deck.slides.length,
+        deck,
+      }
+    } catch (e) {
+      return { ok: false as const, code: 500, error: '导出 PPTX 失败：' + errText(e) }
+    }
+  })
 }

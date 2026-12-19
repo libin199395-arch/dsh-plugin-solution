@@ -7,7 +7,7 @@ import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { imageMediaTypeOf } from '../attach.js'
 import { emitImEvent, saveUnitNoteEntry } from '../driver.js'
-import { formOutputRel, readFormDraft, readFormFullValues } from '../form.js'
+import { formOutputRel, readFormDraft, readFormFullValues, stripDeprecatedCoverField } from '../form.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { recalculateMarkdownTables } from '../formula.js'
 import { readInstructionText } from '../instruction.js'
@@ -21,7 +21,6 @@ import { listTemplateVars } from '../snippet.js'
 import { load, readAllEvents } from '../store.js'
 import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
 import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
-import { hydrateCoverFieldOptions } from './project-form-materials.js'
 import { listProjectWorkspaceFiles, readUnitOutputOrFixedTemplate } from './project-search-tools.js'
 
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
@@ -126,11 +125,13 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/ 与 _源/ 文件清单。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树。只读。',
+    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/、成果/ 与 _源/ 高价值文件清单（自动排除版本快照目录）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、"素材库"、"成果"）筛选工作区文件清单。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
       query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
       includeAllOutline: { type: 'boolean', description: '可选：总节点超过 500 时是否返回更多目录项（默认 false，仅先返回全部章节骨架以节省上下文）' },
+      fileQuery: { type: 'string', description: '可选：按路径、文件名或扩展名忽略大小写子串过滤项目文件清单（如 ".xlsx"、"素材库"、"成果"）' },
+      fileLimit: { type: 'integer', description: '可选：工作区文件清单最多返回条目数（默认 40，上限 120）' },
     },
     output: {
       schema: {
@@ -144,6 +145,7 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           name: { type: 'string' },
           scenario: { type: 'string' },
           query: { type: 'string' },
+          fileQuery: { type: 'string' },
           stats: {
             type: 'object',
             additionalProperties: false,
@@ -321,7 +323,8 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
 
         if (value.workspaceFiles != null && value.workspaceFiles.length > 0) {
           const total = value.workspaceFilesTotal ?? value.workspaceFiles.length
-          lines.push('', `## 项目文件与素材清单（展示 ${value.workspaceFiles.length}${value.workspaceFilesTruncated ? ` / 共 ${total}` : ''} 项）`)
+          const filterTag = value.fileQuery ? `，筛选：${value.fileQuery}` : ''
+          lines.push('', `## 项目文件与素材清单（展示 ${value.workspaceFiles.length}${value.workspaceFilesTruncated ? ` / 共 ${total}` : ''} 项${filterTag}）`)
           for (const wf of value.workspaceFiles) {
             if (wf.isSummary === true && wf.label) {
               lines.push(`- ${wf.label}`)
@@ -330,8 +333,10 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           if (value.workspaceFilesTruncated === true) {
-            lines.push(`> [文件清单已截断] 共 ${total} 项，仅展示前 ${value.workspaceFiles.length} 项。`)
+            lines.push(`> [文件清单已截断] 共 ${total} 项，仅展示前 ${value.workspaceFiles.length} 项；可传 \`fileQuery\` 按文件名或后缀（如 ".xlsx"、"素材库"）精准筛选，或调大 \`fileLimit\`（上限 120）。`)
           }
+        } else if (value.fileQuery) {
+          lines.push('', `## 项目文件与素材清单（筛选：${value.fileQuery}，共 0 项）`, `- 未找到与「${value.fileQuery}」匹配的工作区文件。`)
         }
 
         if (value.pendingOrUnconfirmed != null && value.pendingOrUnconfirmed.length > 0) {
@@ -512,7 +517,7 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         .slice(0, 20)
 
       const formSummary = formNodes.map((fn) => {
-        const form = fn.form!
+        const form = stripDeprecatedCoverField(fn.form!)
         const full = readFormFullValues(projectDir, form, fn.id, formOutputRel(fn))
         const draft = readFormDraft(projectDir, fn.id)
         const values = { ...full.values, ...(draft?.values ?? {}) }
@@ -574,7 +579,14 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           currentValue: v.currentValue.length > 60 ? v.currentValue.slice(0, 60) + '…' : v.currentValue,
         }))
 
-      const wsFiles = listProjectWorkspaceFiles(projectDir)
+      const fileQueryStr = typeof args.fileQuery === 'string' ? args.fileQuery.trim() : ''
+      const fileLimitNum = typeof args.fileLimit === 'number' && Number.isFinite(args.fileLimit)
+        ? Math.max(1, Math.min(120, Math.floor(args.fileLimit)))
+        : undefined
+      const wsFiles = listProjectWorkspaceFiles(projectDir, {
+        ...(fileQueryStr !== '' ? { query: fileQueryStr } : {}),
+        ...(fileLimitNum !== undefined ? { limit: fileLimitNum } : {}),
+      })
 
       return {
         ok: true,
@@ -582,13 +594,14 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         name: resolved.entry.name,
         scenario: resolved.entry.scenario,
         ...(queryStr !== '' ? { query: queryStr } : {}),
+        ...(fileQueryStr !== '' ? { fileQuery: fileQueryStr } : {}),
         stats,
         outline,
         outlineTruncated,
         pendingOrUnconfirmed,
         formSummary,
         templateVars,
-        ...(wsFiles.files.length > 0 ? {
+        ...(wsFiles.files.length > 0 || fileQueryStr !== '' ? {
           workspaceFiles: wsFiles.files,
           workspaceFilesTotal: wsFiles.totalCount,
           workspaceFilesTruncated: wsFiles.truncated,
@@ -842,16 +855,15 @@ function buildUnitSpecView(
   }
 }
 
-function buildFormSpecView(projectDir: string, unit: Unit, deps: HostToolsDeps): FormSpecView | undefined {
+function buildFormSpecView(projectDir: string, unit: Unit): FormSpecView | undefined {
   if (unit.form == null || !Array.isArray(unit.form.fields) || unit.form.fields.length === 0) return undefined
-  const full = readFormFullValues(projectDir, unit.form, unit.id, formOutputRel(unit))
+  const form = stripDeprecatedCoverField(unit.form)
+  const full = readFormFullValues(projectDir, form, unit.id, formOutputRel(unit))
   const draft = readFormDraft(projectDir, unit.id)
-  const curCover = String(draft?.values?.['cover.type'] ?? full.values['cover.type'] ?? '')
-  const hydrated = hydrateCoverFieldOptions(deps, unit.form, curCover)
 
   const fields: FormSpecView['fields'] = []
   const tableFields: FormSpecView['tableFields'] = []
-  for (const f of hydrated.fields) {
+  for (const f of form.fields) {
     if (f.type === 'table') {
       const subRows = full.tables[f.key] ?? []
       const hasDraftTable = draft?.tables != null && Object.prototype.hasOwnProperty.call(draft.tables, f.key)
@@ -896,9 +908,9 @@ function buildFormSpecView(projectDir: string, unit: Unit, deps: HostToolsDeps):
     }
   }
   return {
-    title: hydrated.title,
-    ...(hydrated.intro ? { intro: hydrated.intro } : {}),
-    ...(hydrated.materials ? { materials: hydrated.materials } : {}),
+    title: form.title,
+    ...(form.intro ? { intro: form.intro } : {}),
+    ...(form.materials ? { materials: form.materials } : {}),
     fields,
     tableFields,
   }
@@ -954,7 +966,7 @@ function renderFormSpecLines(fs: FormSpecView, headingPrefix = '##'): string[] {
 export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_unit',
-    description: '读取指定或当前方案项目的节点正文或整章内容（同时支持 task 节点与 module 章节目录，支持 unitId、章节编号如 "4.4.5" / "4.4.5.1"、编号+标题如 "4.4.5 第三方接入服务" 及标题模糊匹配）。查多节或整章时请优先传章节编号/章节名，或使用 units 数组（最多 12 项）在一次工具调用中批量读取，不要逐节串行调用。project 省略时自动按当前会话所在项目目录匹配，共享 maxChars（默认 16000，上限 40000）防上下文溢出。只读。',
+    description: '读取指定或当前方案项目的节点正文或整章内容（同时支持 task 节点与 module 章节目录，支持 unitId、章节编号如 "4.4.5" / "4.4.5.1"、编号+标题如 "4.4.5 第三方接入服务" 及标题模糊匹配）。返回该节点的完整原始 Markdown 正文（原样包含所有 `<!-- orientation:... -->` / `<!-- fmt:... -->` / `<!-- 表格|... -->` 排版与公式注释，不做隐藏或剥离），已读取的节点无需再调用 `read` 复读磁盘文件。查多节或整章时请优先传章节编号/章节名，或使用 units 数组（最多 12 项）在一次工具调用中批量读取，不要逐节串行调用。project 省略时自动按当前会话所在项目目录匹配，共享 maxChars（默认 16000，上限 40000）防上下文溢出。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', description: '可选（与 units 至少传一个）：单个目标节点/章节的 ID、章节编号（如 "4.4.5"）或标题' },
@@ -1219,7 +1231,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         return list.length
       }
       const resolveSpecsFor = (u: Unit, bodyText: string, promptMaxChars: number): { unitSpec?: UnitSpecView; formSpec?: FormSpecView } => {
-        const formSpec = buildFormSpecView(projectDir, u, deps)
+        const formSpec = buildFormSpecView(projectDir, u)
         const needSpec = wantSpecExplicit || formSpec != null || bodyText.trim() === ''
         const unitSpec = needSpec
           ? buildUnitSpecView(projectDir, board, u, deps, { promptMaxChars, boardById, libCache })

@@ -111,6 +111,8 @@ export type Node = {
    * null / undefined = 没设过，派工时不传 reasoningEffort、跟着宿主默认档走。
    */
   reasoningEffort?: ReasoningEffortValue | null
+  /** 原始板子遍历下标，用于同级直属节点与子章混排时保持准确顺序 */
+  readonly boardOrder?: number
 }
 
 export type TokUsage = {
@@ -136,7 +138,7 @@ export type MaterialCard = {
 
 export type MaterialSourceView = { nodeId: string; nodeTitle: string; at: string; how: string; originPath: string }
 
-export type Mod = { id: string; title: string; doc?: boolean; nodes: Node[]; children: Mod[] }
+export type Mod = { id: string; title: string; doc?: boolean; readonly boardOrder?: number; nodes: Node[]; children: Mod[] }
 
 export function splitOutput(output: string): { dir: string; stem: string; ext: string } {
   const norm = String(output ?? '').replace(/\\/g, '/')

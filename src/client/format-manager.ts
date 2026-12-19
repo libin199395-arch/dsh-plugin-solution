@@ -20,11 +20,20 @@ import {
 } from './unified-toolbar.js'
 import { DOC_PAGE_SAMPLE, DOC_PX_PER_CM, DocPagePreview, notifyFormatChanged } from './doc-render.js'
 import {
+  diffFormatOverrides,
   FORMAT_SECTION_KEYS,
   FORMAT_SECTION_LABELS,
   resolveEffectiveFormat,
   type FormatSectionKey,
 } from '../formatmerge.js'
+import {
+  buildProjectSavePayload,
+  renderProjectLeftSidebar,
+  renderProjectResetBanner,
+  renderSaveAsGlobalPanel,
+  resolveProjectDraftPreview,
+  type ProjectFormatApiResponse,
+} from './format-manager-project.js'
 import type { DocFormatCaption, DocFormatMeta, DocFormatRecord } from '../formatlib.js'
 import type {
   OoxmlTableOfFiguresStyle,
@@ -171,8 +180,22 @@ export function clampFormatMidWidth(rawWidth: number, bodyWidth: number, leftWid
   return Math.round(Math.max(FMT_MID_MIN, Math.min(maxMid, rawWidth)))
 }
 
-export function FormatLibraryModal(props: { onClose: () => void; projectDir?: string }) {
+export function FormatLibraryModal(props: {
+  onClose: () => void
+  projectDir?: string
+  mode?: 'library' | 'project'
+  projectName?: string
+}) {
   const isMobile = useMobileNarrow(768)
+  const canProjectMode = Boolean(props.projectDir)
+  const [editorMode, setEditorMode] = useState<'library' | 'project'>(() =>
+    props.mode === 'project' && canProjectMode ? 'project' : 'library',
+  )
+  const isProjectMode = editorMode === 'project' && canProjectMode
+  const [projectBaseFormat, setProjectBaseFormat] = useState<DocFormatRecord | null>(null)
+  const [saveGlobalOpen, setSaveGlobalOpen] = useState(false)
+  const [saveGlobalName, setSaveGlobalName] = useState('')
+  const [resetProjectConfirm, setResetProjectConfirm] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
     try {
       return typeof localStorage !== 'undefined' && localStorage.getItem(FMT_FULLSCREEN_KEY) === '1'
@@ -202,7 +225,9 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     }).catch(() => { /* 忽略表单目录读取异常 */ })
     return () => { alive = false }
   }, [props.projectDir])
-  const [mobileTab, setMobileTab] = useState<'list' | 'params' | 'preview'>('list')
+  const [mobileTab, setMobileTab] = useState<'list' | 'params' | 'preview'>(() =>
+    props.mode === 'project' && Boolean(props.projectDir) ? 'params' : 'list',
+  )
   const [items, setItems] = useState<DocFormatMeta[]>([])
   const [defaultId, setDefaultId] = useState<string>('')
   const [defaultFormat, setDefaultFormat] = useState<DocFormatRecord | null>(null)
@@ -301,16 +326,47 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     }
   }
 
+  async function loadProjectFormat() {
+    if (!props.projectDir) return
+    try {
+      const [listRes, projRes] = await Promise.all([
+        apiGet<{ ok: boolean; defaultId?: string; items: DocFormatMeta[] }>(API + '/formats'),
+        apiGet<ProjectFormatApiResponse>(API + '/assemble/format?dialog=' + encodeURIComponent(props.projectDir)),
+      ])
+      const list = Array.isArray(listRes.items) ? listRes.items : []
+      const defId = typeof listRes.defaultId === 'string' && listRes.defaultId !== ''
+        ? listRes.defaultId
+        : (list.find((x) => x.isDefault)?.id ?? list[0]?.id ?? '')
+      setItems(list)
+      setDefaultId(defId)
+      if (defId) void loadDefaultRecord(defId)
+      if (projRes.ok === true && projRes.effectiveFormat != null) {
+        const base = projRes.baseFormat ?? projRes.effectiveFormat
+        const customSecs = Array.isArray(projRes.customSections) ? projRes.customSections : []
+        setProjectBaseFormat(base)
+        setSelectedId(base.id)
+        setDraft({ ...projRes.effectiveFormat, overrides: [...customSecs] })
+        setDirty(false)
+      } else {
+        setMsg('加载本项目排版格式失败：' + String(projRes.error ?? '未知错误'), 'err')
+      }
+    } catch (e) {
+      setMsg('加载本项目排版格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+    }
+  }
+
   useEffect(() => {
-    void loadList()
-  }, [])
-  const fmtLiveRef = useRef({ dirty: false, busy: false, selectedId: '' })
-  fmtLiveRef.current = { dirty, busy, selectedId }
+    if (isProjectMode) void loadProjectFormat()
+    else void loadList()
+  }, [isProjectMode, props.projectDir])
+  const fmtLiveRef = useRef({ dirty: false, busy: false, selectedId: '', isProjectMode: false })
+  fmtLiveRef.current = { dirty, busy, selectedId, isProjectMode }
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onMutated = (): void => {
       if (fmtLiveRef.current.dirty || fmtLiveRef.current.busy) return
-      void loadList(fmtLiveRef.current.selectedId)
+      if (fmtLiveRef.current.isProjectMode) void loadProjectFormat()
+      else void loadList(fmtLiveRef.current.selectedId)
     }
     window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
     return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
@@ -382,12 +438,17 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     return () => window.removeEventListener('keydown', onKey)
   }, [dirty, creatorOpen])
 
-  const isEditingDefault = draft != null && draft.id === defaultId
+  const isEditingDefault = !isProjectMode && draft != null && draft.id === defaultId
   const effectiveDraft = useMemo<DocFormatRecord | null>(() => {
     if (draft == null) return null
+    if (isProjectMode) return resolveProjectDraftPreview(draft, projectBaseFormat)
     if (defaultFormat == null || isEditingDefault) return draft
     return resolveEffectiveFormat(draft, defaultFormat)
-  }, [draft, defaultFormat, isEditingDefault])
+  }, [draft, defaultFormat, isEditingDefault, isProjectMode, projectBaseFormat])
+  const activeProjectCustomSections = useMemo<FormatSectionKey[]>(() => {
+    if (!isProjectMode || effectiveDraft == null || projectBaseFormat == null) return []
+    return diffFormatOverrides(effectiveDraft, projectBaseFormat)
+  }, [isProjectMode, effectiveDraft, projectBaseFormat])
 
   const isSectionOverridden = (sec: FormatSectionKey): boolean => {
     if (draft == null) return false
@@ -547,6 +608,28 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     }
     setBusy(true)
     try {
+      if (isProjectMode && props.projectDir && projectBaseFormat != null) {
+        const effToSave = effectiveDraft ?? draft
+        const payload = buildProjectSavePayload(props.projectDir, effToSave, projectBaseFormat)
+        const r = await apiPost<ProjectFormatApiResponse>(API + '/assemble/format', payload)
+        if (r.ok !== true || r.effectiveFormat == null) {
+          setMsg('保存本项目格式失败：' + String(r.error ?? '未知错误'), 'err')
+          return
+        }
+        const nextBase = r.baseFormat ?? projectBaseFormat
+        const nextCustomSecs = Array.isArray(r.customSections) ? r.customSections : []
+        setProjectBaseFormat(nextBase)
+        setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
+        setDirty(false)
+        setMsg(
+          nextCustomSecs.length > 0
+            ? `已保存本项目专属格式（定制 ${nextCustomSecs.length} 项，仅影响本项目）`
+            : `已保存本项目格式（当前与基准《${nextBase.name}》一致）`,
+          'ok',
+        )
+        notifyFormatChanged(props.projectDir)
+        return
+      }
       const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', draft)
       setDraft(r.item)
       if (r.item.id === defaultId) setDefaultFormat(r.item)
@@ -557,6 +640,86 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
       notifyFormatChanged()
     } catch (e) {
       setMsg('保存失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onSwitchProjectBase(nextFormatId: string) {
+    if (!props.projectDir || !nextFormatId || busy) return
+    setBusy(true)
+    try {
+      const r = await apiPost<ProjectFormatApiResponse>(API + '/assemble/format', {
+        dialog: props.projectDir,
+        formatId: nextFormatId,
+      })
+      if (r.ok !== true || r.effectiveFormat == null) {
+        setMsg('切换基准格式失败：' + String(r.error ?? '未知错误'), 'err')
+        return
+      }
+      const nextBase = r.baseFormat ?? r.effectiveFormat
+      const nextCustomSecs = Array.isArray(r.customSections) ? r.customSections : []
+      setProjectBaseFormat(nextBase)
+      setSelectedId(nextBase.id)
+      setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
+      setDirty(false)
+      setResetProjectConfirm(false)
+      setMsg(`已切换本项目基准格式为《${nextBase.name}》`, 'ok')
+      notifyFormatChanged(props.projectDir)
+    } catch (e) {
+      setMsg('切换基准格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onConfirmResetProjectOverrides() {
+    if (!props.projectDir || busy) return
+    setResetProjectConfirm(false)
+    setBusy(true)
+    try {
+      const r = await apiPost<ProjectFormatApiResponse>(API + '/assemble/format', {
+        dialog: props.projectDir,
+        resetOverrides: true,
+      })
+      if (r.ok !== true || r.effectiveFormat == null) {
+        setMsg('恢复继承基准失败：' + String(r.error ?? '未知错误'), 'err')
+        return
+      }
+      const nextBase = r.baseFormat ?? r.effectiveFormat
+      setProjectBaseFormat(nextBase)
+      setDraft({ ...r.effectiveFormat, overrides: [] })
+      setDirty(false)
+      setMsg(`已恢复完全继承基准格式《${nextBase.name}》`, 'ok')
+      notifyFormatChanged(props.projectDir)
+    } catch (e) {
+      setMsg('恢复继承基准失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onSubmitSaveAsGlobal() {
+    const name = saveGlobalName.trim()
+    if (!name || !effectiveDraft || busy) return
+    setBusy(true)
+    try {
+      const baseForDiff = defaultFormat ?? projectBaseFormat ?? effectiveDraft
+      const nextOverrides = diffFormatOverrides(effectiveDraft, baseForDiff)
+      const { id: _id, createdAt: _c, updatedAt: _u, builtin: _b, ...bodyFields } = effectiveDraft
+      const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats', {
+        ...bodyFields,
+        name,
+        overrides: nextOverrides,
+      })
+      setSaveGlobalOpen(false)
+      setSaveGlobalName('')
+      const listRes = await apiGet<{ ok: boolean; items: DocFormatMeta[] }>(API + '/formats')
+      if (Array.isArray(listRes.items)) setItems(listRes.items)
+      setMsg(`已另存为全局格式预设「${r.item.name}」（其他项目可直接选用）`, 'ok')
+      notifyFormatChanged()
+    } catch (e) {
+      setMsg('另存为全局格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
     } finally {
       setBusy(false)
     }
@@ -865,13 +1028,14 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     headerExtra?: unknown,
   ): unknown => {
     if (draft == null) return null
-    const baseRef = defaultFormat ?? draft
+    const baseRef = isProjectMode ? (projectBaseFormat ?? draft) : (defaultFormat ?? draft)
+    const inheritLabel = isProjectMode ? '沿用基准' : '沿用默认'
     const overridden = isSectionOverridden(sec)
     if (!overridden) {
       return h('div', { id, key: id, className: 'sw-fmt-card is-inherited' },
         h('div', { className: 'sw-fmt-inh-l' },
           h('span', { className: 'sw-fmt-card-t' }, title),
-          h('span', { className: 'sw-fmt-inh-s' }, `沿用默认（${sectionSummaryText(sec, baseRef)}）`),
+          h('span', { className: 'sw-fmt-inh-s' }, `${inheritLabel}（${sectionSummaryText(sec, baseRef)}）`),
         ),
         h('button', {
           type: 'button',
@@ -883,16 +1047,18 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     return h('div', { id, key: id, className: 'sw-fmt-card' },
       h('div', { className: 'sw-fmt-card-h' },
         h('span', { className: 'sw-fmt-card-t' }, title),
-        !isEditingDefault ? h('span', { className: 'sw-fmt-ovr-tag' }, '已自定义') : null,
+        !isEditingDefault ? h('span', { className: 'sw-fmt-ovr-tag' }, isProjectMode ? '本项目定制' : '已自定义') : null,
         h('span', { className: 'sw-grow' }),
         headerExtra ?? null,
         !isEditingDefault
           ? h('button', {
             type: 'button',
             className: 'sw-mini',
-            title: '放弃本模块的自定义设置，恢复实时继承全局默认样式',
+            title: isProjectMode
+              ? '放弃本项目在此模块的定制，恢复继承基准格式'
+              : '放弃本模块的自定义设置，恢复实时继承全局默认样式',
             onClick: () => resetSectionOverride(sec),
-          }, '恢复沿用默认')
+          }, isProjectMode ? '恢复沿用基准' : '恢复沿用默认')
           : null,
       ),
       bodyFn(draft),
@@ -961,29 +1127,82 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
 
   const selectedMeta = items.find((x) => x.id === selectedId) ?? null
   const fsCls = !isMobile && isFullscreen ? ' is-fullscreen' : ''
+  const overCls = props.mode === 'project' ? ' sw-fmt-over' : ''
+  const projectResetBannerEl = isProjectMode
+    ? renderProjectResetBanner({
+      open: resetProjectConfirm,
+      baseName: projectBaseFormat?.name ?? '基准格式',
+      busy,
+      onCancel: () => setResetProjectConfirm(false),
+      onConfirm: () => { void onConfirmResetProjectOverrides() },
+    })
+    : null
+  const saveAsGlobalPanelEl = isProjectMode
+    ? renderSaveAsGlobalPanel({
+      open: saveGlobalOpen,
+      name: saveGlobalName,
+      busy,
+      inputStyle,
+      labelStyle,
+      onNameChange: setSaveGlobalName,
+      onCancel: () => setSaveGlobalOpen(false),
+      onSubmit: () => { void onSubmitSaveAsGlobal() },
+    })
+    : null
   return h(Sheet, {
-    title: '全局格式管理',
+    title: isProjectMode ? '本项目排版格式' : '全局格式管理',
     className: 'sw-covlib-sheet sw-fmt-sheet' + fsCls,
-    wrapClassName: 'sw-mgr-fullwrap' + fsCls,
+    wrapClassName: 'sw-mgr-fullwrap' + fsCls + overCls,
     onClose: handleClose,
-    subMeta: [
-      dirty
-        ? h('span', { key: 'st', className: 'sw-badge sw-badge-warn' }, '未保存')
-        : draft
-          ? h('span', { key: 'st', className: 'sw-badge sw-badge-ok' }, '已保存')
+    subMeta: isProjectMode
+      ? [
+        dirty
+          ? h('span', { key: 'st', className: 'sw-badge sw-badge-warn' }, '未保存')
+          : draft
+            ? h('span', { key: 'st', className: 'sw-badge sw-badge-ok' }, '已保存')
+            : null,
+        h('span', { key: 'scope', className: 'sw-badge' },
+          `仅影响本项目 · 基于《${projectBaseFormat?.name ?? '默认格式'}》`,
+        ),
+        activeProjectCustomSections.length > 0
+          ? h('span', { key: 'cnt', className: 'sw-badge sw-badge-cur' }, `已定制 ${activeProjectCustomSections.length} 项`)
           : null,
-      isEditingDefault
-        ? h('span', { key: 'def', className: 'sw-badge sw-badge-cur' }, '默认样式')
-        : selectedMeta?.builtin === true
-          ? h('span', { key: 'bi', className: 'sw-badge' }, '内置')
-          : null,
-    ],
+      ]
+      : [
+        dirty
+          ? h('span', { key: 'st', className: 'sw-badge sw-badge-warn' }, '未保存')
+          : draft
+            ? h('span', { key: 'st', className: 'sw-badge sw-badge-ok' }, '已保存')
+            : null,
+        isEditingDefault
+          ? h('span', { key: 'def', className: 'sw-badge sw-badge-cur' }, '默认样式')
+          : selectedMeta?.builtin === true
+            ? h('span', { key: 'bi', className: 'sw-badge' }, '内置')
+            : null,
+      ],
     onEscape: () => {
+      if (saveGlobalOpen) { setSaveGlobalOpen(false); return }
       if (!isMobile && isFullscreen) { toggleFullscreen(); return }
       handleClose()
     },
     headAction: h('div', { className: 'sw-covlib-headr' },
-      h('button', { type: 'button', className: 'sw-btn pri', disabled: busy || !draft, onClick: () => void onSave() }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : '保存'),
+      !isProjectMode && props.mode === 'project' && canProjectMode
+        ? h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: busy,
+          onClick: () => guardUnsaved(() => {
+            setCreatorOpen(false)
+            setEditorMode('project')
+          }),
+        }, '← 返回本项目格式')
+        : null,
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        disabled: busy || !draft,
+        onClick: () => void onSave(),
+      }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : (isProjectMode ? '保存（仅本项目）' : '保存')),
       h(InfoHelpButton, {
         title: '合稿格式说明',
         items: [
@@ -1040,15 +1259,43 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
     isMobile ? feedbackBannerEl : null,
     isMobile ? unsavedBannerEl : null,
     isMobile ? deleteBannerEl : null,
+    isMobile ? projectResetBannerEl : null,
     // 三栏主体（配置区优先 + 弹性压缩右栏 + 可拖拽分隔条，手机竖屏单栏切页）
     h('div', {
       ref: bodyRef,
       className: 'sw-fmt-body' + (isMobile ? ' sw-mob-single' : ''),
       style: clampedMidW != null ? ({ '--sw-fmt-mid-w': String(clampedMidW) + 'px' } as Record<string, string>) : undefined,
     },
-      // 左栏：格式列表
+      // 左栏：项目专属模式显示项目定制概览 + 基准切换；全局模式显示全局格式列表
       !isMobile || mobileTab === 'list'
-        ? h('div', { ref: leftRef, className: 'sw-fmt-left', style: { borderRight: '1px solid var(--border, #e5e7eb)', display: 'flex', flexDirection: 'column', minHeight: 0 } },
+        ? (isProjectMode
+          ? renderProjectLeftSidebar({
+            leftRef,
+            projectName: props.projectName,
+            baseFormat: projectBaseFormat,
+            activeCustomSections: activeProjectCustomSections,
+            items,
+            busy,
+            dirty,
+            isMobile,
+            onResetAll: () => setResetProjectConfirm(true),
+            onOpenSaveGlobal: () => {
+              setSaveGlobalName((props.projectName ? props.projectName + '专属格式' : (projectBaseFormat?.name ?? '自定义') + '（定制版）'))
+              setSaveGlobalOpen(true)
+              if (isMobile) setMobileTab('params')
+            },
+            onSwitchToLibrary: () => guardUnsaved(() => {
+              setSaveGlobalOpen(false)
+              setResetProjectConfirm(false)
+              setEditorMode('library')
+            }),
+            onSelectBaseFormat: (fid) => guardUnsaved(() => {
+              void onSwitchProjectBase(fid)
+              if (isMobile) setMobileTab('params')
+            }),
+            onSelectMobileParams: () => setMobileTab('params'),
+          })
+          : h('div', { ref: leftRef, className: 'sw-fmt-left', style: { borderRight: '1px solid var(--border, #e5e7eb)', display: 'flex', flexDirection: 'column', minHeight: 0 } },
           h('div', { className: 'sw-fmt-left-top' },
             h('button', {
               type: 'button',
@@ -1121,7 +1368,7 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
               ),
             ),
           ),
-        )
+        ))
         : null,
       // 中栏：内联创建面板 + 7 大可选覆写模块
       !isMobile || mobileTab === 'params'
@@ -1151,7 +1398,9 @@ export function FormatLibraryModal(props: { onClose: () => void; projectDir?: st
           !isMobile ? feedbackBannerEl : null,
           !isMobile ? unsavedBannerEl : null,
           !isMobile ? deleteBannerEl : null,
-          creatorPanelEl,
+          !isMobile ? projectResetBannerEl : null,
+          saveAsGlobalPanelEl,
+          !isProjectMode ? creatorPanelEl : null,
           draft ? h('div', { style: { flex: 1, overflowY: 'auto', padding: '10px', display: 'flex', flexDirection: 'column', gap: '8px' } },
             // 1. 基础与页面
             renderSectionCard('grp-page', 'page', '基础与页面', (d) => h('div', { className: 'sw-fmt-card-b' },

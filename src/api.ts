@@ -129,7 +129,6 @@ export interface UnitForm {
  * 禁止删除、禁止改 key 和 type；允许修改 label / hint / default / group / 顺序 / options 扩展。
  */
 export const Q20_RESERVED_KEYS = [
-  'cover.type',
   'project.name',
   'project.schemeType',
   'project.owner',
@@ -139,7 +138,7 @@ export const Q20_RESERVED_KEYS = [
 ] as const
 
 /** q20 核心必填保留键（不允许取消必填） */
-export const Q20_CORE_REQUIRED_KEYS = ['project.name', 'cover.type'] as const
+export const Q20_CORE_REQUIRED_KEYS = ['project.name'] as const
 
 /** 表单表格行数据结构 */
 export type FormTableRow = Record<string, string>

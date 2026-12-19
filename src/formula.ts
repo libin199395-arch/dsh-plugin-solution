@@ -270,7 +270,7 @@ export function preserveCellFormatting(origRaw: string, nextValue: string): stri
   return leadDirs.join('') + out + trailDirs.join('')
 }
 // ── 词法分析器与递归下降语法解析器 ───────────────────────────────────
-type TokenKind =
+export type TokenKind =
   | 'num'
   | 'str'
   | 'bool'
@@ -279,12 +279,14 @@ type TokenKind =
   | 'op'
   | 'lparen'
   | 'rparen'
+  | 'lbracket'
+  | 'rbracket'
   | 'comma'
   | 'colon'
   | 'percent'
   | 'eof'
 
-interface Token {
+export interface Token {
   kind: TokenKind
   text: string
   pos: number
@@ -298,7 +300,14 @@ const ERROR_CODES: readonly FormulaErrorCode[] = [
   '#CYCLE!',
 ]
 
-function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
+function isUnicodeIdentChar(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return code >= 0x80 && /[\p{L}\p{N}_]/u.test(ch)
+}
+
+export function tokenizeFormula(input: string, opts?: { allowUnicodeIdent?: boolean; allowBrackets?: boolean }): Token[] | FormulaErrorCode {
+  const allowUni = opts?.allowUnicodeIdent === true
+  const allowBrk = opts?.allowBrackets === true
   const s = input.trim().startsWith('=') ? input.trim().slice(1) : input.trim()
   const tokens: Token[] = []
   let i = 0
@@ -372,8 +381,8 @@ function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
       tokens.push({ kind: 'num', text: s.slice(start, i), pos: start })
       continue
     }
-    // 标识符 / 布尔 / 单元格坐标（支持 `$A$1`）
-    if (ch === '$' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+    // 标识符 / 布尔 / 单元格坐标（支持 `$A$1`；开启 allowUnicodeIdent 时亦支持中文变量名）
+    if (ch === '$' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || (allowUni && isUnicodeIdentChar(ch))) {
       const start = i
       while (
         i < len
@@ -384,6 +393,7 @@ function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
           || (s[i] >= 'A' && s[i] <= 'Z')
           || (s[i] >= 'a' && s[i] <= 'z')
           || (s[i] >= '0' && s[i] <= '9')
+          || (allowUni && isUnicodeIdentChar(s[i]))
         )
       ) {
         i += 1
@@ -399,8 +409,8 @@ function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
     }
     // 双字符比较符
     const two = s.slice(i, i + 2)
-    if (two === '<>' || two === '!=' || two === '<=' || two === '>=') {
-      tokens.push({ kind: 'op', text: two, pos: i })
+    if (two === '<>' || two === '!=' || two === '<=' || two === '>=' || two === '==') {
+      tokens.push({ kind: 'op', text: two === '==' ? '=' : two, pos: i })
       i += 2
       continue
     }
@@ -421,6 +431,16 @@ function tokenizeFormula(input: string): Token[] | FormulaErrorCode {
     }
     if (ch === ')') {
       tokens.push({ kind: 'rparen', text: ')', pos: i })
+      i += 1
+      continue
+    }
+    if (allowBrk && ch === '[') {
+      tokens.push({ kind: 'lbracket', text: '[', pos: i })
+      i += 1
+      continue
+    }
+    if (allowBrk && ch === ']') {
+      tokens.push({ kind: 'rbracket', text: ']', pos: i })
       i += 1
       continue
     }
@@ -772,7 +792,7 @@ function matchCriteria(cellVal: ScalarValue, criteria: ScalarValue): boolean {
   return compareEqualValues(cellVal, s, true)
 }
 // ── 财务函数（NPV / IRR） ─────────────────────────────────────
-function computeNpv(rate: number, flows: number[]): number | { kind: 'error'; code: FormulaErrorCode } {
+export function computeNpv(rate: number, flows: number[]): number | { kind: 'error'; code: FormulaErrorCode } {
   if (!Number.isFinite(rate) || rate <= -1) return makeErr('#DIV/0!')
   let sum = 0
   const base = 1 + rate
@@ -781,7 +801,7 @@ function computeNpv(rate: number, flows: number[]): number | { kind: 'error'; co
   }
   return Number.isFinite(sum) ? sum : makeErr('#NUM!')
 }
-function computeIrr(flows: number[], guess = 0.1): number | { kind: 'error'; code: FormulaErrorCode } {
+export function computeIrr(flows: number[], guess = 0.1): number | { kind: 'error'; code: FormulaErrorCode } {
   if (flows.length < 2) return makeErr('#NUM!')
   let hasPos = false
   let hasNeg = false
@@ -880,7 +900,7 @@ function computeIrr(flows: number[], guess = 0.1): number | { kind: 'error'; cod
   return Number.isFinite(ans) && ans > -1 && Math.abs(fAns) < 1e-4 ? ans : makeErr('#NUM!')
 }
 // ── 精度舍入辅助 ──────────────────────────────────────────────
-function roundHalfAwayFromZero(num: number, digits: number): number {
+export function roundHalfAwayFromZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
   const sign = num < 0 ? -1 : 1
@@ -890,7 +910,7 @@ function roundHalfAwayFromZero(num: number, digits: number): number {
   }
   return sign * Math.floor(abs / factor + 0.5 + 1e-12) * factor
 }
-function roundUpAwayFromZero(num: number, digits: number): number {
+export function roundUpAwayFromZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
   const sign = num < 0 ? -1 : 1
@@ -900,7 +920,7 @@ function roundUpAwayFromZero(num: number, digits: number): number {
   }
   return sign * Math.ceil(abs / factor - 1e-12) * factor
 }
-function roundDownTowardZero(num: number, digits: number): number {
+export function roundDownTowardZero(num: number, digits: number): number {
   const d = Math.trunc(digits)
   const factor = Math.pow(10, Math.abs(d))
   const sign = num < 0 ? -1 : 1

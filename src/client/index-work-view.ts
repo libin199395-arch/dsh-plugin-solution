@@ -13,6 +13,7 @@ import { DepView, OutlineDrawer, Tree, clampCtxMenuPos, countSubtree, findModByI
 import { ContentLinkSheet, ProjectSearchModal, type ActiveSearch } from './search-modal.js'
 import { LogSheet, SEL_KEY, writeSel } from './log-sheet.js'
 import { Drawer, nodeKindOf } from './unit-panel.js'
+import { ProjectCoverPanel, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AbortModal, AddUnitModal, MoveUnitModal, PickFilesModal, ReclaimModal, RemoveModal, RetryBlockedModal } from './work-modals.js'
 import { InfoHelpButton, STAGE_TEXT, Sheet, UiIcon, type AuditData, type MaterialCard, type Mod, type Node, type RState } from './ui-shared.js'
@@ -29,7 +30,7 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
-  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | ''
+  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
   startViewSeq?: number
   onOpenIm?: (threadId?: string) => void
   onImBridge?: (bridge: WorkImBridge | null) => void
@@ -38,18 +39,29 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
-  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
+}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
+  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
   return [
 h('div', { className: 'sw-scroll' },
               h('div', { className: 'sw-canvas' },
-                // T-05：加载中 / 真空项目给明确空态 —— 不再拿 MOCK 画一套假进度
+                // T-05：加载中 / 真空项目给明确空态 —— 不再拿 MOCK 画一套假进度；空项目顶部仍保留专属「文档封面」入口
                 state == null
                   ? h('div', { className: 'sw-empty' }, '正在读取…')
                   : units.length === 0
-                    ? h('div', { className: 'sw-empty' },
-                      h('div', { className: 'sw-empty-t' }, '这个项目还没有节点'),
-                      h('div', { className: 'sw-empty-b' }, '点上面的「添加」建第一个节点；也可以先按场景模板导入节点。'))
+                    ? [
+                      h(Tree, {
+                        key: 'cover-only-tree',
+                        mods: [],
+                        sel,
+                        onPick: pickSel,
+                        collapsed,
+                        toggle: () => {},
+                        coverEntry: { summary: projectCoverSummary ?? null, filtering: false },
+                      }),
+                      h('div', { key: 'empty', className: 'sw-empty' },
+                        h('div', { className: 'sw-empty-t' }, '这个项目还没有节点'),
+                        h('div', { className: 'sw-empty-b' }, '点上面的「添加」建第一个节点；也可以先按场景模板导入节点。')),
+                    ]
                     : mode === 'module'
                       ? h(Tree, {
                         mods: shownMods,
@@ -96,18 +108,34 @@ h('div', { className: 'sw-scroll' },
                         onReorder: (id: string, before: string) => { void post('/unit/move', { id, before }) },
                         totalCostText: costSummaryText,
                         totalCostTitle: costTitle,
+                        coverEntry: { summary: projectCoverSummary ?? null, filtering: (filter ?? '') !== '' },
                       })
                       : h(DepView, { nodes: shownNodes, all, onPick: pickSel, headingNums: state?.headingNums?.detail, totalCostText: costSummaryText, totalCostTitle: costTitle }),
               ),
             ),
-            narrow && selNode != null && (layoutMode !== 'mobile' || mobilePane === 'detail')
-              ? h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel })
+            narrow && (sel === WORK_COVER_SEL_ID || selNode != null) && (layoutMode !== 'mobile' || mobilePane === 'detail')
+              ? (sel === WORK_COVER_SEL_ID
+                ? h(ProjectCoverPanel, {
+                  key: path + ':' + WORK_COVER_SEL_ID,
+                  dir: path,
+                  docFormat,
+                  toast: props.toast,
+                  externalRev: mediaRevSeq,
+                  onCoverChanged,
+                  onOpenAssemblePreview,
+                  onBackToTree,
+                  onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined,
+                  outlineOpen,
+                  overlay: true,
+                  onClose: closeSel,
+                })
+                : h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel }))
               : null
   ]
 }
 
-export function renderWorkOutlineDrawerNode(ctx: { collapsed: Record<string, boolean>; mods: Mod[]; outlineOpen: boolean; pickSel: (id: string | null) => void; sel: string | null; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; state: RState | null }): any {
-  const { collapsed, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state } = ctx
+export function renderWorkOutlineDrawerNode(ctx: { collapsed: Record<string, boolean>; coverSummary?: ProjectCoverSummary | null; mods: Mod[]; outlineOpen: boolean; pickSel: (id: string | null) => void; sel: string | null; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; state: RState | null }): any {
+  const { collapsed, coverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state } = ctx
   return [
 outlineOpen && showOutlineDrawerBtn
         ? h(OutlineDrawer, {
@@ -115,6 +143,7 @@ outlineOpen && showOutlineDrawerBtn
           sel,
           collapsed,
           headingNums: state?.headingNums?.tree,
+          coverSummary,
           onToggle: (id: string) => setCollapsed((c) => ({ ...c, [id]: !(c[id] === true) })),
           onStepExpand: () => setCollapsed((cur) => stepExpandModTree(mods, cur)),
           onStepCollapse: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
@@ -156,7 +185,7 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
   startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
-  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | ''
+  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
   startViewSeq?: number
   onOpenIm?: (threadId?: string) => void
   onImBridge?: (bridge: WorkImBridge | null) => void
@@ -985,7 +1014,7 @@ export function renderWorkOverlaysPart2(ctx: { closedRef: { current: boolean }; 
   startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
-  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | ''
+  startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
   startViewSeq?: number
   onOpenIm?: (threadId?: string) => void
   onImBridge?: (bridge: WorkImBridge | null) => void

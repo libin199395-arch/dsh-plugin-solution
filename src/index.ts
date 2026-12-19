@@ -863,13 +863,21 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
    */
   let cloudDaemonRef: ReturnType<typeof createCloudSyncDaemon> | null = null
   let driverDepsRef: DriverDeps | null = null
+  let hostConvertPdfRef: ReturnType<typeof createHostConvertPdf> | undefined
   const solutionHostToolsDeps: HostToolsDeps = {
     stateDir,
     dataRoot,
+    sharedRoot,
     dialogsRoot,
     projectRoot,
     scenarioRoots: effectiveScenarioRoots,
     workspaces: workspaceBridge(resolve),
+    get spawn() {
+      return spawnCommand
+    },
+    get hostConvertPdf() {
+      return hostConvertPdfRef
+    },
     get driver() {
       return driverDepsRef ?? undefined
     },
@@ -887,6 +895,9 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       },
       notifyLocalAssetsWrite: () => {
         cloudDaemonRef?.notifyLocalAssetsWrite()
+      },
+      onProjectRenamedLocally: (oldDir: string, oldName: string, newDir: string, newName: string) => {
+        cloudDaemonRef?.onProjectRenamedLocally(oldDir, oldName, newDir, newName)
       },
     },
     resolveScenario: (board: Board): Scenario | null => resolveBoardScenario(board, effectiveScenarioRoots),
@@ -1262,6 +1273,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       return resolve(n)
     }
     const hostConvertPdf = createHostConvertPdf(resolveFromSub, log)
+    hostConvertPdfRef = hostConvertPdf
     const hostSpeechToText = createHostSpeechToText(resolveFromSub, log)
     log('hostSpeechToText initial probe', {
       available: hostSpeechToText.isAvailable(),

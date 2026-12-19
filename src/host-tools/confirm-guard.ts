@@ -32,6 +32,7 @@ export interface PendingLibraryConfirm {
   action?: string
   toolName?: string
   origAction?: string
+  title?: string
   preview?: string
   running?: boolean
   commit?: () => unknown
@@ -234,6 +235,12 @@ export function getPendingConfirmStatus(tokenRaw: string): {
   pruneExpiredLibraryConfirms()
   const pending = pendingLibraryConfirms[token]
   if (pending != null && typeof pending.commit === 'function') {
+    if (pending.running === true) {
+      return {
+        status: 'pending',
+        ...(pending.preview != null && pending.preview !== '' ? { preview: pending.preview } : {}),
+      }
+    }
     if (isPendingConfirmSuperseded(pending)) {
       return { status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效' }
     }
@@ -272,12 +279,12 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   if (entry == null || typeof entry.commit !== 'function') {
     return { ok: false, status: 'expired', message: '服务已重启或该操作已失效，请重新发起' }
   }
-  if (isPendingConfirmSuperseded(entry)) {
-    if (entry.running !== true) delete pendingLibraryConfirms[token]
-    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效，请重新发起' }
-  }
   if (entry.running === true) {
     return { ok: false, status: 'error', message: '该操作正在执行中，请稍候' }
+  }
+  if (isPendingConfirmSuperseded(entry)) {
+    delete pendingLibraryConfirms[token]
+    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效，请重新发起' }
   }
   entry.running = true
   try {
@@ -292,9 +299,12 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
       return { ok: false, status: 'error', message: errMsg }
     }
     const followUiAction = res.uiAction != null && res.uiAction.kind !== 'confirm_action' ? res.uiAction : undefined
+    const fallbackTitle = typeof entry.title === 'string' && entry.title.trim() !== ''
+      ? entry.title.trim()
+      : (typeof entry.preview === 'string' && entry.preview.trim() !== '' ? summarizeConfirmPreview(entry.preview) : '')
     const msg = typeof res.preview === 'string' && res.preview.trim() !== ''
       ? res.preview.trim()
-      : '已确认并完成落盘'
+      : (fallbackTitle !== '' ? fallbackTitle : '已确认并完成落盘')
     delete pendingLibraryConfirms[token]
     pruneSiblingThreadConfirms(entry)
     recordResolvedConfirm(token, 'confirmed', msg, followUiAction)
@@ -312,7 +322,7 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
 
 export function cancelPendingConfirmAction(tokenRaw: string): {
   ok: boolean
-  status: 'cancelled' | 'confirmed' | 'superseded' | 'expired'
+  status: 'cancelled' | 'confirmed' | 'superseded' | 'expired' | 'error'
   message: string
 } {
   const token = String(tokenRaw ?? '').trim()
@@ -335,12 +345,12 @@ export function cancelPendingConfirmAction(tokenRaw: string): {
   if (entry == null) {
     return { ok: false, status: 'expired', message: '服务已重启或该操作已失效' }
   }
-  if (isPendingConfirmSuperseded(entry)) {
-    if (entry.running !== true) delete pendingLibraryConfirms[token]
-    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效' }
-  }
   if (entry.running === true) {
-    return { ok: false, status: 'expired', message: '该操作已在执行中，无法取消' }
+    return { ok: false, status: 'error', message: '该操作已在执行中，无法取消' }
+  }
+  if (isPendingConfirmSuperseded(entry)) {
+    delete pendingLibraryConfirms[token]
+    return { ok: false, status: 'expired', message: '所属会话已重建或重置，该待确认操作已失效' }
   }
   delete pendingLibraryConfirms[token]
   recordResolvedConfirm(token, 'cancelled', '已取消本次操作')
@@ -536,8 +546,8 @@ export function checkLibraryConfirmGuard(
   if (!isDirectUserConfirm && inImGuard && currentTurn > 0 && entry.issuedTurn >= currentTurn) {
     return { ok: false, confirmToken: token, blockedBypass: true, sameTurnBlocked: true }
   }
-  delete pendingLibraryConfirms[token]
   if (!isDirectUserConfirm) {
+    delete pendingLibraryConfirms[token]
     recordResolvedConfirm(token, 'confirmed', '已通过对话确认执行')
   }
   return { ok: true }
@@ -665,9 +675,12 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
                 const followUiAction = commitRes.uiAction != null && commitRes.uiAction.kind !== 'confirm_action'
                   ? commitRes.uiAction
                   : undefined
+                const fallbackTitle = typeof entry.title === 'string' && entry.title.trim() !== ''
+                  ? entry.title.trim()
+                  : (typeof entry.preview === 'string' && entry.preview.trim() !== '' ? summarizeConfirmPreview(entry.preview) : '')
                 const msg = typeof commitRes.preview === 'string' && commitRes.preview.trim() !== ''
                   ? commitRes.preview.trim()
-                  : '已通过对话确认执行'
+                  : (fallbackTitle !== '' ? fallbackTitle : '已通过对话确认执行')
                 delete pendingLibraryConfirms[reqToken]
                 pruneSiblingThreadConfirms(entry)
                 recordResolvedConfirm(reqToken, 'confirmed', msg, followUiAction)
@@ -696,11 +709,16 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
         if (obj.ok === true && obj.needsConfirmation === true && token !== '') {
           const entry = pendingLibraryConfirms[token]
           const previewText = typeof obj.preview === 'string' ? obj.preview.trim() : ''
+          const summaryText = summarizeConfirmPreview(previewText)
+          const actionSummary = obj.uiAction?.kind === 'confirm_action' && typeof obj.uiAction.confirmSummary === 'string'
+            ? obj.uiAction.confirmSummary.trim()
+            : ''
           if (entry != null) {
             entry.toolName = tool.name
             entry.origAction = argsObjForToken != null && typeof argsObjForToken.action === 'string'
               ? argsObjForToken.action.trim()
               : undefined
+            entry.title = actionSummary !== '' ? actionSummary : (summaryText !== '' ? summaryText : undefined)
             entry.preview = previewText
             entry.commit = async () => {
               const argsObj = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : {}
@@ -717,7 +735,6 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
               return commitRes as PendingConfirmCommitResult
             }
           }
-          const summaryText = summarizeConfirmPreview(previewText)
           if (obj.uiAction == null) {
             const confirmUiAction: ChatUiAction = {
               kind: 'confirm_action',

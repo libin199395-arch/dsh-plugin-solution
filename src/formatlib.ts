@@ -678,13 +678,319 @@ export function formatRecordToDocProfile(rec: DocFormatRecord): DocProfile {
   }
 }
 
+export type ProjectCustomFieldKey =
+  | 'page'
+  | 'toc'
+  | 'body'
+  | 'headings'
+  | 'headingNumbering'
+  | 'table'
+  | 'image'
+  | 'figureCaption'
+  | 'tableCaption'
+
+export const PROJECT_CUSTOM_FIELD_KEYS: readonly ProjectCustomFieldKey[] = [
+  'page',
+  'toc',
+  'body',
+  'headings',
+  'headingNumbering',
+  'table',
+  'image',
+  'figureCaption',
+  'tableCaption',
+]
+
+export interface ProjectCustomFormatFields {
+  page?: Partial<Omit<DocFormatPage, 'margins'>> & { margins?: Partial<DocFormatPage['margins']> }
+  toc?: Partial<DocFormatRecord['toc']>
+  body?: Partial<DocFormatBody>
+  headings?: DocFormatHeading[]
+  headingNumbering?: HeadingNumberingPreset
+  table?: Partial<DocFormatTable>
+  image?: Partial<DocFormatImage>
+  figureCaption?: Partial<DocFormatCaption>
+  tableCaption?: Partial<DocFormatCaption>
+}
+
+export type ProjectCustomFormatPatch = {
+  [K in ProjectCustomFieldKey]?: ProjectCustomFormatFields[K] | null
+}
+
 export interface ProjectFormatOverrides {
   formatId?: string
   header?: Partial<DocFormatRecord['header']>
   footer?: Partial<DocFormatRecord['footer']>
+  /** 项目专属全模块定制（除 header/footer 外全部格式模块，仅影响当前项目，绝不污染全局格式库） */
+  custom?: ProjectCustomFormatFields
   /** 项目级完整版式快照（用于跨机交接时本机格式库缺对应 formatId 时的零污染兜底） */
   snapshot?: DocFormatRecord
   updatedAt?: string
+}
+
+const VALID_HEADING_NUMBERING_SET = new Set<string>([
+  'chapter',
+  'chapterMixed',
+  'chapterNumeric',
+  'official',
+  'numeric',
+  'none',
+])
+
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return v != null && typeof v === 'object' && !Array.isArray(v)
+}
+
+function stableCanon(val: unknown): string {
+  if (val === null || val === undefined) return 'null'
+  if (typeof val !== 'object') return JSON.stringify(val)
+  if (Array.isArray(val)) return '[' + val.map((x) => stableCanon(x)).join(',') + ']'
+  const entries = Object.entries(val as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + stableCanon(v)).join(',') + '}'
+}
+
+function mergePageField(
+  base: DocFormatPage,
+  patch: ProjectCustomFormatFields['page'],
+): DocFormatPage {
+  if (!patch) return { ...base, margins: { ...base.margins } }
+  return {
+    ...base,
+    ...patch,
+    margins: {
+      ...base.margins,
+      ...(patch.margins ?? {}),
+    },
+  }
+}
+
+function mergeTocField(
+  base: DocFormatRecord['toc'],
+  patch: ProjectCustomFormatFields['toc'],
+): DocFormatRecord['toc'] {
+  if (!patch) return { ...base }
+  const next: DocFormatRecord['toc'] = {
+    ...base,
+    ...patch,
+  }
+  if (patch.footer !== undefined) {
+    next.footer = { ...(base.footer ?? {}), ...patch.footer }
+  } else if (base.footer !== undefined) {
+    next.footer = { ...base.footer }
+  }
+  if (patch.styles !== undefined) {
+    next.styles = {
+      ...(base.styles ?? {}),
+      ...patch.styles,
+      ...(patch.styles.heading !== undefined
+        ? { heading: { ...(base.styles?.heading ?? {}), ...patch.styles.heading } }
+        : (base.styles?.heading !== undefined ? { heading: { ...base.styles.heading } } : {})),
+      ...(Array.isArray(patch.styles.levels)
+        ? { levels: patch.styles.levels.map((l) => ({ ...l })) }
+        : (Array.isArray(base.styles?.levels) ? { levels: base.styles.levels.map((l) => ({ ...l })) } : {})),
+      ...(patch.styles.figureTable !== undefined
+        ? { figureTable: { ...(base.styles?.figureTable ?? {}), ...patch.styles.figureTable } }
+        : (base.styles?.figureTable !== undefined ? { figureTable: { ...base.styles.figureTable } } : {})),
+      ...(patch.styles.pageNumber !== undefined
+        ? { pageNumber: { ...(base.styles?.pageNumber ?? {}), ...patch.styles.pageNumber } }
+        : (base.styles?.pageNumber !== undefined ? { pageNumber: { ...base.styles.pageNumber } } : {})),
+    }
+  }
+  return next
+}
+
+function mergeImageField(
+  base: DocFormatImage,
+  patch: ProjectCustomFormatFields['image'],
+): DocFormatImage {
+  if (!patch) {
+    return {
+      ...base,
+      ...(Array.isArray(base.pageRules) ? { pageRules: normalizePageRules(base.pageRules) } : {}),
+    }
+  }
+  const merged: DocFormatImage = {
+    ...base,
+    ...patch,
+  }
+  if (Array.isArray(patch.pageRules)) {
+    const norm = normalizePageRules(patch.pageRules)
+    if (norm.length > 0 || Array.isArray(base.pageRules)) merged.pageRules = norm
+    else delete merged.pageRules
+  } else if (Array.isArray(base.pageRules)) {
+    merged.pageRules = normalizePageRules(base.pageRules)
+  }
+  return merged
+}
+
+function normalizeImageForCompare(img: DocFormatImage): Record<string, unknown> {
+  return {
+    ...img,
+    pageRules: normalizePageRules(img.pageRules),
+  }
+}
+
+/** 清洗并校验项目专属 `custom` 全模块覆写对象；传入 `baseFormat` 时自动剔除与基准完全一致的冗余模块 */
+export function sanitizeProjectCustomOverrides(
+  raw?: unknown,
+  baseFormat?: DocFormatRecord | null,
+): ProjectCustomFormatFields | undefined {
+  if (!isPlainObj(raw)) return undefined
+  const clean: ProjectCustomFormatFields = {}
+
+  if (isPlainObj(raw.page)) {
+    const p = raw.page
+    const nextPage: NonNullable<ProjectCustomFormatFields['page']> = {}
+    if (p.size === 'A4' || p.size === 'A3') nextPage.size = p.size
+    if (p.orientation === 'portrait' || p.orientation === 'landscape') nextPage.orientation = p.orientation
+    if (p.pageNumber === 'none' || p.pageNumber === 'lowerRoman' || p.pageNumber === 'upperRoman' || p.pageNumber === 'decimal') {
+      nextPage.pageNumber = p.pageNumber
+    }
+    if (typeof p.pageNumberStart === 'number' && Number.isFinite(p.pageNumberStart) && p.pageNumberStart >= 1) {
+      nextPage.pageNumberStart = Math.round(p.pageNumberStart)
+    }
+    if (isPlainObj(p.margins)) {
+      const m: Partial<DocFormatPage['margins']> = {}
+      for (const side of ['top', 'bottom', 'left', 'right'] as const) {
+        const v = p.margins[side]
+        if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 15) m[side] = v
+      }
+      if (Object.keys(m).length > 0) nextPage.margins = m
+    }
+    if (Object.keys(nextPage).length > 0) clean.page = nextPage
+  }
+
+  if (isPlainObj(raw.toc)) {
+    const t = { ...(raw.toc as Partial<DocFormatRecord['toc']>) }
+    if (isPlainObj(t.footer)) t.footer = { ...t.footer }
+    if (isPlainObj(t.styles)) {
+      t.styles = {
+        ...t.styles,
+        ...(isPlainObj(t.styles.heading) ? { heading: { ...t.styles.heading } } : {}),
+        ...(Array.isArray(t.styles.levels) ? { levels: t.styles.levels.filter(isPlainObj).map((l) => ({ ...l })) } : {}),
+        ...(isPlainObj(t.styles.figureTable) ? { figureTable: { ...t.styles.figureTable } } : {}),
+        ...(isPlainObj(t.styles.pageNumber) ? { pageNumber: { ...t.styles.pageNumber } } : {}),
+      }
+    }
+    if (Object.keys(t).length > 0) clean.toc = t
+  }
+
+  if (isPlainObj(raw.body) && Object.keys(raw.body).length > 0) {
+    clean.body = { ...(raw.body as Partial<DocFormatBody>) }
+  }
+
+  if (Array.isArray(raw.headings)) {
+    const valid = raw.headings
+      .filter((h): h is DocFormatHeading => isPlainObj(h) && typeof h.level === 'number' && typeof h.font === 'string' && typeof h.size === 'number')
+      .map((h) => ({ ...h }))
+    if (valid.length > 0) clean.headings = valid
+  }
+
+  if (typeof raw.headingNumbering === 'string' && VALID_HEADING_NUMBERING_SET.has(raw.headingNumbering)) {
+    clean.headingNumbering = raw.headingNumbering as HeadingNumberingPreset
+  }
+
+  if (isPlainObj(raw.table) && Object.keys(raw.table).length > 0) {
+    clean.table = { ...(raw.table as Partial<DocFormatTable>) }
+  }
+
+  if (isPlainObj(raw.image)) {
+    const img: Partial<DocFormatImage> = {}
+    const src = raw.image
+    if (typeof src.widthPct === 'number' && Number.isFinite(src.widthPct) && src.widthPct > 0) img.widthPct = src.widthPct
+    if (typeof src.maxHeight === 'number' && Number.isFinite(src.maxHeight) && src.maxHeight > 0) img.maxHeight = src.maxHeight
+    if (src.align === 'left' || src.align === 'center' || src.align === 'right') img.align = src.align
+    if ('pageRules' in src && src.pageRules !== undefined) {
+      img.pageRules = normalizePageRules(src.pageRules)
+    }
+    if (Object.keys(img).length > 0) clean.image = img
+  }
+
+  if (isPlainObj(raw.figureCaption) && Object.keys(raw.figureCaption).length > 0) {
+    clean.figureCaption = { ...(raw.figureCaption as Partial<DocFormatCaption>) }
+  }
+
+  if (isPlainObj(raw.tableCaption) && Object.keys(raw.tableCaption).length > 0) {
+    clean.tableCaption = { ...(raw.tableCaption as Partial<DocFormatCaption>) }
+  }
+
+  if (baseFormat != null) {
+    if (clean.page != null && stableCanon(mergePageField(baseFormat.page, clean.page)) === stableCanon(baseFormat.page)) {
+      delete clean.page
+    }
+    if (clean.toc != null && stableCanon(mergeTocField(baseFormat.toc, clean.toc)) === stableCanon(baseFormat.toc)) {
+      delete clean.toc
+    }
+    if (clean.body != null && stableCanon({ ...baseFormat.body, ...clean.body }) === stableCanon(baseFormat.body)) {
+      delete clean.body
+    }
+    if (clean.headings != null && stableCanon(clean.headings) === stableCanon(baseFormat.headings)) {
+      delete clean.headings
+    }
+    if (clean.headingNumbering != null && clean.headingNumbering === baseFormat.headingNumbering) {
+      delete clean.headingNumbering
+    }
+    if (clean.table != null && stableCanon({ ...baseFormat.table, ...clean.table }) === stableCanon(baseFormat.table)) {
+      delete clean.table
+    }
+    if (clean.image != null && stableCanon(normalizeImageForCompare(mergeImageField(baseFormat.image, clean.image))) === stableCanon(normalizeImageForCompare(baseFormat.image))) {
+      delete clean.image
+    }
+    if (clean.figureCaption != null && stableCanon({ ...baseFormat.figureCaption, ...clean.figureCaption }) === stableCanon(baseFormat.figureCaption)) {
+      delete clean.figureCaption
+    }
+    if (clean.tableCaption != null && stableCanon({ ...baseFormat.tableCaption, ...clean.tableCaption }) === stableCanon(baseFormat.tableCaption)) {
+      delete clean.tableCaption
+    }
+  }
+
+  return Object.keys(clean).length > 0 ? clean : undefined
+}
+
+/** 将项目专属覆写（`custom` + `header` + `footer`）叠加到基准格式上，仅返回新对象、绝不修改全局格式 */
+export function applyProjectOverridesToFormat(
+  base: DocFormatRecord,
+  overrides?: ProjectFormatOverrides | null,
+): DocFormatRecord {
+  if (overrides == null) return base
+  const custom = sanitizeProjectCustomOverrides(overrides.custom)
+  const cleanHeader = sanitizeProjectHeaderOverride(overrides.header, base.header)
+  const cleanFooter = sanitizeProjectFooterOverride(overrides.footer, base.footer)
+  if (custom == null && cleanHeader == null && cleanFooter == null) return base
+  return {
+    ...base,
+    page: custom?.page != null ? mergePageField(base.page, custom.page) : { ...base.page, margins: { ...base.page.margins } },
+    toc: custom?.toc != null ? mergeTocField(base.toc, custom.toc) : { ...base.toc },
+    body: custom?.body != null ? { ...base.body, ...custom.body } : { ...base.body },
+    headings: custom?.headings != null ? custom.headings.map((h) => ({ ...h })) : base.headings.map((h) => ({ ...h })),
+    headingNumbering: custom?.headingNumbering ?? base.headingNumbering,
+    table: custom?.table != null ? { ...base.table, ...custom.table } : { ...base.table },
+    image: custom?.image != null ? mergeImageField(base.image, custom.image) : mergeImageField(base.image, undefined),
+    figureCaption: custom?.figureCaption != null ? { ...base.figureCaption, ...custom.figureCaption } : { ...base.figureCaption },
+    tableCaption: custom?.tableCaption != null ? { ...base.tableCaption, ...custom.tableCaption } : { ...base.tableCaption },
+    header: cleanHeader != null ? { ...base.header, ...cleanHeader } : { ...base.header },
+    footer: cleanFooter != null ? { ...base.footer, ...cleanFooter } : { ...base.footer },
+  }
+}
+
+/** 汇总当前项目相对基准格式实际存在差异的定制模块列表（含 header/footer 与 custom 全模块） */
+export function listProjectCustomSections(
+  overrides: ProjectFormatOverrides | null | undefined,
+  baseFormat: DocFormatRecord,
+): FormatSectionKey[] {
+  if (overrides == null) return []
+  const eff = applyProjectOverridesToFormat(baseFormat, overrides)
+  const normBase: DocFormatRecord = {
+    ...baseFormat,
+    image: { ...baseFormat.image, pageRules: normalizePageRules(baseFormat.image.pageRules) },
+  }
+  const normEff: DocFormatRecord = {
+    ...eff,
+    image: { ...eff.image, pageRules: normalizePageRules(eff.image.pageRules) },
+  }
+  return diffFormatOverrides(normEff, normBase)
 }
 
 export function isValidFormatSnapshot(raw: unknown): raw is DocFormatRecord {
@@ -707,6 +1013,8 @@ export function readProjectFormatOverrides(project: string): ProjectFormatOverri
   if (typeof data.formatId === 'string' && data.formatId.trim() !== '') out.formatId = data.formatId.trim()
   if (data.header != null && typeof data.header === 'object') out.header = data.header as Partial<DocFormatRecord['header']>
   if (data.footer != null && typeof data.footer === 'object') out.footer = data.footer as Partial<DocFormatRecord['footer']>
+  const custom = sanitizeProjectCustomOverrides(data.custom)
+  if (custom != null) out.custom = custom
   if (isValidFormatSnapshot(data.snapshot)) out.snapshot = data.snapshot
   if (typeof data.updatedAt === 'string') out.updatedAt = data.updatedAt
   return out
@@ -787,6 +1095,8 @@ export function writeProjectFormatOverrides(
   patch: {
     header?: Partial<DocFormatRecord['header']> | null
     footer?: Partial<DocFormatRecord['footer']> | null
+    custom?: ProjectCustomFormatPatch | null
+    resetAll?: boolean
     snapshot?: DocFormatRecord | null
   },
   baseFormat?: DocFormatRecord | null,
@@ -800,35 +1110,110 @@ export function writeProjectFormatOverrides(
       : cur.snapshot
 
   let nextHeader: Partial<DocFormatRecord['header']> | undefined
-  if (patch.header === null) {
+  let nextFooter: Partial<DocFormatRecord['footer']> | undefined
+  let nextCustom: ProjectCustomFormatFields | undefined
+
+  if (patch.resetAll === true) {
     nextHeader = undefined
-  } else if (patch.header != null) {
-    const merged: Partial<DocFormatRecord['header']> = { ...(cur.header ?? {}), ...patch.header }
-    if ('text' in patch.header && (patch.header.text == null || String(patch.header.text).trim() === '')) {
-      delete merged.text
+    nextFooter = undefined
+    nextCustom = undefined
+  } else {
+    if (patch.header === null) {
+      nextHeader = undefined
+    } else if (patch.header != null) {
+      const merged: Partial<DocFormatRecord['header']> = { ...(cur.header ?? {}), ...patch.header }
+      if ('text' in patch.header && (patch.header.text == null || String(patch.header.text).trim() === '')) {
+        delete merged.text
+      }
+      nextHeader = sanitizeProjectHeaderOverride(merged, baseFormat?.header)
+    } else if (cur.header != null) {
+      nextHeader = sanitizeProjectHeaderOverride(cur.header, baseFormat?.header)
     }
-    nextHeader = sanitizeProjectHeaderOverride(merged, baseFormat?.header)
-  } else if (cur.header != null) {
-    nextHeader = sanitizeProjectHeaderOverride(cur.header, baseFormat?.header)
+
+    if (patch.footer === null) {
+      nextFooter = undefined
+    } else if (patch.footer != null) {
+      const merged: Partial<DocFormatRecord['footer']> = { ...(cur.footer ?? {}), ...patch.footer }
+      if ('text' in patch.footer && (patch.footer.text == null || String(patch.footer.text).trim() === '')) {
+        delete merged.text
+      }
+      nextFooter = sanitizeProjectFooterOverride(merged, baseFormat?.footer)
+    } else if (cur.footer != null) {
+      nextFooter = sanitizeProjectFooterOverride(cur.footer, baseFormat?.footer)
+    }
+
+    if (patch.custom === null) {
+      nextCustom = undefined
+    } else if (patch.custom != null) {
+      const mergedCustom: ProjectCustomFormatFields = { ...(cur.custom ?? {}) }
+      const p = patch.custom
+      if ('page' in p) {
+        if (p.page === null) delete mergedCustom.page
+        else if (p.page != null) {
+          mergedCustom.page = {
+            ...(mergedCustom.page ?? {}),
+            ...p.page,
+            ...(p.page.margins != null || mergedCustom.page?.margins != null
+              ? { margins: { ...(mergedCustom.page?.margins ?? {}), ...(p.page.margins ?? {}) } }
+              : {}),
+          }
+        }
+      }
+      if ('toc' in p) {
+        if (p.toc === null) delete mergedCustom.toc
+        else if (p.toc != null) {
+          mergedCustom.toc = {
+            ...(mergedCustom.toc ?? {}),
+            ...p.toc,
+            ...(p.toc.footer != null ? { footer: { ...(mergedCustom.toc?.footer ?? {}), ...p.toc.footer } } : {}),
+            ...(p.toc.styles != null ? { styles: { ...(mergedCustom.toc?.styles ?? {}), ...p.toc.styles } } : {}),
+          }
+        }
+      }
+      if ('body' in p) {
+        if (p.body === null) delete mergedCustom.body
+        else if (p.body != null) mergedCustom.body = { ...(mergedCustom.body ?? {}), ...p.body }
+      }
+      if ('headings' in p) {
+        if (p.headings === null) delete mergedCustom.headings
+        else if (p.headings != null) mergedCustom.headings = p.headings.map((h) => ({ ...h }))
+      }
+      if ('headingNumbering' in p) {
+        if (p.headingNumbering === null) delete mergedCustom.headingNumbering
+        else if (p.headingNumbering != null) mergedCustom.headingNumbering = p.headingNumbering
+      }
+      if ('table' in p) {
+        if (p.table === null) delete mergedCustom.table
+        else if (p.table != null) mergedCustom.table = { ...(mergedCustom.table ?? {}), ...p.table }
+      }
+      if ('image' in p) {
+        if (p.image === null) delete mergedCustom.image
+        else if (p.image != null) mergedCustom.image = { ...(mergedCustom.image ?? {}), ...p.image }
+      }
+      if ('figureCaption' in p) {
+        if (p.figureCaption === null) delete mergedCustom.figureCaption
+        else if (p.figureCaption != null) mergedCustom.figureCaption = { ...(mergedCustom.figureCaption ?? {}), ...p.figureCaption }
+      }
+      if ('tableCaption' in p) {
+        if (p.tableCaption === null) delete mergedCustom.tableCaption
+        else if (p.tableCaption != null) mergedCustom.tableCaption = { ...(mergedCustom.tableCaption ?? {}), ...p.tableCaption }
+      }
+      nextCustom = sanitizeProjectCustomOverrides(mergedCustom, baseFormat)
+    } else if (cur.custom != null) {
+      nextCustom = sanitizeProjectCustomOverrides(cur.custom, baseFormat)
+    }
   }
 
-  let nextFooter: Partial<DocFormatRecord['footer']> | undefined
-  if (patch.footer === null) {
-    nextFooter = undefined
-  } else if (patch.footer != null) {
-    const merged: Partial<DocFormatRecord['footer']> = { ...(cur.footer ?? {}), ...patch.footer }
-    if ('text' in patch.footer && (patch.footer.text == null || String(patch.footer.text).trim() === '')) {
-      delete merged.text
-    }
-    nextFooter = sanitizeProjectFooterOverride(merged, baseFormat?.footer)
-  } else if (cur.footer != null) {
-    nextFooter = sanitizeProjectFooterOverride(cur.footer, baseFormat?.footer)
+  if (!cur.formatId && nextHeader == null && nextFooter == null && nextCustom == null && nextSnapshot == null) {
+    rmSync(file, { force: true })
+    return {}
   }
 
   const next: ProjectFormatOverrides = {
     ...(cur.formatId ? { formatId: cur.formatId } : {}),
     ...(nextHeader != null ? { header: nextHeader } : {}),
     ...(nextFooter != null ? { footer: nextFooter } : {}),
+    ...(nextCustom != null ? { custom: nextCustom } : {}),
     ...(nextSnapshot != null ? { snapshot: nextSnapshot } : {}),
     updatedAt: new Date().toISOString(),
   }
@@ -853,7 +1238,7 @@ export function writeProjectFormatId(
     : snapshot !== undefined
       ? snapshot
       : (formatId ? cur?.snapshot : undefined)
-  if (!formatId && cur?.header == null && cur?.footer == null && nextSnapshot == null) {
+  if (!formatId && cur?.header == null && cur?.footer == null && cur?.custom == null && nextSnapshot == null) {
     rmSync(file, { force: true })
     return
   }
@@ -861,6 +1246,7 @@ export function writeProjectFormatId(
     ...(formatId ? { formatId } : {}),
     ...(cur?.header != null ? { header: cur.header } : {}),
     ...(cur?.footer != null ? { footer: cur.footer } : {}),
+    ...(cur?.custom != null ? { custom: cur.custom } : {}),
     ...(nextSnapshot != null ? { snapshot: nextSnapshot } : {}),
     updatedAt: new Date().toISOString(),
   }
