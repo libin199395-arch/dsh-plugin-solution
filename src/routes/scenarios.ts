@@ -33,7 +33,7 @@ import {
   readBody, sameOrigin, scenarioEditTarget, scenarioSlug, sendErr, sendJson, withinDir,
   type RouteDeps, type RouteHandler, type ScenarioUpgradeAssets,
 } from './shared.js'
-import { listDialogs, upgradeContextOf } from './dialogs.js'
+import { invalidateDialogsCache, listDialogs, upgradeContextOf } from './dialogs.js'
 import { invalidateAllStateSnapshots, invalidateStateSnapshot } from './state.js'
 
 export interface ScenariosCtx {
@@ -608,6 +608,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               rollback()
               return sendErr(res, 500, '空白场景初始化或校验失败，已回滚：' + errText(e))
             }
+            invalidateDialogsCache()
             deps.log('scenario create (blank) ' + dir)
             return sendJson(res, 200, { ok: true, dir, name, copied: 0, skipped: [] })
           })
@@ -650,6 +651,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             rollback()
             return sendErr(res, 500, '复制完成但改写新场景名失败，已回滚：' + errText(e))
           }
+          invalidateDialogsCache()
           deps.log('scenario create ' + dir + ' from=' + fromDir + ' copied=' + String(out.copied) + ' skipped=' + String(out.skipped.length))
           return sendJson(res, 200, { ok: true, dir, name, copied: out.copied, skipped: out.skipped })
         })
@@ -719,6 +721,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
           } catch (e) {
             return sendErr(res, 500, '删除场景失败：' + errText(e))
           }
+          invalidateDialogsCache()
           deps.log('scenario delete ' + dir)
           return sendJson(res, 200, { ok: true, dir })
         })
@@ -780,6 +783,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
           } catch (e) {
             return sendErr(res, 500, '写 scenario.json 失败：' + errText(e))
           }
+          invalidateDialogsCache()
           deps.log('scenario update ' + dir + ' name=' + name)
           return sendJson(res, 200, {
             ok: true,

@@ -1642,7 +1642,7 @@ export function CoverInteractivePage(props: {
               tableStyle: nextTbl.tableStyle,
               fontSize: nextTbl.fontSize,
               headers: nextTbl.headers,
-              aligns: nextTbl.aligns,
+              aligns: nextTbl.aligns.map((a): 'left' | 'center' | 'right' => (a === 'default' ? 'left' : a)),
               rows: nextTbl.rows,
               colWidths: nextTbl.colWidths,
               rowHeights: nextTbl.rowHeights,

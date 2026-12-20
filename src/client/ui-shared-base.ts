@@ -44,6 +44,8 @@ export type Node = {
   liveAlert?: { category: string; label?: string; code: string; summary: string; at: string; shouldAbort?: boolean } | null
   /** 脚本段（服务端 units[].scripted = fixed + 非空 cmd）：不派人，开工时自动产出 */
   scripted?: boolean
+  /** 非空时回传节点命令（如 snippet:<id> 或 script:<id>） */
+  cmd?: string
   /** 图节点（服务端 units[].figure）：默认第一段的身份用「图作者」 */
   figure?: boolean
   /** 独立配套材料节点（doc: false, deliverable: true） */
@@ -732,6 +734,23 @@ export function SideDrawer(props: SideDrawerProps): unknown {
 
 let sheetSeq = 0
 
+const activeModalLayerStack: symbol[] = []
+
+function pushModalLayer(id: symbol): void {
+  const idx = activeModalLayerStack.indexOf(id)
+  if (idx >= 0) activeModalLayerStack.splice(idx, 1)
+  activeModalLayerStack.push(id)
+}
+
+function popModalLayer(id: symbol): void {
+  const idx = activeModalLayerStack.lastIndexOf(id)
+  if (idx >= 0) activeModalLayerStack.splice(idx, 1)
+}
+
+function isTopModalLayer(id: symbol): boolean {
+  return activeModalLayerStack.length > 0 && activeModalLayerStack[activeModalLayerStack.length - 1] === id
+}
+
 const FOCUSABLE = 'a[href],area[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),iframe,object,embed,[tabindex]:not([tabindex="-1"]),[contenteditable="true"]'
 
 export function Sheet(props: { title: string; titleTip?: string; sub?: string; subMeta?: unknown; onClose: () => void; onEscape?: () => void; wide?: boolean; cmp?: boolean; kind?: 'config'; bare?: boolean; editor?: boolean; className?: string; wrapClassName?: string; wrapStyle?: Record<string, string | number>; footer?: unknown; headLeft?: unknown; headAction?: unknown; closeLabel?: string; closeDanger?: boolean; children?: unknown }): unknown {
@@ -740,12 +759,19 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
   const idRef = useRef('')
   if (idRef.current === '') { sheetSeq += 1; idRef.current = 'sw-sheet-' + String(sheetSeq) }
   const titleId = idRef.current + '-t'
+  const layerIdRef = useRef<symbol | null>(null)
+  if (layerIdRef.current == null) layerIdRef.current = Symbol('sw-sheet')
+  const layerId = layerIdRef.current
   const boxRef = useRef<HTMLDivElement | null>(null)
   const titleRef = useRef<HTMLSpanElement | null>(null)
   /** 打开前的焦点（触发按钮）：关闭时还回去，键盘用户不会"丢了光标" */
   const backRef = useRef<Element | null>(null)
   /** R11：这次 mousedown 是不是落在遮罩上（拖选防护用，见下面 wrap 的 onClick 注释） */
   const maskDown = useRef(false)
+  useEffect(() => {
+    pushModalLayer(layerId)
+    return () => { popModalLayer(layerId) }
+  }, [layerId])
   // 打开：记住触发元素 → 焦点给标题（读屏会念「对话框 · 标题」）；卸载：焦点还给触发按钮
   useEffect(() => {
     backRef.current = document.activeElement
@@ -762,9 +788,16 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
    */
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (!isTopModalLayer(layerId)) return
       const evtTarget = e.target as HTMLElement | null
       if (evtTarget != null && typeof evtTarget.closest === 'function' && evtTarget.closest('.sw-im-modal,.sw-im-portal,.sw-im-libpop,.sw-im-imgbox') != null) return
-      if (e.key === 'Escape') { e.preventDefault(); (props.onEscape ?? props.onClose)(); return }
+      if (e.key === 'Escape') {
+        if (e.defaultPrevented || e.isComposing) return
+        e.preventDefault()
+        e.stopPropagation()
+        ;(props.onEscape ?? props.onClose)()
+        return
+      }
       if (e.key !== 'Tab') return
       const box = boxRef.current
       if (box == null) return
@@ -783,7 +816,7 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [props.onClose, props.onEscape])
+  }, [layerId, props.onClose, props.onEscape])
   const sheetBackPriority = props.wrapClassName != null && props.wrapClassName.includes('over')
     ? MOBILE_BACK_PRIORITY.SUBMODAL
     : MOBILE_BACK_PRIORITY.MODAL
@@ -919,6 +952,8 @@ export type RUnit = {
   waitsHuman: boolean
   /** 服务端算好的脚本段标记（fixed + 非空 cmd，与后端 isScriptedUnit 同一口径） */
   scripted?: boolean
+  /** 非空时回传节点命令（如 snippet:<id> 或 script:<id>） */
+  cmd?: string
   inputs?: string[]
   /** V1.0：附加产物（一节点多产物；服务端 /state 的 units[].products） */
   products?: string[]
@@ -1103,18 +1138,28 @@ export interface ConfirmDialogProps {
 export function ConfirmDialog(props: ConfirmDialogProps): unknown {
   const busy = props.busy === true
   const maskDown = useRef(false)
+  const layerIdRef = useRef<symbol | null>(null)
+  if (layerIdRef.current == null) layerIdRef.current = Symbol('sw-confirm')
+  const layerId = layerIdRef.current
+
+  useEffect(() => {
+    pushModalLayer(layerId)
+    return () => { popModalLayer(layerId) }
+  }, [layerId])
 
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
+      if (!isTopModalLayer(layerId)) return
       if (e.key !== 'Escape') return
+      if (e.defaultPrevented || e.isComposing) return
       e.preventDefault()
       e.stopPropagation()
       if (!busy) props.onCancel()
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [busy, props.onCancel])
+  }, [busy, layerId, props.onCancel])
 
   return h('div', {
     className: 'sw-vnote-mask',

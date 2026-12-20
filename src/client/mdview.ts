@@ -6,7 +6,7 @@
  * 2026-12-03（方案 A）：`ArtPreview` 新增可选 `docFormat`，行内富文本 / 正文样式 / 表格边框与表头底纹
  * 统一复用 `doc-render.ts` 内核 —— 与格式管理 A4 预览、合稿全文预览同一口径；不传 docFormat 时保持原阅读样式。
  */
-import { createElement as h, useMemo } from 'react'
+import { createElement as h, memo, useMemo } from 'react'
 import { API } from './http.js'
 import {
   cellBorderStylesOf,
@@ -539,7 +539,7 @@ export function localizeInfoList(md: string, labels: Record<string, string>): st
 }
 
 /** 生成内容预览：表格渲染成真表格、图片走 /content/media，其它按段落保留换行 */
-export function ArtPreview(props: {
+function ArtPreviewImpl(props: {
   text: string
   dir: string
   onPreview?: (src: string) => void
@@ -748,3 +748,5 @@ export function ArtPreview(props: {
     }, artInline(b.text, hl, counter, 'p' + String(i)))
   }))
 }
+
+export const ArtPreview = typeof memo === 'function' ? memo(ArtPreviewImpl) : ArtPreviewImpl

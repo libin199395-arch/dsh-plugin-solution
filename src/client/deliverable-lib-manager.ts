@@ -1,6 +1,6 @@
 /**
  * 全局配套材料模板库管理弹窗：挂载统一模板文档工作台 `TemplateDocWorkbench`，
- * 统一支持 Word 文档模板与 16:9 PPT 汇报模板双形态（/deliverable-templates/*），
+ * 统一支持 Word 文档模板与 PPT 汇报模板双形态（/deliverable-templates/*），
  * Word 走自由排版（format: null，支持导入 .docx、可视化直编、表单变量、表格、图片与 ✨ AI 生成块）；
  * PPT 支持导入 .pptx、选主题新建与嵌入式 PptEditor 模板模式直编预览导出。
  */
@@ -12,13 +12,14 @@ import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 import { PptEditor } from './ppt-editor.js'
-import { PPT_THEME_LIST, type PptThemeId } from '../pptschema.js'
+import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_THEME_LIST, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
 
 export interface DeliverableTemplateEntryView {
   id: string
   name: string
   kind?: 'doc' | 'ppt'
   themeId?: PptThemeId
+  aspect?: PptAspectRatio
   slideCount?: number
   description?: string
   formatId?: string
@@ -86,6 +87,7 @@ export function DeliverableLibraryModal(props: {
   const [panelMode, setPanelMode] = useState<DocCreatePanelMode>('import')
   const [pptPanelMode, setPptPanelMode] = useState<PptCreatePanelMode>('import-pptx')
   const [pptThemeId, setPptThemeId] = useState<PptThemeId>('gov-blue')
+  const [pptAspect, setPptAspect] = useState<PptAspectRatio>('16:9')
   const [importName, setImportName] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
   const [blankName, setBlankName] = useState('')
@@ -479,6 +481,7 @@ export function DeliverableLibraryModal(props: {
         name,
         kind: 'ppt',
         themeId: pptThemeId,
+        aspect: pptAspect,
       })
       if (j.ok !== true) {
         setActionErr(String(j.error ?? '新建 PPT 模板失败'))
@@ -530,7 +533,7 @@ export function DeliverableLibraryModal(props: {
     name: it.name,
     badge: it.kind === 'ppt' ? 'PPT' : 'Word',
     sub: it.kind === 'ppt'
-      ? ('PPT 模板 · ' + String(it.slideCount ?? 0) + ' 页')
+      ? ('PPT 模板 · ' + (it.aspect ? it.aspect + ' · ' : '') + String(it.slideCount ?? 0) + ' 页')
       : (it.description != null && it.description !== '' ? it.description : 'Word 自由排版模板'),
   }))
 
@@ -555,7 +558,7 @@ export function DeliverableLibraryModal(props: {
           h('div', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '新建配套材料模板'),
           h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
             createKind === 'ppt'
-              ? '沉淀跨项目可复用的 16:9 PPT 汇报模板：支持导入 .pptx 或选风格主题新建，所有项目可一键选用。'
+              ? '沉淀跨项目可复用的 PPT 汇报模板（支持 16:9 / 16:10 / 4:3）：支持导入 .pptx 或选风格主题新建，所有项目可一键选用。'
               : '沉淀跨项目可复用的 Word 文档模板：纯自由排版，支持导入 .docx 或新建空白模板并插入表单变量与 AI 块。'),
         ),
         items.length > 0
@@ -758,7 +761,7 @@ export function DeliverableLibraryModal(props: {
             },
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 PPT（.pptx）'),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '纯 TS 解析现有 .pptx 幻灯片、表格与图片，沉淀为全局可复用的 PPT 模板。'),
+                '导入现有 .pptx 汇报稿，自动识别画面比例、页面结构、表格与配图，沉淀为全局可复用模板。'),
             ),
             h('button', {
               type: 'button',
@@ -775,7 +778,7 @@ export function DeliverableLibraryModal(props: {
             },
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '选主题新建 PPT 模板'),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '基于 16:9 汇报骨架与风格主题新建模板，在线微调页面后供所有项目复用。'),
+                '选定画面比例与风格主题新建模板，在线微调页面后供所有项目一键复用。'),
             ),
           ),
           pptPanelMode === 'import-pptx'
@@ -834,6 +837,40 @@ export function DeliverableLibraryModal(props: {
               ),
             )
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '画面比例'),
+                h('div', {
+                  role: 'radiogroup',
+                  'aria-label': 'PPT 模板画面比例',
+                  style: { display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', border: '1px solid #e2e8f0', gap: '3px' },
+                },
+                  ...PPT_ASPECT_RATIOS.map((ar) => {
+                    const on = pptAspect === ar
+                    const sp = PPT_ASPECT_SPECS[ar]
+                    return h('button', {
+                      key: ar,
+                      type: 'button',
+                      role: 'radio',
+                      'aria-checked': on,
+                      disabled: actionBusy,
+                      title: sp.desc,
+                      onClick: () => setPptAspect(ar),
+                      style: {
+                        padding: '4px 12px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        cursor: 'pointer',
+                        fontSize: '12px',
+                        fontWeight: on ? 700 : 500,
+                        background: on ? '#ffffff' : 'transparent',
+                        color: on ? '#0f172a' : '#64748b',
+                        boxShadow: on ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
+                      },
+                    }, sp.label)
+                  }),
+                ),
+                h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[pptAspect].desc),
+              ),
               h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
                 ...PPT_THEME_LIST.map((t) => {
                   const on = pptThemeId === t.id
@@ -955,7 +992,7 @@ export function DeliverableLibraryModal(props: {
     helpTitle: '全局配套材料模板库说明',
     helpItems: [
       { label: '模板总数', value: String(items.length) + ' 份' },
-      '统一管理跨项目 Word 文档模板与 16:9 PPT 汇报模板，支持导入 .docx / .pptx、在线直编并在任意项目一键选用。',
+      '统一管理跨项目 Word 文档模板与 PPT 汇报模板，支持导入 .docx / .pptx、在线直编并在任意项目一键选用。',
     ],
     overlayPanel: panelOpen
       ? createOverlayPanel

@@ -31,11 +31,11 @@ import { createMemosHandlers } from './routes/memos.js'
 import { createKnowledgeHandlers } from './routes/knowledge.js'
 import { createOriginalsHandlers } from './routes/originals.js'
 import { createLibraryHandlers } from './routes/library.js'
-import { createImportHandlers } from './routes/import.js'
 import { createVersionsHandlers } from './routes/versions.js'
 import { createSearchHandlers } from './routes/search.js'
 import { createUnitsExecHandlers } from './routes/units-exec.js'
 import { createUnitsConfigHandlers } from './routes/units-config.js'
+import { createUnitScriptHandlers } from './routes/unit-script.js'
 import { createUnitsFormFilesHandlers } from './routes/units-form-files.js'
 import { createTableXlsxHandlers } from './routes/table-xlsx.js'
 import { createImHandlers } from './routes/im.js'
@@ -48,7 +48,6 @@ interface WebServer {
 
 /** 不触发后端自动推送的只读/控制/自排除 POST 路由 */
 const SKIP_AUTO_SYNC_POST = new Set([
-  '/chat/session',
   '/dialog/delete',
   '/unit/open-dir',
   '/unit/open-file',
@@ -57,15 +56,13 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/deliverable-templates/preview',
   '/deliverable-templates/export-pptx',
   '/unit/template/preview',
+  '/unit/script/test',
+  '/library/scenario-node/script-test',
   '/project/import-preview',
   '/project/match-library',
   '/transfer/scenario/dry-run',
   '/library/scenario-nodes/batch-preview',
   '/library/scenario-nodes/batch-delete-preview',
-  '/import/parse',
-  '/import/map',
-  '/import/compare',
-  '/import/discard',
   '/formats/sample-docx',
   '/pause',
   '/abort',
@@ -93,7 +90,7 @@ const CREATE_PROJECT_ROUTES = new Set([
 
 function isAssetsWriteRoute(sub: string): boolean {
   if (sub.startsWith('/scenario/')) return true
-  if (sub.startsWith('/library/') && sub !== '/library/sync' && sub !== '/library/scenario-nodes/batch-preview' && sub !== '/library/scenario-nodes/batch-delete-preview') return true
+  if (sub.startsWith('/library/') && sub !== '/library/sync' && sub !== '/library/scenario-nodes/batch-preview' && sub !== '/library/scenario-nodes/batch-delete-preview' && sub !== '/library/scenario-node/script-test') return true
   if (sub === '/formats' || (sub.startsWith('/formats/') && sub !== '/formats/sample-docx')) return true
   if (sub.startsWith('/format/')) return true
   if (sub.startsWith('/cover/lib/') || sub === '/cover/import' || sub === '/cover/update' || sub === '/cover/delete' || sub === '/cover/save-from-project') return true
@@ -144,7 +141,6 @@ function notifyWriteToDaemon(
   if (resJson != null && resJson.ok === false) return
 
   const reqBody = lastParsedBodyOf(req)
-  if (sub === '/preset/refresh' && reqBody?.dryRun === true) return
   if (sub === '/dialog/meta' && resJson?.renamedDir === true) return
 
   if (isAssetsWriteRoute(sub)) {
@@ -204,7 +200,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
   /**
    * 按原有匹配顺序装配全部领域路由组：
    * scenarios → dialogs → units-exec → assemble → units-config → materials
-   * → covers → library → units-form-files → search → versions → import。
+   * → covers → library → units-form-files → search → versions。
    * （/audit、GET /state、/revision/* 单独在下方原位分派）
    */
   const handlers: RouteHandler[] = [
@@ -213,6 +209,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createUnitsExecHandlers({ deps: effDeps, runs }),
     ...createAssembleHandlers({ deps: effDeps, assembles }),
     ...createUnitsConfigHandlers({ deps: effDeps }),
+    ...createUnitScriptHandlers({ deps: effDeps }),
     ...createMaterialsHandlers(materialsCtx),
     ...createCoversHandlers({ deps: effDeps }),
     ...createDeliverablesHandlers(effDeps),
@@ -228,7 +225,6 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createUnitsFormFilesHandlers({ deps: effDeps }),
     ...createSearchHandlers({ deps: effDeps }),
     ...createVersionsHandlers({ deps: effDeps }),
-    ...createImportHandlers({ deps: effDeps }),
     ...createTableXlsxHandlers(),
     ...createImHandlers({ deps: effDeps }),
     ...createBillingHandlers(effDeps),

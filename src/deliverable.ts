@@ -34,6 +34,7 @@ import { buildDocx, type OoxmlBuildOptions, type OoxmlCoverLineSpec, type OoxmlD
 import {
   createDefaultPptDeck,
   normalizePptDeck,
+  type PptAspectRatio,
   type PptDeck,
   type PptThemeId,
 } from './pptschema.js'
@@ -104,6 +105,7 @@ export interface DeliverableItemView {
   /** 仅 kind === 'ppt' 时填充 */
   slideCount?: number
   themeId?: PptThemeId
+  aspect?: PptAspectRatio
 }
 
 export interface DeliverableRenderResult {
@@ -732,7 +734,7 @@ export function listDeliverables(board: Board, project: string, _assetRoot: stri
         deps: Array.isArray(unit.deps) ? [...unit.deps] : [],
         deliverableMode: 'template',
         formatId: '',
-        formatName: '16:9 演示文稿',
+        formatName: `${deck?.aspect ?? '16:9'} 演示文稿`,
         hasArtifact: hasDeck,
         updatedAt,
         template: '',
@@ -740,6 +742,7 @@ export function listDeliverables(board: Board, project: string, _assetRoot: stri
         aiSlotValues: {},
         slideCount: deck?.slides.length ?? 0,
         themeId: deck?.themeId ?? 'gov-blue',
+        aspect: deck?.aspect ?? '16:9',
       })
       continue
     }

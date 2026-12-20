@@ -503,11 +503,15 @@ export function createVoiceRecorder(): VoiceRecorderController {
         const blob = new Blob(capturedBlobs)
         const arrBuf = await blob.arrayBuffer()
         const decCtx = audioCtx ?? new AudioContext()
-        const decoded = await decCtx.decodeAudioData(arrBuf.slice(0))
-        finalSamples = mixAudioBufferToMono(decoded)
-        finalRate = decoded.sampleRate || VOICE_SAMPLE_RATE
-        if (decCtx !== audioCtx) {
-          try { void decCtx.close() } catch { /* ignore */ }
+        const isTempCtx = decCtx !== audioCtx
+        try {
+          const decoded = await decCtx.decodeAudioData(arrBuf.slice(0))
+          finalSamples = mixAudioBufferToMono(decoded)
+          finalRate = decoded.sampleRate || VOICE_SAMPLE_RATE
+        } finally {
+          if (isTempCtx) {
+            try { void decCtx.close() } catch { /* ignore */ }
+          }
         }
       } catch { /* 回退为空采样 */ }
     }
@@ -621,74 +625,86 @@ export function createVoiceRecorder(): VoiceRecorderController {
     startedAt = Date.now()
     active = true
 
-    if (AudioCtxCtor != null) {
-      audioCtx = new AudioCtxCtor()
-      inputRate = audioCtx.sampleRate || 48000
-      if (audioCtx.state === 'suspended') {
-        try { await audioCtx.resume() } catch { /* ignore */ }
-      }
-      sourceNode = audioCtx.createMediaStreamSource(stream)
-      analyserNode = audioCtx.createAnalyser()
-      analyserNode.fftSize = 256
-      sourceNode.connect(analyserNode)
+    try {
+      if (AudioCtxCtor != null) {
+        audioCtx = new AudioCtxCtor()
+        inputRate = audioCtx.sampleRate || 48000
+        if (audioCtx.state === 'suspended') {
+          try { await audioCtx.resume() } catch { /* ignore */ }
+        }
+        sourceNode = audioCtx.createMediaStreamSource(stream)
+        analyserNode = audioCtx.createAnalyser()
+        analyserNode.fftSize = 256
+        sourceNode.connect(analyserNode)
 
-      if (typeof audioCtx.createScriptProcessor === 'function') {
-        procNode = audioCtx.createScriptProcessor(4096, 1, 1)
-        silentGain = audioCtx.createGain()
-        silentGain.gain.value = 0
-        procNode.onaudioprocess = (ev) => {
-          if (!active) return
-          const ch0 = ev.inputBuffer.getChannelData(0)
-          if (ch0 != null && ch0.length > 0) {
-            pcmChunks.push(new Float32Array(ch0))
+        if (typeof audioCtx.createScriptProcessor === 'function') {
+          procNode = audioCtx.createScriptProcessor(4096, 1, 1)
+          silentGain = audioCtx.createGain()
+          silentGain.gain.value = 0
+          procNode.onaudioprocess = (ev) => {
+            if (!active) return
+            const ch0 = ev.inputBuffer.getChannelData(0)
+            if (ch0 != null && ch0.length > 0) {
+              pcmChunks.push(new Float32Array(ch0))
+            }
           }
+          sourceNode.connect(procNode)
+          procNode.connect(silentGain)
+          silentGain.connect(audioCtx.destination)
         }
-        sourceNode.connect(procNode)
-        procNode.connect(silentGain)
-        silentGain.connect(audioCtx.destination)
       }
-    }
 
-    // MediaRecorder 双路径保底（若 ScriptProcessorNode 不可用或被降级）
-    if (procNode == null && typeof MediaRecorder !== 'undefined') {
-      try {
-        mediaRecorder = new MediaRecorder(stream)
-        mediaRecorder.ondataavailable = (ev) => {
-          if (ev.data != null && ev.data.size > 0) mediaChunks.push(ev.data)
+      // MediaRecorder 双路径保底（若 ScriptProcessorNode 不可用或被降级）
+      if (procNode == null && typeof MediaRecorder !== 'undefined') {
+        try {
+          mediaRecorder = new MediaRecorder(stream)
+          mediaRecorder.ondataavailable = (ev) => {
+            if (ev.data != null && ev.data.size > 0) mediaChunks.push(ev.data)
+          }
+          mediaRecorder.start(250)
+        } catch {
+          mediaRecorder = null
         }
-        mediaRecorder.start(250)
-      } catch {
-        mediaRecorder = null
       }
-    }
 
-    // 实时音量电平采样
-    if (analyserNode != null && typeof requestAnimationFrame === 'function') {
-      const timeData = new Uint8Array(analyserNode.frequencyBinCount)
-      const pumpLevel = (): void => {
-        if (!active || analyserNode == null) return
-        analyserNode.getByteTimeDomainData(timeData)
-        let sumSq = 0
-        for (let i = 0; i < timeData.length; i += 1) {
-          const v = (timeData[i] - 128) / 128
-          sumSq += v * v
+      // 实时音量电平采样
+      if (analyserNode != null && typeof requestAnimationFrame === 'function') {
+        const timeData = new Uint8Array(analyserNode.frequencyBinCount)
+        const pumpLevel = (): void => {
+          if (!active || analyserNode == null) return
+          analyserNode.getByteTimeDomainData(timeData)
+          let sumSq = 0
+          for (let i = 0; i < timeData.length; i += 1) {
+            const v = (timeData[i] - 128) / 128
+            sumSq += v * v
+          }
+          const rms = Math.sqrt(sumSq / timeData.length)
+          opts.onLevel?.(Math.min(1, rms * 3.4))
+          levelRaf = requestAnimationFrame(pumpLevel)
         }
-        const rms = Math.sqrt(sumSq / timeData.length)
-        opts.onLevel?.(Math.min(1, rms * 3.4))
         levelRaf = requestAnimationFrame(pumpLevel)
       }
-      levelRaf = requestAnimationFrame(pumpLevel)
-    }
 
-    // 计时与 118 秒安全自动停止
-    tickTimer = setInterval(() => {
-      if (!active) return
-      const sec = Math.floor((Date.now() - startedAt) / 1000)
-      opts.onTick?.(sec)
-      if (sec >= VOICE_MAX_DURATION_SEC) {
-        void stop().then((res) => opts.onAutoStop?.(res))
+      // 计时与 118 秒安全自动停止
+      tickTimer = setInterval(() => {
+        if (!active) return
+        const sec = Math.floor((Date.now() - startedAt) / 1000)
+        opts.onTick?.(sec)
+        if (sec >= VOICE_MAX_DURATION_SEC) {
+          void stop().then((res) => opts.onAutoStop?.(res))
+        }
+      }, 200)
+    } catch (err) {
+      active = false
+      if (mediaRecorder != null && mediaRecorder.state !== 'inactive') {
+        try { mediaRecorder.stop() } catch { /* ignore */ }
       }
-    }, 200)
+      mediaRecorder = null
+      pcmChunks = []
+      mediaChunks = []
+      cleanupHardware()
+      throw err
+    }
   }
 
   return {

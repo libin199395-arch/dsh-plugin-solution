@@ -16,12 +16,12 @@ import {
 } from '../driver.js'
 import { formatLivePhase } from '../session-diag.js'
 import { isPauseRequested } from '../control.js'
+import { projectScriptPath } from '../scriptrunner.js'
 import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { cardDirAbs, figureCardDirAbs } from '../packet.js'
 import { handlerOf } from '../gatelogic.js'
 import { INSTRUCTION_DIR_REL, instructionPath } from '../instruction.js'
 import { finalMaterialsOf, libraryMeta, resolveMaterials, versionOf } from '../materials.js'
-import { isStale, readStoredBaseline } from '../manifest.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
 import { headingNumbersOf } from '../outline.js'
 import { projectOf, resolveBoardFrameworkFile, sendErr, stampDocHidden, type AssembleState, type Res, type RunState } from './shared.js'
@@ -49,13 +49,14 @@ function configNewerThanArtifact(project: string, n: Unit): boolean {
   if (n.type !== 'task' || n.status !== 'done') return false
   const at = n.outputVersion?.at ?? ''
   if (at === '') return false
-  const path = instructionPath(project, n.id)
-  try {
-    if (!existsSync(path)) return false
-    return statSync(path).mtimeMs > new Date(at).getTime()
-  } catch {
-    return false
+  const atMs = new Date(at).getTime()
+  for (const p of [instructionPath(project, n.id), projectScriptPath(project, n.id)]) {
+    if (p === '') continue
+    try {
+      if (existsSync(p) && statSync(p).mtimeMs > atMs) return true
+    } catch { /* ignore */ }
   }
+  return false
 }
 
 
@@ -175,9 +176,6 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
   // 统一存量项目 doc:false 读时补齐，保证 /state.headingNums 与 Word 合稿目录编号 100% 一致
   stampDocHidden(b, stateScenario)
   ctx.rememberProject(ctx.stateDir, project, b.plan.name)
-  // 当前基线（唯一真值 `_源/建设内容/基线.json`）：/state 用**读时派生**算 stale，不改任何节点
-  const current = readStoredBaseline(project)
-  const currentSha = current?.sha ?? null
   const byId = new Map(b.nodes.map((n) => [n.id, n]))
   // 素材元数据（v0.16.0）：只读索引，不算 sha1 —— /state 每次轮询都走这条路，
   // 不能让 20MB 的 docx 每次都重算一遍。版本徽标/来源靠它。
@@ -265,6 +263,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       products: Array.isArray(n.products) ? n.products : [],
       figure: n.figure === true, inputs: Array.isArray(n.inputs) ? n.inputs : [],
       scripted: isScriptedUnit(n),
+      ...(typeof n.cmd === 'string' && n.cmd.trim() !== '' ? { cmd: n.cmd.trim() } : {}),
       deliverable: n.deliverable === true,
       materials: resolveMaterials(project, n, { board: b, scenario: stateScenario }).map((m) => {
         const meta = libMeta.get(m.name)
@@ -278,10 +277,9 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
           ...(m.inheritedFrom != null ? { inheritedFrom: m.inheritedFrom } : {}),
         }
       }),
-      // 基线可见性（v0.13.0）：baseline=null 表示「未登记基线」（历史节点），不是最新；
-      // stale=true = 这个 done 节点当初吃的是 vN，而当前基线已经不是那个 sha 了。
+      // 兼容旧契约字段：上下游过期提醒已统一由 retain.ts affectedUnits(board) → /audit 承担
       baseline: n.baseline ?? null,
-      stale: isStale(n, currentSha),
+      stale: false,
     }))
   const count = (s: string): number => units.filter((x) => x.status === s).length
   // 并发只认三个槽（写手/审稿/宿主）；不再有项目级 perWave
@@ -312,8 +310,8 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       total: units.length, pending: count('planned'), doing: count('doing'),
       done: count('done'), blocked: count('blocked'), canceled: count('canceled'),
       scripted: scriptedAll.length, scriptedDone: scriptedAll.filter((n) => n.status === 'done').length,
-      // 吃的是旧口径的 done 节点数（面板红点/提示用；0 表示全库都对得上当前基线）
-      staleCount: units.filter((x) => x.stale).length,
+      // 兼容旧契约字段：固定返回 0，上下游变更统一由 /audit（retain.ts）通用 sha1 追踪承担
+      staleCount: 0,
       // Prompt 174 / 395：哨兵异常/熔断告警计数（已按当前板有效任务节点过滤并清理陈旧瞬时告警）
       anomalyCount,
     },

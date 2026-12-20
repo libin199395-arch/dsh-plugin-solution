@@ -1,32 +1,43 @@
 /**
- * 首页顶栏中/小屏「··· 更多」溢出收纳菜单与手机端首行常驻快捷栏。
+ * 首页顶栏分组下拉导航（桌面/平板端）与手机端首行常驻快捷栏 / 全量网格菜单。
  *
- * - 桌面大屏（>= 1280px）：全部隐藏，不影响原 11 颗按钮一字排开布局；
- * - 中屏平板（769px – 1279px）：收纳 4 颗相对低频按钮（封面管理 / 配套材料 / 迁移交接 / 插件配置），
- *   点击「··· 更多」弹出清晰下拉菜单，保证单行顶栏 100% 装下且最右侧主题切换绝不裁切；
- * - 小屏手机（<= 768px）：顶栏保持单行（品牌 + 右侧常驻「云同步 + 浅色/深色模式 + ··· 更多」），
- *   隐藏重复的第二行管理入口；点击「··· 更多」展开全量 9 项管理入口 3×3 网格菜单，一键直达任意模块。
+ * - 桌面与平板端（> 768px）：
+ *   - 3 颗高频直达（场景管理 / 节点管理 / 知识库）；
+ *   - 2 颗分组下拉菜单（模板与资产：封面/格式/配套材料/原件/技能；系统与运维：迁移交接/AI 账单/插件配置）；
+ *   - 右侧状态区常驻「云同步 + 外观切换」；
+ *   - 浮层定位统一调用 `computeInfoHelpPopoverPos` + `getActiveImDockWidth()`，右侧并排打开工作台助手时绝不裁切。
+ * - 手机端（<= 768px）：
+ *   - 顶栏单行右侧常驻「云同步 + 外观切换 + 更多」，点击「更多」展开全量 11 项管理入口 3 列网格菜单。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { ThemeModePicker, type ThemePref } from './ui-shared.js'
 import { computeInfoHelpPopoverPos, getActiveImDockWidth } from './ui-shared-base.js'
+import {
+  HOME_TOPBAR_DIRECT_IDS,
+  HOME_TOPBAR_GROUPS,
+  partitionHomeTopbarItems,
+  type HomeTopbarGroupDef,
+  type HomeTopbarGroupItemLike,
+  type HomeTopbarPartition,
+} from './home-topbar-groups.js'
 
-export interface HomeTopbarMoreItem {
-  id: string
+export { HOME_TOPBAR_DIRECT_IDS, HOME_TOPBAR_GROUPS, partitionHomeTopbarItems, type HomeTopbarGroupDef, type HomeTopbarPartition }
+export type HomeTopbarMoreItem = HomeTopbarGroupItemLike
+
+export interface HomeTopbarGroupMenuProps {
   label: string
-  iconPath: string
-  badge?: string
-  disabled?: boolean
   title?: string
-  /** 是否属于平板（769px–1279px）溢出收纳项 */
-  tabletOverflow?: boolean
-  onClick: () => void
+  iconPath: string
+  items: ReadonlyArray<HomeTopbarMoreItem>
+  open: boolean
+  onToggle: () => void
+  onClose: () => void
 }
 
 export interface HomeTopbarMoreMenuProps {
   items: ReadonlyArray<HomeTopbarMoreItem>
-  /** 'tablet' 仅展示平板溢出 4 项列表；'mobile' 展示全量管理入口网格菜单 */
+  /** 'mobile' 展示全量管理入口网格菜单；'tablet' 保留向后兼容列表菜单 */
   mode: 'tablet' | 'mobile'
   buttonClassName?: string
   wrapClassName?: string
@@ -46,7 +57,21 @@ function moreDotsIconSvg(): unknown {
   )
 }
 
-function itemIconSvg(pathD: string): unknown {
+function caretDownSvg(): unknown {
+  return h('svg', {
+    width: 11,
+    height: 11,
+    viewBox: '0 0 12 12',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.6,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  }, h('path', { d: 'M3 4.5 6 7.5 9 4.5' }))
+}
+
+export function itemIconSvg(pathD: string): unknown {
   return h('svg', {
     width: 16,
     height: 16,
@@ -58,6 +83,113 @@ function itemIconSvg(pathD: string): unknown {
     strokeLinejoin: 'round',
     'aria-hidden': true,
   }, h('path', { d: pathD }))
+}
+
+/** 桌面/平板端首页顶栏受控分组下拉菜单（点击外部 / Esc 关闭，自动避让右侧停靠的工作台助手） */
+export function HomeTopbarGroupMenu(props: HomeTopbarGroupMenuProps): unknown {
+  const [pos, setPos] = useState<{ top: number; left?: number; right?: number } | null>(null)
+  const wrapRef = useRef<HTMLSpanElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(props.onClose)
+  onCloseRef.current = props.onClose
+
+  useEffect(() => {
+    if (!props.open || typeof window === 'undefined' || typeof document === 'undefined') return
+    const updatePos = (): void => {
+      const btn = btnRef.current
+      if (btn == null) return
+      const rect = btn.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return
+      const menu = menuRef.current
+      const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 196
+      const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : (props.items.length * 38 + 16)
+      const availW = Math.max(320, window.innerWidth - getActiveImDockWidth())
+      setPos(computeInfoHelpPopoverPos(rect, 'right', availW, window.innerHeight, menuW, menuH))
+    }
+    updatePos()
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
+    const onDown = (e: MouseEvent): void => {
+      const t = e.target as globalThis.Node | null
+      if (t != null && (wrapRef.current?.contains(t) || menuRef.current?.contains(t))) return
+      onCloseRef.current()
+    }
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      onCloseRef.current()
+    }
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos, true)
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos, true)
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [props.open, props.items.length])
+
+  return h('span', {
+    ref: wrapRef,
+    className: 'sw-home-grp-wrap' + (props.open ? ' is-open' : ''),
+  },
+    h('button', {
+      ref: btnRef,
+      type: 'button',
+      className: 'sw-home-navbtn sw-home-grp-btn' + (props.open ? ' on' : ''),
+      title: props.title ?? props.label,
+      'aria-haspopup': 'menu',
+      'aria-expanded': props.open,
+      onClick: (e: { stopPropagation(): void }) => {
+        e.stopPropagation()
+        props.onToggle()
+      },
+    },
+      h('span', { className: 'sw-home-ic', 'aria-hidden': true }, itemIconSvg(props.iconPath)),
+      h('span', null, props.label),
+      h('span', { className: 'sw-home-grp-caret', 'aria-hidden': true }, caretDownSvg()),
+    ),
+    props.open
+      ? h('div', {
+        ref: menuRef,
+        className: 'sw-home-more-menu sw-home-grp-menu',
+        role: 'menu',
+        'aria-label': props.label,
+        style: pos == null ? undefined : {
+          top: String(pos.top) + 'px',
+          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+        },
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        h('div', { className: 'sw-home-more-list' },
+          ...props.items.map((it) => h('button', {
+            key: it.id,
+            type: 'button',
+            role: 'menuitem',
+            disabled: it.disabled === true,
+            title: it.title,
+            className: 'sw-home-more-item',
+            onClick: () => {
+              if (it.disabled === true) return
+              props.onClose()
+              it.onClick()
+            },
+          },
+            h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
+            h('span', { className: 'sw-home-more-lbl' }, it.label),
+            it.badge != null && it.badge !== ''
+              ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
+              : null,
+          )),
+        ),
+      )
+      : null,
+  )
 }
 
 export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
@@ -110,9 +242,6 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
     }
   }, [open, props.mode])
 
-  const visibleItems = props.mode === 'tablet'
-    ? props.items.filter((it) => it.tabletOverflow === true)
-    : props.items
   const isMobileGrid = props.mode === 'mobile'
 
   return h('span', {
@@ -156,7 +285,7 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
           ? h('div', { className: 'sw-home-more-hd' }, '全部管理入口')
           : null,
         h('div', { className: isMobileGrid ? 'sw-home-more-grid' : 'sw-home-more-list' },
-          ...visibleItems.map((it) => h('button', {
+          ...props.items.map((it) => h('button', {
             key: it.id,
             type: 'button',
             role: 'menuitem',

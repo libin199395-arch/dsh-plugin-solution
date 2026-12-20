@@ -616,6 +616,55 @@ export interface UnitTemplateResponse {
   vars: TemplateVarView[]
 }
 
+/** GET /unit/script：项目内单节点的直出脚本源码 + 来源 + 上游依赖文件摘要 */
+export interface UnitScriptResponse {
+  ok: true
+  id: string
+  mode: string | null
+  cmd: string
+  isScript: boolean
+  source: string
+  code: string
+  hasOverride: boolean
+  libText: string
+  scriptId: string
+  scriptError: string
+  path: string
+  deps: Array<{
+    id: string
+    title: string
+    files: Array<{ rel: string; name: string; ext: string; exists: boolean; bytes: number; isMain: boolean }>
+  }>
+  products: string[]
+  vars: TemplateVarView[]
+}
+
+/** 节点库预设统一形态分类 */
+export type UnitLibraryKind = 'generated' | 'fixed' | 'script' | 'form'
+
+/** GET /unit/library-preset：项目内单节点在节点库中的真实预设视图（全四类节点同源） */
+export interface UnitLibraryPresetResponse {
+  ok: true
+  id: string
+  hasLibraryDef: boolean
+  libraryKey: string | null
+  libraryKind: UnitLibraryKind | null
+  libraryCmd: string
+  libraryText: string
+  libraryForm: UnitForm | null
+  libraryIssue: string
+}
+
+/** POST /unit/library-reset：全类型节点整节按节点库重置响应 */
+export interface UnitLibraryResetResponse {
+  ok: true
+  id: string
+  libraryKey: string
+  libraryKind: UnitLibraryKind
+  mode: UnitMode
+  cmd: string
+}
+
 /** POST /unit/template/preview：实时渲染预览（缺变量时不 500） */
 export interface UnitTemplatePreviewResponse {
   ok: boolean
@@ -633,6 +682,9 @@ export interface ScenarioNodeResponse {
   prompt: string
   templateText?: string
   snippetId?: string
+  scriptText?: string
+  scriptId?: string
+  nodeKind?: 'form' | 'generated' | 'fixed' | 'script'
   templateVars?: TemplateVarView[]
   issues: string[]
 }
@@ -780,30 +832,6 @@ export interface ScenarioCreateResponse {
   skipped: Array<{ path: string; reason: string }>
 }
 
-/**
- * POST /preset/refresh：按板子绑定的板型把节点表同步过来（P4）。
- * `dryRun: true` 只算差异不落盘；幂等（预设没变时 changed=0、不升 version）。
- */
-export interface PresetRefreshRequest { dialog: string; dryRun?: boolean }
-/** 新增/取消的一个节点 */
-export interface PresetChangeItem { id: string; title: string }
-/** 更新过的一个节点：fields 是实际被预设覆盖的结构字段名 */
-export interface PresetUpdatedItem { id: string; fields: string[] }
-/** POST /preset/refresh 成功体 */
-export interface PresetRefreshResponse {
-  ok: true
-  dryRun: boolean
-  added: PresetChangeItem[]
-  updated: PresetUpdatedItem[]
-  canceled: PresetChangeItem[]
-  /** 两边都有、运行记录原样保留的节点数 */
-  kept: number
-  /** added + updated + canceled */
-  changed: number
-  /** 板子版本（dryRun 或没变化时是当前版本） */
-  version: number
-}
-
 /** POST /state：查哪一个对话（query 参数用 `dialog`；服务端 `projectOf` 也接受 `project`，两者同义） */
 export interface StateQuery { dialog: string }
 /**
@@ -841,6 +869,8 @@ export interface UnitView {
   actionText?: string
   /** true = 脚本段（fixed + cmd）：服务端直接产出，不派子代理 */
   scripted?: boolean
+  /** 非空时回传节点命令（如 snippet:<id> 或 script:<id>） */
+  cmd?: string
   attempts: number; output: string; card: string; childId: string | null
   /** Prompt 174：运行中节点实时步骤轻提示（如「第 6 步 · 正在写入正文」），非运行态省略 */
   livePhase?: string | null
@@ -1097,23 +1127,6 @@ export interface UnitPatch {
 /** POST /unit/edit：改单个单元的字段 */
 export interface EditRequest { dialog: string; id: string; fields: UnitPatch }
 
-/** POST /unit/fill：补全产物路径与节卡（apply=false 只预览） */
-export interface FillRequest { dialog: string; pattern?: string; apply?: boolean }
-/** POST /unit/fill 成功体：补全计数与逐单元预览 */
-export interface FillResponse {
-  ok: true; applied: boolean; pattern: string; needFill: number
-  preview: Array<{ id: string; title: string; output: string; card: string }>
-  filled: number; cards: number; human: number; skipped: string[]
-}
-
-/** POST /board/migrate：板子格式迁移（apply=false 只诊断） */
-export interface MigrateRequest { dialog: string; apply?: boolean }
-/** POST /board/migrate 成功体：版本区间、告警与备份路径 */
-export interface MigrateResponse {
-  ok: true; applied: boolean; from: number; to: number
-  warnings: string[]; backedUp?: string | null
-}
-
 /** POST /assemble：跑场景的装配动作 */
 export interface AssembleRequest { dialog: string; withPdf?: boolean }
 /** POST /assemble 成功体 */
@@ -1289,6 +1302,12 @@ export interface InstructionView {
    * 2026-11-23：不再回落节卡，缺就缺 —— 面板必须把这句话显示出来。
    */
   reason?: string
+  /** 节点库绑定的 key（未绑定库定义时为 null） */
+  libraryKey?: string | null
+  /** 节点库默认渲染提示词文本（供只读左右对照，免额外请求） */
+  libraryText?: string
+  /** 读取节点库模板失败时的原因说明 */
+  libraryError?: string
 }
 /** POST /unit/instruction：保存（UTF-8、无 BOM、≤200KB；超限 400 并说明） */
 export interface InstructionSaveRequest { dialog: string; id: string; text: string }
@@ -1296,268 +1315,6 @@ export interface InstructionSaveRequest { dialog: string; id: string; text: stri
 export interface InstructionSaveResponse { ok: true; source: 'custom'; bytes: number }
 /** DELETE /unit/instruction：删文件 = 恢复模板；文件本来就不在也 200（removed=false） */
 export interface InstructionResetResponse { ok: true; source: 'template'; removed: boolean }
-
-/* ---------------- 内容联动（B2，v0.24.0）：库内容 ↔ 项目覆盖 ---------------- */
-
-/**
- * 一个节点的项目覆盖态：`_源/内容源/指令/<id>.md`。
- * `exists && !blank` 才算"项目覆盖"（空白文件与"没有文件"同一口径，见 `/unit/brief` 的 `content.source`）。
- */
-export interface ContentOverrideView {
-  exists: boolean
-  bytes: number
-  blank: boolean
-  path: string
-  /** 读失败原因；'' = 正常 */
-  error: string
-}
-
-/** 库侧状态：库里记的版本 + 当前 md 文件指纹（mdSha1 是**文件字节** sha1，与 lock/manifest 同口径） */
-export interface ContentLibraryView {
-  version: string
-  mdSha1: string
-  mdBytes: number
-  /** 库/模板读不到的原因；'' = 正常 */
-  error: string
-}
-
-/** 板内 lock 对某 key 的记录；`changed=true` = 库内容与 lock 记的那版不一致（库内容变了） */
-export interface ContentLockEntryView { has: boolean; version: string; mdSha1: string; changed: boolean }
-
-/** `GET /content/status` 的一条（只回 task 节点，顺序 = 板内顺序） */
-export interface ContentNodeStatusView {
-  id: string
-  title: string
-  /** 库绑定 key；null = 板内节点在库里没有绑定（新增/图节点/表单节点都是常态） */
-  key: string | null
-  library: ContentLibraryView
-  lock: ContentLockEntryView
-  override: ContentOverrideView
-}
-
-/** `GET /content/status` 的汇总计数 */
-export interface ContentStatusSummaryView {
-  tasks: number
-  bound: number
-  overrides: number
-  libraryChanged: number
-  /** 板内没有 lock（旧板）的节点数：此时"库是否变了"无从判断 */
-  noLock: number
-  unboundOverrides: number
-}
-
-/** `GET /content/status?dialog=<dir>`：全板内容联动总览（只读） */
-export interface ContentStatusResponse {
-  ok: true
-  /** 库目录层面的错误（没配 `units.nodesDir` / 索引坏了）；'' = 正常 */
-  libraryError: string
-  lock: { present: boolean; framework: string; library: string; nodes: number; error: string }
-  summary: ContentStatusSummaryView
-  items: ContentNodeStatusView[]
-}
-
-/** 一段差异：`op` 是相对"项目覆盖"看的（insert = 库多出来的行） */
-export interface ContentDiffHunkView {
-  /** 非等段序号（0 起）；`POST /content/merge` 的 `hunks` 就用它 */
-  i: number
-  op: 'insert' | 'delete' | 'replace'
-  /** 覆盖侧起始行号（1 起）；insert 段没有自己的行，这里是"插在第几行之后"（0 = 文件开头） */
-  mineStart: number
-  libStart: number
-  mine: string[]
-  lib: string[]
-  /** 差异段前后各最多 2 行上下文（只给界面看） */
-  before: string[]
-  after: string[]
-}
-
-/** 差异统计（行数） */
-export interface ContentDiffStatsView {
-  added: number
-  removed: number
-  replaced: number
-  hunks: number
-  mineLines: number
-  libLines: number
-}
-
-/**
- * `GET /content/diff?dialog=<dir>&id=<id>`：单节点「项目覆盖 ↔ 库模板」逐段对比（只读）。
- *
- * 库侧 `text` 是**渲染后的提示词**（= `/unit/instruction` 模板态正文、`/unit/brief` 的 `prompt`），
- * 不是 md 原文（原文在 `raw`）；没有项目覆盖时 `source='template'`、`hunks=[]`，本响应仍给 `lib.text`
- * 当作「库模板预览」。`mine.sha1` / `lib.sha1` 是**文本** sha1，合并时原样带回当守卫。
- */
-export interface ContentDiffResponse {
-  ok: true
-  id: string
-  title: string
-  key: string | null
-  source: 'custom' | 'template'
-  mine: { path: string; exists: boolean; bytes: number; sha1: string; blank: boolean; error: string; text: string }
-  lib: {
-    key: string | null
-    version: string
-    /** 当前 md 文件字节 sha1（与 lock/manifest 同口径） */
-    mdSha1: string
-    /** 渲染后文本的 sha1（合并守卫用） */
-    sha1: string
-    bytes: number
-    /** true = 当前 md 与板内 lock 记的那版不一致（库内容变了） */
-    changed: boolean
-    error: string
-    text: string
-    raw: string
-  }
-  hunks: ContentDiffHunkView[]
-  stats: ContentDiffStatsView
-  /** true = 文本太长退化成"整份替换"（界面要如实说明，别假装精确） */
-  approximate: boolean
-  /** 给界面的一句解释（没有覆盖 / 读覆盖失败 / 库已更新…） */
-  note: string
-}
-
-/** `POST /content/merge`：按段号采纳库侧内容（必须带对比时两侧的文本 sha1） */
-export interface ContentMergeRequest {
-  dialog: string
-  id: string
-  /** 要采纳的差异段号（`GET /content/diff` 的 `hunks[].i`）；至少 1 个 */
-  hunks: number[]
-  mineSha1: string
-  libSha1: string
-}
-/** `POST /content/merge` 成功体；合出来纯空白时 `source='template'` 且 `removed=true`（删文件回库默认） */
-export interface ContentMergeResponse {
-  ok: true
-  source: 'custom' | 'template'
-  bytes?: number
-  sha1?: string
-  removed?: boolean
-  adopted: number
-  kept: number
-  total: number
-  changed: boolean
-  approximate: boolean
-}
-
-/** `POST /content/batch-reset`：批量恢复库默认（**必须显式给 ids**，防误触批量清空） */
-export interface ContentBatchResetRequest { dialog: string; ids: string[] }
-/** `POST /content/batch-reset` 成功体：真删了的 / 本来就没有文件的 / 被跳过的（带原因） */
-export interface ContentBatchResetResponse {
-  ok: true
-  reset: string[]
-  untouched: string[]
-  skipped: Array<{ id: string; reason: string }>
-  version: number
-}
-
-/* ---------------- 按 lock 逐项升级（D 批，v0.25.0）：POST /preset/refresh ---------------- */
-
-/** 结构组：新增的一个节位（来自框架 slot + 库 NodeDef） */
-export interface UpgradeStructureAddView { id: string; title: string; type: 'module' | 'task'; key?: string; parent: string | null }
-/** 结构组：板上有、目标没有 → 取消（不删产物） */
-export interface UpgradeStructureCancelView { id: string; title: string; type: 'module' | 'task'; status: string }
-/** 结构组：父模块变了 */
-export interface UpgradeMoveView { id: string; title: string; from: string | null; to: string | null }
-/** 结构组：模块标题变了（task 的标题归作用层/版本组） */
-export interface UpgradeRetitleView { id: string; from: string; to: string }
-
-/** 节点版本组：一个库 key 从 lock 记的版本升到当前库版本 */
-export interface UpgradeVersionItemView {
-  key: string
-  from: string
-  to: string
-  level: 'major' | 'minor' | 'patch' | 'other' | 'unknown'
-  ids: string[]
-  /** 逐节点：哪些作用层字段会变（空数组 = 只有版本号变了） */
-  fields: Array<{ id: string; fields: string[] }>
-  jsonChanged: boolean
-}
-
-/** 内容组：md 指纹变了。`override=true` 的节点要去「内容联动」逐段采纳，升级不覆盖项目覆盖 */
-export interface UpgradeContentItemView {
-  key: string
-  fromSha1: string
-  toSha1: string
-  ids: Array<{ id: string; status: string; override: boolean }>
-  /** 清单与磁盘不一致（库改了没重生清单） */
-  manifestStale: boolean
-}
-
-/** 开关组：optional slot 的当前生效状态 */
-export interface UpgradeSlotItemView {
-  id: string
-  key?: string
-  title: string
-  enabled: boolean
-  active: boolean
-  canceled: boolean
-  /** 现状与开关期望不一致（建议处理） */
-  attention: boolean
-}
-
-/** `POST /preset/refresh { dryRun:true }`（或不带 apply）的计划：四组差异 + 汇总 */
-export interface UpgradePlanView {
-  ok: true
-  /** lock = 板内有 lock；no-lock = 旧板（版本/内容留空，先迁移）；preset = 场景没有框架（只有结构组） */
-  mode: 'lock' | 'no-lock' | 'preset'
-  framework: { name: string; boardVersion: string; currentVersion: string; changed: boolean; sha1Changed: boolean }
-  library: { sha1: string; manifestSha1: string; counts: { defs: number; md: number }; error: string }
-  structure: {
-    added: UpgradeStructureAddView[]
-    canceled: UpgradeStructureCancelView[]
-    moved: UpgradeMoveView[]
-    retitled: UpgradeRetitleView[]
-    count: number
-  }
-  versions: UpgradeVersionItemView[]
-  content: UpgradeContentItemView[]
-  slots: UpgradeSlotItemView[]
-  summary: { added: number; canceled: number; moved: number; retitled: number; versions: number; content: number; slots: number; changes: number }
-  warnings: string[]
-  /** 老字段（v0.24.0 及以前）：结构 + 版本拍平 */
-  added: Array<{ id: string; title: string }>
-  updated: Array<{ id: string; fields: string[] }>
-  canceled: Array<{ id: string; title: string }>
-  kept: number
-  changed: number
-}
-
-/** `POST /preset/refresh` 的请求体：dryRun 与 apply 二选一（都不给 → 400，不再整包覆盖） */
-export interface PresetRefreshRequest {
-  dialog: string
-  dryRun?: boolean
-  /** 只采纳点名的项；三组都可省 */
-  apply?: { structure?: true; keys?: string[]; slots?: Record<string, boolean> }
-}
-
-/** `POST /preset/refresh` 采纳后的响应：这次改了什么 + 还剩什么（`plan` 是采纳后的新计划） */
-export interface UpgradeApplyResponse {
-  ok: true
-  dryRun: false
-  mode: 'lock' | 'no-lock' | 'preset'
-  version: number
-  /** 这次真正采纳的项数（0 = 没有变化，没写盘） */
-  changed: number
-  /** 采纳后还剩多少项没处理 */
-  remaining: number
-  applied: { structure: boolean; keys: string[]; slots: Record<string, boolean> }
-  structure: { added: string[]; canceled: string[]; moved: string[]; retitled: string[] }
-  versions: string[]
-  /** 因内容变过而标了 `reconfirm='content'` 的节点（合稿闸门会拦，等人重新确认） */
-  reconfirm: string[]
-  slots: Array<{ id: string; enabled: boolean; canceled: string[]; revived: string[] }>
-  /** 点名了但已经升过 / 没有差异的 key（双击重放不报错） */
-  skipped?: Array<{ key: string; reason: string }>
-  lockWritten: boolean
-  warnings: string[]
-  plan: UpgradePlanView
-  /** 老字段：结构与版本拍平（preset 模式是预设计算摘要） */
-  added: Array<{ id: string; title: string }>
-  updated: Array<{ id: string; fields: string[] }>
-  canceled: Array<{ id: string; title: string }>
-  kept: number
-}
 
 /* ---------------- 节点配置「作用层」只读视图（C3c1）：GET /unit/brief ---------------- */
 

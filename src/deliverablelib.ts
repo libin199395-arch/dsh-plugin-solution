@@ -1,6 +1,6 @@
 /**
  * 全局配套材料模板库（`<dataRoot>/deliverables/<id>/`）：
- *  - 统一支持 `doc`（Word 文档模板）与 `ppt`（16:9 汇报 PPT 模板）双形态，零硬编码业务模板，跨项目/跨场景通用；
+ *  - 统一支持 `doc`（Word 文档模板）与 `ppt`（PPT 汇报模板，支持 16:9 / 16:10 / 4:3）双形态，零硬编码业务模板，跨项目/跨场景通用；
  *  - 目录结构：
  *      - `kind: 'doc'`：`meta.json` + `template.md` + `assets/`
  *      - `kind: 'ppt'`：`meta.json` + `deck.json` + `assets/`（图片路径统一归一化为 `assets/<file>`）
@@ -30,9 +30,11 @@ import { addUnit } from './edit.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import {
   createDefaultPptDeck,
+  isPptAspectRatio,
   isPptThemeId,
   normalizePptDeck,
   validatePptDeck,
+  type PptAspectRatio,
   type PptDeck,
   type PptSlide,
   type PptThemeId,
@@ -52,12 +54,14 @@ export class DeliverableLibError extends Error {
 export interface DeliverableTemplateMeta {
   id: string
   name: string
-  /** 模板形态：`'doc'`（Word）或 `'ppt'`（16:9 汇报 PPT）；历史无该字段自动视作 `'doc'` */
+  /** 模板形态：`'doc'`（Word）或 `'ppt'`（PPT 汇报）；历史无该字段自动视作 `'doc'` */
   kind?: DeliverableKind
   description?: string
   formatId?: string
   /** PPT 模板主题 ID（仅 `kind === 'ppt'`） */
   themeId?: PptThemeId
+  /** PPT 模板画面比例（仅 `kind === 'ppt'`） */
+  aspect?: PptAspectRatio
   /** PPT 模板页数（仅 `kind === 'ppt'`） */
   slideCount?: number
   mode: 'template'
@@ -82,6 +86,8 @@ export interface CreateDeliverableTemplateInput {
   template?: string
   /** 创建 `kind === 'ppt'` 模板时的默认主题（未提供 `deck` 时生效） */
   themeId?: PptThemeId
+  /** 创建 `kind === 'ppt'` 模板时的默认画面比例（未提供 `deck` 时生效） */
+  aspect?: PptAspectRatio
   /** 创建 `kind === 'ppt'` 模板时的初始页面结构 */
   deck?: PptDeck
   /** 将此目录下的安全图片文件拷入 `<tpl>/assets/` */
@@ -154,6 +160,7 @@ function metaOfDir(dir: string): DeliverableTemplateMeta | null {
   const description = typeof raw.description === 'string' && raw.description.trim() !== '' ? raw.description.trim() : undefined
   const formatId = typeof raw.formatId === 'string' && raw.formatId.trim() !== '' ? raw.formatId.trim() : undefined
   const themeId = kind === 'ppt' && isPptThemeId(raw.themeId) ? raw.themeId : undefined
+  const aspect = kind === 'ppt' && isPptAspectRatio(raw.aspect) ? raw.aspect : undefined
   const slideCount = kind === 'ppt' && typeof raw.slideCount === 'number' && Number.isFinite(raw.slideCount) && raw.slideCount >= 0
     ? Math.floor(raw.slideCount)
     : undefined
@@ -164,6 +171,7 @@ function metaOfDir(dir: string): DeliverableTemplateMeta | null {
     ...(description != null ? { description } : {}),
     ...(formatId != null ? { formatId } : {}),
     ...(themeId != null ? { themeId } : {}),
+    ...(aspect != null ? { aspect } : {}),
     ...(slideCount != null ? { slideCount } : {}),
     mode: 'template',
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
@@ -225,11 +233,12 @@ export function readDeliverableTemplate(dataRoot: string, idOrName: string): Del
     const rawDeck = readJson<unknown>(deckFileOf(dir))
     const deck = rawDeck != null
       ? normalizePptDeck(rawDeck, hit.name)
-      : createDefaultPptDeck(hit.name, { themeId: hit.themeId })
+      : createDefaultPptDeck(hit.name, { themeId: hit.themeId, aspect: hit.aspect })
     return {
       ...hit,
       kind: 'ppt',
       themeId: deck.themeId,
+      aspect: deck.aspect,
       slideCount: deck.slides.length,
       dir,
       template: '',
@@ -277,9 +286,17 @@ export function createDeliverableTemplate(
 
   let pptDeck: PptDeck | undefined
   if (kind === 'ppt') {
+    const requestedAspect = isPptAspectRatio(input.aspect) ? input.aspect : undefined
     const rawDeck = input.deck != null
-      ? normalizePptDeck({ ...input.deck, title: (input.deck.title || '').trim() || name }, name)
-      : createDefaultPptDeck(name, { themeId: isPptThemeId(input.themeId) ? input.themeId : 'gov-blue' })
+      ? normalizePptDeck({
+        ...input.deck,
+        ...(requestedAspect != null ? { aspect: requestedAspect } : {}),
+        title: (input.deck.title || '').trim() || name,
+      }, name)
+      : createDefaultPptDeck(name, {
+        themeId: isPptThemeId(input.themeId) ? input.themeId : 'gov-blue',
+        aspect: requestedAspect ?? '16:9',
+      })
     pptDeck = normalizeGlobalPptDeckAssets({ ...rawDeck, updatedAt: now })
     const check = validatePptDeck(pptDeck)
     if (!check.ok) {
@@ -316,6 +333,7 @@ export function createDeliverableTemplate(
       kind: 'ppt',
       ...(description != null ? { description } : {}),
       themeId: pptDeck.themeId,
+      aspect: pptDeck.aspect,
       slideCount: pptDeck.slides.length,
       mode: 'template',
       createdAt: now,
@@ -372,7 +390,7 @@ export function updateDeliverableTemplate(
   }
 
   if (kind === 'ppt') {
-    let nextDeck = entry.deck ?? createDefaultPptDeck(name, { themeId: entry.themeId })
+    let nextDeck = entry.deck ?? createDefaultPptDeck(name, { themeId: entry.themeId, aspect: entry.aspect })
     if (patch.deck != null) {
       nextDeck = normalizeGlobalPptDeckAssets(normalizePptDeck({ ...patch.deck, updatedAt: now }, name))
       const check = validatePptDeck(nextDeck)
@@ -382,6 +400,7 @@ export function updateDeliverableTemplate(
       writeFileSyncRetry(deckFileOf(entry.dir), JSON.stringify(nextDeck, null, 2), 'utf8')
     }
     nextMeta.themeId = nextDeck.themeId
+    nextMeta.aspect = nextDeck.aspect
     nextMeta.slideCount = nextDeck.slides.length
   } else if (patch.template != null) {
     writeFileSyncRetry(templateFileOf(entry.dir), normalizeTemplateText(patch.template), 'utf8')

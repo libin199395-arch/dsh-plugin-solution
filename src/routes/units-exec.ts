@@ -2,15 +2,15 @@
  * 执行调度与审签迁移组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
  *
  * 包含：/unit/summary、/unit/usage、/run、/slots（GET/POST）、/pause、/unit/run、
- * /unit/retry、/abort、/unit/review、/unit/abort、/log、/runs、/chat/session、
- * /unit/chatctx、/unit/sign、/unit/reject、/unit/reclaim、/fill、/migrate、/lock/migrate。
+ * /unit/retry、/abort、/unit/review、/unit/abort、/log、/runs、
+ * /unit/sign、/unit/reject、/unit/reclaim、/unit/polish。
  */
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
-import { isAbsolute, join, resolve as resolvePath } from 'node:path'
-import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { isAbsolute, join } from 'node:path'
+import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import {
-  DEFAULT_PATTERN, activeUnits, displayStage, fillArtifacts, hasFreezeEvidence, isDeliverableNode, isFormUnit, isScriptedUnit,
+  displayStage, hasFreezeEvidence, isDeliverableNode, isFormUnit, isScriptedUnit,
   type Board, type UnitSnapshot,
 } from '../schema.js'
 import {
@@ -32,7 +32,6 @@ import {
 } from '../polish.js'
 import { runQuickLlmText } from '../quickllm.js'
 import { writeSlotsConf } from '../slotsconf.js'
-import { resolveFrom, type Scenario } from '../scenario.js'
 import { outputAbs } from '../packet.js'
 import { isRegenReasons } from '../gatelogic.js'
 import { deleteImHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
@@ -43,13 +42,11 @@ import {
   type UsageCache, type UsageEntry,
 } from '../usage.js'
 import { projectKey } from '../artifact.js'
-import { isSafeSessionId } from '../sessionlog.js'
 import { buildEventLogs, buildUnitLogs, summarize, type RawEvent } from '../timeline.js'
 import { inflight, isAbortRequested, requestPause } from '../control.js'
-import { lockFromBoard, lockSha1, logicalManifestPath, parseLock, type Lock } from '../lock.js'
 import {
-  attachBindings, errText, locateManifest, loopback, projectOf, readBody, readLibraryManifest,
-  recordSubagentBillingAsync, sameOrigin, scenarioForLock, sendErr, sendJson, targetOf,
+  dirKey, loopback, projectOf, readBody,
+  recordSubagentBillingAsync, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler, type RunState,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
@@ -94,30 +91,6 @@ function rejectEvidenceOf(n: Board['nodes'][number]): string[] {
     }
   }
   return out
-}
-
-/**
- * 板子绑定的板型（preset）文件绝对路径；找不到返回空串 —— lock 记空 sha + warning，不阻断迁移。
- * 显式路径优先；否则按 board.preset.name → board.scenario.preset → 场景默认板型 反查。
- */
-function presetFileOf(scenario: Scenario | null, board: Board, explicit: string, project: string): string {
-  if (explicit !== '') {
-    if (isAbsolute(explicit)) return explicit
-    const byScenario = scenario == null ? '' : resolvePath(scenario.dir, explicit)
-    if (byScenario !== '' && existsSync(byScenario)) return byScenario
-    return resolvePath(project, explicit)
-  }
-  if (scenario == null) return ''
-  const preset = board.preset != null && typeof board.preset === 'object' && !Array.isArray(board.preset)
-    ? board.preset as Record<string, unknown>
-    : null
-  const want = preset != null && typeof preset.name === 'string' ? preset.name : ''
-  const name = want !== '' ? want : (board.scenario?.preset ?? '')
-  const ref = name !== ''
-    ? scenario.board.presets.find((p) => p.name === name)
-    : (scenario.board.presets.find((p) => p.name === scenario.board.default) ?? scenario.board.presets[0])
-  if (ref == null) return ''
-  return resolveFrom(scenario.dir, ref.file)
 }
 
 export type SignProjectUnitsResult =
@@ -319,14 +292,31 @@ export async function reviewProjectUnit(
   return { ok: true, id: cleanId }
 }
 
+interface CachedUnitSummaryEntry {
+  mtimeMs: number
+  size: number
+  name: string
+  total: number
+  done: number
+  blocked: number
+}
+
+const MAX_UNIT_SUMMARY_CACHE = 256
+const unitSummaryCache = new Map<string, CachedUnitSummaryEntry>()
+
+/** 仅单测使用：清空 `/unit/summary` 增量缓存 */
+export function clearUnitSummaryCacheForTest(): void {
+  unitSummaryCache.clear()
+}
+
 export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
   const { deps, runs } = ctx
   return [
     /**
      * 多项目概览（页签条用，R15）：一次问多个 dialog 的「在跑 / 完成数」。
      *
-     * 只解析板子做计数（不扫卡、不算指纹、不读素材），页签条 5 秒一轮也不会拖慢宿主。
-     * ?dialog=<绝对路径> 可重复；单个项目坏掉只在该项里带 error，不影响其它页签。
+     * 按 plan.board.json 的 (mtimeMs, size) 做有界增量缓存（256 项），未变更时跳过 load/migrate/lint，
+     * 页签条 5 秒一轮也不会拖慢宿主。?dialog=<绝对路径> 可重复；单个项目坏掉只在该项里带 error。
      */
     {
       match: (method, sub) => method === 'GET' && sub === '/unit/summary',
@@ -336,23 +326,66 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         const dirs = u.searchParams.getAll('dialog').filter((d) => d !== '' && isAbsolute(d))
         const baseName = (dir: string): string => dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? dir
         const items = dirs.map((dir) => {
+          const cacheKey = dirKey(dir)
+          const bf = boardFile(dir)
           try {
+            let st: { mtimeMs: number; size: number } | null = null
+            try {
+              const s = statSync(bf)
+              st = { mtimeMs: s.mtimeMs, size: s.size }
+            } catch {
+              unitSummaryCache.delete(cacheKey)
+            }
+            if (st != null) {
+              const hit = unitSummaryCache.get(cacheKey)
+              if (hit != null && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+                unitSummaryCache.delete(cacheKey)
+                unitSummaryCache.set(cacheKey, hit)
+                return {
+                  dir,
+                  name: hit.name,
+                  running: isRunning(dir),
+                  total: hit.total,
+                  done: hit.done,
+                  blocked: hit.blocked,
+                  exists: true,
+                }
+              }
+            }
             const b: Board = load(dir).board
             // 与首页 dialogEntryOf() 及工作台大纲树统一口径：只统计主方案有效任务节点（排除配套材料与已取消节点）
             const tasks = b.nodes.filter((n) => n.type === 'task' && n.status !== 'canceled' && !isDeliverableNode(b.nodes, n))
-            return {
-              dir,
+            const entry: CachedUnitSummaryEntry = {
+              mtimeMs: st?.mtimeMs ?? 0,
+              size: st?.size ?? 0,
               name: b.plan.name !== '' ? b.plan.name : baseName(dir),
-              running: isRunning(dir),
               total: tasks.length,
               done: tasks.filter((n) => n.status === 'done').length,
               blocked: tasks.filter((n) => n.status === 'blocked').length,
+            }
+            if (st != null) {
+              if (unitSummaryCache.has(cacheKey)) {
+                unitSummaryCache.delete(cacheKey)
+              } else if (unitSummaryCache.size >= MAX_UNIT_SUMMARY_CACHE) {
+                const oldest = unitSummaryCache.keys().next().value
+                if (oldest !== undefined) unitSummaryCache.delete(oldest)
+              }
+              unitSummaryCache.set(cacheKey, entry)
+            }
+            return {
+              dir,
+              name: entry.name,
+              running: isRunning(dir),
+              total: entry.total,
+              done: entry.done,
+              blocked: entry.blocked,
               exists: true,
             }
           } catch (e) {
+            unitSummaryCache.delete(cacheKey)
             return {
               dir, name: baseName(dir), running: false, total: 0, done: 0, blocked: 0,
-              exists: existsSync(boardFile(dir)),
+              exists: existsSync(bf),
               error: e instanceof Error ? e.message : String(e),
             }
           }
@@ -942,72 +975,6 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         return sendJson(res, 200, { ok: true, runs: tailRuns(project, limit) })
       },
     },
-    /*
-     * v0.37.0（P2 对话背景）：
-     *  - POST /chat/session：面板把"当前这轮对话的 sessionId"记到 `.plan-board/workbench.json`，
-     *    派工时据此读聊天记录摘「对话背景」。只记最近一次，不累积。
-     *  - POST /unit/chatctx：节点级开关（缺省开；显式 false 才不带）。
-     */
-    {
-      match: (method, sub) => method === 'POST' && sub === '/chat/session',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (sessionId === '') return sendErr(res, 400, '需要 sessionId')
-        if (!isSafeSessionId(sessionId)) return sendErr(res, 400, 'sessionId 含非法路径字符：' + sessionId)
-        if (!existsSync(project)) return sendErr(res, 404, '项目目录不存在：' + project)
-        const dir = join(project, '.plan-board')
-        const file = join(dir, 'workbench.json')
-        let cur: Record<string, unknown> = {}
-        try {
-          const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
-          if (raw != null && typeof raw === 'object' && !Array.isArray(raw)) cur = raw as Record<string, unknown>
-        } catch { /* 还没有这个文件（没开过工）或内容坏了：重建一份 */ }
-        if (cur.chatSessionId === sessionId) return sendJson(res, 200, { ok: true, unchanged: true })
-        cur.chatSessionId = sessionId
-        try {
-          mkdirSync(dir, { recursive: true })
-          writeFileAtomic(file, JSON.stringify(cur, null, 2), 'utf8')
-        } catch (e) {
-          return sendErr(res, 500, '写 workbench.json 失败：' + errText(e))
-        }
-        return sendJson(res, 200, { ok: true })
-      },
-    },
-    {
-      match: (method, sub) => method === 'POST' && sub === '/unit/chatctx',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        const id = typeof body.id === 'string' ? body.id : ''
-        const on = body.on !== false
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再改：', { errors: loaded.errors })
-          const node = loaded.board.nodes.find((x) => x.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块没有派工开关：' + id)
-          if ((node.chatCtx !== false) === on) return sendJson(res, 200, { ok: true, unchanged: true })
-          node.chatCtx = on
-          node.updatedAt = new Date().toISOString()
-          try {
-            save(project, loaded.board, { actor: 'human:chatctx' })
-          } catch (e) {
-            return sendErr(res, 500, '板子保存失败：' + errText(e))
-          }
-          appendEvent(project, { kind: 'unit_chatctx', id, on })
-          return sendJson(res, 200, { ok: true })
-        })
-      },
-    },
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/sign',
       run: async (req, res) => {
@@ -1070,79 +1037,6 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         })
       },
     },
-    {
-      match: (method, sub) => method === 'POST' && sub === '/fill',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 project（项目根绝对路径）')
-        const pattern = typeof body.pattern === 'string' && body.pattern.trim() !== '' ? body.pattern.trim() : DEFAULT_PATTERN
-        const apply = body.apply === true
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '当前节点表校验未通过，先修这些再补：', { errors: loaded.errors })
-          // v0.45.2：卡只对正文节（s###）是必需的；q12 这类生成的工序节点没有节卡，
-          // 不能算“待补全”（补也补不出卡，还会把它误标人审）。
-          const todo = activeUnits(loaded.board).filter((n) => (n.output ?? '') === ''
-            || ((n.card ?? '') === '' && /^s\d+$/.test(n.id)))
-          const preview = todo.slice(0, 8).map((n) => ({
-            id: n.id,
-            title: n.title,
-            output: (n.output ?? '') !== '' ? n.output : pattern.split('{id}').join(n.id).split('{title}').join(n.title).split('{seq}').join(/^s(\d+)$/.exec(n.id)?.[1] ?? ''),
-            card: (n.card ?? '') !== '' ? n.card : (/^s\d+$/.test(n.id) ? n.title : ''),
-          }))
-          if (!apply) {
-            return sendJson(res, 200, { ok: true, applied: false, pattern, needFill: todo.length, preview })
-          }
-          const r = fillArtifacts(loaded.board, pattern)
-          const saved = save(project, loaded.board, { actor: 'solution:fill' })
-          deps.log('fill ' + project + ' → output+' + r.filled + ' card+' + r.cards + ' v' + saved.version)
-          return sendJson(res, 200, {
-            ok: true, applied: true, pattern, filled: r.filled, cards: r.cards, human: r.human,
-            skipped: r.skipped, version: saved.version, preview,
-          })
-        })
-      },
-    },
-    {
-      match: (method, sub) => method === 'POST' && sub === '/migrate',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 project（项目根绝对路径）')
-        const apply = body.apply === true
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) {
-            return sendErr(res, 409, '迁移前校验未通过，已中止', { errors: loaded.errors })
-          }
-          if (!apply) {
-            return sendJson(res, 200, {
-              ok: true, project, applied: false, from: loaded.from, to: 2,
-              needsMigration: loaded.needsMigration, warnings: loaded.warnings,
-              stats: { nodes: loaded.board.nodes.length },
-            })
-          }
-          const r = save(project, loaded.board, { backupFrom: loaded.from, actor: 'solution:migrate' })
-          deps.log('migrated ' + project + ' → v' + r.version + (r.backedUp == null ? '' : ' (backup: ' + r.backedUp + ')'))
-          return sendJson(res, 200, {
-            ok: true, project, applied: true, version: r.version, digest: r.digest.slice(0, 12),
-            backedUp: r.backedUp, warnings: loaded.warnings, bytes: r.bytes,
-          })
-        })
-      },
-    },
-    /**
-     * lock 迁移（v0.23.0 C 批，设计 §2.3）：给旧板补 `lock`，并在**同一次 save** 里退役
-     * `preset.baseNodes`（98,548 B，全仓 0 读方）。
-     *
-     * 不自动跑：只做 API/脚本，批量/离线由 `scripts/lock-migrate.mjs` 点名调用。
-     * 幂等：已有 lock 且内容指纹相同 → `unchanged:true`，0 写入、不升 version。
-     */
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/polish',
       run: async (req, res) => {
@@ -1214,109 +1108,6 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         deps.log(`unit/polish done channel=subagent durationMs=${durationMs} mode=${mode} fallback=${quick.reason}`)
         deps.driver.log?.('unit/polish done', { channel: 'subagent', durationMs, mode, fallbackReason: quick.reason })
         return sendJson(res, 200, { ok: true, text: stripPolishFences(rawText), channel: 'subagent' })
-      },
-    },
-    {
-      match: (method, sub) => method === 'POST' && sub === '/lock/migrate',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const dryRun = body.dryRun === true
-        const manifestArg = typeof body.manifestPath === 'string' ? body.manifestPath.trim() : ''
-        const presetArg = typeof body.presetPath === 'string' ? body.presetPath.trim() : ''
-        const scenarioArg = typeof body.scenario === 'string' ? body.scenario.trim() : ''
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (loaded.errors.length > 0) {
-            return sendErr(res, 409, '节点表校验未通过，先修这些再迁移 lock：', { errors: loaded.errors })
-          }
-          const board = loaded.board
-          const { scenario, why } = scenarioForLock(deps, board, scenarioArg)
-          // 没有场景也能迁：显式给 manifestPath 就够（历史板可能连 scenario 都没有）
-          if (scenario == null && manifestArg === '') {
-            return sendErr(res, 400, '找不到板子绑定的场景：' + why + '；可用 body.scenario 指定场景，或直接给 manifestPath')
-          }
-          const found = locateManifest(manifestArg, scenario?.dir ?? '', project)
-          if (found == null) {
-            const want = manifestArg !== '' ? manifestArg : join(scenario?.dir ?? '', 'nodes.manifest.json')
-            return sendErr(res, 400, '找不到节点库清单（nodes.manifest.json）：' + want + '；可用 body.manifestPath 显式指定')
-          }
-          const read = readLibraryManifest(found.file)
-          if (read.manifest == null) {
-            return sendErr(res, 400, '节点库清单读不出来：' + found.file + '：' + read.error)
-          }
-          attachBindings(read.manifest, scenario)
-          const manifestPath = logicalManifestPath(found.file, scenario?.dir ?? '')
-          let existing: Lock | null = null
-          if (board.lock != null) {
-            try { existing = parseLock(board.lock, '板子的 lock') } catch (e) {
-              return sendErr(res, 409, '板子已有 lock 但形状不合法，先人工处理再迁移：' + errText(e))
-            }
-            // 已经有框架级 lock 的板不再按 preset 迁移：那是"更新预设"（D 批）的事，
-            // 覆盖会把它降回 preset 级，D 之后按 derivedFrom 映射就找不到锚点了。
-            if (existing.framework.kind !== 'preset') {
-              return sendErr(res, 409, '板子的 lock 已是「' + existing.framework.kind + '」级（'
-                + existing.framework.name + '@' + existing.framework.version + '），不再按 preset 迁移')
-            }
-          }
-          const presetFile = presetFileOf(scenario, board, presetArg, project)
-          const built = lockFromBoard(board, read.manifest, {
-            presetPath: presetFile,
-            manifestPath,
-            writtenBy: 'solution:lock_migrate',
-          })
-          // 幂等：lock 内容指纹相同（writtenAt/writtenBy 已排除）→ 0 写入、不升 version
-          if (existing != null && lockSha1(existing) === lockSha1(built.lock)) {
-            return sendJson(res, 200, {
-              ok: true, unchanged: true, dryRun, lock: existing,
-              warnings: built.warnings, version: board.version,
-              manifest: manifestPath, preset: presetFile,
-            })
-          }
-          if (dryRun) {
-            return sendJson(res, 200, {
-              ok: true, unchanged: false, dryRun: true, lock: built.lock,
-              warnings: built.warnings, version: board.version,
-              manifest: manifestPath, preset: presetFile,
-            })
-          }
-          board.lock = built.lock
-          // 退役 baseNodes：只删这一个键，preset 的 name/version/appliedAt 不动
-          let removedBaseNodes = false
-          const presetRaw = board.preset
-          if (presetRaw != null && typeof presetRaw === 'object' && !Array.isArray(presetRaw) && 'baseNodes' in presetRaw) {
-            delete (presetRaw as Record<string, unknown>).baseNodes
-            removedBaseNodes = true
-          }
-          let saved
-          try { saved = save(project, board, { actor: 'human:lock_migrate' }) } catch (e) {
-            const errs = (e as { errors?: unknown }).errors
-            return sendErr(res, 409, '写入 lock 后节点表校验未通过，未写入：' + errText(e),
-              Array.isArray(errs) ? { errors: errs } : {})
-          }
-          appendEvent(project, {
-            kind: 'board_edit', mode: 'lock-migrate', version: saved.version,
-            lock: lockSha1(built.lock), nodes: Object.keys(built.lock.nodes).length,
-            canceled: built.lock.canceled, removedBaseNodes, warnings: built.warnings.length,
-          })
-          deps.log('lock migrate ' + project + ' → v' + String(saved.version)
-            + ' nodes=' + String(Object.keys(built.lock.nodes).length)
-            + ' canceled=' + String(built.lock.canceled.length)
-            + (removedBaseNodes ? ' baseNodes-removed' : ''))
-          return sendJson(res, 200, {
-            ok: true, unchanged: false, dryRun: false, lock: built.lock,
-            warnings: built.warnings, version: saved.version,
-            digest: saved.digest.slice(0, 12), bytes: saved.bytes,
-            manifest: manifestPath, preset: presetFile, removedBaseNodes,
-          })
-        })
       },
     },
   ]

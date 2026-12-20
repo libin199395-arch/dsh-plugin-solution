@@ -40,6 +40,7 @@ import {
 import type { HostIsolationPolicyPatch } from './api.js'
 import { workspaceBridge } from './workspaces.js'
 import { buildDshUserMessage, cleanupLegacySharedAnchorState, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
+import { buildXlsxBuffer } from './xlsxgen.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
@@ -1011,19 +1012,39 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
    * 实时驱动内存态进度追踪与 `[工作台/沙箱]` 熔断哨兵；旧宿主未暴露时静默降级。
    */
   const imEventOffs: Array<() => void> = []
+  const mountedSessionEventBuses = new WeakSet<object>()
+  const mountSessionEventBus = (targetBus: unknown): (() => void) | null => {
+    if (targetBus == null || typeof targetBus !== 'object') return null
+    if (mountedSessionEventBuses.has(targetBus)) return null
+    const subBus = targetBus as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
+    }
+    if (typeof subBus.on !== 'function') return null
+    mountedSessionEventBuses.add(targetBus)
+    const off = subBus.on('session/event', (...args: unknown[]) => {
+      try { recordHostSessionEvent(args[0], args[1]) } catch { /* 静默降级 */ }
+    })
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      mountedSessionEventBuses.delete(targetBus)
+      if (typeof off === 'function') {
+        try { off() } catch { /* 卸载幂等 */ }
+      }
+    }
+  }
   try {
     const bus = ctx as unknown as {
       on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
     }
     if (typeof bus.on === 'function') {
-      const offToolResult = bus.on('tools/result', (ev: unknown) => {
-        try { recordHostToolResult(ev) } catch { /* 静默降级 */ }
+      const offToolResult = bus.on('tools/result', (...args: unknown[]) => {
+        try { recordHostToolResult(args[0], args[1]) } catch { /* 静默降级 */ }
       })
       if (typeof offToolResult === 'function') imEventOffs.push(offToolResult)
-      const offSessionEvent = bus.on('session/event', (ev: unknown) => {
-        try { recordHostSessionEvent(ev) } catch { /* 静默降级 */ }
-      })
-      if (typeof offSessionEvent === 'function') imEventOffs.push(offSessionEvent)
+      const offSessionEvent = mountSessionEventBus(ctx)
+      if (offSessionEvent != null) imEventOffs.push(offSessionEvent)
       // Prompt 189：订阅 tools/post-execute 瀑布钩子，写手落盘后零 Token 即时自检引导原地自修
       const offPostExec = bus.on('tools/post-execute', createDraftPostExecuteHandler(log) as (...args: unknown[]) => unknown)
       if (typeof offPostExec === 'function') imEventOffs.push(offPostExec)
@@ -1031,6 +1052,14 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   } catch {
     /* 旧宿主未暴露事件总线时静默降级，不影响既有功能 */
   }
+  try {
+    ctx.inject(['sessions'], (sessSub) => {
+      const offSub = mountSessionEventBus(sessSub)
+      if (offSub == null) return
+      imEventOffs.push(offSub)
+      return offSub
+    })
+  } catch { /* 旧宿主未暴露 sessions 服务时静默降级 */ }
 
   /**
    * Prompt 190 + Prompt 397 + Prompt 401：
@@ -1325,6 +1354,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
         const t = safeGetScopedService<HostToolsRegistryLike>(agentCtx, 'tools')
         if (t != null) registerSolutionHostTools(t, solutionHostToolsDeps)
       },
+      buildXlsxBuffer,
     }
     driverDepsRef = hostDriverDeps
     const off = mountRoutes(ws as never, {

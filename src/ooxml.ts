@@ -2,12 +2,19 @@
  * 纯 TypeScript Word (.docx) OOXML 构建引擎公共门面（docout 层，具体实现拆入 `src/ooxml/*.ts`）。
  */
 export {
+  computeEmfAsymmetricCrop,
+  computePngAsymmetricCrop,
+  type ImageCropRect,
+  type ImageInfo,
+  parseImageInfo,
+  resolveCroppedImageDims,
+} from './imgmeta.js'
+export {
   A_NS,
   buildRPrXml,
   buildSpacingXml,
   cmToEmu,
   cmToTwips,
-  computeEmfAsymmetricCrop,
   COVER_WORD_LH_RATIO,
   CT_NS,
   DEFAULT_BODY_FONT,
@@ -19,8 +26,6 @@ export {
   getFallback1x1Png,
   HEADING_FALLBACKS,
   type HeadingNumberingPreset,
-  type ImageCropRect,
-  type ImageInfo,
   type ImageSizeSpec,
   type InlineRun,
   type InlineState,
@@ -56,13 +61,11 @@ export {
   type PageNumberFormat,
   type PageOrientation,
   paperSizeCm,
-  parseImageInfo,
   parseInlineRichText,
   PIC_NS,
   ptToTwips,
   R_NS,
   REL_NS,
-  resolveCroppedImageDims,
   resolveImageSizeCm,
   type RunStyleOpts,
   type TableStylePreset,
@@ -98,9 +101,6 @@ export {
   type SectionProps,
   tableStyleIdFor,
 } from './ooxml/styles-parts.js'
-export {
-  computePngAsymmetricCrop,
-} from './ooxml/png-crop.js'
 export {
   buildDocx,
   type TocEntryItem,

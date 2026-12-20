@@ -18,6 +18,7 @@ import { loadNodeLibrary, type NodeDef } from '../nodes.js'
 import { scenarioTemplateVarsOf } from '../routes/shared.js'
 import { parseScenario, scanScenarioRoots } from '../scenario.js'
 import { checkReservedFormKeys } from '../schema.js'
+import { SCRIPT_MAX_BYTES, validateUnitScriptSyntax } from '../scriptrunner.js'
 import type { ChatUiAction } from '../session-diag.js'
 import {
   auditNodePromptQuality,
@@ -345,27 +346,28 @@ function resolveCreateNodeKind(opts: {
   rawNodeKind: unknown
   rawMode: unknown
   topNodeKind?: CreateNodeKind
-  topMode?: 'generated' | 'fixed'
+  topMode?: 'generated' | 'fixed' | 'script'
   hasForm: boolean
   hasContent: boolean
+  hasScript?: boolean
   hasPrompt: boolean
 }): { ok: true; nodeKind: CreateNodeKind } | { ok: false; error: string } {
   let explicitKind: CreateNodeKind | undefined
   if (opts.rawNodeKind !== undefined) {
-    if (opts.rawNodeKind !== 'generated' && opts.rawNodeKind !== 'fixed' && opts.rawNodeKind !== 'form') {
-      return { ok: false, error: 'nodeKind 仅支持 generated、fixed 或 form' }
+    if (opts.rawNodeKind !== 'generated' && opts.rawNodeKind !== 'fixed' && opts.rawNodeKind !== 'script' && opts.rawNodeKind !== 'form') {
+      return { ok: false, error: 'nodeKind 仅支持 generated、fixed、script 或 form' }
     }
     explicitKind = opts.rawNodeKind
   }
-  let explicitMode: 'generated' | 'fixed' | undefined
+  let explicitMode: 'generated' | 'fixed' | 'script' | undefined
   if (opts.rawMode !== undefined) {
-    if (opts.rawMode !== 'generated' && opts.rawMode !== 'fixed') {
-      return { ok: false, error: 'mode 仅支持 generated 或 fixed' }
+    if (opts.rawMode !== 'generated' && opts.rawMode !== 'fixed' && opts.rawMode !== 'script') {
+      return { ok: false, error: 'mode 仅支持 generated、fixed 或 script' }
     }
     explicitMode = opts.rawMode
   }
   if (explicitKind === 'form' && explicitMode !== undefined) {
-    return { ok: false, error: '表单类节点（nodeKind="form"）不支持同时指定 mode="generated"|"fixed"' }
+    return { ok: false, error: '表单类节点（nodeKind="form"）不支持同时指定 mode="generated"|"fixed"|"script"' }
   }
   if (explicitKind != null && explicitMode != null && explicitKind !== explicitMode) {
     return { ok: false, error: `nodeKind="${explicitKind}" 与 mode="${explicitMode}" 冲突，请保持一致` }
@@ -375,6 +377,7 @@ function resolveCreateNodeKind(opts: {
     ?? explicitMode
     ?? opts.topNodeKind
     ?? opts.topMode
+    ?? (opts.hasScript ? 'script' : undefined)
     ?? (opts.hasContent && !opts.hasPrompt ? 'fixed' : 'generated')
   return { ok: true, nodeKind: effectiveKind }
 }
@@ -391,6 +394,7 @@ export interface LibraryNodeActionArgs {
   group?: string
   prompt?: string
   content?: string
+  scriptText?: string
   form?: unknown
   tags?: unknown
   skills?: unknown
@@ -447,14 +451,16 @@ export async function handleLibraryNodeAction(
 
   let topNodeKind: CreateNodeKind | undefined
   if (args.nodeKind !== undefined) {
-    if (args.nodeKind !== 'generated' && args.nodeKind !== 'fixed' && args.nodeKind !== 'form') {
-      return { ok: false, action, error: 'nodeKind 仅支持 generated、fixed 或 form' }
+    if (args.nodeKind !== 'generated' && args.nodeKind !== 'fixed' && args.nodeKind !== 'script' && args.nodeKind !== 'form') {
+      return { ok: false, action, error: 'nodeKind 仅支持 generated、fixed、script 或 form' }
     }
     topNodeKind = args.nodeKind
   }
-  const topExplicitMode = args.mode === 'fixed' || args.mode === 'generated' ? args.mode : undefined
+  const topExplicitMode = args.mode === 'fixed' || args.mode === 'generated' || args.mode === 'script'
+    ? args.mode
+    : undefined
   if (args.mode !== undefined && topExplicitMode === undefined) {
-    return { ok: false, action, error: 'mode 仅支持 generated 或 fixed' }
+    return { ok: false, action, error: 'mode 仅支持 generated、fixed 或 script' }
   }
 
   const tagsRes = validateNodeStringArrayArg(args.tags, 'tags')
@@ -479,6 +485,7 @@ export async function handleLibraryNodeAction(
       form?: UnitForm
       prompt: string
       content: string
+      scriptText: string
       tplSummary?: string
       tplVarCount: number
       tplAiSlotCount: number
@@ -502,6 +509,7 @@ export async function handleLibraryNodeAction(
         : (typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined)
       const rawItemPrompt = typeof item?.prompt === 'string' ? item.prompt : ''
       const itemContent = typeof item?.content === 'string' ? item.content : ''
+      const rawItemScript = typeof item?.scriptText === 'string' ? item.scriptText : ''
       const hasForm = item?.form !== undefined
       const kindRes = resolveCreateNodeKind({
         rawNodeKind: item?.nodeKind,
@@ -510,12 +518,14 @@ export async function handleLibraryNodeAction(
         topMode: topExplicitMode,
         hasForm,
         hasContent: itemContent.trim() !== '',
+        hasScript: rawItemScript.trim() !== '',
         hasPrompt: rawItemPrompt.trim() !== '',
       })
       if (!kindRes.ok) {
         return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${kindRes.error}` }
       }
       const itemKind = kindRes.nodeKind
+      const itemScriptText = itemKind === 'script' ? (rawItemScript.trim() !== '' ? rawItemScript : itemContent) : ''
 
       const itemTags = validateNodeStringArrayArg(item?.tags !== undefined ? item.tags : args.tags, 'tags')
       if (!itemTags.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemTags.error}` }
@@ -541,6 +551,16 @@ export async function handleLibraryNodeAction(
         const formRes = validateNodeFormArg(item.form, `${idxLabel}《${itemTitle}》的 form`)
         if (!formRes.ok) return { ok: false, action, error: formRes.error }
         parsedForm = formRes.form
+      } else if (itemKind === 'script') {
+        if (itemScriptText.trim() !== '') {
+          if (Buffer.byteLength(itemScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
+            return { ok: false, action, error: `${idxLabel}《${itemTitle}》直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
+          }
+          const syn = validateUnitScriptSyntax(itemScriptText)
+          if (!syn.ok) {
+            return { ok: false, action, error: `${idxLabel}《${itemTitle}》直出脚本语法错误：${syn.error ?? ''}` }
+          }
+        }
       } else if (itemKind === 'fixed') {
         if (itemContent.trim() !== '') {
           if (cachedScVars == null) cachedScVars = buildScenarioVarsMap()
@@ -570,6 +590,7 @@ export async function handleLibraryNodeAction(
         ...(parsedForm !== undefined ? { form: parsedForm } : {}),
         prompt: itemPrompt,
         content: itemContent,
+        scriptText: itemScriptText,
         ...(tplSummary !== undefined ? { tplSummary } : {}),
         tplVarCount,
         tplAiSlotCount,
@@ -680,6 +701,7 @@ export async function handleLibraryNodeAction(
           ...(v.nodeKind === 'form' && v.form !== undefined ? { form: v.form } : {}),
           ...(v.nodeKind === 'generated' && v.prompt.trim() !== '' ? { prompt: v.prompt } : {}),
           ...(v.nodeKind === 'fixed' ? { templateText: v.content } : {}),
+          ...(v.nodeKind === 'script' ? { scriptText: v.scriptText } : {}),
           ...(v.tags !== undefined ? { tags: v.tags } : {}),
           ...(v.nodeKind !== 'form' && v.skills !== undefined ? { skills: v.skills } : {}),
           ...(v.nodeKind !== 'form' && v.acceptance !== undefined ? { acceptance: v.acceptance } : {}),
@@ -723,15 +745,18 @@ export async function handleLibraryNodeAction(
     if (title === '') return { ok: false, action, error: 'create_node 需要提供非空的 title（节点标题）' }
     const rawPrompt = typeof args.prompt === 'string' ? args.prompt : ''
     const content = typeof args.content === 'string' ? args.content : ''
+    const rawScriptText = typeof args.scriptText === 'string' ? args.scriptText : ''
     const kindRes = resolveCreateNodeKind({
       rawNodeKind: args.nodeKind,
       rawMode: args.mode,
       hasForm: args.form !== undefined,
       hasContent: content.trim() !== '',
+      hasScript: rawScriptText.trim() !== '',
       hasPrompt: rawPrompt.trim() !== '',
     })
     if (!kindRes.ok) return { ok: false, action, error: kindRes.error }
     const nodeKind = kindRes.nodeKind
+    const scriptText = nodeKind === 'script' ? (rawScriptText.trim() !== '' ? rawScriptText : content) : ''
     const nodeGroup = typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined
 
     let parsedForm: UnitForm | undefined
@@ -748,6 +773,14 @@ export async function handleLibraryNodeAction(
       const formRes = validateNodeFormArg(args.form, `新建表单节点《${title}》的 form`)
       if (!formRes.ok) return { ok: false, action, error: formRes.error }
       parsedForm = formRes.form
+    } else if (nodeKind === 'script') {
+      if (scriptText.trim() !== '') {
+        if (Buffer.byteLength(scriptText, 'utf8') > SCRIPT_MAX_BYTES) {
+          return { ok: false, action, error: `直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
+        }
+        const syn = validateUnitScriptSyntax(scriptText)
+        if (!syn.ok) return { ok: false, action, error: syn.error ?? '直出脚本语法错误' }
+      }
     } else if (nodeKind === 'fixed') {
       if (content.trim() !== '') {
         const precheck = inspectFixedTemplateSummary(content, buildScenarioVarsMap())
@@ -777,6 +810,7 @@ export async function handleLibraryNodeAction(
         form: parsedForm ?? null,
         prompt,
         content,
+        scriptText,
         tags: tagsRes.value ?? null,
         skills: skillsRes.value ?? null,
         acceptance: acceptanceRes.value ?? null,
@@ -787,7 +821,7 @@ export async function handleLibraryNodeAction(
     if (!createGuard.ok) {
       const extras: string[] = []
       const confirmDetails: string[] = []
-      const kindLabel = nodeKind === 'form' ? '表单' : (nodeKind === 'fixed' ? '固定模板' : '生成')
+      const kindLabel = nodeKind === 'form' ? '表单' : (nodeKind === 'script' ? '脚本直出' : (nodeKind === 'fixed' ? '固定模板' : '生成'))
       if (nodeKind === 'form' && parsedForm != null) {
         const exposeText = parsedForm.exposeVars !== false ? '共享全局变量' : '不共享全局变量'
         const fieldBrief = summarizeFormFieldNames(parsedForm, 6)
@@ -861,6 +895,7 @@ export async function handleLibraryNodeAction(
         ...(nodeKind === 'form' && parsedForm !== undefined ? { form: parsedForm } : {}),
         ...(nodeKind === 'generated' && prompt.trim() !== '' ? { prompt } : {}),
         ...(nodeKind === 'fixed' ? { templateText: content } : {}),
+        ...(nodeKind === 'script' ? { scriptText } : {}),
         ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
         ...(nodeKind !== 'form' && skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
         ...(nodeKind !== 'form' && acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
@@ -883,7 +918,7 @@ export async function handleLibraryNodeAction(
         nodeKey: res.key,
         title: res.title,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
-        preview: `已在场景《${sc.name}》节点库中新建${nodeKind === 'form' ? '表单' : (nodeKind === 'fixed' ? '固定模板' : '生成')}节点《${res.title}》`,
+        preview: `已在场景《${sc.name}》节点库中新建${nodeKind === 'form' ? '表单' : (nodeKind === 'script' ? '脚本直出' : (nodeKind === 'fixed' ? '固定模板' : '生成'))}节点《${res.title}》`,
         uiAction: {
           kind: 'open_manager',
           label: `在节点库查看「${res.title}」`,
@@ -1231,8 +1266,11 @@ export async function handleLibraryNodeAction(
 
   const nextTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
   const rawNextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
-  const nextContent = typeof args.content === 'string' ? args.content : undefined
-  const nextMode = topExplicitMode
+  const nextScriptText = typeof args.scriptText === 'string'
+    ? args.scriptText
+    : (topExplicitMode === 'script' || topNodeKind === 'script' ? (typeof args.content === 'string' ? args.content : undefined) : undefined)
+  const nextContent = nextScriptText !== undefined ? undefined : (typeof args.content === 'string' ? args.content : undefined)
+  const nextMode = topExplicitMode ?? (topNodeKind === 'script' || topNodeKind === 'fixed' || topNodeKind === 'generated' ? topNodeKind : undefined)
   let nextForm: UnitForm | undefined
   if (args.form !== undefined) {
     const formRes = validateNodeFormArg(args.form, `节点「${hit.title}」的 form`)
@@ -1244,19 +1282,27 @@ export async function handleLibraryNodeAction(
     nextTitle === undefined
     && rawNextPrompt === undefined
     && nextContent === undefined
+    && nextScriptText === undefined
     && nextMode === undefined
     && nextForm === undefined
     && tagsRes.value === undefined
     && skillsRes.value === undefined
     && acceptanceRes.value === undefined
   ) {
-    return { ok: false, action, error: 'update_node 至少需要提供 title、mode、prompt、content、form、tags、skills 或 acceptance 之一' }
+    return { ok: false, action, error: 'update_node 至少需要提供 title、mode、nodeKind、prompt、content、scriptText、form、tags、skills 或 acceptance 之一' }
   }
 
   const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
   const isFormNode = currentDetail.def.form != null
-  if (isFormNode && (nextMode !== undefined || nextContent !== undefined)) {
-    return { ok: false, action, error: '表单节点暂不支持切换执行模式或编辑固定模板正文' }
+  if (isFormNode && (nextMode !== undefined || nextContent !== undefined || nextScriptText !== undefined)) {
+    return { ok: false, action, error: '表单节点暂不支持切换执行模式或编辑固定模板/直出脚本' }
+  }
+  if (nextScriptText !== undefined && nextScriptText.trim() !== '') {
+    if (Buffer.byteLength(nextScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
+      return { ok: false, action, error: `直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
+    }
+    const syn = validateUnitScriptSyntax(nextScriptText)
+    if (!syn.ok) return { ok: false, action, error: syn.error ?? '直出脚本语法错误' }
   }
   if (!isFormNode && nextForm !== undefined) {
     return { ok: false, action, error: '仅表单类节点支持修改 form 字段定义（如需表单请新建 nodeKind="form" 节点）' }
@@ -1316,6 +1362,7 @@ export async function handleLibraryNodeAction(
     ...(nextMode !== undefined ? ['执行模式'] : []),
     ...(nextPrompt !== undefined ? ['提示词'] : []),
     ...(nextContent !== undefined ? ['固定正文'] : []),
+    ...(nextScriptText !== undefined ? ['直出脚本'] : []),
     ...(nextForm !== undefined ? ['表单结构'] : []),
     ...(tagsRes.value !== undefined ? ['标签'] : []),
     ...(skillsRes.value !== undefined ? ['技能白名单'] : []),
@@ -1332,6 +1379,7 @@ export async function handleLibraryNodeAction(
       nextMode: nextMode ?? null,
       nextPrompt: nextPrompt ?? null,
       nextContent: nextContent ?? null,
+      nextScriptText: nextScriptText ?? null,
       nextForm: nextForm ?? null,
       tags: tagsRes.value ?? null,
       skills: skillsRes.value ?? null,
@@ -1362,6 +1410,11 @@ export async function handleLibraryNodeAction(
       const d = `固定正文 ${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`
       deltas.push(d)
       confirmDetails.push(`固定模板正文：${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`)
+    }
+    if (nextScriptText !== undefined) {
+      const d = `直出脚本 ${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字（已过语法校验）`
+      deltas.push(d)
+      confirmDetails.push(`直出脚本：${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字`)
     }
     if (nextForm !== undefined) {
       const exposeText = nextForm.exposeVars !== false ? '共享全局变量' : '不共享全局变量'
@@ -1423,6 +1476,7 @@ export async function handleLibraryNodeAction(
       ...(nextMode !== undefined ? { mode: nextMode } : {}),
       ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
       ...(nextContent !== undefined ? { templateText: nextContent } : {}),
+      ...(nextScriptText !== undefined ? { scriptText: nextScriptText } : {}),
       ...(nextForm !== undefined ? { form: nextForm } : {}),
       ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
       ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),

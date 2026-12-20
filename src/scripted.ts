@@ -1,22 +1,24 @@
 /**
- * 脚本段执行器：`mode === 'fixed'` 且 `cmd` 非空的节点，由服务端直接产出，**不派子代理**。
+ * 固定模板直出执行器：`mode === 'fixed'` 的节点由服务端纯模板引擎渲染落盘，**不派写手子代理、不起外部子进程**。
  *
- * 判别与两种 cmd 形态（与片段库共用契约，另一头按这个写片段）：
- *  - `snippet:<id>` → 读片段索引 → 渲染变量 → 写进该单元自己的 output；
- *  - 其它字符串 → 当命令执行（deps.spawn，cwd = 对话目录），命令自己写 output。
+ * 三层渲染优先级：
+ *  1. 项目级固定模板覆盖文件（存在且非空）；
+ *  2. `cmd` 以 `snippet:` 开头时的模板片段文件（未找到片段且 `unit.config` 非空时回退内联）；
+ *  3. `mode === 'fixed'` 且 `unit.config` 非空的内联模板（支持 `{{变量}}` 与受控只读 `{{ai:...}}` 槽位）。
+ *
+ * 存量兼容：
+ *  - 若存量节点残留非 `snippet:` 的历史 `cmd`（如旧 `skill:boq-split` 或历史命令串）且无项目固定模板覆盖，
+ *    绝不抛未捕获异常、绝不起外部子进程，统一返回明确停用引导（fail-closed）。
  *
  * 边界（别越过）：
- *  1. 本模块只负责"产出 + 报告"，**不改板子**：状态回写、证据、事件都在 driver 里做，
- *     这样脚本段与派工组走同一个结算出口，不会出现两套状态机；
- *  2. 一切异常一律 fail-closed：片段目录没配、索引缺失/坏、变量无来源、命令非 0 退出、
- *     产物没写出 —— 全部返回 ok:false，由 driver 判 blocked，**绝不回落成 done**；
- *  3. 命令形态不自己判产物大小：写没写、够不够长交给 driver 的 judge（与派工同一套判据）。
+ *  1. 本模块只负责"产出 + 报告"，**不改板子**：状态回写、证据、事件都在 driver 里做；
+ *  2. 一切异常一律 fail-closed：返回 `ok: false` + reasons，由 driver 判 blocked，绝不回落成 done。
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { renameSyncRetry, writeFileSyncRetry } from './fsretry.js'
+import { dirname, join } from 'node:path'
+import { randomBytes } from 'node:crypto'
 import {
   AI_SLOT_OUTPUT_SCHEMA,
   extractAiSlotsWithContext,
@@ -25,11 +27,21 @@ import {
   type AiSlotSpec,
 } from './aislot.js'
 import { outputAbs as safeOutputAbs } from './artifact.js'
+import { ensureXlsxSidecar, isParseableXlsxPath } from './xlsxparse.js'
+import {
+  SCRIPT_CMD_PREFIX,
+  executeUnitScript,
+  isScriptCmd,
+  readLibraryScriptText,
+  readProjectScriptText,
+  scriptIdOfCmd,
+  type BuildXlsxBufferFn,
+  type ScriptMaterialInput,
+} from './scriptrunner.js'
 
 import type { SpawnFn } from './spawn.js'
 import type { Board, Unit } from './schema.js'
 import type { Scenario } from './scenario.js'
-import { runBoqSplitInProcess } from './boqsplit.js'
 import {
   SnippetError,
   buildScriptVars,
@@ -45,12 +57,6 @@ import {
 
 /** cmd 前缀：`snippet:<id>` = 片段渲染（与片段库同一约定） */
 export const SNIPPET_CMD_PREFIX = 'snippet:'
-/** 受控内置技能命令：`skill:boq-split` = 从投资概算表 .xlsx 直出分项投资概算 */
-export const BOQ_SPLIT_CMD = 'skill:boq-split'
-/** 命令形态的超时：脚本段要快，慢到 2 分钟还没写完基本是卡死 */
-export const SCRIPTED_TIMEOUT_MS = 120_000
-/** stderr 进理由的字数上限（与 check.ts 同口径） */
-const STDERR_PREVIEW = 200
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
 
@@ -71,15 +77,15 @@ export interface ScriptedInput {
   cardDir?: string
   /** 插件级片段目录（场景 units.snippetDir 优先） */
   snippetDir?: string
-  /** 起子进程：走宿主 subprocess 服务（与 check / assemble 同一套签名） */
+  /** @deprecated 保留签名兼容，纯固定模板执行器不再起子进程 */
   spawn?: SpawnFn
-  /** 私有数据根（优先查找 `<dataRoot>/skills/<name>/...`） */
+  /** @deprecated 保留签名兼容，已不再使用 */
   dataRoot?: string
-  /** 技能根目录（兼容旧参数，测试可注入覆盖） */
+  /** @deprecated 保留签名兼容，已不再使用 */
   skillsRoot?: string
-  /** 显式技能根目录优先级列表（依次查找） */
+  /** @deprecated 保留签名兼容，已不再使用 */
   skillsRoots?: string[]
-  /** 默认拒绝任意 shell 命令（仅允许 snippet:<id> 与受控内置命令 skill:boq-split）；仅受控测试或显式开启时允许 */
+  /** @deprecated 保留签名兼容，外部 shell 命令已停用 */
   allowShellCommand?: boolean
   /** 受控只读 AI 槽位执行器（仅固定模板含 `{{ai:...}}` 时调用；纯固定模板绝不触发） */
   aiSlotRunner?: (req: {
@@ -89,8 +95,12 @@ export interface ScriptedInput {
     readOnly: true
     outputSchema: Record<string, unknown>
   }) => Promise<{ ok: boolean; text?: string; structured?: unknown; error?: string; childId?: string }>
-  /** 协作中止检查（含 AI 槽位时，每个槽位执行前检测） */
+  /** 协作中止检查（含 AI 槽位或脚本直出时检测） */
   isAborted?: () => boolean
+  /** 本节挂载的只读材料路径列表（由调用方解析后注入，供脚本直出 ctx.materials 读取） */
+  materials?: ReadonlyArray<ScriptMaterialInput>
+  /** 可选 .xlsx 生成器（由调用方注入，保持 node 层不反向依赖 docout 层） */
+  buildXlsxBuffer?: BuildXlsxBufferFn
   timeoutMs?: number
   log?: (msg: string, data?: Record<string, unknown>) => void
 }
@@ -366,22 +376,33 @@ async function renderTemplateAndWrite(
 }
 
 /**
- * 执行一个脚本段（固定模板直出或命令形态）。
- * 当 `unit.mode === 'fixed'` 时，渲染优先级：
- *   项目级模板覆盖文件（存在且非空） ＞ `cmd: 'snippet:<id>'` 对应片段文件 ＞ 内联 `unit.config`（非空时兜底）。
+ * 执行一个固定模板节点（纯固定文本模板渲染器，不派写手子代理、不起外部子进程）。
+ * 当 `unit.mode === 'fixed'` 时，三层渲染优先级：
+ *  1. 项目级固定模板覆盖文件（存在且非空）；
+ *  2. `cmd: 'snippet:<id>'` 对应片段文件（未找到片段且有非空 `unit.config` 时回退内联）；
+ *  3. `mode === 'fixed'` 且非空 `unit.config` 内联模板（含 `{{变量}}` 与受控只读 `{{ai:...}}` 槽位）。
+ * 存量老节点残留非 `snippet:` 的历史 `cmd` 且无项目固定模板覆盖时，返回停用引导文案（fail-closed）。
  * 本函数不抛异常：一切问题都落成 `ok:false` + reasons。
  */
 export async function runScriptedUnit(input: ScriptedInput): Promise<ScriptedOutcome> {
   const cmd = (input.unit.cmd ?? '').trim()
   const isFixed = input.unit.mode === 'fixed'
   const isSnippetCmd = cmd.startsWith(SNIPPET_CMD_PREFIX)
-  const isBoqSplitCmd = cmd === BOQ_SPLIT_CMD
+  const isScript = isScriptCmd(cmd)
   const outputAbs = scriptedOutputAbs(input.project, input.unit)
 
-  // 0) 受控内置技能命令：skill:boq-split（默认安全模式下白名单放行，不走文本模板覆盖）
-  if (isBoqSplitCmd) {
-    if (outputAbs === '') return failed('command', ['脚本段没有产物路径（output），无法判定'], '')
-    return runBoqSplit(input, outputAbs)
+  // 0) 「脚本直出」：项目存在非空脚本覆盖 `_源/内容源/脚本/<unitId>.js`，或 cmd 为 `script:<id>`
+  let projectScriptText: string | null = null
+  if (isFixed) {
+    try {
+      projectScriptText = readProjectScriptText(input.project, input.unit.id)
+    } catch (e) {
+      return failed('command', ['读取项目脚本覆盖文件失败：' + errText(e)], outputAbs)
+    }
+  }
+  const hasProjectScript = projectScriptText != null && projectScriptText.trim() !== ''
+  if (isFixed && (hasProjectScript || isScript)) {
+    return runJsScriptUnit(input, cmd, hasProjectScript ? (projectScriptText as string) : null, outputAbs)
   }
 
   // 1) 项目级固定模板覆盖文件（存在且非空）：最高优先级
@@ -424,7 +445,16 @@ export async function runScriptedUnit(input: ScriptedInput): Promise<ScriptedOut
     return failed('snippet', ['固定模板节点未配置模板内容（无项目覆盖、无 snippet 片段、无内联模板）'], outputAbs)
   }
 
-  return runCommand(input, cmd, outputAbs)
+  // 4) 存量老节点残留非 snippet:* 的历史 cmd（如 skill:boq-split 或旧命令串）：平滑降级引导，不起子进程
+  if (cmd !== '') {
+    return failed(
+      'command',
+      ['历史脚本命令「' + cmd + '」已停用，请将该节点切换为「生成类」并挂载对应外部技能，或配置固定文本模板'],
+      outputAbs,
+    )
+  }
+
+  return failed('command', ['固定模板节点未配置模板内容或片段命令'], outputAbs)
 }
 
 /** 片段形态：定位目录 → 加载索引 → 渲染（含可选 AI 槽位）→ 写 output。 */
@@ -470,357 +500,109 @@ async function runSnippet(input: ScriptedInput, id: string, outputAbs: string, i
   )
 }
 
-/** 判断路径是否为可读的真实 .xlsx 文件（排除 Office 临时锁文件 ~$*） */
-function isRealXlsxFile(abs: string): boolean {
-  if (abs === '' || !/\.xlsx$/i.test(abs)) return false
-  if (basename(abs).startsWith('~$')) return false
+function writeAtomicBuffer(abs: string, buf: Buffer): void {
+  const dir = dirname(abs)
+  mkdirSync(dir, { recursive: true })
+  const tmp = join(dir, `.sw-script-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}.tmp`)
   try {
-    return existsSync(abs) && statSync(abs).isFile()
-  } catch {
-    return false
+    writeFileSyncRetry(tmp, buf)
+    renameSyncRetry(tmp, abs)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw e
   }
 }
 
-/** 从候选 .xlsx 列表中按优先级挑选：名称含「概算」优先，其次保持原序。 */
-function pickBestXlsx(candidates: string[]): string {
-  const deduped: string[] = []
-  const seen = new Set<string>()
-  for (const p of candidates) {
-    if (!isRealXlsxFile(p)) continue
-    const key = process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p)
-    if (seen.has(key)) continue
-    seen.add(key)
-    deduped.push(resolve(p))
-  }
-  if (deduped.length === 0) return ''
-  const preferred = deduped.find((p) => basename(p).includes('概算'))
-  return preferred ?? deduped[0] ?? ''
-}
-
-/** 扫描指定目录下的 .xlsx 文件（仅一层，排除素材库回收站）。 */
-function scanDirXlsx(dir: string, skipDirs: ReadonlySet<string> = new Set()): string[] {
-  if (!existsSync(dir)) return []
-  const out: string[] = []
-  try {
-    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))) {
-      if (ent.isFile() && /\.xlsx$/i.test(ent.name) && !ent.name.startsWith('~$')) {
-        out.push(join(dir, ent.name))
-      } else if (ent.isDirectory() && !skipDirs.has(ent.name)) {
-        const sub = join(dir, ent.name)
-        try {
-          for (const subEnt of readdirSync(sub, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'))) {
-            if (subEnt.isFile() && /\.xlsx$/i.test(subEnt.name) && !subEnt.name.startsWith('~$')) {
-              out.push(join(sub, subEnt.name))
-            }
-          }
-        } catch { /* 跳过不可读子目录 */ }
-      }
-    }
-  } catch { /* 跳过不可读目录 */ }
-  return out
-}
-
-/** 收集某节点的材料路径（显式 inputs + 旧兼容目录 `_源/输入/<id>/`），不跨层依赖 project/materials。 */
-function unitMaterialFiles(project: string, unit: Pick<Unit, 'id' | 'inputs'>): string[] {
-  const out: string[] = []
-  for (const raw of unit.inputs ?? []) {
-    const v = String(raw ?? '').replace(/\\/g, '/').trim()
-    if (v === '') continue
-    out.push(isAbsolute(v) ? v : join(project, v))
-  }
-  const legacyDir = join(project, '_源', '输入', unit.id)
-  if (existsSync(legacyDir)) {
-    try {
-      for (const name of readdirSync(legacyDir).sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'))) {
-        out.push(join(legacyDir, name))
-      }
-    } catch { /* 跳过不可读目录 */ }
-  }
-  return out
-}
-
-/**
- * 定位当前项目的投资概算表 .xlsx：
- *  1) 优先查该节点的 deps 产物 / deps 材料 / 本节点材料；
- *  2) 其次查板上其他节点的产物 / 材料，以及项目素材库、`_源/建设内容`、`_源/输入`。
- */
-export function locateBoqXlsx(project: string, board: Board, unit: Unit): string {
-  const tier1: string[] = []
-  const depIds = Array.isArray(unit.deps) ? unit.deps : []
-  for (const depId of depIds) {
-    const dep = board.nodes.find((n) => n.id === depId)
-    if (dep == null) continue
-    const outAbs = safeOutputAbs(project, dep.output)
-    if (outAbs !== '') tier1.push(outAbs)
-    tier1.push(...unitMaterialFiles(project, dep))
-  }
-  tier1.push(...unitMaterialFiles(project, unit))
-  const hit1 = pickBestXlsx(tier1)
-  if (hit1 !== '') return hit1
-
-  const tier2: string[] = []
-  const depSet = new Set(depIds)
-  for (const n of board.nodes) {
-    if (n.id === unit.id || depSet.has(n.id)) continue
-    const outAbs = safeOutputAbs(project, n.output)
-    if (outAbs !== '') tier2.push(outAbs)
-    tier2.push(...unitMaterialFiles(project, n))
-  }
-  tier2.push(...scanDirXlsx(join(project, '素材库'), new Set(['_已删除'])))
-  tier2.push(...scanDirXlsx(join(project, '_源', '建设内容')))
-  tier2.push(...scanDirXlsx(join(project, '_源', '输入')))
-  return pickBestXlsx(tier2)
-}
-
-/**
- * 解析技能查找根目录列表：`<dataRoot>/skills` 优先，其次显式 `skillsRoots` / `skillsRoot`，最后宿主 `$DSH_HOME/skills` 兜底。
- */
-export function resolveSkillRoots(opts: {
-  dataRoot?: string
-  skillsRoot?: string
-  skillsRoots?: string[]
-} = {}): string[] {
-  const raw: string[] = []
-  if (opts.dataRoot != null && opts.dataRoot.trim() !== '') {
-    raw.push(join(opts.dataRoot.trim(), 'skills'))
-  }
-  if (Array.isArray(opts.skillsRoots)) {
-    for (const r of opts.skillsRoots) {
-      if (typeof r === 'string' && r.trim() !== '') raw.push(r.trim())
-    }
-  }
-  if (opts.skillsRoot != null && opts.skillsRoot.trim() !== '') {
-    raw.push(opts.skillsRoot.trim())
-  }
-  raw.push(join(process.env.DSH_HOME ?? join(homedir(), '.dsh'), 'skills'))
-
-  const out: string[] = []
-  const seen = new Set<string>()
-  for (const r of raw) {
-    const abs = resolve(r)
-    const key = process.platform === 'win32' ? abs.toLowerCase() : abs
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(abs)
-  }
-  return out
-}
-
-/** 按优先级查找技能内部文件（命中首个存在的文件；均不存在时返回首选路径便于排障）。 */
-export function resolveSkillFile(
-  skillName: string,
-  relParts: string[],
-  opts: { dataRoot?: string; skillsRoot?: string; skillsRoots?: string[] } = {},
-): string {
-  const roots = resolveSkillRoots(opts)
-  for (const root of roots) {
-    const candidate = join(root, skillName, ...relParts)
-    if (existsSync(candidate)) return candidate
-  }
-  return join(roots[0] ?? join(homedir(), '.dsh', 'skills'), skillName, ...relParts)
-}
-
-/** 判断 spawn 结果是否属于「宿主/移动端无法起子进程」（需降级到进程内纯 TS 引擎） */
-function isBoqSpawnUnavailable(outcome: { code: number; stdout: string; stderr: string }): boolean {
-  if (outcome.code === -1 || outcome.code === 126 || outcome.code === 127) return true
-  const msg = outcome.stderr + '\n' + outcome.stdout
-  return /起进程失败|ENOENT|EACCES|EPERM|spawn\s+node\s+E/i.test(msg)
-}
-
-/** 进程内纯 TS 兜底执行 `skill:boq-split`（覆盖鸿蒙手机端无 spawn / 缺 cli.mjs / 沙箱拦起进程场景） */
-function runBoqSplitFallback(
+/** 「脚本直出」执行器：在受控 node:vm 沙箱中运行 JS，0 Token 直出主产物与附加产物。 */
+async function runJsScriptUnit(
   input: ScriptedInput,
-  xlsxAbs: string,
-  outDir: string,
+  cmd: string,
+  projectScriptOverride: string | null,
   outputAbs: string,
-  fallbackReason: string,
-): ScriptedOutcome {
-  let res
-  try {
-    res = runBoqSplitInProcess(xlsxAbs, outDir, { baseLevel: 2 })
-  } catch (e) {
-    return failed('command', ['boq-split 进程内兜底执行失败：' + errText(e)], outputAbs)
-  }
+): Promise<ScriptedOutcome> {
+  if (outputAbs === '') return failed('command', ['脚本直出节点没有产物路径（output），无法落盘'], '')
 
-  let content: string
-  try {
-    content = readFileSync(res.chapterPath, 'utf8')
-  } catch (e) {
-    return failed('command', ['读取 boq-split 章节产物失败：' + res.chapterPath + '：' + errText(e)], outputAbs, res.code)
-  }
-  if (content.trim() === '') {
-    return failed('command', ['boq-split 生成的章节产物为空：' + res.chapterPath], outputAbs, res.code)
-  }
-
-  try {
-    mkdirSync(dirname(outputAbs), { recursive: true })
-    writeFileAtomic(outputAbs, content, 'utf8')
-  } catch (e) {
-    return failed('command', ['产物写入失败：' + outputAbs + '：' + errText(e)], outputAbs, res.code)
-  }
-
-  const bytes = statSync(outputAbs).size
-  const hints = res.code === 1
-    ? ['分项表与总表存在对账差异，请人工核查：《分项投资概算-差异清单.md》（' + res.diffPath + '）']
-    : []
-  input.log?.('scripted skill:boq-split', {
-    engine: 'in-process',
-    fallbackReason,
-    code: res.code,
-    xlsx: xlsxAbs,
-    outDir,
-    bytes,
-    ...(res.code === 1 ? { diffMd: res.diffPath } : {}),
-  })
-  return {
-    ok: true,
-    kind: 'command',
-    reasons: hints,
-    bytes,
-    outputAbs,
-    code: res.code,
-    templateSource: BOQ_SPLIT_CMD,
-  }
-}
-
-/**
- * 受控内置技能命令 `skill:boq-split`：
- *  - PC 优先路径：当 `input.spawn != null` 且 `cli.mjs` 存在时，仍按原逻辑参数数组直调 `node cli.mjs`（零回归）；
- *  - 自动降级路径：无 `spawn`、缺 `cli.mjs`、或 `spawn` 抛错/起进程被拦（如鸿蒙沙箱）时，
- *    自动无缝降级到进程内纯 TS 引擎 `runBoqSplitInProcess`。
- */
-async function runBoqSplit(input: ScriptedInput, outputAbs: string): Promise<ScriptedOutcome> {
-  const xlsxAbs = locateBoqXlsx(input.project, input.board, input.unit)
-  if (xlsxAbs === '') {
-    return failed('command', ['未找到投资概算表（.xlsx）：请先在依赖节点或素材库中上传投资概算表 .xlsx 文件'], outputAbs)
-  }
-
-  const outDir = join(input.project, '_源', '拆解输出', 'boq')
-  const spawn = input.spawn
-  if (spawn == null) {
-    return runBoqSplitFallback(input, xlsxAbs, outDir, outputAbs, 'no-spawn')
-  }
-
-  const cliMjs = resolveSkillFile('boq-split', ['engine', 'cli.mjs'], {
-    dataRoot: input.dataRoot,
-    skillsRoot: input.skillsRoot,
-    skillsRoots: input.skillsRoots,
-  })
-  if (!existsSync(cliMjs)) {
-    return runBoqSplitFallback(input, xlsxAbs, outDir, outputAbs, 'missing-cli')
-  }
-
-  const args = [cliMjs, 'split', xlsxAbs, '-o', outDir, '--base-level', '2']
-  const timeoutMs = input.timeoutMs ?? SCRIPTED_TIMEOUT_MS
-
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<'timeout'>((resolveTimeout) => { timer = setTimeout(() => resolveTimeout('timeout'), timeoutMs) })
-  const running = Promise.resolve()
-    .then(() => spawn('node', args, input.project))
-    .then((r) => r, (e) => ({ code: -1, stdout: '', stderr: '起进程失败：' + errText(e) }))
-
-  let outcome: { code: number; stdout: string; stderr: string } | 'timeout'
-  try {
-    outcome = await Promise.race([running, timeout])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-
-  if (outcome === 'timeout') {
-    return failed('command', ['boq-split 执行超时（' + timeoutMs + 'ms）'], outputAbs)
-  }
-  if (outcome.code !== 0 && outcome.code !== 1) {
-    if (isBoqSpawnUnavailable(outcome)) {
-      return runBoqSplitFallback(input, xlsxAbs, outDir, outputAbs, 'spawn-failed:' + String(outcome.code))
+  let code = ''
+  let source = 'project-script'
+  if (projectScriptOverride != null && projectScriptOverride.trim() !== '') {
+    code = projectScriptOverride
+    source = 'project-script'
+  } else {
+    const scriptId = scriptIdOfCmd(cmd)
+    if (scriptId === '') {
+      return failed('command', ['脚本直出命令格式非法（需要 script:<id>）：' + cmd], outputAbs)
     }
-    const reasons = ['boq-split 执行失败（退出码 ' + outcome.code + '）']
-    const detail = (outcome.stderr.trim() || outcome.stdout.trim()).slice(0, STDERR_PREVIEW)
-    if (detail !== '') reasons.push(detail)
-    return failed('command', reasons, outputAbs, outcome.code)
+    const loc = resolveSnippetDir({ scenario: input.scenario, cardDir: input.cardDir ?? '', configured: input.snippetDir })
+    if (loc.dir === '') {
+      return failed('command', ['节点库脚本目录未找到（未配置片段/脚本库目录）：' + cmd], outputAbs)
+    }
+    let libCode: string | null = null
+    try {
+      libCode = readLibraryScriptText(loc.dir, scriptId)
+    } catch (e) {
+      return failed('command', ['读取节点库脚本失败（' + cmd + '）：' + errText(e)], outputAbs)
+    }
+    if (libCode == null || libCode.trim() === '') {
+      return failed('command', ['节点库脚本不存在或内容为空：' + SCRIPT_CMD_PREFIX + scriptId], outputAbs)
+    }
+    code = libCode
+    source = SCRIPT_CMD_PREFIX + scriptId
   }
 
-  const chapterMd = join(outDir, '分项投资概算-章节.md')
-  if (!existsSync(chapterMd)) {
-    return failed('command', ['boq-split 未生成章节产物：' + chapterMd], outputAbs, outcome.code)
+  const execRes = await executeUnitScript(code, {
+    project: input.project,
+    board: input.board,
+    unit: input.unit,
+    scenario: input.scenario,
+    materials: input.materials,
+    buildXlsxBuffer: input.buildXlsxBuffer,
+    isAborted: input.isAborted,
+  })
+  if (!execRes.ok) {
+    const reason = execRes.error || '脚本直出执行失败'
+    return failed('command', [reason], outputAbs)
+  }
+  if (execRes.mainOutput == null || execRes.mainOutput.length === 0) {
+    return failed('command', ['脚本执行未产出主产物内容（请 return 文本/Buffer 或调用 ctx.writeOutput）'], outputAbs)
   }
 
-  let content: string
+  // 先校验全部附加产物目标路径，再统一原子落盘
+  const writePlan: Array<{ rel: string; abs: string; buf: Buffer }> = [
+    { rel: input.unit.output ?? '', abs: outputAbs, buf: execRes.mainOutput },
+  ]
+  for (const prod of execRes.products) {
+    const abs = safeOutputAbs(input.project, prod.rel)
+    if (abs === '') {
+      return failed('command', ['附加产物路径越界或非法：' + prod.rel], outputAbs)
+    }
+    writePlan.push({ rel: prod.rel, abs, buf: prod.buf })
+  }
+
   try {
-    content = readFileSync(chapterMd, 'utf8')
+    for (const item of writePlan) {
+      writeAtomicBuffer(item.abs, item.buf)
+      if (isParseableXlsxPath(item.abs)) {
+        try { ensureXlsxSidecar(input.project, item.abs) } catch { /* 侧车刷新失败不阻断 */ }
+      }
+    }
   } catch (e) {
-    return failed('command', ['读取 boq-split 章节产物失败：' + chapterMd + '：' + errText(e)], outputAbs, outcome.code)
-  }
-  if (content.trim() === '') {
-    return failed('command', ['boq-split 生成的章节产物为空：' + chapterMd], outputAbs, outcome.code)
-  }
-
-  try {
-    mkdirSync(dirname(outputAbs), { recursive: true })
-    writeFileAtomic(outputAbs, content, 'utf8')
-  } catch (e) {
-    return failed('command', ['产物写入失败：' + outputAbs + '：' + errText(e)], outputAbs, outcome.code)
+    return failed('command', ['脚本直出产物写入失败：' + errText(e)], outputAbs)
   }
 
   const bytes = statSync(outputAbs).size
-  const diffMd = join(outDir, '分项投资概算-差异清单.md')
-  const hints = outcome.code === 1
-    ? ['分项表与总表存在对账差异，请人工核查：《分项投资概算-差异清单.md》（' + diffMd + '）']
-    : []
-  input.log?.('scripted skill:boq-split', {
-    engine: 'spawn',
-    code: outcome.code,
-    xlsx: xlsxAbs,
-    outDir,
+  input.log?.('scripted js', {
+    id: input.unit.id,
+    source,
     bytes,
-    ...(outcome.code === 1 ? { diffMd } : {}),
+    products: execRes.products.length,
+    elapsedMs: execRes.elapsedMs,
   })
   return {
     ok: true,
     kind: 'command',
-    reasons: hints,
+    reasons: [],
     bytes,
     outputAbs,
-    code: outcome.code,
-    templateSource: BOQ_SPLIT_CMD,
+    templateSource: source,
   }
-}
-
-/** 命令形态：默认禁用任意 shell 命令执行（仅允许 snippet:<id> 与受控内置命令 skill:boq-split）；仅显式开启 allowShellCommand 时放行。 */
-async function runCommand(input: ScriptedInput, cmd: string, outputAbs: string): Promise<ScriptedOutcome> {
-  if (input.allowShellCommand !== true) {
-    return failed('command', ['已禁用任意 shell 命令执行，脚本段 cmd 仅允许 snippet:<id> 或 skill:boq-split：' + cmd], outputAbs)
-  }
-  const spawn = input.spawn
-  if (spawn == null) return failed('command', ['缺少 subprocess 能力（宿主未提供 spawn），无法执行 cmd'], outputAbs)
-  if (cmd === '') return failed('command', ['cmd 是空字符串'], outputAbs)
-
-  const timeoutMs = input.timeoutMs ?? SCRIPTED_TIMEOUT_MS
-  const shell = process.platform === 'win32'
-    ? { command: 'cmd.exe', args: ['/d', '/s', '/c', cmd] }
-    : { command: '/bin/sh', args: ['-lc', cmd] }
-
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<'timeout'>((resolve) => { timer = setTimeout(() => resolve('timeout'), timeoutMs) })
-  const running = Promise.resolve()
-    .then(() => spawn(shell.command, shell.args, input.project))
-    .then((r) => r, (e) => ({ code: -1, stdout: '', stderr: '起进程失败：' + errText(e) }))
-
-  let outcome: { code: number; stdout: string; stderr: string } | 'timeout'
-  try {
-    outcome = await Promise.race([running, timeout])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-
-  if (outcome === 'timeout') return failed('command', ['命令超时（' + timeoutMs + 'ms）'], outputAbs)
-  if (outcome.code !== 0) {
-    const reasons = ['命令退出码 ' + outcome.code]
-    const tail = outcome.stderr.trim()
-    if (tail !== '') reasons.push(tail.slice(0, STDERR_PREVIEW))
-    return failed('command', reasons, outputAbs, outcome.code)
-  }
-
-  const bytes = existsSync(outputAbs) ? statSync(outputAbs).size : 0
-  input.log?.('scripted command', { code: outcome.code, bytes })
-  return { ok: true, kind: 'command', reasons: [], bytes, outputAbs, code: outcome.code }
 }

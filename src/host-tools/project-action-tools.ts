@@ -14,19 +14,26 @@ import { addUnit } from '../edit.js'
 import { resolveNodesDir } from '../libview.js'
 import { normalizeInputs } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
-import { PPT_THEMES, createDefaultPptDeck, isPptThemeId, normalizePptDeck, normalizePptSlide, validatePptDeck, type PptDeck, type PptThemeId } from '../pptschema.js'
+import { PPT_THEMES, createDefaultPptDeck, isPptAspectRatio, isPptThemeId, normalizePptDeck, normalizePptSlide, validatePptDeck, type PptAspectRatio, type PptDeck, type PptThemeId } from '../pptschema.js'
 import { listCustomPptThemes } from '../pptthemelib.js'
 import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary } from '../projectimport.js'
 import { rejectUnits } from '../review.js'
 import { rememberProject } from '../routes/dialogs.js'
-import { resolveDefaultPrereqScenario } from '../routes/import.js'
+import { resolveDefaultPrereqScenario } from '../routes/project-import.js'
 import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { isDeliverableNode, isFormUnit, type Board, type Unit } from '../schema.js'
-import { BOQ_SPLIT_CMD } from '../scripted.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { buildScriptVars, isSafeTemplateId, removeProjectTemplateText, TEMPLATE_MAX_BYTES, writeProjectTemplateText } from '../snippet.js'
+import { SCRIPT_MAX_BYTES, isSafeUnitScriptFileId, validateUnitScriptSyntax } from '../scriptrunner.js'
+import {
+  dryRunProjectUnitScript,
+  readProjectUnitLibraryPreset,
+  resetProjectUnitToLibrary,
+  saveProjectUnitScript,
+} from '../routes/unit-script.js'
+import type { RouteDeps } from '../routes/shared.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { agentCwdOf, allocDeliverableId, assertNotScopedSubagent, collectModuleTasks, ensureHostDeliverableModule, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, inspectFixedTemplateSummary, listRegisteredProjects, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveScenarioByQuery, resolveUnitInBoard, safeDeliverableFilePart, scenarioCandidateSchema, scenarioDefaultInfo, textBlock, toUnitCandidate, uiActionSchema, unitCandidateSchema } from './shared.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
@@ -456,6 +463,7 @@ function summarizePptDeck(deliverableId: string, deck: PptDeck): {
   deliverableId: string
   title: string
   themeId: string
+  aspect: PptAspectRatio
   slideCount: number
   slides: {
     index: number
@@ -474,6 +482,7 @@ function summarizePptDeck(deliverableId: string, deck: PptDeck): {
     deliverableId,
     title: deck.title,
     themeId: deck.themeId,
+    aspect: deck.aspect,
     slideCount: deck.slides.length,
     slides: deck.slides.map((s, i) => ({
       index: i + 1,
@@ -547,7 +556,7 @@ const addUnitChildItemSchema = {
 export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_action',
-    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、read_format（只读查看当前项目生效合稿格式、绑定来源、已定制模块清单 customSections、页眉页脚覆盖、页面/正文/标题/表格/独立成页规则及全局可用格式清单）、edit_format（受控修改当前项目合稿格式绑定 formatId / resetFormat、通过 formatPatch 就地定制本项目任意版式模块（page/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/toc/header/footer）、或传 resetOverrides=true 一键恢复继承基准格式，仅影响本项目 _源/格式.json 绝不改动全局格式库）、assemble_doc（触发整册或 scopeUnits 局部合稿生成 Word，支持 autoSign 一键确认待定稿章节并合稿（默认 true，传 false 严格拦截）、trackChanges 修订留痕版、withPdf 同步转 PDF、refreshToc 校准目录页码、指定 formatId/includeCover/includeToc，或传 file 将已有合稿 Word 转为 PDF，支持裸文件名）、list_assembled_files（只读查看项目 成果/ 下已生成的合稿 Word/PDF/Excel 成品清单）、export_deliverable（exportFormat="list" 时只读查配套材料成品清单；为 docx/pdf/pptx 时导出对应配套材料成品）、update_project_meta（重命名项目与可选同步改目录、设置/清空分类与星标、切换/解绑场景）、rename_unit（修改章/节标题并安全跟随重命名任务节产物）、move_unit（按 parent/beforeUnit/afterUnit/index 调整章/节排序与归属）、set_unit_instruction（修改或 reset=true 重置单项目节点写作指令）、sign_units（批量确认定稿并写入产物留底，支持章名自动展开已完成节点）、reject_units（附原因批量退回节点并触发重跑）、review_unit（触发单节 AI 质量审查）、batch_replace（跨多节一次性原子查找替换、自动建版本快照并重算 Markdown 表格公式）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目新增章/子章或任务节：支持 nodeType="module"|"task"、beforeUnit/afterUnit/insertPosition 精确定位与 doc/prepend 前置章；需新建章/子章并带初始节点与正文时直接传 nodeType="module" + afterUnit/beforeUnit + children 一步完成；生成类节传入 content 可直接落盘初始正文并归档 v1、标为已完成待确认态，传 prompt 自动保底格式协议；固定模板节支持 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_format、read_ppt、read_deliverable、list_assembled_files 与 export_deliverable(exportFormat="list") 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
+    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、read_format（只读查看当前项目生效合稿格式、绑定来源、已定制模块清单 customSections、页眉页脚覆盖、页面/正文/标题/表格/独立成页规则及全局可用格式清单）、edit_format（受控修改当前项目合稿格式绑定 formatId / resetFormat、通过 formatPatch 就地定制本项目任意版式模块（page/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/toc/header/footer）、或传 resetOverrides=true 一键恢复继承基准格式，仅影响本项目 _源/格式.json 绝不改动全局格式库）、assemble_doc（触发整册或 scopeUnits 局部合稿生成 Word，支持 autoSign 一键确认待定稿章节并合稿（默认 true，传 false 严格拦截）、trackChanges 修订留痕版、withPdf 同步转 PDF、refreshToc 校准目录页码、指定 formatId/includeCover/includeToc，或传 file 将已有合稿 Word 转为 PDF，支持裸文件名）、list_assembled_files（只读查看项目 成果/ 下已生成的合稿 Word/PDF/Excel 成品清单）、export_deliverable（exportFormat="list" 时只读查配套材料成品清单；为 docx/pdf/pptx 时导出对应配套材料成品）、update_project_meta（重命名项目与可选同步改目录、设置/清空分类与星标、切换/解绑场景）、rename_unit（修改章/节标题并安全跟随重命名任务节产物）、move_unit（按 parent/beforeUnit/afterUnit/index 调整章/节排序与归属）、set_unit_instruction（修改或 reset=true 重置单项目节点写作指令）、sign_units（批量确认定稿并写入产物留底，支持章名自动展开已完成节点）、reject_units（附原因批量退回节点并触发重跑）、review_unit（触发单节 AI 质量审查）、batch_replace（跨多节一次性原子查找替换、自动建版本快照并重算 Markdown 表格公式）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、test_unit_script（只读内存干跑试运行项目节点直出脚本 code，基于真实 vars/deps/materials 返回主产物预览、附加产物字节摘要、日志与报错行号，绝不写盘不改板子）、set_unit_script（为单个任务节点配置项目级直出脚本覆盖、切换 mode="script"|"fixed"|"generated" 或 reset=true 恢复继承节点库脚本，写入前强制语法校验；编写或修改直出脚本时须先查看前置依赖真实文件结构，调 test_unit_script 干跑确认 ok=true 且输出符合预期后再调用本动作落盘）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目新增章/子章或任务节：支持 nodeType="module"|"task"、beforeUnit/afterUnit/insertPosition 精确定位与 doc/prepend 前置章；需新建章/子章并带初始节点与正文时直接传 nodeType="module" + afterUnit/beforeUnit + children 一步完成；生成类节传入 content 可直接落盘初始正文并归档 v1、标为已完成待确认态，传 prompt 自动保底格式协议；固定模板节支持 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_format、read_ppt、read_deliverable、list_assembled_files 与 export_deliverable(exportFormat="list") 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
     parameters: {
       action: {
         type: 'string',
@@ -571,6 +580,9 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           'review_unit',
           'batch_replace',
           'set_unit_template',
+          'test_unit_script',
+          'set_unit_script',
+          'reset_unit_library',
           'start_run',
           'run_unit',
           'regen_unit',
@@ -608,7 +620,9 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       index: { type: 'integer', description: '可选：move_unit 时在目标父章下的 0 起始插入序号' },
       title: { type: 'string', description: '可选：add_unit / rename_unit 时的新标题，或 edit_deliverable 时的新配套材料标题' },
       prompt: { type: 'string', description: '可选：add_unit（mode="generated"）或 set_unit_instruction 时的写作指令' },
-      content: { type: 'string', description: '可选：add_unit（mode="generated" 时直接落盘初始正文并归档 v1；mode="fixed" 时为固定模板正文）、set_unit_template 时的固定模板正文、edit_deliverable 时的 Word 配套材料模板正文，或 edit_cover 时的全量项目封面 Markdown 正文（上限 200 KB）' },
+      content: { type: 'string', description: '可选：add_unit（mode="generated" 时直接落盘初始正文并归档 v1；mode="fixed" 时为固定模板正文）、set_unit_template 时的固定模板正文、set_unit_script / test_unit_script 时的脚本源码（与 code/scriptText 等价）、edit_deliverable 时的 Word 配套材料模板正文，或 edit_cover 时的全量项目封面 Markdown 正文（上限 200 KB）' },
+      code: { type: 'string', description: '可选：test_unit_script / set_unit_script 时的 JavaScript 直出脚本源码（上限 200 KB，与 scriptText 等价）' },
+      scriptText: { type: 'string', description: '可选：test_unit_script / set_unit_script 时的 JavaScript 直出脚本源码（与 code 等价）' },
       edits: {
         type: 'array',
         items: projectCoverEditItemSchema,
@@ -621,7 +635,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       resetOverrides: { type: 'boolean', description: '可选：edit_format 时设为 true 以一次性清空本项目全部专属格式定制（header/footer/custom），恢复完全继承基准格式' },
       header: projectHeaderOverrideParamSchema,
       footer: projectFooterOverrideParamSchema,
-      mode: { type: 'string', enum: ['fixed', 'generated'], description: '可选：set_unit_template 或 add_unit 时的节点执行方式（fixed 固定模板 / generated 生成类）' },
+      mode: { type: 'string', enum: ['fixed', 'generated', 'script'], description: '可选：set_unit_template / set_unit_script / add_unit 时的节点执行方式（fixed 固定模板 / script 脚本直出 / generated 生成类）' },
       deps: { type: 'array', items: { type: 'string' }, description: '可选：add_unit / update_unit_deps / edit_deliverable 时的前置依赖节点 ID 或标题数组（空数组表示清空）' },
       tags: { type: 'array', items: { type: 'string' }, description: '可选：add_unit 时的新节标签数组' },
       reset: { type: 'boolean', description: '可选：set_unit_template 时设为 true 以清除项目级固定模板覆盖文件、恢复继承节点库模板' },
@@ -646,7 +660,8 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       slotKey: { type: 'string', description: '可选：generate_deliverable 时指定仅重跑单个 {{ai:...}} 槽位的槽位名；省略则生成全部槽位' },
       maxChars: { type: 'integer', description: '可选：read_deliverable 或 read_cover 时正文最大返回字符数（默认 20000，范围 200–40000）' },
       themeId: { type: 'string', description: '可选：PPT 汇报材料的主题 ID（内置 gov-blue/tech-slate/biz-emerald/party-red/light-crimson 或自定义主题 ID）' },
-      pptOp: { type: 'string', enum: ['set_theme', 'add_slide', 'update_slide', 'replace_slides'], description: '可选：edit_ppt 的操作类型（set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套 1–40 页）' },
+      aspect: { type: 'string', enum: ['16:9', '16:10', '4:3'], description: '可选：PPT 汇报材料的画面比例（16:9 / 16:10 / 4:3，默认 16:9；用于 create_deliverable 或 edit_ppt 的 set_aspect / replace_slides）' },
+      pptOp: { type: 'string', enum: ['set_theme', 'set_aspect', 'add_slide', 'update_slide', 'replace_slides'], description: '可选：edit_ppt 的操作类型（set_theme 换肤 / set_aspect 切换画面比例 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套 1–40 页）' },
       slideId: { type: 'string', description: '可选：update_slide 时的目标页 id（也可传 1 起始 slideIndex）' },
       slideIndex: { type: 'integer', description: '可选：update_slide 时的 1 起始页码（如 1 表示第 1 页）' },
       insertAt: { type: 'integer', description: '可选：add_slide 时的 0 起始插入位置（省略则追加到末尾）' },
@@ -800,6 +815,42 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           },
           generatedSlots: { type: 'array', items: { type: 'string' } },
           warnings: { type: 'array', items: { type: 'string' } },
+          scriptTest: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ok: { type: 'boolean', required: true },
+              elapsedMs: { type: 'integer', required: true },
+              logs: { type: 'array', required: true, items: { type: 'string' } },
+              mainOutput: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  rel: { type: 'string', required: true },
+                  bytes: { type: 'integer', required: true },
+                  preview: { type: 'string', required: true },
+                  truncated: { type: 'boolean', required: true },
+                },
+              },
+              products: {
+                type: 'array',
+                required: true,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    rel: { type: 'string', required: true },
+                    bytes: { type: 'integer', required: true },
+                    preview: { type: 'string', required: true },
+                    truncated: { type: 'boolean', required: true },
+                  },
+                },
+              },
+              error: { type: 'string' },
+              line: { type: 'integer' },
+              column: { type: 'integer' },
+            },
+          },
           confirmToken: { type: 'string' },
           pptDeck: {
             type: 'object',
@@ -808,6 +859,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
               deliverableId: { type: 'string', required: true },
               title: { type: 'string', required: true },
               themeId: { type: 'string', required: true },
+              aspect: { type: 'string' },
               slideCount: { type: 'integer', required: true },
               slides: {
                 type: 'array',
@@ -966,6 +1018,25 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         if (Array.isArray(value.pptThemes) && value.pptThemes.length > 0) {
           lines.push(`- 可用主题（${value.pptThemes.length} 套）：${value.pptThemes.map((t: { id: string; name: string }) => `${t.id}(${t.name})`).join('、')}`)
         }
+        if (value.scriptTest != null) {
+          const st = value.scriptTest
+          lines.push(`- 试运行结果：${st.ok ? '通过' : '失败'}（耗时 ${st.elapsedMs} ms）`)
+          if (st.error) {
+            lines.push(`- 报错：${st.error}${st.line != null ? `（第 ${st.line} 行${st.column != null ? `第 ${st.column} 列` : ''}）` : ''}`)
+          }
+          if (st.logs.length > 0) {
+            lines.push('', '### 调试日志（ctx.log）', ...st.logs.slice(0, 30).map((l: string) => `- ${l}`))
+          }
+          if (st.mainOutput != null) {
+            lines.push('', `### 主产物预览（${st.mainOutput.rel}，${st.mainOutput.bytes} 字节）`, '', st.mainOutput.preview)
+          }
+          if (st.products.length > 0) {
+            lines.push('', '### 附加产物预览')
+            for (const p of st.products) {
+              lines.push(`- ${p.rel}（${p.bytes} 字节）`, '', p.preview.slice(0, 2000))
+            }
+          }
+        }
         if (value.uiAction != null && value.uiAction.label) {
           lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转查看。`)
         }
@@ -974,7 +1045,11 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             ? '已补匹配节点'
             : value.action === 'set_unit_template'
               ? '已配置模板节点'
-              : value.action === 'add_unit'
+              : value.action === 'set_unit_script'
+                ? '已配置直出脚本节点'
+                : value.action === 'reset_unit_library'
+                  ? '已按节点库重置节点'
+                  : value.action === 'add_unit'
                 ? '已新增节点'
                 : value.action === 'update_unit_deps'
                   ? '已调整依赖节点'
@@ -1009,6 +1084,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         a === 'open_view'
         || a === 'read_ppt'
         || a === 'read_deliverable'
+        || a === 'test_unit_script'
         || isProjectCoverReadOnlyAction(String(a ?? ''))
         || isProjectFormatReadOnlyAction(String(a ?? ''))
         || isProjectOpsReadOnlyAction(args as { action?: string; exportFormat?: string })
@@ -1114,7 +1190,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             title: args.title,
             prompt: args.prompt,
             content: args.content,
-            mode: args.mode,
+            mode: args.mode === 'fixed' || args.mode === 'generated' ? args.mode : undefined,
             deps: args.deps,
             tags: args.tags,
             deliverableId: args.deliverableId,
@@ -1215,6 +1291,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         if (title === '') return { ok: false, action, error: 'create_deliverable 需要提供非空的 deliverableTitle（配套材料名称）' }
         const kind = args.deliverableKind === 'ppt' ? 'ppt' : 'doc'
         const themeId: PptThemeId = isPptThemeId(args.themeId) ? args.themeId : 'gov-blue'
+        const aspect: PptAspectRatio = isPptAspectRatio(args.aspect) ? args.aspect : '16:9'
         let initialPptDeck: PptDeck | null = null
         if (kind === 'ppt' && Array.isArray(args.slides) && args.slides.length > 0) {
           if (args.slides.length > 40) {
@@ -1224,7 +1301,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             schemaVersion: 1,
             title,
             themeId,
-            aspect: '16:9',
+            aspect,
             slides: args.slides,
           }, title)
           const validation = validatePptDeck(builtDeck)
@@ -1236,15 +1313,15 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         const cdGuard = checkLibraryConfirmGuard(
           exec,
           'project:' + action,
-          { projectDir, title, kind, themeId, ...(initialPptDeck != null ? { initialPptDeck } : {}) },
+          { projectDir, title, kind, themeId, aspect, ...(initialPptDeck != null ? { initialPptDeck } : {}) },
           args.confirmed === true,
           args.confirmToken,
         )
         if (!cdGuard.ok) {
           const bypassPrefix = cdGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
           const previewText = initialPptDeck != null
-            ? `${bypassPrefix}将在项目《${projectName}》中新建 PPT 汇报配套材料《${title}》（共 ${initialPptDeck.slides.length} 页，主题：${themeId}，确认后直接写入全部内容）`
-            : `${bypassPrefix}将在项目《${projectName}》中新建 ${kind === 'ppt' ? 'PPT 汇报' : 'Word 文档'}配套材料《${title}》`
+            ? `${bypassPrefix}将在项目《${projectName}》中新建 PPT 汇报配套材料《${title}》（${aspect}，共 ${initialPptDeck.slides.length} 页，主题：${themeId}，确认后直接写入全部内容）`
+            : `${bypassPrefix}将在项目《${projectName}》中新建 ${kind === 'ppt' ? `PPT 汇报（${aspect}）` : 'Word 文档'}配套材料《${title}》`
           return {
             ok: true,
             action,
@@ -1273,7 +1350,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             unit.deliverableKind = 'ppt'
             unit.deliverableMode = 'template'
             writeDeliverableState(projectDir, id, { kind: 'ppt', mode: 'template' })
-            const deckToWrite = initialPptDeck ?? createDefaultPptDeck(title, { themeId, defaultSourceUnitIds: [] })
+            const deckToWrite = initialPptDeck ?? createDefaultPptDeck(title, { themeId, aspect, defaultSourceUnitIds: [] })
             writtenPptDeck = writePptDeck(projectDir, id, deckToWrite)
             const saved = save(projectDir, b, { actor: 'chat:tool-deliverable-ppt' })
             appendEvent(projectDir, { kind: 'board_edit', id, mode: 'deliverable_create_ppt', version: saved.version })
@@ -1355,8 +1432,8 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, project: projectDir, name: projectName, error: `配套材料「${unit.title}」不是 PPT 类型` }
         }
         const pptOp = args.pptOp
-        if (pptOp !== 'set_theme' && pptOp !== 'add_slide' && pptOp !== 'update_slide' && pptOp !== 'replace_slides') {
-          return { ok: false, action, project: projectDir, name: projectName, error: 'edit_ppt 必须指定 pptOp（set_theme / add_slide / update_slide / replace_slides）' }
+        if (pptOp !== 'set_theme' && pptOp !== 'set_aspect' && pptOp !== 'add_slide' && pptOp !== 'update_slide' && pptOp !== 'replace_slides') {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'edit_ppt 必须指定 pptOp（set_theme / set_aspect / add_slide / update_slide / replace_slides）' }
         }
 
         const currentDeck = readPptDeck(projectDir, unit.id, unit.title)
@@ -1374,6 +1451,12 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           }
           nextDeck = normalizePptDeck({ ...currentDeck, themeId: nextTheme }, unit.title)
           opSummary = `将 PPT《${currentDeck.title}》主题从「${currentDeck.themeId}」切换为「${nextTheme}」（不改动任何页面内容）`
+        } else if (pptOp === 'set_aspect') {
+          if (!isPptAspectRatio(args.aspect)) {
+            return { ok: false, action, project: projectDir, name: projectName, error: 'set_aspect 需要合法的 aspect（16:9 / 16:10 / 4:3）' }
+          }
+          nextDeck = normalizePptDeck({ ...currentDeck, aspect: args.aspect }, unit.title)
+          opSummary = `将 PPT《${currentDeck.title}》画面比例从「${currentDeck.aspect}」切换为「${args.aspect}」（不改动任何页面内容）`
         } else if (pptOp === 'add_slide') {
           if (args.slide == null || typeof args.slide !== 'object') {
             return { ok: false, action, project: projectDir, name: projectName, error: 'add_slide 必须提供 slide 对象' }
@@ -1441,6 +1524,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           const nextTheme: PptThemeId = isPptThemeId(args.themeId) ? args.themeId : currentDeck.themeId
+          const nextAspect: PptAspectRatio = isPptAspectRatio(args.aspect) ? args.aspect : currentDeck.aspect
           const nextTitle = typeof args.deliverableTitle === 'string' && args.deliverableTitle.trim() !== ''
             ? args.deliverableTitle.trim()
             : currentDeck.title
@@ -1448,10 +1532,10 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             schemaVersion: 1,
             title: nextTitle,
             themeId: nextTheme,
-            aspect: '16:9',
+            aspect: nextAspect,
             slides: args.slides,
           }, nextTitle)
-          opSummary = `重构 PPT《${nextDeck.title}》全套页纲（${currentDeck.slides.length} 页 → ${nextDeck.slides.length} 页，主题：${nextDeck.themeId}）`
+          opSummary = `重构 PPT《${nextDeck.title}》全套页纲（${currentDeck.slides.length} 页 → ${nextDeck.slides.length} 页，比例：${nextDeck.aspect}，主题：${nextDeck.themeId}）`
         }
 
         const validation = validatePptDeck(nextDeck)
@@ -1678,10 +1762,6 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         if (isFormUnit(target)) {
           return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」是表单节点，不支持配置固定模板` }
         }
-        const curCmd = (target.cmd ?? '').trim()
-        if (curCmd === BOQ_SPLIT_CMD || curCmd.startsWith('skill:')) {
-          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」是受控内置脚本节点（${curCmd}），不支持配置固定模板覆盖或切换执行模式` }
-        }
         if (!isSafeTemplateId(target.id)) {
           return { ok: false, action, project: projectDir, name: projectName, error: `节点 ID 非法，不能写入模板覆盖文件：${target.id}` }
         }
@@ -1764,9 +1844,6 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           if (node.type !== 'task') return { ok: false as const, error: '模块节点不能配置固定模板：' + target.id }
           if (isFormUnit(node)) return { ok: false as const, error: '表单节点不支持配置固定模板：' + target.id }
           const freshCmd = (node.cmd ?? '').trim()
-          if (freshCmd === BOQ_SPLIT_CMD || freshCmd.startsWith('skill:')) {
-            return { ok: false as const, error: `受控内置脚本节点（${freshCmd}）不支持覆盖固定模板` }
-          }
           const now = new Date().toISOString()
           if (modeReq === 'fixed') {
             const safeCmd = freshCmd !== '' ? freshCmd : ('snippet:' + node.id.replace(/[^A-Za-z0-9._-]/g, '_'))
@@ -1826,6 +1903,269 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           affectedCount: 1,
           affectedUnits: [toUnitCandidate(tplWriteRes.node)],
           preview: `节点「${target.title}（${target.id}）」${doneParts.join('，')}`,
+          uiAction: {
+            kind: 'open_unit',
+            label: `在工作台定位节点「${target.title}」`,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+          },
+        }
+      }
+
+      // 3.6b) test_unit_script（纯只读内存干跑直出脚本，不写盘、不改板子、无需二次确认）
+      if (action === 'test_unit_script') {
+        const resolvedUnit = resolveUnitInBoard(board, args.unit ?? '')
+        if (!resolvedUnit.ok) {
+          return { ok: false, action, error: resolvedUnit.error, unitCandidates: resolvedUnit.candidates }
+        }
+        const target = resolvedUnit.unit
+        const rawCode = typeof args.code === 'string'
+          ? args.code
+          : (typeof args.scriptText === 'string' ? args.scriptText : (typeof args.content === 'string' ? args.content : undefined))
+        const scriptDeps = {
+          stateDir: deps.stateDir,
+          dataRoot: deps.dataRoot,
+          sharedRoot: deps.sharedRoot,
+          dialogsRoot: deps.dialogsRoot,
+          projectRoot: deps.projectRoot,
+          scenarioRoots: deps.scenarioRoots,
+          driver: deps.driver,
+          cloudDaemon: deps.cloudDaemon,
+          log: deps.log ?? (() => {}),
+        } as unknown as RouteDeps
+        const runRes = await dryRunProjectUnitScript(scriptDeps, {
+          project: projectDir,
+          id: target.id,
+          code: rawCode,
+        })
+        if ('code' in runRes) {
+          return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: runRes.error }
+        }
+        return {
+          ok: runRes.ok,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          unitId: target.id,
+          ...(runRes.error != null ? { error: runRes.error } : {}),
+          scriptTest: {
+            ok: runRes.ok,
+            elapsedMs: runRes.elapsedMs,
+            logs: runRes.logs,
+            ...(runRes.mainOutput != null ? { mainOutput: runRes.mainOutput } : {}),
+            products: runRes.products,
+            ...(runRes.error != null ? { error: runRes.error } : {}),
+            ...(runRes.line != null ? { line: runRes.line } : {}),
+            ...(runRes.column != null ? { column: runRes.column } : {}),
+          },
+          preview: runRes.ok
+            ? `试运行通过（${runRes.elapsedMs}ms，主产物 ${runRes.mainOutput?.bytes ?? 0}B，附加产物 ${runRes.products.length} 个）；如结果符合预期，可继续调用 set_unit_script 正式写入节点。`
+            : `试运行失败：${runRes.error ?? '脚本执行异常'}`,
+        }
+      }
+
+      // 3.6c) set_unit_script（项目级直出脚本写入 / 切为脚本直出 / 恢复继承节点库脚本）
+      if (action === 'set_unit_script') {
+        const resolvedUnit = resolveUnitInBoard(board, args.unit ?? '')
+        if (!resolvedUnit.ok) {
+          return { ok: false, action, error: resolvedUnit.error, unitCandidates: resolvedUnit.candidates }
+        }
+        const target = resolvedUnit.unit
+        if (target.type !== 'task') {
+          return { ok: false, action, project: projectDir, name: projectName, error: `模块节点不能配置直出脚本：${target.title}（${target.id}）` }
+        }
+        if (isFormUnit(target)) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」是表单节点，不支持切换为脚本直出` }
+        }
+        if (!isSafeUnitScriptFileId(target.id)) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点 ID 非法，不能写入脚本覆盖文件：${target.id}` }
+        }
+        const rawCode = typeof args.code === 'string'
+          ? args.code
+          : (typeof args.scriptText === 'string' ? args.scriptText : (typeof args.content === 'string' ? args.content : undefined))
+        const hasCode = rawCode !== undefined
+        const codeStr = rawCode ?? ''
+        const reset = args.reset === true
+        const modeReq = args.mode === 'script' || args.mode === 'fixed' || args.mode === 'generated'
+          ? args.mode
+          : undefined
+        if (args.mode !== undefined && modeReq === undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'mode 仅支持 script / fixed / generated' }
+        }
+        if (!hasCode && !reset && modeReq === undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: 'set_unit_script 至少需要提供 code / scriptText、mode 或 reset=true 之一' }
+        }
+        if (hasCode && !reset && codeStr.trim() !== '') {
+          const bytes = Buffer.byteLength(codeStr, 'utf8')
+          if (bytes > SCRIPT_MAX_BYTES) {
+            return { ok: false, action, project: projectDir, name: projectName, error: `直出脚本超长（${bytes} 字节，上限 ${SCRIPT_MAX_BYTES} 字节）` }
+          }
+          const syn = validateUnitScriptSyntax(codeStr)
+          if (!syn.ok) {
+            return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: syn.error ?? '直出脚本语法错误' }
+          }
+        }
+        if ((isUnitBusy(projectDir, target.id) || target.status === 'doing') && modeReq !== undefined) {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」正在运行中，请先中止后再切换类型` }
+        }
+        const willReset = reset || (hasCode && codeStr.trim() === '')
+        const scriptGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:set_unit_script',
+          { projectDir, unitId: target.id, hasCode, code: hasCode ? codeStr : null, mode: modeReq ?? null, reset: willReset },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!scriptGuard.ok) {
+          const ops: string[] = []
+          if (willReset) ops.push('清除项目级直出脚本覆盖并恢复继承节点库脚本')
+          else if (hasCode) ops.push(`写入项目级直出脚本（${codeStr.split(/\r?\n/).length} 行，${Buffer.byteLength(codeStr, 'utf8')} 字节，已通过语法校验）`)
+          if (modeReq !== undefined) {
+            ops.push(`切换执行方式为 ${modeReq === 'script' ? '脚本直出（script）' : modeReq === 'fixed' ? '固定模板（fixed）' : '生成类（generated）'}`)
+          }
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            confirmToken: scriptGuard.confirmToken,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+            affectedCount: 1,
+            affectedUnits: [toUnitCandidate(target)],
+            preview: `将为项目《${projectName}》节点「${target.title}（${target.id}）」${ops.join('，')}${confirmBlockSuffix(scriptGuard)}`,
+          }
+        }
+        const scriptDeps = {
+          stateDir: deps.stateDir,
+          dataRoot: deps.dataRoot,
+          sharedRoot: deps.sharedRoot,
+          dialogsRoot: deps.dialogsRoot,
+          projectRoot: deps.projectRoot,
+          scenarioRoots: deps.scenarioRoots,
+          driver: deps.driver,
+          cloudDaemon: deps.cloudDaemon,
+          log: deps.log ?? (() => {}),
+        } as unknown as RouteDeps
+        const saveRes = await saveProjectUnitScript(scriptDeps, {
+          project: projectDir,
+          id: target.id,
+          code: hasCode ? codeStr : undefined,
+          reset: willReset,
+          mode: modeReq,
+          actor: 'im:set-unit-script',
+        })
+        if (!saveRes.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: saveRes.error }
+        }
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          unitId: target.id,
+          affectedCount: 1,
+          affectedUnits: [toUnitCandidate(target)],
+          preview: willReset
+            ? `已恢复项目《${projectName}》节点「${target.title}（${target.id}）」继承节点库脚本。`
+            : `已保存项目《${projectName}》节点「${target.title}（${target.id}）」的直出脚本（${saveRes.bytes} 字节，cmd=${saveRes.cmd}）。`,
+          uiAction: {
+            kind: 'open_unit',
+            label: `在工作台定位节点「${target.title}」`,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+          },
+        }
+      }
+
+      // 3.6d) reset_unit_library（全类型节点按节点库整节重置：清覆盖文件并还原库定义形态，保留表单已填数据）
+      if (action === 'reset_unit_library') {
+        const resolvedUnit = resolveUnitInBoard(board, args.unit ?? '')
+        if (!resolvedUnit.ok) {
+          return { ok: false, action, error: resolvedUnit.error, unitCandidates: resolvedUnit.candidates }
+        }
+        const target = resolvedUnit.unit
+        if (target.type !== 'task') {
+          return { ok: false, action, project: projectDir, name: projectName, error: `模块节点不能按节点库重置：${target.title}（${target.id}）` }
+        }
+        if (isUnitBusy(projectDir, target.id) || target.status === 'doing') {
+          return { ok: false, action, project: projectDir, name: projectName, error: `节点「${target.title}（${target.id}）」正在运行中，请先中止后再按节点库重置` }
+        }
+        const resetDeps = {
+          stateDir: deps.stateDir,
+          dataRoot: deps.dataRoot,
+          sharedRoot: deps.sharedRoot,
+          dialogsRoot: deps.dialogsRoot,
+          projectRoot: deps.projectRoot,
+          scenarioRoots: deps.scenarioRoots,
+          driver: deps.driver,
+          cloudDaemon: deps.cloudDaemon,
+          log: deps.log ?? (() => {}),
+        } as unknown as RouteDeps
+        const presetRes = await readProjectUnitLibraryPreset(resetDeps, projectDir, target.id)
+        if (!presetRes.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: presetRes.error }
+        }
+        if (!presetRes.hasLibraryDef) {
+          return {
+            ok: false,
+            action,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+            error: '该节点在节点库中没有对应预设定义，无法按节点库重置',
+          }
+        }
+        const kindLabelMap: Record<string, string> = {
+          generated: '生成类',
+          fixed: '固定模板',
+          script: '脚本直出',
+          form: '表单',
+        }
+        const libKindText = kindLabelMap[presetRes.libraryKind ?? ''] ?? String(presetRes.libraryKind ?? '默认')
+        const resetGuard = checkLibraryConfirmGuard(
+          exec,
+          'project:reset_unit_library',
+          { projectDir, unitId: target.id, libraryKey: presetRes.libraryKey, libraryKind: presetRes.libraryKind },
+          args.confirmed === true,
+          args.confirmToken,
+        )
+        if (!resetGuard.ok) {
+          return {
+            ok: true,
+            action,
+            needsConfirmation: true,
+            confirmToken: resetGuard.confirmToken,
+            project: projectDir,
+            name: projectName,
+            unitId: target.id,
+            affectedCount: 1,
+            affectedUnits: [toUnitCandidate(target)],
+            preview: `将清除项目《${projectName}》节点「${target.title}（${target.id}）」的本地指令/模板/脚本覆盖并恢复为节点库预设（${libKindText}，${presetRes.libraryKey ?? ''}）${confirmBlockSuffix(resetGuard)}`,
+          }
+        }
+        const resetRes = await resetProjectUnitToLibrary(resetDeps, {
+          project: projectDir,
+          id: target.id,
+          actor: 'im:library-reset',
+        })
+        if (!resetRes.ok) {
+          return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: resetRes.error }
+        }
+        return {
+          ok: true,
+          action,
+          needsConfirmation: false,
+          project: projectDir,
+          name: projectName,
+          unitId: target.id,
+          affectedCount: 1,
+          affectedUnits: [toUnitCandidate(target)],
+          preview: `已将项目《${projectName}》节点「${target.title}（${target.id}）」按节点库重置为「${libKindText}」（${resetRes.libraryKey}）。`,
           uiAction: {
             kind: 'open_unit',
             label: `在工作台定位节点「${target.title}」`,

@@ -193,6 +193,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   findQueryRef.current = findQuery
   const [savingAll, setSavingAll] = useState(false)
   const [saveAllErr, setSaveAllErr] = useState('')
+  const [conflictDraftKeys, setConflictDraftKeys] = useState<string[]>([])
+  const conflictDraftKeysRef = useRef<string[]>(conflictDraftKeys)
+  conflictDraftKeysRef.current = conflictDraftKeys
+  const lastSaveNoteRef = useRef('')
   const [histVer, setHistVer] = useState(0)
   const [svgEditTarget, setSvgEditTarget] = useState<{ rel: string; nodeId?: string } | null>(null)
   const [mediaRev, setMediaRev] = useState(() => Date.now())
@@ -221,6 +225,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [hasHeaderOverride, setHasHeaderOverride] = useState(false)
   const [headerFormFields, setHeaderFormFields] = useState<FormVarMenuField[]>([])
   const headerFormLoadedRef = useRef(false)
+  const headerFormInflightRef = useRef(false)
+  const headerFormDirRef = useRef(props.dir)
+  headerFormDirRef.current = props.dir
 
   // 全局批注侧栏状态与正文双向联动（全部 Hook 均置于顶层提前返回前）
   const [commentsOpen, setCommentsOpen] = useState(false)
@@ -317,15 +324,23 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   }, [projectComments, cmtStatusFilter, cmtSourceFilter, cmtQuery, data, docFormat])
 
   const ensureHeaderFormFields = (): void => {
-    if (headerFormLoadedRef.current) return
-    headerFormLoadedRef.current = true
+    if (headerFormLoadedRef.current || headerFormInflightRef.current) return
+    const reqDir = props.dir
+    headerFormInflightRef.current = true
     void apiGet<{ ok?: boolean; fields?: FormVarMenuField[] }>(
-      API + '/cover/form-catalog?dialog=' + encodeURIComponent(props.dir),
+      API + '/cover/form-catalog?dialog=' + encodeURIComponent(reqDir),
     )
       .then((res) => {
-        if (res.ok === true && Array.isArray(res.fields)) setHeaderFormFields(res.fields)
+        if (headerFormDirRef.current !== reqDir) return
+        if (res.ok === true && Array.isArray(res.fields)) {
+          headerFormLoadedRef.current = true
+          setHeaderFormFields(res.fields)
+        }
       })
       .catch(() => {})
+      .finally(() => {
+        if (headerFormDirRef.current === reqDir) headerFormInflightRef.current = false
+      })
   }
 
   const saveInlineHeaderText = (nextText: string): void => {
@@ -465,10 +480,12 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         return
       }
       const nextNodeSources = j.nodeSources ?? {}
+      const nextNodeSha1s = j.nodeSha1s ?? {}
       const reconciled = reconcileDraftsAfterExternalReload(
         draftsRef.current,
         nextNodeSources,
         activeEditBlockRef.current,
+        { nextNodeSha1s },
       )
       projectionCacheRef.current.clear()
       lastEffectiveSpecRef.current = null
@@ -498,6 +515,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         tocItems: j.tocItems ?? [],
         nodeStates: j.nodeStates ?? {},
         nodeSources: nextNodeSources,
+        nodeSha1s: nextNodeSha1s,
         unconfirmedCount: j.unconfirmedCount ?? 0,
         warnings: j.warnings ?? [],
       })
@@ -532,6 +550,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   useEffect(() => {
     let alive = true
     headerFormLoadedRef.current = false
+    headerFormInflightRef.current = false
     setHeaderFormFields([])
     const loadFormats = (): void => {
       void apiGet<{ ok?: boolean; items?: Array<{ id: string; name: string }> }>(API + '/formats')
@@ -839,6 +858,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
 
   const dismissErrorBar = (): void => {
     setSaveAllErr('')
+    setConflictDraftKeys([])
     if (activeDraft != null && activeDraft.err !== '') {
       const k = activeDraft.key
       const cur = draftsRef.current[k]
@@ -1000,7 +1020,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   }, [viewMode, reviewMode, reviewDisplay])
 
   /** 0ms 同步初始化节点草稿（直接复用预览接口预载的 data.nodeSources，无网络等待与塌缩闪动） */
-  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, openInlineCover, openInlineNode, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd })
+  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd })
 
   const getNodeBlocksForPreview = (nid: string) => {
     const d = draftsRef.current[nid]
@@ -1042,13 +1062,15 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       let draft = ensureNodeDraftSync(t.nodeId)
       if (draft == null && st.hasOutput) {
         try {
-          const j = await apiGet<{ ok?: boolean; text?: string }>(
+          const j = await apiGet<{ ok?: boolean; text?: string; sha1?: string }>(
             API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(t.nodeId) + '&full=1',
           )
           if (j.ok === true && typeof j.text === 'string') {
             const ready: NodeDraft = {
               kind: 'node', key: t.nodeId, nodeId: t.nodeId, title: st.title, headingNum: st.headingNum,
-              md: j.text, origMd: j.text, note: '', focusQuery: '', focusTableHint: null, focusSeq: 0,
+              md: j.text, origMd: j.text,
+              ...(typeof j.sha1 === 'string' ? { baseSha1: j.sha1 } : {}),
+              note: '', focusQuery: '', focusTableHint: null, focusSeq: 0,
               loading: false, err: '', imgBusy: false, tblEdit: null, insertTableTarget: null,
             }
             draftsRef.current = { ...draftsRef.current, [t.nodeId]: ready }
@@ -2222,5 +2244,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return hits
   }, [findOpen, findQuery, findCase, pages, docFormat, drafts])
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

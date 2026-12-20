@@ -1115,6 +1115,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
     h(TemplateDocWorkbench, {
       title: '项目封面',
       entityLabel: '项目封面',
+      allowMaximize: true,
       onClose: props.onClose,
       onToast: props.toast,
       items: workbenchItems,

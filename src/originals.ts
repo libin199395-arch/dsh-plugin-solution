@@ -5,12 +5,12 @@
  *    sha1 指纹去重提示、快捷分类标签管理与只读绝对路径解析（供跨项目材料与 IM 挂载）。
  */
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 
 import type { OriginalFileKind, OriginalItemMeta } from './api.js'
 import { withinDialog } from './artifact.js'
-import { writeFileAtomic } from './fsretry.js'
+import { readFileSyncRetry, writeFileAtomic } from './fsretry.js'
 
 export const ORIG_INPUT_PREFIX = 'orig:'
 export const MAX_ORIGINAL_BYTES = 50 * 1024 * 1024
@@ -267,54 +267,190 @@ function normalizeItemMeta(raw: unknown): OriginalItemMeta | null {
   }
 }
 
+/** 记录曾发生解析损坏的 `_index.json` 规范路径，供下次写入覆盖前仅备份一次 */
+const pendingCorruptIndexBackup = new Set<string>()
+const IGNORED_OS_META_FILES = new Set(['thumbs.db', 'desktop.ini', '.ds_store'])
+
+/** 扫描 `originals/items/<id>/` 盘面真实存活原件，用于索引损坏自愈重建与云同步增量落盘孤儿纳管 */
+function scanDiskOriginalItems(dataRoot: string, existingIds: ReadonlySet<string>): OriginalItemMeta[] {
+  const root = originalsRoot(dataRoot)
+  const itemsRoot = join(root, 'items')
+  if (!existsSync(itemsRoot)) return []
+  let realRoot = ''
+  try {
+    realRoot = realpathSync(root)
+  } catch {
+    return []
+  }
+  let dirs: Array<{ name: string; isDirectory: () => boolean }> = []
+  try {
+    dirs = readdirSync(itemsRoot, { withFileTypes: true })
+  } catch {
+    return []
+  }
+
+  const recovered: OriginalItemMeta[] = []
+  for (const ent of dirs) {
+    if (!ent.isDirectory() || !isSafeOriginalId(ent.name) || existingIds.has(ent.name)) continue
+    const id = ent.name
+    let itemDir: string
+    try {
+      itemDir = originalItemDir(dataRoot, id)
+    } catch {
+      continue
+    }
+    let files: Array<{ name: string; isFile: () => boolean }> = []
+    try {
+      files = readdirSync(itemDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    const candidates: Array<{ fileName: string; abs: string; mtimeMs: number; size: number }> = []
+    for (const f of files) {
+      if (!f.isFile()) continue
+      const fileName = f.name
+      if (
+        fileName === ''
+        || fileName.startsWith('.')
+        || fileName.includes('.tmp.')
+        || fileName.includes('..')
+        || fileName.includes('\0')
+        || /[\\/]/.test(fileName)
+        || IGNORED_OS_META_FILES.has(fileName.toLowerCase())
+      ) {
+        continue
+      }
+      const ext = normalizeExt(extname(fileName))
+      if (isBlockedOriginalExt(ext)) continue
+      try {
+        const abs = originalFileAbs(dataRoot, { id, fileName })
+        const st = statSync(abs)
+        if (!st.isFile()) continue
+        const realAbs = realpathSync(abs)
+        if (!withinDialog(realRoot, realAbs) || realAbs === realRoot) continue
+        candidates.push({ fileName, abs: realAbs, mtimeMs: st.mtimeMs, size: st.size })
+      } catch {
+        continue
+      }
+    }
+    if (candidates.length === 0) continue
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.fileName.localeCompare(b.fileName))
+    const picked = candidates[0]
+    const ext = normalizeExt(extname(picked.fileName))
+    let sha1 = ''
+    if (picked.size <= MAX_ORIGINAL_BYTES) {
+      try {
+        sha1 = sha1OfBuffer(readFileSyncRetry(picked.abs))
+      } catch {
+        sha1 = ''
+      }
+    }
+    const defaultTitle = picked.fileName.replace(/\.[^.]+$/, '').trim() || picked.fileName
+    const iso = new Date(picked.mtimeMs).toISOString()
+    recovered.push({
+      id,
+      title: defaultTitle.slice(0, 120),
+      fileName: picked.fileName,
+      ext,
+      kind: classifyOriginalKind(ext),
+      mime: mimeOfOriginalExt(ext),
+      bytes: picked.size,
+      sha1,
+      tags: [],
+      note: '',
+      createdAt: iso,
+      updatedAt: iso,
+    })
+  }
+  return recovered
+}
+
 export function readOriginalsIndex(dataRoot: string): OriginalsIndexFile {
   const p = originalsIndexPath(dataRoot)
+  const normPath = resolve(p)
+  let presetTags: string[] = [...DEFAULT_ORIGINAL_PRESET_TAGS]
+  const items: OriginalItemMeta[] = []
+  const seen = new Set<string>()
+  let updatedAt: string | undefined
+
   if (!existsSync(p)) {
-    return {
-      schema: 1,
-      presetTags: [...DEFAULT_ORIGINAL_PRESET_TAGS],
-      items: [],
+    pendingCorruptIndexBackup.delete(normPath)
+  } else {
+    let corrupt = false
+    try {
+      const rawText = readFileSyncRetry(p, 'utf8').replace(/^\uFEFF/, '')
+      const parsed = JSON.parse(rawText) as Partial<OriginalsIndexFile> | null
+      if (
+        parsed == null
+        || typeof parsed !== 'object'
+        || Array.isArray(parsed)
+        || (parsed.items !== undefined && !Array.isArray(parsed.items))
+      ) {
+        corrupt = true
+      } else {
+        if (Array.isArray(parsed.presetTags)) {
+          presetTags = normalizeOriginalTags(parsed.presetTags)
+        }
+        const rawItems = Array.isArray(parsed.items) ? parsed.items : []
+        for (const r of rawItems) {
+          const m = normalizeItemMeta(r)
+          if (m == null || seen.has(m.id)) continue
+          seen.add(m.id)
+          items.push(m)
+        }
+        if (typeof parsed.updatedAt === 'string') {
+          updatedAt = parsed.updatedAt
+        }
+      }
+    } catch {
+      corrupt = true
+    }
+    if (corrupt) {
+      pendingCorruptIndexBackup.add(normPath)
+    } else {
+      pendingCorruptIndexBackup.delete(normPath)
     }
   }
-  try {
-    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<OriginalsIndexFile>
-    const presetTags = Array.isArray(parsed.presetTags)
-      ? normalizeOriginalTags(parsed.presetTags)
-      : [...DEFAULT_ORIGINAL_PRESET_TAGS]
-    const rawItems = Array.isArray(parsed.items) ? parsed.items : []
-    const items: OriginalItemMeta[] = []
-    const seen = new Set<string>()
-    for (const r of rawItems) {
-      const m = normalizeItemMeta(r)
-      if (m == null || seen.has(m.id)) continue
-      seen.add(m.id)
-      items.push(m)
-    }
-    return {
-      schema: 1,
-      presetTags,
-      items,
-      ...(typeof parsed.updatedAt === 'string' ? { updatedAt: parsed.updatedAt } : {}),
-    }
-  } catch {
-    return {
-      schema: 1,
-      presetTags: [...DEFAULT_ORIGINAL_PRESET_TAGS],
-      items: [],
-    }
+
+  // 与 knowledge.ts 对齐：自动扫描 originals/items/<id>/ 自愈重建（涵盖索引损坏与云同步增量落盘孤儿）
+  for (const adopted of scanDiskOriginalItems(dataRoot, seen)) {
+    seen.add(adopted.id)
+    items.push(adopted)
+  }
+
+  return {
+    schema: 1,
+    presetTags,
+    items,
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
   }
 }
 
 function writeOriginalsIndex(dataRoot: string, idx: OriginalsIndexFile): void {
   const root = originalsRoot(dataRoot)
   mkdirSync(root, { recursive: true })
+  const p = originalsIndexPath(dataRoot)
+  const normPath = resolve(p)
+  if (pendingCorruptIndexBackup.has(normPath)) {
+    pendingCorruptIndexBackup.delete(normPath)
+    if (existsSync(p)) {
+      try {
+        const ts = String(Date.now())
+        let backupPath = join(root, `_index.corrupt.${ts}.json`)
+        if (existsSync(backupPath)) {
+          backupPath = join(root, `_index.corrupt.${ts}-${randomBytes(2).toString('hex')}.json`)
+        }
+        copyFileSync(p, backupPath)
+      } catch { /* 损坏备份失败不阻断自愈落盘 */ }
+    }
+  }
   const payload: OriginalsIndexFile = {
     schema: 1,
     presetTags: normalizeOriginalTags(idx.presetTags),
     items: idx.items,
     updatedAt: new Date().toISOString(),
   }
-  writeFileAtomic(originalsIndexPath(dataRoot), JSON.stringify(payload, null, 2) + '\n', 'utf8')
+  writeFileAtomic(p, JSON.stringify(payload, null, 2) + '\n', 'utf8')
 }
 
 function computeAllTags(items: readonly OriginalItemMeta[]): Array<{ name: string; count: number }> {

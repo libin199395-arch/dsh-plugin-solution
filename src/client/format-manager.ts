@@ -6,6 +6,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import {
@@ -274,22 +275,51 @@ export function FormatLibraryModal(props: {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err' | 'info'; text: string } | null>(null)
   const [dirty, setDirty] = useState(false)
+  const itemReqSeqRef = useRef(0)
+  const listReqSeqRef = useRef(0)
+  const selectedIdRef = useRef(selectedId)
+  selectedIdRef.current = selectedId
+  const draftEditVerRef = useRef(0)
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      itemReqSeqRef.current += 1
+      listReqSeqRef.current += 1
+    }
+  }, [])
 
   const setMsg = (text: string, tone: 'ok' | 'err' | 'info' = 'ok'): void => {
     setFeedback(text ? { tone, text } : null)
   }
 
   async function loadItem(id: string, curDefaultId?: string) {
+    const seq = ++itemReqSeqRef.current
+    selectedIdRef.current = id
     setSelectedId(id)
+    if (!id) {
+      if (mountedRef.current) {
+        setDraft(null)
+        setDirty(false)
+      }
+      return
+    }
     try {
       const r = await apiGet<{ ok: boolean; item: DocFormatRecord; defaultId?: string }>(
         API + `/formats/item?id=${encodeURIComponent(id)}`,
       )
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: itemReqSeqRef.current, currentId: selectedIdRef.current }, seq, id)) {
+        return
+      }
       setDraft(r.item)
       setDirty(false)
       const defId = r.defaultId || curDefaultId || defaultId
       if (defId && r.item.id === defId) setDefaultFormat(r.item)
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: itemReqSeqRef.current, currentId: selectedIdRef.current }, seq, id)) {
+        return
+      }
       setMsg('加载格式详情失败：' + (e instanceof Error ? e.message : String(e)), 'err')
     }
   }
@@ -300,13 +330,18 @@ export function FormatLibraryModal(props: {
       const r = await apiGet<{ ok: boolean; item: DocFormatRecord }>(
         API + `/formats/item?id=${encodeURIComponent(defId)}`,
       )
-      setDefaultFormat(r.item)
+      if (mountedRef.current) setDefaultFormat(r.item)
     } catch { /* ignore */ }
   }
 
   async function loadList(pickId?: string) {
+    const listSeq = ++listReqSeqRef.current
+    const itemSeqAtStart = itemReqSeqRef.current
     try {
       const r = await apiGet<{ ok: boolean; defaultId?: string; items: DocFormatMeta[] }>(API + '/formats')
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return
+      }
       const list = Array.isArray(r.items) ? r.items : []
       const defId = typeof r.defaultId === 'string' && r.defaultId !== ''
         ? r.defaultId
@@ -314,25 +349,48 @@ export function FormatLibraryModal(props: {
       setItems(list)
       setDefaultId(defId)
       if (!copySourceId && defId) setCopySourceId(defId)
+      if (!pickId && itemReqSeqRef.current !== itemSeqAtStart) {
+        if (defId) void loadDefaultRecord(defId)
+        return
+      }
+      const curSel = selectedIdRef.current
       const target = (pickId && list.some((x) => x.id === pickId) ? pickId : '')
-        || (selectedId && list.some((x) => x.id === selectedId) ? selectedId : '')
+        || (curSel && list.some((x) => x.id === curSel) ? curSel : '')
         || defId
         || list[0]?.id
         || ''
       if (defId && defId !== target) void loadDefaultRecord(defId)
       if (target) await loadItem(target, defId)
+      else {
+        itemReqSeqRef.current += 1
+        selectedIdRef.current = ''
+        setSelectedId('')
+        setDraft(null)
+        setDirty(false)
+      }
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return
+      }
       setMsg('加载格式列表失败：' + (e instanceof Error ? e.message : String(e)), 'err')
     }
   }
 
   async function loadProjectFormat() {
     if (!props.projectDir) return
+    const listSeq = ++listReqSeqRef.current
+    const itemSeq = ++itemReqSeqRef.current
     try {
       const [listRes, projRes] = await Promise.all([
         apiGet<{ ok: boolean; defaultId?: string; items: DocFormatMeta[] }>(API + '/formats'),
         apiGet<ProjectFormatApiResponse>(API + '/assemble/format?dialog=' + encodeURIComponent(props.projectDir)),
       ])
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return
+      }
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: itemReqSeqRef.current }, itemSeq)) {
+        return
+      }
       const list = Array.isArray(listRes.items) ? listRes.items : []
       const defId = typeof listRes.defaultId === 'string' && listRes.defaultId !== ''
         ? listRes.defaultId
@@ -344,6 +402,7 @@ export function FormatLibraryModal(props: {
         const base = projRes.baseFormat ?? projRes.effectiveFormat
         const customSecs = Array.isArray(projRes.customSections) ? projRes.customSections : []
         setProjectBaseFormat(base)
+        selectedIdRef.current = base.id
         setSelectedId(base.id)
         setDraft({ ...projRes.effectiveFormat, overrides: [...customSecs] })
         setDirty(false)
@@ -351,6 +410,9 @@ export function FormatLibraryModal(props: {
         setMsg('加载本项目排版格式失败：' + String(projRes.error ?? '未知错误'), 'err')
       }
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: itemReqSeqRef.current }, itemSeq)) {
+        return
+      }
       setMsg('加载本项目排版格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
     }
   }
@@ -425,19 +487,6 @@ export function FormatLibraryModal(props: {
     guardUnsaved(() => props.onClose())
   }
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const evtTarget = e.target as HTMLElement | null
-      if (evtTarget != null && typeof evtTarget.closest === 'function' && evtTarget.closest('.sw-im-modal,.sw-im-portal,.sw-im-libpop,.sw-im-imgbox') != null) return
-      if (e.key === 'Escape') {
-        if (creatorOpen) { setCreatorOpen(false); return }
-        handleClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [dirty, creatorOpen])
-
   const isEditingDefault = !isProjectMode && draft != null && draft.id === defaultId
   const effectiveDraft = useMemo<DocFormatRecord | null>(() => {
     if (draft == null) return null
@@ -457,6 +506,7 @@ export function FormatLibraryModal(props: {
   }
 
   function patchDraft(updater: (prev: DocFormatRecord) => DocFormatRecord) {
+    draftEditVerRef.current += 1
     setDraft((prev) => (prev ? updater(prev) : prev))
     setDirty(true)
   }
@@ -599,6 +649,9 @@ export function FormatLibraryModal(props: {
 
   async function onSave() {
     if (!draft) return
+    const savingId = draft.id
+    const savingEditVer = draftEditVerRef.current
+    const savingItemSeq = itemReqSeqRef.current
     if (headerBgDirtyRef.current != null) {
       recordRecentColor(headerBgDirtyRef.current)
       headerBgDirtyRef.current = null
@@ -612,15 +665,27 @@ export function FormatLibraryModal(props: {
         const effToSave = effectiveDraft ?? draft
         const payload = buildProjectSavePayload(props.projectDir, effToSave, projectBaseFormat)
         const r = await apiPost<ProjectFormatApiResponse>(API + '/assemble/format', payload)
+        if (!mountedRef.current) return
         if (r.ok !== true || r.effectiveFormat == null) {
           setMsg('保存本项目格式失败：' + String(r.error ?? '未知错误'), 'err')
           return
         }
         const nextBase = r.baseFormat ?? projectBaseFormat
         const nextCustomSecs = Array.isArray(r.customSections) ? r.customSections : []
-        setProjectBaseFormat(nextBase)
-        setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
-        setDirty(false)
+        const commit = shouldCommitSaveResult({
+          mounted: mountedRef.current,
+          savingId,
+          currentId: selectedIdRef.current,
+          savedEditVer: savingEditVer,
+          currentEditVer: draftEditVerRef.current,
+        })
+        if (commit.canApplyMeta && itemReqSeqRef.current === savingItemSeq) {
+          setProjectBaseFormat(nextBase)
+          if (commit.canOverwriteDraft) {
+            setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
+            setDirty(false)
+          }
+        }
         setMsg(
           nextCustomSecs.length > 0
             ? `已保存本项目专属格式（定制 ${nextCustomSecs.length} 项，仅影响本项目）`
@@ -631,28 +696,46 @@ export function FormatLibraryModal(props: {
         return
       }
       const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', draft)
-      setDraft(r.item)
+      if (!mountedRef.current) return
       if (r.item.id === defaultId) setDefaultFormat(r.item)
-      setDirty(false)
-      await loadList(r.item.id)
+      const commit = shouldCommitSaveResult({
+        mounted: mountedRef.current,
+        savingId,
+        currentId: selectedIdRef.current,
+        savedEditVer: savingEditVer,
+        currentEditVer: draftEditVerRef.current,
+      })
+      if (commit.canOverwriteDraft && itemReqSeqRef.current === savingItemSeq) {
+        setDraft(r.item)
+        setDirty(false)
+        await loadList(r.item.id)
+      }
       setMsg(`已保存「${r.item.name}」`, 'ok')
       // 三处预览共用同一份生效格式：保存后广播，节点正文/合稿预览不用刷新页面也能重拉
       notifyFormatChanged()
     } catch (e) {
-      setMsg('保存失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+      if (mountedRef.current) {
+        setMsg('保存失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }
 
   async function onSwitchProjectBase(nextFormatId: string) {
     if (!props.projectDir || !nextFormatId || busy) return
+    const itemSeq = ++itemReqSeqRef.current
     setBusy(true)
     try {
       const r = await apiPost<ProjectFormatApiResponse>(API + '/assemble/format', {
         dialog: props.projectDir,
         formatId: nextFormatId,
       })
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: itemReqSeqRef.current }, itemSeq)) {
+        return
+      }
       if (r.ok !== true || r.effectiveFormat == null) {
         setMsg('切换基准格式失败：' + String(r.error ?? '未知错误'), 'err')
         return
@@ -660,6 +743,7 @@ export function FormatLibraryModal(props: {
       const nextBase = r.baseFormat ?? r.effectiveFormat
       const nextCustomSecs = Array.isArray(r.customSections) ? r.customSections : []
       setProjectBaseFormat(nextBase)
+      selectedIdRef.current = nextBase.id
       setSelectedId(nextBase.id)
       setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
       setDirty(false)
@@ -667,9 +751,13 @@ export function FormatLibraryModal(props: {
       setMsg(`已切换本项目基准格式为《${nextBase.name}》`, 'ok')
       notifyFormatChanged(props.projectDir)
     } catch (e) {
-      setMsg('切换基准格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+      if (mountedRef.current) {
+        setMsg('切换基准格式失败：' + (e instanceof Error ? e.message : String(e)), 'err')
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }
 
@@ -783,7 +871,6 @@ export function FormatLibraryModal(props: {
   }
 
   const inputStyle = { width: '100%', height: '30px', boxSizing: 'border-box' as const, padding: '4px 6px', border: '1px solid var(--sw-line, #d1d5db)', borderRadius: '5px', fontSize: '12px', background: 'var(--sw-card, #fff)', color: 'var(--sw-ink, #0f172a)' }
-  const { width: _omitRuleCtrlW, ...ruleCtrlStyle } = inputStyle
   const labelStyle = { display: 'flex', flexDirection: 'column' as const, gap: '3px', minWidth: 0, fontSize: '12px', color: 'var(--sw-mut, #334155)' }
   const btnStyle = { padding: '4px 8px', border: '1px solid var(--sw-btn-bd, #d1d5db)', borderRadius: '5px', background: 'var(--sw-btn-bg, #fff)', color: 'var(--sw-btn-fg, #334155)', cursor: 'pointer', fontSize: '12px', whiteSpace: 'nowrap' as const }
 
@@ -1181,7 +1268,10 @@ export function FormatLibraryModal(props: {
             : null,
       ],
     onEscape: () => {
+      if (pendingAction != null) { setPendingAction(null); return }
       if (saveGlobalOpen) { setSaveGlobalOpen(false); return }
+      if (creatorOpen) { setCreatorOpen(false); return }
+      if (renamingId !== '') { setRenamingId(''); return }
       if (!isMobile && isFullscreen) { toggleFullscreen(); return }
       handleClose()
     },
@@ -1215,25 +1305,17 @@ export function FormatLibraryModal(props: {
       !isMobile
         ? h('button', {
           type: 'button',
-          className: 'sw-twb-maxbtn' + (isFullscreen ? ' on' : ''),
-          title: isFullscreen ? '还原窗口大小' : '全屏放大',
-          'aria-label': isFullscreen ? '还原窗口大小' : '全屏放大',
+          className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+          title: isFullscreen ? '退出全屏' : '全屏展开',
+          'aria-label': isFullscreen ? '退出全屏' : '全屏展开',
           'aria-pressed': isFullscreen,
           onClick: toggleFullscreen,
         },
           isFullscreen
-            ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-              h('path', { d: 'M6 2.5V6H2.5' }),
-              h('path', { d: 'M10 13.5V10h3.5' }),
-              h('path', { d: 'M13.5 6H10V2.5' }),
-              h('path', { d: 'M2.5 10H6v3.5' }),
-            )
-            : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-              h('path', { d: 'M2.5 6V2.5H6' }),
-              h('path', { d: 'M13.5 10v3.5H10' }),
-              h('path', { d: 'M10 2.5h3.5V6' }),
-              h('path', { d: 'M6 13.5H2.5V10' }),
-            ),
+            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
+            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
         )
         : null,
     ),
@@ -1778,106 +1860,22 @@ export function FormatLibraryModal(props: {
               ),
               renderCaptionEditor('图注', d.figureCaption, false, (patch) => patchDraft((p) => ({ ...p, figureCaption: { ...p.figureCaption, ...patch } }))),
               renderCaptionEditor('表注', d.tableCaption, true, (patch) => patchDraft((p) => ({ ...p, tableCaption: { ...p.tableCaption, ...patch } }))),
-              h('div', { style: { marginTop: '4px', paddingTop: '8px', borderTop: '1px dashed #e2e8f0', display: 'flex', flexDirection: 'column', gap: '6px' } },
-                h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
-                  h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '独立分页规则（按图名 / 表名识别）'),
-                  h('button', {
-                    type: 'button',
-                    style: { ...btnStyle, padding: '2px 8px', fontSize: '11.5px', flex: 'none' },
-                    onClick: () => patchDraft((p) => ({
-                      ...p,
-                      image: {
-                        ...p.image,
-                        pageRules: [...(p.image.pageRules ?? []), { pattern: '', target: 'both', size: 'A3', orientation: 'landscape', ownPage: true }],
-                      },
-                    })),
-                  }, '+ 添加规则'),
-                ),
-                ...(d.image.pageRules ?? []).map((rule, ri) => {
-                  const updateRule = (patch: Partial<NonNullable<DocFormatRecord['image']['pageRules']>[number]>): void => {
-                    patchDraft((p) => {
-                      const next = [...(p.image.pageRules ?? [])]
-                      next[ri] = { ...next[ri], ...patch }
-                      return { ...p, image: { ...p.image, pageRules: next } }
-                    })
-                  }
-                  const moveRule = (delta: number): void => {
-                    patchDraft((p) => {
-                      const next = [...(p.image.pageRules ?? [])]
-                      const to = ri + delta
-                      if (to < 0 || to >= next.length) return p
-                      const [it] = next.splice(ri, 1)
-                      next.splice(to, 0, it)
-                      return { ...p, image: { ...p.image, pageRules: next } }
-                    })
-                  }
-                  const removeRule = (): void => {
-                    patchDraft((p) => ({
-                      ...p,
-                      image: { ...p.image, pageRules: (p.image.pageRules ?? []).filter((_, idx) => idx !== ri) },
-                    }))
-                  }
-                  const rulesLen = (d.image.pageRules ?? []).length
-                  return h('div', {
-                    key: 'img-rule-' + String(ri),
-                    className: 'sw-fmt-rulerow',
-                  },
-                    h('input', {
-                      type: 'text',
-                      className: 'sw-fmt-rule-pat',
-                      style: ruleCtrlStyle,
-                      placeholder: '关键词或占位符（如 XXX系统功能架构图|*部署图|概算表）',
-                      value: rule.pattern,
-                      onChange: (e: Event) => updateRule({ pattern: (e.target as HTMLInputElement).value }),
-                    }),
-                    h('div', { className: 'sw-fmt-rule-opts' },
-                      h('select', {
-                        className: 'sw-fmt-rule-target',
-                        style: ruleCtrlStyle,
-                        'aria-label': '匹配对象',
-                        value: rule.target ?? 'image',
-                        onChange: (e: Event) => updateRule({ target: (e.target as HTMLSelectElement).value as 'image' | 'table' | 'both' }),
-                      },
-                        h('option', { value: 'both' }, '图与表'),
-                        h('option', { value: 'image' }, '仅图片'),
-                        h('option', { value: 'table' }, '仅表格'),
-                      ),
-                      h('select', {
-                        className: 'sw-fmt-rule-size',
-                        style: ruleCtrlStyle,
-                        'aria-label': '纸张大小',
-                        value: rule.size,
-                        onChange: (e: Event) => updateRule({ size: (e.target as HTMLSelectElement).value as 'A3' | 'A4' }),
-                      },
-                        h('option', { value: 'A3' }, 'A3'),
-                        h('option', { value: 'A4' }, 'A4'),
-                      ),
-                      h('select', {
-                        className: 'sw-fmt-rule-ori',
-                        style: ruleCtrlStyle,
-                        'aria-label': '页面方向',
-                        value: rule.orientation,
-                        onChange: (e: Event) => updateRule({ orientation: (e.target as HTMLSelectElement).value as 'landscape' | 'portrait' }),
-                      },
-                        h('option', { value: 'landscape' }, '横向'),
-                        h('option', { value: 'portrait' }, '纵向'),
-                      ),
-                      h('label', { className: 'sw-fmt-rule-own' },
-                        h('input', {
-                          type: 'checkbox',
-                          checked: rule.ownPage !== false,
-                          onChange: (e: Event) => updateRule({ ownPage: (e.target as HTMLInputElement).checked }),
-                        }),
-                        '独占页',
-                      ),
-                      h('div', { className: 'sw-fmt-rule-acts' },
-                        h('button', { type: 'button', title: '上移', disabled: ri === 0, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(-1) }, '↑'),
-                        h('button', { type: 'button', title: '下移', disabled: ri === rulesLen - 1, style: { ...btnStyle, padding: '1px 5px', fontSize: '11px' }, onClick: () => moveRule(1) }, '↓'),
-                        h('button', { type: 'button', title: '删除', style: { ...btnStyle, padding: '1px 5px', fontSize: '11px', color: '#dc2626' }, onClick: removeRule }, '×'),
-                      ),
-                    ),
+              h('div', { style: { marginTop: '4px', paddingTop: '8px', borderTop: '1px dashed var(--sw-line, #e2e8f0)', display: 'flex', flexDirection: 'column', gap: '6px' } },
+                h('div', { style: { fontSize: '12px', lineHeight: '1.5', color: 'var(--sw-mut, #64748b)' } },
+                  '个别宽表或大图需横向/A3 排版时，直接在章节编辑器工具栏切换横向页面，或让工作台助手将该表设为横向即可'),
+                (d.image.pageRules?.length ?? 0) > 0
+                  ? h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '5px 8px', borderRadius: '6px', background: 'var(--sw-soft, #f8fafc)', border: '1px solid var(--sw-line, #e2e8f0)', fontSize: '12px', color: 'var(--sw-ink, #334155)' } },
+                    h('span', null, `当前格式含 ${String(d.image.pageRules?.length ?? 0)} 条历史图表自动分幅规则（渲染与导出仍生效）`),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-mini',
+                      onClick: () => patchDraft((p) => ({
+                        ...p,
+                        image: { ...p.image, pageRules: [] },
+                      })),
+                    }, '清空历史规则'),
                   )
-                }),
+                  : null,
               ),
             )),
             // 6. 页眉页脚

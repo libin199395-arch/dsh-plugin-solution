@@ -8,7 +8,7 @@
  *  - version 每次 +1，digest 重算 —— 与 plan-board 的口径一致（它打开时会重算 digest，不冲突）。
  */
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, closeSync, statSync } from 'node:fs'
-import { writeFileAtomic } from './fsretry.js'
+import { readFileSyncRetry, writeFileAtomic } from './fsretry.js'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { projectKey } from './artifact.js'
@@ -31,7 +31,12 @@ export const backupFile = (project: string): string => join(project, '.plan-boar
 
 const locks = new Map<string, Promise<unknown>>()
 
-/** 同项目串行执行；前一个失败也继续（不把错误传染给后来者）。 */
+/** 仅单测只读观测：当前仍挂在锁表中的活跃项目键数量 */
+export function activeLockCountForTest(): number {
+  return locks.size
+}
+
+/** 同项目串行执行；前一个失败也继续（不把错误传染给后来者）；队列清空后自动释放键避免长期驻留。 */
 export function withLock<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
   // 键归一（C1）：同一目录的不同写法必须合成一把锁。`C:\A\..\A` 与 `c:/a` 在 Windows 上是同一个
   // 目录，但 Map 按字面量比较会给两把锁 → 两个写手并发、后写者静默覆盖（编辑丢失）。
@@ -39,7 +44,12 @@ export function withLock<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
   const k = projectKey(key)
   const prev = locks.get(k) ?? Promise.resolve()
   const next = prev.then(fn, fn)
-  locks.set(k, next.then(() => undefined, () => undefined))
+  let tail!: Promise<void>
+  const settle = (): void => {
+    if (locks.get(k) === tail) locks.delete(k)
+  }
+  tail = next.then(settle, settle)
+  locks.set(k, tail)
   return next as Promise<T>
 }
 
@@ -58,7 +68,7 @@ export function digestOf(board: Board): string {
 export function load(project: string): Loaded {
   const file = boardFile(project)
   if (!existsSync(file)) throw Object.assign(new Error('未找到 ' + file), { code: 'BOARD_NOT_FOUND' })
-  const text = readFileSync(file, 'utf8')
+  const text = readFileSyncRetry(file, 'utf8')
   const raw = JSON.parse(text) as Record<string, unknown>
   const m = migrate(raw)
   const l = lint(m.board)
@@ -96,7 +106,7 @@ export function save(project: string, board: Board, opts: { backupFrom?: number;
   if (opts.expectVersion != null) {
     let onDisk = -1
     try {
-      const raw = JSON.parse(readFileSync(file, 'utf8')) as { version?: unknown }
+      const raw = JSON.parse(readFileSyncRetry(file, 'utf8')) as { version?: unknown }
       onDisk = typeof raw.version === 'number' ? raw.version : -1
     } catch {
       onDisk = -1 // 读不出来（刚被删 / 半截写入）：当成冲突，宁可让人刷新

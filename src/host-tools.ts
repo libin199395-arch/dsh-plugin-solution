@@ -80,6 +80,7 @@ export {
   cancelPendingConfirmAction,
   checkImRequiredConfirmGuard,
   checkLibraryConfirmGuard,
+  clearPendingConfirmsForProject,
   clearPendingConfirmsForThread,
   configureConfirmStoreFile,
   confirmBlockSuffix,
@@ -91,6 +92,7 @@ export {
   type PendingLibraryConfirm,
   resetConfirmStoreForTest,
   type ResolvedConfirmRecord,
+  setPendingConfirmContext,
   summarizeConfirmPreview,
   wrapConfirmableTool,
 } from './host-tools/confirm-guard.js'

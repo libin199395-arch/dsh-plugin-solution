@@ -24,7 +24,7 @@ import type { Board, Unit } from './schema.js'
 import { knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import { existingMaterials, resolveMaterials } from './materials.js'
 import { formOutputRel } from './form.js'
-import { isFreezeUnit, isRegenReasons } from './gatelogic.js'
+import { isRegenReasons } from './gatelogic.js'
 import { resolvePrivateSkillMd, scopeOf, workDirOf } from './scope.js'
 import { actionRoleOf, defaultActionSentence } from './actionsentence.js'
 
@@ -165,16 +165,15 @@ export function notesOfEvents(events: readonly UnitNoteEventLike[], unitId: stri
 }
 
 /** 依赖节点的产物类型（决定路径怎么解析；与卡/表单/图节点口径一致） */
-export type DepKind = '正文' | '表单' | '清单' | '图'
+export type DepKind = '正文' | '表单' | '图'
 
 /**
  * 上游依赖 → 「标题 + 绝对路径 + 类型」（只给路径，不给摘要；老板拍板）。
  *
  * 路径按**节点类型**解析，不只看 `output`：
  *  - 表单节点（有 form）→ `formOutputRel(dep)`（与 `scope.ts` 唯一同源：优先自身 `output`，空时 `q20` 回退 `_源/项目信息清单.md`，其它独立表单回退 `_源/表单_<id>.md`）；
- *  - 清单节点（q10，`isFreezeUnit`）→ **它自己的 `output`**（2026-11-22 起产物是 `.xlsx`，
- *    不再固定 md，所以这里跟随节点声明，不再写死 `MANIFEST_REL`）；
- *  - 图节点 / 其它任务节点 → 自己的 `output`。
+ *  - 图节点（`figure === true`）→ 自己的 `output`（类型 `'图'`）；
+ *  - 其它任务节点 → 自己的 `output`（类型 `'正文'`）。
  * 模块节点跳过（没有产物）；同一产物只列一行（去重）；标题/路径不截断。
  */
 export function upstreamsOf(
@@ -194,9 +193,6 @@ export function upstreamsOf(
     if (dep.form != null) {
       path = outputAbs(dialog, formOutputRel(dep))
       kind = '表单'
-    } else if (isFreezeUnit(dep)) {
-      path = outputAbs(dialog, dep.output)
-      kind = '清单'
     } else {
       path = outputAbs(dialog, dep.output)
       kind = dep.figure === true ? '图' : '正文'

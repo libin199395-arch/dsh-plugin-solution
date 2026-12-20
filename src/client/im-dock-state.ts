@@ -60,6 +60,7 @@ export function measureWorkspaceLeftOffset(
 }
 
 let activeRootObserver: ResizeObserver | null = null
+let activeObservedRoot: Element | null = null
 
 function refreshDockHostOffsets(
   el: { style?: Pick<CSSStyleDeclaration, 'setProperty'> },
@@ -90,13 +91,24 @@ export function syncDocumentImDock(
         refreshDockHostOffsets(el, doc)
         if (docEl === undefined && typeof document !== 'undefined' && typeof ResizeObserver === 'function') {
           const rootNode = document.querySelector('.sw-root')
-          if (rootNode != null && activeRootObserver == null) {
+          if (rootNode == null) {
+            if (activeRootObserver != null) {
+              try { activeRootObserver.disconnect() } catch { /* ignore */ }
+              activeRootObserver = null
+            }
+            activeObservedRoot = null
+          } else if (rootNode !== activeObservedRoot || activeRootObserver == null) {
+            if (activeRootObserver != null) {
+              try { activeRootObserver.disconnect() } catch { /* ignore */ }
+              activeRootObserver = null
+            }
             activeRootObserver = new ResizeObserver(() => {
               if (document.documentElement.getAttribute('data-sw-im-dock') === '1') {
                 refreshDockHostOffsets(document.documentElement)
               }
             })
             activeRootObserver.observe(rootNode)
+            activeObservedRoot = rootNode
           }
         }
       } else {
@@ -104,6 +116,7 @@ export function syncDocumentImDock(
           try { activeRootObserver.disconnect() } catch { /* ignore */ }
           activeRootObserver = null
         }
+        activeObservedRoot = null
         el.removeAttribute('data-sw-im-dock')
         el.removeAttribute('data-sw-im-dock-w')
         el.style?.removeProperty('--sw-im-dock-w')
@@ -134,7 +147,7 @@ export function hasActiveWorkspaceModalOverlay(
     const d = doc === undefined ? (typeof document !== 'undefined' ? document : null) : doc
     if (d == null || typeof d.querySelector !== 'function') return false
     return d.querySelector(
-      '.sw-covlib-sheet,.sw-nlm-sheet,.sw-scned-sheet,.sw-fmt-sheet,.sw-fdm-sheet,.sw-ap-mask,.sw-ppt-mask,.sw-imp-overlay,.sw-bill-mask,.sw-sheet-artedit',
+      '.sw-covlib-sheet,.sw-nlm-sheet,.sw-scned-sheet,.sw-fmt-sheet,.sw-fdm-sheet,.sw-ap-mask,.sw-ppt-mask,.sw-imp-overlay,.sw-bill-mask,.sw-sheet-artedit,.sw-xlsx-sheet,.sw-sheet.cfg',
     ) != null
   } catch {
     return false

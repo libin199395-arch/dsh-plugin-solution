@@ -3,15 +3,14 @@
  *
  * 包含：/unit/edit、/unit/move、/unit/inputs、/unit/brief、/skills、
  * /unit/instruction（GET/POST/DELETE）、/unit/template（GET/POST/DELETE）、
- * /unit/template/preview、/content/status、/content/diff、/content/merge、
- * /content/batch-reset、/unit/add、/unit/remove、/unit/complete。
+ * /unit/template/preview、/unit/add、/unit/remove、/unit/complete。
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
 import { outputAbs } from '../artifact.js'
 import { renameSyncRetry } from '../fsretry.js'
-import { hasFreezeEvidence, isProjectInfoForm, type Board, type Unit } from '../schema.js'
+import { hasFreezeEvidence, isProjectInfoForm, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { clearUnitAlert } from '../driver.js'
 import {
@@ -29,9 +28,7 @@ import {
   NO_NODES_DIR,
   openLibraryWithFallback,
   templatePromptOf,
-  type LibraryView,
 } from '../briefkit.js'
-import { applyHunks, contentDiffOf, contentStatusOf, sha1OfText } from '../contentlink.js'
 import { completeHumanUnits } from '../review.js'
 import { addUnit, applyUnitEdit, batchEditUnitDeps, deriveRenamedOutputRel, removeUnit, removeUnitsBatch, type NewUnit, type UnitPatch } from '../edit.js'
 import {
@@ -43,8 +40,8 @@ import {
   previewVars, projectTemplatePath, readProjectTemplateText, removeProjectTemplateText,
   writeProjectTemplateText,
 } from '../snippet.js'
+import { isScriptCmd, removeProjectScriptText } from '../scriptrunner.js'
 import { normalizeInputs, resolveMaterials } from '../materials.js'
-import { parseLock, type Lock } from '../lock.js'
 import { INFO_LIST_REL } from '../form.js'
 import {
   assetRootOf, errText, projectOf, readBody, sameOrigin, scenarioEditTarget,
@@ -55,28 +52,6 @@ import { invalidateStateSnapshot } from './state.js'
 
 export interface UnitsConfigCtx {
   deps: RouteDeps
-}
-
-/**
- * 内容联动（B2）四个口共用的上下文：场景 → 节点库 → 板内 lock。
- *
- * lock 坏了**不拖垮对比**：只把它当"不知道板子吃的是哪版库"（`lockError` 说出来），
- * 差异照算、`lib.changed` 一律 false —— 宁可少报"库变了"，也不拿脏 lock 去比。
- */
-function libraryAndLockOf(board: Board, scenarioRoots: string[]): {
-  scenario: Scenario | null
-  lib: LibraryView | null
-  lock: Lock | null
-  lockError: string
-} {
-  const scenario = resolveBoardScenario(board, scenarioRoots)
-  const lib = openLibraryWithFallback(scenario, scenarioRoots)
-  let lock: Lock | null = null
-  let lockError = ''
-  if (board.lock != null) {
-    try { lock = parseLock(board.lock, '板子的 lock') } catch (e) { lockError = '板内 lock 解析失败：' + errText(e) }
-  }
-  return { scenario, lib, lock, lockError }
 }
 
 export type EditProjectUnitResult =
@@ -893,6 +868,9 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             source: custom != null && custom.trim() !== '' ? 'custom' : 'template',
             text: effective,
             path: instructionPath(project, id),
+            libraryKey: lib.key ?? null,
+            libraryText: libText,
+            ...(lib.templateError !== '' ? { libraryError: lib.templateError } : {}),
           }
           // 空 = 这一节真的没有提示词（不是"卡读不到"）：把原因原样给面板，界面据此报缺，别再猜
           if (effective.trim() === '') {
@@ -1117,7 +1095,9 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const now = new Date().toISOString()
           if (modeReq === 'fixed') {
             const curCmd = (node.cmd ?? '').trim()
-            const safeCmd = curCmd !== '' ? curCmd : ('snippet:' + id.replace(/[^A-Za-z0-9._-]/g, '_'))
+            const safeCmd = curCmd !== '' && !isScriptCmd(curCmd)
+              ? curCmd
+              : ('snippet:' + id.replace(/[^A-Za-z0-9._-]/g, '_'))
             if (node.mode !== 'fixed' || curCmd !== safeCmd) {
               node.mode = 'fixed'
               node.cmd = safeCmd
@@ -1125,6 +1105,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
               node.updatedAt = now
               boardChanged = true
             }
+            try { removeProjectScriptText(project, id) } catch { /* ignore */ }
           } else if (modeReq === 'generated') {
             if (node.mode !== 'generated' || (node.cmd ?? '').trim() !== '') {
               node.mode = 'generated'
@@ -1210,237 +1191,6 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           appendEvent(project, { kind: 'unit_template', id, bytes: 0, mode: 'reset' })
           invalidateStateSnapshot(project)
           return sendJson(res, 200, { ok: true, removed })
-        })
-      },
-    },
-    /**
-     * GET /content/status?dialog=<dir>：全板内容联动总览（只读）。
-     *
-     * 每个 task 一行：库 key / 库版本 / md 指纹 / lock 记的那版（`changed` = 库内容变了）/ 有没有项目覆盖。
-     * 库缺失、索引坏、旧板没 lock 都是 **200 + 原因**（与 `/unit/brief` 同一口径：读不到不是 500）。
-     * 批量「恢复库默认」用它出清单与计数，避免面板拿 148 个节点各发一次请求。
-     */
-    {
-      match: (method, sub) => method === 'GET' && sub === '/content/status',
-      run: async (req, res, u) => {
-        const project = projectOf(u)
-        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        return await withLock(project, () => {
-          let loaded
-          try {
-            loaded = load(project)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
-          return sendJson(res, 200, contentStatusOf({
-            project, board: loaded.board, lib: ctx.lib, lock: ctx.lock, lockError: ctx.lockError,
-          }))
-        })
-      },
-    },
-    /**
-     * GET /content/diff?dialog=<dir>&id=<id>：单节点「项目覆盖 ↔ 库模板」逐段对比（只读）。
-     *
-     * 两侧文本都取**派工实际注入的那一份**：覆盖 = `_源/内容源/指令/<id>.md` 原文；
-     * 库侧 = 库 md 渲染出的提示词（库里没定义 / md 为空 → 空串，**不再回落节卡**）。
-     * 没有项目覆盖时 `source='template'`、`hunks=[]`，响应里仍带 `lib.text` 供「库模板预览」。
-     */
-    {
-      match: (method, sub) => method === 'GET' && sub === '/content/diff',
-      run: async (req, res, u) => {
-        const project = projectOf(u)
-        const id = u.searchParams.get('id') ?? ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
-        return await withLock(project, () => {
-          let loaded
-          try {
-            loaded = load(project)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          const node = loaded.board.nodes.find((n) => n.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块节点没有本节内容（只有任务节点能对比）：' + id)
-          if (!isSafeInstructionId(id)) {
-            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
-          }
-          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
-          return sendJson(res, 200, contentDiffOf({
-            project, board: loaded.board, unit: node, scenario: ctx.scenario, lib: ctx.lib, lock: ctx.lock,
-          }))
-        })
-      },
-    },
-    /**
-     * POST /content/merge：按段号采纳库侧内容，写回项目覆盖文件（**唯一的差异采纳写入口**）。
-     *
-     * 防"对着旧内容合"：必须带对比时两侧的 sha1（`mineSha1` / `libSha1`），任一与当前不符 → 409 让面板重对比。
-     * 段号只是上次 `GET /content/diff` 的序号，不落到文件里；合完的全文写回 `_源/内容源/指令/<id>.md`，
-     * 行尾沿用原覆盖（CRLF 不会被改成 LF）。合出来纯空白 → 删文件（与 POST /unit/instruction 空白口径一致）。
-     */
-    {
-      match: (method, sub) => method === 'POST' && sub === '/content/merge',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        const id = typeof body.id === 'string' ? body.id : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
-        const rawHunks = body.hunks
-        if (!Array.isArray(rawHunks)) return sendErr(res, 400, '需要 hunks（要采纳的差异段号数组）')
-        if (rawHunks.length === 0) {
-          return sendErr(res, 400, '至少要选一段差异再采纳；一段都不选等于什么都不做')
-        }
-        if (rawHunks.length > 500) return sendErr(res, 400, '一次最多采纳 500 段差异')
-        const adopt: number[] = []
-        for (const x of rawHunks) {
-          if (typeof x !== 'number' || !Number.isInteger(x)) {
-            return sendErr(res, 400, 'hunks 里只能放整数段号：' + JSON.stringify(x))
-          }
-          adopt.push(x)
-        }
-        const mineSha1 = typeof body.mineSha1 === 'string' ? body.mineSha1 : ''
-        const libSha1 = typeof body.libSha1 === 'string' ? body.libSha1 : ''
-        if (mineSha1 === '' || libSha1 === '') {
-          return sendErr(res, 400, '需要 mineSha1、libSha1（对比时两侧的指纹，用来防"对着旧内容合"）')
-        }
-        return await withLock(project, () => {
-          let loaded
-          try {
-            loaded = load(project)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          const node = loaded.board.nodes.find((n) => n.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          if (node.type !== 'task') return sendErr(res, 400, '模块节点没有本节内容（只有任务节点能写）：' + id)
-          if (!isSafeInstructionId(id)) {
-            return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当文件名：' + id)
-          }
-          const ctx = libraryAndLockOf(loaded.board, deps.scenarioRoots)
-          const view = contentDiffOf({
-            project, board: loaded.board, unit: node, scenario: ctx.scenario, lib: ctx.lib, lock: ctx.lock,
-          })
-          if (view.source !== 'custom') {
-            return sendErr(res, 409, '这个节点没有项目覆盖（当前生效的就是库默认）：没有可采纳的差异。'
-              + '要改就在「本节内容要求」里写并保存；要跟随库就什么都不用做。')
-          }
-          if (view.mine.sha1 !== mineSha1) {
-            return sendErr(res, 409, '项目覆盖在对比之后被改过（可能刚保存过、或被外部编辑器改过），请重新对比再采纳',
-              { mineSha1: view.mine.sha1 })
-          }
-          const libNowSha1 = sha1OfText(view.lib.text)
-          if (libNowSha1 !== libSha1) {
-            return sendErr(res, 409, '库模板在对比之后变了，请重新对比再采纳', { libSha1: libNowSha1 })
-          }
-          let merged
-          try {
-            merged = applyHunks(view.mine.text, view.lib.text, adopt)
-          } catch (e) {
-            return sendErr(res, 400, errText(e))
-          }
-          // 合出来是纯空白 = 回到"没有覆盖"（与空白保存同一口径）：删文件，不留空覆盖
-          if (merged.text.trim() === '') {
-            let removed = false
-            try {
-              removed = removeInstructionText(project, id)
-            } catch (e) {
-              return sendErr(res, 500, '清空指令文件失败：' + errText(e))
-            }
-            appendEvent(project, {
-              kind: 'unit_instruction', id, bytes: 0, mode: 'merge', reason: 'blank',
-              adopted: merged.adopted, kept: merged.kept, total: merged.total,
-            })
-            return sendJson(res, 200, {
-              ok: true, source: 'template', removed, adopted: merged.adopted, kept: merged.kept,
-              total: merged.total, changed: true, approximate: merged.approximate,
-            })
-          }
-          let written = 0
-          try {
-            written = writeInstructionText(project, id, merged.text)
-          } catch (e) {
-            return sendErr(res, 500, '写指令文件失败：' + errText(e))
-          }
-          appendEvent(project, {
-            kind: 'unit_instruction', id, bytes: written, mode: 'merge',
-            adopted: merged.adopted, kept: merged.kept, total: merged.total,
-          })
-          return sendJson(res, 200, {
-            ok: true, source: 'custom', bytes: written, sha1: sha1OfText(merged.text),
-            adopted: merged.adopted, kept: merged.kept, total: merged.total,
-            changed: merged.text !== view.mine.text, approximate: merged.approximate,
-          })
-        })
-      },
-    },
-    /**
-     * POST /content/batch-reset：批量「恢复库默认」（= 删这些节点的项目覆盖文件）。
-     *
-     * **必须显式给 ids**（与 `/unit/complete` 同一道防误触）：不带 ids 或空数组 → 400。
-     * 逐个判：节点不存在 / 模块节点 / id 非法 → 进 `skipped` 并说原因；
-     * 文件本来就不在 → 进 `untouched`（已经是库默认态，不算错）。不动板子（不是板子数据）。
-     */
-    {
-      match: (method, sub) => method === 'POST' && sub === '/content/batch-reset',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog')
-        const rawIds = body.ids
-        if (!Array.isArray(rawIds) || rawIds.length === 0) {
-          return sendErr(res, 400, '需要 ids（要恢复库默认的节点 id 列表）；不带 ids 的批量恢复等于误触，已拒绝')
-        }
-        if (rawIds.length > 500) return sendErr(res, 400, '一次最多恢复 500 个节点')
-        return await withLock(project, () => {
-          let loaded
-          try {
-            loaded = load(project)
-          } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, errText(e))
-          }
-          const byId = new Map(loaded.board.nodes.map((n) => [n.id, n]))
-          const reset: string[] = []
-          const untouched: string[] = []
-          const skipped: Array<{ id: string; reason: string }> = []
-          const seen = new Set<string>()
-          for (const raw of rawIds) {
-            if (typeof raw !== 'string' || raw.trim() === '') {
-              skipped.push({ id: String(raw), reason: '不是合法的节点 id（空串/非字符串）' })
-              continue
-            }
-            const nid = raw
-            if (seen.has(nid)) continue
-            seen.add(nid)
-            const node = byId.get(nid)
-            if (node == null) { skipped.push({ id: nid, reason: '节点不存在' }); continue }
-            if (node.type !== 'task') { skipped.push({ id: nid, reason: '模块节点没有本节内容' }); continue }
-            if (!isSafeInstructionId(nid)) {
-              skipped.push({ id: nid, reason: 'id 含路径分隔符或非法字符，不能当文件名' })
-              continue
-            }
-            let removed = false
-            try {
-              removed = removeInstructionText(project, nid)
-            } catch (e) {
-              skipped.push({ id: nid, reason: '删文件失败：' + errText(e) })
-              continue
-            }
-            if (!removed) { untouched.push(nid); continue }
-            appendEvent(project, { kind: 'unit_instruction', id: nid, bytes: 0, mode: 'reset', reason: 'batch' })
-            reset.push(nid)
-          }
-          return sendJson(res, 200, {
-            ok: true, reset, untouched, skipped, version: loaded.board.version,
-          })
         })
       },
     },

@@ -4,13 +4,12 @@
 import { createElement as h } from 'react'
 import { API, apiPost } from './http.js'
 import { VersionsPage } from './versions.js'
-import { ImportPage } from './import.js'
 import { RevisionCenterModal } from './revision.js'
 import { DeliverableModal } from './deliverable-modal.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal } from './cloudsync-modal.js'
 import { DepView, OutlineDrawer, Tree, clampCtxMenuPos, countSubtree, findModById, hasDoingInMod, stepCollapseModTree, stepExpandModTree, type CtxMenuState } from './work-tree.js'
-import { ContentLinkSheet, ProjectSearchModal, type ActiveSearch } from './search-modal.js'
+import { ProjectSearchModal, type ActiveSearch } from './search-modal.js'
 import { LogSheet, SEL_KEY, writeSel } from './log-sheet.js'
 import { Drawer, nodeKindOf } from './unit-panel.js'
 import { ProjectCoverPanel, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
@@ -19,15 +18,13 @@ import { AbortModal, AddUnitModal, MoveUnitModal, PickFilesModal, ReclaimModal, 
 import { InfoHelpButton, STAGE_TEXT, Sheet, UiIcon, type AuditData, type MaterialCard, type Mod, type Node, type RState } from './ui-shared.js'
 import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
-import type { FreezeSummary } from '../gatelogic.js'
 import type { SwThemeMode, SwThemePref, WorkImBridge } from './index-theme-host.js'
 
-export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch) => Promise<boolean>; freezeUnit: (id: string) => Promise<void>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch) => Promise<boolean>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -40,7 +37,7 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
 }; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
-  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
+  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
   return [
 h('div', { className: 'sw-scroll' },
               h('div', { className: 'sw-canvas' },
@@ -129,7 +126,7 @@ h('div', { className: 'sw-scroll' },
                   overlay: true,
                   onClose: closeSel,
                 })
-                : h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel }))
+                : h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel }))
               : null
   ]
 }
@@ -154,7 +151,7 @@ outlineOpen && showOutlineDrawerBtn
   ]
 }
 
-export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; contentLink: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; freezeInfo: FreezeSummary | null; libOpen: boolean; matchLibAddPrereqs: boolean; matchLibApplying: boolean; matchLibErr: string; matchLibLoading: boolean; matchLibOpen: boolean; matchLibOverwrite: boolean; matchLibPreview: {
+export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; matchLibAddPrereqs: boolean; matchLibApplying: boolean; matchLibErr: string; matchLibLoading: boolean; matchLibOpen: boolean; matchLibOverwrite: boolean; matchLibPreview: {
     scanned: number
     matched: number
     willApply: number
@@ -177,12 +174,11 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
       skillsCount: number
       acceptanceCount: number
     }>
-  } | null; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; planPresetRefresh: () => Promise<void>; pollCloudAutoState: () => Promise<void>; presetSheet: any; props: {
+  } | null; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; pollCloudAutoState: () => Promise<void>; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -194,7 +190,7 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; regen: boolean; regenAffected: () => Promise<void>; regenRow: (id: string) => unknown; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setContentLink: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setLibOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibAddPrereqs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibApplying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibErr: (value: (string) | ((prev: string) => string)) => void; setMatchLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOverwrite: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibPreview: (value: ({
+}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setMatchLibAddPrereqs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibApplying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibErr: (value: (string) | ((prev: string) => string)) => void; setMatchLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOverwrite: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibPreview: (value: ({
     scanned: number
     matched: number
     willApply: number
@@ -263,8 +259,8 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
       skillsCount: number
       acceptanceCount: number
     }>
-  } | null)) => void; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRegen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
-  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
+  } | null)) => void; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
+  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
   return [
 matchLibOpen
       ? (() => {
@@ -859,90 +855,6 @@ matchLibOpen
         toast: props.toast,
       })
       : null,
-    // 库维护（已冻结）：这个项目的节点表 ↔ 节点库对齐。
-    // R13：入口挪到首页项目行的「库维护」，项目顶栏不再常驻；逐节对比/重置在节点内容区。
-    libOpen
-      ? h(Sheet, {
-        key: 'libmgr',
-        title: '库维护（已冻结）',
-        sub: '这个项目的节点表与节点库对齐（同步与版本入口）',
-        onClose: () => setLibOpen(false),
-      },
-        h('div', { className: 'sw-form' },
-          h('div', { className: 'sw-field' },
-            h('button', {
-              className: 'sw-btn pri',
-              disabled: pending['preset'] || state == null,
-              title: '按项目绑定的节点库同步节点表：新增缺失、更新结构、把多出来的标为已取消（不动已产出内容与确认状态）',
-              onClick: () => { setLibOpen(false); void planPresetRefresh() },
-            }, '采纳库变更（已冻结）'),
-          ),
-          h('div', { className: 'sw-field' },
-            h('button', {
-              className: 'sw-btn',
-              disabled: state == null,
-              title: '看全项目：哪些节点有项目覆盖、哪些节点的库内容变了；可批量按节点库重置',
-              onClick: () => { setLibOpen(false); setContentLink(true) },
-            }, '本项目节点变更总览'),
-          ),
-          h('div', { className: 'sw-hint' },
-            '「采纳库变更」只改节点表结构/开关，不动已产出内容；「本项目节点变更总览」看哪些节被本项目改过、哪些节的库内容更新了。',
-            '逐节的「对比节点库 / 按节点库重置」在节点内容区里（点节点即见），这里不再重复放。'),
-        ),
-      )
-      : null,
-    // B2「节点库变更总览」：全板总览 + 批量按节点库重置（弹层自己拉 /content/status，不占 /state）
-    contentLink
-      ? h(ContentLinkSheet, {
-        key: 'contentlink',
-        dir: path,
-        onClose: () => setContentLink(false),
-        toast: props.toast,
-      })
-      : null,
-    // §⑥/§⑦「重生成受影响项」：先列清单 + 说清会发生什么，再点确认（不做静默全量重跑）
-    regen && freezeInfo != null
-      ? h(Sheet, {
-        key: 'regen',
-        title: '重生成受影响项',
-        sub: String(freezeInfo.ids.length) + ' 个受影响',
-        onClose: () => setRegen(false),
-        footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' },
-            freezeInfo.todo.length === 0
-              ? '没有可直接批量重新生成的节点：人工/表单节点点下面一行，逐项处理'
-              : '批量重新生成用现有「打回」接口（理由写：清单口径变更）；点任一行可跳到该节点'),
-          h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-btn', disabled: pending['regen'], onClick: () => setRegen(false) }, '取消'),
-          h('button', {
-            className: 'sw-btn pri',
-            disabled: pending['regen'] || freezeInfo.todo.length === 0,
-            title: freezeInfo.todo.length === 0
-              ? '没有可批量重新生成的节点（人工/表单节点需逐项点）'
-              : '把 ' + String(freezeInfo.todo.length) + ' 个节点重新生成「待生成/重新生成」，下一轮派工挑中',
-            onClick: () => { void regenAffected() },
-          }, pending['regen'] ? '重新生成中…' : '重新生成 ' + String(freezeInfo.todo.length) + ' 个待重生成'),
-        ),
-      },
-        h('div', { className: 'sw-form2' },
-          h('div', { className: 'sw-form-hint' },
-            '变更类型 structure：按新基线重跑的节点先重新生成「待生成」（下一轮派工挑中）；确认口径不受影响的可以不动。'),
-          h('div', { className: 'sw-sect-h' }, '将重新生成 ' + String(freezeInfo.todo.length) + ' 个'),
-          freezeInfo.todo.length === 0
-            ? h('div', { className: 'sw-hint' }, '没有普通节点实例可批量重新生成。')
-            : h('div', { className: 'sw-regen' }, ...freezeInfo.todo.map((id) => regenRow(id))),
-          freezeInfo.retreated === 0 ? null : h('div', { className: 'sw-sect-h' }, '已重新生成待生成 ' + String(freezeInfo.retreated) + ' 个（跳过）'),
-          freezeInfo.skipIds.length === 0
-            ? null
-            : h('div', { className: 'sw-sect-h' }, '需逐项点 ' + String(freezeInfo.skipIds.length) + ' 个（人工/表单节点，批量重新生成会把它们置阻塞）'),
-          freezeInfo.skipIds.length === 0
-            ? null
-            : h('div', { className: 'sw-regen' }, ...freezeInfo.skipIds.map((id) => regenRow(id))),
-        ),
-      )
-      : null,
-    // 「采纳库变更（已冻结）」= 按 lock 逐项升级（D 批）：四组差异 + 点名采纳，不再整包覆盖
-    presetSheet,
     moving == null
       ? null
       : h(MoveUnitModal, {
@@ -1006,12 +918,11 @@ matchLibOpen
   ]
 }
 
-export function renderWorkOverlaysPart2(ctx: { closedRef: { current: boolean }; docFormat: DocFormatRecord | null; importOpen: boolean; inlineDirtyRef: { current: boolean }; mods: Mod[]; nodeById: any; path: any; pendingSwitchSel: { kind: 'sel'; id: string | null } | { kind: 'back' } | null; pickSearchHit: (item: SearchResultItem, occurrence: number) => void; props: {
+export function renderWorkOverlaysPart2(ctx: { closedRef: { current: boolean }; docFormat: DocFormatRecord | null; inlineDirtyRef: { current: boolean }; mods: Mod[]; nodeById: any; path: any; pendingSwitchSel: { kind: 'sel'; id: string | null } | { kind: 'back' } | null; pickSearchHit: (item: SearchResultItem, occurrence: number) => void; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -1023,8 +934,8 @@ export function renderWorkOverlaysPart2(ctx: { closedRef: { current: boolean }; 
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refreshAfterLocalMutation: () => Promise<void>; revisionOpen: boolean; searchBusy: boolean; searchCase: boolean; searchContentOnly: boolean; searchErr: string; searchFocusTrigger: { mode: 'search' | 'replace'; seq: number }; searchIncludeSvg: boolean; searchOpen: boolean; searchQuery: string; searchReplaceMode: boolean; searchRes: SearchResult | null; setImportOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPendingSwitchSel: (value: ({ kind: 'sel'; id: string | null } | { kind: 'back' } | null) | ((prev: { kind: 'sel'; id: string | null } | { kind: 'back' } | null) => { kind: 'sel'; id: string | null } | { kind: 'back' } | null)) => void; setRevisionOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRevisionOpenCount: (value: (number) | ((prev: number) => number)) => void; setSearchBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchContentOnly: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchErr: (value: (string) | ((prev: string) => string)) => void; setSearchFocusTrigger: (value: ({ mode: 'search' | 'replace'; seq: number }) | ((prev: { mode: 'search' | 'replace'; seq: number }) => { mode: 'search' | 'replace'; seq: number })) => void; setSearchIncludeSvg: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchQuery: (value: (string) | ((prev: string) => string)) => void; setSearchReplaceMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchRes: (value: (SearchResult | null) | ((prev: SearchResult | null) => SearchResult | null)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setVersionsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; state: RState | null; toggleVersionsFullscreen: () => void; units: any; versionsFullscreen: boolean; versionsInitialNodeId: string; versionsOpen: boolean }): any {
-  const { closedRef, docFormat, importOpen, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setImportOpen, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen } = ctx
+}; refreshAfterLocalMutation: () => Promise<void>; revisionOpen: boolean; searchBusy: boolean; searchCase: boolean; searchContentOnly: boolean; searchErr: string; searchFocusTrigger: { mode: 'search' | 'replace'; seq: number }; searchIncludeSvg: boolean; searchOpen: boolean; searchQuery: string; searchReplaceMode: boolean; searchRes: SearchResult | null; setPendingSwitchSel: (value: ({ kind: 'sel'; id: string | null } | { kind: 'back' } | null) | ((prev: { kind: 'sel'; id: string | null } | { kind: 'back' } | null) => { kind: 'sel'; id: string | null } | { kind: 'back' } | null)) => void; setRevisionOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRevisionOpenCount: (value: (number) | ((prev: number) => number)) => void; setSearchBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchContentOnly: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchErr: (value: (string) | ((prev: string) => string)) => void; setSearchFocusTrigger: (value: ({ mode: 'search' | 'replace'; seq: number }) | ((prev: { mode: 'search' | 'replace'; seq: number }) => { mode: 'search' | 'replace'; seq: number })) => void; setSearchIncludeSvg: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchQuery: (value: (string) | ((prev: string) => string)) => void; setSearchReplaceMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchRes: (value: (SearchResult | null) | ((prev: SearchResult | null) => SearchResult | null)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setVersionsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; state: RState | null; toggleVersionsFullscreen: () => void; units: any; versionsFullscreen: boolean; versionsInitialNodeId: string; versionsOpen: boolean }): any {
+  const { closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen } = ctx
   return [
 pendingSwitchSel != null
       ? h('div', {
@@ -1130,9 +1041,6 @@ pendingSwitchSel != null
           setSearchFocusTrigger((prev) => ({ mode: 'replace', seq: prev.seq + 1 }))
         },
       })
-      : null,
-    importOpen
-      ? h(ImportPage, { key: 'import-modal', dir: path, toast: props.toast, onBack: () => setImportOpen(false) })
       : null,
     versionsOpen
       ? h('div', {

@@ -2,6 +2,23 @@
  * OOXML 排版规格契约、物理单位换算、PNG/JPEG/SVG 图像尺寸解析、行内富文本词法与 ZIP 打包器（docout 层）。
  */
 import { deflateRawSync, deflateSync } from 'node:zlib'
+import { buildZip, crc32 } from '../zip.js'
+import {
+  computeEmfAsymmetricCrop,
+  computePngAsymmetricCrop,
+  parseImageInfo,
+  resolveCroppedImageDims,
+  type ImageCropRect,
+  type ImageInfo,
+} from '../imgmeta.js'
+export {
+  computeEmfAsymmetricCrop,
+  computePngAsymmetricCrop,
+  parseImageInfo,
+  resolveCroppedImageDims,
+  type ImageCropRect,
+  type ImageInfo,
+} from '../imgmeta.js'
 import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import type { CoverLineSpec, DocBlock, DocHeaderStyle, DocHeadingStyle, DocSpec } from '../docgen.js'
 import type { TableCellBorders, TableCellSpec, TableColAlign } from '../tablemerge.js'
@@ -433,234 +450,7 @@ export function escXml(s: string): string {
     .replace(/'/g, '&apos;')
 }
 
-/* ================================ 图片尺寸解析 ================================ */
-
-/** OOXML `<a:srcRect>` 无损裁边比例（单位：1/100000，范围 0..100000） */
-export interface ImageCropRect {
-  l: number
-  t: number
-  r: number
-  b: number
-}
-
-export interface ImageInfo {
-  ext: 'png' | 'jpeg' | 'gif' | 'svg' | 'emf' | 'wmf' | 'bmp'
-  contentType: string
-  widthPx: number
-  heightPx: number
-  crop?: ImageCropRect
-  /** 仅当 parseImageInfo 已对 widthPx/heightPx 扣减过 crop 时记录未裁切原尺寸，供显式裁切覆写时无损重算 */
-  rawWidthPx?: number
-  rawHeightPx?: number
-}
-
-/** 按最终生效的 effectiveCrop 计算图片用于排版宽高比的像素尺寸（杜绝重复扣减或压扁变形） */
-export function resolveCroppedImageDims(
-  info: ImageInfo,
-  effectiveCrop: ImageCropRect | undefined,
-): { widthPx: number; heightPx: number } {
-  if (effectiveCrop == null) {
-    return {
-      widthPx: info.rawWidthPx ?? info.widthPx,
-      heightPx: info.rawHeightPx ?? info.heightPx,
-    }
-  }
-  if (info.crop != null && effectiveCrop === info.crop) {
-    return { widthPx: info.widthPx, heightPx: info.heightPx }
-  }
-  const baseW = info.rawWidthPx ?? info.widthPx
-  const baseH = info.rawHeightPx ?? info.heightPx
-  const effWFrac = (100_000 - effectiveCrop.l - effectiveCrop.r) / 100_000
-  const effHFrac = (100_000 - effectiveCrop.t - effectiveCrop.b) / 100_000
-  if (effWFrac <= 0 || effHFrac <= 0) return { widthPx: baseW, heightPx: baseH }
-  return {
-    widthPx: Math.max(1, Math.round(baseW * effWFrac)),
-    heightPx: Math.max(1, Math.round(baseH * effHFrac)),
-  }
-}
-
-/**
- * 纯二进制检测标准 EMF 文件的 `rclFrame` 相对真实绘制边界 `rclBounds` 是否存在显著水平非对称空白，
- * 若命中则返回安全的 OOXML `<a:srcRect>` 无损裁边参数（单位 1/100000，四边各留 1% 呼吸边距）；
- * 对非 EMF、头字段缺失、严重越界（> ±3%）、对称留白或正常填满画布的 EMF 一律返回 `undefined`（零误裁）。
- */
-export function computeEmfAsymmetricCrop(bytes: Uint8Array): ImageCropRect | undefined {
-  if (
-    bytes.length < 88 ||
-    bytes[40] !== 0x20 || bytes[41] !== 0x45 || bytes[42] !== 0x4d || bytes[43] !== 0x46
-  ) {
-    return undefined
-  }
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  if (dv.getUint32(0, true) !== 1) return undefined
-
-  const cbSize = dv.getUint32(4, true)
-  const bLeft = dv.getInt32(8, true)
-  const bTop = dv.getInt32(12, true)
-  const bRight = dv.getInt32(16, true)
-  const bBottom = dv.getInt32(20, true)
-  const fLeft = dv.getInt32(24, true)
-  const fTop = dv.getInt32(28, true)
-  const fRight = dv.getInt32(32, true)
-  const fBottom = dv.getInt32(36, true)
-  const devCx = dv.getInt32(72, true)
-  const devCy = dv.getInt32(76, true)
-  const mmCx = dv.getInt32(80, true)
-  const mmCy = dv.getInt32(84, true)
-
-  const frameW = fRight - fLeft
-  const frameH = fBottom - fTop
-  const boundsW = bRight - bLeft
-  const boundsH = bBottom - bTop
-  if (frameW <= 0 || frameH <= 0 || boundsW <= 0 || boundsH <= 0) return undefined
-  if (devCx <= 0 || devCy <= 0) return undefined
-
-  // 优先读取 EMF v2+ 的 szlMicrometers（偏移 100..107，微米）降低整数毫米舍入误差，否则回退 szlMillimeters
-  let scaleX = 0
-  let scaleY = 0
-  if (bytes.length >= 108 && cbSize >= 108) {
-    const umCx = dv.getInt32(100, true)
-    const umCy = dv.getInt32(104, true)
-    if (umCx > 0 && umCy > 0) {
-      scaleX = (umCx / 10) / devCx
-      scaleY = (umCy / 10) / devCy
-    }
-  }
-  if (scaleX <= 0 || scaleY <= 0) {
-    if (mmCx <= 0 || mmCy <= 0) return undefined
-    scaleX = (mmCx * 100) / devCx
-    scaleY = (mmCy * 100) / devCy
-  }
-
-  const bLeftMm100 = bLeft * scaleX
-  const bRightMm100 = bRight * scaleX
-  const bTopMm100 = bTop * scaleY
-  const bBottomMm100 = bBottom * scaleY
-
-  if (bRightMm100 <= bLeftMm100 || bBottomMm100 <= bTopMm100) return undefined
-  // 允许 ±3% 整数毫米舍入与 rclBounds 闭区间 +1px 误差，严重越界则判定异常坐标系放弃裁切
-  const tolX = frameW * 0.03
-  const tolY = frameH * 0.03
-  if (
-    bLeftMm100 < fLeft - tolX ||
-    bRightMm100 > fRight + tolX ||
-    bTopMm100 < fTop - tolY ||
-    bBottomMm100 > fBottom + tolY
-  ) {
-    return undefined
-  }
-
-  const clampedLeft = Math.max(fLeft, Math.min(fRight, bLeftMm100))
-  const clampedRight = Math.max(fLeft, Math.min(fRight, bRightMm100))
-  const clampedTop = Math.max(fTop, Math.min(fBottom, bTopMm100))
-  const clampedBottom = Math.max(fTop, Math.min(fBottom, bBottomMm100))
-  if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) return undefined
-
-  const leftMarginRatio = (clampedLeft - fLeft) / frameW
-  const rightMarginRatio = (fRight - clampedRight) / frameW
-  const topMarginRatio = (clampedTop - fTop) / frameH
-  const bottomMarginRatio = (fBottom - clampedBottom) / frameH
-
-  if (
-    leftMarginRatio + rightMarginRatio >= 0.95 ||
-    topMarginRatio + bottomMarginRatio >= 0.95
-  ) {
-    return undefined
-  }
-  if (
-    Math.abs(leftMarginRatio - rightMarginRatio) < 0.08 ||
-    Math.max(leftMarginRatio, rightMarginRatio) < 0.12
-  ) {
-    return undefined
-  }
-
-  const l = Math.round(Math.max(0, leftMarginRatio - 0.01) * 100_000)
-  const t = Math.round(Math.max(0, topMarginRatio - 0.01) * 100_000)
-  const r = Math.round(Math.max(0, rightMarginRatio - 0.01) * 100_000)
-  const b = Math.round(Math.max(0, bottomMarginRatio - 0.01) * 100_000)
-
-  if (l + r >= 95_000 || t + b >= 95_000) return undefined
-  if (l <= 0 && t <= 0 && r <= 0 && b <= 0) return undefined
-  return { l, t, r, b }
-}
-
-const UTF8_DEC = new TextDecoder('utf-8', { fatal: false })
-
-function parseSvgLengthPx(raw: string | undefined): number | null {
-  if (raw == null) return null
-  const s = raw.trim()
-  if (s === '' || s.endsWith('%')) return null
-  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*(px|pt|cm|mm|in|pc)?$/i.exec(s)
-  if (m == null) return null
-  const v = Number(m[1])
-  if (!Number.isFinite(v) || v <= 0) return null
-  const unit = (m[2] ?? 'px').toLowerCase()
-  switch (unit) {
-    case 'pt': return v * (96 / 72)
-    case 'cm': return v * (96 / 2.54)
-    case 'mm': return v * (96 / 25.4)
-    case 'in': return v * 96
-    case 'pc': return v * 16
-    default: return v
-  }
-}
-
-function parseSvgImageInfo(bytes: Uint8Array): ImageInfo | null {
-  const probeLen = Math.min(bytes.length, 2048)
-  const probe = UTF8_DEC.decode(bytes.subarray(0, probeLen)).replace(/^\uFEFF/, '').trimStart()
-  if (!probe.startsWith('<')) return null
-  if (!/<svg(?=[\s>/])/i.test(probe)) return null
-  const headText = bytes.length > probeLen
-    ? UTF8_DEC.decode(bytes.subarray(0, Math.min(bytes.length, 8192))).replace(/^\uFEFF/, '')
-    : probe
-  const tagMatch = /<svg\b((?:"[^"]*"|'[^']*'|[^'">])*)>/i.exec(headText)
-  if (tagMatch == null) return null
-  const attrs = tagMatch[1] ?? ''
-
-  const wMatch = /(?:^|\s)width\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
-  const hMatch = /(?:^|\s)height\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
-  const vbMatch = /(?:^|\s)viewBox\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
-
-  const attrW = parseSvgLengthPx(wMatch?.[1] ?? wMatch?.[2])
-  const attrH = parseSvgLengthPx(hMatch?.[1] ?? hMatch?.[2])
-
-  let vbW: number | null = null
-  let vbH: number | null = null
-  const vbRaw = (vbMatch?.[1] ?? vbMatch?.[2] ?? '').trim()
-  if (vbRaw !== '') {
-    const nums = vbRaw.split(/[\s,]+/).map(Number)
-    if (nums.length >= 4 && Number.isFinite(nums[2]) && Number.isFinite(nums[3]) && nums[2] > 0 && nums[3] > 0) {
-      vbW = nums[2]
-      vbH = nums[3]
-    }
-  }
-
-  let widthPx: number
-  let heightPx: number
-  if (attrW != null && attrH != null) {
-    widthPx = attrW
-    heightPx = attrH
-  } else if (attrW != null) {
-    widthPx = attrW
-    heightPx = vbW != null && vbH != null ? attrW * (vbH / vbW) : (vbH ?? 800)
-  } else if (attrH != null) {
-    heightPx = attrH
-    widthPx = vbW != null && vbH != null ? attrH * (vbW / vbH) : (vbW ?? 1200)
-  } else if (vbW != null && vbH != null) {
-    widthPx = vbW
-    heightPx = vbH
-  } else {
-    widthPx = 1200
-    heightPx = 800
-  }
-
-  return {
-    ext: 'svg',
-    contentType: 'image/svg+xml',
-    widthPx: Math.max(1, Math.round(widthPx)),
-    heightPx: Math.max(1, Math.round(heightPx)),
-  }
-}
+/* ================================ 图片兜底与尺寸计算 ================================ */
 
 let cachedFallback1x1Png: Uint8Array | null = null
 
@@ -696,143 +486,6 @@ export function getFallback1x1Png(): Uint8Array {
   total.set(cIend, off)
   cachedFallback1x1Png = total
   return total
-}
-
-/** 纯字节解析 PNG / JPEG / GIF / BMP / EMF / WMF / SVG 原始像素宽高 */
-export function parseImageInfo(bytes: Uint8Array): ImageInfo | null {
-  if (bytes.length < 10) return null
-  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width@16, height@20 (BE)
-  if (
-    bytes.length >= 24 &&
-    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
-    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
-  ) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    const widthPx = dv.getUint32(16, false)
-    const heightPx = dv.getUint32(20, false)
-    if (widthPx > 0 && heightPx > 0) {
-      return { ext: 'png', contentType: 'image/png', widthPx, heightPx }
-    }
-    return null
-  }
-  // GIF: GIF87a / GIF89a, width@6, height@8 (LE)
-  if (
-    bytes.length >= 10 &&
-    bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38 &&
-    (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61
-  ) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    const widthPx = dv.getUint16(6, true)
-    const heightPx = dv.getUint16(8, true)
-    if (widthPx > 0 && heightPx > 0) {
-      return { ext: 'gif', contentType: 'image/gif', widthPx, heightPx }
-    }
-    return null
-  }
-  // BMP: 'BM' (42 4D), width@18 (int32 LE), height@22 (int32 LE, 可负表示 top-down)
-  if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    const widthPx = dv.getInt32(18, true)
-    const heightPx = Math.abs(dv.getInt32(22, true))
-    if (widthPx > 0 && heightPx > 0) {
-      return { ext: 'bmp', contentType: 'image/bmp', widthPx, heightPx }
-    }
-    return null
-  }
-  // EMF (Enhanced Metafile): length>=88, EMR_HEADER(1)@0..3 (uint32 LE), ' EMF'@40..43
-  if (
-    bytes.length >= 88 &&
-    bytes[40] === 0x20 && bytes[41] === 0x45 && bytes[42] === 0x4d && bytes[43] === 0x46
-  ) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    if (dv.getUint32(0, true) === 1) {
-      // 优先读取 rclFrame (offset 24..39, 0.01 mm 单位) 按 96 DPI 换算
-      const frameW = dv.getInt32(32, true) - dv.getInt32(24, true)
-      const frameH = dv.getInt32(36, true) - dv.getInt32(28, true)
-      let widthPx = 0
-      let heightPx = 0
-      if (frameW > 0 && frameH > 0) {
-        widthPx = Math.max(1, Math.round(((frameW / 100) / 25.4) * 96))
-        heightPx = Math.max(1, Math.round(((frameH / 100) / 25.4) * 96))
-      } else {
-        // 回退读取 rclBounds (offset 8..23, 像素坐标)
-        const boundsW = dv.getInt32(16, true) - dv.getInt32(8, true)
-        const boundsH = dv.getInt32(20, true) - dv.getInt32(12, true)
-        if (boundsW > 0 && boundsH > 0) {
-          widthPx = boundsW
-          heightPx = boundsH
-        } else {
-          widthPx = 800
-          heightPx = 600
-        }
-      }
-      const rawWidthPx = widthPx
-      const rawHeightPx = heightPx
-      const crop = computeEmfAsymmetricCrop(bytes)
-      if (crop != null) {
-        const effWFrac = (100_000 - crop.l - crop.r) / 100_000
-        const effHFrac = (100_000 - crop.t - crop.b) / 100_000
-        if (effWFrac > 0 && effHFrac > 0) {
-          widthPx = Math.max(1, Math.round(rawWidthPx * effWFrac))
-          heightPx = Math.max(1, Math.round(rawHeightPx * effHFrac))
-        }
-      }
-      return {
-        ext: 'emf',
-        contentType: 'image/x-emf',
-        widthPx,
-        heightPx,
-        ...(crop != null ? { crop, rawWidthPx, rawHeightPx } : {}),
-      }
-    }
-  }
-  // WMF (Aldus Placeable Metafile): length>=22, key=0x9AC6CDD7@0..3 (uint32 LE)
-  if (bytes.length >= 22) {
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    if (dv.getUint32(0, true) === 0x9ac6cdd7) {
-      const left = dv.getInt16(6, true)
-      const top = dv.getInt16(8, true)
-      const right = dv.getInt16(10, true)
-      const bottom = dv.getInt16(12, true)
-      const rawInch = dv.getUint16(14, true)
-      const inch = rawInch > 0 ? rawInch : 1440
-      const wUnits = Math.abs(right - left)
-      const hUnits = Math.abs(bottom - top)
-      const widthPx = wUnits > 0 && hUnits > 0 ? Math.max(1, Math.round((wUnits / inch) * 96)) : 800
-      const heightPx = wUnits > 0 && hUnits > 0 ? Math.max(1, Math.round((hUnits / inch) * 96)) : 600
-      return { ext: 'wmf', contentType: 'image/x-wmf', widthPx, heightPx }
-    }
-  }
-  // JPEG: FF D8 ... SOF0..SOF15 (except C4, C8, CC)
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    let offset = 2
-    while (offset + 4 < bytes.length) {
-      if (bytes[offset] !== 0xff) { offset += 1; continue }
-      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1
-      if (offset >= bytes.length) break
-      const marker = bytes[offset]
-      offset += 1
-      if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) continue
-      if (offset + 2 > bytes.length) break
-      const segLen = (bytes[offset] << 8) | bytes[offset + 1]
-      if (segLen < 2 || offset + segLen > bytes.length) break
-      const isSof =
-        (marker >= 0xc0 && marker <= 0xc3) ||
-        (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) ||
-        (marker >= 0xcd && marker <= 0xcf)
-      if (isSof && segLen >= 7) {
-        const heightPx = (bytes[offset + 3] << 8) | bytes[offset + 4]
-        const widthPx = (bytes[offset + 5] << 8) | bytes[offset + 6]
-        if (widthPx > 0 && heightPx > 0) {
-          return { ext: 'jpeg', contentType: 'image/jpeg', widthPx, heightPx }
-        }
-        return null
-      }
-      offset += segLen
-    }
-  }
-  return parseSvgImageInfo(bytes)
 }
 
 /**
@@ -1148,27 +801,7 @@ export function parseInlineRichText(text: string): InlineRun[] {
   return out
 }
 
-/* ================================ 纯内存 ZIP 打包器 ================================ */
-
-const CRC32_TABLE = (() => {
-  const t = new Uint32Array(256)
-  for (let i = 0; i < 256; i += 1) {
-    let c = i
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
-    }
-    t[i] = c >>> 0
-  }
-  return t
-})()
-
-function crc32(data: Uint8Array): number {
-  let c = 0xffffffff
-  for (let i = 0; i < data.length; i += 1) {
-    c = CRC32_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8)
-  }
-  return (c ^ 0xffffffff) >>> 0
-}
+/* ================================ 纯内存 ZIP 打包器（收归 src/zip.ts） ================================ */
 
 export const UTF8_ENC = new TextEncoder()
 
@@ -1182,85 +815,14 @@ export function defaultCompress(data: Uint8Array): Uint8Array {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
 }
 
-export function packZip(entries: ZipInputEntry[], compress: (data: Uint8Array) => Uint8Array): Uint8Array {
-  const localParts: Uint8Array[] = []
-  const cdParts: Uint8Array[] = []
-  let offset = 0
+const DETERMINISTIC_ZIP_MTIME = new Date(2024, 0, 1, 0, 0, 0)
 
-  // 固定 DOS 时间戳（确定性输出）
-  const modTime = 0x0000
-  const modDate = 0x5821 // 2024-01-01
-
-  for (const e of entries) {
-    const nameBytes = UTF8_ENC.encode(e.name)
-    const uncomp = e.data
-    const crc = crc32(uncomp)
-    const comp = uncomp.length > 0 ? compress(uncomp) : uncomp
-    const useDeflate = comp.length < uncomp.length
-    const method = useDeflate ? 8 : 0
-    const payload = useDeflate ? comp : uncomp
-    const flags = 0x0800 // UTF-8 filename
-
-    const lfh = new Uint8Array(30)
-    const lv = new DataView(lfh.buffer)
-    lv.setUint32(0, 0x04034b50, true)
-    lv.setUint16(4, 20, true)
-    lv.setUint16(6, flags, true)
-    lv.setUint16(8, method, true)
-    lv.setUint16(10, modTime, true)
-    lv.setUint16(12, modDate, true)
-    lv.setUint32(14, crc, true)
-    lv.setUint32(18, payload.length, true)
-    lv.setUint32(22, uncomp.length, true)
-    lv.setUint16(26, nameBytes.length, true)
-    lv.setUint16(28, 0, true)
-    localParts.push(lfh, nameBytes, payload)
-
-    const cdh = new Uint8Array(46)
-    const cv = new DataView(cdh.buffer)
-    cv.setUint32(0, 0x02014b50, true)
-    cv.setUint16(4, 20, true)
-    cv.setUint16(6, 20, true)
-    cv.setUint16(8, flags, true)
-    cv.setUint16(10, method, true)
-    cv.setUint16(12, modTime, true)
-    cv.setUint16(14, modDate, true)
-    cv.setUint32(16, crc, true)
-    cv.setUint32(20, payload.length, true)
-    cv.setUint32(24, uncomp.length, true)
-    cv.setUint16(28, nameBytes.length, true)
-    cv.setUint16(30, 0, true)
-    cv.setUint16(32, 0, true)
-    cv.setUint16(34, 0, true)
-    cv.setUint16(36, 0, true)
-    cv.setUint32(38, 0, true)
-    cv.setUint32(42, offset, true)
-    cdParts.push(cdh, nameBytes)
-
-    offset += 30 + nameBytes.length + payload.length
-  }
-
-  let cdSize = 0
-  for (const p of cdParts) cdSize += p.length
-
-  const eocd = new Uint8Array(22)
-  const ev = new DataView(eocd.buffer)
-  ev.setUint32(0, 0x06054b50, true)
-  ev.setUint16(4, 0, true)
-  ev.setUint16(6, 0, true)
-  ev.setUint16(8, entries.length, true)
-  ev.setUint16(10, entries.length, true)
-  ev.setUint32(12, cdSize, true)
-  ev.setUint32(16, offset, true)
-  ev.setUint16(20, 0, true)
-
-  const totalLen = offset + cdSize + 22
-  const out = new Uint8Array(totalLen)
-  let pos = 0
-  for (const p of localParts) { out.set(p, pos); pos += p.length }
-  for (const p of cdParts) { out.set(p, pos); pos += p.length }
-  out.set(eocd, pos)
-  return out
+export function packZip(
+  entries: readonly ZipInputEntry[],
+  compress: (data: Uint8Array) => Uint8Array = defaultCompress,
+): Uint8Array {
+  const buf = buildZip(entries, { compress, defaultMtime: DETERMINISTIC_ZIP_MTIME })
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
 }
 
 /* ================================ XML 片段构建 ================================ */

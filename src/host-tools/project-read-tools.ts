@@ -17,7 +17,16 @@ import { headingNumbersOf } from '../outline.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario } from '../scenario.js'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
-import { listTemplateVars } from '../snippet.js'
+import { listTemplateVars, resolveSnippetDir } from '../snippet.js'
+import {
+  SCRIPT_CMD_PREFIX,
+  collectUnitScriptDepsSummary,
+  isScriptCmd,
+  readLibraryScriptText,
+  readProjectScriptText,
+  scriptIdOfCmd,
+} from '../scriptrunner.js'
+import { UNIT_SCRIPT_COMPACT_HINT } from './node-authoring-guide.js'
 import { load, readAllEvents } from '../store.js'
 import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
 import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
@@ -1001,6 +1010,36 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           confirmed: { type: 'boolean' },
           outputRel: { type: 'string' },
           templateSource: { type: 'string' },
+          scriptSource: { type: 'string' },
+          scriptText: { type: 'string' },
+          scriptHint: { type: 'string' },
+          scriptDeps: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string', required: true },
+                title: { type: 'string', required: true },
+                files: {
+                  type: 'array',
+                  required: true,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      rel: { type: 'string', required: true },
+                      name: { type: 'string', required: true },
+                      ext: { type: 'string', required: true },
+                      exists: { type: 'boolean', required: true },
+                      bytes: { type: 'integer', required: true },
+                      isMain: { type: 'boolean', required: true },
+                    },
+                  },
+                },
+              },
+            },
+          },
           content: { type: 'string' },
           totalChars: { type: 'integer' },
           truncated: { type: 'boolean' },
@@ -1172,6 +1211,24 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           lines.push('', `## 关联素材（${mats.length} 项）`)
           for (const m of mats) {
             lines.push(`- ${m.name}（${m.exists ? `${m.bytes} B` : '缺失'}，${m.rel}）`)
+          }
+        }
+        if (value.scriptSource != null || value.scriptText != null) {
+          lines.push('', `## 脚本直出配置（来源：${value.scriptSource ?? 'none'}）`)
+          if (Array.isArray(value.scriptDeps) && value.scriptDeps.length > 0) {
+            lines.push('### 前置依赖可读文件清单（ctx.deps）')
+            for (const dep of value.scriptDeps) {
+              const fDesc = dep.files.length > 0
+                ? dep.files.map((f) => `${f.rel}（${f.exists ? `${f.bytes}B` : '未就绪'}${f.isMain ? '·主' : '·附'}）`).join('、')
+                : '无声明文件'
+              lines.push(`- ${dep.title}（${dep.id}）：${fDesc}`)
+            }
+          }
+          if (value.scriptHint) lines.push('', `> ${value.scriptHint}`)
+          if (value.scriptText) {
+            lines.push('', '```javascript', value.scriptText, '```')
+          } else {
+            lines.push('', '（当前尚未编写直出脚本源码）')
           }
         }
         const notes = value.notes ?? []
@@ -1519,6 +1576,36 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
 
       const specs = resolveSpecsFor(target, fullOutText, 1200)
 
+      // 若为脚本直出节点（或显式 includeSpec），返回生效脚本源码、来源、前置依赖文件清单与 ctx 速查
+      let scriptSource: string | undefined
+      let scriptText: string | undefined
+      let scriptDeps: ReturnType<typeof collectUnitScriptDepsSummary> | undefined
+      let scriptHint: string | undefined
+      if (target.type === 'task' && target.form == null) {
+        const projJs = readProjectScriptText(projectDir, target.id)
+        const hasProjJs = projJs != null && projJs.trim() !== ''
+        const isJsNode = target.mode === 'fixed' && (isScriptCmd(target.cmd) || hasProjJs)
+        if (isJsNode || wantSpecExplicit) {
+          if (isJsNode) {
+            if (hasProjJs) {
+              scriptSource = 'project-override'
+              scriptText = projJs as string
+            } else {
+              const sid = scriptIdOfCmd(target.cmd)
+              const scForScript = deps.resolveScenario?.(board) ?? resolveBoardScenario(board, deps.scenarioRoots)
+              const loc = resolveSnippetDir({ scenario: scForScript, cardDir: deps.driver?.cardDir ?? '', configured: deps.driver?.snippetDir })
+              const libJs = sid !== '' && loc.dir !== '' ? readLibraryScriptText(loc.dir, sid) : null
+              scriptSource = sid !== '' ? SCRIPT_CMD_PREFIX + sid : 'none'
+              scriptText = libJs ?? ''
+            }
+            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target)
+            scriptHint = UNIT_SCRIPT_COMPACT_HINT
+          } else if (wantSpecExplicit && Array.isArray(target.deps) && target.deps.length > 0) {
+            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target)
+          }
+        }
+      }
+
       return {
         ok: true,
         project: projectDir,
@@ -1529,6 +1616,10 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         confirmed: target.confirmed === true,
         outputRel: out.rel,
         ...(templateSource != null ? { templateSource } : {}),
+        ...(scriptSource != null ? { scriptSource } : {}),
+        ...(scriptText != null ? { scriptText } : {}),
+        ...(scriptHint != null ? { scriptHint } : {}),
+        ...(scriptDeps != null ? { scriptDeps } : {}),
         content,
         totalChars,
         truncated,

@@ -16,7 +16,7 @@
 import { isAbsolute, posix as pathPosix, resolve, win32 as pathWin32 } from 'node:path'
 
 import { outputAbs, projectKey } from './artifact.js'
-import { canRead, canWrite, resolvePrivateSkillMd, scopeOf, type ScopeSpec } from './scope.js'
+import { canRead, canWrite, canonicalScopePath, resolvePrivateSkillMd, scopeOf, type ScopeSpec } from './scope.js'
 import type { Unit } from './schema.js'
 
 /** 单会话写后即时自检提示上限（防止模型反复修稿陷入死循环） */
@@ -33,7 +33,14 @@ export interface ReadScope {
   targetMdPaths?: string[]
   /** 本会话已下发的写后自检提示次数（上限 MAX_DRAFT_LINT_HINTS） */
   draftLintHints?: number
+  /** 已中止/超时回收封锁态（Fail-Closed）：一旦置位，`denialOf` 对任何工具调用一律首行直接拒绝 */
+  aborted?: boolean
+  /** 中止封锁态拒绝文案 */
+  abortedReason?: string
 }
+
+export const DEFAULT_ABORTED_SCOPE_REASON =
+  '[工作台/沙箱] 当前子代理任务已中止或超时回收，禁止继续执行任何工具操作'
 
 /** childId → 范围；没登记 = 不拦（主代理等） */
 const scopes = new Map<string, ReadScope>()
@@ -41,6 +48,19 @@ const scopes = new Map<string, ReadScope>()
 export function setReadScope(childId: string, scope: ReadScope): void {
   if (childId === '') return
   scopes.set(childId, scope)
+}
+
+export function markReadScopeAborted(childId: string, reason?: string): void {
+  const id = String(childId ?? '').trim()
+  if (id === '') return
+  const scope = scopes.get(id)
+  if (scope == null) return
+  const cleanReason = String(reason ?? '').trim()
+  scopes.set(id, {
+    ...scope,
+    aborted: true,
+    abortedReason: cleanReason !== '' ? cleanReason : DEFAULT_ABORTED_SCOPE_REASON,
+  })
 }
 
 export function clearReadScope(childId: string): void {
@@ -325,18 +345,34 @@ function pickPath(args: Record<string, unknown>): string {
   return ''
 }
 
-/** 命令串里的绝对路径 + `..` 越界片段（只做"挡随手"级别的预检） */
+const UNC_PATH_PREFIX_RE = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/
+
+/** 命令串里的绝对路径（含 Windows/POSIX UNC 路径）+ `..` 越界片段（只做"挡随手"级别的预检） */
 export function shellPathsOf(command: string, cwd: string): string[] {
   const out: string[] = []
   const add = (p: string): void => {
     const clean = p.trim().replace(/[),.;"'`]+$/, '')
     if (clean === '') return
-    out.push(isAbsolute(clean) ? clean : resolve(cwd, clean))
+    out.push(isAbsolute(clean) || UNC_PATH_PREFIX_RE.test(clean) ? clean : resolve(cwd, clean))
   }
-  // 优先抽取引号包裹的 Windows 绝对路径（兼容含空格目录如 "C:\Program Files\...\python.exe"），并禁止跨越第二个盘符冒号或误吃 URL 协议（://）
+  // 优先抽取引号包裹的 Windows 绝对路径、UNC 路径与 `..` 路径，避免误吃含空格路径或 URL 协议（://）
   const rest = command
     .replace(
       /(?:"([A-Za-z]:(?!\/\/)[\\/][^"'`|&;<>:]+)"|'([A-Za-z]:(?!\/\/)[\\/][^"'`|&;<>:]+)')/g,
+      (_m, dq: string | undefined, sq: string | undefined) => {
+        add(dq ?? sq ?? '')
+        return ' '
+      },
+    )
+    .replace(
+      /(?:"(\\\\[^\\/\s"'`|&;<>]+[\\/][^"'`|&;<>]+)"|'(\\\\[^\\/\s"'`|&;<>]+[\\/][^"'`|&;<>]+)')/g,
+      (_m, dq: string | undefined, sq: string | undefined) => {
+        add(dq ?? sq ?? '')
+        return ' '
+      },
+    )
+    .replace(
+      /(?:"(\/\/[^\\/\s"'`|&;<>:]+[\\/][^"'`|&;<>]+)"|'(\/\/[^\\/\s"'`|&;<>:]+[\\/][^"'`|&;<>]+)')/g,
       (_m, dq: string | undefined, sq: string | undefined) => {
         add(dq ?? sq ?? '')
         return ' '
@@ -351,6 +387,9 @@ export function shellPathsOf(command: string, cwd: string): string[] {
     )
   // 前置非字母数字边界 + 排除 `://` URL 协议（避免从 file:/// / http:// / https:// / ws:// 误截 e:///、p://、s://，同时保留 file:///E:/secret/a.txt 中的真实盘符路径 E:/secret/a.txt）
   for (const m of rest.matchAll(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)[\\/][^\s"'`|&;<>)]*/g)) add(m[0])
+  // Windows 反斜杠 UNC 路径（\\server\share...）与正斜杠 UNC 路径（//server/share...，前导字符排除 `:` 与 `/` 防误伤 http:// / https:// / file:///）
+  for (const m of rest.matchAll(/(?:^|[\s"'=(,:>])(\\\\[^\\/\s"'`|&;<>]+[\\/][^\s"'`|&;<>),]+)/g)) add(m[1])
+  for (const m of rest.matchAll(/(?:^|[\s"'=(,>])(\/\/[^\\/\s"'`|&;<>:]+[\\/][^\s"'`|&;<>),]+)/g)) add(m[1])
   if (cwd.startsWith('/')) {
     for (const m of rest.matchAll(/(?:^|[\s"'=(,:>])(\/[^\s"'`|&;<>),]+)/g)) {
       if (!m[1].startsWith('//')) add(m[1])
@@ -448,7 +487,7 @@ function collectShellClauses(command: string): ShellClauseItem[] {
     if (ch === '"') {
       inDouble = true
       const ahead = command.slice(i + 1)
-      doubleIsWinPath = /^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|(?:\.plan-board|素材库|_源|成果)(?:[\\/]|"))/.test(ahead)
+      doubleIsWinPath = /^(?:[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|(?:\.plan-board|素材库|_源|成果)(?:[\\/]|"))/.test(ahead)
       continue
     }
     if (ch === ';' || ch === '\n' || ch === '\r') {
@@ -580,9 +619,9 @@ function isInsideOrEqual(rootDir: string, targetPath: string): boolean {
   const rootRaw = String(rootDir ?? '').trim()
   const targetRaw = String(targetPath ?? '').trim()
   if (rootRaw === '' || targetRaw === '') return false
-  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const root = norm(rootRaw)
-  const target = norm(targetRaw)
+  const root = canonicalScopePath(rootRaw)
+  const target = canonicalScopePath(targetRaw)
+  if (root === '' || target === '') return false
   return target === root || target.startsWith(root + '/')
 }
 
@@ -596,16 +635,17 @@ export function isProtectedProjectReadSource(project: string, absPath: string): 
   const projRaw = String(project ?? '').trim()
   const absRaw = String(absPath ?? '').trim()
   if (projRaw === '' || absRaw === '') return false
+  const matchesRel = (root: string, target: string): boolean => {
+    if (root === '' || target === '' || !target.startsWith(root + '/')) return false
+    const rel = target.slice(root.length + 1)
+    if (rel === '_源/项目信息清单.md' || /^_源\/表单_[^/]+\.md$/.test(rel)) return true
+    if (/^_源\/(?:内容源\/)?节\/[^/]+\.md$/.test(rel)) return true
+    if (rel === '.plan-board' || rel.startsWith('.plan-board/')) return true
+    if (rel === '素材库' || rel.startsWith('素材库/')) return true
+    return false
+  }
   const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const root = norm(projRaw)
-  const target = norm(absRaw)
-  if (!target.startsWith(root + '/')) return false
-  const rel = target.slice(root.length + 1)
-  if (rel === '_源/项目信息清单.md' || /^_源\/表单_[^/]+\.md$/.test(rel)) return true
-  if (/^_源\/(?:内容源\/)?节\/[^/]+\.md$/.test(rel)) return true
-  if (rel === '.plan-board' || rel.startsWith('.plan-board/')) return true
-  if (rel === '素材库' || rel.startsWith('素材库/')) return true
-  return false
+  return matchesRel(norm(projRaw), norm(absRaw)) || matchesRel(canonicalScopePath(projRaw), canonicalScopePath(absRaw))
 }
 
 /** 规则 A：校验命令中命中的只读列举/读取子句，所有路径严格要求命中 `canRead`（不因 `canWrite(projectRoot)` 豁免） */
@@ -663,7 +703,7 @@ const UNIX_RUNTIME_INTERPRETER_RE = /^(?:python(?:\d+(?:\.\d+)*)?|pypy\d*|pip(?:
  */
 export function isTrustedRuntimeExecutable(absPath: string): boolean {
   const raw = String(absPath ?? '').trim()
-  if (raw === '') return false
+  if (raw === '' || raw.startsWith('\\\\') || raw.startsWith('//')) return false
 
   if (/^[A-Za-z]:[\\/]/.test(raw)) {
     const norm = pathWin32.normalize(raw).replace(/\\/g, '/')
@@ -738,6 +778,10 @@ export interface DenialInput {
  *  4. `pwsh`：命令里出现范围外路径就拒（脚本内部仍拦不住）。
  */
 export function denialOf(scope: ReadScope, input: DenialInput): string | undefined {
+  if (scope.aborted === true) {
+    const r = String(scope.abortedReason ?? '').trim()
+    return r !== '' ? r : DEFAULT_ABORTED_SCOPE_REASON
+  }
   const name = String(input.name ?? '').trim().toLowerCase()
   const args = input.args != null && typeof input.args === 'object' && !Array.isArray(input.args)
     ? input.args as Record<string, unknown>
@@ -900,6 +944,51 @@ export function imThreadTurnOf(scopeProject: string | undefined | null, threadId
 export function imThreadActiveSessionOf(scopeProject: string | undefined | null, threadId: string | undefined | null): string {
   const tk = imThreadTurnKey(scopeProject, threadId)
   return tk === '' ? '' : (imThreadSessions[tk] ?? '')
+}
+
+/** 清理单条 IM 会话线程被删除后的线程轮次、活跃会话与旧 session 轮次状态残留 */
+export function clearImThreadTurnState(scopeProject: string, threadId: string, sessionId?: string): void {
+  const tk = imThreadTurnKey(scopeProject, threadId)
+  const activeSid = tk !== '' ? String(imThreadSessions[tk] ?? '').trim() : ''
+  if (tk !== '') {
+    delete imThreadTurns[tk]
+    delete imThreadSessions[tk]
+  }
+  const sids = new Set<string>()
+  const passedSid = String(sessionId ?? '').trim()
+  if (passedSid !== '') sids.add(passedSid)
+  if (activeSid !== '') sids.add(activeSid)
+  for (const sid of sids) {
+    delete imChatTurns[sid]
+    imChatGuards.delete(sid)
+  }
+}
+
+/** 清理指定项目关联的 IM 线程轮次与活跃会话索引残留（项目重命名或删除时调用，绝不触碰 __home__ 与其他项目） */
+export function clearImThreadStateForProject(scopeProject: string): number {
+  const raw = String(scopeProject ?? '').trim()
+  if (raw === '' || raw === '__home__') return 0
+  const targetP = projectKey(raw).replace(/\\/g, '/').replace(/\/+$/, '')
+  if (targetP === '') return 0
+  const matchesKey = (tk: string): boolean => {
+    const nl = tk.indexOf('\n')
+    const p = nl >= 0 ? tk.slice(0, nl) : tk
+    return p === targetP || p.startsWith(targetP + '/')
+  }
+  const seen = new Set<string>()
+  for (const k of Object.keys(imThreadTurns)) {
+    if (matchesKey(k)) {
+      delete imThreadTurns[k]
+      seen.add(k)
+    }
+  }
+  for (const k of Object.keys(imThreadSessions)) {
+    if (matchesKey(k)) {
+      delete imThreadSessions[k]
+      seen.add(k)
+    }
+  }
+  return seen.size
 }
 
 function isInsideProtectedDir(absPath: string, rootDir: string): boolean {

@@ -30,6 +30,7 @@ import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { parseInlineRichRuns, FORMAT_CHANGED_EVENT, invalidateEffectiveFormatCache, loadEffectiveFormat } from './doc-render.js'
 import { stampName } from './unit-content.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
+import { SW_OPEN_IM_SCRIPT_ASSIST_EVENT, type OpenImScriptAssistDetail } from './script-editor.js'
 import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
@@ -37,9 +38,9 @@ import { WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-pan
 import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useHorizontalScrollEnhancer, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
-import { currentBaselineVersion, depsActionOf, isRegenReasons, staleTip, type FreezeSummary } from '../gatelogic.js'
+import { depsActionOf, isRegenReasons } from '../gatelogic.js'
 import { orderedModChildren } from '../headingnum.js'
-import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, type PresetPlan, type PresetSel, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
+import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
@@ -99,7 +100,6 @@ function Work(props: {
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -331,14 +331,8 @@ function Work(props: {
    * v0.16.1：旧的「选材 / 管理」两个页签与「按路径导入」独立弹层都已并入这一个页面。
    */
   const [picking, setPicking] = useState<{ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null>(null)
-  /** §⑦/§⑥：上一轮留底的结论（面板按钮 / 顶部提示条 / 重生成清单都吃它） */
-  const [freezeInfo, setFreezeInfo] = useState<FreezeSummary | null>(null)
   /** 上游依赖变更轻提醒条：用户点 × 临时收起 */
   const [depsBarClosed, setDepsBarClosed] = useState(false)
-  /** 「重生成受影响项」确认弹层 */
-  const [regen, setRegen] = useState(false)
-  /** B2「节点库变更总览」弹层：全板库内容 ↔ 项目覆盖总览 + 批量按节点库重置 */
-  const [contentLink, setContentLink] = useState(false)
   /** Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节 */
   const [matchLibOpen, setMatchLibOpen] = useState(false)
   const [matchLibLoading, setMatchLibLoading] = useState(false)
@@ -370,19 +364,12 @@ function Work(props: {
       acceptanceCount: number
     }>
   } | null>(null)
-  /** 库维护（已冻结）：从首页项目行的「库维护」进来时直接弹开（startLib） */
-  const [libOpen, setLibOpen] = useState(props.startLib === true)
   /** R8：/audit 只读数据（缓存一次，详情切换不重复拉） */
   const [audit, setAudit] = useState<AuditData | null>(null)
   const [auditErr, setAuditErr] = useState('')
   /** R14：逐节 token 消耗（节点 id → 用量）；接口自己带会话级缓存，没读到的下一轮补 */
   const [usage, setUsage] = useState<Record<string, TokUsage>>({})
   const auditLoaded = useRef(false)
-  /** P4「采纳库变更（已冻结）」：dryRun 拿到的计划（非 null = 弹层打开）；确认失败的原因留在弹层里 */
-  const [presetPlan, setPresetPlan] = useState<PresetPlan | null>(null)
-  const [presetErr, setPresetErr] = useState('')
-  /** D 批：弹层里的勾选态（`structure` / 每个 key / 每个 optional slot） */
-  const [presetSel, setPresetSel] = useState<PresetSel>({ structure: false, keys: {}, slots: {} })
   const midRef = useRef<HTMLDivElement | null>(null)
   /** 用户主动关掉了详情（窄屏抽屉的 ×）：本轮不再自动选中，免得关了又弹回来 */
   const closedRef = useRef(false)
@@ -413,8 +400,6 @@ function Work(props: {
     setVersionsInitialNodeId(nodeId)
     setVersionsOpen(true)
   }
-  /** v0.32.0：导入方案改成弹窗，不再整页替换工作台 */
-  const [importOpen, setImportOpen] = useState(false)
   const [kbProjOpen, setKbProjOpen] = useState(false)
   const [origLibOpen, setOrigLibOpen] = useState(false)
   const [runScopeOpen, setRunScopeOpen] = useState(false)
@@ -740,7 +725,6 @@ function Work(props: {
     if (sub === '/run') return 'run'
     if (sub === '/slots') return 'slots'
     if (sub === '/pause') return 'pause'
-    if (sub === '/fill') return 'fill'
     return 'post'
   }
 
@@ -772,7 +756,6 @@ function Work(props: {
           props.toast(shown)
           return
         }
-        if (sub === '/fill') props.toast('已补全：生成内容路径 +' + String(j.filled ?? 0) + '，写作要求 +' + String(j.cards ?? 0) + '，转人审 +' + String(j.human ?? 0))
         if (sub === '/run') {
           const n = String(j.count ?? '')
           if (j.scoped === true && typeof j.scopeCount === 'number') {
@@ -834,7 +817,7 @@ function Work(props: {
   }
 
   /** 确认 / 打回 / 单节生成：成功后 post 内部已 refresh，面板会就地更新 */
-  const { complete, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeUnit, gen, nodes, regenAffected, regenBy, regenDeps, reject, sign, units } = buildWorkActionsBlock4({ audit, freezeInfo, loadState, path, pending, post, props, refresh, reloadAudit, run, setBatchSel, setBatching, setFilter, setFreezeInfo, setRegen, state })
+  const { complete, doBatchRegen, doBatchRegenPicked, doBatchSign, gen, nodes, regenBy, regenDeps, reject, sign, units } = buildWorkActionsBlock4({ audit, path, pending, post, props, refresh, reloadAudit, run, setBatchSel, setBatching, setFilter, state })
   // ⚠️ 服务端新加的字段必须在这里映射进 Node，否则界面读到的永远是 undefined 兜底值
   //    （已经踩过两次：materials → 详情栏「补充内容（文件）」全空；note → 「节点备注」全空）
   const mods: Mod[] = useMemo(() => {
@@ -842,8 +825,6 @@ function Work(props: {
     // 新建的空项目会显示一套「第1章 项目概述 已确认」的假进度，还能对它点确认（服务端 404）。
     // 空态由渲染层统一给（见下方 sw-empty 分支）。
     if (units.length === 0) return []
-    /** 当前基线版本：stats 给了就用 stats，否则取各节点 baseline 的最大值（拿不到 = 0，tooltip 不编数） */
-    const curVer = currentBaselineVersion(units, state?.stats ?? null)
     const nodeDocById = new Map<string, boolean>()
     const orderById = new Map<string, number>()
     for (let i = 0; i < nodes.length; i += 1) {
@@ -872,9 +853,7 @@ function Work(props: {
       skills: u.skills ?? [],
       // 表单节点：声明给弹窗，answer 给信息页（老服务端不返回时保持 undefined）
       form: u.form ?? undefined, answer: u.answer ?? null,
-      // §⑥ 失效传播：老服务端没有 stale / baseline → false / null，徽标一律不显示（旧行为不变）
-      stale: u.stale === true,
-      staleTip: u.stale === true ? staleTip(u.baseline ?? null, curVer) : undefined,
+      stale: false,
       baseline: u.baseline ?? null,
       // 生成内容版本（v0.21.0）：标题行徽标直接吃这两个字段（不额外请求；老服务端没有 → 0/null）
       outputVersion: u.outputVersion ?? null,
@@ -883,6 +862,7 @@ function Work(props: {
       livePhase: typeof u.livePhase === 'string' && u.livePhase !== '' ? u.livePhase : undefined,
       liveAlert: u.liveAlert ?? null,
       scripted: u.scripted === true,
+      ...(typeof u.cmd === 'string' && u.cmd.trim() !== '' ? { cmd: u.cmd.trim() } : {}),
       deliverable: u.deliverable === true,
       ...(nodeDocById.get(u.id) === false ? { doc: false } : {}),
       // X10 / X2：待重确认 + 处理方式一律吃服务端字段（老服务端没有 → 按 none / undefined 兜底）
@@ -1160,7 +1140,7 @@ function Work(props: {
       setAsmPreviewOpen(true)
     }
   }
-  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage })
+  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
     className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls + (imDockWidth > 0 ? ' sw-im-docked' : ''),
@@ -1235,11 +1215,6 @@ function Work(props: {
               navIcon(['M3.5 2.5h6l3 3v8h-9z', 'M9 2.5v3.5h3.5', 'M5.5 9h5']),
               '原件库',
             ),
-            h('button', {
-              className: 'sw-btn sw-h1-tool sw-h1-desktool',
-              title: '导入方案：解析 docx 过程稿，与当前内容/某版合稿比对后逐节点采纳',
-              onClick: () => setImportOpen(true),
-            }, navIcon(['M8 2.5v7.2', 'M5.2 7l2.8 2.8L10.8 7', 'M3 11.5v1.8h10v-1.8']), '导入方案'),
           ),
           // 次级与全局工具组：切换布局 · 深色模式 · 云同步 · 配套材料（桌面靠右紧贴合稿预览，小屏随左侧轨道横滑）
           h('div', { className: 'sw-h1-out' },
@@ -1381,17 +1356,6 @@ function Work(props: {
               onWarn: () => { setSheetFocusWarn(true); setSheet('log') },
               onLog: () => { setSheetFocusWarn(false); setSheet('log') },
             }),
-            // §⑦ 留底结论：toast 会消失，这句"下一步做什么"留在顶部（structure 时带「重生成受影响项」）
-            freezeInfo == null
-              ? null
-              : h('div', { className: 'sw-freezebar' },
-                h('span', null, (freezeInfo.version > 0 ? '清单基线 v' + String(freezeInfo.version) + '：' : '清单：') + freezeInfo.hint),
-                freezeInfo.todo.length > 0
-                  ? h('button', { className: 'sw-mini', disabled: pending['regen'], onClick: () => setRegen(true) }, '重生成受影响项')
-                  : null,
-                h('span', { className: 'sw-grow' }),
-                h('button', { className: 'sw-x', title: '知道了（不再显示这条）', onClick: () => setFreezeInfo(null) }, '×'),
-              ),
             // 轻提醒可选条：上下两行紧凑结构（第 1 行：图标 + 精简文案 + 右上角关闭；第 2 行：两个操作按钮并排）
             depsBarClosed || blockingIds.size === 0
               ? null
@@ -1447,17 +1411,15 @@ function Work(props: {
                   h('div', { className: 'sw-toolbar-pri' },
                     !running
                       ? h('button', {
-                        className: 'sw-mini pri' + (dispatchable === 0 && needFill === 0 ? ' sw-tb-run-idle' : ''),
-                        disabled: pending['run'] || needFill > 0 || dispatchable === 0,
+                        className: 'sw-mini pri' + (dispatchable === 0 ? ' sw-tb-run-idle' : ''),
+                        disabled: pending['run'] || dispatchable === 0,
                         // Prompt 320：点击「开工」先弹出生成范围选择弹窗（默认全选，一键即可全量开跑，也支持局部选章）
                         onClick: () => setRunScopeOpen(true),
-                        title: needFill > 0
-                          ? '有 ' + String(needFill) + ' 个节点缺产物路径：先点右边「补全生成内容」'
-                          : (ready.length === 0
-                            ? (pausedUnits.length > 0
-                              ? '没有可派工的节点：' + String(pausedUnits.length) + ' 个阻塞（失败暂停）不会被开工捡到，点右边的「节点阻塞重试」'
-                              : '没有可派工的节点（都在跑/已完成/问答型）')
-                            : '一路派到底：一波最多 ' + String(ready.length) + ' 个（写池并发），跑完自动接下一波，直到没有可派节点'),
+                        title: ready.length === 0
+                          ? (pausedUnits.length > 0
+                            ? '没有可派工的节点：' + String(pausedUnits.length) + ' 个阻塞（失败暂停）不会被开工捡到，点右边的「节点阻塞重试」'
+                            : '没有可派工的节点（都在跑/已完成/问答型）')
+                          : '一路派到底：一波最多 ' + String(ready.length) + ' 个（写池并发），跑完自动接下一波，直到没有可派节点',
                       }, pending['run'] ? '…' : '开工')
                       : null,
                     running ? h('button', {
@@ -1490,7 +1452,6 @@ function Work(props: {
                         onClick: () => setReclaiming(true),
                       }, '节点出错重试')
                       : null,
-                    needFill > 0 ? h('button', { className: 'sw-mini', disabled: pending['fill'], title: '给缺生成内容路径/写作要求的节点补上', onClick: () => { void post('/fill', { apply: true }) } }, '补全生成内容') : null,
                     filter === '' ? null : h('span', { className: 'sw-filter-n' }, '筛出 ' + String(shownNodes.length) + ' 个'),
                   ),
                   h('div', { className: 'sw-seg', role: 'group', 'aria-label': '视图' },
@@ -1610,13 +1571,13 @@ function Work(props: {
               ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, freezeUnit, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
       ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
     // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
-    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, contentLink, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeInfo, libOpen, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, planPresetRefresh, pollCloudAutoState, presetSheet, props, reclaiming, refresh, refreshAfterLocalMutation, regen, regenAffected, regenRow, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setContentLink, setCtxMenu, setDelivInitId, setDelivOpen, setLibOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRegen, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
+    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
     asmPreviewOpen
       ? h(AssemblePreviewModal, {
         key: 'asm-preview',
@@ -1696,13 +1657,13 @@ function Work(props: {
         toast: props.toast,
       })
       : null,
-    ...renderWorkOverlaysPart2({ closedRef, docFormat, importOpen, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setImportOpen, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
+    ...renderWorkOverlaysPart2({ closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
     kbProjOpen
       ? h(ProjectKnowledgeModal, {
         key: 'proj-kb-modal',
         dir: path,
         projectName: state?.plan?.name ?? '',
-        nodes: units,
+        nodes: all,
         chapters: allModules.map((m) => ({ id: m.id, title: m.title })),
         toast: props.toast,
         onRefreshState: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
@@ -1891,8 +1852,6 @@ function Dock(props?: { sessionId?: string }): unknown {
   useEffect(() => { dialogRef.current = dialog }, [dialog])
   /** 记录上次是否为项目屏：仅在挂载与从首页进入项目屏时同步排序，点页签切换时不跳序 */
   const inProj = dialog != null
-  /** 进项目后是否直接把「库维护」弹层打开（首页项目行的「库维护」按钮） */
-  const [startLib, setStartLib] = useState(false)
   const [startDeliverableId, setStartDeliverableId] = useState('')
   const [startUnitId, setStartUnitId] = useState('')
   const [startView, setStartView] = useState<'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''>('')
@@ -1901,7 +1860,12 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [imOpen, setImOpen] = useState(false)
   const [imThreadId, setImThreadId] = useState('')
   const [imOpenSeq, setImOpenSeq] = useState(0)
-  const [imDraftReq, setImDraftReq] = useState<{ seq: number; text: string } | null>(null)
+  const [imDraftReq, setImDraftReq] = useState<{
+    seq: number
+    text: string
+    createNewThread?: boolean
+    threadTitle?: string
+  } | null>(null)
   const [pendingApprovals, setPendingApprovals] = useState<Array<{ project: string; threadId: string; count: number; earliestAt: number }>>([])
   const [approvalRefreshSeq, setApprovalRefreshSeq] = useState(0)
   const [workIm, setWorkIm] = useState<WorkImBridge | null>(null)
@@ -1989,7 +1953,29 @@ function Dock(props?: { sessionId?: string }): unknown {
         if (!r.ok || j.ok !== true || !Array.isArray(j.items)) return
         const m: Record<string, TabSummary> = {}
         for (const it of j.items) m[it.dir] = it
-        if (!stop) setSum(m)
+        if (!stop) {
+          setSum((prev) => {
+            const prevKeys = Object.keys(prev)
+            const nextKeys = Object.keys(m)
+            if (prevKeys.length !== nextKeys.length) return m
+            for (const k of nextKeys) {
+              const a = prev[k]
+              const b = m[k]
+              if (
+                a == null
+                || b == null
+                || a.dir !== b.dir
+                || a.name !== b.name
+                || a.running !== b.running
+                || a.total !== b.total
+                || a.done !== b.done
+                || a.blocked !== b.blocked
+                || a.exists !== b.exists
+              ) return m
+            }
+            return prev
+          })
+        }
         /**
          * v0.25.0：页签对应的项目目录被删（清空旧项目/手动删目录）→ 自动收掉这个页签。
          * 之前只标 error，页签永远留在那儿，点开就是"未读到节点表"。
@@ -2003,7 +1989,6 @@ function Dock(props?: { sessionId?: string }): unknown {
             const fb = remaining[0] ?? null
             writeCurrent(fb?.dir ?? null)
             setDialog(fb?.dir ?? null)
-            if (fb == null) setStartLib(false)
           }
           setTabs(remaining)
           setAllProjects((prev) => prev.filter((p) => !dead.includes(p.dir)))
@@ -2024,16 +2009,15 @@ function Dock(props?: { sessionId?: string }): unknown {
   }, [tabs.map((t) => t.dir).join('|')])
 
   /** 打开一个对话（从首页或「全部项目 ▾」）：自动从隐藏列表移出并恢复显示在页签条里 */
-  const open = (dir: string, name: string, opts?: { lib?: boolean }): void => {
+  const open = (dir: string, name: string): void => {
     if (dir === '') return
     writeCurrent(dir)
     setHiddenDirs((prev) => (prev.includes(dir) ? prev.filter((d) => d !== dir) : prev))
     const meta = allProjects.find((p) => p.dir === dir)
     setTabs((prev) => (prev.some((t) => t.dir === dir) ? prev : [meta ?? { dir, name }, ...prev]))
-    setStartLib(opts?.lib === true)
     setDialog(dir)
     if (dir !== dialog) {
-      toast(opts?.lib === true ? '已打开「' + name + '」的库维护' : '已打开「' + name + '」')
+      toast('已打开「' + name + '」')
     }
   }
 
@@ -2041,7 +2025,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   const openFromEntry = (
     dir: string,
     name: string,
-    opts?: { lib?: boolean; deliverableId?: string; unitId?: string; view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' },
+    opts?: { deliverableId?: string; unitId?: string; view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' },
   ): void => {
     setStartDeliverableId(opts?.deliverableId ?? '')
     setStartUnitId(opts?.unitId ?? '')
@@ -2049,7 +2033,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     if ((opts?.deliverableId ?? '') !== '' || (opts?.unitId ?? '') !== '' || (opts?.view ?? '') !== '') {
       setStartViewSeq((s) => s + 1)
     }
-    open(dir, name, opts)
+    open(dir, name)
   }
 
   /** Prompt 202：顶层统一打开「工作台助手」（首页与项目屏共用） */
@@ -2058,6 +2042,27 @@ function Dock(props?: { sessionId?: string }): unknown {
     setImOpenSeq((s) => s + 1)
     setImOpen(true)
   }
+
+  /** Prompt 460 / Prompt 467：脚本编辑器「AI 生成代码」一键呼出右侧并排工作台助手并新建专属会话 */
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onScriptAssist = (ev: Event): void => {
+      const detail = (ev as CustomEvent<OpenImScriptAssistDetail>).detail
+      const clean = typeof detail?.prompt === 'string' ? detail.prompt.trim() : ''
+      if (clean !== '') {
+        const cleanTitle = typeof detail?.threadTitle === 'string' ? detail.threadTitle.trim() : ''
+        setImDraftReq((prev) => ({
+          seq: (prev?.seq ?? 0) + 1,
+          text: clean,
+          ...(detail?.createNewThread === true ? { createNewThread: true } : {}),
+          ...(cleanTitle !== '' ? { threadTitle: cleanTitle } : {}),
+        }))
+      }
+      openIm('')
+    }
+    window.addEventListener(SW_OPEN_IM_SCRIPT_ASSIST_EVENT, onScriptAssist as EventListener)
+    return () => window.removeEventListener(SW_OPEN_IM_SCRIPT_ASSIST_EVENT, onScriptAssist as EventListener)
+  }, [])
 
   /** 轮询全工作台待审批会话（按最早待审批时间升序），驱动悬浮窗与项目栏闪动提醒 */
   useEffect(() => {
@@ -2069,7 +2074,22 @@ function Dock(props?: { sessionId?: string }): unknown {
           API + '/im/pending-approvals?_t=' + String(Date.now()),
         )
         if (!alive || j.ok !== true || !Array.isArray(j.items)) return
-        setPendingApprovals(j.items)
+        const nextItems = j.items
+        setPendingApprovals((prev) => {
+          if (prev.length === 0 && nextItems.length === 0) return prev
+          if (prev.length !== nextItems.length) return nextItems
+          for (let i = 0; i < nextItems.length; i += 1) {
+            const a = prev[i]
+            const b = nextItems[i]
+            if (
+              a.project !== b.project
+              || a.threadId !== b.threadId
+              || a.count !== b.count
+              || a.earliestAt !== b.earliestAt
+            ) return nextItems
+          }
+          return prev
+        })
       } catch { /* ignore */ }
     }
     void loadApprovals()
@@ -2190,7 +2210,6 @@ function Dock(props?: { sessionId?: string }): unknown {
   const pickTab = (t: ProjTab): void => {
     if (t.dir === dialog) return
     writeCurrent(t.dir)
-    setStartLib(false)
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
@@ -2205,9 +2224,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     setTabs(next)
     if (dir !== dialog) return
     const fallback = next[idx] ?? next[idx - 1] ?? null
-    if (fallback == null) { writeCurrent(null); setStartLib(false); setStartDeliverableId(''); setStartUnitId(''); setStartView(''); setDialog(null); return }
+    if (fallback == null) { writeCurrent(null); setStartDeliverableId(''); setStartUnitId(''); setStartView(''); setDialog(null); return }
     writeCurrent(fallback.dir)
-    setStartLib(false)
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
@@ -2217,7 +2235,6 @@ function Dock(props?: { sessionId?: string }): unknown {
   /** 回入口屏：清掉当前对话（下次启动就落在入口屏）。页签保留，回来点一下就能进。 */
   const back = (): void => {
     writeCurrent(null)
-    setStartLib(false)
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
@@ -2253,7 +2270,7 @@ function Dock(props?: { sessionId?: string }): unknown {
         : h('div', { className: 'sw-proj' },
           // key = 项目目录：切页签必须整块重挂，否则 Work 的 state 还是上一个项目的
           h(Work, {
-            key: dialog, dir: dialog, name: dialogName(dialog), toast, onBack: back, startLib,
+            key: dialog, dir: dialog, name: dialogName(dialog), toast, onBack: back,
             startDeliverableId, startUnitId, startView, startViewSeq, onOpenIm: openIm, onImBridge: handleImBridge,
             themeMode, themePref, hostDark, onChangeThemePref,
             // v0.24.3：页签条交给 Work 渲染在标题下方（不再压在标题上方）

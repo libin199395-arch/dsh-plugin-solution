@@ -26,6 +26,7 @@ import {
   resolve as resolvePath,
 } from 'node:path'
 import { inflight } from '../control.js'
+import { clearImThreadTurnState } from '../readscope.js'
 import { archiveImThreadBilling, HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME } from '../billing.js'
 import { cancelPendingConfirmAction, clearPendingConfirmsForThread, executePendingConfirmAction, getPendingConfirmStatus, listPendingApprovals } from '../host-tools.js'
 import { writeFileSyncRetry } from '../fsretry.js'
@@ -66,20 +67,15 @@ import {
 import {
   deleteImHistorySnapshot,
   fallbackHomeImHistoryDir,
-  mergeImHistoryMessages,
   mirrorHomeThreadsToShared,
   patchConfirmActionInHistory,
   projectImHistoryDir,
-  readImHistorySnapshot,
   sharedHomeImHistoryDir,
-  shouldMergeHistorySnapshotForSession,
-  type ImHistorySnapshot,
 } from '../imhistory.js'
 import {
   deleteImSessionSeed,
   fallbackHomeImSeedsDir,
   projectImSeedsDir,
-  readImSessionSeed,
   sharedHomeImSeedsDir,
 } from '../imseeds.js'
 import { isSafeInstructionId } from '../instruction.js'
@@ -107,6 +103,7 @@ import {
   attachmentBaseName,
   extractChatMessagesFromEvents,
   extractFullToolCallDetail,
+  extractLiveStreamStateFromEvents,
   formatDesensitizedDiagSummary,
   formatLivePhase,
   matchPendingToPersisted,
@@ -115,6 +112,7 @@ import {
   type ChatMessageItem,
   type ChatUiAction,
   type DiagAlert,
+  type LiveStreamState,
   type SessionMetrics,
 } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
@@ -140,55 +138,17 @@ import {
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
 import { createImSearchHandlers } from './im-search.js'
+import {
+  collectNotesByUnit,
+  getProjectImThreadsBase,
+  readThreadHistorySnapshot,
+  readThreadSeedEvents,
+  resolveDshHomeForIm,
+  resolveImSessionMessagesCached,
+} from './im-cache.js'
 
 export interface ImRouteCtx {
   deps: RouteDeps
-}
-
-interface ParsedUnitNote {
-  at: string
-  text: string
-  attachments: Array<{ name: string; bytes: number; sha1: string; ref?: string }>
-}
-
-function collectNotesByUnit(events: readonly Event[]): Map<string, ParsedUnitNote[]> {
-  const killedByUnit = new Map<string, Set<string>>()
-  for (const e of events) {
-    if (e.kind !== 'unit_note_deleted') continue
-    const id = typeof e.id === 'string' ? e.id : ''
-    const at = typeof e.at === 'string' ? e.at : ''
-    if (id === '' || at === '') continue
-    let set = killedByUnit.get(id)
-    if (set == null) {
-      set = new Set()
-      killedByUnit.set(id, set)
-    }
-    set.add(at)
-  }
-
-  const byUnit = new Map<string, ParsedUnitNote[]>()
-  for (const e of events) {
-    if (e.kind !== 'unit_note') continue
-    const id = typeof e.id === 'string' ? e.id : ''
-    const ts = typeof e.ts === 'string' ? e.ts : ''
-    if (id === '' || killedByUnit.get(id)?.has(ts)) continue
-    const text = typeof e.text === 'string' ? e.text : ''
-    const rawAtt = Array.isArray(e.attachments) ? e.attachments : []
-    const attachments = rawAtt
-      .map((x) => x as { name?: unknown; bytes?: unknown; sha1?: unknown; ref?: unknown })
-      .filter((x) => typeof x.name === 'string' && x.name !== '')
-      .map((x) => ({
-        name: String(x.name),
-        bytes: Number(x.bytes ?? 0) || 0,
-        sha1: String(x.sha1 ?? ''),
-        ...(typeof x.ref === 'string' && x.ref.trim() !== '' ? { ref: x.ref.trim() } : {}),
-      }))
-    if (text.trim() === '' && attachments.length === 0) continue
-    const list = byUnit.get(id) ?? []
-    list.push({ at: ts, text, attachments })
-    byUnit.set(id, list)
-  }
-  return byUnit
 }
 
 function toDiagAlert(alert: LiveProgressAlert | DiagAlert): DiagAlert {
@@ -280,9 +240,61 @@ function readEventsForSession(deps: RouteDeps, sessionId: string): readonly unkn
       if (Array.isArray(injected) && injected.length > 0) return injected
     } catch { /* 静默降级 */ }
   }
-  const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const dshHome = resolveDshHomeForIm(deps)
   const disk = readSessionLog(dshHome, sessionId)
   return disk.length > 0 ? disk : (live ?? [])
+}
+
+const INITIAL_LIVE_PHASE_TEXTS = new Set(['', '正在思考…', '正在准备执行', '正在启动审稿', '正在处理任务'])
+
+function readActiveEventsFast(deps: RouteDeps, sessionId: string): readonly unknown[] {
+  const sid = sessionId.trim()
+  if (sid === '') return []
+  const live = getLiveSessionEvents(sid, deps.driver)
+  if (live != null && live.length > 0) return live
+  if (typeof deps.readSessionEvents === 'function') {
+    try {
+      const injected = deps.readSessionEvents(sid)
+      if (Array.isArray(injected) && injected.length > 0) return injected
+    } catch { /* 静默降级 */ }
+  }
+  return []
+}
+
+function resolveLivePhaseText(
+  lp: LiveProgressEntry | null,
+  liveStreamPhase?: string,
+  extractedLastPhase?: string,
+): string {
+  const streamText = String(liveStreamPhase ?? '').trim()
+  if (streamText !== '') return streamText
+  const lpText = String(lp?.phaseText ?? '').trim()
+  const extText = String(extractedLastPhase ?? '').trim()
+  if (INITIAL_LIVE_PHASE_TEXTS.has(lpText) && extText !== '') return extText
+  return lpText
+}
+
+function withStreamingPreviewMessage(
+  messages: ChatMessageItem[],
+  liveStream: LiveStreamState | null,
+  model?: string | null,
+): ChatMessageItem[] {
+  if (liveStream == null) return messages
+  const hasText = liveStream.streamingText != null && liveStream.streamingText !== ''
+  const hasThinking = liveStream.streamingThinking != null && liveStream.streamingThinking !== ''
+  if (!hasText && !hasThinking) return messages
+  const modelStr = typeof model === 'string' && model.trim() !== '' ? model.trim() : ''
+  return [
+    ...messages,
+    {
+      id: 'im-streaming-live',
+      role: 'assistant',
+      text: liveStream.streamingText ?? '',
+      ...(hasThinking ? { thinking: liveStream.streamingThinking } : {}),
+      at: new Date().toISOString(),
+      ...(modelStr !== '' ? { model: modelStr } : {}),
+    },
+  ]
 }
 
 export function mergePendingMessages(persisted: ChatMessageItem[], pending: ChatMessageItem[]): ChatMessageItem[] {
@@ -357,43 +369,6 @@ function imScopeFromBody(body: Record<string, unknown>): string {
   const raw = a !== '' ? a : b
   if (raw === HOME_IM_SCOPE) return HOME_IM_SCOPE
   return raw !== '' && !isUncPath(raw) && isAbsolute(raw) ? raw : ''
-}
-
-function readThreadSeedEvents(
-  deps: RouteDeps,
-  scopeProject: string,
-  isHome: boolean,
-  threadId: string,
-  expectedSessionId?: string,
-): readonly unknown[] {
-  if (!isHome) {
-    return readImSessionSeed(projectImSeedsDir(scopeProject), threadId, expectedSessionId)?.events ?? []
-  }
-  const sharedSeed = readImSessionSeed(sharedHomeImSeedsDir(assetRootOf(deps)), threadId, expectedSessionId)
-  if (sharedSeed != null && sharedSeed.events.length > 0) return sharedSeed.events
-  const fallbackSeed = readImSessionSeed(fallbackHomeImSeedsDir(deps.stateDir), threadId, expectedSessionId)
-  return fallbackSeed?.events ?? []
-}
-
-function readThreadHistorySnapshot(
-  deps: RouteDeps,
-  scopeProject: string,
-  isHome: boolean,
-  threadId: string,
-): ImHistorySnapshot | null {
-  if (!isHome) {
-    return readImHistorySnapshot(projectImHistoryDir(scopeProject), threadId)
-  }
-  const sharedSnap = readImHistorySnapshot(sharedHomeImHistoryDir(assetRootOf(deps)), threadId)
-  const fallbackSnap = readImHistorySnapshot(fallbackHomeImHistoryDir(deps.stateDir), threadId)
-  if (sharedSnap != null && fallbackSnap != null) {
-    return {
-      ...sharedSnap,
-      messages: mergeImHistoryMessages(fallbackSnap.messages, sharedSnap.messages),
-      metrics: sharedSnap.metrics ?? fallbackSnap.metrics ?? null,
-    }
-  }
-  return sharedSnap ?? fallbackSnap
 }
 
 export function mergeMetricsWithSnapshot(
@@ -1310,17 +1285,17 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (project === '') return sendErr(res, 400, '需要 project 查询参数（项目根绝对路径或 __home__）')
         const isHome = project === HOME_IM_SCOPE
         const homeMeta = homeScopeMeta(deps)
-        let board = null as ReturnType<typeof load>['board'] | null
+        const homeThreads = isHome ? readIdeaThreads(HOME_IM_SCOPE, homeMeta.threadsFile) : []
+        let projectBase = null as ReturnType<typeof getProjectImThreadsBase> | null
         if (!isHome) {
-          try { board = load(project).board } catch (e) {
+          try { projectBase = getProjectImThreadsBase(project) } catch (e) {
             const code = (e as { code?: string }).code
             return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
           }
         }
-        const homeThreads = isHome ? readIdeaThreads(HOME_IM_SCOPE, homeMeta.threadsFile) : []
-        const projectIdeas = isHome ? [] : readIdeaThreads(project)
-        const events = isHome ? [] : readAllEvents(project)
-        const notesByUnit = collectNotesByUnit(events)
+        const projectIdeas = projectBase?.projectIdeas ?? []
+        const notesByUnit = projectBase?.notesByUnit ?? new Map()
+        const attachmentsCountByUnit = projectBase?.attachmentsCountByUnit ?? new Map<string, number>()
         const inflightIds = isHome ? new Set<string>() : new Set(inflight(project).map((x) => x.id))
 
         type ThreadItem = {
@@ -1354,7 +1329,14 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const busy = isImSessionBusy(idea.sessionId)
           const alert = lp?.alert ?? null
           const displayStep = lp != null ? Math.max(lp.step, lp.toolCalls ?? 0) : 0
-          const livePhase = lp != null && busy ? formatLivePhase(displayStep, lp.phaseText) : ''
+          const activeEvs = busy && idea.sessionId !== '' ? readActiveEventsFast(deps, idea.sessionId) : []
+          const liveStream = activeEvs.length > 0
+            ? extractLiveStreamStateFromEvents(activeEvs, isHome ? undefined : { projectDir: project })
+            : null
+          const phaseText = busy ? resolveLivePhaseText(lp, liveStream?.livePhaseText) : ''
+          const livePhase = busy && (lp != null || phaseText !== '')
+            ? formatLivePhase(displayStep, phaseText || '正在思考…')
+            : ''
           list.push({
             id: idea.id,
             kind: 'idea',
@@ -1390,8 +1372,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           }
         }
 
-        const taskNodes = board == null ? [] : board.nodes.filter((n) => n.type === 'task' && !isDeliverableNode(board.nodes, n))
-        if (!isHome && board != null) {
+        const taskNodes = projectBase?.taskNodes ?? []
+        if (!isHome && taskNodes.length > 0) {
           getProjectAnomalyCount(project, taskNodes)
         }
         for (const n of taskNodes) {
@@ -1407,11 +1389,21 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             ? (getLiveProgress(reviewSid) ?? getUnitLiveProgress(project, n.id, reviewSid))
             : getUnitLiveProgress(project, n.id, n.childId)
           const displayStep = lp != null ? Math.max(lp.step, lp.toolCalls ?? 0) : 0
-          const livePhase = (status === 'doing' || status === 'review') && lp != null
-            ? formatLivePhase(displayStep, lp.phaseText)
+          const activeSid = status === 'review' && reviewSid !== '' ? reviewSid : String(n.childId ?? '').trim()
+          const activeEvs = (status === 'doing' || status === 'review') && activeSid !== ''
+            ? readActiveEventsFast(deps, activeSid)
+            : []
+          const liveStream = activeEvs.length > 0
+            ? extractLiveStreamStateFromEvents(activeEvs, { projectDir: project })
+            : null
+          const phaseText = (status === 'doing' || status === 'review')
+            ? resolveLivePhaseText(lp, liveStream?.livePhaseText)
+            : ''
+          const livePhase = (status === 'doing' || status === 'review') && (lp != null || phaseText !== '')
+            ? formatLivePhase(displayStep, phaseText || (status === 'review' ? '正在启动审稿' : '正在准备执行'))
             : ''
           const lastNote = notes.length > 0 ? notes[notes.length - 1] : null
-          const attachmentsCount = resolveMaterials(project, n).length
+          const attachmentsCount = attachmentsCountByUnit.get(n.id) ?? 0
           const preview = alert?.summary
             ?? (livePhase !== '' ? livePhase
               : (lastNote?.text.trim() !== '' && lastNote != null
@@ -1550,26 +1542,42 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         if (isIdeaOrHomeThreadId(threadId)) {
           const idea = readIdeaThreads(scopeProject, homeMeta?.threadsFile).find((t) => t.id === threadId)
           if (idea == null) return sendErr(res, 404, '日常会话不存在：' + threadId)
-          let rawEvents: readonly unknown[] = idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
-          if (rawEvents.length === 0) {
-            rawEvents = readThreadSeedEvents(deps, scopeProject, isHome, idea.id, idea.sessionId || undefined)
-          }
-          const extracted = extractChatMessagesFromEvents(rawEvents, {
-            ...(isHome ? {} : { projectDir: scopeProject }),
-            expectedModel: idea.model ?? undefined,
-            expectedReasoningEffort: idea.reasoningEffort ?? undefined,
+          const busy = isImSessionBusy(idea.sessionId)
+          const { extracted, snapshot, mergedBase } = resolveImSessionMessagesCached({
+            deps,
+            scopeProject,
+            isHome,
+            threadId: idea.id,
+            kind: 'idea',
+            sessionId: idea.sessionId,
+            busy,
+            extractOpts: {
+              ...(isHome ? {} : { projectDir: scopeProject }),
+              expectedModel: idea.model ?? undefined,
+              expectedReasoningEffort: idea.reasoningEffort ?? undefined,
+            },
+            readSnapshot: () => readThreadHistorySnapshot(deps, scopeProject, isHome, idea.id),
+            readSeedEvents: () => readThreadSeedEvents(deps, scopeProject, isHome, idea.id, idea.sessionId || undefined),
           })
-          const snapshot = readThreadHistorySnapshot(deps, scopeProject, isHome, idea.id)
-          const mergedBase = mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
           const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const messages = enrichMessageAttachments(
             mergePendingMessages(mergedBase, pending),
             { project: scopeProject, threadId: idea.id, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
           )
           const lp = idea.sessionId !== '' ? getLiveProgress(idea.sessionId) : null
-          const busy = isImSessionBusy(idea.sessionId)
           const lastError = idea.sessionId !== '' ? getImSessionError(idea.sessionId) : ''
           const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
+          const liveEvs = busy && idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
+          const liveStream = busy && liveEvs.length > 0
+            ? extractLiveStreamStateFromEvents(liveEvs, isHome ? undefined : { projectDir: scopeProject })
+            : null
+          const phaseText = busy ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase) : ''
+          const livePhase = busy && (lp != null || phaseText !== '')
+            ? formatLivePhase(Math.max(lp?.step ?? 0, metrics.steps, lp?.toolCalls ?? 0), phaseText || '正在思考…')
+            : ''
+          const responseMessages = busy
+            ? withStreamingPreviewMessage(messages, liveStream, metrics.model ?? idea.model)
+            : messages
           const rawAlert = lp?.alert ?? extracted.detectedAlert
           const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
           const diagCard = rawAlert != null && diagObj != null
@@ -1592,12 +1600,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             model: idea.model,
             llmProvider: idea.llmProvider,
             reasoningEffort: idea.reasoningEffort,
-            messages,
+            messages: responseMessages,
             metrics: (metrics.steps > 0 || metrics.totalTokens > 0) ? metrics : null,
             liveProgress: busy ? lp : null,
-            livePhase: busy && lp != null
-              ? formatLivePhase(Math.max(lp.step, metrics.steps, lp.toolCalls ?? 0), lp.phaseText)
-              : '',
+            livePhase,
             diagCard,
             ...(lastError !== '' ? { lastError } : {}),
           })
@@ -1622,21 +1628,18 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const staleReview = isStaleRunningReview(project, node)
           const reviewState = staleReview ? 'error' : String(node.review?.state ?? '')
           const status = reviewState === 'running' ? 'review' : 'done'
-          let rawEvents: readonly unknown[] = reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
-          if (rawEvents.length === 0) {
-            rawEvents = readThreadSeedEvents(deps, project, false, 'review:' + node.id, reviewSid || undefined)
-          }
-          const extracted = extractChatMessagesFromEvents(rawEvents, { projectDir: project })
-          const snapshot = readThreadHistorySnapshot(deps, project, false, 'review:' + node.id)
-          const useSnapshot = shouldMergeHistorySnapshotForSession({
+          const { extracted, snapshot, useSnapshot, mergedBase: mergedMessages } = resolveImSessionMessagesCached({
+            deps,
+            scopeProject: project,
+            isHome: false,
+            threadId: 'review:' + node.id,
             kind: 'review',
             sessionId: reviewSid,
-            extractedCount: extracted.messages.length,
-            snapshot,
+            busy: status === 'review',
+            extractOpts: { projectDir: project },
+            readSnapshot: () => readThreadHistorySnapshot(deps, project, false, 'review:' + node.id),
+            readSeedEvents: () => readThreadSeedEvents(deps, project, false, 'review:' + node.id, reviewSid || undefined),
           })
-          const mergedMessages = useSnapshot
-            ? mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
-            : extracted.messages
           const lp = reviewSid !== '' ? getLiveProgress(reviewSid) : null
           const metrics = useSnapshot
             ? mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
@@ -1654,9 +1657,25 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
               }),
             }
             : null
-          const livePhase = status === 'review' && lp != null
-            ? formatLivePhase(Math.max(lp.step, metrics.steps, lp.toolCalls ?? 0), lp.phaseText)
+          const liveEvs = status === 'review' && reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
+          const liveStream = status === 'review' && liveEvs.length > 0
+            ? extractLiveStreamStateFromEvents(liveEvs, { projectDir: project })
+            : null
+          const phaseText = status === 'review'
+            ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase)
             : ''
+          const livePhase = status === 'review' && (lp != null || phaseText !== '')
+            ? formatLivePhase(Math.max(lp?.step ?? 0, metrics.steps, lp?.toolCalls ?? 0), phaseText || '正在启动审稿')
+            : ''
+          const enrichedReviewMessages = enrichMessageAttachments(mergedMessages, {
+            project,
+            threadId: 'review:' + node.id,
+            stateDir: deps.stateDir,
+            dataRoot: assetRootOf(deps),
+          })
+          const responseReviewMessages = status === 'review'
+            ? withStreamingPreviewMessage(enrichedReviewMessages, liveStream, metrics.model)
+            : enrichedReviewMessages
           return sendJson(res, 200, {
             ok: true,
             threadId: 'review:' + node.id,
@@ -1671,12 +1690,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             model: metrics.model ?? null,
             llmProvider: null,
             reasoningEffort: metrics.reasoningEffort ?? null,
-            messages: enrichMessageAttachments(mergedMessages, {
-              project,
-              threadId: 'review:' + node.id,
-              stateDir: deps.stateDir,
-              dataRoot: assetRootOf(deps),
-            }),
+            messages: responseReviewMessages,
             metrics: (metrics.steps > 0 || metrics.totalTokens > 0) ? metrics : null,
             liveProgress: status === 'review' ? lp : null,
             livePhase,
@@ -1760,31 +1774,28 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           })
         }
 
-        let rawEvents: readonly unknown[] = sid !== '' ? readEventsForSession(deps, sid) : []
-        if (rawEvents.length === 0) {
-          rawEvents = readThreadSeedEvents(deps, project, false, fullThreadId, sid || undefined)
-        }
-        const extracted = extractChatMessagesFromEvents(rawEvents, {
-          projectDir: project,
-          expectedModel: node.model ?? undefined,
-          expectedReasoningEffort: node.reasoningEffort ?? undefined,
-        })
-        const snapshot = readThreadHistorySnapshot(deps, project, false, fullThreadId)
-        const useSnapshot = shouldMergeHistorySnapshotForSession({
+        const imBusy = sid !== '' && isImSessionBusy(sid)
+        const { extracted, snapshot, useSnapshot, mergedBase } = resolveImSessionMessagesCached({
+          deps,
+          scopeProject: project,
+          isHome: false,
+          threadId: fullThreadId,
           kind: 'unit',
           sessionId: sid,
-          extractedCount: extracted.messages.length,
-          snapshot,
+          busy: imBusy || status === 'doing' || status === 'review',
+          extractOpts: {
+            projectDir: project,
+            expectedModel: node.model ?? undefined,
+            expectedReasoningEffort: node.reasoningEffort ?? undefined,
+          },
+          readSnapshot: () => readThreadHistorySnapshot(deps, project, false, fullThreadId),
+          readSeedEvents: () => readThreadSeedEvents(deps, project, false, fullThreadId, sid || undefined),
         })
-        const mergedBase = useSnapshot
-          ? mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
-          : extracted.messages
         const pending = sid !== '' ? getImPendingMessages(sid) : []
         const messages = enrichMessageAttachments(
           mergePendingMessages(mergedBase, pending),
           { project, threadId: fullThreadId, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
         )
-        const imBusy = sid !== '' && isImSessionBusy(sid)
         const lastError = sid !== '' ? getImSessionError(sid) : ''
         const effectiveStatus = imBusy ? 'doing' : status
         const metrics = useSnapshot
@@ -1809,9 +1820,24 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             }),
           }
           : null
-        const livePhase = (effectiveStatus === 'doing' || effectiveStatus === 'review') && lp != null
-          ? formatLivePhase(Math.max(lp.step, metrics.steps, lp.toolCalls ?? 0), lp.phaseText)
+        const isUnitActive = effectiveStatus === 'doing' || effectiveStatus === 'review'
+        const activeUnitSid = effectiveStatus === 'review' && reviewSid !== '' ? reviewSid : sid
+        const liveEvs = isUnitActive && activeUnitSid !== '' ? readEventsForSession(deps, activeUnitSid) : []
+        const liveStream = isUnitActive && liveEvs.length > 0
+          ? extractLiveStreamStateFromEvents(liveEvs, { projectDir: project })
+          : null
+        const phaseText = isUnitActive
+          ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase)
           : ''
+        const livePhase = isUnitActive && (lp != null || phaseText !== '')
+          ? formatLivePhase(
+            Math.max(lp?.step ?? 0, metrics.steps, lp?.toolCalls ?? 0),
+            phaseText || (effectiveStatus === 'review' ? '正在启动审稿' : '正在准备执行'),
+          )
+          : ''
+        const responseMessages = isUnitActive
+          ? withStreamingPreviewMessage(messages, liveStream, metrics.model ?? node.model)
+          : messages
 
         return sendJson(res, 200, {
           ok: true,
@@ -1827,9 +1853,9 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           model: node.model ?? null,
           llmProvider: node.llmProvider ?? null,
           reasoningEffort: node.reasoningEffort ?? null,
-          messages,
+          messages: responseMessages,
           metrics: (metrics.steps > 0 || metrics.totalTokens > 0) ? metrics : null,
-          liveProgress: (effectiveStatus === 'doing' || effectiveStatus === 'review') ? lp : null,
+          liveProgress: isUnitActive ? lp : null,
           livePhase,
           diagCard,
           ...(lastError !== '' ? { lastError } : {}),
@@ -1952,6 +1978,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           return sendErr(res, delOutcome.r.code === 'FORBIDDEN' ? 403 : 404, delOutcome.r.error)
         }
         clearPendingConfirmsForThread(scopeProject, threadId)
+        clearImThreadTurnState(scopeProject, threadId, delOutcome.deletedSessionId || undefined)
         if (isHome) {
           try {
             mirrorHomeThreadsToShared(deps.stateDir, assetRootOf(deps), threadId)

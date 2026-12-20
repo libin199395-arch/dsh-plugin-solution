@@ -10,9 +10,36 @@ import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreview
 import { stampName } from './unit-content.js'
 import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
 
-export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imLastThreadByDir: any; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab } }) {
-  const { activeId, activeIdRef, imLastThreadByDir, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef } = ctx
+const IM_DETAIL_CACHE_MAX = 20
+
+export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab } }) {
+  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef } = ctx
 activeIdRef.current = activeId
+
+  const getCachedDetail = (dir: string, tid: string): ImMessagesResp | undefined => {
+    if (tid === '') return undefined
+    const k = imThreadCacheKey(dir, tid)
+    const m = imDetailCacheRef.current
+    const hit = m.get(k)
+    if (hit !== undefined) {
+      m.delete(k)
+      m.set(k, hit)
+    }
+    return hit
+  }
+
+  const putCachedDetail = (dir: string, tid: string, val: ImMessagesResp): void => {
+    if (tid === '') return
+    const k = imThreadCacheKey(dir, tid)
+    const m = imDetailCacheRef.current
+    if (m.has(k)) {
+      m.delete(k)
+    } else if (m.size >= IM_DETAIL_CACHE_MAX) {
+      const oldest = m.keys().next().value
+      if (oldest !== undefined) m.delete(oldest)
+    }
+    m.set(k, val)
+  }
 
   const loadThreads = async (dirOverride?: string): Promise<ImThreadView[]> => {
     const reqDir = dirOverride ?? scopeDirRef.current
@@ -52,13 +79,28 @@ activeIdRef.current = activeId
     const reqDir = dirOverride ?? scopeDirRef.current
     if (tid === '') {
       setDetail(null)
+      setLoadingMsgs(false)
       return
     }
-    if (!quiet) setLoadingMsgs(true)
+    let effectiveQuiet = quiet
+    if (!quiet) {
+      const cached = getCachedDetail(reqDir, tid)
+      if (cached != null && cached.threadId === tid) {
+        setDetail(cached)
+        setLoadingMsgs(false)
+        effectiveQuiet = true
+      } else {
+        setDetail((prev) => (prev?.threadId === tid ? prev : null))
+        setLoadingMsgs(true)
+      }
+    }
     try {
       const j = await apiGet<ImMessagesResp>(
         API + '/im/messages?project=' + encodeURIComponent(reqDir) + '&threadId=' + encodeURIComponent(tid),
       )
+      if (j.ok === true && j.threadId === tid) {
+        putCachedDetail(reqDir, tid, j)
+      }
       if (scopeDirRef.current === reqDir && activeIdRef.current === tid && j.ok === true) {
         setDetail(j)
         if (typeof j.lastError === 'string' && j.lastError !== '') {
@@ -68,13 +110,13 @@ activeIdRef.current = activeId
         }
       }
     } catch { /* 静默降级 */ } finally {
-      if (!quiet) setLoadingMsgs(false)
+      if (!effectiveQuiet && activeIdRef.current === tid) setLoadingMsgs(false)
     }
   }
   return { loadMessages, loadThreads }
 }
 
-export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibFiles: (value: (Array<{ name: string; bytes: number }>) | ((prev: Array<{ name: string; bytes: number }>) => Array<{ name: string; bytes: number }>)) => void; setLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigItems: (value: (OriginalItemMeta[]) | ((prev: OriginalItemMeta[]) => OriginalItemMeta[])) => void; setOrigLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
+export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; selModelSpecRef: { current: { provider: string; model: string; effort: string } }; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibFiles: (value: (Array<{ name: string; bytes: number }>) | ((prev: Array<{ name: string; bytes: number }>) => Array<{ name: string; bytes: number }>)) => void; setLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLibSearch: (value: (string) | ((prev: string) => string)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigItems: (value: (OriginalItemMeta[]) | ((prev: OriginalItemMeta[]) => OriginalItemMeta[])) => void; setOrigLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
     name: string
     ref?: string
     bytes?: number
@@ -90,13 +132,19 @@ export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef:
     bytes?: number
     url: string
   } | null)) => void; setPreviewImgErr: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenamingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setUploading: (value: (boolean) | ((prev: boolean) => boolean)) => void; stagedBytesRef: { current: Map<string, number> }; taRef: { current: HTMLTextAreaElement | null }; titleDraft: string }) {
-  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
+  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDetailCacheRef, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, selModelSpecRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setLibFiles, setLibLoading, setLibPopOpen, setLibSearch, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
 const createNewIdea = async (successToast?: string): Promise<void> => {
     const reqDir = scopeDirRef.current
+    const curModelSpec = selModelSpecRef.current
     try {
       const j = await apiPost<{ ok?: boolean; thread?: ImThreadView; error?: string }>(
         API + '/im/thread/create',
-        { project: reqDir },
+        {
+          project: reqDir,
+          ...(curModelSpec.provider !== '' ? { llmProvider: curModelSpec.provider } : {}),
+          ...(curModelSpec.model !== '' ? { model: curModelSpec.model } : {}),
+          ...(curModelSpec.effort !== '' ? { reasoningEffort: curModelSpec.effort } : {}),
+        },
       )
       if (j.ok !== true || j.thread == null) {
         props.toast(j.error ?? '新建日常会话失败')
@@ -116,7 +164,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
   const startRenameIdea = (): void => {
     if (detail?.kind !== 'idea') return
-    setTitleDraft(detail.title)
+    setTitleDraft(detail?.title ?? '')
     setEditingTitle(true)
   }
 
@@ -137,6 +185,9 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
         return
       }
       const applied = j.thread?.title ?? nextTitle
+      const ck = imThreadCacheKey(reqDir, detail.threadId)
+      const cached = imDetailCacheRef.current.get(ck)
+      if (cached != null) imDetailCacheRef.current.set(ck, { ...cached, title: applied })
       setDetail((cur) => (cur != null && cur.threadId === detail.threadId ? { ...cur, title: applied } : cur))
       void loadThreads(reqDir)
     } catch (e) {
@@ -164,6 +215,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       imDraftByThread.delete(imThreadCacheKey(reqDir, t.id))
       imStagedByThread.delete(imThreadCacheKey(reqDir, t.id))
       imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, t.id))
+      imDetailCacheRef.current.delete(imThreadCacheKey(reqDir, t.id))
       if (imLastThreadByDir.get(reqDir) === t.id) imLastThreadByDir.delete(reqDir)
       props.onApprovalChange?.()
       const next = await loadThreads(reqDir)

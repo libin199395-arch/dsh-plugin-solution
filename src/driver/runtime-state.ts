@@ -15,6 +15,7 @@ import { clearAllPluginSessions, pluginSessionRoleOf, registerPluginSession, unr
 import { clearImChatGuard, clearReadScope, imChatGuardOf, readScopeOf } from '../readscope.js'
 import { HOME_IM_SCOPE } from '../imstore.js'
 import type { AuditCheck } from '../aicheck.js'
+import type { BuildXlsxBufferFn } from '../scriptrunner.js'
 import { hostFree, hostLimitOf } from '../slots.js'
 import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
@@ -59,8 +60,6 @@ export interface DriverDeps {
   reviewEnabled?: boolean
   /** 审稿子代理用的 preset（缺省与写手同 preset） */
   reviewerPreset?: string
-  /** F-04：是否允许脚本段执行非 snippet: 的任意 shell 命令；默认 false（仅受控测试可开） */
-  allowScriptedShell?: boolean
   /** Prompt 190：显式覆写是否启用公共底座前置注入（缺省自动探测宿主 systemPrompt 与钩子状态） */
   sharedPrefixEnabled?: boolean
   /** 可选云同步写通知回调（避免 schedule 层值依赖 adapter 层） */
@@ -74,6 +73,8 @@ export interface DriverDeps {
   directAgent?: boolean
   /** Prompt 404：仅用于工作台 IM 助手（im 角色）在 setup(agentCtx) 中局部注册 16 个 solution_* 工具（由 bootstrap 层注入，保持 schedule 不依赖 adapter） */
   registerImSessionTools?: (agentCtx: unknown) => void
+  /** Prompt 460：可选真公式 .xlsx 生成器（由 bootstrap 层注入，供脚本直出沙箱 ctx.kit.buildXlsxBuffer 使用，避免 schedule 反向依赖 docout） */
+  buildXlsxBuffer?: BuildXlsxBufferFn
 }
 
 export interface UnitResult {
@@ -282,6 +283,55 @@ export function cancelDirectAgent(
     entry.cancel(kind === 'hook' ? { kind: 'hook', reason: reason ?? 'sentinel' } : { kind })
   } catch { /* 忽略取消异常 */ }
   return true
+}
+
+export interface DisposeActivationStatus {
+  /** true = 在 timeoutMs 内完成 dispose；false = 超时未完，需按 Fail-Closed 延迟回收 */
+  disposed: boolean
+  /** 底层 act.dispose() 的最终 settle Promise（已吞掉异常，防 unhandledRejection） */
+  done: Promise<void>
+}
+
+/**
+ * 带超时状态与最终 settle 句柄的 activation 销毁辅助：
+ *  - 在 `timeoutMs`（默认 5000ms）内 settle：清定时器并返回 `{ disposed: true, done }`；
+ *  - 超时未完：触发可选 `onTimeout()` 并返回 `{ disposed: false, done }`，调用方可基于 `done.finally(...)`
+ *    延迟回收沙箱/会话登记，确保尚未真正退出的僵尸子代理保持 Fail-Closed 封锁态。
+ */
+export async function disposeActivationWithStatus(
+  act: { dispose?: () => Promise<void> | void } | null | undefined,
+  timeoutMs = 5000,
+  onTimeout?: () => void,
+): Promise<DisposeActivationStatus> {
+  if (act == null || typeof act.dispose !== 'function') {
+    return { disposed: true, done: Promise.resolve() }
+  }
+  const ms = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs)
+    : 5000
+
+  const done: Promise<void> = Promise.resolve()
+    .then(() => act.dispose!())
+    .then(
+      () => undefined,
+      () => undefined,
+    )
+
+  return await new Promise<DisposeActivationStatus>((resolveP) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { onTimeout?.() } catch { /* 忽略超时回调异常 */ }
+      resolveP({ disposed: false, done })
+    }, ms)
+    done.then(() => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveP({ disposed: true, done })
+    })
+  })
 }
 
 /** 卸载兜底：取消并释放全部残留活体直连对话代理 */
@@ -1107,6 +1157,10 @@ export interface ActiveChildMeta {
   abortedBySentinel?: boolean
   /** 是否已收到宿主真实 step/start 事件（收到后禁止用并行 toolCalls 虚增 step） */
   hasStepEvents?: boolean
+  /** 当前步流式 tool-call-delta 按块键缓存的工具名（后续 delta 可能省略 name） */
+  streamingToolNames?: Record<string, string>
+  /** 上次 assistant/chunk 推送 SSE 的时间戳（用于 400ms 节流） */
+  lastChunkEmitMs?: number
 }
 
 export const activeChildMeta = new Map<string, ActiveChildMeta>()
@@ -1157,6 +1211,56 @@ function normalizeImScopeProjectKey(project?: string): string | undefined {
   if (raw === '') return undefined
   if (raw === HOME_IM_SCOPE) return HOME_IM_SCOPE
   return projectKey(raw)
+}
+
+function matchesProjectKeyOrSub(targetPk: string, candidateRaw: string | undefined | null): boolean {
+  const raw = String(candidateRaw ?? '').trim()
+  if (raw === '' || raw === HOME_IM_SCOPE) return false
+  const t = targetPk.replace(/\\/g, '/').replace(/\/+$/, '')
+  const c = projectKey(raw).replace(/\\/g, '/').replace(/\/+$/, '')
+  if (t === '' || c === '') return false
+  return c === t || c.startsWith(t + '/')
+}
+
+function sessionBelongsToProject(sid: string, targetPk: string): boolean {
+  const handle = imAgentHandles.get(sid)
+  if (handle?.projectKey != null && handle.projectKey !== HOME_IM_SCOPE && matchesProjectKeyOrSub(targetPk, handle.projectKey)) {
+    return true
+  }
+  const guard = imChatGuardOf(sid)
+  if (guard != null) {
+    if (guard.scopeProject != null && guard.scopeProject !== HOME_IM_SCOPE && matchesProjectKeyOrSub(targetPk, guard.scopeProject)) {
+      return true
+    }
+    if (guard.scopeProject !== HOME_IM_SCOPE && guard.sessionCwd != null && matchesProjectKeyOrSub(targetPk, guard.sessionCwd)) {
+      return true
+    }
+  }
+  const rs = readScopeOf(sid)
+  if (rs != null && matchesProjectKeyOrSub(targetPk, rs.project)) {
+    return true
+  }
+  const meta = activeChildMeta.get(sid)
+  if (meta != null && meta.project !== HOME_IM_SCOPE && matchesProjectKeyOrSub(targetPk, meta.project)) {
+    return true
+  }
+  const owner = liveChildOwner.get(sid)
+  if (owner != null && owner.projectKey !== HOME_IM_SCOPE && matchesProjectKeyOrSub(targetPk, owner.projectKey)) {
+    return true
+  }
+  return false
+}
+
+/** 检查是否存在归属指定项目（路径规范化匹配或子路径）的在飞 IM 会话轮次 */
+export function hasActiveImSessionForProject(projectDir: string): boolean {
+  const raw = String(projectDir ?? '').trim()
+  if (raw === '' || raw === HOME_IM_SCOPE) return false
+  const targetPk = projectKey(raw)
+  if (targetPk === '') return false
+  for (const sid of imActiveSessions) {
+    if (sessionBelongsToProject(sid, targetPk)) return true
+  }
+  return false
 }
 
 /** 登记或刷新交互型 IM / 节点追问内存会话句柄及其活跃时间与归属作用域 */
@@ -1247,14 +1351,70 @@ export async function disposeImHandlesForProject(project: string): Promise<numbe
   if (raw === '' || raw === HOME_IM_SCOPE) return 0
   const targetPk = projectKey(raw)
   if (targetPk === '') return 0
-  const targets: string[] = []
+  const targetSids = new Set<string>()
   for (const [sid, entry] of imAgentHandles.entries()) {
     if (entry.projectKey === HOME_IM_SCOPE) continue
-    if (entry.projectKey === targetPk) targets.push(sid)
+    if (matchesProjectKeyOrSub(targetPk, entry.projectKey)) targetSids.add(sid)
   }
-  if (targets.length === 0) return 0
-  const settled = await Promise.all(targets.map((sid) => disposeImSessionHandle(sid)))
+  for (const sid of imActiveSessions) {
+    if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
+  }
+  for (const sid of imSessionErrors.keys()) {
+    if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
+  }
+  for (const sid of imPendingMessages.keys()) {
+    if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
+  }
+  if (targetSids.size === 0) return 0
+  const settled = await Promise.all([...targetSids].map((sid) => disposeImSessionHandle(sid)))
   return settled.filter(Boolean).length
+}
+
+/**
+ * 彻底释放归属指定项目的全部运行态内存句柄与监听器：
+ *  1. 释放全部归属该项目的 IM / 节点追问内存句柄及关联状态（imAgentHandles / imPendingMessages / imSessionErrors）；
+ *  2. 清理该项目对应的 IM SSE 监听器（imListeners）与待派队列（pendingUnitQueue）；
+ *  3. 释放并删除 anchors 中该项目对应的独立项目锚点句柄（严格跳过 sharedAnchors 全局共享锚点，绝不误关共享锚点）。
+ */
+export async function disposeAllRuntimeHandlesForProject(projectDir: string): Promise<number> {
+  const raw = String(projectDir ?? '').trim()
+  if (raw === '' || raw === HOME_IM_SCOPE) return 0
+  const targetPk = projectKey(raw)
+  if (targetPk === '') return 0
+
+  let disposedCount = await disposeImHandlesForProject(raw)
+
+  for (const k of [...imListeners.keys()]) {
+    if (k === HOME_IM_SCOPE) continue
+    if (matchesProjectKeyOrSub(targetPk, k)) imListeners.delete(k)
+  }
+  for (const k of [...pendingUnitQueue.keys()]) {
+    if (matchesProjectKeyOrSub(targetPk, k)) pendingUnitQueue.delete(k)
+  }
+  for (const k of [...anchorPending.keys()]) {
+    if (matchesProjectKeyOrSub(targetPk, k)) anchorPending.delete(k)
+  }
+
+  const sharedHandleSet = new Set<unknown>()
+  for (const sh of sharedAnchors.values()) {
+    sharedHandleSet.add(sh.handle)
+  }
+  const disposedAnchors = new Set<unknown>()
+  for (const [k, entry] of [...anchors.entries()]) {
+    if (!matchesProjectKeyOrSub(targetPk, k)) continue
+    anchors.delete(k)
+    clearDialog(k)
+    const isShared = sharedHandleSet.has(entry.handle) || isSharedAnchorSessionId(resolveAnchorSessionId(entry))
+    if (!isShared && !disposedAnchors.has(entry.handle)) {
+      disposedAnchors.add(entry.handle)
+      try {
+        await entry.handle.dispose()
+      } catch { /* 忽略锚点释放异常 */ }
+      disposedCount += 1
+    }
+  }
+  clearDialog(raw)
+  return disposedCount
 }
 
 /** 按空闲超时与 LRU 上限自动驱逐空闲 IM 句柄（铁律：绝不驱逐运行中会话或受保护会话） */
@@ -1925,6 +2085,20 @@ function resolveChildIdFromHostEvent(ev: Record<string, unknown>): string {
   return ''
 }
 
+function resolveCarrierSessionId(raw: unknown): string {
+  if (typeof raw === 'string') return raw.trim()
+  if (raw == null || typeof raw !== 'object') return ''
+  const obj = raw as Record<string, unknown>
+  const known = resolveChildIdFromHostEvent(obj)
+  if (known !== '') return known
+  if (typeof obj.id === 'string' && obj.id.trim() !== '') return obj.id.trim()
+  return ''
+}
+
+/** 对全局总线 / sessions 服务 / agentCtx 局部订阅收到的同一事件对象做严格去重，防止双计 */
+const processedHostSessionEvents = new WeakSet<object>()
+const processedHostToolResults = new WeakSet<object>()
+
 const LIVE_RECENT_TOOLS_LIMIT = 30
 /** 标记已在实时轨迹中回填结果的条目（WeakSet 避免污染 JSON 序列化字段） */
 const settledLiveTools = new WeakSet<ChatToolSummary>()
@@ -2078,14 +2252,22 @@ export function recordReadscopeDenial(childId: string, toolName: string, reason:
   if (alert != null) applyAlertToChild(cid, meta, entry, alert)
 }
 
-/** 供 index.ts 订阅宿主 `tools/result` 事件时更新实时状态并执行熔断哨兵检查 */
-export function recordHostToolResult(raw: unknown): void {
-  if (raw == null || typeof raw !== 'object') return
-  const ev = raw as Record<string, unknown>
-  const cid = resolveChildIdFromHostEvent(ev)
+/** 供 index.ts 订阅宿主 `tools/result` 事件时更新实时状态并执行熔断哨兵检查（兼容单参/双参与显式 sessionId） */
+export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explicitSessionId?: string): void {
+  const hasExtraObj = extraEvent != null && typeof extraEvent === 'object'
+  const ev = hasExtraObj
+    ? (extraEvent as Record<string, unknown>)
+    : (raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : null)
+  if (ev == null) return
+  if (processedHostToolResults.has(ev)) return
+  const explicitCid = typeof explicitSessionId === 'string' ? explicitSessionId.trim() : ''
+  const cid = hasExtraObj
+    ? (resolveChildIdFromHostEvent(ev) || resolveCarrierSessionId(raw) || explicitCid)
+    : (resolveChildIdFromHostEvent(ev) || explicitCid)
   if (cid === '') return
   const meta = activeChildMeta.get(cid)
   if (meta == null) return
+  processedHostToolResults.add(ev)
 
   const toolName = String(ev.name ?? ev.toolName ?? (ev.tool as { name?: unknown } | undefined)?.name ?? '').trim()
   const msgObj = ev.message != null && typeof ev.message === 'object' ? ev.message as Record<string, unknown> : undefined
@@ -2230,15 +2412,29 @@ export function recordHostToolResult(raw: unknown): void {
   if (alert != null) applyAlertToChild(cid, meta, entry, alert)
 }
 
-/** 供 index.ts 订阅宿主 `session/event` 事件时更新实时步数、阶段、用量与配置哨兵 */
-export function recordHostSessionEvent(raw: unknown): void {
-  if (raw == null || typeof raw !== 'object') return
-  const outer = raw as Record<string, unknown>
-  const inner = (outer.event != null && typeof outer.event === 'object' ? outer.event : outer) as Record<string, unknown>
-  const cid = resolveChildIdFromHostEvent(outer) || resolveChildIdFromHostEvent(inner)
-  if (cid === '') return
+/** 供 index.ts / agentCtx 订阅宿主 `session/event` 事件时更新实时步数、阶段、用量与配置哨兵（兼容单参/双参与显式 sessionId） */
+export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, explicitSessionId?: string): void {
+  const explicitCid = typeof explicitSessionId === 'string' ? explicitSessionId.trim() : ''
+  const isTwoArg = extraEvent != null
+    && typeof extraEvent === 'object'
+    && typeof (extraEvent as { type?: unknown }).type === 'string'
+
+  let inner: Record<string, unknown> | null = null
+  let cid = ''
+  if (isTwoArg) {
+    inner = extraEvent as Record<string, unknown>
+    cid = resolveCarrierSessionId(raw) || resolveChildIdFromHostEvent(inner) || explicitCid
+  } else {
+    if (raw == null || typeof raw !== 'object') return
+    const outer = raw as Record<string, unknown>
+    inner = (outer.event != null && typeof outer.event === 'object' ? outer.event : outer) as Record<string, unknown>
+    cid = resolveChildIdFromHostEvent(outer) || resolveChildIdFromHostEvent(inner) || explicitCid
+  }
+  if (inner == null || cid === '') return
+  if (processedHostSessionEvents.has(inner)) return
   const meta = activeChildMeta.get(cid)
   if (meta == null) return
+  processedHostSessionEvents.add(inner)
 
   const type = typeof inner.type === 'string' ? inner.type : ''
   const data = (inner.data != null && typeof inner.data === 'object' ? inner.data : {}) as Record<string, unknown>
@@ -2253,10 +2449,12 @@ export function recordHostSessionEvent(raw: unknown): void {
   if (type === 'turn/start') {
     const t = typeof data.turn === 'number' && Number.isFinite(data.turn) ? Math.floor(data.turn) : ((entry.turns ?? 0) + 1)
     entry.turns = t
+    meta.streamingToolNames = undefined
     entry.updatedAt = now
     changed = true
   } else if (type === 'step/start') {
     meta.hasStepEvents = true
+    meta.streamingToolNames = undefined
     const s = typeof data.step === 'number' && Number.isFinite(data.step) ? Math.floor(data.step) : (entry.step + 1)
     entry.step = Math.max(entry.step + 1, s)
     meta.lastStepStartMs = now
@@ -2323,9 +2521,34 @@ export function recordHostSessionEvent(raw: unknown): void {
     entry.updatedAt = now
     changed = true
   } else if (type === 'assistant/chunk') {
-    if (now - entry.updatedAt >= 400) {
-      if (entry.lastTool === '') entry.phaseText = '正在生成回复'
+    const chunk = (data.chunk != null && typeof data.chunk === 'object' ? data.chunk : data) as Record<string, unknown>
+    const chunkType = typeof chunk.type === 'string' ? chunk.type : ''
+    let nextPhase = ''
+    if (chunkType === 'tool-call-delta') {
+      const key = chunk.index != null
+        ? `idx:${String(chunk.index)}`
+        : (typeof chunk.id === 'string' && chunk.id.trim() !== '' ? `id:${chunk.id.trim()}` : 'idx:0')
+      const rawName = typeof chunk.name === 'string' ? chunk.name.trim() : ''
+      if (rawName !== '') {
+        if (meta.streamingToolNames == null) meta.streamingToolNames = {}
+        meta.streamingToolNames[key] = rawName
+        entry.lastTool = rawName
+      }
+      const resolvedTool = meta.streamingToolNames?.[key] ?? entry.lastTool ?? ''
+      nextPhase = resolvedTool !== '' ? toolPhaseLabel(resolvedTool) : '正在调用工具'
+    } else if (chunkType === 'text-delta') {
+      nextPhase = '正在生成回复…'
+    } else if (chunkType === 'reasoning-delta') {
+      nextPhase = '正在思考…'
+    } else if (entry.lastTool === '') {
+      nextPhase = '正在生成回复…'
+    }
+    const phaseChanged = nextPhase !== '' && nextPhase !== entry.phaseText
+    if (nextPhase !== '') entry.phaseText = nextPhase
+    const lastEmit = meta.lastChunkEmitMs ?? 0
+    if (phaseChanged || now - lastEmit >= 400 || now - entry.updatedAt >= 400) {
       entry.updatedAt = now
+      meta.lastChunkEmitMs = now
       const displayStep = effectiveDisplayStep(meta, entry)
       liveProgressByChild.set(cid, entry)
       emitImEvent(meta.project, {
@@ -2339,8 +2562,21 @@ export function recordHostSessionEvent(raw: unknown): void {
         livePhase: formatLivePhase(displayStep, entry.phaseText),
         status: 'delta',
       })
+    } else {
+      liveProgressByChild.set(cid, entry)
     }
     return
+  } else if (type === 'llm/retry-started' || type === 'llm/retry') {
+    const attempt = typeof data.attempt === 'number' && Number.isFinite(data.attempt) && data.attempt > 0
+      ? Math.floor(data.attempt)
+      : (typeof data.retryCount === 'number' && Number.isFinite(data.retryCount) && data.retryCount > 0
+        ? Math.floor(data.retryCount)
+        : 0)
+    entry.phaseText = attempt > 0
+      ? `模型响应较慢，正在自动重试（第 ${attempt} 次）…`
+      : '模型响应较慢，正在自动重试…'
+    entry.updatedAt = now
+    changed = true
   } else if (type === 'user/message') {
     try {
       const ext = extractChatMessagesFromEvents([inner])
@@ -2348,6 +2584,7 @@ export function recordHostSessionEvent(raw: unknown): void {
     } catch { /* 静默降级 */ }
     return
   } else if (type === 'assistant/message') {
+    meta.streamingToolNames = undefined
     try {
       const ext = extractChatMessagesFromEvents([inner])
       if (ext.messages.length > 0) pruneImPendingMessages(cid, ext.messages)

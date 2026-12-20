@@ -13,7 +13,7 @@ import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { hasFreezeEvidence, parseUnitForm, type UnitForm } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { isRunning } from '../driver.js'
-import { parseScenario, resolveFrom, scanScenarioRoots, type Scenario } from '../scenario.js'
+import { parseScenario, resolveBoardScenario, resolveFrom, scanScenarioRoots, type Scenario } from '../scenario.js'
 import { loadFrameworkLibrary, parseFramework } from '../framework.js'
 import {
   LibraryEditError, aggregateLibraryTags, batchDeleteScenarioNodes, batchEditScenarioNodes, createScenarioNode,
@@ -25,9 +25,10 @@ import { keyToRelPath, type NodeReasoningEffort } from '../nodes.js'
 import { parseNodeTemplate } from '../template.js'
 import { isSafeInstructionId, readInstructionText, removeInstructionText } from '../instruction.js'
 import { isSafeTemplateId, readProjectTemplateText, removeProjectTemplateText } from '../snippet.js'
+import { isSafeUnitScriptFileId, readProjectScriptText, removeProjectScriptText } from '../scriptrunner.js'
 import {
   ROUTE_PREFIX, assetRootOf, dirKey, errText, normDir, parseSyncTargets, projectOf, readBody, sameOrigin,
-  scenarioEditTarget, scenarioForLock, scenarioNodesDir, scenarioTemplateVarsOf, sendErr, sendJson,
+  scenarioEditTarget, scenarioNodesDir, scenarioTemplateVarsOf, sendErr, sendJson,
   snippetDirFor, upgradeFrameworkOf,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
@@ -341,7 +342,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
         try { board = load(project).board } catch (e) {
           return sendErr(res, 404, e instanceof Error ? e.message : String(e))
         }
-        const sc = scenarioForLock(deps, board, '').scenario
+        const sc = resolveBoardScenario(board, deps.scenarioRoots)
         let nodesDir = ''
         let scenarioDir = ''
         if (sc != null) {
@@ -398,7 +399,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
         try { board = load(project).board } catch (e) {
           return sendErr(res, 404, e instanceof Error ? e.message : String(e))
         }
-        const sc = scenarioForLock(deps, board, '').scenario
+        const sc = resolveBoardScenario(board, deps.scenarioRoots)
         let nodesDir = ''
         let sDir: string | undefined
         if (sc != null) {
@@ -516,6 +517,9 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
             prompt: view.prompt,
             templateText: view.templateText,
             snippetId: view.snippetId,
+            scriptText: view.scriptText,
+            scriptId: view.scriptId,
+            nodeKind: view.nodeKind,
             templateVars,
             issues: view.issues,
           })
@@ -558,7 +562,9 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               figures: body.figures,
               skills: body.skills,
               mode: body.mode,
+              nodeKind: body.nodeKind,
               templateText: body.templateText,
+              scriptText: body.scriptText,
               form: body.form,
               llmProvider: body.llmProvider,
               model: body.model,
@@ -705,7 +711,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               nodesDir,
               manifestFile,
               snippetDir: sDir,
-              nodeKind: body.nodeKind === 'generated' || body.nodeKind === 'fixed' || body.nodeKind === 'form'
+              nodeKind: body.nodeKind === 'generated' || body.nodeKind === 'fixed' || body.nodeKind === 'script' || body.nodeKind === 'form'
                 ? body.nodeKind
                 : undefined,
               group: body.group,
@@ -713,6 +719,7 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
               form: body.form,
               prompt: body.prompt,
               templateText: body.templateText,
+              scriptText: body.scriptText,
             })
             syncSiblingManifests(scenario, nodesDir, manifestFile, created.key, 'upsert')
             return created
@@ -1186,6 +1193,17 @@ export function createLibraryHandlers(ctx: LibraryCtx): RouteHandler[] {
                       }
                     }
                   } catch { /* 单个覆盖文件删失败不阻断其余节点 */ }
+                }
+                if (body.clearTemplateOverride !== false && isSafeUnitScriptFileId(node.id)) {
+                  try {
+                    const js = readProjectScriptText(project, node.id)
+                    if (js != null && js.trim() !== '') {
+                      if (removeProjectScriptText(project, node.id)) {
+                        modeOrTplChanged = true
+                        appendEvent(project, { kind: 'unit_script', id: node.id, action: 'reset', source: 'library-sync' })
+                      }
+                    }
+                  } catch { /* 单个脚本覆盖删失败不阻断其余节点 */ }
                 }
                 if (modeOrTplChanged) {
                   modeCnt += 1

@@ -142,7 +142,7 @@ function QuickOriginalPreviewSheet(props: {
     lightboxUrl !== ''
       ? h(ImageLightbox, {
         src: lightboxUrl,
-        name: props.item.fileName,
+        alt: props.item.fileName,
         onClose: () => setLightboxUrl(''),
       })
       : null,

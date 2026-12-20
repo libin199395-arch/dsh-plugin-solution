@@ -98,8 +98,14 @@ type Mode = (typeof MODES)[number]
 /** id 规则：字母开头，只允许字母 / 数字 / 下划线 / 连字符（与面板、脚本里的引用写法一致） */
 const ID_RE = /^[A-Za-z][A-Za-z0-9_-]*$/
 
-/** F-04：脚本段 cmd 仅允许空串或 snippet:<id>（封死 HTTP 写任意 shell 命令） */
-const SNIPPET_CMD_RE = /^snippet:[A-Za-z0-9._-]+$/
+/** F-04：脚本段 cmd 仅允许空串、snippet:<id> 或 script:<id>（封死 HTTP 写任意 shell 命令；禁止 ..） */
+const ALLOWED_CMD_RE = /^(?:snippet|script):[A-Za-z0-9._-]+$/
+function isAllowedCmd(cmd: string): boolean {
+  if (cmd === '') return true
+  if (!ALLOWED_CMD_RE.test(cmd)) return false
+  const id = cmd.slice(cmd.indexOf(':') + 1)
+  return id !== '.' && id !== '..' && !id.includes('..')
+}
 
 const isMode = (x: unknown): x is Mode => typeof x === 'string' && (MODES as readonly string[]).includes(x)
 
@@ -320,8 +326,8 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
   if (patch.cmd !== undefined) {
     if (typeof patch.cmd !== 'string') return fail(id, 'cmd 必须是字符串')
     const trimmed = patch.cmd.trim()
-    if (trimmed !== '' && !SNIPPET_CMD_RE.test(trimmed)) {
-      return fail(id, 'cmd 仅支持空串或 snippet:<id>：' + patch.cmd)
+    if (!isAllowedCmd(trimmed)) {
+      return fail(id, 'cmd 仅支持空串、snippet:<id> 或 script:<id>：' + patch.cmd)
     }
     nextCmd = trimmed
   }
@@ -514,8 +520,8 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
   if (unit.cmd !== undefined) {
     if (typeof unit.cmd !== 'string') return fail(id, 'cmd 必须是字符串')
     unitCmd = unit.cmd.trim()
-    if (unitCmd !== '' && !SNIPPET_CMD_RE.test(unitCmd)) {
-      return fail(id, 'cmd 仅支持空串或 snippet:<id>：' + unit.cmd)
+    if (!isAllowedCmd(unitCmd)) {
+      return fail(id, 'cmd 仅支持空串、snippet:<id> 或 script:<id>：' + unit.cmd)
     }
   }
 

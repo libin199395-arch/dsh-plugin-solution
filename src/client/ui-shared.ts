@@ -3,13 +3,14 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
-import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS, type AvailableModelsResponse, type AvailableModelView, type AvailableReasoningEffortView, type FormField, type FormFieldType, type FormTableColumn, type FormTableRow, type FormTables, type ReasoningEffortValue, type ScenarioView, type TemplateVarView, type UnitForm } from '../api.js'
+import { Q20_CORE_REQUIRED_KEYS, Q20_RESERVED_KEYS, type AvailableModelsResponse, type AvailableModelView, type AvailableReasoningEffortView, type FormField, type FormFieldType, type FormTableColumn, type FormTableRow, type FormTables, type ReasoningEffortValue, type ScenarioView, type TemplateVarView, type UnitForm, type UnitLibraryPresetResponse } from '../api.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { blockedLine, mergeValues, parseBlocked, parseGate, type BlockedUnit, type FormGate } from '../gatelogic.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import type { FixedTemplateEditorProps } from './template-visual-editor.js'
 import { FixedTemplateVisualEditor } from './template-workbench-modal.js'
 import { fileDataUrl, fmtLocal, type Node, Sheet, uploadFormMaterial } from './ui-shared-base.js';
+import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel } from './unit-library-preset.js'
 
 export {
   AlertBanner,
@@ -263,6 +264,11 @@ export function FormDesignerModal(props: {
   scope: 'library' | 'project'
   value: UnitForm
   dir?: string
+  libraryPreset?: UnitLibraryPresetResponse | null
+  libraryPresetBusy?: boolean
+  libraryPresetError?: string
+  onReloadLibraryPreset?: () => void
+  onResetToLibrary?: () => Promise<UnitForm | null>
   onSave: (next: UnitForm) => Promise<boolean> | boolean
   onClose: () => void
   toast: (s: string) => void
@@ -277,6 +283,9 @@ export function FormDesignerModal(props: {
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
   const [askClose, setAskClose] = useState(false)
+  const [presetOpen, setPresetOpen] = useState(false)
+  const [askResetLib, setAskResetLib] = useState(false)
+  const [resettingLib, setResettingLib] = useState(false)
 
   // 拖拽状态
   const dragRef = useRef<{ kind: 'palette'; type: FormFieldType } | { kind: 'field'; idx: number } | null>(null)
@@ -507,12 +516,33 @@ export function FormDesignerModal(props: {
   }
 
   const requestClose = (): void => {
-    if (previewOpen || saving) return
+    if (previewOpen || saving || resettingLib) return
     if (isDirty) {
       setAskClose((v) => !v)
       return
     }
     props.onClose()
+  }
+
+  const handleResetToLibrary = async (): Promise<void> => {
+    if (resettingLib || props.onResetToLibrary == null) return
+    setResettingLib(true)
+    setSaveErr('')
+    try {
+      const nextForm = await props.onResetToLibrary()
+      if (nextForm != null) {
+        const snap = JSON.parse(JSON.stringify(nextForm)) as UnitForm
+        setBaseForm(snap)
+        setDraft(snap)
+        setSelIdx(snap.fields.length > 0 ? 0 : null)
+        setAskResetLib(false)
+        setAskClose(false)
+      }
+    } catch (e: unknown) {
+      setSaveErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setResettingLib(false)
+    }
   }
 
   // Ctrl+S / Cmd+S 快捷键保存（捕获阶段 + 物理键归一化）
@@ -1051,6 +1081,26 @@ export function FormDesignerModal(props: {
           ? h('span', { className: 'sw-fdm-sub', title: subTitle }, subTitle)
           : null,
         h('div', { className: 'sw-fdm-hdacts' },
+          props.scope === 'project' && props.onResetToLibrary != null
+            ? h(UnitLibraryPresetActions, {
+              preset: props.libraryPreset ?? null,
+              presetBusy: props.libraryPresetBusy,
+              compareOpen: presetOpen,
+              onToggleCompare: () => {
+                if (!presetOpen && props.libraryPreset == null && !props.libraryPresetBusy) {
+                  props.onReloadLibraryPreset?.()
+                }
+                setPresetOpen((v) => !v)
+              },
+              currentKind: 'form',
+              askReset: askResetLib,
+              onSetAskReset: setAskResetLib,
+              resetBusy: resettingLib,
+              onConfirmReset: () => { void handleResetToLibrary() },
+              buttonClass: 'sw-btn',
+              disabled: saving,
+            })
+            : null,
           h('button', {
             type: 'button',
             className: 'sw-btn',
@@ -1075,6 +1125,22 @@ export function FormDesignerModal(props: {
           }, '×'),
         ),
       ),
+      // 节点库预设只读对照条（项目副本作用域展开）
+      props.scope === 'project' && presetOpen
+        ? h('div', { className: 'sw-fdm-preset-bar' },
+          h(UnitLibraryPresetComparePanel, {
+            open: true,
+            currentKind: 'form',
+            currentText: '',
+            currentForm: draft,
+            preset: props.libraryPreset ?? null,
+            loading: props.libraryPresetBusy === true,
+            error: props.libraryPresetError ?? '',
+            onReload: () => props.onReloadLibraryPreset?.(),
+            onClose: () => setPresetOpen(false),
+          }),
+        )
+        : null,
       // 错误条 / 关闭守卫
       saveErr !== '' || askClose
         ? h('div', { className: 'sw-fdm-banner' },

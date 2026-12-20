@@ -22,6 +22,7 @@ import { SvgEditorModal } from './svg-editor.js'
 import { VersionNoteModal } from './version-note.js'
 import { KnowledgeInsertModal } from './knowledge-project-modals.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { resolveExternalArtifactSync } from './preview-draft-reconcile.js'
 
 export type ArtifactEditViewMode = 'view' | 'edit'
 
@@ -60,6 +61,8 @@ export interface ArtifactEditModalProps {
   sub?: string
   /** 方式 1：直接传入已有正文（零等待） */
   initialText?: string
+  /** 可选：与 initialText 对应的磁盘基线 SHA-1（未传时不强传 expectedSha1 以保兼容） */
+  initialSha1?: string
   /** 可选：脏检测基线文本（未传时默认等于 initialText） */
   initialOrig?: string
   /** 方式 2：弹窗自行 GET /artifact?dialog=...&unit=...&full=1 加载完整正文（带截断校验） */
@@ -136,6 +139,8 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
 
   const [saveBusy, setSaveBusy] = useState(false)
   const [saveErr, setSaveErr] = useState('')
+  const [conflictState, setConflictState] = useState<{ message: string; note: string; currentSha1?: string } | null>(null)
+  const [reloadBusy, setReloadBusy] = useState(false)
   const [askCancel, setAskCancel] = useState(false)
   const [noteModalOpen, setNoteModalOpen] = useState(false)
 
@@ -175,6 +180,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const redoStackRef = useRef<string[]>([])
   const draftRef = useRef<string>(draft)
   draftRef.current = draft
+  const baseSha1Ref = useRef<string | undefined>(autoLoad ? undefined : props.initialSha1)
   const editorFlushRef = useRef<(() => void) | null>(null)
 
   // 加载当前项目生效格式库记录，并监听格式变更广播实时同步
@@ -212,7 +218,8 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     setLoading(true)
     setLoadErr('')
     setTruncated(false)
-    void apiGet<{ ok?: boolean; text?: string; truncated?: boolean; error?: string }>(
+    setConflictState(null)
+    void apiGet<{ ok?: boolean; text?: string; sha1?: string; truncated?: boolean; error?: string }>(
       API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&full=1',
     )
       .then((j) => {
@@ -227,6 +234,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           return
         }
         const loadedText = j.text
+        baseSha1Ref.current = typeof j.sha1 === 'string' ? j.sha1 : ''
         draftRef.current = loadedText
         setDraft(loadedText)
         setEditOrig(loadedText)
@@ -252,6 +260,29 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       })
     return () => { alive = false }
   }, [autoLoad, props.dir, props.nodeId])
+
+  // 方式 1（!autoLoad）：用户尚未手改时，若外部 initialText / initialSha1 因助手落盘刷新则静默同步；
+  // 若用户已有未保存手改，保留草稿与原 baseSha1Ref.current，由保存时触发 409 ARTIFACT_CONFLICT 冲突栏。
+  useEffect(() => {
+    if (autoLoad) return
+    editorFlushRef.current?.()
+    const res = resolveExternalArtifactSync({
+      draft: draftRef.current,
+      orig: editOrig,
+      baseSha1: baseSha1Ref.current,
+      saveBusy,
+      nextInitialText: props.initialText,
+      nextInitialOrig: props.initialOrig,
+      nextInitialSha1: props.initialSha1,
+    })
+    if (!res.shouldSync) return
+    baseSha1Ref.current = res.nextBaseSha1
+    if (res.nextDraft !== draftRef.current || res.nextOrig !== editOrig) {
+      draftRef.current = res.nextDraft
+      setDraft(res.nextDraft)
+      setEditOrig(res.nextOrig)
+    }
+  }, [autoLoad, saveBusy, props.initialText, props.initialOrig, props.initialSha1, editOrig])
 
   const editMatches = editFindOpen && editFindQ !== ''
     ? findAllMatchOffsets(draft, editFindQ, editFindCase)
@@ -431,7 +462,42 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     props.onClose()
   }
 
-  const commitSaveContent = async (note: string): Promise<boolean> => {
+  const reloadLatestFromServer = async (): Promise<void> => {
+    if (reloadBusy || saveBusy) return
+    setReloadBusy(true)
+    setSaveErr('')
+    try {
+      const j = await apiGet<{ ok?: boolean; text?: string; sha1?: string; truncated?: boolean; error?: string }>(
+        API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&full=1',
+      )
+      if (j.ok !== true || typeof j.text !== 'string') {
+        setSaveErr(String(j.error ?? '重新加载最新正文失败'))
+        return
+      }
+      if (j.truncated === true) {
+        setTruncated(true)
+        setLoadErr('该节正文体积过大已被截断，为防止覆盖丢失，禁止在预览弹窗中直接保存，请跳转节点或在原文件编辑。')
+        setConflictState(null)
+        return
+      }
+      const loadedText = j.text
+      baseSha1Ref.current = typeof j.sha1 === 'string' ? j.sha1 : ''
+      draftRef.current = loadedText
+      setDraft(loadedText)
+      setEditOrig(loadedText)
+      undoStackRef.current = []
+      redoStackRef.current = []
+      setHistTick((t) => t + 1)
+      setConflictState(null)
+      props.toast('已重新加载该节最新正文')
+    } catch (e) {
+      setSaveErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setReloadBusy(false)
+    }
+  }
+
+  const commitSaveContent = async (note: string, opts?: { forceOverwrite?: boolean }): Promise<boolean> => {
     if (saveBusy || loading || truncated || loadErr !== '') return false
     editorFlushRef.current?.()
     const latestDraft = draftRef.current
@@ -440,17 +506,43 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     setSaveErr('')
     try {
       const trimmedNote = note.trim()
-      const j = await apiPost<{ ok?: boolean; unchanged?: boolean; n?: number; error?: string }>(API + '/unit/artifact', {
+      const expectedSha1 = baseSha1Ref.current
+      const j = await apiPost<{
+        ok?: boolean
+        unchanged?: boolean
+        n?: number
+        sha1?: string
+        code?: string
+        currentSha1?: string
+        error?: string
+      }>(API + '/unit/artifact', {
         dialog: props.dir,
         id: props.nodeId,
         text: latestDraft,
         ...(trimmedNote !== '' ? { note: trimmedNote } : {}),
+        ...(expectedSha1 !== undefined ? { expectedSha1 } : {}),
+        ...(opts?.forceOverwrite === true ? { forceOverwrite: true } : {}),
       })
       if (j.ok !== true) {
         setNoteModalOpen(false)
+        if (j.code === 'ARTIFACT_CONFLICT') {
+          setConflictState({
+            message: String(j.error ?? '该节内容已在外部更新，为防止覆盖最新内容已暂停保存'),
+            note: trimmedNote,
+            ...(typeof j.currentSha1 === 'string' ? { currentSha1: j.currentSha1 } : {}),
+          })
+          setSaveErr('')
+          return false
+        }
+        setConflictState(null)
         setSaveErr(String(j.error ?? '保存失败'))
         return false
       }
+      if (typeof j.sha1 === 'string') {
+        baseSha1Ref.current = j.sha1
+      }
+      setConflictState(null)
+      setEditOrig(latestDraft)
       setNoteModalOpen(false)
       const msg = props.savedToastText != null
         ? props.savedToastText(j)
@@ -478,6 +570,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       return
     }
     setSaveErr('')
+    setConflictState(null)
     setNoteModalOpen(true)
   }
 
@@ -505,6 +598,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       if (noteModalOpen || svgEditRel !== '') return
       const k = shortcutKeyOf(e)
       if (props.variant === 'preview' && k === 'escape') {
+        if (e.defaultPrevented) return
         if (document.querySelector('.sw-be-ctx') != null) return
         e.preventDefault()
         e.stopPropagation()
@@ -724,6 +818,29 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const editorBody = h('div', { className: 'sw-art-editmodal' },
     isMobile && saveErr !== ''
       ? h('div', { className: 'sw-artedit-moberr', role: 'alert' }, saveErr)
+      : null,
+    conflictState != null
+      ? h('div', { className: 'sw-closeguard', role: 'alert' },
+        h('span', null, '该节内容已在外部更新：' + conflictState.message),
+        h('span', { className: 'sw-grow' }),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: saveBusy || reloadBusy,
+          onClick: () => { void reloadLatestFromServer() },
+        }, reloadBusy ? '加载中…' : '重新加载最新内容'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn danger',
+          disabled: saveBusy || reloadBusy,
+          onClick: () => { void commitSaveContent(conflictState.note, { forceOverwrite: true }) },
+        }, saveBusy ? '保存中…' : '仍以当前编辑覆盖保存'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: saveBusy || reloadBusy,
+          onClick: () => setConflictState(null),
+        }, '关闭提示'))
       : null,
     askCancel
       ? h('div', { className: 'sw-closeguard', role: 'alert' },

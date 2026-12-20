@@ -15,7 +15,6 @@
  *     带着猜出来的脏 lock 跑，比没有 lock 更糟（D 会按错的版本去比）。
  */
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { basename, isAbsolute, relative } from 'node:path'
 import type { Framework } from './framework.js'
 import { frameworkSha1 } from './framework.js'
@@ -91,10 +90,6 @@ function shaField(v: unknown, where: string): string {
   if (typeof v !== 'string') throw new Error(where + ' 必须是字符串（sha1）')
   if (v !== '' && !isSha1(v)) throw new Error(where + ' 不是 40 位小写十六进制 sha1：「' + v + '」')
   return v
-}
-
-function sha1OfFile(file: string): string | null {
-  try { return createHash('sha1').update(readFileSync(file)).digest('hex') } catch { return null }
 }
 
 /** 键排序的规范化 JSON（`lockSha1` 用；排除调用方指定的顶层键）。 */
@@ -301,11 +296,8 @@ export function logicalManifestPath(file: string, baseDir = ''): string {
   return basename(raw).replace(/\\/g, '/')
 }
 
-export interface LockFromBoardOptions {
-  /** 框架类型：迁移旧板 = preset；框架化之后的新板 = framework（本期不写） */
-  kind?: LockFramework['kind']
-  /** preset（板型）文件绝对路径；读不到就空串 + warning */
-  presetPath?: string
+/** `lockFromFramework` 的入参：框架 sha1 由 `frameworkSha1` 算。 */
+export interface LockFromFrameworkOptions {
   /** manifest 出处（绝对路径也行，落盘前会归一成逻辑路径），只记不读 */
   manifestPath?: string
   /** manifestPath 的基准目录（一般 = 场景目录）；给了才可能落"相对场景目录"的写法 */
@@ -313,13 +305,9 @@ export interface LockFromBoardOptions {
   writtenBy?: string
   /** 注入时间（测试固定输出）；Date 或 ISO 字符串 */
   now?: string | Date
-}
-
-/** `lockFromFramework` 的入参：其余与 lockFromBoard 同，框架 sha1 由 `frameworkSha1` 算。 */
-export interface LockFromFrameworkOptions extends Omit<LockFromBoardOptions, 'kind' | 'presetPath'> {
   /**
    * 板内 task id → key 的显式映射（框架 slot 直接给的 key，最准）。
-   * 缺省/漏项时退回 `manifest.bindings` 反查（与旧板同一条路）。
+   * 缺省/漏项时退回 `manifest.bindings` 反查。
    */
   keysById?: Record<string, string>
 }
@@ -379,53 +367,8 @@ function canceledIdsOf(board: Board): string[] {
 }
 
 /**
- * 板子 + 节点库清单 → lock（纯函数，只读盘算 preset 文件的 sha1）。
- */
-export function lockFromBoard(
-  board: Board,
-  manifest: LibraryManifest,
-  opts: LockFromBoardOptions = {},
-): { lock: Lock; warnings: string[] } {
-  const warnings: string[] = []
-  const nodes = collectLockNodes(board, manifest, warnings)
-
-  const preset = isRecord(board.preset) ? board.preset : null
-  const name = typeof preset?.name === 'string' && preset.name !== ''
-    ? preset.name
-    : (board.scenario?.preset ?? '')
-  const version = typeof preset?.version === 'string' ? preset.version : ''
-  let fwSha1 = ''
-  if (opts.presetPath != null && opts.presetPath !== '') {
-    const got = sha1OfFile(opts.presetPath)
-    if (got == null) warnings.push('读不到 preset 文件（' + opts.presetPath + '），framework.sha1 记空串')
-    else fwSha1 = got
-  } else {
-    warnings.push('没有给出 preset 文件路径，framework.sha1 记空串')
-  }
-
-  const lock: Lock = {
-    schema: LOCK_SCHEMA,
-    framework: { kind: opts.kind ?? 'preset', name, version, sha1: fwSha1 },
-    library: {
-      sha1: manifest.librarySha1,
-      counts: { defs: manifest.counts.defs, md: manifest.counts.md },
-      manifest: logicalManifestPath(opts.manifestPath ?? '', opts.manifestBaseDir ?? ''),
-    },
-    nodes,
-    slots: {},
-    canceled: canceledIdsOf(board),
-    writtenAt: writtenAtOf(opts.now, 'lockFromBoard'),
-    writtenBy: opts.writtenBy ?? 'solution:lock_migrate',
-  }
-  return { lock, warnings }
-}
-
-/**
- * 新板（框架实例化）→ lock：`framework.kind='framework'`，其余 nodes/library/canceled 口径
- * 与 `lockFromBoard` 完全一致（同一份清单、同一个 manifest 出处归一）。
- *
- * 与旧板的区别只在 `framework`：`sha1` 取**规范化框架 JSON**（`frameworkSha1`），
- * 与文件缩进无关，D 批可据此判"这份板子吃的是哪版框架"。
+ * 新板（框架实例化）→ lock：`framework.kind='framework'`，
+ * `sha1` 取**规范化框架 JSON**（`frameworkSha1`），与文件缩进无关。
  */
 export function lockFromFramework(
   board: Board,

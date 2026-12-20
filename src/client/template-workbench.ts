@@ -130,7 +130,7 @@ export interface TemplateDocWorkbenchProps {
   enableAiBlock?: boolean
   aiSlotValues?: Record<string, string>
   aiGeneratingKeys?: string[]
-  onRegenerateAiSlot?: (slot: { key: string; title: string; prompt: string; deps: string[] }) => void
+  onRegenerateAiSlot?: (slot: { key: string; prompt: string; deps: string[] }) => void
   onUpdateAiSlotValue?: (key: string, value: string) => void
   onToast?: (msg: string) => void
 
@@ -154,10 +154,10 @@ export interface TemplateDocWorkbenchProps {
   keepHeaderSaveInOverlay?: boolean
   rightDrawerSlot?: unknown
 
-  /* ---- 窗口放大与左侧抽屉化（Prompt 223） ---- */
-  /** 是否在右上角显示「全屏放大 / 还原」按钮（偏好持久化至 localStorage 'sw-twb-maximized'） */
+  /* ---- 窗口全屏展开与左侧抽屉化 ---- */
+  /** 是否在右上角显示「全屏展开 / 退出全屏」按钮（默认开启；偏好持久化至 localStorage 'sw-twb-maximized'） */
   allowMaximize?: boolean
-  /** 首次未存偏好时是否默认放大展开 */
+  /** 首次未存偏好时是否默认全屏展开 */
   defaultMaximized?: boolean
   /** 桌面端也允许左侧列表收起为按需滑出抽屉（释放 272px 给主编辑区/PPT 画布） */
   collapsibleSidebar?: boolean
@@ -182,20 +182,21 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   const isCompact = useMobileNarrow(1199)
   const isTablet = !isMobile && isCompact
   const useDrawerSidebar = isMobile || props.collapsibleSidebar === true
-  const [maximized, setMaximized] = useState<boolean>(() => (
-    props.allowMaximize === true ? readTwbMaximizedPref(props.defaultMaximized === true) : false
+  const canFullscreen = props.allowMaximize !== false
+  const [fullscreen, setFullscreen] = useState<boolean>(() => (
+    canFullscreen ? readTwbMaximizedPref(props.defaultMaximized === true) : false
   ))
-  const isMaximized = !isMobile && props.allowMaximize === true && maximized
-  const toggleMaximize = (): void => {
-    setMaximized((prev) => {
-      const next = !prev
-      try {
-        if (typeof window !== 'undefined' && window.localStorage != null) {
-          window.localStorage.setItem(TWB_MAXIMIZED_STORAGE_KEY, next ? '1' : '0')
-        }
-      } catch { /* ignore */ }
-      return next
-    })
+  useEffect(() => {
+    if (!canFullscreen) return
+    try {
+      if (typeof window !== 'undefined' && window.localStorage != null) {
+        window.localStorage.setItem(TWB_MAXIMIZED_STORAGE_KEY, fullscreen ? '1' : '0')
+      }
+    } catch { /* ignore */ }
+  }, [canFullscreen, fullscreen])
+  const isFullscreen = !isMobile && canFullscreen && fullscreen
+  const toggleFullscreen = (): void => {
+    setFullscreen((prev) => !prev)
   }
   const [leftDrawerOpen, setLeftDrawerOpen] = useState(false)
   const [tabletListOpen, setTabletListOpen] = useState(true)
@@ -636,28 +637,20 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       align: 'right',
     })
     : null
-  const maximizeBtnEl = !isMobile && props.allowMaximize === true
+  const fullscreenBtnEl = !isMobile && canFullscreen
     ? h('button', {
       type: 'button',
-      className: 'sw-twb-maxbtn' + (isMaximized ? ' on' : ''),
-      title: isMaximized ? '还原窗口大小' : '全屏放大',
-      'aria-label': isMaximized ? '还原窗口大小' : '全屏放大',
-      'aria-pressed': isMaximized,
-      onClick: toggleMaximize,
+      className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+      title: isFullscreen ? '退出全屏' : '全屏展开',
+      'aria-label': isFullscreen ? '退出全屏' : '全屏展开',
+      'aria-pressed': isFullscreen,
+      onClick: toggleFullscreen,
     },
-      isMaximized
-        ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-          h('path', { d: 'M6 2.5V6H2.5' }),
-          h('path', { d: 'M10 13.5V10h3.5' }),
-          h('path', { d: 'M13.5 6H10V2.5' }),
-          h('path', { d: 'M2.5 10H6v3.5' }),
-        )
-        : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-          h('path', { d: 'M2.5 6V2.5H6' }),
-          h('path', { d: 'M13.5 10v3.5H10' }),
-          h('path', { d: 'M10 2.5h3.5V6' }),
-          h('path', { d: 'M6 13.5H2.5V10' }),
-        ),
+      isFullscreen
+        ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+          h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
+        : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
+          h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
     )
     : null
   const sidebarListLabel = props.entityLabel === '配套材料模板'
@@ -676,9 +669,15 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
 
   return h(Sheet, {
     title: props.title,
-    className: 'sw-covlib-sheet' + (isMaximized ? ' is-maximized' : ''),
-    wrapClassName: 'sw-mgr-fullwrap',
+    className: 'sw-covlib-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: requestClose,
+    onEscape: () => {
+      if (tblEdit != null || delTarget != null || pendingNav != null) return
+      if (leftDrawerOpen) { setLeftDrawerOpen(false); return }
+      if (isFullscreen) { setFullscreen(false); return }
+      requestClose()
+    },
     headLeft: headLeftEl,
     subMeta: showHeaderActions
       ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
@@ -702,10 +701,10 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
           onClick: () => { void props.onSave() },
         }, h(UiIcon, { name: 'save' }), props.saving ? '保存中…' : (props.saveLabel != null && props.saveLabel !== '' ? props.saveLabel : '保存')),
         helpBtnEl,
-        maximizeBtnEl,
+        fullscreenBtnEl,
       )
-      : (props.emptyHeaderSlot != null || helpBtnEl != null || maximizeBtnEl != null
-        ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl, maximizeBtnEl)
+      : (props.emptyHeaderSlot != null || helpBtnEl != null || fullscreenBtnEl != null
+        ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl, fullscreenBtnEl)
         : undefined),
   },
     h('div', { className: 'sw-covlib' + (isMobile ? ' sw-mob-single' : '') },
@@ -1046,7 +1045,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
             tableStyle: effStyle,
             fontSize: nextTbl.fontSize,
             headers: nextTbl.headers,
-            aligns: nextTbl.aligns,
+            aligns: nextTbl.aligns.map((a): 'left' | 'center' | 'right' => (a === 'default' ? 'left' : a)),
             rows: nextTbl.rows,
             colWidths: nextTbl.colWidths,
             rowHeights: nextTbl.rowHeights,

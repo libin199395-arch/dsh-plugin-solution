@@ -9,15 +9,18 @@ import { importCoverDocx } from '../coverimport.js'
 import { createCover, ensureCoverLibrary, listCovers, readCover, updateCover, type CoverEntry } from '../coverlib.js'
 import { parseCoverMd } from '../covermd.js'
 import { createDeliverableTemplate, listDeliverableTemplates, readDeliverableTemplate, updateDeliverableTemplate, type DeliverableTemplateEntry } from '../deliverablelib.js'
+import { isPptAspectRatio, isPptThemeId, normalizePptDeck, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
 import { readScenarioNodeDetail } from '../libraryedit.js'
 import { loadNodeLibrary, type NodeDef } from '../nodes.js'
-import { safeDialogName, scenarioTemplateVarsOf } from '../routes/shared.js'
+import { safeDialogName, scenarioTemplateVarsOf, type RouteDeps } from '../routes/shared.js'
+import { dryRunLibraryNodeScript } from '../routes/unit-script.js'
+import { isScriptCmd } from '../scriptrunner.js'
 import { scanScenarioRoots, type Scenario } from '../scenario.js'
 import type { FrameworkSlot } from '../framework.js'
 import { applySlotDepsUpdates, createBlankScenarioPack, normalizeFrameworkSlotsInput, readScenarioFrameworkStructure, saveScenarioFramework, validateScenarioFrameworkCandidate } from '../scenarioedit.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { TEMPLATE_MAX_BYTES } from '../snippet.js'
-import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, inspectFixedTemplateSummary, listScenarioCandidates, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
+import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, inspectFixedTemplateSummary, listScenarioCandidates, resolveRegisteredProject, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
 import { checkLibraryConfirmGuard, formatConfirmPendingFooter } from './confirm-guard.js'
 import { checkLargeShrink, handleLibraryNodeAction, nodeFormOutputSchema, nodeFormParamSchema, serializeNodeFormDetail } from './library-node-actions.js'
 import {
@@ -27,7 +30,7 @@ import {
   isLibraryFormatAction,
   queryLibraryFormats,
 } from './format-tools.js'
-import { BUILTIN_NODE_AUTHORING_EXAMPLES, formatNodeAuthoringGuideText, sampleLibraryBenchmarkNodes } from './node-authoring-guide.js'
+import { BUILTIN_NODE_AUTHORING_EXAMPLES, UNIT_SCRIPT_AUTHORING_SPEC, UNIT_SCRIPT_COMPACT_HINT, formatNodeAuthoringGuideText, sampleLibraryBenchmarkNodes } from './node-authoring-guide.js'
 
 const COVER_MD_MAX_BYTES = 200 * 1024
 const COVER_IMPORT_MAX_BYTES = 20 * 1024 * 1024
@@ -256,8 +259,8 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       kind: {
         type: 'string',
         required: true,
-        enum: ['scenarios', 'nodes', 'covers', 'formats', 'deliverables', 'node_guide'],
-        description: '资产类别：scenarios | nodes | covers | formats | deliverables | node_guide（三形态配置黄金示范与本库标杆）',
+        enum: ['scenarios', 'nodes', 'node_detail', 'covers', 'formats', 'deliverables', 'node_guide'],
+        description: '资产类别：scenarios | nodes | node_detail（读取单节点详情，含 nodeKind 与直出 scriptText）| covers | formats | deliverables | node_guide（四形态配置黄金示范、脚本直出沙箱规范与本库标杆）',
       },
       scenario: {
         type: 'string',
@@ -345,6 +348,10 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               name: { type: 'string' },
               kind: { type: 'string' },
               mode: { type: 'string' },
+              nodeKind: { type: 'string' },
+              scriptId: { type: 'string' },
+              scriptText: { type: 'string' },
+              scriptHint: { type: 'string' },
               description: { type: 'string' },
               tags: { type: 'array', items: { type: 'string' } },
               skills: { type: 'array', items: { type: 'string' } },
@@ -419,13 +426,20 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         }
         if (value.detail != null) {
           const d = value.detail
-          if (value.kind === 'nodes') {
+          if (value.kind === 'nodes' || value.kind === 'node_detail') {
+            const kindLabel = d.nodeKind === 'form'
+              ? 'form（表单类）'
+              : d.nodeKind === 'script'
+                ? 'script（脚本直出）'
+                : d.nodeKind === 'fixed'
+                  ? 'fixed（固定模板）'
+                  : (d.mode ?? 'generated')
             const lines = [
               `# 节点详情：${d.title ?? d.id}（${d.id}）`,
               '',
               `- 场景：${value.scenario ?? '-'}`,
               `- Key：${d.key ?? '-'}`,
-              `- 类型 / 模式：${d.kind ?? '-'} / ${d.form != null ? 'form（表单类）' : (d.mode ?? '-')}`,
+              `- 类型 / 形态：${d.kind ?? '-'} / ${kindLabel}`,
               ...(d.tags != null && d.tags.length > 0 ? [`- 标签：${d.tags.join('、')}`] : []),
               ...(d.skills != null && d.skills.length > 0 ? [`- 技能白名单：${d.skills.join('、')}`] : []),
               ...(d.acceptance != null && d.acceptance.length > 0
@@ -460,6 +474,16 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               if ((d.prompt ?? '').trim() !== '') {
                 lines.push('', '## 补充说明', '', d.prompt ?? '')
               }
+            } else if (d.nodeKind === 'script') {
+              if (d.scriptHint) lines.push('', `> ${d.scriptHint}`)
+              lines.push(
+                '',
+                `## 直出脚本源码${d.scriptId ? `（script:${d.scriptId}）` : ''}`,
+                '',
+                '```javascript',
+                d.scriptText ?? d.prompt ?? '',
+                '```',
+              )
             } else {
               lines.push(
                 '',
@@ -661,7 +685,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           }
         }
         const benchmarks = await sampleLibraryBenchmarkNodes(scenarioDirs, preferredScenarioDir)
-        const guideMaxChars = args.maxChars !== undefined ? Math.min(8000, Math.max(2500, maxChars)) : 6000
+        const guideMaxChars = args.maxChars !== undefined ? Math.min(14000, Math.max(2500, maxChars)) : 10000
         const guideText = formatNodeAuthoringGuideText({
           ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
           benchmarks,
@@ -672,6 +696,8 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           { id: 'builtin-form', name: ex.form.title, type: 'form', summary: ex.form.note },
           { id: 'builtin-fixed', name: ex.fixed.title, type: 'fixed', summary: ex.fixed.note },
           { id: 'builtin-generated', name: ex.generated.title, type: 'generated', summary: ex.generated.note },
+          { id: 'builtin-script-md', name: ex.script[0].title, type: 'script', summary: ex.script[0].note },
+          { id: 'builtin-script-xlsx', name: ex.script[1].title, type: 'script', summary: ex.script[1].note },
           ...benchmarks.map((b) => ({
             id: b.id,
             key: b.key,
@@ -696,7 +722,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             summary: b.summary,
             ...(b.truncated === true ? { truncated: true } : {}),
           })),
-          guideText,
+          guideText: guideText.includes('脚本直出') ? guideText : `${guideText}\n\n${UNIT_SCRIPT_AUTHORING_SPEC}`,
         }
       }
 
@@ -787,7 +813,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      if (kind === 'nodes') {
+      if (kind === 'nodes' || kind === 'node_detail') {
         const scRes = resolveScenarioByQuery(deps, args.scenario, true)
         if (!scRes.ok) {
           return {
@@ -848,12 +874,14 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           const full = await readScenarioNodeDetail(nodesDir, hit.key)
-          const rawBody = full.def.mode === 'fixed'
-            ? full.templateText
-            : full.prompt
+          const rawBody = full.nodeKind === 'script'
+            ? full.scriptText
+            : (full.def.mode === 'fixed' ? full.templateText : full.prompt)
           const truncated = rawBody.length > maxChars
           const shownBody = truncated ? rawBody.slice(0, maxChars) : rawBody
-          const typeLabel = hit.form != null ? 'form' : (hit.figure === true ? 'figure' : (hit.mode ?? hit.kind ?? 'generated'))
+          const typeLabel = full.nodeKind === 'form'
+            ? 'form'
+            : (full.nodeKind === 'script' ? 'script' : (hit.figure === true ? 'figure' : (hit.mode ?? hit.kind ?? 'generated')))
           const serializedForm = serializeNodeFormDetail(full.def.form)
           return {
             ok: true,
@@ -875,6 +903,10 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
               title: full.def.title,
               kind: full.def.kind,
               mode: full.def.mode ?? 'generated',
+              nodeKind: full.nodeKind,
+              ...(full.scriptId !== '' ? { scriptId: full.scriptId } : {}),
+              ...(full.nodeKind === 'script' || full.scriptText !== '' ? { scriptText: full.scriptText } : {}),
+              ...(full.nodeKind === 'script' ? { scriptHint: UNIT_SCRIPT_COMPACT_HINT } : {}),
               tags: full.def.tags,
               skills: full.def.skills,
               acceptance: full.def.acceptance,
@@ -909,7 +941,9 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           offset,
           templateVars,
           items: sliced.map((d) => {
-            const typeLabel = d.form != null ? 'form' : (d.figure === true ? 'figure' : (d.mode ?? d.kind ?? 'generated'))
+            const typeLabel = d.form != null
+              ? 'form'
+              : (d.mode === 'fixed' && isScriptCmd(d.cmd) ? 'script' : (d.figure === true ? 'figure' : (d.mode ?? d.kind ?? 'generated')))
             const depsList = depsByKey.get(d.key) ?? []
             const itemTags = Array.isArray(d.tags) ? d.tags.map((t) => String(t).trim()).filter((t) => t !== '') : []
             const tagsSummary = itemTags.length > 0 ? `标签：${itemTags.join('、')}` : ''
@@ -1074,7 +1108,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
 export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持 nodeKind="form"|"fixed"|"generated"）、batch_create_nodes（单次原子批量新建 1–200 个混合形态节点）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、模式切换与验收标准）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持直接传 key、节点 id 或精确标题且优先同场景标签自动无歧义解析，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_format（新建全局合稿格式，可基于 duplicateFrom 复制并附 formatPatch 定制页面/正文/标题/表格/image.pageRules）/ update_format（按 formatId 修改已有全局格式任意模块，含 image.pageRules 独立成页规则增改清空）/ set_default_format（按 formatId 切换全局默认合稿格式）/ create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看三形态黄金示范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【三形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；批量修改多个已有节点时务必合并为单次 batch_update_nodes（严禁拆成几十次 update_node）；若场景配置完成后需挂载框架，用 1 次 update_scenario_framework 同步写齐章树、节绑定与 deps 依赖。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
+    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持 nodeKind="form"|"fixed"|"script"|"generated"）、batch_create_nodes（单次原子批量新建 1–200 个混合形态节点）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、直出脚本 scriptText、模式切换与验收标准）、test_node_script（只读内存干跑试运行节点库直出脚本，支持可选 sampleDialog 样本项目，返回预览、日志与报错行号；编写或修改直出脚本时须先调 test_node_script 干跑通过 ok=true 再落盘）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持直接传 key、节点 id 或精确标题且优先同场景标签自动无歧义解析，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_format（新建全局合稿格式，可基于 duplicateFrom 复制并附 formatPatch 定制页面/正文/标题/表格/image.pageRules）/ update_format（按 formatId 修改已有全局格式任意模块，含 image.pageRules 独立成页规则增改清空）/ set_default_format（按 formatId 切换全局默认合稿格式）/ create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看四形态黄金示范、脚本直出沙箱规范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【四形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 脚本直出节点（nodeKind="script" / mode="script"，传 scriptText）：用于跨表摘录汇总、台账转正文、确定性 .md/.xlsx 输出，运行时 0 Token 走 node:vm 受控沙箱，写码/改码前须先查上游文件结构并调用 test_node_script 干跑确认 ok=true 再保存；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；批量修改多个已有节点时务必合并为单次 batch_update_nodes（严禁拆成几十次 update_node）；若场景配置完成后需挂载框架，用 1 次 update_scenario_framework 同步写齐章树、节绑定与 deps 依赖。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；除只读 open_manager 与 test_node_script 外，所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
     parameters: {
       action: {
         type: 'string',
@@ -1083,6 +1117,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           'create_node',
           'batch_create_nodes',
           'update_node',
+          'test_node_script',
           'batch_update_nodes',
           'create_scenario',
           'update_scenario_framework',
@@ -1105,23 +1140,28 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         description: '可选：open_manager 时的目标管理页',
       },
       scenario: { type: 'string', description: '可选：节点库操作或打开节点管理时的场景名称' },
-      nodeId: { type: 'string', description: '可选：update_node 时的目标节点 id、key 或精确标题' },
+      nodeId: { type: 'string', description: '可选：update_node / test_node_script 时的目标节点 id、key 或精确标题' },
       nodeKind: {
         type: 'string',
-        enum: ['generated', 'fixed', 'form'],
-        description: '可选：create_node / batch_create_nodes 的节点形态（form 表单类 / fixed 固定模板 / generated 生成类）；传入 form 对象时自动推断为 form',
+        enum: ['generated', 'fixed', 'script', 'form'],
+        description: '可选：create_node / batch_create_nodes / update_node 的节点形态（form 表单类 / fixed 固定模板 / script 脚本直出 / generated 生成类）；传入 form 对象时自动推断为 form',
       },
       mode: {
         type: 'string',
-        enum: ['generated', 'fixed'],
-        description: '可选：create_node / batch_create_nodes / update_node 时的节点执行模式（generated 生成类 / fixed 固定模板）',
+        enum: ['generated', 'fixed', 'script'],
+        description: '可选：create_node / batch_create_nodes / update_node 时的节点执行模式（generated 生成类 / fixed 固定模板 / script 脚本直出）',
       },
+      scriptText: { type: 'string', description: '可选：create_node / update_node / test_node_script 时的直出脚本源码（JavaScript，上限 200KB）' },
+      sampleDialog: { type: 'string', description: '可选：test_node_script 时指定的测试样本项目目录路径或唯一项目名称（省略时用场景示例变量做空依赖干跑）' },
       form: nodeFormParamSchema,
       coverId: { type: 'string', description: '可选：update_cover 时的目标封面 ID 或名称' },
       formatId: { type: 'string', description: '可选：update_format / set_default_format 时的目标全局格式 ID 或精确名称' },
       duplicateFrom: { type: 'string', description: '可选：create_format 时的基线格式 ID 或精确名称（省略时基于当前全局默认格式新建）' },
       formatPatch: formatPatchParamSchema,
       templateId: { type: 'string', description: '可选：update_deliverable_template 时的目标配套材料模板 ID 或精确名称' },
+      deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选：create_deliverable_template 时的模板类型（doc=Word 文档模板 / ppt=PPT 汇报模板，默认 doc）' },
+      themeId: { type: 'string', description: '可选：create_deliverable_template / update_deliverable_template 为 PPT 模板时的主题 ID' },
+      aspect: { type: 'string', enum: ['16:9', '16:10', '4:3'], description: '可选：create_deliverable_template / update_deliverable_template 为 PPT 模板时的画面比例（默认 16:9）' },
       file: { type: 'string', description: '可选：import_cover 时的白名单上传 .docx 附件文件名或相对路径' },
       title: { type: 'string', description: '可选：节点标题 / 封面名称 / 合稿格式名称 / 配套材料模板名称' },
       name: { type: 'string', description: '可选：create_format / update_format 时格式名称的别名（与 title 等价）' },
@@ -1142,11 +1182,12 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           properties: {
             title: { type: 'string', required: true },
             group: { type: 'string' },
-            nodeKind: { type: 'string', enum: ['generated', 'fixed', 'form'] },
-            mode: { type: 'string', enum: ['generated', 'fixed'] },
+            nodeKind: { type: 'string', enum: ['generated', 'fixed', 'script', 'form'] },
+            mode: { type: 'string', enum: ['generated', 'fixed', 'script'] },
             form: nodeFormParamSchema,
             prompt: { type: 'string' },
             content: { type: 'string' },
+            scriptText: { type: 'string' },
             tags: { type: 'array', items: { type: 'string' } },
             skills: { type: 'array', items: { type: 'string' } },
             acceptance: { type: 'array', items: { type: 'string' } },
@@ -1261,6 +1302,43 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           },
           changed: { type: 'array', items: { type: 'string' } },
           qualityWarnings: { type: 'array', items: { type: 'string' } },
+          scriptTest: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ok: { type: 'boolean', required: true },
+              elapsedMs: { type: 'integer', required: true },
+              logs: { type: 'array', required: true, items: { type: 'string' } },
+              sampleUsed: { type: 'string' },
+              mainOutput: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  rel: { type: 'string', required: true },
+                  bytes: { type: 'integer', required: true },
+                  preview: { type: 'string', required: true },
+                  truncated: { type: 'boolean', required: true },
+                },
+              },
+              products: {
+                type: 'array',
+                required: true,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    rel: { type: 'string', required: true },
+                    bytes: { type: 'integer', required: true },
+                    preview: { type: 'string', required: true },
+                    truncated: { type: 'boolean', required: true },
+                  },
+                },
+              },
+              error: { type: 'string' },
+              line: { type: 'integer' },
+              column: { type: 'integer' },
+            },
+          },
           uiAction: uiActionSchema,
         },
       },
@@ -1303,13 +1381,35 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           lines.push('- ⚠ 质量体检提示：')
           for (const w of value.qualityWarnings) lines.push(`  - ${w}`)
         }
+        if (value.scriptTest != null) {
+          const st = value.scriptTest
+          lines.push(`- 试运行结果：${st.ok ? '通过' : '失败'}（耗时 ${st.elapsedMs} ms${st.sampleUsed ? `，样本项目：${st.sampleUsed}` : '，无样本项目干跑'}）`)
+          if (st.error) {
+            lines.push(`- 报错：${st.error}${st.line != null ? `（第 ${st.line} 行${st.column != null ? `第 ${st.column} 列` : ''}）` : ''}`)
+          }
+          if (st.logs.length > 0) {
+            lines.push('', '### 调试日志（ctx.log）', ...st.logs.slice(0, 30).map((l: string) => `- ${l}`))
+          }
+          if (st.mainOutput != null) {
+            lines.push('', `### 主产物预览（${st.mainOutput.rel}，${st.mainOutput.bytes} 字节）`, '', st.mainOutput.preview)
+          }
+          if (st.products.length > 0) {
+            lines.push('', '### 附加产物预览')
+            for (const p of st.products) {
+              lines.push(`- ${p.rel}（${p.bytes} 字节）`, '', p.preview.slice(0, 2000))
+            }
+          }
+        }
         if (value.uiAction != null && value.uiAction.label) {
           lines.push(`- 可点击下方「${value.uiAction.label}」按钮直接跳转定位查看。`)
         }
         return textBlock(lines.join('\n'))
       },
     },
-    isConcurrencySafe: (args) => (args as { action?: string })?.action === 'open_manager',
+    isConcurrencySafe: (args) => {
+      const a = (args as { action?: string })?.action
+      return a === 'open_manager' || a === 'test_node_script'
+    },
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_library_action', exec)
       const action = args.action
@@ -1339,6 +1439,76 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           ...(scName !== '' ? { scenario: scName } : {}),
           preview: mgrLabels[manager] ?? '打开资产管理',
           uiAction,
+        }
+      }
+
+      if (action === 'test_node_script') {
+        const scRes = resolveScenarioByQuery(deps, args.scenario, true)
+        if (!scRes.ok) {
+          return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
+        }
+        const sc = scRes.scenario
+        const { nodesDir } = scenarioLibraryPaths(sc)
+        const targetRef = String(args.nodeId ?? '').trim()
+        if (targetRef === '') return { ok: false, action, error: 'test_node_script 需要提供 nodeId（目标节点 id、key 或精确标题）' }
+        const lib = await loadNodeLibrary(nodesDir)
+        const qLower = targetRef.toLowerCase()
+        const hit = lib.defs.find((d) => d.id.toLowerCase() === qLower || d.key.toLowerCase() === qLower)
+          ?? lib.defs.find((d) => d.title.trim().toLowerCase() === qLower)
+        if (hit == null) {
+          return { ok: false, action, scenario: sc.name, error: `在场景《${sc.name}》节点库中未找到节点：${targetRef}` }
+        }
+        let sampleDialog = typeof args.sampleDialog === 'string' ? args.sampleDialog.trim() : ''
+        if (sampleDialog !== '' && !existsSync(sampleDialog)) {
+          const resolvedProj = resolveRegisteredProject(deps, sampleDialog, agentCwdOf(exec))
+          if (resolvedProj.ok) sampleDialog = resolvedProj.entry.dir
+        }
+        const rawCode = typeof args.scriptText === 'string'
+          ? args.scriptText
+          : (typeof args.content === 'string' ? args.content : undefined)
+        const scriptDeps = {
+          stateDir: deps.stateDir,
+          dataRoot: deps.dataRoot,
+          sharedRoot: deps.sharedRoot,
+          dialogsRoot: deps.dialogsRoot,
+          projectRoot: deps.projectRoot,
+          scenarioRoots: deps.scenarioRoots,
+          driver: deps.driver,
+          cloudDaemon: deps.cloudDaemon,
+          log: deps.log ?? (() => {}),
+        } as unknown as RouteDeps
+        const runRes = await dryRunLibraryNodeScript(scriptDeps, {
+          dir: sc.dir,
+          key: hit.key,
+          code: rawCode,
+          ...(sampleDialog !== '' ? { sampleDialog } : {}),
+        })
+        if ('code' in runRes) {
+          return { ok: false, action, scenario: sc.name, nodeId: hit.id, nodeKey: hit.key, error: runRes.error }
+        }
+        return {
+          ok: runRes.ok,
+          action,
+          needsConfirmation: false,
+          scenario: sc.name,
+          nodeId: hit.id,
+          nodeKey: hit.key,
+          title: hit.title,
+          ...(runRes.error != null ? { error: runRes.error } : {}),
+          scriptTest: {
+            ok: runRes.ok,
+            elapsedMs: runRes.elapsedMs,
+            logs: runRes.logs,
+            ...(runRes.sampleUsed != null ? { sampleUsed: runRes.sampleUsed } : {}),
+            ...(runRes.mainOutput != null ? { mainOutput: runRes.mainOutput } : {}),
+            products: runRes.products,
+            ...(runRes.error != null ? { error: runRes.error } : {}),
+            ...(runRes.line != null ? { line: runRes.line } : {}),
+            ...(runRes.column != null ? { column: runRes.column } : {}),
+          },
+          preview: runRes.ok
+            ? `节点库脚本试运行通过（${runRes.elapsedMs}ms，主产物 ${runRes.mainOutput?.bytes ?? 0}B，附加产物 ${runRes.products.length} 个）；如结果符合预期，可继续调用 update_node / create_node 正式保存。`
+            : `节点库脚本试运行失败：${runRes.error ?? '脚本执行异常'}`,
         }
       }
 
@@ -1825,8 +1995,23 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         const nextTitle = rawTitle !== undefined && (hasExplicitId || rawTitle !== hit.name) ? rawTitle : undefined
         const nextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
         const nextContent = typeof args.content === 'string' ? args.content : undefined
-        if (nextTitle === undefined && nextPrompt === undefined && nextContent === undefined) {
-          return { ok: false, action, error: 'update_deliverable_template 至少需要提供 title（改名）、prompt（简介）或 content（模板正文）之一' }
+        const nextAspect: PptAspectRatio | undefined = args.aspect !== undefined
+          ? (isPptAspectRatio(args.aspect) ? args.aspect : undefined)
+          : undefined
+        if (args.aspect !== undefined && nextAspect === undefined) {
+          return { ok: false, action, error: 'aspect 必须为 16:9、16:10 或 4:3' }
+        }
+        const nextThemeId: PptThemeId | undefined = args.themeId !== undefined
+          ? (isPptThemeId(args.themeId) ? args.themeId : undefined)
+          : undefined
+        if (args.themeId !== undefined && nextThemeId === undefined) {
+          return { ok: false, action, error: 'themeId 非法：' + String(args.themeId ?? '') }
+        }
+        if ((nextAspect !== undefined || nextThemeId !== undefined) && hit.kind !== 'ppt') {
+          return { ok: false, action, error: '目标模板是 Word 文档模板，不支持修改 PPT 画面比例或主题' }
+        }
+        if (nextTitle === undefined && nextPrompt === undefined && nextContent === undefined && nextAspect === undefined && nextThemeId === undefined) {
+          return { ok: false, action, error: 'update_deliverable_template 至少需要提供 title（改名）、prompt（简介）、content（模板正文）或 PPT 的 aspect/themeId 之一' }
         }
         if (nextTitle !== undefined) {
           if (nextTitle.length > 80) return { ok: false, action, error: '配套材料模板名称最长 80 个字' }
@@ -1856,11 +2041,13 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           ...(nextTitle !== undefined ? ['名称'] : []),
           ...(nextPrompt !== undefined ? ['简介'] : []),
           ...(nextContent !== undefined ? ['模板正文'] : []),
+          ...(nextAspect !== undefined ? ['画面比例'] : []),
+          ...(nextThemeId !== undefined ? ['主题'] : []),
         ]
         const udGuard = checkLibraryConfirmGuard(
           exec,
           action,
-          { templateId: hit.id, nextTitle: nextTitle ?? null, nextPrompt: nextPrompt ?? null, nextContent: nextContent ?? null },
+          { templateId: hit.id, nextTitle: nextTitle ?? null, nextPrompt: nextPrompt ?? null, nextContent: nextContent ?? null, nextAspect: nextAspect ?? null, nextThemeId: nextThemeId ?? null },
           args.confirmed === true,
           args.confirmToken,
         )
@@ -1871,6 +2058,8 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           if (nextContent !== undefined) {
             deltas.push(`正文 ${hit.template.trim().length} → ${nextContent.trim().length} 字`)
           }
+          if (nextAspect !== undefined) deltas.push(`比例 ${hit.deck?.aspect ?? hit.aspect ?? '16:9'} → ${nextAspect}`)
+          if (nextThemeId !== undefined) deltas.push(`主题 ${hit.deck?.themeId ?? hit.themeId ?? 'gov-blue'} → ${nextThemeId}`)
           const deltaText = deltas.length > 0 ? `（${deltas.join('；')}）` : ''
           const bypassPrefix = udGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
           return {
@@ -1885,10 +2074,18 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           }
         }
         try {
+          const nextDeck = hit.kind === 'ppt' && (nextAspect !== undefined || nextThemeId !== undefined) && hit.deck != null
+            ? normalizePptDeck({
+              ...hit.deck,
+              ...(nextAspect !== undefined ? { aspect: nextAspect } : {}),
+              ...(nextThemeId !== undefined ? { themeId: nextThemeId } : {}),
+            }, nextTitle ?? hit.name)
+            : undefined
           const updated = updateDeliverableTemplate(assetRoot, hit.id, {
             ...(nextTitle !== undefined ? { name: nextTitle } : {}),
             ...(nextPrompt !== undefined ? { description: nextPrompt } : {}),
             ...(nextContent !== undefined ? { template: nextContent } : {}),
+            ...(nextDeck !== undefined ? { deck: nextDeck } : {}),
           })
           try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
           deps.log?.('host tool library action', {
@@ -1920,10 +2117,22 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       // action === 'create_deliverable_template'
       const name = String(args.title ?? '').trim()
       if (name === '') return { ok: false, action, error: 'create_deliverable_template 需要提供非空的 title（模板名称）' }
+      const tplKind = args.deliverableKind === 'ppt' ? 'ppt' : 'doc'
+      const themeId: PptThemeId = isPptThemeId(args.themeId) ? args.themeId : 'gov-blue'
+      const aspect: PptAspectRatio = isPptAspectRatio(args.aspect) ? args.aspect : '16:9'
+      if (args.aspect !== undefined && !isPptAspectRatio(args.aspect)) {
+        return { ok: false, action, error: 'aspect 必须为 16:9、16:10 或 4:3' }
+      }
       const rawBody = String(args.content ?? '').trim()
       const desc = String(args.prompt ?? '').trim()
       const tplBody = rawBody !== '' ? rawBody : `# ${name}\n\n${desc !== '' ? desc + '\n' : ''}`
-      const cdGuard = checkLibraryConfirmGuard(exec, action, { name, tplBody, desc }, args.confirmed === true, args.confirmToken)
+      const cdGuard = checkLibraryConfirmGuard(
+        exec,
+        action,
+        tplKind === 'ppt' ? { name, kind: 'ppt', themeId, aspect, desc } : { name, kind: 'doc', tplBody, desc },
+        args.confirmed === true,
+        args.confirmToken,
+      )
       if (!cdGuard.ok) {
         const bypassPrefix = cdGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
         return {
@@ -1932,15 +2141,26 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           needsConfirmation: true,
           confirmToken: cdGuard.confirmToken,
           title: name,
-          preview: `${bypassPrefix}将在全局配套材料库中新建模板《${name}》`,
+          preview: tplKind === 'ppt'
+            ? `${bypassPrefix}将在全局配套材料库中新建 PPT 汇报模板《${name}》（${aspect}，主题：${themeId}）`
+            : `${bypassPrefix}将在全局配套材料库中新建模板《${name}》`,
         }
       }
       try {
-        const entry = createDeliverableTemplate(assetRoot, {
-          name,
-          template: tplBody,
-          ...(desc !== '' ? { description: desc } : {}),
-        })
+        const entry = createDeliverableTemplate(assetRoot, tplKind === 'ppt'
+          ? {
+            kind: 'ppt',
+            name,
+            themeId,
+            aspect,
+            ...(desc !== '' ? { description: desc } : {}),
+          }
+          : {
+            kind: 'doc',
+            name,
+            template: tplBody,
+            ...(desc !== '' ? { description: desc } : {}),
+          })
         try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
         deps.log?.('host tool library action', { action, templateId: entry.id, title: entry.name })
         return {

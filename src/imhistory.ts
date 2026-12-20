@@ -7,10 +7,10 @@
  *    （位于已有 ASSET_SYNC_DIRS 的 `shared` 目录内，随全局资产库双向增量同步，不破坏 `<stateDir>/home-im-threads.json`）
  *  - 首页无独立 dataRoot 时的本机兜底：`<stateDir>/home-im-history/<safeFileName>.json`
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { writeFileAtomic, writeFileSyncRetry } from './fsretry.js'
+import { readFileSyncRetry, writeFileAtomic } from './fsretry.js'
 import {
   HOME_IM_SCOPE,
   homeImThreadsFile,
@@ -109,24 +109,25 @@ const WORKBENCH_HANDBOOK_END_MARKER = '【认知手册结束，以下为用户�
 const WORKBENCH_HANDBOOK_PREFIX_RE = /^【方案工作台全景认知手册 · 系统前置背景】[\s\S]*?【认知手册结束，以下为用户本轮消息】\s*/
 
 export const WORKBENCH_HANDBOOK_TEXT = [
-  '你是「方案工作台」助手，安全高效操控工作台。',
+  '你是「方案工作台」助手。',
   '',
   '一、三层模型',
-  '1. 去项目特征：场景/节点库须剥离个案抽象为通用节点；① 引用范例标「范例：」；② 仅专项要求保留专有节点。',
-  '2. 节点三形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，支持 {{变量|兜底}}、#br=、{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(保底6条)/【内容长短】/【下游关键信息整理】/【其他要求】+ 2–5 条 acceptance）。',
-  '3. 场景与项目：管章树、前置、DAG 及默认格式/封面；支持 set_unit_template、全局知识库与全局原件库继承、并行生成、初审与合稿。',
+  '1. 去项目特征：场景/节点库剥离个案抽象通用节点；① 引用范例标「范例：」；② 仅专项留专有节点。',
+  '2. 节点四形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，{{变量|兜底}}/#br=/{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(6条)/【内容长短】/【下游关键信息整理】/【其他要求】+2–5条acceptance）、脚本直出（script，node:vm 0-Token 受控沙箱）。',
+  '3. 场景与项目：章树/前置/DAG/格式/封面；支持 set_unit_template、全局知识库/全局原件库继承、并行生成、初审合稿。',
   '',
   '二、核心能力',
-  '- 正文/表格/资产：Markdown/公式重算、.xlsx、知识库/原件库、素材、版本回滚；表格支持【合并左】【合并上】【框线=...】【底纹=#RRGGBB】。',
-  '- 排版/出稿：封面库、格式库、配套材料/PPT、A4 预览、SVG、纯 TS 合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
+  '- 正文/表/资产：MD/公式重算/.xlsx/知识/原件/素材/回滚；表支持【合并左】【合并上】【框线=】【底纹=#RRGGBB】。',
+  '- 排版/出稿：封面/格式库、PPT、A4 预览、SVG、合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
   '',
   '三、工具与纪律',
-  '- 隔离禁用：禁用 cua_run_code/bash/pwsh/shell（含只读列目录与算术）；查文件/素材/.xlsx 用 solution_project_snapshot(fileQuery="...")；财务测算与目标 IRR/NPV 反推用 solution_eval_calc。',
-  '- 搭体系：solution_library_query(kind="node_guide") → 去项目特征抽象 → create_scenario → batch_create_nodes / batch_update_nodes → query 取 key → update_scenario_framework。',
-  '- 建项目 4 步：① solution_create_project（附件传 materialFiles 入 素材库/；写手需读时用 materialUnits 或 attach_material 绑 inputs）→ ② fill_form 填前置表单（submit=true）→ ③ start_run → ④ 启动即汇报，中途不改表。',
-  '- 工具分工：PPT 用 create_deliverable(ppt)→read_ppt→edit_ppt；.xlsx 用 solution_edit_xlsx 原位改绑定表（禁建副本），无表传 unit+createIfMissing=true 新建，支持 set_cell/set_range/insert_rows/delete_rows/merge_cells/unmerge_cells/rename_sheet/add_sheet；技能 solution_read_skill；SVG solution_edit_svg；待办 solution_personal_notes；检索 solution_search_units；版本 solution_versions；批注 solution_revisions；知识库 solution_knowledge；原件 solution_originals；封面 solution_project_action(read_cover/edit_cover)；禁绕过 solution_* 直改。',
-  '- 大胆原位修订原则：solution_edit_xlsx/solution_edit_unit 均经审批且自动归档可回滚；本轮指令高于历史口径，原表调整或总投资不变融入新内容须在原分项表与总表配平且公式自洽（禁仅加孤立表/改表注），审批列明依据。',
-  '- 审批纪律：明确写意图直调写工具出审批卡（禁反问），严禁向用户输出 lct-... 令牌及未确认宣称完成；多项写操作各获 confirmToken 合并审批清单一键确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果，界面已在确认条旁提供跳转/历史成稿按钮；有后续直接继续，无待办即简明收尾，禁重复调只读列表/附件核验，禁拼本地路径或 file:// 链接。',
+  '- 隔离禁用：禁 cua_run_code/bash/pwsh/shell；查文件/.xlsx 用 solution_project_snapshot(fileQuery="...")；财务/IRR/NPV 用 solution_eval_calc。',
+  '- 搭体系：solution_library_query(kind="node_guide")→去项目特征→create_scenario→batch_create_nodes/batch_update_nodes→update_scenario_framework。',
+  '- 建项目 4 步：① solution_create_project（materialFiles 入 素材库/；写手用 materialUnits/attach_material）→② fill_form(submit=true)→③ start_run→④ 启动即汇报。',
+  '- 直出脚本 3 步闭环：① 第 1 步先轻量调用 solution_read_unit（项目内）或 solution_library_query(kind="node_detail")（节点库）读取目标节点与前置依赖真实文件结构/表头字段（严禁第 1 步盲写完整长代码）→ ② 编写 JS 脚本并调 solution_project_action(test_unit_script) 或 solution_library_action(test_node_script) 内存干跑确认 ok:true 且输出无误 → ③ 调 set_unit_script 或 update_node 提交审批。',
+  '- 工具分工：PPT create_deliverable/read_ppt/edit_ppt；.xlsx solution_edit_xlsx（禁副本，unit+createIfMissing=true，set_cell/set_range/insert_rows/delete_rows/merge_cells/rename_sheet/add_sheet）；solution_read_skill/solution_edit_svg/solution_personal_notes/solution_search_units/solution_versions/solution_revisions/solution_knowledge/solution_originals；封面 read_cover/edit_cover。',
+  '- 大胆原位修订原则：solution_edit_xlsx/solution_edit_unit 经审批可回滚；本轮指令高于历史口径，改表须分项与总表配平且公式自洽。',
+  '- 审批纪律：写意图直调写工具（禁反问），严禁向用户输出 lct-... 令牌及未确认宣称完成；多项获 confirmToken 合并审批清单确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；有后续继续，无待办收尾，禁重复调只读列表/附件核验，禁拼本地路径或 file://。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -590,7 +591,7 @@ export function readImHistorySnapshot(historyDir: string, threadId: string): ImH
   const file = join(dir, safeImHistoryFileName(tid))
   if (!existsSync(file)) return null
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ImHistorySnapshot> | null
+    const raw = JSON.parse(readFileSyncRetry(file, 'utf8')) as Partial<ImHistorySnapshot> | null
     if (raw == null || typeof raw !== 'object' || raw.version !== 1 || !Array.isArray(raw.messages)) {
       return null
     }
@@ -650,7 +651,7 @@ export function writeImHistorySnapshot(
   }
   mkdirSync(dir, { recursive: true })
   const file = join(dir, safeImHistoryFileName(tid))
-  writeFileSyncRetry(file, JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
+  writeFileAtomic(file, JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
   return snapshot
 }
 
@@ -692,7 +693,7 @@ export function patchConfirmActionInHistory(
     if (!existsSync(file)) return { found: false, changed: false }
     let raw: Partial<ImHistorySnapshot> | null = null
     try {
-      raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ImHistorySnapshot> | null
+      raw = JSON.parse(readFileSyncRetry(file, 'utf8')) as Partial<ImHistorySnapshot> | null
     } catch {
       return { found: false, changed: false }
     }
@@ -905,7 +906,7 @@ function readSharedHomeThreadsFile(dataRoot: string): SharedHomeThreadsFile | nu
   const file = sharedHomeImThreadsFile(dataRoot)
   if (!existsSync(file)) return null
   try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<SharedHomeThreadsFile> | null
+    const raw = JSON.parse(readFileSyncRetry(file, 'utf8')) as Partial<SharedHomeThreadsFile> | null
     if (raw == null || typeof raw !== 'object') return null
     const threads = Array.isArray(raw.threads) ? (raw.threads as ImIdeaThread[]) : []
     const deletedIds: Record<string, string> = {}
@@ -1003,7 +1004,7 @@ export function mirrorHomeThreadsToShared(stateDir: string, dataRoot: string, de
     threads: merged,
     ...(Object.keys(deletedIds).length > 0 ? { deletedIds } : {}),
   }
-  writeFileSyncRetry(outFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
+  writeFileAtomic(outFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
 }
 
 /**

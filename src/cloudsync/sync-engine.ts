@@ -1,13 +1,14 @@
 /**
  * Hybrid-ZIP 混合增量推拉引擎、项目云端五态巡检、远端项目改名与全局资产库同步（adapter 层）。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { mirrorLegacyAsrConfigToShared } from '../asr.js'
 import { mirrorLocalAiBillingToShared, mirrorLocalImBillingSnapshotsToShared } from '../billing.js'
 import { safeNamePart } from '../cover.js'
-import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
+import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { mirrorHomeThreadsToShared, projectImHistoryDir, readImHistorySnapshot, sharedHomeImHistoryDir, sharedHomeImThreadsFile, syncHomeThreadsFromShared, writeImHistorySnapshot } from '../imhistory.js'
 import { persistImSessionSeed, projectImSeedsDir, sharedHomeImSeedsDir } from '../imseeds.js'
 import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from '../imstore.js'
@@ -15,7 +16,7 @@ import type { Board } from '../schema.js'
 import { extractChatMessagesFromEvents } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
 import { buildZip, parseZip } from '../zip.js'
-import { assertNotAborted, assetsSyncStatePath, type CloudProviderId, CloudSyncError, collectAssetFiles, collectProjectFiles, defaultDeviceName, emitProgress, type FetchFn, formatNetworkError, getCloudStatus, hashManifestFiles, isInsideDir, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, projectSyncStatePath, readBoardJsonOf, readBoardVersionOf, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
+import { assertNotAborted, assetsSyncStatePath, type CloudProviderId, CloudSyncError, collectAssetFiles, collectProjectFiles, defaultDeviceName, emitProgress, type FetchFn, formatNetworkError, getCloudStatus, hashManifestFiles, isInsideDir, LOCAL_SYNC_STATE_SCHEMA, type LocalSyncState, OVERVIEW_MANIFEST_CONCURRENCY, PROJECT_SKIP_DIR_NAMES, projectSyncStatePath, readBoardJsonOf, readBoardVersionOf, runWithConcurrency, sha256OfBuffer, shouldSkipAssetEntry, shouldSkipProjectEntry, SMALL_BUNDLE_NAME, SMALL_FILE_THRESHOLD, SYNC_DOWNLOAD_CONCURRENCY, SYNC_MANIFEST_NAME, SYNC_MANIFEST_SCHEMA, SYNC_PULL_TMP_PREFIX, SYNC_UPLOAD_CONCURRENCY, type SyncFileEntry, type SyncFileStorage, type SyncManifest, type SyncProgressEvent, type SyncStatus, validateProjectName, validateSafeScopeRelPath, writeLocalSyncStateFile } from './auth-transport.js'
 import { cloudDeleteFile, cloudDeleteFolder, cloudDownloadFile, cloudFetchRemoteManifest, cloudListFolder, cloudRenameFolder, type CloudSession, cloudUploadFile, computeProjectSyncStatus, readLocalSyncStateForTarget, resolveCloudSession, sessionTargetOf } from './provider-transport.js'
 import { mirrorObsBillingToShared, syncObsBillingConfigFromShared, updateObsStorageEstimateFromManifests } from './obs-billing.js'
 
@@ -498,6 +499,7 @@ async function executeHybridPull(opts: {
   session: CloudSession
   scopeRemotePath: string
   baseDir: string
+  stagingParentDir?: string
   localFiles: Record<string, SyncFileEntry>
   remoteManifest: SyncManifest
   shouldSkipFile: (relPosix: string, isDir: boolean) => boolean
@@ -505,6 +507,7 @@ async function executeHybridPull(opts: {
   fetchFn?: FetchFn
   onProgress?: (p: SyncProgressEvent) => void
   signal?: AbortSignal
+  onBeforeCommit?: () => void
 }): Promise<HybridPullResult> {
   const {
     session,
@@ -517,6 +520,7 @@ async function executeHybridPull(opts: {
     fetchFn,
     onProgress,
     signal,
+    onBeforeCommit,
   } = opts
   assertNotAborted(signal)
 
@@ -546,163 +550,249 @@ async function executeHybridPull(opts: {
     .filter((rel) => !Object.prototype.hasOwnProperty.call(validRemoteFiles, rel))
     .sort()
 
-  if (remoteManifest.mode === 'hybrid-zip') {
-    const bundleToApply = toDownload.filter((rel) => validRemoteFiles[rel].storage === 'bundle')
-    const blobsToDownload = toDownload.filter((rel) => validRemoteFiles[rel].storage !== 'bundle')
-    const needsBundleDownload = bundleToApply.length > 0
-
-    const totalTasks = (needsBundleDownload ? 1 : 0) + blobsToDownload.length
-    const bytesTotal = (needsBundleDownload ? (remoteManifest.bundleSize ?? 0) : 0)
-      + blobsToDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
-    let doneTasks = 0
-    let bytesDone = 0
-
-    if (totalTasks > 0) {
-      emitProgress(onProgress, {
-        phase: 'transferring',
-        done: 0,
-        total: totalTasks,
-        detail: needsBundleDownload ? SMALL_BUNDLE_NAME : (blobsToDownload[0] ?? ''),
-        bytesDone: 0,
-        bytesTotal,
-      })
+  const verifyExpectedSha256 = (rel: string, buf: Buffer, expectedSha256: string | undefined): void => {
+    const expected = typeof expectedSha256 === 'string' ? expectedSha256.trim().toLowerCase() : ''
+    if (expected === '') return
+    const actual = sha256OfBuffer(buf)
+    if (actual !== expected) {
+      throw new CloudSyncError(
+        `云端文件完整性校验失败（SHA-256 不匹配）：${rel}`,
+        'REMOTE_HASH_MISMATCH',
+        502,
+      )
     }
+  }
 
-    let bundleBuf: Buffer | null = null
-    if (needsBundleDownload) {
-      assertNotAborted(signal)
-      bundleBuf = await cloudDownloadFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, undefined, signal)
-      if (bundleBuf == null) {
-        throw new CloudSyncError(`云端缺少小文件合包：${SMALL_BUNDLE_NAME}`, 'REMOTE_FILE_MISSING', 502)
-      }
-      doneTasks += 1
-      bytesDone += bundleBuf.length
-      emitProgress(onProgress, {
-        phase: 'transferring',
-        done: doneTasks,
-        total: totalTasks,
-        detail: SMALL_BUNDLE_NAME,
-        bytesDone,
-        bytesTotal: Math.max(bytesTotal, bytesDone),
-      })
-    }
+  // 与 baseDir 同盘的隐藏临时暂存目录，保证阶段一零污染业务文件、阶段二毫秒级同盘原子替换
+  const stagingParent = resolve(opts.stagingParentDir ?? baseDir)
+  const stagingParentExisted = existsSync(stagingParent)
+  const stagingId = `${process.pid}-${Date.now().toString(36)}-${randomBytes(6).toString('hex')}`
+  const stagingDir = join(stagingParent, `${SYNC_PULL_TMP_PREFIX}${stagingId}`)
+  let stagingCreated = false
 
-    await runWithConcurrency(blobsToDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
-      assertNotAborted(signal)
-      const parts = rel.split('/')
-      const destAbs = resolve(baseDir, ...parts)
-      if (!isInsideDir(baseDir, destAbs)) {
-        throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
-      }
-      const remoteObjPath = validRemoteFiles[rel].storage === 'blob'
-        ? `${scopeRemotePath}/files/${rel}`
-        : `${scopeRemotePath}/${rel}`
-      const buf = await cloudDownloadFile(session, remoteObjPath, fetchFn, undefined, signal)
-      if (buf == null) {
-        throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
-      }
-      mkdirSync(dirname(destAbs), { recursive: true })
-      writeFileAtomic(destAbs, buf)
-      doneTasks += 1
-      bytesDone += buf.length
-      emitProgress(onProgress, {
-        phase: 'transferring',
-        done: doneTasks,
-        total: totalTasks,
-        detail: rel,
-        bytesDone,
-        bytesTotal: Math.max(bytesTotal, bytesDone),
-      })
-    }, signal)
+  const ensureStagingDir = (): void => {
+    if (stagingCreated) return
+    mkdirSync(stagingDir, { recursive: true })
+    stagingCreated = true
+  }
 
-    if (needsBundleDownload && bundleBuf != null) {
-      assertNotAborted(signal)
-      emitProgress(onProgress, {
-        phase: 'extracting',
-        done: 0,
-        total: bundleToApply.length,
-        detail: `正在解包 ${bundleToApply.length} 个小文件…`,
-      })
-      const zipMap = parseZip(bundleBuf)
-      for (let i = 0; i < bundleToApply.length; i += 1) {
+  const stagedBlobs: Array<{ rel: string; stagedAbs: string; destAbs: string }> = []
+  const verifiedBundleEntries: Array<{ rel: string; destAbs: string; buf: Buffer }> = []
+
+  try {
+    // ============ 阶段一：网络传输与完整性预校验（零业务文件改动） ============
+    if (remoteManifest.mode === 'hybrid-zip') {
+      const bundleToApply = toDownload.filter((rel) => validRemoteFiles[rel].storage === 'bundle')
+      const blobsToDownload = toDownload.filter((rel) => validRemoteFiles[rel].storage !== 'bundle')
+      const needsBundleDownload = bundleToApply.length > 0
+
+      const totalTasks = (needsBundleDownload ? 1 : 0) + blobsToDownload.length
+      const bytesTotal = (needsBundleDownload ? (remoteManifest.bundleSize ?? 0) : 0)
+        + blobsToDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
+      let doneTasks = 0
+      let bytesDone = 0
+
+      if (totalTasks > 0) {
+        emitProgress(onProgress, {
+          phase: 'transferring',
+          done: 0,
+          total: totalTasks,
+          detail: needsBundleDownload ? SMALL_BUNDLE_NAME : (blobsToDownload[0] ?? ''),
+          bytesDone: 0,
+          bytesTotal,
+        })
+      }
+
+      if (needsBundleDownload) {
         assertNotAborted(signal)
-        const rel = bundleToApply[i]
+        const bundleBuf = await cloudDownloadFile(session, `${scopeRemotePath}/${SMALL_BUNDLE_NAME}`, fetchFn, undefined, signal)
+        if (bundleBuf == null) {
+          throw new CloudSyncError(`云端缺少小文件合包：${SMALL_BUNDLE_NAME}`, 'REMOTE_FILE_MISSING', 502)
+        }
+        verifyExpectedSha256(SMALL_BUNDLE_NAME, bundleBuf, remoteManifest.bundleSha256)
+        doneTasks += 1
+        bytesDone += bundleBuf.length
+        emitProgress(onProgress, {
+          phase: 'transferring',
+          done: doneTasks,
+          total: totalTasks,
+          detail: SMALL_BUNDLE_NAME,
+          bytesDone,
+          bytesTotal: Math.max(bytesTotal, bytesDone),
+        })
+
+        // 阶段一在内存中解包并完成路径安全与 SHA-256 预校验（不触碰 baseDir 业务文件）
+        assertNotAborted(signal)
+        const zipMap = parseZip(bundleBuf)
+        for (const rel of bundleToApply) {
+          assertNotAborted(signal)
+          const parts = validateSafeScopeRelPath(rel)
+          if (parts == null || shouldSkipFile(rel, false)) continue
+          const destAbs = resolve(baseDir, ...parts)
+          if (!isInsideDir(baseDir, destAbs)) {
+            throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+          }
+          const buf = zipMap.get(rel)
+          if (buf == null) {
+            throw new CloudSyncError(`小文件合包缺少清单声明的文件：${rel}`, 'REMOTE_FILE_MISSING', 502)
+          }
+          verifyExpectedSha256(rel, buf, validRemoteFiles[rel].sha256)
+          verifiedBundleEntries.push({ rel, destAbs, buf })
+        }
+      }
+
+      await runWithConcurrency(blobsToDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
+        assertNotAborted(signal)
         const parts = validateSafeScopeRelPath(rel)
-        if (parts == null || shouldSkipFile(rel, false)) continue
+        if (parts == null) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+        }
         const destAbs = resolve(baseDir, ...parts)
         if (!isInsideDir(baseDir, destAbs)) {
           throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
         }
-        const buf = zipMap.get(rel)
-        if (buf == null) {
-          throw new CloudSyncError(`小文件合包缺少清单声明的文件：${rel}`, 'REMOTE_FILE_MISSING', 502)
+        const stagedAbs = resolve(stagingDir, ...parts)
+        if (!isInsideDir(stagingDir, stagedAbs)) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
         }
-        mkdirSync(dirname(destAbs), { recursive: true })
-        writeFileAtomic(destAbs, buf)
-        if ((i + 1) % 25 === 0 || i + 1 === bundleToApply.length) {
+        const remoteObjPath = validRemoteFiles[rel].storage === 'blob'
+          ? `${scopeRemotePath}/files/${rel}`
+          : `${scopeRemotePath}/${rel}`
+        const buf = await cloudDownloadFile(session, remoteObjPath, fetchFn, undefined, signal)
+        if (buf == null) {
+          throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
+        }
+        verifyExpectedSha256(rel, buf, validRemoteFiles[rel].sha256)
+        assertNotAborted(signal)
+        ensureStagingDir()
+        mkdirSync(dirname(stagedAbs), { recursive: true })
+        writeFileAtomic(stagedAbs, buf)
+        stagedBlobs.push({ rel, stagedAbs, destAbs })
+        doneTasks += 1
+        bytesDone += buf.length
+        emitProgress(onProgress, {
+          phase: 'transferring',
+          done: doneTasks,
+          total: totalTasks,
+          detail: rel,
+          bytesDone,
+          bytesTotal: Math.max(bytesTotal, bytesDone),
+        })
+      }, signal)
+    } else {
+      // 兼容旧版逐文件远端 manifest（同样在阶段一先校验并写入 stagingDir）
+      const totalTasks = toDownload.length
+      const bytesTotal = toDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
+      let doneTasks = 0
+      let bytesDone = 0
+      if (totalTasks > 0) {
+        emitProgress(onProgress, {
+          phase: 'transferring',
+          done: 0,
+          total: totalTasks,
+          detail: toDownload[0] ?? '',
+          bytesDone: 0,
+          bytesTotal,
+        })
+      }
+      await runWithConcurrency(toDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
+        assertNotAborted(signal)
+        const parts = validateSafeScopeRelPath(rel)
+        if (parts == null) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+        }
+        const destAbs = resolve(baseDir, ...parts)
+        if (!isInsideDir(baseDir, destAbs)) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+        }
+        const stagedAbs = resolve(stagingDir, ...parts)
+        if (!isInsideDir(stagingDir, stagedAbs)) {
+          throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
+        }
+        const buf = await cloudDownloadFile(session, `${scopeRemotePath}/${rel}`, fetchFn, undefined, signal)
+        if (buf == null) {
+          throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
+        }
+        verifyExpectedSha256(rel, buf, validRemoteFiles[rel].sha256)
+        assertNotAborted(signal)
+        ensureStagingDir()
+        mkdirSync(dirname(stagedAbs), { recursive: true })
+        writeFileAtomic(stagedAbs, buf)
+        stagedBlobs.push({ rel, stagedAbs, destAbs })
+        doneTasks += 1
+        bytesDone += buf.length
+        emitProgress(onProgress, {
+          phase: 'transferring',
+          done: doneTasks,
+          total: totalTasks,
+          detail: rel,
+          bytesDone,
+          bytesTotal: Math.max(bytesTotal, bytesDone),
+        })
+      }, signal)
+    }
+
+    // ============ 阶段二：纯本地快速落盘提交（无任何网络 I/O） ============
+    // 落盘前做最后一次中止检查；一旦进入纯本地提交则一气呵成跑完，避免留下半套文件
+    assertNotAborted(signal)
+    onBeforeCommit?.()
+
+    stagedBlobs.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
+    for (const item of stagedBlobs) {
+      mkdirSync(dirname(item.destAbs), { recursive: true })
+      try {
+        renameSyncRetry(item.stagedAbs, item.destAbs)
+      } catch (err) {
+        if ((err as { code?: string })?.code === 'EXDEV') {
+          writeFileAtomic(item.destAbs, readFileSync(item.stagedAbs))
+          try { rmSync(item.stagedAbs, { force: true }) } catch { /* ignore */ }
+        } else {
+          throw err
+        }
+      }
+    }
+
+    if (verifiedBundleEntries.length > 0) {
+      emitProgress(onProgress, {
+        phase: 'extracting',
+        done: 0,
+        total: verifiedBundleEntries.length,
+        detail: `正在解包 ${verifiedBundleEntries.length} 个小文件…`,
+      })
+      for (let i = 0; i < verifiedBundleEntries.length; i += 1) {
+        const entry = verifiedBundleEntries[i]
+        mkdirSync(dirname(entry.destAbs), { recursive: true })
+        writeFileAtomic(entry.destAbs, entry.buf)
+        if ((i + 1) % 25 === 0 || i + 1 === verifiedBundleEntries.length) {
           emitProgress(onProgress, {
             phase: 'extracting',
             done: i + 1,
-            total: bundleToApply.length,
-            detail: rel,
+            total: verifiedBundleEntries.length,
+            detail: entry.rel,
           })
         }
       }
     }
-  } else {
-    // 兼容旧版逐文件远端 manifest
-    const totalTasks = toDownload.length
-    const bytesTotal = toDownload.reduce((sum, rel) => sum + validRemoteFiles[rel].size, 0)
-    let doneTasks = 0
-    let bytesDone = 0
-    if (totalTasks > 0) {
-      emitProgress(onProgress, {
-        phase: 'transferring',
-        done: 0,
-        total: totalTasks,
-        detail: toDownload[0] ?? '',
-        bytesDone: 0,
-        bytesTotal,
-      })
+
+    for (const rel of toDelete) {
+      if (shouldSkipFile(rel, false)) continue
+      const abs = resolve(baseDir, ...rel.split('/'))
+      if (!isInsideDir(baseDir, abs)) continue
+      try { rmSync(abs, { force: true }) } catch { /* ignore */ }
     }
-    await runWithConcurrency(toDownload, SYNC_DOWNLOAD_CONCURRENCY, async (rel) => {
-      assertNotAborted(signal)
-      const parts = rel.split('/')
-      const destAbs = resolve(baseDir, ...parts)
-      if (!isInsideDir(baseDir, destAbs)) {
-        throw new CloudSyncError('拒绝写入越界路径：' + rel, 'PATH_TRAVERSAL', 400)
-      }
-      const buf = await cloudDownloadFile(session, `${scopeRemotePath}/${rel}`, fetchFn, undefined, signal)
-      if (buf == null) {
-        throw new CloudSyncError(`${missingLabel}：${rel}`, 'REMOTE_FILE_MISSING', 502)
-      }
-      mkdirSync(dirname(destAbs), { recursive: true })
-      writeFileAtomic(destAbs, buf)
-      doneTasks += 1
-      bytesDone += buf.length
-      emitProgress(onProgress, {
-        phase: 'transferring',
-        done: doneTasks,
-        total: totalTasks,
-        detail: rel,
-        bytesDone,
-        bytesTotal: Math.max(bytesTotal, bytesDone),
-      })
-    }, signal)
-  }
 
-  for (const rel of toDelete) {
-    assertNotAborted(signal)
-    if (shouldSkipFile(rel, false)) continue
-    const abs = resolve(baseDir, ...rel.split('/'))
-    if (!isInsideDir(baseDir, abs)) continue
-    try { rmSync(abs, { force: true }) } catch { /* ignore */ }
-  }
-
-  return {
-    downloadedFiles: toDownload,
-    deletedFiles: toDelete,
-    skipped,
+    return {
+      downloadedFiles: toDownload,
+      deletedFiles: toDelete,
+      skipped,
+    }
+  } finally {
+    if (stagingCreated || existsSync(stagingDir)) {
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    if (!stagingParentExisted && stagingCreated && existsSync(stagingParent)) {
+      try { rmdirSync(stagingParent) } catch { /* 非空目录保留 */ }
+    }
   }
 }
 
@@ -1182,24 +1272,35 @@ export async function pullProject(opts: {
   }
 
   assertNotAborted(opts.signal)
+  const targetDirExistedBefore = existsSync(targetDir)
   mkdirSync(targetDir, { recursive: true })
   const localFiles = collectProjectFiles(targetDir)
 
-  const pulled = await executeHybridPull({
-    session,
-    scopeRemotePath,
-    baseDir: targetDir,
-    localFiles,
-    remoteManifest,
-    shouldSkipFile: shouldSkipProjectEntry,
-    missingLabel: '云端缺少清单声明的文件',
-    fetchFn: opts.fetchFn,
-    onProgress: opts.onProgress,
-    signal: opts.signal,
-  })
+  let stage2Entered = false
+  let pulled: HybridPullResult
+  try {
+    pulled = await executeHybridPull({
+      session,
+      scopeRemotePath,
+      baseDir: targetDir,
+      stagingParentDir: join(targetDir, '.plan-board'),
+      localFiles,
+      remoteManifest,
+      shouldSkipFile: shouldSkipProjectEntry,
+      missingLabel: '云端缺少清单声明的文件',
+      fetchFn: opts.fetchFn,
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      onBeforeCommit: () => { stage2Entered = true },
+    })
+  } catch (err) {
+    if (!targetDirExistedBefore && !stage2Entered) {
+      try { rmSync(targetDir, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    throw err
+  }
 
-  // 清理拉取下来的 plan.board.json 中的跨机绝对路径 scenario.dir（保留 scenario.id 与 scenario.name）
-  assertNotAborted(opts.signal)
+  // 阶段二已提交本地文件，后续清理跨机 scenario.dir 与写入 sync-state.json 一气呵成完成
   emitProgress(opts.onProgress, { phase: 'manifest', done: 0, total: 1, detail: '正在确认同步清单…' })
   const boardHit = readBoardJsonOf(targetDir)
   if (boardHit != null && boardHit.board.scenario != null && 'dir' in boardHit.board.scenario) {
@@ -1409,22 +1510,33 @@ export async function pullAssets(opts: {
   }
 
   assertNotAborted(opts.signal)
+  const dataRootExistedBefore = existsSync(dataRoot)
   mkdirSync(dataRoot, { recursive: true })
 
-  const pulled = await executeHybridPull({
-    session,
-    scopeRemotePath,
-    baseDir: dataRoot,
-    localFiles,
-    remoteManifest,
-    shouldSkipFile: shouldSkipAssetEntry,
-    missingLabel: '云端缺少资产文件',
-    fetchFn: opts.fetchFn,
-    onProgress: opts.onProgress,
-    signal: opts.signal,
-  })
+  let stage2Entered = false
+  let pulled: HybridPullResult
+  try {
+    pulled = await executeHybridPull({
+      session,
+      scopeRemotePath,
+      baseDir: dataRoot,
+      stagingParentDir: dataRoot,
+      localFiles,
+      remoteManifest,
+      shouldSkipFile: shouldSkipAssetEntry,
+      missingLabel: '云端缺少资产文件',
+      fetchFn: opts.fetchFn,
+      onProgress: opts.onProgress,
+      signal: opts.signal,
+      onBeforeCommit: () => { stage2Entered = true },
+    })
+  } catch (err) {
+    if (!dataRootExistedBefore && !stage2Entered) {
+      try { rmSync(dataRoot, { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    throw err
+  }
 
-  assertNotAborted(opts.signal)
   if (opts.stateDir.trim() !== '' && existsSync(sharedHomeImThreadsFile(dataRoot))) {
     try { syncHomeThreadsFromShared(opts.stateDir, dataRoot) } catch { /* 首页会话合并失败不阻塞资产拉取 */ }
   }

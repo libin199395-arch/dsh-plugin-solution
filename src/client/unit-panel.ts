@@ -21,7 +21,10 @@ import { attCard, versionOfName } from './work-modals.js'
 import { ArtifactUpload, UnitContent } from './unit-content.js'
 import { UnitKnowledgeRefsSection } from './knowledge-project-modals.js'
 import { UnitOriginalRefsSection } from './originals-project-modals.js'
-import type { ContentDiffResponse, InstructionView, UnitForm, UnitPatch, UnitTemplateResponse } from '../api.js'
+import type { InstructionView, UnitForm, UnitLibraryPresetResponse, UnitLibraryResetResponse, UnitPatch, UnitScriptResponse, UnitTemplateResponse } from '../api.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
+import { UnitScriptEditor } from './script-editor.js'
+import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel, unitKindLabel } from './unit-library-preset.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { confirmActionOf, depsActionOf } from '../gatelogic.js'
 import { splitPendingTips } from '../pendingtips.js'
@@ -58,7 +61,9 @@ export function draftOf(n: Node): Draft {
     output: n.output,
     deps: (n.deps ?? []).join('、'),
     acceptance: (n.acceptance ?? []).join('\n'),
-    mode: n.mode == null || n.mode === '' ? 'generated' : n.mode,
+    mode: (n.mode === 'fixed' && typeof n.cmd === 'string' && n.cmd.trim().startsWith('script:'))
+      ? 'script'
+      : (n.mode == null || n.mode === '' ? 'generated' : n.mode),
     config: n.config ?? '',
     llmProvider: n.llmProvider ?? '',
     model: n.model ?? '',
@@ -172,8 +177,6 @@ export type UnitPanelProps = {
   /** Prompt 187：在消息中心内直接打开当前节点的 AI 审查会话（review:<unitId>） */
   onOpenImReview?: (unitId: string) => void
   onSign: (id: string) => void
-  /** 清单节点（q10）的「确认」= 留底基线（POST /unit/freeze）；普通节点仍走 onSign */
-  onFreeze: (id: string) => void
   onGen: (id: string) => void
   /**
    * v0.33.2/3：节点配置改过 / 上游变了 → 重生成（内部走打回 + autoRun）。
@@ -209,7 +212,7 @@ export type UnitPanelProps = {
    * 全部节点（含模块，`/state` 的 nodes）。节点配置「基本信息」按 `n.parent` 找回父模块标题；
    * 调用方不传就只显示父模块 id（不猜、不编）。
    */
-  nodes?: Array<{ id: string; title: string; parent?: string | null }>
+  nodes?: Array<{ id: string; title: string; parent?: string | null; type?: string }>
   /**
    * 依赖选择池（2026-11-17）：全部**任务节点**（不含模块），面板用它把「依赖」做成多选列表。
    * 不传就退化成只用 `nodes`（老调用方）；两种都缺时列表给空态，不抛错。
@@ -292,7 +295,6 @@ export type UnitHeaderProps = {
   onClose?: () => void
   onComplete: () => void
   onSign: () => void
-  onFreeze: () => void
   onGen: () => void
   /**
    * v0.48.0：点「重新生成」。配置/上游变了就直接按对应理由重生成；
@@ -449,8 +451,7 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
             title: p.confirmHint,
             onClick: () => {
               if (!p.needReconfirm && p.confirm.kind === 'disabled') return
-              if (p.confirm.freeze) p.onFreeze()
-              else p.onSign()
+              p.onSign()
             },
           }, p.confirmLabel)
           : null,
@@ -516,7 +517,7 @@ export type UnitConfigSheetProps = {
   dir: string
   isForm: boolean
   mats: MaterialCard[]
-  nodes?: Array<{ id: string; title: string; parent?: string | null }>
+  nodes?: Array<{ id: string; title: string; parent?: string | null; type?: string }>
   headingNums?: Record<string, string>
   matUrl: (name: string) => string
   toast: (s: string) => void
@@ -525,8 +526,10 @@ export type UnitConfigSheetProps = {
   busy: boolean
   askClose: string | null
   basicBlock: unknown
-  instrHead: unknown
-  instrBody: unknown
+  instrHead?: unknown
+  instrBody?: unknown
+  /** 整块替换提示词/模板卡片（如直出脚本自带完整单层 `.sw-block`） */
+  instrBlock?: unknown
   acceptBox: unknown
   /** 右上角附加区（节点配置放思考深度四按钮） */
   headAction?: unknown
@@ -558,10 +561,33 @@ export function ProjectFormConfigSheet(props: {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [loadedSeq, setLoadedSeq] = useState(0)
+  const [libPreset, setLibPreset] = useState<UnitLibraryPresetResponse | null>(null)
+  const [libPresetBusy, setLibPresetBusy] = useState(false)
+  const [libPresetErr, setLibPresetErr] = useState('')
+  const presetReqRef = useRef(0)
+
+  const reloadLibPreset = async (): Promise<void> => {
+    const my = ++presetReqRef.current
+    setLibPresetBusy(true)
+    setLibPresetErr('')
+    try {
+      const j = await apiGet<Partial<UnitLibraryPresetResponse> & { ok?: boolean; error?: string }>(
+        API + '/unit/library-preset?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(props.n.id),
+      )
+      if (my !== presetReqRef.current) return
+      if (j.ok === true) setLibPreset(j as UnitLibraryPresetResponse)
+      else setLibPresetErr(String(j.error ?? '读取节点预设失败'))
+    } catch (e: unknown) {
+      if (my === presetReqRef.current) setLibPresetErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (my === presetReqRef.current) setLibPresetBusy(false)
+    }
+  }
 
   useEffect(() => {
     let alive = true
     setLoading(true)
+    void reloadLibPreset()
     apiGet<{ ok?: boolean; form?: UnitForm; error?: string }>(API + '/unit/form?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(props.n.id))
       .then((j) => {
         if (!alive) return
@@ -587,6 +613,29 @@ export function ProjectFormConfigSheet(props: {
     props.toast(j.note && j.note !== '' ? j.note : '表单结构已保存到本项目')
     await Promise.resolve(props.onDone())
     return true
+  }
+
+  const resetFormToLibrary = async (): Promise<UnitForm | null> => {
+    const j = await apiPost<Partial<UnitLibraryResetResponse> & { ok?: boolean; error?: string }>(API + '/unit/library-reset', {
+      dialog: props.dir,
+      id: props.n.id,
+    })
+    if (j.ok !== true) {
+      const msg = String(j.error ?? '按节点预设重置失败')
+      props.toast('按节点预设重置失败：' + msg)
+      throw new Error(msg)
+    }
+    const fresh = await apiGet<{ ok?: boolean; form?: UnitForm; error?: string }>(
+      API + '/unit/form?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(props.n.id),
+    )
+    await reloadLibPreset()
+    await Promise.resolve(props.onDone())
+    props.toast('已按节点预设重置表单结构（已保留已填数据）')
+    if (fresh.ok === true && fresh.form != null) {
+      setForm(fresh.form)
+      return fresh.form
+    }
+    return null
   }
 
   if (loading && form == null) {
@@ -616,6 +665,11 @@ export function ProjectFormConfigSheet(props: {
     scope: 'project',
     value: form,
     dir: props.dir,
+    libraryPreset: libPreset,
+    libraryPresetBusy: libPresetBusy,
+    libraryPresetError: libPresetErr,
+    onReloadLibraryPreset: () => { void reloadLibPreset() },
+    onResetToLibrary: resetFormToLibrary,
     onSave: saveSchema,
     onClose: props.onClose,
     toast: props.toast,
@@ -668,10 +722,12 @@ export function UnitConfigSheet(p: UnitConfigSheetProps): unknown {
                 h('button', { className: 'sw-btn', onClick: () => { p.onAbandon() } }, '放弃'),
                 h('button', { className: 'sw-btn', onClick: () => p.onDismissAsk() }, '取消')),
             p.basicBlock,
-            h('div', { className: 'sw-block' },
-              p.instrHead,
-              h('div', { className: 'sw-block-b' }, p.instrBody),
-            ),
+            p.instrBlock != null
+              ? p.instrBlock
+              : h('div', { className: 'sw-block' },
+                p.instrHead,
+                h('div', { className: 'sw-block-b' }, p.instrBody),
+              ),
             p.acceptBox,
             h(UnitLocalFilesBlock, {
               dir: p.dir,
@@ -704,7 +760,7 @@ function UnitLocalFilesBlock(props: {
   n: Node
   isForm: boolean
   mats: MaterialCard[]
-  nodes?: Array<{ id: string; title: string; parent?: string | null }>
+  nodes?: Array<{ id: string; title: string; parent?: string | null; type?: string }>
   headingNums?: Record<string, string>
   matUrl: (name: string) => string
   toast: (s: string) => void
@@ -891,6 +947,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [instrNote, setInstrNote] = useState<{ err: string }>({ err: '' })
   /** 信息页：生成内容正文（懒加载） */
   const [art, setArt] = useState<string | null>(null)
+  const [artSha1, setArtSha1] = useState<string | undefined>(undefined)
+  const lastArtKeyRef = useRef('')
   const [artErr, setArtErr] = useState('')
   /**
    * 2026-11-24（老板：生成文件时不能显示「不是文本文件（含 NUL 字节）」）：
@@ -909,24 +967,31 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [instr, setInstr] = useState<InstructionView | null>(null)
   const [instrErr, setInstrErr] = useState('')
   const [instrBusy, setInstrBusy] = useState(false)
-  /**
-   * 内容对比（B2，v0.24.0）：`GET /content/diff` 的逐段差异，就地展开在「内容」块里
-   * （不叠第二个弹层：两个 Sheet 的 Esc / 焦点陷阱会互相抢）。
-   * `cmpPick` = 勾选要采纳的段号；`instrSeq` 只在"采纳后覆盖文件被换了内容"时 +1，
-   * 用来把非受控 textarea 重挂载（否则编辑框还显示合并前的旧正文）。
-   */
+  /** 节点库预设只读对照展开态（四类节点统一复用 GET /unit/library-preset） */
   const [cmpOpen, setCmpOpen] = useState(false)
-  const [cmp, setCmp] = useState<ContentDiffResponse | null>(null)
-  const [cmpErr, setCmpErr] = useState('')
-  const [cmpBusy, setCmpBusy] = useState(false)
-  const [instrSeq] = useState(0)
+  const [libPreset, setLibPreset] = useState<UnitLibraryPresetResponse | null>(null)
+  const [libPresetBusy, setLibPresetBusy] = useState(false)
+  const [libPresetErr, setLibPresetErr] = useState('')
+  const [libResetBusy, setLibResetBusy] = useState(false)
+  const libPresetReq = useRef(0)
+  const [instrSeq, setInstrSeq] = useState(0)
   /** 项目级固定模板（原脚本类）状态：打开节点配置时加载 */
   const [tplData, setTplData] = useState<UnitTemplateResponse | null>(null)
   const [tplText, setTplText] = useState('')
   const [tplBusy, setTplBusy] = useState(false)
   const [tplErr, setTplErr] = useState('')
-  const [tplResetBusy, setTplResetBusy] = useState(false)
   const tplReq = useRef(0)
+  /** 项目级「脚本直出」状态与工作台助手热更新同步 */
+  const [scriptData, setScriptData] = useState<UnitScriptResponse | null>(null)
+  const [scriptCode, setScriptCode] = useState('')
+  const [scriptBusy, setScriptBusy] = useState(false)
+  const [scriptErr, setScriptErr] = useState('')
+  const [scriptExtUpdate, setScriptExtUpdate] = useState<{ code: string; res: UnitScriptResponse } | null>(null)
+  const scriptReq = useRef(0)
+  const scriptDataRef = useRef<UnitScriptResponse | null>(null)
+  const scriptCodeRef = useRef('')
+  scriptDataRef.current = scriptData
+  scriptCodeRef.current = scriptCode
   /** Prompt 158：AI 审核折叠态（null = 默认收起，切节点自动重置） */
   const [reviewToggle, setReviewToggle] = useState<boolean | null>(null)
   /** Prompt 158：AI 建议（【待确认】）折叠态（null = 默认收起，切节点自动重置） */
@@ -970,19 +1035,28 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   // 信息常驻：生成内容正文随节点变化加载（不再跟页签走）
   useEffect(() => {
     let alive = true
-    setArt(null); setArtErr(''); setArtBinary(false); setArtBytes(0)
-    void apiGet<{ ok?: boolean; text?: string; error?: string; truncated?: boolean; binary?: boolean; bytes?: number }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
+    const curArtKey = props.dir + '\0' + n.id
+    const nodeChanged = lastArtKeyRef.current !== curArtKey
+    lastArtKeyRef.current = curArtKey
+    if (nodeChanged) {
+      setArt(null); setArtSha1(undefined); setArtErr(''); setArtBinary(false); setArtBytes(0)
+    }
+    void apiGet<{ ok?: boolean; text?: string; sha1?: string; error?: string; truncated?: boolean; binary?: boolean; bytes?: number }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
       .then((j) => {
         if (!alive) return
         if (j.ok === false) {
+          setArt(null)
+          setArtSha1(undefined)
           setArtErr(String(j.error ?? '读不到生成内容'))
           // 二进制不算"读失败"：带着 binary/bytes 回来，正文区改显示文件卡
           setArtBinary(j.binary === true)
           setArtBytes(Number(j.bytes ?? 0))
         } else {
           setArt(String(j.text ?? ''))
+          setArtSha1(typeof j.sha1 === 'string' ? j.sha1 : undefined)
+          setArtBinary(false)
           setArtBytes(Number(j.bytes ?? 0))
-          if (j.truncated === true) setArtErr('内容超过 8MB，面板只显示前 8MB；请用「版本记录」或外部编辑器处理')
+          setArtErr(j.truncated === true ? '内容超过 8MB，面板只显示前 8MB；请用「版本记录」或外部编辑器处理' : '')
         }
       })
       .catch((e: unknown) => { if (alive) setArtErr(e instanceof Error ? e.message : String(e)) })
@@ -991,17 +1065,42 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   // 切节点：历史弹层状态归零 —— v0.26.4 起这块 state 在 UnitContent 里，
   // 父组件用 key={'content-' + n.id} 挂载，换节点即重挂 → 天然归零（这里不再重复清）。
   useEffect(() => {
-    // B2：内容对比也归零（段号是上一个节点的，串到下一个节点会合错文件）
     setCmpOpen(false)
-    setCmp(null)
-    setCmpErr('')
+    setAskReset(false)
+    setLibPreset(null)
+    setLibPresetErr('')
     setTplData(null)
     setTplText('')
     setTplErr('')
+    setScriptData(null)
+    setScriptCode('')
+    setScriptErr('')
+    setScriptExtUpdate(null)
     setReviewToggle(null)
     setTipsToggle(null)
     setDispatchPreviewOpen(false)
   }, [n.id])
+
+  const reloadLibPreset = async (): Promise<void> => {
+    const my = ++libPresetReq.current
+    setLibPresetBusy(true)
+    setLibPresetErr('')
+    try {
+      const j = await apiGet<Partial<UnitLibraryPresetResponse> & { ok?: boolean; error?: string }>(
+        API + '/unit/library-preset?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(n.id),
+      )
+      if (my !== libPresetReq.current) return
+      if (j.ok === true) {
+        setLibPreset(j as UnitLibraryPresetResponse)
+      } else {
+        setLibPresetErr(String(j.error ?? '读取节点预设失败'))
+      }
+    } catch (e: unknown) {
+      if (my === libPresetReq.current) setLibPresetErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (my === libPresetReq.current) setLibPresetBusy(false)
+    }
+  }
 
   const reloadTemplate = async (): Promise<void> => {
     const my = ++tplReq.current
@@ -1026,9 +1125,70 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     }
   }
 
+  const reloadScript = async (silentHotSync = false): Promise<void> => {
+    const my = ++scriptReq.current
+    if (!silentHotSync) {
+      setScriptBusy(true)
+      setScriptErr('')
+    }
+    try {
+      const j = await apiGet<Partial<UnitScriptResponse> & { ok?: boolean; error?: string }>(
+        API + '/unit/script?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(n.id),
+      )
+      if (my !== scriptReq.current) return
+      if (j.ok === true) {
+        const res = j as UnitScriptResponse
+        if (silentHotSync) {
+          const prevBase = scriptDataRef.current?.code ?? ''
+          const curLocal = scriptCodeRef.current
+          if (res.code !== prevBase || res.isScript !== (scriptDataRef.current?.isScript === true)) {
+            if (curLocal === prevBase) {
+              setScriptData(res)
+              setScriptCode(res.code ?? '')
+              setScriptExtUpdate(null)
+              if (res.isScript) {
+                setEdit((e) => (e != null && e.cur.mode === e.orig.mode ? { orig: { ...e.orig, mode: 'script' }, cur: { ...e.cur, mode: 'script' } } : e))
+              }
+              if (res.code !== prevBase) props.toast('已同步工作台助手更新的脚本')
+            } else if (res.code !== curLocal) {
+              setScriptExtUpdate({ code: res.code ?? '', res })
+            }
+          }
+          return
+        }
+        setScriptData(res)
+        setScriptCode(res.code ?? '')
+        setScriptExtUpdate(null)
+        if (res.isScript) {
+          setEdit((e) => (e != null && e.cur.mode === e.orig.mode && e.orig.mode === 'fixed'
+            ? { orig: { ...e.orig, mode: 'script' }, cur: { ...e.cur, mode: 'script' } }
+            : e))
+        }
+      } else if (!silentHotSync) {
+        setScriptErr(String(j.error ?? '读不到直出脚本'))
+      }
+    } catch (e: unknown) {
+      if (my === scriptReq.current && !silentHotSync) setScriptErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (my === scriptReq.current && !silentHotSync) setScriptBusy(false)
+    }
+  }
+
   useEffect(() => {
     if (!configOpen || n.form != null) return
     void reloadTemplate()
+    void reloadScript(false)
+    void reloadLibPreset()
+  }, [configOpen, n.id, props.dir, n.form != null])
+
+  // 监听右侧工作台助手改写脚本后触发的全局刷新事件，实现无脏稿自动同步 / 有脏稿冲突提示条
+  useEffect(() => {
+    if (typeof window === 'undefined' || !configOpen || n.form != null) return
+    const onMutated = (): void => {
+      void reloadScript(true)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
   }, [configOpen, n.id, props.dir, n.form != null])
 
   /**
@@ -1070,31 +1230,11 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   // v0.20.0：本节内容要求放在「节点配置」弹层里 → 打开弹层时才读（懒加载，不占首屏）
   useEffect(() => { if (configOpen) reloadInstr() }, [configOpen, n.id])
 
-  /**
-   * 内容对比（B2，v0.24.0）：读 `GET /content/diff`。
-   * 读失败原样显示 + 可重试（与作用层同一套），不静默；响应形状不全也进 err（别让派生处 TypeError）。
-   */
-  const reloadCompare = async (): Promise<void> => {
-    setCmpBusy(true)
-    setCmpErr('')
-    try {
-      const j = await apiGet<Partial<ContentDiffResponse> & { ok?: boolean; error?: string }>(API + '/content/diff?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(n.id))
-      const bad = j == null || j.ok !== true || typeof j.source !== 'string' || !Array.isArray(j.hunks)
-        || j.mine == null || j.lib == null || typeof j.mine.sha1 !== 'string' || typeof j.lib.sha1 !== 'string'
-      if (bad) { setCmpErr(String(j?.error ?? '对比响应不完整（客户端/服务端版本不一致？）')); return }
-      if (j.id != null && j.id !== n.id) return
-      setCmp(j as ContentDiffResponse)
-      } catch (e: unknown) {
-      setCmpErr(e instanceof Error ? e.message : String(e))
-    } finally {
-      setCmpBusy(false)
-    }
-  }
-  /** 展开/收起库原文（只读；不再做逐段 diff，老板：那种对比没法看） */
+  /** 展开/收起节点库预设只读对照（全四类节点统一复用 GET /unit/library-preset） */
   const toggleCompare = (): void => {
     if (cmpOpen) { setCmpOpen(false); return }
     setCmpOpen(true)
-    void reloadCompare()
+    if (libPreset == null && !libPresetBusy) void reloadLibPreset()
   }
   /** 保存本节内容要求（POST /unit/instruction）：成功 toast + 重读（徽标会变成「项目覆盖」）；true = 落盘了 */
   const saveInstr = async (): Promise<boolean> => {
@@ -1114,11 +1254,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         props.toast('保存失败：' + why)
         return false
       }
-      // 保存空内容 = 按节点库重置（服务端同一口径），提示要跟着变，别让人以为存了个空的"项目覆盖"
-      props.toast(j.source === 'template' ? '内容为空，已按节点库重置' : '已保存本节内容要求')
+      // 保存空内容 = 按节点预设重置（服务端同一口径），提示要跟着变，别让人以为存了个空的"项目覆盖"
+      props.toast(j.source === 'template' ? '内容为空，已按节点预设重置' : '已保存本节内容要求')
       await reloadInstr()
-      // 覆盖文件变了 → 对比结果里的两侧指纹都过期了，展开着就重算（不自动采纳，只重算）
-      if (cmpOpen) void reloadCompare()
       return true
     } catch (e) {
       const why = e instanceof Error ? e.message : String(e)
@@ -1128,26 +1266,42 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     } finally { setInstrBusy(false) }
   }
 
-  /** 恢复模板（DELETE /unit/instruction）：删项目覆盖文件，回到库默认；先走 askReset 确认条 */
-  const resetInstr = async (): Promise<void> => {
-    if (instrBusy) return
-    setInstrBusy(true)
+  /** 统一「按节点预设重置」（POST /unit/library-reset）：清本地全部覆盖并同步还原节点形态回节点库预设 */
+  const resetUnitToLibrary = async (): Promise<void> => {
+    if (libResetBusy) return
+    setLibResetBusy(true)
     try {
-      const r = await fetch(API + '/unit/instruction', {
-        method: 'DELETE', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ dialog: props.dir, id: n.id }),
+      const j = await apiPost<Partial<UnitLibraryResetResponse> & { ok?: boolean; error?: string }>(API + '/unit/library-reset', {
+        dialog: props.dir,
+        id: n.id,
       })
-      const j = await bodyOf<{ ok?: boolean; error?: string; removed?: boolean }>(r)
-      if (!r.ok || j.ok !== true) { props.toast('按节点库重置失败：' + String(j.error ?? ('HTTP ' + r.status))); return }
-      props.toast(j.removed === true ? '已按节点库重置' : '已按节点库重置（本来就没有项目覆盖文件）')
+      if (j.ok !== true) {
+        props.toast('按节点预设重置失败：' + String(j.error ?? '请求失败'))
+        return
+      }
+      const targetKind = j.libraryKind
+      const targetMode = targetKind === 'script' ? 'script' : targetKind === 'fixed' ? 'fixed' : 'generated'
+      setEdit((e) => (e == null ? e : {
+        orig: { ...e.orig, mode: targetMode },
+        cur: { ...e.cur, mode: targetMode },
+      }))
       setAskReset(false)
       setInstrNote({ err: '' })
-      await reloadInstr()
-      // 覆盖文件删了 → 对比变成"库模板预览"；展开着就重算（段号已无意义，cmpPick 由 reloadCompare 清空）
-      if (cmpOpen) void reloadCompare()
-    } catch (e) {
-      props.toast('按节点库重置失败：' + (e instanceof Error ? e.message : String(e)))
-    } finally { setInstrBusy(false) }
+      setScriptExtUpdate(null)
+      setInstrSeq((x) => x + 1)
+      props.toast('已按节点预设重置（' + unitKindLabel(targetKind) + '）')
+      await Promise.all([
+        reloadInstr(),
+        reloadTemplate(),
+        reloadScript(false),
+        reloadLibPreset(),
+      ])
+      props.onDone?.()
+    } catch (e: unknown) {
+      props.toast('按节点预设重置失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setLibResetBusy(false)
+    }
   }
 
 
@@ -1195,7 +1349,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const hasSession = n.childId != null && n.childId !== ''
   /** 节点类型 + 主按钮（v0.16.2：按钮只由类型决定，不再是一排并列动作） */
   const kind = nodeKindOf(n)
-  const kindLabel = NODE_KIND_TEXT[kind]
+  const kindLabel = kind === 'script' && typeof n.cmd === 'string' && n.cmd.trim().startsWith('script:')
+    ? '脚本直出'
+    : NODE_KIND_TEXT[kind]
   const primary = primaryActionOf(n)
   /**
    * v0.48.0：已生成过的正文 / 图 / 脚本段（含**已确认**）随时可以「重新生成」= 反悔。
@@ -1231,7 +1387,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const depsRegen = depsAction.regen
   const confirmLabel = needReconfirm ? '重新确认' : confirm.label
   const confirmHint = needReconfirm
-    ? (confirm.freeze ? '清单口径变过，重新留底一版基线' : '内容/上游变过，核对后重新确认这一节（合稿前置）')
+    ? '内容/上游变过，核对后重新确认这一节（合稿前置）'
     : confirm.hint
   /** v0.48.0：「重新生成」按钮的悬停说明 —— 有配置/上游依据时说得更具体，纯反悔时说清代价 */
   const regenHint = (depsRegen || n.cfgNewer === true)
@@ -1299,7 +1455,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (nextOut !== o.output.trim()) fields.output = nextOut
     if (!sameList(splitIds(c.deps), splitIds(o.deps))) fields.deps = splitIds(c.deps)
     if (!sameList(acceptanceItems(c.acceptance), acceptanceItems(o.acceptance))) fields.acceptance = acceptanceItems(c.acceptance)
-    if (c.mode !== o.mode) fields.mode = c.mode as UnitPatch['mode']
+    if (c.mode !== o.mode && (c.mode === 'generated' || c.mode === 'fixed')) fields.mode = c.mode as UnitPatch['mode']
     if (c.config !== o.config) fields.config = c.config
     // 节点级模型与供应商（Prompt 159）：清除模型时同步清空供应商，回到默认模型
     if (c.model !== o.model || c.llmProvider !== o.llmProvider) {
@@ -1328,18 +1484,20 @@ export function UnitPanel(props: UnitPanelProps): unknown {
    * 不再「保存会拦我、关掉不会」。返回非空 = 有脏，内容是确认条上那句话。
    */
   const isFixedDraft = edit != null && !isForm && edit.cur.mode === 'fixed'
-  const fixedCmd = (tplData?.cmd ?? '').trim()
-  const isBoqSplitScript = isFixedDraft && fixedCmd === 'skill:boq-split'
-  const tplDirtyOf = (): boolean => isFixedDraft && !isBoqSplitScript && tplData != null && tplText !== (tplData.text ?? '')
+  const isScriptDraft = edit != null && !isForm && edit.cur.mode === 'script'
+  const tplDirtyOf = (): boolean => isFixedDraft && tplData != null && tplText !== (tplData.text ?? '')
+  const scriptDirtyOf = (): boolean => isScriptDraft && scriptData != null && scriptCode !== (scriptData.code ?? '')
   const dirtyKind = (): string | null => {
-    const instrDirty = !isFixedDraft && instrDirtyOf()
+    const instrDirty = !isFixedDraft && !isScriptDraft && instrDirtyOf()
     const tplDirty = tplDirtyOf()
+    const scriptDirty = scriptDirtyOf()
     const relDirty = relDirtyOf()
-    if (!instrDirty && !tplDirty && !relDirty) return null
+    if (!instrDirty && !tplDirty && !scriptDirty && !relDirty) return null
     const chars = instrSerialized().length
     const parts: string[] = []
     if (instrDirty) parts.push('内容有 ' + String(chars) + ' 字未保存')
     if (tplDirty) parts.push('固定模板有改动未保存')
+    if (scriptDirty) parts.push('直出脚本有改动未保存')
     if (relDirty) parts.push('产物/技能/开头提示词/模型/推理等级有改动未保存')
     return parts.join('，')
   }
@@ -1385,37 +1543,42 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       return ok
     } finally { setSaving(false) }
   }
-  const resetTemplate = async (): Promise<void> => {
-    if (tplResetBusy) return
-    setTplResetBusy(true)
-    try {
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/template', {
-        dialog: props.dir, id: n.id, reset: true,
-      })
-      if (j.ok !== true) {
-        props.toast('恢复失败：' + String(j.error ?? '请求失败'))
-        return
-      }
-      props.toast('已恢复继承节点库模板')
-      await reloadTemplate()
-      props.onDone?.()
-    } catch (e: unknown) {
-      props.toast('恢复失败：' + (e instanceof Error ? e.message : String(e)))
-    } finally {
-      setTplResetBusy(false)
-    }
-  }
 
   /**
-   * 页脚唯一一颗「保存」（2026-11-17）：名称/技能 → 固定模板/内容 → 都成功才关弹层。
+   * 页脚唯一一颗「保存」（2026-11-17）：名称/技能 → 固定模板/脚本直出/内容 → 都成功才关弹层。
    * 两步都失败就留在弹层里说明原因；不再有第二颗「保存内容」，也不会出现"内容没存就关了"。
    */
   const save = async (): Promise<void> => {
-    if (edit == null || saving || instrBusy || tplBusy) return
-    const modeChanged = edit.cur.mode !== edit.orig.mode && (edit.cur.mode === 'generated' || edit.cur.mode === 'fixed')
-    const needTplSave = modeChanged || tplDirtyOf()
-    // 若模式切换走 /unit/template（顺带维护 cmd 与阻塞复位），先从 saveRel 的 patch 中排除 mode 避免重复改写
-    if (modeChanged) {
+    if (edit == null || saving || instrBusy || tplBusy || scriptBusy) return
+    const modeChanged = edit.cur.mode !== edit.orig.mode && (edit.cur.mode === 'generated' || edit.cur.mode === 'fixed' || edit.cur.mode === 'script')
+    const needScriptSave = (modeChanged && edit.cur.mode === 'script') || scriptDirtyOf()
+    const needTplSave = (modeChanged && edit.cur.mode !== 'script') || tplDirtyOf()
+    if (needScriptSave) {
+      setSaving(true)
+      try {
+        const scriptBody: Record<string, unknown> = {
+          dialog: props.dir,
+          id: n.id,
+          mode: 'script',
+        }
+        if (scriptDirtyOf() || scriptCode.trim() !== '') {
+          scriptBody.code = scriptCode
+        }
+        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/script', scriptBody)
+        if (j.ok !== true) {
+          props.toast('保存直出脚本失败：' + String(j.error ?? '请求失败'))
+          return
+        }
+        setEdit((e) => (e == null ? e : { orig: { ...e.orig, mode: e.cur.mode }, cur: e.cur }))
+        setScriptExtUpdate(null)
+        props.onDone?.()
+      } catch (e: unknown) {
+        props.toast('保存直出脚本失败：' + (e instanceof Error ? e.message : String(e)))
+        return
+      } finally {
+        setSaving(false)
+      }
+    } else if (modeChanged) {
       setSaving(true)
       try {
         const tplBody: Record<string, unknown> = {
@@ -1458,7 +1621,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       }
     }
     if (!await saveRel()) return
-    if (!isFixedDraft && instrDirtyOf() && !await saveInstr()) return
+    if (!isFixedDraft && !isScriptDraft && instrDirtyOf() && !await saveInstr()) return
     setAskClose(null)
     setAskReset(false)
     setDispatchPreviewOpen(false)
@@ -1475,7 +1638,6 @@ export function UnitPanel(props: UnitPanelProps): unknown {
    * textarea 用 defaultValue + key：切节点/切来源才重新挂载，平时不跟着 2.5 秒刷新重渲染。
    * v0.22.2（P1-2）：按钮改叫「保存内容」，旁边常驻「未保存 / 已保存 HH:mm / 保存失败（原因）」。
    */
-  const instrDraftLen = (): number => instrSerialized().length
   const instrReceipt = (instrNote.err === '' && (instr == null || !instrDirtyOf()))
     ? null
     : h('span', {
@@ -1483,68 +1645,20 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       role: 'status', 'aria-live': 'polite',
     },
       instrNote.err !== '' ? '保存失败（' + instrNote.err + '）' : '未保存')
-  /**
-   * 节点要求预设（2026-11-17，老板：按现有分类左右对比，不再看整段原文）：
-   * 库侧取 `/content/diff` 的 `lib.text`（渲染后的六类），用 parsePromptSections 拆开；
-   * 我的侧从六个 textarea ref 读。逐类左右两栏，标「一致 / 有差异」。
-   */
-  const cmpRows = (() => {
-    if (cmp == null) return null
-    const libParts = parsePromptSections(cmp.lib.text)
-    const mineParts = readParts()
-    return PROMPT_CATS
-      .map(([key, label]) => {
-        const mine = (mineParts[key] ?? '').trim()
-        const lib = (libParts[key] ?? '').trim()
-        return { key, label, mine, lib, same: mine === lib }
-      })
-      .filter((r) => r.mine !== '' || r.lib !== '')
-  })()
-  const cmpBlock = !cmpOpen ? null : h('div', { className: 'sw-cmp' },
-    h('div', { className: 'sw-cmp-h' },
-      h('span', { className: 'sw-cmp-badge' }, '节点要求预设'),
-      cmp == null ? null : h('span', { className: 'sw-cmp-badge' },
-        cmp.key == null ? '没有库定义' : '库版本 ' + (cmp.lib.version === '' ? '未知' : 'v' + cmp.lib.version)),
-      cmp == null ? null : h('span', { className: 'sw-cmp-badge' + (cmp.lib.changed ? ' new' : '') },
-        cmp.lib.changed ? '库内容已更新' : '库内容未变'),
-      h('span', { className: 'sw-grow' }),
-      h('button', { className: 'sw-mini', disabled: cmpBusy, onClick: () => { void reloadCompare() } },
-        cmpBusy ? '读取中…' : '重新读取'),
-      h('button', { className: 'sw-mini', onClick: () => setCmpOpen(false) }, '收起'),
-    ),
-    cmpErr !== '' ? h('div', { className: 'sw-instr-err', role: 'alert' }, '读取失败：' + cmpErr) : null,
-    cmp == null
-      ? (cmpBusy ? h('div', { className: 'sw-dim', role: 'status', 'aria-live': 'polite' }, '正在读取节点要求预设…') : null)
-      : h('div', { className: 'sw-instr', style: { gap: '7px' } },
-        h('div', { className: 'sw-hint' }, '左：项目侧（当前项目）；右：节点库预设（只读）。点「按节点库重置」整节回库。'),
-        /**
-         * 2026-11-23（老板：跟节卡有关的都去掉，不要再兜底）：
-         * 没有库定义时右栏**就是空的**（不再拿节卡顶），这里把话说死，别让人以为"库里没变"。
-         */
-        cmp.key == null
-          ? h('div', { className: 'sw-warn', role: 'alert' },
-            '这一节在节点库里没有对应定义（id 与库里的 id 不一致，或本来就是手工新建的）。'
-            + '库侧为空，这一节暂无写作提示词，开工时会被拦下。')
-          : null,
-        h('div', { className: 'sw-cat-cmps' },
-          ...(cmpRows == null || cmpRows.length === 0
-            ? [h('div', { className: 'sw-dim' }, '库预设与当前都为空。')]
-            : cmpRows.map((r) => h('div', { className: 'sw-cat-cmp', key: 'cc-' + r.key },
-              h('div', { className: 'sw-cat-cmp-h' },
-                h('b', null, r.label),
-                h('span', { className: 'sw-cmp-badge' + (r.same ? '' : ' new') }, r.same ? '一致' : '有差异')),
-              h('div', { className: 'sw-cmp-two' },
-                h('div', { className: 'sw-cmp-col' },
-                  h('span', { className: 'sw-cmp-t' }, '项目侧'),
-                  h('pre', { className: 'sw-cmp-pre' }, r.mine === '' ? '（无）' : r.mine)),
-                h('div', { className: 'sw-cmp-col lib' },
-                  h('span', { className: 'sw-cmp-t' }, '节点库预设'),
-                  h('pre', { className: 'sw-cmp-pre' }, r.lib === '' ? '（无）' : r.lib)))))),
-      )),
-  )
+  const cmpBlock = h(UnitLibraryPresetComparePanel, {
+    open: cmpOpen,
+    currentKind: 'generated',
+    currentText: instrSerialized(),
+    currentPromptParts: readParts(),
+    preset: libPreset,
+    loading: libPresetBusy,
+    error: libPresetErr,
+    onReload: () => { void reloadLibPreset(); void reloadInstr() },
+    onClose: () => setCmpOpen(false),
+  })
   /**
    * 提示词块（2026-11-17）：本节写作要求 = 派工时「二、提示词」那一段，可编辑。
-   * 块头只留「提示词 + 对比节点库 + 按节点库重置」；来源徽标已删（老板：冗余）。
+   * 块头只留「提示词 + 预览节点派工提示词 + 查看节点库预设 + 按节点库重置」。
    * 语义：没改时显示库模板渲染结果；一改就写**本项目**的覆盖文件，节点库与场景一个字都不动。
    */
   const instrHead = h('div', { className: 'sw-block-h' },
@@ -1565,28 +1679,18 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       title: '实时预览当前节点派工给 AI 写手的完整提示词（含未保存修改）',
       onClick: () => setDispatchPreviewOpen((v) => !v),
     }, dispatchPreviewOpen ? '收起预览' : '预览节点派工提示词'),
-    h('button', {
-      className: 'sw-mini',
+    h(UnitLibraryPresetActions, {
+      preset: libPreset,
+      presetBusy: libPresetBusy,
+      compareOpen: cmpOpen,
+      onToggleCompare: toggleCompare,
+      currentKind: 'generated',
+      askReset,
+      onSetAskReset: setAskReset,
+      resetBusy: libResetBusy,
+      onConfirmReset: () => { void resetUnitToLibrary() },
       disabled: instrBusy,
-      title: '按分类左右对比：当前（本项目） vs 节点库预设（只读）',
-      onClick: () => toggleCompare(),
-    }, cmpOpen ? '收起' : '查看节点要求预设'),
-    h('button', {
-      className: 'sw-mini',
-      disabled: instrBusy,
-      title: '删除项目覆盖文件，回到库默认（点一下旁边出「确认重置」）',
-      onClick: () => setAskReset((x) => !x),
-    }, '按节点库重置'),
-    // 二次确认就在按钮旁（2026-11-17，老板：按钮旁边多出二次确认，确认后直接覆盖）
-    !askReset
-      ? null
-      : h('span', { className: 'sw-inline-confirm', role: 'alert' },
-        h('span', {
-          className: 'sw-inline-txt',
-          title: '将删除 _源\\内容源\\指令\\' + n.id + '.md（当前 ' + String(instrDraftLen()) + ' 字），回到库默认，未保存的草稿一并丢弃',
-        }, '确认重置？'),
-        h('button', { className: 'sw-mini pri', disabled: instrBusy, onClick: () => { void resetInstr() } }, '确认'),
-        h('button', { className: 'sw-mini', disabled: instrBusy, onClick: () => setAskReset(false) }, '取消')),
+    }),
   )
   /** 当前生效提示词拆成固定分类（供 PromptSectionsEditor 共用） */
   const instrSeed = instrSeedMap
@@ -1613,6 +1717,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     ? instr.reason ?? ''
     : ''
   const instrBody = h('div', { className: 'sw-instr' },
+    // 节点预设对比面板紧贴块头正下方展开，与固定模板 / 脚本直出视觉位置 100% 一致
+    cmpBlock,
     // 读失败：原样显示原因 + 就地「重试」（与节点配置其它读取同一套恢复方式）；已显示的正文不顶掉
     instrErr !== ''
       ? h('div', { className: 'sw-instr-err', role: 'alert' },
@@ -1656,8 +1762,6 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           instrReceipt == null
             ? null
             : h('div', { className: 'sw-instr-f' }, h('span', { className: 'sw-grow' }), instrReceipt),
-          // B2 节点库变更总览：逐段对比 / 库模板预览就地展开在编辑区下方
-          cmpBlock,
         ),
   )
 
@@ -1716,7 +1820,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       baseName: n.id + '_' + n.title,
       resetKey: n.id + ':' + String(configOpen),
     }),
-    isFixedDraft ? null : h(SkillsEditor, {
+    isFixedDraft || isScriptDraft ? null : h(SkillsEditor, {
       key: 'skills',
       value: splitIds(edit.cur.skills),
       onChange: (next) => setField('skills', next.join('、')),
@@ -1724,7 +1828,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       error: installedSkills.error,
       resetKey: n.id + ':' + String(configOpen),
     }),
-    isFixedDraft ? null : h('div', { className: 'sw-nlm-infrow' },
+    isFixedDraft || isScriptDraft ? null : h('div', { className: 'sw-nlm-infrow' },
       h('span', {
         className: 'sw-nlm-infk',
         title: '为本节指定独立模型与推理等级；未显式设置时跟随系统默认配置',
@@ -1766,6 +1870,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         items: [
           '生成类：由 AI 写手按提示词、挂载技能与模型/推理等级撰写正文。',
           '固定模板：直接用项目变量渲染产出正文，本地直接生成，不消耗 AI 额度。',
+          '脚本直出：在受控沙箱中直接运行 JS 脚本产出主产物与附加产物，运行时 0 Token、AI 零介入。',
           n.status === 'doing' ? '当前节点正在运行中，如需切换节点类型请先中止本节。' : '修改仅作用于当前项目，不会改动全局节点库。',
         ],
       }),
@@ -1776,17 +1881,24 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             h('button', {
               type: 'button',
               disabled: n.status === 'doing',
-              className: edit.cur.mode !== 'fixed' ? 'on' : undefined,
+              className: edit.cur.mode !== 'fixed' && edit.cur.mode !== 'script' ? 'on' : undefined,
               title: n.status === 'doing' ? '节点运行中，先中止本节再切换类型' : '由 AI 写手按提示词与技能撰写正文',
-              onClick: () => setField('mode', 'generated'),
+              onClick: () => { setAskReset(false); setField('mode', 'generated') },
             }, '生成类'),
             h('button', {
               type: 'button',
               disabled: n.status === 'doing',
               className: edit.cur.mode === 'fixed' ? 'on' : undefined,
               title: n.status === 'doing' ? '节点运行中，先中止本节再切换类型' : '直接用项目变量渲染产出正文，本地直出',
-              onClick: () => setField('mode', 'fixed'),
+              onClick: () => { setAskReset(false); setField('mode', 'fixed') },
             }, '固定模板'),
+            h('button', {
+              type: 'button',
+              disabled: n.status === 'doing',
+              className: edit.cur.mode === 'script' ? 'on' : undefined,
+              title: n.status === 'doing' ? '节点运行中，先中止本节再切换类型' : '受控沙箱运行 JS 脚本直出产物，0 Token 确定性产出',
+              onClick: () => { setAskReset(false); setField('mode', 'script') },
+            }, '脚本直出'),
           ),
         )
         : null,
@@ -1821,7 +1933,6 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       onClose: props.onClose,
       onComplete: () => props.onComplete(n.id),
       onSign: () => props.onSign(n.id),
-      onFreeze: () => props.onFreeze(n.id),
       onGen: () => props.onGen(n.id),
       onRegenClick: startRegen,
       onStartReject: () => { setRegening(false); setRejecting(true); revealPanelTop() },
@@ -2032,7 +2143,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       h(UnitContent, {
         key: 'content-' + n.id,
         artifactBtn: null,
-        n, primary, isForm, art, artErr, artBinary, artBytes, formLabels,
+        n, primary, isForm, art, artSha1, artErr, artBinary, artBytes, formLabels,
         dir: props.dir, toast: props.toast,
         docFormat: props.docFormat ?? null,
         externalMediaRev: props.externalMediaRev,
@@ -2062,47 +2173,104 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       : configOpen && edit != null
         ? h(UnitConfigSheet, {
         n, dir: props.dir, isForm, mats, nodes: props.nodes, headingNums: props.headingNums, matUrl, toast: props.toast,
-        saving, instrBusy: instrBusy || tplBusy, busy: props.busy, askClose,
+        saving, instrBusy: instrBusy || tplBusy || scriptBusy, busy: props.busy, askClose,
         basicBlock,
-        instrHead: isBoqSplitScript
-          ? h('div', { className: 'sw-block-h' },
-            h('span', null, '内置技能脚本'),
-            h('span', { className: 'sw-grow' }),
-            h('span', { className: 'sw-badge' }, 'skill:boq-split'))
+        instrBlock: isScriptDraft
+          ? (() => {
+            const curTitle = edit.cur.title.trim() || n.title
+            const hasDuplicateTitle = (props.nodes ?? []).some((other) => (
+              other.id !== n.id
+              && (other.type == null || other.type === 'task')
+              && other.title.trim() === curTitle
+            ))
+            return h(UnitScriptEditor, {
+              scope: 'project',
+              dialog: props.dir,
+              unitId: n.id,
+              nodeTitle: curTitle,
+              hasDuplicateTitle,
+              value: scriptCode,
+              onChange: setScriptCode,
+              products: scriptData?.products ?? [],
+              preset: libPreset,
+              presetBusy: libPresetBusy,
+              presetError: libPresetErr,
+              compareOpen: cmpOpen,
+              onToggleCompare: toggleCompare,
+              onReloadPreset: () => { void reloadLibPreset(); void reloadScript(false) },
+              askReset,
+              onSetAskReset: setAskReset,
+              onConfirmReset: () => { void resetUnitToLibrary() },
+              resetBusy: libResetBusy,
+              externalUpdate: scriptExtUpdate != null ? { code: scriptExtUpdate.code, label: '工作台助手已写入新版本脚本' } : null,
+              onAcceptExternal: () => {
+                if (scriptExtUpdate == null) return
+                setScriptData(scriptExtUpdate.res)
+                setScriptCode(scriptExtUpdate.code)
+                setScriptExtUpdate(null)
+                props.toast('已载入工作台助手更新的最新脚本')
+              },
+              onKeepLocal: () => {
+                if (scriptExtUpdate != null) setScriptData(scriptExtUpdate.res)
+                setScriptExtUpdate(null)
+              },
+              warning: !scriptData?.hasOverride && scriptCode.trim() === '' && (scriptData?.scriptError ?? '') !== '' ? scriptData?.scriptError : undefined,
+              loadError: scriptErr !== '' ? scriptErr : undefined,
+              rows: 12,
+              toast: props.toast,
+            })
+          })()
+          : undefined,
+        instrHead: isScriptDraft
+          ? null
           : isFixedDraft
             ? h('div', { className: 'sw-block-h' },
               h('span', null, '固定模板正文（本项目）'),
               h('span', { className: 'sw-grow' }),
-              h('span', { className: 'sw-badge' },
-                tplData?.hasOverride === true
-                  ? '当前使用项目覆盖'
-                  : (tplData?.snippetId != null && tplData.snippetId !== ''
-                    ? '继承自节点库 ' + tplData.snippetId
-                    : '未绑定库片段（将存为项目覆盖）')))
+              h(UnitLibraryPresetActions, {
+                preset: libPreset,
+                presetBusy: libPresetBusy,
+                compareOpen: cmpOpen,
+                onToggleCompare: toggleCompare,
+                currentKind: 'fixed',
+                askReset,
+                onSetAskReset: setAskReset,
+                resetBusy: libResetBusy,
+                onConfirmReset: () => { void resetUnitToLibrary() },
+                disabled: tplBusy,
+              }))
             : instrHead,
-        instrBody: isBoqSplitScript
-          ? h('div', { className: 'sw-form-hint', style: { padding: '8px 0' } },
-            '内置技能脚本：boq-split（从投资概算表直出，不耗 AI Token）。点击「重新生成」时，服务端将自动读取项目投资概算表（.xlsx）并原样输出分项表、小计/合计与工作量列，无需填写文本模板。')
+        instrBody: isScriptDraft
+          ? null
           : isFixedDraft
             ? (tplErr !== ''
               ? h('div', { className: 'sw-instr-err', role: 'alert' }, '读取固定模板失败：' + tplErr)
-              : h(TemplateEditor, {
-                value: tplText,
-                onChange: setTplText,
-                vars: tplData?.vars ?? [],
-                dialog: props.dir,
-                unitId: n.id,
-                modalTitle: (n.title ? n.title + ' · 固定模板' : '固定模板可视化编辑器'),
-                sourceLabel: tplData?.hasOverride === true
-                  ? '当前使用项目覆盖'
-                  : (tplData?.snippetId != null && tplData.snippetId !== ''
-                    ? '继承自节点库 snippet:' + tplData.snippetId
-                    : '新固定模板'),
-                onReset: tplData?.hasOverride === true ? () => { void resetTemplate() } : undefined,
-                resetBusy: tplResetBusy,
-                warning: tplData?.snippetError !== '' ? tplData?.snippetError : undefined,
-                rows: 11,
-              }))
+              : h('div', { className: 'sw-instr' },
+                h(UnitLibraryPresetComparePanel, {
+                  open: cmpOpen,
+                  currentKind: 'fixed',
+                  currentText: tplText,
+                  preset: libPreset,
+                  loading: libPresetBusy,
+                  error: libPresetErr,
+                  onReload: () => { void reloadLibPreset(); void reloadTemplate() },
+                  onClose: () => setCmpOpen(false),
+                }),
+                h(TemplateEditor, {
+                  value: tplText,
+                  onChange: setTplText,
+                  vars: tplData?.vars ?? [],
+                  dialog: props.dir,
+                  unitId: n.id,
+                  modalTitle: (n.title ? n.title + ' · 固定模板' : '固定模板可视化编辑器'),
+                  sourceLabel: tplData?.hasOverride === true
+                    ? '当前使用项目覆盖'
+                    : (tplData?.snippetId != null && tplData.snippetId !== ''
+                      ? '继承自节点库 snippet:' + tplData.snippetId
+                      : '新固定模板'),
+                  warning: !tplData?.hasOverride && tplText.trim() === '' && (tplData?.snippetError ?? '') !== '' ? tplData?.snippetError : undefined,
+                  rows: 11,
+                })))
             : instrBody,
         acceptBox,
         onPreview: setPreview,

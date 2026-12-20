@@ -104,6 +104,29 @@ export interface BillingRecord {
   audioMs?: number
   /** 删除对话/项目归档时的原始会话 ID（用于幂等归档与防双算护栏） */
   sourceSessionId?: string
+  /** 按日无损折叠汇总时记录的原始调用次数（未折叠明细省略，默认按 1 计） */
+  calls?: number
+}
+
+export const BILLING_LEDGER_MAX_BYTES = 4 * 1024 * 1024
+export const BILLING_LEDGER_MAX_LINES = 20_000
+export const BILLING_LEDGER_KEEP_RECENT = 12_000
+
+export interface CompactBillingLedgerOptions {
+  maxBytes?: number
+  maxLines?: number
+  keepRecent?: number
+  /** 可选：折叠落盘后若传入 stateDir 与 dataRoot，自动刷新共享镜像 */
+  stateDir?: string
+  dataRoot?: string
+}
+
+export interface CompactBillingLedgerResult {
+  compacted: boolean
+  beforeLines: number
+  afterLines: number
+  beforeBytes: number
+  afterBytes: number
 }
 
 export interface AppendBillingInput {
@@ -458,9 +481,38 @@ export function appendBillingRecord(
   try {
     const file = billingFileOf(dir)
     mkdirSync(dirname(file), { recursive: true })
-    appendFileSync(file, JSON.stringify(record) + '\n', 'utf8')
-    if (typeof dataRoot === 'string' && dataRoot.trim() !== '') {
-      mirrorLocalAiBillingToShared(dir, dataRoot)
+    let prevSrcSize = 0
+    try {
+      if (existsSync(file)) prevSrcSize = statSync(file).size
+    } catch {
+      prevSrcSize = 0
+    }
+    const lineBuf = Buffer.from(JSON.stringify(record) + '\n', 'utf8')
+    appendFileSync(file, lineBuf)
+
+    const compactRes = compactBillingLedgerIfNeeded(file)
+    const dRoot = typeof dataRoot === 'string' ? dataRoot.trim() : ''
+    if (dRoot !== '') {
+      if (compactRes.compacted) {
+        mirrorLocalAiBillingToShared(dir, dRoot)
+      } else {
+        let incrementalDone = false
+        if (prevSrcSize > 0) {
+          try {
+            const dstDir = sharedAiBillingDevicesDir(dRoot)
+            const dst = join(dstDir, `${billingDeviceIdOf(dir)}.jsonl`)
+            if (existsSync(dst) && statSync(dst).size === prevSrcSize) {
+              appendFileSync(dst, lineBuf)
+              incrementalDone = true
+            }
+          } catch {
+            incrementalDone = false
+          }
+        }
+        if (!incrementalDone) {
+          mirrorLocalAiBillingToShared(dir, dRoot)
+        }
+      }
     }
     return record
   } catch {
@@ -475,6 +527,273 @@ interface LedgerCacheEntry {
 }
 
 const ledgerCache = new Map<string, LedgerCacheEntry>()
+const MAX_LEDGER_CACHE = 512
+
+function parseBillingRecordLine(line: string): BillingRecord | null {
+  const s = line.trim()
+  if (s === '') return null
+  try {
+    const o = JSON.parse(s) as Record<string, unknown>
+    const at = posInt(o.at)
+    const category: BillingCategory = isBillingCategory(o.category) ? o.category : 'chat'
+    const rawProject = typeof o.project === 'string' ? o.project.trim() : ''
+    const isHome = rawProject === '' || rawProject === HOME_BILLING_PROJECT
+    const project = isHome ? HOME_BILLING_PROJECT : normDirLocal(rawProject)
+    const projectName = isHome
+      ? HOME_BILLING_PROJECT_NAME
+      : (typeof o.projectName === 'string' && o.projectName.trim() !== ''
+        ? o.projectName.trim()
+        : remoteBaseName(rawProject || project))
+    const label = typeof o.label === 'string' && o.label.trim() !== ''
+      ? o.label.trim()
+      : BILLING_CATEGORY_LABELS[category]
+    const model = typeof o.model === 'string' ? o.model.trim() : ''
+    let inTok = posInt(o.in)
+    const cacheRead = posInt(o.cacheRead)
+    const cacheWrite = posInt(o.cacheWrite)
+    const outTok = posInt(o.out)
+    const rawTotal = posInt(o.total)
+    if (inTok + cacheRead + cacheWrite + outTok === 0 && rawTotal > 0) inTok = rawTotal
+    const total = inTok + cacheRead + cacheWrite + outTok
+    const searches = posInt(o.searches)
+    const fetches = posInt(o.fetches)
+    const audioMs = posInt(o.audioMs)
+    const hasToolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost > 0
+    if (total === 0 && searches === 0 && fetches === 0 && audioMs === 0 && !hasToolCost) return null
+    const tier = priceTierOf(model)
+    const peak = isPeak(at)
+    const cost = typeof o.cost === 'number' && Number.isFinite(o.cost) && o.cost >= 0
+      ? o.cost
+      : costOf({ input: inTok, cacheRead, cacheWrite, output: outTok }, tier, peak)
+    const savedByCache = typeof o.savedByCache === 'number' && Number.isFinite(o.savedByCache) && o.savedByCache >= 0
+      ? o.savedByCache
+      : savedByCacheOf(cacheRead, tier, peak)
+    const toolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost >= 0
+      ? o.toolCost
+      : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0)
+    const sourceSessionId = typeof o.sourceSessionId === 'string' ? o.sourceSessionId.trim() : ''
+    const calls = posInt(o.calls)
+    return {
+      at,
+      category,
+      project,
+      projectName,
+      label,
+      model,
+      in: inTok,
+      cacheRead,
+      cacheWrite,
+      out: outTok,
+      total,
+      cost,
+      savedByCache,
+      searches,
+      fetches,
+      toolCost,
+      ...(audioMs > 0 ? { audioMs } : {}),
+      ...(sourceSessionId !== '' ? { sourceSessionId } : {}),
+      ...(calls > 1 ? { calls } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 轻量直连账本无损按日滚动折叠：
+ *  - 当文件超过 `maxBytes`（默认 4 MB）或 `maxLines`（默认 20,000 行）时，保留尾部 `keepRecent`（默认 12,000）条原始明细；
+ *  - 将早于保留窗口且不含 `sourceSessionId` 的旧记录按 `(bjDateKey(at), project, category, model)` 无损聚合为单条汇总记录；
+ *  - 含 `sourceSessionId` 的独立归档去重记录原样保留，确保防双算护栏不失效；
+ *  - 常规未超限场景下仅做一次 `statSync` O(1) 短路返回，不读全文件。
+ */
+export function compactBillingLedgerIfNeeded(
+  file: string,
+  opts: CompactBillingLedgerOptions = {},
+): CompactBillingLedgerResult {
+  const empty: CompactBillingLedgerResult = {
+    compacted: false,
+    beforeLines: 0,
+    afterLines: 0,
+    beforeBytes: 0,
+    afterBytes: 0,
+  }
+  if (typeof file !== 'string' || file.trim() === '' || !existsSync(file)) return empty
+  const maxBytes = typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+    ? Math.trunc(opts.maxBytes)
+    : BILLING_LEDGER_MAX_BYTES
+  const maxLines = typeof opts.maxLines === 'number' && Number.isFinite(opts.maxLines) && opts.maxLines > 0
+    ? Math.trunc(opts.maxLines)
+    : BILLING_LEDGER_MAX_LINES
+  const keepRecent = typeof opts.keepRecent === 'number' && Number.isFinite(opts.keepRecent) && opts.keepRecent >= 0
+    ? Math.trunc(opts.keepRecent)
+    : BILLING_LEDGER_KEEP_RECENT
+
+  try {
+    const st = statSync(file)
+    const beforeBytes = st.size
+    // 默认调用在文件远小于 maxBytes 且按最小单行估算不可能超 maxLines 时直接 O(1) 短路
+    const hasCustomMaxLines = opts.maxLines != null
+    if (!hasCustomMaxLines && beforeBytes <= maxBytes && beforeBytes < maxLines * 64) {
+      return { compacted: false, beforeLines: 0, afterLines: 0, beforeBytes, afterBytes: beforeBytes }
+    }
+
+    const raw = readFileSync(file, 'utf8')
+    const rawLines = raw.split('\n').filter((l) => l.trim() !== '')
+    const beforeLines = rawLines.length
+    if (beforeBytes <= maxBytes && beforeLines <= maxLines) {
+      return { compacted: false, beforeLines, afterLines: beforeLines, beforeBytes, afterBytes: beforeBytes }
+    }
+
+    const records: BillingRecord[] = []
+    for (const line of rawLines) {
+      const rec = parseBillingRecordLine(line)
+      if (rec != null) records.push(rec)
+    }
+
+    const keepCount = Math.min(records.length, keepRecent)
+    const cut = Math.max(0, records.length - keepCount)
+    if (cut === 0) {
+      return { compacted: false, beforeLines, afterLines: beforeLines, beforeBytes, afterBytes: beforeBytes }
+    }
+
+    const older = records.slice(0, cut)
+    const recent = records.slice(cut)
+
+    const preservedWithSourceSid: BillingRecord[] = []
+    interface FoldBucket {
+      at: number
+      category: BillingCategory
+      project: string
+      projectName: string
+      model: string
+      firstRecord: BillingRecord
+      count: number
+      calls: number
+      in: number
+      cacheRead: number
+      cacheWrite: number
+      out: number
+      total: number
+      cost: number
+      savedByCache: number
+      searches: number
+      fetches: number
+      toolCost: number
+      audioMs: number
+    }
+    const buckets = new Map<string, FoldBucket>()
+
+    for (const rec of older) {
+      const srcSid = typeof rec.sourceSessionId === 'string' ? rec.sourceSessionId.trim() : ''
+      if (srcSid !== '') {
+        preservedWithSourceSid.push(rec)
+        continue
+      }
+      const dayKey = bjDateKey(rec.at)
+      const projKey = rec.project === HOME_BILLING_PROJECT ? HOME_BILLING_PROJECT : dirKeyLocal(rec.project)
+      const key = `${dayKey}|${projKey}|${rec.category}|${rec.model}`
+      const recCalls = posInt(rec.calls) || 1
+      let b = buckets.get(key)
+      if (b == null) {
+        b = {
+          at: bjDayStartMs(rec.at),
+          category: rec.category,
+          project: rec.project,
+          projectName: rec.projectName,
+          model: rec.model,
+          firstRecord: rec,
+          count: 0,
+          calls: 0,
+          in: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          out: 0,
+          total: 0,
+          cost: 0,
+          savedByCache: 0,
+          searches: 0,
+          fetches: 0,
+          toolCost: 0,
+          audioMs: 0,
+        }
+        buckets.set(key, b)
+      } else if (
+        rec.project !== HOME_BILLING_PROJECT
+        && rec.projectName.trim() !== ''
+        && (b.projectName === '' || b.projectName === remoteBaseName(b.project))
+      ) {
+        b.projectName = rec.projectName.trim()
+      }
+      b.count += 1
+      b.calls += recCalls
+      b.in += rec.in
+      b.cacheRead += rec.cacheRead
+      b.cacheWrite += rec.cacheWrite
+      b.out += rec.out
+      b.total += rec.total
+      b.cost += rec.cost
+      b.savedByCache += rec.savedByCache
+      b.searches += rec.searches
+      b.fetches += rec.fetches
+      b.toolCost += rec.toolCost
+      b.audioMs += posInt(rec.audioMs)
+    }
+
+    const foldedOlder: BillingRecord[] = []
+    for (const b of buckets.values()) {
+      if (b.count === 1) {
+        foldedOlder.push(b.firstRecord)
+      } else {
+        foldedOlder.push({
+          at: b.at,
+          category: b.category,
+          project: b.project,
+          projectName: b.projectName,
+          label: `${BILLING_CATEGORY_LABELS[b.category]}（按日汇总 ${b.calls} 笔）`,
+          model: b.model,
+          in: b.in,
+          cacheRead: b.cacheRead,
+          cacheWrite: b.cacheWrite,
+          out: b.out,
+          total: b.total,
+          cost: roundMoney(b.cost),
+          savedByCache: roundMoney(b.savedByCache),
+          searches: b.searches,
+          fetches: b.fetches,
+          toolCost: roundMoney(b.toolCost),
+          ...(b.audioMs > 0 ? { audioMs: b.audioMs } : {}),
+          ...(b.calls > 1 ? { calls: b.calls } : {}),
+        })
+      }
+    }
+    foldedOlder.sort((a, b) => a.at - b.at)
+
+    const nextRecords = [...foldedOlder, ...preservedWithSourceSid, ...recent]
+    const nextText = nextRecords.map((r) => JSON.stringify(r)).join('\n') + (nextRecords.length > 0 ? '\n' : '')
+    const afterBytes = Buffer.byteLength(nextText, 'utf8')
+    if (nextRecords.length >= beforeLines && afterBytes >= beforeBytes) {
+      return { compacted: false, beforeLines, afterLines: beforeLines, beforeBytes, afterBytes: beforeBytes }
+    }
+
+    writeFileAtomic(file, nextText, 'utf8')
+    ledgerCache.delete(dirKeyLocal(file))
+    if (
+      typeof opts.stateDir === 'string' && opts.stateDir.trim() !== ''
+      && typeof opts.dataRoot === 'string' && opts.dataRoot.trim() !== ''
+    ) {
+      mirrorLocalAiBillingToShared(opts.stateDir, opts.dataRoot)
+    }
+    return {
+      compacted: true,
+      beforeLines,
+      afterLines: nextRecords.length,
+      beforeBytes,
+      afterBytes,
+    }
+  } catch {
+    return empty
+  }
+}
 
 /** 读取单个 JSONL 账本文件（带 mtime/size 缓存，坏行静默跳过） */
 function readBillingJsonlFile(file: string): BillingRecord[] {
@@ -489,71 +808,13 @@ function readBillingJsonlFile(file: string): BillingRecord[] {
     const raw = readFileSync(file, 'utf8')
     const out: BillingRecord[] = []
     for (const line of raw.split('\n')) {
-      const s = line.trim()
-      if (s === '') continue
-      try {
-        const o = JSON.parse(s) as Record<string, unknown>
-        const at = posInt(o.at)
-        const category: BillingCategory = isBillingCategory(o.category) ? o.category : 'chat'
-        const rawProject = typeof o.project === 'string' ? o.project.trim() : ''
-        const isHome = rawProject === '' || rawProject === HOME_BILLING_PROJECT
-        const project = isHome ? HOME_BILLING_PROJECT : normDirLocal(rawProject)
-        const projectName = isHome
-          ? HOME_BILLING_PROJECT_NAME
-          : (typeof o.projectName === 'string' && o.projectName.trim() !== ''
-            ? o.projectName.trim()
-            : remoteBaseName(rawProject || project))
-        const label = typeof o.label === 'string' && o.label.trim() !== ''
-          ? o.label.trim()
-          : BILLING_CATEGORY_LABELS[category]
-        const model = typeof o.model === 'string' ? o.model.trim() : ''
-        let inTok = posInt(o.in)
-        const cacheRead = posInt(o.cacheRead)
-        const cacheWrite = posInt(o.cacheWrite)
-        const outTok = posInt(o.out)
-        const rawTotal = posInt(o.total)
-        if (inTok + cacheRead + cacheWrite + outTok === 0 && rawTotal > 0) inTok = rawTotal
-        const total = inTok + cacheRead + cacheWrite + outTok
-        const searches = posInt(o.searches)
-        const fetches = posInt(o.fetches)
-        const audioMs = posInt(o.audioMs)
-        const hasToolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost > 0
-        if (total === 0 && searches === 0 && fetches === 0 && audioMs === 0 && !hasToolCost) continue
-        const tier = priceTierOf(model)
-        const peak = isPeak(at)
-        const cost = typeof o.cost === 'number' && Number.isFinite(o.cost) && o.cost >= 0
-          ? o.cost
-          : costOf({ input: inTok, cacheRead, cacheWrite, output: outTok }, tier, peak)
-        const savedByCache = typeof o.savedByCache === 'number' && Number.isFinite(o.savedByCache) && o.savedByCache >= 0
-          ? o.savedByCache
-          : savedByCacheOf(cacheRead, tier, peak)
-        const toolCost = typeof o.toolCost === 'number' && Number.isFinite(o.toolCost) && o.toolCost >= 0
-          ? o.toolCost
-          : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch + (category === 'asr' ? asrCostOf(audioMs) : 0)
-        const sourceSessionId = typeof o.sourceSessionId === 'string' ? o.sourceSessionId.trim() : ''
-        out.push({
-          at,
-          category,
-          project,
-          projectName,
-          label,
-          model,
-          in: inTok,
-          cacheRead,
-          cacheWrite,
-          out: outTok,
-          total,
-          cost,
-          savedByCache,
-          searches,
-          fetches,
-          toolCost,
-          ...(audioMs > 0 ? { audioMs } : {}),
-          ...(sourceSessionId !== '' ? { sourceSessionId } : {}),
-        })
-      } catch { /* 坏行跳过 */ }
+      const rec = parseBillingRecordLine(line)
+      if (rec != null) out.push(rec)
     }
-    if (ledgerCache.size > 64) ledgerCache.clear()
+    if (!ledgerCache.has(key) && ledgerCache.size >= MAX_LEDGER_CACHE) {
+      const oldestKey = ledgerCache.keys().next().value
+      if (oldestKey != null) ledgerCache.delete(oldestKey)
+    }
     ledgerCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, records: out })
     return out
   } catch {
@@ -578,7 +839,7 @@ export function readBillingLedger(stateDir: string): BillingRecord[] {
 
 /**
  * 将本机 `<stateDir>/ai-billing.jsonl` 按需原子镜像到 `<dataRoot>/shared/billing/ai-devices/<deviceId>.jsonl`。
- * 源文件不存在/为空或与目标字节完全一致时跳过写盘，避免无效变更触发云同步。
+ * 源文件不存在/为空或与目标字节完全一致时跳过写盘（先比对 size，大小不同直接原子覆盖省去读盘），避免无效变更触发云同步。
  */
 export function mirrorLocalAiBillingToShared(stateDir: string, dataRoot: string): boolean {
   try {
@@ -587,13 +848,18 @@ export function mirrorLocalAiBillingToShared(stateDir: string, dataRoot: string)
     if (sDir === '' || dRoot === '') return false
     const src = billingFileOf(sDir)
     if (!existsSync(src)) return false
+    const srcStat = statSync(src)
+    if (srcStat.size === 0) return false
     const srcBuf = readFileSync(src)
     if (srcBuf.length === 0) return false
     const dstDir = sharedAiBillingDevicesDir(dRoot)
     const dst = join(dstDir, `${billingDeviceIdOf(sDir)}.jsonl`)
     if (existsSync(dst)) {
       try {
-        if (readFileSync(dst).equals(srcBuf)) return false
+        const dstStat = statSync(dst)
+        if (dstStat.size === srcBuf.length && readFileSync(dst).equals(srcBuf)) {
+          return false
+        }
       } catch { /* 读目标失败时重写 */ }
     }
     mkdirSync(dstDir, { recursive: true })
@@ -1501,7 +1767,7 @@ export function buildBillingSummary(opts: BuildBillingSummaryOptions): BillingSu
       fetches: rec.fetches,
       ...(posInt(rec.audioMs) > 0 ? { audioMs: posInt(rec.audioMs) } : {}),
       source: 'direct',
-    })
+    }, { callWeight: posInt(rec.calls) || 1 })
   }
 
   // 汇总 Totals

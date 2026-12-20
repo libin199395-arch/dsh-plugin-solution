@@ -327,7 +327,13 @@ export function OriginalsManagerModal(props: {
 }): unknown {
   const isCompactMobile = useCompactOrigViewport()
   const [viewMode, setViewMode] = useState<'originals' | 'exports'>('originals')
-  const [isFullscreen, setFullscreen] = useState(false)
+  const [fullscreen, setFullscreen] = useState<boolean>(() => {
+    try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-orig-fullscreen') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-orig-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
+  }, [fullscreen])
+  const isFullscreen = !isCompactMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
 
   const [items, setItems] = useState<OriginalItemMeta[]>([])
@@ -982,10 +988,19 @@ export function OriginalsManagerModal(props: {
         ),
       wide: true,
       className: 'sw-nlm-sheet sw-orig-sheet'
-        + (isFullscreen && !isCompactMobile ? ' is-fullscreen' : '')
+        + (isFullscreen ? ' is-fullscreen' : '')
         + (inMobileDetail ? ' is-mob-detail' : ''),
-      wrapClassName: props.overSheet === true ? 'sw-asm-over' : undefined,
+      wrapClassName: 'sw-mgr-fullwrap'
+        + (props.overSheet === true ? ' sw-asm-over' : '')
+        + (isFullscreen ? ' is-fullscreen' : ''),
       onClose: props.onClose,
+      onEscape: () => {
+        if (zoomSrc !== '' || tagMgrOpen) return
+        if (renamingTitle) { setRenamingTitle(false); return }
+        if (editingNote) { setEditingNote(false); return }
+        if (isFullscreen) { setFullscreen(false); return }
+        props.onClose()
+      },
       headAction: h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
         inMobileDetail
           ? null
@@ -1040,6 +1055,8 @@ export function OriginalsManagerModal(props: {
             type: 'button',
             className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
             title: isFullscreen ? '退出全屏' : '全屏展开',
+            'aria-label': isFullscreen ? '退出全屏' : '全屏展开',
+            'aria-pressed': isFullscreen,
             onClick: () => setFullscreen((v) => !v),
           },
             isFullscreen

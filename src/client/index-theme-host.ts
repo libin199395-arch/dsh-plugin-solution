@@ -4,7 +4,6 @@
 import { Component, createElement as h, useEffect, useRef, useState } from 'react'
 import type { ImDockLayoutState } from './im-center.js'
 import type { Node, RUnit, Stage } from './ui-shared.js'
-import type { UpgradePlanView } from '../api.js'
 import { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike } from './material-source-label.js'
 
 export { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike }
@@ -402,17 +401,6 @@ export function IconSolution(props: { size?: number; active?: boolean }): unknow
 
 /* ---------------- 真实数据 ---------------- */
 
-
-/**
- * 「采纳库变更（已冻结）」的计划（D 批 v0.25.0：按 lock 逐项升级）。
- *
- * 服务端出**四组**差异（结构 / 节点版本 / 内容 / 开关），客户端只负责：
- * 把要采纳的项勾出来 → 带 `apply` 发回去；**不自己算差异**（口径一律以服务端为准）。
- * `content` 组只读：有项目覆盖的节点要去「节点库变更总览」逐段采纳，升级不覆盖它。
- */
-export type PresetPlan = UpgradePlanView
-/** 弹层里"这次要采纳什么"的勾选态（slots 初始 = 当前生效值，改动才提交） */
-export type PresetSel = { structure: boolean; keys: Record<string, boolean>; slots: Record<string, boolean> }
 
 /** 本地阶段键：只用于分组、配色、只看问题；展示文案一律优先 units[].stage */
 export const stageOf = (u: RUnit): Stage => {

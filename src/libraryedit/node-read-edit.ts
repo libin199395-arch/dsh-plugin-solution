@@ -7,6 +7,14 @@ import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { NODE_EXTENDED_REASONING_EFFORTS, NODE_INDEX_SCHEMA, checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, normalizeNodeTags, parseNodeDef, renderNodeDefJson, type NodeDef, type NodeLibraryIssue, type NodeReasoningEffort } from '../nodes.js'
 import { SNIPPET_DIR_NAME, SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
+import {
+  SCRIPT_CMD_PREFIX,
+  SCRIPT_MAX_BYTES,
+  libraryScriptPath,
+  readLibraryScriptText,
+  scriptIdOfCmd,
+  validateUnitScriptSyntax,
+} from '../scriptrunner.js'
 import { checkReservedFormKeys, isProjectInfoForm, parseModelField, parseUnitForm, type UnitForm } from '../schema.js'
 
 export const NODE_PROMPT_MAX_CHARS = 200_000
@@ -127,10 +135,14 @@ export interface ScenarioNodeEditInput {
   figures?: unknown
   /** 未提供 = 不改；字符串数组，空数组 = 清空（删除 def.skills） */
   skills?: unknown
-  /** 未提供 = 不改；仅允许在 'generated' 与 'fixed' 间切换 */
+  /** 未提供 = 不改；支持 'generated' / 'fixed' / 'script' */
   mode?: unknown
+  /** 未提供 = 不改；等价别名 'generated' / 'fixed' / 'script' */
+  nodeKind?: unknown
   /** 未提供 = 不改；固定模板正文（写入对应 snippet:<id> 片段文件并更新 _index.json） */
   templateText?: unknown
+  /** 未提供 = 不改；直出脚本源码（写入 `<snippetDir>/scripts/<scriptId>.js`） */
+  scriptText?: unknown
   /** 未提供 = 不改；表单定义（仅表单节点可改，含保留键保护） */
   form?: unknown
   /** 未提供 = 不改；'' / null = 清除显式设置（跟随默认） */
@@ -145,11 +157,13 @@ export interface ScenarioNodeEditInput {
 
 export interface ScenarioNodeEditResult {
   key: string
-  /** 真正改了的字段（title / prompt / acceptance / figures / skills / mode / templateText / form） */
+  /** 真正改了的字段（title / prompt / acceptance / figures / skills / mode / templateText / scriptText / form） */
   changed: string[]
   mode?: string | null
+  nodeKind?: 'form' | 'generated' | 'fixed' | 'script'
   cmd?: string
   snippetId?: string
+  scriptId?: string
   library: { sha1Before: string; sha1After: string }
 }
 
@@ -409,12 +423,21 @@ export function normalizeTemplateText(s: string): string {
   return text + '\n'
 }
 
-/** 读单个节点（只读）：返回可编辑子集 + `<key>.md` 原文 + 固定模板正文；读不到给空串 + issue，不 500 */
+/** 读单个节点（只读）：返回可编辑子集 + `<key>.md` 原文 + 固定模板正文 + 直出脚本源码；读不到给空串 + issue，不 500 */
 export async function readScenarioNodeDetail(
   nodesDir: string,
   rawKey: unknown,
   snippetDir?: string,
-): Promise<{ def: ScenarioNodeDetail; prompt: string; templateText: string; snippetId: string; issues: string[] }> {
+): Promise<{
+  def: ScenarioNodeDetail
+  prompt: string
+  templateText: string
+  snippetId: string
+  scriptText: string
+  scriptId: string
+  nodeKind: 'form' | 'generated' | 'fixed' | 'script'
+  issues: string[]
+}> {
   const key = safeKey(rawKey)
   const lib = await loadNodeLibrary(nodesDir)
   const def = lib.defs.find((d) => d.key === key)
@@ -427,8 +450,22 @@ export async function readScenarioNodeDetail(
     issues.push('提示词文件读不到或为空：' + key + '.md（保存会用当前编辑框内容重写它）')
   }
   const snippetId = snippetIdOfCmd(def.cmd)
+  const scriptId = scriptIdOfCmd(def.cmd)
   let templateText = ''
-  if (def.mode === 'fixed' || snippetId !== '') {
+  let scriptText = ''
+  if (scriptId !== '') {
+    const sDir = resolveLibSnippetDir(nodesDir, snippetDir)
+    try {
+      const readJs = readLibraryScriptText(sDir, scriptId)
+      if (readJs != null) {
+        scriptText = readJs
+      } else {
+        issues.push('节点库脚本文件不存在：scripts/' + scriptId + '.js')
+      }
+    } catch (e) {
+      issues.push('读取节点库脚本失败：' + oneLine(e instanceof Error ? e.message : String(e)))
+    }
+  } else if (def.mode === 'fixed' || snippetId !== '') {
     if (snippetId !== '') {
       const sDir = resolveLibSnippetDir(nodesDir, snippetDir)
       try {
@@ -448,6 +485,9 @@ export async function readScenarioNodeDetail(
       templateText = def.config
     }
   }
+  const nodeKind: 'form' | 'generated' | 'fixed' | 'script' = def.form != null
+    ? 'form'
+    : (def.mode === 'fixed' && scriptId !== '' ? 'script' : (def.mode === 'fixed' ? 'fixed' : 'generated'))
   return {
     def: {
       key: def.key,
@@ -475,6 +515,9 @@ export async function readScenarioNodeDetail(
     prompt,
     templateText,
     snippetId,
+    scriptText,
+    scriptId,
+    nodeKind,
     issues,
   }
 }
@@ -712,11 +755,11 @@ async function verifyAfterWrite(
   return expectedLibrarySha1
 }
 
-/** 严格解析请求里的 mode（undefined = 不改；只允许在 generated / fixed 间切换） */
-function parseMode(raw: unknown): 'generated' | 'fixed' | undefined {
+/** 严格解析请求里的 mode（undefined = 不改；支持 generated / fixed / script） */
+function parseMode(raw: unknown): 'generated' | 'fixed' | 'script' | undefined {
   if (raw === undefined) return undefined
-  if (raw === 'generated' || raw === 'fixed') return raw
-  throw new LibraryEditError(400, 'mode 仅支持 generated 或 fixed：' + String(raw))
+  if (raw === 'generated' || raw === 'fixed' || raw === 'script') return raw
+  throw new LibraryEditError(400, 'mode 仅支持 generated / fixed / script：' + String(raw))
 }
 
 /** 严格解析请求里的 templateText（undefined = 不改） */
@@ -727,6 +770,34 @@ function parseTemplateText(raw: unknown): string | undefined {
     throw new LibraryEditError(400, '固定模板正文太长（最多 ' + String(NODE_PROMPT_MAX_CHARS) + ' 字符，实际 ' + String(raw.length) + '）')
   }
   return raw
+}
+
+/** 严格解析请求里的 scriptText（undefined = 不改；非空时执行 node:vm 语法预检） */
+function parseScriptText(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') throw new LibraryEditError(400, 'scriptText 必须是字符串')
+  const bytes = Buffer.byteLength(raw, 'utf8')
+  if (bytes > SCRIPT_MAX_BYTES) {
+    throw new LibraryEditError(400, '直出脚本太长（最多 ' + String(SCRIPT_MAX_BYTES) + ' 字节，实际 ' + String(bytes) + '）')
+  }
+  if (raw.trim() !== '') {
+    const syn = validateUnitScriptSyntax(raw)
+    if (!syn.ok) {
+      throw new LibraryEditError(400, syn.error ?? '直出脚本语法错误')
+    }
+  }
+  return raw.replace(/\r\n?/g, '\n')
+}
+
+export function defaultNodeScriptStarter(title: string): string {
+  const safeTitle = title.trim() || '节点'
+  return [
+    '// 脚本直出：通过 ctx.vars / ctx.deps / ctx.materials 读取上下文，用 ctx.kit 处理表格与文档',
+    '// return 字符串或 Buffer 作为主产物；附加产物请用 ctx.writeProduct(fileName, content)',
+    "const projectName = ctx.vars['project.name'] || '示例项目'",
+    `return \`# ${safeTitle}\\n\\n项目名称：\${projectName}\\n\``,
+    '',
+  ].join('\n')
 }
 
 /**
@@ -746,7 +817,9 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const figuresReq = parseFigures(input.figures)
   const skillsReq = parseSkills(input.skills)
   const modeReq = parseMode(input.mode)
+  const nodeKindReq = parseMode(input.nodeKind)
   const templateReq = parseTemplateText(input.templateText)
+  const scriptReq = parseScriptText(input.scriptText)
   let llmProviderReq: string | null | undefined
   if (input.llmProvider !== undefined) {
     if (input.llmProvider === null || (typeof input.llmProvider === 'string' && input.llmProvider.trim() === '')) {
@@ -809,14 +882,16 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     && figuresReq === undefined
     && skillsReq === undefined
     && modeReq === undefined
+    && nodeKindReq === undefined
     && templateReq === undefined
+    && scriptReq === undefined
     && formReq === undefined
     && llmProviderReq === undefined
     && modelReq === undefined
     && reasoningEffortReq === undefined
     && actionReq === undefined
   ) {
-    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / output / figures / skills / mode / templateText / form / llmProvider / model / reasoningEffort / action 至少给一个）')
+    throw new LibraryEditError(400, '没有要改的字段（title / tags / prompt / acceptance / output / figures / skills / mode / nodeKind / templateText / scriptText / form / llmProvider / model / reasoningEffort / action 至少给一个）')
   }
 
   const nodesDir = input.nodesDir
@@ -843,8 +918,8 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
       throw new LibraryEditError(400, '系统主信息表的主产物路径不可修改')
     }
   }
-  if (def.form != null && (modeReq !== undefined || templateReq !== undefined)) {
-    throw new LibraryEditError(400, '表单节点暂不支持切换类型或编辑固定模板')
+  if (def.form != null && (modeReq !== undefined || nodeKindReq !== undefined || templateReq !== undefined || scriptReq !== undefined)) {
+    throw new LibraryEditError(400, '表单节点暂不支持切换类型或编辑固定模板/直出脚本')
   }
   if (def.form != null && reasoningEffortReq !== undefined && reasoningEffortReq !== null) {
     throw new LibraryEditError(400, '表单节点不支持设置思考深度')
@@ -929,8 +1004,20 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const prevSkills = def.skills ?? []
   const nextSkills = skillsReq !== undefined ? skillsReq : prevSkills
   const prevMode = def.mode ?? null
-  const nextMode = modeReq !== undefined ? modeReq : prevMode
   const prevCmd = (def.cmd ?? '').trim()
+  const prevIsScript = prevMode === 'fixed' && scriptIdOfCmd(prevCmd) !== ''
+  const targetKind: 'generated' | 'fixed' | 'script' | undefined = (() => {
+    if (nodeKindReq !== undefined) return nodeKindReq
+    if (modeReq === 'script') return 'script'
+    if (modeReq === 'generated') return 'generated'
+    if (modeReq === 'fixed') return scriptReq !== undefined ? 'script' : 'fixed'
+    if (scriptReq !== undefined) return 'script'
+    if (templateReq !== undefined) return 'fixed'
+    return undefined
+  })()
+  const nextMode: NodeDef['mode'] | null = targetKind === 'generated'
+    ? 'generated'
+    : (targetKind === 'fixed' || targetKind === 'script' ? 'fixed' : prevMode)
   let nextCmd = prevCmd
   const normalizedPrompt = promptReq !== undefined ? normalizePrompt(promptReq, nextTitle) : null
   /** 有 md 的节点清空提示词也保留空 md；本来就没有 md 的节点（如 q20）空提示词不新建文件 */
@@ -994,7 +1081,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     if (prevFormJson !== nextFormJson) changed.push('form')
   }
 
-  // 固定模板（snippet）变更准备
+  // 固定模板（snippet）或直出脚本（script）变更准备
   let snippetWrite: {
     dir: string
     indexFile: string
@@ -1005,10 +1092,56 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     fileAfter: string
     id: string
   } | null = null
+  let scriptWrite: {
+    fileAbs: string
+    fileBefore: Buffer | null
+    fileAfter: string
+    id: string
+  } | null = null
 
-  if (modeReq === 'generated') {
+  const effectiveIsScript = targetKind === 'script' || (targetKind === undefined && prevIsScript)
+
+  if (targetKind === 'generated') {
     nextCmd = ''
     if (prevMode !== 'generated' || prevCmd !== '') changed.push('mode')
+  } else if (effectiveIsScript) {
+    const existingScriptId = scriptIdOfCmd(prevCmd)
+    const needScriptWrite = scriptReq !== undefined || existingScriptId === ''
+    if (needScriptWrite) {
+      const sDir = resolveLibSnippetDir(nodesDir, input.snippetDir)
+      let targetId = existingScriptId
+      if (targetId === '') {
+        const rawSafe = def.id.replace(/[^A-Za-z0-9._-]/g, '_') || 'unit'
+        let cand = 'script-' + rawSafe
+        let n = 2
+        while (existsSync(libraryScriptPath(sDir, cand))) {
+          cand = 'script-' + rawSafe + '-' + String(n)
+          n += 1
+        }
+        targetId = cand
+      }
+      const fileAbs = libraryScriptPath(sDir, targetId)
+      if (fileAbs === '') throw new LibraryEditError(400, '脚本 ID 非法：' + targetId)
+      const fileBefore = readBufOrNull(fileAbs)
+      const currentScript = fileBefore !== null ? fileBefore.toString('utf8').replace(/^\uFEFF/, '') : ''
+      const nextScript = (scriptReq !== undefined && scriptReq.trim() !== '')
+        ? scriptReq
+        : (currentScript.trim() !== '' ? currentScript : defaultNodeScriptStarter(nextTitle))
+      nextCmd = SCRIPT_CMD_PREFIX + targetId
+      const scriptChanged = fileBefore === null || nextScript !== currentScript
+      if (prevMode !== 'fixed' || nextCmd !== prevCmd) changed.push('mode')
+      if (scriptChanged) changed.push('scriptText')
+      if (scriptChanged) {
+        scriptWrite = {
+          fileAbs,
+          fileBefore,
+          fileAfter: nextScript,
+          id: targetId,
+        }
+      }
+    } else if (prevMode !== 'fixed') {
+      changed.push('mode')
+    }
   } else if (nextMode === 'fixed') {
     const existingSnipId = snippetIdOfCmd(prevCmd)
     const needSnippetWrite = templateReq !== undefined || existingSnipId === ''
@@ -1104,12 +1237,17 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   }
 
   if (changed.length === 0) {
+    const outKind: 'form' | 'generated' | 'fixed' | 'script' = def.form != null
+      ? 'form'
+      : (nextMode === 'fixed' && scriptIdOfCmd(nextCmd) !== '' ? 'script' : (nextMode === 'fixed' ? 'fixed' : 'generated'))
     return {
       key,
       changed,
       mode: nextMode,
+      nodeKind: outKind,
       cmd: nextCmd,
       snippetId: snippetIdOfCmd(nextCmd),
+      scriptId: scriptIdOfCmd(nextCmd),
       library: { sha1Before, sha1After: sha1Before },
     }
   }
@@ -1226,6 +1364,10 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     writes.push({ file: snippetWrite.fileAbs, data: snippetWrite.fileAfter })
     writes.push({ file: snippetWrite.indexFile, data: snippetWrite.indexAfter })
   }
+  if (scriptWrite !== null) {
+    snapshots.push({ file: scriptWrite.fileAbs, before: scriptWrite.fileBefore })
+    writes.push({ file: scriptWrite.fileAbs, data: scriptWrite.fileAfter })
+  }
   if (writeMd) writes.push({ file: mdAbs, data: Buffer.from(normalizedPrompt as string, 'utf8') })
   writes.push({ file: jsonAbs, data: jsonText })
   writes.push({ file: indexPath, data: indexTextAfter })
@@ -1256,12 +1398,17 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
         throw new LibraryEditError(500, '写盘后模板片段索引找不到片段：' + snippetWrite.id)
       }
     }
+    const outKind: 'form' | 'generated' | 'fixed' | 'script' = nextDef.form != null
+      ? 'form'
+      : (nextDef.mode === 'fixed' && scriptIdOfCmd(nextDef.cmd) !== '' ? 'script' : (nextDef.mode === 'fixed' ? 'fixed' : 'generated'))
     return {
       key,
       changed,
       mode: nextDef.mode ?? null,
+      nodeKind: outKind,
       cmd: nextDef.cmd ?? '',
       snippetId: snippetIdOfCmd(nextDef.cmd),
+      scriptId: scriptIdOfCmd(nextDef.cmd),
       library: { sha1Before, sha1After },
     }
   } catch (e) {
@@ -1454,7 +1601,7 @@ export async function createScenarioFormNode(
   }
 }
 
-export type CreateNodeKind = 'generated' | 'fixed' | 'form'
+export type CreateNodeKind = 'generated' | 'fixed' | 'script' | 'form'
 
 export interface ScenarioNodeCreateInput {
   nodesDir: string
@@ -1466,6 +1613,7 @@ export interface ScenarioNodeCreateInput {
   form?: unknown
   prompt?: unknown
   templateText?: unknown
+  scriptText?: unknown
   tags?: unknown
   skills?: unknown
   acceptance?: unknown
@@ -1479,6 +1627,7 @@ export interface ScenarioNodeCreateResult {
   nodeKind: CreateNodeKind
   form?: UnitForm
   snippetId?: string
+  scriptId?: string
   library: { sha1Before: string; sha1After: string }
 }
 
@@ -1611,7 +1760,44 @@ export function prepareNewSnippet(
   }
 }
 
-/** 内部共用：原子新增一个节点（md/snippet → json → _index.json → nodes.manifest.json + 校验与失败回滚） */
+export function prepareNewScript(
+  nodesDir: string,
+  snippetDir: string | undefined,
+  baseId: string,
+  title: string,
+  scriptText: string,
+): {
+  fileAbs: string
+  fileBefore: Buffer | null
+  fileAfter: string
+  id: string
+} {
+  const sDir = resolveLibSnippetDir(nodesDir, snippetDir)
+  const rawSafe = baseId.replace(/[^A-Za-z0-9._-]/g, '_') || 'unit'
+  let targetId = 'script-' + rawSafe
+  let n = 2
+  while (existsSync(libraryScriptPath(sDir, targetId))) {
+    targetId = 'script-' + rawSafe + '-' + String(n)
+    n += 1
+  }
+  const fileAbs = libraryScriptPath(sDir, targetId)
+  if (fileAbs === '') throw new LibraryEditError(400, '脚本 ID 非法：' + targetId)
+  const fileBefore = readBufOrNull(fileAbs)
+  const trimmed = scriptText.trim()
+  if (trimmed !== '') {
+    const syn = validateUnitScriptSyntax(scriptText)
+    if (!syn.ok) throw new LibraryEditError(400, syn.error ?? '直出脚本语法错误')
+  }
+  const nextScript = (trimmed !== '' ? scriptText : defaultNodeScriptStarter(title)).replace(/\r\n?/g, '\n')
+  return {
+    fileAbs,
+    fileBefore,
+    fileAfter: nextScript,
+    id: targetId,
+  }
+}
+
+/** 内部共用：原子新增一个节点（md/snippet/script → json → _index.json → nodes.manifest.json + 校验与失败回滚） */
 export async function writeNewScenarioNode(opts: {
   nodesDir: string
   manifestFile: string
@@ -1620,8 +1806,9 @@ export async function writeNewScenarioNode(opts: {
   rawDef: Record<string, unknown>
   mdText: string | null
   snippetWrite: ReturnType<typeof prepareNewSnippet> | null
+  scriptWrite?: ReturnType<typeof prepareNewScript> | null
 }): Promise<{ nextDef: NodeDef; sha1Before: string; sha1After: string }> {
-  const { nodesDir, manifestFile, key, rawDef, mdText, snippetWrite } = opts
+  const { nodesDir, manifestFile, key, rawDef, mdText, snippetWrite, scriptWrite = null } = opts
   const lib = await loadNodeLibrary(nodesDir)
   if (lib.index === null) throw new LibraryEditError(400, '节点库没有可用的 _index.json，不能新建')
   const beforeIssueTexts = new Set(lib.issues.map(issueText))
@@ -1738,6 +1925,10 @@ export async function writeNewScenarioNode(opts: {
     snapshots.push({ file: snippetWrite.indexFile, before: snippetWrite.indexBefore })
     writes.push({ file: snippetWrite.fileAbs, data: snippetWrite.fileAfter })
     writes.push({ file: snippetWrite.indexFile, data: snippetWrite.indexAfter })
+  }
+  if (scriptWrite !== null) {
+    snapshots.push({ file: scriptWrite.fileAbs, before: scriptWrite.fileBefore })
+    writes.push({ file: scriptWrite.fileAbs, data: scriptWrite.fileAfter })
   }
   if (mdText !== null) {
     snapshots.push({ file: mdAbs, before: readBufOrNull(mdAbs) })

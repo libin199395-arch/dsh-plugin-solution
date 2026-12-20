@@ -34,6 +34,7 @@ import {
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
+import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
 import {
   KNOWLEDGE_PRESET_TAGS,
   compareKnowledgeItemsByPinyin,
@@ -603,6 +604,19 @@ export function KnowledgeBaseModal(props: {
 
   // 右栏当前条目、严格 [浏览 | 编辑] 双态与撤销栈
   const [selId, setSelId] = useState<string>(props.initialKbId ?? '')
+  const detailReqSeqRef = useRef(0)
+  const listReqSeqRef = useRef(0)
+  const selIdRef = useRef(selId)
+  selIdRef.current = selId
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      detailReqSeqRef.current += 1
+      listReqSeqRef.current += 1
+    }
+  }, [])
   const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
   const [detailBusy, setDetailBusy] = useState(false)
   const [editView, setEditView] = useState<'view' | 'edit'>('view')
@@ -649,6 +663,7 @@ export function KnowledgeBaseModal(props: {
   }
 
   const loadList = async (keepSelectionId?: string): Promise<KnowledgeItemMeta[]> => {
+    const listSeq = ++listReqSeqRef.current
     setLoading(true); setListErr('')
     try {
       const [j] = await Promise.all([
@@ -660,6 +675,9 @@ export function KnowledgeBaseModal(props: {
         }>(API + '/knowledge/list'),
         loadProjectStatus(),
       ])
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return []
+      }
       if (j.ok !== true || !Array.isArray(j.items)) {
         setListErr(String(j.error ?? '读取知识库失败'))
         return []
@@ -668,30 +686,43 @@ export function KnowledgeBaseModal(props: {
       if (Array.isArray(j.tagSuggestions)) {
         setTagSuggestions(j.tagSuggestions)
       }
-      const wantId = keepSelectionId ?? selId
+      const wantId = keepSelectionId ?? selIdRef.current
       if (wantId !== '' && j.items.some((x) => x.id === wantId)) {
+        selIdRef.current = wantId
         setSelId(wantId)
       } else if (j.items.length > 0) {
         const sortedFirst = [...j.items].sort(compareKnowledgeItemsByPinyin)[0]
+        selIdRef.current = sortedFirst.id
         setSelId(sortedFirst.id)
       } else {
+        detailReqSeqRef.current += 1
+        selIdRef.current = ''
         setSelId('')
         setDetail(null)
+        setDetailBusy(false)
       }
       return j.items
     } catch (e) {
-      setListErr(e instanceof Error ? e.message : String(e))
+      if (isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        setListErr(e instanceof Error ? e.message : String(e))
+      }
       return []
     } finally {
-      setLoading(false)
+      if (isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        setLoading(false)
+      }
     }
   }
 
   useEffect(() => { void loadList(props.initialKbId) }, [projDir])
 
   const loadDetail = async (id: string): Promise<void> => {
+    const seq = ++detailReqSeqRef.current
     if (id === '') {
-      setDetail(null)
+      if (mountedRef.current) {
+        setDetail(null)
+        setDetailBusy(false)
+      }
       return
     }
     setDetailBusy(true)
@@ -699,6 +730,9 @@ export function KnowledgeBaseModal(props: {
       const j = await apiGet<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(
         API + '/knowledge/item?id=' + encodeURIComponent(id),
       )
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: detailReqSeqRef.current, currentId: selIdRef.current }, seq, id)) {
+        return
+      }
       if (j.ok === true && j.item != null) {
         setDetail(j.item)
         setEditTitle(j.item.meta.title)
@@ -718,14 +752,25 @@ export function KnowledgeBaseModal(props: {
         }
       }
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: detailReqSeqRef.current, currentId: selIdRef.current }, seq, id)) {
+        return
+      }
       props.toast('读取知识详情失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
-      setDetailBusy(false)
+      if (isLatestRequest({ mounted: mountedRef.current, latestSeq: detailReqSeqRef.current, currentId: selIdRef.current }, seq, id)) {
+        setDetailBusy(false)
+      }
     }
   }
 
   useEffect(() => {
-    if (selId !== '') void loadDetail(selId)
+    if (selId !== '') {
+      void loadDetail(selId)
+    } else {
+      detailReqSeqRef.current += 1
+      setDetail(null)
+      setDetailBusy(false)
+    }
   }, [selId])
 
   useEffect(() => {
@@ -962,67 +1007,89 @@ export function KnowledgeBaseModal(props: {
     editorFlushRef.current?.()
     const t = editTitle.trim()
     if (t === '') { props.toast('知识标题不能为空'); return false }
-    const latestContent = draftRef.current
+    const savingId = detail.meta.id
+    const submittedContent = draftRef.current
+    const submittedTags = [...editTags]
     setSaving(true)
     try {
       const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; error?: string }>(API + '/knowledge/save', {
-        id: detail.meta.id,
+        id: savingId,
         title: t,
-        tags: editTags,
-        content: latestContent,
+        tags: submittedTags,
+        content: submittedContent,
       })
+      if (!mountedRef.current) return j.ok === true && j.item != null
       if (j.ok !== true || j.item == null) {
         props.toast(String(j.error ?? '保存失败'))
         return false
       }
-      setDetail(j.item)
-      setEditTitle(j.item.meta.title)
-      setEditTags(j.item.meta.tags ?? [])
-      setEditContent(j.item.content)
-      draftRef.current = j.item.content
-      await loadList(j.item.meta.id)
+      const commit = shouldCommitSaveResult({
+        mounted: mountedRef.current,
+        savingId,
+        currentId: selIdRef.current,
+        submittedContent,
+        currentContent: draftRef.current,
+      })
+      if (commit.canApplyMeta) {
+        setDetail(j.item)
+        setEditTitle(j.item.meta.title)
+        setEditTags(j.item.meta.tags ?? [])
+        if (commit.canOverwriteDraft) {
+          setEditContent(j.item.content)
+          draftRef.current = j.item.content
+        }
+      }
+      await loadList(selIdRef.current || j.item.meta.id)
       kbBroadcastMutated()
-      props.toast('已保存「' + j.item.meta.title + '」')
+      if (mountedRef.current) {
+        props.toast('已保存「' + j.item.meta.title + '」')
+      }
       return true
     } catch (e) {
-      props.toast('保存失败：' + (e instanceof Error ? e.message : String(e)))
+      if (mountedRef.current) {
+        props.toast('保存失败：' + (e instanceof Error ? e.message : String(e)))
+      }
       return false
     } finally {
-      setSaving(false)
+      if (mountedRef.current) {
+        setSaving(false)
+      }
     }
   }
 
-  // 键盘快捷键：Ctrl+S 保存，编辑态下 Ctrl+Z / Ctrl+Y 撤销重做
+  // 键盘快捷键：Ctrl+S 保存，编辑态下 Ctrl+Z / Ctrl+Y 撤销重做（ref 持有最新闭包，生命周期内仅注册一次）
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  keyHandlerRef.current = (e: KeyboardEvent): void => {
+    if (tableModal != null || tagMgrOpen || diffTarget != null) return
+    if (!isModKey(e)) return
+    const k = shortcutKeyOf(e)
+    if (!e.shiftKey && k === 's') {
+      if (detail != null && (editView === 'edit' || isDirty)) {
+        e.preventDefault()
+        e.stopPropagation()
+        void doSave()
+      }
+      return
+    }
+    if (editView !== 'edit') return
+    const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    if (!e.shiftKey && k === 'z' && undoStackRef.current.length > 0) {
+      e.preventDefault()
+      e.stopPropagation()
+      undoEdit()
+    } else if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoStackRef.current.length > 0) {
+      e.preventDefault()
+      e.stopPropagation()
+      redoEdit()
+    }
+  }
   useEffect(() => {
     if (typeof document === 'undefined') return
-    const onKey = (e: KeyboardEvent): void => {
-      if (tableModal != null || tagMgrOpen || diffTarget != null) return
-      if (!isModKey(e)) return
-      const k = shortcutKeyOf(e)
-      if (!e.shiftKey && k === 's') {
-        if (detail != null && (editView === 'edit' || isDirty)) {
-          e.preventDefault()
-          e.stopPropagation()
-          void doSave()
-        }
-        return
-      }
-      if (editView !== 'edit') return
-      const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
-      if (!e.shiftKey && k === 'z' && undoStackRef.current.length > 0) {
-        e.preventDefault()
-        e.stopPropagation()
-        undoEdit()
-      } else if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoStackRef.current.length > 0) {
-        e.preventDefault()
-        e.stopPropagation()
-        redoEdit()
-      }
-    }
+    const onKey = (e: KeyboardEvent): void => { keyHandlerRef.current(e) }
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
-  })
+  }, [])
 
   const openCreateBar = (): void => {
     const defaultTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : (tagSuggestions[0] ?? '')
@@ -1214,6 +1281,7 @@ export function KnowledgeBaseModal(props: {
       setPendingSelectId(nextId)
       return
     }
+    selIdRef.current = nextId
     setSelId(nextId)
     if (isCompactMobile) setMobilePane('detail')
   }
@@ -1350,6 +1418,11 @@ export function KnowledgeBaseModal(props: {
     className: 'sw-nlm-sheet sw-kb-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (inMobileDetail ? ' is-mob-detail' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (props.overSheet === true ? ' sw-asm-over' : '') + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: requestClose,
+    onEscape: () => {
+      if (tableModal != null || tagMgrOpen || diffTarget != null || zoomSrc !== '' || askDelete || askClose || pendingSelectId != null) return
+      if (isFullscreen) { setFullscreen(false); return }
+      requestClose()
+    },
     headAction: h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
       inMobileDetail
         ? null

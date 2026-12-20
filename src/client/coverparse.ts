@@ -110,7 +110,7 @@ export interface CoverTableBlock extends CoverBlockBase {
   tableStyle?: CoverTableStyle
   fontSize?: number
   headers: string[]
-  aligns: CoverBlockAlign[]
+  aligns: Array<'left' | 'center' | 'right'>
   rows: string[][]
   rawRows: string[][]
   colWidths?: number[]
@@ -448,8 +448,8 @@ function isSeparatorCells(cells: string[]): boolean {
   return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c.trim()))
 }
 
-function parseAlignsFromSep(cells: string[], cols: number): CoverBlockAlign[] {
-  const out: CoverBlockAlign[] = []
+function parseAlignsFromSep(cells: string[], cols: number): Array<'left' | 'center' | 'right'> {
+  const out: Array<'left' | 'center' | 'right'> = []
   for (let i = 0; i < cols; i += 1) {
     const c = (cells[i] ?? '').trim()
     if (c.startsWith(':') && c.endsWith(':')) out.push('center')

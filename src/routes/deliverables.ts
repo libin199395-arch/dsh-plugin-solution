@@ -8,7 +8,7 @@ import { outputAbs } from '../artifact.js'
 import { safeNamePart } from '../cover.js'
 import { importCoverDocx } from '../coverimport.js'
 import { buildDeliverableDocxAsync, buildDeliverablePreview, buildStarterTemplate, DELIVERABLE_OUT_REL, DELIVERABLE_SRC_REL, deliverableAssetsDir, deliverableKindOf, deliverableOutDir, deliverableStatePath, exportDeliverablePdf, generateDeliverableAiSlots, isDeliverableUnit, listDeliverables, pptDeckDir, readDeliverableMarkdown, readDeliverableState, readPptDeck, rewriteImportedAssetPaths, writeDeliverableState, writePptDeck, type DeliverableAiRunner, type DeliverableStarterKind } from '../deliverable.js'
-import { createDefaultPptDeck, isPptThemeId, normalizePptDeck, PPT_THEME_LIST, validatePptDeck, type PptContentLogoAlign, type PptCoverStyle, type PptLogoPlacement, type PptThemeId } from '../pptschema.js'
+import { createDefaultPptDeck, isPptAspectRatio, isPptThemeId, normalizePptDeck, PPT_THEME_LIST, validatePptDeck, type PptAspectRatio, type PptContentLogoAlign, type PptCoverStyle, type PptLogoPlacement, type PptThemeId } from '../pptschema.js'
 import { deleteCustomPptTheme, importPptThemeFromPptx, isSafeCustomPptThemeId, listCustomPptThemes, pptThemesRoot, resolveCustomPptThemeAsset, resolvePptTheme, saveCustomPptTheme } from '../pptthemelib.js'
 import { computePptStaleSlideIds, generatePptSlides, planSlidesForChapters, type PptPlanDensity } from '../pptai.js'
 import { parseImageInfo } from '../ooxml.js'
@@ -61,6 +61,7 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
         const title = typeof body.title === 'string' ? body.title.trim() : ''
         const kind = body.kind === 'ppt' ? 'ppt' : 'doc'
         const themeId: PptThemeId = isPptThemeId(body.themeId) ? body.themeId : 'gov-blue'
+        const aspect: PptAspectRatio = isPptAspectRatio(body.aspect) ? body.aspect : '16:9'
         if (templateId === '' && title === '') return sendErr(res, 400, '请填写材料名称')
         const starter: DeliverableStarterKind = body.starter === 'full-ai' || body.mode === 'ai' ? 'full-ai' : 'blank'
         const formatId = typeof body.formatId === 'string' ? body.formatId.trim() : ''
@@ -161,7 +162,7 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
               const deck = writePptDeck(
                 project,
                 id,
-                createDefaultPptDeck(title, { themeId, defaultSourceUnitIds: deps }),
+                createDefaultPptDeck(title, { themeId, aspect, defaultSourceUnitIds: deps }),
               )
               const saved = save(project, board, { actor: 'human:deliverable-create-ppt' })
               appendEvent(project, { kind: 'board_edit', id, mode: 'deliverable_create_ppt', version: saved.version })
@@ -958,6 +959,7 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
         const kind = body.kind === 'ppt' ? 'ppt' : 'doc'
         const description = typeof body.description === 'string' ? body.description : undefined
         const themeId: PptThemeId = isPptThemeId(body.themeId) ? body.themeId : 'gov-blue'
+        const aspect: PptAspectRatio | undefined = isPptAspectRatio(body.aspect) ? body.aspect : undefined
         const rawTemplate = typeof body.template === 'string' ? body.template : ''
         if (kind === 'doc' && rawTemplate.length > DELIVERABLE_TEMPLATE_MAX_BYTES) {
           return sendErr(res, 413, '模板内容太长（上限 200KB）')
@@ -973,6 +975,7 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
                 name,
                 description,
                 themeId,
+                ...(aspect != null ? { aspect } : {}),
                 ...(incomingDeck != null ? { deck: incomingDeck } : {}),
               })
               return sendJson(res, 200, {
@@ -981,6 +984,7 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
                 name: entry.name,
                 kind: 'ppt',
                 themeId: entry.themeId,
+                aspect: entry.deck?.aspect ?? entry.aspect ?? '16:9',
                 slideCount: entry.slideCount,
                 deck: entry.deck,
                 template: '',

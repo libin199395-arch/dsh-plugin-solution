@@ -5,7 +5,7 @@ import { createElement as h } from 'react'
 import { ConfirmDialog } from './ui-shared.js'
 import { clearRecentColors, formatHexWithRgbTitle, parseColorInputToHex, recordRecentColor } from './unified-toolbar.js'
 import { PptCanvas } from './ppt-canvas.js'
-import { PPT_FONT_SCALE_MAX, PPT_FONT_SCALE_MIN, PPT_LAYOUTS, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
+import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_FONT_SCALE_MAX, PPT_FONT_SCALE_MIN, PPT_LAYOUTS, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
 import { KIND_LABELS, PPT_ZOOM_MAX, PPT_ZOOM_MIN, PPT_ZOOM_STEP, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, resolvePptTemplateText } from './ppt-editor-inspector.js'
 
 export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffScale: any; activeSlide: PptSlide | null; activeSlideIndex: any; addSlide: (kind: PptSlideKind) => void; allThemes: readonly PptThemeSpec[]; applyCanvasFit: (mode: 'page' | 'width') => void; busy: any; canvasFit: 'page' | 'width' | 'manual'; canvasZoom: number; chapterImgCounts: any; contCardElsRef: { current: Map<string, HTMLDivElement> }; contScrollRef: { current: HTMLDivElement | null }; contentLogoInputRef: { current: HTMLInputElement | null }; coverLogoInputRef: { current: HTMLInputElement | null }; curLayoutMeta: any; curTheme: PptThemeSpec; customThemes: PptThemeSpec[]; deck: PptDeck | null; delConfirmOpen: boolean; delThemeTarget: PptThemeSpec | null; deleteSlide: (id: string) => void; deleting: boolean; diagramLayouts: any; doApplyPlanDrafts: (generateAfter: boolean) => Promise<void>; doDeleteCustomTheme: (target: PptThemeSpec) => Promise<void>; doGenerateSingle: (slideId: string) => Promise<void>; doRunPlanChapters: () => Promise<void>; doSaveCustomTheme: () => Promise<void>; embeddedTopbar: any; endingLogoInputRef: { current: HTMLInputElement | null }; err: string; formVars: Record<string, string>; generatingSlideId: string; goToSlideIndex: (nextIdx: number, opts?: { scrollContinuous?: boolean }) => void; handleContinuousScroll: () => void; handlePickThemeLogo: (slot: 'cover' | 'ending' | 'content', file: File | null) => Promise<void>; handleSingleStageWheel: (e: { deltaY: number; deltaX: number; ctrlKey?: boolean; metaKey?: boolean; preventDefault: () => void }) => void; isCurrentStale: any; isEmbedded: boolean; isMobile: any; isTemplateMode: boolean; layoutMenuOpen: boolean; layoutPopRef: { current: HTMLDivElement | null }; loading: boolean; mobileTab: 'nav' | 'canvas' | 'edit'; moveSlide: (index: number, delta: -1 | 1) => void; navItemElsRef: { current: Map<string, HTMLDivElement> }; notesDragging: boolean; notesHeadRef: { current: HTMLButtonElement | null }; notesOpen: boolean; notesTextareaRef: { current: HTMLTextAreaElement | null }; openPlanModal: () => void; openThemeModal: (editing?: PptThemeSpec) => void; planChapterGroups: any; planDensity: PptPlanDensity; planDrafts: PptPlannedDraftItem[]; planErr: string; planIncludeDivider: boolean; planInsertPos: 'before-ending' | 'after-current'; planLoading: boolean; planMeta: { totalChars: number; imageCount: number } | null; planModalOpen: boolean; planSearch: string; planStep: 1 | 2; planSubmitting: boolean; planUnitIds: string[]; props: PptEditorProps; recentColors: any; renderRightInspector: () => unknown; resetActiveFontScale: () => void; resetNotesAutoHeight: () => void; resolveImageUrl: (rel: string) => string; resolvedNotesH: any; selectSlideById: (slideId: string, opts?: { scrollContinuous?: boolean }) => void; setDelConfirmOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDelThemeTarget: (value: (PptThemeSpec | null) | ((prev: PptThemeSpec | null) => PptThemeSpec | null)) => void; setDeleting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLayoutMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileTab: (value: ('nav' | 'canvas' | 'edit') | ((prev: 'nav' | 'canvas' | 'edit') => 'nav' | 'canvas' | 'edit')) => void; setNotesOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanDensity: (value: (PptPlanDensity) | ((prev: PptPlanDensity) => PptPlanDensity)) => void; setPlanDrafts: (value: (PptPlannedDraftItem[]) | ((prev: PptPlannedDraftItem[]) => PptPlannedDraftItem[])) => void; setPlanErr: (value: (string) | ((prev: string) => string)) => void; setPlanIncludeDivider: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanInsertPos: (value: ('before-ending' | 'after-current') | ((prev: 'before-ending' | 'after-current') => 'before-ending' | 'after-current')) => void; setPlanModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanSearch: (value: (string) | ((prev: string) => string)) => void; setPlanStep: (value: (1 | 2) | ((prev: 1 | 2) => 1 | 2)) => void; setPlanUnitIds: (value: (string[]) | ((prev: string[]) => string[])) => void; setThemeAccent: (value: (string) | ((prev: string) => string)) => void; setThemeClearContentLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearCoverLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearEndingLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeContentLogoAlign: (value: (PptContentLogoAlign) | ((prev: PptContentLogoAlign) => PptContentLogoAlign)) => void; setThemeContentLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeContentLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverStyle: (value: (PptCoverStyle) | ((prev: PptCoverStyle) => PptCoverStyle)) => void; setThemeEndingLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeEndingLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeEndingSameAsCover: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeErr: (value: (string) | ((prev: string) => string)) => void; setThemeModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeName: (value: (string) | ((prev: string) => string)) => void; setThemePrimary: (value: (string) | ((prev: string) => string)) => void; setViewMode: (value: ('single' | 'continuous') | ((prev: 'single' | 'continuous') => 'single' | 'continuous')) => void; singleStageRef: { current: HTMLDivElement | null }; slideDisplayW: any; stageColRef: { current: HTMLDivElement | null }; staleSet: any; standaloneTopbar: any; startNotesDrag: (e: {
@@ -51,7 +51,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
       // 三栏主工作区
       loading || deck == null
         ? h('div', { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: '13px' } },
-          loading ? '正在读取 16:9 PPT 汇报数据…' : '无法读取 PPT 数据')
+          loading ? '正在读取 PPT 汇报数据…' : '无法读取 PPT 数据')
         : h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
           // 左栏：汇报页目录树
           !isMobile || mobileTab === 'nav'
@@ -162,7 +162,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
           )
             : null,
 
-          // 中栏：画布上方工具条（一排直点配色主题 + 图示版式/字号 + 单页/连页 + 页面缩放 + 页码）+ 16:9 实时预览画布 + 底部可折叠演讲备注
+          // 中栏：画布上方工具条（一排直点配色主题 + 图示版式/字号 + 画面比例 + 单页/连页 + 页面缩放 + 页码）+ 实时预览画布 + 底部可折叠演讲备注
           !isMobile || mobileTab === 'canvas'
             ? h('div', {
               ref: stageColRef,
@@ -338,6 +338,20 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       ],
                   ),
                   h('div', { className: 'sw-ppt-subbar-r' },
+                    h('div', { className: 'sw-ppt-seg', role: 'group', 'aria-label': '画面比例' },
+                      ...PPT_ASPECT_RATIOS.map((ar) => {
+                        const active = (deck.aspect ?? '16:9') === ar
+                        const sp = PPT_ASPECT_SPECS[ar]
+                        return h('button', {
+                          key: ar,
+                          type: 'button',
+                          'aria-pressed': active,
+                          className: 'sw-ppt-seg-btn' + (active ? ' on' : ''),
+                          title: `切换画面比例为 ${sp.label}（${sp.desc}）`,
+                          onClick: () => updateDeck((cur) => (cur.aspect === ar ? cur : { ...cur, aspect: ar })),
+                        }, ar)
+                      }),
+                    ),
                     h('div', { className: 'sw-ppt-seg', role: 'tablist', 'aria-label': '预览视图模式' },
                       h('button', {
                         type: 'button',

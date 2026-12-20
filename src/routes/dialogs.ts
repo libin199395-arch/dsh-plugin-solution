@@ -2,7 +2,7 @@
  * 项目与工作区组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
  *
  * 包含：/workspaces、/dialogs、/workspace/link、/build、/dialog/create、/dialog/meta、
- * /project/import-preview、/project/import-create、/dialog/delete、/preset/refresh、/projects。
+ * /project/import-preview、/project/import-create、/dialog/delete、/projects。
  */
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
@@ -13,9 +13,10 @@ import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../clo
 import { applyScenarioKnowledgeToProject } from '../knowledge.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
-import { disposeImHandlesForProject, isRunning, isSameOrAncestorDir } from '../driver.js'
+import { disposeAllRuntimeHandlesForProject, hasActiveImSessionForProject, isRunning, isSameOrAncestorDir } from '../driver.js'
+import { clearPendingConfirmsForProject } from '../host-tools/confirm-guard.js'
 import { parseScenario, resolveBoardScenario, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
-import { applyUpgrade, diffUpgrade, UpgradeInputError, type UpgradeApplyInput, type UpgradeContext } from '../upgrade.js'
+import type { UpgradeContext } from '../upgrade.js'
 import type { Framework } from '../framework.js'
 import { buildBoard, dialogDir } from '../create.js'
 import { parseDocx, parseMarkdownFile, type ParsedImport } from '../docimport.js'
@@ -30,16 +31,16 @@ import {
   suggestProjectName,
   type ImportCreateItem,
 } from '../projectimport.js'
-import { executeImportCreateProject, resolveDefaultPrereqScenario, summarizeDefaultPrereqs } from './import.js'
+import { executeImportCreateProject, resolveDefaultPrereqScenario, summarizeDefaultPrereqs } from './project-import.js'
 import { readInstructionText } from '../instruction.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
 import { WorkspaceUnavailableError, type WorkspaceBridge } from '../workspaces.js'
-import { lockSha1, parseLock, type LibraryManifest, type Lock } from '../lock.js'
+import type { LibraryManifest, Lock } from '../lock.js'
 import type { BuildInfo, WorkspaceSummary } from '../api.js'
 import {
   assetRootOf, attachBindings, buildScenarioUpgradeAssets, dirKey, errText, isUncPath, locateManifest, normDir,
   readBody, readLibraryManifest, resolvePluginRootFrom, resolveScenarioByName, safeDialogName, sameOrigin, scenarioSlug,
-  sendErr, sendJson, targetOf, upgradeFrameworkOf,
+  sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler, type ScenarioUpgradeAssets,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
@@ -50,12 +51,67 @@ export interface DialogsCtx {
 
 function projectsPath(stateDir: string): string { return join(stateDir, 'projects.json') }
 
+const MAX_DIALOG_ENTRY_CACHE = 512
+const MAX_SCENARIO_SCAN_CACHE = 32
+const SCENARIO_SCAN_TTL_MS = 3000
+
+interface CachedDialogEntry {
+  boardMtimeMs: number
+  boardSize: number
+  wsMtimeMs: number
+  wsSize: number
+  rawName: string | null
+  scenario: string
+  scenarioId: string
+  scenarioDir: string
+  category: string
+  starred: boolean
+  starredAt?: string
+  nodes: number
+  tasks: number
+  done: number
+  updatedAt: string
+  storedWs: WorkspaceSummary | null
+}
+
+const dialogEntryCache = new Map<string, CachedDialogEntry>()
+const scenarioScanCache = new Map<string, { at: number; result: ReturnType<typeof scanScenarioRoots> }>()
+
+/** 清理项目元数据与场景扫描短 TTL 缓存（新建/删除/改名/场景变更后主动调用） */
+export function invalidateDialogsCache(projectDir?: string): void {
+  scenarioScanCache.clear()
+  if (projectDir != null && projectDir.trim() !== '') {
+    dialogEntryCache.delete(dirKey(projectDir))
+  } else {
+    dialogEntryCache.clear()
+  }
+}
+
+function cachedScanScenarioRoots(roots: string[] | undefined): ReturnType<typeof scanScenarioRoots> {
+  const list = roots ?? []
+  const key = list.map((r) => dirKey(r)).join('\0')
+  const now = Date.now()
+  const hit = scenarioScanCache.get(key)
+  if (hit != null && now - hit.at < SCENARIO_SCAN_TTL_MS) {
+    return hit.result
+  }
+  const result = scanScenarioRoots(list)
+  if (scenarioScanCache.has(key)) {
+    scenarioScanCache.delete(key)
+  } else if (scenarioScanCache.size >= MAX_SCENARIO_SCAN_CACHE) {
+    const oldest = scenarioScanCache.keys().next().value
+    if (oldest !== undefined) scenarioScanCache.delete(oldest)
+  }
+  scenarioScanCache.set(key, { at: now, result })
+  return result
+}
+
 function resolveScenarioLoose(deps: RouteDeps, raw: string): Scenario | null {
   const clean = raw.trim()
   if (clean === '') return null
   const byName = resolveScenarioByName(deps, clean)
   if (byName != null) return byName
-  const scanned = scanScenarioRoots(deps.scenarioRoots)
+  const scanned = cachedScanScenarioRoots(deps.scenarioRoots)
   const cleanDir = normDir(clean)
   for (const s of scanned.scenarios) {
     if (scenarioIdOf(s.dir) === clean || normDir(s.dir) === cleanDir) {
@@ -167,18 +223,28 @@ export function workspaceLinkFile(project: string): string {
  * 绑定文件里的 `title` 只是**登记那一刻**的快照，老板在 DSH 里改了工作区名后它会过期，
  * 所以能给 registry 就用 id 查实时名字（2026-11-17：老板改名后列表还显示旧名）。
  */
-export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): WorkspaceSummary | null {
+function readStoredWorkspaceLink(project: string): WorkspaceSummary | null {
   try {
     const f = workspaceLinkFile(project)
     if (!existsSync(f)) return null
     const o = JSON.parse(readFileSync(f, 'utf8')) as { workspaceId?: unknown; path?: unknown; title?: unknown }
     const path = typeof o.path === 'string' ? o.path : ''
     if (path === '') return null
-    const stored: WorkspaceSummary = {
+    return {
       id: typeof o.workspaceId === 'string' ? o.workspaceId : '',
       path,
       title: typeof o.title === 'string' ? o.title : '',
     }
+  } catch { return null }
+}
+
+function resolveStoredWorkspaceLink(
+  project: string,
+  stored: WorkspaceSummary | null,
+  workspaces?: WorkspaceBridge,
+): WorkspaceSummary | null {
+  if (stored == null) return null
+  try {
     if (workspaces != null && stored.id !== '') {
       try {
         const live = workspaces.get(stored.id)
@@ -208,6 +274,10 @@ export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): 
   } catch { return null }
 }
 
+export function workspaceLinkOf(project: string, workspaces?: WorkspaceBridge): WorkspaceSummary | null {
+  return resolveStoredWorkspaceLink(project, readStoredWorkspaceLink(project), workspaces)
+}
+
 /** 一个项目目录的列表摘要：读板子（场景 / 节点数 / 更新时间）并带上绑定的工作区；读不到返回 null */
 /** 清洗项目自定义分类名（去首尾空白与控制字符，合并多空格，最长 32 字符；空串表示未分类） */
 export function normalizeProjectCategory(raw: unknown): string {
@@ -235,9 +305,61 @@ export interface DialogEntry {
   workspace: WorkspaceSummary | null
 }
 
+function toDialogEntry(
+  dir: string,
+  fallbackName: string,
+  cached: CachedDialogEntry,
+  workspaces?: WorkspaceBridge,
+): DialogEntry {
+  return {
+    name: cached.rawName ?? fallbackName,
+    dir,
+    scenario: cached.scenario,
+    scenarioId: cached.scenarioId,
+    scenarioDir: cached.scenarioDir,
+    ...(cached.category !== '' ? { category: cached.category } : {}),
+    ...(cached.starred ? { starred: true, ...(cached.starredAt != null ? { starredAt: cached.starredAt } : {}) } : {}),
+    nodes: cached.nodes,
+    tasks: cached.tasks,
+    done: cached.done,
+    updatedAt: cached.updatedAt,
+    workspace: resolveStoredWorkspaceLink(dir, cached.storedWs, workspaces),
+  }
+}
+
 export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: WorkspaceBridge): DialogEntry | null {
   const f = boardFile(dir)
-  if (!existsSync(f)) return null
+  const key = dirKey(dir)
+  let boardStat: { mtimeMs: number; size: number; mtime: Date }
+  try {
+    const s = statSync(f)
+    boardStat = { mtimeMs: s.mtimeMs, size: s.size, mtime: s.mtime }
+  } catch {
+    dialogEntryCache.delete(key)
+    return null
+  }
+  let wsMtimeMs = 0
+  let wsSize = 0
+  const wsFile = workspaceLinkFile(dir)
+  try {
+    const ws = statSync(wsFile)
+    wsMtimeMs = ws.mtimeMs
+    wsSize = ws.size
+  } catch { /* 无 workspace.json 时保持 0:0 */ }
+
+  const hit = dialogEntryCache.get(key)
+  if (
+    hit != null
+    && hit.boardMtimeMs === boardStat.mtimeMs
+    && hit.boardSize === boardStat.size
+    && hit.wsMtimeMs === wsMtimeMs
+    && hit.wsSize === wsSize
+  ) {
+    dialogEntryCache.delete(key)
+    dialogEntryCache.set(key, hit)
+    return toDialogEntry(dir, fallbackName, hit, workspaces)
+  }
+
   try {
     const b = JSON.parse(readFileSync(f, 'utf8')) as {
       plan?: { name?: string; category?: unknown; starred?: unknown; starredAt?: unknown }
@@ -250,21 +372,36 @@ export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: Wo
     const category = normalizeProjectCategory(b.plan?.category)
     const starred = b.plan?.starred === true
     const starredAt = typeof b.plan?.starredAt === 'string' && b.plan.starredAt.trim() !== '' ? b.plan.starredAt.trim() : undefined
-    return {
-      name: b.plan?.name ?? fallbackName,
-      dir,
+    const cached: CachedDialogEntry = {
+      boardMtimeMs: boardStat.mtimeMs,
+      boardSize: boardStat.size,
+      wsMtimeMs,
+      wsSize,
+      rawName: b.plan?.name ?? null,
       scenario: b.scenario?.name ?? '',
       scenarioId: b.scenario?.id ?? '',
       scenarioDir: b.scenario?.dir ?? '',
-      ...(category !== '' ? { category } : {}),
-      ...(starred ? { starred: true, ...(starredAt != null ? { starredAt } : {}) } : {}),
+      category,
+      starred,
+      ...(starredAt != null ? { starredAt } : {}),
       nodes: mainNodes.length,
       tasks: taskNodes.length,
       done: taskNodes.filter((x) => x.status === 'done').length,
-      updatedAt: statSync(f).mtime.toISOString(),
-      workspace: workspaceLinkOf(dir, workspaces),
+      updatedAt: boardStat.mtime.toISOString(),
+      storedWs: wsMtimeMs > 0 ? readStoredWorkspaceLink(dir) : null,
     }
-  } catch { return null /* 坏板不进列表 */ }
+    if (dialogEntryCache.has(key)) {
+      dialogEntryCache.delete(key)
+    } else if (dialogEntryCache.size >= MAX_DIALOG_ENTRY_CACHE) {
+      const oldest = dialogEntryCache.keys().next().value
+      if (oldest !== undefined) dialogEntryCache.delete(oldest)
+    }
+    dialogEntryCache.set(key, cached)
+    return toDialogEntry(dir, fallbackName, cached, workspaces)
+  } catch {
+    dialogEntryCache.delete(key)
+    return null /* 坏板不进列表 */
+  }
 }
 
 /**
@@ -314,7 +451,7 @@ export function listDialogs(
   const liveByDir = new Map<string, string>()
   const liveByName = new Map<string, string>()
   const liveByAlias = new Map<string, string>()
-  for (const s of scanScenarioRoots(scenarioRoots).scenarios) {
+  for (const s of cachedScanScenarioRoots(scenarioRoots).scenarios) {
     const sid = scenarioIdOf(s.dir)
     if (sid !== '' && !liveById.has(sid)) liveById.set(sid, s.name)
     const dkey = dirKey(s.dir)
@@ -404,44 +541,6 @@ export function upgradeContextOf(
     error: '',
     manifestFile,
   }
-}
-
-/**
- * 把 HTTP 里的 `apply` 体解析成 `UpgradeApplyInput`（形状不对抛 UpgradeInputError → 400）。
- * 三组都可省：只给 `structure:true` 就是"只采纳结构改动"；`keys` 只收字符串；`slots` 只收布尔值。
- */
-function parseUpgradeApply(raw: unknown): UpgradeApplyInput {
-  if (raw == null) return {}
-  if (typeof raw !== 'object' || Array.isArray(raw)) throw new UpgradeInputError('apply 必须是对象：{ structure?: true, keys?: string[], slots?: {id: boolean} }')
-  const o = raw as Record<string, unknown>
-  const unknownKeys = Object.keys(o).filter((k) => k !== 'structure' && k !== 'keys' && k !== 'slots')
-  if (unknownKeys.length > 0) throw new UpgradeInputError('apply 里有未知字段 ' + unknownKeys.join('、') + '（只认 structure / keys / slots）')
-  const out: UpgradeApplyInput = {}
-  if (o.structure !== undefined && o.structure !== false) {
-    if (o.structure !== true) throw new UpgradeInputError('apply.structure 只能是 true（不传就是不改结构）')
-    out.structure = true
-  }
-  if (o.keys !== undefined) {
-    if (!Array.isArray(o.keys)) throw new UpgradeInputError('apply.keys 必须是字符串数组（要升级的库 key）')
-    const keys: string[] = []
-    for (const k of o.keys) {
-      if (typeof k !== 'string' || k.trim() === '') throw new UpgradeInputError('apply.keys 里只能放非空字符串')
-      if (!keys.includes(k)) keys.push(k)
-    }
-    if (keys.length > 0) out.keys = keys
-  }
-  if (o.slots !== undefined) {
-    if (o.slots == null || typeof o.slots !== 'object' || Array.isArray(o.slots)) {
-      throw new UpgradeInputError('apply.slots 必须是对象：{ slotId: true|false }')
-    }
-    const slots: Record<string, boolean> = {}
-    for (const [id, v] of Object.entries(o.slots as Record<string, unknown>)) {
-      if (typeof v !== 'boolean') throw new UpgradeInputError('apply.slots「' + id + '」必须是布尔值')
-      slots[id] = v
-    }
-    if (Object.keys(slots).length > 0) out.slots = slots
-  }
-  return out
 }
 
 /**
@@ -576,11 +675,18 @@ export async function updateProjectMeta(
       if (!isManaged) {
         dirRenameSkippedReason = 'external_dir'
       } else if (targetFolderName !== '' && targetFolderName !== oldFolderName) {
+        if (hasActiveImSessionForProject(dialog)) {
+          return { ok: false as const, code: 409, error: '工作台助手正在该项目中对话或执行操作，请等待当前回复结束或停止后再重命名项目' }
+        }
         const targetDir = normDir(join(parentDir, targetFolderName))
         const sameKeyCaseRename = dirKey(targetDir) === dirKey(dialog)
         if (existsSync(targetDir) && !sameKeyCaseRename) {
           return { ok: false as const, code: 409, error: '工作区中已存在同名目录「' + targetFolderName + '」，请换一个项目名称' }
         }
+        try {
+          await disposeAllRuntimeHandlesForProject(dialog)
+        } catch { /* 句柄释放异常不阻断重命名 */ }
+        clearPendingConfirmsForProject(dialog, '项目已重命名，请在新项目路径下重新发起操作')
         try {
           if (sameKeyCaseRename) {
             const tmpDir = normDir(join(parentDir, targetFolderName + '.__renaming_' + randomBytes(4).toString('hex')))
@@ -676,6 +782,8 @@ export async function updateProjectMeta(
       }
       invalidateStateSnapshot(dialog)
       invalidateStateSnapshot(effectiveDir)
+      invalidateDialogsCache(dialog)
+      invalidateDialogsCache(effectiveDir)
     } else {
       if (nextName !== '') {
         await rememberProjectAsync(deps.stateDir, effectiveDir, nextName)
@@ -705,6 +813,7 @@ export async function updateProjectMeta(
         }
       }
       invalidateStateSnapshot(effectiveDir)
+      invalidateDialogsCache(effectiveDir)
     }
 
     let cloudRenamed = false
@@ -812,6 +921,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             workspaceId: ws.id, path: ws.path, title: ws.title, linkedAt: new Date().toISOString(),
           }, null, 2), 'utf8')
           appendEvent(project, { kind: 'board_edit', mode: 'workspace_link', workspaceId: ws.id, path: ws.path })
+          invalidateDialogsCache(project)
         } catch (e) {
           return sendErr(res, 500, '写工作区绑定失败：' + errText(e))
         }
@@ -912,6 +1022,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             }
           }
           rememberProject(deps.stateDir, dir, name)
+          invalidateDialogsCache(dir)
           if (workspace != null) {
             // 绑定文件独立于 board：老板不用迁移，读不到也只是不归类
             try {
@@ -1172,6 +1283,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           const status = created.code === 'CONFLICT' ? 409 : created.code === 'INVALID' ? 400 : 500
           return sendErr(res, status, created.error)
         }
+        invalidateDialogsCache(dir)
         try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* 清理失败不影响已建项目 */ }
         deps.log('project import-create ' + dir + ' modules=' + String(created.stats.modules)
           + ' done=' + String(created.stats.doneTasks) + ' planned=' + String(created.stats.plannedTasks)
@@ -1442,6 +1554,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             version: saved.version,
           })
           invalidateStateSnapshot(dialog)
+          invalidateDialogsCache(dialog)
           return { ok: true as const, applied }
         })
         if (!out.ok) return sendErr(res, out.status, out.error)
@@ -1497,6 +1610,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         return await withLock(project, async () => {
           if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板：' + project)
           if (isRunning(project)) return sendErr(res, 409, '这个项目正在跑，先「中止」再删除')
+          if (hasActiveImSessionForProject(project)) {
+            return sendErr(res, 409, '工作台助手正在该项目中对话或执行操作，请先停止对话后再删除项目')
+          }
           const deleteFolder = body.deleteFolder === true
           if (deleteFolder) {
             const parentDir = normDir(dirname(project))
@@ -1518,6 +1634,10 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             }).archived
           } catch { /* 账单归档异常不阻断项目删除 */ }
           const boardDir = join(project, '.plan-board')
+          try {
+            await disposeAllRuntimeHandlesForProject(project)
+          } catch { /* 句柄释放异常不阻断删除 */ }
+          clearPendingConfirmsForProject(project, '项目已删除')
           let removed = false
           let deletedFolder = false
           if (deleteFolder) {
@@ -1544,9 +1664,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           const deleteCloud = body.deleteCloud === true
           await forgetProject(deps.stateDir, project)
           invalidateStateSnapshot(project)
-          try {
-            await disposeImHandlesForProject(project)
-          } catch { /* 句柄释放异常不阻断删除响应 */ }
+          invalidateDialogsCache(project)
           deps.cloudDaemon?.markProjectDeletedLocally(folderName)
           if (archivedBilling > 0) {
             try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
@@ -1592,147 +1710,6 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             ...(deleteCloud ? { deletedCloud } : {}),
             ...(cloudDeleteWarning ? { cloudDeleteWarning } : {}),
           })
-        })
-      },
-    },
-    /**
-     * 更新预设 = **按 lock 逐项升级**（D 批，v0.25.0；口径见 `docs\按lock升级.md`）。
-     *
-     * 三件事变了（相对 v0.24.0 以前的"整包覆盖"）：
-     *  1. 场景有框架 → 出**四组**差异：结构 / 节点版本 / 内容 / 开关；板内 lock 决定 mode（lock / no-lock）；
-     *  2. **不再整包覆盖**：不传 `apply` 只出计划；传了只改点名项（`structure` / `keys` / `slots`）；
-     *  3. 场景没有框架 → 退回旧预设口径（`mode='preset'`，只有结构组，`apply.structure` 才落盘）。
-     *
-     * `dryRun:true` 与"只出计划"结果一样（忽略 apply，绝不写盘）；`apply` 形状不对 → 400，不做"猜你想改什么"。
-     */
-    {
-      match: (method, sub) => method === 'POST' && sub === '/preset/refresh',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const dryRun = body.dryRun === true
-        let apply: UpgradeApplyInput
-        try {
-          apply = parseUpgradeApply(body.apply)
-        } catch (e) {
-          return sendErr(res, 400, errText(e))
-        }
-        const hasApply = apply.structure === true
-          || (apply.keys != null && apply.keys.length > 0)
-          || (apply.slots != null && Object.keys(apply.slots).length > 0)
-        if (!dryRun && !hasApply) {
-          return sendErr(res, 400, '更新预设已改为「按 lock 逐项升级」：先 POST { dryRun:true } 看计划，'
-            + '再带 apply 指定要采纳的项（structure / keys / slots）。不再整包覆盖。')
-        }
-        return await withLock(project, () => {
-          let loaded
-          try { loaded = load(project) } catch (e) {
-            const code = (e as { code?: string }).code
-            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
-          }
-          if (loaded.errors.length > 0) {
-            return sendErr(res, 409, '节点表校验未通过，先修这些再更新预设：', { errors: loaded.errors })
-          }
-          // ① 场景：按逻辑引用（id → name）从 scenarioRoots 实时解析，不依赖绝对路径
-          const ref = loaded.board.scenario
-          const scenario: Scenario | null = resolveBoardScenario(loaded.board, deps.scenarioRoots)
-          if (scenario == null) {
-            const what = ref == null
-              ? '板子里没有 scenario 字段（历史板，不知道它用哪个场景）'
-              : (ref.name !== '' ? '「' + ref.name + '」' : (ref.id ?? ref.dir ?? '未知'))
-            return sendErr(res, 400, '找不到板子绑定的场景：' + what + '；也不在场景根目录（scenarioRoots）里')
-          }
-
-          /* ================= A. 框架口径：四组差异 ================= */
-          const fwHit = upgradeFrameworkOf(scenario, loaded.board)
-          if (fwHit.error !== '') return sendErr(res, 400, fwHit.error)
-          if (fwHit.framework != null) {
-            let lock: Lock | null = null
-            if (loaded.board.lock != null) {
-              try {
-                lock = parseLock(loaded.board.lock, '板子的 lock')
-              } catch (e) {
-                return sendErr(res, 409, '板内 lock 解析失败（先修 lock 或重跑 /lock/migrate）：' + errText(e))
-              }
-            }
-            const built = upgradeContextOf(project, loaded.board, scenario, fwHit.framework, lock)
-            if (built.ctx == null) return sendErr(res, 400, built.error)
-            const ctx = built.ctx
-            const plan = diffUpgrade(ctx)
-            if (dryRun) {
-              return sendJson(res, 200, { ...plan, dryRun: true, version: loaded.board.version, applied: null })
-            }
-            let out
-            try {
-              out = applyUpgrade(ctx, plan, apply, {
-                manifestPath: built.manifestFile,
-                manifestBaseDir: scenario.dir,
-                writtenBy: 'solution:preset_refresh',
-              })
-            } catch (e) {
-              return sendErr(res, e instanceof UpgradeInputError ? 400 : 500, errText(e))
-            }
-            const appliedCount = out.structure.added.length + out.structure.canceled.length
-              + out.structure.moved.length + out.structure.retitled.length
-              + out.versions.length
-              + out.slots.filter((s) => s.canceled.length > 0 || s.revived.length > 0).length
-            // 幂等：一项都没落实 → 不写盘、不升 version、不落事件
-            if (!out.changed) {
-              const after = diffUpgrade(ctx)
-              return sendJson(res, 200, {
-                ok: true, dryRun: false, mode: plan.mode, version: loaded.board.version,
-                changed: 0, remaining: after.changed,
-                applied: out.applied, structure: out.structure, versions: out.versions,
-                reconfirm: out.reconfirm, slots: out.slots, skipped: out.skipped, lockWritten: false,
-                added: after.added, updated: after.updated, canceled: after.canceled, kept: after.kept,
-                warnings: after.warnings, plan: after,
-              })
-            }
-            if (out.lock != null) loaded.board.lock = out.lock
-            let saved
-            try { saved = save(project, loaded.board, { actor: 'solution:preset_refresh' }) } catch (e) {
-              const errs = (e as { errors?: unknown }).errors
-              return sendErr(res, 409, '按 lock 升级后的节点表校验未通过，未写入：' + errText(e),
-                Array.isArray(errs) ? { errors: errs } : {})
-            }
-            // 收尾计划必须用**新的 lock** 算：applyUpgrade 返回的 lock 才是"刚采纳完"的账，
-            // 用旧 lock 会把已采纳的项再报一遍（remaining 虚高，面板永远显示"还剩 N 项"）。
-            const after = diffUpgrade({ ...ctx, lock: out.lock ?? ctx.lock })
-            appendEvent(project, {
-              kind: 'board_edit', mode: 'upgrade', version: saved.version,
-              scenario: scenario.name,
-              framework: fwHit.framework.name + '@' + fwHit.framework.version,
-              structure: out.structure,
-              keys: out.versions,
-              slots: out.applied.slots,
-              reconfirm: out.reconfirm,
-              remaining: after.changed,
-              lock: out.lock == null ? undefined : lockSha1(out.lock),
-            })
-            deps.log('upgrade ' + project + ' framework=' + fwHit.framework.name + '@' + fwHit.framework.version
-              + ' structure=' + String(out.structure.added.length + out.structure.canceled.length
-                + out.structure.moved.length + out.structure.retitled.length)
-              + ' keys=' + String(out.versions.length)
-              + ' reconfirm=' + String(out.reconfirm.length)
-              + ' slots=' + String(Object.keys(out.applied.slots).length)
-              + ' remaining=' + String(after.changed)
-              + ' → v' + String(saved.version))
-            return sendJson(res, 200, {
-              ok: true, dryRun: false, mode: plan.mode, version: saved.version,
-              changed: appliedCount, remaining: after.changed,
-              applied: out.applied, structure: out.structure, versions: out.versions,
-              reconfirm: out.reconfirm, slots: out.slots, skipped: out.skipped, lockWritten: out.lock != null,
-              added: after.added, updated: after.updated, canceled: after.canceled, kept: after.kept,
-              warnings: after.warnings, plan: after,
-            })
-          }
-
-          /* ================= B. 旧预设口径：已下线（v0.25.0） ================= */
-          // 板型概念删除：场景没有框架 → 没有可算的升级账
-          return sendErr(res, 400, '场景「' + scenario.name + '」没有 board.frameworks：v0.25.0 起只支持按框架 + 节点库升级')
         })
       },
     },

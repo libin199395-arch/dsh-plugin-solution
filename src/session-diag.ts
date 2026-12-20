@@ -1933,3 +1933,329 @@ export function extractFullToolCallDetail(
     resultLines,
   }
 }
+
+/* ---------------- 5. 在飞流式进度与 turn/end 提取 ---------------- */
+
+export interface TurnEndInfo {
+  stopReason: string
+  errorMessage: string
+  /** 原始 turn/end 的 reason.kind（未命中 turn/end 时省略） */
+  kind?: string
+}
+
+/** 从事件流尾部提取最近一次 `turn/end` 的终止原因与错误信息 */
+export function extractTurnEndFromEvents(events: readonly unknown[]): TurnEndInfo {
+  let stopReason = 'completed'
+  let errorMessage = ''
+  let matchedKind = ''
+  if (!Array.isArray(events) || events.length === 0) {
+    return { stopReason, errorMessage }
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const raw = events[i]
+    if (raw == null || typeof raw !== 'object') continue
+    const ev = raw as {
+      type?: unknown
+      data?: { reason?: { kind?: unknown; error?: unknown; message?: unknown } }
+    }
+    if (ev.type !== 'turn/end') continue
+    const reason = ev.data?.reason
+    const kind = reason?.kind
+    if (typeof kind === 'string' && kind.trim() !== '') matchedKind = kind.trim()
+    if (
+      kind === 'completed'
+      || kind === 'aborted'
+      || kind === 'error'
+      || kind === 'max-tokens'
+      || kind === 'interrupted'
+    ) {
+      stopReason = kind
+    } else if (kind === 'blocked') {
+      stopReason = 'error'
+    }
+    if (stopReason === 'error') {
+      const errObj = reason?.error
+      const msg = typeof errObj === 'string'
+        ? errObj
+        : (errObj != null && typeof errObj === 'object'
+          ? (errObj as { message?: unknown }).message
+          : reason?.message)
+      if (typeof msg === 'string' && msg.trim() !== '') {
+        errorMessage = msg.trim()
+      }
+    }
+    break
+  }
+  return {
+    stopReason,
+    errorMessage,
+    ...(matchedKind !== '' ? { kind: matchedKind } : {}),
+  }
+}
+
+export interface LiveStreamState {
+  livePhaseText?: string
+  streamingText?: string
+  streamingThinking?: string
+  turnEndError?: string
+}
+
+function extractRetryAttempt(data: Record<string, unknown>): number {
+  for (const cand of [data.attempt, data.retryCount, data.retry, data.count, data.try]) {
+    if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
+      return Math.floor(cand)
+    }
+  }
+  return 0
+}
+
+function extractRetryReason(data: Record<string, unknown>, projectDir?: string): string {
+  const errObj = data.error != null && typeof data.error === 'object'
+    ? (data.error as { message?: unknown })
+    : null
+  const raw = [data.reason, errObj?.message, data.error, data.message]
+    .find((v) => typeof v === 'string' && v.trim() !== '') as string | undefined
+  if (raw == null) return ''
+  const firstLine = raw.split(/\r?\n/).find((l) => l.trim() !== '') ?? raw
+  const clean = desensitizePaths(firstLine.trim(), projectDir).replace(/\s+/g, ' ').trim()
+  if (clean === '') return ''
+  return clean.length <= 80 ? clean : clean.slice(0, 79) + '…'
+}
+
+/**
+ * 轻量提取在飞事件流的实时阶段提示、未封包流式正文/思考以及尾部 `turn/end` 异常。
+ * 仅从最后一个 `turn/start`（若无则从尾部最后一个 `user/message`）起单次扫描。
+ */
+export function extractLiveStreamStateFromEvents(
+  events: readonly unknown[],
+  opts?: { projectDir?: string },
+): LiveStreamState {
+  if (!Array.isArray(events) || events.length === 0) return {}
+
+  let startIdx = -1
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const raw = events[i]
+    if (raw != null && typeof raw === 'object' && (raw as { type?: unknown }).type === 'turn/start') {
+      startIdx = i
+      break
+    }
+  }
+  if (startIdx < 0) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const raw = events[i]
+      if (raw != null && typeof raw === 'object' && (raw as { type?: unknown }).type === 'user/message') {
+        startIdx = i
+        break
+      }
+    }
+  }
+  if (startIdx < 0) startIdx = 0
+
+  let hasTurnEnd = false
+  let turnEndError = ''
+  let stepCompletedByAssistantMsg = false
+  let textParts: string[] = []
+  let textChars = 0
+  let reasoningParts: string[] = []
+  let reasoningChars = 0
+  const toolCallNameByKey = new Map<string, string>()
+  const toolCallArgCharsByKey = new Map<string, number>()
+  let lastToolCallKey = ''
+  let lastChunkKind: '' | 'reasoning' | 'tool-call' | 'text' = ''
+  let pendingToolCalls: Array<{ callId: string; name: string }> = []
+  let lastProgressKind: '' | 'chunk' | 'tool-call' | 'tool-result' | 'retry' | 'assistant-message' = ''
+  let retryPhaseText = ''
+
+  const resetStepBuffers = (): void => {
+    textParts = []
+    textChars = 0
+    reasoningParts = []
+    reasoningChars = 0
+    toolCallNameByKey.clear()
+    toolCallArgCharsByKey.clear()
+    lastToolCallKey = ''
+    lastChunkKind = ''
+  }
+
+  for (let i = startIdx; i < events.length; i += 1) {
+    const raw = events[i]
+    if (raw == null || typeof raw !== 'object') continue
+    const ev = raw as { type?: unknown; data?: unknown }
+    const type = typeof ev.type === 'string' ? ev.type : ''
+    const data = (ev.data != null && typeof ev.data === 'object' ? ev.data : {}) as Record<string, unknown>
+
+    if (type === 'turn/start' || type === 'step/start') {
+      hasTurnEnd = false
+      turnEndError = ''
+      stepCompletedByAssistantMsg = false
+      pendingToolCalls = []
+      retryPhaseText = ''
+      lastProgressKind = ''
+      resetStepBuffers()
+      continue
+    }
+
+    if (type === 'assistant/chunk') {
+      hasTurnEnd = false
+      stepCompletedByAssistantMsg = false
+      const chunk = (data.chunk != null && typeof data.chunk === 'object' ? data.chunk : data) as Record<string, unknown>
+      const chunkType = typeof chunk.type === 'string' ? chunk.type : ''
+      if (chunkType === 'reasoning-delta') {
+        const delta = typeof chunk.text === 'string'
+          ? chunk.text
+          : (typeof chunk.delta === 'string'
+            ? chunk.delta
+            : (typeof chunk.reasoning === 'string' ? chunk.reasoning : ''))
+        if (delta !== '') {
+          reasoningParts.push(delta)
+          reasoningChars += delta.length
+        }
+        lastChunkKind = 'reasoning'
+        lastProgressKind = 'chunk'
+        retryPhaseText = ''
+      } else if (chunkType === 'text-delta') {
+        const delta = typeof chunk.text === 'string'
+          ? chunk.text
+          : (typeof chunk.delta === 'string' ? chunk.delta : '')
+        if (delta !== '') {
+          textParts.push(delta)
+          textChars += delta.length
+        }
+        lastChunkKind = 'text'
+        lastProgressKind = 'chunk'
+        retryPhaseText = ''
+      } else if (chunkType === 'tool-call-delta') {
+        const key = chunk.index != null
+          ? `idx:${String(chunk.index)}`
+          : (typeof chunk.id === 'string' && chunk.id.trim() !== '' ? `id:${chunk.id.trim()}` : 'idx:0')
+        const rawName = typeof chunk.name === 'string' ? chunk.name.trim() : ''
+        if (rawName !== '') toolCallNameByKey.set(key, rawName)
+        const argDelta = typeof chunk.argumentsDelta === 'string'
+          ? chunk.argumentsDelta
+          : (typeof chunk.delta === 'string' ? chunk.delta : '')
+        if (argDelta !== '') {
+          toolCallArgCharsByKey.set(key, (toolCallArgCharsByKey.get(key) ?? 0) + argDelta.length)
+        }
+        lastToolCallKey = key
+        lastChunkKind = 'tool-call'
+        lastProgressKind = 'chunk'
+        retryPhaseText = ''
+      }
+      continue
+    }
+
+    if (type === 'assistant/message') {
+      stepCompletedByAssistantMsg = true
+      resetStepBuffers()
+      lastProgressKind = 'assistant-message'
+      retryPhaseText = ''
+      continue
+    }
+
+    if (type === 'tool/call') {
+      const name = typeof data.name === 'string' ? data.name.trim() : ''
+      const callId = typeof data.callId === 'string'
+        ? data.callId.trim()
+        : (typeof data.id === 'string' ? data.id.trim() : '')
+      pendingToolCalls.push({ callId, name })
+      lastProgressKind = 'tool-call'
+      retryPhaseText = ''
+      continue
+    }
+
+    if (type === 'tool/result') {
+      const msg = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
+      const msgSource = msg.source != null && typeof msg.source === 'object' ? (msg.source as Record<string, unknown>) : null
+      const firstBlock = Array.isArray(msg.content)
+        ? (msg.content.find((b) => b != null && typeof b === 'object' && (b as { type?: unknown }).type === 'tool-result') as Record<string, unknown> | undefined)
+        : undefined
+      const callId = typeof msg.toolCallId === 'string' && msg.toolCallId.trim() !== ''
+        ? msg.toolCallId.trim()
+        : (typeof msgSource?.callId === 'string' && msgSource.callId.trim() !== ''
+          ? msgSource.callId.trim()
+          : (typeof firstBlock?.toolCallId === 'string' && firstBlock.toolCallId.trim() !== ''
+            ? firstBlock.toolCallId.trim()
+            : (typeof data.callId === 'string' ? data.callId.trim() : '')))
+      const resName = typeof data.name === 'string' ? data.name.trim() : ''
+      let matchedIdx = -1
+      if (callId !== '') {
+        matchedIdx = pendingToolCalls.findIndex((c) => c.callId === callId)
+      }
+      if (matchedIdx < 0 && resName !== '') {
+        matchedIdx = pendingToolCalls.findIndex((c) => c.name === resName)
+      }
+      if (matchedIdx < 0 && pendingToolCalls.length === 1) {
+        matchedIdx = 0
+      }
+      if (matchedIdx >= 0) pendingToolCalls.splice(matchedIdx, 1)
+      lastProgressKind = 'tool-result'
+      retryPhaseText = ''
+      continue
+    }
+
+    if (type === 'llm/retry-started' || type === 'llm/retry') {
+      const attempt = extractRetryAttempt(data)
+      const reason = extractRetryReason(data, opts?.projectDir)
+      const base = attempt > 0
+        ? `模型响应较慢，正在自动重试（第 ${attempt} 次）`
+        : '模型连接波动，正在自动重试'
+      retryPhaseText = reason !== '' ? `${base}：${reason}` : `${base}…`
+      lastProgressKind = 'retry'
+      continue
+    }
+
+    if (type === 'turn/end') {
+      hasTurnEnd = true
+      const te = extractTurnEndFromEvents([ev])
+      if (te.stopReason === 'error') {
+        turnEndError = te.errorMessage !== ''
+          ? desensitizePaths(te.errorMessage, opts?.projectDir)
+          : (te.kind === 'blocked' ? '本轮请求被宿主前置策略拦截' : '模型请求异常中止')
+      } else {
+        turnEndError = ''
+      }
+      resetStepBuffers()
+      pendingToolCalls = []
+      retryPhaseText = ''
+    }
+  }
+
+  if (hasTurnEnd) {
+    return turnEndError !== '' ? { turnEndError } : {}
+  }
+
+  let livePhaseText = ''
+  if (lastProgressKind === 'retry' && retryPhaseText !== '') {
+    livePhaseText = retryPhaseText
+  } else if (pendingToolCalls.length > 0) {
+    livePhaseText = toolPhaseLabel(pendingToolCalls[pendingToolCalls.length - 1].name)
+  } else if (!stepCompletedByAssistantMsg && lastChunkKind !== '') {
+    if (lastChunkKind === 'tool-call') {
+      const toolName = toolCallNameByKey.get(lastToolCallKey) ?? ''
+      const argChars = toolCallArgCharsByKey.get(lastToolCallKey) ?? 0
+      const baseLabel = toolPhaseLabel(toolName)
+      livePhaseText = argChars >= 80
+        ? `${baseLabel}（已生成参数 ${argChars} 字）…`
+        : baseLabel
+    } else if (lastChunkKind === 'text') {
+      livePhaseText = textChars >= 20 ? `正在生成回复（${textChars} 字）…` : '正在生成回复…'
+    } else if (lastChunkKind === 'reasoning') {
+      livePhaseText = reasoningChars >= 20 ? `正在思考（已推演 ${reasoningChars} 字）…` : '正在思考…'
+    }
+  }
+
+  const rawStreamingText = !stepCompletedByAssistantMsg && textParts.length > 0 ? textParts.join('') : ''
+  const streamingText = rawStreamingText.trim() !== '' ? rawStreamingText : undefined
+  const rawStreamingThinking = !stepCompletedByAssistantMsg && reasoningParts.length > 0
+    ? reasoningParts.join('').trim()
+    : ''
+  const streamingThinking = rawStreamingThinking !== ''
+    ? truncateDetailText(desensitizePaths(rawStreamingThinking, opts?.projectDir).trim(), MAX_THINKING_CHARS)
+    : undefined
+
+  return {
+    ...(livePhaseText !== '' ? { livePhaseText } : {}),
+    ...(streamingText !== undefined ? { streamingText } : {}),
+    ...(streamingThinking !== undefined ? { streamingThinking } : {}),
+  }
+}

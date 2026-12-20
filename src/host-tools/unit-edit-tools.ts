@@ -36,9 +36,30 @@ import {
 import { buildXlsxBuffer, sanitizeSheetName, type XlsxExportSheet } from '../xlsxgen.js'
 import { ensureXlsxSidecar, MAX_XLSX_BYTES, parseCellRef, parseXlsxBuffer, type XlsxWorkbook } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, headingNumOf, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, resolveWhitelistedAttachment, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter, setPendingConfirmContext } from './confirm-guard.js'
 
 const MAX_EDIT_UNIT_BYTES = 8 * 1024 * 1024
+const ABSENT_FILE_SHA1 = '__absent__'
+const UNIT_TOCTOU_CONFLICT_ERROR = '目标章节在待确认期间已被外部修改，原待确认方案已过期，未覆盖最新正文；请重新读取最新内容后再发起修改'
+const XLSX_TOCTOU_CONFLICT_ERROR = '目标 Excel 表格在待确认期间已被外部修改，原待确认方案已过期，未覆盖最新表格；请重新读取最新内容后再发起修改'
+
+function sha1OfFileBuf(buf: Buffer | null | undefined, exists: boolean): string {
+  if (!exists || buf == null) return ABSENT_FILE_SHA1
+  return createHash('sha1').update(buf).digest('hex')
+}
+
+function sha1OfDiskFile(absPath: string): string {
+  if (!existsSync(absPath)) return ABSENT_FILE_SHA1
+  return createHash('sha1').update(readFileSync(absPath)).digest('hex')
+}
+
+function confirmBaseSha1Of(exec: unknown, guardCtx?: Record<string, unknown>): string {
+  const fromGuard = typeof guardCtx?.baseSha1 === 'string' ? guardCtx.baseSha1.trim() : ''
+  if (fromGuard !== '') return fromGuard
+  const rawCtx = (exec as { __confirmContext?: Record<string, unknown> } | null | undefined)?.__confirmContext
+  const fromExec = typeof rawCtx?.baseSha1 === 'string' ? rawCtx.baseSha1.trim() : ''
+  return fromExec
+}
 
 interface PatchEditSpec {
   target: string
@@ -764,6 +785,11 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         }
         const beforeText = prevBuf != null ? prevBuf.toString('utf8') : ''
         const beforeChars = beforeText.length
+        const currentBaseSha1 = sha1OfFileBuf(prevBuf, hadPrev)
+        const incomingConfirmBaseSha1 = confirmBaseSha1Of(exec)
+        if (incomingConfirmBaseSha1 !== '' && incomingConfirmBaseSha1 !== currentBaseSha1) {
+          return { ok: false as const, error: UNIT_TOCTOU_CONFLICT_ERROR }
+        }
 
         let nextRaw = beforeText
         let appliedEdits = 0
@@ -878,6 +904,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           args.confirmToken,
         )
         if (!editGuard.ok) {
+          setPendingConfirmContext(editGuard.confirmToken, { baseSha1: currentBaseSha1 })
           const unchanged = hadPrev && nextText === beforeText
           const fromVersion = existingVer > 0 ? existingVer : (hadPrev ? 1 : 0)
           const toVersion = unchanged ? fromVersion : fromVersion + 1
@@ -904,6 +931,11 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             formulaFixed,
             preview: `将修改节点「${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${imgPlan.copyOps.length > 0 ? `，自动入库图片 ${imgPlan.copyOps.length} 张` : ''}${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`,
           }
+        }
+
+        const expectedConfirmBaseSha1 = confirmBaseSha1Of(exec, editGuard.guardContext)
+        if (expectedConfirmBaseSha1 !== '' && expectedConfirmBaseSha1 !== currentBaseSha1) {
+          return { ok: false as const, error: UNIT_TOCTOU_CONFLICT_ERROR }
         }
 
         const rollbackArtifact = (): void => {
@@ -1730,6 +1762,24 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const fileExists = existsSync(targetAbs)
+      const incomingXlsxBaseSha1 = confirmBaseSha1Of(exec)
+      if (incomingXlsxBaseSha1 !== '') {
+        let livePreSha1 = ABSENT_FILE_SHA1
+        try {
+          livePreSha1 = sha1OfDiskFile(targetAbs)
+        } catch {
+          return { ok: false, error: XLSX_TOCTOU_CONFLICT_ERROR }
+        }
+        if (livePreSha1 !== incomingXlsxBaseSha1) {
+          return { ok: false, error: XLSX_TOCTOU_CONFLICT_ERROR }
+        }
+      }
+      if (!dryRun && targetNode?.status === 'doing') {
+        return {
+          ok: false,
+          error: `节点「${targetNode.title}（${targetNode.id}）」正在生成中，拒绝并发写入表格，请待生成结束后再操作`,
+        }
+      }
       let createMode: 'create' | 'overwrite' | 'edit'
       if (!fileExists) {
         if (targetNode == null) {
@@ -1809,6 +1859,9 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
       )
       if (!xlsxGuard.ok) {
         try {
+          setPendingConfirmContext(xlsxGuard.confirmToken, {
+            baseSha1: fileExists ? sha1OfDiskFile(targetAbs) : ABSENT_FILE_SHA1,
+          })
           const pre = computeInMemory()
           const fileName = basename(targetRel)
           const sheetCount = pre.workbook.sheets.length
@@ -1879,10 +1932,23 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           if (!isStrictlyWithinDir(allowedRoot, targetAbs) || !isStrictlyWithinDir(projectDir, targetAbs)) {
             throw new XlsxEditError(`目标 .xlsx 路径越界，已拒绝落盘：${targetRel}`, 'PATH_OUT_OF_BOUNDS')
           }
+          const expectedXlsxBaseSha1 = confirmBaseSha1Of(exec, xlsxGuard.guardContext)
+          if (expectedXlsxBaseSha1 !== '') {
+            const liveSha1 = sha1OfDiskFile(targetAbs)
+            if (liveSha1 !== expectedXlsxBaseSha1) {
+              throw new XlsxEditError(XLSX_TOCTOU_CONFLICT_ERROR, 'XLSX_CONFLICT')
+            }
+          }
           const curBoard = load(projectDir).board
           const liveNode = targetNode != null
             ? (curBoard.nodes.find((n) => n.id === targetNode!.id) ?? null)
             : null
+          if (liveNode?.status === 'doing') {
+            throw new XlsxEditError(
+              `节点「${liveNode.title}（${liveNode.id}）」正在生成中，拒绝并发写入表格，请待生成结束后再操作`,
+              'UNIT_BUSY',
+            )
+          }
           let prevVer = 0
           if (liveNode != null) {
             const prevOutRel = String(liveNode.output ?? '').trim().replace(/\\/g, '/')
@@ -1920,7 +1986,6 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
               createMode === 'create'
               || liveNode.status === 'planned'
               || liveNode.status === 'blocked'
-              || liveNode.status === 'doing'
             ) {
               liveNode.status = 'done'
               liveNode.confirmed = false

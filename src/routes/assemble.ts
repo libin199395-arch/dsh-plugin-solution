@@ -4,6 +4,7 @@
  * 包含：/assemble/files、/assemble/files/delete、/assemble/to-pdf、/assemble/to-pdf/status、
  * /assemble/to-pdf/cancel、/assemble/preview、/assemble。
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
@@ -391,11 +392,25 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (!ctxRes.ok) return sendErr(res, ctxRes.code, ctxRes.error, ctxRes.extra)
         try {
           const assetRoot = assetRootOf(deps)
+          const sha1ByRel = new Map<string, string>()
           const result = buildDocPreviewSpec(ctxRes.board, ctxRes.effectiveScenario.doc, (rel) => {
             const abs = outputAbs(project, rel)
             if (abs === '') return null
-            try { return readFileSync(abs, 'utf8') } catch { return null }
+            try {
+              const buf = readFileSync(abs)
+              sha1ByRel.set(rel, buf.length > 0 ? createHash('sha1').update(buf).digest('hex') : '')
+              return buf.toString('utf8')
+            } catch { return null }
           }, { project, dataRoot: assetRoot })
+          const nodeSha1s: Record<string, string> = {}
+          for (const [nid, st] of Object.entries(result.nodeStates)) {
+            if (!st.isText) continue
+            if (st.output !== '' && sha1ByRel.has(st.output)) {
+              nodeSha1s[nid] = sha1ByRel.get(st.output)!
+            } else if (!st.hasOutput) {
+              nodeSha1s[nid] = ''
+            }
+          }
           const effectiveFormat = resolveEffectiveFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
           result.spec.page = { size: effectiveFormat.page.size, margins: { ...effectiveFormat.page.margins } }
           result.spec.styles.body = {
@@ -555,6 +570,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             tocItems: result.tocItems,
             nodeStates: result.nodeStates,
             nodeSources: result.nodeSources ?? {},
+            nodeSha1s,
             unconfirmedCount: result.unconfirmedCount,
             warnings: result.warnings,
           })

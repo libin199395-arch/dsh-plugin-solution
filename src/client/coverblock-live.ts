@@ -282,7 +282,7 @@ export function renderInteractiveTable(
               ...(isHeader ? bdr.th : bdr.td),
               ...cellBorderStylesOf(cell.borders),
               verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
-              ...(ta != null ? { textAlign: ta === 'both' ? 'justify' : ta } : {}),
+              ...(ta != null ? { textAlign: ta } : {}),
               ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, format?.body.westFont ?? 'Times New Roman') } : {}),
               ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
               ...(cellBg != null ? { backgroundColor: cellBg } : {}),

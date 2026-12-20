@@ -6,17 +6,18 @@ import { dirname, join, resolve } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, parseNodeDef, renderNodeDefJson, type NodeDef } from '../nodes.js'
 import { SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
+import { SCRIPT_CMD_PREFIX, libraryScriptPath, readLibraryScriptText, scriptIdOfCmd, validateUnitScriptSyntax } from '../scriptrunner.js'
 import { parseUnitForm, type UnitForm } from '../schema.js'
-import { absOf, allocShortNodeId, allocUniqueKey, buildScenarioFormNodeRawDef, type CreateNodeKind, createScenarioFormNode, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, writeNewScenarioNode } from './node-read-edit.js'
+import { absOf, allocShortNodeId, allocUniqueKey, buildScenarioFormNodeRawDef, type CreateNodeKind, createScenarioFormNode, defaultNodeScriptStarter, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewScript, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, writeNewScenarioNode } from './node-read-edit.js'
 
 /**
- * 扩展新建节点：支持 `generated`（生成类）/ `fixed`（固定模板）/ `form`（表单类）。
+ * 扩展新建节点：支持 `generated`（生成类）/ `fixed`（固定模板）/ `script`（脚本直出）/ `form`（表单类）。
  * 兼容旧调用：未传 `nodeKind` 但传了 `form` 时按 `form` 处理。
  */
 export async function createScenarioNode(input: ScenarioNodeCreateInput): Promise<ScenarioNodeCreateResult> {
   const nodeKind: CreateNodeKind = input.nodeKind ?? (input.form !== undefined ? 'form' : 'generated')
-  if (nodeKind !== 'generated' && nodeKind !== 'fixed' && nodeKind !== 'form') {
-    throw new LibraryEditError(400, 'nodeKind 只支持 generated / fixed / form')
+  if (nodeKind !== 'generated' && nodeKind !== 'fixed' && nodeKind !== 'script' && nodeKind !== 'form') {
+    throw new LibraryEditError(400, 'nodeKind 只支持 generated / fixed / script / form')
   }
   if (nodeKind === 'form') {
     const title = parseTitle(input.title)
@@ -83,6 +84,35 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
     return { key, id, title, output, nodeKind: 'fixed', snippetId: snippetWrite.id, library: { sha1Before, sha1After } }
   }
 
+  if (nodeKind === 'script') {
+    const scriptRaw = typeof input.scriptText === 'string' ? input.scriptText : ''
+    const scriptWrite = prepareNewScript(input.nodesDir, input.snippetDir, id, title, scriptRaw)
+    const rawDef: Record<string, unknown> = {
+      schema: 'dsh-node/1',
+      key,
+      version: '1.0.0',
+      id,
+      title,
+      kind: 'section',
+      mode: 'fixed',
+      cmd: SCRIPT_CMD_PREFIX + scriptWrite.id,
+      output,
+      acceptance: acceptanceReq ?? [],
+      ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
+    }
+    const { sha1Before, sha1After } = await writeNewScenarioNode({
+      nodesDir: input.nodesDir,
+      manifestFile: input.manifestFile,
+      snippetDir: input.snippetDir,
+      key,
+      rawDef,
+      mdText: null,
+      snippetWrite: null,
+      scriptWrite,
+    })
+    return { key, id, title, output, nodeKind: 'script', scriptId: scriptWrite.id, library: { sha1Before, sha1After } }
+  }
+
   const promptRaw = typeof input.prompt === 'string' && input.prompt.trim() !== ''
     ? input.prompt
     : ('# ' + title + '\n\n## 【表达逻辑】\n\n请围绕「' + title + '」展开撰写。\n')
@@ -118,6 +148,7 @@ export interface ScenarioNodeBatchCreateItem {
   form?: unknown
   prompt?: string
   templateText?: string
+  scriptText?: string
   tags?: unknown
   skills?: unknown
   acceptance?: unknown
@@ -255,6 +286,7 @@ export async function batchCreateScenarioNodes(
     let mdSha1 = ''
     let mdBytes = 0
     let snippetId: string | undefined
+    let scriptId: string | undefined
     let parsedForm: UnitForm | undefined
     let rawDef: Record<string, unknown>
 
@@ -286,14 +318,34 @@ export async function batchCreateScenarioNodes(
         id,
         title,
         kind: 'section',
-        mode: nodeKind,
+        mode: nodeKind === 'script' ? 'fixed' : nodeKind,
         output,
         acceptance: acceptanceReq ?? [],
         ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
-        ...(skillsReq != null && skillsReq.length > 0 ? { skills: skillsReq } : {}),
+        ...(skillsReq != null && skillsReq.length > 0 && nodeKind !== 'script' ? { skills: skillsReq } : {}),
       }
 
-      if (nodeKind === 'fixed') {
+      if (nodeKind === 'script') {
+        const sDir = resolveLibSnippetDir(input.nodesDir, input.snippetDir)
+        const rawSafe = id.replace(/[^A-Za-z0-9._-]/g, '_') || 'unit'
+        let targetId = 'script-' + rawSafe
+        let n = 2
+        while (existsSync(libraryScriptPath(sDir, targetId))) {
+          targetId = 'script-' + rawSafe + '-' + String(n)
+          n += 1
+        }
+        const fileAbs = libraryScriptPath(sDir, targetId)
+        const scriptRaw = typeof item.scriptText === 'string' ? item.scriptText : ''
+        if (scriptRaw.trim() !== '') {
+          const syn = validateUnitScriptSyntax(scriptRaw)
+          if (!syn.ok) throw new LibraryEditError(400, `第 ${i + 1} 项直出脚本语法错误：${syn.error ?? ''}`)
+        }
+        const nextScript = (scriptRaw.trim() !== '' ? scriptRaw : defaultNodeScriptStarter(title)).replace(/\r\n?/g, '\n')
+        snapshots.push({ file: fileAbs, before: readBufOrNull(fileAbs) })
+        writes.push({ file: fileAbs, data: nextScript })
+        rawDef.cmd = SCRIPT_CMD_PREFIX + targetId
+        scriptId = targetId
+      } else if (nodeKind === 'fixed') {
         const st = ensureSnippetState()
         const rawSafe = safePathSeg(id + '_' + title, id)
         let targetId = 'custom-' + rawSafe
@@ -376,6 +428,7 @@ export async function batchCreateScenarioNodes(
       output,
       nodeKind,
       ...(snippetId != null ? { snippetId } : {}),
+      ...(scriptId != null ? { scriptId } : {}),
       ...(parsedForm != null ? { form: parsedForm } : {}),
     })
   }
@@ -492,8 +545,12 @@ export async function duplicateScenarioNode(input: ScenarioNodeDuplicateInput): 
     : '_源/内容源/节/' + id + '_' + titleSeg + '.md'
 
   let snippetWrite: ReturnType<typeof prepareNewSnippet> | null = null
+  let scriptWrite: ReturnType<typeof prepareNewScript> | null = null
   let cmd = src.cmd
-  if (isFixed && detail.snippetId !== '') {
+  if (isFixed && detail.scriptId !== '') {
+    scriptWrite = prepareNewScript(input.nodesDir, input.snippetDir, id, nextTitle, detail.scriptText)
+    cmd = SCRIPT_CMD_PREFIX + scriptWrite.id
+  } else if (isFixed && detail.snippetId !== '') {
     snippetWrite = prepareNewSnippet(input.nodesDir, input.snippetDir, id, nextTitle, detail.templateText)
     cmd = 'snippet:' + snippetWrite.id
   }
@@ -537,15 +594,17 @@ export async function duplicateScenarioNode(input: ScenarioNodeDuplicateInput): 
     rawDef,
     mdText,
     snippetWrite,
+    scriptWrite,
   })
   return {
     key,
     id,
     title: nextTitle,
     output,
-    nodeKind: isForm ? 'form' : isFixed ? 'fixed' : 'generated',
+    nodeKind: isForm ? 'form' : (isFixed && detail.scriptId !== '' ? 'script' : isFixed ? 'fixed' : 'generated'),
     ...(formCopy != null ? { form: formCopy } : {}),
     ...(snippetWrite != null ? { snippetId: snippetWrite.id } : {}),
+    ...(scriptWrite != null ? { scriptId: scriptWrite.id } : {}),
     library: { sha1Before, sha1After },
   }
 }
@@ -1068,6 +1127,13 @@ export async function searchScenarioNodePrompts(
           text = text !== '' ? text + '\n' + tpl : tpl
         } catch { /* ignore */ }
       }
+    }
+    const jsid = scriptIdOfCmd(def.cmd)
+    if (jsid !== '') {
+      try {
+        const js = readLibraryScriptText(resolveLibSnippetDir(nodesDir, snippetDir), jsid)
+        if (js != null && js !== '') text = text !== '' ? text + '\n' + js : js
+      } catch { /* ignore */ }
     }
     if (text === '') continue
     const hit = text.toLowerCase().indexOf(needle)

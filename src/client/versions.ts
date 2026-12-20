@@ -174,6 +174,8 @@ export interface RedlineViewProps {
   nodeTitle?: string
   /** 是否允许在顶栏开启「编辑」（仅当右侧为当前最新版本且非文件/表单节点时传入 true） */
   canEditRight?: boolean
+  /** 可选：右侧当前最新版本的磁盘基线 SHA-1（供编辑弹窗做乐观锁防覆盖） */
+  rightSha1?: string
   toast?: (s: string) => void
   /** 右侧直接编辑保存成功后的回调 */
   onRightSaved?: (res: { text: string; n?: number; unchanged?: boolean }) => void
@@ -916,6 +918,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
         title: '编辑生成内容',
         sub: (props.nodeTitle != null && props.nodeTitle !== '' ? props.nodeTitle + ' · ' : '') + (props.rightLabel ?? '当前版'),
         initialText: props.right,
+        initialSha1: props.rightSha1,
         defaultView: 'edit',
         variant: 'preview',
         toast: props.toast ?? (() => {}),
@@ -2385,6 +2388,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     onPreviewImage: setArtZoom,
                     onCompareImagePair: setCmpImgPair,
                     canEditRight: detail?.isFile !== true && !isFormNode && cmpB === (detail?.current ?? -1) && sel !== '',
+                    rightSha1: detail?.versions?.find((v) => v.n === cmpB)?.sha1,
                     toast: props.toast,
                     onRightSaved: (res) => {
                       textCache.current = new Map()

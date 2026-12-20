@@ -7,6 +7,7 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
 import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
@@ -27,7 +28,7 @@ import { contentMediaUrl } from './mdview.js'
 import { ConfirmDialog, SideDrawer, UiIcon, fmtMin, useMobileNarrow } from './ui-shared.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 import { PptEditor } from './ppt-editor.js'
-import { PPT_THEME_LIST, type PptThemeId } from '../pptschema.js'
+import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_THEME_LIST, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
 
 interface DeliverableAiSlotLite {
   key: string
@@ -130,6 +131,24 @@ export function DeliverableModal(props: {
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [selId, setSelId] = useState('')
+  const previewReqSeqRef = useRef(0)
+  const listReqSeqRef = useRef(0)
+  const selIdRef = useRef(selId)
+  selIdRef.current = selId
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      previewReqSeqRef.current += 1
+      listReqSeqRef.current += 1
+    }
+  }, [])
+  useEffect(() => {
+    if (selId === '') {
+      previewReqSeqRef.current += 1
+    }
+  }, [selId])
   const [preview, setPreview] = useState<DeliverablePreviewData | null>(null)
   const [saving, setSaving] = useState(false)
   const [generatingAll, setGeneratingAll] = useState(false)
@@ -215,6 +234,7 @@ export function DeliverableModal(props: {
   const [newKind, setNewKind] = useState<'doc' | 'ppt'>('doc')
   const [newPptStarter, setNewPptStarter] = useState<PptStarterChoice>('theme')
   const [newPptTheme, setNewPptTheme] = useState<PptThemeId>('gov-blue')
+  const [newPptAspect, setNewPptAspect] = useState<PptAspectRatio>('16:9')
   const [newTitle, setNewTitle] = useState('')
   const [newStarter, setNewStarter] = useState<StarterChoice>('import-docx')
   const [importFile, setImportFile] = useState<File | null>(null)
@@ -464,11 +484,18 @@ export function DeliverableModal(props: {
   }
 
   const loadPreview = async (id: string, listSnapshot?: DeliverableItemLite[]): Promise<void> => {
-    if (id === '') { setPreview(null); return }
+    const seq = ++previewReqSeqRef.current
+    if (id === '') {
+      if (mountedRef.current) setPreview(null)
+      return
+    }
     try {
       const j = await apiGet<DeliverablePreviewData & { ok?: boolean; error?: string }>(
         API + '/deliverable/preview?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(id),
       )
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: previewReqSeqRef.current, currentId: selIdRef.current }, seq, id)) {
+        return
+      }
       if (j.ok !== true) {
         setErr(String(j.error ?? '读取配套材料预览失败'))
         return
@@ -485,6 +512,9 @@ export function DeliverableModal(props: {
         setOrigTemplate(hit.template ?? '')
       }
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: previewReqSeqRef.current, currentId: selIdRef.current }, seq, id)) {
+        return
+      }
       setErr(e instanceof Error ? e.message : String(e))
     }
   }
@@ -504,6 +534,7 @@ export function DeliverableModal(props: {
   }
 
   const loadList = async (preferId = ''): Promise<void> => {
+    const listSeq = ++listReqSeqRef.current
     setLoading(true)
     setErr('')
     try {
@@ -513,6 +544,9 @@ export function DeliverableModal(props: {
         items?: DeliverableItemLite[]
         chapters?: ChapterCandidateLite[]
       }>(API + '/deliverables?dialog=' + encodeURIComponent(props.dir))
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return
+      }
       if (j.ok !== true) {
         setErr(String(j.error ?? '读取配套材料列表失败'))
         return
@@ -523,20 +557,28 @@ export function DeliverableModal(props: {
       const pick = preferId !== '' && nextItems.some((x) => x.id === preferId)
         ? preferId
         : (nextItems.find((x) => x.kind !== 'ppt')?.id ?? nextItems[0]?.id ?? '')
+      selIdRef.current = pick
       setSelId(pick)
       const hit = nextItems.find((x) => x.id === pick)
       syncEditFromItem(hit)
       if (hit?.kind === 'ppt') {
+        previewReqSeqRef.current += 1
         setPreview(null)
       } else if (pick !== '') {
         void loadPreview(pick, nextItems)
       } else {
+        previewReqSeqRef.current += 1
         setPreview(null)
       }
     } catch (e) {
+      if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        return
+      }
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
+        setLoading(false)
+      }
     }
   }
 
@@ -577,6 +619,7 @@ export function DeliverableModal(props: {
     setNewKind('doc')
     setNewPptStarter('theme')
     setNewPptTheme('gov-blue')
+    setNewPptAspect('16:9')
     setNewTitle('')
     setNewStarter('import-docx')
     setImportFile(null)
@@ -728,6 +771,7 @@ export function DeliverableModal(props: {
             title,
             kind: 'ppt',
             themeId: newPptTheme,
+            aspect: newPptAspect,
           },
         )
         if (j.ok !== true || !j.id) {
@@ -795,33 +839,44 @@ export function DeliverableModal(props: {
 
   const saveConfig = async (overrides?: { title?: string; silent?: boolean }): Promise<boolean> => {
     if (selId === '' || saving) return false
+    const savingId = selId
+    const submittedTemplate = editTemplate
+    const submittedAiSlots = editAiSlots
+    const nextTitle = (overrides?.title !== undefined ? overrides.title : editTitle).trim()
+    const finalTitle = nextTitle || origTitle
     setSaving(true)
     setErr('')
     try {
-      const nextTitle = (overrides?.title !== undefined ? overrides.title : editTitle).trim()
       const j = await apiPost<{ ok?: boolean; error?: string; item?: DeliverableItemLite; preview?: DeliverablePreviewData }>(
         API + '/deliverables/update',
         {
           dialog: props.dir,
-          id: selId,
+          id: savingId,
           title: nextTitle || undefined,
           mode: 'template',
-          template: editTemplate,
-          aiSlots: editAiSlots,
+          template: submittedTemplate,
+          aiSlots: submittedAiSlots,
         },
       )
+      if (!mountedRef.current) return j.ok === true
       if (j.ok !== true) {
         setErr(String(j.error ?? '保存配套材料失败'))
         return false
       }
-      if (j.preview != null) setPreview(j.preview)
-      const finalTitle = nextTitle || origTitle
-      setEditTitle(finalTitle)
-      setOrigTitle(finalTitle)
-      setOrigTemplate(editTemplate)
-      setOrigAiSlots(editAiSlots)
       if (j.item != null) {
-        setItems((prev) => prev.map((it) => (it.id === selId ? j.item! : it)))
+        setItems((prev) => prev.map((it) => (it.id === savingId ? j.item! : it)))
+      }
+      const commit = shouldCommitSaveResult({
+        mounted: mountedRef.current,
+        savingId,
+        currentId: selIdRef.current,
+      })
+      if (commit.canApplyMeta) {
+        if (j.preview != null) setPreview(j.preview)
+        setEditTitle(finalTitle)
+        setOrigTitle(finalTitle)
+        setOrigTemplate(submittedTemplate)
+        setOrigAiSlots(submittedAiSlots)
       }
       if (overrides?.silent !== true) {
         props.toast('已保存配套材料')
@@ -829,10 +884,14 @@ export function DeliverableModal(props: {
       props.onBoardChanged?.()
       return true
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
+      if (mountedRef.current) {
+        setErr(e instanceof Error ? e.message : String(e))
+      }
       return false
     } finally {
-      setSaving(false)
+      if (mountedRef.current) {
+        setSaving(false)
+      }
     }
   }
 
@@ -981,7 +1040,7 @@ export function DeliverableModal(props: {
         h('div', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '新建配套材料'),
         h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
           newKind === 'ppt'
-            ? '基于 16:9 汇报骨架与 3 套克制纯色主题，每页 1 个 PPT 内容 AI 块按绑定章节精准生成。'
+            ? '支持 16:9 / 16:10 / 4:3 画面比例与多套内置及自定义品牌主题，可按关联章节智能拆页生成或导入现有 PPT 在线编辑。'
             : '默认走「自由排版（沿用文档自身格式）」，支持导入 Word 直编并随时插入表单变量、动态表格与 AI 块。'),
       ),
       items.length > 0
@@ -1058,7 +1117,7 @@ export function DeliverableModal(props: {
             },
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '选主题新建'),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '按 16:9 汇报骨架与风格主题起步，支持智能拆页与按章 AI 生成。'),
+                '选定画面比例与风格主题快速起步，支持按章节智能拆页与单页 AI 生成。'),
             ),
             h('button', {
               type: 'button',
@@ -1074,7 +1133,7 @@ export function DeliverableModal(props: {
             },
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 PPT（.pptx）'),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '纯 TS 解析现有 .pptx 幻灯片、表格与图片，导入后直接在线编辑。'),
+                '导入现有 .pptx 汇报稿，自动识别画面比例、页面结构、表格与配图并直接在线编辑。'),
             ),
             h('button', {
               type: 'button',
@@ -1091,14 +1150,48 @@ export function DeliverableModal(props: {
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } },
                 '从模板库选用' + (pptTemplates.length > 0 ? '（' + String(pptTemplates.length) + '）' : '')),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '从跨项目全局 PPT 模板库一键实例化（自动复制页面骨架与配图）。'),
+                '从跨项目全局 PPT 模板库一键选用，自动继承模板比例、页面骨架与配图。'),
             ),
           ),
         ),
         newPptStarter === 'theme'
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-            h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '选择初始风格主题（后续可随时一键换肤）'),
-            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '画面比例'),
+              h('div', {
+                role: 'radiogroup',
+                'aria-label': 'PPT 画面比例',
+                style: { display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', border: '1px solid #e2e8f0', gap: '3px' },
+              },
+                ...PPT_ASPECT_RATIOS.map((ar) => {
+                  const on = newPptAspect === ar
+                  const sp = PPT_ASPECT_SPECS[ar]
+                  return h('button', {
+                    key: ar,
+                    type: 'button',
+                    role: 'radio',
+                    'aria-checked': on,
+                    title: sp.desc,
+                    onClick: () => setNewPptAspect(ar),
+                    style: {
+                      padding: '4px 12px',
+                      borderRadius: '6px',
+                      border: 'none',
+                      cursor: 'pointer',
+                      fontSize: '12px',
+                      fontWeight: on ? 700 : 500,
+                      background: on ? '#ffffff' : 'transparent',
+                      color: on ? '#0f172a' : '#64748b',
+                      boxShadow: on ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
+                    },
+                  }, sp.label)
+                }),
+              ),
+              h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[newPptAspect].desc),
+            ),
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '选择初始风格主题（后续可随时一键换肤）'),
+              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
               ...PPT_THEME_LIST.map((t) => {
                 const on = newPptTheme === t.id
                 return h('button', {
@@ -1125,6 +1218,7 @@ export function DeliverableModal(props: {
                   h('div', { className: 'sw-dim', style: { fontSize: '11.5px', lineHeight: 1.45 } }, t.desc),
                 )
               }),
+              ),
             ),
           )
           : newPptStarter === 'import-pptx'
@@ -1788,16 +1882,18 @@ export function DeliverableModal(props: {
     onSelect: (id) => {
       const it = items.find((x) => x.id === id)
       setCreateOpen(false)
+      selIdRef.current = id
       setSelId(id)
       if (it != null) syncEditFromItem(it)
-      if (it?.kind === 'ppt') {
+      if (id === '' || it?.kind === 'ppt') {
+        previewReqSeqRef.current += 1
         setPreview(null)
         return
       }
       void loadPreview(id)
     },
     primaryActionLabel: '+ 新建配套材料',
-    primaryActionTitle: '新建 Word 文档、导入 Word（.docx）模板、新建或导入 16:9 PPT（.pptx）汇报',
+    primaryActionTitle: '新建 Word 文档、导入 Word（.docx）模板、新建或导入 PPT（.pptx）汇报',
     onPrimaryAction: openCreateForm,
     onRename: doRename,
     activeDisplayName: editTitle,
@@ -1835,7 +1931,7 @@ export function DeliverableModal(props: {
     helpItems: [
       { label: '当前材料数', value: String(items.length) + ' 份' },
       { label: '历史成稿', value: String(files.length) + ' 份' },
-      '统一管理 Word 文档与 16:9 PPT 汇报：支持导入 .docx / .pptx、所见即所得直编、按块/按页 AI 生成与一键导出。',
+      '统一管理 Word 文档与 PPT 汇报：支持导入 .docx / .pptx、所见即所得直编、按块/按页 AI 生成与一键导出。',
       '左侧卡片中的「存入模板库」可将当前配套材料剥离项目数据后沉淀为跨项目复用模板。',
     ],
     emptyHeaderSlot: !isPptSelected && (items.length > 0 || files.length > 0) ? filesBtn : undefined,

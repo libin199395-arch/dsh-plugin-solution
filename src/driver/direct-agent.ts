@@ -26,7 +26,7 @@ import {
 } from '../host-isolation.js'
 import { installMissingBuiltinFsTools } from './builtin-fs-tools.js'
 import type { ReasoningEffort } from '../schema.js'
-import { extractChatMessagesFromEvents } from '../session-diag.js'
+import { extractChatMessagesFromEvents, extractTurnEndFromEvents } from '../session-diag.js'
 import type { Activation } from './judge-packet.js'
 import {
   activeDirectAgents,
@@ -37,6 +37,7 @@ import {
   extractTextFromUnknown,
   isImageUnsupportedError,
   isRealDshAgent,
+  recordHostSessionEvent,
   type DriverDeps,
 } from './runtime-state.js'
 
@@ -203,35 +204,6 @@ function extractAssistantTextFromEvents(events: readonly unknown[]): string {
   return last
 }
 
-function extractTurnEndFromEvents(events: readonly unknown[]): { stopReason: string; errorMessage: string } {
-  let stopReason = 'completed'
-  let errorMessage = ''
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const raw = events[i]
-    if (raw == null || typeof raw !== 'object') continue
-    const ev = raw as { type?: unknown; data?: { reason?: { kind?: unknown; error?: { message?: unknown } } } }
-    if (ev.type !== 'turn/end') continue
-    const kind = ev.data?.reason?.kind
-    if (
-      kind === 'completed'
-      || kind === 'aborted'
-      || kind === 'error'
-      || kind === 'max-tokens'
-      || kind === 'interrupted'
-    ) {
-      stopReason = kind
-    } else if (kind === 'blocked') {
-      stopReason = 'error'
-    }
-    if (stopReason === 'error') {
-      const msg = ev.data?.reason?.error?.message
-      if (typeof msg === 'string' && msg.trim() !== '') errorMessage = msg.trim()
-    }
-    break
-  }
-  return { stopReason, errorMessage }
-}
-
 export interface DirectAgentActivationOptions {
   deps: Pick<DriverDeps, 'resolve' | 'log'>
   role: 'writer' | 'reviewer' | 'text_only'
@@ -277,8 +249,21 @@ export async function startDirectAgentActivation(
   let capturedStructured: unknown = undefined
   let capturedAgentCtx: unknown = undefined
   const resolvedCwd = resolve(opts.cwd)
-  const buildSetup = (targetSessionId: string) => async (agentCtx: unknown): Promise<void> => {
+  const buildSetup = (targetSessionId: string, sessionIdRef?: { current: string }) => async (agentCtx: unknown): Promise<void> => {
     capturedAgentCtx = agentCtx
+    const boundSidRef = sessionIdRef ?? { current: targetSessionId }
+    try {
+      const scopedBus = agentCtx as {
+        on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
+      } | null
+      if (scopedBus != null && typeof scopedBus.on === 'function') {
+        scopedBus.on('session/event', (...args: unknown[]) => {
+          try {
+            recordHostSessionEvent(args[0], args[1], boundSidRef.current || targetSessionId)
+          } catch { /* 静默降级 */ }
+        })
+      }
+    } catch { /* 局部事件订阅不可用时静默降级 */ }
     try {
       await mountAgentPresetForSession({
         agentCtx,
@@ -399,15 +384,17 @@ export async function startDirectAgentActivation(
     if (typeof agents.resume === 'function') {
       try {
         capturedAgentCtx = undefined
+        const resumeSidRef = { current: resumeId }
         handle = await agents.resume({
           resumeSessionId: resumeId,
           agentOptions: opts.agentOptions,
-          setup: buildSetup(resumeId),
+          setup: buildSetup(resumeId, resumeSidRef),
         })
         const extracted = agentOfHandle(handle)
         if (extracted != null) {
           agent = extracted as DirectAgentLike
           const actualId = String(agent.id ?? resumeId).trim() || resumeId
+          resumeSidRef.current = actualId
           if (actualId !== resumeId) {
             unregisterPluginSession(resumeId)
             opts.onSessionFallback?.(resumeId, actualId)
@@ -445,6 +432,7 @@ export async function startDirectAgentActivation(
     const createId = pendingFreshId !== '' ? pendingFreshId : buildDirectSessionId(opts.sessionIdPrefix)
     registerPluginSession(createId, opts.role)
     opts.onBeforeStart?.(createId)
+    const createSidRef = { current: createId }
     try {
       capturedAgentCtx = undefined
       handle = await agents.create({
@@ -456,7 +444,7 @@ export async function startDirectAgentActivation(
           delegationDepth: 1,
         },
         agentOptions: opts.agentOptions,
-        setup: buildSetup(createId),
+        setup: buildSetup(createId, createSidRef),
       })
     } catch (createErr) {
       unregisterPluginSession(createId)
@@ -471,6 +459,7 @@ export async function startDirectAgentActivation(
     }
     agent = extracted as DirectAgentLike
     const actualId = String(agent.id ?? createId).trim() || createId
+    createSidRef.current = actualId
     if (actualId !== createId) {
       unregisterPluginSession(createId)
       opts.onSessionFallback?.(createId, actualId)

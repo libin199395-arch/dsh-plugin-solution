@@ -13,7 +13,7 @@
  * 格式变体（文件名版本号变了 / 宿主 zstd 不可用 / 文件正在追加）都**不抛**：
  * 能读多少读多少，读不到返回空数组，上层按"没有用量"处理。
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import * as zlib from 'node:zlib'
 
@@ -88,13 +88,35 @@ export function isSafeSessionId(sessionId: string): boolean {
   return s !== '' && s !== '.' && !s.includes('/') && !s.includes('\\') && !s.includes('..')
 }
 
+const MAX_SESSION_PATH_CACHE = 512
+const MAX_SESSION_PARSE_CACHE = 24
+
+const sessionPathCache = new Map<string, string>()
+const sessionParseCache = new Map<string, { size: number; mtimeMs: number; events: readonly unknown[] }>()
+
+function sessionPathCacheKey(dshHome: string, sessionId: string): string {
+  return `${dshHome}\0${sessionId}`
+}
+
+/** 仅单测使用：清空会话路径索引与解析结果 LRU 缓存 */
+export function clearSessionLogCacheForTest(): void {
+  sessionPathCache.clear()
+  sessionParseCache.clear()
+}
+
 /**
  * 按 sessionId 找会话日志文件。
  * 目录结构：`<dshHome>/sessions/<工作区转义名>/<sessionId>/session.<版本>.jsonl.zstd`；
- * 工作区名是 DSH 自己的转义规则，这里不还原、直接按 sessionId 目录名找（工作区数量很少）。
+ * 命中路径缓存且磁盘文件仍在时 O(1) 返回，避免遍历全部工作区目录。
  */
 export function findSessionLog(dshHome: string, sessionId: string): string | null {
   if (!isSafeSessionId(sessionId)) return null
+  const cacheKey = sessionPathCacheKey(dshHome, sessionId)
+  const cached = sessionPathCache.get(cacheKey)
+  if (cached != null) {
+    if (existsSync(cached)) return cached
+    sessionPathCache.delete(cacheKey)
+  }
   const root = join(dshHome, 'sessions')
   if (!existsSync(root)) return null
   let dirs: string[]
@@ -105,16 +127,62 @@ export function findSessionLog(dshHome: string, sessionId: string): string | nul
     let files: string[]
     try { files = readdirSync(dir) } catch { continue }
     const hit = files.find((f) => f.startsWith('session.') && f.endsWith('.jsonl.zstd'))
-    if (hit != null) return join(dir, hit)
+    if (hit != null) {
+      const fullPath = join(dir, hit)
+      if (sessionPathCache.size >= MAX_SESSION_PATH_CACHE) {
+        const oldest = sessionPathCache.keys().next().value
+        if (oldest !== undefined) sessionPathCache.delete(oldest)
+      }
+      sessionPathCache.set(cacheKey, fullPath)
+      return fullPath
+    }
   }
   return null
 }
 
-/** 直读一个会话的事件（找不到文件 / 解不开 → 空数组） */
-export function readSessionLog(dshHome: string, sessionId: string): unknown[] {
+/** 轻量查询会话日志磁盘元数据（不解压），供上层缓存指纹比对 */
+export function statSessionLog(
+  dshHome: string,
+  sessionId: string,
+): { file: string; size: number; mtimeMs: number } | null {
   const file = findSessionLog(dshHome, sessionId)
-  if (file == null) return []
-  try { return parseFrames(readFileSync(file)) } catch { return [] }
+  if (file == null) return null
+  try {
+    const st = statSync(file)
+    return { file, size: st.size, mtimeMs: st.mtimeMs }
+  } catch {
+    sessionPathCache.delete(sessionPathCacheKey(dshHome, sessionId))
+    return null
+  }
+}
+
+/** 直读一个会话的事件（找不到文件 / 解不开 → 空数组）；带 24 条有界 LRU 缓存 */
+export function readSessionLog(dshHome: string, sessionId: string): unknown[] {
+  const st = statSessionLog(dshHome, sessionId)
+  if (st == null) return []
+  const hit = sessionParseCache.get(st.file)
+  if (hit != null && hit.size === st.size && hit.mtimeMs === st.mtimeMs) {
+    sessionParseCache.delete(st.file)
+    sessionParseCache.set(st.file, hit)
+    return hit.events.slice()
+  }
+  try {
+    const buf = readFileSync(st.file)
+    const events = parseFrames(buf)
+    if (buf.length === st.size) {
+      if (sessionParseCache.has(st.file)) {
+        sessionParseCache.delete(st.file)
+      } else if (sessionParseCache.size >= MAX_SESSION_PARSE_CACHE) {
+        const oldest = sessionParseCache.keys().next().value
+        if (oldest !== undefined) sessionParseCache.delete(oldest)
+      }
+      sessionParseCache.set(st.file, { size: st.size, mtimeMs: st.mtimeMs, events })
+    }
+    return events.slice()
+  } catch {
+    sessionParseCache.delete(st.file)
+    return []
+  }
 }
 
 /** 锚点会话日志里的一条派工记录：子会话 id + 派工标签（`wb-<节点>` / `rv-<节点>`） */

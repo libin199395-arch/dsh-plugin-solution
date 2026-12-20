@@ -155,6 +155,9 @@ export const IM_CSS = `
 /* 纯净消息流（无顶部横条、无中插横幅） */
 .sw-im-stream{flex:1;min-height:0;overflow-y:auto;padding:16px 20px 10px;display:flex;flex-direction:column;gap:14px}
 .sw-im-stream-empty{margin:auto 0;padding:24px 12px;text-align:center;color:#64748b;font-size:13px;line-height:1.7}
+.sw-im-earlier-bar{display:flex;align-items:center;justify-content:center;gap:8px;padding:2px 0 4px}
+.sw-im-earlier-btn,.sw-im-earlier-all{display:inline-flex;align-items:center;padding:5px 12px;border:1px solid #e2e8f0;border-radius:999px;background:#f8fafc;color:#475569;font:inherit;font-size:12px;line-height:1.4;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.sw-im-earlier-btn:hover,.sw-im-earlier-all:hover{background:#f1f5f9;border-color:#cbd5e1;color:#0f172a}
 /* Prompt 196：日常会话空白页按阶段动态引导胶囊（极简白底灰框圆角，产出首条消息后自动隐藏） */
 .sw-im-starters{margin:14px auto 0;max-width:560px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
 .sw-im-starter{display:inline-flex;align-items:center;padding:6px 12px;border:1px solid #e2e8f0;border-radius:999px;background:#fff;color:#334155;font:inherit;font-size:12.5px;line-height:1.45;cursor:pointer;text-align:left;transition:background .12s ease,border-color .12s ease,color .12s ease}

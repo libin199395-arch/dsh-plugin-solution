@@ -27,7 +27,6 @@ import { BUILTIN_PROMPT_TEMPLATE, notesSection, type RenderNote } from '../rende
 import { isSharedPrefixHookActive } from '../shared-prefix.js'
 import { XLSX_CACHE_DIR_REL } from '../xlsxparse.js'
 import { recalculateMarkdownTables } from '../formula.js'
-import { findForeignRefs, type CrossRefReport } from '../crossref.js'
 import { waveCapacity, type PoolSlots } from '../slots.js'
 import { readSlotsConf } from '../slotsconf.js'
 import { upstreamRefsOf } from '../retain.js'
@@ -38,9 +37,8 @@ import { blocksDownstream, fromUnit, toBoardPatch } from '../statemachine.js'
 import { acquireLease } from '../lease.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { existingMaterials, finalMaterialsOf, resolveMaterials } from '../materials.js'
-import { currentBaselineRef } from '../manifest.js'
 import { archiveVersion, isFileArtifactOutput } from '../versions.js'
-import { concurrencyOf, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
+import { concurrencyOf, disposeActivationWithStatus, type DriverDeps, pushEvidence, type UnitResult } from './runtime-state.js'
 import { shouldUseDirectAgent } from './direct-agent.js'
 
 /** 当前写手池（旧模式兼顾宿主名额）是否仍有空槽可立刻并发派 */
@@ -867,8 +865,8 @@ export async function claimUnit(project: string, u: Unit, runId: string, deps: D
     // F-16：锁内二次校验状态，防止派工前被取消/确认/人工修改后的节点被重新占位
     if (node.status !== 'planned' && node.status !== 'ready') return
     const leaseMs = Math.max(deps.leaseMs, Math.max(60_000, unitTimeoutMs) + 60_000)
-    // to-write --start--> generating；租约只走 lease.acquireLease（已有有效租约拒绝）
-    const got = acquireLease(node, runId + '/' + u.id, new Date().toISOString(), leaseMs)
+    // to-write --start--> generating；租约只走 lease.acquireLease（已有有效租约拒绝），透传结构化 runId
+    const got = acquireLease(node, runId + '/' + u.id, new Date().toISOString(), leaseMs, runId)
     if (!got.ok) return
     // 认领只改运行态；confirmed/reconfirm 留到结算按"内容是否变了"决定（同字节重跑要保留确认）。
     const prevConfirmed = node.confirmed
@@ -885,26 +883,6 @@ export async function claimUnit(project: string, u: Unit, runId: string, deps: D
   return claimed
 }
 
-/**
- * 结算成功时把「吃的是哪一版清单」抄到节点上（v0.13.0，方案 §5.5）。
- * 两处 settle（脚本段 / 主流程）共用这一个出口；项目还没有基线就不写 ——
- * 保持「未登记基线」语义，/state 不会把历史节点误判成 stale。
- */
-export function copyBaseline(project: string, node: Unit): void {
-  const fp = currentBaselineRef(project)
-  if (fp != null) node.baseline = fp
-}
-
-/**
- * 脚本段结算（REQ §11 / 契约 §7）：
- *  - 写完且过 judge → done + `confirmed=true`（脚本是确定性的，不需要人再签一次）+ `reconfirm='none'`；
- *  - 任何一步不达标 → **B2：还有重试额度就回 planned + phase='rework'（保留 lastReject 理由），
- *    attempts 用尽才 blocked** —— 旧实现"一次失败永久 blocked"，模板里 6 个片段节失败一次就再也跑不了；
- *  - evidence 记片段 id / 字节数 / 变量取值哈希，事后能回答"这一节是谁按哪份片段生成的"。
- * 判据只看内容（存在 / 非空），**不看字节数、不判占位词**（2026-11-16 / 2026-11-22 定调）。
- *
- * 导出给测试：`test/freeze.mjs` 用它验"结算成功要抄基线指纹"（不起子代理也能测这一段）。
- */
 /** 结算归档前对含公式注释的 Markdown 产物自动执行全表公式重算，根治 AI 算术误差 */
 export function recalcArtifactFormulasIfNeeded(
   project: string,
@@ -975,8 +953,6 @@ export async function settleScripted(
       node.confirmed = true
       node.confirmedVersion = node.outputVersion?.n
       node.reconfirm = 'none'
-      // 基线指纹（v0.13.0）：结算成功那一刻把「吃的是哪一版清单」抄到自己身上（方案 §5.5）。
-      copyBaseline(project, node)
       pushEvidence(node, {
         check: 'file', path: node.output, ok: true, at,
         note: 'solution.scripted ' + runId + ' · ' + (outcome.snippet != null ? 'snippet:' + outcome.snippet.id : (outcome.templateSource ?? 'cmd')) + ' · ' + bytes + 'B' + (outcome.reasons.length > 0 ? ' · ' + outcome.reasons.join('；') : ''),
@@ -1195,19 +1171,6 @@ export function stashPrev(project: string, u: Unit): string | null {
   }
 }
 
-/** 跨对话取材检查：产物里引用了别的对话的路径就拦（所有对话同在一个工作区，靠路径前缀区分） */
-export function crossRefOf(dialog: string, u: Unit, deps: DriverDeps): CrossRefReport {
-  const abs = outputAbs(dialog, u.output)
-  if (abs === '' || deps.dialogsRoot == null || deps.dialogsRoot === '') return { ok: true, refs: [], reasons: [] }
-  let text = ''
-  try { text = readFileSync(abs, 'utf8') } catch { return { ok: true, refs: [], reasons: [] } }
-  let others: string[] = []
-  try {
-    others = readdirSync(deps.dialogsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
-  } catch { others = [] }
-  return findForeignRefs({ text, dialog, dialogsRoot: deps.dialogsRoot, otherDialogNames: others })
-}
-
 /**
  * 派工前就确定跑不了（缺提示词）：不派子代理、不算失败次数，直接把节点标「阻塞」并写清原因。
  *
@@ -1380,37 +1343,8 @@ export async function disposeActivationSafe(
   timeoutMs = 5000,
   onTimeout?: () => void,
 ): Promise<{ timedOut: boolean }> {
-  if (act == null || typeof act.dispose !== 'function') return { timedOut: false }
-  const ms = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? Math.floor(timeoutMs)
-    : 5000
-
-  const disposePromise = Promise.resolve().then(() => act.dispose())
-  disposePromise.catch(() => { /* 忽略迟到或收尾阶段的 dispose 异常，防止 unhandledRejection */ })
-
-  return await new Promise<{ timedOut: boolean }>((resolve) => {
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try { onTimeout?.() } catch { /* 忽略超时回调异常 */ }
-      resolve({ timedOut: true })
-    }, ms)
-    disposePromise.then(
-      () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve({ timedOut: false })
-      },
-      () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve({ timedOut: false })
-      },
-    )
-  })
+  const { disposed } = await disposeActivationWithStatus(act, timeoutMs, onTimeout)
+  return { timedOut: !disposed }
 }
 
 export async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {

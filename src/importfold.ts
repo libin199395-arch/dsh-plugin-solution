@@ -12,6 +12,17 @@
 
 export const DEFAULT_IMPORT_MAX_TREE_DEPTH = 4
 
+/** 对齐与同名匹配通用的标题归一化：去 Markdown 井号、去自动编号、压空白；整串就是"第N章"时保留原文 */
+export function normTitle(s: string): string {
+  const t = s
+    .replace(/\r$/, '')
+    .trim()
+    .replace(/^#{1,9}\s+/, '')
+    .replace(/\s+/g, ' ')
+  const stripped = t.replace(/^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/, '').trim()
+  return stripped === '' ? t : stripped
+}
+
 export interface FoldableImportSection {
   i: number
   level: number
@@ -187,7 +198,7 @@ export function foldImportSections<T extends FoldableImportSection>(
 }
 
 /**
- * 统一的子树正文归拢纯函数（Prompt 267，供 `impmap.ts` 与 `routes/import.ts` 共享单源）：
+ * 统一的子树正文归拢纯函数（Prompt 267，供 `routes/project-import.ts` 等现代导入链路共用单源）：
  *  1. 超 `maxTreeDepth`（默认 4）级且未显式映射到节点/未拆出新建的深层标题，自动折入最近祖先；
  *  2. 已映射到 `task` 节点（或显式拆出新建）的章节，自动吸收子树内全部未单独映射且未拆出的后代子标题
  *     （遇到已映射到其他节点或被拆出新建的后代时，跳过该后代及其整棵子树，绝不重复写入）；

@@ -14,15 +14,14 @@ import type { DocFormatRecord } from '../formatlib.js'
 import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
 import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
-import { depsActionOf, freezeHint, freezeKind, idList, parseFreeze, REGEN_REASON_MANUAL, splitAffected, type FreezeSummary } from '../gatelogic.js'
-import { type PresetPlan, type PresetSel, type SlotsCtx, type SwThemeMode, type SwThemePref, TAB_KIND, type WorkImBridge } from './index-theme-host.js'
+import { depsActionOf, REGEN_REASON_MANUAL } from '../gatelogic.js'
+import { type SlotsCtx, type SwThemeMode, type SwThemePref, TAB_KIND, type WorkImBridge } from './index-theme-host.js'
 
 export function buildWorkActionsBlock1(ctx: { lastStateTextRef: { current: string }; path: any; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -113,7 +112,6 @@ export function buildWorkActionsBlock3(ctx: { cloudPullSeqInitRef: { current: nu
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -181,12 +179,23 @@ const loadUsage = async (): Promise<number> => {
   return { loadUsage, pollCloudAutoState, stateRunning }
 }
 
-export function buildWorkActionsBlock4(ctx: { audit: AuditData | null; freezeInfo: FreezeSummary | null; loadState: () => Promise<RState | null>; path: any; pending: Record<string, boolean>; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+const extractIdList = (v: unknown): string[] => {
+  if (!Array.isArray(v)) return []
+  const out: string[] = []
+  for (const it of v) {
+    const id = typeof it === 'string'
+      ? it
+      : (it != null && typeof it === 'object' ? (it as { id?: unknown }).id : '')
+    if (typeof id === 'string' && id !== '') out.push(id)
+  }
+  return out
+}
+
+export function buildWorkActionsBlock4(ctx: { audit: AuditData | null; path: any; pending: Record<string, boolean>; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -198,8 +207,8 @@ export function buildWorkActionsBlock4(ctx: { audit: AuditData | null; freezeInf
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refresh: () => Promise<void>; reloadAudit: () => Promise<void>; run: any; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFilter: (value: (FilterKey) | ((prev: FilterKey) => FilterKey)) => void; setFreezeInfo: (value: (FreezeSummary | null) | ((prev: FreezeSummary | null) => FreezeSummary | null)) => void; setRegen: (value: (boolean) | ((prev: boolean) => boolean)) => void; state: RState | null }) {
-  const { audit, freezeInfo, loadState, path, pending, post, props, refresh, reloadAudit, run, setBatchSel, setBatching, setFilter, setFreezeInfo, setRegen, state } = ctx
+}; refresh: () => Promise<void>; reloadAudit: () => Promise<void>; run: any; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFilter: (value: (FilterKey) | ((prev: FilterKey) => FilterKey)) => void; state: RState | null }) {
+  const { audit, path, pending, post, props, refresh, reloadAudit, run, setBatchSel, setBatching, setFilter, state } = ctx
 const sign = (id: string): void => { void post('/unit/sign', { ids: [id] }) }
   /**
    * 「依赖发生变化」重生成的理由：详情栏、待确认批量入口、批处理三处共用一句。
@@ -230,97 +239,6 @@ const sign = (id: string): void => { void post('/unit/sign', { ids: [id] }) }
   }
 
   /**
-   * §⑦ 确认（自动留底）（q10）：POST /unit/freeze。
-   * 后端没就绪（404/405）时如实说明，不假装成功；成功后按 changed.kind 给一句下一步提示。
-   */
-  const freezeUnit = async (id: string): Promise<void> => {
-    if (pending['freeze']) return
-    await run('freeze', async () => {
-      try {
-        const r = await fetch(API + '/unit/freeze', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ dialog: path, project: path, id }),
-        })
-        const txt = await r.text()
-        let j: Record<string, unknown> = {}
-        try { j = JSON.parse(txt) as Record<string, unknown> } catch { j = {} }
-        if (r.status === 404 || r.status === 405) {
-          console.warn('[solution] POST /unit/freeze 不可用（HTTP ' + r.status + '）：后端还没实现留底路由，清单暂时留底不了')
-          props.toast('后端还没有留底接口（HTTP ' + r.status + '），清单暂时留底不了')
-          return
-        }
-        // 留底失败必须说清原因（门禁不过 / 清单校验不过 / 清单文件不在），不能只弹个 HTTP 码
-        if (!r.ok || j.ok !== true) { props.toast('不能留底：' + String(j.error ?? ('HTTP ' + r.status))); return }
-        // 幂等：内容没变时后端回 {noop:true, version}
-        if (j.noop === true) {
-          props.toast('内容未变，不升版（仍是基线 v' + String(typeof j.version === 'number' ? j.version : '?') + '）')
-          return
-        }
-        const res = parseFreeze(j)
-        if (res == null) { props.toast('留底返回里没有 baseline，版本没记上'); return }
-        // 留底在服务端已经把"自动退"的那一档置了 planned（stale.planned），"待确认"那一档只标 reconfirm；
-        // ⚠️ changed.structure 里是清单行键，不是节点 id —— 受影响节点只认 stale.planned / stale.reconfirm。
-        const after = (await loadState()) ?? state
-        const ids = [...new Set([...res.retreated, ...res.reconfirm])]
-        const candidate = res.reconfirm.length > 0 ? res.reconfirm : ids
-        const split = splitAffected(candidate, after?.units ?? [])
-        const counts = (res.retreated.length + res.reconfirm.length > 0)
-          ? { retreated: res.retreated.length, reconfirm: res.reconfirm.length }
-          : (split.retreated.length > 0
-            ? { retreated: split.retreated.length, reconfirm: split.todo.length + split.skip.length }
-            : undefined)
-        const hint = freezeKind(res.changed) === 'none' && res.version <= 1
-          ? '已建立首版基线（v' + String(res.version) + '，' + String(res.items) + ' 行）'
-          : freezeHint(res, counts)
-        const head = res.version > 0
-          ? '基线 v' + String(res.version) + ' 已留底（' + (res.sha8 === '' ? 'sha 未知' : res.sha8) + '）'
-          : '清单已留底'
-        props.toast(head + ' · ' + hint)
-        setFreezeInfo({
-          version: res.version,
-          sha8: res.sha8,
-          hint,
-          ids,
-          todo: split.todo,
-          retreated: counts?.retreated ?? split.retreated.length,
-          skip: split.skip.length,
-          skipIds: split.skip,
-          items: res.items,
-        })
-        // T-23：留底会改一批节点的基线/待重确认 → 审计数据立刻重拉（顶部数字与详情一起更新）
-        await reloadAudit()
-      } catch (e) {
-        props.toast(e instanceof Error ? e.message : String(e))
-      }
-    })
-  }
-
-  /**
-   * §⑥/§⑦「重生成受影响项」：把还没重新生成的**普通节点实例**批量重新生成待生成。
-   * 现有接口里唯一能"批量退 planned + phase=rework + reconfirm=content"的是 POST /unit/reject（打回）——
-   * 就调它，不另造 /unit/retreat；人工/表单节点不走这条（打回会把它们置 blocked），列为"需逐项点"。
-   */
-  const regenAffected = async (): Promise<void> => {
-    const info = freezeInfo
-    if (info == null || info.todo.length === 0 || pending['regen']) return
-    await run('regen', async () => {
-      try {
-        const reason = '建设内容清单口径变更：按留底后的新基线重跑（structure）'
-        const j = await apiPost<Record<string, unknown>>(API + '/unit/reject', { dialog: path, project: path, ids: info.todo, reasons: [reason] })
-        if (j.ok !== true) { props.toast(String(j.error ?? '请求失败')); return }
-        const done = idList(j.rejected)
-        props.toast('已重新生成 ' + String(done.length) + ' 个节点待重生成；用顶部「开工」按批派工'
-          + (info.skip > 0 ? '；另有 ' + String(info.skip) + ' 个（人工/表单）需逐项点' : ''))
-        setRegen(false)
-        setFreezeInfo(null)
-        await refresh()
-      } catch (e) {
-        props.toast(e instanceof Error ? e.message : String(e))
-      }
-    })
-  }
-
-  /**
    * v0.24.6：依赖发生变化（上游版本过期）的节批量退回待生成 —— 与「待确认」同一档处理。
    * 复用 /unit/reject（现有唯一能批量 planned+rework+reconfirm 的接口），不新造接口。
    */
@@ -333,7 +251,7 @@ const sign = (id: string): void => { void post('/unit/sign', { ids: [id] }) }
       try {
         const j = await apiPost<Record<string, unknown>>(API + '/unit/reject', { dialog: path, project: path, ids, reasons: [DEPS_REGEN_REASON], autoRun: true, regen: true })
         if (j.ok !== true) { props.toast(String(j.error ?? '请求失败')); return }
-        const done = idList(j.rejected)
+        const done = extractIdList(j.rejected)
         const auto = Array.isArray(j.autoRun) ? j.autoRun.map(String) : []
         props.toast(j.queued === true
           ? '当前并发槽位已满，已加入队列，空闲后自动开跑'
@@ -379,7 +297,7 @@ const sign = (id: string): void => { void post('/unit/sign', { ids: [id] }) }
           dialog: path, project: path, ids, reasons: [REGEN_REASON_MANUAL], autoRun: true, regen: true,
         })
         if (j.ok !== true) { props.toast(String(j.error ?? '请求失败')); return }
-        const done = idList(j.rejected)
+        const done = extractIdList(j.rejected)
         const auto = Array.isArray(j.autoRun) ? j.autoRun.map(String) : []
         const skipped = Array.isArray(j.skipped) ? j.skipped.length : 0
         props.toast(j.queued === true
@@ -401,7 +319,7 @@ const sign = (id: string): void => { void post('/unit/sign', { ids: [id] }) }
   // ⚠️ 所有 hooks 必须在任何 return 之前 —— 否则 React #310（hooks 数量不一致）
   const units = state?.units ?? []
   const nodes = state?.nodes ?? []
-  return { complete, doBatchRegen, doBatchRegenPicked, doBatchSign, freezeUnit, gen, nodes, regenAffected, regenBy, regenDeps, reject, sign, units }
+  return { complete, doBatchRegen, doBatchRegenPicked, doBatchSign, gen, nodes, regenBy, regenDeps, reject, sign, units }
 }
 
 export function buildWorkActionsBlock5(ctx: { all: any; closedRef: { current: boolean }; filter: FilterKey; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; path: any; props: {
@@ -409,7 +327,6 @@ export function buildWorkActionsBlock5(ctx: { all: any; closedRef: { current: bo
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -581,12 +498,11 @@ const pickSearchHit = (item: SearchResultItem, occurrence: number): void => {
   return { closeSel, lastSelId, moduleOptions, openPick, pickSearchHit }
 }
 
-export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; freezeUnit: (id: string) => Promise<void>; gen: (id: string) => void; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openPick: (id: string, pasteHint?: boolean) => void; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; presetErr: string; presetPlan: PresetPlan | null; presetSel: PresetSel; props: {
+export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; gen: (id: string) => void; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openPick: (id: string, pasteHint?: boolean) => void; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
   onBack: () => void
-  startLib?: boolean
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
@@ -598,8 +514,8 @@ export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | nu
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPresetErr: (value: (string) | ((prev: string) => string)) => void; setPresetPlan: (value: (PresetPlan | null) | ((prev: PresetPlan | null) => PresetPlan | null)) => void; setPresetSel: (value: (PresetSel) | ((prev: PresetSel) => PresetSel)) => void; setRegen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void }) {
-  const { activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, freezeUnit, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, presetErr, presetPlan, presetSel, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setPresetErr, setPresetPlan, setPresetSel, setRegen, setSearchOpen, setSel, sign, state, units, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview } = ctx
+}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void }) {
+  const { activeSearch, all, audit, auditErr, busyAny, complete, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview } = ctx
 const selNode = all.find((n) => n.id === sel) ?? null
   /**
    * 会挡合稿的受影响节（只算 content/missing，按节去重）。
@@ -651,13 +567,6 @@ const selNode = all.find((n) => n.id === sel) ?? null
   const searchesTotal = Object.values(usage).reduce((s, u) => s + (Number.isFinite(u.searches) ? (u.searches ?? 0) : 0), 0)
   const fetchesTotal = Object.values(usage).reduce((s, u) => s + (Number.isFinite(u.fetches) ? (u.fetches ?? 0) : 0), 0)
   const toolTotal = Object.values(usage).reduce((s, u) => s + (Number.isFinite(u.toolCost) ? (u.toolCost ?? 0) : 0), 0)
-  /**
-   * 开工前必须先补的节点（v0.45.2）：缺产物路径，或**正文节**缺卡。
-   * 卡只对 `s###` 正文节是必需的；q12 这类生成的工序节点没有节卡，
-   * 服务端四池只要求 output —— 以前按「所有节点缺卡都算」会把开工按钮锁死。
-   */
-  const needFill = units.filter((u) => u.status !== 'done' && u.status !== 'canceled' && !u.waitsHuman
-    && (u.output === '' || (u.card === '' && /^s\d+$/.test(u.id)))).length
   const ready = state?.ready ?? []
   /** R12：开工一次跑到底，按钮上的数字是"还有多少节能派"，不是"这一波派几个" */
   const dispatchable = Math.max(ready.length, state?.dispatchable ?? 0)
@@ -704,260 +613,6 @@ const selNode = all.find((n) => n.id === sel) ?? null
 
   /** 合稿是否在跑（服务端 finishedAt 为空即视为进行中） */
   const assembling = state?.lastAssemble != null && state.lastAssemble.finishedAt == null
-
-  /** 「重生成受影响项」清单里的一行：点一下选中该节点并收起弹层（清单不是只读的摆设） */
-  const regenRow = (id: string): unknown => {
-    const n = all.find((x) => x.id === id) ?? null
-    return h('button', {
-      className: 'sw-regen-row',
-      key: id,
-      title: n == null ? '项目里已经没有这个节点' : n.title + '（点一下跳到它）',
-      onClick: () => { setSel(id); setRegen(false) },
-    },
-      h('span', { className: 'i' }, id),
-      h('span', { className: 't' }, n?.title ?? '（项目里没有这个节点）'),
-      h('span', { className: 's' }, n == null ? '—' : (n.stageText ?? n.stage)),
-    )
-  }
-
-  /**
-   * 「采纳库变更（已冻结）」第一步：POST /preset/refresh { dryRun:true } 只拿**四组计划**（不写盘）。
-   * 没变化就直接说清（不弹一个没内容可确认的弹层）；旧项目/无场景模式把原因一并说掉。
-   */
-  const planPresetRefresh = async (): Promise<void> => {
-    if (pending['preset']) return
-    await run('preset', async () => {
-      try {
-        const r = await fetch(API + '/preset/refresh', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ dialog: path, project: path, dryRun: true }),
-        })
-        const txt = await r.text()
-        let j: PresetPlan & { error?: string; errors?: string[]; version?: number } = {} as PresetPlan & { error?: string; errors?: string[] }
-        try { j = JSON.parse(txt) as typeof j } catch { props.toast('HTTP ' + r.status + '：' + txt.slice(0, 140)); return }
-        if (!r.ok || j.ok !== true) {
-          props.toast('不能采纳库变更（已冻结）：' + String(j.error ?? ('HTTP ' + r.status)))
-          return
-        }
-        if (j.changed === 0) {
-          const extra = j.mode === 'no-lock' ? '（旧项目没有 lock，版本/内容差异判断不了；先 /lock/migrate）' : ''
-          props.toast('没有可升级的项：结构 0 / 版本 0 / 内容 0 / 开关 0' + extra)
-          return
-        }
-        setPresetErr('')
-        setPresetPlan(j)
-        setPresetSel(presetSelOf(j))
-      } catch (e) {
-        props.toast(e instanceof Error ? e.message : String(e))
-      }
-    })
-  }
-
-  /** 弹层初始勾选：结构有差异就勾、每个版本 key 都勾、开关按**当前生效值**（改了就提交） */
-  function presetSelOf(plan: PresetPlan): PresetSel {
-    const keys: Record<string, boolean> = {}
-    for (const v of plan.versions) keys[v.key] = true
-    const slots: Record<string, boolean> = {}
-    for (const s of plan.slots) slots[s.id] = s.enabled
-    return { structure: plan.structure.count > 0, keys, slots }
-  }
-
-  /** 这次要点名采纳哪些项（空 = 什么都没选） */
-  const presetApplyOf = (plan: PresetPlan, sel: PresetSel): { structure?: true; keys?: string[]; slots?: Record<string, boolean> } => {
-    const apply: { structure?: true; keys?: string[]; slots?: Record<string, boolean> } = {}
-    if (sel.structure && plan.structure.count > 0) apply.structure = true
-    const keys = plan.versions.filter((v) => sel.keys[v.key] === true).map((v) => v.key)
-    if (keys.length > 0) apply.keys = keys
-    const slots: Record<string, boolean> = {}
-    for (const s of plan.slots) {
-      const want = sel.slots[s.id]
-      if (want === undefined || want === s.enabled) continue
-      slots[s.id] = want
-    }
-    if (Object.keys(slots).length > 0) apply.slots = slots
-    return apply
-  }
-
-  /**
-   * 「采纳库变更（已冻结）」第二步：把勾选的点名项发回去（`apply`）。
-   * 服务端重算一遍再落盘（计划与确认之间项目可能变过）；`remaining` 告诉人还剩多少没处理。
-   */
-  const applyPresetUpgrade = async (): Promise<void> => {
-    if (pending['presetApply'] || presetPlan == null) return
-    const apply = presetApplyOf(presetPlan, presetSel)
-    if (Object.keys(apply).length === 0) { props.toast('先勾选要采纳的项'); return }
-    await run('presetApply', async () => {
-      setPresetErr('')
-      try {
-        const r = await fetch(API + '/preset/refresh', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ dialog: path, project: path, apply }),
-        })
-        const txt = await r.text()
-        let j: Partial<PresetPlan> & { ok?: boolean; error?: string; errors?: string[]; changed?: number; remaining?: number; versions?: string[]; skipped?: Array<{ key: string }>; reconfirm?: string[] } = {}
-        try { j = JSON.parse(txt) as typeof j } catch { setPresetErr('HTTP ' + r.status + '：' + txt.slice(0, 140)); return }
-        if (!r.ok || j.ok !== true) {
-          const errs = Array.isArray(j.errors) && j.errors.length > 0 ? '\n- ' + j.errors.join('\n- ') : ''
-          setPresetErr(String(j.error ?? ('HTTP ' + r.status)) + errs)
-          return
-        }
-        const n = j.changed ?? 0
-        const left = j.remaining ?? 0
-        const skipped = Array.isArray(j.skipped) && j.skipped.length > 0 ? '；跳过 ' + String(j.skipped.length) + ' 个 key（已升过）' : ''
-        const rec = Array.isArray(j.reconfirm) && j.reconfirm.length > 0 ? '；' + String(j.reconfirm.length) + ' 个已完成节点标为待重新确认' : ''
-        props.toast(n === 0
-          ? '没有变化：选中的项都已经升过了' + skipped
-          : '已采纳 ' + String(n) + ' 项' + (left > 0 ? '，还剩 ' + String(left) + ' 项' : '，已全部处理') + skipped + rec)
-        setPresetPlan(null)
-        setPresetSel({ structure: false, keys: {}, slots: {} })
-        await refresh()
-        // T-23：采纳库变更会改依赖指纹 → 顶部「N 个节点依赖发生变化」立刻重算，不用刷新页面
-        await reloadAudit()
-      } catch (e) {
-        setPresetErr(e instanceof Error ? e.message : String(e))
-      }
-    })
-  }
-
-  /**
-   * 「采纳库变更（已冻结）」弹层（D 批，v0.25.0）：**四组差异一目了然，勾哪项才改哪项**。
-   *
-   * - 结构组：一个总勾选（新增/取消/换父/改标题的清单都列出来）；
-   * - 节点版本组：一个 key 一行（`a → b` + 等级 + 影响的节点 + 会变的字段），默认全勾；
-   * - 内容组：**只读**——有项目覆盖的节点去「节点库变更总览」逐段采纳，升级不覆盖项目覆盖；
-   * - 开关组：optional slot 的启用勾选（预置当前生效值，改动才提交）。
-   *
-   * 没有可勾的组就不渲染那一段（空态在 `planPresetRefresh` 里已经 toast 说清）。
-   */
-  const presetSheet = presetPlan == null ? null : (() => {
-    const plan = presetPlan
-    const apply = presetApplyOf(plan, presetSel)
-    const pickedStructure = apply.structure === true ? plan.structure.count : 0
-    const pickedKeys = apply.keys?.length ?? 0
-    const pickedSlots = Object.keys(apply.slots ?? {}).length
-    const picked = pickedStructure + pickedKeys + pickedSlots
-    const ids = (arr: string[], max = 8): string => arr.length <= max
-      ? arr.join('、')
-      : arr.slice(0, max).join('、') + ' 等 ' + String(arr.length) + ' 个'
-    const badge = (text: string, cls?: string): unknown =>
-      h('span', { className: 'sw-cmp-badge' + (cls != null && cls !== '' ? ' ' + cls : '') }, text)
-    const hint = (text: string): unknown => h('div', { className: 'sw-cmp-note' }, text)
-    const modeLine = plan.mode === 'lock'
-      ? h('div', { className: 'sw-form-hint' },
-        '按项目内 lock 逐项升级：场景 ' + (plan.framework.boardVersion === '' ? '未记' : 'v' + plan.framework.boardVersion)
-        + ' → v' + plan.framework.currentVersion
-        + (plan.library.counts.defs > 0 ? '；节点库 ' + String(plan.library.counts.defs) + ' 个节点 / ' + String(plan.library.counts.md) + ' 份正文' : ''))
-      : plan.mode === 'no-lock'
-        ? h('div', { className: 'sw-warn', role: 'alert' },
-          '这份项目没有 lock：版本与内容差异判断不了，只能处理结构组。要按版本/内容升级，先 POST /lock/migrate（先 dryRun）。')
-        : h('div', { className: 'sw-form-hint' }, '这个场景没有可用的实例：只按旧场景整表比对结构（版本组/内容组/开关组不适用）。')
-    const structureBox = plan.structure.count === 0 ? null : h('div', null,
-      h('label', { className: 'sw-cmp-ck' },
-        h('input', {
-          type: 'checkbox',
-          checked: presetSel.structure,
-          disabled: pending['presetApply'],
-          onChange: () => setPresetSel((s) => ({ ...s, structure: !s.structure })),
-        }),
-        h('span', { className: 'sw-cmp-op' }, '采纳结构改动（' + String(plan.structure.count) + ' 项）'),
-      ),
-      plan.structure.added.length === 0 ? null : hint('新增：' + ids(plan.structure.added.map((x) => x.id + ' ' + (x.title === '' ? x.type : x.title)))),
-      plan.structure.canceled.length === 0 ? null : hint('取消（保留生成内容与运行记录）：' + ids(plan.structure.canceled.map((x) => x.id + ' ' + x.title))),
-      plan.structure.moved.length === 0 ? null : hint('换父：' + ids(plan.structure.moved.map((x) => x.id + ' ' + (x.from ?? '根') + ' → ' + (x.to ?? '根')))),
-      plan.structure.retitled.length === 0 ? null : hint('改标题：' + ids(plan.structure.retitled.map((x) => x.id + ' ' + x.from + ' → ' + x.to))),
-    )
-    const versionBox = plan.versions.length === 0 ? null : h('div', null,
-      h('div', { className: 'sw-form-hint' }, '节点版本（勾选的 key 会按库里当前定义刷新作用层字段；运行态与生成内容不动）：'),
-      h('div', { className: 'sw-cmp-list' },
-        ...plan.versions.map((v) => h('div', { className: 'sw-cmp-row', key: v.key },
-          h('input', {
-            type: 'checkbox',
-            checked: presetSel.keys[v.key] === true,
-            disabled: pending['presetApply'],
-            'aria-label': '升级 ' + v.key,
-            onChange: () => setPresetSel((s) => ({ ...s, keys: { ...s.keys, [v.key]: !(s.keys[v.key] === true) } })),
-          }),
-          h('div', { className: 'sw-cmp-main' },
-            h('span', { className: 'sw-cmp-title' }, v.key + '：' + (v.from === '' ? '未记' : v.from) + ' → ' + v.to),
-            h('div', { className: 'sw-cmp-tags' },
-              badge(v.level === 'major' ? 'major（大版本）' : v.level === 'minor' ? 'minor（小版本）' : v.level === 'patch' ? 'patch（补丁）' : v.level === 'unknown' ? '版本未知' : '只换了内容指纹', v.level === 'major' ? 'new' : ''),
-              badge('影响 ' + String(v.ids.length) + ' 个节点'),
-              v.jsonChanged ? badge('库定义改过') : null,
-            ),
-            v.fields.length === 0
-              ? null
-              : h('span', { className: 'sw-cmp-sub' }, '字段：' + v.fields.map((f) => f.id + '（' + f.fields.join('/') + '）').join('；')),
-          ),
-        )),
-      ))
-    const contentBox = plan.content.length === 0 ? null : h('div', null,
-      h('div', { className: 'sw-form-hint' }, '内容（md 指纹变了）——只报告，不在这一步覆盖：'),
-      h('div', { className: 'sw-cmp-list' },
-        ...plan.content.slice(0, 20).map((c) => h('div', { className: 'sw-cmp-row', key: c.key },
-          h('div', { className: 'sw-cmp-main' },
-            h('span', { className: 'sw-cmp-title' }, c.key),
-            h('div', { className: 'sw-cmp-tags' },
-              ...c.ids.map((x) => badge(x.id + (x.override ? ' 有项目覆盖' : ' 跟随库'), x.override ? 'new' : '')),
-              c.manifestStale ? badge('清单没重生', 'new') : null,
-            ),
-            h('span', { className: 'sw-cmp-sub' },
-              c.ids.some((x) => x.override)
-                ? '有项目覆盖的节点去「本项目节点变更总览」逐个打开对比采纳；升级不会覆盖项目覆盖。'
-                : '这些节点没有项目覆盖：派工时自然用库里的新正文，不需要在这里操作。'),
-          ),
-        )),
-        plan.content.length > 20 ? hint('还有 ' + String(plan.content.length - 20) + ' 个 key 未列出（去「本项目节点变更总览」看全量）') : null,
-      ))
-    const slotBox = plan.slots.length === 0 ? null : h('div', null,
-      h('div', { className: 'sw-form-hint' }, '可选节开关（新建项目默认不含可选章/节；打开 = 按框架补建或复活成待生成，关闭 = 该节与子树标已取消）：'),
-      ...plan.slots.map((s) => h('label', { className: 'sw-cmp-ck', key: s.id },
-        h('input', {
-          type: 'checkbox',
-          checked: presetSel.slots[s.id] === true,
-          disabled: pending['presetApply'],
-          onChange: () => setPresetSel((st) => ({ ...st, slots: { ...st.slots, [s.id]: !(st.slots[s.id] === true) } })),
-        }),
-        h('span', { className: 'sw-cmp-op' }, s.title + '（' + s.id + '）'),
-        h('span', { className: 'sw-hint' },
-          (s.enabled ? '当前开' : '当前关') + (s.canceled ? ' · 项目内已取消' : '') + (s.attention ? ' · 建议处理' : '')),
-      )),
-    )
-    return h(Sheet, {
-      key: 'preset-refresh',
-      title: '采纳库变更（已冻结）',
-      sub: '按 lock 逐项升级（不再整包覆盖）',
-      wide: true,
-      onClose: () => { if (!pending['presetApply']) { setPresetPlan(null); setPresetErr(''); setPresetSel({ structure: false, keys: {}, slots: {} }) } },
-      footer: h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-footl' },
-          '将采纳：结构 ' + String(pickedStructure) + ' · 版本 ' + String(pickedKeys) + ' · 开关 ' + String(pickedSlots)
-          + (plan.summary.content > 0 ? '；内容 ' + String(plan.summary.content) + ' 个 key 走「本项目节点变更总览」' : '')
-          + '。已产出的内容与确认状态不会丢，被取消的节点只标已取消、不删生成内容。'),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          className: 'sw-btn',
-          disabled: pending['presetApply'],
-          onClick: () => { setPresetPlan(null); setPresetErr(''); setPresetSel({ structure: false, keys: {}, slots: {} }) },
-        }, '取消'),
-        h('button', {
-          className: 'sw-btn pri',
-          disabled: pending['presetApply'] || picked === 0,
-          title: picked === 0 ? '先勾选要采纳的项' : '只落勾选的项（服务端会重算一遍再写盘）',
-          onClick: () => { void applyPresetUpgrade() },
-        }, pending['presetApply'] ? '应用中…' : '应用选中 ' + String(picked) + ' 项'),
-      ),
-    },
-      h('div', { className: 'sw-form2' },
-        modeLine,
-        ...plan.warnings.map((w, i) => h('div', { className: 'sw-warn', role: 'status', key: 'warn' + String(i) }, w)),
-        structureBox,
-        versionBox,
-        contentBox,
-        slotBox,
-        presetErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, presetErr),
-      ),
-    )
-  })()
 
   /**
    * P8：补充内容（文件）弹层的目标节点每次渲染都取当前 /state 的数据（不是打开那一刻的快照）——
@@ -1037,7 +692,7 @@ const selNode = all.find((n) => n.id === sel) ?? null
         })
         : selNode == null
           ? h(DetailEmpty, { nodes: all, last: lastSelId, onPick: pickSel })
-          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onFreeze: (id: string) => { void freezeUnit(id) }, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen }),
+          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen }),
     )
 
   const navIcon = (paths: string[]): unknown => h('svg', {
@@ -1049,7 +704,7 @@ const selNode = all.find((n) => n.id === sel) ?? null
   }, ...paths.map((d, i) => h('path', { key: i, d })))
 
   const reclaimable = !running && all.some((n) => n.status === 'doing')
-  const compactCtrl = !running && pausedUnits.length === 0 && !reclaimable && needFill === 0 && filter === ''
+  const compactCtrl = !running && pausedUnits.length === 0 && !reclaimable && filter === ''
   const costTitle = '累计耗费（折算值，不是账单）'
     + '\n模型 token：' + fmtNum(tokenTotal) + ' Tokens（输入 + 缓存命中 + 缓存写 + 输出），按 DeepSeek 官方价逐次折算 = ¥' + fmtCny(costTotal)
     + '\n按次工具：搜索 ' + fmtNum(searchesTotal) + ' 次 · 抓取 ' + fmtNum(fetchesTotal) + ' 次（各 5 元/千次）= ¥' + fmtCny(toolTotal)
@@ -1061,5 +716,5 @@ const selNode = all.find((n) => n.id === sel) ?? null
   const bodyDockStyle: Record<string, string> | undefined = imDockWidth > 0
     ? { '--sw-im-dock-w': String(imDockWidth) + 'px' }
     : undefined
-  return { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, needFill, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, planPresetRefresh, presetSheet, ready, regenRow, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes }
+  return { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes }
 }

@@ -661,23 +661,6 @@ export function buildScenarioUpgradeAssets(
   }
 }
 
-/** `/lock/migrate` 用的场景：body.scenario（目录或名字）> resolveBoardScenario(board, scenarioRoots) */
-export function scenarioForLock(deps: RouteDeps, board: Board, raw: string): { scenario: Scenario | null; why: string } {
-  if (raw !== '') {
-    if (isAbsolute(raw)) {
-      try { return { scenario: parseScenario(raw), why: '' } } catch (e) { return { scenario: null, why: '场景目录读不出来（' + raw + '）：' + errText(e) } }
-    }
-    const byName = resolveScenarioByName(deps, raw)
-    if (byName != null) return { scenario: byName, why: '' }
-    return { scenario: null, why: '找不到场景「' + raw + '」（scenarioRoots）' }
-  }
-  const ref = board.scenario
-  if (ref == null) return { scenario: null, why: '板子里没有 scenario 字段（历史板）' }
-  const resolved = resolveBoardScenario(board, deps.scenarioRoots)
-  if (resolved != null) return { scenario: resolved, why: '' }
-  return { scenario: null, why: '场景「' + (ref.name || ref.id || ref.dir || '未知') + '」不在 scenarioRoots 里' }
-}
-
 /**
  * 场景结构编辑（v0.45.0）：路径/解析/槽位规范化与校验的共用小工具。
  *

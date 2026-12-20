@@ -27,12 +27,12 @@ import { appendEvent, load, save, withLock } from '../store.js'
 import { existingMaterials, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from '../materials.js'
 import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
-import { attachmentBaseName, extractChatMessagesFromEvents, matchPendingToPersisted, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
+import { attachmentBaseName, extractChatMessagesFromEvents, extractTurnEndFromEvents, matchPendingToPersisted, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
 import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
 import { persistImSessionSeed, readImSessionSeed, resolveImSeedsDir } from '../imseeds.js'
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
-import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
+import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
 import { extractSubagentText } from './wave-runner.js'
 
 export interface SaveUnitNoteResult {
@@ -768,8 +768,22 @@ export async function sendImSessionMessage(
   const buildImSetup = (
     targetId: string,
     onCapturedCtx?: (ctx: unknown) => void,
+    sessionIdRef?: { current: string },
   ) => async (agentCtx: unknown): Promise<void> => {
     onCapturedCtx?.(agentCtx)
+    const boundSidRef = sessionIdRef ?? { current: targetId }
+    try {
+      const scopedBus = agentCtx as {
+        on?: (event: string, listener: (...args: unknown[]) => void) => (() => void) | void
+      } | null
+      if (scopedBus != null && typeof scopedBus.on === 'function') {
+        scopedBus.on('session/event', (...args: unknown[]) => {
+          try {
+            recordHostSessionEvent(args[0], args[1], boundSidRef.current || targetId)
+          } catch { /* 静默降级 */ }
+        })
+      }
+    } catch { /* 局部事件订阅不可用时静默降级 */ }
     try {
       await mountAgentPresetForSession({
         agentCtx,
@@ -865,6 +879,7 @@ export async function sendImSessionMessage(
     const hadRoleBeforeSeed = pluginSessionRoleOf(targetSid) != null
     registerPluginSession(targetSid, sessionRole)
     let seedCapturedCtx: unknown = undefined
+    const seedSidRef = { current: targetSid }
     try {
       const handle = await agents.create({
         sessionId: targetSid,
@@ -877,12 +892,13 @@ export async function sendImSessionMessage(
           seedLength: loadedSeed.events.length,
         },
         agentOptions,
-        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }),
+        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }, seedSidRef),
       })
       const extracted = agentOfHandle(handle)
       if (extracted != null) {
         const restoredAgent = extracted as Record<string, unknown>
         const actualSid = String(restoredAgent.id ?? targetSid).trim() || targetSid
+        seedSidRef.current = actualSid
         if (actualSid !== targetSid) {
           if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
             unregisterPluginSession(targetSid)
@@ -980,16 +996,18 @@ export async function sendImSessionMessage(
         const hadRoleBeforeResume = pluginSessionRoleOf(resumeTargetId) != null
         registerPluginSession(resumeTargetId, sessionRole)
         let resumeCapturedCtx: unknown = undefined
+        const resumeSidRef = { current: resumeTargetId }
         try {
           const handle = await agents.resume({
             resumeSessionId: resumeTargetId,
             agentOptions,
-            setup: buildImSetup(resumeTargetId, (ctx) => { resumeCapturedCtx = ctx }),
+            setup: buildImSetup(resumeTargetId, (ctx) => { resumeCapturedCtx = ctx }, resumeSidRef),
           })
           const extracted = agentOfHandle(handle)
           if (extracted != null) {
             agent = extracted as Record<string, unknown>
             const actualSid = String(agent.id ?? resumeTargetId).trim() || resumeTargetId
+            resumeSidRef.current = actualSid
             if (actualSid !== resumeTargetId) {
               if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
                 unregisterPluginSession(resumeTargetId)
@@ -1087,6 +1105,7 @@ export async function sendImSessionMessage(
       const hadRoleBeforeCreate = pluginSessionRoleOf(proposedId) != null
       registerPluginSession(proposedId, sessionRole)
       let createCapturedCtx: unknown = undefined
+      const createSidRef = { current: proposedId }
       let handle: unknown
       try {
         handle = await agents.create({
@@ -1098,7 +1117,7 @@ export async function sendImSessionMessage(
             delegationDepth: 1,
           },
           agentOptions,
-          setup: buildImSetup(proposedId, (ctx) => { createCapturedCtx = ctx }),
+          setup: buildImSetup(proposedId, (ctx) => { createCapturedCtx = ctx }, createSidRef),
         })
       } catch (createErr) {
         if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
@@ -1115,6 +1134,7 @@ export async function sendImSessionMessage(
       }
       agent = extracted as Record<string, unknown>
       sid = String(agent.id ?? proposedId)
+      createSidRef.current = sid
       if (sid !== proposedId) {
         if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
           unregisterPluginSession(proposedId)
@@ -1517,9 +1537,11 @@ export async function sendImSessionMessage(
       // 优先从内存 agent.session.events 新增区间提取 AI 回复与 uiActions（零磁盘刷盘延迟）
       let replyText = ''
       let replyUiActions: ChatMessageItem['uiActions']
+      let turnDeltaEvents: readonly unknown[] = []
       const curEvents = readAgentEvents()
       if (curEvents != null && curEvents.length > prevLen) {
-        const delta = extractChatMessagesFromEvents(curEvents.slice(prevLen), {
+        turnDeltaEvents = curEvents.slice(prevLen)
+        const delta = extractChatMessagesFromEvents(turnDeltaEvents, {
           projectDir: isHome ? undefined : opts.project,
           expectedModel: agentOptions.model,
           expectedReasoningEffort: agentOptions.reasoningEffort,
@@ -1543,7 +1565,8 @@ export async function sendImSessionMessage(
         try {
           const fallbackEvents = opts.readSessionEvents(sid)
           if (fallbackEvents.length > prevLen) {
-            const delta = extractChatMessagesFromEvents(fallbackEvents.slice(prevLen), { projectDir: isHome ? undefined : opts.project })
+            turnDeltaEvents = fallbackEvents.slice(prevLen)
+            const delta = extractChatMessagesFromEvents(turnDeltaEvents, { projectDir: isHome ? undefined : opts.project })
             const lastUserInDelta = (() => {
               for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
                 if (delta.messages[i]?.role === 'user') return i
@@ -1557,6 +1580,31 @@ export async function sendImSessionMessage(
             if (collectedActions.length > 0) replyUiActions = collectedActions
           }
         } catch { /* 回退读取失败静默忽略 */ }
+      }
+
+      const turnEnd = extractTurnEndFromEvents(turnDeltaEvents)
+      if (turnEnd.stopReason === 'error' && replyText === '' && !imAbortedSessions.has(sid)) {
+        const errMsg = turnEnd.errorMessage !== ''
+          ? turnEnd.errorMessage
+          : (turnEnd.kind === 'blocked'
+            ? '本轮请求被宿主前置策略拦截'
+            : '模型请求未完成，请检查模型配置或稍后重试')
+        imSessionErrors.set(sid, errMsg)
+        deps.log('im session turn ended with error', {
+          threadId: opts.threadId,
+          sessionId: sid,
+          kind: turnEnd.kind ?? 'error',
+          error: errMsg,
+        })
+        emitImEvent(storeProject, {
+          type: 'message',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'error',
+          error: errMsg,
+        })
+        return
       }
 
       const persistedChatAfterTurn = collectPersistedChat()

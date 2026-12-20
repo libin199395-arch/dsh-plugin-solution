@@ -294,3 +294,64 @@ export function parseInfoList(text: string): Record<string, string> {
   }
   return out
 }
+
+const FORM_SUMMARY_TYPE_LABELS: Record<string, string> = {
+  text: '单行文本',
+  textarea: '多行文本',
+  number: '数字',
+  date: '日期',
+  month: '年月',
+  select: '单选',
+  multiselect: '多选',
+  table: '动态表格',
+}
+
+/**
+ * 将 UnitForm 渲染为确定性、可读的字段结构摘要文本（前后端同源，供「查看节点库预设」左右对照）。
+ */
+export function formatFormPresetSummary(form: UnitForm): string {
+  const lines: string[] = []
+  lines.push(`表单标题：${(form.title ?? '').trim() || '（未命名表单）'}`)
+  if ((form.intro ?? '').trim() !== '') lines.push(`引导语：${form.intro!.trim()}`)
+  if ((form.materials ?? '').trim() !== '') lines.push(`材料上传提示：${form.materials!.trim()}`)
+  lines.push(`变量共享：${form.exposeVars === false ? '关闭' : '开启（全局可用）'}`)
+  lines.push(`字段总数：${form.fields.length}`)
+
+  const groupOrder: string[] = []
+  const byGroup = new Map<string, typeof form.fields>()
+  for (const f of form.fields) {
+    const g = (f.group ?? '').trim()
+    if (!byGroup.has(g)) {
+      byGroup.set(g, [])
+      groupOrder.push(g)
+    }
+    byGroup.get(g)!.push(f)
+  }
+
+  for (const g of groupOrder) {
+    lines.push('')
+    lines.push(`【${g === '' ? '未分组' : g}】`)
+    for (const f of byGroup.get(g) ?? []) {
+      const typeLbl = FORM_SUMMARY_TYPE_LABELS[f.type] ?? f.type
+      const tags: string[] = [typeLbl]
+      if (f.required === true) tags.push('必填')
+      if ((f.unit ?? '').trim() !== '') tags.push(`单位：${f.unit!.trim()}`)
+      if (f.system === true) tags.push('系统字段')
+      if (f.wide === true) tags.push('通栏')
+      let line = `- ${f.label}（${f.key}）[${tags.join(' / ')}]`
+      if ((f.default ?? '').trim() !== '') line += ` 默认：${f.default!.trim()}`
+      if ((f.type === 'select' || f.type === 'multiselect') && Array.isArray(f.options) && f.options.length > 0) {
+        line += ` 选项：${f.options.join('、')}`
+      }
+      if (f.type === 'table' && Array.isArray(f.columns) && f.columns.length > 0) {
+        const cols = f.columns.map((c) => `${c.label}(${c.key}${c.unit ? '/' + c.unit : ''}${c.required ? '*' : ''})`)
+        line += ` 列：${cols.join('，')}`
+      }
+      if (f.showIf != null) {
+        line += ` 联动：${f.showIf.key} ∈ [${f.showIf.in.join(' / ')}]`
+      }
+      lines.push(line)
+    }
+  }
+  return lines.join('\n')
+}

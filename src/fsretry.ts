@@ -11,18 +11,57 @@
  * 为什么不放在测试侧：用户的项目目录同样可能在 OneDrive/杀软下面，写盘抖一下不该让"保存失败"。
  */
 import { randomBytes } from 'node:crypto'
-import { existsSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 
 const RETRYABLE = new Set(['EBUSY', 'EPERM', 'EACCES'])
 
+let sleepInt32: Int32Array | null | undefined
+
 function sleepSync(ms: number): void {
-  const until = Date.now() + ms
-  while (Date.now() < until) { /* spin：调用点都在同步路径上，不引入 Promise 改变时序 */ }
+  const wait = Math.max(1, Math.trunc(ms))
+  try {
+    if (sleepInt32 === undefined) {
+      sleepInt32 = typeof SharedArrayBuffer === 'function' && typeof Atomics?.wait === 'function'
+        ? new Int32Array(new SharedArrayBuffer(4))
+        : null
+    }
+    if (sleepInt32 != null) {
+      Atomics.wait(sleepInt32, 0, 0, wait)
+      return
+    }
+  } catch {
+    sleepInt32 = null
+  }
+  const until = Date.now() + wait
+  while (Date.now() < until) { /* fallback spin：仅在不支持 SharedArrayBuffer / Atomics.wait 环境回退 */ }
 }
 
 function isRetryable(e: unknown): boolean {
   const code = (e as { code?: string }).code
   return code != null && RETRYABLE.has(code)
+}
+
+/** 读文件（带瞬时锁重试）：仅对 EBUSY/EPERM/EACCES 重试，ENOENT 等非锁错误立即原样抛出。 */
+export function readFileSyncRetry(file: string, encoding: BufferEncoding, attempts?: number, waitMs?: number): string
+export function readFileSyncRetry(file: string, encoding?: undefined, attempts?: number, waitMs?: number): Buffer
+export function readFileSyncRetry(
+  file: string,
+  encoding?: BufferEncoding,
+  attempts = 5,
+  waitMs = 40,
+): string | Buffer {
+  let last: unknown
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      if (encoding != null) return readFileSync(file, encoding)
+      return readFileSync(file)
+    } catch (e) {
+      last = e
+      if (!isRetryable(e)) throw e
+      if (i < attempts - 1) sleepSync(waitMs)
+    }
+  }
+  throw last
 }
 
 /** 写文件（带瞬时锁重试）。参数与 `writeFileSync` 一致。 */

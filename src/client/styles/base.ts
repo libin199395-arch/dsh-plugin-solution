@@ -449,7 +449,7 @@ export const BASE_CSS = `
 .sw-mini.pri{background:var(--sw-pri-bg);border-color:var(--sw-pri-bg);color:#fff;font-weight:600}
 .sw-mini.pri:hover:not(:disabled){background:var(--sw-pri-hov);border-color:var(--sw-pri-hov);color:#fff}
 /* Prompt 120：全站实心底色按钮统一 1px 边框占位、border-box 与零常态外扩投影，确保与同排白底普通按钮像素级等高 */
-.sw-btn.pri,.sw-btn.blue,.sw-btn.danger,.sw-btn.danger.solid,.sw-mini.pri,.sw-mini.danger,.sw-mini.danger.solid,.sw-imp-btn.pri,.sw-imp-btn.danger,.sw-ap-pri,.sw-h1.sw-h1-proj .sw-h1-pri{border-width:1px;border-style:solid;box-sizing:border-box;box-shadow:none}
+.sw-btn.pri,.sw-btn.blue,.sw-btn.danger,.sw-btn.danger.solid,.sw-mini.pri,.sw-mini.danger,.sw-mini.danger.solid,.sw-ap-pri,.sw-h1.sw-h1-proj .sw-h1-pri{border-width:1px;border-style:solid;box-sizing:border-box;box-shadow:none}
 .sw-home-acts .sw-btn,.sw-home-empty-acts .sw-btn{height:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0 12px;font-size:13px;line-height:1;box-sizing:border-box;box-shadow:none}
 .sw-mini:disabled{background:var(--sw-btn-off-bg);border-color:var(--sw-btn-off-bd);color:var(--sw-btn-off-fg);opacity:.48;cursor:not-allowed;box-shadow:none}
 /* 2026-11-24（老板：字体改为黑色）：首页「已有项目」标题行的两个按钮用墨色字；悬停仍给浅灰底 */
@@ -825,7 +825,7 @@ export const BASE_CSS = `
 .sw-panel-h-titlewrap{flex:1 1 140px;min-width:0}
 .sw-panel-h-titlewrap .sw-hdr-submeta{flex-wrap:wrap;row-gap:3px;overflow:visible;white-space:normal}
 .sw-panel-h-titlewrap .sw-panel-title{font-size:15.5px;font-weight:700;line-height:1.25}
-.sw-toolbar-row,.sw-sheet-h,.sw-sheet-f,.sw-rev-head,.sw-vc-head,.sw-imp-mhead,.sw-imp-mfoot{gap:8px}
+.sw-toolbar-row,.sw-sheet-h,.sw-sheet-f,.sw-rev-head,.sw-vc-head{gap:8px}
 .sw-sheet-h>.sw-sheet-t{white-space:nowrap;flex:none}
 .sw-toolbar-row>.sw-btn,.sw-toolbar-row>.sw-mini,.sw-toolbar-row>button,.sw-toolbar-row>select,.sw-toolbar-row>.sw-seg,.sw-toolbar-row>.sw-nlm-vseg,
 .sw-sheet-h>.sw-btn,.sw-sheet-h>.sw-mini,.sw-sheet-h>button,.sw-sheet-h>select,.sw-sheet-h>.sw-seg,.sw-sheet-h>.sw-nlm-vseg,.sw-sheet-h .sw-edseg,
@@ -836,7 +836,7 @@ export const BASE_CSS = `
 .sw-vc-head>.sw-btn,.sw-vc-head>.sw-mini,.sw-vc-head>button,.sw-vc-head>select,.sw-vc-head>.sw-seg,.sw-vc-head>.sw-nlm-vseg,
 .sw-hscroll.is-bar>.sw-hscroll-inner>.sw-btn,.sw-hscroll.is-bar>.sw-hscroll-inner>.sw-mini,.sw-hscroll.is-bar>.sw-hscroll-inner>button,.sw-hscroll.is-bar>.sw-hscroll-inner>select,.sw-hscroll.is-bar>.sw-hscroll-inner>.sw-seg,.sw-hscroll.is-bar>.sw-hscroll-inner>.sw-nlm-vseg{height:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;line-height:1;white-space:nowrap;flex-shrink:0}
 .sw-sheet-h>.sw-x,.sw-rev-head .sw-x,.sw-vc-head>.sw-x,.sw-toolbar-row>.sw-x{width:var(--sw-bar-h,32px);height:var(--sw-bar-h,32px);min-width:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0;flex-shrink:0}
-.sw-rev-dhead>.sw-x,.sw-ap-edithd>.sw-x,.sw-imp-mhead>.sw-x{width:var(--sw-bar-h,32px);height:var(--sw-bar-h,32px);min-width:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0;flex-shrink:0}
+.sw-rev-dhead>.sw-x,.sw-ap-edithd>.sw-x{width:var(--sw-bar-h,32px);height:var(--sw-bar-h,32px);min-width:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0;flex-shrink:0}
 .sw-covlib-subbar,.sw-ap-bar,.sw-hscroll{gap:var(--sw-bar-gap,6px)}
 .sw-covlib-subbar .sw-btn,.sw-covlib-subbar .sw-mini,.sw-covlib-subbar select,.sw-covlib-subbar .sw-seg,.sw-covlib-subbar .sw-nlm-vseg,.sw-covlib-subbar .sw-edseg,
 .sw-ap-bar>.sw-btn,.sw-ap-bar>.sw-mini,.sw-ap-bar>button,.sw-ap-bar>select,.sw-ap-bar>.sw-seg,.sw-ap-bar>.sw-ap-seg,
@@ -896,7 +896,7 @@ export const BASE_CSS = `
 .sw-info-help-text{color:#475569;font-size:12.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
 /* 手机窄屏（<=768px）：隐藏模块树依赖副行、压缩顶栏/页签垂直留白、将控制条合并为单行 30px 横向可滑条 */
 @media (max-width:768px){
-  .sw-toolbar-row,.sw-sheet-h,.sw-sheet-f,.sw-rev-head,.sw-vc-head,.sw-imp-mhead,.sw-imp-mfoot{gap:var(--sw-bar-gap,6px)}
+  .sw-toolbar-row,.sw-sheet-h,.sw-sheet-f,.sw-rev-head,.sw-vc-head{gap:var(--sw-bar-gap,6px)}
   .sw-hscroll-wrap{overflow:hidden}
   .sw-hscroll{overflow-x:auto;overflow-y:hidden}
   .sw-workhead-hs .sw-hscroll-inner{display:inline-flex;width:auto;min-width:100%}

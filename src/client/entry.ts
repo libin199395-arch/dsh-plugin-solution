@@ -31,7 +31,7 @@ import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilter
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
-import { HomeTopbarMobileQuick, HomeTopbarMoreMenu, type HomeTopbarMoreItem } from './home-topbar-more.js'
+import { HomeTopbarGroupMenu, HomeTopbarMobileQuick, partitionHomeTopbarItems, type HomeTopbarMoreItem } from './home-topbar-more.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
@@ -62,7 +62,6 @@ import { ImportProjectModal } from './entry-import.js'
 
 /** 入口屏：选场景 → 建项目；或打开已有项目。没有当前项目时显示。 */
 export interface OpenProjectOpts {
-  lib?: boolean
   deliverableId?: string
   view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
 }
@@ -208,6 +207,8 @@ export function Entry(props: {
   const [importProjOpen, setImportProjOpen] = useState(false)
   /** 首页「插件配置」弹窗（整合双向隔离边界、外部工具权限与项目写手/审稿并发） */
   const [pluginConfigOpen, setPluginConfigOpen] = useState(false)
+  /** 首页顶栏桌面端分组下拉菜单展开态（互斥） */
+  const [openNavGroup, setOpenNavGroup] = useState<string | null>(null)
   /** v0.25.0：待删除的场景（二次确认弹层）+ 失败原因 */
   const [scnDel, setScnDel] = useState<ScenarioView | null>(null)
   const [scnDelErr, setScnDelErr] = useState('')
@@ -939,18 +940,19 @@ export function Entry(props: {
     { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', badge: String(scenarios.length), disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
     { id: 'nodes', label: '节点管理', iconPath: 'M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z', disabled: loading, title: '节点管理：浏览/编辑全局节点配置（影响所有项目）', onClick: () => setLibMgr(true) },
     { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => setKbLibOpen(true) },
-    { id: 'originals', label: '原件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', tabletOverflow: true, title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
-    { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', tabletOverflow: true, title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
+    { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
     { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
-    { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', tabletOverflow: true, title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
-    { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', tabletOverflow: true, title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
-    { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', tabletOverflow: true, title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
+    { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
+    { id: 'originals', label: '原件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
+    { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
+    { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
     { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
-    { id: 'plugin-config', label: '插件配置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', tabletOverflow: true, title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限', onClick: () => setPluginConfigOpen(true) },
+    { id: 'plugin-config', label: '插件配置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限', onClick: () => setPluginConfigOpen(true) },
   ]
+  const topbarPartition = partitionHomeTopbarItems(topbarMoreItems)
 
   return h('div', { className: 'sw-entry' },
-    // 顶部单行导航栏（不与宿主左侧栏冲突）
+    // 顶部单行导航栏（3 颗高频直达 + 2 个分组下拉菜单 + 右侧云同步与主题状态区）
     h('header', { className: 'sw-home-topbar', 'aria-label': '工作台导航' },
       h('div', { className: 'sw-home-topbar-l' },
         h('span', { className: 'sw-home-brand-t' }, '方案工作台'),
@@ -961,105 +963,43 @@ export function Entry(props: {
             : mk.title,
         }, mk == null ? '构建信息读取中…' : mk.text),
       ),
-      h('nav', { className: 'sw-home-topbar-r', 'aria-label': '全局配置' },
-        h('button', {
+      h('nav', { className: 'sw-home-topbar-r sw-home-nav', 'aria-label': '全局配置' },
+        ...topbarPartition.direct.map((it) => h('button', {
+          key: it.id,
           type: 'button',
           className: 'sw-home-navbtn',
-          disabled: loading,
-          title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景',
-          onClick: () => openScenarioManager(),
+          disabled: it.disabled === true,
+          title: it.title,
+          onClick: () => {
+            setOpenNavGroup(null)
+            it.onClick()
+          },
         },
-          navIcon('M2.5 4.5h11M2.5 8h11M2.5 11.5h7'),
-          h('span', null, '场景管理'),
-          h('span', { className: 'sw-home-cnt' }, String(scenarios.length)),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn',
-          disabled: loading,
-          title: '节点管理：浏览/编辑全局节点配置（影响所有项目）',
-          onClick: () => setLibMgr(true),
-        },
-          navIcon('M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z'),
-          h('span', null, '节点管理'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn',
-          title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）',
-          onClick: () => setKbLibOpen(true),
-        },
-          navIcon('M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5'),
-          h('span', null, '知识库'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）',
-          onClick: () => setOrigLibOpen(true),
-        },
-          navIcon('M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5'),
-          h('span', null, '原件管理'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）',
-          onClick: () => setCoverLib(true),
-        },
-          navIcon('M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5'),
-          h('span', null, '封面管理'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn',
-          title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）',
-          onClick: () => setFormatLib(true),
-        },
-          navIcon('M3.5 3h9M8 3v10M5.5 13h5'),
-          h('span', null, '格式管理'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用',
-          onClick: () => setDeliverableLib(true),
-        },
-          navIcon('M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5'),
-          h('span', null, '配套材料'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能',
-          onClick: () => setSkillLib(true),
-        },
-          navIcon('M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z'),
-          h('span', null, '技能管理'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）',
-          onClick: () => setTransferOpen(true),
-        },
-          navIcon('M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13'),
-          h('span', null, '迁移交接'),
-        ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn',
-          title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省',
-          onClick: () => setBillingOpen(true),
-        },
-          navIcon('M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5'),
-          h('span', null, 'AI 账单'),
-        ),
+          navIcon(it.iconPath),
+          h('span', null, it.label),
+          it.badge != null && it.badge !== ''
+            ? h('span', { className: 'sw-home-cnt' }, it.badge)
+            : null,
+        )),
+        ...topbarPartition.groups.map((grp) => h(HomeTopbarGroupMenu, {
+          key: grp.id,
+          label: grp.label,
+          title: grp.title,
+          iconPath: grp.iconPath,
+          items: grp.items,
+          open: openNavGroup === grp.id,
+          onToggle: () => setOpenNavGroup((cur) => (cur === grp.id ? null : grp.id)),
+          onClose: () => setOpenNavGroup((cur) => (cur === grp.id ? null : cur)),
+        })),
+        h('span', { className: 'sw-home-nav-sep', 'aria-hidden': true }),
         h('button', {
           type: 'button',
           className: 'sw-home-navbtn sw-home-cloudbtn',
           title: cloudBtnTitle,
-          onClick: openCloudModal,
+          onClick: () => {
+            setOpenNavGroup(null)
+            openCloudModal()
+          },
         },
           h('span', { className: 'sw-home-ic sw-home-ic-wrap', 'aria-hidden': true },
             cloudIconSvg(16),
@@ -1067,16 +1007,6 @@ export function Entry(props: {
           ),
           h('span', null, cloudAuto.syncing ? '同步中…' : '云同步'),
         ),
-        h('button', {
-          type: 'button',
-          className: 'sw-home-navbtn is-tablet-overflow',
-          title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限',
-          onClick: () => setPluginConfigOpen(true),
-        },
-          navIcon('M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3'),
-          h('span', null, '插件配置'),
-        ),
-        h(HomeTopbarMoreMenu, { items: topbarMoreItems, mode: 'tablet' }),
         props.onChangeThemePref != null
           ? h(ThemeModePicker, {
             pref: props.themePref ?? 'auto',

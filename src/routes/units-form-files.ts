@@ -1,14 +1,14 @@
 /**
  * 节点表单、冻结、补充记录与文件操作组路由（从 routes.ts 搬出，纯搬运：路径、字段名、状态码、文案、执行顺序均未改）。
  *
- * 包含：/unit/form/draft、/unit/form（GET/POST）、/unit/form/schema、/unit/freeze、
+ * 包含：/unit/form/draft、/unit/form（GET/POST）、/unit/form/schema、
  * /unit/notes、/unit/note/delete、/unit/note、/unit/from-clipboard、/unit/dir、
  * /unit/open-dir、/unit/open-file、/unit/download-file、/unit/upload-artifact、/unit/edit-candidates、/unit/replace-media。
  */
 import { createHash } from 'node:crypto'
 import {
   copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync,
-  rmSync, statSync, unlinkSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import {
@@ -21,13 +21,13 @@ import {
   prunePrevMedia, scanEditCandidates,
 } from '../editmedia.js'
 import {
-  checkReservedFormKeys, displayStage, hasFreezeEvidence, lint, parseUnitForm, readyUnits,
+  checkReservedFormKeys, displayStage, parseUnitForm, readyUnits,
   type Board, type Unit, type UnitForm,
 } from '../schema.js'
 import { appendEvent, boardFile, load, readAllEvents, save, withLock } from '../store.js'
 import { outputInsideProject } from '../scope.js'
 import { resolveBoardScenario, resolveFrom, type Scenario } from '../scenario.js'
-import { cardDirAbs, figureCardDirAbs, outputAbs } from '../packet.js'
+import { outputAbs } from '../packet.js'
 import { openLibrary } from '../briefkit.js'
 import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from '../versions.js'
 import { inflight } from '../control.js'
@@ -42,11 +42,6 @@ import {
   validateFormValues, writeStoredFormData,
 } from '../form.js'
 import {
-  baselineFile, changeFile, dataRows, diffManifests, freezeIssues, isStale,
-  manifestSha, parseManifest, propagationOf, readStoredBaseline, ringsOf,
-  snapshotFile, snapshotXlsxFile,
-} from '../manifest.js'
-import {
   SAFE_OPEN_EXTS, errText, isUncPath, normPathOf, openDirWithSystem, openFileWithSystem, projectOf,
   readBody, resolveDshmBridgeFilePath, sameOrigin, sendErr, sendJson, shareMaterialsOf, shouldUseClientBridge, storeStatus, targetOf, withinDir,
   type RouteDeps, type RouteHandler,
@@ -55,7 +50,7 @@ export { openDirWithSystem } from './shared.js'
 import { importPathsInto } from './materials.js'
 import { invalidateStateSnapshot } from './state.js'
 import { editXlsxFile, XlsxEditError, type XlsxEditOp } from '../xlsxedit.js'
-import { ensureXlsxSidecar, parseXlsxFile, type XlsxWorkbook } from '../xlsxparse.js'
+import { ensureXlsxSidecar, parseXlsxBuffer, type XlsxWorkbook } from '../xlsxparse.js'
 
 export interface UnitsFormFilesCtx {
   deps: RouteDeps
@@ -104,16 +99,6 @@ const gateMessage = (blocked: GateBlocked[]): string => {
     parts.push('先修这些悬空依赖：' + missing.map((d) => d.id + '（依赖不存在，板子里没有这个节点）').join('、'))
   }
   return '这个表单还不能提交：' + parts.join('；') + '。已填内容不会丢，前置完成后回来直接提交。'
-}
-
-/** 读上一版快照当 diff 的基准；快照缺失 / 坏了返回 null（= 首次冻结语义，不谎报 kind） */
-function readSnapshotTable(project: string, version: number) {
-  if (version < 1) return null
-  const f = snapshotFile(project, version)
-  if (!existsSync(f)) return null
-  try {
-    return parseManifest(readFileSync(f, 'utf8'))
-  } catch { return null }
 }
 
 /** 板子里记的场景（按逻辑引用 id → name 实时解析，读不出来 → null）；表单/版本类端点共用 */
@@ -824,241 +809,6 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         })
       },
     },
-    /**
-     * 冻结清单（v0.13.0，方案 §5.6）。一次原子操作：
-     *   校验 → 算 sha → 比上一版（**相同则不升版**）→ 存快照 → 写基线 → 节点 done+confirmed
-     *   → 记事件 → 按 kind 分档退下游（value 8 个 / structure 27+47 / nature 12 / label 按名字命中）。
-     *
-     * 幂等是硬要求：内容没变重复点冻结不许制造假的新版本，否则每点一次全库 stale，告警就废了。
-     * 冻结本身**不起派工**（不调 runWave）——"退谁"只改状态，什么时候重跑由人/下一轮决定。
-     */
-    {
-      match: (method, sub) => method === 'POST' && sub === '/unit/freeze',
-      run: async (req, res, u) => {
-        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
-        const body = await readBody(req)
-        if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        const id = typeof body.id === 'string' ? body.id : ''
-        if (project === '' || id === '') return sendErr(res, 400, '需要 dialog、id')
-        return await withLock(project, () => {
-          const loaded = load(project)
-          if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再冻结：', { code: 'BOARD_INVALID', errors: loaded.errors })
-          const board = loaded.board
-          // T-11：冻结会连带改一批节点并写盘，必须防跨进程覆盖
-          const seen = board.version
-          const node = board.nodes.find((n) => n.id === id)
-          if (node == null) return sendErr(res, 404, '节点不存在：' + id)
-          const rel = (node.output ?? '').trim()
-          if (rel === '') return sendErr(res, 400, '节点 ' + id + ' 没有产物路径（output），没法冻结')
-          // 只读 node.output 这一份：q10 只交表（方案 §4.4 的"一单元一产物"）
-          const abs = outputAbs(project, rel)
-          // T-09：越界（output 写了 .. 或指向对话目录外）返回空串 —— 别拿它去拼错误文案
-          if (abs === '') return sendErr(res, 400, '产物路径越界，先改节点 output：' + rel)
-          const isMdOut = /\.md$/i.test(rel)
-          if (!existsSync(abs)) return sendErr(res, 400, (isMdOut ? '清单还没生成：' : '产物还没生成：') + abs)
-          /**
-           * 2026-11-22：q10 改成只交 xlsx。冻结分两条路：
-           *  - `.md`：照旧按《层级还原表》解析出 sha/rows（四档差量保留）；
-           *  - 其它（`.xlsx` 等）：**只按文件字节算 sha**，不解析表格——Excel 里没有"哪一列是金额"这种
-           *    稳定结构，硬解析只会像 13 列那样把维护成本堆起来。差量退化为"变了/没变"，
-           *    下游靠 `stale`（sha 不同）标口径旧，不自动退。
-           */
-          const isMd = /\.md$/i.test(rel)
-          let text = ''
-          let table: ReturnType<typeof parseManifest> = null
-          let rows: ReturnType<typeof dataRows> = []
-          let sha = ''
-          if (isMd) {
-            try { text = readFileSync(abs, 'utf8') } catch (e) {
-              return sendErr(res, 400, '清单读不到：' + (e instanceof Error ? e.message : String(e)))
-            }
-            table = parseManifest(text)
-            const issues = freezeIssues(table)
-            if (issues.length > 0) return sendErr(res, 400, issues.join('；'), { issues, path: rel })
-            rows = dataRows(table)
-            sha = manifestSha(table)
-          } else {
-            let buf: Buffer
-            try { buf = readFileSync(abs) } catch (e) {
-              return sendErr(res, 400, '产物读不到：' + (e instanceof Error ? e.message : String(e)))
-            }
-            if (buf.length === 0) return sendErr(res, 400, '产物是空文件（0 字节）：' + rel, { path: rel })
-            sha = createHash('sha256').update(buf).digest('hex').slice(0, 8)
-          }
-          const prevStored = readStoredBaseline(project)
-          const at = new Date().toISOString()
-
-          // —— 幂等（方案 §5.6 步 4）：内容没变 → 不升版、不快照、不动下游，只把节点补成一致 ——
-          if (prevStored != null && prevStored.sha === sha) {
-            const hasFreezeEv = Array.isArray(node.evidence)
-              && node.evidence.some((x) => typeof x === 'object' && x !== null && (x as { check?: unknown }).check === 'freeze')
-            const needRepair = node.status !== 'done' || node.confirmed !== true || node.baseline?.sha !== sha || !hasFreezeEv
-            if (needRepair) {
-              const frozenAt = prevStored.frozenAt !== '' ? prevStored.frozenAt : at
-              node.status = 'done'
-              node.confirmed = true
-              node.reconfirm = 'none'
-              delete node.phase
-              node.baseline = { version: prevStored.version, sha, at: frozenAt }
-              // F-20：noop 修复顺手补齐 freeze evidence，保持节点语义完整
-              const ev = (Array.isArray(node.evidence) ? node.evidence : []) as unknown[]
-              node.evidence = [
-                ...ev.filter((x) => !(typeof x === 'object' && x !== null && (x as { check?: unknown }).check === 'freeze')),
-                { check: 'freeze', path: rel, ok: true, at: frozenAt, note: 'v' + prevStored.version + ' ' + sha + ' ' + rows.length + '行' },
-              ]
-              node.updatedAt = at
-              try {
-                save(project, board, { actor: 'human:freeze', expectVersion: seen })
-              } catch (e) {
-                return sendErr(res, storeStatus(e), '板子写入失败：' + (e instanceof Error ? e.message : String(e)))
-              }
-            }
-            appendEvent(project, { kind: 'unit_freeze', id, version: prevStored.version, sha, rows: rows.length, change: 'none', noop: true })
-            return sendJson(res, 200, {
-              ok: true, noop: true, id, path: rel,
-              baseline: { version: prevStored.version, sha, items: rows.length, at: prevStored.frozenAt !== '' ? prevStored.frozenAt : at },
-              changed: { kind: 'none', value: [], structure: [], label: [], nature: [] },
-              rows: { value: [], structure: [], label: [], nature: [] },
-              stale: { count: 0, planned: [], reconfirm: [], flagged: [] },
-              version: prevStored.version,
-            })
-          }
-
-          // —— F-20：先在内存准备好整份板子改动并 lint()，确认无误再写快照/基线，save 失败则回滚基线 ——
-          const prevVersion = prevStored?.version ?? 0
-          const version = prevVersion + 1
-          const prevTable = readSnapshotTable(project, prevVersion)
-          const diff = isMd ? diffManifests(prevTable, table) : diffManifests(null, null)
-
-          // —— 分档退下游（只改状态，不起派工）——
-          const sc = resolveBoardScenario(board, deps.scenarioRoots)
-          const rings = ringsOf(board, sc != null ? cardDirAbs(sc) : deps.driver.cardDir, sc != null ? figureCardDirAbs(sc) : '')
-          const prop = propagationOf({ kind: diff.kind, diff, board, rings, curRows: rows, curRoles: table?.roles ?? {} })
-          for (const pid of prop.planned) {
-            const n = board.nodes.find((x) => x.id === pid)
-            if (n == null || n.status === 'doing' || n.status === 'canceled') continue
-            n.status = 'planned'
-            n.phase = 'rework'
-            n.owner = null
-            n.lease = null
-            n.lastReject = null
-            // F-20：退回下游节一并清掉旧 baseline / confirmed / confirmedVersion（保留冻结节点的 baseline）
-            n.confirmed = false
-            delete n.confirmedVersion
-            if (!hasFreezeEvidence(n)) delete n.baseline
-            n.updatedAt = at
-          }
-          for (const rid of prop.reconfirm) {
-            const n = board.nodes.find((x) => x.id === rid)
-            if (n == null || n.status !== 'done') continue
-            n.reconfirm = 'content'
-            n.updatedAt = at
-          }
-
-          // —— 节点：done + confirmed + 基线引用 + freeze 证据（重复冻结只留一条）——
-          node.status = 'done'
-          node.confirmed = true
-          // v0.25.0：留底就是清单节点的"确认" —— 必须顺手清掉待重确认，
-          // 否则会留下 q10 那种 confirmed=true + reconfirm=content 的假待重确认。
-          node.reconfirm = 'none'
-          delete node.phase
-          node.baseline = { version, sha, at }
-          node.updatedAt = at
-          const ev = (Array.isArray(node.evidence) ? node.evidence : []) as unknown[]
-          node.evidence = [
-            ...ev.filter((x) => !(typeof x === 'object' && x !== null && (x as { check?: unknown }).check === 'freeze')),
-            { check: 'freeze', path: rel, ok: true, at, note: 'v' + version + ' ' + sha + ' ' + rows.length + '行' },
-          ]
-
-          // F-20：先 lint() 板子再落盘，避免板子校验失败却已污染快照/基线.json
-          const preLint = lint(board)
-          if (preLint.errors.length > 0) {
-            return sendErr(res, 409, '冻结后的节点表校验未通过，未落盘：', { code: 'BOARD_INVALID', errors: preLint.errors })
-          }
-
-          // 派生 stale：done 且登记过基线、但那一版已经不是当前这一版（fail-open：没登记的不算）
-          const flagged = board.nodes.filter((n) => isStale(n, sha)).map((n) => n.id)
-
-          // 备份旧 基线.json 以便写盘/save 失败时回滚
-          const bFile = baselineFile(project)
-          const prevBaselineRaw = existsSync(bFile) ? readFileSync(bFile) : null
-          const rollbackBaseline = (): void => {
-            try {
-              if (prevBaselineRaw != null) writeFileSyncRetry(bFile, prevBaselineRaw)
-              else if (existsSync(bFile)) unlinkSync(bFile)
-            } catch { /* 回滚失败不掩盖原始错误 */ }
-          }
-
-          // —— 升版：快照 → 变更单 → 基线 ——
-          try {
-            mkdirSync(dirname(snapshotFile(project, version)), { recursive: true })
-            if (isMd) {
-              writeFileSyncRetry(snapshotFile(project, version), text, 'utf8')
-              // 交付件（同基名 .xlsx）一起留底：卡 §1 要求两份产物同一次生成，冻结该记住这一版交付的 Excel
-              const xlsxAbs = abs.replace(/\.md$/i, '.xlsx')
-              if (existsSync(xlsxAbs)) {
-                try { writeFileSyncRetry(snapshotXlsxFile(project, version), readFileSync(xlsxAbs)) } catch { /* xlsx 被占用时不拖垮冻结 */ }
-              }
-            } else {
-              // 非 md 产物：整份留底，扩展名跟着产物走（q10 的 .xlsx）
-              const ext = (/\.[A-Za-z0-9]+$/.exec(rel) ?? ['.bin'])[0].toLowerCase()
-              writeFileSyncRetry(snapshotFile(project, version).replace(/\.md$/i, ext), readFileSync(abs))
-            }
-            writeFileSyncRetry(bFile, JSON.stringify({
-              version, sha, frozenAt: at, frozenBy: 'human:freeze', rows: rows.length,
-              prev: prevStored != null ? { version: prevStored.version, sha: prevStored.sha } : null,
-            }, null, 2) + '\n', 'utf8')
-            if (prevVersion > 0) {
-              mkdirSync(dirname(changeFile(project, prevVersion, version)), { recursive: true })
-              writeFileSyncRetry(changeFile(project, prevVersion, version), JSON.stringify({
-                from: prevVersion, to: version, at, kind: diff.kind,
-                added: diff.added, removed: diff.removed, changed: diff.changed,
-                value: diff.value, structure: diff.structure, label: diff.label, nature: diff.nature,
-              }, null, 2) + '\n', 'utf8')
-            }
-          } catch (e) {
-            rollbackBaseline()
-            return sendErr(res, 500, '基线写盘失败：' + (e instanceof Error ? e.message : String(e)))
-          }
-
-          let saved
-          try {
-            saved = save(project, board, { actor: 'human:freeze', expectVersion: seen })
-          } catch (e) {
-            rollbackBaseline()
-            return sendErr(res, storeStatus(e), '板子写入失败：' + (e instanceof Error ? e.message : String(e)))
-          }
-          appendEvent(project, {
-            kind: 'unit_freeze', id, version, sha, rows: rows.length, change: diff.kind,
-            planned: prop.planned.length, reconfirm: prop.reconfirm.length, stale: flagged.length,
-            boardVersion: saved.version,
-          })
-          // 响应里的分档（v0.13.0 与前端对齐）：
-          //   changed.* = **节点 id**（前端拿它做"已自动重生成 N 个 / 待你确认 N 个"的文案）；
-          //   rows.*    = 清单**行键**（项号|建设内容项|二级模块，排查时定位到具体行）。
-          // 每档只填"这一次 kind 决定的那一类"，不会把四类混在一起让人猜。
-          const changed = {
-            kind: diff.kind,
-            value: diff.kind === 'value' ? prop.planned : [],
-            structure: diff.kind === 'structure' ? prop.reconfirm : [],
-            label: diff.kind === 'label' ? prop.planned : [],
-            nature: diff.kind === 'nature' ? prop.planned : [],
-          }
-          const rowKeys = { value: diff.value, structure: diff.structure, label: diff.label, nature: diff.nature }
-          deps.log('unit freeze ' + id + ' v' + version + ' ' + sha + ' kind=' + diff.kind +
-            ' planned=' + prop.planned.length + ' reconfirm=' + prop.reconfirm.length + ' stale=' + flagged.length)
-          return sendJson(res, 200, {
-            ok: true, noop: false, id, path: rel,
-            baseline: { version, sha, items: rows.length, at },
-            changed,
-            rows: rowKeys,
-            stale: { count: flagged.length, planned: prop.planned, reconfirm: prop.reconfirm, flagged },
-            version: saved.version,
-          })
-        })
-      },
-    },
     {
       match: (method, sub) => method === 'GET' && sub === '/unit/notes',
       run: async (req, res, u) => {
@@ -1678,12 +1428,15 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         }))
 
         try {
-          const wb = parseXlsxFile(abs)
+          const buf = readFileSync(abs)
+          const sha1 = createHash('sha1').update(buf).digest('hex')
+          const wb = parseXlsxBuffer(buf)
           return sendJson(res, 200, {
             ok: true,
             ...(node != null ? { id: node.id } : {}),
             title: node != null ? node.title : baseName(rel),
             outputRel: rel,
+            sha1,
             sheets: serializeWb(wb),
           })
         } catch (e) {
@@ -1707,6 +1460,8 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
         const operations = Array.isArray(body.operations) ? (body.operations as XlsxEditOp[]) : []
         if (operations.length === 0) return sendErr(res, 400, 'operations 不能为空')
         const note = typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim().slice(0, 120) : '工作台在线编辑 Excel'
+        const rawExpectedSha1 = typeof body.expectedSha1 === 'string' ? body.expectedSha1.trim().toLowerCase() : ''
+        const forceOverwrite = body.forceOverwrite === true
 
         const serializeWb = (wb: XlsxWorkbook) => wb.sheets.map((sh) => ({
           name: sh.name,
@@ -1790,14 +1545,35 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               return { errCode: 403 as const, error: '禁止编辑内部状态目录 .plan-board/ 下的文件' }
             }
 
+            if (node?.status === 'doing') {
+              return {
+                errCode: 409 as const,
+                error: '该节点正在生成中，请待生成结束后再保存表格',
+                extra: { code: 'UNIT_BUSY' },
+              }
+            }
+            const currentSha1 = createHash('sha1').update(readFileSync(abs)).digest('hex')
+            if (rawExpectedSha1 !== '' && !forceOverwrite && currentSha1 !== rawExpectedSha1) {
+              return {
+                errCode: 409 as const,
+                error: '该表格刚刚已被工作台助手或其他窗口更新，为防止覆盖最新内容已暂停保存，请先加载最新表格或确认覆盖保存',
+                extra: { code: 'XLSX_CONFLICT', currentSha1 },
+              }
+            }
+
             if (node != null) ensureFirstVersion(project, node)
             const edited = editXlsxFile(abs, operations, { dryRun: false })
+            const nextSha1 = createHash('sha1').update(edited.buffer).digest('hex')
             let version: number | null = null
             if (node != null) {
               const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note })
               version = arch.ok ? arch.n : null
+              let boardTouched = arch.ok
               if (node.confirmed === true) {
                 node.confirmed = false
+                boardTouched = true
+              }
+              if (boardTouched) {
                 node.updatedAt = new Date().toISOString()
                 save(project, loaded.board, { actor: 'human:edit-xlsx' })
               }
@@ -1810,17 +1586,19 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
               nodeId: node?.id ?? '',
               rel,
               version,
+              sha1: nextSha1,
               edited,
             }
           })
 
-          if (out.errCode != null) return sendErr(res, out.errCode, out.error)
+          if (out.errCode != null) return sendErr(res, out.errCode, out.error, out.extra)
           invalidateStateSnapshot(project)
           try { deps.cloudDaemon?.notifyLocalProjectWrite(project) } catch { /* ignore */ }
           return sendJson(res, 200, {
             ok: true,
             ...(out.nodeId !== '' ? { id: out.nodeId } : {}),
             outputRel: out.rel,
+            sha1: out.sha1,
             version: out.version,
             modifiedSheets: out.edited.modifiedSheets,
             changedCells: out.edited.changedCells,

@@ -1,5 +1,5 @@
 /**
- * 纯前端 16:9 幻灯片高保真渲染器（与 pptxgen.ts 共用 PPT_CANVAS_SPEC 与 PPT_THEMES）。
+ * 纯前端多比例（16:9 / 16:10 / 4:3）幻灯片高保真渲染器（与 pptxgen.ts 共用 PPT_ASPECT_SPECS 与 PPT_THEMES）。
  *
  * 覆盖：
  *  - 5 类页面：cover（封面）/ toc（自动目录）/ section（章节过渡）/ content（核心内容）/ ending（致谢结束）；
@@ -17,7 +17,7 @@ import {
   interpolatePptVars,
   partitionHubSpokeItems,
   partitionPillarItems,
-  PPT_CANVAS_SPEC,
+  resolvePptAspectSpec,
   resolveTocEntries,
   type PptContentLogoAlign,
   type PptDeck,
@@ -41,10 +41,8 @@ export interface PptCanvasProps {
   onOverflowChange?: (overflow: boolean) => void
 }
 
-const PPT_STAGE_BASE_W = 1280
-const PPT_STAGE_BASE_H = 720
-/** 96 DPI 基准舞台相对 72pt 逻辑坐标的精确换算比（1280 / 960 = 4 / 3，1pt = 1.333px） */
-const PPT_DPI_RATIO = PPT_STAGE_BASE_W / 960
+/** 96 DPI 基准舞台相对 72pt 逻辑坐标的精确换算比（固定 7.5in 高度：720 / 540 = 4 / 3，1pt = 1.333px，绝不随比例宽度改变） */
+const PPT_DPI_RATIO = 720 / 540
 
 function scPx(basePt: number, scale: number, minPt = 8.5): string {
   const px = Math.max(minPt * PPT_DPI_RATIO, basePt * PPT_DPI_RATIO * scale)
@@ -1914,12 +1912,13 @@ export function PptCanvas(props: PptCanvasProps): unknown {
   const effScale = props.slide.kind === 'content'
     ? (props.slide.fontScale ?? computeAutoSlideFontScale(props.slide))
     : (props.slide.kind === 'toc' ? (props.slide.fontScale ?? 1) : 1)
+  const spec = resolvePptAspectSpec(props.deck.aspect)
   const outerRef = useRef<HTMLDivElement | null>(null)
-  const [containerW, setContainerW] = useState<number>(PPT_STAGE_BASE_W)
+  const [containerW, setContainerW] = useState<number>(spec.stageW)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const [hasOverflow, setHasOverflow] = useState(false)
 
-  // 非 compact 主画布以 1280×720 真实 96DPI 16:9 基准等比缩放，彻底绕开中文环境 12px 最小字号锁死
+  // 非 compact 主画布以 spec.stageW×spec.stageH 真实 96DPI 基准等比缩放，彻底绕开中文环境 12px 最小字号锁死
   useEffect(() => {
     if (compact) return
     const el = outerRef.current
@@ -1933,7 +1932,7 @@ export function PptCanvas(props: PptCanvasProps): unknown {
     const ro = new ResizeObserver(() => sync())
     ro.observe(el)
     return () => { ro.disconnect() }
-  }, [compact])
+  }, [compact, spec.aspect])
 
   useEffect(() => {
     if (compact || props.slide.kind !== 'content') {
@@ -1971,7 +1970,7 @@ export function PptCanvas(props: PptCanvasProps): unknown {
       else clearTimeout(rafId)
       ro?.disconnect()
     }
-  }, [compact, props.slide, effScale, props.deck.themeId])
+  }, [compact, props.slide, effScale, props.deck.themeId, spec.aspect])
 
   const sectionNum = props.deck.slides
     .slice(0, props.slideIndex + 1)
@@ -2004,21 +2003,21 @@ export function PptCanvas(props: PptCanvasProps): unknown {
     )
   }
 
-  const stageScale = containerW / PPT_STAGE_BASE_W
+  const stageScale = containerW / spec.stageW
 
   return h('div', {
     ref: outerRef,
     className: 'sw-ppt-canvas',
-    'data-aspect': PPT_CANVAS_SPEC.aspect,
+    'data-aspect': spec.aspect,
     'data-theme': theme.id,
     'data-kind': props.slide.kind,
     'data-layout': props.slide.layout ?? '',
     'data-font-scale': String(effScale),
-    'data-stage-size': compact ? '' : `${PPT_STAGE_BASE_W}x${PPT_STAGE_BASE_H}`,
+    'data-stage-size': compact ? '' : `${spec.stageW}x${spec.stageH}`,
     style: {
       position: 'relative',
       width: '100%',
-      aspectRatio: '16 / 9',
+      aspectRatio: spec.cssAspect,
       fontFamily: 'var(--sw-font-sans, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif)',
       borderRadius: compact ? '6px' : '10px',
       overflow: 'hidden',
@@ -2036,8 +2035,8 @@ export function PptCanvas(props: PptCanvasProps): unknown {
           position: 'absolute',
           left: 0,
           top: 0,
-          width: String(PPT_STAGE_BASE_W) + 'px',
-          height: String(PPT_STAGE_BASE_H) + 'px',
+          width: String(spec.stageW) + 'px',
+          height: String(spec.stageH) + 'px',
           transform: `scale(${stageScale})`,
           transformOrigin: 'top left',
         },

@@ -34,6 +34,8 @@ export const SYNC_CONCURRENCY = 4
 export const SMALL_FILE_THRESHOLD = 256 * 1024
 /** 小文件合包远端文件名 */
 export const SMALL_BUNDLE_NAME = 'small-bundle.zip'
+/** 拉取暂存隐藏目录前缀（同盘暂存校验后原子提交，严禁被纳入本地同步清单） */
+export const SYNC_PULL_TMP_PREFIX = '.sync-pull-tmp-'
 /** 大文件并发上传度 */
 export const SYNC_UPLOAD_CONCURRENCY = 8
 /** 大文件并发下载度 */
@@ -1893,7 +1895,11 @@ export function shouldSkipProjectEntry(relPosix: string, isDir = false): boolean
     const prefix = parts.slice(0, i + 1).join('/')
     const isSegDir = isDir || i < parts.length - 1
     if (isSegDir) {
-      if (PROJECT_SKIP_DIR_NAMES.has(seg) || PROJECT_SKIP_REL_DIRS.has(prefix)) return true
+      if (
+        PROJECT_SKIP_DIR_NAMES.has(seg)
+        || PROJECT_SKIP_REL_DIRS.has(prefix)
+        || seg.startsWith(SYNC_PULL_TMP_PREFIX)
+      ) return true
     }
   }
 
@@ -1918,7 +1924,7 @@ export function shouldSkipAssetEntry(relPosix: string, isDir = false): boolean {
   if (!(ASSET_SYNC_DIRS as readonly string[]).includes(parts[0])) return true
   for (let i = 0; i < parts.length; i += 1) {
     const seg = parts[i]
-    if (ASSETS_SKIP_NAMES.has(seg)) return true
+    if (ASSETS_SKIP_NAMES.has(seg) || seg.startsWith(SYNC_PULL_TMP_PREFIX)) return true
     const isSegFile = !isDir && i === parts.length - 1
     if (isSegFile && (seg.includes('.tmp.') || seg.includes('.bak') || /\.(?:pyc|pyo)$/i.test(seg))) return true
   }

@@ -3,7 +3,7 @@
  *
  * 包含：/artifact、/search、/search/replace、/unit/artifact、/unit/editor-image。
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { writeFileAtomic } from '../fsretry.js'
@@ -23,6 +23,9 @@ import {
   type RouteDeps, type RouteHandler,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
+
+const sha1OfBuf = (buf: Buffer): string => createHash('sha1').update(buf).digest('hex')
+const sha1OfText = (text: string): string => createHash('sha1').update(Buffer.from(text, 'utf8')).digest('hex')
 
 export interface SearchCtx {
   deps: RouteDeps
@@ -380,7 +383,19 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
             ? { binary: true, bytes: r.bytes ?? 0 }
             : {})
         }
-        return sendJson(res, 200, { ok: true, unit: unitId, path: r.path, text: r.text, bytes: r.bytes, truncated: r.truncated })
+        let sha1 = ''
+        if (r.bytes > 0) {
+          if (r.bytes <= 8 * 1024 * 1024) {
+            try {
+              sha1 = sha1OfBuf(readFileSync(r.path))
+            } catch {
+              sha1 = sha1OfText(r.text)
+            }
+          } else {
+            sha1 = sha1OfText(r.text)
+          }
+        }
+        return sendJson(res, 200, { ok: true, unit: unitId, path: r.path, text: r.text, bytes: r.bytes, truncated: r.truncated, sha1 })
       },
     },
     {
@@ -452,6 +467,10 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         const text = recalc.text
         const note = typeof body.note === 'string' ? body.note : undefined
         const allowEmpty = body.allowEmpty === true
+        const rawExpectedSha1 = typeof body.expectedSha1 === 'string' ? body.expectedSha1 : null
+        const hasExpectedSha1 = rawExpectedSha1 !== null
+        const expectedSha1 = rawExpectedSha1 !== null ? rawExpectedSha1.trim().toLowerCase() : ''
+        const forceOverwrite = body.forceOverwrite === true
         const isEmptyText = text.replace(/^\uFEFF/, '').trim() === ''
         // P2-9：默认禁止意外空白保存（避免写出一份 0 字节正文再归档成空版本）；
         // 仅当调用方显式传入 allowEmpty: true 时，才走「清空回归空白待写节」原子分支。
@@ -478,6 +497,18 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
           if (outAbs === '') return sendErr(res, 400, '节点没有声明产物路径（output）或路径越界，无处保存')
           const hadPrev = existsSync(outAbs)
           const prevBuf = hadPrev ? (() => { try { return readFileSync(outAbs) } catch { return null } })() : null
+          const currentSha1 = (hadPrev && prevBuf != null && prevBuf.length > 0) ? sha1OfBuf(prevBuf) : ''
+          if (hasExpectedSha1 && !forceOverwrite && currentSha1 !== expectedSha1) {
+            const nextSha1 = isEmptyText ? '' : sha1OfText(text)
+            if (nextSha1 !== currentSha1) {
+              return sendErr(
+                res,
+                409,
+                '该章节正文刚刚已被工作台助手或其他窗口更新，为防止覆盖最新内容已暂停保存，请先刷新查看或确认覆盖保存',
+                { code: 'ARTIFACT_CONFLICT', currentSha1 },
+              )
+            }
+          }
           const rollbackArtifact = (): void => {
             try {
               if (hadPrev && prevBuf != null) writeFileAtomic(outAbs, prevBuf)

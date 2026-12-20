@@ -19,10 +19,10 @@ import {
   DEFAULT_IMPORT_MAX_TREE_DEPTH,
   foldImportSections,
   normalizeImportMaxTreeDepth,
+  normTitle,
   suggestImportTreeForSections,
   type ImportTreeDefault,
 } from './importfold.js'
-import { normTitle } from './impmap.js'
 import { isSafeInstructionId, readInstructionText, writeInstructionText } from './instruction.js'
 import { keyToRelPath } from './nodes.js'
 import { importDocCommentsAsRevisionRound } from './revisionstore.js'

@@ -1,8 +1,8 @@
 /**
- * 16:9 PPT 汇报工作台（极简克制白底灰框/主蓝/分段切换风格，复用 --sw-font-sans）：
+ * PPT 汇报工作台（支持 16:9 / 16:10 / 4:3，极简克制白底灰框/主蓝/分段切换风格，复用 --sw-font-sans）：
  *  - 子工具栏：嵌入态左侧提供「+ 内容页 / + 过渡 / 智能拆页」，右侧对齐 Word 为「历史成稿 / 导出」；
  *  - 左栏：汇报页目录树（增/删/上移/下移页、源章节变更轻提示点）；
- *  - 中栏：画布上方工具条（一排直点配色主题 + 自定义主题「+」、14 种图示版式 + 字号调节、单页/连页 + 页面缩放 + 页码翻页）+ 16:9 预览画布 + 可折叠演讲备注；
+ *  - 中栏：画布上方工具条（一排直点配色主题 + 自定义主题「+」、14 种图示版式 + 字号调节、画面比例 + 单页/连页 + 页面缩放 + 页码翻页）+ 实时预览画布 + 可折叠演讲备注；
  *  - 右栏：精简聚焦 3 块高价值编辑区（本页 AI 生成 / 配图与图注 / 页面内容微调）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
@@ -10,7 +10,7 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { UiIcon, useMobileNarrow } from './ui-shared.js'
 import { parseColorInputToHex, recordRecentColor, useRecentColors } from './unified-toolbar.js'
-import { clampPptFontScale, computeAutoSlideFontScale, createBlankSlide, defaultItemsForLayout, getPptTheme, PPT_LAYOUTS, PPT_THEME_LIST, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
+import { clampPptFontScale, computeAutoSlideFontScale, createBlankSlide, defaultItemsForLayout, getPptTheme, PPT_LAYOUTS, PPT_THEME_LIST, resolvePptAspectSpec, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
 import { buildPptRightInspectorRenderer, nextSlideId, PPT_NOTES_AUTO_MAX_H, PPT_NOTES_AUTO_MIN_H, PPT_NOTES_MANUAL_MIN_H, PPT_ZOOM_MAX, PPT_ZOOM_MIN, type PptChapterCandidate, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, type PptProjectImage, readStoredNotesHeight, saveStoredNotesHeight } from './ppt-editor-inspector.js'
 import { renderPptShellChildren } from './ppt-editor-shell.js'
 export {
@@ -1487,12 +1487,14 @@ export function PptEditor(props: PptEditorProps): unknown {
   const activeEffScale = activeSlide?.kind === 'content' || activeSlide?.kind === 'toc'
     ? (activeSlide.fontScale ?? activeAutoScale)
     : 1
+  const deckAspectSpec = resolvePptAspectSpec(deck?.aspect)
+  const aspectRatioNum = deckAspectSpec.stageW / deckAspectSpec.stageH
   const fallbackStageW = 940
   const availStageW = stageBox.w > 0 ? Math.max(320, stageBox.w - 48) : fallbackStageW
-  const availStageH = stageBox.h > 0 ? Math.max(200, stageBox.h - 36) : Math.round(fallbackStageW * 9 / 16)
+  const availStageH = stageBox.h > 0 ? Math.max(200, stageBox.h - 36) : Math.round(fallbackStageW / aspectRatioNum)
   const fitPageW = viewMode === 'single'
-    ? Math.max(320, Math.min(availStageW, Math.floor(availStageH * (16 / 9))))
-    : Math.max(320, Math.min(availStageW, Math.max(540, Math.floor((availStageH - 42) * (16 / 9)))))
+    ? Math.max(320, Math.min(availStageW, Math.floor(availStageH * aspectRatioNum)))
+    : Math.max(320, Math.min(availStageW, Math.max(540, Math.floor((availStageH - 42) * aspectRatioNum))))
   const fitWidthW = Math.max(320, availStageW)
   const manualBaseW = zoomBaseMode === 'width' ? fitWidthW : fitPageW
   const slideDisplayW = canvasFit === 'page'
@@ -1587,7 +1589,7 @@ export function PptEditor(props: PptEditorProps): unknown {
         border: '1px solid #bfdbfe',
         flexShrink: 0,
       },
-    }, isTemplateMode ? 'PPT 模板' : 'PPT 16:9'),
+    }, isTemplateMode ? 'PPT 模板' : ('PPT ' + (deck?.aspect ?? '16:9'))),
     deck != null
       ? h('input', {
         className: 'sw-input',

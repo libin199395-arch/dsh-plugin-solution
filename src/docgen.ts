@@ -298,6 +298,8 @@ export interface DocPreviewResult {
   nodeStates: Record<string, DocPreviewNodeState>
   /** 仅预览模式：各文本任务节点的原始完整 Markdown（保留 【待确认】 与 <!-- fmt:... -->，与 GET /artifact?full=1 一致） */
   nodeSources?: Record<string, string>
+  /** 仅预览模式：各文本任务节点当前磁盘正文的 SHA-1 基线指纹（空文件或未产出为空串，与 GET /artifact 一致） */
+  nodeSha1s?: Record<string, string>
   unconfirmedCount: number
   warnings: string[]
 }

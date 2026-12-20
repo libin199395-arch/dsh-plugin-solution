@@ -46,10 +46,10 @@ export function ownerHolds(unit: Unit): boolean {
  * 申请租约：已有有效租约 → 失败；否则写 owner/lease 并返回新租约。
  * （过期租约视为无主，直接接管。）
  */
-export function acquireLease(unit: Unit, owner: string, now: string, ms: number): LeaseOperation {
+export function acquireLease(unit: Unit, owner: string, now: string, ms: number, runId?: string): LeaseOperation {
   if (typeof owner !== 'string' || owner === '') return { ok: false, reason: 'owner 不能为空' }
   if (isLeaseValid(unit.lease, now)) return { ok: false, reason: '已有有效租约' }
-  const lease = leaseFor(now, ms)
+  const lease = leaseFor(now, ms, runId)
   unit.owner = owner
   unit.lease = lease
   return { ok: true, lease }

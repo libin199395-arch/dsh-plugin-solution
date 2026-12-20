@@ -244,7 +244,7 @@ export interface ToolbarDropdownProps {
   closeOnContentClick?: boolean
   open?: boolean
   onOpenChange?: (open: boolean) => void
-  children: unknown
+  children?: unknown
 }
 
 export function ToolbarDropdown(props: ToolbarDropdownProps): unknown {

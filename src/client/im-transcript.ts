@@ -470,7 +470,9 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
     const isLastRun = i === messages.length
     const last = run[run.length - 1]
     const lastHasTools = hasTools(last)
-    const hasFinalReply = last.text.trim() !== '' && !(isRunning && isLastRun && lastHasTools)
+    const isLiveStreamingLast = last.id === 'im-streaming-live'
+      && (last.text.trim() !== '' || (typeof last.thinking === 'string' && last.thinking.trim() !== ''))
+    const hasFinalReply = (last.text.trim() !== '' && !(isRunning && isLastRun && lastHasTools)) || isLiveStreamingLast
     const hasToolsFrom: boolean[] = new Array(run.length).fill(false)
     for (let j = run.length - 1; j >= 0; j -= 1) {
       hasToolsFrom[j] = hasTools(run[j]) || (j + 1 < run.length && hasToolsFrom[j + 1])

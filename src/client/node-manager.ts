@@ -5,6 +5,7 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
+import { UnitScriptEditor } from './script-editor.js'
 import type {
   ScenarioNodeDefView, ScenarioNodeLibraryResponse, ScenarioNodeResponse, ScenarioNodeSaveResponse,
   ScenarioView, TemplateVarView, UnitForm,
@@ -187,18 +188,20 @@ export function NodeLibManager(props: {
   /** 节点派工开头提示词（action）：空串 = 使用默认开头句 */
   const [actionText, setActionText] = useState('')
   const [actionExpanded, setActionExpanded] = useState(false)
-  /** 执行方式（生成类 ↔ 固定模板）与固定模板正文 */
-  const [nodeMode, setNodeMode] = useState<'generated' | 'fixed'>('generated')
+  /** 执行方式（生成类 ↔ 固定模板 ↔ 脚本直出）与正文/脚本 */
+  const [nodeMode, setNodeMode] = useState<'generated' | 'fixed' | 'script'>('generated')
   const [templateText, setTemplateText] = useState('')
+  const [scriptText, setScriptText] = useState('')
+  const [scriptExtUpdate, setScriptExtUpdate] = useState<{ code: string; detail: ScenarioNodeResponse } | null>(null)
   const [templateVars, setTemplateVars] = useState<TemplateVarView[]>([])
   /** 表单类节点的表单定义草稿与设计器/预览弹窗状态 */
   const [formDraft, setFormDraft] = useState<UnitForm | null>(null)
   const [formDesignerOpen, setFormDesignerOpen] = useState(false)
   const [formPreviewOpen, setFormPreviewOpen] = useState(false)
   const autoOpenDesignerKeyRef = useRef('')
-  /** 新建节点弹窗状态（支持生成类 / 固定模板 / 表单类） */
+  /** 新建节点弹窗状态（支持生成类 / 固定模板 / 脚本直出 / 表单类） */
   const [newFormOpen, setNewFormOpen] = useState(false)
-  const [newNodeKind, setNewNodeKind] = useState<'generated' | 'fixed' | 'form'>('generated')
+  const [newNodeKind, setNewNodeKind] = useState<'generated' | 'fixed' | 'script' | 'form'>('generated')
   const [newNodeGroup, setNewNodeGroup] = useState('')
   const [newNodeCustomGroup, setNewNodeCustomGroup] = useState('')
   const [newFormTitle, setNewFormTitle] = useState('')
@@ -243,9 +246,9 @@ export function NodeLibManager(props: {
   const [baseline, setBaseline] = useState<{
     title: string; tags: string[]; prompt: string; acceptance: string[]; output: string; figures: string[]; skills: string[]
     llmProvider: string; model: string; reasoningEffort: string; action: string
-    mode: 'generated' | 'fixed'; templateText: string; formJson: string
+    mode: 'generated' | 'fixed' | 'script'; templateText: string; scriptText: string; formJson: string
   }>({
-    title: '', tags: [], prompt: '', acceptance: [], output: '', figures: [], skills: [], llmProvider: '', model: '', reasoningEffort: '', action: '', mode: 'generated', templateText: '', formJson: '',
+    title: '', tags: [], prompt: '', acceptance: [], output: '', figures: [], skills: [], llmProvider: '', model: '', reasoningEffort: '', action: '', mode: 'generated', templateText: '', scriptText: '', formJson: '',
   })
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
@@ -275,7 +278,11 @@ export function NodeLibManager(props: {
       if (formDraft != null && JSON.stringify(formDraft) !== baseline.formJson) out.push('form')
     } else {
       if (nodeMode !== baseline.mode) out.push('mode')
-      if (nodeMode === 'fixed') {
+      if (nodeMode === 'script') {
+        if (scriptText !== baseline.scriptText) out.push('scriptText')
+        if (trimProductPathStem(mainOutput) !== baseline.output.trim()) out.push('output')
+        if (!sameList(figures.map(trimProductPathStem), baseline.figures)) out.push('figures')
+      } else if (nodeMode === 'fixed') {
         if (templateText !== baseline.templateText) out.push('templateText')
       } else {
         if (promptDirty || serializedPrompt() !== baseline.prompt) out.push('prompt')
@@ -300,6 +307,7 @@ export function NodeLibManager(props: {
     if (f.includes('form')) parts.push('表单结构')
     if (f.includes('mode')) parts.push('节点类型')
     if (f.includes('templateText')) parts.push('固定模板')
+    if (f.includes('scriptText')) parts.push('直出脚本')
     if (f.includes('output') || f.includes('figures')) parts.push('产物')
     if (f.includes('skills')) parts.push('技能')
     if (f.includes('model') || f.includes('llmProvider')) parts.push('模型')
@@ -377,9 +385,11 @@ export function NodeLibManager(props: {
       }
       const d = j as ScenarioNodeResponse
       const seed = parsePromptSections(d.prompt)
-      const isFixed = d.def.mode === 'fixed'
+      const isScriptNode = d.nodeKind === 'script' || (d.def.mode === 'fixed' && typeof d.def.cmd === 'string' && d.def.cmd.trim().startsWith('script:'))
+      const isFixed = !isScriptNode && d.def.mode === 'fixed'
       const tpl = typeof d.templateText === 'string' ? d.templateText : ''
-      const initMode: 'generated' | 'fixed' = isFixed ? 'fixed' : 'generated'
+      const jsCode = typeof d.scriptText === 'string' ? d.scriptText : ''
+      const initMode: 'generated' | 'fixed' | 'script' = isScriptNode ? 'script' : (isFixed ? 'fixed' : 'generated')
       setDetail(d)
       setTitle(d.def.title)
       const initTags = Array.isArray(d.def.tags) ? [...d.def.tags] : []
@@ -408,6 +418,8 @@ export function NodeLibManager(props: {
       setActionExpanded(initAction.trim() !== '')
       setNodeMode(initMode)
       setTemplateText(tpl)
+      setScriptText(jsCode)
+      setScriptExtUpdate(null)
       setTemplateVars(Array.isArray(d.templateVars) ? d.templateVars : [])
       const parsedForm = d.def.form != null && typeof d.def.form === 'object' ? (d.def.form as UnitForm) : null
       setFormDraft(parsedForm != null ? JSON.parse(JSON.stringify(parsedForm)) as UnitForm : null)
@@ -429,6 +441,7 @@ export function NodeLibManager(props: {
         action: initAction,
         mode: initMode,
         templateText: tpl,
+        scriptText: jsCode,
         formJson: parsedForm != null ? JSON.stringify(parsedForm) : '',
       })
     } catch (e: unknown) {
@@ -473,18 +486,60 @@ export function NodeLibManager(props: {
 
   // 挂载（或默认加载目录变化）时拉节点库列表
   useEffect(() => { void loadList(startDir) }, [startDir])
-  const nlmLiveRef = useRef<{ isDirty: () => boolean; saving: boolean; selKey: string }>({
+  const nlmLiveRef = useRef<{
+    isDirty: () => boolean
+    saving: boolean
+    selKey: string
+    scriptText: string
+    baseScriptText: string
+    nodeMode: 'generated' | 'fixed' | 'script'
+  }>({
     isDirty: () => false,
     saving: false,
     selKey: '',
+    scriptText: '',
+    baseScriptText: '',
+    nodeMode: 'generated',
   })
-  nlmLiveRef.current = { isDirty: () => dirtyFields().length > 0, saving, selKey }
+  nlmLiveRef.current = {
+    isDirty: () => dirtyFields().length > 0,
+    saving,
+    selKey,
+    scriptText,
+    baseScriptText: baseline.scriptText,
+    nodeMode,
+  }
   useEffect(() => {
     if (typeof window === 'undefined' || startDir === '') return
     const onMutated = (): void => {
-      if (nlmLiveRef.current.saving || nlmLiveRef.current.isDirty()) return
-      void loadList(startDir)
-      if (nlmLiveRef.current.selKey !== '') void loadDetail(nlmLiveRef.current.selKey)
+      const cur = nlmLiveRef.current
+      if (cur.saving) return
+      if (!cur.isDirty()) {
+        const prevScript = cur.baseScriptText
+        void loadList(startDir)
+        if (cur.selKey !== '') {
+          void apiGet<Partial<ScenarioNodeResponse> & { ok?: boolean }>(
+            API + '/library/scenario-node?dir=' + encodeURIComponent(startDir) + '&key=' + encodeURIComponent(cur.selKey),
+          ).then((j) => {
+            if (j.ok === true && typeof j.scriptText === 'string' && j.scriptText !== prevScript) {
+              props.toast('已同步工作台助手更新的脚本')
+            }
+          }).catch(() => { /* ignore */ })
+          void loadDetail(cur.selKey)
+        }
+        return
+      }
+      if (cur.selKey !== '' && cur.nodeMode === 'script') {
+        void apiGet<Partial<ScenarioNodeResponse> & { ok?: boolean }>(
+          API + '/library/scenario-node?dir=' + encodeURIComponent(startDir) + '&key=' + encodeURIComponent(cur.selKey),
+        ).then((j) => {
+          if (j.ok !== true || j.def == null) return
+          const nextJs = typeof j.scriptText === 'string' ? j.scriptText : ''
+          if (nextJs !== cur.baseScriptText && nextJs !== cur.scriptText) {
+            setScriptExtUpdate({ code: nextJs, detail: j as ScenarioNodeResponse })
+          }
+        }).catch(() => { /* ignore */ })
+      }
     }
     window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
     return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
@@ -584,9 +639,12 @@ export function NodeLibManager(props: {
       if (fields.includes('title')) body.title = title.trim()
       if (fields.includes('tags')) body.tags = tags
       if (fields.includes('form') && formDraft != null) body.form = formDraft
-      if (fields.includes('mode')) body.mode = nodeMode
-      const isBoqSplitNode = (detail?.def.cmd ?? '').trim() === 'skill:boq-split'
-      if (!isBoqSplitNode && (fields.includes('templateText') || (fields.includes('mode') && nodeMode === 'fixed'))) body.templateText = templateText
+      if (fields.includes('mode')) {
+        body.mode = nodeMode
+        body.nodeKind = nodeMode
+      }
+      if (fields.includes('templateText') || (fields.includes('mode') && nodeMode === 'fixed')) body.templateText = templateText
+      if (fields.includes('scriptText') || (fields.includes('mode') && nodeMode === 'script')) body.scriptText = scriptText
       if (fields.includes('prompt')) body.prompt = serializedPrompt()
       if (fields.includes('acceptance')) body.acceptance = acceptanceItems(accept)
       if (fields.includes('output')) body.output = cleanedOutput
@@ -617,10 +675,11 @@ export function NodeLibManager(props: {
         llmProvider: model === '' ? '' : llmProvider,
         model,
         reasoningEffort, action: actionText.trim() === '' ? '' : actionText,
-        mode: nodeMode, templateText,
+        mode: nodeMode, templateText, scriptText,
         formJson: formDraft != null ? JSON.stringify(formDraft) : '',
       }
       setBaseline(nextBase)
+      setScriptExtUpdate(null)
       setPromptDirty(false)
       setDetail((d) => (d == null ? d : {
         ...d,
@@ -1118,13 +1177,16 @@ export function NodeLibManager(props: {
     const excerpt = searchPrompt && query !== '' ? (promptMatches[r.key] ?? '') : ''
     const checked = batchSel[r.key] === true
     const rowKind = nodeLibKindOf(r)
+    const isRowScript = r.mode === 'fixed' && typeof r.cmd === 'string' && r.cmd.trim().startsWith('script:')
     const kindTag = rowKind === 'form'
       ? { label: '表单', cls: 'is-form' }
-      : rowKind === 'script'
-        ? { label: '固定模板', cls: 'is-fixed' }
-        : r.figure === true
-          ? { label: '图件', cls: 'is-fig' }
-          : null
+      : isRowScript
+        ? { label: '脚本直出', cls: 'is-script' }
+        : rowKind === 'script'
+          ? { label: '固定模板', cls: 'is-fixed' }
+          : r.figure === true
+            ? { label: '图件', cls: 'is-fig' }
+            : null
     const rowModelLabel = resolveModelDisplayName(availableModels.catalog, r.llmProvider, r.model)
     const tipParts = [r.title]
     if (rowTags.length > 0) tipParts.push('标签：' + rowTags.join('、'))
@@ -1223,14 +1285,12 @@ export function NodeLibManager(props: {
     }
     const d = detail.def
     const isFixed = !d.hasForm && nodeMode === 'fixed'
-    const isBoqSplitLib = isFixed && (d.cmd ?? '').trim() === 'skill:boq-split'
+    const isScript = !d.hasForm && nodeMode === 'script'
     const curDirty = dirtyFields().length > 0
     const showInfoBody = !isFixed && !d.hasForm
     const typeTip = d.hasForm
-      ? '表单类节点暂锁定，暂不支持切换为生成类或固定模板。'
-      : isBoqSplitLib
-        ? '内置技能脚本：boq-split（从投资概算表直出，不耗 AI Token）'
-        : '生成类由 AI 写手按提示词与默认技能撰写正文；固定模板直接用变量渲染 Markdown 产出正文，本地直出。'
+      ? '表单类节点暂锁定，暂不支持切换为生成类、固定模板或脚本直出。'
+      : '生成类由 AI 写手按提示词与默认技能撰写正文；固定模板用变量渲染 Markdown；脚本直出在沙箱运行 JS 确定性直出产物（0 Token）。'
 
     const dispatchPreviewText = dispatchPreviewOpen
       ? buildNodeDispatchPromptPreview({
@@ -1396,6 +1456,7 @@ export function NodeLibManager(props: {
                 : [
                   '生成类：由 AI 写手按提示词、默认技能与模型/推理等级撰写正文。',
                   '固定模板：直接用项目变量渲染产出正文，本地直接生成，不消耗 AI 额度。',
+                  '脚本直出：在受控沙箱中直接运行 JS 脚本产出主产物与附加产物，运行时 0 Token、AI 零介入。',
                   '修改保存后影响后续新建项目；已有项目可通过「同步本节点」按需同步。',
                 ],
             }),
@@ -1416,6 +1477,12 @@ export function NodeLibManager(props: {
                     title: '直接用变量渲染 Markdown 产出正文，本地直出',
                     onClick: () => setNodeMode('fixed'),
                   }, '固定模板'),
+                  h('button', {
+                    type: 'button',
+                    className: nodeMode === 'script' ? 'on' : undefined,
+                    title: '受控沙箱运行 JS 脚本直出产物，0 Token 确定性产出',
+                    onClick: () => setNodeMode('script'),
+                  }, '脚本直出'),
                 ),
             ),
           ),
@@ -1438,14 +1505,14 @@ export function NodeLibManager(props: {
                   baseName: d.id + '_' + (title.trim() || d.title),
                   resetKey: d.key,
                 }),
-                h(SkillsEditor, {
+                isScript ? null : h(SkillsEditor, {
                   value: skills,
                   onChange: setSkills,
                   skills: installedSkills.skills,
                   error: installedSkills.error,
                   resetKey: d.key,
                 }),
-                h('div', { className: 'sw-nlm-infrow' },
+                isScript ? null : h('div', { className: 'sw-nlm-infrow' },
                   h('span', {
                     className: 'sw-nlm-infk',
                     title: '决定本节派工给 AI 写手时的默认模型与推理等级；未显式设置时跟随系统默认',
@@ -1487,16 +1554,33 @@ export function NodeLibManager(props: {
               onOpenDesigner: () => setFormDesignerOpen(true),
               onPreview: () => setFormPreviewOpen(true),
             })))
-        : isBoqSplitLib
-          ? h('div', { className: 'sw-block' },
-            h('div', { className: 'sw-block-h' },
-              h('span', null, '内置技能脚本'),
-              h('span', { className: 'sw-grow' }),
-              h('span', { className: 'sw-badge' }, 'skill:boq-split')),
-            h('div', { className: 'sw-block-b' },
-              h('div', { className: 'sw-form-hint' },
-                '内置技能脚本：boq-split（从投资概算表直出，不耗 AI Token）。同步到项目后，该节点将由服务端脚本直接读取投资概算表（.xlsx）生成分项投资概算，无需填写自定义文本模板。')))
-        : isFixed
+        : isScript
+          ? h(UnitScriptEditor, {
+            scope: 'library',
+            scenarioDir: startDir,
+            nodeKey: d.key,
+            nodeTitle: title.trim() || d.title,
+            value: scriptText,
+            onChange: setScriptText,
+            products: figures,
+            externalUpdate: scriptExtUpdate != null ? { code: scriptExtUpdate.code, label: '工作台助手已写入新版本脚本' } : null,
+            onAcceptExternal: () => {
+              if (scriptExtUpdate == null) return
+              setScriptText(scriptExtUpdate.code)
+              setBaseline((b) => ({ ...b, scriptText: scriptExtUpdate.code }))
+              setDetail(scriptExtUpdate.detail)
+              setScriptExtUpdate(null)
+              props.toast('已载入工作台助手更新的最新脚本')
+            },
+            onKeepLocal: () => {
+              if (scriptExtUpdate != null) setBaseline((b) => ({ ...b, scriptText: scriptExtUpdate.code }))
+              setScriptExtUpdate(null)
+            },
+            warning: detail.issues.length > 0 ? detail.issues.join('；') : undefined,
+            rows: 13,
+            toast: props.toast,
+          })
+          : isFixed
           ? h('div', { className: 'sw-block' },
             h('div', { className: 'sw-block-h' },
               h('span', null, '固定模板正文'),
@@ -1775,12 +1859,12 @@ export function NodeLibManager(props: {
           h('div', { className: 'sw-fdes-row' },
             h('b', null, '新建节点'),
             h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '新建节点类型' },
-              (['generated', 'fixed', 'form'] as const).map((nk) => h('button', {
+              (['generated', 'fixed', 'script', 'form'] as const).map((nk) => h('button', {
                 key: nk,
                 type: 'button',
                 className: 'sw-edseg-b' + (newNodeKind === nk ? ' on' : ''),
                 onClick: () => setNewNodeKind(nk),
-              }, nk === 'generated' ? '生成类' : nk === 'fixed' ? '固定模板' : '表单类')),
+              }, nk === 'generated' ? '生成类' : nk === 'fixed' ? '固定模板' : nk === 'script' ? '脚本直出' : '表单类')),
             ),
             h('span', { className: 'sw-grow' }),
             h('button', { type: 'button', className: 'sw-mini', onClick: () => setNewFormOpen(false) }, '取消'),
@@ -1869,9 +1953,11 @@ export function NodeLibManager(props: {
           h('div', { className: 'sw-form-hint' },
             newNodeKind === 'form'
               ? '表单类节点创建后自动打开表单设计器编辑字段。'
-              : newNodeKind === 'fixed'
-                ? '固定模板节点创建后新建独立模板片段（本地直出）。'
-                : '生成类节点创建后生成初始提示词文件，立即进入编辑。'),
+              : newNodeKind === 'script'
+                ? '脚本直出节点创建后生成初始 JS 脚本，在沙箱中 0 Token 确定性产出产物。'
+                : newNodeKind === 'fixed'
+                  ? '固定模板节点创建后新建独立模板片段（本地直出）。'
+                  : '生成类节点创建后生成初始提示词文件，立即进入编辑。'),
         )
         : null,
       batchDoneBanner != null

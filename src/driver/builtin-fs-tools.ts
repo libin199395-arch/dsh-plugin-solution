@@ -28,6 +28,7 @@ import {
   parseDocFile,
 } from '../docparse.js'
 import { writeFileAtomic } from '../fsretry.js'
+import { parseRasterHeader, parseSvgSummary } from '../imgmeta.js'
 import {
   collectToolsFromService,
   isToolAllowedForRole,
@@ -36,6 +37,8 @@ import {
   safeScopeKeyOf,
 } from '../host-isolation.js'
 import { parsePdfFile } from '../pdfparse.js'
+import { denialOf, readScopeOf } from '../readscope.js'
+import { canonicalScopePath } from '../scope.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 
 export type BuiltinFsToolName = 'read' | 'read_image' | 'glob' | 'grep' | 'write' | 'edit'
@@ -118,6 +121,45 @@ function resolveUserPath(cwd: string, rawPath: string): string {
   return isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath)
 }
 
+function isLexicallyInsideOrEqual(rootAbs: string, targetAbs: string): boolean {
+  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  const r = norm(rootAbs)
+  const t = norm(targetAbs)
+  return r !== '' && t !== '' && (t === r || t.startsWith(r + '/'))
+}
+
+function isCanonicallyInsideOrEqual(rootAbs: string, targetAbs: string): boolean {
+  const r = canonicalScopePath(rootAbs)
+  const t = canonicalScopePath(targetAbs)
+  return r !== '' && t !== '' && (t === r || t.startsWith(r + '/'))
+}
+
+/**
+ * 文件工具入口级边界护栏（与 `tools.guard` 双保险）：
+ *  1. 若会话已登记 `readScope`，直接复用 `denialOf` 校验（含中止封锁态与 `canonicalScopePath` 真实路径核验）；
+ *  2. 即使脱离外层 guard 单独调用，只要词法路径位于工作目录内而真实目标逃逸出工作目录（symlink / Windows Junction），一律拒绝。
+ */
+function checkToolPathBoundary(
+  cwdAbs: string,
+  targetAbs: string,
+  sessionId: string | undefined,
+  toolName: BuiltinFsToolName,
+  rawArgs: Record<string, unknown>,
+): string | null {
+  const sid = String(sessionId ?? '').trim()
+  if (sid !== '') {
+    const scope = readScopeOf(sid)
+    if (scope != null) {
+      const reason = denialOf(scope, { name: toolName, args: rawArgs, cwd: cwdAbs })
+      if (reason != null) return reason
+    }
+  }
+  if (isLexicallyInsideOrEqual(cwdAbs, targetAbs) && !isCanonicallyInsideOrEqual(cwdAbs, targetAbs)) {
+    return `路径通过符号链接/目录联接越界，已拒绝访问：${targetAbs}`
+  }
+  return null
+}
+
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback
   return Math.min(max, Math.max(min, Math.floor(raw)))
@@ -143,170 +185,6 @@ function readHeadBytes(abs: string, maxLen = 65536): Uint8Array {
       try { closeSync(fd) } catch { /* 忽略关闭异常 */ }
     }
   }
-}
-
-function decodeBasicXmlEntities(raw: string): string {
-  return raw
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const code = Number.parseInt(hex, 16)
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
-    })
-    .replace(/&#(\d+);/g, (_m, dec: string) => {
-      const code = Number.parseInt(dec, 10)
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
-    })
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
-}
-
-function parsePngDimensions(b: Uint8Array): { width: number; height: number } | null {
-  if (b.length < 24) return null
-  if (
-    b[0] !== 0x89 || b[1] !== 0x50 || b[2] !== 0x4e || b[3] !== 0x47
-    || b[4] !== 0x0d || b[5] !== 0x0a || b[6] !== 0x1a || b[7] !== 0x0a
-  ) {
-    return null
-  }
-  const width = ((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]) >>> 0
-  const height = ((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]) >>> 0
-  return width > 0 && height > 0 ? { width, height } : null
-}
-
-function parseGifDimensions(b: Uint8Array): { width: number; height: number } | null {
-  if (b.length < 10) return null
-  if (b[0] !== 0x47 || b[1] !== 0x49 || b[2] !== 0x46 || b[3] !== 0x38) return null
-  if ((b[4] !== 0x37 && b[4] !== 0x39) || b[5] !== 0x61) return null
-  const width = b[6] | (b[7] << 8)
-  const height = b[8] | (b[9] << 8)
-  return width > 0 && height > 0 ? { width, height } : null
-}
-
-function parseJpegDimensions(b: Uint8Array): { width: number; height: number } | null {
-  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null
-  let offset = 2
-  while (offset + 1 < b.length) {
-    while (offset < b.length && b[offset] !== 0xff) offset += 1
-    while (offset < b.length && b[offset] === 0xff) offset += 1
-    if (offset >= b.length) break
-    const marker = b[offset]
-    offset += 1
-    if (marker === 0xd9 || marker === 0xda) break
-    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x01) continue
-    if (offset + 2 > b.length) break
-    const segLen = (b[offset] << 8) | b[offset + 1]
-    if (segLen < 2) break
-    const isSof = (marker >= 0xc0 && marker <= 0xc3)
-      || (marker >= 0xc5 && marker <= 0xc7)
-      || (marker >= 0xc9 && marker <= 0xcb)
-      || (marker >= 0xcd && marker <= 0xcf)
-    if (isSof && offset + 7 <= b.length) {
-      const height = (b[offset + 3] << 8) | b[offset + 4]
-      const width = (b[offset + 5] << 8) | b[offset + 6]
-      return width > 0 && height > 0 ? { width, height } : null
-    }
-    offset += segLen
-  }
-  return null
-}
-
-function parseWebpDimensions(b: Uint8Array): { width: number; height: number } | null {
-  if (b.length < 25) return null
-  if (
-    b[0] !== 0x52 || b[1] !== 0x49 || b[2] !== 0x46 || b[3] !== 0x46
-    || b[8] !== 0x57 || b[9] !== 0x45 || b[10] !== 0x42 || b[11] !== 0x50
-  ) {
-    return null
-  }
-  const c0 = b[12], c1 = b[13], c2 = b[14], c3 = b[15]
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x20) {
-    if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null
-    const width = (b[26] | (b[27] << 8)) & 0x3fff
-    const height = (b[28] | (b[29] << 8)) & 0x3fff
-    return width > 0 && height > 0 ? { width, height } : null
-  }
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x4c) {
-    if (b.length < 25 || b[20] !== 0x2f) return null
-    const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0
-    const width = (bits & 0x3fff) + 1
-    const height = ((bits >>> 14) & 0x3fff) + 1
-    return width > 0 && height > 0 ? { width, height } : null
-  }
-  if (c0 === 0x56 && c1 === 0x50 && c2 === 0x38 && c3 === 0x58) {
-    if (b.length < 30) return null
-    const width = (b[24] | (b[25] << 8) | (b[26] << 16)) + 1
-    const height = (b[27] | (b[28] << 8) | (b[29] << 16)) + 1
-    return width > 0 && height > 0 ? { width, height } : null
-  }
-  return null
-}
-
-function parseRasterHeader(
-  head: Uint8Array,
-  extHint: string,
-): { format: string; width: number; height: number } {
-  const png = parsePngDimensions(head)
-  if (png != null) return { format: 'png', ...png }
-  const jpeg = parseJpegDimensions(head)
-  if (jpeg != null) return { format: 'jpeg', ...jpeg }
-  const gif = parseGifDimensions(head)
-  if (gif != null) return { format: 'gif', ...gif }
-  const webp = parseWebpDimensions(head)
-  if (webp != null) return { format: 'webp', ...webp }
-  const cleanExt = extHint.replace(/^\./, '').toLowerCase()
-  return { format: cleanExt === 'jpg' ? 'jpeg' : (cleanExt || 'unknown'), width: 0, height: 0 }
-}
-
-function parseSvgNumericAttr(raw: string | undefined): number {
-  if (raw == null) return 0
-  const m = /^\s*([0-9]+(?:\.[0-9]+)?)/.exec(raw)
-  if (m == null) return 0
-  const n = Number.parseFloat(m[1])
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : 0
-}
-
-function parseSvgSummary(svgText: string): {
-  width: number
-  height: number
-  viewBox: string
-  readableText: string
-} {
-  const openTagMatch = /<svg\b([^>]*)>/i.exec(svgText)
-  const attrs = openTagMatch?.[1] ?? ''
-  const readAttr = (name: string): string | undefined => {
-    const m = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i').exec(attrs)
-    return m != null ? (m[1] ?? m[2] ?? '').trim() : undefined
-  }
-  let width = parseSvgNumericAttr(readAttr('width'))
-  let height = parseSvgNumericAttr(readAttr('height'))
-  const viewBox = readAttr('viewBox') ?? ''
-  if ((width === 0 || height === 0) && viewBox !== '') {
-    const parts = viewBox.split(/[\s,]+/).map((s) => Number.parseFloat(s)).filter((n) => Number.isFinite(n))
-    if (parts.length >= 4) {
-      if (width === 0 && parts[2] > 0) width = Math.round(parts[2])
-      if (height === 0 && parts[3] > 0) height = Math.round(parts[3])
-    }
-  }
-
-  const labels: string[] = []
-  const labelRe = /<(?:title|desc|text|tspan)\b[^>]*>([\s\S]*?)<\/(?:title|desc|text|tspan)>/gi
-  let m: RegExpExecArray | null
-  while ((m = labelRe.exec(svgText)) !== null) {
-    const stripped = decodeBasicXmlEntities(m[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    if (stripped !== '' && !labels.includes(stripped)) {
-      labels.push(stripped)
-      if (labels.length >= 120) break
-    }
-  }
-  const readableRaw = labels.length > 0
-    ? labels.join('\n')
-    : svgText.slice(0, MAX_SVG_TEXT_CHARS)
-  const readableText = readableRaw.length > MAX_SVG_TEXT_CHARS
-    ? readableRaw.slice(0, MAX_SVG_TEXT_CHARS) + '\n…（SVG 文本已按上限截断）'
-    : readableRaw
-  return { width, height, viewBox, readableText }
 }
 
 function escapeRegExpChars(s: string): string {
@@ -357,10 +235,13 @@ function walkFilesSafe(
   onFile: (abs: string, relPosix: string) => boolean,
 ): void {
   const visitedDirs = new Set<string>()
-  const canonicalOf = (p: string): string => {
-    try { return realpathSync(p) } catch { return resolve(p) }
+  const canonicalOf = (p: string): string => canonicalScopePath(p)
+  const rootCanonical = canonicalOf(rootDir)
+  const isWithinRoot = (targetRealPath: string): boolean => {
+    const canon = canonicalOf(targetRealPath)
+    return rootCanonical !== '' && canon !== '' && (canon === rootCanonical || canon.startsWith(rootCanonical + '/'))
   }
-  visitedDirs.add(canonicalOf(rootDir))
+  visitedDirs.add(rootCanonical)
 
   const visit = (dirAbs: string, relPrefix: string, depth: number): boolean => {
     if (depth > WALK_MAX_DEPTH) return true
@@ -381,14 +262,21 @@ function walkFilesSafe(
         continue
       }
       if (st.isSymbolicLink()) {
+        let realTarget: string
+        try {
+          realTarget = realpathSync(childAbs)
+        } catch {
+          continue
+        }
+        if (!isWithinRoot(realTarget)) continue
         let targetStat
         try {
-          targetStat = statSync(childAbs)
+          targetStat = statSync(realTarget)
         } catch {
           continue
         }
         if (targetStat.isDirectory()) {
-          const canon = canonicalOf(childAbs)
+          const canon = canonicalOf(realTarget)
           if (visitedDirs.has(canon)) continue
           visitedDirs.add(canon)
           if (!visit(childAbs, relPosix, depth + 1)) return false
@@ -501,7 +389,7 @@ function readOfficeOrPdfAsText(
 
 /* ---------------- 六个标准文件工具构造器 ---------------- */
 
-function buildReadTool(cwdAbs: string): ToolDefinition {
+function buildReadTool(cwdAbs: string, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -563,6 +451,8 @@ function buildReadTool(cwdAbs: string): ToolDefinition {
         return { ok: false, error: '缺少 file_path 或 path 参数' }
       }
       const abs = resolveUserPath(cwdAbs, rawPath)
+      const boundaryErr = checkToolPathBoundary(cwdAbs, abs, sessionId, 'read', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       if (!existsSync(abs)) {
         return { ok: false, error: `文件不存在：${abs}` }
       }
@@ -687,7 +577,7 @@ function buildReadTool(cwdAbs: string): ToolDefinition {
   }
 }
 
-function buildReadImageTool(cwdAbs: string, agentCtx: unknown): ToolDefinition {
+function buildReadImageTool(cwdAbs: string, agentCtx: unknown, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -758,6 +648,8 @@ function buildReadImageTool(cwdAbs: string, agentCtx: unknown): ToolDefinition {
       const rawPath = pickFilePathArg(args)
       if (rawPath === '') return { ok: false, error: '缺少 file_path 或 path 参数' }
       const abs = resolveUserPath(cwdAbs, rawPath)
+      const boundaryErr = checkToolPathBoundary(cwdAbs, abs, sessionId, 'read_image', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       if (!existsSync(abs)) return { ok: false, error: `图片文件不存在：${abs}` }
       let st
       try {
@@ -784,7 +676,7 @@ function buildReadImageTool(cwdAbs: string, agentCtx: unknown): ToolDefinition {
         } catch (e) {
           return { ok: false, error: `读取 SVG 失败：${e instanceof Error ? e.message : String(e)}` }
         }
-        const parsed = parseSvgSummary(svgText)
+        const parsed = parseSvgSummary(svgText, MAX_SVG_TEXT_CHARS)
         const dim = parsed.width > 0 && parsed.height > 0 ? `${parsed.width}x${parsed.height}` : '未知'
         const vbPart = parsed.viewBox !== '' ? `，viewBox=${parsed.viewBox}` : ''
         const summary = `格式：SVG，尺寸：${dim}${vbPart}，大小：${st.size} B`
@@ -868,7 +760,7 @@ function buildReadImageTool(cwdAbs: string, agentCtx: unknown): ToolDefinition {
   }
 }
 
-function buildGlobTool(cwdAbs: string): ToolDefinition {
+function buildGlobTool(cwdAbs: string, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -917,6 +809,8 @@ function buildGlobTool(cwdAbs: string): ToolDefinition {
       if (pattern === '') return { ok: false, error: 'pattern 不能为空' }
       const rawPath = typeof args.path === 'string' ? args.path.trim() : ''
       const baseDir = rawPath !== '' ? resolveUserPath(cwdAbs, rawPath) : cwdAbs
+      const boundaryErr = checkToolPathBoundary(cwdAbs, baseDir, sessionId, 'glob', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       const limit = clampInt(args.limit, GLOB_DEFAULT_LIMIT, 1, GLOB_MAX_LIMIT)
 
       if (!existsSync(baseDir)) return { ok: false, error: `搜索目录不存在：${baseDir}` }
@@ -953,7 +847,7 @@ function buildGlobTool(cwdAbs: string): ToolDefinition {
   }
 }
 
-function buildGrepTool(cwdAbs: string): ToolDefinition {
+function buildGrepTool(cwdAbs: string, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -1016,6 +910,8 @@ function buildGrepTool(cwdAbs: string): ToolDefinition {
       if (pattern.trim() === '') return { ok: false, error: 'pattern 不能为空' }
       const rawPath = typeof args.path === 'string' ? args.path.trim() : ''
       const targetAbs = rawPath !== '' ? resolveUserPath(cwdAbs, rawPath) : cwdAbs
+      const boundaryErr = checkToolPathBoundary(cwdAbs, targetAbs, sessionId, 'grep', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       const globFilter = typeof args.glob === 'string' ? args.glob.trim() : ''
       const caseSensitive = args.caseSensitive === true
       const limit = clampInt(args.limit, GREP_DEFAULT_LIMIT, 1, GREP_MAX_LIMIT)
@@ -1110,7 +1006,7 @@ function buildGrepTool(cwdAbs: string): ToolDefinition {
   }
 }
 
-function buildWriteTool(cwdAbs: string): ToolDefinition {
+function buildWriteTool(cwdAbs: string, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -1152,6 +1048,8 @@ function buildWriteTool(cwdAbs: string): ToolDefinition {
       if (rawPath === '') return { ok: false, error: '缺少 file_path 或 path 参数' }
       if (typeof args.content !== 'string') return { ok: false, error: 'content 必须为字符串' }
       const abs = resolveUserPath(cwdAbs, rawPath)
+      const boundaryErr = checkToolPathBoundary(cwdAbs, abs, sessionId, 'write', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       const content = args.content
       try {
         mkdirSync(dirname(abs), { recursive: true })
@@ -1166,7 +1064,7 @@ function buildWriteTool(cwdAbs: string): ToolDefinition {
   }
 }
 
-function buildEditTool(cwdAbs: string): ToolDefinition {
+function buildEditTool(cwdAbs: string, sessionId?: string): ToolDefinition {
   const parameters: ObjectJsonSchema = {
     type: 'object',
     properties: {
@@ -1215,6 +1113,8 @@ function buildEditTool(cwdAbs: string): ToolDefinition {
       }
       const replaceAll = args.replace_all === true
       const abs = resolveUserPath(cwdAbs, rawPath)
+      const boundaryErr = checkToolPathBoundary(cwdAbs, abs, sessionId, 'edit', args)
+      if (boundaryErr != null) return { ok: false, error: boundaryErr }
       if (!existsSync(abs)) return { ok: false, error: `文件不存在：${abs}` }
 
       let original = ''
@@ -1265,14 +1165,15 @@ function buildToolByName(
   name: BuiltinFsToolName,
   cwdAbs: string,
   agentCtx: unknown,
+  sessionId?: string,
 ): ToolDefinition {
   switch (name) {
-    case 'read': return buildReadTool(cwdAbs)
-    case 'read_image': return buildReadImageTool(cwdAbs, agentCtx)
-    case 'glob': return buildGlobTool(cwdAbs)
-    case 'grep': return buildGrepTool(cwdAbs)
-    case 'write': return buildWriteTool(cwdAbs)
-    case 'edit': return buildEditTool(cwdAbs)
+    case 'read': return buildReadTool(cwdAbs, sessionId)
+    case 'read_image': return buildReadImageTool(cwdAbs, agentCtx, sessionId)
+    case 'glob': return buildGlobTool(cwdAbs, sessionId)
+    case 'grep': return buildGrepTool(cwdAbs, sessionId)
+    case 'write': return buildWriteTool(cwdAbs, sessionId)
+    case 'edit': return buildEditTool(cwdAbs, sessionId)
   }
 }
 
@@ -1325,7 +1226,7 @@ export function installMissingBuiltinFsTools(opts: InstallBuiltinFsToolsOptions)
       continue
     }
     try {
-      const def = buildToolByName(toolName, cwdAbs, opts.agentCtx)
+      const def = buildToolByName(toolName, cwdAbs, opts.agentCtx, opts.sessionId)
       tools.register(def)
       installed.push(toolName)
       existingNames.add(toolName)

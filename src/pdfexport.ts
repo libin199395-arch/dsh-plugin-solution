@@ -22,9 +22,9 @@
 import { randomBytes } from 'node:crypto'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
-import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { renameSyncRetry, writeFileSyncRetry } from './fsretry.js'
 import type { SpawnFn, SpawnResult } from './spawn.js'
+import { transformZipEntriesRaw } from './zip.js'
 
 export type PdfEngine = 'word' | 'wps' | 'office-kit' | 'libreoffice'
 
@@ -197,188 +197,6 @@ export function parsePdfTimings(stdout: string): Record<string, number> | undefi
 
 /* ---------------- 纯 Node ZIP 读写：剥离 word/settings.xml 的 <w:updateFields> ---------------- */
 
-const CRC32_TABLE = (() => {
-  const t = new Uint32Array(256)
-  for (let i = 0; i < 256; i += 1) {
-    let c = i
-    for (let k = 0; k < 8; k += 1) {
-      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
-    }
-    t[i] = c >>> 0
-  }
-  return t
-})()
-
-function crc32Buf(buf: Buffer): number {
-  let c = 0xffffffff
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
-  }
-  return (c ^ 0xffffffff) >>> 0
-}
-
-interface ZipEntryRecord {
-  versionMadeBy: number
-  versionNeeded: number
-  flags: number
-  method: number
-  modTime: number
-  modDate: number
-  crc32: number
-  compSize: number
-  uncompSize: number
-  nameBuf: Buffer
-  cdExtraBuf: Buffer
-  commentBuf: Buffer
-  diskStart: number
-  internalAttr: number
-  externalAttr: number
-  localExtraBuf: Buffer
-  compData: Buffer
-  normName: string
-}
-
-function parseZipEntries(buf: Buffer): ZipEntryRecord[] | null {
-  if (buf.length < 22) return null
-  const minEocd = Math.max(0, buf.length - 65_557)
-  let eocd = -1
-  for (let i = buf.length - 22; i >= minEocd; i -= 1) {
-    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break }
-  }
-  if (eocd < 0) return null
-  const cdCount = buf.readUInt16LE(eocd + 10)
-  const cdOffset = buf.readUInt32LE(eocd + 16)
-  if (cdOffset >= buf.length) return null
-
-  const entries: ZipEntryRecord[] = []
-  let pos = cdOffset
-  for (let i = 0; i < cdCount; i += 1) {
-    if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) return null
-    const versionMadeBy = buf.readUInt16LE(pos + 4)
-    const versionNeeded = buf.readUInt16LE(pos + 6)
-    const flags = buf.readUInt16LE(pos + 8)
-    const method = buf.readUInt16LE(pos + 10)
-    const modTime = buf.readUInt16LE(pos + 12)
-    const modDate = buf.readUInt16LE(pos + 14)
-    const crc32 = buf.readUInt32LE(pos + 16)
-    const compSize = buf.readUInt32LE(pos + 20)
-    const uncompSize = buf.readUInt32LE(pos + 24)
-    const nameLen = buf.readUInt16LE(pos + 28)
-    const extraLen = buf.readUInt16LE(pos + 30)
-    const commentLen = buf.readUInt16LE(pos + 32)
-    const diskStart = buf.readUInt16LE(pos + 34)
-    const internalAttr = buf.readUInt16LE(pos + 36)
-    const externalAttr = buf.readUInt32LE(pos + 38)
-    const localOffset = buf.readUInt32LE(pos + 42)
-
-    const nameEnd = pos + 46 + nameLen
-    const extraEnd = nameEnd + extraLen
-    const commentEnd = extraEnd + commentLen
-    if (commentEnd > buf.length) return null
-    const nameBuf = buf.subarray(pos + 46, nameEnd)
-    const cdExtraBuf = buf.subarray(nameEnd, extraEnd)
-    const commentBuf = buf.subarray(extraEnd, commentEnd)
-    pos = commentEnd
-
-    if (localOffset + 30 > buf.length || buf.readUInt32LE(localOffset) !== 0x04034b50) return null
-    const lNameLen = buf.readUInt16LE(localOffset + 26)
-    const lExtraLen = buf.readUInt16LE(localOffset + 28)
-    const localExtraStart = localOffset + 30 + lNameLen
-    const dataStart = localExtraStart + lExtraLen
-    if (dataStart + compSize > buf.length) return null
-    const localExtraBuf = buf.subarray(localExtraStart, dataStart)
-    const compData = buf.subarray(dataStart, dataStart + compSize)
-    const normName = nameBuf.toString('utf8').replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
-
-    entries.push({
-      versionMadeBy,
-      versionNeeded,
-      flags,
-      method,
-      modTime,
-      modDate,
-      crc32,
-      compSize,
-      uncompSize,
-      nameBuf,
-      cdExtraBuf,
-      commentBuf,
-      diskStart,
-      internalAttr,
-      externalAttr,
-      localExtraBuf,
-      compData,
-      normName,
-    })
-  }
-  return entries
-}
-
-function buildZipBuffer(entries: ZipEntryRecord[]): Buffer {
-  const localParts: Buffer[] = []
-  const cdParts: Buffer[] = []
-  let offset = 0
-
-  for (const e of entries) {
-    // 统一清除 data descriptor 位（0x08），因我们直接把精确 crc32/compSize/uncompSize 写入本地头与中央目录
-    const flags = e.flags & ~0x08
-    const lfh = Buffer.allocUnsafe(30)
-    lfh.writeUInt32LE(0x04034b50, 0)
-    lfh.writeUInt16LE(e.versionNeeded, 4)
-    lfh.writeUInt16LE(flags, 6)
-    lfh.writeUInt16LE(e.method, 8)
-    lfh.writeUInt16LE(e.modTime, 10)
-    lfh.writeUInt16LE(e.modDate, 12)
-    lfh.writeUInt32LE(e.crc32, 14)
-    lfh.writeUInt32LE(e.compSize, 18)
-    lfh.writeUInt32LE(e.uncompSize, 22)
-    lfh.writeUInt16LE(e.nameBuf.length, 26)
-    lfh.writeUInt16LE(e.localExtraBuf.length, 28)
-    localParts.push(lfh, e.nameBuf, e.localExtraBuf, e.compData)
-
-    const cdh = Buffer.allocUnsafe(46)
-    cdh.writeUInt32LE(0x02014b50, 0)
-    cdh.writeUInt16LE(e.versionMadeBy, 4)
-    cdh.writeUInt16LE(e.versionNeeded, 6)
-    cdh.writeUInt16LE(flags, 8)
-    cdh.writeUInt16LE(e.method, 10)
-    cdh.writeUInt16LE(e.modTime, 12)
-    cdh.writeUInt16LE(e.modDate, 14)
-    cdh.writeUInt32LE(e.crc32, 16)
-    cdh.writeUInt32LE(e.compSize, 20)
-    cdh.writeUInt32LE(e.uncompSize, 24)
-    cdh.writeUInt16LE(e.nameBuf.length, 28)
-    cdh.writeUInt16LE(e.cdExtraBuf.length, 30)
-    cdh.writeUInt16LE(e.commentBuf.length, 32)
-    cdh.writeUInt16LE(e.diskStart, 34)
-    cdh.writeUInt16LE(e.internalAttr, 36)
-    cdh.writeUInt32LE(e.externalAttr, 38)
-    cdh.writeUInt32LE(offset, 42)
-    cdParts.push(cdh, e.nameBuf, e.cdExtraBuf, e.commentBuf)
-
-    offset += 30 + e.nameBuf.length + e.localExtraBuf.length + e.compData.length
-  }
-
-  const cdBuf = Buffer.concat(cdParts)
-  const eocd = Buffer.allocUnsafe(22)
-  eocd.writeUInt32LE(0x06054b50, 0)
-  eocd.writeUInt16LE(0, 4)
-  eocd.writeUInt16LE(0, 6)
-  eocd.writeUInt16LE(entries.length, 8)
-  eocd.writeUInt16LE(entries.length, 10)
-  eocd.writeUInt32LE(cdBuf.length, 12)
-  eocd.writeUInt32LE(offset, 16)
-  eocd.writeUInt16LE(0, 20)
-
-  return Buffer.concat([...localParts, cdBuf, eocd])
-}
-
-function readZipEntryBuffer(entry: ZipEntryRecord): Buffer | null {
-  if (entry.method === 0) return entry.compData
-  if (entry.method === 8) return inflateRawSync(entry.compData)
-  return null
-}
-
 /** 检测 `word/document.xml` 是否包含目录/图表目录域指令（`TOC`） */
 function docXmlHasTocField(docXml: string): boolean {
   if (/<w:fldSimple\b[^>]*\bw:instr\s*=\s*["'][^"']*\bTOC\b/i.test(docXml)) return true
@@ -411,45 +229,32 @@ export function prepareSilentDocxCopy(
   }
   try {
     const raw = readFileSync(srcAbs)
-    const entries = parseZipEntries(raw)
-    if (entries == null) return writeFallbackCopy(raw, true)
-
     let hasToc = true
-    const docEntry = entries.find((e) => e.normName === 'word/document.xml')
-    if (docEntry != null) {
-      const docBuf = readZipEntryBuffer(docEntry)
-      if (docBuf != null) {
-        hasToc = docXmlHasTocField(docBuf.toString('utf8'))
+    const transformed = transformZipEntriesRaw(raw, (entry) => {
+      if (entry.normName === 'word/document.xml') {
+        const docBuf = entry.readBuffer()
+        if (docBuf != null) {
+          hasToc = docXmlHasTocField(docBuf.toString('utf8'))
+        }
+        return null
       }
-    }
-
-    const settingsIdx = entries.findIndex((e) => e.normName === 'word/settings.xml')
-    if (settingsIdx < 0) return writeFallbackCopy(raw, hasToc)
-
-    const entry = entries[settingsIdx]
-    const xmlBuf = readZipEntryBuffer(entry)
-    if (xmlBuf == null) return writeFallbackCopy(raw, hasToc)
-
-    const xml = xmlBuf.toString('utf8')
-    UPDATE_FIELDS_TAG_RE.lastIndex = 0
-    if (!UPDATE_FIELDS_TAG_RE.test(xml)) {
+      if (entry.normName === 'word/settings.xml') {
+        const xmlBuf = entry.readBuffer()
+        if (xmlBuf == null) return null
+        const xml = xmlBuf.toString('utf8')
+        UPDATE_FIELDS_TAG_RE.lastIndex = 0
+        if (!UPDATE_FIELDS_TAG_RE.test(xml)) return null
+        UPDATE_FIELDS_TAG_RE.lastIndex = 0
+        return Buffer.from(xml.replace(UPDATE_FIELDS_TAG_RE, ''), 'utf8')
+      }
+      return null
+    })
+    if (transformed == null) return writeFallbackCopy(raw, true)
+    if (!transformed.changed || transformed.buffer == null) {
       return writeFallbackCopy(raw, hasToc)
     }
-    UPDATE_FIELDS_TAG_RE.lastIndex = 0
-    const cleanedXml = xml.replace(UPDATE_FIELDS_TAG_RE, '')
-    const cleanedBuf = Buffer.from(cleanedXml, 'utf8')
-    const compressed = deflateRawSync(cleanedBuf)
-    entries[settingsIdx] = {
-      ...entry,
-      method: 8,
-      crc32: crc32Buf(cleanedBuf),
-      compSize: compressed.length,
-      uncompSize: cleanedBuf.length,
-      compData: compressed,
-    }
-    const outZip = buildZipBuffer(entries)
     mkdirSync(dirname(tmpDocxAbs), { recursive: true })
-    writeFileSyncRetry(tmpDocxAbs, outZip)
+    writeFileSyncRetry(tmpDocxAbs, transformed.buffer)
     return { inputPath: resolve(tmpDocxAbs), createdTemp: true, hasToc }
   } catch {
     return { inputPath: srcAbs, createdTemp: false, hasToc: true }

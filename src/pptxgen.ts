@@ -20,6 +20,8 @@ import {
   normalizePptDeck,
   partitionHubSpokeItems,
   partitionPillarItems,
+  resolvePptAspectSpec,
+  type PptAspectSpec,
   type PptDeck,
   type PptSlide,
   type PptSlideItem,
@@ -245,6 +247,53 @@ class SlideBuilder {
   private shapes: string[] = []
   private readonly imgRels: Array<{ rId: string; target: string }> = []
   private readonly imgRelByTarget = new Map<string, string>()
+  readonly xScale: number
+
+  constructor(xScale = 1) {
+    this.xScale = Number.isFinite(xScale) && xScale > 0 ? xScale : 1
+  }
+
+  private mapBox(box: ShapeBox): ShapeBox {
+    if (Math.abs(this.xScale - 1) < 1e-6) return box
+    return {
+      x: box.x * this.xScale,
+      y: box.y,
+      w: box.w * this.xScale,
+      h: box.h,
+    }
+  }
+
+  private mapShapeBox(box: ShapeBox, style: ShapeStyle): ShapeBox {
+    if (Math.abs(this.xScale - 1) < 1e-6) return box
+    const isCircleOrSquareBadge = style.prst === 'ellipse'
+      || (
+        style.prst !== 'rightArrow'
+        && style.prst !== 'leftArrow'
+        && Math.abs(box.w - box.h) <= 0.05
+        && box.w <= 1.2
+        && box.h <= 1.2
+      )
+    if (isCircleOrSquareBadge) {
+      const side = Math.min(box.w, box.h)
+      const centerX = (box.x + box.w / 2) * this.xScale
+      const centerY = box.y + box.h / 2
+      return {
+        x: Math.max(0, centerX - side / 2),
+        y: Math.max(0, centerY - side / 2),
+        w: side,
+        h: side,
+      }
+    }
+    return this.mapBox(box)
+  }
+
+  fitFontPt(text: string, widthIn: number, heightIn: number, basePt: number, minPt: number): number {
+    return fitFontPt(text, widthIn * this.xScale, heightIn, basePt, minPt)
+  }
+
+  scaleW(widthIn: number): number {
+    return widthIn * this.xScale
+  }
 
   private allocId(): number {
     const id = this.nextId
@@ -271,8 +320,9 @@ class SlideBuilder {
     alignH: 'left' | 'center' | 'right' = 'center',
   ): { x: number; y: number; w: number; h: number } {
     const id = this.allocId()
-    const innerW = Math.max(0.05, box.w - padIn * 2)
-    const innerH = Math.max(0.05, box.h - padIn * 2)
+    const mapped = this.mapBox(box)
+    const innerW = Math.max(0.05, mapped.w - padIn * 2)
+    const innerH = Math.max(0.05, mapped.h - padIn * 2)
     const imgRatio = asset.info.widthPx / Math.max(1, asset.info.heightPx)
     const boxRatio = innerW / Math.max(0.01, innerH)
     let drawW = innerW
@@ -283,9 +333,9 @@ class SlideBuilder {
       drawW = innerH * imgRatio
     }
     const drawX = alignH === 'left'
-      ? box.x + padIn
-      : (alignH === 'right' ? box.x + box.w - padIn - drawW : box.x + (box.w - drawW) / 2)
-    const drawY = box.y + (box.h - drawH) / 2
+      ? mapped.x + padIn
+      : (alignH === 'right' ? mapped.x + mapped.w - padIn - drawW : mapped.x + (mapped.w - drawW) / 2)
+    const drawY = mapped.y + (mapped.h - drawH) / 2
 
     const rId = this.ensureImageRel(asset.fileName)
     let blipXml = `<a:blip r:embed="${rId}"/>`
@@ -311,7 +361,12 @@ class SlideBuilder {
       + `</p:spPr>`
       + `</p:pic>`
     this.shapes.push(picXml)
-    return { x: drawX, y: drawY, w: drawW, h: drawH }
+    return {
+      x: drawX / this.xScale,
+      y: drawY,
+      w: drawW / this.xScale,
+      h: drawH,
+    }
   }
 
   getImageRelsXml(): string {
@@ -352,13 +407,14 @@ class SlideBuilder {
       ? '<a:p><a:endParaRPr lang="zh-CN"/></a:p>'
       : paras.map((p) => renderParagraphXml(p)).join('')
 
+    const mapped = this.mapShapeBox(box, style)
     const txBody = `<p:txBody><a:bodyPr wrap="square" lIns="${lIns}" tIns="${tIns}" rIns="${lIns}" bIns="${tIns}" anchor="${anchor}"><a:normAutofit/></a:bodyPr><a:lstStyle/>${paraXml}</p:txBody>`
 
     this.shapes.push(
       `<p:sp>`
       + `<p:nvSpPr><p:cNvPr id="${id}" name="${xmlEsc(name)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>`
       + `<p:spPr>`
-      + `<a:xfrm><a:off x="${inEmu(box.x)}" y="${inEmu(box.y)}"/><a:ext cx="${inEmu(box.w)}" cy="${inEmu(box.h)}"/></a:xfrm>`
+      + `<a:xfrm><a:off x="${inEmu(mapped.x)}" y="${inEmu(mapped.y)}"/><a:ext cx="${inEmu(mapped.w)}" cy="${inEmu(mapped.h)}"/></a:xfrm>`
       + `<a:prstGeom prst="${prst}">${avLst}</a:prstGeom>`
       + fillXml + lnXml
       + `</p:spPr>`
@@ -380,15 +436,16 @@ class SlideBuilder {
 
   addTable(name: string, box: ShapeBox, table: PptSlideTable, theme: PptThemeSpec, fontScale = 1): void {
     const id = this.allocId()
+    const mapped = this.mapBox(box)
     const headers = table.headers.slice(0, 8)
     const colCount = Math.max(1, headers.length)
     const rows = table.rows.slice(0, 10)
     const totalRows = 1 + rows.length
 
-    const colW = Math.floor(inEmu(box.w) / colCount)
-    const rowH = Math.max(inEmu(0.36), Math.floor(inEmu(box.h) / Math.max(2, totalRows)))
+    const colW = Math.floor(inEmu(mapped.w) / colCount)
+    const rowH = Math.max(inEmu(0.36), Math.floor(inEmu(mapped.h) / Math.max(2, totalRows)))
     const gridCols = Array.from({ length: colCount }, (_, idx) => {
-      const w = idx === colCount - 1 ? inEmu(box.w) - colW * (colCount - 1) : colW
+      const w = idx === colCount - 1 ? inEmu(mapped.w) - colW * (colCount - 1) : colW
       return `<a:gridCol w="${Math.max(inEmu(0.5), w)}"/>`
     }).join('')
 
@@ -399,8 +456,8 @@ class SlideBuilder {
       return mk('lnL', sideColor) + mk('lnR', sideColor) + mk('lnT', topColor) + mk('lnB', topColor)
     }
 
-    const colWIn = box.w / colCount
-    const rowHIn = Math.max(0.36, box.h / Math.max(2, totalRows))
+    const colWIn = mapped.w / colCount
+    const rowHIn = Math.max(0.36, mapped.h / Math.max(2, totalRows))
 
     const renderCell = (text: string, opts: { fill: string; color: string; bold: boolean; isHeader: boolean }): string => {
       const basePt = scalePt(opts.isHeader ? 12 : 11, fontScale, 8.5)
@@ -445,7 +502,7 @@ class SlideBuilder {
 
     const tblXml = `<p:graphicFrame>`
       + `<p:nvGraphicFramePr><p:cNvPr id="${id}" name="${xmlEsc(name)}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>`
-      + `<p:xfrm><a:off x="${inEmu(box.x)}" y="${inEmu(box.y)}"/><a:ext cx="${inEmu(box.w)}" cy="${inEmu(box.h)}"/></p:xfrm>`
+      + `<p:xfrm><a:off x="${inEmu(mapped.x)}" y="${inEmu(mapped.y)}"/><a:ext cx="${inEmu(mapped.w)}" cy="${inEmu(mapped.h)}"/></p:xfrm>`
       + `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">`
       + `<a:tbl>`
       + `<a:tblPr firstRow="1" bandRow="1"/>`
@@ -507,8 +564,9 @@ function renderCoverSlideXml(
   theme: PptThemeSpec,
   vars: Readonly<Record<string, string>>,
   logoAsset: PptxMediaAsset | null = null,
+  xScale = 1,
 ): { xml: string; extraRelsXml: string } {
-  const sb = new SlideBuilder()
+  const sb = new SlideBuilder(xScale)
   const title = resolveVars(slide.title, vars) || '项目汇报材料'
   const subtitle = resolveVars(slide.subtitle, vars)
   const metaLine = cleanPptMetaLine(resolveVars(slide.metaLine, vars))
@@ -524,7 +582,7 @@ function renderCoverSlideXml(
     }
 
     const titleY = logoAsset != null ? 2.38 : 2.15
-    const titlePt = fitFontPt(title, 10.6, 1.65, 36, 22)
+    const titlePt = sb.fitFontPt(title, 10.6, 1.65, 36, 22)
     sb.addTextBox('CoverTitle', { x: 1.36, y: titleY, w: 10.6, h: 1.6 }, [{
       text: title,
       fontSizePt: titlePt,
@@ -537,7 +595,7 @@ function renderCoverSlideXml(
     sb.addShape('CoverRule', { x: 6.19, y: ruleY, w: 0.95, h: 0.045 }, { fill: coverAccent })
 
     if (subtitle !== '') {
-      const subPt = fitFontPt(subtitle, 9.6, 0.8, 17, 13)
+      const subPt = sb.fitFontPt(subtitle, 9.6, 0.8, 17, 13)
       sb.addTextBox('CoverSubtitle', { x: 1.86, y: ruleY + 0.24, w: 9.6, h: 0.78 }, [{
         text: subtitle,
         fontSizePt: subPt,
@@ -594,7 +652,7 @@ function renderCoverSlideXml(
   }], { valign: 'ctr' })
 
   // 主标题
-  const titlePt = fitFontPt(title, 10.6, 1.8, 34, 22)
+  const titlePt = sb.fitFontPt(title, 10.6, 1.8, 34, 22)
   sb.addTextBox('CoverTitle', { x: 1.15, y: eyebrowY + 0.47, w: 10.6, h: 1.8 }, [{
     text: title,
     fontSizePt: titlePt,
@@ -604,7 +662,7 @@ function renderCoverSlideXml(
 
   // 副标题
   if (subtitle !== '') {
-    const subPt = fitFontPt(subtitle, 9.8, 0.9, 17, 13)
+    const subPt = sb.fitFontPt(subtitle, 9.8, 0.9, 17, 13)
     sb.addTextBox('CoverSubtitle', { x: 1.15, y: eyebrowY + 2.37, w: 9.8, h: 0.85 }, [{
       text: subtitle,
       fontSizePt: subPt,
@@ -631,8 +689,9 @@ function renderTocSlideXml(
   theme: PptThemeSpec,
   vars: Readonly<Record<string, string>>,
   contentLogoAsset: PptxMediaAsset | null = null,
+  xScale = 1,
 ): { xml: string; extraRelsXml: string } {
-  const sb = new SlideBuilder()
+  const sb = new SlideBuilder(xScale)
   const isLight = theme.coverStyle === 'light'
   const title = resolveVars(slide.title, vars) || (isLight ? '目录' : '汇报目录')
   const subtitle = resolveVars(slide.subtitle, vars) || 'CONTENTS'
@@ -718,7 +777,7 @@ function renderTocSlideXml(
         : (entry.slideCount > 0 ? `${entry.slideCount} 页核心内容` : '')
       const paras: ParaSpec[] = [{
         text: entry.title,
-        fontSizePt: fitFontPt(entry.title, cardW - textOffsetX - 0.16, Math.max(0.28, cardH * 0.5), titleMaxPt, 9.5),
+        fontSizePt: sb.fitFontPt(entry.title, cardW - textOffsetX - 0.16, Math.max(0.28, cardH * 0.5), titleMaxPt, 9.5),
         bold: true,
         color: theme.textMain,
       }]
@@ -748,8 +807,9 @@ function renderSectionSlideXml(
   vars: Readonly<Record<string, string>>,
   sectionNum: number,
   contentLogoAsset: PptxMediaAsset | null = null,
+  xScale = 1,
 ): { xml: string; extraRelsXml: string } {
-  const sb = new SlideBuilder()
+  const sb = new SlideBuilder(xScale)
   const title = resolveVars(slide.title, vars) || '章节标题'
   const subtitle = resolveVars(slide.subtitle, vars)
   const coverAccent = theme.coverAccent ?? theme.accent
@@ -778,7 +838,7 @@ function renderSectionSlideXml(
       color: theme.primary,
       align: 'ctr',
     }], { valign: 'b' })
-    const titlePt = fitFontPt(title, 10.6, 1.3, 34, 22)
+    const titlePt = sb.fitFontPt(title, 10.6, 1.3, 34, 22)
     sb.addTextBox('SecTitle', { x: 1.36, y: 2.98, w: 10.6, h: 1.25 }, [{
       text: title,
       fontSizePt: titlePt,
@@ -811,7 +871,7 @@ function renderSectionSlideXml(
     align: 'ctr',
   }])
 
-  const titlePt = fitFontPt(title, 10.2, 1.4, 32, 22)
+  const titlePt = sb.fitFontPt(title, 10.2, 1.4, 32, 22)
   sb.addTextBox('SecTitle', { x: 1.35, y: 2.95, w: 10.2, h: 1.35 }, [{
     text: title,
     fontSizePt: titlePt,
@@ -836,8 +896,9 @@ function renderEndingSlideXml(
   theme: PptThemeSpec,
   vars: Readonly<Record<string, string>>,
   logoAsset: PptxMediaAsset | null = null,
+  xScale = 1,
 ): { xml: string; extraRelsXml: string } {
-  const sb = new SlideBuilder()
+  const sb = new SlideBuilder(xScale)
   const isLight = theme.coverStyle === 'light'
   const title = resolveVars(slide.title, vars) || (isLight ? '感谢聆听！' : '感谢聆听 · 敬请指正')
   const subtitle = resolveVars(slide.subtitle, vars)
@@ -851,7 +912,7 @@ function renderEndingSlideXml(
     const titleY = logoAsset != null ? 2.02 : 2.55
     sb.addTextBox('EndTitle', { x: 1.2, y: titleY, w: 10.933, h: 1.0 }, [{
       text: title,
-      fontSizePt: fitFontPt(title, 10.9, 1.0, 36, 24),
+      fontSizePt: sb.fitFontPt(title, 10.9, 1.0, 36, 24),
       bold: true,
       color: theme.coverText,
       align: 'ctr',
@@ -889,7 +950,7 @@ function renderEndingSlideXml(
   const titleY = logoAsset != null ? 2.75 : 2.65
   sb.addTextBox('EndTitle', { x: 1.2, y: titleY, w: 10.933, h: 1.0 }, [{
     text: title,
-    fontSizePt: fitFontPt(title, 10.9, 1.0, 34, 24),
+    fontSizePt: sb.fitFontPt(title, 10.9, 1.0, 34, 24),
     bold: true,
     color: theme.coverText,
     align: 'ctr',
@@ -1016,7 +1077,7 @@ function renderImageFrameXml(
   if (hasCaption) {
     sb.addTextBox(`${namePrefix}_Caption`, { x: frameBox.x + 0.08, y: frameBox.y + stageH + 0.04, w: frameBox.w - 0.16, h: captionH - 0.04 }, [{
       text: caption.trim(),
-      fontSizePt: fitFontPt(caption.trim(), frameBox.w - 0.16, captionH - 0.04, 10.5, 8.5),
+      fontSizePt: sb.fitFontPt(caption.trim(), frameBox.w - 0.16, captionH - 0.04, 10.5, 8.5),
       color: theme.textMuted,
       align: 'ctr',
     }], { valign: 'ctr' })
@@ -1061,7 +1122,7 @@ function renderVisualKeyPointsXml(
     })
     const prefix = it.metric || String(idx + 1).padStart(2, '0')
     sb.addTextBox(`VisText_${idx}`, { x: box.x + 0.2, y: y + 0.06, w: box.w - 0.32, h: cardH - 0.12 },
-      buildItemParas(it, theme, box.w - 0.32, cardH - 0.12, {
+      buildItemParas(it, theme, sb.scaleW(box.w - 0.32), cardH - 0.12, {
         titlePt: 12.5,
         detailPt: 10.5,
         includeMetricPrefix: prefix,
@@ -1143,7 +1204,7 @@ function renderContentBodyXml(
       })
       const topParas: ParaSpec[] = [{
         text: top.title,
-        fontSizePt: fitFontPt(top.title, body.w - 0.5, 0.36, scalePt(14.5, fontScale, 10), 9.5),
+        fontSizePt: sb.fitFontPt(top.title, body.w - 0.5, 0.36, scalePt(14.5, fontScale, 10), 9.5),
         bold: true,
         color: '#FFFFFF',
         align: 'ctr',
@@ -1178,13 +1239,13 @@ function renderContentBodyXml(
         valign: 'ctr',
       }, [{
         text: it.title,
-        fontSizePt: fitFontPt(it.title, colW - 0.2, 0.4, scalePt(13, fontScale, 9.5), 8.5),
+        fontSizePt: sb.fitFontPt(it.title, colW - 0.2, 0.4, scalePt(13, fontScale, 9.5), 8.5),
         bold: true,
         color: theme.primary,
         align: 'ctr',
       }])
       sb.addShape(`PillarAccent_${idx}`, { x, y: midY, w: colW, h: 0.06 }, { fill: theme.accent })
-      const bodyParas = buildItemParas({ ...it, title: '' }, theme, colW - 0.32, midH - 0.62, { detailPt: 11, fontScale }).slice(1)
+      const bodyParas = buildItemParas({ ...it, title: '' }, theme, sb.scaleW(colW - 0.32), midH - 0.62, { detailPt: 11, fontScale }).slice(1)
       if (bodyParas.length > 0) {
         sb.addTextBox(`PillarBody_${idx}`, { x: x + 0.16, y: midY + 0.54, w: colW - 0.32, h: midH - 0.64 }, bodyParas)
       }
@@ -1253,7 +1314,7 @@ function renderContentBodyXml(
       },
       {
         text: hub.title,
-        fontSizePt: fitFontPt(hub.title, hubW - 0.4, 0.9, scalePt(17, fontScale, 11.5), 10.5),
+        fontSizePt: sb.fitFontPt(hub.title, hubW - 0.4, 0.9, scalePt(17, fontScale, 11.5), 10.5),
         bold: true,
         color: '#FFFFFF',
         align: 'ctr',
@@ -1263,7 +1324,7 @@ function renderContentBodyXml(
     if ((hub.detail ?? '').trim() !== '') {
       hubParas.push({
         text: hub.detail!.trim(),
-        fontSizePt: fitFontPt(hub.detail!.trim(), hubW - 0.4, 1.1, scalePt(11.5, fontScale, 8.5), 8),
+        fontSizePt: sb.fitFontPt(hub.detail!.trim(), hubW - 0.4, 1.1, scalePt(11.5, fontScale, 8.5), 8),
         color: theme.coverMuted,
         align: 'ctr',
       })
@@ -1298,7 +1359,7 @@ function renderContentBodyXml(
           y: y + 0.08,
           w: sideW - 0.32,
           h: cardH - 0.16,
-        }, buildItemParas(it, theme, sideW - 0.32, cardH - 0.16, { titlePt: 12.5, detailPt: 10.5, fontScale }), { valign: 'ctr' })
+        }, buildItemParas(it, theme, sb.scaleW(sideW - 0.32), cardH - 0.16, { titlePt: 12.5, detailPt: 10.5, fontScale }), { valign: 'ctr' })
 
         // 连接箭头（自核心向外辐射）
         const arrowX = isRight ? (hubX + hubW + 0.06) : (colX + sideW + 0.06)
@@ -1351,7 +1412,7 @@ function renderContentBodyXml(
 
       sb.addTextBox(`BarTitle_${idx}`, { x: body.x + padX, y, w: innerW, h: labelH }, [{
         text: entry.item.title,
-        fontSizePt: fitFontPt(entry.item.title, innerW, labelH, scalePt(12, fontScale, 9), 8.5),
+        fontSizePt: sb.fitFontPt(entry.item.title, innerW, labelH, scalePt(12, fontScale, 9), 8.5),
         bold: true,
         color: theme.textMain,
       }], { valign: 'ctr' })
@@ -1372,7 +1433,7 @@ function renderContentBodyXml(
       // 精确数值标签
       sb.addTextBox(`BarVal_${idx}`, { x: body.x + padX + trackW + 0.12, y: barY - 0.03, w: valW, h: barH + 0.06 }, [{
         text: entry.label,
-        fontSizePt: fitFontPt(entry.label, valW, barH + 0.06, scalePt(12.5, fontScale, 9), 8.5),
+        fontSizePt: sb.fitFontPt(entry.label, valW, barH + 0.06, scalePt(12.5, fontScale, 9), 8.5),
         bold: true,
         color: idx === 0 ? theme.primary : theme.accent,
         align: 'r',
@@ -1400,7 +1461,7 @@ function renderContentBodyXml(
       const line = det !== '' ? `${entry.item.title}（${entry.label}）：${det}` : `${entry.item.title}：${entry.label}`
       insightParas.push({
         text: line,
-        fontSizePt: fitFontPt(line, rightW - 0.56, 0.72, scalePt(11, fontScale, 8.5), 8),
+        fontSizePt: sb.fitFontPt(line, rightW - 0.56, 0.72, scalePt(11, fontScale, 8.5), 8),
         color: theme.textSub,
         bulletColor: theme.accent,
         spaceAfterPt: fontScale < 0.9 ? 5 : 8,
@@ -1429,12 +1490,12 @@ function renderContentBodyXml(
       const metric = it.metric || String(idx + 1)
       sb.addTextBox(`KpiMetric_${idx}`, { x: x + 0.2, y: y + 0.32, w: cardW - 0.4, h: 0.95 }, [{
         text: metric,
-        fontSizePt: fitFontPt(metric, cardW - 0.4, 0.9, scalePt(30, fontScale, 20), 16),
+        fontSizePt: sb.fitFontPt(metric, cardW - 0.4, 0.9, scalePt(30, fontScale, 20), 16),
         bold: true,
         color: theme.accent,
       }], { valign: 'ctr' })
       sb.addTextBox(`KpiBody_${idx}`, { x: x + 0.2, y: y + 1.35, w: cardW - 0.4, h: cardH - 1.55 },
-        buildItemParas(it, theme, cardW - 0.4, cardH - 1.55, { titlePt: 14, detailPt: 11.5, fontScale }),
+        buildItemParas(it, theme, sb.scaleW(cardW - 0.4), cardH - 1.55, { titlePt: 14, detailPt: 11.5, fontScale }),
       )
     })
     return
@@ -1466,13 +1527,13 @@ function renderContentBodyXml(
         valign: 'ctr',
       }, [{
         text: badge,
-        fontSizePt: fitFontPt(badge, badgeW - 0.12, 0.32, scalePt(11, fontScale, 8.5), 8),
+        fontSizePt: sb.fitFontPt(badge, badgeW - 0.12, 0.32, scalePt(11, fontScale, 8.5), 8),
         bold: true,
         color: '#FFFFFF',
         align: 'ctr',
       }])
       sb.addTextBox(`ProcText_${idx}`, { x: x + 0.16, y: y + 0.68, w: cardW - 0.32, h: cardH - 0.84 },
-        buildItemParas(it, theme, cardW - 0.32, cardH - 0.84, { titlePt: 13.5, detailPt: 11, fontScale }),
+        buildItemParas(it, theme, sb.scaleW(cardW - 0.32), cardH - 0.84, { titlePt: 13.5, detailPt: 11, fontScale }),
       )
       if (idx < list.length - 1) {
         sb.addShape(`ProcArrow_${idx}`, {
@@ -1549,14 +1610,14 @@ function renderContentBodyXml(
             valign: 'ctr',
           }, [{
             text: chip,
-            fontSizePt: fitFontPt(chip, chipW - 0.1, chipH, scalePt(10.5, fontScale, 8.5), 8),
+            fontSizePt: sb.fitFontPt(chip, chipW - 0.1, chipH, scalePt(10.5, fontScale, 8.5), 8),
             color: theme.textMain,
             align: 'ctr',
           }])
         })
       } else {
         sb.addTextBox(`LayerText_${idx}`, { x: contentX, y: y + 0.08, w: contentW, h: rowH - 0.16 },
-          buildItemParas(it, theme, contentW, rowH - 0.16, { titlePt: 13, detailPt: 11, fontScale }),
+          buildItemParas(it, theme, sb.scaleW(contentW), rowH - 0.16, { titlePt: 13, detailPt: 11, fontScale }),
           { valign: 'ctr' },
         )
       }
@@ -1598,7 +1659,7 @@ function renderContentBodyXml(
       }])
       sb.addTextBox(`CmpTitle_${idx}`, { x: x + 1.62, y: body.y + 0.24, w: colW - 1.86, h: 0.4 }, [{
         text: item.title,
-        fontSizePt: fitFontPt(item.title, colW - 1.86, 0.4, scalePt(15, fontScale, 10.5), 9.5),
+        fontSizePt: sb.fitFontPt(item.title, colW - 1.86, 0.4, scalePt(15, fontScale, 10.5), 9.5),
         bold: true,
         color: theme.textMain,
       }], { valign: 'ctr' })
@@ -1660,11 +1721,11 @@ function renderContentBodyXml(
       }])
       sb.addTextBox(`MatTitle_${idx}`, { x: x + 1.46, y: y + 0.16, w: cardW - 1.66, h: 0.36 }, [{
         text: it.title,
-        fontSizePt: fitFontPt(it.title, cardW - 1.66, 0.36, scalePt(13.5, fontScale, 9.5), 9),
+        fontSizePt: sb.fitFontPt(it.title, cardW - 1.66, 0.36, scalePt(13.5, fontScale, 9.5), 9),
         bold: true,
         color: theme.textMain,
       }], { valign: 'ctr' })
-      const bodyParas = buildItemParas({ ...it, title: '' }, theme, cardW - 0.4, cardH - 0.72, { fontScale }).slice(1)
+      const bodyParas = buildItemParas({ ...it, title: '' }, theme, sb.scaleW(cardW - 0.4), cardH - 0.72, { fontScale }).slice(1)
       if (bodyParas.length > 0) {
         sb.addTextBox(`MatBody_${idx}`, { x: x + 0.2, y: y + 0.62, w: cardW - 0.4, h: cardH - 0.76 }, bodyParas)
       }
@@ -1697,7 +1758,7 @@ function renderContentBodyXml(
         valign: 'ctr',
       }, [{
         text: tlLabel,
-        fontSizePt: fitFontPt(tlLabel, badgeW - 0.12, 0.36, scalePt(11, fontScale, 8.5), 8),
+        fontSizePt: sb.fitFontPt(tlLabel, badgeW - 0.12, 0.36, scalePt(11, fontScale, 8.5), 8),
         bold: true,
         color: '#FFFFFF',
         align: 'ctr',
@@ -1712,7 +1773,7 @@ function renderContentBodyXml(
         lineColor: theme.cardBorder,
       })
       sb.addTextBox(`TlText_${idx}`, { x: x + 0.16, y: cardY + 0.18, w: colW - 0.32, h: cardH - 0.32 },
-        buildItemParas(it, theme, colW - 0.32, cardH - 0.32, { titlePt: 13, detailPt: 11, fontScale }),
+        buildItemParas(it, theme, sb.scaleW(colW - 0.32), cardH - 0.32, { titlePt: 13, detailPt: 11, fontScale }),
       )
     })
     return
@@ -1741,7 +1802,7 @@ function renderContentBodyXml(
     sb.addShape(`CardTop_${idx}`, { x, y, w: cardW, h: 0.06 }, { fill: theme.accent })
     const prefix = it.metric || String(idx + 1).padStart(2, '0')
     sb.addTextBox(`CardBody_${idx}`, { x: x + 0.18, y: y + 0.16, w: cardW - 0.36, h: cardH - 0.26 },
-      buildItemParas(it, theme, cardW - 0.36, cardH - 0.26, {
+      buildItemParas(it, theme, sb.scaleW(cardW - 0.36), cardH - 0.26, {
         titlePt: 13.5,
         detailPt: 11.5,
         includeMetricPrefix: prefix,
@@ -1761,8 +1822,9 @@ function renderContentSlideXml(
   media: PptxMediaRegistry,
   opts: PptxGenerateOptions,
   contentLogoAsset: PptxMediaAsset | null = null,
+  xScale = 1,
 ): { xml: string; extraRelsXml: string } {
-  const sb = new SlideBuilder()
+  const sb = new SlideBuilder(xScale)
   const effScale = slide.fontScale ?? computeAutoSlideFontScale(slide)
   const title = resolveVars(slide.title, vars) || '未命名内容页'
   const sectionTitle = resolveVars(slide.sectionTitle, vars)
@@ -1798,7 +1860,7 @@ function renderContentSlideXml(
     }], { valign: 'ctr' })
     sb.addTextBox('SlideTitle', { x: marginX, y: 0.52, w: contentW, h: 0.48 }, [{
       text: title,
-      fontSizePt: fitFontPt(title, contentW, 0.48, titleBasePt, Math.min(titleBasePt, 12)),
+      fontSizePt: sb.fitFontPt(title, contentW, 0.48, titleBasePt, Math.min(titleBasePt, 12)),
       bold: true,
       color: theme.primary,
     }], { valign: 'ctr' })
@@ -1815,7 +1877,7 @@ function renderContentSlideXml(
     const titleY = sectionTitle !== '' ? 0.5 : 0.34
     sb.addTextBox('SlideTitle', { x: marginX, y: titleY, w: contentW - headerRightReserve, h: 0.52 }, [{
       text: title,
-      fontSizePt: fitFontPt(title, contentW - headerRightReserve, 0.52, titleBasePt, Math.min(titleBasePt, 12)),
+      fontSizePt: sb.fitFontPt(title, contentW - headerRightReserve, 0.52, titleBasePt, Math.min(titleBasePt, 12)),
       bold: true,
       color: theme.primary,
     }], { valign: 'ctr' })
@@ -1846,7 +1908,7 @@ function renderContentSlideXml(
     sb.addShape('TakeawayBar', { x: marginX, y: tkY, w: 0.07, h: tkH }, { fill: theme.accent })
     sb.addTextBox('TakeawayText', { x: marginX + 0.2, y: tkY + 0.04, w: contentW - 0.32, h: tkH - 0.08 }, [{
       text: takeaway,
-      fontSizePt: fitFontPt(takeaway, contentW - 0.32, tkH - 0.08, tkBasePt, Math.min(tkBasePt, 8.5)),
+      fontSizePt: sb.fitFontPt(takeaway, contentW - 0.32, tkH - 0.08, tkBasePt, Math.min(tkBasePt, 8.5)),
       bold: true,
       color: theme.textMain,
     }], { valign: 'ctr' })
@@ -2038,7 +2100,7 @@ function buildRootRelsXml(): string {
     + `</Relationships>`
 }
 
-function buildPresentationXml(slideCount: number): string {
+function buildPresentationXml(slideCount: number, aspectSpec: PptAspectSpec = resolvePptAspectSpec('16:9')): string {
   const sldIds: string[] = []
   for (let i = 0; i < slideCount; i += 1) {
     sldIds.push(`<p:sldId id="${256 + i}" r:id="rId${6 + i}"/>`)
@@ -2048,7 +2110,7 @@ function buildPresentationXml(slideCount: number): string {
     + `<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>`
     + `<p:notesMasterIdLst><p:notesMasterId r:id="rId2"/></p:notesMasterIdLst>`
     + `<p:sldIdLst>${sldIds.join('')}</p:sldIdLst>`
-    + `<p:sldSz cx="${PPTX_SLIDE_W}" cy="${PPTX_SLIDE_H}"/>`
+    + `<p:sldSz cx="${aspectSpec.emuW}" cy="${aspectSpec.emuH}"/>`
     + `<p:notesSz cx="${NOTES_W}" cy="${NOTES_H}"/>`
     + `</p:presentation>`
 }
@@ -2079,18 +2141,18 @@ function buildCorePropsXml(title: string): string {
     + `</cp:coreProperties>`
 }
 
-function buildAppPropsXml(slideCount: number): string {
+function buildAppPropsXml(slideCount: number, aspectSpec: PptAspectSpec = resolvePptAspectSpec('16:9')): string {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n`
     + `<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">`
     + `<Application>Solution Workbench</Application>`
-    + `<PresentationFormat>On-screen Show (16:9)</PresentationFormat>`
+    + `<PresentationFormat>${aspectSpec.presentationFormat}</PresentationFormat>`
     + `<Slides>${slideCount}</Slides>`
     + `<Notes>${slideCount}</Notes>`
     + `</Properties>`
 }
 
 /**
- * 将 `PptDeck` 编译并打包为标准原生可二次编辑的 16:9 `.pptx` Buffer。
+ * 将 `PptDeck` 编译并打包为标准原生可二次编辑的 `.pptx` Buffer（支持 16:9 / 16:10 / 4:3）。
  */
 export function generatePptxBuffer(
   rawDeck: PptDeck,
@@ -2098,6 +2160,8 @@ export function generatePptxBuffer(
   opts: PptxGenerateOptions = {},
 ): Buffer {
   const deck = normalizePptDeck(rawDeck, rawDeck.title || '项目汇报材料')
+  const aspectSpec = resolvePptAspectSpec(deck.aspect)
+  const xScale = aspectSpec.widthIn / 13.3333333
   const theme = opts.themeSpec ?? getPptTheme(deck.themeId)
   const slides = deck.slides
   const slideCount = slides.length
@@ -2161,24 +2225,24 @@ export function generatePptxBuffer(
     let slideXml: string
     let extraRelsXml = ''
     if (slide.kind === 'cover') {
-      const rendered = renderCoverSlideXml(slide, theme, formVars, coverLogoAsset)
+      const rendered = renderCoverSlideXml(slide, theme, formVars, coverLogoAsset, xScale)
       slideXml = rendered.xml
       extraRelsXml = rendered.extraRelsXml
     } else if (slide.kind === 'toc') {
-      const rendered = renderTocSlideXml(deck, slide, theme, formVars, contentLogoAsset)
+      const rendered = renderTocSlideXml(deck, slide, theme, formVars, contentLogoAsset, xScale)
       slideXml = rendered.xml
       extraRelsXml = rendered.extraRelsXml
     } else if (slide.kind === 'section') {
       sectionCounter += 1
-      const rendered = renderSectionSlideXml(slide, theme, formVars, sectionCounter, contentLogoAsset)
+      const rendered = renderSectionSlideXml(slide, theme, formVars, sectionCounter, contentLogoAsset, xScale)
       slideXml = rendered.xml
       extraRelsXml = rendered.extraRelsXml
     } else if (slide.kind === 'ending') {
-      const rendered = renderEndingSlideXml(slide, theme, formVars, endingLogoAsset)
+      const rendered = renderEndingSlideXml(slide, theme, formVars, endingLogoAsset, xScale)
       slideXml = rendered.xml
       extraRelsXml = rendered.extraRelsXml
     } else {
-      const rendered = renderContentSlideXml(deck, slide, theme, formVars, idx, slideCount, media, opts, contentLogoAsset)
+      const rendered = renderContentSlideXml(deck, slide, theme, formVars, idx, slideCount, media, opts, contentLogoAsset, xScale)
       slideXml = rendered.xml
       extraRelsXml = rendered.extraRelsXml
     }
@@ -2202,8 +2266,8 @@ export function generatePptxBuffer(
     { name: '[Content_Types].xml', data: buildContentTypesXml(slideCount, media.assets) },
     { name: '_rels/.rels', data: buildRootRelsXml() },
     { name: 'docProps/core.xml', data: buildCorePropsXml(resolveVars(deck.title, formVars) || deck.title) },
-    { name: 'docProps/app.xml', data: buildAppPropsXml(slideCount) },
-    { name: 'ppt/presentation.xml', data: buildPresentationXml(slideCount) },
+    { name: 'docProps/app.xml', data: buildAppPropsXml(slideCount, aspectSpec) },
+    { name: 'ppt/presentation.xml', data: buildPresentationXml(slideCount, aspectSpec) },
     { name: 'ppt/_rels/presentation.xml.rels', data: buildPresentationRelsXml(slideCount) },
     {
       name: 'ppt/presProps.xml',

@@ -13,10 +13,12 @@ import { basename, extname, join, posix } from 'node:path'
 import { safeNamePart } from './cover.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import {
+  isPptAspectRatio,
   normalizePptDeck,
   PPT_THEMES,
   PPT_THEME_LIST,
   validatePptDeck,
+  type PptAspectRatio,
   type PptDeck,
   type PptLayoutId,
   type PptSlide,
@@ -36,6 +38,8 @@ const ALLOWED_IMG_EXTS = new Set(['.png', '.jpg', '.jpeg', '.svg'])
 export interface ParsePptxOptions {
   /** 可选指定导入后的演示文稿标题（缺省自动取封面标题或兜底名） */
   title?: string
+  /** 可选显式覆盖导入后的画面比例（缺省自动从 ppt/presentation.xml 的 <p:sldSz> 识别） */
+  aspect?: PptAspectRatio
   /** 可选图片落盘目录（不传则仅记录相对路径不写磁盘） */
   assetsDir?: string
   /** 写入 `slide.image.rel` 的路径前缀（缺省 `'assets'`，输出 `assets/<file>`） */
@@ -477,9 +481,25 @@ export function parsePptxBufferToDeck(buf: Buffer, opts: ParsePptxOptions = {}):
     return b != null ? b.toString('utf8').replace(/^\uFEFF/, '') : ''
   }
 
-  // 1. 还原真实幻灯片顺序（优先 <p:sldIdLst>，兜底按 slideN.xml 数字序）
+  // 1. 还原真实幻灯片顺序（优先 <p:sldIdLst>，兜底按 slideN.xml 数字序）并识别源画布比例
   const slidePaths: string[] = []
   const presXml = getPartText('ppt/presentation.xml')
+  let detectedAspect: PptAspectRatio = '16:9'
+  if (presXml !== '') {
+    const sldSzMatch = /<p:sldSz\b([^>]*?)\/?>/.exec(presXml)
+    if (sldSzMatch != null) {
+      const szAttrs = parseAttrs(sldSzMatch[1] ?? '')
+      const cx = Number(szAttrs.cx)
+      const cy = Number(szAttrs.cy)
+      if (Number.isFinite(cx) && Number.isFinite(cy) && cx > 0 && cy > 0) {
+        const ratio = cx / cy
+        if (ratio < 1.46) detectedAspect = '4:3'
+        else if (ratio < 1.68) detectedAspect = '16:10'
+        else detectedAspect = '16:9'
+      }
+    }
+  }
+  const finalAspect: PptAspectRatio = isPptAspectRatio(opts.aspect) ? opts.aspect : detectedAspect
   const presRelsXml = getPartText('ppt/_rels/presentation.xml.rels')
   if (presXml !== '' && presRelsXml !== '') {
     const presRels = parseRelsXml(presRelsXml)
@@ -838,7 +858,7 @@ export function parsePptxBufferToDeck(buf: Buffer, opts: ParsePptxOptions = {}):
     schemaVersion: 1,
     title: deckTitle,
     themeId,
-    aspect: '16:9',
+    aspect: finalAspect,
     slides,
     updatedAt: new Date().toISOString(),
   }, deckTitle)

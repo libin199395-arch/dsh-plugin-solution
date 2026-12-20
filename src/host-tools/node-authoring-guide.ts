@@ -37,11 +37,50 @@ export interface BuiltinGeneratedExample {
   note: string
 }
 
+export interface BuiltinScriptExample {
+  nodeKind: 'script'
+  group: string
+  title: string
+  scriptText: string
+  note: string
+}
+
 export interface BuiltinNodeAuthoringExamples {
   form: BuiltinFormExample
   fixed: BuiltinFixedExample
   generated: BuiltinGeneratedExample
+  script: [BuiltinScriptExample, BuiltinScriptExample]
 }
+
+/** 节点「脚本直出」通用受控沙箱编程规范（单一真源，供 node_guide 与助手共用） */
+export const UNIT_SCRIPT_AUTHORING_SPEC = [
+  '### 脚本直出（`nodeKind="script"` / `mode="script"`）受控沙箱编程规范',
+  '- **执行模型**：服务端 `node:vm` 隔离沙箱直接运行（0 Token、AI 零介入、无外部子进程，兼容 Windows 与鸿蒙 DSHM）。',
+  '- **写法格式**：直接编写异步函数体语句并通过 `return` 返回主产物（`string | Buffer | Uint8Array`），或调用 `ctx.writeOutput(content)`；也兼容定义 `async function run(ctx) { ... }`（系统自动调用）。',
+  '- **硬禁令**：严禁 `import` / `export` / `require` / `process` / `fs` / `child_process` / `fetch` / `eval` / `new Function` / 宿主定时器（沙箱内均为 `undefined` 或禁用）；`ctx.writeProduct` 仅允许写入本节点已声明的 `products`/`figures` 路径，严禁写未声明路径或 `../` 越界路径。',
+  '- **上下文 `ctx` 精确签名**：',
+  '  - `ctx.vars: Readonly<Record<string, string>>` — 项目表单与上下文变量（如 `ctx.vars["project.name"]`）。',
+  '  - `ctx.unit: Readonly<{ id, title, output, products: readonly string[] }>` — 当前节点元信息与已声明附加产物列表。',
+  '  - `ctx.deps: ReadonlyArray<{ id, title, main: FileRef | null, products: FileRef[], files: FileRef[] }>` — 按 `unit.deps` 顺序组装的前置依赖（同时含主产物与全部附加产物/图件）；`ctx.findDep(idOrTitleKeyword)` 快捷查找。',
+  '  - `ctx.materials: ReadonlyArray<FileRef>` — 本节挂载的只读参考材料。',
+  '  - `FileRef`: `{ rel, name, ext, exists, bytes, readText(encoding?), readBytes(), readJson() }`。',
+  '  - `ctx.kit`（纯 TS 文档与表格工具集）：',
+  '    - `parseXlsxBuffer(buf)` → `{ sheets: [{ name, rows, merges, maxRow, maxCol }] }`（每行 `row.cells` 为 `Map<number, { ref, r, c, t, raw, text, formula }>`，可用 `row.cells.values()` 遍历）',
+  '    - `renderXlsxToMarkdown(wbOrBuf, opts?)` → Markdown 表格文本',
+  '    - `editXlsxBuffer(buf, ops)` → `{ buffer, modifiedSheets, changedCells }`',
+  '    - `buildXlsxBuffer(sheets)` → `.xlsx` `Buffer`（`sheets: [{ name, headers, rows, aligns?, colWidths?, formulas? }]`）',
+  '    - `parseDocxToMarkdown(buf)` / `parsePdfBuffer(buf)` → 文档提取结果',
+  '    - `parseMarkdownTables(mdText)` → `Array<{ headers: string[], rows: string[][], raw: string }>`',
+  '    - `renderMarkdownTable(headers, rows)` → 标准 GFM Markdown 表格',
+  '    - `recalcMarkdownTables(mdText)` → 重算 Markdown 表格公式',
+  '  - `ctx.log(...args)` — 调试日志（上限 100 条 / 16KB）；`console.log` 自动重定向到此。',
+  '  - `ctx.writeOutput(content)` / `ctx.writeProduct(relOrFileName, content)` — 内存态写入主产物或已声明附加产物。',
+  '- **强制自测闭环**：编写或修改脚本前，须先用 `solution_read_unit` 查看前置依赖的真实文件结构（`.md` 表头或 `.xlsx` Sheet/列名）；写完后须先调用 `test_unit_script`（项目内）或 `test_node_script`（节点库）干跑确认 `ok: true` 且主/附加产物符合预期，再正式保存。',
+].join('\n')
+
+/** 精简版 ctx 签名速查（供 solution_read_unit / node_detail 附带提示） */
+export const UNIT_SCRIPT_COMPACT_HINT =
+  '沙箱 ctx：ctx.vars / ctx.unit / ctx.deps[{id,title,main,products,files}] / ctx.findDep(kw) / ctx.materials / FileRef{rel,name,ext,exists,bytes,readText,readBytes,readJson} / ctx.kit{parseXlsxBuffer,renderXlsxToMarkdown,editXlsxBuffer,buildXlsxBuffer,parseDocxToMarkdown,parsePdfBuffer,parseMarkdownTables,renderMarkdownTable,recalcMarkdownTables} / ctx.log / ctx.writeOutput / ctx.writeProduct(已声明路径)。禁 require/import/fs/process；改码请先调 test_unit_script 或 test_node_script 干跑通过再保存。'
 
 /**
  * 内置三形态脱敏黄金示范（不含任何真实项目、客户、地名或个人路径）：
@@ -133,6 +172,62 @@ export const BUILTIN_NODE_AUTHORING_EXAMPLES: BuiltinNodeAuthoringExamples = {
     ],
     note: '生成类节点必须写清本节专属论证骨架、专属表格列名、量化字数区间与 2–5 条具体可核查 acceptance。',
   },
+  script: [
+    {
+      nodeKind: 'script',
+      group: '03-数据汇总（脚本直出）',
+      title: '上游指标表筛选汇总（MD→MD）',
+      scriptText: [
+        '// 示例 1：从上游 .md 依赖提取 Markdown 表格，筛选高优先级项并汇总直出新 .md',
+        "const dep = ctx.findDep('明细') || ctx.deps.find((d) => d.main && d.main.exists)",
+        "if (!dep || !dep.main || !dep.main.exists) throw new Error('缺少已就绪的上游 Markdown 依赖')",
+        'const tables = ctx.kit.parseMarkdownTables(dep.main.readText())',
+        "if (tables.length === 0) throw new Error('上游文档中未找到 Markdown 表格')",
+        'const src = tables[0]',
+        'const kept = src.rows.filter((r) => (r[2] || "").trim() !== "低")',
+        'let total = 0',
+        'const outRows = kept.map((r, i) => {',
+        '  const num = Number(String(r[3] || "0").replace(/,/g, "")) || 0',
+        '  total += num',
+        '  return [String(i + 1), r[0] || "", r[1] || "", num.toFixed(2)]',
+        '})',
+        'outRows.push(["合计", `共 ${kept.length} 项`, "-", total.toFixed(2)])',
+        'ctx.log(`筛选出 ${kept.length} 条记录，合计 ${total.toFixed(2)}`)',
+        'const mdTable = ctx.kit.renderMarkdownTable(["序号", "条目名称", "分类", "数量"], outRows)',
+        'return `本项目《${ctx.vars["project.name"] || "示例项目"}》重点条目汇总如下：\\n\\n${mdTable}\\n`',
+      ].join('\n'),
+      note: '纯确定性文本/表格摘录与统计汇总：0 Token 直出，杜绝写手改数或漏行。',
+    },
+    {
+      nodeKind: 'script',
+      group: '03-数据汇总（脚本直出）',
+      title: '上游台账表格转换与双产物导出（XLSX→MD+XLSX）',
+      scriptText: [
+        '// 示例 2：读取上游 .xlsx（主产物或附加产物），生成本节 .md 正文表并写出已声明的附加 .xlsx',
+        'const xlsxFile = ctx.deps.flatMap((d) => d.files).find((f) => f.exists && f.ext === ".xlsx")',
+        "if (!xlsxFile) throw new Error('未找到已就绪的上游 .xlsx 文件')",
+        'const wb = ctx.kit.parseXlsxBuffer(xlsxFile.readBytes())',
+        'const sheet = wb.sheets[0]',
+        "if (!sheet || sheet.rows.length < 2) throw new Error('上游工作表数据不足')",
+        'const toRowTexts = (row) => {',
+        '  const arr = []',
+        '  for (const cell of row.cells.values()) arr[cell.c] = (cell.text ?? "").trim()',
+        '  return arr',
+        '}',
+        'const headers = toRowTexts(sheet.rows[0])',
+        'const dataRows = sheet.rows.slice(1).map(toRowTexts).filter((r) => r.some((x) => x !== ""))',
+        'const outHeaders = ["序号", headers[0] || "名称", headers[1] || "数值"]',
+        'const outRows = dataRows.map((r, i) => [String(i + 1), r[0] || "", r[1] || "0"])',
+        'if (ctx.unit.products.length > 0) {',
+        '  const outBuf = ctx.kit.buildXlsxBuffer([{ name: "汇总表", headers: outHeaders, rows: outRows }])',
+        '  ctx.writeProduct(ctx.unit.products[0], outBuf)',
+        '}',
+        'const mdTable = ctx.kit.renderMarkdownTable(outHeaders, outRows)',
+        'return `依据上游工作表《${sheet.name}》汇总生成（共 ${outRows.length} 行）：\\n\\n${mdTable}\\n`',
+      ].join('\n'),
+      note: '跨 .xlsx 与 .md 确定性转换并同步产出附加 .xlsx，适合严格对齐台账与明细表。',
+    },
+  ],
 }
 
 export interface BenchmarkFormFieldBrief {
@@ -453,7 +548,7 @@ export function formatNodeAuthoringGuideText(opts: {
   benchmarks: readonly BenchmarkNodeSample[]
   maxChars?: number
 }): string {
-  const maxChars = Math.max(2500, Math.min(8000, Math.floor(opts.maxChars ?? MAX_GUIDE_DEFAULT_CHARS)))
+  const maxChars = Math.max(2500, Math.min(14000, Math.floor(opts.maxChars ?? MAX_GUIDE_DEFAULT_CHARS)))
   const ex = BUILTIN_NODE_AUTHORING_EXAMPLES
 
   const formFieldsCompact = ex.form.form.fields.map((f) => ({
@@ -479,6 +574,7 @@ export function formatNodeAuthoringGuideText(opts: {
     '| --- | --- | --- |',
     '| `form`（表单类） | 项目基础信息、单位概况、经济指标、设备/人员台账 | 放前置环节（框架槽位 `doc=false`），设 `exposeVars: true` 共享 `{{key}}` 全局变量，支持 `table` 动态列 |',
     '| `fixed`（固定模板） | 申报表、承诺函、固定汇总表、半固定半 AI 分析表 | 标准章节 Markdown（禁用封面`【段落|...】`），组合 `{{变量}}` + 表内/独立行 `{{ai:槽位|指引|deps=...}}` |',
+    '| `script`（脚本直出） | 跨表汇总、数据筛选、台账转正文、确定性 .md/.xlsx 生成 | 运行时 0 Token、AI 零介入；受控 `node:vm` 沙箱执行 JS，读 `ctx.deps`/`ctx.materials`/`ctx.vars` 用 `ctx.kit` 直出主产物与已声明附加产物 |',
     '| `generated`（生成类） | 深度论证、架构设计、实施方案、风险与保障 | 按章精读参考文档后写具体 5 栏提示词（`## 【格式要求】`只需写本节专属表名/列名，6 条排版协议自动保底）+ 2–5 条具体 `acceptance` |',
     '',
     '## 二、内置三形态黄金示范（可直接参照结构编写）',
@@ -513,6 +609,20 @@ export function formatNodeAuthoringGuideText(opts: {
     '```',
     '- `acceptance`（AI 审查标准，严禁留空）：',
     ...ex.generated.acceptance.map((a) => `  - ${a}`),
+    '',
+    UNIT_SCRIPT_AUTHORING_SPEC,
+    '',
+    `### 4a. 脚本直出示范一（\`nodeKind="script"\`｜${ex.script[0].title}）`,
+    `> ${ex.script[0].note}`,
+    '```javascript',
+    ex.script[0].scriptText,
+    '```',
+    '',
+    `### 4b. 脚本直出示范二（\`nodeKind="script"\`｜${ex.script[1].title}）`,
+    `> ${ex.script[1].note}`,
+    '```javascript',
+    ex.script[1].scriptText,
+    '```',
   ]
 
   const builtinText = builtinLines.join('\n')

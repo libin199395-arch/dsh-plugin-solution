@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { writeFileAtomic } from '../fsretry.js'
-import { imChatGuardOf, imChatTurnOf, imThreadActiveSessionOf, imThreadTurnOf } from '../readscope.js'
+import { clearImThreadStateForProject, imChatGuardOf, imChatTurnOf, imThreadActiveSessionOf, imThreadTurnOf } from '../readscope.js'
 import type { ChatUiAction } from '../session-diag.js'
 
 const LIBRARY_CONFIRM_MAX_ENTRIES = 200
@@ -35,6 +35,8 @@ export interface PendingLibraryConfirm {
   title?: string
   preview?: string
   running?: boolean
+  /** 签发确认令牌时附带的基线校验上下文（如原文件 baseSha1，确认执行时透传回工具防 TOCTOU） */
+  guardContext?: Record<string, unknown>
   commit?: () => unknown
 }
 
@@ -421,6 +423,48 @@ export function clearPendingConfirmsForThread(scopeProject: string, threadId: st
   return removed
 }
 
+/** 为已签发的待确认令牌附加基线校验上下文（如原文件 baseSha1）；默认不覆盖同令牌既有上下文以防同轮重入篡改基线 */
+export function setPendingConfirmContext(
+  tokenRaw: string,
+  ctx: Record<string, unknown>,
+  opts?: { overwrite?: boolean },
+): boolean {
+  const token = String(tokenRaw ?? '').trim()
+  if (token === '') return false
+  const entry = pendingLibraryConfirms[token]
+  if (entry == null) return false
+  if (opts?.overwrite !== true && entry.guardContext != null) return true
+  entry.guardContext = { ...ctx }
+  return true
+}
+
+/** 清理指定项目名下全部未运行待确认令牌并标记为 superseded，同时清理 readscope 中的线程残留状态 */
+export function clearPendingConfirmsForProject(
+  scopeProject: string,
+  reason = '项目已重命名或删除，原待确认操作已失效',
+): number {
+  const targetProj = normConfirmScopeProject(scopeProject)
+  if (targetProj === '' || targetProj === '__home__') return 0
+  const supersededTokens: string[] = []
+  for (const k of Object.keys(pendingLibraryConfirms)) {
+    const v = pendingLibraryConfirms[k]
+    if (v == null || v.running === true) continue
+    const entryProj = normConfirmScopeProject(v.scopeProject)
+    if (
+      entryProj === targetProj
+      || (entryProj !== '' && entryProj !== '__home__' && entryProj.startsWith(targetProj + '/'))
+    ) {
+      delete pendingLibraryConfirms[k]
+      supersededTokens.push(k)
+    }
+  }
+  if (supersededTokens.length > 0) {
+    recordSupersededConfirms(supersededTokens, reason)
+  }
+  clearImThreadStateForProject(scopeProject)
+  return supersededTokens.length
+}
+
 function pruneExpiredLibraryConfirms(): void {
   const keys = Object.keys(pendingLibraryConfirms)
   for (const k of keys) {
@@ -519,7 +563,7 @@ export function checkLibraryConfirmGuard(
   payload: unknown,
   confirmed: boolean,
   tokenRaw: unknown,
-): { ok: true } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
+): { ok: true; guardContext?: Record<string, unknown> } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
   const sessionId = execSessionIdOf(exec)
   const sessionKey = sessionId !== '' ? sessionId : '__global__'
   const currentTurn = sessionId !== '' ? imChatTurnOf(sessionId) : 0
@@ -546,11 +590,12 @@ export function checkLibraryConfirmGuard(
   if (!isDirectUserConfirm && inImGuard && currentTurn > 0 && entry.issuedTurn >= currentTurn) {
     return { ok: false, confirmToken: token, blockedBypass: true, sameTurnBlocked: true }
   }
+  const guardContext = entry.guardContext != null ? { ...entry.guardContext } : undefined
   if (!isDirectUserConfirm) {
     delete pendingLibraryConfirms[token]
     recordResolvedConfirm(token, 'confirmed', '已通过对话确认执行')
   }
-  return { ok: true }
+  return guardContext != null ? { ok: true, guardContext } : { ok: true }
 }
 
 export function checkImRequiredConfirmGuard(
@@ -559,7 +604,7 @@ export function checkImRequiredConfirmGuard(
   payload: unknown,
   confirmedRaw: unknown,
   tokenRaw: unknown,
-): { ok: true } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
+): { ok: true; guardContext?: Record<string, unknown> } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
   const sessionId = execSessionIdOf(exec)
   const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
   const token = typeof tokenRaw === 'string' ? tokenRaw.trim() : ''
@@ -730,7 +775,11 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
                   confirmed: true,
                   confirmToken: token,
                 } as never,
-                { ...execObj, __directUserConfirm: true } as never,
+                {
+                  ...execObj,
+                  __directUserConfirm: true,
+                  ...(entry.guardContext != null ? { __confirmContext: entry.guardContext } : {}),
+                } as never,
               )
               return commitRes as PendingConfirmCommitResult
             }

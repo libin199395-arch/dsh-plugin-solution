@@ -723,7 +723,7 @@ export function coverMdToPreviewLines(
         borderless: b.borderless,
         ...(b.tableStyle != null ? { tableStyle: b.tableStyle } : {}),
         ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
-        colAligns: b.aligns.map((a) => (a === 'both' ? 'left' : a)),
+        colAligns: [...b.aligns],
         ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
         ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
       })

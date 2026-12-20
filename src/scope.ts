@@ -15,9 +15,9 @@
  *
  * 纯函数 + 只读磁盘（existsSync），不写盘、不碰网络。
  */
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix as pathPosix, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
 import { formOutputRel } from './form.js'
@@ -118,16 +118,87 @@ export function workDirOf(project: string, output: string | undefined, unitId?: 
   return join(base, safeUnitId)
 }
 
-/** 产物必须落在项目内（绝对路径也不行） */
+const UNC_PREFIX_RE = /^(?:\\\\|\/\/)([^\\/]+)[\\/]([^\\/]+)(.*)$/
+
+function lexicalScopePath(p: string): string {
+  const raw = String(p ?? '').trim()
+  if (raw === '') return ''
+  const unc = UNC_PREFIX_RE.exec(raw)
+  if (unc != null) {
+    const restRaw = unc[3].replace(/\\/g, '/')
+    const restNorm = restRaw === '' ? '' : pathPosix.normalize(restRaw.startsWith('/') ? restRaw : '/' + restRaw)
+    const cleanRest = restNorm === '/' ? '' : restNorm.replace(/\/+$/, '')
+    return `//${unc[1]}/${unc[2]}${cleanRest}`.toLowerCase()
+  }
+  return resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function canonicalScopePathInner(p: string, depth: number): string {
+  const raw = String(p ?? '').trim()
+  if (raw === '') return ''
+  const unc = UNC_PREFIX_RE.exec(raw)
+  if (unc != null) {
+    return lexicalScopePath(raw)
+  }
+  const lexical = resolve(raw)
+  const normOut = (s: string): string => s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  if (depth > 16) return normOut(lexical)
+  try {
+    let cur = lexical
+    const tail: string[] = []
+    while (true) {
+      if (existsSync(cur)) {
+        const real = realpathSync(cur)
+        const joined = tail.length > 0 ? join(real, ...tail.reverse()) : real
+        return normOut(joined)
+      }
+      // 悬空符号链接/目录联接：existsSync 为 false，但 lstatSync 可识别其目标并继续追踪真实路径
+      let linkTarget: string | null = null
+      try {
+        const lst = lstatSync(cur)
+        if (lst.isSymbolicLink()) {
+          linkTarget = readlinkSync(cur)
+        }
+      } catch { /* 不存在或不可访问则继续向上查找 */ }
+      if (linkTarget != null) {
+        const resolvedTarget = resolve(dirname(cur), linkTarget)
+        const nextPath = tail.length > 0 ? join(resolvedTarget, ...tail.reverse()) : resolvedTarget
+        return canonicalScopePathInner(nextPath, depth + 1)
+      }
+      const parent = dirname(cur)
+      if (parent === cur) {
+        return normOut(lexical)
+      }
+      tail.push(basename(cur))
+      cur = parent
+    }
+  } catch {
+    return normOut(lexical)
+  }
+}
+
+/**
+ * 安全真实路径归一（防 symlink / Windows Junction 穿透）：
+ *  - UNC 路径（`\\server\share...` / `//server/share...`）保持 `//server/share...` 词法归一，避免无谓 SMB 探测；
+ *  - 本地路径先词法 `resolve`，向上定位首个存在的前缀执行 `realpathSync`（同时追踪悬空符号链接目标），
+ *    再拼接尚未创建的子路径段，统一转正斜杠、去尾斜杠并转小写；异常时保守回退词法路径。
+ */
+export function canonicalScopePath(p: string): string {
+  return canonicalScopePathInner(p, 0)
+}
+
+/** 产物必须落在项目内（绝对路径也不行，且校验真实路径防 symlink/junction 穿透） */
 export function outputInsideProject(project: string, output: string | undefined): boolean {
   const rel = String(output ?? '').trim()
   if (rel === '') return false
   const abs = outputAbs(project, rel)
   const root = resolve(project)
-  const norm = (p: string): string => resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const a = norm(abs)
-  const r = norm(root)
-  return a.startsWith(r + '/')
+  const aLex = lexicalScopePath(abs)
+  const rLex = lexicalScopePath(root)
+  if (aLex === '' || rLex === '' || !aLex.startsWith(rLex + '/')) return false
+  const aCan = canonicalScopePath(abs)
+  const rCan = canonicalScopePath(root)
+  return aCan !== '' && rCan !== '' && aCan.startsWith(rCan + '/')
 }
 
 /** deps 产物路径（与 packet 同口径：表单节点 → formOutputRel；其它 → 自己的 output） */
@@ -272,44 +343,51 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
   }
 }
 
-/** 允许读的绝对路径 */
+/** 允许读的绝对路径（按真实路径归一核验，拒绝指向允许根目录外的 symlink/junction） */
 export function canRead(spec: ScopeSpec, abs: string): boolean {
   const raw = String(abs ?? '').trim()
   if (raw === '') return false
-  const norm = (s: string): string => resolve(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const target = norm(raw)
+  const target = canonicalScopePath(raw)
+  if (target === '') return false
   for (const f of spec.readFiles) {
     if (String(f ?? '').trim() === '') continue
-    if (norm(f) === target) return true
+    if (canonicalScopePath(f) === target) return true
   }
   for (const r of spec.readRoots) {
     if (String(r ?? '').trim() === '') continue
-    const root = norm(r)
-    if (target === root || target.startsWith(root + '/')) return true
+    const root = canonicalScopePath(r)
+    if (root !== '' && (target === root || target.startsWith(root + '/'))) return true
   }
   return false
 }
 
-/** 允许写的绝对路径（禁止目录优先级高于允许目录） */
+/** 允许写的绝对路径（禁止目录优先级高于允许目录；词法与真实路径双重核验） */
 export function canWrite(spec: ScopeSpec, abs: string): boolean {
   if (spec.readOnly === true) return false
   const raw = String(abs ?? '').trim()
   if (raw === '') return false
-  const norm = (s: string): string => resolve(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  const target = norm(raw)
+  const targetLex = lexicalScopePath(raw)
+  const target = canonicalScopePath(raw)
+  if (target === '') return false
   for (const d of spec.writeDenyRoots ?? []) {
     if (String(d ?? '').trim() === '') continue
-    const deny = norm(d)
-    if (target === deny || target.startsWith(deny + '/')) return false
+    const denyLex = lexicalScopePath(d)
+    const denyCan = canonicalScopePath(d)
+    if (
+      (denyLex !== '' && (targetLex === denyLex || targetLex.startsWith(denyLex + '/')))
+      || (denyCan !== '' && (target === denyCan || target.startsWith(denyCan + '/')))
+    ) {
+      return false
+    }
   }
   for (const f of spec.writeFiles) {
     if (String(f ?? '').trim() === '') continue
-    if (norm(f) === target) return true
+    if (canonicalScopePath(f) === target) return true
   }
   for (const r of spec.writeRoots) {
     if (String(r ?? '').trim() === '') continue
-    const root = norm(r)
-    if (target === root || target.startsWith(root + '/')) return true
+    const root = canonicalScopePath(r)
+    if (root !== '' && (target === root || target.startsWith(root + '/'))) return true
   }
   return false
 }

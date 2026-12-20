@@ -13,13 +13,43 @@
  * 以后真的装上 `@types/react`，删掉本文件即可。
  */
 declare module 'react' {
-  export function createElement(type: unknown, props?: unknown, ...children: unknown[]): unknown
+  export function createElement<P extends object>(
+    type: (props: P) => unknown,
+    props: P & { key?: string | number | null },
+    ...children: unknown[]
+  ): unknown
+  export function createElement<P extends object>(
+    type: (props?: P) => unknown,
+    props?: (P & { key?: string | number | null }) | null,
+    ...children: unknown[]
+  ): unknown
+  export function createElement<P extends object, S = unknown>(
+    type: new (props: P) => Component<P, S>,
+    props: {} extends P
+      ? (P & { key?: string | number | null }) | null | undefined
+      : P & { key?: string | number | null },
+    ...children: unknown[]
+  ): unknown
+  export function createElement(
+    type: () => unknown,
+    props?: { key?: string | number | null } | null,
+    ...children: unknown[]
+  ): unknown
+  export function createElement(
+    type: string,
+    props?: Record<string, unknown> | null,
+    ...children: unknown[]
+  ): unknown
 
   export function useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   export function useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   export function useLayoutEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   export function useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
   export function useRef<T>(initial: T): { current: T }
+  export function memo<P extends object>(
+    component: (props: P) => unknown,
+    propsAreEqual?: (prevProps: Readonly<P>, nextProps: Readonly<P>) => boolean,
+  ): (props: P) => unknown
 
   export class Component<P = unknown, S = unknown> {
     constructor(props: P)

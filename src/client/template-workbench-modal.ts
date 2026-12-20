@@ -1,11 +1,11 @@
 /**
- * 固定模板独立 A4 弹窗工作台（1:1 对齐封面管理 / 配套材料 `TemplateDocWorkbench` 体验）
+ * 固定模板独立 A4 弹窗工作台（挂载于全站标准 `<Sheet>` 壳层，复用 `.sw-sheet-artedit` 全屏安全区与右侧并排自适应）
  * 与外层表单紧凑摘要预览卡 `FixedTemplateVisualEditor`。
  *
  * 特点：
- *  - `createPortal(..., document.body)` 独立全尺寸 A4 弹窗与 Portal 防裁切 `+ 插入 ▾` 菜单；
- *  - 灰底工作台 + 居中 A4 白纸（自动加载 `loadEffectiveFormat` 生效文档格式 CSS 变量）；
- *  - `编辑 | 预览 | 源码` 三态、`实值 | 占位`、`适宽 | 整页` 缩放、50 步撤销/重做历史栈、`Ctrl+S` 应用、全屏偏好持久化与服务端变量校验条；
+ *  - 标准 `<Sheet>` 壳层 + `<ConfirmDialog>` 未保存防误关确认 + Portal 防裁切 `+ 插入 ▾` 菜单；
+ *  - 统一双态 `[浏览 | 编辑]` 所见即所得 A4 白纸画布（自动加载 `loadEffectiveFormat` 生效文档格式 CSS 变量）；
+ *  - 直接复用 `workbench-history.ts` 撤销/重做栈与 `editor-shortcuts.ts` 物理键快捷键；
  *  - 底层严格输出标准章节 Markdown，绝不写入任何封面专有显式指令。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
@@ -14,13 +14,20 @@ import { API, apiPost } from './http.js'
 import type { UnitTemplatePreviewResponse } from '../api.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { cssFontFamily, loadEffectiveFormat } from './doc-render.js'
+import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import {
+  createTemplateHistory,
+  pushTemplateHistory,
+  redoTemplateHistory,
+  undoTemplateHistory,
+  type TemplateUndoHistory,
+} from './workbench-history.js'
+import { ConfirmDialog, Sheet, getActiveImDockWidth, useMobileNarrow } from './ui-shared-base.js'
 import {
   analyzeFixedTplUsage,
   createDefaultHeadingBlock,
   createDefaultParagraphBlock,
   createDefaultTableBlock,
-  insertTextAtCursor,
-  serializeFixedTplBlocks,
   type FixedTplBlock,
 } from './template-blocks.js'
 import {
@@ -30,38 +37,38 @@ import {
   type FixedTemplateEditorProps,
 } from './template-visual-editor.js'
 
-const MAXIMIZED_STORAGE_KEY = 'sw-ftpl-maximized'
-const MAX_HISTORY_STEPS = 50
 const A4_PAPER_WIDTH_PX = 794
 const A4_PAPER_HEIGHT_PX = 1123
 
-function readStoredMaximized(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(MAXIMIZED_STORAGE_KEY) === '1'
-  } catch {
-    return false
-  }
+function aiSparkIconSvg(): unknown {
+  return h('svg', {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.5,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': 'true',
+    style: { flex: 'none', verticalAlign: '-2px', marginRight: '4px' },
+  },
+    h('path', { d: 'M8 2.2 9.4 6.6 13.8 8 9.4 9.4 8 13.8 6.6 9.4 2.2 8 6.6 6.6 8 2.2Z' }),
+  )
 }
 
-function writeStoredMaximized(on: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') localStorage.setItem(MAXIMIZED_STORAGE_KEY, on ? '1' : '0')
-  } catch { /* ignore */ }
-}
-
-/** 独立 A4 弹窗工作台（通过 `createPortal(..., document.body)` 渲染）。 */
+/** 固定模板独立 A4 弹窗工作台（统一基于全站标准 `<Sheet>` 壳层）。 */
 export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   onApply: (next: string) => void
   onClose: () => void
 }): unknown {
-  const [history, setHistory] = useState<string[]>(() => [props.value])
-  const [histIdx, setHistIdx] = useState<number>(0)
-  const [mode, setMode] = useState<'edit' | 'preview' | 'source'>('edit')
+  const [hist, setHist] = useState<TemplateUndoHistory>(() => createTemplateHistory(props.value))
+  const [mode, setMode] = useState<'view' | 'edit'>('edit')
   const [valueView, setValueView] = useState<'live' | 'placeholder'>('live')
-  const [fitMode, setFitMode] = useState<'width' | 'page'>(() => (
-    typeof window !== 'undefined' && window.innerWidth <= 600 ? 'width' : 'width'
-  ))
-  const [isMaximized, setIsMaximized] = useState<boolean>(() => readStoredMaximized())
+  const [fitMode, setFitMode] = useState<'width' | 'page'>('width')
+  const isMobile = useMobileNarrow(600)
+  const [fullscreen, setFullscreen] = useState(false)
+  const isFullscreen = !isMobile && fullscreen
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false)
   const [insertMenuPos, setInsertMenuPos] = useState<{ left: number; top: number } | null>(null)
   const [varSearch, setVarSearch] = useState('')
@@ -73,26 +80,21 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   const [checkErr, setCheckErr] = useState('')
   const [checkExpanded, setCheckExpanded] = useState(false)
 
-  const draft = history[histIdx] ?? ''
+  const draft = hist.present
   const isDirty = draft !== props.value
-  const canUndo = histIdx > 0
-  const canRedo = histIdx < history.length - 1
+  const canUndo = hist.past.length > 0
+  const canRedo = hist.future.length > 0
 
   const canvasHandleRef = useRef<FixedTemplateCanvasHandle | null>(null)
-  const sourceTaRef = useRef<HTMLTextAreaElement | null>(null)
   const insertBtnRef = useRef<HTMLButtonElement | null>(null)
   const insertPopRef = useRef<HTMLDivElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
-  const lastPushAtRef = useRef<number>(0)
 
   const stateRef = useRef({
     draft,
     isDirty,
-    canUndo,
-    canRedo,
-    histIdx,
-    history,
+    isFullscreen,
     insertMenuOpen: insertMenuPos != null,
     confirmCloseOpen,
     onApply: props.onApply,
@@ -101,10 +103,7 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   stateRef.current = {
     draft,
     isDirty,
-    canUndo,
-    canRedo,
-    histIdx,
-    history,
+    isFullscreen,
     insertMenuOpen: insertMenuPos != null,
     confirmCloseOpen,
     onApply: props.onApply,
@@ -112,36 +111,15 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   }
 
   const pushDraft = (next: string): void => {
-    const now = Date.now()
-    const coalesce = now - lastPushAtRef.current < 320
-    lastPushAtRef.current = now
-    setHistory((prev) => {
-      const curIdx = stateRef.current.histIdx
-      const curVal = prev[curIdx] ?? ''
-      if (next === curVal) return prev
-      const truncated = prev.slice(0, curIdx + 1)
-      if (coalesce && truncated.length > 1 && Math.abs(next.length - curVal.length) <= 2) {
-        const replaced = truncated.slice()
-        replaced[replaced.length - 1] = next
-        return replaced
-      }
-      truncated.push(next)
-      if (truncated.length > MAX_HISTORY_STEPS) {
-        const excess = truncated.length - MAX_HISTORY_STEPS
-        setHistIdx(truncated.length - 1 - excess)
-        return truncated.slice(excess)
-      }
-      setHistIdx(truncated.length - 1)
-      return truncated
-    })
+    setHist((prev) => pushTemplateHistory(prev, next))
   }
 
   const doUndo = (): void => {
-    setHistIdx((idx) => (idx > 0 ? idx - 1 : idx))
+    setHist((prev) => undoTemplateHistory(prev))
   }
 
   const doRedo = (): void => {
-    setHistIdx((idx) => (idx < stateRef.current.history.length - 1 ? idx + 1 : idx))
+    setHist((prev) => redoTemplateHistory(prev))
   }
 
   const requestClose = (): void => {
@@ -150,6 +128,19 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
       return
     }
     setConfirmCloseOpen(true)
+  }
+
+  const handleEscape = (): void => {
+    if (stateRef.current.confirmCloseOpen) return
+    if (stateRef.current.insertMenuOpen) {
+      setInsertMenuPos(null)
+      return
+    }
+    if (stateRef.current.isFullscreen) {
+      setFullscreen(false)
+      return
+    }
+    requestClose()
   }
 
   // 加载项目当前生效格式（字体/字号/行距/表头底纹）应用到 A4 白纸
@@ -178,42 +169,30 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
     }
     window.addEventListener('resize', measure)
     return () => window.removeEventListener('resize', measure)
-  }, [isMaximized, mode])
+  }, [isFullscreen, mode])
 
-  // 弹窗全局快捷键：Ctrl/Cmd+S 应用、Ctrl/Cmd+Z 撤销、Ctrl/Cmd+Shift+Z / Ctrl+Y 重做、Esc 安全关闭
+  // 弹窗快捷键：统一复用 editor-shortcuts.ts（Ctrl/Cmd+S 应用、Ctrl/Cmd+Z 撤销、Ctrl/Cmd+Shift+Z / Ctrl+Y 重做）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      const mod = e.ctrlKey || e.metaKey
-      const key = e.key.toLowerCase()
-      if (mod && key === 's') {
+      if (!isModKey(e)) return
+      const key = shortcutKeyOf(e)
+      if (key === 's') {
         e.preventDefault()
         e.stopPropagation()
         stateRef.current.onApply(stateRef.current.draft)
         return
       }
-      if (mod && key === 'z') {
+      if (key === 'z') {
         e.preventDefault()
         e.stopPropagation()
         if (e.shiftKey) doRedo()
         else doUndo()
         return
       }
-      if (mod && key === 'y') {
+      if (key === 'y') {
         e.preventDefault()
         e.stopPropagation()
         doRedo()
-        return
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        if (stateRef.current.insertMenuOpen) {
-          setInsertMenuPos(null)
-        } else if (stateRef.current.confirmCloseOpen) {
-          setConfirmCloseOpen(false)
-        } else {
-          requestClose()
-        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -255,9 +234,10 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
       setInsertMenuPos({ left: 24, top: 108 })
     } else {
       const rect = btn.getBoundingClientRect()
-      const menuW = Math.min(368, Math.max(260, window.innerWidth - 24))
+      const availW = Math.max(320, window.innerWidth - getActiveImDockWidth())
+      const menuW = Math.min(368, Math.max(260, availW - 24))
       const menuH = 420
-      const left = Math.max(12, Math.min(rect.left, window.innerWidth - menuW - 12))
+      const left = Math.max(12, Math.min(rect.left, availW - menuW - 12))
       const belowTop = rect.bottom + 6
       const top = belowTop + menuH > window.innerHeight - 12
         ? Math.max(12, Math.min(rect.top - menuH - 6, window.innerHeight - menuH - 12))
@@ -277,36 +257,14 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   }
 
   const insertTokenFromToolbar = (token: string): void => {
-    if (mode === 'source') {
-      const ta = sourceTaRef.current
-      const s = ta != null && typeof ta.selectionStart === 'number' ? ta.selectionStart : draft.length
-      const e = ta != null && typeof ta.selectionEnd === 'number' ? ta.selectionEnd : s
-      const ins = insertTextAtCursor(draft, s, e, token)
-      pushDraft(ins.text)
-      setTimeout(() => {
-        try { ta?.focus({ preventScroll: true }); ta?.setSelectionRange(ins.caret, ins.caret) } catch { /* ignore */ }
-      }, 0)
-    } else {
-      if (mode !== 'edit') setMode('edit')
-      canvasHandleRef.current?.insertToken(token)
-    }
+    if (mode !== 'edit') setMode('edit')
+    canvasHandleRef.current?.insertToken(token)
     setInsertMenuPos(null)
   }
 
   const insertBlockFromToolbar = (block: FixedTplBlock): void => {
-    if (mode === 'source') {
-      const snippet = serializeFixedTplBlocks([block])
-      const ta = sourceTaRef.current
-      const s = ta != null && typeof ta.selectionStart === 'number' ? ta.selectionStart : draft.length
-      const e = ta != null && typeof ta.selectionEnd === 'number' ? ta.selectionEnd : s
-      const prefix = s > 0 && draft[s - 1] !== '\n' ? '\n\n' : ''
-      const suffix = e < draft.length && draft[e] !== '\n' ? '\n\n' : ''
-      const ins = insertTextAtCursor(draft, s, e, prefix + snippet + suffix)
-      pushDraft(ins.text)
-    } else {
-      if (mode !== 'edit') setMode('edit')
-      canvasHandleRef.current?.insertBlock(block)
-    }
+    if (mode !== 'edit') setMode('edit')
+    canvasHandleRef.current?.insertBlock(block)
     setInsertMenuPos(null)
   }
 
@@ -339,18 +297,9 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
     }
   }
 
-  const toggleMaximize = (): void => {
-    setIsMaximized((prev) => {
-      const next = !prev
-      writeStoredMaximized(next)
-      return next
-    })
-  }
-
   // 计算 A4 白纸缩放比例（小屏自然 100% 宽度不缩放，桌面端支持「适宽」与「整页」）
-  const isNarrowViewport = typeof window !== 'undefined' && window.innerWidth <= 600
   const paperScale = useMemo(() => {
-    if (isNarrowViewport) return 1
+    if (isMobile) return 1
     const availW = Math.max(320, stageSize.w - 48)
     const availH = Math.max(320, stageSize.h - 48)
     const widthScale = Math.min(1.08, availW / A4_PAPER_WIDTH_PX)
@@ -359,7 +308,7 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
       return Math.max(0.55, Math.min(1, pageScale))
     }
     return Math.max(0.6, widthScale)
-  }, [fitMode, stageSize.w, stageSize.h, isNarrowViewport])
+  }, [fitMode, stageSize.w, stageSize.h, isMobile])
 
   // 将生效格式预设应用到 A4 白纸 CSS 变量
   const paperFormatStyle = useMemo<Record<string, string>>(() => {
@@ -425,14 +374,10 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
               className: 'sw-ftpl-insitem is-ai',
               onClick: () => {
                 setInsertMenuPos(null)
-                if (mode === 'source') {
-                  insertTokenFromToolbar('{{ai:核心内容|结合项目背景撰写要点}}')
-                } else {
-                  if (mode !== 'edit') setMode('edit')
-                  canvasHandleRef.current?.openAiModal(true)
-                }
+                if (mode !== 'edit') setMode('edit')
+                canvasHandleRef.current?.openAiModal(true)
               },
-            }, '✨ AI 生成块'),
+            }, aiSparkIconSvg(), 'AI 生成块'),
           ),
         ),
         h('div', { className: 'sw-ftpl-inssec' },
@@ -442,14 +387,10 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
             className: 'sw-ftpl-insfull is-ai',
             onClick: () => {
               setInsertMenuPos(null)
-              if (mode === 'source') {
-                insertTokenFromToolbar('{{ai:说明|结合项目背景简述要点}}')
-              } else {
-                if (mode !== 'edit') setMode('edit')
-                canvasHandleRef.current?.openAiModal(false)
-              }
+              if (mode !== 'edit') setMode('edit')
+              canvasHandleRef.current?.openAiModal(false)
             },
-          }, '✨ 插入行内 / 表格单元格 AI 槽位…'),
+          }, aiSparkIconSvg(), '插入行内 / 表格单元格 AI 槽位…'),
         ),
         h('div', { className: 'sw-ftpl-inssec' },
           h('div', { className: 'sw-ftpl-institle' }, '插入字段变量'),
@@ -498,290 +439,241 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
     )
     : null
 
-  if (typeof document === 'undefined') return null
+  const headLeft = h('div', { className: 'sw-ftpl-headl' },
+    props.sourceLabel != null && props.sourceLabel !== ''
+      ? h('span', { className: 'sw-badge' }, props.sourceLabel)
+      : null,
+    h('span', { className: 'sw-ftpl-dirtystat' + (isDirty ? ' is-dirty' : '') }, isDirty ? '有未应用改动' : '已同步'),
+    usage.missingVars.length > 0
+      ? h('span', {
+        className: 'sw-ftpl-missbadge',
+        title: '缺失变量：' + usage.missingVars.join('、'),
+      }, '缺值：' + usage.missingVars.slice(0, 2).join('、') + (usage.missingVars.length > 2 ? '…' : ''))
+      : null,
+  )
 
-  return createPortal(
-    h('div', {
-      className: 'sw-ftpl-modal-backdrop',
-      onMouseDown: (e: MouseEvent) => {
-        if (e.target === e.currentTarget) requestClose()
+  const headAction = h('div', { className: 'sw-edhead-acts' },
+    h('div', { className: 'sw-edseg', role: 'tablist', 'aria-label': '工作台视图' },
+      h('button', {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': mode === 'view',
+        className: 'sw-edseg-b' + (mode === 'view' ? ' on' : ''),
+        onClick: () => { setInsertMenuPos(null); setMode('view') },
+      }, '浏览'),
+      h('button', {
+        type: 'button',
+        role: 'tab',
+        'aria-selected': mode === 'edit',
+        className: 'sw-edseg-b' + (mode === 'edit' ? ' on' : ''),
+        onClick: () => setMode('edit'),
+      }, '编辑'),
+    ),
+    !isMobile
+      ? h('button', {
+        type: 'button',
+        className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+        title: isFullscreen ? '退出全屏 (Esc)' : '全屏放大',
+        'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏放大',
+        'aria-pressed': isFullscreen,
+        onClick: () => setFullscreen((v) => !v),
       },
-    },
-      h('div', {
-        className: 'sw-ftpl-modal' + (isMaximized ? ' is-max' : ''),
-        role: 'dialog',
-        'aria-modal': 'true',
-        'aria-label': props.modalTitle || '固定模板可视化编辑器',
-      },
-        // 一级标题栏（对齐 TemplateDocWorkbench）
-        h('div', { className: 'sw-ftpl-mhd' },
-          h('div', { className: 'sw-ftpl-mhd-l' },
-            h('strong', { className: 'sw-ftpl-mtitle' }, props.modalTitle || '固定模板可视化编辑器'),
-            props.sourceLabel != null && props.sourceLabel !== ''
-              ? h('span', { className: 'sw-badge' }, props.sourceLabel)
-              : null,
-            h('span', { className: 'sw-ftpl-dirtystat' + (isDirty ? ' is-dirty' : '') }, isDirty ? '有未应用改动' : '已同步'),
-          ),
-          h('div', { className: 'sw-ftpl-mhd-r' },
-            usage.missingVars.length > 0
-              ? h('span', {
-                className: 'sw-ftpl-missbadge',
-                title: '缺失变量：' + usage.missingVars.join('、'),
-              }, '缺值：' + usage.missingVars.slice(0, 2).join('、') + (usage.missingVars.length > 2 ? '…' : ''))
-              : null,
-            !isNarrowViewport
-              ? h('button', {
-                type: 'button',
-                className: 'sw-twb-maxbtn' + (isMaximized ? ' on' : ''),
-                title: isMaximized ? '还原窗口大小' : '全屏放大',
-                'aria-label': isMaximized ? '还原窗口大小' : '全屏放大',
-                'aria-pressed': isMaximized,
-                onClick: toggleMaximize,
-              },
-                isMaximized
-                  ? h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                    h('path', { d: 'M6 2.5V6H2.5' }),
-                    h('path', { d: 'M10 13.5V10h3.5' }),
-                    h('path', { d: 'M13.5 6H10V2.5' }),
-                    h('path', { d: 'M2.5 10H6v3.5' }),
-                  )
-                  : h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                    h('path', { d: 'M2.5 6V2.5H6' }),
-                    h('path', { d: 'M13.5 10v3.5H10' }),
-                    h('path', { d: 'M10 2.5h3.5V6' }),
-                    h('path', { d: 'M6 13.5H2.5V10' }),
-                  ),
-              )
-              : null,
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              onClick: requestClose,
-            }, '取消'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini pri',
-              title: '应用当前编辑内容到表单（Ctrl+S）',
-              onClick: () => props.onApply(draft),
-            }, '完成并应用'),
-            h('button', {
-              type: 'button',
-              className: 'sw-ftpl-xbtn',
-              'aria-label': '关闭',
-              title: '关闭（Esc）',
-              onClick: requestClose,
-            }, '×'),
-          ),
-        ),
-
-        // 未应用修改防误关确认条
-        confirmCloseOpen
-          ? h('div', { className: 'sw-ftpl-confirmbar', role: 'alert' },
-            h('span', null, '有未应用的修改，关闭前是否应用到当前节点？'),
-            h('span', { className: 'sw-grow' }),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              onClick: () => setConfirmCloseOpen(false),
-            }, '继续编辑'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini danger',
-              onClick: () => props.onClose(),
-            }, '放弃改动'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini pri',
-              onClick: () => props.onApply(draft),
-            }, '应用并关闭'),
+        isFullscreen
+          ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
           )
-          : null,
-
-        // 二级画布工具栏
-        h('div', { className: 'sw-ftpl-msub' },
-          h('div', { className: 'sw-ftpl-msub-l' },
-            h('div', { className: 'sw-seg', role: 'tablist', 'aria-label': '工作台视图' },
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': mode === 'edit',
-                className: mode === 'edit' ? 'on' : '',
-                onClick: () => setMode('edit'),
-              }, '编辑'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': mode === 'preview',
-                className: mode === 'preview' ? 'on' : '',
-                onClick: () => setMode('preview'),
-              }, '预览'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': mode === 'source',
-                className: mode === 'source' ? 'on' : '',
-                onClick: () => setMode('source'),
-              }, '源码'),
-            ),
-            mode !== 'source'
-              ? h('div', { className: 'sw-seg', role: 'group', 'aria-label': '字段显示方式' },
-                h('button', {
-                  type: 'button',
-                  className: valueView === 'live' ? 'on' : '',
-                  onClick: () => setValueView('live'),
-                }, '实值'),
-                h('button', {
-                  type: 'button',
-                  className: valueView === 'placeholder' ? 'on' : '',
-                  onClick: () => setValueView('placeholder'),
-                }, '占位'),
-              )
-              : null,
-            mode !== 'preview'
-              ? h('button', {
-                ref: insertBtnRef,
-                type: 'button',
-                className: 'sw-mini' + (insertMenuPos != null ? ' on' : ''),
-                'aria-expanded': insertMenuPos != null,
-                title: '插入内容块、表单字段变量或 AI 槽位',
-                onMouseDown: (e: MouseEvent) => e.preventDefault(),
-                onClick: toggleInsertMenu,
-              }, '+ 插入 ▾')
-              : null,
-            mode !== 'source' && !isNarrowViewport
-              ? h('div', { className: 'sw-seg', role: 'group', 'aria-label': '纸面缩放' },
-                h('button', {
-                  type: 'button',
-                  className: fitMode === 'width' ? 'on' : '',
-                  onClick: () => setFitMode('width'),
-                }, '适宽'),
-                h('button', {
-                  type: 'button',
-                  className: fitMode === 'page' ? 'on' : '',
-                  onClick: () => setFitMode('page'),
-                }, '整页'),
-              )
-              : null,
+          : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+            h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
           ),
-          h('div', { className: 'sw-ftpl-msub-r' },
+      )
+      : null,
+    h('button', {
+      type: 'button',
+      className: 'sw-mini',
+      onClick: requestClose,
+    }, '取消'),
+    h('button', {
+      type: 'button',
+      className: 'sw-mini pri',
+      title: '应用当前编辑内容到表单（Ctrl+S）',
+      onClick: () => props.onApply(draft),
+    }, '完成并应用'),
+  )
+
+  return h('div', { className: 'sw-ftpl-host' },
+    h(Sheet, {
+      title: props.modalTitle || '固定模板可视化编辑器',
+      wide: true,
+      className: 'sw-sheet-artedit sw-ftpl-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+      wrapClassName: 'sw-artedit-fullwrap sw-artedit-over' + (isFullscreen ? ' is-fullscreen' : ''),
+      onClose: requestClose,
+      onEscape: handleEscape,
+      headLeft,
+      headAction,
+    },
+      // 二级画布工具栏
+      h('div', { className: 'sw-ftpl-msub' },
+        h('div', { className: 'sw-ftpl-msub-l' },
+          h('div', { className: 'sw-seg', role: 'group', 'aria-label': '字段显示方式' },
             h('button', {
+              type: 'button',
+              className: valueView === 'live' ? 'on' : '',
+              onClick: () => setValueView('live'),
+            }, '实值'),
+            h('button', {
+              type: 'button',
+              className: valueView === 'placeholder' ? 'on' : '',
+              onClick: () => setValueView('placeholder'),
+            }, '占位'),
+          ),
+          mode === 'edit'
+            ? h('button', {
+              ref: insertBtnRef,
+              type: 'button',
+              className: 'sw-mini' + (insertMenuPos != null ? ' on' : ''),
+              'aria-expanded': insertMenuPos != null,
+              title: '插入内容块、表单字段变量或 AI 槽位',
+              onMouseDown: (e: MouseEvent) => e.preventDefault(),
+              onClick: toggleInsertMenu,
+            }, '+ 插入 ▾')
+            : null,
+          !isMobile
+            ? h('div', { className: 'sw-seg', role: 'group', 'aria-label': '纸面缩放' },
+              h('button', {
+                type: 'button',
+                className: fitMode === 'width' ? 'on' : '',
+                onClick: () => setFitMode('width'),
+              }, '适宽'),
+              h('button', {
+                type: 'button',
+                className: fitMode === 'page' ? 'on' : '',
+                onClick: () => setFitMode('page'),
+              }, '整页'),
+            )
+            : null,
+        ),
+        h('div', { className: 'sw-ftpl-msub-r' },
+          mode === 'edit'
+            ? h('button', {
               type: 'button',
               className: 'sw-mini',
               disabled: !canUndo,
               title: '撤销（Ctrl+Z）',
               onClick: doUndo,
-            }, '撤销'),
-            h('button', {
+            }, '撤销')
+            : null,
+          mode === 'edit'
+            ? h('button', {
               type: 'button',
               className: 'sw-mini',
               disabled: !canRedo,
               title: '重做（Ctrl+Shift+Z / Ctrl+Y）',
               onClick: doRedo,
-            }, '重做'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: checkBusy,
-              title: '调用服务端接口核验变量与模板语法',
-              onClick: () => { void runServerValidate() },
-            }, checkBusy ? '校验中…' : '校验变量'),
-          ),
+            }, '重做')
+            : null,
+          h('button', {
+            type: 'button',
+            className: 'sw-mini',
+            disabled: checkBusy,
+            title: '调用服务端接口核验变量与模板语法',
+            onClick: () => { void runServerValidate() },
+          }, checkBusy ? '校验中…' : '校验变量'),
         ),
+      ),
 
-        // 服务端变量校验结果状态条（对齐 .sw-twb-warnbar）
-        checkResult != null || checkErr !== ''
-          ? (checkIssues.length > 0
-            ? h('div', { className: 'sw-twb-warnbar sw-ftpl-checkbar' + (checkExpanded ? ' is-open' : ''), role: 'status' },
-              h('div', {
-                className: 'sw-twb-warnbar-h' + (checkIssues.length > 1 ? ' clickable' : ''),
-                onClick: () => { if (checkIssues.length > 1) setCheckExpanded((v) => !v) },
-              },
-                h('span', { className: 'sw-twb-warnbar-sum' }, checkIssues[0]),
-                checkIssues.length > 1
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-twb-warnbar-tog',
-                    onClick: (e: MouseEvent) => { e.stopPropagation(); setCheckExpanded((v) => !v) },
-                  }, checkExpanded ? '收起' : `展开（${String(checkIssues.length)}）`)
-                  : null,
-                h('button', {
+      // 服务端变量校验结果状态条
+      checkResult != null || checkErr !== ''
+        ? (checkIssues.length > 0
+          ? h('div', { className: 'sw-twb-warnbar sw-ftpl-checkbar' + (checkExpanded ? ' is-open' : ''), role: 'status' },
+            h('div', {
+              className: 'sw-twb-warnbar-h' + (checkIssues.length > 1 ? ' clickable' : ''),
+              onClick: () => { if (checkIssues.length > 1) setCheckExpanded((v) => !v) },
+            },
+              h('span', { className: 'sw-twb-warnbar-sum' }, checkIssues[0]),
+              checkIssues.length > 1
+                ? h('button', {
                   type: 'button',
                   className: 'sw-twb-warnbar-tog',
-                  onClick: (e: MouseEvent) => { e.stopPropagation(); setCheckResult(null); setCheckErr('') },
-                }, '关闭'),
-              ),
-              checkExpanded
-                ? h('div', { className: 'sw-twb-warnbar-b' },
-                  ...checkIssues.map((msg, i) => h('div', { key: i, className: 'sw-twb-warnbar-item' }, '· ' + msg)),
-                )
+                  onClick: (e: MouseEvent) => { e.stopPropagation(); setCheckExpanded((v) => !v) },
+                }, checkExpanded ? '收起' : `展开（${String(checkIssues.length)}）`)
                 : null,
-            )
-            : h('div', { className: 'sw-ftpl-okbar', role: 'status' },
-              h('span', null,
-                '校验通过（已替换 ' + String(checkResult?.used.length ?? 0) + ' 个变量'
-                  + ((checkResult?.aiSlots?.length ?? 0) > 0
-                    ? `，含 ${String(checkResult?.aiSlots?.length ?? 0)} 个 AI 槽位`
-                    : '')
-                  + '）',
-              ),
               h('button', {
                 type: 'button',
-                className: 'sw-ftpl-okbar-close',
-                'aria-label': '关闭校验提示',
-                onClick: () => setCheckResult(null),
-              }, '×'),
-            ))
-          : null,
-
-        // 中央灰底工作台 + A4 白纸画布 / 源码编辑区
-        mode === 'source'
-          ? h('div', { className: 'sw-ftpl-srcwrap' },
-            h('textarea', {
-              ref: sourceTaRef,
-              className: 'sw-tpl-ta sw-ftpl-src-ta',
-              'aria-label': '固定模板正文',
-              value: draft,
-              spellCheck: false,
-              placeholder: props.placeholder ?? '输入标准章节 Markdown 正文，支持 {{project.name}} 与 {{ai:槽位名|写作指引}}…',
-              onInput: (e: { target: HTMLTextAreaElement }) => pushDraft(e.target.value),
-            }),
-          )
-          : h('div', { ref: stageRef, className: 'sw-ftpl-stage' },
-            h('div', {
-              className: 'sw-ftpl-paper-zoom',
-              style: !isNarrowViewport && paperScale !== 1
-                ? {
-                    width: String(Math.round(A4_PAPER_WIDTH_PX * paperScale)) + 'px',
-                    minHeight: String(Math.round(A4_PAPER_HEIGHT_PX * paperScale)) + 'px',
-                  }
-                : undefined,
-            },
-              h('div', {
-                className: 'sw-ftpl-paper' + (mode === 'preview' ? ' is-preview' : ''),
-                style: {
-                  ...paperFormatStyle,
-                  ...(!isNarrowViewport && paperScale !== 1
-                    ? { transform: `scale(${paperScale.toFixed(4)})`, transformOrigin: 'top left' }
-                    : {}),
-                },
-              },
-                mode === 'edit'
-                  ? h(FixedTemplateCanvas, {
-                    value: draft,
-                    onChange: pushDraft,
-                    vars: props.vars,
-                    valueView,
-                    handleRef: (hdl) => { canvasHandleRef.current = hdl },
-                    onRequestInsertVar: () => openInsertMenu(true),
-                  })
-                  : renderFixedTemplatePaperPreview(draft, props.vars, valueView),
-              ),
+                className: 'sw-twb-warnbar-tog',
+                onClick: (e: MouseEvent) => { e.stopPropagation(); setCheckResult(null); setCheckErr('') },
+              }, '关闭'),
             ),
+            checkExpanded
+              ? h('div', { className: 'sw-twb-warnbar-b' },
+                ...checkIssues.map((msg, i) => h('div', { key: i, className: 'sw-twb-warnbar-item' }, '· ' + msg)),
+              )
+              : null,
+          )
+          : h('div', { className: 'sw-ftpl-okbar', role: 'status' },
+            h('span', null,
+              '校验通过（已替换 ' + String(checkResult?.used.length ?? 0) + ' 个变量'
+                + ((checkResult?.aiSlots?.length ?? 0) > 0
+                  ? `，含 ${String(checkResult?.aiSlots?.length ?? 0)} 个 AI 槽位`
+                  : '')
+                + '）',
+            ),
+            h('button', {
+              type: 'button',
+              className: 'sw-ftpl-okbar-close',
+              'aria-label': '关闭校验提示',
+              onClick: () => setCheckResult(null),
+            }, '×'),
+          ))
+        : null,
+
+      // 中央灰底工作台 + 居中 A4 白纸画布（浏览 / 编辑双态）
+      h('div', { ref: stageRef, className: 'sw-ftpl-stage' },
+        h('div', {
+          className: 'sw-ftpl-paper-zoom',
+          style: !isMobile && paperScale !== 1
+            ? {
+                width: String(Math.round(A4_PAPER_WIDTH_PX * paperScale)) + 'px',
+                minHeight: String(Math.round(A4_PAPER_HEIGHT_PX * paperScale)) + 'px',
+              }
+            : undefined,
+        },
+          h('div', {
+            className: 'sw-ftpl-paper' + (mode === 'view' ? ' is-preview' : ''),
+            style: {
+              ...paperFormatStyle,
+              ...(!isMobile && paperScale !== 1
+                ? { transform: `scale(${paperScale.toFixed(4)})`, transformOrigin: 'top left' }
+                : {}),
+            },
+          },
+            mode === 'edit'
+              ? h(FixedTemplateCanvas, {
+                value: draft,
+                onChange: pushDraft,
+                vars: props.vars,
+                valueView,
+                handleRef: (hdl) => { canvasHandleRef.current = hdl },
+                onRequestInsertVar: () => openInsertMenu(true),
+              })
+              : renderFixedTemplatePaperPreview(draft, props.vars, valueView),
           ),
+        ),
       ),
-      insertPopPortal,
     ),
-    document.body,
+    confirmCloseOpen
+      ? h(ConfirmDialog, {
+        title: '有未应用的模板改动',
+        sub: '关闭前是否将当前编辑应用到固定模板？',
+        cancelLabel: '继续编辑',
+        discardLabel: '放弃改动',
+        discardDanger: true,
+        confirmLabel: '应用并关闭',
+        onCancel: () => setConfirmCloseOpen(false),
+        onDiscard: () => props.onClose(),
+        onConfirm: () => props.onApply(draft),
+      })
+      : null,
+    insertPopPortal,
   )
 }
 
@@ -806,7 +698,7 @@ export function FixedTemplateVisualEditor(props: FixedTemplateEditorProps): unkn
             : null,
           h('span', { className: 'sw-ftpl-stat' },
             `变量 ${String(usage.usedVars.length)}`
-              + (usage.aiSlotCount > 0 ? ` · ✨ AI ${String(usage.aiSlotCount)}` : ''),
+              + (usage.aiSlotCount > 0 ? ` · AI 槽位 ${String(usage.aiSlotCount)}` : ''),
           ),
           usage.missingVars.length > 0
             ? h('span', {
@@ -816,15 +708,6 @@ export function FixedTemplateVisualEditor(props: FixedTemplateEditorProps): unkn
             : null,
         ),
         h('div', { className: 'sw-ftpl-card-hr' },
-          props.onReset != null
-            ? h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.resetBusy === true,
-              title: '删除本项目的模板覆盖文件，恢复继承节点库模板',
-              onClick: props.onReset,
-            }, props.resetBusy === true ? '恢复中…' : '恢复节点库模板')
-            : null,
           h('button', {
             type: 'button',
             className: 'sw-mini pri',

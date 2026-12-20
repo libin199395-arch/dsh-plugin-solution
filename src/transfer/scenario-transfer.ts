@@ -13,6 +13,7 @@ import { MAX_NODE_TAG_LEN, NODE_INDEX_SCHEMA, NodeLibraryError, checkNodeIndex, 
 import { parseScenario, scenarioIdOf } from '../scenario.js'
 import type { Board } from '../schema.js'
 import { SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars } from '../snippet.js'
+import { SCRIPT_CMD_PREFIX, isSafeScriptId, libraryScriptPath, readLibraryScriptText, scriptIdOfCmd, writeLibraryScriptText } from '../scriptrunner.js'
 import { buildZip, parseZip, type ZipEntryInput } from '../zip.js'
 
 export type ConflictStrategy = 'keep' | 'overwrite' | 'rename'
@@ -823,6 +824,48 @@ function snippetIdOfCmd(cmd: unknown): string {
   return m != null ? m[1].trim() : ''
 }
 
+function resolveZipScript(files: Map<string, Buffer>, scriptId: string): { text: string } | null {
+  if (!isSafeScriptId(scriptId)) return null
+  for (const key of [
+    `library-snippets/scripts/${scriptId}.js`,
+    `snippets/scripts/${scriptId}.js`,
+  ]) {
+    const buf = files.get(key)
+    if (buf != null) return { text: normText(buf.toString('utf8')) }
+  }
+  return null
+}
+
+function resolveLocalScript(dataRoot: string, scriptId: string): { text: string } | null {
+  if (!isSafeScriptId(scriptId)) return null
+  for (const base of [join(dataRoot, 'library', '模板片段'), join(dataRoot, 'snippets')]) {
+    const txt = readLibraryScriptText(base, scriptId)
+    if (txt != null) return { text: normText(txt) }
+  }
+  return null
+}
+
+function upsertLocalScript(libSnippetsBase: string, scriptId: string, code: string, overwriteExisting: boolean): void {
+  if (!isSafeScriptId(scriptId)) return
+  const dest = libraryScriptPath(libSnippetsBase, scriptId)
+  if (dest === '') return
+  if (!overwriteExisting && existsSync(dest)) return
+  writeLibraryScriptText(libSnippetsBase, scriptId, code)
+}
+
+function cloneLocalScript(libSnippetsBase: string, baseScriptId: string, newNodeId: string, code: string): string {
+  const safeNode = newNodeId.replace(/[^A-Za-z0-9._-]/g, '_') || 'node'
+  const base = isSafeScriptId(baseScriptId) ? `${baseScriptId}-${safeNode}` : `script-${safeNode}`
+  let cand = base
+  let n = 2
+  while (existsSync(libraryScriptPath(libSnippetsBase, cand))) {
+    cand = `${base}-${n}`
+    n += 1
+  }
+  writeLibraryScriptText(libSnippetsBase, cand, code)
+  return cand
+}
+
 function safeRelPartsFromString(rel: string): string[] | null {
   const cleaned = rel.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
   if (cleaned === '' || /^[A-Za-z]:/.test(cleaned)) return null
@@ -1394,6 +1437,25 @@ export function dryRunScenarioImport(
       }
     }
 
+    // d) 脚本直出源码比对（script:<id>）
+    const locScriptId = scriptIdOfCmd(localRec.parsed?.cmd)
+    const incScriptId = scriptIdOfCmd(incomingParsed?.cmd)
+    if (locScriptId !== '' || incScriptId !== '') {
+      const locJs = resolveLocalScript(dataRoot, locScriptId || incScriptId)
+      const incJs = resolveZipScript(files, incScriptId || locScriptId)
+      if (locJs != null || incJs != null) {
+        const lJs = locJs != null ? normText(locJs.text) : ''
+        const iJs = incJs != null ? normText(incJs.text) : ''
+        if (lJs !== iJs) {
+          changedFields.push('直出脚本')
+          if (templateLocal === undefined) {
+            templateLocal = lJs
+            templateIncoming = iJs
+          }
+        }
+      }
+    }
+
     const effectiveTitle = incomingTitle || localRec.title || basename(key)
     const effectiveId = incomingId || localRec.id || undefined
 
@@ -1651,6 +1713,11 @@ export function applyScenarioImport(
             })
           }
         }
+        const jsId = scriptIdOfCmd(parsed.cmd)
+        if (jsId !== '') {
+          const incJs = resolveZipScript(files, jsId)
+          if (incJs != null) upsertLocalScript(libSnippetsBase, jsId, incJs.text, false)
+        }
       } catch { /* ignore */ }
       writtenNodes.push(item.key)
       continue
@@ -1691,6 +1758,11 @@ export function applyScenarioImport(
             })
           }
         }
+        const jsId = scriptIdOfCmd(parsed.cmd)
+        if (jsId !== '') {
+          const incJs = resolveZipScript(files, jsId)
+          if (incJs != null) upsertLocalScript(libSnippetsBase, jsId, incJs.text, true)
+        }
       } catch { /* ignore */ }
       if (targetKey !== item.key) {
         frameworkKeyMap[item.key] = targetKey
@@ -1720,6 +1792,17 @@ export function applyScenarioImport(
               title: typeof parsed.title === 'string' ? parsed.title : item.title,
             })
             parsed.cmd = 'snippet:' + clonedSnipId
+          }
+        }
+        // 若为脚本直出节点，克隆独立新脚本避免污染本地原有脚本
+        const jsId = scriptIdOfCmd(parsed.cmd)
+        if (jsId !== '') {
+          const incJs = resolveZipScript(files, jsId)
+          const fallbackJs = incJs == null ? resolveLocalScript(dataRoot, jsId) : null
+          const jsCode = incJs?.text ?? fallbackJs?.text
+          if (jsCode != null) {
+            const clonedJsId = cloneLocalScript(libSnippetsBase, jsId, newId, jsCode)
+            parsed.cmd = SCRIPT_CMD_PREFIX + clonedJsId
           }
         }
         // 自动合并来源标签（去重；传空串不打标）

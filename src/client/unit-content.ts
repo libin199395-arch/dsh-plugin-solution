@@ -81,6 +81,7 @@ export type UnitContentProps = {
   primary: PrimaryAction
   isForm: boolean
   art: string | null
+  artSha1?: string
   artErr: string
   /** 产物是二进制（xlsx / docx / pdf…）：不显示文本/错误，改显示文件卡 */
   artBinary: boolean
@@ -442,9 +443,9 @@ export function UnitContent(p: UnitContentProps): unknown {
               ? h('button', {
                 type: 'button',
                 className: 'sw-btn pri',
-                title: '0 Token 本地在线编辑 Excel 表格（保留原样式、公式与合并区）',
+                title: '编辑 Excel 表格（保留原样式、公式与合并单元格）',
                 onClick: () => setXlsxEditing(true),
-              }, '在线编辑表格')
+              }, '编辑表格')
               : null,
             h('button', {
               className: 'sw-btn pri',
@@ -484,7 +485,7 @@ export function UnitContent(p: UnitContentProps): unknown {
                       className: 'sw-art-view',
                       ref: viewRef,
                     },
-                      h(ArtPreview, { text: displayBody, dir: p.dir, onPreview: setArtZoom, rev: mediaRev, highlight: hlSpec, density: 'sidebar' })),
+                      h(ArtPreview, { text: displayBody ?? '', dir: p.dir, onPreview: setArtZoom, rev: mediaRev, highlight: hlSpec, density: 'sidebar' })),
                   )),
       // v0.35.4：图片点开看原图（与补充内容的缩略图预览共用同一个遮罩）
       h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
@@ -496,6 +497,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         title: '编辑生成内容',
         sub: n.title + (n.outputVersion != null ? ' · v' + String(n.outputVersion.n) : ''),
         initialText: art ?? '',
+        initialSha1: p.artSha1 ?? n.outputVersion?.sha1,
         defaultView: 'edit',
         initialQuery: activeSearch?.query ?? '',
         initialCaseSensitive: activeSearch?.caseSensitive ?? false,
@@ -527,6 +529,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         dir: p.dir,
         nodeId: n.id,
         title: n.title,
+        sub: n.title + (n.outputVersion != null ? ' · v' + String(n.outputVersion.n) : ''),
         outputRel: n.output,
         toast: p.toast,
         onSaved: () => {

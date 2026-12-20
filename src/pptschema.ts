@@ -345,7 +345,81 @@ export function computeBarChartEntries(items: readonly PptSlideItem[]): PptBarCh
   })
 }
 
-/** 16:9 标准画布比例规范（前端预览与后续 PPTX 导出共用） */
+export type PptAspectRatio = '16:9' | '16:10' | '4:3'
+
+export const PPT_ASPECT_RATIOS: readonly PptAspectRatio[] = ['16:9', '16:10', '4:3'] as const
+
+const PPT_ASPECT_SET = new Set<string>(PPT_ASPECT_RATIOS)
+
+export interface PptAspectSpec {
+  aspect: PptAspectRatio
+  label: string
+  desc: string
+  widthIn: number
+  heightIn: number
+  emuW: number
+  emuH: number
+  stageW: number
+  stageH: number
+  ratio: number
+  cssAspect: string
+  presentationFormat: string
+}
+
+export const PPT_ASPECT_SPECS: Readonly<Record<PptAspectRatio, PptAspectSpec>> = {
+  '16:9': {
+    aspect: '16:9',
+    label: '16:9 宽屏',
+    desc: '主流大屏与高清显示',
+    widthIn: 13.3333333,
+    heightIn: 7.5,
+    emuW: 12192000,
+    emuH: 6858000,
+    stageW: 1280,
+    stageH: 720,
+    ratio: 16 / 9,
+    cssAspect: '16 / 9',
+    presentationFormat: 'On-screen Show (16:9)',
+  },
+  '16:10': {
+    aspect: '16:10',
+    label: '16:10 宽屏',
+    desc: '办公投影与平板宽屏',
+    widthIn: 12.0,
+    heightIn: 7.5,
+    emuW: 10972800,
+    emuH: 6858000,
+    stageW: 1152,
+    stageH: 720,
+    ratio: 16 / 10,
+    cssAspect: '16 / 10',
+    presentationFormat: 'On-screen Show (16:10)',
+  },
+  '4:3': {
+    aspect: '4:3',
+    label: '4:3 标准',
+    desc: '传统投影与打印汇报册',
+    widthIn: 10.0,
+    heightIn: 7.5,
+    emuW: 9144000,
+    emuH: 6858000,
+    stageW: 960,
+    stageH: 720,
+    ratio: 4 / 3,
+    cssAspect: '4 / 3',
+    presentationFormat: 'On-screen Show (4:3)',
+  },
+}
+
+export function isPptAspectRatio(v: unknown): v is PptAspectRatio {
+  return typeof v === 'string' && PPT_ASPECT_SET.has(v)
+}
+
+export function resolvePptAspectSpec(aspect?: unknown): PptAspectSpec {
+  return isPptAspectRatio(aspect) ? PPT_ASPECT_SPECS[aspect] : PPT_ASPECT_SPECS['16:9']
+}
+
+/** 16:9 标准画布比例规范（保留向后兼容导出；多比例场景优先使用 PPT_ASPECT_SPECS / resolvePptAspectSpec） */
 export const PPT_CANVAS_SPEC = {
   aspect: '16:9' as const,
   widthIn: 13.333,
@@ -428,7 +502,7 @@ export interface PptDeck {
   schemaVersion: 1
   title: string
   themeId: PptThemeId
-  aspect: '16:9'
+  aspect: PptAspectRatio
   slides: PptSlide[]
   updatedAt?: string
 }
@@ -853,10 +927,11 @@ export function defaultItemsForLayout(layout: PptLayoutId): PptSlideItem[] {
  */
 export function createDefaultPptDeck(
   title: string,
-  opts: { themeId?: PptThemeId; defaultSourceUnitIds?: string[] } = {},
+  opts: { themeId?: PptThemeId; aspect?: PptAspectRatio; defaultSourceUnitIds?: string[] } = {},
 ): PptDeck {
   const cleanTitle = title.trim() || '项目汇报材料'
   const themeId: PptThemeId = isPptThemeId(opts.themeId) ? opts.themeId : 'gov-blue'
+  const aspect: PptAspectRatio = isPptAspectRatio(opts.aspect) ? opts.aspect : '16:9'
   const deps = Array.isArray(opts.defaultSourceUnitIds) ? [...opts.defaultSourceUnitIds] : []
 
   const slides: PptSlide[] = [
@@ -981,7 +1056,7 @@ export function createDefaultPptDeck(
     schemaVersion: 1,
     title: cleanTitle,
     themeId,
-    aspect: '16:9',
+    aspect,
     slides,
     updatedAt: new Date().toISOString(),
   }
@@ -1133,6 +1208,7 @@ export function normalizePptDeck(raw: unknown, fallbackTitle = '项目汇报材�
   const r = raw as Record<string, unknown>
   const title = cleanStr(r.title, 160) || fallbackTitle
   const themeId: PptThemeId = isPptThemeId(r.themeId) ? r.themeId : 'gov-blue'
+  const aspect: PptAspectRatio = isPptAspectRatio(r.aspect) ? r.aspect : '16:9'
   const rawSlides = Array.isArray(r.slides) ? r.slides : []
   const usedIds = new Set<string>()
   const slides: PptSlide[] = []
@@ -1150,14 +1226,14 @@ export function normalizePptDeck(raw: unknown, fallbackTitle = '项目汇报材�
     slides.push(norm)
   }
   if (slides.length === 0) {
-    return createDefaultPptDeck(title, { themeId })
+    return createDefaultPptDeck(title, { themeId, aspect })
   }
   const updatedAt = cleanStr(r.updatedAt, 64)
   return {
     schemaVersion: 1,
     title,
     themeId,
-    aspect: '16:9',
+    aspect,
     slides,
     ...(updatedAt !== '' ? { updatedAt } : {}),
   }
@@ -1178,7 +1254,7 @@ export function validatePptDeck(raw: unknown): PptDeckValidation {
   if (r.schemaVersion !== 1) errors.push('schemaVersion 必须为 1')
   if (typeof r.title !== 'string' || r.title.trim() === '') errors.push('title 不能为空')
   if (!isPptThemeId(r.themeId)) errors.push('themeId 非法：' + String(r.themeId ?? ''))
-  if (r.aspect !== '16:9') errors.push('aspect 必须为 16:9')
+  if (!isPptAspectRatio(r.aspect)) errors.push('aspect 必须为 16:9、16:10 或 4:3')
   if (!Array.isArray(r.slides) || r.slides.length === 0) {
     errors.push('slides 必须为非空数组')
     return { ok: false, errors }
