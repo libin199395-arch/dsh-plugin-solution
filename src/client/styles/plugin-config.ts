@@ -28,6 +28,26 @@ export const PLUGIN_CONFIG_CSS = `
 .sw-pcfg-err{padding:9px 12px;border-radius:9px;border:1px solid #fecaca;background:#fef2f2;color:#b91c1c;font-size:12.5px;line-height:1.5}
 .sw-pcfg-loading{padding:36px 16px;text-align:center;color:var(--sw-mut,#64748b);font-size:13px}
 
+/* ---- AI 模型配置卡片 ---- */
+.sw-pcfg-model-refresh{display:inline-flex;align-items:center;gap:6px}
+.sw-pcfg-model-refresh.is-spin svg{animation:sw-spin .75s linear infinite}
+.sw-pcfg-model-meta-pill{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;background:var(--sw-seg-bg,#f1f5f9);color:var(--sw-mut,#475569);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
+.sw-pcfg-model-eff-hint{font-size:12px;color:var(--sw-mut,#475569);font-weight:500}
+.sw-pcfg-model-list{display:flex;flex-direction:column}
+.sw-pcfg-model-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;border-top:1px solid var(--sw-line,#eef2f7);flex-wrap:wrap}
+.sw-pcfg-model-row:first-child{border-top:none}
+.sw-pcfg-model-row.is-primary{padding:16px}
+.sw-pcfg-model-info{flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:4px}
+.sw-pcfg-model-top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sw-pcfg-model-name{font-size:13.5px;font-weight:600;color:var(--sw-ink,#0f172a);line-height:1.4}
+.sw-pcfg-model-badge{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:999px;font-size:12px;font-weight:500;white-space:nowrap;flex:none}
+.sw-pcfg-model-badge.is-inherit{background:var(--sw-seg-bg,#f1f5f9);color:var(--sw-mut,#475569);border:1px solid var(--sw-line,#e2e8f0)}
+.sw-pcfg-model-badge.is-custom{background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe}
+.sw-pcfg-model-desc{font-size:12.5px;color:var(--sw-mut,#475569);line-height:1.5}
+.sw-pcfg-model-sub{font-size:12px;color:var(--sw-mut,#64748b);line-height:1.4;font-family:var(--sw-font-mono)}
+.sw-pcfg-model-ctrl{display:inline-flex;align-items:center;justify-content:flex-end;gap:8px;flex:0 0 auto;flex-wrap:wrap}
+.sw-pcfg-model-reset{height:28px;min-height:28px;padding:0 10px;font-size:12px;white-space:nowrap}
+
 /* ---- 通用卡片（「基础与并发」隔离边界 & 项目并发设置） ---- */
 .sw-pcfg-card{flex-shrink:0;background:var(--sw-card,#ffffff);border:1px solid var(--sw-line,#e5e7eb);border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.03)}
 .sw-pcfg-card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--sw-line,#eef2f7);background:var(--sw-card,#ffffff);flex-wrap:wrap}
@@ -197,6 +217,14 @@ export const PLUGIN_CONFIG_CSS = `
 [data-sw-theme="dark"] .sw-pcfg-err,
 [data-sw-theme="dark"] .sw-pcfg-reset-confirm{background:rgba(220,38,38,.14);border-color:rgba(248,113,113,.35);color:#fca5a5}
 [data-sw-theme="dark"] .sw-pcfg-adderr{color:#fca5a5}
+[data-sw-theme="dark"] .sw-pcfg-model-row{border-color:#26262b}
+[data-sw-theme="dark"] .sw-pcfg-model-name{color:#f4f4f6}
+[data-sw-theme="dark"] .sw-pcfg-model-desc{color:#c4c4cc}
+[data-sw-theme="dark"] .sw-pcfg-model-sub,
+[data-sw-theme="dark"] .sw-pcfg-model-eff-hint{color:#a1a1aa}
+[data-sw-theme="dark"] .sw-pcfg-model-meta-pill,
+[data-sw-theme="dark"] .sw-pcfg-model-badge.is-inherit{background:#26262c;border-color:#35353c;color:#d4d4d8}
+[data-sw-theme="dark"] .sw-pcfg-model-badge.is-custom{background:rgba(59,130,246,.20);border-color:rgba(96,165,250,.42);color:#93c5fd}
 
 /* ---- 中/小屏响应式 ---- */
 @media (max-width:680px){
@@ -206,5 +234,6 @@ export const PLUGIN_CONFIG_CSS = `
   .sw-pcfg-stat:nth-child(3){border-left:none}
   .sw-pcfg-stat:nth-child(n+3){border-top:1px solid var(--sw-line,#eef2f7)}
   .sw-pcfg-pool-fields{width:100%;justify-content:flex-start}
+  .sw-pcfg-model-ctrl{width:100%;justify-content:flex-start}
 }
 `

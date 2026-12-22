@@ -23,6 +23,7 @@ import {
   type TableCellSpec,
 } from './tablemerge.js'
 import { applyVarLineBreaks, parseVarKeyAndBreaks } from './varbreaks.js'
+import { parseSectionDirectiveComment, type DocPaperSize } from './doc-metrics.js'
 
 /** 一个封面块（解析后的中间形态，不依赖 DocSpec） */
 export type CoverLineKind =
@@ -85,6 +86,8 @@ export interface CoverMdLine {
   width?: number
   /** orientation / pagebreak：纸张方向（纵向 21×29.7cm / 横向 29.7×21cm） */
   orientation?: CoverOrientation
+  /** orientation / pagebreak：纸张大小（A4 / A3；省略时沿用默认 A4） */
+  paperSize?: DocPaperSize
   /** table：单元格纯文本矩阵 */
   rows?: string[][]
   /** table：单元格合并规格（由 `【合并左】`/`【合并上】` 解析而来） */
@@ -288,6 +291,30 @@ function parseOrientationToken(raw: string): CoverOrientation | null {
   if (t === '横向' || t === '横' || t === '横版' || t === 'landscape') return 'landscape'
   if (t === '纵向' || t === '纵' || t === '竖向' || t === '竖' || t === '竖版' || t === 'portrait') return 'portrait'
   return null
+}
+
+function parsePaperSizeToken(raw: string): DocPaperSize | null {
+  const t = raw.trim().replace(/^(?:纸张|幅面|size|paperSize)\s*[=:：]\s*/i, '').trim().toUpperCase()
+  if (t === 'A3') return 'A3'
+  if (t === 'A4') return 'A4'
+  return null
+}
+
+function parseOrientAndSizeTokens(tokens: string[]): { orientation?: CoverOrientation; paperSize?: DocPaperSize } {
+  let orientation: CoverOrientation | undefined
+  let paperSize: DocPaperSize | undefined
+  for (const raw of tokens) {
+    for (const part of raw.trim().split(/[\s|｜,，;；]+/).filter((s) => s !== '')) {
+      const o = parseOrientationToken(part)
+      if (o != null) { orientation = o; continue }
+      const ps = parsePaperSizeToken(part)
+      if (ps != null) { paperSize = ps; continue }
+    }
+  }
+  return {
+    ...(orientation != null ? { orientation } : {}),
+    ...(paperSize != null ? { paperSize } : {}),
+  }
 }
 
 const round1 = (n: number): number => Math.round(n * 10) / 10
@@ -670,6 +697,18 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       continue
     }
 
+    // 兼容 HTML 分节指令注释（`<!-- orientation: landscape; size: A3 -->`）
+    const htmlDir = parseSectionDirectiveComment(line)
+    if (htmlDir != null) {
+      pendingTableBorderless = false
+      lines.push({
+        kind: 'orientation',
+        orientation: htmlDir.orientation,
+        ...(htmlDir.paperSize != null ? { paperSize: htmlDir.paperSize } : {}),
+      })
+      continue
+    }
+
     // 手写内容以【开头时用 \【 转义
     if (line.startsWith('\\【') || line.startsWith('\\〖')) {
       pendingTableBorderless = false
@@ -835,6 +874,7 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     let modColor: string | undefined
     let modAlign: CoverAlign | undefined
     let modOrient: CoverOrientation | undefined
+    let modPaperSize: DocPaperSize | undefined
     let modSpaceBefore: number | undefined
     let modSpaceAfter: number | undefined
     let modLineSpacing: number | undefined
@@ -866,6 +906,8 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       if (a != null) { modAlign = a; continue }
       const o = parseOrientationToken(mod)
       if (o != null) { modOrient = o; continue }
+      const ps = parsePaperSizeToken(mod)
+      if (ps != null) { modPaperSize = ps; continue }
       const sb = parseSpaceToken(mod, 'before', baseFontPt)
       if (sb != null) { modSpaceBefore = sb; continue }
       const sa = parseSpaceToken(mod, 'after', baseFontPt)
@@ -879,12 +921,14 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     }
 
     if (spec.kind === 'orientation') {
-      const orient = modOrient ?? parseOrientationToken(stripClosing(body, marker))
+      const bodyParsed = parseOrientAndSizeTokens([stripClosing(body, marker)])
+      const orient = modOrient ?? bodyParsed.orientation
+      const paperSize = modPaperSize ?? bodyParsed.paperSize
       if (orient == null) {
         warnings.push('页面方向设置无效（请设为横向或纵向）')
         continue
       }
-      lines.push({ kind: 'orientation', orientation: orient })
+      lines.push({ kind: 'orientation', orientation: orient, ...(paperSize != null ? { paperSize } : {}) })
       continue
     }
     if (spec.kind === 'section') {
@@ -907,11 +951,17 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     }
     if (spec.kind === 'pagebreak') {
       const bodyTrim = stripClosing(body, marker).trim()
-      const orient = modOrient ?? (bodyTrim !== '' ? parseOrientationToken(bodyTrim) ?? undefined : undefined)
-      if (bodyTrim !== '' && orient == null) {
+      const bodyParsed = bodyTrim !== '' ? parseOrientAndSizeTokens([bodyTrim]) : {}
+      const orient = modOrient ?? bodyParsed.orientation
+      const paperSize = modPaperSize ?? bodyParsed.paperSize
+      if (bodyTrim !== '' && bodyParsed.orientation == null && bodyParsed.paperSize == null) {
         warnings.push('分页符后的多余文字已忽略：' + bodyTrim.slice(0, 40))
       }
-      lines.push({ kind: 'pagebreak', ...(orient != null ? { orientation: orient } : {}) })
+      lines.push({
+        kind: 'pagebreak',
+        ...(orient != null ? { orientation: orient } : {}),
+        ...(paperSize != null ? { paperSize } : {}),
+      })
       continue
     }
     if (spec.kind === 'image') {
@@ -1067,8 +1117,17 @@ export function renderCoverLines(lines: CoverMdLine[], opts: CoverRenderOptions 
 /** 一行的可读文字（预览/日志用） */
 export function coverLineText(line: CoverMdLine): string {
   if (line.kind === 'blank') return '（空行）'
-  if (line.kind === 'pagebreak') return line.orientation === 'landscape' ? '（分页·横向）' : line.orientation === 'portrait' ? '（分页·纵向）' : '（分页）'
-  if (line.kind === 'orientation') return line.orientation === 'landscape' ? '（页面方向：横向）' : '（页面方向：纵向）'
+  if (line.kind === 'pagebreak') {
+    const parts: string[] = []
+    if (line.paperSize != null) parts.push(line.paperSize)
+    if (line.orientation === 'landscape') parts.push('横向')
+    else if (line.orientation === 'portrait') parts.push('纵向')
+    return parts.length > 0 ? '（分页·' + parts.join(' ') + '）' : '（分页）'
+  }
+  if (line.kind === 'orientation') {
+    const oriTxt = line.orientation === 'landscape' ? '横向' : '纵向'
+    return '（页面方向：' + (line.paperSize != null ? line.paperSize + ' ' : '') + oriTxt + '）'
+  }
   if (line.kind === 'section') {
     const m = line.margins
     if (m != null) {
@@ -1125,7 +1184,7 @@ export function serializeCoverMd(lines: CoverMdLine[]): string {
   for (const l of lines) {
     if (l.kind === 'blank') { out.push('【封面空行' + formatSpacingMods(l) + '】'); continue }
     if (l.kind === 'orientation') {
-      out.push('【页面方向】' + (l.orientation === 'landscape' ? '横向' : '纵向'))
+      out.push('【页面方向】' + (l.orientation === 'landscape' ? '横向' : '纵向') + (l.paperSize != null ? ' ' + l.paperSize : ''))
       continue
     }
     if (l.kind === 'section') {
@@ -1143,7 +1202,8 @@ export function serializeCoverMd(lines: CoverMdLine[]): string {
     }
     if (l.kind === 'pagebreak') {
       const o = l.orientation === 'landscape' ? '|横向' : l.orientation === 'portrait' ? '|纵向' : ''
-      out.push('【封面分页' + o + '】')
+      const ps = l.paperSize != null ? '|' + l.paperSize : ''
+      out.push('【封面分页' + o + ps + '】')
       continue
     }
     if (l.kind === 'formTable' && l.formTableKey != null && l.formTableKey !== '') {

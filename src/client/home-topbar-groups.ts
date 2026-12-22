@@ -33,7 +33,7 @@ export const HOME_TOPBAR_GROUPS: ReadonlyArray<HomeTopbarGroupDef> = [
   {
     id: 'system-ops',
     label: '系统与运维',
-    title: '系统与运维：迁移交接、AI 账单与插件配置',
+    title: '系统与运维：迁移交接、AI 账单与插件配置（全局 AI 模型配置、隔离边界与并发）',
     iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3',
     itemIds: ['transfer', 'billing', 'plugin-config'],
   },

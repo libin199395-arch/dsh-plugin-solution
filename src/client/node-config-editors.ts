@@ -49,8 +49,20 @@ export function useInstalledSkills(active: boolean): { skills: InstalledSkill[];
 let cachedModelsCatalog: AvailableModelsResponse | null = null
 let cachedModelsAt = 0
 const MODELS_CACHE_TTL_MS = 30_000
+export const SW_AI_MODELS_UPDATED_EVENT = 'sw-ai-models-updated'
 
-/** 拉取宿主可用供应商、模型及各模型支持的推理等级清单（带轻量模块级缓存） */
+/** 清空可用模型目录缓存，并通知已打开的工作台助手 / 节点配置刷新最新默认模型 */
+export function invalidateAvailableModelsCache(broadcast = true): void {
+  cachedModelsCatalog = null
+  cachedModelsAt = 0
+  if (broadcast && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new CustomEvent(SW_AI_MODELS_UPDATED_EVENT))
+    } catch { /* ignore */ }
+  }
+}
+
+/** 拉取 DSH 可用供应商、模型及各模型支持的推理等级清单（带轻量模块级缓存，支持全局配置热更新） */
 export function useAvailableModels(active: boolean): {
   catalog: AvailableModelsResponse | null
   loading: boolean
@@ -59,6 +71,19 @@ export function useAvailableModels(active: boolean): {
   const [catalog, setCatalog] = useState<AvailableModelsResponse | null>(() => cachedModelsCatalog)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [refreshTick, setRefreshTick] = useState(0)
+
+  useEffect(() => {
+    if (!active || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onUpdated = (): void => {
+      cachedModelsCatalog = null
+      cachedModelsAt = 0
+      setRefreshTick((n) => n + 1)
+    }
+    window.addEventListener(SW_AI_MODELS_UPDATED_EVENT, onUpdated)
+    return () => { window.removeEventListener(SW_AI_MODELS_UPDATED_EVENT, onUpdated) }
+  }, [active])
+
   useEffect(() => {
     if (!active) return
     if (cachedModelsCatalog != null && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
@@ -86,7 +111,7 @@ export function useAvailableModels(active: boolean): {
         if (alive) setLoading(false)
       })
     return () => { alive = false }
-  }, [active])
+  }, [active, refreshTick])
   return { catalog, loading, error }
 }
 
@@ -541,10 +566,15 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
   const effortsList: readonly AvailableReasoningEffortView[] = hasExplicitReasoning
     ? targetModelEntry!.reasoning!.efforts
     : FALLBACK_MODEL_EFFORTS
+  const catalogDefEffort = !keepModel && props.model === '' && catalog?.defaultReasoningEffort
+    ? catalog.defaultReasoningEffort
+    : ''
   const targetDefaultEffort = effortUnsupported
     ? ''
     : (hasExplicitReasoning
-      ? (effortsList.some((e) => e.id === 'low') ? 'low' : (targetModelEntry!.reasoning!.defaultEffort ?? ''))
+      ? (catalogDefEffort !== '' && effortsList.some((e) => e.id === catalogDefEffort)
+        ? catalogDefEffort
+        : (effortsList.some((e) => e.id === 'low') ? 'low' : (targetModelEntry!.reasoning!.defaultEffort ?? '')))
       : (catalog?.defaultReasoningEffort || 'low'))
 
   // 模型列表按供应商分组（多供应商时分组，单供应商平铺）

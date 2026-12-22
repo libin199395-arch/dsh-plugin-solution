@@ -8,7 +8,7 @@ import { addVarBreak, parseVarKeyAndBreaks, removeVarBreak } from '../varbreaks.
 import type { DocFormatRecord } from '../formatlib.js'
 import { cellBorderStylesOf, cssFontFamily, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
-import { isImeComposing, isModKey, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
+import { isImeComposing, isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
 import { type createCoverVarResolver, insertTokenAtCaret, serializeLiveTokensToMd, setCoverVarBreaks, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
 import type { CoverPreviewCellLite, CoverPreviewLineLite } from './cover-render.js'
 
@@ -99,6 +99,7 @@ export function formatMarginsDirective(m: ResolvedPageMargins): string {
 export interface InteractivePage {
   blocks: CoverBlock[]
   orientation: CoverBlockOrientation
+  paperSize: 'A4' | 'A3'
   margins: ResolvedPageMargins
   inheritedMargins: ResolvedPageMargins
   pageBreakBlock?: CoverPageBreakBlock
@@ -108,18 +109,22 @@ export interface InteractivePage {
 
 export function splitBlocksIntoPages(blocks: CoverBlock[]): InteractivePage[] {
   let curOrient: CoverBlockOrientation = 'portrait'
+  let curPaperSize: 'A4' | 'A3' = 'A4'
   let curMargins: ResolvedPageMargins = { ...STD_PAGE_MARGINS }
   const pages: InteractivePage[] = [{
     blocks: [],
     orientation: curOrient,
+    paperSize: curPaperSize,
     margins: { ...curMargins },
     inheritedMargins: { ...STD_PAGE_MARGINS },
   }]
   for (const b of blocks) {
     if (b.kind === 'orientation') {
       curOrient = b.orientation
+      curPaperSize = b.paperSize === 'A3' ? 'A3' : 'A4'
       const cur = pages[pages.length - 1]
       cur.orientation = curOrient
+      cur.paperSize = curPaperSize
       cur.orientationBlock = b
       continue
     }
@@ -137,10 +142,13 @@ export function splitBlocksIntoPages(blocks: CoverBlock[]): InteractivePage[] {
     }
     if (b.kind === 'pagebreak') {
       if (b.orientation != null) curOrient = b.orientation
+      if (b.paperSize != null) curPaperSize = b.paperSize === 'A3' ? 'A3' : 'A4'
+      else if (b.orientation != null) curPaperSize = 'A4'
       if (pages[pages.length - 1].blocks.length > 0) {
         pages.push({
           blocks: [],
           orientation: curOrient,
+          paperSize: curPaperSize,
           margins: { ...curMargins },
           inheritedMargins: { ...curMargins },
           pageBreakBlock: b,
@@ -148,6 +156,7 @@ export function splitBlocksIntoPages(blocks: CoverBlock[]): InteractivePage[] {
       } else {
         const cur = pages[pages.length - 1]
         cur.orientation = curOrient
+        cur.paperSize = curPaperSize
         cur.pageBreakBlock = b
       }
       continue
@@ -1115,11 +1124,15 @@ export function CoverLiveEditable(props: {
     const el = elRef.current
     if (el == null) return
     const onBeforeInput = (e: Event): void => {
+      const ie = e as InputEvent
+      if (isNativeHistoryInputType(ie.inputType)) {
+        e.preventDefault()
+        return
+      }
       if (propsRef.current.readOnly === true) {
         e.preventDefault()
         return
       }
-      const ie = e as InputEvent
       const varCaret = getActiveVarCaretInfo(el)
       if (varCaret == null || varCaret.varIdx < 0) return
       const inputType = ie.inputType ?? ''
@@ -1295,6 +1308,10 @@ export function CoverLiveEditable(props: {
       },
       onKeyDown: (e: KeyboardEvent) => {
         if (isImeComposing(e, isComposingRef.current)) return
+        if (isUndoRedoShortcut(e) != null) {
+          e.preventDefault()
+          return
+        }
         const k = shortcutKeyOf(e)
         if (k === 'escape') {
           e.preventDefault()

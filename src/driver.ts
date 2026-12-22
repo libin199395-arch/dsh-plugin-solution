@@ -169,6 +169,28 @@ export {
   STRUCTURED_OUTPUT_TOOL_NAME,
 } from './driver/direct-agent.js'
 export {
+  AI_MODEL_CONFIG_FILENAME,
+  AI_MODEL_ROLES,
+  aiModelConfigFile,
+  buildGlobalAiModelConfigResponse,
+  clearAiModelConfigCache,
+  computeEffectiveAiModels,
+  createEmptyGlobalAiModelConfig,
+  createEmptySlotSpec,
+  DEFAULT_STARTUP_REASONING_EFFORT,
+  readGlobalAiModelConfig,
+  resolveEffectiveAiModel,
+  sanitizeAiModelSlot,
+  sanitizeGlobalAiModelConfig,
+  saveGlobalAiModelConfig,
+  validateAiModelConfigPatch,
+  type AiModelSlotPatch,
+  type AiModelStartupDeps,
+  type ExplicitAiModelOverride,
+  type GlobalAiModelConfigPatch,
+  type ResolvedAiModel,
+} from './driver/ai-model-config.js'
+export {
   abortImSession,
   cleanGeneratedIdeaTitle,
   deriveFallbackIdeaTitle,

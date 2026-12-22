@@ -4,7 +4,8 @@
 import { createElement as h } from 'react'
 import { createPortal } from 'react-dom'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
-import { normalizeDocOrientation, normalizeDocPaperSize, wordAutoLineHeightCss } from '../doc-metrics.js'
+import { formatPageBadgeSuffix, formatSectionDirectiveComment, normalizeDocOrientation, normalizeDocPaperSize, wordAutoLineHeightCss } from '../doc-metrics.js'
+import { applySingleSheetSetupMd } from './section-pagesetup.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import { contentMediaUrl } from './mdview.js'
 import { RotatedImage } from './ui-shared.js'
@@ -1239,7 +1240,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
 
     if (b.kind === 'pagebreak' || b.kind === 'orientation') {
       const isPb = b.kind === 'pagebreak'
-      const lbl = isPb ? '分页符' : (b.orientation === 'landscape' ? '页面方向：横向' : '页面方向：纵向')
+      const lbl = isPb
+        ? '分页符'
+        : ('页面方向：' + (b.paperSize != null ? b.paperSize + ' ' : '') + (b.orientation === 'landscape' ? '横向' : '纵向'))
       return h('div', { className: 'sw-be-item active', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         h('div', { className: 'sw-be-divider' },
           h('span', { className: 'sw-be-divider-line' }),
@@ -1251,7 +1254,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               onClick: (e: { stopPropagation(): void }) => {
                 e.stopPropagation()
                 const nextOri = b.orientation === 'landscape' ? 'portrait' : 'landscape'
-                updateBlock(b, '<!-- orientation: ' + nextOri + ' -->')
+                updateBlock(b, formatSectionDirectiveComment(nextOri, b.paperSize))
               },
             }, b.orientation === 'landscape' ? '切为纵向' : '切为横向')
             : null,
@@ -1407,7 +1410,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               onClick: (e: { stopPropagation(): void }) => {
                 e.stopPropagation()
                 const nextOri = b.orientation === 'landscape' ? 'portrait' : 'landscape'
-                updateBlock(b, '<!-- orientation: ' + nextOri + ' -->')
+                updateBlock(b, formatSectionDirectiveComment(nextOri, b.paperSize))
               },
             }, b.orientation === 'landscape' ? '切为纵向' : '切为横向')
             : null,
@@ -1518,6 +1521,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
   let bodyContent: unknown = renderedBlocks
   if (usePaperSheets) {
     const initOri = effBaseOrientation
+    const rawSheets: SheetSeg<EditableBlock>[] = splitEditableBlocksIntoSheets(blocks, {
+      initialPaperSize: effBasePaperSize,
+      initialOrientation: initOri,
+      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
+      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
+    })
     const sheets: SheetSeg<unknown>[] = splitEditableBlocksIntoSheets(blocks, {
       initialPaperSize: effBasePaperSize,
       initialOrientation: initOri,
@@ -1525,6 +1534,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
       mapItem: (_blk, idx) => renderedBlocks[idx],
     })
+    const visibleSheetIndices = sheets
+      .map((s, i) => (s.items.length === 0 && sheets.length > 1 ? -1 : i))
+      .filter((i) => i >= 0)
     const sheetNodes: unknown[] = []
     for (let si = 0; si < sheets.length; si += 1) {
       const seg = sheets[si]
@@ -1550,7 +1562,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                 onClick: (e: { stopPropagation(): void }) => {
                   e.stopPropagation()
                   const nextOri = divBlk.orientation === 'landscape' ? 'portrait' : 'landscape'
-                  updateBlock(divBlk, '<!-- orientation: ' + nextOri + ' -->')
+                  updateBlock(divBlk, formatSectionDirectiveComment(nextOri, divBlk.paperSize))
                 },
               }, divBlk.orientation === 'landscape' ? '切为纵向' : '切为横向')
               : null,
@@ -1578,6 +1590,27 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         ))
       }
       if (seg.items.length === 0 && sheets.length > 1) continue
+      const visOrder = visibleSheetIndices.indexOf(si)
+      const sheetPageNum = (visOrder >= 0 ? visOrder : si) + 1
+      const sheetSuffix = formatPageBadgeSuffix(seg.paperSize, seg.orientation, effBasePaperSize, effBaseOrientation)
+      const sheetPageBadge = visibleSheetIndices.length > 1
+        ? '第 ' + String(sheetPageNum) + ' 页 / 共 ' + String(visibleSheetIndices.length) + ' 页' + sheetSuffix
+        : '第 1 页' + sheetSuffix
+      const applySheetSetup = (nextSize: 'A4' | 'A3', nextOri: 'portrait' | 'landscape', mode: 'set' | 'clear' = 'set'): void => {
+        const nextMd = applySingleSheetSetupMd(props.value, {
+          sheets: rawSheets,
+          sheetIdx: si,
+          basePaperSize: effBasePaperSize,
+          baseOrientation: effBaseOrientation,
+          targetPaperSize: nextSize,
+          targetOrientation: nextOri,
+          mode,
+        })
+        if (nextMd !== props.value) {
+          setActiveIdx(null)
+          props.onChange(nextMd)
+        }
+      }
       sheetNodes.push(h('div', {
         key: 'sheet-' + String(si),
         className: a4PaperClassName('sw-be-sheet', {
@@ -1590,6 +1623,34 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         si === 0 && props.paperVisual?.firstSheetHeader != null ? props.paperVisual.firstSheetHeader : null,
         seg.standaloneImage === true && seg.ruleLabel != null
           ? h('div', { className: 'sw-be-sheet-badge' }, seg.ruleLabel)
+          : null,
+        seg.standaloneImage !== true
+          ? h('div', {
+            className: 'sw-covbadges',
+            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          },
+            h('button', {
+              type: 'button',
+              className: 'sw-covbadge act',
+              title: seg.paperSize === 'A3' ? '仅将本页切换为 A4 纸张（不影响下一页）' : '仅将本页切换为 A3 纸张（不影响下一页）',
+              onClick: () => applySheetSetup(seg.paperSize === 'A3' ? 'A4' : 'A3', seg.orientation),
+            }, seg.paperSize === 'A3' ? '切A4' : '切A3'),
+            h('button', {
+              type: 'button',
+              className: 'sw-covbadge act',
+              title: seg.orientation === 'landscape' ? '仅将本页切换为纵向（不影响下一页）' : '仅将本页切换为横向（不影响下一页）',
+              onClick: () => applySheetSetup(seg.paperSize, seg.orientation === 'landscape' ? 'portrait' : 'landscape'),
+            }, seg.orientation === 'landscape' ? '切纵向' : '切横向'),
+            seg.divider?.kind === 'pagebreak'
+              ? h('button', {
+                type: 'button',
+                className: 'sw-covbadge act danger',
+                title: '删除此分页符',
+                onClick: () => { if (seg.divider != null) removeBlock(seg.divider) },
+              }, '删分页')
+              : null,
+            h('span', { className: 'sw-covbadge' }, sheetPageBadge),
+          )
           : null,
         seg.items,
       ))

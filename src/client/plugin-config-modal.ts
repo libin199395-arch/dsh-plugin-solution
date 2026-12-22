@@ -32,6 +32,7 @@ import {
   type PluginConfigTabId,
   type PoolEditRow,
 } from './plugin-config-logic.js'
+import { PluginConfigModelsTab, usePluginConfigAiModels } from './plugin-config-models-tab.js'
 import { Sheet } from './ui-shared.js'
 
 export interface PluginConfigModalProps {
@@ -167,7 +168,8 @@ function sanitizeUiError(raw: unknown, fallback: string): string {
 }
 
 export function PluginConfigModal(props: PluginConfigModalProps): unknown {
-  const [activeTab, setActiveTab] = useState<PluginConfigTabId>('general')
+  const [activeTab, setActiveTab] = useState<PluginConfigTabId>('models')
+  const aiModelsVm = usePluginConfigAiModels(props.toast)
   const [policy, setPolicy] = useState<HostIsolationPolicy | null>(null)
   const [defaults, setDefaults] = useState<HostIsolationPolicy | null>(null)
   const [availableTools, setAvailableTools] = useState<HostObservedToolInfo[]>([])
@@ -271,7 +273,9 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
     }
   }, [addFormOpen])
 
-  const activeRole: HostIsolationConfigurableRole | null = activeTab === 'general' ? null : activeTab
+  const activeRole: HostIsolationConfigurableRole | null = (activeTab === 'general' || activeTab === 'models')
+    ? null
+    : activeTab
 
   const roleCatalog = useMemo(() => {
     if (activeRole == null || policy == null) return []
@@ -456,6 +460,7 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
 
   const handleSelectTab = (tabId: PluginConfigTabId): void => {
     setActiveTab(tabId)
+    setResetConfirmOpen(false)
     setAddFormOpen(false)
     setAddToolErr('')
     setAddToolInput('')
@@ -850,34 +855,47 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
         ),
   )
 
+  const isModelsTab = activeTab === 'models'
+  const resetBusy = isModelsTab ? aiModelsVm.saving : isoSaving
+  const resetDisabled = isModelsTab ? (aiModelsVm.loading || aiModelsVm.saving) : (isoLoading || isoSaving)
+
+  const handleConfirmReset = async (): Promise<void> => {
+    if (isModelsTab) {
+      const ok = await aiModelsVm.resetAllModels()
+      if (ok && mountedRef.current) setResetConfirmOpen(false)
+      return
+    }
+    await handleResetDefaults()
+  }
+
   return h(Sheet, {
     title: '插件配置',
-    sub: '统一管理方案工作台的隔离边界、并发设置与各 AI 角色的外部工具权限。',
+    sub: '统一管理方案工作台的全局 AI 模型配置、隔离边界、并发设置与各 AI 角色的外部工具权限。',
     wide: true,
     className: 'sw-pcfg-sheet',
-    onClose: () => { if (!isoSaving && !poolSaving) props.onClose() },
+    onClose: () => { if (!isoSaving && !poolSaving && !aiModelsVm.saving) props.onClose() },
     headAction: h('div', { className: 'sw-pcfg-head-acts' },
       resetConfirmOpen
         ? h('div', { className: 'sw-pcfg-reset-confirm' },
-          h('span', null, '确认恢复默认？'),
+          h('span', null, isModelsTab ? '确认恢复全部 AI 模型默认配置？' : '确认恢复隔离与工具默认配置？'),
           h('button', {
             type: 'button',
             className: 'sw-mini danger solid',
-            disabled: isoSaving,
-            onClick: () => { void handleResetDefaults() },
-          }, isoSaving ? '恢复中…' : '确认'),
+            disabled: resetBusy,
+            onClick: () => { void handleConfirmReset() },
+          }, resetBusy ? '恢复中…' : '确认'),
           h('button', {
             type: 'button',
             className: 'sw-mini',
-            disabled: isoSaving,
+            disabled: resetBusy,
             onClick: () => setResetConfirmOpen(false),
           }, '取消'),
         )
         : h('button', {
           type: 'button',
           className: 'sw-btn',
-          disabled: isoLoading || isoSaving,
-          title: '恢复默认隔离边界与各角色外部工具白名单',
+          disabled: resetDisabled,
+          title: isModelsTab ? '一键恢复全部 AI 模型配置为系统初始默认' : '恢复默认隔离边界与各角色外部工具白名单',
           onClick: () => setResetConfirmOpen(true),
         }, '恢复默认'),
     ),
@@ -905,6 +923,8 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
         }),
       ),
     ),
-    activeRole == null ? renderGeneralTab() : renderRoleTab(activeRole),
+    isModelsTab
+      ? h(PluginConfigModelsTab, { vm: aiModelsVm })
+      : (activeRole == null ? renderGeneralTab() : renderRoleTab(activeRole)),
   )
 }

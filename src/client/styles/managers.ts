@@ -569,16 +569,20 @@ export const MANAGERS_CSS = `
 .sw-covslot.over{border-color:#f59e0b}
 .sw-covpage{position:absolute;top:0;left:0;width:21cm;min-height:29.7cm;padding:2.54cm 3.17cm;background:#fff;color:#111827;font-family:"SimHei",黑体,"Microsoft YaHei",sans-serif;box-sizing:border-box;transform-origin:top left}
 .sw-covpage.landscape{width:29.7cm;min-height:21cm;padding:2.54cm 3.17cm}
+.sw-covpage.a3{width:29.7cm;min-height:42cm;padding:2.54cm 3.17cm}
+.sw-covpage.a3.landscape{width:42cm;min-height:29.7cm;padding:2.54cm 3.17cm}
 .sw-covbg{position:absolute;inset:0;width:100%;height:29.7cm;object-fit:fill;pointer-events:none;z-index:0}
 .sw-covpage.landscape .sw-covbg:not(.wm){height:21cm}
+.sw-covpage.a3 .sw-covbg:not(.wm){height:42cm}
+.sw-covpage.a3.landscape .sw-covbg:not(.wm){height:29.7cm}
 .sw-covbg.wm{inset:auto;top:50%;left:50%;transform:translate(-50%,-50%);height:auto;max-width:100%;max-height:100%;object-fit:contain}
 .sw-covhdr{position:absolute;top:0.35cm;left:0;right:0;z-index:1;pointer-events:none;display:flex;flex-direction:column;gap:4px}
 .sw-covftr{position:absolute;bottom:0.35cm;left:0;right:0;z-index:1;pointer-events:none;display:flex;flex-direction:column;gap:4px}
 .sw-covhdr-img,.sw-covftr-img{text-align:center;line-height:0}
 .sw-covhdr-img img,.sw-covftr-img img{display:inline-block;max-width:100%;height:auto;vertical-align:top}
 .sw-covbody{position:relative;z-index:2;display:block}
-.sw-covbadges{position:absolute;top:8px;right:10px;z-index:3;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:none;max-width:calc(100% - 20px)}
-.sw-covbadge{background:rgba(248,250,252,.94);border:1px solid #cbd5e1;color:#475569;border-radius:999px;padding:2px 9px;font-size:11.5px;line-height:1.45;font-family:var(--sw-font-sans);font-weight:500;box-shadow:0 1px 2px rgba(15,23,42,.06);white-space:nowrap}
+.sw-covbadges{position:absolute;top:8px;right:10px;z-index:3;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;pointer-events:none;max-width:calc(100% - 20px);box-sizing:border-box}
+.sw-covbadge{flex-shrink:0;background:rgba(248,250,252,.94);border:1px solid #cbd5e1;color:#475569;border-radius:999px;padding:2px 9px;font-size:11.5px;line-height:1.45;font-family:var(--sw-font-sans);font-weight:500;box-shadow:0 1px 2px rgba(15,23,42,.06);white-space:nowrap}
 .sw-covbadge.warn{background:rgba(255,251,235,.96);border-color:#f59e0b;color:#b45309;font-weight:650}
 .sw-covruler{position:absolute;left:0;right:0;z-index:2;border-top:2px dashed #d97706;pointer-events:none;display:flex;justify-content:center}
 .sw-covruler-tag{margin-top:-11px;background:#fffbeb;border:1px solid #f59e0b;color:#b45309;border-radius:999px;padding:1px 10px;font-size:11.5px;line-height:1.45;font-weight:600;font-family:var(--sw-font-sans);white-space:nowrap;box-shadow:0 1px 3px rgba(180,83,9,.14)}

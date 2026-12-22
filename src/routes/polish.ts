@@ -19,7 +19,7 @@ import {
   stripPolishFences,
   writePolishPresets,
 } from '../polish.js'
-import { cancelDirectAgent, driverWithRunOptions, extractSubagentText, runScopedSubagent, shouldUseDirectAgent, startDirectAgentActivation } from '../driver.js'
+import { cancelDirectAgent, driverWithRunOptions, extractSubagentText, resolveAgentOptionsOf, runScopedSubagent, shouldUseDirectAgent, startDirectAgentActivation } from '../driver.js'
 import { registerPluginSession, unregisterPluginSession } from '../host-isolation.js'
 import { runQuickLlmText } from '../quickllm.js'
 import { load } from '../store.js'
@@ -49,16 +49,15 @@ async function runDirectPolish(
   const direct = shouldUseDirectAgent(deps.driver)
   const sub = direct ? undefined : (deps.driver.resolve('subagents') as SubagentsServiceLite | undefined)
   if (!direct && (sub == null || typeof sub.startActivation !== 'function')) {
-    return { ok: false, error: '当前宿主未提供 AI 子代理服务，无法执行润色' }
+    return { ok: false, error: '当前环境未提供 AI 对话服务，无法执行润色' }
   }
   const preset = deps.driver.reviewerPreset != null && deps.driver.reviewerPreset !== ''
     ? deps.driver.reviewerPreset
     : deps.driver.agentPreset
-  const polishAgentOptions = {
-    provider: deps.driver.llmProvider ?? '',
-    model: deps.driver.model ?? '',
-    reasoningEffort: 'low' as const,
-  }
+  const resolveDriver = (deps.driver.stateDir ?? '').trim() !== '' || (deps.stateDir ?? '').trim() === ''
+    ? deps.driver
+    : { ...deps.driver, stateDir: deps.stateDir }
+  const polishAgentOptions = await resolveAgentOptionsOf(resolveDriver, null, 'text_only')
   const fields: Record<string, unknown> = {
     agentPreset: preset,
     agentOptions: polishAgentOptions,
@@ -222,6 +221,7 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
               label: 'ai-polish',
               prompt,
               readOnly: true,
+              role: 'text_only',
               outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
               timeoutMs: 45_000,
             })
@@ -233,10 +233,10 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
               label: 'AI 润色',
             })
           } else {
-            r = await runDirectPolish(deps, dialog, prompt)
+            r = await runDirectPolish({ ...deps, driver: effDriver }, dialog, prompt)
           }
         } else {
-          r = await runDirectPolish(deps, assetRoot, prompt)
+          r = await runDirectPolish({ ...deps, driver: effDriver }, assetRoot, prompt)
         }
         const structuredText = r.structured != null && typeof r.structured === 'object' && !Array.isArray(r.structured)
           && typeof (r.structured as Record<string, unknown>).text === 'string'

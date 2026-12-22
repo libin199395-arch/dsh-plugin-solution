@@ -41,6 +41,7 @@ import { createTableXlsxHandlers } from './routes/table-xlsx.js'
 import { createImHandlers } from './routes/im.js'
 import { createBillingHandlers } from './routes/billing.js'
 import { createHostIsolationHandlers } from './routes/host-isolation.js'
+import { createAiModelsHandlers } from './routes/ai-models.js'
 
 interface WebServer {
   register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: Req, res: Res) => void | Promise<void> }): () => void
@@ -80,6 +81,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/originals/open-file',
   '/originals/export-open-file',
   '/host-isolation',
+  '/ai-models',
 ])
 
 const CREATE_PROJECT_ROUTES = new Set([
@@ -230,6 +232,7 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
     ...createImHandlers({ deps: effDeps }),
     ...createBillingHandlers(effDeps),
     ...createHostIsolationHandlers(effDeps),
+    ...createAiModelsHandlers(effDeps),
   ]
 
   const off = ws.register({

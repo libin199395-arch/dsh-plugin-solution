@@ -928,6 +928,9 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
+      const targetEl = e.target as HTMLElement | null
+      const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+      if (inImPortal) return
       if (noteModalOpen || svgEditRel !== '') return
       const k = shortcutKeyOf(e)
       if (props.variant === 'preview' && k === 'escape') {
@@ -947,21 +950,19 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         saveContent()
         return
       }
-      const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tableModal == null) {
+      const tag = (targetEl?.tagName ?? '').toUpperCase()
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tableModal == null) {
         if (!e.shiftKey && k === 'z') {
-          editorFlushRef.current?.()
-          if (undoStackRef.current.length > 0) {
-            e.preventDefault()
-            e.stopPropagation()
-            undoEdit()
-            return
-          }
-        }
-        if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoStackRef.current.length > 0) {
           e.preventDefault()
           e.stopPropagation()
-          redoEdit()
+          editorFlushRef.current?.()
+          if (undoStackRef.current.length > 0) undoEdit()
+          return
+        }
+        if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
+          e.preventDefault()
+          e.stopPropagation()
+          if (redoStackRef.current.length > 0) redoEdit()
           return
         }
       }

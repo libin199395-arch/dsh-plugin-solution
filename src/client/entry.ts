@@ -947,7 +947,7 @@ export function Entry(props: {
     { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
     { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
     { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
-    { id: 'plugin-config', label: '插件配置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', title: '插件配置：隔离边界、项目并发设置与各 AI 角色外部工具权限', onClick: () => setPluginConfigOpen(true) },
+    { id: 'plugin-config', label: '插件配置', iconPath: 'M3 4.5h10M3 8h10M3 11.5h10M6 3v3M10.5 6.5v3M7.5 10v3', title: '插件配置：全局 AI 模型配置、隔离边界、项目并发与外部工具权限', onClick: () => setPluginConfigOpen(true) },
   ]
   const topbarPartition = partitionHomeTopbarItems(topbarMoreItems)
 

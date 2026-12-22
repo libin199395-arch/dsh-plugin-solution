@@ -1054,8 +1054,24 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [uploading, setUploading] = useState(false)
   const [dragOver, setDragOver] = useState(false)
 
-  // 模型与推理等级（复用 ModelEffortPicker）
-  const { catalog: modelCatalog, loading: modelCatalogLoading } = useAvailableModels(true)
+  // 模型与推理等级（复用 ModelEffortPicker；按当前会话角色对齐最新全局/角色默认模型回显）
+  const { catalog: rawModelCatalog, loading: modelCatalogLoading } = useAvailableModels(true)
+  const activeThreadKind = useMemo(
+    () => threads.find((t) => t.id === activeId)?.kind,
+    [threads, activeId],
+  )
+  const modelCatalog = useMemo(() => {
+    if (rawModelCatalog == null) return null
+    const isUnitRole = activeThreadKind === 'unit' || (activeThreadKind == null && tab === 'unit')
+    const roleEff = isUnitRole ? rawModelCatalog.roleDefaults?.writer : rawModelCatalog.roleDefaults?.im
+    if (roleEff == null || roleEff.model === '') return rawModelCatalog
+    return {
+      ...rawModelCatalog,
+      defaultProvider: roleEff.provider || rawModelCatalog.defaultProvider,
+      defaultModel: roleEff.model,
+      defaultReasoningEffort: roleEff.reasoningEffort,
+    }
+  }, [rawModelCatalog, activeThreadKind, tab])
   const [selProvider, setSelProvider] = useState('')
   const [selModel, setSelModel] = useState('')
   const [selEffort, setSelEffort] = useState('')

@@ -772,7 +772,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
 
   /* ---- 1. 封面 / 自由排版节（支持单块显式属性、多节横竖页切换、独立分页与页眉/页脚/背景图） ---- */
   if (ooxmlSpec.cover?.enabled === true && (ooxmlSpec.cover.lines?.length ?? 0) > 0) {
-    const coverSize = ooxmlSpec.cover.size ?? baseSize
+    const coverBaseSize = ooxmlSpec.cover.size ?? baseSize
+    let curCoverSize: string = coverBaseSize
     let curCoverOrient: PageOrientation = ooxmlSpec.cover.orientation ?? baseOrientation
     const useDocHF = ooxmlSpec.cover.useDocHeaderFooter === true
     // 封面自包含隔离：未显式指定边距时使用固定标准 A4 边距（2.54/2.54/3.17/3.17cm），不随全局样式预设漂移
@@ -791,7 +792,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       ? (spec.styles?.tableText ?? { font: '仿宋', size: 10.5, line: 1.15 })
       : { font: '仿宋', size: 10.5, line: 1.15 }
     let curCoverMargins: PageMarginsCm = { ...coverMargins }
-    let coverDim = paperSizeCm(coverSize, curCoverOrient)
+    let coverDim = paperSizeCm(curCoverSize, curCoverOrient)
     let coverContentW = Math.max(4, coverDim.w - curCoverMargins.left - curCoverMargins.right)
 
     let coverHeaderParas: string[] = []
@@ -811,7 +812,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const useDecimal = useDocHF && coverFooterParas.length === 0 && spec.footer?.pageNumber !== false
       sections.push({
         props: {
-          size: coverSize,
+          size: curCoverSize,
           orientation: curCoverOrient,
           margins: { ...curCoverMargins },
           headerRId: coverHeaderRId,
@@ -865,9 +866,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const line = rawLine as OoxmlCoverLineSpec
       const isPureControl = (line.text ?? '') === '' && line.image == null && line.table == null && line.blank !== true
 
-      // 页面方向 / 页边距切换（含【页边距|...】、【页面方向】或带方向的【封面分页|横向/纵向】）：按节更新纸张方向与页边距，空节就地更新不产生空白首页
-      if (isPureControl && (line.orientation != null || line.margins != null)) {
+      // 页面方向 / 纸张大小 / 页边距切换（含【页边距|...】、【页面方向】或带方向/幅面的【封面分页|横向|A3】）：按节更新纸张规格与页边距，空节就地更新不产生空白首页
+      if (isPureControl && (line.orientation != null || line.paperSize != null || line.margins != null)) {
         const nextOrient = line.orientation ?? curCoverOrient
+        const nextSize = line.paperSize ?? (line.orientation != null ? coverBaseSize : curCoverSize)
         const nextMargins: PageMarginsCm = line.margins != null
           ? {
             top: line.margins.top ?? curCoverMargins.top,
@@ -877,20 +879,23 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           }
           : curCoverMargins
         const orientChanged = nextOrient !== curCoverOrient
+        const sizeChanged = nextSize !== curCoverSize
         const marginsChanged = nextMargins.top !== curCoverMargins.top
           || nextMargins.bottom !== curCoverMargins.bottom
           || nextMargins.left !== curCoverMargins.left
           || nextMargins.right !== curCoverMargins.right
         if (coverElements.length === 0 && coverHeaderParas.length === 0 && coverFooterParas.length === 0) {
           curCoverOrient = nextOrient
+          curCoverSize = nextSize
           curCoverMargins = nextMargins
-          coverDim = paperSizeCm(coverSize, curCoverOrient)
+          coverDim = paperSizeCm(curCoverSize, curCoverOrient)
           coverContentW = Math.max(4, coverDim.w - curCoverMargins.left - curCoverMargins.right)
-        } else if (orientChanged || marginsChanged || line.pageBreakBefore === true) {
+        } else if (orientChanged || sizeChanged || marginsChanged || line.pageBreakBefore === true) {
           flushCoverSection()
           curCoverOrient = nextOrient
+          curCoverSize = nextSize
           curCoverMargins = nextMargins
-          coverDim = paperSizeCm(coverSize, curCoverOrient)
+          coverDim = paperSizeCm(curCoverSize, curCoverOrient)
           coverContentW = Math.max(4, coverDim.w - curCoverMargins.left - curCoverMargins.right)
         }
         continue
@@ -1064,9 +1069,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   const rawBodyBlocks = ooxmlSpec.blocks ?? []
   if (rawBodyBlocks.length > 0 || sections.length === 0) {
     let curFlowOrientation: PageOrientation = baseOrientation
+    let curFlowPaperSize: string = baseSize
     let currentSec: SectionChunk = {
       props: {
-        size: baseSize,
+        size: curFlowPaperSize,
         orientation: curFlowOrientation,
         margins: baseMargins,
         headerRId: bodyHeaderRId,
@@ -1134,10 +1140,12 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
 
       if (currentSec.elements.length > 0 && !hadPendingBreak) startEstNewPage()
       const nextOrient: PageOrientation = block.orientation ?? baseOrientation
+      const nextSize: string = block.size ?? baseSize
       curFlowOrientation = nextOrient
+      curFlowPaperSize = nextSize
       currentSec = {
         props: {
-          size: block.size ?? baseSize,
+          size: nextSize,
           orientation: nextOrient,
           margins: nextMargins,
           headerRId: nextHeaderRId,
@@ -1163,13 +1171,16 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const hadPendingBreak = pendingPageBreakBefore
       pendingPageBreakBefore = false
       curFlowOrientation = block.orientation
+      curFlowPaperSize = block.paperSize ?? baseSize
       if (currentSec.elements.length === 0) {
         currentSec.props.orientation = curFlowOrientation
+        currentSec.props.size = curFlowPaperSize
       } else {
         if (!hadPendingBreak) startEstNewPage()
         currentSec = {
           props: {
             ...currentSec.props,
+            size: curFlowPaperSize,
             orientation: curFlowOrientation,
             pageNumberStart: undefined,
           },
@@ -1412,7 +1423,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           startEstNewPage()
           currentSec = {
             props: {
-              size: baseSize,
+              size: curFlowPaperSize,
               orientation: curFlowOrientation,
               margins: baseMargins,
               headerRId: bodyHeaderRId,
@@ -1558,7 +1569,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           startEstNewPage()
           currentSec = {
             props: {
-              size: baseSize,
+              size: curFlowPaperSize,
               orientation: curFlowOrientation,
               margins: baseMargins,
               headerRId: bodyHeaderRId,

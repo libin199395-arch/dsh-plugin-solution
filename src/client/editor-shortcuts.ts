@@ -158,6 +158,27 @@ export function isImeComposing(e: ImeKeyEventLike, refComposing = false): boolea
   return e.isComposing === true || e.keyCode === 229
 }
 
+/** 判定 `beforeinput` 的 `inputType` 是否为浏览器原生历史撤销/重做（受控 contentEditable 必须拦截，防失步回放重复文本） */
+export function isNativeHistoryInputType(inputType: unknown): boolean {
+  return inputType === 'historyUndo' || inputType === 'historyRedo'
+}
+
+/**
+ * 识别跨平台撤销/重做快捷键（兼容 Windows `Ctrl`、macOS `⌘` 与中文 IME `e.code` 物理键）：
+ *  - `Mod+Z` -> `'undo'`；
+ *  - `Mod+Y` 或 `Mod+Shift+Z` -> `'redo'`；
+ *  - 未按主修饰键、带 `Alt`（含 AltGr）或其余按键 -> `null`。
+ */
+export function isUndoRedoShortcut(
+  e: ModKeyEventLike & ShortcutKeyEventLike & { shiftKey?: boolean },
+): 'undo' | 'redo' | null {
+  if (!isModKey(e) || e.altKey === true) return null
+  const k = shortcutKeyOf(e)
+  if (k === 'z' && !e.shiftKey) return 'undo'
+  if ((k === 'y' && !e.shiftKey) || (k === 'z' && e.shiftKey === true)) return 'redo'
+  return null
+}
+
 function countTrailingChars(text: string, endPos: number, ch: string): number {
   let n = 0
   for (let i = endPos - 1; i >= 0 && text[i] === ch; i -= 1) n += 1

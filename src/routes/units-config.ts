@@ -12,7 +12,7 @@ import { outputAbs } from '../artifact.js'
 import { renameSyncRetry } from '../fsretry.js'
 import { hasFreezeEvidence, isProjectInfoForm, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
-import { clearUnitAlert } from '../driver.js'
+import { buildGlobalAiModelConfigResponse, clearUnitAlert } from '../driver.js'
 import {
   adoptHostSkill,
   deletePrivateSkill,
@@ -583,8 +583,16 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
     {
       match: (method, sub) => method === 'GET' && sub === '/models',
       run: async (_req, res) => {
-        const defaultProvider = String(deps.driver.llmProvider ?? '').trim()
-        const defaultModel = String(deps.driver.model ?? '').trim()
+        const aiModelsResp = buildGlobalAiModelConfigResponse({
+          llmProvider: deps.driver.llmProvider,
+          model: deps.driver.model,
+          stateDir: deps.stateDir || deps.driver.stateDir,
+        })
+        const writerEff = aiModelsResp.effective.roles.writer
+        const defaultProvider = writerEff.provider
+        const defaultModel = writerEff.model
+        const configuredWriterEffort = writerEff.reasoningEffort
+        const roleDefaults = aiModelsResp.effective.roles
         const fallbackEfforts: AvailableReasoningEffortView[] = [
           { id: 'off', name: 'Off', description: '关闭推理，响应最快' },
           { id: 'low', name: 'Low', description: '轻量推理（推荐默认）' },
@@ -595,7 +603,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           ok: true,
           defaultProvider,
           defaultModel,
-          defaultReasoningEffort: 'low',
+          defaultReasoningEffort: configuredWriterEffort || 'low',
           fallback: true,
           providers: defaultProvider !== '' ? [{ id: defaultProvider, name: defaultProvider }] : [],
           models: defaultModel !== ''
@@ -607,6 +615,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
               reasoning: { efforts: fallbackEfforts, defaultEffort: 'low' },
             }]
             : [],
+          roleDefaults,
         })
 
         interface HostProviderLite { id?: unknown; name?: unknown }
@@ -805,11 +814,18 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const defEntry = models.find((m) =>
             m.id === defaultModel && (defaultProvider === '' || m.provider === defaultProvider),
           ) ?? models.find((m) => m.id === defaultModel)
-          let defaultReasoningEffort = 'low'
+          let defaultReasoningEffort: string = configuredWriterEffort || 'low'
           if (defEntry?.reasoning != null) {
             const effIds = defEntry.reasoning.efforts.map((e) => e.id)
-            if (effIds.includes('low')) defaultReasoningEffort = 'low'
-            else defaultReasoningEffort = defEntry.reasoning.defaultEffort ?? ''
+            if (effIds.length === 0) {
+              defaultReasoningEffort = ''
+            } else if (configuredWriterEffort !== '' && effIds.includes(configuredWriterEffort)) {
+              defaultReasoningEffort = configuredWriterEffort
+            } else if (effIds.includes('low')) {
+              defaultReasoningEffort = 'low'
+            } else {
+              defaultReasoningEffort = defEntry.reasoning.defaultEffort ?? ''
+            }
           }
 
           const resp: AvailableModelsResponse = {
@@ -819,6 +835,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             defaultReasoningEffort,
             providers,
             models,
+            roleDefaults,
           }
           return sendJson(res, 200, resp)
         } catch {

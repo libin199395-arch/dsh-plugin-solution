@@ -2455,4 +2455,9 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-script-pre{background:#141418;border-color:#2e2e36;color:#e4e4e7}
 [data-sw-theme="dark"] .sw-script-pre.is-log{background:#18181d;color:#d4d4d8}
 [data-sw-theme="dark"] .sw-nlm-ktag.is-script{background:rgba(139,92,246,.18);color:#c4b5fd;border-color:rgba(167,139,250,.32)}
+
+/* Prompt 505：插件配置【AI 模型配置】页签深色模式高对比度补齐 */
+[data-sw-theme="dark"] .sw-pcfg-model-row:hover{background:#202025}
+[data-sw-theme="dark"] .sw-pcfg-model-reset{background:#232329;border-color:#3a3a44;color:#e4e4e7}
+[data-sw-theme="dark"] .sw-pcfg-model-reset:hover:not(:disabled){background:#2d2d35;border-color:#52525e;color:#ffffff}
 `

@@ -6,6 +6,7 @@
  * 宿主未暴露或流式异常时返回 `{ ok: false, fallback: true, reason }` 供调用方无缝回退 `subagents`。
  */
 import { buildDshUserMessage, type DriverDeps } from './driver.js'
+import { resolveEffectiveAiModel } from './driver/ai-model-config.js'
 import {
   appendBillingRecord,
   normalizeTokenUsage,
@@ -139,8 +140,13 @@ export async function runQuickLlmText(
     }
   }
 
-  const provider = String(opts.provider ?? '').trim() || String(deps.llmProvider ?? '').trim()
-  const model = String(opts.model ?? '').trim() || String(deps.model ?? '').trim()
+  const resolvedModel = resolveEffectiveAiModel(deps, 'text_only', {
+    llmProvider: opts.provider,
+    model: opts.model,
+    reasoningEffort: opts.reasoningEffort,
+  })
+  const provider = resolvedModel.provider
+  const model = resolvedModel.model
   if (provider === '' || model === '') {
     return {
       ok: false,
@@ -162,7 +168,8 @@ export async function runQuickLlmText(
   }
 
   try {
-    const effort = await resolveFastReasoningEffort(llm, provider, model, opts.reasoningEffort, ac.signal)
+    const requestedEffort = resolvedModel.explicitReasoningEffort ?? opts.reasoningEffort
+    const effort = await resolveFastReasoningEffort(llm, provider, model, requestedEffort, ac.signal)
     if (ac.signal.aborted) {
       return {
         ok: false,

@@ -266,6 +266,7 @@ export interface OoxmlPageBreakBlock {
 export interface OoxmlOrientationBlock {
   kind: 'orientation'
   orientation: PageOrientation
+  paperSize?: 'A4' | 'A3'
 }
 
 export type OoxmlBlock =

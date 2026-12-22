@@ -7,7 +7,7 @@ import type { DocFormatRecord } from '../formatlib.js'
 import type { HighlightSpec } from './mdview.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, tableBorderStylesOf } from './doc-render.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf } from './editor-shortcuts.js'
 import { computeTableWidthPct, type MdTable } from './mdtable.js'
 import { contrastTextColorForBg, parseTableMerges, type TableCellSpec } from '../tablemerge.js'
 import { domToInlineMd, type BlockTextAlign, type EditableBlock, type EditableImageBlock, type EditableTableBlock } from './blockparse.js'
@@ -304,6 +304,19 @@ export function RichInlineEditable(props: {
     }
   }, [props.blockKey, props.initialMd])
 
+  // 底层拦截浏览器原生 historyUndo / historyRedo（含右键菜单「撤销/重做」），杜绝受控 DOM 与原生 UndoManager 失步重复
+  useEffect(() => {
+    const el = elRef.current
+    if (el == null) return
+    const onBeforeInput = (ev: Event): void => {
+      if (isNativeHistoryInputType((ev as InputEvent).inputType)) {
+        ev.preventDefault()
+      }
+    }
+    el.addEventListener('beforeinput', onBeforeInput)
+    return () => { el.removeEventListener('beforeinput', onBeforeInput) }
+  }, [])
+
   const emit = (): void => {
     const el = elRef.current
     if (el == null) return
@@ -374,6 +387,10 @@ export function RichInlineEditable(props: {
       stopPropagation(): void
     }) => {
       const k = shortcutKeyOf(e)
+      if (isUndoRedoShortcut(e) != null) {
+        e.preventDefault()
+        return
+      }
       if (props.singleLine === true && k === 'enter') {
         e.preventDefault()
         return

@@ -11,10 +11,12 @@ import type { FormVarMenuField } from './unified-toolbar.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { renderCoverTable, type CoverPreviewLineLite } from './cover-render.js'
 import type { CoverTableBlock, CoverTableStyle, ProjectFormCatalogLite } from './coverblock.js'
-import { pushBatchHistory, type HistoryEntry } from './preview-find-replace.js'
+import { pushBatchHistory, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { findEmptyDraftTargets } from './preview-node-delete.js'
 import type { DocPreviewResult } from '../docgen.js'
-import type { BodyPage } from './assemblepreview-paginate.js'
+import { formatSectionDirectiveComment, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
+import type { BodyPage, SimPage } from './assemblepreview-paginate.js'
+import { computeSinglePageSetupEdits, resolvePageEditableAnchor, type NodeMdPatch } from './section-pagesetup.js'
 import type { PreviewSelBarState } from './block-selection-delete.js'
 import {
   reconcilePartialSaveDraftsAndHistory,
@@ -1033,8 +1035,8 @@ export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; 
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; updateDraftMd: any }) {
-  const { activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, polishPanel, props, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setPolishPanel, setTouchedGapPage, setViewMode, updateDraftMd } = ctx
+  } | null)) => void; docBaseOrientationRef: { current: DocPageOrientation }; docBasePaperSizeRef: { current: DocPaperSize }; pagesRef: { current: SimPage[] }; redoStackRef: { current: HistoryEntry[] }; repackPagesWithPatchesRef: { current: ((patches: readonly NodeMdPatch[], hints?: { stopAfterBodyPageCount?: number }) => SimPage[] | null) | null }; setHistVer: (value: (number) | ((prev: number) => number)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any }) {
+  const { activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, docBaseOrientationRef, docBasePaperSizeRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, pagesRef, polishPanel, props, redoStackRef, repackPagesWithPatchesRef, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setHistVer, setPolishPanel, setTouchedGapPage, setViewMode, undoStackRef, updateDraftMd } = ctx
 const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: string, isPartial = false): void => {
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
@@ -1264,7 +1266,11 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
     const targetBlk = blks[targetIdx]
     const nextMd = action === 'delete'
       ? removeDirectiveBlockSmart(d.md, blks, targetIdx).next
-      : replaceBlockSlice(d.md, targetBlk, '<!-- orientation: ' + action + ' -->')
+      : replaceBlockSlice(
+        d.md,
+        targetBlk,
+        formatSectionDirectiveComment(action, targetBlk.kind === 'orientation' ? targetBlk.paperSize : undefined),
+      )
     if (nextMd === d.md) return
     if (activeDraftKey === nodeId) {
       frozenDraftRef.current = null
@@ -1552,5 +1558,143 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
     updateDraftMd(targetNodeId, applied.md, true)
     props.toast(toastMsg + redirectedLabel + '（Ctrl+Z 可撤回）')
   }
-  return { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel }
+
+  /**
+   * 仅修改当前单页的纸张大小（A3 / A4）或方向（横向 / 纵向），或清除本页显式分节指令：
+   *  - 精准解析纯容器模块标题到其下首个可编辑文本节，彻底根治首页与跨章页静默失效；
+   *  - 当新幅面/方向导致单页高度缩小时，先在内存中实时重排一次再在重排后的新下一页首插入恢复指令，
+   *    确保仅当前 1 页为目标幅面/方向、溢出内容自动从下一页恢复原幅面；
+   *  - 跨越两个相邻节点时用 `pushBatchHistory` 合并为一笔撤销记录，按一次 Ctrl+Z 同时撤回页首与页尾。
+   */
+  const toggleSinglePageSetup = async (
+    pageIdx: number,
+    nextPaperSize: DocPaperSize,
+    nextOrientation: DocPageOrientation,
+    mode: 'set' | 'clear' = 'set',
+  ): Promise<void> => {
+    activeEditorFlushRef.current?.()
+    flushPendingDraftSync()
+    flushEditingTitleSync()
+    const allPages = pagesRef.current
+    const pg = allPages[pageIdx]
+    if (pg == null || pg.kind !== 'body' || pg.standaloneImage === true || pg.standaloneTable === true) return
+
+    const isTextNode = (nid: string): boolean => {
+      const st = dataRef.current?.nodeStates[nid]
+      return st != null && st.kind === 'task' && st.isText === true
+    }
+    const resolveModuleFirstTextNode = (modId: string): string | null =>
+      resolveHeadingDirectiveTarget(modId)?.targetNodeId ?? null
+
+    const pgAnchor = resolvePageEditableAnchor(pg.items, isTextNode, resolveModuleFirstTextNode)
+    const pgHasEditableBreak = pg.breakKind === 'orientation' && pg.breakNodeId != null && isTextNode(pg.breakNodeId)
+    if (pgAnchor == null && !pgHasEditableBreak) {
+      props.toast('当前页暂无可编辑的正文节，无法切换单页幅面')
+      return
+    }
+
+    // 预加载当前页全部涉及的真实可编辑文本节点，以及下一普通正文页对应的文本节点（绝不对模块节点调用 ensureNodeDraftLoaded）
+    const needNodeIds = new Set<string>()
+    if (pgHasEditableBreak && pg.breakNodeId != null) needNodeIds.add(pg.breakNodeId)
+    if (pgAnchor != null) needNodeIds.add(pgAnchor.nodeId)
+    for (const it of pg.items) {
+      if (it.sourceNodeId != null && isTextNode(it.sourceNodeId)) needNodeIds.add(it.sourceNodeId)
+    }
+    for (let k = pageIdx + 1; k < allPages.length; k += 1) {
+      const cand = allPages[k]
+      if (cand.kind === 'body' && cand.standaloneImage !== true && cand.standaloneTable !== true) {
+        if (cand.breakKind === 'orientation' && cand.breakNodeId != null && isTextNode(cand.breakNodeId)) {
+          needNodeIds.add(cand.breakNodeId)
+        }
+        const nxtAnchor = resolvePageEditableAnchor(cand.items, isTextNode, resolveModuleFirstTextNode)
+        if (nxtAnchor != null) needNodeIds.add(nxtAnchor.nodeId)
+        break
+      }
+    }
+    if (needNodeIds.size === 0) {
+      props.toast('当前页暂无可编辑的正文节，无法切换单页幅面')
+      return
+    }
+    for (const nid of needNodeIds) {
+      const loaded = await ensureNodeDraftLoaded(nid)
+      if (loaded == null) {
+        props.toast('加载节点正文失败，无法切换单页幅面')
+        return
+      }
+    }
+
+    const missingNodeIds = new Set<string>()
+    const readNodeMd = (nid: string): string | null => {
+      const existing = draftsRef.current[nid]
+      if (existing != null && existing.kind === 'node' && !existing.loading) return existing.md
+      const synced = ensureNodeDraftSync(nid)
+      if (synced != null) return synced.md
+      if (isTextNode(nid)) missingNodeIds.add(nid)
+      return null
+    }
+
+    const runCompute = (): NodeMdPatch[] => computeSinglePageSetupEdits({
+      pages: allPages,
+      pageIdx,
+      basePaperSize: docBasePaperSizeRef.current,
+      baseOrientation: docBaseOrientationRef.current,
+      targetPaperSize: nextPaperSize,
+      targetOrientation: nextOrientation,
+      getNodeMd: readNodeMd,
+      mode,
+      isTextNode,
+      resolveModuleFirstTextNode,
+      repackAfterHeadPatch: (headPatches, hints) => repackPagesWithPatchesRef.current?.(headPatches, hints) ?? null,
+    })
+
+    let patches = runCompute()
+    if (missingNodeIds.size > 0) {
+      let loadedAny = false
+      for (const nid of Array.from(missingNodeIds)) {
+        const loaded = await ensureNodeDraftLoaded(nid)
+        if (loaded != null) loadedAny = true
+      }
+      missingNodeIds.clear()
+      if (loadedAny) patches = runCompute()
+    }
+    if (patches.length === 0) {
+      props.toast('当前页已是目标幅面或未找到可调整的分节位置')
+      return
+    }
+
+    const touchedIds = new Set(patches.map((p) => p.nodeId))
+    if (touchedIds.has(activeDraftKey)) {
+      frozenDraftRef.current = null
+      setActiveEditBlock(null)
+      setActiveDraftKey('')
+    }
+    setTouchedGapPage(null)
+
+    if (patches.length === 1) {
+      updateDraftMd(patches[0].nodeId, patches[0].afterMd, true)
+    } else {
+      const changes: HistoryChange[] = patches.map((p) => ({
+        key: p.nodeId,
+        beforeMd: p.beforeMd,
+        afterMd: p.afterMd,
+      }))
+      pushBatchHistory(
+        undoStackRef.current,
+        changes,
+        mode === 'clear' ? '恢复单页默认幅面' : '切换单页幅面/方向',
+      )
+      redoStackRef.current = []
+      setHistVer((v) => v + 1)
+      for (const p of patches) updateDraftMd(p.nodeId, p.afterMd, false)
+    }
+
+    const specLbl = nextPaperSize + ' ' + (nextOrientation === 'landscape' ? '横向' : '纵向')
+    props.toast(
+      mode === 'clear'
+        ? '已恢复第 ' + String(pg.pageNum) + ' 页为默认幅面（Ctrl+Z 可撤回）'
+        : '已将第 ' + String(pg.pageNum) + ' 页切换为 ' + specLbl + '（仅本页生效，Ctrl+Z 可撤回）',
+    )
+  }
+
+  return { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel, toggleSinglePageSetup }
 }

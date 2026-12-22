@@ -3,7 +3,7 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { resolveCoverTextStyle } from '../covermd.js'
-import { WORD_AUTO_LINE_HEIGHT_RATIO, wordAutoLineHeightValue } from '../doc-metrics.js'
+import { WORD_AUTO_LINE_HEIGHT_RATIO, formatPageBadgeSuffix, normalizeDocPaperSize, resolvePaperSizeCm, resolvePaperSizePx, wordAutoLineHeightValue, type DocPaperSize } from '../doc-metrics.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { TableCellBorders } from '../tablemerge.js'
@@ -86,6 +86,7 @@ export type CoverPreviewLine = {
   width?: number
   rotate?: 0 | 90 | 180 | 270
   orientation?: 'portrait' | 'landscape'
+  paperSize?: DocPaperSize
   margins?: CoverPageMargins
   rows?: string[][]
   cells?: CoverPreviewCell[][]
@@ -102,23 +103,27 @@ export type CoverPreviewLine = {
 export type CoverPreviewPage = {
   lines: CoverPreviewLine[]
   orientation: 'portrait' | 'landscape'
+  paperSize?: DocPaperSize
   margins?: CoverPageMargins
 }
 
-/** 按 `kind === 'pagebreak'` 把封面拆成多张独立白纸，同时跟踪每页的纵向/横向与显式页边距设置 */
+/** 按 `kind === 'pagebreak'` 把封面拆成多张独立白纸，同时跟踪每页的纵向/横向、纸张大小与显式页边距设置 */
 export function splitCoverPages(
   lines: CoverPreviewLine[],
   initialOrientation: 'portrait' | 'landscape' = 'portrait',
 ): CoverPreviewPage[] {
   let curOrient: 'portrait' | 'landscape' = initialOrientation === 'landscape' ? 'landscape' : 'portrait'
+  let curPaperSize: DocPaperSize = 'A4'
   let curMargins: CoverPageMargins | undefined
-  const pages: CoverPreviewPage[] = [{ lines: [], orientation: curOrient }]
+  const pages: CoverPreviewPage[] = [{ lines: [], orientation: curOrient, paperSize: curPaperSize }]
   for (const l of lines) {
     if (l.kind === 'orientation') {
       if (l.orientation === 'landscape' || l.orientation === 'portrait') {
         curOrient = l.orientation
         pages[pages.length - 1].orientation = curOrient
       }
+      curPaperSize = normalizeDocPaperSize(l.paperSize ?? 'A4')
+      pages[pages.length - 1].paperSize = curPaperSize
       if (l.margins != null) {
         curMargins = l.margins
         pages[pages.length - 1].margins = curMargins
@@ -130,6 +135,10 @@ export function splitCoverPages(
         curOrient = l.orientation
         pages[pages.length - 1].orientation = curOrient
       }
+      if (l.paperSize != null) {
+        curPaperSize = normalizeDocPaperSize(l.paperSize)
+        pages[pages.length - 1].paperSize = curPaperSize
+      }
       if (l.margins != null) {
         curMargins = { ...(curMargins ?? {}), ...l.margins }
         pages[pages.length - 1].margins = curMargins
@@ -138,11 +147,14 @@ export function splitCoverPages(
     }
     if (l.kind === 'pagebreak') {
       if (l.orientation === 'landscape' || l.orientation === 'portrait') curOrient = l.orientation
+      if (l.paperSize != null) curPaperSize = normalizeDocPaperSize(l.paperSize)
+      else if (l.orientation != null) curPaperSize = 'A4'
       if (l.margins != null) curMargins = { ...(curMargins ?? {}), ...l.margins }
       if (pages[pages.length - 1].lines.length > 0) {
-        pages.push({ lines: [], orientation: curOrient, ...(curMargins != null ? { margins: curMargins } : {}) })
+        pages.push({ lines: [], orientation: curOrient, paperSize: curPaperSize, ...(curMargins != null ? { margins: curMargins } : {}) })
       } else {
         pages[pages.length - 1].orientation = curOrient
+        pages[pages.length - 1].paperSize = curPaperSize
         if (curMargins != null) pages[pages.length - 1].margins = curMargins
       }
       continue
@@ -250,6 +262,7 @@ export function renderCoverTable(
 export function CoverPageCard(props: {
   lines: CoverPreviewLine[]
   orientation: 'portrait' | 'landscape'
+  paperSize?: DocPaperSize
   pageIndex: number
   totalPages: number
   deskW: number
@@ -258,18 +271,17 @@ export function CoverPageCard(props: {
   format?: DocFormatRecord | null
   margins?: CoverPageMargins
 }): unknown {
+  const paperSize = normalizeDocPaperSize(props.paperSize)
   const landscape = props.orientation === 'landscape'
-  const paperWCm = landscape ? COVER_A4_H_CM : COVER_A4_W_CM
-  const paperHCm = landscape ? COVER_A4_W_CM : COVER_A4_H_CM
-  const fallbackW = landscape ? COVER_A4_FALLBACK_H_PX : COVER_A4_FALLBACK_W_PX
-  const fallbackH = landscape ? COVER_A4_FALLBACK_W_PX : COVER_A4_FALLBACK_H_PX
+  const { widthCm: paperWCm, heightCm: paperHCm } = resolvePaperSizeCm(paperSize, props.orientation)
+  const { widthPx: fallbackW, heightPx: fallbackH } = resolvePaperSizePx(paperSize, props.orientation)
   const hasExplicitMargins = props.margins != null
     && (props.margins.top != null || props.margins.bottom != null || props.margins.left != null || props.margins.right != null)
   const mTop = props.margins?.top ?? COVER_STD_MARGINS_CM.top
   const mBot = props.margins?.bottom ?? COVER_STD_MARGINS_CM.bottom
   const mLeft = props.margins?.left ?? COVER_STD_MARGINS_CM.left
   const mRight = props.margins?.right ?? COVER_STD_MARGINS_CM.right
-  const maxImgCm = hasExplicitMargins
+  const maxImgCm = (hasExplicitMargins || paperSize === 'A3')
     ? Math.max(4, Number((paperWCm - mLeft - mRight).toFixed(2)))
     : (landscape ? COVER_A4_LANDSCAPE_MAX_IMG_CM : COVER_A4_MAX_IMG_CM)
 
@@ -290,7 +302,7 @@ export function CoverPageCard(props: {
 
   useLayoutEffect(() => {
     measurePage()
-  }, [props.lines, props.orientation, mTop, mBot, mLeft, mRight])
+  }, [props.lines, props.orientation, paperSize, mTop, mBot, mLeft, mRight])
 
   useEffect(() => {
     const el = pageRef.current
@@ -318,7 +330,7 @@ export function CoverPageCard(props: {
       if (Math.round(k * a4H * scale) < slotH - 2) rulers.push(k)
     }
   }
-  const orientTag = landscape ? '（横向）' : ''
+  const orientTag = formatPageBadgeSuffix(paperSize, props.orientation)
   const pageBadge = props.totalPages === 1
     ? '第 1 页' + orientTag + ' · 未插【封面分页】'
     : '第 ' + String(props.pageIndex + 1) + ' 页 / 共 ' + String(props.totalPages) + ' 页' + orientTag
@@ -334,7 +346,7 @@ export function CoverPageCard(props: {
   },
     h('div', {
       ref: pageRef,
-      className: a4PaperClassName('sw-covpage', { landscape }),
+      className: a4PaperClassName('sw-covpage', { paperSize, landscape }),
       style: (scale < 1 || hasExplicitMargins)
         ? {
           ...(scale < 1 ? { transform: 'scale(' + String(scale) + ')' } : {}),
@@ -584,6 +596,7 @@ export function CoverPreview(props: {
       key: idx,
       lines: page.lines,
       orientation: page.orientation,
+      paperSize: page.paperSize,
       pageIndex: idx,
       totalPages: pages.length,
       deskW: deskSize.w,

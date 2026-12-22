@@ -8,6 +8,7 @@
  */
 import type { MdTableAlign, MdTableStyle } from './mdtable.js'
 import { parseFormulaMapJson, serializeFormulaMapJson, type TableFormulaMap } from '../formula.ts'
+import { parseSectionDirectiveComment, type DocPaperSize } from '../doc-metrics.ts'
 import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
 import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocPreviewBlock } from '../docgen.js'
@@ -143,6 +144,7 @@ export interface EditablePageBreakBlock extends EditableBlockBase {
 export interface EditableOrientationBlock extends EditableBlockBase {
   kind: 'orientation'
   orientation: 'portrait' | 'landscape'
+  paperSize?: DocPaperSize
 }
 
 export type EditableBlock =
@@ -841,7 +843,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       })
       continue
     }
-    const orientMatch = /^<!--\s*orientation\s*:\s*(landscape|portrait)\s*-->$/i.exec(trimmedDir)
+    const orientMatch = parseSectionDirectiveComment(trimmedDir)
     if (orientMatch != null) {
       flushParagraph()
       pendingFmt = null
@@ -851,7 +853,8 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         start: span.start,
         end: span.end,
         raw: rawText.slice(span.start, span.end),
-        orientation: orientMatch[1].toLowerCase() as 'portrait' | 'landscape',
+        orientation: orientMatch.orientation,
+        ...(orientMatch.paperSize != null ? { paperSize: orientMatch.paperSize } : {}),
       })
       continue
     }
@@ -1348,6 +1351,7 @@ export function splitParagraphWithDirectives(
   beforeDirective: string,
   afterDirective?: string,
   eol = '\n',
+  afterStyle?: BlockStyleMeta,
 ): string {
   const sep = eol + eol
   const b = beforeMd.trim()
@@ -1355,6 +1359,7 @@ export function splitParagraphWithDirectives(
   const a = afterMd.trim()
   const bDir = beforeDirective.trim()
   const aDir = (afterDirective ?? '').trim()
+  const tailStyle = afterStyle ?? style
 
   const parts: string[] = []
   if (s !== '') {
@@ -1362,12 +1367,12 @@ export function splitParagraphWithDirectives(
     if (bDir !== '') parts.push(bDir)
     parts.push(formatBlockWithStyle(s, style))
     if (aDir !== '') parts.push(aDir)
-    if (a !== '') parts.push(formatBlockWithStyle(a, style))
+    if (a !== '') parts.push(formatBlockWithStyle(a, tailStyle))
     return parts.join(sep)
   }
   if (b !== '') parts.push(formatBlockWithStyle(b, style))
   if (bDir !== '') parts.push(bDir)
-  if (a !== '') parts.push(formatBlockWithStyle(a, style))
+  if (a !== '') parts.push(formatBlockWithStyle(a, tailStyle))
   return parts.join(sep)
 }
 
@@ -1453,7 +1458,8 @@ export function removeDirectiveBlockSmart(
     const originIdx = splitOrigins != null
       ? splitOrigins.findIndex((o) => o.beforeTrim === prevTrim && o.afterTrim === nextTrim)
       : -1
-    if (originIdx >= 0 || !endsWithSentencePunct(prev.text)) {
+    const isSplitContIndent = next.firstLineIndent === 0 && prev.firstLineIndent !== 0
+    if (originIdx >= 0 || !endsWithSentencePunct(prev.text) || isSplitContIndent) {
       const mergedMd = formatBlockWithStyle(prev.text + next.text, paragraphStyleOf(prev))
       return {
         next: raw.slice(0, prev.start) + mergedMd + raw.slice(next.end),
@@ -1774,8 +1780,9 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   const matchRule = options.matchRule ?? null
   const matchTableRule = options.matchTableRule ?? null
   const basePaperSize: 'A4' | 'A3' = options.initialPaperSize === 'A3' ? 'A3' : 'A4'
+  let curPaperSize: 'A4' | 'A3' = basePaperSize
   let curOri: 'portrait' | 'landscape' = options.initialOrientation
-  const sheets: SheetSeg<T>[] = [{ paperSize: basePaperSize, orientation: curOri, divider: null, items: [] }]
+  const sheets: SheetSeg<T>[] = [{ paperSize: curPaperSize, orientation: curOri, divider: null, items: [] }]
 
   const pushStandaloneSheet = (matched: DocFormatImagePageRule, kind: 'image' | 'table', segItems: T[]): void => {
     const last = sheets[sheets.length - 1]
@@ -1803,12 +1810,13 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   for (let i = 0; i < blocks.length; i += 1) {
     const blk = blocks[i]
     if (blk.kind === 'pagebreak') {
-      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: blk, items: [] })
+      sheets.push({ paperSize: curPaperSize, orientation: curOri, divider: blk, items: [] })
       continue
     }
     if (blk.kind === 'orientation') {
       curOri = blk.orientation
-      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: blk, items: [] })
+      curPaperSize = blk.paperSize ?? basePaperSize
+      sheets.push({ paperSize: curPaperSize, orientation: curOri, divider: blk, items: [] })
       continue
     }
     if (blk.kind === 'image' && matchRule != null) {
@@ -1847,7 +1855,7 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
     }
     const last = sheets[sheets.length - 1]
     if (last.standaloneImage === true) {
-      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: null, items: [mapItem(blk, i)] })
+      sheets.push({ paperSize: curPaperSize, orientation: curOri, divider: null, items: [mapItem(blk, i)] })
     } else {
       last.items.push(mapItem(blk, i))
     }
@@ -2051,7 +2059,14 @@ export function projectNodeMdToPreviewBlocks(
         continue
       }
       if (b.kind === 'orientation') {
-        out.push({ kind: 'orientation', orientation: b.orientation, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: startIdx })
+        out.push({
+          kind: 'orientation',
+          orientation: b.orientation,
+          ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
+          sourceNodeId: nid,
+          sourceTitle: title,
+          sourceBlockIdx: startIdx,
+        })
         startIdx += 1
         continue
       }
@@ -2069,7 +2084,14 @@ export function projectNodeMdToPreviewBlocks(
       continue
     }
     if (b.kind === 'orientation') {
-      out.push({ kind: 'orientation', orientation: b.orientation, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i })
+      out.push({
+        kind: 'orientation',
+        orientation: b.orientation,
+        ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
+        sourceNodeId: nid,
+        sourceTitle: title,
+        sourceBlockIdx: i,
+      })
       continue
     }
     if (b.kind === 'heading') {

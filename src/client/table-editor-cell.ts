@@ -4,7 +4,7 @@
 import { createElement as h, useEffect, useRef } from 'react'
 import { domToInlineMd } from './blockparse.js'
 import { parseInlineRichRuns } from './doc-render.js'
-import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
+import { isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
 import { parseTsvClipboard, type MdTableStyle } from './mdtable.js'
 
 export const DEFAULT_TABLE_WIDTH_CM = 14.66
@@ -119,6 +119,19 @@ export function TableCellEditable(props: {
     }
   }, [props.cellKey, props.initialMd])
 
+  // 底层拦截浏览器原生 historyUndo / historyRedo（含右键菜单「撤销/重做」），防受控表格单元格内容重复回放
+  useEffect(() => {
+    const el = elRef.current
+    if (el == null) return
+    const onBeforeInput = (ev: Event): void => {
+      if (isNativeHistoryInputType((ev as InputEvent).inputType)) {
+        ev.preventDefault()
+      }
+    }
+    el.addEventListener('beforeinput', onBeforeInput)
+    return () => { el.removeEventListener('beforeinput', onBeforeInput) }
+  }, [])
+
   const emit = (): void => {
     const el = elRef.current
     if (el == null) return
@@ -199,6 +212,10 @@ export function TableCellEditable(props: {
       preventDefault(): void
       stopPropagation(): void
     }) => {
+      if (isUndoRedoShortcut(e) != null) {
+        e.preventDefault()
+        return
+      }
       if (isModKey(e) && props.multiSelected !== true) {
         const k = shortcutKeyOf(e)
         if (!e.shiftKey && (k === 'b' || k === 'i' || k === 'u')) {

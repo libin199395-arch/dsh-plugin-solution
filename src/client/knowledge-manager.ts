@@ -1060,6 +1060,9 @@ export function KnowledgeBaseModal(props: {
   // 键盘快捷键：Ctrl+S 保存，编辑态下 Ctrl+Z / Ctrl+Y 撤销重做（ref 持有最新闭包，生命周期内仅注册一次）
   const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {})
   keyHandlerRef.current = (e: KeyboardEvent): void => {
+    const targetEl = e.target as HTMLElement | null
+    const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+    if (inImPortal) return
     if (tableModal != null || tagMgrOpen || diffTarget != null) return
     if (!isModKey(e)) return
     const k = shortcutKeyOf(e)
@@ -1072,16 +1075,20 @@ export function KnowledgeBaseModal(props: {
       return
     }
     if (editView !== 'edit') return
-    const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return
-    if (!e.shiftKey && k === 'z' && undoStackRef.current.length > 0) {
+    const tag = (targetEl?.tagName ?? '').toUpperCase()
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+    if (!e.shiftKey && k === 'z') {
       e.preventDefault()
       e.stopPropagation()
-      undoEdit()
-    } else if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoStackRef.current.length > 0) {
+      editorFlushRef.current?.()
+      if (undoStackRef.current.length > 0) undoEdit()
+      return
+    }
+    if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
       e.preventDefault()
       e.stopPropagation()
-      redoEdit()
+      if (redoStackRef.current.length > 0) redoEdit()
+      return
     }
   }
   useEffect(() => {

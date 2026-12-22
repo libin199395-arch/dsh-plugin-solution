@@ -425,6 +425,38 @@ export interface AvailableModelView {
   }
 }
 
+/** 可独立配置模型的 4 类 AI 角色（与插件配置页签角色严格一一对应） */
+export type AiModelRoleId = 'im' | 'writer' | 'reviewer' | 'text_only'
+
+/** 单项模型槽位配置：provider/model 为空串表示「跟随上一级默认」；effort 为空串表示「跟随模型默认思考深度」 */
+export interface AiModelSlotSpec {
+  provider: string
+  model: string
+  reasoningEffort: ReasoningEffortValue | ''
+}
+
+/** 持久化全局 AI 模型路由配置（<stateDir>/ai-models.json） */
+export interface GlobalAiModelConfig {
+  version: 1
+  /** 全局默认模型（provider/model 为 '' 时回落插件启动基线 startupDefault） */
+  defaultModel: AiModelSlotSpec
+  /** 分角色可选覆盖（provider/model 为 '' 时自动跟随 defaultModel） */
+  roles: Record<AiModelRoleId, AiModelSlotSpec>
+}
+
+/** GET / POST /ai-models 响应结构 */
+export interface GlobalAiModelConfigResponse {
+  ok: true
+  config: GlobalAiModelConfig
+  /** 插件启动静态基线（来自 cordis 配置或内置默认，用于展示与一键恢复） */
+  startupDefault: { provider: string; model: string; reasoningEffort: ReasoningEffortValue | '' }
+  /** 各角色最终解析后的当前生效模型（方便前端直接展示实际生效状态） */
+  effective: {
+    defaultModel: { provider: string; model: string; reasoningEffort: ReasoningEffortValue | '' }
+    roles: Record<AiModelRoleId, { provider: string; model: string; reasoningEffort: ReasoningEffortValue | ''; inherited: boolean }>
+  }
+}
+
 /** GET /models：宿主可用供应商与模型目录响应 */
 export interface AvailableModelsResponse {
   ok: true
@@ -434,6 +466,7 @@ export interface AvailableModelsResponse {
   fallback?: boolean
   providers: Array<{ id: string; name: string }>
   models: AvailableModelView[]
+  roleDefaults?: GlobalAiModelConfigResponse['effective']['roles']
 }
 
 export interface LibrarySyncDiffItemView {

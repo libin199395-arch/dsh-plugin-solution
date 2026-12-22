@@ -321,7 +321,8 @@ async function startReview(
       const auditFields = {
         parent: reviewParent,
         agentPreset: deps.reviewerPreset != null && deps.reviewerPreset !== '' ? deps.reviewerPreset : deps.agentPreset,
-        agentOptions: await resolveAgentOptionsOf(deps, u),
+        // Prompt 505：AI 审查与写手节点解耦，严格遵循全局 AI 模型配置中的 reviewer > 全局默认
+        agentOptions: await resolveAgentOptionsOf(deps, null, 'reviewer'),
         cwd: project,
         prompt: promptOf(packet, att),
         outputSchema: AUDIT_VERDICT_SCHEMA,
@@ -1244,8 +1245,8 @@ async function wave(
       const childFields = {
         parent: anchorAgent,
         agentPreset: deps.agentPreset,
-        // v0.49.0 / Prompt 159：模型与思考深度按**这一节**的节点配置路由，并自动校验目标模型推理能力
-        agentOptions: await resolveAgentOptionsOf(deps, u),
+        // v0.49.0 / Prompt 159 & Prompt 505：写手派工按 writer 角色解析（节点级覆盖优先）并校验推理能力
+        agentOptions: await resolveAgentOptionsOf(deps, u, 'writer'),
         cwd: project,
         prompt,
         outputSchema: OUT_SCHEMA,
@@ -1906,7 +1907,12 @@ export async function runScopedSubagent(
   const preset = opts.readOnly && deps.reviewerPreset != null && deps.reviewerPreset !== ''
     ? deps.reviewerPreset
     : deps.agentPreset
-  const resolvedAgentOptions = await resolveAgentOptionsOf(deps, opts.writeUnit ?? null)
+  const scopedRole = opts.role ?? (opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer')
+  const resolvedAgentOptions = await resolveAgentOptionsOf(
+    deps,
+    scopedRole === 'writer' ? (opts.writeUnit ?? null) : null,
+    scopedRole,
+  )
   const fields: Record<string, unknown> = {
     parent: anchorAgent,
     agentPreset: preset,
@@ -1919,7 +1925,6 @@ export async function runScopedSubagent(
   const ac = new AbortController()
   let act: Activation | null = null
   let childId = ''
-  const scopedRole = opts.role ?? (opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer')
   try {
     act = direct
       ? await startDirectAgentActivation({

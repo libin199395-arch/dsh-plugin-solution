@@ -5,7 +5,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
 import { writeFileSyncRetry } from '../fsretry.js'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import type { AiModelRoleId } from '../api.js'
 import { projectKey } from '../artifact.js'
+import { resolveEffectiveAiModel } from './ai-model-config.js'
 import { parseModelField, parseReasoningEffort, type Board, type Unit, type ReasoningEffort } from '../schema.js'
 import type { Scenario } from '../scenario.js'
 import { notesOfEvents } from '../packet.js'
@@ -87,30 +89,41 @@ export interface UnitResult {
 }
 
 /**
- * 子代理路由（v0.49.0 / Prompt 159）：provider / model / 思考深度均支持节点级覆盖，缺省回落插件配置。
+ * 子代理路由（v0.49.0 / Prompt 159 & Prompt 505）：
+ * 统一经 `resolveEffectiveAiModel(deps, role, unit)` 按四级优先级解析：
+ * `unit` 显式覆盖 > 插件配置角色模型 > 插件配置全局默认 > 启动静态基线。
  *
- * 锚点会话继续走插件默认模型 + low（`agentOptionsOf(deps, null)`），不受单节点配置污染。
+ * 锚点会话继续走插件生效默认模型 + low（`agentOptionsOf(deps, null)`），不受单节点配置污染。
  */
 export function agentOptionsOf(
   deps: DriverDeps,
   unit: Unit | null,
+  role: AiModelRoleId = 'writer',
 ): { provider: string; model: string; reasoningEffort: ReasoningEffort } {
-  const provider = (unit == null ? null : parseModelField(unit.llmProvider)) ?? deps.llmProvider
-  const model = (unit == null ? null : parseModelField(unit.model)) ?? deps.model
-  const effort = (unit == null ? null : parseReasoningEffort(unit.reasoningEffort)) ?? 'low'
-  return { provider, model, reasoningEffort: effort }
+  const resolved = resolveEffectiveAiModel(deps, role, unit)
+  return {
+    provider: resolved.provider,
+    model: resolved.model,
+    reasoningEffort: resolved.effectiveReasoningEffort,
+  }
 }
 
 /**
- * 异步模型能力校验封装（Prompt 159）：派工前向宿主 `llm.resolveModelInfo` 核对目标模型的推理等级能力，
- * 自动防御不支持推理等级的模型（严格省略 `reasoningEffort` 键）或不兼容的档位（记录结构化日志并安全回落）。
+ * 异步模型能力校验封装（Prompt 159 & Prompt 505）：派工前按角色解析生效模型并向宿主 `llm.resolveModelInfo`
+ * 核对目标模型的推理等级能力，自动防御不支持推理等级的模型（严格省略 `reasoningEffort` 键）或不兼容的档位。
  */
 export async function resolveAgentOptionsOf(
   deps: DriverDeps,
   unit: Unit | null,
+  role: AiModelRoleId = 'writer',
 ): Promise<{ provider: string; model: string; reasoningEffort?: ReasoningEffort }> {
-  const base = agentOptionsOf(deps, unit)
-  const rawEffort = unit == null ? null : parseReasoningEffort(unit.reasoningEffort)
+  const resolved = resolveEffectiveAiModel(deps, role, unit)
+  const base = {
+    provider: resolved.provider,
+    model: resolved.model,
+    reasoningEffort: resolved.effectiveReasoningEffort,
+  }
+  const rawEffort = resolved.explicitReasoningEffort
   const llm = deps.resolve('llm') as {
     resolveModelInfo?: (provider: string, model: string) => Promise<unknown> | unknown
   } | undefined

@@ -30,13 +30,15 @@ import { usePaperWheelZoom } from './unified-doc-shell.js'
 import { applyMultiNodeSelectionDeletes, resolvePreviewSelectionWithNodes, type PreviewSelBarState, type PreviewSelectionWithNodes } from './block-selection-delete.js'
 import { buildFilteredPreviewView, findEmptyDraftTargets, planPreviewSelectionDelete, resolvePreviewNodeHasBody, summarizePendingDeleteTree } from './preview-node-delete.js'
 import { formatSelectionDeleteToast } from './preview-save-guard-modal.js'
-import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx } from '../doc-metrics.js'
+import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
 import type { DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
 import { A4_H, A4_W, CM_PX, PT_PX, buildTocTreeMeta, computeCaretOffsetFromPoint, effectiveBodyStyleOf, estimateParaHeight, estimateTableColWidths, estimateTableRowHeight, fallbackCoverLinesFromSpec, findPolishMatchRange, headingPrefixFor, paginateDocPreview, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, sliceTableCells, splitCoverPreviewPages, toColWidthPcts, visualTextWeight, type BodyLineMetrics, type BodyPage, type BodyRenderItem, type CoverPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage, type TableSliceBlock, type TocEntry, type TocPage, type TocTreeMeta } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane, type AssemblePreviewCommentsPaneProps } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, buildAssemblePreviewActionsPart1, buildAssemblePreviewActionsPart2, type InlineDraft, type NodeDraft, reconcileDraftsAfterExternalReload } from './assemblepreview-actions.js'
 import { buildAssemblePreviewPageRenderers } from './assemblepreview-page.js'
 import { renderAssemblePreviewModalView } from './assemblepreview-view.js'
+import { CANVAS_HORIZONTAL_PADDING_PX, computeMultiPageTrackMetrics, type MultiPageTrackMetrics } from './assemblepreview-layout.js'
+import type { NodeMdPatch } from './section-pagesetup.js'
 
 export {
   A4_H, A4_W, CM_PX, PT_PX,
@@ -52,6 +54,12 @@ export type {
   BodyLineMetrics, BodyPage, BodyRenderItem, CoverPage,
   PreviewFindHit, PreviewLayoutMode, SimPage, TableSliceBlock,
   TocEntry, TocPage, TocTreeMeta,
+}
+export {
+  computeMultiPageTrackMetrics,
+}
+export type {
+  MultiPageTrackMetrics,
 }
 export {
   reconcileDraftsAfterExternalReload,
@@ -95,7 +103,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [curPage, setCurPage] = useState(1)
   const [pageInput, setPageInput] = useState('1')
   const [hlNodeId, setHlNodeId] = useState('')
-  const [visRange, setVisRange] = useState<{ start: number; end: number }>({ start: 0, end: 8 })
+  const [visRange, setVisRange] = useState<{ start: number; end: number }>({ start: 0, end: 24 })
+  const [canvasAvailW, setCanvasAvailW] = useState<number>(0)
   const [ctxMenu, setCtxMenu] = useState<{
     x: number
     y: number
@@ -1533,7 +1542,12 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     clearSelectionTracking()
   }, [activeDraftKey])
 
-  const { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel } = buildAssemblePreviewActionsPart2({ activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, polishPanel, props, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setPolishPanel, setTouchedGapPage, setViewMode, updateDraftMd })
+  const pagesRef = useRef<SimPage[]>([])
+  const docBasePaperSizeRef = useRef<DocPaperSize>('A4')
+  const docBaseOrientationRef = useRef<DocPageOrientation>('portrait')
+  const repackPagesWithPatchesRef = useRef<((patches: readonly NodeMdPatch[], hints?: { stopAfterBodyPageCount?: number }) => SimPage[] | null) | null>(null)
+
+  const { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel, toggleSinglePageSetup } = buildAssemblePreviewActionsPart2({ activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, docBaseOrientationRef, docBasePaperSizeRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, pagesRef, polishPanel, props, redoStackRef, repackPagesWithPatchesRef, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setHistVer, setPolishPanel, setTouchedGapPage, setViewMode, undoStackRef, updateDraftMd })
 
   const baseEffectiveSpec = useMemo<DocPreviewSpec | null>(() => {
     if (data == null) return null
@@ -1563,6 +1577,11 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           span.push(srcBlocks[i])
           i += 1
         }
+        // docgen 已将前导控制块越过纯容器父模块标题提升到前方时，该控制块与主体 span 被父模块标题隔开；
+        // 主体 span 重投影时会按最新 liveMd 重建所有前导控制块并由 paginateDocPreview 重新提升，此处跳过纯控制前置片段避免重复投影整节。
+        const isHoistedCtrlOnlySpan = span.every((b) => b.kind === 'pagebreak' || b.kind === 'orientation')
+          && srcBlocks.slice(i).some((b) => b.sourceNodeId === nid)
+        if (isHoistedCtrlOnlySpan) continue
         const liveMd = draftItem != null ? draftItem.md : preloadedMd!
         let projMd = liveMd
         const frozen = frozenDraftRef.current
@@ -1808,6 +1827,127 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return undefined
   }, [])
 
+  // 监听画布内容可用宽度（扣除 .sw-ap-canvas 左右内边距 48px），驱动多页网格轨道居中对齐与动态懒渲染窗口
+  useEffect(() => {
+    const syncCanvasW = (): void => {
+      const el = canvasRef.current
+      const w = el != null && el.clientWidth > 0 ? Math.max(0, Math.floor(el.clientWidth - CANVAS_HORIZONTAL_PADDING_PX)) : 0
+      setCanvasAvailW((prev) => (prev === w ? prev : w))
+    }
+    syncCanvasW()
+    const el = canvasRef.current
+    if (el != null && typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(syncCanvasW)
+      ro.observe(el)
+      return () => { ro.disconnect() }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', syncCanvasW)
+      return () => { window.removeEventListener('resize', syncCanvasW) }
+    }
+    return undefined
+  }, [])
+
+  const docBasePageCfg = data?.spec.isTemplateShell !== true && docFormat?.page != null ? docFormat.page : data?.spec.page
+  const docBasePaperSize = normalizeDocPaperSize(docBasePageCfg?.size ?? data?.spec.page?.size)
+  const docBaseOrientation = normalizeDocOrientation(docBasePageCfg?.orientation ?? data?.spec.page?.orientation)
+  pagesRef.current = pages
+  docBasePaperSizeRef.current = docBasePaperSize
+  docBaseOrientationRef.current = docBaseOrientation
+  repackPagesWithPatchesRef.current = (
+    patches: readonly NodeMdPatch[],
+    hints?: { stopAfterBodyPageCount?: number },
+  ): SimPage[] | null => {
+    const curData = dataRef.current
+    if (curData == null) return null
+    const patchMap = new Map<string, string>()
+    for (const p of patches) patchMap.set(p.nodeId, p.afterMd)
+    const sources = curData.nodeSources ?? {}
+    const srcBlocks = curData.spec.blocks
+    const nextBlocks: DocPreviewBlock[] = []
+    let i = 0
+    while (i < srcBlocks.length) {
+      const blk = srcBlocks[i]
+      const nid = blk.sourceNodeId ?? ''
+      const patchedMd = nid !== '' ? patchMap.get(nid) : undefined
+      const draftItem = nid !== '' ? draftsRef.current[nid] : undefined
+      const preloadedMd = nid !== '' && typeof sources[nid] === 'string' ? sources[nid] : null
+      const liveMd = patchedMd !== undefined
+        ? patchedMd
+        : (draftItem != null && draftItem.kind === 'node' && !draftItem.loading ? draftItem.md : preloadedMd)
+      if (nid !== '' && liveMd != null) {
+        const span: DocPreviewBlock[] = []
+        while (i < srcBlocks.length && srcBlocks[i].sourceNodeId === nid) {
+          span.push(srcBlocks[i])
+          i += 1
+        }
+        const isHoistedCtrlOnlySpan = span.every((b) => b.kind === 'pagebreak' || b.kind === 'orientation')
+          && srcBlocks.slice(i).some((b) => b.sourceNodeId === nid)
+        if (isHoistedCtrlOnlySpan) continue
+        if (patchedMd === undefined) {
+          const cached = projectionCacheRef.current.get(nid)
+          if (cached != null && cached.md === liveMd && cached.origFirst === span[0]) {
+            nextBlocks.push(...cached.blocks)
+            continue
+          }
+        }
+        const title = pendingTitles[nid] ?? (draftItem?.kind === 'node' ? draftItem.title : undefined) ?? curData.nodeStates[nid]?.title ?? (span[0]?.sourceTitle ?? '')
+        nextBlocks.push(...projectNodeMdToPreviewBlocks(nid, title, liveMd, span, parseTableMerges))
+        continue
+      }
+      nextBlocks.push(blk)
+      i += 1
+    }
+    const hasPendingTitles = Object.keys(pendingTitles).length > 0
+    const finalBlocks = hasPendingTitles
+      ? nextBlocks.map((b) => (
+        b.kind === 'heading'
+        && b.anchorId == null
+        && b.sourceNodeId != null
+        && pendingTitles[b.sourceNodeId] != null
+          ? { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
+          : b
+      ))
+      : nextBlocks
+    const builtSpec: DocPreviewSpec = { ...curData.spec, blocks: finalBlocks }
+    const filtered = buildFilteredPreviewView(builtSpec, curData.tocItems, curData.nodeStates, pendingDeleteIdsRef.current)
+    const effToc = hasPendingTitles
+      ? filtered.tocItems.map((it) => (!it.isSubHeading && !it.isFigure && pendingTitles[it.id] != null ? { ...it, title: pendingTitles[it.id] } : it))
+      : filtered.tocItems
+    return paginateDocPreview(
+      filtered.spec,
+      effToc,
+      curData.nodeStates,
+      curData.coverPreviewLines,
+      props.dir,
+      docFormat,
+      measuredImgDimsRef.current,
+      hints?.stopAfterBodyPageCount != null ? { stopAfterBodyPageCount: hints.stopAfterBodyPageCount } : null,
+    ).pages
+  }
+  const docBasePageW = resolvePaperSizePx(docBasePaperSize, docBaseOrientation).widthPx
+  const maxPageSlotW = useMemo(() => {
+    let maxW = 0
+    for (const pg of pages) {
+      const effSize = normalizeDocPaperSize(pg.paperSize ?? docBasePaperSize)
+      const effOri = normalizeDocOrientation(pg.orientation ?? docBaseOrientation)
+      const sW = Math.round(resolvePaperSizePx(effSize, effOri).widthPx * zoom)
+      if (sW > maxW) maxW = sW
+    }
+    return maxW
+  }, [pages, docBasePaperSize, docBaseOrientation, zoom])
+  const multiTrack = useMemo(
+    () => computeMultiPageTrackMetrics({
+      canvasAvailW,
+      basePageW: docBasePageW,
+      zoom,
+      maxPageSlotW,
+    }),
+    [canvasAvailW, docBasePageW, zoom, maxPageSlotW],
+  )
+  const multiCols = multiTrack.cols
+  const multiTrackW = multiTrack.trackW
+
   const resolveFitBasePageW = (): number => {
     const effPageCfg = data?.spec.isTemplateShell !== true && docFormat?.page != null ? docFormat.page : data?.spec.page
     const effSize = normalizeDocPaperSize(effPageCfg?.size ?? data?.spec.page?.size)
@@ -1841,6 +1981,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
+      const targetEl = e.target as HTMLElement | null
+      const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+      if (inImPortal) return
       if (editCoverOpen || formatModalOpen || svgEditTarget != null || props.suspended === true) return
       const anyTblModal = Object.values(draftsRef.current).some(
         (d) => d.tblEdit != null || (d.kind === 'node' && d.insertTableTarget != null),
@@ -1848,22 +1991,21 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (anyTblModal) return
       const k = shortcutKeyOf(e)
       if (isModKey(e)) {
-        const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
-        const isPlainInput = tag === 'INPUT' || tag === 'TEXTAREA'
+        const tag = (targetEl?.tagName ?? '').toUpperCase()
+        const isPlainInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
         if (!isPlainInput && k === 'z' && !e.shiftKey) {
-          activeEditorFlushRef.current?.()
-          flushPendingDraftSync()
-          if (undoStackRef.current.length > 0) {
-            e.preventDefault()
-            e.stopPropagation()
-            performUndo()
-            return
-          }
-        }
-        if (!isPlainInput && ((k === 'y' && !e.shiftKey) || (k === 'z' && e.shiftKey)) && redoStackRef.current.length > 0) {
           e.preventDefault()
           e.stopPropagation()
-          performRedo()
+          activeEditorFlushRef.current?.()
+          flushPendingDraftSync()
+          flushEditingTitleSync()
+          if (undoStackRef.current.length > 0) performUndo()
+          return
+        }
+        if (!isPlainInput && ((k === 'y' && !e.shiftKey) || (k === 'z' && e.shiftKey))) {
+          e.preventDefault()
+          e.stopPropagation()
+          if (redoStackRef.current.length > 0) performRedo()
           return
         }
         if (k === 'f' && !e.shiftKey) {
@@ -2133,7 +2275,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     if (box == null || totalPages === 0) return
     const boxRect = box.getBoundingClientRect()
     const midY = boxRect.top + boxRect.height * 0.35
-    const bufferPx = layout === 'multi' ? 1200 : 900
+    const bufferPx = effectiveLayout === 'multi' ? 1200 : 900
     let bestPage = 1
     let bestDist = Infinity
     let minVis = totalPages - 1
@@ -2155,7 +2297,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     setCurPage(bestPage)
     setPageInput(String(bestPage))
     if (minVis <= maxVis) {
-      const pad = layout === 'multi' ? 4 : 2
+      const pad = effectiveLayout === 'multi' ? Math.max(8, multiCols * 2) : 2
       const s = Math.max(0, minVis - pad)
       const e = Math.min(totalPages - 1, maxVis + pad)
       setVisRange((prev) => (prev.start === s && prev.end === e ? prev : { start: s, end: e }))
@@ -2170,7 +2312,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
       }
     }
-  }, [totalPages, zoom, layout, tocOpen])
+  }, [totalPages, zoom, effectiveLayout, tocOpen, multiCols])
 
   const fitWidth = (targetLayout: PreviewLayoutMode = layout): void => {
     const el = canvasRef.current
@@ -2221,7 +2363,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const clamped = Math.max(1, Math.min(totalPages, Math.floor(pNum)))
     setCurPage(clamped)
     setPageInput(String(clamped))
-    const spread = layout === 'multi' ? 6 : 4
+    const spread = effectiveLayout === 'multi' ? Math.max(12, multiCols * 3) : 4
     setVisRange({ start: Math.max(0, clamped - spread), end: Math.min(totalPages - 1, clamped + spread) })
     const el = pageRefs.current.get(clamped)
     if (el != null && typeof el.scrollIntoView === 'function') {
@@ -2441,5 +2583,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return hits
   }, [findOpen, findQuery, findCase, pages, docFormat, drafts])
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

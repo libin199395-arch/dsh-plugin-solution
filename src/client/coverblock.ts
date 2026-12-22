@@ -718,9 +718,17 @@ export function coverMdToPreviewLines(
 
   for (const b of blocks) {
     if (b.kind === 'pagebreak') {
-      out.push({ kind: 'pagebreak', ...(b.orientation != null ? { orientation: b.orientation } : {}) })
+      out.push({
+        kind: 'pagebreak',
+        ...(b.orientation != null ? { orientation: b.orientation } : {}),
+        ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
+      })
     } else if (b.kind === 'orientation') {
-      out.push({ kind: 'orientation', orientation: b.orientation })
+      out.push({
+        kind: 'orientation',
+        orientation: b.orientation,
+        ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
+      })
     } else if (b.kind === 'margins') {
       out.push({ kind: 'section', margins: b.margins })
     } else if (b.kind === 'blank') {

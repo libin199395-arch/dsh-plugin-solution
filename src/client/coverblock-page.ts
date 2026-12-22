@@ -4,6 +4,7 @@
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { resolveCoverTextStyle } from '../covermd.js'
+import { formatPageBadgeSuffix, normalizeDocPaperSize, resolvePaperSizeCm, resolvePaperSizePx, type DocPaperSize } from '../doc-metrics.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { cssFontFamily, headingPrefixOf, renderInlineRich } from './doc-render.js'
@@ -60,11 +61,10 @@ export function CoverInteractivePage(props: {
   onUpdateAiSlotValue?: (key: string, value: string) => void
   toolbarPortalTarget?: HTMLElement | null
 }): unknown {
+  const paperSize: DocPaperSize = normalizeDocPaperSize(props.page.paperSize)
   const landscape = props.page.orientation === 'landscape'
-  const paperWCm = landscape ? COVER_A4_H_CM : COVER_A4_W_CM
-  const paperHCm = landscape ? COVER_A4_W_CM : COVER_A4_H_CM
-  const fallbackW = landscape ? COVER_A4_FALLBACK_H_PX : COVER_A4_FALLBACK_W_PX
-  const fallbackH = landscape ? COVER_A4_FALLBACK_W_PX : COVER_A4_FALLBACK_H_PX
+  const { widthCm: paperWCm, heightCm: paperHCm } = resolvePaperSizeCm(paperSize, props.page.orientation)
+  const { widthPx: fallbackW, heightPx: fallbackH } = resolvePaperSizePx(paperSize, props.page.orientation)
   const mTop = props.page.margins.top
   const mBot = props.page.margins.bottom
   const mLeft = props.page.margins.left
@@ -172,7 +172,7 @@ export function CoverInteractivePage(props: {
 
   useLayoutEffect(() => {
     measurePage()
-  }, [props.page.blocks, props.page.orientation, mTop, mBot, mLeft, mRight, props.activeId])
+  }, [props.page.blocks, props.page.orientation, paperSize, mTop, mBot, mLeft, mRight, props.activeId])
 
   useEffect(() => {
     const el = pageRef.current
@@ -214,16 +214,50 @@ export function CoverInteractivePage(props: {
 
   const toggleOrientation = (): void => {
     const nextOrient: CoverBlockOrientation = landscape ? 'portrait' : 'landscape'
+    const keepSize = paperSize === 'A3' ? 'A3' : undefined
     if (props.page.pageBreakBlock != null) {
-      updateBlock(props.page.pageBreakBlock, { ...props.page.pageBreakBlock, orientation: nextOrient })
+      updateBlock(props.page.pageBreakBlock, {
+        ...props.page.pageBreakBlock,
+        orientation: nextOrient,
+        paperSize: keepSize,
+      })
       return
     }
     if (props.page.orientationBlock != null) {
-      updateBlock(props.page.orientationBlock, { ...props.page.orientationBlock, orientation: nextOrient })
+      updateBlock(props.page.orientationBlock, {
+        ...props.page.orientationBlock,
+        orientation: nextOrient,
+        paperSize: keepSize,
+      })
       return
     }
     const first = props.page.blocks[0]
-    const line = '【页面方向】' + (nextOrient === 'landscape' ? '横向' : '纵向')
+    const line = '【页面方向】' + (nextOrient === 'landscape' ? '横向' : '纵向') + (keepSize != null ? ' ' + keepSize : '')
+    if (first != null) props.onChange(insertCoverBlockBefore(props.md, first, line))
+    else props.onChange(insertCoverBlockAfter(props.md, null, line))
+  }
+
+  const togglePaperSize = (): void => {
+    const nextSize: DocPaperSize = paperSize === 'A3' ? 'A4' : 'A3'
+    const nextSizeProp: DocPaperSize | undefined = nextSize === 'A3' ? 'A3' : undefined
+    if (props.page.pageBreakBlock != null) {
+      updateBlock(props.page.pageBreakBlock, {
+        ...props.page.pageBreakBlock,
+        orientation: props.page.orientation,
+        paperSize: nextSizeProp,
+      })
+      return
+    }
+    if (props.page.orientationBlock != null) {
+      updateBlock(props.page.orientationBlock, {
+        ...props.page.orientationBlock,
+        orientation: props.page.orientation,
+        paperSize: nextSizeProp,
+      })
+      return
+    }
+    const first = props.page.blocks[0]
+    const line = '【页面方向】' + (landscape ? '横向' : '纵向') + (nextSizeProp != null ? ' ' + nextSizeProp : '')
     if (first != null) props.onChange(insertCoverBlockBefore(props.md, first, line))
     else props.onChange(insertCoverBlockAfter(props.md, null, line))
   }
@@ -1659,7 +1693,7 @@ export function CoverInteractivePage(props: {
     )
   }
 
-  const orientTag = landscape ? '（横向）' : ''
+  const orientTag = formatPageBadgeSuffix(paperSize, props.page.orientation)
   const pageBadge = props.totalPages === 1
     ? '第 1 页' + orientTag
     : '第 ' + String(props.pageIndex + 1) + ' 页 / 共 ' + String(props.totalPages) + ' 页' + orientTag
@@ -1690,7 +1724,7 @@ export function CoverInteractivePage(props: {
     },
       h('div', {
         ref: pageRef,
-        className: a4PaperClassName('sw-covpage' + (formatPainter.mode !== 'off' ? ' is-format-painting' : ''), { landscape }),
+        className: a4PaperClassName('sw-covpage' + (formatPainter.mode !== 'off' ? ' is-format-painting' : ''), { paperSize, landscape }),
         style: {
           ...(scale < 1 ? { transform: 'scale(' + String(scale) + ')' } : {}),
           padding: `${mTop}cm ${mRight}cm ${mBot}cm ${mLeft}cm`,
@@ -1929,6 +1963,12 @@ export function CoverInteractivePage(props: {
         h('button', {
           type: 'button',
           className: 'sw-covbadge act',
+          title: paperSize === 'A3' ? '切换本页纸张大小为 A4' : '切换本页纸张大小为 A3',
+          onClick: togglePaperSize,
+        }, paperSize === 'A3' ? '切A4' : '切A3'),
+        h('button', {
+          type: 'button',
+          className: 'sw-covbadge act',
           title: '切换本页纵向 / 横向纸张',
           onClick: toggleOrientation,
         }, landscape ? '切纵向' : '切横向'),
@@ -1939,14 +1979,6 @@ export function CoverInteractivePage(props: {
             title: '删除此分页符（与上一页合并）',
             onClick: deletePageBreak,
           }, '删分页')
-          : null,
-        props.page.orientationBlock != null
-          ? h('button', {
-            type: 'button',
-            className: 'sw-covbadge act danger',
-            title: '删除此页面方向分节符',
-            onClick: () => { if (props.page.orientationBlock != null) deleteDirectiveBlock(props.page.orientationBlock) },
-          }, '删方向')
           : null,
         h('span', { className: 'sw-covbadge' }, pageBadge),
       ),

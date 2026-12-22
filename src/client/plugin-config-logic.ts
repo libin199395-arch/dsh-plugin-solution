@@ -9,13 +9,14 @@
  *  - 项目级写手 / 审稿并发载荷构造（绝不含已废弃的 `host` 槽）。
  */
 import type {
+  AiModelRoleId,
   HostIsolationConfigurableRole,
   HostIsolationPolicy,
   HostObservedToolInfo,
   HostToolCategory,
 } from '../api.js'
 
-export type PluginConfigTabId = 'general' | HostIsolationConfigurableRole
+export type PluginConfigTabId = 'general' | 'models' | HostIsolationConfigurableRole
 
 export interface PluginConfigTabDef {
   id: PluginConfigTabId
@@ -25,11 +26,42 @@ export interface PluginConfigTabDef {
 
 /** 单层分段 Tab 定义 */
 export const PLUGIN_CONFIG_TABS: readonly PluginConfigTabDef[] = [
+  { id: 'models', label: 'AI 模型配置', role: null },
   { id: 'general', label: '基础与并发', role: null },
   { id: 'im', label: '工作台助手', role: 'im' },
   { id: 'writer', label: '章节写手', role: 'writer' },
   { id: 'reviewer', label: 'AI 审查', role: 'reviewer' },
   { id: 'text_only', label: '纯文本', role: 'text_only' },
+]
+
+export interface AiModelRoleMeta {
+  role: AiModelRoleId
+  label: string
+  description: string
+}
+
+/** 4 类 AI 角色的中文标题与覆盖范围说明（与插件配置【AI 模型配置】页签严格一一对应） */
+export const AI_MODEL_ROLE_META: readonly AiModelRoleMeta[] = [
+  {
+    role: 'im',
+    label: '工作台助手',
+    description: '首页与项目内右侧工作台助手新会话的默认对话模型（会话内仍可临时切换）。',
+  },
+  {
+    role: 'writer',
+    label: '章节写手',
+    description: '方案章节正文生成、节点对话修订与成稿意见落地写手（单个节点仍可在节点管理中单独覆盖）。',
+  },
+  {
+    role: 'reviewer',
+    label: 'AI 审查',
+    description: '章节生成后的独立初审与成稿只读一致性诊断（与写手解耦，可单独指定强推理模型）。',
+  },
+  {
+    role: 'text_only',
+    label: '纯文本与润色',
+    description: '编辑器 AI 润色、AI 段落生成、{{ai:...}} 槽位填充、知识库按项目改写、PPT 生成与会话标题总结。',
+  },
 ]
 
 export interface HostToolCategoryMeta {

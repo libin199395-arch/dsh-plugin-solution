@@ -262,7 +262,7 @@ export function headingPrefixFor(docFormat: DocFormatRecord | null, level: numbe
 export function splitCoverPreviewPages(
   lines: CoverPreviewLineLite[],
   initialOrientation: DocPageOrientation = 'portrait',
-): Array<{ lines: CoverPreviewLineLite[]; orientation: DocPageOrientation; margins?: CoverPageMargins }> {
+): Array<{ lines: CoverPreviewLineLite[]; orientation: DocPageOrientation; paperSize?: DocPaperSize; margins?: CoverPageMargins }> {
   return splitCoverPages(lines, initialOrientation).filter((p) => p.lines.length > 0)
 }
 
@@ -273,13 +273,15 @@ export function fallbackCoverLinesFromSpec(specLines: CoverLineSpec[], dir: stri
       out.push({
         kind: 'pagebreak',
         orientation: ln.orientation,
+        ...(ln.paperSize != null ? { paperSize: ln.paperSize } : {}),
         ...(ln.margins != null ? { margins: ln.margins } : {}),
       })
     }
-    if ((ln.orientation != null || ln.margins != null) && ln.pageBreakBefore !== true && ln.blank !== true && ln.image == null && ln.table == null && ln.text === '') {
+    if ((ln.orientation != null || ln.paperSize != null || ln.margins != null) && ln.pageBreakBefore !== true && ln.blank !== true && ln.image == null && ln.table == null && ln.text === '') {
       out.push({
-        kind: ln.margins != null && ln.orientation == null ? 'section' : 'orientation',
+        kind: ln.margins != null && ln.orientation == null && ln.paperSize == null ? 'section' : 'orientation',
         ...(ln.orientation != null ? { orientation: ln.orientation } : {}),
+        ...(ln.paperSize != null ? { paperSize: ln.paperSize } : {}),
         ...(ln.margins != null ? { margins: ln.margins } : {}),
       })
       continue
@@ -409,7 +411,7 @@ export type BodyRenderItem =
   | TableSliceBlock
   | DocPreviewAiPlaceholderBlock
   | { kind: 'pagebreak'; sourceNodeId?: string; sourceTitle?: string; sourceBlockIdx?: number }
-  | { kind: 'orientation'; orientation: 'portrait' | 'landscape'; sourceNodeId?: string; sourceTitle?: string; sourceBlockIdx?: number }
+  | { kind: 'orientation'; orientation: 'portrait' | 'landscape'; paperSize?: DocPaperSize; sourceNodeId?: string; sourceTitle?: string; sourceBlockIdx?: number }
   | { kind: 'emptyHint'; sourceNodeId: string; sourceTitle?: string }
 
 export interface CoverPage {
@@ -733,22 +735,29 @@ export function paginateDocPreview(
   dir: string,
   format?: DocFormatRecord | null,
   measuredImgDims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
+  opts?: { stopAfterBodyPageCount?: number } | null,
 ): { pages: SimPage[]; pageByNodeId: Map<string, number> } {
+  const stopBodyLimit = opts?.stopAfterBodyPageCount != null
+    && Number.isFinite(opts.stopAfterBodyPageCount)
+    && opts.stopAfterBodyPageCount > 0
+    ? Math.floor(opts.stopAfterBodyPageCount)
+    : null
   const { leftCm, rightCm, mTop, mBot, mLeft, mRight } = resolveBodyMargins(spec, format)
   const effPageCfg = spec.isTemplateShell !== true && format?.page != null ? format.page : spec.page
   const basePaperSize: DocPaperSize = normalizeDocPaperSize(effPageCfg?.size ?? spec.page?.size)
   const baseOrientation: DocPageOrientation = normalizeDocOrientation(effPageCfg?.orientation ?? spec.page?.orientation)
+  let curPaperSize: DocPaperSize = basePaperSize
   let curOrientation: DocPageOrientation = baseOrientation
   const getRefWidthCm = (
     ori: DocPageOrientation = curOrientation,
-    paperSize: DocPaperSize = basePaperSize,
+    paperSize: DocPaperSize = curPaperSize,
   ): number => {
     const { widthCm: paperWCm } = resolvePaperSizeCm(paperSize, ori)
     return Math.max(4, Number((paperWCm - leftCm - rightCm).toFixed(2)))
   }
-  const getContentW = (): number => Math.max(320, resolvePaperSizePx(basePaperSize, curOrientation).widthPx - mLeft - mRight)
+  const getContentW = (): number => Math.max(320, resolvePaperSizePx(curPaperSize, curOrientation).widthPx - mLeft - mRight)
   // .sw-ap-hdr / .sw-ap-ftr 均为 position:absolute，.sw-ap-body 真实净高即 paperH - mTop - mBot（保留 2px 亚像素防裁切容差）
-  const getContentH = (): number => Math.max(480, resolvePaperSizePx(basePaperSize, curOrientation).heightPx - mTop - mBot - 2)
+  const getContentH = (): number => Math.max(480, resolvePaperSizePx(curPaperSize, curOrientation).heightPx - mTop - mBot - 2)
   let contentW = getContentW()
   let contentH = getContentH()
 
@@ -825,7 +834,7 @@ export function paginateDocPreview(
         coverPages.push({
           kind: 'cover',
           pageNum: 0,
-          paperSize: basePaperSize,
+          paperSize: cp.paperSize ?? basePaperSize,
           orientation: cp.orientation,
           ...(cp.margins != null ? { margins: cp.margins } : {}),
           lines: cp.lines,
@@ -923,6 +932,41 @@ export function paginateDocPreview(
       flatItems.push({ ...b, captionLabel })
       continue
     }
+    if (b.kind === 'pagebreak' || b.kind === 'orientation') {
+      // 与 docgen.ts 同源：若前导分页/分节指令紧邻纯容器模块父标题链之后（层级严格递减、中间无正文），
+      // 将其提升至该连续模块父标题链之前，保持 sourceNodeId 与指令序数不变
+      const ctrlNodeId = b.sourceNodeId ?? ''
+      const ctrlState = ctrlNodeId !== '' ? nodeStates[ctrlNodeId] : undefined
+      let targetLevel: number | null = ctrlState?.level != null ? ctrlState.level : null
+      const isLeadNode = ctrlState?.isLead === true
+      if (targetLevel == null) {
+        for (let j = i + 1; j < spec.blocks.length; j += 1) {
+          const nb = spec.blocks[j]
+          if (nb.kind === 'pagebreak' || nb.kind === 'orientation') continue
+          if (nb.kind === 'heading') targetLevel = nb.level
+          break
+        }
+      }
+      let insertAt = flatItems.length
+      let curMinLevel = isLeadNode ? Infinity : (targetLevel ?? Infinity)
+      while (insertAt > 0) {
+        const prev = flatItems[insertAt - 1]
+        if (
+          prev.kind === 'heading'
+          && prev.isNodeHeading === true
+          && prev.sourceNodeId != null
+          && nodeStates[prev.sourceNodeId]?.kind === 'module'
+          && prev.level < curMinLevel
+        ) {
+          curMinLevel = prev.level
+          insertAt -= 1
+        } else {
+          break
+        }
+      }
+      flatItems.splice(insertAt, 0, b)
+      continue
+    }
     flatItems.push(b)
   }
 
@@ -961,7 +1005,7 @@ export function paginateDocPreview(
       kind: 'body',
       pageNum: 0,
       bodyPageNum: bodyPages.length + 1,
-      paperSize: basePaperSize,
+      paperSize: curPaperSize,
       orientation: curOrientation,
       softFlowTop,
       ...(pendingBreak != null
@@ -1181,7 +1225,7 @@ export function paginateDocPreview(
     contentW,
     contentH,
     landscape: curOrientation === 'landscape',
-    paperSize: basePaperSize,
+    paperSize: curPaperSize,
     formatImage: spec.isTemplateShell === true ? null : format?.image,
     measuredDims: measuredImgDims?.[item.path] ?? null,
     isPageTop,
@@ -1235,6 +1279,7 @@ export function paginateDocPreview(
   let seenChapterCount = 0
 
   for (let idx = 0; idx < flatItems.length; idx += 1) {
+    if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
     const item = flatItems[idx]
     if (item.kind === 'pagebreak') {
       const nid = item.sourceNodeId ?? ''
@@ -1250,6 +1295,7 @@ export function paginateDocPreview(
       if (nid !== '' && ord != null) directiveOrdinalByNode.set(nid, ord + 1)
       flushBodyPage()
       curOrientation = item.orientation
+      curPaperSize = normalizeDocPaperSize(item.paperSize ?? basePaperSize)
       contentW = getContentW()
       contentH = getContentH()
       pendingBreak = { kind: 'orientation', ...(nid !== '' ? { nodeId: nid, ordinal: ord } : {}) }
@@ -1330,12 +1376,34 @@ export function paginateDocPreview(
         fontFamily: paraFontCss,
         fontSizePt: paraMetrics.fontSizePt,
       }
+      // 若本段紧随 1 条及以上 orientation/pagebreak 控制块后紧接无首行缩进续段（firstLineIndent === 0 且本段未显式设 0，
+      // 或本段未以句末终结标点收尾），则视为跨页分节从自然段中间截断的前半段，末片标记 splitBottom: true 以保持末行两端对齐
+      let hasCtrlAfter = false
+      let afterCtrlIdx = idx + 1
+      while (
+        afterCtrlIdx < flatItems.length
+        && (flatItems[afterCtrlIdx].kind === 'orientation' || flatItems[afterCtrlIdx].kind === 'pagebreak')
+      ) {
+        hasCtrlAfter = true
+        afterCtrlIdx += 1
+      }
+      const afterCtrlItem = hasCtrlAfter && afterCtrlIdx < flatItems.length ? flatItems[afterCtrlIdx] : undefined
+      const isSplitBeforeCtrl = afterCtrlItem?.kind === 'para'
+        && (
+          (afterCtrlItem.firstLineIndent === 0 && item.firstLineIndent !== 0)
+          || !/[。！？.!?;；]$/.test(
+            stripInlineFormatMd(item.text)
+              .replace(/〖\/?(?:粗|色(?::#[0-9a-fA-F]{3,6})?)〗|【\/?粗】/g, '')
+              .trimEnd(),
+          )
+        )
       // 长段落跨页自然折断（孤行控制：本页剩余 >= 2 行且续段 >= 2 行；富文本标签页尾闭合+下页续开）
       let remText = item.text
       let isContinued = false
       let charOffsetAcc = 0
       let guard = 0
       while (remText.trim() !== '' && guard < 30) {
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
         guard += 1
         const suppressTopBefore = curItems.length === 0 && pendingBreak?.kind === 'flow'
         const curIndent = isContinued ? 0 : paraMetrics.firstIndentChars
@@ -1353,12 +1421,17 @@ export function paginateDocPreview(
           afterPx: paraMetrics.afterPx,
           isPageTop: suppressTopBefore,
           continued: isContinued,
-          splitBottom: false,
+          splitBottom: isSplitBeforeCtrl,
           measureOpts: paraMeasureOpts,
         })
-        const hEstFit = Math.max(0, hEstFull - paraMetrics.afterPx)
+        const hEstFit = Math.max(0, hEstFull - (isSplitBeforeCtrl ? 0 : paraMetrics.afterPx))
         if (curY + hEstFit <= contentH) {
-          curItems.push({ ...item, text: remText, ...(isContinued ? { continued: true, paraCharOffset: charOffsetAcc } : { paraCharOffset: 0 }) })
+          curItems.push({
+            ...item,
+            text: remText,
+            ...(isContinued ? { continued: true, paraCharOffset: charOffsetAcc } : { paraCharOffset: 0 }),
+            ...(isSplitBeforeCtrl ? { splitBottom: true } : {}),
+          })
           curY += hEstFull
           break
         }
@@ -1408,6 +1481,7 @@ export function paginateDocPreview(
             })
             curY += firstH
             flushBodyPage()
+            if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
             charOffsetAcc += split.plainAdvance
             remText = split.rest
             isContinued = true
@@ -1416,9 +1490,15 @@ export function paginateDocPreview(
         }
         if (curItems.length > 0) {
           flushBodyPage()
+          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
           continue
         }
-        curItems.push({ ...item, text: remText, ...(isContinued ? { continued: true, paraCharOffset: charOffsetAcc } : { paraCharOffset: 0 }) })
+        curItems.push({
+          ...item,
+          text: remText,
+          ...(isContinued ? { continued: true, paraCharOffset: charOffsetAcc } : { paraCharOffset: 0 }),
+          ...(isSplitBeforeCtrl ? { splitBottom: true } : {}),
+        })
         curY += Math.min(hEstFull, contentH)
         break
       }
@@ -1428,6 +1508,7 @@ export function paginateDocPreview(
       const matchedRule = matchStandalonePageRule('image', item.caption, item.path, format?.image?.pageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
         flushBodyPage()
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
         bodyPages.push({
           kind: 'body',
           pageNum: 0,
@@ -1453,6 +1534,7 @@ export function paginateDocPreview(
       const matchedRule = matchStandalonePageRule('table', item.caption, undefined, format?.image?.pageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
         flushBodyPage()
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
         const { widthPx: rulePgW, heightPx: rulePgH } = resolvePaperSizePx(matchedRule.size, matchedRule.orientation)
         const tblContentW = Math.max(320, rulePgW - mLeft - mRight)
         const tblContentH = Math.max(480, rulePgH - mTop - mBot - 2)
@@ -1646,12 +1728,15 @@ export function paginateDocPreview(
         curItems.push(chunk)
         curY += chunkTopM + chunkCapH + tableChromeH + headerH + used + tblBotM
         isFirstChunk = false
-        if (queue.length > 0) flushBodyPage()
+        if (queue.length > 0) {
+          flushBodyPage()
+          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+        }
         if (item.rows.length <= 1) break
       }
     }
   }
-  flushBodyPage()
+  if (stopBodyLimit == null || bodyPages.length < stopBodyLimit) flushBodyPage()
 
   // 4. 目录页 + 图目录页 + 表目录页（先估算页数再回填精确正文页码）
   const effTocEnabled = format?.toc?.enabled ?? spec.toc.enabled
@@ -1668,13 +1753,15 @@ export function paginateDocPreview(
 
   const figEntriesRaw: Array<{ id: string; title: string; bodyPageNum: number }> = []
   const tblEntriesRaw: Array<{ id: string; title: string; bodyPageNum: number }> = []
-  for (const bp of bodyPages) {
-    for (let bi = 0; bi < bp.items.length; bi += 1) {
-      const it = bp.items[bi]
-      if (it.kind === 'image' && it.captionLabel != null && it.captionLabel.trim() !== '') {
-        figEntriesRaw.push({ id: 'fig-' + String(bp.bodyPageNum) + '-' + String(bi), title: it.captionLabel.trim(), bodyPageNum: bp.bodyPageNum })
-      } else if (it.kind === 'table' && it.continued !== true && it.captionLabel != null && it.captionLabel.trim() !== '') {
-        tblEntriesRaw.push({ id: 'tbl-' + String(bp.bodyPageNum) + '-' + String(bi), title: it.captionLabel.trim(), bodyPageNum: bp.bodyPageNum })
+  if (stopBodyLimit == null) {
+    for (const bp of bodyPages) {
+      for (let bi = 0; bi < bp.items.length; bi += 1) {
+        const it = bp.items[bi]
+        if (it.kind === 'image' && it.captionLabel != null && it.captionLabel.trim() !== '') {
+          figEntriesRaw.push({ id: 'fig-' + String(bp.bodyPageNum) + '-' + String(bi), title: it.captionLabel.trim(), bodyPageNum: bp.bodyPageNum })
+        } else if (it.kind === 'table' && it.continued !== true && it.captionLabel != null && it.captionLabel.trim() !== '') {
+          tblEntriesRaw.push({ id: 'tbl-' + String(bp.bodyPageNum) + '-' + String(bi), title: it.captionLabel.trim(), bodyPageNum: bp.bodyPageNum })
+        }
       }
     }
   }
@@ -1747,9 +1834,9 @@ export function paginateDocPreview(
     }
   }
 
-  // 回填目录页、图目录页、表目录页条目与页码
+  // 回填目录页、图目录页、表目录页条目与页码（提前截断重排模式跳过冗余全书目录回填）
   const bodyOffset = coverPages.length + tocPageCount + lofPageCount + lotPageCount
-  if (tocPageCount > 0) {
+  if (stopBodyLimit == null && tocPageCount > 0) {
     for (let p = 0; p < tocPageCount; p += 1) {
       const slice = tocCandidates.slice(p * tocPerPage, (p + 1) * tocPerPage)
       const tocPage = pages[tocStartIdx + p] as TocPage

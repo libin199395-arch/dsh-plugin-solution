@@ -473,3 +473,76 @@ export function resolvePaperImageCssCapPx(
   if (ps === 'A3') return ori === 'landscape' ? 900 : 1360
   return ori === 'landscape' ? 520 : 760
 }
+
+export interface ParsedSectionDirective {
+  orientation: DocPageOrientation
+  paperSize?: DocPaperSize
+}
+
+const SECTION_DIRECTIVE_COMMENT_RE = /^<!--\s*orientation\s*:\s*(landscape|portrait)(?:\s*;\s*size\s*:\s*(A3|A4))?\s*-->$/i
+
+/**
+ * 解析 HTML 分节指令注释（100% 向后兼容既有纯方向语法，同时支持扩展纸张大小）：
+ *  - `<!-- orientation: landscape -->` → `{ orientation: 'landscape' }`
+ *  - `<!-- orientation: landscape; size: A3 -->` → `{ orientation: 'landscape', paperSize: 'A3' }`
+ */
+export function parseSectionDirectiveComment(trimmedLine: string): ParsedSectionDirective | null {
+  const m = SECTION_DIRECTIVE_COMMENT_RE.exec(String(trimmedLine ?? '').trim())
+  if (m == null) return null
+  const orientation: DocPageOrientation = m[1].toLowerCase() === 'landscape' ? 'landscape' : 'portrait'
+  const paperSize: DocPaperSize | undefined = m[2] != null
+    ? (m[2].toUpperCase() === 'A3' ? 'A3' : 'A4')
+    : undefined
+  return paperSize != null ? { orientation, paperSize } : { orientation }
+}
+
+/**
+ * 格式化 HTML 分节指令注释：
+ *  - 未传 `paperSize` 时输出既有 `<!-- orientation: landscape|portrait -->`；
+ *  - 传入 `paperSize` 时输出 `<!-- orientation: landscape|portrait; size: A3|A4 -->`。
+ */
+export function formatSectionDirectiveComment(
+  orientation: DocPageOrientation,
+  paperSize?: DocPaperSize,
+): string {
+  const ori = normalizeDocOrientation(orientation)
+  if (paperSize == null) return '<!-- orientation: ' + ori + ' -->'
+  return '<!-- orientation: ' + ori + '; size: ' + normalizeDocPaperSize(paperSize) + ' -->'
+}
+
+/**
+ * 生成纸页右上角页码胶囊的幅面后缀（与配套材料现有 `第 1 页（横向）` 口径一致）：
+ *  - 默认 A4 纵向且与基准一致时返回 `''`；
+ *  - 仅横向（A4 横）返回 `'（横向）'`；
+ *  - 仅 A3 纵向返回 `'（A3）'`；
+ *  - A3 横向返回 `'（A3 横向）'`；
+ *  - 全局基准为横向而本页切为纵向时，返回 `'（纵向）'` 或 `'（' + paperSize + ' 纵向）'`；
+ *  - 全局基准为 A3 而本页切为 A4 时，返回 `'（A4）'` 或 `'（A4 横向）'`。
+ */
+export function formatPageBadgeSuffix(
+  paperSize: DocPaperSize,
+  orientation: DocPageOrientation,
+  baseSize: DocPaperSize = 'A4',
+  baseOri: DocPageOrientation = 'portrait',
+): string {
+  const ps = normalizeDocPaperSize(paperSize)
+  const ori = normalizeDocOrientation(orientation)
+  const bPs = normalizeDocPaperSize(baseSize)
+  const bOri = normalizeDocOrientation(baseOri)
+  if (ps === 'A4' && ori === 'portrait' && bPs === 'A4' && bOri === 'portrait') return ''
+  if (ps === bPs && ori === bOri) {
+    if (ps === 'A4' && ori === 'landscape') return '（横向）'
+    if (ps === 'A3' && ori === 'portrait') return '（A3）'
+    if (ps === 'A3' && ori === 'landscape') return '（A3 横向）'
+    return ''
+  }
+  if (bOri === 'landscape' && ori === 'portrait') {
+    return ps !== bPs || ps === 'A3' ? '（' + ps + ' 纵向）' : '（纵向）'
+  }
+  if (bPs === 'A3' && ps === 'A4') {
+    return ori === 'landscape' ? '（A4 横向）' : '（A4）'
+  }
+  if (ps === 'A3') return ori === 'landscape' ? '（A3 横向）' : '（A3）'
+  if (ori === 'landscape') return '（横向）'
+  return ''
+}

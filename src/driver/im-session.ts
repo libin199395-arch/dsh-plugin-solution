@@ -33,6 +33,7 @@ import { persistImSessionSeed, readImSessionSeed, resolveImSeedsDir } from '../i
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
 import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
+import { resolveEffectiveAiModel } from './ai-model-config.js'
 import { extractSubagentText } from './wave-runner.js'
 
 export interface SaveUnitNoteResult {
@@ -565,12 +566,16 @@ async function refineIdeaTitleWithLlm(params: {
   }
 
   try {
-    const effort = await resolveTitleReasoningEffort(llm, agentOptions.provider, agentOptions.model, ac.signal)
+    // Prompt 505：首轮标题总结走 text_only 角色生效模型，避免消耗用户在工作台助手临时选用的重型推理模型额度
+    const titleEffective = resolveEffectiveAiModel(deps, 'text_only')
+    const titleProvider = titleEffective.provider || agentOptions.provider
+    const titleModel = titleEffective.model || agentOptions.model
+    const effort = await resolveTitleReasoningEffort(llm, titleProvider, titleModel, ac.signal)
     const maxTokens = effort != null && effort !== 'off' ? 128 : 64
     const prepared = await llm.prepareCall(
       {
-        provider: agentOptions.provider,
-        model: agentOptions.model,
+        provider: titleProvider,
+        model: titleModel,
         maxTokens,
         ...(effort != null ? { reasoningEffort: effort } : {}),
       },
@@ -636,7 +641,7 @@ async function refineIdeaTitleWithLlm(params: {
           project: isHome === true ? HOME_BILLING_PROJECT : project,
           projectName: projName,
           label: '自动总结对话主题',
-          model: agentOptions.model,
+          model: titleModel,
           in: usageIn,
           cacheRead: usageCacheRead,
           cacheWrite: usageCacheWrite,
@@ -724,6 +729,8 @@ export async function sendImSessionMessage(
   const stage1Title = shouldAutoTitle ? deriveFallbackIdeaTitle(userVisibleText, stagedDisplayForTitle) : ''
   const effectiveTitle = stage1Title !== '' ? stage1Title : (opts.title ?? existingIdea?.title ?? '')
 
+  const sessionRole: PluginSessionRole = opts.kind === 'unit' ? 'writer' : 'im'
+  const imToolRole: 'im' | 'writer' = opts.kind === 'unit' ? 'writer' : 'im'
   const fakeUnitForOpts: Unit | null = (opts.llmProvider != null || opts.model != null || opts.reasoningEffort != null)
     ? {
       id: opts.unitId ?? opts.threadId,
@@ -739,7 +746,7 @@ export async function sendImSessionMessage(
       ...(opts.reasoningEffort != null ? { reasoningEffort: opts.reasoningEffort } : {}),
     }
     : null
-  const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts)
+  const agentOptions = await resolveAgentOptionsOf(deps, fakeUnitForOpts, imToolRole)
 
   const effStateDir = String(deps.stateDir ?? '').trim()
     || (isHome && threadsFile != null && threadsFile !== '' ? dirname(threadsFile) : '')
@@ -756,7 +763,6 @@ export async function sendImSessionMessage(
     stateDir: effStateDir,
   })
 
-  const sessionRole: PluginSessionRole = opts.kind === 'unit' ? 'writer' : 'im'
   const imSessionCwd = isHome
     ? resolve(
       (opts.agentCwd ?? '').trim() !== ''
@@ -764,7 +770,6 @@ export async function sendImSessionMessage(
         : (deps.anchorCwd || deps.dataRoot || process.cwd()),
     )
     : resolve(opts.project)
-  const imToolRole: 'im' | 'writer' = opts.kind === 'unit' ? 'writer' : 'im'
   const buildImSetup = (
     targetId: string,
     onCapturedCtx?: (ctx: unknown) => void,

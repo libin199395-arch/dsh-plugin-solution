@@ -326,6 +326,9 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
+      const targetEl = e.target as HTMLElement | null
+      const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+      if (inImPortal) return
       if (!isModKey(e)) return
       const key = shortcutKeyOf(e)
       if (key === 's' && !e.shiftKey) {
@@ -338,22 +341,24 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
         return
       }
       if (props.selectedId === '' || props.replaceCanvasWithOverlay === true || tblEdit != null || renamingId !== '') return
-      // 若焦点在独立原生 <input> / <select>（例如侧栏搜索/改名框）内，让浏览器原生撤销生效
-      const activeEl = e.target as HTMLElement | null
-      const tag = activeEl?.tagName?.toLowerCase() ?? ''
-      if (tag === 'input' || tag === 'select') return
+      // 若焦点在独立原生 <input> / <select> 或非画布 CoverAutoTextarea（.sw-cov-edarea）的外部 <textarea> 内，让浏览器原生撤销生效
+      const tag = targetEl?.tagName?.toLowerCase() ?? ''
+      const isCoverCanvasTa = tag === 'textarea' && targetEl != null && (
+        targetEl.classList?.contains('sw-cov-edarea')
+        || targetEl.classList?.contains('sw-cov-ta')
+      )
+      if (tag === 'input' || tag === 'select' || (tag === 'textarea' && !isCoverCanvasTa)) return
       if (key === 'z' && !e.shiftKey) {
-        if (histRef.current.past.length > 0) {
-          e.preventDefault()
-          e.stopPropagation()
-          doUndo()
-        }
-      } else if ((key === 'y' && !e.shiftKey) || (key === 'z' && e.shiftKey)) {
-        if (histRef.current.future.length > 0) {
-          e.preventDefault()
-          e.stopPropagation()
-          doRedo()
-        }
+        e.preventDefault()
+        e.stopPropagation()
+        if (histRef.current.past.length > 0) doUndo()
+        return
+      }
+      if ((key === 'y' && !e.shiftKey) || (key === 'z' && e.shiftKey)) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (histRef.current.future.length > 0) doRedo()
+        return
       }
     }
     document.addEventListener('keydown', onKey, true)

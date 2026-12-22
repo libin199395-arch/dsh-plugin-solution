@@ -1006,7 +1006,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       }
       if (editView !== 'edit') return
       const tag = (evtTarget?.tagName ?? '').toUpperCase()
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       if (!e.shiftKey && k === 'b') {
         e.preventDefault()
         e.stopPropagation()
@@ -1016,17 +1016,16 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         return
       }
       if (!e.shiftKey && k === 'z') {
-        if (historyRef.current.past.length > 0) {
-          e.preventDefault()
-          e.stopPropagation()
-          handleUndo()
-        }
-        return
-      }
-      if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && historyRef.current.future.length > 0) {
         e.preventDefault()
         e.stopPropagation()
-        handleRedo()
+        if (historyRef.current.past.length > 0) handleUndo()
+        return
+      }
+      if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (historyRef.current.future.length > 0) handleRedo()
+        return
       }
     }
     document.addEventListener('keydown', onKey, true)

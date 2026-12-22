@@ -154,19 +154,18 @@ export function MdTableModal(props: {
         return
       }
       const tag = (evtTarget?.tagName ?? '').toUpperCase()
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       if (!e.shiftKey && k === 'z') {
-        if (undoRef.current.length > 0) {
-          e.preventDefault()
-          e.stopPropagation()
-          handleUndo()
-        }
-        return
-      }
-      if (((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) && redoRef.current.length > 0) {
         e.preventDefault()
         e.stopPropagation()
-        handleRedo()
+        if (undoRef.current.length > 0) handleUndo()
+        return
+      }
+      if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (redoRef.current.length > 0) handleRedo()
+        return
       }
     }
     document.addEventListener('keydown', onKey, true)

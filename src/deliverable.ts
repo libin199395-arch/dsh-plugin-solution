@@ -885,7 +885,13 @@ export function coverLinesToOoxml(
     }
 
     if (line.kind === 'orientation') {
-      if (line.orientation != null) out.push({ text: '', orientation: line.orientation })
+      if (line.orientation != null) {
+        out.push({
+          text: '',
+          orientation: line.orientation,
+          ...(line.paperSize != null ? { paperSize: line.paperSize } : {}),
+        })
+      }
       continue
     }
 
@@ -899,6 +905,7 @@ export function coverLinesToOoxml(
         text: '',
         pageBreakBefore: true,
         ...(line.orientation != null ? { orientation: line.orientation } : {}),
+        ...(line.paperSize != null ? { paperSize: line.paperSize } : {}),
       })
       continue
     }

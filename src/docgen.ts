@@ -15,6 +15,7 @@ import { outputAbs } from './artifact.js'
 import { buildDocVars, cnDate, sanitizeOutputRel, shortDate, type DocVars } from './cover.js'
 import { readCoverJson, readProjectCoverMd, resolveCoverForDoc } from './coverlib.js'
 import { resolveCoverTextStyle } from './covermd.js'
+import { parseSectionDirectiveComment } from './doc-metrics.js'
 import { buildOutline, headingNumbersOf, type OutlineItem } from './outline.js'
 import { splitPendingTips } from './pendingtips.js'
 import { renderTemplate } from './render.js'
@@ -138,6 +139,8 @@ export interface CoverLineSpec {
   pageBreakBefore?: boolean
   /** v0.58.31：纸张方向切换（portrait 纵向 / landscape 横向） */
   orientation?: 'portrait' | 'landscape'
+  /** 分节纸张幅面切换（A4 / A3；省略时沿用全局基准纸张） */
+  paperSize?: 'A4' | 'A3'
   /** 分节页边距覆盖（cm，由【页边距|上=...|下=...|左=...|右=...】解析透传） */
   margins?: { top?: number; bottom?: number; left?: number; right?: number }
   /** v0.58.31：封面表格（支持单元格合并、列对齐、框线样式、列宽行高字号与无边框排版表） */
@@ -207,7 +210,7 @@ export type DocBlock =
   }
   | { kind: 'image'; path: string; caption?: string; width?: number; align?: 'left' | 'center' | 'right'; widthPx?: number; heightPx?: number; svgText?: string; rotate?: 0 | 90 | 180 | 270; crop?: ImageCropRect; sourceNodeId?: string; sourceTitle?: string }
   | { kind: 'pagebreak' }
-  | { kind: 'orientation'; orientation: 'portrait' | 'landscape' }
+  | { kind: 'orientation'; orientation: 'portrait' | 'landscape'; paperSize?: 'A4' | 'A3' }
 
 export interface DocSpec {
   page: { size: string; orientation?: 'portrait' | 'landscape'; margins: { top: number; bottom: number; left: number; right: number } }
@@ -592,6 +595,8 @@ function buildDocSpecCore(
     return found
   }
   let lastModuleNum = ''
+  /** 记录纯容器模块标题块对象（供下方前导分节/分页指令越过连续模块父标题链时精准识别，不向 DocBlock 写入任何额外字段） */
+  const moduleHeadingBlocks = new WeakSet<DocPreviewBlock>()
   for (const it of items) {
     const u = unitById.get(it.id)
     const status = u?.status ?? 'planned'
@@ -646,7 +651,9 @@ function buildDocSpecCore(
       }
       hNum = nextHeadingNum(nodeLevel, it.title)
       nodeHeadingIdx = blocks.length
-      blocks.push(tagBlock({ kind: 'heading', level: nodeLevel, text: it.title }, it, hNum))
+      const headingBlk = tagBlock({ kind: 'heading', level: nodeLevel, text: it.title }, it, hNum)
+      if (it.kind !== 'task') moduleHeadingBlocks.add(headingBlk)
+      blocks.push(headingBlk)
       if (it.kind !== 'task') {
         lastModuleNum = hNum
         if (previewMode) {
@@ -740,10 +747,11 @@ function buildDocSpecCore(
         }
       }
     }
-    // 若非导语任务节点 Markdown 开头存在连续的前导分页/方向控制块，将其提升至该节点自身标题块之前，
-    // 让节点标题连同正文作为一个整体落入新页或横向/纵向分节
+    // 若任务节点 Markdown 开头存在连续的前导分页/方向控制块，将其提升至该节点自身标题块之前；
+    // 若紧邻其前存在连续的纯容器模块父标题链（层级严格递减且无正文夹杂），继续向上提升至父标题链之首，
+    // 确保「章标题 + 首个子节」同入新分节，预览与 Word .docx 出稿 100% 同源，杜绝孤立裸章标题页。
     let leadingCtrlCount = 0
-    if (nodeHeadingIdx >= 0) {
+    if (nodeHeadingIdx >= 0 || isLead) {
       while (
         leadingCtrlCount < nodeBlocks.length
         && (nodeBlocks[leadingCtrlCount].kind === 'pagebreak' || nodeBlocks[leadingCtrlCount].kind === 'orientation')
@@ -751,8 +759,19 @@ function buildDocSpecCore(
         leadingCtrlCount += 1
       }
       if (leadingCtrlCount > 0) {
+        let insertAt = nodeHeadingIdx >= 0 ? nodeHeadingIdx : blocks.length
+        let curMinLevel = nodeHeadingIdx >= 0 ? nodeLevel : Infinity
+        while (insertAt > 0) {
+          const prevBlk = blocks[insertAt - 1]
+          if (prevBlk.kind === 'heading' && moduleHeadingBlocks.has(prevBlk) && prevBlk.level < curMinLevel) {
+            curMinLevel = prevBlk.level
+            insertAt -= 1
+          } else {
+            break
+          }
+        }
         const leadingTagged = nodeBlocks.slice(0, leadingCtrlCount).map((b) => tagBlock(b, it))
-        blocks.splice(nodeHeadingIdx, 0, ...leadingTagged)
+        blocks.splice(insertAt, 0, ...leadingTagged)
       }
     }
     let subHeadingIdx = 0
@@ -835,7 +854,9 @@ function buildDocSpecCore(
         continue
       }
       if (l.kind === 'orientation') {
-        if (l.orientation != null) lines.push({ text: '', orientation: l.orientation })
+        if (l.orientation != null) {
+          lines.push({ text: '', orientation: l.orientation, ...(l.paperSize != null ? { paperSize: l.paperSize } : {}) })
+        }
         continue
       }
       if (l.kind === 'section') {
@@ -914,7 +935,12 @@ function buildDocSpecCore(
         continue
       }
       if (l.kind === 'pagebreak') {
-        lines.push({ text: '', pageBreakBefore: true, ...(l.orientation != null ? { orientation: l.orientation } : {}) })
+        lines.push({
+          text: '',
+          pageBreakBefore: true,
+          ...(l.orientation != null ? { orientation: l.orientation } : {}),
+          ...(l.paperSize != null ? { paperSize: l.paperSize } : {}),
+        })
         continue
       }
       lines.push({
@@ -1225,7 +1251,8 @@ export function countMarkdownCaptions(rawMd: string): { figures: number; tables:
       continue
     }
     if (
-      /^<!--\s*(?:pagebreak|orientation\s*:\s*(?:landscape|portrait))\s*-->$/i.test(trimmed)
+      /^<!--\s*pagebreak\s*-->$/i.test(trimmed)
+      || parseSectionDirectiveComment(trimmed) != null
       || MD_HEADING_RE.test(line)
       || MD_IMAGE_RE.test(trimmed)
     ) {
@@ -1728,11 +1755,15 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         blocks.push({ kind: 'pagebreak' })
         continue
       }
-      const om = /^<!--\s*orientation\s*:\s*(landscape|portrait)\s*-->$/i.exec(trimmedLine)
+      const om = parseSectionDirectiveComment(trimmedLine)
       if (om != null) {
         flush()
         pendingParaFmt = null
-        blocks.push({ kind: 'orientation', orientation: om[1].toLowerCase() as 'portrait' | 'landscape' })
+        blocks.push({
+          kind: 'orientation',
+          orientation: om.orientation,
+          ...(om.paperSize != null ? { paperSize: om.paperSize } : {}),
+        })
         continue
       }
       // 正文 AI段落：已生成正文按标准块出稿，未生成空块自动忽略并记录合稿提醒
@@ -2610,7 +2641,11 @@ export function docSpecToOoxmlSpec(
       continue
     }
     if (b.kind === 'orientation') {
-      blocks.push({ kind: 'orientation', orientation: b.orientation })
+      blocks.push({
+        kind: 'orientation',
+        orientation: b.orientation,
+        ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
+      })
       continue
     }
     blocks.push({
@@ -2632,7 +2667,7 @@ export function docSpecToOoxmlSpec(
   }
 
   const resolvedCoverLines = spec.cover.lines.map((line) => {
-    if (line.image != null || line.table != null || line.pageBreakBefore === true || line.orientation != null || line.margins != null) {
+    if (line.image != null || line.table != null || line.pageBreakBefore === true || line.orientation != null || line.paperSize != null || line.margins != null) {
       return line
     }
     if (line.blank === true) {
