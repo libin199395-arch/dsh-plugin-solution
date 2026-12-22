@@ -8,6 +8,7 @@
  */
 import { existsSync } from 'node:fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
+import { coverVersionOverviewStat, listCoverVersions, readCoverVersion } from '../coverversions.js'
 import { emitImEvent } from '../driver.js'
 import {
   findMergeVersion,
@@ -29,7 +30,13 @@ import {
 } from '../routes/versions.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { load } from '../store.js'
-import { listVersions, readVersionBytes, versionsOverview } from '../versions.js'
+import {
+  COVER_VERSION_UNIT_ID,
+  isCoverVersionAlias,
+  listVersions,
+  readVersionBytes,
+  versionsOverview,
+} from '../versions.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   agentCwdOf,
@@ -170,6 +177,9 @@ function outcomeLabel(outcome: string): string {
   if (outcome === 'manual') return '人工编辑'
   if (outcome === 'check') return '初审'
   if (outcome === 'ok') return '生成'
+  if (outcome === 'init') return '初始快照'
+  if (outcome === 'save') return '保存'
+  if (outcome === 'switch') return '切换模板'
   return outcome || '未知'
 }
 
@@ -178,9 +188,9 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_versions',
     description: [
-      '管理方案项目的单节历史版本与合稿历史快照（无任何删除操作）：',
-      '1. 只读查询（免确认）：overview（全项目各节版本总览与合稿快照概览）、list_unit_versions（列出指定节点全部历史版本）、read_unit_version（读取指定历史版本正文，支持 maxChars）、list_merge_versions（列出全部历史合稿快照）、read_merge_version（读取指定合稿快照合并正文）、diff_merge_versions（对比两版合稿的节点组成差异）。',
-      '2. 受控写操作（须经跨轮二次确认）：restore_unit_version（将单节回滚到历史版本并归档为新版本 outcome=restore，旧版不改动，表单节点同步还原真值与摘要）、update_version_note（为指定历史版本补写或清空备注）、restore_merge_version（受控回滚至指定合稿快照，支持可选 units 子集回滚）、rebuild_merge_version（按指定历史合稿快照重建导出 .docx）。',
+      '管理方案项目的单节与「文档封面」历史版本及合稿历史快照（无任何删除操作）：',
+      '1. 只读查询（免确认）：overview（全项目各节及文档封面版本总览与合稿快照概览）、list_unit_versions（列出指定节点或「文档封面」全部历史版本）、read_unit_version（读取指定历史版本正文，支持 maxChars）、list_merge_versions（列出全部历史合稿快照）、read_merge_version（读取指定合稿快照合并正文）、diff_merge_versions（对比两版合稿的节点组成差异）。',
+      '2. 受控写操作（须经跨轮二次确认）：restore_unit_version（将单节或「文档封面」回滚到历史版本并归档为新版本 outcome=restore，旧版不改动，封面回滚同步还原历史图片快照，表单节点同步还原真值与摘要）、update_version_note（为指定历史版本补写或清空备注）、restore_merge_version（受控回滚至指定合稿快照，支持可选 units 子集回滚）、rebuild_merge_version（按指定历史合稿快照重建导出 .docx）。',
     ].join('\n'),
     parameters: {
       action: {
@@ -195,7 +205,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
       },
       unit: {
         type: 'string',
-        description: '节点标识（unitId、章节编号或标题）；用于 list_unit_versions / read_unit_version / restore_unit_version / update_version_note',
+        description: '节点标识（unitId、章节编号或标题；传「文档封面」/「封面」/「cover」/「__project_cover__」时操作项目文档封面历史版本）；用于 list_unit_versions / read_unit_version / restore_unit_version / update_version_note',
       },
       units: {
         type: 'array',
@@ -474,32 +484,48 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         }
         const nums = headingNumbersOf(loaded.board)
         const ov = versionsOverview(projectDir, loaded.board)
+        const coverStat = coverVersionOverviewStat(projectDir)
         const merges = listMergeVersions(projectDir)
+        const coverNodeItem = {
+          id: COVER_VERSION_UNIT_ID,
+          title: '文档封面',
+          status: 'done',
+          current: coverStat.current,
+          confirmed: false,
+          count: coverStat.count,
+          bytes: coverStat.bytes,
+          lastAt: coverStat.lastAt,
+          lastOutcome: coverStat.lastOutcome,
+          ...(coverStat.lastNote ? { lastNote: coverStat.lastNote } : {}),
+        }
         return {
           ok: true,
           action,
           project: projectDir,
           projectName,
-          totalNodes: ov.nodes.length,
-          totalVersions: ov.totalVersions,
-          totalBytes: ov.totalBytes,
-          nodes: ov.nodes.map((n) => {
-            const hNum = headingNumOf(nums, n.id)
-            return {
-              id: n.id,
-              title: n.title,
-              ...(hNum !== '' ? { headingNum: hNum } : {}),
-              status: n.status,
-              current: n.current,
-              confirmed: n.confirmed,
-              ...(n.confirmedVersion != null ? { confirmedVersion: n.confirmedVersion } : {}),
-              count: n.count,
-              bytes: n.bytes,
-              lastAt: n.lastAt,
-              lastOutcome: n.lastOutcome,
-              ...(n.lastNote ? { lastNote: n.lastNote } : {}),
-            }
-          }),
+          totalNodes: ov.nodes.length + 1,
+          totalVersions: ov.totalVersions + coverStat.count,
+          totalBytes: ov.totalBytes + coverStat.bytes,
+          nodes: [
+            coverNodeItem,
+            ...ov.nodes.map((n) => {
+              const hNum = headingNumOf(nums, n.id)
+              return {
+                id: n.id,
+                title: n.title,
+                ...(hNum !== '' ? { headingNum: hNum } : {}),
+                status: n.status,
+                current: n.current,
+                confirmed: n.confirmed,
+                ...(n.confirmedVersion != null ? { confirmedVersion: n.confirmedVersion } : {}),
+                count: n.count,
+                bytes: n.bytes,
+                lastAt: n.lastAt,
+                lastOutcome: n.lastOutcome,
+                ...(n.lastNote ? { lastNote: n.lastNote } : {}),
+              }
+            }),
+          ],
           limit: merges.limit,
           mergeVersionCount: merges.versions.length,
           mergeVersions: merges.versions.map((m) => ({
@@ -594,22 +620,36 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
-      // 5) list_unit_versions / read_unit_version / restore_unit_version / update_version_note（先解析节点）
+      // 5) list_unit_versions / read_unit_version / restore_unit_version / update_version_note（先解析节点或文档封面）
       if (
         action === 'list_unit_versions'
         || action === 'read_unit_version'
         || action === 'restore_unit_version'
         || action === 'update_version_note'
       ) {
-        let loaded
-        try { loaded = load(projectDir) } catch (e) {
-          return { ok: false, action, project: projectDir, projectName, error: e instanceof Error ? e.message : String(e) }
+        const rawUnitQuery = String(args.unit ?? '')
+        const isCoverTarget = isCoverVersionAlias(rawUnitQuery)
+        let unit: {
+          id: string
+          title: string
+          status: string
+          form?: unknown
+          outputVersion?: { n: number }
+          confirmedVersion?: number
         }
-        const unitRes = resolveUnitInBoard(loaded.board, String(args.unit ?? ''))
-        if (!unitRes.ok) {
-          return { ok: false, action, project: projectDir, projectName, error: unitRes.error, unitCandidates: unitRes.candidates }
+        if (isCoverTarget) {
+          unit = { id: COVER_VERSION_UNIT_ID, title: '文档封面', status: 'done' }
+        } else {
+          let loaded
+          try { loaded = load(projectDir) } catch (e) {
+            return { ok: false, action, project: projectDir, projectName, error: e instanceof Error ? e.message : String(e) }
+          }
+          const unitRes = resolveUnitInBoard(loaded.board, rawUnitQuery)
+          if (!unitRes.ok) {
+            return { ok: false, action, project: projectDir, projectName, error: unitRes.error, unitCandidates: unitRes.candidates }
+          }
+          unit = unitRes.unit
         }
-        const unit = unitRes.unit
 
         if (action === 'list_unit_versions') {
           const r = await listProjectUnitVersions(projectDir, unit.id)
@@ -695,10 +735,12 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
             return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: '请提供 note 参数（非空字符串写入备注，空字符串表示清空备注）' }
           }
           const nextNote = String(args.note).trim()
-          const vList = listVersions(projectDir, unit.id)
-          const existing = vList.versions.find((v) => v.n === targetN)
+          const existingList = isCoverTarget
+            ? listCoverVersions(projectDir, { readonly: true }).versions.map((v) => ({ n: v.n, at: v.at, note: v.note }))
+            : listVersions(projectDir, unit.id).versions.map((v) => ({ n: v.n, at: v.at, note: v.note }))
+          const existing = existingList.find((v) => v.n === targetN)
           if (existing == null) {
-            const have = vList.versions.map((v) => `v${v.n}`)
+            const have = existingList.map((v) => `v${v.n}`)
             return {
               ok: false,
               action,
@@ -706,7 +748,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
               projectName,
               unitId: unit.id,
               unitTitle: unit.title,
-              error: `版本 v${targetN} 不存在${have.length > 0 ? `（现有 ${have.join('、')}）` : '（该节点暂无历史版本）'}`,
+              error: `版本 v${targetN} 不存在${have.length > 0 ? `（现有 ${have.join('、')}）` : `（该${isCoverTarget ? '文档封面' : '节点'}暂无历史版本）`}`,
             }
           }
           const guard = checkLibraryConfirmGuard(
@@ -766,15 +808,34 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         }
 
         // restore_unit_version
-        if (unit.status === 'doing') {
+        if (!isCoverTarget && unit.status === 'doing') {
           return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: '该节点正在生成中，请等待结算后再执行回滚' }
         }
-        const targetSnap = readVersionBytes(projectDir, unit.id, targetN)
-        if (!targetSnap.ok) {
-          return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: targetSnap.error }
+        let targetEntryMeta: { at: string; bytes: number; outcome: string; note?: string; assetCount?: number; coverName?: string }
+        let currentVer: number
+        if (isCoverTarget) {
+          const snap = readCoverVersion(projectDir, targetN, { readonly: true })
+          if (snap == null) {
+            return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: `文档封面历史版本 v${targetN} 不存在` }
+          }
+          targetEntryMeta = {
+            at: snap.entry.at,
+            bytes: snap.entry.bytes,
+            outcome: snap.entry.outcome,
+            note: snap.entry.note,
+            assetCount: snap.entry.assets.length,
+            coverName: snap.entry.coverName,
+          }
+          currentVer = listCoverVersions(projectDir, { readonly: true }).currentVersion
+        } else {
+          const targetSnap = readVersionBytes(projectDir, unit.id, targetN)
+          if (!targetSnap.ok) {
+            return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: targetSnap.error }
+          }
+          targetEntryMeta = targetSnap.entry
+          const curList = listVersions(projectDir, unit.id)
+          currentVer = unit.outputVersion?.n ?? curList.current
         }
-        const curList = listVersions(projectDir, unit.id)
-        const currentVer = unit.outputVersion?.n ?? curList.current
         const noteText = typeof args.note === 'string' && args.note.trim() !== '' ? args.note.trim() : ''
         const effectiveNote = noteText !== '' ? noteText : `回滚自 v${targetN}`
         const guard = checkLibraryConfirmGuard(
@@ -785,13 +846,20 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
           args.confirmToken,
         )
         if (!guard.ok) {
-          const confirmSummary = `回滚节点「${unit.title}」至历史版本 v${targetN}`.slice(0, 80)
-          const preview = `将把项目「${projectName}」节点「${unit.title}（${unit.id}）」从当前 v${currentVer} 回滚至历史版本 v${targetN}，并归档为新版本（outcome=restore，旧版不改动${unit.form != null ? '，表单真值与摘要同步还原' : ''}）。${confirmBlockSuffix(guard)}`
+          const confirmSummary = (isCoverTarget
+            ? `回滚「文档封面」至历史版本 v${targetN}`
+            : `回滚节点「${unit.title}」至历史版本 v${targetN}`).slice(0, 80)
+          const extraDesc = isCoverTarget
+            ? `，同步还原 ${targetEntryMeta.assetCount ?? 0} 张历史封面图片`
+            : (unit.form != null ? '，表单真值与摘要同步还原' : '')
+          const preview = `将把项目「${projectName}」${isCoverTarget ? '文档封面' : `节点「${unit.title}（${unit.id}）」`}从当前 v${currentVer} 回滚至历史版本 v${targetN}，并归档为新版本（outcome=restore，旧版不改动${extraDesc}）。${confirmBlockSuffix(guard)}`
           const confirmDetails = [
             `项目：${projectName}`,
-            `节点：[${unit.id}] ${unit.title}${unit.form != null ? '（表单节点，同步还原表单数据与摘要）' : ''}`,
-            `当前版本：v${currentVer}${unit.confirmedVersion != null ? `（已确认锁版 v${unit.confirmedVersion}，回滚后将生成新版并取消锁版）` : ''}`,
-            `目标历史版本：v${targetN}（${targetSnap.entry.at} · ${formatBytesHuman(targetSnap.entry.bytes)} · ${outcomeLabel(targetSnap.entry.outcome)}${targetSnap.entry.note ? ` · 备注：${targetSnap.entry.note}` : ''}）`,
+            isCoverTarget
+              ? `对象：文档封面（同步还原历史封面正文与 ${targetEntryMeta.assetCount ?? 0} 张图片快照）`
+              : `节点：[${unit.id}] ${unit.title}${unit.form != null ? '（表单节点，同步还原表单数据与摘要）' : ''}`,
+            `当前版本：v${currentVer}${!isCoverTarget && unit.confirmedVersion != null ? `（已确认锁版 v${unit.confirmedVersion}，回滚后将生成新版并取消锁版）` : ''}`,
+            `目标历史版本：v${targetN}（${targetEntryMeta.at} · ${formatBytesHuman(targetEntryMeta.bytes)} · ${outcomeLabel(targetEntryMeta.outcome)}${targetEntryMeta.coverName ? ` · ${targetEntryMeta.coverName}` : ''}${targetEntryMeta.note ? ` · 备注：${targetEntryMeta.note}` : ''}）`,
             `新版本备注：${effectiveNote}`,
           ]
           return {
@@ -821,6 +889,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         const r = await restoreProjectUnitVersion(projectDir, unit.id, targetN, {
           note: noteText,
           scenarioRoots: deps.scenarioRoots,
+          cloudDaemon: deps.cloudDaemon,
         })
         if (!r.ok) return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: r.error }
         if (!r.unchanged) notifyVersionMutated(deps, projectDir, unit.id)

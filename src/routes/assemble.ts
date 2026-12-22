@@ -544,6 +544,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                     : l
                 ))
                 : resolvedCover.lines,
+              assetRoot,
             )
             : []
           const MAX_PREVIEW_IMG_BYTES = 20 * 1024 * 1024

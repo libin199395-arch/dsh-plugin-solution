@@ -2406,13 +2406,22 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-covpanel-src.is-project{background:rgba(59,130,246,.16);color:#93c5fd;border-color:rgba(96,165,250,.34)}
 [data-sw-theme="dark"] .sw-covpanel-src.is-library{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(52,211,153,.34)}
 [data-sw-theme="dark"] .sw-covpanel-name{color:#a1a1aa}
-[data-sw-theme="dark"] .sw-covpanel-seg{background:#18181b;border-color:#2a2a2f}
-[data-sw-theme="dark"] .sw-covpanel-seg .sw-mini.on{background:#2a2a31;border-color:#3f3f48;color:#f4f4f6;box-shadow:none}
-[data-sw-theme="dark"] .sw-covpanel-stagebar{background:rgba(59,130,246,.14);border-color:rgba(96,165,250,.34);color:#bfdbfe}
-[data-sw-theme="dark"] .sw-covpanel-stagebar.warn{background:rgba(245,158,11,.14);border-color:rgba(251,191,36,.34);color:#fde68a}
+[data-sw-theme="dark"] .sw-cov-seg{background:#18181b;border-color:#35353c}
+[data-sw-theme="dark"] .sw-cov-seg>.sw-mini{color:#a1a1aa}
+[data-sw-theme="dark"] .sw-cov-seg>.sw-mini:hover:not(:disabled){color:#ececf1;background:rgba(255,255,255,.06)}
+[data-sw-theme="dark"] .sw-cov-seg>.sw-mini.on{background:#2a2a31;color:#f4f4f6;box-shadow:none}
+[data-sw-theme="dark"] .sw-covpanel .sw-panel-h-acts .sw-input.sw-covpanel-sel.is-staged{border-color:#60a5fa;background:rgba(59,130,246,.16);color:#bfdbfe}
+[data-sw-theme="dark"] .sw-covpanel-warnpill{background:rgba(245,158,11,.14);border-color:rgba(251,191,36,.34);color:#fde68a}
+[data-sw-theme="dark"] .sw-covpanel-warnpill:hover,[data-sw-theme="dark"] .sw-covpanel-warnpill.on{background:rgba(245,158,11,.24);border-color:rgba(251,191,36,.55)}
+[data-sw-theme="dark"] .sw-covpanel-warnpop{background:#1b1b1e;border-color:rgba(251,191,36,.38);color:#ececf1;box-shadow:0 12px 32px rgba(0,0,0,.5)}
+[data-sw-theme="dark"] .sw-covpanel-warnpop-h{background:rgba(245,158,11,.14);border-color:rgba(251,191,36,.28);color:#fde68a}
+[data-sw-theme="dark"] .sw-covpanel-warnpop-list{color:#fde68a}
 [data-sw-theme="dark"] .sw-covpanel-empty{background:#1b1b1e;border-color:#2a2a2f;color:#9a9aa3}
 [data-sw-theme="dark"] .sw-covpanel-empty-t{color:#f4f4f6}
-[data-sw-theme="dark"] .sw-covpanel-warns{background:rgba(245,158,11,.12);border-color:rgba(251,191,36,.30);color:#fde68a}
+[data-sw-theme="dark"] .sw-vc-leaf-cover{background:#1b1b1e;border-color:#2a2a2f}
+[data-sw-theme="dark"] .sw-vc-leaf-cover.on{background:#222633;border-color:#3b82f6}
+[data-sw-theme="dark"] .sw-vc-cov-reader-b,[data-sw-theme="dark"] .sw-vc-covcmp-grid,[data-sw-theme="dark"] .sw-vc-covcmp-pane-b{background:#141416}
+[data-sw-theme="dark"] .sw-vc-covcmp-pane,[data-sw-theme="dark"] .sw-vc-covcmp-pane-h{background:#1b1b1e;border-color:#2a2a2f}
 
 /* Prompt 458-补：在线表格编辑弹窗深色模式 */
 [data-sw-theme="dark"] .sw-xlsx-fxbar{background:#1b1b1e;border-color:#2a2a2f}

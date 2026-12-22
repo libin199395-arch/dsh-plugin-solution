@@ -2063,7 +2063,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
     editCoverOpen
       ? h(ProjectCoverModal, {
         dir: props.dir,
+        refreshSeq: props.externalRev,
         toast: props.toast,
+        onOpenVersions: props.onOpenCoverVersions,
         onSaved: () => {
           void loadPreview(true)
           props.onRefresh()

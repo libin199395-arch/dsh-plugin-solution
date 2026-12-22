@@ -143,6 +143,8 @@ export interface TemplateDocWorkbenchProps {
   projectDir?: string
   /** 可选：上传图片命名分组前缀（默认 'cover'） */
   uploadId?: string
+  /** 可选：用于隔离不同模板/版本画布实例的额外 key（切换模板时强制重置内部预览与直编状态） */
+  canvasKey?: string
   /** 可选：自定义图片上传回调 */
   onUploadImage?: (file: File) => Promise<string | null>
 
@@ -1029,39 +1031,46 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                     h('div', {
                       style: !isMobile && paperZoom !== 1 ? { zoom: paperZoom } : undefined,
                     },
-                      mode === 'view'
-                        ? h(CoverPreview, {
-                          lines: coverMdToPreviewLines(props.md, props.previewLines, props.formCatalog, props.aiSlotValues, activeRenderMode),
-                          fitMode,
-                          format: props.format ?? null,
-                        })
-                        : h(CoverInteractivePreview, {
-                          md: props.md,
-                          onChange: commitMdChange,
-                          onActiveBlockChange: setActiveBlockId,
-                          editorCmdRef,
-                          toolbarPortalTarget: ribbon.portalTarget,
-                        dir: props.projectDir,
-                        uploadId: props.uploadId,
-                        onUploadImage: props.onUploadImage,
-                        previewLines: props.previewLines,
-                        fitMode,
-                        format: props.format ?? null,
-                        formCatalog: props.formCatalog ?? null,
-                        renderMode: activeRenderMode,
-                        chapters: props.chapters,
-                        aiSlotValues: props.aiSlotValues,
-                        aiGeneratingKeys: props.aiGeneratingKeys,
-                        enableAiBlock: props.enableAiBlock !== false,
-                        onRegenerateAiSlot: props.onRegenerateAiSlot,
-                        onUpdateAiSlotValue: props.onUpdateAiSlotValue,
-                        onToast: props.onToast,
-                        onEditTable: (block) => setTblEdit({
-                          block,
-                          borderless: block.borderless,
-                          tableStyle: block.tableStyle,
-                        }),
-                      }),
+                      (() => {
+                        const previewIsolationKey = props.selectedId
+                          + ':' + (props.uploadId ?? '')
+                          + (props.canvasKey != null && props.canvasKey !== '' ? ':' + props.canvasKey : '')
+                        return mode === 'view'
+                          ? h(CoverPreview, {
+                            key: 'cov-view-' + previewIsolationKey,
+                            lines: coverMdToPreviewLines(props.md, props.previewLines, props.formCatalog, props.aiSlotValues, activeRenderMode),
+                            fitMode,
+                            format: props.format ?? null,
+                          })
+                          : h(CoverInteractivePreview, {
+                            key: 'cov-edit-' + previewIsolationKey,
+                            md: props.md,
+                            onChange: commitMdChange,
+                            onActiveBlockChange: setActiveBlockId,
+                            editorCmdRef,
+                            toolbarPortalTarget: ribbon.portalTarget,
+                            dir: props.projectDir,
+                            uploadId: props.uploadId,
+                            onUploadImage: props.onUploadImage,
+                            previewLines: props.previewLines,
+                            fitMode,
+                            format: props.format ?? null,
+                            formCatalog: props.formCatalog ?? null,
+                            renderMode: activeRenderMode,
+                            chapters: props.chapters,
+                            aiSlotValues: props.aiSlotValues,
+                            aiGeneratingKeys: props.aiGeneratingKeys,
+                            enableAiBlock: props.enableAiBlock !== false,
+                            onRegenerateAiSlot: props.onRegenerateAiSlot,
+                            onUpdateAiSlotValue: props.onUpdateAiSlotValue,
+                            onToast: props.onToast,
+                            onEditTable: (block) => setTblEdit({
+                              block,
+                              borderless: block.borderless,
+                              tableStyle: block.tableStyle,
+                            }),
+                          })
+                      })(),
                     ),
                   ),
           ),

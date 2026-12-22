@@ -6,12 +6,24 @@
  *  - 右侧面板复用 `CoverPreview`（A4 仿真白纸预览）与 `ProjectCoverModal`（可视化编辑/导入/存入全局库）。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { DocFormatRecord } from '../formatlib.js'
 import { isPreludeHeadingItem } from '../headingnum.js'
 import { ProjectCoverModal } from './cover-manager.js'
 import { CoverPreview, type CoverEntryView, type CoverPreviewLine } from './cover-render.js'
 import { API, apiGet, apiPost } from './http.js'
+import {
+  resolveCoverPanelControlsState,
+  type CoverPanelControlsInput,
+  type CoverPanelControlsState,
+} from './project-cover-panel-state.js'
 import { HScrollBar, SW_LIBRARY_MUTATED_EVENT, type Mod } from './ui-shared.js'
+
+export {
+  resolveCoverPanelControlsState,
+  type CoverPanelControlsInput,
+  type CoverPanelControlsState,
+}
 
 /** 左侧目录树「文档封面」专属前置项的固定虚拟选态 ID */
 export const WORK_COVER_SEL_ID = '__project_cover__'
@@ -54,6 +66,8 @@ type CoverResp = {
   md?: string
   lines?: CoverPreviewLine[]
   warnings?: string[]
+  currentVersion?: number
+  versionCount?: number
 }
 
 type CoverPreviewResp = {
@@ -78,8 +92,12 @@ export interface ProjectCoverPanelProps {
   toast: (s: string) => void
   /** 外部变更序号（表单提交 / 助手修改后自增），驱动实时封面预览同步刷新 */
   externalRev?: number
+  /** 外部强制刷新序号（主版本管理回滚封面后自增），清空暂存态并重载最新封面 */
+  refreshSeq?: number
   /** 封面保存或刷新后同步目录树摘要与外层工作台 */
   onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void
+  /** 打开主「版本管理」并自动定位选中文档封面 */
+  onOpenVersions?: () => void
   /** 快捷打开合稿全文预览 */
   onOpenAssemblePreview?: () => void
   /** 宽屏（>=768px）：收起目录 / 展开目录切换按钮 */
@@ -112,13 +130,20 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
   const [warnings, setWarnings] = useState<string[]>([])
   const [renderMode, setRenderMode] = useState<'values' | 'placeholder'>('values')
   const [previewBusy, setPreviewBusy] = useState(false)
+  const [switchingPreset, setSwitchingPreset] = useState(false)
   const [staged, setStaged] = useState<StagedPreset | null>(null)
-  const [confirmOverwrite, setConfirmOverwrite] = useState(false)
   const [applying, setApplying] = useState(false)
   const [editorOpen, setEditorOpen] = useState(false)
+  const [currentVersion, setCurrentVersion] = useState(0)
+  const [versionCount, setVersionCount] = useState(0)
+  const [warnPopOpen, setWarnPopOpen] = useState(false)
+  const [warnPopPos, setWarnPopPos] = useState<{ top: number; left: number } | null>(null)
 
   const drawerDown = useRef(false)
   const reqSeqRef = useRef(0)
+  const presetSeqRef = useRef(0)
+  const warnBtnRef = useRef<HTMLButtonElement | null>(null)
+  const warnPopRef = useRef<HTMLDivElement | null>(null)
   const renderModeRef = useRef<'values' | 'placeholder'>(renderMode)
   renderModeRef.current = renderMode
   const onCoverChangedRef = useRef(props.onCoverChanged)
@@ -147,7 +172,13 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
 
   const loadCoverState = async (opts?: { silent?: boolean; clearStaged?: boolean; notifyWork?: boolean }): Promise<void> => {
     const seq = (reqSeqRef.current += 1)
+    presetSeqRef.current += 1
+    setSwitchingPreset(false)
+    setPreviewBusy(false)
     if (opts?.silent !== true) setLoading(true)
+    if (opts?.clearStaged === true) {
+      setStaged(null)
+    }
     setLoadErr('')
     try {
       const j = await apiGet<CoverResp>(API + '/cover?dialog=' + encodeURIComponent(props.dir))
@@ -181,9 +212,10 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
       setCurrentMd(nextMd)
       setLines(nextLines)
       setWarnings(nextWarnings)
+      if (typeof j.currentVersion === 'number') setCurrentVersion(j.currentVersion)
+      if (typeof j.versionCount === 'number') setVersionCount(j.versionCount)
       if (opts?.clearStaged === true) {
         setStaged(null)
-        setConfirmOverwrite(false)
       }
       onCoverChangedRef.current?.(
         { name: nextName, source: nextSource },
@@ -199,7 +231,7 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
 
   useEffect(() => {
     setStaged(null)
-    setConfirmOverwrite(false)
+    setWarnPopOpen(false)
     void loadCoverState({ silent: false, clearStaged: true })
   }, [props.dir])
 
@@ -208,6 +240,14 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     if (editorOpen) return
     void loadCoverState({ silent: true })
   }, [props.externalRev])
+
+  useEffect(() => {
+    if ((props.refreshSeq ?? 0) <= 0) return
+    presetSeqRef.current += 1
+    setStaged(null)
+    setWarnPopOpen(false)
+    void loadCoverState({ silent: true, clearStaged: true })
+  }, [props.refreshSeq])
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -220,6 +260,7 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
 
   const toggleRenderMode = async (nextMode: 'values' | 'placeholder'): Promise<void> => {
     if (nextMode === renderMode || previewBusy) return
+    const seq = (presetSeqRef.current += 1)
     setRenderMode(nextMode)
     renderModeRef.current = nextMode
     const activeMd = staged != null ? staged.md : currentMd
@@ -229,6 +270,7 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     setPreviewBusy(true)
     try {
       const pv = await renderPreviewFor(activeMd, activeSrc, activeId, nextMode)
+      if (presetSeqRef.current !== seq) return
       if (pv == null) return
       if (staged != null) {
         setStaged((cur) => (cur == null ? null : { ...cur, lines: pv.lines, warnings: pv.warnings }))
@@ -237,24 +279,31 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
         setWarnings(pv.warnings)
       }
     } catch (e) {
+      if (presetSeqRef.current !== seq) return
       props.toast('切换预览模式失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
-      setPreviewBusy(false)
+      if (presetSeqRef.current === seq) setPreviewBusy(false)
     }
   }
 
   const pickPreset = async (targetId: string): Promise<void> => {
+    const seq = (presetSeqRef.current += 1)
     const clean = targetId.trim()
-    setConfirmOverwrite(false)
+    setWarnPopOpen(false)
     if (clean === '' || (clean === currentId && staged != null)) {
       setStaged(null)
+      setSwitchingPreset(false)
+      setPreviewBusy(false)
       return
     }
     if (clean === currentId && staged == null) return
+    setStaged(null)
+    setSwitchingPreset(true)
     setPreviewBusy(true)
     setLoadErr('')
     try {
       const j = await apiGet<CoverResp>(API + '/cover?id=' + encodeURIComponent(clean))
+      if (presetSeqRef.current !== seq) return
       if (j.ok !== true || typeof j.md !== 'string' || j.md.trim() === '') {
         props.toast('加载全局封面模板失败：' + String(j.error ?? '模板内容为空'))
         return
@@ -265,20 +314,28 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
       let tplLines = Array.isArray(j.lines) ? j.lines : []
       let tplWarnings = Array.isArray(j.warnings) ? j.warnings : []
       const pv = await renderPreviewFor(tplMd, 'library', tplId, renderModeRef.current).catch(() => null)
+      if (presetSeqRef.current !== seq) return
       if (pv != null) {
         tplLines = pv.lines
         tplWarnings = pv.warnings
       }
       setStaged({ id: tplId, name: tplName, md: tplMd, lines: tplLines, warnings: tplWarnings })
     } catch (e) {
+      if (presetSeqRef.current !== seq) return
       props.toast('加载全局封面模板失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
-      setPreviewBusy(false)
+      if (presetSeqRef.current === seq) {
+        setSwitchingPreset(false)
+        setPreviewBusy(false)
+      }
     }
   }
 
   const executeApplyStaged = async (): Promise<void> => {
     if (staged == null || applying) return
+    presetSeqRef.current += 1
+    setSwitchingPreset(false)
+    setPreviewBusy(false)
     setApplying(true)
     setLoadErr('')
     try {
@@ -286,15 +343,16 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
         dialog: props.dir,
         type: staged.id,
         md: staged.md,
+        outcome: 'switch',
       })
       if (j.ok !== true) {
         setLoadErr(String(j.error ?? '应用封面模板失败'))
         return
       }
       const appliedName = String(j.current?.name ?? staged.name).trim()
-      setConfirmOverwrite(false)
       setStaged(null)
-      props.toast('已将封面模板「' + appliedName + '」应用到本项目')
+      setWarnPopOpen(false)
+      props.toast('已将封面模板「' + appliedName + '」应用到本项目（原封面已自动归档至历史版本）')
       await loadCoverState({ silent: true, clearStaged: true, notifyWork: true })
     } catch (e) {
       setLoadErr('应用封面模板失败：' + (e instanceof Error ? e.message : String(e)))
@@ -303,14 +361,62 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     }
   }
 
-  const requestApplyStaged = (): void => {
-    if (staged == null || applying) return
-    if (source === 'project' && !confirmOverwrite) {
-      setConfirmOverwrite(true)
-      return
+  const activeLines = staged != null ? staged.lines : lines
+  const activeWarnings = staged != null ? staged.warnings : warnings
+  const ctrlState = resolveCoverPanelControlsState({
+    hasStaged: staged != null,
+    applying,
+    previewBusy,
+    warningCount: activeWarnings.length,
+  })
+
+  useEffect(() => {
+    if (!ctrlState.showWarnPill && warnPopOpen) setWarnPopOpen(false)
+  }, [ctrlState.showWarnPill, warnPopOpen])
+
+  useEffect(() => {
+    setWarnPopOpen(false)
+  }, [currentId, staged?.id])
+
+  useEffect(() => {
+    if (!warnPopOpen || typeof window === 'undefined') return
+    const updatePos = (): void => {
+      const btn = warnBtnRef.current
+      if (btn == null) return
+      const rect = btn.getBoundingClientRect()
+      const popW = Math.min(380, Math.max(220, window.innerWidth - 24))
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - popW - 12))
+      const approxH = 260
+      const belowTop = rect.bottom + 6
+      const top = belowTop + approxH > window.innerHeight - 12 && rect.top > approxH + 12
+        ? Math.max(12, rect.top - approxH - 6)
+        : Math.max(12, Math.min(belowTop, window.innerHeight - 120))
+      setWarnPopPos({ top: Math.round(top), left: Math.round(left) })
     }
-    void executeApplyStaged()
-  }
+    updatePos()
+    const onDown = (ev: MouseEvent): void => {
+      const t = ev.target as Node | null
+      if (t != null && (warnBtnRef.current?.contains(t) || warnPopRef.current?.contains(t))) return
+      setWarnPopOpen(false)
+    }
+    const onKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        setWarnPopOpen(false)
+      }
+    }
+    window.addEventListener('mousedown', onDown, true)
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('resize', updatePos)
+    window.addEventListener('scroll', updatePos, true)
+    return () => {
+      window.removeEventListener('mousedown', onDown, true)
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('resize', updatePos)
+      window.removeEventListener('scroll', updatePos, true)
+    }
+  }, [warnPopOpen])
 
   const panelIcon = (paths: string[]): unknown => h('svg', {
     className: 'sw-panel-h-ico',
@@ -326,11 +432,40 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
       ? currentId
       : (covers.find((c) => c.name === currentName)?.id ?? ''))
 
-  const activeLines = staged != null ? staged.lines : lines
-  const activeWarnings = staged != null ? staged.warnings : warnings
   const displayCoverName = currentName !== ''
     ? currentName
     : (source === 'project' ? '已自定义封面' : '未配置封面')
+
+  const warnPopoverPortal = warnPopOpen
+    && ctrlState.showWarnPill
+    && warnPopPos != null
+    && typeof document !== 'undefined'
+    && document.body != null
+    ? createPortal(
+      h('div', {
+        ref: warnPopRef,
+        className: 'sw-covpanel-warnpop',
+        role: 'dialog',
+        'aria-label': '变量与排版提示',
+        style: { top: String(warnPopPos.top) + 'px', left: String(warnPopPos.left) + 'px' },
+        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        h('div', { className: 'sw-covpanel-warnpop-h' },
+          h('span', null, '变量与排版提示（不影响预览与保存）'),
+          h('button', {
+            type: 'button',
+            className: 'sw-covpanel-warnpop-x',
+            'aria-label': '关闭提示',
+            onClick: () => setWarnPopOpen(false),
+          }, '×'),
+        ),
+        h('div', { className: 'sw-covpanel-warnpop-list' },
+          ...activeWarnings.map((w, idx) => h('div', { key: idx, className: 'sw-covpanel-warnpop-item' }, '· ' + w)),
+        ),
+      ) as any,
+      document.body,
+    )
+    : null
 
   const box = h('div', {
     className: 'sw-panel sw-covpanel',
@@ -367,22 +502,61 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
               : '当前直接继承全局封面库预设，保存后将生成本项目独立副本',
           }, sourceBadgeLabel(source)),
           h('span', { className: 'sw-covpanel-name', title: displayCoverName }, displayCoverName),
+          ctrlState.showWarnPill
+            ? h('button', {
+              ref: warnBtnRef,
+              type: 'button',
+              className: 'sw-covpanel-warnpill' + (warnPopOpen ? ' on' : ''),
+              'aria-expanded': warnPopOpen,
+              'aria-haspopup': 'dialog',
+              title: '查看变量与排版提示（不影响预览与保存）',
+              onClick: (e: { stopPropagation(): void }) => {
+                e.stopPropagation()
+                setWarnPopOpen((v) => !v)
+              },
+            }, ctrlState.warnPillLabel)
+            : null,
         ),
       ),
       h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)' },
         covers.length > 0
-          ? h('select', {
-            className: 'sw-input sw-covpanel-sel',
-            'aria-label': '快捷切换全局封面预设',
-            title: '选择全局封面库模板进行预览并应用到本项目',
-            value: selectedDropdownVal,
-            disabled: loading || applying || previewBusy,
-            onChange: (e: { target: { value: string } }) => { void pickPreset(e.target.value) },
-          },
-            selectedDropdownVal === ''
-              ? h('option', { key: '__cur', value: '' }, currentName !== '' ? ('当前：' + currentName) : '切换全局封面预设…')
+          ? h('div', { className: 'sw-covpanel-presetgrp' },
+            h('select', {
+              className: 'sw-input sw-covpanel-sel' + (staged != null ? ' is-staged' : ''),
+              'aria-label': '快捷切换全局封面预设',
+              title: '选择全局封面库模板进行预览并应用到本项目',
+              value: selectedDropdownVal,
+              disabled: loading || applying || previewBusy,
+              onChange: (e: { target: { value: string } }) => { void pickPreset(e.target.value) },
+            },
+              selectedDropdownVal === ''
+                ? h('option', { key: '__cur', value: '' }, currentName !== '' ? ('当前：' + currentName) : '切换全局封面预设…')
+                : null,
+              ...covers.map((c) => h('option', { key: c.id, value: c.id }, c.name)),
+            ),
+            ctrlState.showInlineApplyCancel
+              ? h('button', {
+                type: 'button',
+                className: 'sw-btn pri sw-covpanel-apply',
+                disabled: ctrlState.applyDisabled,
+                title: '将所选封面模板应用到本项目（原封面自动归档至历史版本）',
+                onClick: () => { void executeApplyStaged() },
+              }, ctrlState.applyLabel)
               : null,
-            ...covers.map((c) => h('option', { key: c.id, value: c.id }, c.name)),
+            ctrlState.showInlineApplyCancel
+              ? h('button', {
+                type: 'button',
+                className: 'sw-mini sw-covpanel-cancel',
+                disabled: ctrlState.cancelDisabled,
+                title: '取消预览并恢复显示当前项目封面',
+                onClick: () => {
+                  presetSeqRef.current += 1
+                  setSwitchingPreset(false)
+                  setPreviewBusy(false)
+                  setStaged(null)
+                },
+              }, '取消')
+              : null,
           )
           : null,
         h('button', {
@@ -392,7 +566,18 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
           title: '打开封面编辑器：支持块级可视化编辑、增删图片/表格、导入 Word 封面及存入全局模板库',
           onClick: () => setEditorOpen(true),
         }, '编辑封面'),
-        h('div', { className: 'sw-covpanel-seg', role: 'group', 'aria-label': '封面变量预览模式' },
+        props.onOpenVersions == null
+          ? null
+          : h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            disabled: applying,
+            title: currentVersion > 0 && versionCount > 0
+              ? ('打开版本管理查看文档封面历史（当前 v' + String(currentVersion) + ' · 共 ' + String(versionCount) + ' 版）')
+              : '打开版本管理查看文档封面历史、对比与回滚',
+            onClick: () => props.onOpenVersions?.(),
+          }, '版本管理'),
+        h('div', { className: 'sw-cov-seg', role: 'group', 'aria-label': '封面变量预览模式' },
           h('button', {
             type: 'button',
             className: 'sw-mini' + (renderMode === 'values' ? ' on' : ''),
@@ -429,70 +614,41 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     ),
     h('div', { className: 'sw-panel-b sw-covpanel-body' },
       loadErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, loadErr),
-      staged == null
-        ? null
-        : h('div', { className: 'sw-covpanel-stagebar' + (confirmOverwrite ? ' warn' : '') },
-          h('div', { className: 'sw-covpanel-stagebar-t' },
-            confirmOverwrite
-              ? ('当前项目已有独立封面副本（' + displayCoverName + '），确认用「' + staged.name + '」覆盖本项目封面吗？')
-              : ('正在预览全局封面模板「' + staged.name + '」（尚未保存到本项目）' + (source === 'project' ? ' · 应用将覆盖本项目当前独立副本' : '')),
-          ),
-          h('div', { className: 'sw-covpanel-stagebar-acts' },
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: applying,
-              onClick: () => {
-                if (confirmOverwrite) setConfirmOverwrite(false)
-                else setStaged(null)
-              },
-            }, confirmOverwrite ? '返回' : '取消预览'),
-            h('button', {
-              type: 'button',
-              className: confirmOverwrite ? 'sw-btn danger solid' : 'sw-btn pri',
-              disabled: applying,
-              onClick: requestApplyStaged,
-            }, applying ? '应用中…' : (confirmOverwrite ? '确认覆盖并应用' : '应用到本项目')),
-          ),
-        ),
-      loading && activeLines.length === 0
-        ? h('div', { className: 'sw-covpanel-empty' }, '正在加载文档封面预览…')
-        : activeLines.length === 0
-          ? h('div', { className: 'sw-covpanel-empty' },
-            h('div', { className: 'sw-covpanel-empty-t' }, '当前项目尚未配置封面'),
-            h('div', { className: 'sw-covpanel-empty-d' }, '可在上方快捷选择全局封面预设，或点击「编辑封面」创建/导入 Word 封面。'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              onClick: () => setEditorOpen(true),
-            }, '编辑封面'),
-          )
-          : h('div', { className: 'sw-covpanel-canvas' },
-            h(CoverPreview, {
-              lines: activeLines,
-              fitMode: 'width',
-              format: null,
-            }),
-          ),
-      activeWarnings.length === 0
-        ? null
-        : h('div', { className: 'sw-covpanel-warns', role: 'status' },
-          h('div', { className: 'sw-covpanel-warns-h' }, '变量与排版提示（共 ' + String(activeWarnings.length) + ' 项，不影响预览与保存）'),
-          h('div', { className: 'sw-covpanel-warns-list' },
-            ...activeWarnings.map((w, idx) => h('div', { key: idx, className: 'sw-covpanel-warn-item' }, '· ' + w)),
-          ),
-        ),
+      switchingPreset
+        ? h('div', { className: 'sw-covpanel-empty' }, '正在加载目标封面模板预览…')
+        : loading && activeLines.length === 0
+          ? h('div', { className: 'sw-covpanel-empty' }, '正在加载文档封面预览…')
+          : activeLines.length === 0
+            ? h('div', { className: 'sw-covpanel-empty' },
+              h('div', { className: 'sw-covpanel-empty-t' }, '当前项目尚未配置封面'),
+              h('div', { className: 'sw-covpanel-empty-d' }, '可在上方快捷选择全局封面预设，或点击「编辑封面」创建/导入 Word 封面。'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                onClick: () => setEditorOpen(true),
+              }, '编辑封面'),
+            )
+            : h('div', { className: 'sw-covpanel-canvas' },
+              h(CoverPreview, {
+                key: staged != null ? ('staged:' + staged.id) : (source + ':' + currentId),
+                lines: activeLines,
+                fitMode: 'width',
+                format: null,
+              }),
+            ),
     ),
+    warnPopoverPortal,
     editorOpen
       ? h(ProjectCoverModal, {
         dir: props.dir,
         initialType: staged?.id || currentId || currentName,
+        refreshSeq: props.refreshSeq,
         toast: props.toast,
         onClose: () => setEditorOpen(false),
+        onOpenVersions: props.onOpenVersions,
         onSaved: (info) => {
           if (info.covers.length > 0) setCovers(info.covers)
           setStaged(null)
-          setConfirmOverwrite(false)
           void loadCoverState({ silent: true, clearStaged: true, notifyWork: true })
         },
         onCoversChanged: (list) => {

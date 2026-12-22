@@ -96,6 +96,9 @@ export function CoverLibraryModal(props: {
   const dirty = selId !== '' && (editName !== origName || editMd !== origMd)
 
   const clearSelection = (): void => {
+    detailSeq.current += 1
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setSelId('')
     setEditName('')
     setEditMd('')
@@ -103,6 +106,8 @@ export function CoverLibraryModal(props: {
     setOrigMd('')
     setLines([])
     setWarnings([])
+    setAiSlotValues({})
+    setAiGeneratingKeys([])
     setDetailErr('')
     setSaveErr('')
     setDelErr('')
@@ -112,10 +117,18 @@ export function CoverLibraryModal(props: {
   const loadDetail = async (id: string): Promise<void> => {
     if (id === '') { clearSelection(); return }
     const my = ++detailSeq.current
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setSelId(id)
     setDetailBusy(true)
     setDetailErr('')
     setSaveErr('')
+    setEditMd('')
+    setLines([])
+    setWarnings([])
+    setAiSlotValues({})
+    setAiGeneratingKeys([])
+    lastPreviewedRef.current = { id: '', md: '' }
     try {
       const j = await apiGet<GlobalCoverResp>(API + '/cover?id=' + encodeURIComponent(id))
       if (my !== detailSeq.current) return
@@ -236,6 +249,8 @@ export function CoverLibraryModal(props: {
     const nextName = (overrideName ?? editName).trim()
     if (nextName === '') { setSaveErr('封面名称不能为空'); return false }
     if (editMd.trim() === '') { setSaveErr('封面 MD 不能为空'); return false }
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setSaving(true)
     setSaveErr('')
     try {
@@ -290,6 +305,8 @@ export function CoverLibraryModal(props: {
   const doImport = async (): Promise<void> => {
     const file = importFile
     if (file == null) { setImportErr('先选一个 .docx 文件'); return }
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setImportBusy(true)
     setImportErr('')
     setImportWarnings([])
@@ -321,6 +338,8 @@ export function CoverLibraryModal(props: {
       setOrigMd(importedMd)
       setLines(Array.isArray(j.lines) ? j.lines : [])
       setWarnings(warns)
+      setAiSlotValues({})
+      setAiGeneratingKeys([])
       setDetailErr('')
       setSaveErr('')
       lastPreviewedRef.current = { id: importedId, md: importedMd }
@@ -483,8 +502,12 @@ export interface ProjectCoverModalProps {
   dir: string
   /** 可选：按表单当前所选封面类型初始化（未传时默认加载项目当前封面） */
   initialType?: string
+  /** 可选：外部版本回滚刷新序号（递增且当前无未保存改动时自动重载最新封面） */
+  refreshSeq?: number
   toast: (s: string) => void
   onClose: () => void
+  /** 可选：打开主「版本管理」并自动定位选中文档封面 */
+  onOpenVersions?: () => void
   /** 保存到本项目成功后通知外层刷新（如表单同步 cover.type / 合稿预览原地刷新） */
   onSaved?: (info: { id: string; name: string; covers: CoverEntryView[] }) => void
   /** 全局封面库变更（存入模板库 / 导入新封面）时通知外层刷新下拉列表 */
@@ -509,6 +532,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
     warnings?: string[]
     copiedAssets?: string[]
     overwritten?: boolean
+    currentVersion?: number
+    versionCount?: number
   }
 
   const [covers, setCovers] = useState<CoverEntryView[]>([])
@@ -550,6 +575,9 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   const [chapters, setChapters] = useState<CoverChapterOptionLite[]>([])
   const [aiSlotValues, setAiSlotValues] = useState<Record<string, string>>({})
   const [aiGeneratingKeys, setAiGeneratingKeys] = useState<string[]>([])
+  const [coverEpoch, setCoverEpoch] = useState(0)
+  const [currentVersion, setCurrentVersion] = useState(0)
+  const [versionCount, setVersionCount] = useState(0)
 
   useEffect(() => {
     let alive = true
@@ -584,6 +612,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
     }
   }
 
+  const loadSeq = useRef(0)
   const previewSeq = useRef(0)
   const lastPreviewedRef = useRef<{ md: string; source: string; id: string; renderMode: string }>({
     md: '',
@@ -631,14 +660,23 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   }
 
   const loadInitial = async (): Promise<void> => {
+    const my = ++loadSeq.current
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setLoading(true)
     setLoadErr('')
     setSaveErr('')
+    setLines([])
+    setWarnings([])
+    setAiSlotValues({})
+    setAiGeneratingKeys([])
+    lastPreviewedRef.current = { md: '', source: '', id: '', renderMode: '' }
     try {
       const initType = (props.initialType ?? '').trim()
       const url = API + '/cover?dialog=' + encodeURIComponent(props.dir)
         + (initType !== '' ? '&type=' + encodeURIComponent(initType) : '')
       const j = await apiGet<ProjectCoverResp>(url)
+      if (my !== loadSeq.current) return
       if (j.ok !== true) {
         setLoadErr(String(j.error ?? '读取项目封面失败'))
         return
@@ -661,17 +699,25 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       setPulledLib(false)
       setLines(Array.isArray(j.lines) ? j.lines : [])
       setWarnings(Array.isArray(j.warnings) ? j.warnings : [])
+      if (typeof j.currentVersion === 'number') setCurrentVersion(j.currentVersion)
+      if (typeof j.versionCount === 'number') setVersionCount(j.versionCount)
       lastPreviewedRef.current = { md: nextMd, source: src, id: cid, renderMode: 'values' }
+      setCoverEpoch((n) => n + 1)
     } catch (e: unknown) {
-      setLoadErr(e instanceof Error ? e.message : String(e))
+      if (my === loadSeq.current) setLoadErr(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (my === loadSeq.current) setLoading(false)
     }
   }
 
   useEffect(() => { void loadInitial() }, [props.dir, props.initialType])
   const projCoverLiveRef = useRef({ dirty: false, saving: false })
   projCoverLiveRef.current = { dirty, saving }
+  useEffect(() => {
+    if ((props.refreshSeq ?? 0) <= 0) return
+    if (projCoverLiveRef.current.dirty || projCoverLiveRef.current.saving) return
+    void loadInitial()
+  }, [props.refreshSeq])
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onMutated = (): void => {
@@ -727,6 +773,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   const doSave = async (): Promise<boolean> => {
     if (saving || loading || loadErr !== '') return false
     if (editMd.trim() === '') { setSaveErr('封面 MD 不能为空'); return false }
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setSaving(true)
     setSaveErr('')
     try {
@@ -735,6 +783,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
         dialog: props.dir,
         type,
         md: editMd,
+        outcome: pulledLib ? 'switch' : 'save',
       })
       if (j.ok !== true) { setSaveErr(String(j.error ?? '保存项目封面失败')); return false }
       const nextCovers = Array.isArray(j.covers) ? j.covers : covers
@@ -753,7 +802,10 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       setPulledLib(false)
       setLines(Array.isArray(j.lines) ? j.lines : [])
       setWarnings(Array.isArray(j.warnings) ? j.warnings : [])
+      if (typeof j.currentVersion === 'number') setCurrentVersion(j.currentVersion)
+      if (typeof j.versionCount === 'number') setVersionCount(j.versionCount)
       lastPreviewedRef.current = { md: savedMd, source: 'project', id: savedId, renderMode }
+      setCoverEpoch((n) => n + 1)
       if (renderMode === 'placeholder') {
         void doPreview(savedMd, 'project', savedId, 'placeholder')
       }
@@ -771,8 +823,15 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
 
   const loadFromLibraryCover = async (libCover: CoverEntryView, toastMsg: string): Promise<void> => {
     if (pullBusy || saving) return
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setPullBusy(true)
     setSaveErr('')
+    setLines([])
+    setWarnings([])
+    setAiSlotValues({})
+    setAiGeneratingKeys([])
+    lastPreviewedRef.current = { md: '', source: '', id: '', renderMode: '' }
     try {
       const j = await apiGet<ProjectCoverResp>(API + '/cover?id=' + encodeURIComponent(libCover.id))
       if (j.ok !== true) { setSaveErr(String(j.error ?? '拉取封面模板失败')); return }
@@ -790,6 +849,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       setLines(Array.isArray(j.lines) ? j.lines : [])
       setWarnings(Array.isArray(j.warnings) ? j.warnings : [])
       lastPreviewedRef.current = { md: '', source: '', id: '', renderMode: '' }
+      setCoverEpoch((n) => n + 1)
       void doPreview(nextMd, 'library', libCover.id, renderMode)
       props.toast(toastMsg)
     } catch (e: unknown) {
@@ -802,12 +862,19 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   const doImportDocx = async (): Promise<void> => {
     const file = importFile
     if (file == null) { setImportErr('先选一个 .docx 文件'); return }
+    previewSeq.current += 1
+    setPreviewBusy(false)
     setImportBusy(true)
     setImportErr('')
     setImportWarnings([])
     try {
       const data = await fileDataUrl(file)
       if (data === '') { setImportErr('读不到 ' + file.name + '（浏览器没给内容），换一份再试'); return }
+      setLines([])
+      setWarnings([])
+      setAiSlotValues({})
+      setAiGeneratingKeys([])
+      lastPreviewedRef.current = { md: '', source: '', id: '', renderMode: '' }
       const name = importName.trim() !== '' ? importName.trim() : file.name.replace(/\.docx$/i, '')
       const j = await apiPost<ProjectCoverResp>(API + '/cover/import', {
         dialog: props.dir,
@@ -838,6 +905,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       setImportFile(null)
       setImportWarnings([])
       lastPreviewedRef.current = { md: importedMd, source: 'library', id: importedId, renderMode: 'values' }
+      setCoverEpoch((n) => n + 1)
       if (renderMode === 'placeholder') {
         void doPreview(importedMd, 'library', importedId, 'placeholder')
       }
@@ -1184,6 +1252,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       allowMaximize: true,
       projectDir: props.dir,
       uploadId: 'cover',
+      canvasKey: previewSource + ':' + coverId + ':' + String(coverEpoch),
       onClose: props.onClose,
       onToast: props.toast,
       items: workbenchItems,
@@ -1227,13 +1296,32 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       saving,
       saveDisabled: editMd.trim() === '' || loading || loadErr !== '',
       saveLabel: '保存到本项目',
+      headerBeforeSaveSlot: props.onOpenVersions == null
+        ? null
+        : h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: loading || saving,
+          title: currentVersion > 0 && versionCount > 0
+            ? ('打开版本管理查看文档封面历史（当前 v' + String(currentVersion) + ' · 共 ' + String(versionCount) + ' 版）')
+            : '打开版本管理查看文档封面历史、对比与回滚',
+          onClick: () => props.onOpenVersions?.(),
+        }, '版本管理'),
       onSave: () => doSave(),
       onDiscard: () => {
+        previewSeq.current += 1
+        setPreviewBusy(false)
+        setLines([])
+        setWarnings([])
+        setAiSlotValues({})
+        setAiGeneratingKeys([])
         setEditMd(origMd)
         setCoverId(origCoverId)
         setCoverName(origCoverName)
         setCoverSource(origCoverSource)
         setPulledLib(false)
+        lastPreviewedRef.current = { md: '', source: '', id: '', renderMode: '' }
+        setCoverEpoch((n) => n + 1)
       },
       saveError: saveErr,
       detailLoading: loading,

@@ -65,6 +65,12 @@ import {
   type ImageComparePair,
   type VersionMediaSnapItem,
 } from './version-svg-preview.js'
+import {
+  COVER_VERSION_UNIT_ID,
+  VersionCoverComparePanel,
+  VersionCoverPreviewPanel,
+  resolveCoverComparePair,
+} from './version-cover-preview.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { splitPendingTips } from '../pendingtips.js'
 import { isTableSeparatorCells } from '../tablemerge.js'
@@ -78,6 +84,7 @@ interface NodeStat {
   confirmed: boolean
   hasOutput: boolean
   form?: boolean
+  isCover?: boolean
   current: number
   confirmedVersion: number | null
   count: number
@@ -97,8 +104,8 @@ interface Overview {
   errors?: string[]
 }
 
-interface VersionRow { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string; mediaSnapshots?: VersionMediaSnapItem[] }
-interface VersionList { ok?: boolean; error?: string; output?: string; isFile?: boolean; isForm?: boolean; current?: number; confirmed?: number | null; versions?: VersionRow[] }
+interface VersionRow { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string; coverId?: string; coverName?: string; assetCount?: number; mediaSnapshots?: VersionMediaSnapItem[] }
+interface VersionList { ok?: boolean; error?: string; output?: string; isFile?: boolean; isForm?: boolean; isCover?: boolean; current?: number; confirmed?: number | null; versions?: VersionRow[] }
 interface TextResp { ok?: boolean; error?: string; text?: string; n?: number }
 
 export interface VersionsPageProps {
@@ -1074,7 +1081,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         const initN = j.current ?? vs[vs.length - 1]?.n ?? 0
         if (initN > 0) {
           setSelectedVerN(initN)
-          if (j.isFile !== true) {
+          if (j.isFile !== true && j.isCover !== true && sel !== COVER_VERSION_UNIT_ID) {
             const seq = ++readSeqRef.current
             setReadLoading(true)
             try {
@@ -1202,7 +1209,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }, [hasTree, sel, props.mods])
 
   const selStat = nodes.find((n) => n.id === sel) ?? null
-  const isFormNode = detail?.isForm === true || selStat?.form === true
+  const isCoverNode = sel === COVER_VERSION_UNIT_ID || detail?.isCover === true || selStat?.isCover === true
+  const isFormNode = !isCoverNode && (detail?.isForm === true || selStat?.form === true)
+  const coverStat = useMemo(() => nodes.find((n) => n.id === COVER_VERSION_UNIT_ID) ?? null, [nodes])
+  const coverShown = useMemo(() => {
+    if (coverStat == null) return null
+    if (only === 'multi' && coverStat.count < 2) return null
+    const k = q.trim().toLowerCase()
+    if (k === '') return coverStat
+    const hay = '文档封面 封面 ' + coverStat.title + ' ' + (Array.isArray(coverStat.notes) ? coverStat.notes.join(' ') : '')
+    return hay.toLowerCase().includes(k) ? coverStat : null
+  }, [coverStat, only, q])
   const [formLabels, setFormLabels] = useState<Record<string, string>>({})
   useEffect(() => {
     if (!isFormNode || sel === '') { setFormLabels({}); return }
@@ -1257,7 +1274,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const selectVersion = async (n: number): Promise<void> => {
     setSelectedVerN(n)
     setErr('')
-    if (detail?.isFile === true) { setReading(null); return }
+    if (detail?.isFile === true || isCoverNode) { setReading(null); return }
     const hit = textCache.current.get(n)
     if (hit != null) {
       setReading({ n, text: hit })
@@ -1282,6 +1299,13 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const runCompare = async (pair?: { a: number; b: number }): Promise<void> => {
     const aN = pair?.a ?? cmpA
     const bN = pair?.b ?? cmpB
+    if (isCoverNode) {
+      const resolved = resolveCoverComparePair(detail?.versions ?? [], aN, bN)
+      if (resolved == null) return
+      setCmpA(resolved.left); setCmpB(resolved.right)
+      setCmpErr(''); setCmpText(null); setCmpOpen(true)
+      return
+    }
     if (aN < 1 || bN < 1) return
     if (pair != null) { setCmpA(aN); setCmpB(bN) }
     if (isPreviewImageFile) {
@@ -1322,7 +1346,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         const nextCur = r.current ?? j.to ?? 0
         if (nextCur > 0) {
           setSelectedVerN(nextCur)
-          if (r.isFile !== true) {
+          if (r.isFile !== true && r.isCover !== true && sel !== COVER_VERSION_UNIT_ID) {
             const text = await getText(nextCur)
             setReading({ n: nextCur, text })
           }
@@ -1746,7 +1770,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const restoreConfirmBar = selectedRow != null && confirmN === selectedRow.n
     ? h('div', { className: 'sw-vc-confirm sw-vc-confirm-wrap sw-vc-inline-bar' },
       h('div', { className: 'sw-vconfirm-top' },
-        h('span', { className: 'sw-hint' }, '回滚到 v' + String(selectedRow.n) + ' = 写回旧内容 + 新建一版 + 取消确认'),
+        h('span', { className: 'sw-hint' }, isCoverNode
+          ? ('回滚到 v' + String(selectedRow.n) + ' = 还原该版封面正文与历史图片 + 新建一版（不改写历史）')
+          : ('回滚到 v' + String(selectedRow.n) + ' = 写回旧内容 + 新建一版 + 取消确认')),
         h('span', { className: 'sw-grow' }),
         h('button', { className: 'sw-mini danger', disabled: busy, onClick: () => { void doRestore(selectedRow.n) } }, busy ? '…' : '确定回滚'),
         h('button', { className: 'sw-mini', onClick: () => { setConfirmN(0); setRestoreNote('') } }, '取消'),
@@ -1856,8 +1882,18 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           : selStat.hasOutput === false
             ? h('div', { className: 'sw-vc-empty' }, '这个节点没有产物路径（output），不会有版本。')
             : versions.length === 0
-              ? h('div', { className: 'sw-vc-empty' }, '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
-              : detail?.isFile === true
+              ? h('div', { className: 'sw-vc-empty' }, isCoverNode
+                ? '还没有封面历史版本。保存封面编辑或切换应用封面模板后会自动归档。'
+                : '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
+              : isCoverNode && selectedRow != null
+                ? h(VersionCoverPreviewPanel, {
+                  dir: props.dir,
+                  selectedRow,
+                  isCurrent: selectedRow.n === currentVerN,
+                  busy,
+                  compact: true,
+                })
+                : detail?.isFile === true
                 ? (isPreviewableImageOutput(detail.output)
                   ? h(VersionSvgPreview, {
                     dir: props.dir,
@@ -2052,11 +2088,30 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 onClick: () => { void loadOv() },
               }, '重新加载'),
             )
-            : (hasTree ? filteredTree.length === 0 : shown.length === 0)
+            : (hasTree ? (filteredTree.length === 0 && coverShown == null) : shown.length === 0)
               ? h('div', { className: 'sw-vc-empty' }, nodes.length === 0 ? '这个项目还没有节点' : '没有匹配的章节')
               : h('div', { className: 'sw-vc-list' },
                 hasTree
-                  ? filteredTree.map((m) => renderTreeMod(m, 0))
+                  ? [
+                    coverShown != null
+                      ? h('div', {
+                        key: COVER_VERSION_UNIT_ID,
+                        className: 'sw-vc-leaf sw-vc-leaf-cover' + (sel === COVER_VERSION_UNIT_ID ? ' on' : ''),
+                        onClick: () => {
+                          setSel(COVER_VERSION_UNIT_ID)
+                          if (isCompactMobile) setMobilePane('detail')
+                        },
+                        title: '文档封面' + (coverShown.count > 0 ? ' · 共 ' + String(coverShown.count) + ' 版 · ' + fmtAt(coverShown.lastAt) : ' · 暂无版本'),
+                      },
+                        h('span', { className: 'sw-vc-caret sw-caret-empty', 'aria-hidden': 'true' }),
+                        h('span', { className: 'sw-vc-leaf-t' }, '文档封面'),
+                        h('span', {
+                          className: 'sw-vc-leaf-ver' + (coverShown.count >= 2 ? ' is-multi' : (coverShown.count === 1 ? ' is-single' : ' is-empty')),
+                        }, coverShown.count > 0 ? 'v' + String(coverShown.current) : '—'),
+                      )
+                      : null,
+                    ...filteredTree.map((m) => renderTreeMod(m, 0)),
+                  ]
                   : shown.map((n) => renderLeafRow(n, 0)),
               ),
       )
@@ -2088,7 +2143,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               : selStat.hasOutput === false
                 ? h('div', { className: 'sw-vc-empty' }, '这个节点没有产物路径（output），不会有版本。')
                 : versions.length === 0
-                  ? h('div', { className: 'sw-vc-empty' }, '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
+                  ? h('div', { className: 'sw-vc-empty' }, isCoverNode
+                    ? '还没有封面历史版本。保存封面编辑或切换应用封面模板后会自动归档。'
+                    : '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
                   : isNonPreviewFile
                     ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
                       h('span', { className: 'sw-hint' }, '文件类节点不支持正文对比'),
@@ -2126,7 +2183,12 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     v.n === (detail?.confirmed ?? -1) ? h('span', { className: 'sw-badge sw-badge-ok' }, '已确认') : null,
                   ),
                 ),
-                h('div', { className: 'sw-vc-vrow-sub' }, fmtAt(v.at) + ' · ' + fmtBytes(v.bytes)),
+                h('div', { className: 'sw-vc-vrow-sub' },
+                  fmtAt(v.at)
+                  + (isCoverNode && v.coverName ? ' · ' + v.coverName : '')
+                  + (isCoverNode && v.assetCount != null ? ' · ' + (v.assetCount > 0 ? String(v.assetCount) + ' 张图' : '纯文字') : '')
+                  + ' · ' + fmtBytes(v.bytes),
+                ),
                 v.note != null && v.note !== ''
                   ? h('div', { className: 'sw-vnote-bar' }, v.note)
                   : null,
@@ -2140,8 +2202,18 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       ? h('div', { className: 'sw-vc-reader-pane' },
         selStat == null || versions.length === 0 || selectedVerN <= 0
           ? h('div', { className: 'sw-vc-empty' },
-            selStat == null ? '请在左侧选择章节' : '点选中间任意版本，右侧将直接内嵌渲染正文')
-          : detail?.isFile === true
+            selStat == null ? '请在左侧选择章节' : (isCoverNode ? '点选中间任意版本，右侧将直接仿真渲染文档封面' : '点选中间任意版本，右侧将直接内嵌渲染正文'))
+          : isCoverNode && selectedRow != null
+            ? h(VersionCoverPreviewPanel, {
+              dir: props.dir,
+              selectedRow,
+              isCurrent: selectedRow.n === currentVerN,
+              busy,
+              onToggleRestore: () => toggleRestoreConfirm(selectedRow),
+              noteEditorBar,
+              restoreConfirmBar,
+            })
+            : detail?.isFile === true
             ? h('div', { className: 'sw-vc-reader-in' },
               h('div', { className: 'sw-vc-reader-h' },
                 h('div', { className: 'sw-vc-reader-hl' },
@@ -2291,8 +2363,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       h('button', { type: 'button', className: 'sw-x', onClick: props.onBack, title: '关闭内容版本', 'aria-label': '关闭弹层' }, '×'),
     ),
     tab === 'nodes' ? nodeTab : mergeTab,
-    /** 节点版本统一对比宽弹窗：正文/Word 修订 + 章节内嵌 SVG + 独立 SVG/图片共用同一个 sw-sheet-cmp */
-    cmpOpen && (isPreviewImageFile || cmpText != null)
+    /** 节点/封面版本统一对比宽弹窗：正文/Word 修订 + 封面双版仿真对照 + 独立 SVG/图片共用 sw-sheet-cmp */
+    cmpOpen && (isCoverNode || isPreviewImageFile || cmpText != null)
       ? (() => {
         const cmpVersionOptions = buildCompareVersionOptions(detail?.versions ?? [], detail?.current, detail?.confirmed)
         const handleCmpLeft = (nextA: number): void => {
@@ -2327,7 +2399,22 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           },
             h('div', { className: 'sw-sheet-b' },
               h('div', { className: 'sw-cmp-body' },
-                isPreviewImageFile
+                isCoverNode
+                  ? h(VersionCoverComparePanel, {
+                    dir: props.dir,
+                    leftVersion: cmpA,
+                    rightVersion: cmpB,
+                    versions,
+                    versionOptions: cmpVersionOptions,
+                    onChangeLeft: handleCmpLeft,
+                    onChangeRight: handleCmpRight,
+                    onSwap: handleCmpSwap,
+                    onClose: () => setCmpOpen(false),
+                    fullscreen: !isCompactMobile && cmpFullscreen,
+                    onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                    compact: isCompactMobile,
+                  })
+                  : isPreviewImageFile
                   ? h(VersionSvgComparePanel, {
                     dir: props.dir,
                     unitId: sel,

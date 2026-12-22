@@ -140,6 +140,11 @@ export function CoverInteractivePreview(props: {
   useEffect(() => () => {
     if (toastTimerRef.current != null) clearTimeout(toastTimerRef.current)
   }, [])
+  useEffect(() => {
+    setUploadedImgUrls((prev) => (prev.size === 0 ? prev : new Map()))
+    setActiveIdRaw(null)
+    setBlockCtxMenu(null)
+  }, [props.dir, props.uploadId])
   useLayoutEffect(() => {
     if (blockCtxMenu == null) return
     const el = blockCtxMenuRef.current
@@ -591,10 +596,23 @@ export function CoverInteractivePreview(props: {
   const canUploadImage = props.onUploadImage != null || (props.dir != null && props.dir.trim() !== '')
   const mergedImageUrls = useMemo(() => {
     if (uploadedImgUrls.size === 0) return hints.imageUrls
+    const activePaths = new Set<string>()
+    for (const b of blocks) {
+      if (b.kind !== 'image') continue
+      const norm = b.path.trim().replace(/\\/g, '/')
+      if (norm === '') continue
+      activePaths.add(norm)
+      const base = norm.replace(/^.*\//, '')
+      if (base !== '') activePaths.add(base)
+    }
     const next = new Map(hints.imageUrls)
-    for (const [k, v] of uploadedImgUrls.entries()) next.set(k, v)
+    for (const [k, v] of uploadedImgUrls.entries()) {
+      const normK = k.trim().replace(/\\/g, '/')
+      if (!activePaths.has(normK)) continue
+      if (!next.has(k)) next.set(k, v)
+    }
     return next
-  }, [hints.imageUrls, uploadedImgUrls])
+  }, [blocks, hints.imageUrls, uploadedImgUrls])
 
   const handleReplaceImage = async (file: File, target: CoverImageBlock): Promise<void> => {
     if (!canUploadImage || imgBusy) return

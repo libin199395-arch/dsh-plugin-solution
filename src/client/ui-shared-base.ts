@@ -1806,6 +1806,10 @@ export function RotatedImage(props: RotatedImageProps): unknown {
   onLoadRef.current = props.onLoad
 
   useLayoutEffect(() => {
+    setNatSize(null)
+  }, [props.src])
+
+  useLayoutEffect(() => {
     if (!isQuarter) return
     const img = imgRef.current
     if (img != null && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {

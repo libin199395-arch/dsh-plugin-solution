@@ -11,9 +11,14 @@ import { writeFileSyncRetry } from '../fsretry.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import {
-  ensureFirstVersion, isFileArtifactOutput, isSafeVersionId,
+  COVER_VERSION_UNIT_ID, ensureFirstVersion, isCoverVersionUnitId, isFileArtifactOutput, isSafeVersionId,
   listVersions, readVersionBytes, rollbackVersion, updateVersionNote, versionsDir, versionsOverview,
 } from '../versions.js'
+import {
+  coverVersionOverviewStat, ensureInitialCoverVersion, listCoverVersions,
+  readCoverVersion, readCoverVersionAsset, restoreProjectCoverVersion, updateCoverVersionNote,
+  type CoverVersionAsset,
+} from '../coverversions.js'
 import {
   findMergeVersion, listMergeVersions, mergeDocxAbs, mergeDocxBaseName,
   mergeMergedPath, mergeSpecPath, readMergeVersion, restoreMergeVersion,
@@ -29,6 +34,8 @@ import {
   SAFE_OPEN_EXTS, errText, isUncPath, openFileWithSystem, projectOf, readBody, sameOrigin,
   sendErr, sendJson, shouldUseClientBridge, targetOf, type RouteDeps, type RouteHandler,
 } from './shared.js'
+import { coverImageMimeOf, renderCoverVersionPreviewLines } from './covers.js'
+import { invalidateStateSnapshot } from './state.js'
 import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
 
 export interface VersionsCtx {
@@ -259,6 +266,9 @@ export interface ProjectUnitVersionListItem {
   attempt: number
   outcome: string
   note?: string
+  coverId?: string
+  coverName?: string
+  assetCount?: number
   mediaSnapshots?: Array<{ rel: string; sha1: string }>
 }
 
@@ -270,16 +280,50 @@ export type ListProjectUnitVersionsResult =
       output?: string
       isFile: boolean
       isForm: boolean
+      isCover?: boolean
       current: number
       confirmed: number | null
       versions: ProjectUnitVersionListItem[]
     }
   | { ok: false; status: number; error: string }
 
-/** 同源共享：列出单节全部历史版本（支持懒补 v1） */
+/** 同源共享：列出单节（或项目文档封面）全部历史版本（支持懒补 v1） */
 export async function listProjectUnitVersions(project: string, id: string): Promise<ListProjectUnitVersionsResult> {
   if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
   if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  if (isCoverVersionUnitId(id)) {
+    return await withLock(project, () => {
+      try {
+        ensureInitialCoverVersion(project)
+        const idx = listCoverVersions(project)
+        return {
+          ok: true as const,
+          id: COVER_VERSION_UNIT_ID,
+          title: '文档封面',
+          output: '_源/封面.md',
+          isFile: false,
+          isForm: false,
+          isCover: true,
+          current: idx.currentVersion,
+          confirmed: null,
+          versions: idx.versions.map((v) => ({
+            n: v.n,
+            sha1: v.sha1,
+            bytes: v.bytes,
+            at: v.at,
+            attempt: 0,
+            outcome: v.outcome,
+            ...(v.note !== undefined ? { note: v.note } : {}),
+            coverId: v.coverId,
+            coverName: v.coverName,
+            assetCount: v.assets.length,
+          })),
+        }
+      } catch (e) {
+        return { ok: false as const, status: 500, error: '读取文档封面版本失败：' + errText(e) }
+      }
+    })
+  }
   return await withLock(project, () => {
     let loaded
     try { loaded = load(project) } catch (e) {
@@ -329,22 +373,54 @@ export type ReadProjectUnitVersionResult =
   | {
       ok: true
       binary: boolean
+      isCover?: boolean
       n: number
       sha1: string
       bytes: number
       at: string
       outcome: string
       note?: string
+      coverId?: string
+      coverName?: string
+      assetCount?: number
+      assets?: CoverVersionAsset[]
       output?: string
       text?: string
     }
   | { ok: false; status: number; error: string }
 
-/** 同源共享：读取单节指定历史版本正文（非文本返回 binary: true 元信息） */
+/** 同源共享：读取单节（或项目文档封面）指定历史版本正文（非文本返回 binary: true 元信息） */
 export async function readProjectUnitVersion(project: string, id: string, n: number): Promise<ReadProjectUnitVersionResult> {
   if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
   if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
   if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  if (isCoverVersionUnitId(id)) {
+    return await withLock(project, () => {
+      try {
+        const ver = readCoverVersion(project, n)
+        if (ver == null) return { ok: false as const, status: 404, error: '文档封面历史版本不存在：v' + String(n) }
+        return {
+          ok: true as const,
+          binary: false,
+          isCover: true,
+          n: ver.entry.n,
+          sha1: ver.entry.sha1,
+          bytes: ver.entry.bytes,
+          at: ver.entry.at,
+          outcome: ver.entry.outcome,
+          ...(ver.entry.note !== undefined ? { note: ver.entry.note } : {}),
+          coverId: ver.entry.coverId,
+          coverName: ver.entry.coverName,
+          assetCount: ver.entry.assets.length,
+          assets: ver.entry.assets,
+          output: '_源/封面.md',
+          text: ver.md,
+        }
+      } catch (e) {
+        return { ok: false as const, status: 500, error: '读取文档封面版本失败：' + errText(e) }
+      }
+    })
+  }
   return await withLock(project, () => {
     let loaded
     try { loaded = load(project) } catch (e) {
@@ -375,6 +451,7 @@ export type RestoreProjectUnitVersionResult =
   | {
       ok: true
       unchanged: boolean
+      isCover?: boolean
       from: number
       to: number
       n?: number
@@ -383,21 +460,52 @@ export type RestoreProjectUnitVersionResult =
       output?: string
       pruned?: number[]
       restoredMedia?: string[]
+      coverId?: string
+      coverName?: string
+      restoredAssets?: string[]
     }
   | { ok: false; status: number; error: string; errors?: unknown[] }
 
-/** 同源共享：将单节受控回滚至历史版本 n（写成新版本 outcome=restore，含表单节点同步还原逻辑） */
+/** 同源共享：将单节（或项目文档封面）受控回滚至历史版本 n（写成新版本 outcome=restore） */
 export async function restoreProjectUnitVersion(
   project: string,
   id: string,
   n: number,
-  opts?: { note?: string; scenarioRoots?: string[] },
+  opts?: { note?: string; scenarioRoots?: string[]; cloudDaemon?: { notifyLocalProjectWrite?: (projectDir: string) => void } },
 ): Promise<RestoreProjectUnitVersionResult> {
   if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
   if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（要回滚到的版本号，从 1 开始）' }
   if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
   const rawNote = typeof opts?.note === 'string' ? opts.note.trim() : ''
   const restoreNote = rawNote !== '' ? rawNote : ('回滚自 v' + String(n))
+  if (isCoverVersionUnitId(id)) {
+    return await withLock(project, () => {
+      try {
+        const restored = restoreProjectCoverVersion(project, n, { note: restoreNote })
+        invalidateStateSnapshot(project)
+        try { opts?.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
+        appendEvent(project, { kind: 'unit_version_restore', id: COVER_VERSION_UNIT_ID, from: n, to: restored.entry.n })
+        return {
+          ok: true as const,
+          unchanged: false,
+          isCover: true,
+          from: restored.restoredFrom,
+          to: restored.entry.n,
+          n: restored.entry.n,
+          sha1: restored.entry.sha1,
+          bytes: restored.entry.bytes,
+          output: '_源/封面.md',
+          coverId: restored.coverId,
+          coverName: restored.coverName,
+          restoredAssets: restored.restoredAssets,
+          restoredMedia: restored.restoredAssets,
+        }
+      } catch (e) {
+        const msg = errText(e)
+        return { ok: false as const, status: msg.includes('不存在') ? 404 : 500, error: msg }
+      }
+    })
+  }
   return await withLock(project, () => {
     let loaded
     try { loaded = load(project) } catch (e) {
@@ -464,7 +572,7 @@ export type UpdateProjectUnitVersionNoteResult =
   | { ok: true; id: string; n: number; note: string }
   | { ok: false; status: number; error: string }
 
-/** 同源共享：为单节指定历史版本补写或修改备注（空串表示清空备注） */
+/** 同源共享：为单节（或项目文档封面）指定历史版本补写或修改备注（空串表示清空备注） */
 export async function updateProjectUnitVersionNote(
   project: string,
   id: string,
@@ -474,6 +582,16 @@ export async function updateProjectUnitVersionNote(
   if (id === '') return { ok: false, status: 400, error: '需要 id（节点 id）' }
   if (!Number.isInteger(n) || n < 1) return { ok: false, status: 400, error: '需要 n（版本号，从 1 开始）' }
   if (!isSafeVersionId(id)) return { ok: false, status: 400, error: '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id }
+  if (isCoverVersionUnitId(id)) {
+    return await withLock(project, () => {
+      const r = updateCoverVersionNote(project, n, note)
+      if (!r.ok) {
+        return { ok: false as const, status: r.error.includes('不存在') ? 404 : 500, error: r.error }
+      }
+      appendEvent(project, { kind: 'unit_version_note', id: COVER_VERSION_UNIT_ID, n: r.n, note: r.note })
+      return { ok: true as const, id: COVER_VERSION_UNIT_ID, n: r.n, note: r.note }
+    })
+  }
   return await withLock(project, () => {
     let loaded
     try { loaded = load(project) } catch (e) {
@@ -516,11 +634,34 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         try {
           const loaded = load(project)
           const ov = versionsOverview(project, loaded.board)
+          const coverStat = coverVersionOverviewStat(project)
+          const coverNode = {
+            id: COVER_VERSION_UNIT_ID,
+            title: '文档封面',
+            parent: null,
+            parentTitle: '',
+            status: 'done',
+            confirmed: false,
+            hasOutput: true,
+            figure: false,
+            form: false,
+            isCover: true,
+            current: coverStat.current,
+            confirmedVersion: null,
+            count: coverStat.count,
+            bytes: coverStat.bytes,
+            lastAt: coverStat.lastAt,
+            lastOutcome: coverStat.lastOutcome,
+            ...(coverStat.lastNote !== undefined ? { lastNote: coverStat.lastNote } : {}),
+            ...(coverStat.notes.length > 0 ? { notes: coverStat.notes } : {}),
+          }
           return sendJson(res, 200, {
             ok: true,
             version: loaded.board.version,
             errors: loaded.errors,
-            ...ov,
+            nodes: [coverNode, ...ov.nodes],
+            totalVersions: ov.totalVersions + coverStat.count,
+            totalBytes: ov.totalBytes + coverStat.bytes,
           })
         } catch (e) {
           const code = (e as { code?: string }).code
@@ -772,6 +913,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           output: r.output,
           isFile: r.isFile,
           isForm: r.isForm,
+          ...(r.isCover === true ? { isCover: true } : {}),
           current: r.current,
           confirmed: r.confirmed,
           versions: r.versions,
@@ -790,6 +932,37 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         if (r.binary) {
           return sendJson(res, 200, {
             ok: true, binary: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, output: r.output,
+          })
+        }
+        if (r.isCover === true) {
+          const wantPreview = u.searchParams.get('preview') === '1'
+          const renderMode = u.searchParams.get('renderMode') === 'placeholder' ? 'placeholder' : 'values'
+          const pv = wantPreview
+            ? renderCoverVersionPreviewLines(
+              project,
+              r.text ?? '',
+              r.assets ?? [],
+              r.n,
+              renderMode,
+              deps.scenarioRoots,
+              deps.dataRoot,
+            )
+            : null
+          return sendJson(res, 200, {
+            ok: true,
+            isCover: true,
+            n: r.n,
+            sha1: r.sha1,
+            bytes: r.bytes,
+            at: r.at,
+            outcome: r.outcome,
+            ...(r.note !== undefined ? { note: r.note } : {}),
+            coverId: r.coverId ?? '',
+            coverName: r.coverName ?? '',
+            assetCount: r.assetCount ?? 0,
+            output: r.output,
+            text: r.text ?? '',
+            ...(pv != null ? { lines: pv.lines, warnings: pv.warnings } : {}),
           })
         }
         return sendJson(res, 200, {
@@ -814,6 +987,36 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         if (id === '') return sendErr(res, 400, '需要 id（节点 id）')
         if (!isSafeVersionId(id)) return sendErr(res, 400, '节点 id 含路径分隔符或非法字符，不能当版本目录名：' + id)
         if (!Number.isInteger(n) || n < 1) return sendErr(res, 400, '需要 n（版本号，从 1 开始）')
+
+        if (isCoverVersionUnitId(id)) {
+          let decodedName = rawRel
+          if (rawRel.includes('%')) {
+            try { decodedName = decodeURIComponent(rawRel) } catch { return sendErr(res, 400, 'rel URL 编码非法') }
+          }
+          const cleanName = decodedName.trim()
+          if (cleanName === '' || cleanName.includes('/') || cleanName.includes('\\') || cleanName.includes('..') || cleanName.startsWith('.') || /[\u0000-\u001f]/.test(cleanName)) {
+            return sendErr(res, 403, '路径越界：封面历史图片仅允许安全文件名')
+          }
+          const hit = readCoverVersionAsset(project, n, cleanName)
+          if (hit == null) return sendErr(res, 404, '历史版本封面图片不存在：' + cleanName)
+          const mime = coverImageMimeOf(hit.ext)
+          if (mime === '') return sendErr(res, 400, '不支持的图片类型：' + cleanName)
+          const etag = 'W/"' + hit.asset.sha1.slice(0, 16) + '-' + String(hit.buf.length) + '"'
+          const headers: Record<string, string> = {
+            'cache-control': 'private, no-cache',
+            etag,
+            'x-content-type-options': 'nosniff',
+            ...(hit.ext === '.svg' ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
+          }
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, headers)
+            res.end('')
+            return
+          }
+          res.writeHead(200, { 'content-type': mime, ...headers })
+          res.end(hit.buf)
+          return
+        }
 
         let loaded
         try { loaded = load(project) } catch (e) {
@@ -1061,7 +1264,11 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         const n = Number(body.n)
         const rawNote = typeof body.note === 'string' ? body.note.trim() : ''
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const r = await restoreProjectUnitVersion(project, id, n, { note: rawNote, scenarioRoots: deps.scenarioRoots })
+        const r = await restoreProjectUnitVersion(project, id, n, {
+          note: rawNote,
+          scenarioRoots: deps.scenarioRoots,
+          cloudDaemon: deps.cloudDaemon,
+        })
         if (!r.ok) return sendErr(res, r.status, r.error, r.errors != null ? { errors: r.errors } : undefined)
         if (r.unchanged) {
           return sendJson(res, 200, {
@@ -1071,6 +1278,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         return sendJson(res, 200, {
           ok: true, unchanged: false, from: r.from, to: r.to, n: r.n,
           sha1: r.sha1, bytes: r.bytes, output: r.output, pruned: r.pruned,
+          ...(r.isCover === true ? { isCover: true, coverId: r.coverId, coverName: r.coverName, restoredAssets: r.restoredAssets } : {}),
           ...(r.restoredMedia != null ? { restoredMedia: r.restoredMedia } : {}),
         })
       },

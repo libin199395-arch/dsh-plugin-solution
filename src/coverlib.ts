@@ -23,6 +23,7 @@ import { writeFileSyncRetry } from './fsretry.js'
 import { COVER_REL, DEFAULT_COVER_SEED } from './covers.js'
 import { collectProjectFormCatalog, expandFormTablesInCoverLines } from './cover.js'
 import { parseCoverMd, renderCoverLines, type CoverMdLine } from './covermd.js'
+import { archiveProjectCoverVersion, ensureInitialCoverVersion } from './coverversions.js'
 
 /** 项目封面 MD（相对项目根） */
 export const COVER_MD_REL = '_源/封面.md'
@@ -262,6 +263,52 @@ const assetNameSafe = (name: string): boolean => name !== '' && basename(name) =
 const COVER_IMG_LINE_RE = /^([【〖](?:封面图片|封面背景|背景图片|封面水印|封面页眉图片|页眉图片|封面页脚图片|页脚图片)(?:[|｜][^【】〖〗]*)?[】〗]\s*)([^|｜\r\n]+)(.*)$/gm
 const MD_IMG_RE = /(!\[[^\]]*\]\()([^)\r\n]+)(\))/g
 
+function extractScopedAssetFile(rawPath: string, prefix: string): string | null {
+  const norm = rawPath.trim().replace(/^<|>$/g, '').replace(/\\/g, '/').replace(/^\.\//, '')
+  const scope = prefix.replace(/\\/g, '/').replace(/\/+$/, '') + '/'
+  if (!norm.startsWith(scope)) return null
+  const file = norm.slice(scope.length)
+  if (file.includes('/') || !assetNameSafe(file)) return null
+  return file
+}
+
+function collectReferencedCoverAssets(md: string, prefix: string): Set<string> {
+  const referenced = new Set<string>()
+  for (const line of parseCoverMd(md).lines) {
+    if (line.kind !== 'image' || line.image == null) continue
+    const file = extractScopedAssetFile(line.image, prefix)
+    if (file != null) referenced.add(file)
+  }
+  for (const m of md.matchAll(MD_IMG_RE)) {
+    const raw = (m[2] ?? '').trim().replace(/\s+["'][^"']*["']\s*$/, '')
+    const file = extractScopedAssetFile(raw, prefix)
+    if (file != null) referenced.add(file)
+  }
+  return referenced
+}
+
+function pruneUnusedAssetsDir(assetsDir: string, referencedFiles: ReadonlySet<string>): void {
+  if (!existsSync(assetsDir)) return
+  let entries: string[]
+  try { entries = readdirSync(assetsDir) } catch { return }
+  const referencedLower = process.platform === 'win32'
+    ? new Set(Array.from(referencedFiles, (f) => f.toLowerCase()))
+    : null
+  for (const name of entries) {
+    if (!assetNameSafe(name)) continue
+    const kept = referencedLower != null
+      ? referencedLower.has(name.toLowerCase())
+      : referencedFiles.has(name)
+    if (kept) continue
+    const full = join(assetsDir, name)
+    try {
+      const st = statSync(full)
+      if (!st.isFile()) continue
+      rmSync(full, { force: true })
+    } catch { /* 清理失败不阻断保存 */ }
+  }
+}
+
 function allocateUniqueCoverName(dataRoot: string, baseName: string): string {
   const existing = new Set(listCovers(dataRoot).map((c) => c.name))
   if (!existing.has(baseName)) return baseName
@@ -404,6 +451,7 @@ export function saveCoverFromProject(
       }
     }
     const cover = updateCover(assetRoot, existing.id, { name: rawName, md: rewrittenMd })
+    pruneUnusedAssetsDir(assetsDir, collectReferencedCoverAssets(rewrittenMd, 'assets'))
     return {
       cover,
       covers: listCovers(assetRoot),
@@ -448,7 +496,8 @@ export function saveProjectCover(
   dataRoot: string,
   type: string,
   md: string,
-): { id: string; name: string; md: string } {
+  opts?: { outcome?: 'save' | 'switch'; note?: string },
+): { id: string; name: string; md: string; version?: number } {
   const rawType = String(type ?? '').trim()
   const prevJson = readCoverJson(project)
   const prevType = String(prevJson?.type ?? '').trim()
@@ -460,6 +509,8 @@ export function saveProjectCover(
   }
   let text = normalizeMd(md)
   if (parseCoverMd(text).lines.length === 0) throw new CoverLibError(400, '封面 MD 解析不出任何块（只有空行/注释不算）')
+  // 任何覆写或拷贝新图片前，先把磁盘已有旧封面拍成 v1，确保首次切换也能完整回退
+  ensureInitialCoverVersion(project)
   if (entry != null) {
     const dir = join(project, ...COVER_ASSET_REL.split('/'))
     const assets = new Set<string>()
@@ -502,7 +553,26 @@ export function saveProjectCover(
     type: savedId,
     ...(savedName !== '' ? { name: savedName } : {}),
   }, null, 2), 'utf8')
-  return { id: savedId, name: savedName, md: text }
+  pruneUnusedAssetsDir(
+    join(project, ...COVER_ASSET_REL.split('/')),
+    collectReferencedCoverAssets(text, COVER_ASSET_REL),
+  )
+  const isSwitch = opts?.outcome === 'switch'
+    || (opts?.outcome == null && entry != null && prevType !== '' && entry.id !== prevType)
+  const outcome: 'save' | 'switch' = isSwitch ? 'switch' : 'save'
+  const defaultNote = isSwitch && savedName !== '' ? `切换封面模板：${savedName}` : undefined
+  const archived = archiveProjectCoverVersion(project, {
+    outcome,
+    note: opts?.note ?? defaultNote,
+    coverId: savedId,
+    coverName: savedName,
+  })
+  return {
+    id: savedId,
+    name: savedName,
+    md: text,
+    ...(archived != null ? { version: archived.entry.n } : {}),
+  }
 }
 
 export interface ResolvedCoverLines {

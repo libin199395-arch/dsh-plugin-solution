@@ -4,7 +4,8 @@
  * 包含：GET/POST /cover、/cover/preview、/cover/import、/cover/update、/cover/save-from-project、/cover/delete、/cover/asset。
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
+import { outputAbs } from '../artifact.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import { load, withLock } from '../store.js'
 import { ensureCoverDefaults } from '../docgen.js'
@@ -15,9 +16,11 @@ import { parseScenario, resolveFrom, scanScenarioRoots, type Scenario } from '..
 import type { Unit, UnitForm } from '../schema.js'
 import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
 import {
-  CoverLibError, createCover, deleteCover, listCovers, newCoverId, readCover,
+  CoverLibError, coversRoot, createCover, deleteCover, listCovers, newCoverId, readCover,
   resolveCoverPreview, saveCoverFromProject, saveProjectCover, updateCover,
 } from '../coverlib.js'
+import { listCoverVersions } from '../coverversions.js'
+import { COVER_VERSION_UNIT_ID } from '../versions.js'
 import { coverLineText, parseCoverMd, renderCoverLines, type CoverMdLine } from '../covermd.js'
 import { importCoverDocx } from '../coverimport.js'
 import { buildDocVars } from '../cover.js'
@@ -39,6 +42,8 @@ export function coverStateOf(project: string, stateDir: string, type: string): {
   md: string
   lines: ReturnType<typeof coverPreviewLines>
   warnings: string[]
+  currentVersion: number
+  versionCount: number
 } {
   const covers = listCovers(stateDir)
   const vars = coverPreviewVarsOf(project)
@@ -49,13 +54,24 @@ export function coverStateOf(project: string, stateDir: string, type: string): {
   }
   const id = data.id ?? ''
   const name = data.name ?? (covers.find((c) => c.id === id)?.name ?? covers.find((c) => c.name === type)?.name ?? '')
+  let currentVersion = 0
+  let versionCount = 0
+  if (project !== '') {
+    try {
+      const idx = listCoverVersions(project, { readonly: true })
+      currentVersion = idx.currentVersion
+      versionCount = idx.versions.length
+    } catch { /* ignore */ }
+  }
   return {
     covers,
     current: name === '' && id === '' ? null : { id, name },
     source: data.source,
     md: data.md,
-    lines: coverPreviewLines(project, data.source, id || (covers.find((c) => c.name === type)?.id ?? ''), data.lines),
+    lines: coverPreviewLines(project, data.source, id || (covers.find((c) => c.name === type)?.id ?? ''), data.lines, stateDir),
     warnings: data.warnings,
+    currentVersion,
+    versionCount,
   }
 }
 
@@ -66,8 +82,88 @@ export function coverPreviewVarsOf(project: string): Record<string, unknown> {
   return vars
 }
 
-/**
- * 预览行 → 前端可直接用的形状：图片换成 URL（项目图走 /content/media，库图走 /cover/asset）。
+/** 为封面图片 URL 拼接确定性文件指纹版本参数（同文件未变可命中缓存，切换/覆盖后立即击穿旧图缓存） */
+function coverImageVersionQuery(absPath: string): string {
+  if (absPath === '') return ''
+  try {
+    const st = statSync(absPath)
+    if (!st.isFile()) return ''
+    return '&v=' + String(Math.round(st.mtimeMs)) + '-' + String(st.size)
+  } catch {
+    return ''
+  }
+}
+
+/** 封面图片静态流 MIME 映射（/cover/asset 与统一 /unit/version/media 封面分支共用） */
+export function coverImageMimeOf(rawExt: string): string {
+  const ext = rawExt.replace(/^\./, '').toLowerCase()
+  return ext === 'png' ? 'image/png'
+    : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
+      : ext === 'gif' ? 'image/gif'
+        : ext === 'webp' ? 'image/webp'
+          : ext === 'bmp' ? 'image/bmp'
+            : ext === 'tif' || ext === 'tiff' ? 'image/tiff'
+              : ext === 'svg' ? 'image/svg+xml'
+                : ''
+}
+
+/** 同源复用：按项目表单变量渲染历史封面版本预览行（历史图 URL 统一走 /unit/version/media） */
+export function renderCoverVersionPreviewLines(
+  project: string,
+  md: string,
+  assets: ReadonlyArray<{ rel: string; fileName: string; sha1: string }>,
+  versionNum: number,
+  renderMode: 'values' | 'placeholder',
+  scenarioRoots: string[],
+  dataRoot?: string,
+): { lines: Array<CoverMdLine & { imageUrl?: string; label?: string }>; warnings: string[] } {
+  const parsed = parseCoverMd(md)
+  const expandWarnings: string[] = []
+  let baseLines: CoverMdLine[]
+  let renderWarnings: string[] = []
+  if (renderMode === 'placeholder') {
+    baseLines = parsed.lines
+  } else {
+    const vars = coverPreviewVarsOf(project)
+    const catalog = collectFormCatalogForRoute(project, scenarioRoots, dataRoot)
+    const expanded = expandFormTablesInCoverLines(parsed.lines, catalog, 'preview', expandWarnings)
+    const mergedVars: Record<string, unknown> = { ...vars }
+    for (const f of catalog.fields) {
+      if (f.value !== '' && (mergedVars[f.key] == null || String(mergedVars[f.key]).trim() === '')) {
+        mergedVars[f.key] = f.value
+      }
+    }
+    const rendered = renderCoverLines(expanded, { vars: mergedVars, preview: true })
+    baseLines = rendered.lines
+    renderWarnings = rendered.warnings
+  }
+  const byRel = new Map<string, { rel: string; fileName: string; sha1: string }>()
+  const byName = new Map<string, { rel: string; fileName: string; sha1: string }>()
+  for (const a of assets) {
+    const norm = a.rel.replace(/\\/g, '/').replace(/^\.\//, '')
+    byRel.set(norm, a)
+    if (!byName.has(a.fileName)) byName.set(a.fileName, a)
+  }
+  const lines = baseLines.map((l) => {
+    const label = coverLineText(l)
+    if (l.kind !== 'image' || l.image == null || l.image.trim() === '') return { ...l, label }
+    const norm = l.image.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    const asset = byRel.get(norm) ?? byName.get(basename(norm))
+    if (asset == null) return { ...l, label }
+    const imageUrl = ROUTE_PREFIX + '/unit/version/media?dialog=' + encodeURIComponent(project)
+      + '&id=' + encodeURIComponent(COVER_VERSION_UNIT_ID)
+      + '&n=' + String(versionNum)
+      + '&rel=' + encodeURIComponent(asset.fileName)
+      + '&vsha=' + encodeURIComponent(asset.sha1.slice(0, 8))
+    return { ...l, label, imageUrl }
+  })
+  return {
+    lines,
+    warnings: [...parsed.warnings, ...expandWarnings, ...renderWarnings],
+  }
+}
+
+/** 预览行 → 前端可直接用的形状：图片换成 URL（项目图走 /content/media，库图走 /cover/asset）。
  * 变量已在 `resolveCoverPreview` 里按预览口径渲染（缺值显示〔未填：key〕）。
  */
 export function coverPreviewLines(
@@ -75,18 +171,29 @@ export function coverPreviewLines(
   source: 'project' | 'library' | 'preset' | 'none',
   id: string,
   lines: CoverMdLine[],
+  assetRoot?: string,
 ): Array<CoverMdLine & { imageUrl?: string; label?: string }> {
   return lines.map((l) => {
     const label = coverLineText(l)
     if (l.kind !== 'image' || l.image == null || l.image.trim() === '') return { ...l, label }
     const p = l.image.replace(/\\/g, '/')
     if (source === 'project') {
-      const url = ROUTE_PREFIX + '/content/media?dialog=' + encodeURIComponent(project) + '&rel=' + encodeURIComponent(p)
+      const abs = outputAbs(project, p)
+      const url = ROUTE_PREFIX + '/content/media?dialog=' + encodeURIComponent(project)
+        + '&rel=' + encodeURIComponent(p)
+        + coverImageVersionQuery(abs)
       return { ...l, label, imageUrl: url }
     }
     const m = /^assets\/([^/]+)$/.exec(p)
     if (m == null || id === '') return { ...l, label }
-    const url = ROUTE_PREFIX + '/cover/asset?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(m[1])
+    const fileName = m[1]
+    const libAbs = assetRoot != null && assetRoot.trim() !== ''
+      && !id.includes('/') && !id.includes('\\') && !fileName.startsWith('.')
+      ? join(coversRoot(assetRoot), id, 'assets', fileName)
+      : ''
+    const url = ROUTE_PREFIX + '/cover/asset?id=' + encodeURIComponent(id)
+      + '&name=' + encodeURIComponent(fileName)
+      + coverImageVersionQuery(libAbs)
     return { ...l, label, imageUrl: url }
   })
 }
@@ -249,7 +356,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
             name: entry.name,
             current: { id: entry.id, name: entry.name },
             md: entry.md,
-            lines: coverPreviewLines('', 'library', entry.id, rendered.lines),
+            lines: coverPreviewLines('', 'library', entry.id, rendered.lines, assetRoot),
             warnings: [...parsed.warnings, ...rendered.warnings],
           })
         } catch (e) {
@@ -268,10 +375,15 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         const type = typeof body.type === 'string' ? body.type.trim() : ''
         const md = typeof body.md === 'string' ? body.md : ''
+        const note = typeof body.note === 'string' ? body.note : undefined
+        const outcome = body.outcome === 'switch' ? 'switch' : (body.outcome === 'save' ? 'save' : undefined)
         if (md.length > 200_000) return sendErr(res, 413, '封面 MD 太长（上限 200KB）')
         return await withLock(project, () => {
           try {
-            const saved = saveProjectCover(project, assetRoot, type, md)
+            const saved = saveProjectCover(project, assetRoot, type, md, {
+              ...(outcome != null ? { outcome } : {}),
+              ...(note !== undefined ? { note } : {}),
+            })
             invalidateStateSnapshot(project)
             try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
             const state = coverStateOf(project, assetRoot, saved.id !== '' ? saved.id : type)
@@ -312,7 +424,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
           return sendJson(res, 200, {
             ok: true,
             md,
-            lines: coverPreviewLines(project, src, cid, parsed.lines),
+            lines: coverPreviewLines(project, src, cid, parsed.lines, assetRoot),
             warnings: [...parsed.warnings],
           })
         }
@@ -327,7 +439,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
         return sendJson(res, 200, {
           ok: true,
           md,
-          lines: coverPreviewLines(project, src, cid, rendered.lines),
+          lines: coverPreviewLines(project, src, cid, rendered.lines, assetRoot),
           warnings: [...parsed.warnings, ...expandWarnings, ...rendered.warnings],
         })
       },
@@ -383,7 +495,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
               warnings: [...imported.warnings, ...rendered.warnings],
               stats: imported.stats,
               covers: listCovers(assetRoot),
-              lines: coverPreviewLines(project, 'library', meta.id, rendered.lines),
+              lines: coverPreviewLines(project, 'library', meta.id, rendered.lines, assetRoot),
             })
           } catch (e) {
             if (e instanceof CoverLibError) return sendErr(res, e.status, e.message)
@@ -420,7 +532,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
               cover: meta,
               covers: listCovers(assetRoot),
               md: nextMd,
-              lines: coverPreviewLines('', 'library', meta.id, rendered.lines),
+              lines: coverPreviewLines('', 'library', meta.id, rendered.lines, assetRoot),
               warnings: [...parsed.warnings, ...rendered.warnings],
             })
           } catch (e) {
@@ -495,14 +607,7 @@ export function createCoversHandlers(ctx: CoversCtx): RouteHandler[] {
         if (entry == null) return sendErr(res, 404, '封面不存在：' + id)
         const abs = join(entry.dir, 'assets', name)
         const ext = (/\.([a-z0-9]+)$/i.exec(abs)?.[1] ?? '').toLowerCase()
-        const mime = ext === 'png' ? 'image/png'
-          : ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
-            : ext === 'gif' ? 'image/gif'
-              : ext === 'webp' ? 'image/webp'
-                : ext === 'bmp' ? 'image/bmp'
-                  : ext === 'tif' || ext === 'tiff' ? 'image/tiff'
-                    : ext === 'svg' ? 'image/svg+xml'
-                      : ''
+        const mime = coverImageMimeOf(ext)
         if (mime === '') return sendErr(res, 400, '不支持的图片类型：' + name)
         try {
           const st = statSync(abs)

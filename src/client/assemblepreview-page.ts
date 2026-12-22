@@ -585,7 +585,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         ...bgImages.map((l, i) => (
           l.imageUrl != null && l.imageUrl !== ''
             ? h(RotatedImage, {
-              key: 'bg-' + String(i),
+              key: 'bg-' + String(i) + '-' + l.imageUrl,
               src: l.imageUrl,
               alt: '封面背景',
               rotate: l.rotate,
@@ -607,7 +607,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { key: 'hdr-img-' + String(i) + '-' + l.imageUrl, src: l.imageUrl, alt: '封面页眉图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[页眉图] ' + String(l.image ?? ''))),
               )
             }),
@@ -625,7 +625,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { key: 'ftr-img-' + String(i) + '-' + l.imageUrl, src: l.imageUrl, alt: '封面页脚图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[页脚图] ' + String(l.image ?? ''))),
               )
             }),
@@ -704,7 +704,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 style: l.align != null ? { textAlign: l.align === 'both' ? 'justify' : l.align } : undefined,
               },
                 l.imageUrl != null && l.imageUrl !== ''
-                  ? h(RotatedImage, { src: l.imageUrl, alt: '封面图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { key: 'body-img-' + String(i) + '-' + l.imageUrl, src: l.imageUrl, alt: '封面图片', rotate: l.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, l.label ?? ('[图片] ' + String(l.image ?? ''))),
               )
             }

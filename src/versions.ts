@@ -29,6 +29,28 @@ export const VERSION_LIMIT = 30
 /** 版本修改备注上限字数 */
 export const VERSION_NOTE_MAX_LEN = 500
 
+/** 项目「文档封面」在统一版本管理体系中的固定虚拟节点 ID */
+export const COVER_VERSION_UNIT_ID = '__project_cover__'
+
+/** 判断节点 ID 是否指向项目「文档封面」虚拟版本项 */
+export function isCoverVersionUnitId(id: string): boolean {
+  return String(id ?? '').trim() === COVER_VERSION_UNIT_ID
+}
+
+const COVER_VERSION_ALIAS_SET = new Set([
+  COVER_VERSION_UNIT_ID,
+  'cover',
+  '封面',
+  '文档封面',
+  '项目封面',
+])
+
+/** 判断用户或助手传入的节点标识/别名是否指向项目「文档封面」 */
+export function isCoverVersionAlias(query: string): boolean {
+  const clean = String(query ?? '').trim().toLowerCase()
+  return clean !== '' && COVER_VERSION_ALIAS_SET.has(clean)
+}
+
 export const VERSION_OUTCOMES = ['ok', 'check', 'restore', 'manual'] as const
 export type VersionOutcome = (typeof VERSION_OUTCOMES)[number]
 

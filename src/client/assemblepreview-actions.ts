@@ -51,6 +51,8 @@ export interface AssemblePreviewModalProps {
   onProceedAssemble: (opts?: { trackChanges?: boolean }) => void
   /** 点「成品文件」：不关闭全文预览，将 AssembleSheet 叠加弹出在预览之上 */
   onOpenFiles?: () => void
+  /** 点封面编辑器顶栏「版本管理」：打开主版本管理并自动定位选中文档封面 */
+  onOpenCoverVersions?: () => void
   /** 外部变更序号（如工作台助手修改 SVG/节点内容后自增），触发媒体缓存刷新与无脏稿时的静默重载 */
   externalRev?: number
   /** 外部触发的预览内章节定位（如合稿提醒「定位 →」在预览内就地跳转） */

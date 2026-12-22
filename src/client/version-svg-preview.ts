@@ -49,6 +49,7 @@ function baseFileName(rel: string): string {
 
 const OUTCOME_LABEL: Record<string, string> = {
   ok: 'AI生成', check: '判定', restore: '回滚', manual: '人工改',
+  init: '初始快照', save: '保存', switch: '切换模板',
 }
 
 export function versionOutcomeText(o: string): string {

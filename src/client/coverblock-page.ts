@@ -1603,6 +1603,7 @@ export function CoverInteractivePage(props: {
       active ? renderImageEditorBar(b) : null,
       url !== ''
         ? h(RotatedImage, {
+          key: b.id + ':' + url,
           src: url,
           alt: '封面图片',
           rotate: b.rotate,
@@ -1734,7 +1735,7 @@ export function CoverInteractivePage(props: {
           const url = resolveImgUrl(b.path)
           return url !== ''
             ? h(RotatedImage, {
-              key: b.id,
+              key: b.id + ':' + url,
               src: url,
               alt: '封面背景',
               rotate: b.rotate,
@@ -1759,7 +1760,7 @@ export function CoverInteractivePage(props: {
               },
                 active ? renderImageEditorBar(b) : null,
                 url !== ''
-                  ? h(RotatedImage, { src: url, alt: '封面页眉图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { key: b.id + ':' + url, src: url, alt: '封面页眉图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, '[页眉图] ' + b.path),
               )
             }),
@@ -1780,7 +1781,7 @@ export function CoverInteractivePage(props: {
               },
                 active ? renderImageEditorBar(b) : null,
                 url !== ''
-                  ? h(RotatedImage, { src: url, alt: '封面页脚图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
+                  ? h(RotatedImage, { key: b.id + ':' + url, src: url, alt: '封面页脚图片', rotate: b.rotate, style: { width: String(imgW) + 'cm' } })
                   : h('span', { className: 'sw-dim' }, '[页脚图] ' + b.path),
               )
             }),

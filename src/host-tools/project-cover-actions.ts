@@ -52,6 +52,7 @@ export interface ProjectCoverActionArgs {
   coverType?: string
   content?: string
   edits?: unknown
+  note?: string
   maxChars?: number
   allowLargeShrink?: boolean
   confirmed?: boolean
@@ -560,9 +561,11 @@ export async function handleProjectCoverAction(
     }
   }
 
-  let saved: { id: string; name: string; md: string }
+  let saved: { id: string; name: string; md: string; version?: number }
   try {
-    saved = await withLock(projectDir, () => saveProjectCover(projectDir, assetRoot, coverRef, nextMd))
+    saved = await withLock(projectDir, () => saveProjectCover(projectDir, assetRoot, coverRef, nextMd, {
+      ...(args.note !== undefined ? { note: args.note } : {}),
+    }))
   } catch (e) {
     return {
       ok: false,
