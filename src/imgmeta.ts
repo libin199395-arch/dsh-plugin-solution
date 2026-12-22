@@ -8,6 +8,7 @@
  *  - `parseRasterHeader` / `parseSvgSummary`：直连文件工具光栅头与 SVG 文本摘要解析。
  */
 import { inflateSync } from 'node:zlib'
+import { parseSvgTextDimensions } from './doc-metrics.js'
 
 /** OOXML `<a:srcRect>` 无损裁边比例（单位：1/100000，范围 0..100000） */
 export interface ImageCropRect {
@@ -472,53 +473,30 @@ function parseSvgLengthPx(raw: string | undefined): number | null {
 }
 
 function parseSvgImageInfo(bytes: Uint8Array): ImageInfo | null {
-  const probeLen = Math.min(bytes.length, 2048)
-  const probe = UTF8_DEC.decode(bytes.subarray(0, probeLen)).replace(/^\uFEFF/, '').trimStart()
-  if (!probe.startsWith('<')) return null
-  if (!/<svg(?=[\s>/])/i.test(probe)) return null
-  const headText = bytes.length > probeLen
-    ? UTF8_DEC.decode(bytes.subarray(0, Math.min(bytes.length, 8192))).replace(/^\uFEFF/, '')
-    : probe
+  const headLen = Math.min(bytes.length, 32_768)
+  const headText = UTF8_DEC.decode(bytes.subarray(0, headLen)).replace(/^\uFEFF/, '')
+  const trimmed = headText.trimStart()
+  if (!trimmed.startsWith('<')) return null
+  if (!/<svg(?=[\s>/])/i.test(headText)) return null
+
+  const dims = parseSvgTextDimensions(headText)
+  if (dims != null) {
+    return {
+      ext: 'svg',
+      contentType: 'image/svg+xml',
+      widthPx: dims.widthPx,
+      heightPx: dims.heightPx,
+    }
+  }
   const tagMatch = /<svg\b((?:"[^"]*"|'[^']*'|[^'">])*)>/i.exec(headText)
   if (tagMatch == null) return null
   const attrs = tagMatch[1] ?? ''
-
   const wMatch = /(?:^|\s)width\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
   const hMatch = /(?:^|\s)height\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
-  const vbMatch = /(?:^|\s)viewBox\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs)
-
   const attrW = parseSvgLengthPx(wMatch?.[1] ?? wMatch?.[2])
   const attrH = parseSvgLengthPx(hMatch?.[1] ?? hMatch?.[2])
-
-  let vbW: number | null = null
-  let vbH: number | null = null
-  const vbRaw = (vbMatch?.[1] ?? vbMatch?.[2] ?? '').trim()
-  if (vbRaw !== '') {
-    const nums = vbRaw.split(/[\s,]+/).map(Number)
-    if (nums.length >= 4 && Number.isFinite(nums[2]) && Number.isFinite(nums[3]) && nums[2] > 0 && nums[3] > 0) {
-      vbW = nums[2]
-      vbH = nums[3]
-    }
-  }
-
-  let widthPx: number
-  let heightPx: number
-  if (attrW != null && attrH != null) {
-    widthPx = attrW
-    heightPx = attrH
-  } else if (attrW != null) {
-    widthPx = attrW
-    heightPx = vbW != null && vbH != null ? attrW * (vbH / vbW) : (vbH ?? 800)
-  } else if (attrH != null) {
-    heightPx = attrH
-    widthPx = vbW != null && vbH != null ? attrH * (vbW / vbH) : (vbW ?? 1200)
-  } else if (vbW != null && vbH != null) {
-    widthPx = vbW
-    heightPx = vbH
-  } else {
-    widthPx = 1200
-    heightPx = 800
-  }
+  const widthPx = attrW ?? 1200
+  const heightPx = attrH ?? 800
 
   return {
     ext: 'svg',

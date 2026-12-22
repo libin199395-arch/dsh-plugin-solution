@@ -3,6 +3,7 @@
  */
 import { createElement as h } from 'react'
 import { buildTocEntries, interpolatePptVars, isVisualPptLayout, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind } from '../pptschema.js'
+import type { PptListDragState, PptPointerDownLike } from './ppt-reorder.js'
 
 export function resolvePptTemplateText(
   raw: string | undefined,
@@ -130,8 +131,8 @@ export function nextSlideId(slides: readonly PptSlide[]): string {
   return 's_' + Date.now().toString(36)
 }
 
-export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | null; addSlideItem: () => void; addTableRow: () => void; busy: any; chapterMap: any; chapterPickerOpen: boolean; chapterSearch: string; deck: PptDeck | null; doGenerateSingle: (slideId: string) => Promise<void>; filteredChapters: any; generatingSlideId: string; handleUploadLocalImage: (file: File) => Promise<void>; imgFileInputRef: { current: HTMLInputElement | null }; isMobile: any; isTemplateMode: boolean; lockLayout: boolean; props: PptEditorProps; removeSlideItem: (idx: number) => void; removeTableRow: (rowIdx: number) => void; setChapterPickerOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setChapterSearch: (value: (string) | ((prev: string) => string)) => void; setLockLayout: (value: (boolean) | ((prev: boolean) => boolean)) => void; sortedProjectImages: any; toggleSourceChapter: (unitId: string) => void; updateActiveSlide: (updater: (s: PptSlide) => PptSlide) => void; updateItemField: (idx: number, patch: Partial<PptSlideItem>) => void; updateTableCell: (rowIdx: number, colIdx: number, val: string) => void; updateTableHeader: (colIdx: number, val: string) => void; uploadingImage: boolean }): any {
-  const { activeSlide, addSlideItem, addTableRow, busy, chapterMap, chapterPickerOpen, chapterSearch, deck, doGenerateSingle, filteredChapters, generatingSlideId, handleUploadLocalImage, imgFileInputRef, isMobile, isTemplateMode, lockLayout, props, removeSlideItem, removeTableRow, setChapterPickerOpen, setChapterSearch, setLockLayout, sortedProjectImages, toggleSourceChapter, updateActiveSlide, updateItemField, updateTableCell, updateTableHeader, uploadingImage } = ctx
+export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | null; addSlideItem: () => void; addTableRow: () => void; busy: any; chapterMap: any; chapterPickerOpen: boolean; chapterSearch: string; deck: PptDeck | null; doGenerateSingle: (slideId: string) => Promise<void>; filteredChapters: any; generatingSlideId: string; handleUploadLocalImage: (file: File) => Promise<void>; imgFileInputRef: { current: HTMLInputElement | null }; inspectorItemElsRef: { current: Map<number, HTMLDivElement> }; inspectorScrollRef: { current: HTMLDivElement | null }; isMobile: any; isTemplateMode: boolean; listDrag: PptListDragState | null; lockLayout: boolean; props: PptEditorProps; removeSlideItem: (idx: number) => void; removeTableRow: (rowIdx: number) => void; setChapterPickerOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setChapterSearch: (value: (string) | ((prev: string) => string)) => void; setLockLayout: (value: (boolean) | ((prev: boolean) => boolean)) => void; sortedProjectImages: any; startInspectorItemDrag: (kind: 'toc-items' | 'slide-items', index: number, e: PptPointerDownLike) => void; toggleSourceChapter: (unitId: string) => void; updateActiveSlide: (updater: (s: PptSlide) => PptSlide, opts?: { coalesceKey?: string }) => void; updateItemField: (idx: number, patch: Partial<PptSlideItem>) => void; updateTableCell: (rowIdx: number, colIdx: number, val: string) => void; updateTableHeader: (colIdx: number, val: string) => void; uploadingImage: boolean }): any {
+  const { activeSlide, addSlideItem, addTableRow, busy, chapterMap, chapterPickerOpen, chapterSearch, deck, doGenerateSingle, filteredChapters, generatingSlideId, handleUploadLocalImage, imgFileInputRef, inspectorItemElsRef, inspectorScrollRef, isMobile, isTemplateMode, listDrag, lockLayout, props, removeSlideItem, removeTableRow, setChapterPickerOpen, setChapterSearch, setLockLayout, sortedProjectImages, startInspectorItemDrag, toggleSourceChapter, updateActiveSlide, updateItemField, updateTableCell, updateTableHeader, uploadingImage } = ctx
   return (): unknown => {
     if (deck == null || activeSlide == null) return null
     const takeawayLen = (activeSlide.takeaway ?? '').length
@@ -169,22 +170,15 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
         return { ...s, tocMode: 'custom', items: cur.slice(0, clamped) }
       })
     }
-    const moveTocItem = (idx: number, delta: -1 | 1): void => {
-      updateActiveSlide((s) => {
-        const cur = [...(s.items ?? [])]
-        const nextIdx = idx + delta
-        if (nextIdx < 0 || nextIdx >= cur.length) return s
-        const [picked] = cur.splice(idx, 1)
-        cur.splice(nextIdx, 0, picked)
-        return { ...s, tocMode: 'custom', items: cur }
-      })
-    }
     const customTocItems = activeSlide.items ?? []
     const hasTopInspectorBlock = (!isTemplateMode && activeSlide.kind === 'content')
       || (activeSlide.kind === 'content' && isVisualPptLayout(activeSlide.layout))
       || activeSlide.kind === 'toc'
 
-    return h('div', { className: 'sw-ppt-inspector' + (isMobile ? ' is-mobile' : '') },
+    return h('div', {
+      ref: inspectorScrollRef,
+      className: 'sw-ppt-inspector' + (isMobile ? ' is-mobile' : '') + (listDrag != null && listDrag.kind !== 'slides' ? ' is-dragging-list' : ''),
+    },
       // 0. 目录页配置（仅 kind === 'toc' 展示：自动汇总 / 自定义目录双模式）
       activeSlide.kind === 'toc'
         ? h('div', {
@@ -320,75 +314,63 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                 }, '同步当前章节'),
               ),
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 } },
-                ...customTocItems.map((it, idx) => h('div', {
-                  key: 'toc-item-' + String(idx),
-                  style: {
-                    border: '1px solid #e2e8f0',
-                    borderRadius: '6px',
-                    padding: '6px 7px',
-                    background: '#ffffff',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '4px',
-                    minWidth: 0,
-                    boxSizing: 'border-box',
-                    overflow: 'hidden',
+                ...customTocItems.map((it, idx) => {
+                  const isDragging = listDrag?.kind === 'toc-items' && listDrag.fromIndex === idx
+                  const dropCls = listDrag?.kind === 'toc-items' && listDrag.effective && listDrag.targetIndex === idx
+                    ? (listDrag.position === 'before' ? ' is-drop-before' : ' is-drop-after')
+                    : ''
+                  return h('div', {
+                    key: 'toc-item-' + String(idx),
+                    className: 'sw-ppt-item-card is-toc' + (isDragging ? ' is-dragging' : '') + dropCls,
+                    ref: (el: HTMLDivElement | null) => {
+                      if (el != null) inspectorItemElsRef.current.set(idx, el)
+                      else inspectorItemElsRef.current.delete(idx)
+                    },
                   },
-                },
-                  h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px', minWidth: 0 } },
-                    h('span', {
-                      style: {
-                        fontSize: '10.5px',
-                        fontWeight: 700,
-                        color: '#1d4ed8',
-                        background: '#eff6ff',
-                        borderRadius: '4px',
-                        padding: '1px 5px',
-                        flexShrink: 0,
-                      },
-                    }, String(idx + 1).padStart(2, '0')),
-                    h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '3px', flexShrink: 0 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px', minWidth: 0 } },
+                      h('span', {
+                        className: 'sw-ppt-drag-grip' + (customTocItems.length <= 1 ? ' is-disabled' : ''),
+                        title: '按住上下拖动调整目录项顺序',
+                        'aria-hidden': 'true',
+                        onPointerDown: (e: PptPointerDownLike) => startInspectorItemDrag('toc-items', idx, e),
+                      }, '⋮⋮'),
+                      h('span', {
+                        style: {
+                          fontSize: '12px',
+                          fontWeight: 700,
+                          color: '#1d4ed8',
+                          background: '#eff6ff',
+                          borderRadius: '4px',
+                          padding: '1px 5px',
+                          flexShrink: 0,
+                          fontVariantNumeric: 'tabular-nums',
+                        },
+                      }, String(idx + 1).padStart(2, '0')),
+                      h('input', {
+                        className: 'sw-input',
+                        style: { flex: 1, minWidth: 0, boxSizing: 'border-box', fontSize: '12px', padding: '3px 6px', fontWeight: 600 },
+                        placeholder: '目录标题',
+                        value: it.title,
+                        onInput: (e: { target: { value: string } }) => updateItemField(idx, { title: e.target.value }),
+                      }),
                       h('button', {
                         type: 'button',
-                        className: 'sw-mini',
-                        title: '上移',
-                        disabled: idx === 0,
-                        style: { width: '22px', minWidth: '22px', height: '22px', minHeight: '22px', padding: 0, fontSize: '11px' },
-                        onClick: () => moveTocItem(idx, -1),
-                      }, '↑'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        title: '下移',
-                        disabled: idx === customTocItems.length - 1,
-                        style: { width: '22px', minWidth: '22px', height: '22px', minHeight: '22px', padding: 0, fontSize: '11px' },
-                        onClick: () => moveTocItem(idx, 1),
-                      }, '↓'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
+                        className: 'sw-ppt-item-del',
                         title: '删除此目录项',
+                        'aria-label': '删除此目录项',
                         disabled: customTocItems.length <= 1,
-                        style: { width: '22px', minWidth: '22px', height: '22px', minHeight: '22px', padding: 0, fontSize: '11px' },
                         onClick: () => removeSlideItem(idx),
                       }, '×'),
                     ),
-                  ),
-                  h('input', {
-                    className: 'sw-input',
-                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '3px 6px', fontWeight: 600 },
-                    placeholder: '目录标题',
-                    value: it.title,
-                    onInput: (e: { target: { value: string } }) => updateItemField(idx, { title: e.target.value }),
-                  }),
-                  h('input', {
-                    className: 'sw-input',
-                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11px', padding: '3px 6px' },
-                    placeholder: '可选副说明（如：3 页核心内容，留空不显示）',
-                    value: it.detail ?? '',
-                    onInput: (e: { target: { value: string } }) => updateItemField(idx, { detail: e.target.value }),
-                  }),
-                )),
+                    h('input', {
+                      className: 'sw-input',
+                      style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px', padding: '3px 6px' },
+                      placeholder: '可选副说明（如：3 页核心内容，留空不显示）',
+                      value: it.detail ?? '',
+                      onInput: (e: { target: { value: string } }) => updateItemField(idx, { detail: e.target.value }),
+                    }),
+                  )
+                }),
               ),
             ),
         )
@@ -507,7 +489,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
               style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px', resize: 'vertical', lineHeight: 1.45 },
               placeholder: '例如：提炼 3 个核心建设目标与量化成效指标，语气适合评审专家快速审阅',
               value: activeSlide.aiPrompt ?? '',
-              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, aiPrompt: e.target.value })),
+              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, aiPrompt: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
             }),
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
@@ -665,7 +647,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                   rel: s.image?.rel ?? '',
                   caption: e.target.value,
                 },
-              })),
+              }), { coalesceKey: 'text:' + activeSlide.id }),
             }),
           ),
         )
@@ -690,7 +672,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
               className: 'sw-input',
               style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
               value: activeSlide.sectionTitle ?? '',
-              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, sectionTitle: e.target.value })),
+              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, sectionTitle: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
             }),
           )
           : null,
@@ -700,7 +682,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             className: 'sw-input',
             style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
             value: activeSlide.title,
-            onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, title: e.target.value })),
+            onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, title: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
           }),
         ),
         activeSlide.kind !== 'content'
@@ -711,7 +693,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                 className: 'sw-input',
                 style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
                 value: activeSlide.subtitle ?? '',
-                onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, subtitle: e.target.value })),
+                onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, subtitle: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
               }),
             ),
             activeSlide.kind === 'cover' || activeSlide.kind === 'ending'
@@ -721,7 +703,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                   className: 'sw-input',
                   style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
                   value: activeSlide.metaLine ?? '',
-                  onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, metaLine: e.target.value })),
+                  onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, metaLine: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
                 }),
                 h('div', { className: 'sw-dim', style: { fontSize: '11px' } }, '支持 {{项目名称}} / {{建设单位}} / {{编制日期}} 本地自动替换'),
               )
@@ -738,7 +720,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
               className: 'sw-input',
               style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
               value: activeSlide.takeaway ?? '',
-              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, takeaway: e.target.value })),
+              onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, takeaway: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
             }),
           )
           : null,
@@ -792,75 +774,81 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                   '图示要点（' + String((activeSlide.items ?? []).length) + '）'),
                 h('button', { type: 'button', className: 'sw-mini', onClick: addSlideItem }, '+ 加一项'),
               ),
-              ...(activeSlide.items ?? []).map((it, idx) => h('div', {
-                key: String(idx),
-                style: {
-                  border: '1px solid #e2e8f0',
-                  borderRadius: '6px',
-                  padding: '7px 8px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '5px',
-                  background: '#ffffff',
-                  minWidth: 0,
-                  boxSizing: 'border-box',
-                  overflow: 'hidden',
+              ...(activeSlide.items ?? []).map((it, idx) => {
+                const itemsLen = (activeSlide.items ?? []).length
+                const isDragging = listDrag?.kind === 'slide-items' && listDrag.fromIndex === idx
+                const dropCls = listDrag?.kind === 'slide-items' && listDrag.effective && listDrag.targetIndex === idx
+                  ? (listDrag.position === 'before' ? ' is-drop-before' : ' is-drop-after')
+                  : ''
+                return h('div', {
+                  key: String(idx),
+                  className: 'sw-ppt-item-card' + (isDragging ? ' is-dragging' : '') + dropCls,
+                  ref: (el: HTMLDivElement | null) => {
+                    if (el != null) inspectorItemElsRef.current.set(idx, el)
+                    else inspectorItemElsRef.current.delete(idx)
+                  },
                 },
-              },
-                h('div', { style: { display: 'flex', gap: '4px', alignItems: 'center', minWidth: 0 } },
-                  activeSlide.layout === 'kpi' || activeSlide.layout === 'process' || activeSlide.layout === 'timeline' || activeSlide.layout === 'chart-bar'
-                    ? h('input', {
-                      className: 'sw-input',
-                      style: { width: '72px', minWidth: 0, boxSizing: 'border-box', flexShrink: 0, fontSize: '11px', padding: '3px 6px' },
-                      placeholder: activeSlide.layout === 'chart-bar' ? '数值/占比' : '数字/阶段',
-                      value: it.metric ?? '',
-                      onInput: (e: { target: { value: string } }) => updateItemField(idx, { metric: e.target.value }),
-                    })
-                    : activeSlide.layout === 'layers' || activeSlide.layout === 'matrix' || activeSlide.layout === 'pillars' || activeSlide.layout === 'hub-spoke'
+                  h('div', { style: { display: 'flex', gap: '4px', alignItems: 'center', minWidth: 0 } },
+                    h('span', {
+                      className: 'sw-ppt-drag-grip' + (itemsLen <= 1 ? ' is-disabled' : ''),
+                      title: '按住上下拖动调整要点顺序',
+                      'aria-hidden': 'true',
+                      onPointerDown: (e: PptPointerDownLike) => startInspectorItemDrag('slide-items', idx, e),
+                    }, '⋮⋮'),
+                    activeSlide.layout === 'kpi' || activeSlide.layout === 'process' || activeSlide.layout === 'timeline' || activeSlide.layout === 'chart-bar'
                       ? h('input', {
                         className: 'sw-input',
                         style: { width: '72px', minWidth: 0, boxSizing: 'border-box', flexShrink: 0, fontSize: '11px', padding: '3px 6px' },
-                        placeholder: activeSlide.layout === 'pillars' ? 'top/pillar/base' : (activeSlide.layout === 'hub-spoke' ? 'hub/节点' : '层/象限'),
-                        value: it.tag ?? '',
-                        onInput: (e: { target: { value: string } }) => updateItemField(idx, { tag: e.target.value }),
+                        placeholder: activeSlide.layout === 'chart-bar' ? '数值/占比' : '数字/阶段',
+                        value: it.metric ?? '',
+                        onInput: (e: { target: { value: string } }) => updateItemField(idx, { metric: e.target.value }),
                       })
-                      : null,
+                      : activeSlide.layout === 'layers' || activeSlide.layout === 'matrix' || activeSlide.layout === 'pillars' || activeSlide.layout === 'hub-spoke'
+                        ? h('input', {
+                          className: 'sw-input',
+                          style: { width: '72px', minWidth: 0, boxSizing: 'border-box', flexShrink: 0, fontSize: '11px', padding: '3px 6px' },
+                          placeholder: activeSlide.layout === 'pillars' ? 'top/pillar/base' : (activeSlide.layout === 'hub-spoke' ? 'hub/节点' : '层/象限'),
+                          value: it.tag ?? '',
+                          onInput: (e: { target: { value: string } }) => updateItemField(idx, { tag: e.target.value }),
+                        })
+                        : null,
+                    h('input', {
+                      className: 'sw-input',
+                      style: { flex: 1, minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '3px 6px', fontWeight: 600 },
+                      placeholder: '要点标题',
+                      value: it.title,
+                      onInput: (e: { target: { value: string } }) => updateItemField(idx, { title: e.target.value }),
+                    }),
+                    h('button', {
+                      type: 'button',
+                      className: 'sw-mini',
+                      title: '删除此项',
+                      style: { flexShrink: 0 },
+                      onClick: () => removeSlideItem(idx),
+                    }, '×'),
+                  ),
                   h('input', {
                     className: 'sw-input',
-                    style: { flex: 1, minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '3px 6px', fontWeight: 600 },
-                    placeholder: '要点标题',
-                    value: it.title,
-                    onInput: (e: { target: { value: string } }) => updateItemField(idx, { title: e.target.value }),
+                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '3px 6px' },
+                    placeholder: '精简说明（可选）',
+                    value: it.detail ?? '',
+                    onInput: (e: { target: { value: string } }) => updateItemField(idx, { detail: e.target.value }),
                   }),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    title: '删除此项',
-                    style: { flexShrink: 0 },
-                    onClick: () => removeSlideItem(idx),
-                  }, '×'),
-                ),
-                h('input', {
-                  className: 'sw-input',
-                  style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '3px 6px' },
-                  placeholder: '精简说明（可选）',
-                  value: it.detail ?? '',
-                  onInput: (e: { target: { value: string } }) => updateItemField(idx, { detail: e.target.value }),
-                }),
-                activeSlide.layout === 'compare' || activeSlide.layout === 'layers' || activeSlide.layout === 'pillars' || (it.bullets != null && it.bullets.length > 0)
-                  ? h('textarea', {
-                    className: 'sw-input',
-                    rows: 2,
-                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11px', padding: '4px 6px', resize: 'vertical' },
-                    placeholder: '子要点（每行一条）',
-                    value: (it.bullets ?? []).join('\n'),
-                    onInput: (e: { target: { value: string } }) => {
-                      const lines = e.target.value.split('\n').map((x) => x.trim()).filter((x) => x !== '')
-                      updateItemField(idx, { bullets: lines })
-                    },
-                  })
-                  : null,
-              )),
+                  activeSlide.layout === 'compare' || activeSlide.layout === 'layers' || activeSlide.layout === 'pillars' || (it.bullets != null && it.bullets.length > 0)
+                    ? h('textarea', {
+                      className: 'sw-input',
+                      rows: 2,
+                      style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11px', padding: '4px 6px', resize: 'vertical' },
+                      placeholder: '子要点（每行一条）',
+                      value: (it.bullets ?? []).join('\n'),
+                      onInput: (e: { target: { value: string } }) => {
+                        const lines = e.target.value.split('\n').map((x) => x.trim()).filter((x) => x !== '')
+                        updateItemField(idx, { bullets: lines })
+                      },
+                    })
+                    : null,
+                )
+              }),
             )
             : null,
       ),

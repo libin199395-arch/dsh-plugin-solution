@@ -33,6 +33,12 @@ import {
 } from './coverparse.js'
 import { DocInsertToolbar } from './unified-toolbar.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import {
+  UnifiedDocRibbon,
+  UnifiedPaperZoomBar,
+  clampPaperZoom,
+  usePaperWheelZoom,
+} from './unified-doc-shell.js'
 import { MdTableModal } from './md-table-modal.js'
 import { HScrollBar, InfoHelpButton, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared-base.js'
 import {
@@ -133,6 +139,12 @@ export interface TemplateDocWorkbenchProps {
   onRegenerateAiSlot?: (slot: { key: string; prompt: string; deps: string[] }) => void
   onUpdateAiSlotValue?: (key: string, value: string) => void
   onToast?: (msg: string) => void
+  /** 可选：项目目录（传入后图片工具栏支持「替换图」直传项目媒体目录） */
+  projectDir?: string
+  /** 可选：上传图片命名分组前缀（默认 'cover'） */
+  uploadId?: string
+  /** 可选：自定义图片上传回调 */
+  onUploadImage?: (file: File) => Promise<string | null>
 
   /* ---- 业务差异扩展插槽 ---- */
   /** 最顶栏右上角主蓝「保存」按钮紧左侧插槽（如「✨ AI 一键生成 (N)」，与「保存」等高 32px，间距 6px） */
@@ -202,7 +214,23 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
   const [tabletListOpen, setTabletListOpen] = useState(true)
   const [mode, setMode] = useState<TemplateViewMode>('edit')
   const [fitMode, setFitMode] = useState<TemplateFitMode>(() => (isMobile ? 'width' : (props.defaultFitMode ?? 'page')))
-  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const [zoomFitActive, setZoomFitActive] = useState<boolean>(true)
+  const canvasRef = useRef<HTMLDivElement | null>(null)
+  const canShowEditRibbon = mode === 'edit'
+    && props.replaceCanvasWithOverlay !== true
+    && props.selectedId !== ''
+    && props.detailLoading !== true
+    && (props.detailError == null || props.detailError === '')
+
+  usePaperWheelZoom(canvasRef, {
+    enabled: !isMobile && props.replaceCanvasWithOverlay !== true,
+    onZoomDelta: (delta) => {
+      setZoomFitActive(false)
+      setPaperZoom((z) => clampPaperZoom(z + delta))
+    },
+    deps: [props.selectedId, mode],
+  })
 
   // 手机竖屏默认走适宽避免 A4 缩成邮票
   useEffect(() => {
@@ -232,8 +260,8 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
     const blocks = parseCoverBlocks(props.md)
     const used = new Set(blocks.filter((b) => b.kind === 'ai').map((b) => b.aiKey))
     let idx = used.size + 1
-    while (used.has('AI内容块' + String(idx))) idx += 1
-    return 'AI内容块' + String(idx)
+    while (used.has('AI段落' + String(idx))) idx += 1
+    return 'AI段落' + String(idx)
   }
   const [undoHist, setUndoHist] = useState<TemplateUndoHistory>(() => createTemplateHistory(props.md))
 
@@ -726,8 +754,17 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
               h('span', { className: 'sw-mob-backtitle', title: activeTitleText }, activeTitleText),
             )
             : null,
-          showEditorToolbar
-            ? h(HScrollBar, { className: 'sw-covlib-subbar', innerClassName: 'sw-covlib-subbar-in', size: 'sub', fadeBg: '#ffffff' },
+          h(UnifiedDocRibbon, {
+            active: showEditorToolbar && canShowEditRibbon,
+            isMobile,
+            variant: 'cover',
+            hideActionsBar: true,
+            ariaLabel: props.entityLabel + '格式工具栏',
+            slotAriaLabel: props.entityLabel + '格式按钮区',
+            floatAriaLabel: props.entityLabel + '自由悬浮格式工具栏',
+            render: (ribbon) => [
+            showEditorToolbar
+              ? h(HScrollBar, { key: 'subbar', className: 'sw-covlib-subbar', innerClassName: 'sw-covlib-subbar-in', size: 'sub', fadeBg: '#ffffff' },
               h('div', { className: 'sw-covlib-subbar-l' },
                 isTablet && !useDrawerSidebar
                   ? h('button', {
@@ -794,7 +831,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                       else insertCoverSnippet('【动态表格|全网格】' + k)
                     }
                     : undefined,
-                  onInsertAiBlock: props.enableAiBlock === true
+                  onInsertAiBlock: props.enableAiBlock !== false
                     ? () => {
                       const tok = serializeAiSlotToken(nextAiBlockKey(), '请结合项目资料与依赖章节，撰写本块正文内容。', [])
                       if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('ai', tok)
@@ -831,7 +868,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                     type: 'button',
                     className: 'sw-edseg-b' + (mode === 'edit' ? ' on' : ''),
                     disabled: props.saving,
-                    title: '在 A4 渲染界面直接点选修改文字、样式、空行、表格、图片与 AI 块',
+                    title: '在 A4 渲染界面直接点选修改文字、样式、空行、表格、图片与 AI段落',
                     onClick: () => {
                       setMode('edit')
                       props.onRequestPreview?.(props.md)
@@ -841,17 +878,34 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                 h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '缩放模式' },
                   h('button', {
                     type: 'button',
-                    className: fitMode === 'page' ? 'on' : undefined,
+                    className: fitMode === 'page' && zoomFitActive ? 'on' : undefined,
                     title: '按画布高度缩放，一屏完整预览整张 A4 页面',
-                    onClick: () => setFitMode('page'),
+                    onClick: () => { setFitMode('page'); setZoomFitActive(true); setPaperZoom(1) },
                   }, '单页'),
                   h('button', {
                     type: 'button',
-                    className: fitMode === 'width' ? 'on' : undefined,
+                    className: fitMode === 'width' && zoomFitActive ? 'on' : undefined,
                     title: '按画布宽度缩放，适合精细查看与编辑文字细节',
-                    onClick: () => setFitMode('width'),
+                    onClick: () => { setFitMode('width'); setZoomFitActive(true); setPaperZoom(1) },
                   }, '适宽'),
                 ),
+                !isMobile
+                  ? h(UnifiedPaperZoomBar, {
+                    zoom: paperZoom,
+                    fitWidthActive: zoomFitActive,
+                    onFitWidth: () => {
+                      setFitMode('width')
+                      setZoomFitActive(true)
+                      setPaperZoom(1)
+                    },
+                    onChangeZoom: (next) => {
+                      setZoomFitActive(false)
+                      setPaperZoom(next)
+                    },
+                    ariaLabel: props.entityLabel + '纸面缩放控制',
+                    selectAriaLabel: props.entityLabel + '缩放比例',
+                  })
+                  : null,
                 (mode === 'edit' && hasProjectLiveValues) || (mode === 'view' && props.onRenderModeChange != null)
                   ? h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '变量显示模式' },
                     h('button', {
@@ -872,21 +926,16 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                     }, mode === 'edit' ? '编辑占位符' : '占位态'),
                   )
                   : null,
+                mode === 'edit' ? ribbon.switcherEl : null,
                 rightSubbarExtra,
               ),
             )
             : null,
-          showEditorToolbar && mode === 'edit' && props.replaceCanvasWithOverlay !== true && props.selectedId !== '' && props.detailLoading !== true && (props.detailError == null || props.detailError === '')
-            ? h('div', {
-              className: 'sw-covlib-ribbon',
-              role: 'region',
-              'aria-label': props.entityLabel + '格式工具栏',
-            },
-              h('div', { className: 'sw-ribbon-slot', ref: setRibbonSlotEl }),
-            )
-            : null,
-          h('div', {
-            className: 'sw-covlib-canvas',
+            ribbon.topRibbonEl,
+            h('div', {
+              key: 'canvas',
+              ref: canvasRef,
+              className: 'sw-covlib-canvas',
             style: props.replaceCanvasWithOverlay === true && props.overlayFlush === true
               ? { flex: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', padding: 0, display: 'flex', flexDirection: 'column' }
               : (props.rightDrawerSlot != null ? { flex: 1, minWidth: 0, overflow: 'auto', padding: '14px' } : undefined),
@@ -972,18 +1021,24 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                           )
                           : null,
                       ),
-                    mode === 'view'
-                      ? h(CoverPreview, {
-                        lines: coverMdToPreviewLines(props.md, props.previewLines, props.formCatalog, props.aiSlotValues, activeRenderMode),
-                        fitMode,
-                        format: props.format ?? null,
-                      })
-                      : h(CoverInteractivePreview, {
-                        md: props.md,
-                        onChange: commitMdChange,
-                        onActiveBlockChange: setActiveBlockId,
-                        editorCmdRef,
-                        toolbarPortalTarget: ribbonSlotEl,
+                    h('div', {
+                      style: !isMobile && paperZoom !== 1 ? { zoom: paperZoom } : undefined,
+                    },
+                      mode === 'view'
+                        ? h(CoverPreview, {
+                          lines: coverMdToPreviewLines(props.md, props.previewLines, props.formCatalog, props.aiSlotValues, activeRenderMode),
+                          fitMode,
+                          format: props.format ?? null,
+                        })
+                        : h(CoverInteractivePreview, {
+                          md: props.md,
+                          onChange: commitMdChange,
+                          onActiveBlockChange: setActiveBlockId,
+                          editorCmdRef,
+                          toolbarPortalTarget: ribbon.portalTarget,
+                        dir: props.projectDir,
+                        uploadId: props.uploadId,
+                        onUploadImage: props.onUploadImage,
                         previewLines: props.previewLines,
                         fitMode,
                         format: props.format ?? null,
@@ -992,7 +1047,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                         chapters: props.chapters,
                         aiSlotValues: props.aiSlotValues,
                         aiGeneratingKeys: props.aiGeneratingKeys,
-                        enableAiBlock: props.enableAiBlock,
+                        enableAiBlock: props.enableAiBlock !== false,
                         onRegenerateAiSlot: props.onRegenerateAiSlot,
                         onUpdateAiSlotValue: props.onUpdateAiSlotValue,
                         onToast: props.onToast,
@@ -1002,8 +1057,13 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
                           tableStyle: block.tableStyle,
                         }),
                       }),
+                    ),
                   ),
           ),
+            ribbon.bottomRibbonEl,
+            ribbon.floatingCardEl,
+          ],
+          }),
         ),
         props.rightDrawerSlot ?? null,
       ),

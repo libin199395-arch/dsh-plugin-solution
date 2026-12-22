@@ -22,7 +22,8 @@ import {
   useRecentColors,
 } from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { cssFontFamily } from './doc-render.js'
+import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
 import {
   SVG_MAX_ZOOM,
   SVG_MIN_ZOOM,
@@ -64,11 +65,10 @@ export { computePinchTransform, SVG_MAX_ZOOM, SVG_MIN_ZOOM }
 export type { PinchTransformInput, PinchTransformResult }
 
 const SVG_FONT_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
-  { label: '微软雅黑', value: 'Microsoft YaHei, PingFang SC, sans-serif' },
-  { label: '黑体', value: 'SimHei, Heiti SC, sans-serif' },
-  { label: '宋体', value: 'SimSun, Songti SC, serif' },
-  { label: '仿宋', value: 'FangSong, STFangsong, serif' },
-  { label: '楷体', value: 'KaiTi, STKaiti, serif' },
+  { label: '微软雅黑', value: cssFontFamily('微软雅黑') },
+  ...WORD_ALL_FONT_OPTIONS
+    .filter((name) => name !== '微软雅黑')
+    .map((name) => ({ label: name, value: cssFontFamily(name) })),
 ]
 
 const SVG_DEFAULT_SWATCHES: readonly string[] = [
@@ -101,12 +101,39 @@ function toHexColor(raw: string | null | undefined, fallback: string): string {
 }
 
 function matchFontPreset(raw: string): string {
-  const s = raw.toLowerCase()
-  if (s.includes('simhei') || s.includes('heiti') || s.includes('黑体')) return SVG_FONT_OPTIONS[1].value
-  if (s.includes('fangsong') || s.includes('仿宋')) return SVG_FONT_OPTIONS[3].value
-  if (s.includes('kaiti') || s.includes('楷体')) return SVG_FONT_OPTIONS[4].value
-  if (s.includes('simsun') || s.includes('songti') || s.includes('宋体')) return SVG_FONT_OPTIONS[2].value
-  if (s.includes('yahei') || s.includes('微软雅黑')) return SVG_FONT_OPTIONS[0].value
+  const trimmed = (raw ?? '').trim()
+  if (trimmed === '') return ''
+  const exact = SVG_FONT_OPTIONS.find((opt) => opt.value === trimmed || opt.label === trimmed)
+  if (exact != null) return exact.value
+  const s = trimmed.toLowerCase()
+  const pick = (label: string): string => SVG_FONT_OPTIONS.find((opt) => opt.label === label)?.value ?? ''
+  // 具体变体优先于泛化基类
+  if (s.includes('仿宋_gb2312') || s.includes('fangsong_gb2312')) return pick('仿宋_GB2312')
+  if (s.includes('方正仿宋') || s.includes('fzfangsong')) return pick('方正仿宋_GBK')
+  if (s.includes('华文仿宋') || s.includes('stfangsong')) return pick('华文仿宋')
+  if (s.includes('fangsong') || s.includes('仿宋')) return pick('仿宋')
+  if (s.includes('楷体_gb2312') || s.includes('kaiti_gb2312')) return pick('楷体_GB2312')
+  if (s.includes('方正楷体') || s.includes('fzkai')) return pick('方正楷体_GBK')
+  if (s.includes('华文楷体') || s.includes('stkaiti')) return pick('华文楷体')
+  if (s.includes('kaiti') || s.includes('楷体')) return pick('楷体')
+  if (s.includes('方正小标宋_gbk') || s.includes('fzxbs_gbk')) return pick('方正小标宋_GBK')
+  if (s.includes('方正小标宋') || s.includes('xiaobiaosong') || s.includes('fzxbs')) return pick('方正小标宋简体')
+  if (s.includes('华文中宋') || s.includes('stzhongsong')) return pick('华文中宋')
+  if (s.includes('华文宋体') || s.includes('stsong')) return pick('华文宋体')
+  if (s.includes('思源宋体') || s.includes('source han serif') || s.includes('noto serif')) return pick('思源宋体')
+  if (s.includes('simsun') || s.includes('songti') || s.includes('宋体')) return pick('宋体')
+  if (s.includes('方正黑体') || s.includes('fzhei')) return pick('方正黑体_GBK')
+  if (s.includes('思源黑体') || s.includes('source han sans') || s.includes('noto sans')) return pick('思源黑体')
+  if (s.includes('simhei') || s.includes('heiti') || s.includes('黑体')) return pick('黑体')
+  if (s.includes('yahei') || s.includes('微软雅黑')) return pick('微软雅黑')
+  if (s.includes('dengxian') || s.includes('等线')) return pick('等线')
+  if (s.includes('lisu') || s.includes('隶书')) return pick('隶书')
+  if (s.includes('youyuan') || s.includes('幼圆')) return pick('幼圆')
+  if (s.includes('times new roman')) return pick('Times New Roman')
+  if (s.includes('arial')) return pick('Arial')
+  if (s.includes('calibri')) return pick('Calibri')
+  if (s.includes('cambria')) return pick('Cambria')
+  if (s.includes('consolas')) return pick('Consolas')
   return ''
 }
 

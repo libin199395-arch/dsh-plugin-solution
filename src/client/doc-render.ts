@@ -13,10 +13,21 @@ import { createElement as h } from 'react'
 
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
+import {
+  colWidthsCmToPcts,
+  computeAutoTableColWidthsCm,
+  resolvePaperImageCssCapPx,
+  resolvePaperSizeCm,
+  tableCellPaddingCss,
+  wordAutoLineHeightCss,
+  type DocPaperSize,
+} from '../doc-metrics.js'
 import type { DocFormatImage, DocFormatRecord, DocFormatTable } from '../formatlib.js'
 import type { HeadingNumberingPreset, PageNumberFormat, TableStylePreset, TextAlign } from '../ooxml.js'
 import { contrastTextColorForBg, type CellBorderValue, type TableCellBorders, type TableCellSpec, type TableColAlign } from '../tablemerge.js'
+import { clearLayoutMeasureCaches } from './doc-layout-measure.js'
 import { API, apiGet } from './http.js'
+import { a4PaperClassName } from './unified-doc-shell.js'
 
 /* ================================ 常量 ================================ */
 
@@ -29,15 +40,12 @@ export const DOC_PAPER_BASE_W_PX = 580
 /** 格式变更广播事件名：格式管理保存后通知正文预览重新拉取生效格式 */
 export const FORMAT_CHANGED_EVENT = 'sw-format-changed'
 
-const PORTRAIT_MAX_IMG_H_PX = 760
-const LANDSCAPE_MAX_IMG_H_PX = 520
-
 /**
  * 唯一真源：依据格式库 `docFormat.image`（与 `ooxml.ts` 1:1 对齐）计算普通正文图片的宽度占比、限高像素与对齐样式。
  */
 export function resolveFormatImageStyle(
   imgCfg: DocFormatImage | null | undefined,
-  opts?: { landscape?: boolean },
+  opts?: { landscape?: boolean; paperSize?: DocPaperSize },
 ): {
   widthPct: number
   maxHeightPx: number
@@ -48,7 +56,7 @@ export function resolveFormatImageStyle(
   const widthPct = rawW != null && Number.isFinite(rawW) && rawW > 0
     ? Math.max(10, Math.min(100, rawW))
     : 100
-  const pageCapPx = opts?.landscape === true ? LANDSCAPE_MAX_IMG_H_PX : PORTRAIT_MAX_IMG_H_PX
+  const pageCapPx = resolvePaperImageCssCapPx(opts?.paperSize, opts?.landscape === true ? 'landscape' : 'portrait')
   const rawMaxH = imgCfg?.maxHeight
   const maxHeightPx = rawMaxH != null && Number.isFinite(rawMaxH) && rawMaxH > 0
     ? Math.min(pageCapPx, Math.round(rawMaxH * DOC_PX_PER_CM))
@@ -84,18 +92,37 @@ interface CnFontStack {
 }
 
 /**
- * 常见中文字体的 CSS 回退栈（与 Word 里那几种字体名对应）。
- * 只做「名字 → 浏览器真实可用的字体名」映射，不判断字体是否装了 —— 浏览器自己会回退。
+ * 常见国标公文与办公中文字体的 CSS 回退栈（与 Word `w:rFonts w:eastAsia` 对应）。
+ * 规则：具体变体（GB2312 / 方正 / 华文 / 思源）必须严格排在泛化基类（仿宋 / 楷体 / 宋体 / 黑体）之前，
+ * 防止本机已安装对应公文字体时被普通仿宋/楷体/宋体抢先吞没。
  */
 const CN_FONT_STACKS: CnFontStack[] = [
-  { re: /黑体|simhei/i, stack: ['"SimHei"', '"黑体"', '"Microsoft YaHei"'], generic: 'sans-serif' },
+  // 仿宋族：具体变体优先于普通仿宋
+  { re: /仿宋[_ -]?gb2312|fangsong[_ -]?gb2312/i, stack: ['"仿宋_GB2312"', '"FangSong_GB2312"', '"方正仿宋_GBK"', '"FangSong"', '"仿宋"', '"STFangsong"'], generic: 'serif' },
+  { re: /方正仿宋|fzfangsong/i, stack: ['"方正仿宋_GBK"', '"FZFangSong-Z02"', '"方正仿宋简体"', '"仿宋_GB2312"', '"FangSong"', '"仿宋"'], generic: 'serif' },
+  { re: /华文仿宋|stfangsong/i, stack: ['"华文仿宋"', '"STFangsong"', '"FangSong"', '"仿宋"'], generic: 'serif' },
+  { re: /仿宋|fangsong/i, stack: ['"FangSong"', '"仿宋"', '"仿宋_GB2312"', '"FangSong_GB2312"', '"STFangsong"'], generic: 'serif' },
+  // 楷体族：具体变体优先于普通楷体
+  { re: /楷体[_ -]?gb2312|kaiti[_ -]?gb2312/i, stack: ['"楷体_GB2312"', '"KaiTi_GB2312"', '"方正楷体_GBK"', '"KaiTi"', '"楷体"', '"STKaiti"'], generic: 'serif' },
+  { re: /方正楷体|fzkai/i, stack: ['"方正楷体_GBK"', '"FZKai-Z03"', '"方正楷体简体"', '"楷体_GB2312"', '"KaiTi"', '"楷体"'], generic: 'serif' },
+  { re: /华文楷体|stkaiti/i, stack: ['"华文楷体"', '"STKaiti"', '"KaiTi"', '"楷体"'], generic: 'serif' },
+  { re: /楷体|kaiti/i, stack: ['"KaiTi"', '"楷体"', '"楷体_GB2312"', '"KaiTi_GB2312"', '"STKaiti"'], generic: 'serif' },
+  // 标宋 / 中宋 / 宋体族：具体变体优先于普通宋体
+  { re: /方正小标宋[_ -]?gbk|fzxbs[_ -]?gbk|fzxiao ?biaosong-b05(?!s)/i, stack: ['"方正小标宋_GBK"', '"FZXiaoBiaoSong-B05"', '"方正小标宋简体"', '"FZXiaoBiaoSong-B05S"', '"华文中宋"', '"STZhongsong"', '"SimSun"'], generic: 'serif' },
+  { re: /方正小标宋|fzxbs|xiaobiaosong/i, stack: ['"方正小标宋简体"', '"FZXiaoBiaoSong-B05S"', '"方正小标宋_GBK"', '"FZXiaoBiaoSong-B05"', '"华文中宋"', '"STZhongsong"', '"SimSun"'], generic: 'serif' },
+  { re: /华文中宋|stzhongsong/i, stack: ['"华文中宋"', '"STZhongsong"', '"SimSun"', '"宋体"'], generic: 'serif' },
+  { re: /华文宋体|stsong/i, stack: ['"华文宋体"', '"STSong"', '"SimSun"', '"宋体"', '"Songti SC"'], generic: 'serif' },
+  { re: /思源宋体|source ?han ?serif|noto serif/i, stack: ['"思源宋体"', '"Source Han Serif SC"', '"Noto Serif SC"', '"SimSun"', '"宋体"'], generic: 'serif' },
   { re: /宋体|simsun|songti/i, stack: ['"SimSun"', '"宋体"', '"Noto Serif SC"', '"Songti SC"'], generic: 'serif' },
-  { re: /仿宋|fangsong/i, stack: ['"FangSong"', '"仿宋"', '"FangSong_GB2312"', '"STFangsong"'], generic: 'serif' },
-  { re: /楷体|kaiti/i, stack: ['"KaiTi"', '"楷体"', '"STKaiti"'], generic: 'serif' },
+  // 黑体族：方正黑体 / 思源黑体优先于普通黑体
+  { re: /方正黑体|fzhei/i, stack: ['"方正黑体_GBK"', '"FZHei-B01"', '"方正黑体简体"', '"SimHei"', '"黑体"', '"Microsoft YaHei"'], generic: 'sans-serif' },
+  { re: /思源黑体|source ?han ?sans|noto sans/i, stack: ['"Source Han Sans SC"', '"思源黑体"', '"Noto Sans SC"', '"Microsoft YaHei"'], generic: 'sans-serif' },
+  { re: /黑体|simhei/i, stack: ['"SimHei"', '"黑体"', '"Microsoft YaHei"'], generic: 'sans-serif' },
+  // 现代办公与艺术字体
   { re: /微软雅黑|yahei/i, stack: ['"Microsoft YaHei"', '"微软雅黑"', '"PingFang SC"'], generic: 'sans-serif' },
   { re: /等线|dengxian/i, stack: ['"DengXian"', '"等线"', '"Microsoft YaHei"'], generic: 'sans-serif' },
-  { re: /方正小标宋|fzxbs|xiaobiaosong/i, stack: ['"FZXiaoBiaoSong-B05S"', '"方正小标宋简体"', '"SimSun"'], generic: 'serif' },
-  { re: /思源黑体|source ?han ?sans|noto sans/i, stack: ['"Source Han Sans SC"', '"思源黑体"', '"Noto Sans SC"'], generic: 'sans-serif' },
+  { re: /隶书|lisu/i, stack: ['"隶书"', '"LiSu"', '"STLiti"', '"SimSun"'], generic: 'serif' },
+  { re: /幼圆|youyuan/i, stack: ['"幼圆"', '"YouYuan"', '"Microsoft YaHei"'], generic: 'sans-serif' },
 ]
 
 const DEFAULT_CN_STACK: CnFontStack = { re: /$^/, stack: ['"SimSun"', '"宋体"', '"Noto Serif SC"'], generic: 'serif' }
@@ -513,6 +540,27 @@ function findClosingU(src: string, from: number): number {
   return -1
 }
 
+function findClosingStrikeTag(src: string, from: number, tag: 's' | 'del'): number {
+  const openRe = tag === 's' ? /^<s>/i : /^<del>/i
+  const closeRe = tag === 's' ? /^<\/s>/i : /^<\/del>/i
+  const openLen = tag === 's' ? 3 : 5
+  const closeLen = tag === 's' ? 4 : 6
+  let depth = 1
+  let i = from
+  while (i < src.length) {
+    const rest = src.slice(i)
+    if (openRe.test(rest)) { depth += 1; i += openLen; continue }
+    if (closeRe.test(rest)) {
+      depth -= 1
+      if (depth === 0) return i
+      i += closeLen
+      continue
+    }
+    i += 1
+  }
+  return -1
+}
+
 function parseInlineRec(src: string, st: InlineState, out: InlineRichRun[]): void {
   let buf = ''
   const flush = (): void => {
@@ -610,6 +658,25 @@ function parseInlineRec(src: string, st: InlineState, out: InlineRichRun[]): voi
         flush()
         parseInlineRec(src.slice(i + 3, close), { ...st, underline: true }, out)
         i = close + 4
+        continue
+      }
+    }
+    // <s>…</s> / <del>…</del>（允许嵌套）
+    if (src[i] === '<' && /^<s>/i.test(src.slice(i, i + 3))) {
+      const close = findClosingStrikeTag(src, i + 3, 's')
+      if (close > i + 3) {
+        flush()
+        parseInlineRec(src.slice(i + 3, close), { ...st, strike: true }, out)
+        i = close + 4
+        continue
+      }
+    }
+    if (src[i] === '<' && /^<del>/i.test(src.slice(i, i + 5))) {
+      const close = findClosingStrikeTag(src, i + 5, 'del')
+      if (close > i + 5) {
+        flush()
+        parseInlineRec(src.slice(i + 5, close), { ...st, strike: true }, out)
+        i = close + 6
         continue
       }
     }
@@ -726,14 +793,14 @@ function wrapInlineRun(
 
 function renderRuns(
   runs: InlineRichRun[],
-  decorate: (text: string, key: string) => unknown,
+  decorate: (text: string) => unknown,
 ): unknown {
   const parts: unknown[] = []
   for (let i = 0; i < runs.length; i += 1) {
     const run = runs[i]
     if (run.text === '') continue
     const key = 'ir' + String(i)
-    const leaf = decorate(run.text, key)
+    const leaf = decorate(run.text)
     const styled = wrapInlineRun(leaf, run, key)
     parts.push(styled)
   }
@@ -809,6 +876,8 @@ export interface DocTableViewProps {
   renderText?: (text: string, key: string) => unknown
   /** 追加到 <table> 的内联样式（如 `tableLayout:'fixed'`） */
   tableStyle?: Record<string, string | number>
+  /** 可选版心宽度参考（cm，默认按 A4 3.17cm 边距算得 14.66cm） */
+  contentWidthCm?: number
 }
 
 function textAlignCss(align: TextAlign | undefined): 'left' | 'center' | 'right' | 'justify' | undefined {
@@ -843,10 +912,14 @@ export function DocTableView(props: DocTableViewProps): unknown {
     ? data.fontSize
     : (cfg != null ? (cfg.size ?? 10.5) : undefined)
   const fontSize = effFontPt != null ? pxPt(effFontPt, scale) : undefined
-  const lineHeight = cfg != null ? String(cfg.lineSpacing ?? 1.15) : undefined
-  const cellPad = cfg != null
-    ? Math.max(2, Math.round(3 * scale)) + 'px ' + Math.max(3, Math.round(5 * scale)) + 'px'
-    : '4px 8px'
+  const lineHeight = cfg != null
+    ? wordAutoLineHeightCss(cfg.lineSpacing ?? 1.15, {
+      font: cfg.font,
+      linePt: cfg.linePt,
+      lineRule: cfg.lineRule,
+    })
+    : undefined
+  const cellPad = tableCellPaddingCss(preset === 'borderless', scale)
   const bodyAlign = textAlignCss(cfg?.align)
   const headerAlign = textAlignCss(cfg?.headerAlign) ?? 'center'
   const headerBold = cfg == null ? true : cfg.headerBold !== false
@@ -857,7 +930,19 @@ export function DocTableView(props: DocTableViewProps): unknown {
       return sum > 0 ? data.colWidths!.map((w) => ((Math.max(0.5, w) / sum) * 100).toFixed(2) + '%') : null
     })()
     : null
-  const colWidthPcts = explicitPcts ?? derivedPcts
+  const colCount = grid.reduce((m, r) => Math.max(m, r.length), 0)
+  const refContentWidthCm = props.contentWidthCm != null && Number.isFinite(props.contentWidthCm) && props.contentWidthCm > 0
+    ? props.contentWidthCm
+    : 14.66
+  const autoPcts = explicitPcts == null && derivedPcts == null && colCount > 1
+    ? colWidthsCmToPcts(computeAutoTableColWidthsCm(data.rows, refContentWidthCm, {
+      cells: data.cells,
+      colCount,
+      fontSizePt: effFontPt,
+      compact: preset === 'borderless',
+    }))
+    : null
+  const colWidthPcts = explicitPcts ?? derivedPcts ?? autoPcts
   const rowSpanOf = (r: number, c: number): number => {
     if (grid[r]?.[c]?.vmerge !== 'restart') return 1
     let n = 1
@@ -1261,15 +1346,13 @@ export interface DocPagePreviewProps {
 export function DocPagePreview(props: DocPagePreviewProps): unknown {
   const draft = props.format
   const zoom = props.scale ?? props.zoom ?? 1
-  const defW = draft.page.size === 'A3' ? 29.7 : 21
-  const defH = draft.page.size === 'A3' ? 42 : 29.7
-  const defPaperWcm = draft.page.orientation === 'landscape' ? defH : defW
+  const { widthCm: defPaperWcm } = resolvePaperSizeCm(draft.page.size, draft.page.orientation)
   const previewWpx = Math.round((props.baseWidthPx ?? DOC_PAPER_BASE_W_PX) * zoom)
   const scale = previewWpx / (defPaperWcm * DOC_PX_PER_CM)
   const pt = (v: number): string => pxPt(v, scale)
   const cm = (v: number): string => (v * DOC_PX_PER_CM * scale).toFixed(2) + 'px'
 
-  const headingOf = (level: number): { font: string; westFont?: string; size: number; bold?: boolean; align?: TextAlign; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number } => {
+  const headingOf = (level: number): { font: string; westFont?: string; size: number; bold?: boolean; align?: TextAlign; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number; linePt?: number; lineRule?: 'auto' | 'exact' | 'atLeast' } => {
     const hit = draft.headings.find((x) => x.level === level) ?? draft.headings[0]
     return hit ?? { font: draft.body.font, size: draft.body.size }
   }
@@ -1278,9 +1361,11 @@ export function DocPagePreview(props: DocPagePreviewProps): unknown {
   const pages = buildFormatPreviewPages(draft, sample)
 
   const bodyAlign = textAlignCss(draft.body.align) ?? 'justify'
-  const bodyLineHeight = draft.body.lineSpacingRule === 'exact'
-    ? pt(draft.body.lineSpacing ?? 20)
-    : String(draft.body.lineSpacing ?? 1.5)
+  const bodyFixedPt = draft.body.linePt ?? (draft.body.lineSpacingRule === 'exact' ? draft.body.lineSpacing : undefined)
+  const bodyFixedRule = draft.body.lineRule ?? draft.body.lineSpacingRule
+  const bodyLineHeight = bodyFixedPt != null && bodyFixedPt > 0 && (bodyFixedRule === 'exact' || bodyFixedRule === 'atLeast')
+    ? pt(bodyFixedPt)
+    : wordAutoLineHeightCss(draft.body.lineSpacing ?? 1.5, draft.body.font)
   const tocHStyle = draft.toc.styles?.heading
   const tocPageNumStyle = draft.toc.styles?.pageNumber
   const tocFtStyle = draft.toc.styles?.figureTable
@@ -1323,10 +1408,7 @@ export function DocPagePreview(props: DocPagePreviewProps): unknown {
       },
     },
       ...pages.map((pg) => {
-        const pgBaseW = pg.size === 'A3' ? 29.7 : 21
-        const pgBaseH = pg.size === 'A3' ? 42 : 29.7
-        const pgWcm = pg.orientation === 'landscape' ? pgBaseH : pgBaseW
-        const pgHcm = pg.orientation === 'landscape' ? pgBaseW : pgBaseH
+        const { widthCm: pgWcm, heightCm: pgHcm } = resolvePaperSizeCm(pg.size, pg.orientation)
         const pgWpx = Math.round(pgWcm * DOC_PX_PER_CM * scale)
         const pgHpx = Math.round(pgHcm * DOC_PX_PER_CM * scale)
         const isTocKind = pg.kind === 'toc' || pg.kind === 'lof' || pg.kind === 'lot'
@@ -1360,7 +1442,7 @@ export function DocPagePreview(props: DocPagePreviewProps): unknown {
             },
           }, pg.badge),
           h('div', {
-            className: 'sw-docpreview-paper',
+            className: a4PaperClassName('sw-docpreview-paper'),
             style: {
               width: pgWpx + 'px',
               minHeight: pgHpx + 'px',
@@ -1496,7 +1578,7 @@ function renderSampleBlock(
     scale: number
     pt: (v: number) => string
     cm: (v: number) => string
-    headingOf: (level: number) => { font: string; westFont?: string; size: number; bold?: boolean; align?: TextAlign; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number }
+    headingOf: (level: number) => { font: string; westFont?: string; size: number; bold?: boolean; align?: TextAlign; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number; linePt?: number; lineRule?: 'auto' | 'exact' | 'atLeast' }
     bodyAlign: 'left' | 'center' | 'right' | 'justify'
     headingPrefix?: string
     headingText?: string
@@ -1513,7 +1595,9 @@ function renderSampleBlock(
         fontFamily: cssFontFamily(hd.font, hd.westFont),
         fontSize: pt(hd.size),
         fontWeight: hd.bold !== false ? 700 : 400,
-        lineHeight: hd.lineSpacing != null ? String(hd.lineSpacing) : undefined,
+        lineHeight: hd.linePt != null && hd.linePt > 0 && (hd.lineRule === 'exact' || hd.lineRule === 'atLeast')
+          ? pt(hd.linePt)
+          : wordAutoLineHeightCss(hd.lineSpacing ?? 1.35, hd.font),
         textAlign: textAlignCss(hd.align) ?? (block.level === 1 ? 'center' : 'left'),
         marginTop: pt(hd.spaceBefore ?? 12),
         marginBottom: pt(hd.spaceAfter ?? 6),
@@ -1645,6 +1729,7 @@ export async function loadEffectiveFormat(dir: string, force = false): Promise<D
 export function invalidateEffectiveFormatCache(dir?: string): void {
   if (dir == null) FORMAT_CACHE.clear()
   else FORMAT_CACHE.delete(dir.trim())
+  clearLayoutMeasureCaches()
 }
 
 /**

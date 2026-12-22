@@ -1,21 +1,42 @@
 /**
  * PPT 汇报工作台（支持 16:9 / 16:10 / 4:3，极简克制白底灰框/主蓝/分段切换风格，复用 --sw-font-sans）：
  *  - 子工具栏：嵌入态左侧提供「+ 内容页 / + 过渡 / 智能拆页」，右侧对齐 Word 为「历史成稿 / 导出」；
- *  - 左栏：汇报页目录树（增/删/上移/下移页、源章节变更轻提示点）；
+ *  - 左栏：汇报页目录树（增/删页防呆确认、上下拖拽自由调序、源章节变更轻提示点）；
  *  - 中栏：画布上方工具条（一排直点配色主题 + 自定义主题「+」、14 种图示版式 + 字号调节、画面比例 + 单页/连页 + 页面缩放 + 页码翻页）+ 实时预览画布 + 可折叠演讲备注；
  *  - 右栏：精简聚焦 3 块高价值编辑区（本页 AI 生成 / 配图与图注 / 页面内容微调）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
+import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UiIcon, useMobileNarrow } from './ui-shared.js'
 import { parseColorInputToHex, recordRecentColor, useRecentColors } from './unified-toolbar.js'
 import { clampPptFontScale, computeAutoSlideFontScale, createBlankSlide, defaultItemsForLayout, getPptTheme, PPT_LAYOUTS, PPT_THEME_LIST, resolvePptAspectSpec, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
-import { buildPptRightInspectorRenderer, nextSlideId, PPT_NOTES_AUTO_MAX_H, PPT_NOTES_AUTO_MIN_H, PPT_NOTES_MANUAL_MIN_H, PPT_ZOOM_MAX, PPT_ZOOM_MIN, type PptChapterCandidate, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, type PptProjectImage, readStoredNotesHeight, saveStoredNotesHeight } from './ppt-editor-inspector.js'
+import { buildPptRightInspectorRenderer, nextSlideId, PPT_NOTES_AUTO_MAX_H, PPT_NOTES_AUTO_MIN_H, PPT_NOTES_MANUAL_MIN_H, PPT_ZOOM_MAX, PPT_ZOOM_MIN, type PptChapterCandidate, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, type PptProjectImage, readStoredNotesHeight, resolvePptTemplateText, saveStoredNotesHeight } from './ppt-editor-inspector.js'
 import { renderPptShellChildren } from './ppt-editor-shell.js'
+import { createPptHistory, isPptReorderEffective, PPT_HISTORY_COALESCE_MS, PPT_HISTORY_MAX_STEPS, pushPptHistory, redoPptHistory, reorderPptList, resolvePptDropTarget, undoPptHistory, type PptDropPosition, type PptHistoryEntry, type PptHistoryState, type PptListDragKind, type PptListDragState, type PptPointerDownLike } from './ppt-reorder.js'
 export {
   resolvePptTemplateText,
 } from './ppt-editor-inspector.js'
+export {
+  createPptHistory,
+  isPptReorderEffective,
+  PPT_HISTORY_COALESCE_MS,
+  PPT_HISTORY_MAX_STEPS,
+  pushPptHistory,
+  redoPptHistory,
+  reorderPptList,
+  resolvePptDropTarget,
+  undoPptHistory,
+} from './ppt-reorder.js'
+export type {
+  PptDropPosition,
+  PptHistoryEntry,
+  PptHistoryState,
+  PptListDragKind,
+  PptListDragState,
+  PptPointerDownLike,
+} from './ppt-reorder.js'
 export type {
   PptChapterCandidate,
   PptEditorDeliverableRef,
@@ -51,6 +72,9 @@ export function PptEditor(props: PptEditorProps): unknown {
   const [manualNotesHeight, setManualNotesHeight] = useState<number | null>(() => readStoredNotesHeight())
   const [autoNotesHeight, setAutoNotesHeight] = useState<number>(112)
   const [notesDragging, setNotesDragging] = useState(false)
+  const [listDrag, setListDrag] = useState<PptListDragState | null>(null)
+  const [confirmDeleteSlideId, setConfirmDeleteSlideId] = useState('')
+  const [historyMeta, setHistoryMeta] = useState<{ canUndo: boolean; canRedo: boolean }>({ canUndo: false, canRedo: false })
   const [stageColH, setStageColH] = useState(0)
   const [chapterPickerOpen, setChapterPickerOpen] = useState(false)
   const [chapterSearch, setChapterSearch] = useState('')
@@ -109,6 +133,13 @@ export function PptEditor(props: PptEditorProps): unknown {
 
   const saveRef = useRef<() => Promise<boolean>>(async () => false)
   const generateAllRef = useRef<() => Promise<void>>(async () => {})
+  const undoRef = useRef<() => void>(() => {})
+  const redoRef = useRef<() => void>(() => {})
+  const deckRef = useRef<PptDeck | null>(null)
+  const activeSlideIdRef = useRef('')
+  const historyRef = useRef<PptHistoryState>(createPptHistory())
+  deckRef.current = deck
+  activeSlideIdRef.current = activeSlideId
   const imgFileInputRef = useRef<HTMLInputElement | null>(null)
   const coverLogoInputRef = useRef<HTMLInputElement | null>(null)
   const endingLogoInputRef = useRef<HTMLInputElement | null>(null)
@@ -119,12 +150,17 @@ export function PptEditor(props: PptEditorProps): unknown {
   const notesHeadRef = useRef<HTMLButtonElement | null>(null)
   const notesTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const notesDragCleanupRef = useRef<(() => void) | null>(null)
+  const listDragCleanupRef = useRef<(() => void) | null>(null)
+  const suppressNavClickUntilRef = useRef(0)
   const wheelLastTsRef = useRef(0)
   const contScrollRef = useRef<HTMLDivElement | null>(null)
   const contCardElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const contScrollSuppressUntilRef = useRef(0)
   const contScrollRafRef = useRef(0)
+  const navListRef = useRef<HTMLDivElement | null>(null)
   const navItemElsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const inspectorScrollRef = useRef<HTMLDivElement | null>(null)
+  const inspectorItemElsRef = useRef<Map<number, HTMLDivElement>>(new Map())
 
   const loadCustomThemes = async (): Promise<void> => {
     try {
@@ -419,6 +455,8 @@ export function PptEditor(props: PptEditorProps): unknown {
   useEffect(() => () => {
     notesDragCleanupRef.current?.()
     notesDragCleanupRef.current = null
+    listDragCleanupRef.current?.()
+    listDragCleanupRef.current = null
   }, [])
 
   const staleSet = useMemo(() => new Set(staleSlideIds), [staleSlideIds])
@@ -477,9 +515,75 @@ export function PptEditor(props: PptEditorProps): unknown {
     return m
   }, [chapters])
 
+  const syncHistoryMeta = (hState: PptHistoryState): void => {
+    const canUndo = hState.past.length > 0
+    const canRedo = hState.future.length > 0
+    setHistoryMeta((prev) => (
+      prev.canUndo === canUndo && prev.canRedo === canRedo
+        ? prev
+        : { canUndo, canRedo }
+    ))
+  }
+
+  const resetHistory = (nextDeck: PptDeck, nextActiveSlideId: string): void => {
+    const nextState = createPptHistory({
+      deckJson: JSON.stringify(nextDeck),
+      activeSlideId: nextActiveSlideId,
+    })
+    historyRef.current = nextState
+    syncHistoryMeta(nextState)
+  }
+
+  const pushDeckHistory = (
+    nextDeck: PptDeck,
+    opts: { nextActiveSlideId?: string; coalesceKey?: string } = {},
+  ): void => {
+    const prevActive = activeSlideIdRef.current || deckRef.current?.slides[0]?.id || ''
+    const nextActive = opts.nextActiveSlideId ?? prevActive
+    const nextState = pushPptHistory(
+      historyRef.current,
+      { deckJson: JSON.stringify(nextDeck), activeSlideId: nextActive },
+      { prevActiveSlideId: prevActive, coalesceKey: opts.coalesceKey },
+    )
+    historyRef.current = nextState
+    syncHistoryMeta(nextState)
+  }
+
+  const syncSavedDeck = (savedDeck: PptDeck): void => {
+    const savedJson = JSON.stringify(savedDeck)
+    deckRef.current = savedDeck
+    setDeck(savedDeck)
+    setOrigJson(savedJson)
+    if (historyRef.current.present == null) {
+      resetHistory(savedDeck, activeSlideIdRef.current || savedDeck.slides[0]?.id || '')
+    } else if (historyRef.current.present.deckJson !== savedJson) {
+      historyRef.current = {
+        ...historyRef.current,
+        present: { ...historyRef.current.present, deckJson: savedJson },
+      }
+    }
+  }
+
+  const applyServerGeneratedDeck = (nextDeck: PptDeck, nextActiveSlideId?: string): void => {
+    const resolvedActive = nextActiveSlideId
+      ?? (activeSlideIdRef.current !== '' && nextDeck.slides.some((s) => s.id === activeSlideIdRef.current)
+        ? activeSlideIdRef.current
+        : (nextDeck.slides[0]?.id ?? ''))
+    pushDeckHistory(nextDeck, { nextActiveSlideId: resolvedActive })
+    deckRef.current = nextDeck
+    setDeck(nextDeck)
+    setOrigJson(JSON.stringify(nextDeck))
+    if (resolvedActive !== activeSlideIdRef.current) {
+      activeSlideIdRef.current = resolvedActive
+      setActiveSlideId(resolvedActive)
+    }
+    setConfirmDeleteSlideId('')
+  }
+
   const loadDeck = async (): Promise<void> => {
     setLoading(true)
     setErr('')
+    setConfirmDeleteSlideId('')
     try {
       if (isTemplateMode) {
         const q = '?id=' + encodeURIComponent(props.deliverableId)
@@ -495,8 +599,14 @@ export function PptEditor(props: PptEditorProps): unknown {
           setErr(String(j.error ?? '读取全局 PPT 模板失败'))
           return
         }
+        const nextActive = activeSlideIdRef.current !== '' && j.deck.slides.some((s) => s.id === activeSlideIdRef.current)
+          ? activeSlideIdRef.current
+          : (j.deck.slides[0]?.id ?? '')
+        deckRef.current = j.deck
+        activeSlideIdRef.current = nextActive
         setDeck(j.deck)
         setOrigJson(JSON.stringify(j.deck))
+        resetHistory(j.deck, nextActive)
         setStaleSlideIds([])
         setFormVars({})
         setChapters([])
@@ -505,11 +615,7 @@ export function PptEditor(props: PptEditorProps): unknown {
           const m = /\.([^.]+)$/.exec(f)
           return { rel: 'assets/' + f, name: f, ext: (m?.[1] ?? 'img').toLowerCase() }
         }))
-        setActiveSlideId((prev) => (
-          prev !== '' && j.deck!.slides.some((s) => s.id === prev)
-            ? prev
-            : (j.deck!.slides[0]?.id ?? '')
-        ))
+        setActiveSlideId(nextActive)
         return
       }
       const j = await apiGet<{
@@ -525,17 +631,19 @@ export function PptEditor(props: PptEditorProps): unknown {
         setErr(String(j.error ?? '读取 PPT 汇报数据失败'))
         return
       }
+      const nextActive = activeSlideIdRef.current !== '' && j.deck.slides.some((s) => s.id === activeSlideIdRef.current)
+        ? activeSlideIdRef.current
+        : (j.deck.slides[0]?.id ?? '')
+      deckRef.current = j.deck
+      activeSlideIdRef.current = nextActive
       setDeck(j.deck)
       setOrigJson(JSON.stringify(j.deck))
+      resetHistory(j.deck, nextActive)
       setStaleSlideIds(Array.isArray(j.staleSlideIds) ? j.staleSlideIds : [])
       setFormVars(j.formVars ?? {})
       setChapters(Array.isArray(j.chapters) ? j.chapters : [])
       setProjectImages(Array.isArray(j.projectImages) ? j.projectImages : [])
-      setActiveSlideId((prev) => (
-        prev !== '' && j.deck!.slides.some((s) => s.id === prev)
-          ? prev
-          : (j.deck!.slides[0]?.id ?? '')
-      ))
+      setActiveSlideId(nextActive)
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
     } finally {
@@ -571,8 +679,7 @@ export function PptEditor(props: PptEditorProps): unknown {
           return false
         }
         const savedDeck = j.deck ?? { ...targetDeck, title: nextName }
-        setDeck(savedDeck)
-        setOrigJson(JSON.stringify(savedDeck))
+        syncSavedDeck(savedDeck)
         if (opts.silent !== true) props.toast('已保存全局 PPT 模板')
         props.onUpdated?.()
         return true
@@ -592,8 +699,7 @@ export function PptEditor(props: PptEditorProps): unknown {
         setErr(String(j.error ?? '保存 PPT 失败'))
         return false
       }
-      setDeck(j.deck)
-      setOrigJson(JSON.stringify(j.deck))
+      syncSavedDeck(j.deck)
       setStaleSlideIds(Array.isArray(j.staleSlideIds) ? j.staleSlideIds : [])
       if (opts.silent !== true) props.toast('已保存 PPT 汇报')
       props.onUpdated?.()
@@ -637,8 +743,10 @@ export function PptEditor(props: PptEditorProps): unknown {
   saveRef.current = () => doSave()
 
   const selectSlideById = (slideId: string, opts: { scrollContinuous?: boolean } = {}): void => {
+    activeSlideIdRef.current = slideId
     setActiveSlideId(slideId)
     setLayoutMenuOpen(false)
+    setConfirmDeleteSlideId((prev) => (prev === slideId ? prev : ''))
     if (viewMode === 'continuous' && opts.scrollContinuous !== false) {
       contScrollSuppressUntilRef.current = Date.now() + 480
       const el = contCardElsRef.current.get(slideId)
@@ -693,6 +801,22 @@ export function PptEditor(props: PptEditorProps): unknown {
   }, [activeSlideId])
 
   useEffect(() => {
+    setConfirmDeleteSlideId('')
+  }, [viewMode, mobileTab])
+
+  useEffect(() => {
+    if (confirmDeleteSlideId === '' || typeof document === 'undefined') return
+    const onOutsidePointerDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null
+      const rowEl = navItemElsRef.current.get(confirmDeleteSlideId)
+      if (rowEl != null && target != null && rowEl.contains(target)) return
+      setConfirmDeleteSlideId('')
+    }
+    document.addEventListener('pointerdown', onOutsidePointerDown, true)
+    return () => document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  }, [confirmDeleteSlideId])
+
+  useEffect(() => {
     if (typeof document === 'undefined') return
     const isEditableTarget = (el: EventTarget | null): boolean => {
       if (el == null || !(el instanceof HTMLElement)) return false
@@ -702,14 +826,44 @@ export function PptEditor(props: PptEditorProps): unknown {
       return el.closest('input,textarea,select,[contenteditable="true"]') != null
     }
     const onKey = (e: KeyboardEvent): void => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !e.shiftKey) {
-        if (isEmbedded && props.saveTriggerRef != null) return
-        e.preventDefault()
-        e.stopPropagation()
-        if (dirty && !saving) void saveRef.current()
-        return
+      const mod = isModKey(e)
+      const key = shortcutKeyOf(e)
+      if (mod && !isImeComposing(e)) {
+        if (key === 's' && !e.shiftKey) {
+          if (isEmbedded && props.saveTriggerRef != null) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (dirty && !saving) void saveRef.current()
+          return
+        }
+        if (!isEditableTarget(e.target) && !planModalOpen && !themeModalOpen && delThemeTarget == null && !delConfirmOpen) {
+          if (key === 'z' && !e.shiftKey) {
+            e.preventDefault()
+            e.stopPropagation()
+            undoRef.current()
+            return
+          }
+          if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+            e.preventDefault()
+            e.stopPropagation()
+            redoRef.current()
+            return
+          }
+        }
       }
-      if (e.key === 'Escape') {
+      if (key === 'escape' || e.key === 'Escape') {
+        if (confirmDeleteSlideId !== '') {
+          e.preventDefault()
+          e.stopPropagation()
+          setConfirmDeleteSlideId('')
+          return
+        }
+        if (listDragCleanupRef.current != null) {
+          e.preventDefault()
+          e.stopPropagation()
+          listDragCleanupRef.current()
+          return
+        }
         if (layoutMenuOpen) {
           e.preventDefault()
           e.stopPropagation()
@@ -769,7 +923,7 @@ export function PptEditor(props: PptEditorProps): unknown {
     document.addEventListener('keydown', onKey, true)
     return () => document.removeEventListener('keydown', onKey, true)
   }, [
-    dirty, saving, isEmbedded, props.saveTriggerRef, layoutMenuOpen, themeModalOpen, themeBusy, delThemeTarget, planModalOpen, planLoading, planSubmitting,
+    dirty, saving, isEmbedded, props.saveTriggerRef, confirmDeleteSlideId, layoutMenuOpen, themeModalOpen, themeBusy, delThemeTarget, planModalOpen, planLoading, planSubmitting,
     delConfirmOpen, deleting, props.onClose, deck, activeSlideIndex, viewMode,
   ])
 
@@ -850,18 +1004,79 @@ export function PptEditor(props: PptEditorProps): unknown {
     })
   }
 
-  const updateDeck = (updater: (cur: PptDeck) => PptDeck): void => {
-    setDeck((cur) => (cur == null ? null : updater(cur)))
+  const updateDeck = (
+    updater: (cur: PptDeck) => PptDeck,
+    opts: { coalesceKey?: string; nextActiveSlideId?: string } = {},
+  ): void => {
+    const cur = deckRef.current
+    if (cur == null) return
+    const next = updater(cur)
+    if (next === cur) return
+    deckRef.current = next
+    pushDeckHistory(next, opts)
+    setDeck(next)
+    if (opts.nextActiveSlideId != null) {
+      activeSlideIdRef.current = opts.nextActiveSlideId
+      setActiveSlideId(opts.nextActiveSlideId)
+    }
   }
 
-  const updateActiveSlide = (updater: (s: PptSlide) => PptSlide): void => {
-    if (activeSlide == null) return
-    const sid = activeSlide.id
-    updateDeck((cur) => ({
-      ...cur,
-      slides: cur.slides.map((s) => (s.id === sid ? updater(s) : s)),
-    }))
+  const updateActiveSlide = (
+    updater: (s: PptSlide) => PptSlide,
+    opts: { coalesceKey?: string } = {},
+  ): void => {
+    const cur = deckRef.current
+    if (cur == null) return
+    const sid = activeSlideIdRef.current || cur.slides[0]?.id || ''
+    if (sid === '') return
+    let changed = false
+    updateDeck((d) => {
+      const nextSlides = d.slides.map((s) => {
+        if (s.id !== sid) return s
+        const updated = updater(s)
+        if (updated !== s) changed = true
+        return updated
+      })
+      return changed ? { ...d, slides: nextSlides } : d
+    }, opts)
   }
+
+  const restoreHistoryEntry = (entry: PptHistoryEntry): void => {
+    try {
+      const parsed = JSON.parse(entry.deckJson) as PptDeck
+      if (parsed == null || !Array.isArray(parsed.slides)) return
+      deckRef.current = parsed
+      setDeck(parsed)
+      const targetId = entry.activeSlideId !== '' && parsed.slides.some((s) => s.id === entry.activeSlideId)
+        ? entry.activeSlideId
+        : (parsed.slides[0]?.id ?? '')
+      activeSlideIdRef.current = targetId
+      setActiveSlideId(targetId)
+      setConfirmDeleteSlideId('')
+      setLayoutMenuOpen(false)
+    } catch { /* ignore */ }
+  }
+
+  const undoDeck = (): void => {
+    if (busy) return
+    const nextState = undoPptHistory(historyRef.current)
+    if (nextState === historyRef.current || nextState.present == null) return
+    historyRef.current = nextState
+    syncHistoryMeta(nextState)
+    restoreHistoryEntry(nextState.present)
+  }
+
+  const redoDeck = (): void => {
+    if (busy) return
+    const nextState = redoPptHistory(historyRef.current)
+    if (nextState === historyRef.current || nextState.present == null) return
+    historyRef.current = nextState
+    syncHistoryMeta(nextState)
+    restoreHistoryEntry(nextState.present)
+  }
+
+  undoRef.current = undoDeck
+  redoRef.current = redoDeck
 
   const addSlide = (kind: PptSlideKind): void => {
     if (deck == null) return
@@ -877,30 +1092,317 @@ export function PptEditor(props: PptEditorProps): unknown {
     if (endingIdx >= 0 && insertAt > endingIdx && kind !== 'ending') insertAt = endingIdx
     const nextSlides = [...deck.slides]
     nextSlides.splice(insertAt, 0, created)
-    updateDeck((cur) => ({ ...cur, slides: nextSlides }))
-    setActiveSlideId(newId)
+    setConfirmDeleteSlideId('')
+    updateDeck((cur) => ({ ...cur, slides: nextSlides }), { nextActiveSlideId: newId })
   }
 
-  const moveSlide = (index: number, delta: -1 | 1): void => {
+  const reorderSlide = (fromIndex: number, targetIndex: number, position: PptDropPosition): void => {
     if (deck == null) return
-    const target = index + delta
-    if (target < 0 || target >= deck.slides.length) return
-    const nextSlides = [...deck.slides]
-    const [picked] = nextSlides.splice(index, 1)
-    nextSlides.splice(target, 0, picked)
-    updateDeck((cur) => ({ ...cur, slides: nextSlides }))
+    const previewNext = reorderPptList(deck.slides, fromIndex, targetIndex, position)
+    if (previewNext === deck.slides) return
+    updateDeck((cur) => {
+      const nextSlides = reorderPptList(cur.slides, fromIndex, targetIndex, position)
+      return nextSlides === cur.slides ? cur : { ...cur, slides: nextSlides }
+    })
+    const keepId = activeSlideId || deck.slides[0]?.id || ''
+    if (keepId !== '') {
+      const keepVisible = (): void => {
+        const navEl = navItemElsRef.current.get(keepId)
+        if (navEl != null && typeof navEl.scrollIntoView === 'function') {
+          navEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        }
+        if (viewMode === 'continuous') {
+          contScrollSuppressUntilRef.current = Date.now() + 480
+          const cardEl = contCardElsRef.current.get(keepId)
+          if (cardEl != null && typeof cardEl.scrollIntoView === 'function') {
+            cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          }
+        }
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(keepVisible)
+      } else {
+        keepVisible()
+      }
+    }
+  }
+
+  const reorderInspectorItems = (
+    kind: 'toc-items' | 'slide-items',
+    fromIndex: number,
+    targetIndex: number,
+    position: PptDropPosition,
+  ): void => {
+    updateActiveSlide((s) => {
+      const cur = s.items ?? []
+      const next = reorderPptList(cur, fromIndex, targetIndex, position)
+      if (next === cur) return s
+      return kind === 'toc-items'
+        ? { ...s, tocMode: 'custom', items: next }
+        : { ...s, items: next }
+    })
+  }
+
+  const beginListPointerDrag = (opts: {
+    kind: PptListDragKind
+    fromIndex: number
+    itemCount: number
+    thresholdPx: number
+    scrollEl: HTMLDivElement | null
+    readRects: () => Array<{ top: number; bottom: number } | null>
+    onCommit: (fromIndex: number, targetIndex: number, position: PptDropPosition) => void
+    event: PptPointerDownLike
+  }): void => {
+    if (opts.itemCount <= 1) return
+    setConfirmDeleteSlideId('')
+    listDragCleanupRef.current?.()
+
+    const { kind, fromIndex, itemCount, thresholdPx, scrollEl, readRects, onCommit, event } = opts
+    const pointerId = event.pointerId
+    const captureEl = event.currentTarget ?? null
+    const startX = event.clientX
+    const startY = event.clientY
+    let dragging = thresholdPx <= 0
+    let lastClientY = startY
+    let rafId = 0
+    let prevBodyCursor: string | null = null
+    let curState: PptListDragState | null = null
+    let cleaned = false
+
+    const applyState = (next: PptListDragState | null): void => {
+      if (
+        curState != null && next != null
+        && curState.kind === next.kind
+        && curState.fromIndex === next.fromIndex
+        && curState.targetIndex === next.targetIndex
+        && curState.position === next.position
+        && curState.effective === next.effective
+      ) {
+        return
+      }
+      curState = next
+      setListDrag(next)
+    }
+
+    const updateHoverTarget = (clientY: number): void => {
+      const hit = resolvePptDropTarget(readRects(), clientY, fromIndex)
+      if (hit == null) return
+      const effective = isPptReorderEffective(itemCount, fromIndex, hit.targetIndex, hit.position)
+      applyState({
+        kind,
+        fromIndex,
+        targetIndex: hit.targetIndex,
+        position: hit.position,
+        effective,
+      })
+    }
+
+    const stopAutoScroll = (): void => {
+      if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      rafId = 0
+    }
+
+    const EDGE_PX = 36
+    const MAX_STEP_PX = 10
+    const tickAutoScroll = (): void => {
+      rafId = 0
+      if (!dragging || cleaned) return
+      if (scrollEl != null && scrollEl.scrollHeight > scrollEl.clientHeight + 1) {
+        const r = scrollEl.getBoundingClientRect()
+        let delta = 0
+        if (lastClientY < r.top + EDGE_PX) {
+          const ratio = Math.min(1, Math.max(0.18, (r.top + EDGE_PX - lastClientY) / EDGE_PX))
+          delta = -Math.ceil(ratio * MAX_STEP_PX)
+        } else if (lastClientY > r.bottom - EDGE_PX) {
+          const ratio = Math.min(1, Math.max(0.18, (lastClientY - (r.bottom - EDGE_PX)) / EDGE_PX))
+          delta = Math.ceil(ratio * MAX_STEP_PX)
+        }
+        if (delta !== 0) {
+          const prevTop = scrollEl.scrollTop
+          scrollEl.scrollTop = prevTop + delta
+          if (scrollEl.scrollTop !== prevTop) {
+            updateHoverTarget(lastClientY)
+          }
+        }
+      }
+      if (dragging && !cleaned && typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(tickAutoScroll)
+      }
+    }
+
+    const engageDrag = (clientY: number): void => {
+      dragging = true
+      if (typeof window !== 'undefined') {
+        try { window.getSelection?.()?.removeAllRanges?.() } catch { /* ignore */ }
+      }
+      if (typeof document !== 'undefined' && document.body != null && prevBodyCursor == null) {
+        prevBodyCursor = document.body.style.cursor
+        document.body.style.cursor = 'grabbing'
+      }
+      if (pointerId != null) {
+        try { captureEl?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
+      }
+      updateHoverTarget(clientY)
+      if (curState == null) {
+        applyState({ kind, fromIndex, targetIndex: fromIndex, position: 'before', effective: false })
+      }
+      if (rafId === 0 && typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(tickAutoScroll)
+      }
+    }
+
+    const cleanup = (): void => {
+      if (cleaned) return
+      cleaned = true
+      dragging = false
+      stopAutoScroll()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('keydown', onKeyDown, true)
+      }
+      if (pointerId != null) {
+        try { captureEl?.releasePointerCapture?.(pointerId) } catch { /* ignore */ }
+      }
+      if (typeof document !== 'undefined' && document.body != null && prevBodyCursor != null) {
+        document.body.style.cursor = prevBodyCursor
+        prevBodyCursor = null
+      }
+      if (listDragCleanupRef.current === cleanup) {
+        listDragCleanupRef.current = null
+      }
+      curState = null
+      setListDrag(null)
+    }
+
+    const onMove = (ev: PointerEvent): void => {
+      if (pointerId != null && ev.pointerId !== pointerId) return
+      lastClientY = ev.clientY
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < thresholdPx) return
+        engageDrag(ev.clientY)
+        return
+      }
+      updateHoverTarget(ev.clientY)
+    }
+
+    const onUp = (ev: PointerEvent): void => {
+      if (pointerId != null && ev.pointerId !== pointerId) return
+      const wasDragging = dragging
+      const finalState = curState
+      cleanup()
+      if (wasDragging) {
+        suppressNavClickUntilRef.current = Date.now() + 320
+        if (finalState != null && finalState.effective) {
+          onCommit(finalState.fromIndex, finalState.targetIndex, finalState.position)
+        }
+      }
+    }
+
+    const onCancel = (ev: PointerEvent): void => {
+      if (pointerId != null && ev.pointerId !== pointerId) return
+      const wasDragging = dragging
+      cleanup()
+      if (wasDragging) {
+        suppressNavClickUntilRef.current = Date.now() + 320
+      }
+    }
+
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key !== 'Escape') return
+      ev.preventDefault()
+      ev.stopPropagation()
+      const wasDragging = dragging
+      cleanup()
+      if (wasDragging) {
+        suppressNavClickUntilRef.current = Date.now() + 320
+      }
+    }
+
+    listDragCleanupRef.current = cleanup
+    if (dragging) {
+      engageDrag(startY)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('keydown', onKeyDown, true)
+    }
+  }
+
+  const startSlideDrag = (index: number, e: PptPointerDownLike): void => {
+    if (deck == null || deck.slides.length <= 1) return
+    const targetEl = e.target instanceof Element ? e.target : null
+    const fromGrip = targetEl?.closest('.sw-ppt-drag-grip') != null
+    const isMouse = e.pointerType === 'mouse'
+    if (isMouse) {
+      if (e.button != null && e.button !== 0) return
+      if (!fromGrip && targetEl?.closest('button,input,textarea,select,a') != null) return
+    } else {
+      if (!fromGrip) return
+      e.preventDefault()
+      e.stopPropagation()
+    }
+    const slideIds = deck.slides.map((s) => s.id)
+    beginListPointerDrag({
+      kind: 'slides',
+      fromIndex: index,
+      itemCount: slideIds.length,
+      thresholdPx: isMouse ? 5 : 0,
+      scrollEl: navListRef.current,
+      readRects: () => slideIds.map((id) => {
+        const el = navItemElsRef.current.get(id)
+        if (el == null) return null
+        const r = el.getBoundingClientRect()
+        return { top: r.top, bottom: r.bottom }
+      }),
+      onCommit: (fromIdx, targetIdx, pos) => reorderSlide(fromIdx, targetIdx, pos),
+      event: e,
+    })
+  }
+
+  const startInspectorItemDrag = (kind: 'toc-items' | 'slide-items', index: number, e: PptPointerDownLike): void => {
+    if (activeSlide == null) return
+    const itemCount = (activeSlide.items ?? []).length
+    if (itemCount <= 1) return
+    if (e.pointerType === 'mouse' && e.button != null && e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    beginListPointerDrag({
+      kind,
+      fromIndex: index,
+      itemCount,
+      thresholdPx: 0,
+      scrollEl: inspectorScrollRef.current,
+      readRects: () => Array.from({ length: itemCount }, (_, i) => {
+        const el = inspectorItemElsRef.current.get(i)
+        if (el == null) return null
+        const r = el.getBoundingClientRect()
+        return { top: r.top, bottom: r.bottom }
+      }),
+      onCommit: (fromIdx, targetIdx, pos) => reorderInspectorItems(kind, fromIdx, targetIdx, pos),
+      event: e,
+    })
   }
 
   const deleteSlide = (id: string): void => {
-    if (deck == null || deck.slides.length <= 1) return
-    const idx = deck.slides.findIndex((s) => s.id === id)
+    const curDeck = deckRef.current
+    if (curDeck == null || curDeck.slides.length <= 1) return
+    const idx = curDeck.slides.findIndex((s) => s.id === id)
     if (idx < 0) return
-    const nextSlides = deck.slides.filter((s) => s.id !== id)
-    updateDeck((cur) => ({ ...cur, slides: nextSlides }))
-    if (activeSlideId === id) {
-      const nextActive = nextSlides[Math.min(idx, nextSlides.length - 1)]
-      setActiveSlideId(nextActive?.id ?? '')
-    }
+    const deletedSlide = curDeck.slides[idx]
+    const nextSlides = curDeck.slides.filter((s) => s.id !== id)
+    const nextActive = activeSlideIdRef.current === id
+      ? (nextSlides[Math.min(idx, nextSlides.length - 1)]?.id ?? '')
+      : activeSlideIdRef.current
+    setConfirmDeleteSlideId('')
+    updateDeck((cur) => ({ ...cur, slides: nextSlides }), { nextActiveSlideId: nextActive })
+    const displayTitle = resolvePptTemplateText(deletedSlide.title, formVars) || deletedSlide.title || '未命名页面'
+    props.toast(`已删除第 ${idx + 1} 页「${displayTitle}」（Ctrl+Z 可恢复）`)
   }
 
   const doGenerateSingle = async (slideId: string): Promise<void> => {
@@ -923,8 +1425,7 @@ export function PptEditor(props: PptEditorProps): unknown {
         deck,
       })
       if (j.deck != null) {
-        setDeck(j.deck)
-        setOrigJson(JSON.stringify(j.deck))
+        applyServerGeneratedDeck(j.deck, slideId)
       }
       if (Array.isArray(j.staleSlideIds)) setStaleSlideIds(j.staleSlideIds)
       if (j.ok !== true) {
@@ -960,8 +1461,7 @@ export function PptEditor(props: PptEditorProps): unknown {
         deck,
       })
       if (j.deck != null) {
-        setDeck(j.deck)
-        setOrigJson(JSON.stringify(j.deck))
+        applyServerGeneratedDeck(j.deck)
       }
       if (Array.isArray(j.staleSlideIds)) setStaleSlideIds(j.staleSlideIds)
       const okCnt = Array.isArray(j.generatedIds) ? j.generatedIds.length : 0
@@ -1099,12 +1599,13 @@ export function PptEditor(props: PptEditorProps): unknown {
   }
 
   const updateItemField = (idx: number, patch: Partial<PptSlideItem>): void => {
+    const sid = activeSlideIdRef.current || deckRef.current?.slides[0]?.id || ''
     updateActiveSlide((s) => {
       const items = [...(s.items ?? [])]
       if (items[idx] == null) return s
       items[idx] = { ...items[idx], ...patch }
       return { ...s, items }
-    })
+    }, { coalesceKey: 'text:' + sid })
   }
 
   const addSlideItem = (): void => {
@@ -1123,20 +1624,22 @@ export function PptEditor(props: PptEditorProps): unknown {
   }
 
   const updateTableHeader = (colIdx: number, val: string): void => {
+    const sid = activeSlideIdRef.current || deckRef.current?.slides[0]?.id || ''
     updateActiveSlide((s) => {
       const tbl = s.table ?? { headers: ['列 1', '列 2'], rows: [['', '']] }
       const headers = [...tbl.headers]
       headers[colIdx] = val
       return { ...s, table: { ...tbl, headers } }
-    })
+    }, { coalesceKey: 'text:' + sid })
   }
 
   const updateTableCell = (rowIdx: number, colIdx: number, val: string): void => {
+    const sid = activeSlideIdRef.current || deckRef.current?.slides[0]?.id || ''
     updateActiveSlide((s) => {
       const tbl = s.table ?? { headers: ['列 1', '列 2'], rows: [['', '']] }
       const rows = tbl.rows.map((r, ri) => (ri === rowIdx ? r.map((c, ci) => (ci === colIdx ? val : c)) : r))
       return { ...s, table: { ...tbl, rows } }
-    })
+    }, { coalesceKey: 'text:' + sid })
   }
 
   const addTableRow = (): void => {
@@ -1175,8 +1678,7 @@ export function PptEditor(props: PptEditorProps): unknown {
         return
       }
       if (j.deck != null) {
-        setDeck(j.deck)
-        setOrigJson(JSON.stringify(j.deck))
+        syncSavedDeck(j.deck)
       }
       props.toast('已导出 PPTX：' + j.relPath)
       props.onOpenFiles?.(j.relPath)
@@ -1428,6 +1930,8 @@ export function PptEditor(props: PptEditorProps): unknown {
         setPlanErr('保存拆页目录失败，请重试')
         return
       }
+      pushDeckHistory(deckRef.current ?? nextDeck, { nextActiveSlideId: inserted[0].id })
+      activeSlideIdRef.current = inserted[0].id
       setActiveSlideId(inserted[0].id)
       setPlanModalOpen(false)
 
@@ -1454,8 +1958,7 @@ export function PptEditor(props: PptEditorProps): unknown {
           deck: nextDeck,
         })
         if (j.deck != null) {
-          setDeck(j.deck)
-          setOrigJson(JSON.stringify(j.deck))
+          applyServerGeneratedDeck(j.deck, inserted[0].id)
         }
         if (Array.isArray(j.staleSlideIds)) setStaleSlideIds(j.staleSlideIds)
         const okCnt = Array.isArray(j.generatedIds) ? j.generatedIds.length : 0
@@ -1478,7 +1981,7 @@ export function PptEditor(props: PptEditorProps): unknown {
     }
   }
 
-  const renderRightInspector = buildPptRightInspectorRenderer({ activeSlide, addSlideItem, addTableRow, busy, chapterMap, chapterPickerOpen, chapterSearch, deck, doGenerateSingle, filteredChapters, generatingSlideId, handleUploadLocalImage, imgFileInputRef, isMobile, isTemplateMode, lockLayout, props, removeSlideItem, removeTableRow, setChapterPickerOpen, setChapterSearch, setLockLayout, sortedProjectImages, toggleSourceChapter, updateActiveSlide, updateItemField, updateTableCell, updateTableHeader, uploadingImage })
+  const renderRightInspector = buildPptRightInspectorRenderer({ activeSlide, addSlideItem, addTableRow, busy, chapterMap, chapterPickerOpen, chapterSearch, deck, doGenerateSingle, filteredChapters, generatingSlideId, handleUploadLocalImage, imgFileInputRef, inspectorItemElsRef, inspectorScrollRef, isMobile, isTemplateMode, listDrag, lockLayout, props, removeSlideItem, removeTableRow, setChapterPickerOpen, setChapterSearch, setLockLayout, sortedProjectImages, startInspectorItemDrag, toggleSourceChapter, updateActiveSlide, updateItemField, updateTableCell, updateTableHeader, uploadingImage })
 
   const curLayoutMeta = activeSlide?.kind === 'content'
     ? (PPT_LAYOUTS.find((l) => l.id === (activeSlide.layout ?? 'cards')) ?? PPT_LAYOUTS[0])
@@ -1540,9 +2043,31 @@ export function PptEditor(props: PptEditorProps): unknown {
     ]
     : []
 
+  const undoRedoControls = deck != null
+    ? [
+      h('button', {
+        key: 'ppt-undo',
+        type: 'button',
+        className: 'sw-mini',
+        disabled: !historyMeta.canUndo || busy,
+        title: '撤销上一步操作（Ctrl+Z）',
+        onClick: undoDeck,
+      }, '↶ 撤销'),
+      h('button', {
+        key: 'ppt-redo',
+        type: 'button',
+        className: 'sw-mini',
+        disabled: !historyMeta.canRedo || busy,
+        title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
+        onClick: redoDeck,
+      }, '↷ 重做'),
+    ]
+    : []
+
   const embeddedTopbar = h('div', { className: 'sw-ppt-topbar is-embedded' },
     h('div', { className: 'sw-ppt-topbar-l' },
       ...embeddedCreateControls,
+      ...undoRedoControls,
     ),
     h('div', { className: 'sw-ppt-topbar-r' },
       props.subbarRightExtra ?? null,
@@ -1596,13 +2121,14 @@ export function PptEditor(props: PptEditorProps): unknown {
         style: { width: '210px', maxWidth: '22vw', fontSize: '13px', fontWeight: 600, padding: '4px 8px', height: '30px' },
         value: deck.title,
         placeholder: isTemplateMode ? 'PPT 模板名称' : '汇报材料名称',
-        onInput: (e: { target: { value: string } }) => updateDeck((cur) => ({ ...cur, title: e.target.value })),
+        onInput: (e: { target: { value: string } }) => updateDeck((cur) => ({ ...cur, title: e.target.value }), { coalesceKey: 'text:deck-title' }),
       })
       : h('span', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } }, '加载中…'),
     dirty
       ? h('span', { style: { fontSize: '11.5px', color: '#d97706', flexShrink: 0 } }, '未保存')
       : null,
     h('span', { style: { flex: 1, minWidth: '8px' } }),
+    ...undoRedoControls,
     props.onOpenCreate != null
       ? h('button', {
         type: 'button',
@@ -1660,7 +2186,7 @@ export function PptEditor(props: PptEditorProps): unknown {
       : null,
   )
 
-  const shellChildren: unknown[] = renderPptShellChildren({ activeAutoScale, activeEffScale, activeSlide, activeSlideIndex, addSlide, allThemes, applyCanvasFit, busy, canvasFit, canvasZoom, chapterImgCounts, contCardElsRef, contScrollRef, contentLogoInputRef, coverLogoInputRef, curLayoutMeta, curTheme, customThemes, deck, delConfirmOpen, delThemeTarget, deleteSlide, deleting, diagramLayouts, doApplyPlanDrafts, doDeleteCustomTheme, doGenerateSingle, doRunPlanChapters, doSaveCustomTheme, embeddedTopbar, endingLogoInputRef, err, formVars, generatingSlideId, goToSlideIndex, handleContinuousScroll, handlePickThemeLogo, handleSingleStageWheel, isCurrentStale, isEmbedded, isMobile, isTemplateMode, layoutMenuOpen, layoutPopRef, loading, mobileTab, moveSlide, navItemElsRef, notesDragging, notesHeadRef, notesOpen, notesTextareaRef, openPlanModal, openThemeModal, planChapterGroups, planDensity, planDrafts, planErr, planIncludeDivider, planInsertPos, planLoading, planMeta, planModalOpen, planSearch, planStep, planSubmitting, planUnitIds, props, recentColors, renderRightInspector, resetActiveFontScale, resetNotesAutoHeight, resolveImageUrl, resolvedNotesH, selectSlideById, setDelConfirmOpen, setDelThemeTarget, setDeleting, setLayoutMenuOpen, setMobileTab, setNotesOpen, setPlanDensity, setPlanDrafts, setPlanErr, setPlanIncludeDivider, setPlanInsertPos, setPlanModalOpen, setPlanSearch, setPlanStep, setPlanUnitIds, setThemeAccent, setThemeClearContentLogo, setThemeClearCoverLogo, setThemeClearEndingLogo, setThemeContentLogoAlign, setThemeContentLogoDataUrl, setThemeContentLogoFileName, setThemeCoverLogoDataUrl, setThemeCoverLogoFileName, setThemeCoverStyle, setThemeEndingLogoDataUrl, setThemeEndingLogoFileName, setThemeEndingSameAsCover, setThemeErr, setThemeModalOpen, setThemeName, setThemePrimary, setViewMode, singleStageRef, slideDisplayW, stageColRef, staleSet, standaloneTopbar, startNotesDrag, stepActiveFontScale, stepCanvasZoom, switchLayout, themeAccent, themeAccentDirtyRef, themeAccentPickerRef, themeBusy, themeClearContentLogo, themeClearCoverLogo, themeClearEndingLogo, themeContentLogoAlign, themeContentLogoDataUrl, themeCoverLogoDataUrl, themeCoverStyle, themeEditId, themeEndingLogoDataUrl, themeEndingSameAsCover, themeErr, themeExistingContentLogoUrl, themeExistingCoverLogoUrl, themeExistingEndingLogoUrl, themeModalOpen, themeName, themePrimary, themePrimaryDirtyRef, themePrimaryPickerRef, togglePlanGroup, togglePlanUnit, updateActiveSlide, updateDeck, viewMode, visualLayouts, zoomPct })
+  const shellChildren: unknown[] = renderPptShellChildren({ activeAutoScale, activeEffScale, activeSlide, activeSlideIndex, addSlide, allThemes, applyCanvasFit, busy, canvasFit, canvasZoom, chapterImgCounts, confirmDeleteSlideId, contCardElsRef, contScrollRef, contentLogoInputRef, coverLogoInputRef, curLayoutMeta, curTheme, customThemes, deck, delConfirmOpen, delThemeTarget, deleteSlide, deleting, diagramLayouts, doApplyPlanDrafts, doDeleteCustomTheme, doGenerateSingle, doRunPlanChapters, doSaveCustomTheme, embeddedTopbar, endingLogoInputRef, err, formVars, generatingSlideId, goToSlideIndex, handleContinuousScroll, handlePickThemeLogo, handleSingleStageWheel, isCurrentStale, isEmbedded, isMobile, isTemplateMode, layoutMenuOpen, layoutPopRef, listDrag, loading, mobileTab, navItemElsRef, navListRef, notesDragging, notesHeadRef, notesOpen, notesTextareaRef, openPlanModal, openThemeModal, planChapterGroups, planDensity, planDrafts, planErr, planIncludeDivider, planInsertPos, planLoading, planMeta, planModalOpen, planSearch, planStep, planSubmitting, planUnitIds, props, recentColors, renderRightInspector, resetActiveFontScale, resetNotesAutoHeight, resolveImageUrl, resolvedNotesH, selectSlideById, setConfirmDeleteSlideId, setDelConfirmOpen, setDelThemeTarget, setDeleting, setLayoutMenuOpen, setMobileTab, setNotesOpen, setPlanDensity, setPlanDrafts, setPlanErr, setPlanIncludeDivider, setPlanInsertPos, setPlanModalOpen, setPlanSearch, setPlanStep, setPlanUnitIds, setThemeAccent, setThemeClearContentLogo, setThemeClearCoverLogo, setThemeClearEndingLogo, setThemeContentLogoAlign, setThemeContentLogoDataUrl, setThemeContentLogoFileName, setThemeCoverLogoDataUrl, setThemeCoverLogoFileName, setThemeCoverStyle, setThemeEndingLogoDataUrl, setThemeEndingLogoFileName, setThemeEndingSameAsCover, setThemeErr, setThemeModalOpen, setThemeName, setThemePrimary, setViewMode, singleStageRef, slideDisplayW, stageColRef, staleSet, standaloneTopbar, startNotesDrag, startSlideDrag, stepActiveFontScale, stepCanvasZoom, suppressNavClickUntilRef, switchLayout, themeAccent, themeAccentDirtyRef, themeAccentPickerRef, themeBusy, themeClearContentLogo, themeClearCoverLogo, themeClearEndingLogo, themeContentLogoAlign, themeContentLogoDataUrl, themeCoverLogoDataUrl, themeCoverStyle, themeEditId, themeEndingLogoDataUrl, themeEndingSameAsCover, themeErr, themeExistingContentLogoUrl, themeExistingCoverLogoUrl, themeExistingEndingLogoUrl, themeModalOpen, themeName, themePrimary, themePrimaryDirtyRef, themePrimaryPickerRef, togglePlanGroup, togglePlanUnit, updateActiveSlide, updateDeck, viewMode, visualLayouts, zoomPct })
 
   if (isEmbedded) {
     return h('div', {

@@ -95,12 +95,14 @@ export interface CoverMdLine {
   colAligns?: Array<'left' | 'center' | 'right'>
   /** heading：标题级别 1..9 */
   level?: number
-  /** 块级字体/字号/颜色/行内粗斜/首行缩进 */
+  /** 块级字体/字号/颜色/行内粗斜下划删除线/首行缩进 */
   font?: string
   westFont?: string
   size?: number
   bold?: boolean
   italic?: boolean
+  underline?: boolean
+  strike?: boolean
   color?: string
   firstLineIndent?: number
   /** image：高 / 宽% / 限高 / 旋转角（0/90/180/270，0 不写盘） */
@@ -145,6 +147,8 @@ export interface ResolvedCoverTextStyle {
   size: number
   bold: boolean
   italic: boolean
+  underline: boolean
+  strike: boolean
   color?: string
   align: CoverAlign
   lineSpacing: number
@@ -158,7 +162,7 @@ export interface ResolvedCoverTextStyle {
  * 优先取行级显式属性，未显式指定时统一回落项目当前生效格式库 `DocFormatRecord['body']`。
  */
 export function resolveCoverTextStyle(
-  line: Pick<CoverMdLine, 'font' | 'westFont' | 'size' | 'bold' | 'italic' | 'color' | 'align' | 'lineSpacing' | 'spaceBefore' | 'spaceAfter' | 'firstLineIndent'>,
+  line: Pick<CoverMdLine, 'font' | 'westFont' | 'size' | 'bold' | 'italic' | 'underline' | 'strike' | 'color' | 'align' | 'lineSpacing' | 'spaceBefore' | 'spaceAfter' | 'firstLineIndent'>,
   bodyFallback?: CoverBodyFallback | null,
 ): ResolvedCoverTextStyle {
   const fbAlign = bodyFallback?.align === 'both' || bodyFallback?.align === 'justify' ? 'left' : bodyFallback?.align
@@ -172,6 +176,8 @@ export function resolveCoverTextStyle(
     size: line.size ?? bodyFallback?.size ?? 12,
     bold: line.bold ?? bodyFallback?.bold ?? false,
     italic: line.italic ?? false,
+    underline: line.underline ?? false,
+    strike: line.strike ?? false,
     ...(line.color != null && line.color !== '' ? { color: line.color } : {}),
     align: effAlign,
     lineSpacing: line.lineSpacing ?? bodyFallback?.lineSpacing ?? 1.5,
@@ -250,11 +256,13 @@ const FORM_TABLE_TOKEN_RE = /^\{\{\s*table\s*:\s*([A-Za-z0-9_.\-\u4e00-\u9fff]+)
 
 function parseTableStyleMod(mods: string[], body: string): CoverTableStyle | undefined {
   const all = [...mods, body.trim()]
-  for (const x of all) {
-    if (/^(?:无边框|无框|borderless|noborder)$/i.test(x)) return 'borderless'
+  for (const raw of all) {
+    const x = raw.trim().replace(/^(?:框线|边框|样式|style|tableStyle)\s*[=:：]\s*/i, '').trim()
+    if (x === '') continue
+    if (/^(?:无边框|无框线|无框|borderless|noborder)$/i.test(x)) return 'borderless'
     if (/^(?:三线表|三线|threeLine)$/i.test(x)) return 'threeLine'
     if (/^(?:外双内单|doubleOuter)$/i.test(x)) return 'doubleOuter'
-    if (/^(?:全网格|网格|grid)$/i.test(x)) return 'grid'
+    if (/^(?:全网格|网格|有边框|grid)$/i.test(x)) return 'grid'
   }
   return undefined
 }
@@ -326,13 +334,13 @@ function parseWestFontToken(raw: string): string | null {
   return v !== '' ? v : null
 }
 
-/** 解析字号修饰：`字号=26pt` / `字号=26` / `size=16pt`（范围 6..120pt） */
+/** 解析字号修饰：`字号=26pt` / `字号=26` / `size=16pt` / `fontSize=10.5pt`（范围 5..120pt） */
 function parseSizeToken(raw: string): number | null {
-  const m = /^(?:字号|size)\s*[=:]\s*([\d.]+)\s*(pt|磅)?$/i.exec(raw.trim())
+  const m = /^(?:字号|fontSize|size)\s*[=:：]\s*([\d.]+)\s*(pt|磅)?$/i.exec(raw.trim())
   if (m == null) return null
   const n = Number(m[1])
   if (!Number.isFinite(n) || n <= 0) return null
-  return round1(Math.min(120, Math.max(6, n)))
+  return round1(Math.min(120, Math.max(5, n)))
 }
 
 /** 解析加粗修饰：`加粗`/`粗体`/`bold` → true；`常规`/`不加粗`/`normal`/`bold=false` → false */
@@ -348,6 +356,22 @@ function parseItalicToken(raw: string): boolean | null {
   const t = raw.trim().toLowerCase()
   if (t === '斜体' || t === 'italic' || t === 'italic=true') return true
   if (t === '不斜体' || t === 'italic=false') return false
+  return null
+}
+
+/** 解析下划线修饰：`下划线` / `underline` */
+function parseUnderlineToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '下划线' || t === 'underline' || t === 'underline=true' || t === 'u') return true
+  if (t === '无下划线' || t === '不下划线' || t === 'no-underline' || t === 'underline=false') return false
+  return null
+}
+
+/** 解析删除线修饰：`删除线` / `strike` / `strikethrough` */
+function parseStrikeToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '删除线' || t === 'strike' || t === 'strikethrough' || t === 'strike=true' || t === 's') return true
+  if (t === '无删除线' || t === '不删除线' || t === 'no-strike' || t === 'strike=false') return false
   return null
 }
 
@@ -370,7 +394,7 @@ function parseFirstLineIndentToken(raw: string): number | null {
 /** 解析表格列宽修饰：`列宽=3.5,6.0,4.5`（单位 cm） */
 function parseTableColWidthsMod(mods: string[]): number[] | undefined {
   for (const mod of mods) {
-    const m = /^(?:列宽|colWidths?)\s*[=:]\s*([0-9.,\s]+)$/i.exec(mod.trim())
+    const m = /^(?:列宽|colWidths?)\s*[=:：]\s*([0-9.,\s]+)$/i.exec(mod.trim())
     if (m == null) continue
     const arr = m[1].split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
     if (arr.length > 0) return arr.map((n) => Math.round(n * 100) / 100)
@@ -381,7 +405,7 @@ function parseTableColWidthsMod(mods: string[]): number[] | undefined {
 /** 解析表格行高修饰：`行高=28,0,36`（单位 pt，0 表示自动） */
 function parseTableRowHeightsMod(mods: string[]): Array<number | null> | undefined {
   for (const mod of mods) {
-    const m = /^(?:行高|rowHeights?)\s*[=:]\s*([0-9.,\s-]+)$/i.exec(mod.trim())
+    const m = /^(?:行高|rowHeights?)\s*[=:：]\s*([0-9.,\s-]+)$/i.exec(mod.trim())
     if (m == null) continue
     const arr = m[1].split(',').map((s) => {
       const t = s.trim()
@@ -628,6 +652,24 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       }
     }
 
+    // 兼容标准表格元数据注释行 `<!-- 表格|框线=无边框|字号=9pt|列宽=...|行高=... -->`（及旧 `【表格|...】`）
+    const tblMetaComment = /^<!--\s*表格\s*[|｜](.+?)\s*-->$/.exec(line)
+      ?? /^[【〖]表格[|｜]([^】〗]+)[】〗]$/.exec(line)
+    if (tblMetaComment != null) {
+      const metaMods = tblMetaComment[1].split(/[|｜]/).map((s) => s.trim()).filter((s) => s !== '')
+      const ts = parseTableStyleMod(metaMods, '')
+      pendingTableStyle = ts
+      pendingTableBorderless = ts === 'borderless'
+      pendingTableFontSize = undefined
+      for (const mod of metaMods) {
+        const sz = parseSizeToken(mod)
+        if (sz != null) { pendingTableFontSize = sz; break }
+      }
+      pendingTableColWidths = parseTableColWidthsMod(metaMods)
+      pendingTableRowHeights = parseTableRowHeightsMod(metaMods)
+      continue
+    }
+
     // 手写内容以【开头时用 \【 转义
     if (line.startsWith('\\【') || line.startsWith('\\〖')) {
       pendingTableBorderless = false
@@ -693,21 +735,80 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       continue
     }
 
+    const parseInlineBlockStyleMods = (modList: string[], defaultPt: number) => {
+      let font: string | undefined
+      let westFont: string | undefined
+      let size: number | undefined
+      let bold: boolean | undefined
+      let italic: boolean | undefined
+      let underline: boolean | undefined
+      let strike: boolean | undefined
+      let color: string | undefined
+      let align: CoverAlign | undefined
+      let spaceBefore: number | undefined
+      let spaceAfter: number | undefined
+      let lineSpacing: number | undefined
+      let firstLineIndent: number | undefined
+      for (const mod of modList) {
+        const sz = parseSizeToken(mod)
+        if (sz != null) size = sz
+      }
+      const refPt = size ?? defaultPt
+      for (const mod of modList) {
+        const fn = parseFontToken(mod)
+        if (fn != null) { font = fn; continue }
+        const wf = parseWestFontToken(mod)
+        if (wf != null) { westFont = wf; continue }
+        if (parseSizeToken(mod) != null) continue
+        const bd = parseBoldToken(mod)
+        if (bd != null) { bold = bd; continue }
+        const it = parseItalicToken(mod)
+        if (it != null) { italic = it; continue }
+        const ul = parseUnderlineToken(mod)
+        if (ul != null) { underline = ul; continue }
+        const st = parseStrikeToken(mod)
+        if (st != null) { strike = st; continue }
+        const cl = parseColorToken(mod)
+        if (cl != null) { color = cl; continue }
+        const a = parseAlignToken(mod)
+        if (a != null) { align = a; continue }
+        const sb = parseSpaceToken(mod, 'before', refPt)
+        if (sb != null) { spaceBefore = sb; continue }
+        const sa = parseSpaceToken(mod, 'after', refPt)
+        if (sa != null) { spaceAfter = sa; continue }
+        const ls = parseLineSpacingToken(mod)
+        if (ls != null) { lineSpacing = ls; continue }
+        const ind = parseFirstLineIndentToken(mod)
+        if (ind != null) { firstLineIndent = ind; continue }
+      }
+      return {
+        ...(font != null ? { font } : {}),
+        ...(westFont != null ? { westFont } : {}),
+        ...(size != null ? { size } : {}),
+        ...(bold != null ? { bold } : {}),
+        ...(italic != null ? { italic } : {}),
+        ...(underline != null ? { underline } : {}),
+        ...(strike != null ? { strike } : {}),
+        ...(color != null ? { color } : {}),
+        ...(align != null ? { align } : {}),
+        ...(spaceBefore != null ? { spaceBefore } : {}),
+        ...(spaceAfter != null ? { spaceAfter } : {}),
+        ...(lineSpacing != null ? { lineSpacing } : {}),
+        ...(firstLineIndent != null ? { firstLineIndent } : {}),
+      }
+    }
+
     if (spec.kind === 'heading') {
       const value = decodeCoverSoftBreaks(stripClosing(body, marker).trim())
       if (value === '') {
         continue
       }
-      let modAlign: CoverAlign | undefined
-      for (const mod of mods) {
-        const a = parseAlignToken(mod)
-        if (a != null) modAlign = a
-      }
+      const lv = ('level' in spec && typeof spec.level === 'number') ? spec.level : 1
       lines.push({
         kind: 'heading',
-        level: ('level' in spec && typeof spec.level === 'number') ? spec.level : 1,
+        level: lv,
         text: value,
-        ...(modAlign != null ? { align: modAlign } : {}),
+        ...parseInlineBlockStyleMods(mods, 16),
       })
       continue
     }
@@ -715,7 +816,11 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     if (spec.kind === 'figureCaption' || spec.kind === 'tableCaption') {
       const value = decodeCoverSoftBreaks(stripClosing(body, marker).trim())
       if (value === '') continue
-      lines.push({ kind: spec.kind, text: value })
+      lines.push({
+        kind: spec.kind,
+        text: value,
+        ...parseInlineBlockStyleMods(mods, 10.5),
+      })
       continue
     }
 
@@ -725,6 +830,8 @@ export function parseCoverMd(md: string): CoverMdParseResult {
     let modSize: number | undefined
     let modBold: boolean | undefined
     let modItalic: boolean | undefined
+    let modUnderline: boolean | undefined
+    let modStrike: boolean | undefined
     let modColor: string | undefined
     let modAlign: CoverAlign | undefined
     let modOrient: CoverOrientation | undefined
@@ -749,6 +856,10 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       if (bd != null) { modBold = bd; continue }
       const it = parseItalicToken(mod)
       if (it != null) { modItalic = it; continue }
+      const ul = parseUnderlineToken(mod)
+      if (ul != null) { modUnderline = ul; continue }
+      const st = parseStrikeToken(mod)
+      if (st != null) { modStrike = st; continue }
       const cl = parseColorToken(mod)
       if (cl != null) { modColor = cl; continue }
       const a = parseAlignToken(mod)
@@ -851,6 +962,8 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       ...(effSize != null ? { size: effSize } : {}),
       ...(effBold != null ? { bold: effBold } : {}),
       ...(modItalic != null ? { italic: modItalic } : {}),
+      ...(modUnderline != null ? { underline: modUnderline } : {}),
+      ...(modStrike != null ? { strike: modStrike } : {}),
       ...(modColor != null ? { color: modColor } : {}),
       ...(effAlign != null ? { align: effAlign } : {}),
       ...(modSpaceBefore != null ? { spaceBefore: modSpaceBefore } : {}),
@@ -1041,14 +1154,33 @@ export function serializeCoverMd(lines: CoverMdLine[]): string {
       out.push('【动态表格' + tsMod + '】' + l.formTableKey)
       continue
     }
+    const formatLineStyleMods = (line: CoverMdLine): string[] => {
+      const mods: string[] = []
+      if (line.font != null && line.font.trim() !== '') mods.push('字体=' + line.font.trim())
+      if (line.westFont != null && line.westFont.trim() !== '') mods.push('西文字体=' + line.westFont.trim())
+      if (line.size != null && Number.isFinite(line.size) && line.size > 0) mods.push('字号=' + String(round1(line.size)) + 'pt')
+      if (line.bold === true) mods.push('加粗')
+      else if (line.bold === false) mods.push('常规')
+      if (line.italic === true) mods.push('斜体')
+      if (line.underline === true) mods.push('下划线')
+      if (line.strike === true) mods.push('删除线')
+      if (line.color != null && line.color.trim() !== '') mods.push('颜色=' + line.color.trim())
+      if (line.align != null) mods.push(alignLabel(line.align))
+      if (line.spaceBefore != null && Number.isFinite(line.spaceBefore)) mods.push('段前=' + String(round1(line.spaceBefore)) + 'pt')
+      if (line.spaceAfter != null && Number.isFinite(line.spaceAfter)) mods.push('段后=' + String(round1(line.spaceAfter)) + 'pt')
+      if (line.lineSpacing != null && Number.isFinite(line.lineSpacing)) mods.push('行距=' + String(round2(line.lineSpacing)))
+      if (line.firstLineIndent != null && Number.isFinite(line.firstLineIndent)) mods.push('首行缩进=' + String(line.firstLineIndent))
+      return mods
+    }
     if (l.kind === 'heading') {
       const lv = Math.max(1, Math.min(9, l.level ?? 1))
-      const alignMod = l.align != null ? '|' + alignLabel(l.align) : ''
-      out.push('【标题' + String(lv) + alignMod + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
+      const mods = formatLineStyleMods(l)
+      out.push('【标题' + String(lv) + (mods.length > 0 ? '|' + mods.join('|') : '') + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
       continue
     }
     if (l.kind === 'figureCaption' || l.kind === 'tableCaption') {
-      out.push('【' + (l.kind === 'figureCaption' ? '图注' : '表注') + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
+      const mods = formatLineStyleMods(l)
+      out.push('【' + (l.kind === 'figureCaption' ? '图注' : '表注') + (mods.length > 0 ? '|' + mods.join('|') : '') + '】' + encodeCoverSoftBreaks(String(l.text ?? '')))
       continue
     }
     if (l.kind === 'table') {
@@ -1114,6 +1246,8 @@ export function serializeCoverMd(lines: CoverMdLine[]): string {
     if (l.bold === true) mods.push('加粗')
     else if (l.bold === false) mods.push('常规')
     if (l.italic === true) mods.push('斜体')
+    if (l.underline === true) mods.push('下划线')
+    if (l.strike === true) mods.push('删除线')
     if (l.color != null && l.color.trim() !== '') mods.push('颜色=' + l.color.trim())
     if (l.align != null) mods.push(alignLabel(l.align))
     if (l.spaceBefore != null && Number.isFinite(l.spaceBefore)) mods.push('段前=' + String(round1(l.spaceBefore)) + 'pt')

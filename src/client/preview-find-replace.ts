@@ -10,8 +10,16 @@ export interface HistoryChange {
   afterMd: string
 }
 
+export interface HistoryTitleChange {
+  nodeId: string
+  beforeTitle: string
+  afterTitle: string
+}
+
 export interface HistoryEntry {
   changes: HistoryChange[]
+  /** 章节主标题原子修改记录 */
+  titleChanges?: HistoryTitleChange[]
   /** 操作前的待删除节点 ID 集合（含连章/节点删除的原子撤销记录） */
   beforeDeletedIds?: string[]
   /** 操作后的待删除节点 ID 集合 */
@@ -27,6 +35,8 @@ export interface HistoryApplyResult<T extends { md: string }> {
   focusKey: string
   /** 若该条历史记录包含待删节点集合变更，返回恢复/重放后的待删节点 ID 列表 */
   nextDeletedIds?: string[]
+  /** 若该条历史记录包含章节标题变更，返回恢复/重放后的节点标题映射 */
+  appliedTitleChanges?: Array<{ nodeId: string; title: string }>
 }
 
 function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
@@ -57,6 +67,7 @@ export function pushSingleHistory(
     && top.label == null
     && top.beforeDeletedIds == null
     && top.afterDeletedIds == null
+    && (top.titleChanges == null || top.titleChanges.length === 0)
     && now - top.ts < 500
   ) {
     top.changes[0].afterMd = afterMd
@@ -68,7 +79,7 @@ export function pushSingleHistory(
   return true
 }
 
-/** 压入原子批量历史条目（支持纯正文批量改动、纯删节点、或正文+删节点联合原子记录） */
+/** 压入原子批量历史条目（支持纯正文批量改动、纯删节点、标题修改或联合原子记录） */
 export function pushBatchHistory(
   undoStack: HistoryEntry[],
   changes: HistoryChange[],
@@ -76,8 +87,10 @@ export function pushBatchHistory(
   now = Date.now(),
   maxSize = 200,
   deletedDelta?: { before: readonly string[]; after: readonly string[] },
+  titleChanges?: HistoryTitleChange[],
 ): boolean {
   const valid = changes.filter((c) => c.beforeMd !== c.afterMd)
+  const validTitles = (titleChanges ?? []).filter((t) => t.nodeId !== '' && t.beforeTitle !== t.afterTitle)
   const beforeDel = deletedDelta != null
     ? [...new Set(deletedDelta.before.filter((s) => s !== ''))]
     : undefined
@@ -85,10 +98,11 @@ export function pushBatchHistory(
     ? [...new Set(deletedDelta.after.filter((s) => s !== ''))]
     : undefined
   const hasDeletedChange = beforeDel != null && afterDel != null && !sameIdSet(beforeDel, afterDel)
-  if (valid.length === 0 && !hasDeletedChange) return false
+  if (valid.length === 0 && validTitles.length === 0 && !hasDeletedChange) return false
   undoStack.push({
     changes: valid,
     ts: now,
+    ...(validTitles.length > 0 ? { titleChanges: validTitles } : {}),
     ...(label != null && label !== '' ? { label } : {}),
     ...(hasDeletedChange ? { beforeDeletedIds: beforeDel, afterDeletedIds: afterDel } : {}),
   })
@@ -96,7 +110,27 @@ export function pushBatchHistory(
   return true
 }
 
-/** 原子撤销栈顶一条记录（同步恢复 entry.changes 正文与待删除节点集合） */
+/** 压入单条章节标题修改原子历史记录 */
+export function pushTitleHistory(
+  undoStack: HistoryEntry[],
+  nodeId: string,
+  beforeTitle: string,
+  afterTitle: string,
+  now = Date.now(),
+  maxSize = 200,
+): boolean {
+  if (nodeId === '' || beforeTitle === afterTitle) return false
+  undoStack.push({
+    changes: [],
+    titleChanges: [{ nodeId, beforeTitle, afterTitle }],
+    ts: now,
+    label: '修改章节标题',
+  })
+  if (undoStack.length > maxSize) undoStack.shift()
+  return true
+}
+
+/** 原子撤销栈顶一条记录（同步恢复 entry.changes 正文、章节标题与待删除节点集合） */
 export function applyHistoryUndo<T extends { md: string }>(
   undoStack: HistoryEntry[],
   redoStack: HistoryEntry[],
@@ -115,19 +149,23 @@ export function applyHistoryUndo<T extends { md: string }>(
   }
   const hasDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
   const nextDeletedIds = hasDeletedDelta ? [...(entry.beforeDeletedIds ?? [])] : undefined
-  if (appliedKeys.length > 0 || hasDeletedDelta) {
+  const appliedTitleChanges = entry.titleChanges != null && entry.titleChanges.length > 0
+    ? entry.titleChanges.map((c) => ({ nodeId: c.nodeId, title: c.beforeTitle }))
+    : undefined
+  if (appliedKeys.length > 0 || hasDeletedDelta || (appliedTitleChanges != null && appliedTitleChanges.length > 0)) {
     redoStack.push(entry)
   }
   return {
     entry,
     nextDrafts,
     appliedKeys,
-    focusKey: appliedKeys[0] ?? '',
+    focusKey: appliedKeys[0] ?? entry.titleChanges?.[0]?.nodeId ?? '',
     ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
+    ...(appliedTitleChanges != null ? { appliedTitleChanges } : {}),
   }
 }
 
-/** 原子重做栈顶一条记录（同步重放 entry.changes 正文与待删除节点集合） */
+/** 原子重做栈顶一条记录（同步重放 entry.changes 正文、章节标题与待删除节点集合） */
 export function applyHistoryRedo<T extends { md: string }>(
   undoStack: HistoryEntry[],
   redoStack: HistoryEntry[],
@@ -146,15 +184,19 @@ export function applyHistoryRedo<T extends { md: string }>(
   }
   const hasDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
   const nextDeletedIds = hasDeletedDelta ? [...(entry.afterDeletedIds ?? [])] : undefined
-  if (appliedKeys.length > 0 || hasDeletedDelta) {
+  const appliedTitleChanges = entry.titleChanges != null && entry.titleChanges.length > 0
+    ? entry.titleChanges.map((c) => ({ nodeId: c.nodeId, title: c.afterTitle }))
+    : undefined
+  if (appliedKeys.length > 0 || hasDeletedDelta || (appliedTitleChanges != null && appliedTitleChanges.length > 0)) {
     undoStack.push(entry)
   }
   return {
     entry,
     nextDrafts,
     appliedKeys,
-    focusKey: appliedKeys[0] ?? '',
+    focusKey: appliedKeys[0] ?? entry.titleChanges?.[0]?.nodeId ?? '',
     ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
+    ...(appliedTitleChanges != null ? { appliedTitleChanges } : {}),
   }
 }
 

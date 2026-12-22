@@ -16,17 +16,21 @@ import { hasVisiblePreviewBody, parseEditableBlocks, projectNodeMdToPreviewBlock
 import { parseTableMerges, type TableCellSpec } from '../tablemerge.js'
 import type { FormVarMenuField } from './unified-toolbar.js'
 import { FORMAT_CHANGED_EVENT, loadEffectiveFormat, notifyFormatChanged } from './doc-render.js'
+import { clearLayoutMeasureCaches } from './doc-layout-measure.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
 import { useMobileNarrow } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
-import { applyHistoryRedo, applyHistoryUndo, countLiteralOccurrences, pushBatchHistory, pushSingleHistory, stripMarkdownBlockMarkers, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
+import { applyHistoryRedo, applyHistoryUndo, countLiteralOccurrences, pushBatchHistory, pushSingleHistory, pushTitleHistory, stripMarkdownBlockMarkers, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { useFormatPainter } from './editor-format-painter.js'
+import { usePaperWheelZoom } from './unified-doc-shell.js'
 import { applyMultiNodeSelectionDeletes, resolvePreviewSelectionWithNodes, type PreviewSelBarState, type PreviewSelectionWithNodes } from './block-selection-delete.js'
 import { buildFilteredPreviewView, findEmptyDraftTargets, planPreviewSelectionDelete, resolvePreviewNodeHasBody, summarizePendingDeleteTree } from './preview-node-delete.js'
 import { formatSelectionDeleteToast } from './preview-save-guard-modal.js'
+import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx } from '../doc-metrics.js'
 import type { DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
 import { A4_H, A4_W, CM_PX, PT_PX, buildTocTreeMeta, computeCaretOffsetFromPoint, effectiveBodyStyleOf, estimateParaHeight, estimateTableColWidths, estimateTableRowHeight, fallbackCoverLinesFromSpec, findPolishMatchRange, headingPrefixFor, paginateDocPreview, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, sliceTableCells, splitCoverPreviewPages, toColWidthPcts, visualTextWeight, type BodyLineMetrics, type BodyPage, type BodyRenderItem, type CoverPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage, type TableSliceBlock, type TocEntry, type TocPage, type TocTreeMeta } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane, type AssemblePreviewCommentsPaneProps } from './assemblepreview-comments.js'
@@ -120,13 +124,34 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const lastSelectionRef = useRef<CachedTextSelection | null>(null)
   const selHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [selBar, setSelBar] = useState<PreviewSelBarState | null>(null)
-  const [kbBottomOffset, setKbBottomOffset] = useState(0)
   const [polishBusy, setPolishBusy] = useState(false)
-  const [editNode, setEditNode] = useState<{ nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null>(null)
   const [editCoverOpen, setEditCoverOpen] = useState(false)
   const [signingId, setSigningId] = useState('')
   /** 当前生效格式：表格边框/表头底纹/标题编号都按它渲染；取不到时回落原有样式（老服务端兼容） */
   const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  const measuredImgDimsRef = useRef<Record<string, { widthPx: number; heightPx: number }>>({})
+  const [measuredImgDimsVer, setMeasuredImgDimsVer] = useState(0)
+  const reportLoadedImgDims = (
+    path: string,
+    naturalWidth: number,
+    naturalHeight: number,
+    knownW?: number,
+    knownH?: number,
+  ): void => {
+    if (path === '' || !Number.isFinite(naturalWidth) || !Number.isFinite(naturalHeight) || naturalWidth <= 0 || naturalHeight <= 0) return
+    const prev = measuredImgDimsRef.current[path]
+    const refDims = prev ?? (knownW != null && knownW > 0 && knownH != null && knownH > 0 ? { widthPx: knownW, heightPx: knownH } : null)
+    const nextRatio = naturalHeight / naturalWidth
+    if (refDims != null) {
+      const refRatio = refDims.heightPx / refDims.widthPx
+      if (refRatio > 0 && Math.abs(nextRatio - refRatio) / refRatio <= 0.02) return
+    }
+    measuredImgDimsRef.current = {
+      ...measuredImgDimsRef.current,
+      [path]: { widthPx: naturalWidth, heightPx: naturalHeight },
+    }
+    setMeasuredImgDimsVer((v) => v + 1)
+  }
   const [formatList, setFormatList] = useState<Array<{ id: string; name: string }>>([])
   const [formatBusy, setFormatBusy] = useState(false)
   const [hasCustomFormat, setHasCustomFormat] = useState(false)
@@ -140,7 +165,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [viewMode, setViewMode] = useState<'browse' | 'edit'>('browse')
   const viewModeRef = useRef<'browse' | 'edit'>(viewMode)
   viewModeRef.current = viewMode
-  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
+  const formatPainter = useFormatPainter()
   const editingInnerElsRef = useRef<Map<number, HTMLDivElement>>(new Map())
   const editingRoRef = useRef<ResizeObserver | null>(null)
   const [editingInnerHeights, setEditingInnerHeights] = useState<Record<number, number>>({})
@@ -161,6 +186,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const projectionCacheRef = useRef<Map<string, { md: string; origFirst: DocPreviewBlock | undefined; blocks: DocPreviewBlock[] }>>(new Map())
   const lastEffectiveSpecRef = useRef<{
     baseSpec: DocPreviewSpec
+    pendingTitles: Record<string, string>
     projectedRefs: DocPreviewBlock[][]
     blockCount: number
     spec: DocPreviewSpec
@@ -170,10 +196,17 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
   } | null>(null)
+  const editingTitleRef = useRef<{
+    nodeId: string
+    origTitle: string
+    draft: string
+  } | null>(editingTitle)
+  editingTitleRef.current = editingTitle
+  const [pendingTitles, setPendingTitles] = useState<Record<string, string>>({})
+  const pendingTitlesRef = useRef<Record<string, string>>(pendingTitles)
+  pendingTitlesRef.current = pendingTitles
   const titleInputRef = useRef<HTMLInputElement | null>(null)
-  const titleCommitRef = useRef(false)
   const [findOpen, setFindOpen] = useState(false)
   const [findReplaceOpen, setFindReplaceOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
@@ -200,6 +233,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [histVer, setHistVer] = useState(0)
   const [svgEditTarget, setSvgEditTarget] = useState<{ rel: string; nodeId?: string } | null>(null)
   const [mediaRev, setMediaRev] = useState(() => Date.now())
+  useEffect(() => {
+    measuredImgDimsRef.current = {}
+  }, [props.dir, mediaRev])
   const [closeGuardOpen, setCloseGuardOpen] = useState(false)
   const [saveNoteModal, setSaveNoteModal] = useState<{ sub: string; closeAfter: boolean } | null>(null)
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(() => new Set())
@@ -442,9 +478,101 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [])
 
+  const getOrigCleanNodeTitle = (nodeId: string): string => {
+    const raw = dataRef.current?.nodeStates[nodeId]?.title ?? ''
+    const stripped = stripLeadingHeadingNumber(raw).trim()
+    return stripped !== '' ? stripped : raw.trim()
+  }
+
+  const stageNodeTitleEdit = (nodeId: string, rawDraftTitle: string): boolean => {
+    if (nodeId === '') return false
+    const nextTitle = stripLeadingHeadingNumber(rawDraftTitle).trim() || rawDraftTitle.trim()
+    if (nextTitle === '') return false
+    const origTitle = getOrigCleanNodeTitle(nodeId)
+    const curTitle = pendingTitlesRef.current[nodeId] ?? origTitle
+    if (nextTitle === curTitle) return false
+    pushTitleHistory(undoStackRef.current, nodeId, curTitle, nextTitle)
+    redoStackRef.current = []
+    const nextPending = { ...pendingTitlesRef.current }
+    if (nextTitle === origTitle) {
+      delete nextPending[nodeId]
+    } else {
+      nextPending[nodeId] = nextTitle
+    }
+    pendingTitlesRef.current = nextPending
+    setPendingTitles(nextPending)
+    const curDraft = draftsRef.current[nodeId]
+    if (curDraft != null && curDraft.kind === 'node') {
+      const updatedDraft: NodeDraft = { ...curDraft, title: nextTitle }
+      draftsRef.current = { ...draftsRef.current, [nodeId]: updatedDraft }
+      setDrafts((prev) => {
+        const item = prev[nodeId]
+        if (item == null || item.kind !== 'node') return prev
+        return { ...prev, [nodeId]: { ...item, title: nextTitle } }
+      })
+    }
+    setSaveAllErr((prev) => (prev === '' ? prev : ''))
+    setHistVer((v) => v + 1)
+    return true
+  }
+
+  const flushEditingTitleSync = (): boolean => {
+    const cur = editingTitleRef.current
+    if (cur == null) return false
+    editingTitleRef.current = null
+    setEditingTitle(null)
+    return stageNodeTitleEdit(cur.nodeId, cur.draft)
+  }
+
+  const applyTitleChangesFromHistory = (changes: ReadonlyArray<{ nodeId: string; title: string }>): void => {
+    if (changes.length === 0) return
+    const nextPending = { ...pendingTitlesRef.current }
+    let draftsTouched = false
+    let nextDrafts = draftsRef.current
+    for (const ch of changes) {
+      const orig = getOrigCleanNodeTitle(ch.nodeId)
+      if (ch.title === orig) {
+        delete nextPending[ch.nodeId]
+      } else {
+        nextPending[ch.nodeId] = ch.title
+      }
+      const curDraft = nextDrafts[ch.nodeId]
+      if (curDraft != null && curDraft.kind === 'node' && curDraft.title !== ch.title) {
+        if (!draftsTouched) {
+          nextDrafts = { ...nextDrafts }
+          draftsTouched = true
+        }
+        nextDrafts[ch.nodeId] = { ...curDraft, title: ch.title }
+      }
+    }
+    pendingTitlesRef.current = nextPending
+    setPendingTitles(nextPending)
+    if (draftsTouched) {
+      draftsRef.current = nextDrafts
+      setDrafts((prev) => {
+        let changed = false
+        let out = prev
+        for (const ch of changes) {
+          const item = out[ch.nodeId]
+          if (item != null && item.kind === 'node' && item.title !== ch.title) {
+            if (!changed) {
+              out = { ...prev }
+              changed = true
+            }
+            out[ch.nodeId] = { ...item, title: ch.title }
+          }
+        }
+        return changed ? out : prev
+      })
+    }
+  }
+
   const activeDraft: InlineDraft | null = activeDraftKey !== '' ? (drafts[activeDraftKey] ?? null) : null
   const dirtyDrafts = Object.values(drafts).filter(
     (d) => !d.loading && d.md !== d.origMd && !(d.kind === 'node' && pendingDeleteIds.has(d.nodeId)),
+  )
+  const dirtyTitleIds = Object.keys(pendingTitles).filter(
+    (nid) => !pendingDeleteIds.has(nid) && pendingTitles[nid] !== getOrigCleanNodeTitle(nid),
   )
   const pendingDeleteSummary = useMemo(
     () => summarizePendingDeleteTree(pendingDeleteIds, data?.nodeStates ?? {}, data?.tocItems ?? []),
@@ -457,7 +585,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     [drafts, pendingDeleteIds],
   )
   const pendingDeleteCount = pendingDeleteSummary.totalCount > 0 ? pendingDeleteSummary.totalCount : pendingDeleteIds.size
-  const dirtyCount = dirtyDrafts.length + pendingDeleteCount
+  const dirtyUnitKeySet = new Set<string>()
+  for (const d of dirtyDrafts) dirtyUnitKeySet.add(d.key)
+  for (const nid of dirtyTitleIds) dirtyUnitKeySet.add(nid)
+  const dirtyCount = dirtyUnitKeySet.size + pendingDeleteCount
   const canUndo = undoStackRef.current.length > 0 && histVer >= 0
   const canRedo = redoStackRef.current.length > 0 && histVer >= 0
 
@@ -509,11 +640,36 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           }
         }
       }
+      const nextNodeStates = j.nodeStates ?? {}
+      const curPendingTitles = pendingTitlesRef.current
+      const pendingTitleKeys = Object.keys(curPendingTitles)
+      if (pendingTitleKeys.length > 0) {
+        let ptChanged = false
+        const nextPendingTitles: Record<string, string> = {}
+        for (const nid of pendingTitleKeys) {
+          const st = nextNodeStates[nid]
+          if (st == null) {
+            ptChanged = true
+            continue
+          }
+          const origRaw = st.title ?? ''
+          const origClean = stripLeadingHeadingNumber(origRaw).trim() || origRaw.trim()
+          if (curPendingTitles[nid] === origClean) {
+            ptChanged = true
+            continue
+          }
+          nextPendingTitles[nid] = curPendingTitles[nid]
+        }
+        if (ptChanged) {
+          pendingTitlesRef.current = nextPendingTitles
+          setPendingTitles(nextPendingTitles)
+        }
+      }
       setData({
         spec: j.spec,
         coverPreviewLines: Array.isArray(j.coverPreviewLines) ? j.coverPreviewLines : [],
         tocItems: j.tocItems ?? [],
-        nodeStates: j.nodeStates ?? {},
+        nodeStates: nextNodeStates,
         nodeSources: nextNodeSources,
         nodeSha1s: nextNodeSha1s,
         unconfirmedCount: j.unconfirmedCount ?? 0,
@@ -590,6 +746,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     loadFormats()
     loadFormatMeta(false)
     const onChanged = (): void => {
+      clearLayoutMeasureCaches()
       loadFormats()
       loadFormatMeta(true)
       void loadPreview(true)
@@ -639,8 +796,14 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     if (savingAll) return
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
-    const hasDirty = pendingDeleteIdsRef.current.size > 0
-      || Object.values(draftsRef.current).some((d) => !d.loading && d.md !== d.origMd)
+    flushEditingTitleSync()
+    const delSet = pendingDeleteIdsRef.current
+    const hasDirtyTitle = Object.keys(pendingTitlesRef.current).some(
+      (nid) => !delSet.has(nid) && pendingTitlesRef.current[nid] !== getOrigCleanNodeTitle(nid),
+    )
+    const hasDirty = delSet.size > 0
+      || hasDirtyTitle
+      || Object.values(draftsRef.current).some((d) => !d.loading && d.md !== d.origMd && !(d.kind === 'node' && delSet.has(d.nodeId)))
     if (hasDirty || dirtyCount > 0) {
       setCloseGuardOpen(true)
       return
@@ -728,11 +891,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const performUndo = (): void => {
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
+    flushEditingTitleSync()
     const res = applyHistoryUndo(undoStackRef.current, redoStackRef.current, draftsRef.current)
     if (res == null) return
-    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null) {
+    const hasTitleChanges = res.appliedTitleChanges != null && res.appliedTitleChanges.length > 0
+    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges) {
       setHistVer((v) => v + 1)
       return
+    }
+    if (hasTitleChanges) {
+      applyTitleChangesFromHistory(res.appliedTitleChanges!)
     }
     if (res.nextDeletedIds != null) {
       const nextDel = new Set(res.nextDeletedIds)
@@ -787,11 +955,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const performRedo = (): void => {
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
+    flushEditingTitleSync()
     const res = applyHistoryRedo(undoStackRef.current, redoStackRef.current, draftsRef.current)
     if (res == null) return
-    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null) {
+    const hasTitleChanges = res.appliedTitleChanges != null && res.appliedTitleChanges.length > 0
+    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges) {
       setHistVer((v) => v + 1)
       return
+    }
+    if (hasTitleChanges) {
+      applyTitleChangesFromHistory(res.appliedTitleChanges!)
     }
     if (res.nextDeletedIds != null) {
       const nextDel = new Set(res.nextDeletedIds)
@@ -1012,15 +1185,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [reviewMode, reviewDisplay])
 
-  // 退出编辑态或切入审阅留痕对比态时清理可删除选区胶囊，严禁在只读/留痕态残留删除按钮
+  // 退出编辑态或切入审阅留痕对比态时清理可删除选区胶囊并刷出标题编辑态，严禁在只读/留痕态残留删除按钮或未提交标题框
   useEffect(() => {
     if (viewMode !== 'edit' || (reviewMode && reviewDisplay === 'markup')) {
+      flushEditingTitleSync()
       setSelBar((prev) => (prev != null && (prev.deleteTargets.length > 0 || (prev.plannedDeleteTotal ?? 0) > 0) ? null : prev))
     }
   }, [viewMode, reviewMode, reviewDisplay])
 
   /** 0ms 同步初始化节点草稿（直接复用预览接口预载的 data.nodeSources，无网络等待与塌缩闪动） */
-  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, flushPendingDraftSync, frozenDraftRef, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd })
+  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd })
 
   const getNodeBlocksForPreview = (nid: string) => {
     const d = draftsRef.current[nid]
@@ -1067,7 +1241,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           )
           if (j.ok === true && typeof j.text === 'string') {
             const ready: NodeDraft = {
-              kind: 'node', key: t.nodeId, nodeId: t.nodeId, title: st.title, headingNum: st.headingNum,
+              kind: 'node', key: t.nodeId, nodeId: t.nodeId, title: pendingTitlesRef.current[t.nodeId] ?? st.title, headingNum: st.headingNum,
               md: j.text, origMd: j.text,
               ...(typeof j.sha1 === 'string' ? { baseSha1: j.sha1 } : {}),
               note: '', focusQuery: '', focusTableHint: null, focusSeq: 0,
@@ -1197,7 +1371,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         setSelBar(null)
         return
       }
-      if (anchorEl != null && anchorEl.closest('.sw-ap-ctx, .sw-ap-polish, .sw-sel-fab, .sw-ap-node-bar, .sw-ap-findbar') != null) return
+      if (anchorEl != null && anchorEl.closest('.sw-ap-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-ap-node-bar, .sw-ap-findbar') != null) return
       // 若起止点都在同一个内嵌块编辑器（.sw-be）内部，由 blockeditor.ts 自行维护底部胶囊，避免双胶囊叠加
       const anchorBe = anchorEl?.closest('.sw-be') ?? null
       const focusBe = focusEl?.closest('.sw-be') ?? null
@@ -1303,7 +1477,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         }
       }
 
-      // 浏览模式或未命中可删正文块（如表格单格内划选/章节大标题）：保持既有单节点润色与批注能力，绝不展示删除按钮
+      // 浏览模式或未命中可删正文块（如表格单格内划选/章节大标题）：仅缓存选区供右键「复制选中文字 / 添加批注」与审阅条使用
       if (rawText === '' || anchorEl == null || anchorBe != null || focusBe != null) {
         setSelBar(null)
         return
@@ -1330,6 +1504,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         selHideTimerRef.current = null
       }
       lastSelectionRef.current = { text: rawText, scopeId: nodeId, at: Date.now() }
+      if (!allowEditDelete && !reviewModeRef.current) {
+        setSelBar(null)
+        return
+      }
       setSelBar((prev) => (
         prev != null
         && prev.nodeId === nodeId
@@ -1350,43 +1528,25 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [])
 
-  // 切换行内编辑节点时清理外部选区胶囊
+  // 切换行内编辑节点时清理外部选区追踪
   useEffect(() => {
     clearSelectionTracking()
   }, [activeDraftKey])
 
-  // 软键盘弹出时将底部选区胶囊自动贴紧 visualViewport 底部上方
-  useEffect(() => {
-    if (selBar == null || typeof window === 'undefined' || window.visualViewport == null) {
-      setKbBottomOffset(0)
-      return
-    }
-    const vv = window.visualViewport
-    const sync = (): void => {
-      setKbBottomOffset(Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)))
-    }
-    sync()
-    vv.addEventListener('resize', sync)
-    vv.addEventListener('scroll', sync)
-    return () => {
-      vv.removeEventListener('resize', sync)
-      vv.removeEventListener('scroll', sync)
-    }
-  }, [selBar != null])
-
-  const { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel } = buildAssemblePreviewActionsPart2({ activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, draftsRef, editingTitle, ensureNodeDraftSync, flushPendingDraftSync, frozenDraftRef, polishPanel, props, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setEditingTitle, setPolishPanel, setTouchedGapPage, setViewMode, titleCommitRef, updateDraftMd })
+  const { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel } = buildAssemblePreviewActionsPart2({ activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, polishPanel, props, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setPolishPanel, setTouchedGapPage, setViewMode, updateDraftMd })
 
   const baseEffectiveSpec = useMemo<DocPreviewSpec | null>(() => {
     if (data == null) return null
     const sources = data.nodeSources ?? {}
     const hasSources = Object.keys(sources).length > 0
+    const hasPendingTitles = Object.keys(pendingTitles).length > 0
     const readyDrafts = new Map<string, NodeDraft>()
     for (const d of Object.values(drafts)) {
       if (d.kind === 'node' && !d.loading) {
         readyDrafts.set(d.nodeId, d)
       }
     }
-    if (!hasSources && readyDrafts.size === 0) return data.spec
+    if (!hasSources && readyDrafts.size === 0 && !hasPendingTitles) return data.spec
 
     const nextBlocks: DocPreviewBlock[] = []
     const srcBlocks = data.spec.blocks
@@ -1436,7 +1596,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         if (cached != null && cached.md === projMd && cached.origFirst === span[0]) {
           projected = cached.blocks
         } else {
-          const title = draftItem?.title ?? data.nodeStates[nid]?.title ?? (span[0]?.sourceTitle ?? '')
+          const title = pendingTitles[nid] ?? draftItem?.title ?? data.nodeStates[nid]?.title ?? (span[0]?.sourceTitle ?? '')
           projected = projectNodeMdToPreviewBlocks(nid, title, projMd, span, parseTableMerges)
           projectionCacheRef.current.set(nid, { md: projMd, origFirst: span[0], blocks: projected })
         }
@@ -1447,11 +1607,22 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       nextBlocks.push(blk)
       i += 1
     }
+    const finalBlocks = hasPendingTitles
+      ? nextBlocks.map((b) => (
+        b.kind === 'heading'
+        && b.anchorId == null
+        && b.sourceNodeId != null
+        && pendingTitles[b.sourceNodeId] != null
+          ? { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
+          : b
+      ))
+      : nextBlocks
     const prevEff = lastEffectiveSpecRef.current
     if (
       prevEff != null
       && prevEff.baseSpec === data.spec
-      && prevEff.blockCount === nextBlocks.length
+      && prevEff.pendingTitles === pendingTitles
+      && prevEff.blockCount === finalBlocks.length
       && prevEff.projectedRefs.length === projectedRefs.length
     ) {
       let same = true
@@ -1463,15 +1634,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       }
       if (same) return prevEff.spec
     }
-    const builtSpec: DocPreviewSpec = { ...data.spec, blocks: nextBlocks }
+    const builtSpec: DocPreviewSpec = { ...data.spec, blocks: finalBlocks }
     lastEffectiveSpecRef.current = {
       baseSpec: data.spec,
+      pendingTitles,
       projectedRefs,
-      blockCount: nextBlocks.length,
+      blockCount: finalBlocks.length,
       spec: builtSpec,
     }
     return builtSpec
-  }, [data, drafts, activeEditBlock])
+  }, [data, drafts, activeEditBlock, pendingTitles])
 
   const filteredPreviewView = useMemo(
     () => (data == null || baseEffectiveSpec == null
@@ -1480,12 +1652,28 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     [data, baseEffectiveSpec, pendingDeleteIds],
   )
   const effectiveSpec = filteredPreviewView?.spec ?? baseEffectiveSpec
-  const effectiveTocItems = filteredPreviewView?.tocItems ?? (data?.tocItems ?? [])
+  const rawEffectiveTocItems = filteredPreviewView?.tocItems ?? (data?.tocItems ?? [])
+  const effectiveTocItems = useMemo(() => {
+    if (Object.keys(pendingTitles).length === 0) return rawEffectiveTocItems
+    return rawEffectiveTocItems.map((it) => (
+      !it.isSubHeading && !it.isFigure && pendingTitles[it.id] != null
+        ? { ...it, title: pendingTitles[it.id] }
+        : it
+    ))
+  }, [rawEffectiveTocItems, pendingTitles])
 
   const { pages, pageByNodeId } = useMemo(() => {
     if (data == null || effectiveSpec == null) return { pages: [] as SimPage[], pageByNodeId: new Map<string, number>() }
-    return paginateDocPreview(effectiveSpec, effectiveTocItems, data.nodeStates, data.coverPreviewLines, props.dir, docFormat)
-  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat])
+    return paginateDocPreview(
+      effectiveSpec,
+      effectiveTocItems,
+      data.nodeStates,
+      data.coverPreviewLines,
+      props.dir,
+      docFormat,
+      measuredImgDimsRef.current,
+    )
+  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat, measuredImgDimsVer])
 
   const tocMeta = useMemo(() => buildTocTreeMeta(effectiveTocItems), [effectiveTocItems])
 
@@ -1620,7 +1808,18 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return undefined
   }, [])
 
-  // 初始打开时，如果视口/容器小于 A4 纸宽（约 820px）则自动按屏宽计算初始缩放比例
+  const resolveFitBasePageW = (): number => {
+    const effPageCfg = data?.spec.isTemplateShell !== true && docFormat?.page != null ? docFormat.page : data?.spec.page
+    const effSize = normalizeDocPaperSize(effPageCfg?.size ?? data?.spec.page?.size)
+    const effOri = normalizeDocOrientation(effPageCfg?.orientation ?? data?.spec.page?.orientation)
+    const curPg = pages[Math.max(0, Math.min(pages.length - 1, curPage - 1))]
+    if (curPg != null) {
+      return resolvePaperSizePx(curPg.paperSize ?? effSize, curPg.orientation ?? effOri).widthPx
+    }
+    return resolvePaperSizePx(effSize, effOri).widthPx
+  }
+
+  // 初始打开时，如果视口/容器小于当前纸宽则自动按屏宽计算初始缩放比例
   useEffect(() => {
     const el = canvasRef.current
     const viewportW = el?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0)
@@ -1631,9 +1830,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
     if (el == null) return
     const avail = el.clientWidth - 48
-    if (avail > 200 && avail < A4_W) {
+    const baseW = resolveFitBasePageW()
+    if (avail > 200 && avail < baseW) {
       fitWidthModeRef.current = true
-      setZoom(Math.max(0.35, Math.min(1, Math.floor((avail / A4_W) * 100) / 100)))
+      setZoom(Math.max(0.35, Math.min(1, Math.floor((avail / baseW) * 100) / 100)))
     }
   }, [loading])
 
@@ -1641,7 +1841,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
-      if (editNode != null || editCoverOpen || formatModalOpen || svgEditTarget != null || props.suspended === true) return
+      if (editCoverOpen || formatModalOpen || svgEditTarget != null || props.suspended === true) return
       const anyTblModal = Object.values(draftsRef.current).some(
         (d) => d.tblEdit != null || (d.kind === 'node' && d.insertTableTarget != null),
       )
@@ -1699,6 +1899,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           e.stopPropagation()
           activeEditorFlushRef.current?.()
           flushPendingDraftSync()
+          flushEditingTitleSync()
           requestSaveAllDrafts()
           return
         }
@@ -1752,7 +1953,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (k !== 'escape') return
       e.preventDefault()
       e.stopPropagation()
-      if (editingTitle != null) { if (!editingTitle.saving) setEditingTitle(null); return }
+      if (editingTitleRef.current != null) { editingTitleRef.current = null; setEditingTitle(null); return }
       if (findReplaceConfirm != null) { if (!findReplaceBusy) setFindReplaceConfirm(null); return }
       if (saveDeleteGuard != null) { if (!savingAll) setSaveDeleteGuard(null); return }
       if (saveNoteModal != null) { if (!savingAll) setSaveNoteModal(null); return }
@@ -1770,7 +1971,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [ctxMenu, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editNode, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
+  }, [ctxMenu, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
 
   useMobileBackHandler(props.suspended !== true && !formatModalOpen, () => requestClosePreview(), '关闭合稿预览', MOBILE_BACK_PRIORITY.MODAL)
   useMobileBackHandler(props.suspended !== true && !formatModalOpen && tocDrawerMode && tocOpen, () => setTocOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
@@ -1806,20 +2007,14 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     el.scrollTop = target.scrollTop
   }, [zoom])
 
-  // Ctrl + 滚轮平滑缩放
-  useEffect(() => {
-    const el = canvasRef.current
-    if (el == null) return
-    const onWheel = (e: WheelEvent): void => {
-      if (!e.ctrlKey && !e.metaKey) return
-      e.preventDefault()
-      const delta = e.deltaY < 0 ? 0.1 : -0.1
+  // Ctrl + 滚轮平滑缩放（复用全局统一 Hook）
+  usePaperWheelZoom(canvasRef, {
+    onZoomDelta: (delta) => {
       fitWidthModeRef.current = false
       setZoom((z) => clampPreviewZoom(z + delta, PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_MAX))
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => { el.removeEventListener('wheel', onWheel) }
-  }, [loading])
+    },
+    deps: [loading],
+  })
 
   // 双指捏合缩放：仅在 touches.length === 2 时介入并阻止整页 WebView 缩放，单指完全放行给原生惯性滚动
   useEffect(() => {
@@ -1983,12 +2178,13 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const cols = targetLayout === 'multi' ? 2 : 1
     const avail = el.clientWidth - 48 - (cols - 1) * 18
     const maxZ = targetLayout === 'multi' ? 0.85 : 1.0
-    const next = Math.max(0.35, Math.min(maxZ, Math.floor((avail / (A4_W * cols)) * 100) / 100))
+    const basePageW = resolveFitBasePageW()
+    const next = Math.max(0.35, Math.min(maxZ, Math.floor((avail / (basePageW * cols)) * 100) / 100))
     fitWidthModeRef.current = true
     setZoom(next)
   }
 
-  // 全屏切换后在下一帧重测容器宽度：若处于适宽模式则自动重算缩放，并同步可视页范围
+  // 全屏切换或全局纸张/方向变更后在下一帧重测容器宽度：若处于适宽模式则自动重算缩放，并同步可视页范围
   useEffect(() => {
     if (typeof requestAnimationFrame !== 'function') return
     const id = requestAnimationFrame(() => {
@@ -1998,7 +2194,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return () => {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
     }
-  }, [isFullscreen])
+  }, [isFullscreen, docFormat?.page?.size, docFormat?.page?.orientation])
 
   const switchLayout = (next: PreviewLayoutMode): void => {
     setLayout(next)
@@ -2070,7 +2266,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [props.jumpTarget?.seq, data, pageByNodeId])
 
-  const { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount } = buildAssemblePreviewPageRenderers({ activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushPendingDraftSync, frozenDraftRef, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleCommitRef, titleInputRef, updateDraftMd, viewMode })
+  const { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount } = buildAssemblePreviewPageRenderers({ activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl: null, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleInputRef, updateDraftMd, viewMode })
 
   // 独立 useLayoutEffect 统一维护编辑页 ResizeObserver：rAF 合并 + >=2px 阈值更新，彻底杜绝 ref 回调 setState 引发的 React #185 死循环
   useLayoutEffect(() => {
@@ -2217,7 +2413,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
             }
           }
         } else if (it.kind === 'table') {
-          if (it.captionLabel != null) {
+          if (it.continued !== true && it.captionLabel != null) {
             const n = countLiteralOccurrences(it.captionLabel, findQuery, findCase)
             for (let o = 0; o < n; o += 1) {
               hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: 'cap', blockText: it.captionLabel, occInNode: nextNodeOcc(nid) })
@@ -2225,6 +2421,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           }
           const grid: TableCellSpec[][] = it.cells ?? it.rows.map((r) => r.map((text) => ({ text })))
           for (let ri = 0; ri < grid.length; ri += 1) {
+            if (it.continued === true && ri === 0) continue
             const row = grid[ri]
             for (let ci = 0; ci < row.length; ci += 1) {
               const cell = row[ci]
@@ -2244,5 +2441,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return hits
   }, [findOpen, findQuery, findCase, pages, docFormat, drafts])
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

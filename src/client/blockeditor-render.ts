@@ -4,26 +4,36 @@
 import { createElement as h } from 'react'
 import { createPortal } from 'react-dom'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { normalizeDocOrientation, normalizeDocPaperSize, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import { contentMediaUrl } from './mdview.js'
 import { RotatedImage } from './ui-shared.js'
 import { cssFontFamily, renderInlineRich, renderInlineRichHighlighted, resolveFormatImageStyle } from './doc-render.js'
-import { DocInsertToolbar, FirstLineIndentSelect, FontColorPickerButton, FontSizeSelect, LineSpacingSelect, RibbonPlaceholderBar, ToolbarDropdown, ToolbarSelect } from './unified-toolbar.js'
+import { DocInsertToolbar, RibbonPlaceholderBar, ToolbarDropdown, renderUnifiedImageFormatControls, renderUnifiedTextFormatControls, toolbarCommentIconSvg, toolbarMoreDotsIconSvg, toolbarSparkleIconSvg } from './unified-toolbar.js'
+import { a4PaperClassName } from './unified-doc-shell.js'
+import { AiBlockConfigPopover } from './ai-block-popover.js'
 import { CommentPopover, PolishPopover } from './polish-popover.js'
 import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
-import { stepFontSizePt } from './editor-shortcuts.js'
+import { stepFontSizePt, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
+import {
+  findAdjacentFigureCaptionIdx,
+  hasTableCaptionAbove,
+  type FormatPainterSample,
+  type FormatPainterState,
+} from './editor-format-painter.js'
 import { UnifiedTableGrid } from './table-editor.js'
 import { serializeMdTable, type MdTable } from './mdtable.js'
-import { domToInlineMd, formatBlockWithStyle, formatImageBlock, splitEditableBlocksIntoSheets, stripInlineFormatMd, type BlockTextAlign, type EditableBlock, type EditableCaptionBlock, type EditableHeadingBlock, type EditableParagraphBlock, type SheetSeg } from './blockparse.js'
+import { domToInlineMd, formatBlockWithStyle, formatImageBlock, serializeBodyAiBlock, splitEditableBlocksIntoSheets, stripInlineFormatMd, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableHeadingBlock, type EditableParagraphBlock, type SheetSeg } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, bodyParaStyleOf, captionStyleOf, escapeHtmlText, findNormalizedMatchRange, headingStyleOf, type RenderedBlockEditorProps, renderMergedTable, RichInlineEditable } from './blockeditor-inline.js'
 import type { BlockEditorSelBarState, BlockSelectionSpec } from './block-selection-delete.js'
+import { buildMultiSelectionSummary } from './selection-ribbon-helpers.js'
 
-export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; applyCtxDirective: (ctx: {
+export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeAiAnchorRef: { current: HTMLDivElement | null }; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; addOrFocusFigureCaption: (idx: number) => void; addOrFocusTableCaption: (idx: number) => void; aiConfigOpenId: string | null; aiGeneratingId: string | null; applyCtxDirective: (ctx: {
       block: EditableBlock
       idx: number
       selectedText: string
       rangeParts?: { beforeMd: string; selectedMd: string; afterMd: string } | null
-    }, beforeDirective: string, afterDirective?: string) => void; barClamp: any; barFlipBelow: boolean; bindBlockLongPress: any; blockElsRef: { current: Map<string, HTMLDivElement> }; blockIsLandscape: any; blocks: any; captionPrefixes: any; clearSelectionTracking: () => void; commentTarget: { x: number; y: number; selectedText: string } | null; ctxMenu: {
+    }, beforeDirective: string, afterDirective?: string) => void; applyPainterToRichSelection: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock) => boolean; barClamp: any; barFlipBelow: boolean; bindBlockLongPress: any; blockElsRef: { current: Map<string, HTMLDivElement> }; blockIsLandscape: any; blocks: any; captionPrefixes: any; clearSelectionTracking: () => void; commentTarget: { x: number; y: number; selectedText: string } | null; ctxMenu: {
     x: number
     y: number
     block: EditableBlock
@@ -31,7 +41,7 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     selectedText: string
     rangeParts?: { beforeMd: string; selectedMd: string; afterMd: string } | null
     fromToolbarMore?: boolean
-  } | null; ctxMenuRef: { current: HTMLDivElement | null }; deleteSelectedRange: (explicitSpec?: BlockSelectionSpec) => boolean; effFormat: any; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean }; handleCommonKeyDown: (e: {
+  } | null; ctxMenuRef: { current: HTMLDivElement | null }; deleteSelectedRange: (explicitSpec?: BlockSelectionSpec) => boolean; effFormat: any; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: string }; formatPainter: FormatPainterState; handleCommonKeyDown: (e: {
     key: string
     code?: string
     ctrlKey: boolean
@@ -40,13 +50,13 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     shiftKey: boolean
     preventDefault(): void
     stopPropagation(): void
-  }) => void; headingPrefixes: any; hiddenFileInput: any; hlTableId: string; imagePageRules: any; insertDirectiveAfter: (block: EditableBlock | null, rawDirective: string) => void; insertDirectiveAtCaret: (b: EditableBlock | null, directive: string) => void; insertMenuIdx: number | null; insertParagraphAfter: (block: EditableBlock | null, idx: number | null) => void; insertParagraphBefore: (block: EditableBlock, idx: number) => void; isDocked: boolean; isSingleBlockMode: any; kbBottomOffset: number; lastSelectionRef: { current: CachedTextSelection | null }; openBlockContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }, b: EditableBlock, idx: number, opts?: { fromToolbarMore?: boolean }) => void; openBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock, x: number, y: number, targetText: string, isPartial: boolean) => void; pendingTableCell: { r: number; c: number } | null; polishBusy: boolean; polishTarget: {
+  }) => void; generateBodyAiBlock: (b: EditableAiBlock) => Promise<void>; headingPrefixes: any; hiddenFileInput: any; hlTableId: string; imagePageRules: any; insertAiBlockAfter: (block: EditableBlock | null, idx: number | null) => void; insertCaptionAfter: (block: EditableBlock | null, idx: number | null, tag: '图' | '表') => void; insertDirectiveAfter: (block: EditableBlock | null, rawDirective: string) => void; insertDirectiveAtCaret: (b: EditableBlock | null, directive: string) => void; insertMenuIdx: number | null; insertParagraphAfter: (block: EditableBlock | null, idx: number | null) => void; insertParagraphBefore: (block: EditableBlock, idx: number) => void; isDocked: boolean; isSingleBlockMode: any; lastSelectionRef: { current: CachedTextSelection | null }; openBlockContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }, b: EditableBlock, idx: number, opts?: { fromToolbarMore?: boolean }) => void; openBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, x: number, y: number, targetText: string, isPartial: boolean) => void; pendingTableCell: { r: number; c: number } | null; polishBusy: boolean; polishTarget: {
     x: number
     y: number
-    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock
+    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
-  } | null; polishingBlockId: any; props: RenderedBlockEditorProps; refreshFmtState: () => void; removeBlock: (block: EditableBlock) => void; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; savedColorRangeRef: { current: Range | null }; selBar: BlockEditorSelBarState | null; selectActiveIdx: (next: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
+  } | null; polishingBlockId: any; props: RenderedBlockEditorProps; refreshFmtState: () => void; removeBlock: (block: EditableBlock) => void; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; sampleActiveTextBlockFormat: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock) => FormatPainterSample; savedColorRangeRef: { current: Range | null }; selBar: BlockEditorSelBarState | null; selectActiveIdx: (next: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setAiConfigOpenId: (value: (string | null) | ((prev: string | null) => string | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     block: EditableBlock
@@ -73,27 +83,30 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
   } | null)) => void; setInsertMenuIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setPolishBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPolishTarget: (value: ({
     x: number
     y: number
-    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock
+    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
   } | null) | ((prev: {
     x: number
     y: number
-    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock
+    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
   } | null) => {
     x: number
     y: number
-    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock
+    block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; standaloneImageRuleByIdx: any; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
-  const { activateBlock, activeInputRef, activeIsTable, activeRichRef, activeTaRef, applyCtxDirective, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, kbBottomOffset, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
+  } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; standaloneImageRuleByIdx: any; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
+  const { activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
 const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     if (el != null) blockElsRef.current.set(id, el)
     else blockElsRef.current.delete(id)
   }
+
+  const effBasePaperSize = normalizeDocPaperSize(props.paperVisual?.initialPaperSize ?? effFormat?.page?.size)
+  const effBaseOrientation = normalizeDocOrientation(props.paperVisual?.initialOrientation ?? effFormat?.page?.orientation)
 
   const renderBarInsertDrop = (
     b: EditableBlock,
@@ -128,6 +141,33 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         onClick: () => { triggerUpload({ mode: 'insertAfter', block: b }) },
       }, '下方插图')
       : null,
+    h('div', { className: 'sw-flt-drop-sep' }),
+    h('button', {
+      type: 'button',
+      className: 'sw-be-btn',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: () => {
+        if (b.kind === 'image') addOrFocusFigureCaption(idx)
+        else insertCaptionAfter(b, idx, '图')
+      },
+    }, b.kind === 'image' ? '增加图注' : '插入图注'),
+    h('button', {
+      type: 'button',
+      className: 'sw-be-btn',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: () => {
+        if (b.kind === 'table') addOrFocusTableCaption(idx)
+        else insertCaptionAfter(b, idx, '表')
+      },
+    }, b.kind === 'table' ? '增加表注' : '插入表注'),
+    h('div', { className: 'sw-flt-drop-sep' }),
+    h('button', {
+      type: 'button',
+      className: 'sw-be-btn',
+      title: '在下方插入可配置的 AI段落（支持提示词、参考素材与一键生成）',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: () => { insertAiBlockAfter(b, idx) },
+    }, '✨ AI段落'),
   )
 
   const barCls = useRibbonPortal
@@ -266,71 +306,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     refreshFmtState()
   }
 
-  const renderRichFmtButtons = (
-    onAfterSync: (nextMd: string) => void,
-    singleLine = false,
-    onClearBlockStyle?: (plainMd: string) => void,
-  ): unknown[] => [
-    h('button', {
-      key: 'fmt-b',
-      type: 'button',
-      className: 'sw-be-btn' + (fmtState.bold ? ' on' : ''),
-      style: { fontWeight: 700 },
-      title: '加粗（Ctrl+B）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => applyRichCmd('bold', onAfterSync, singleLine),
-    }, 'B'),
-    h('button', {
-      key: 'fmt-i',
-      type: 'button',
-      className: 'sw-be-btn' + (fmtState.italic ? ' on' : ''),
-      style: { fontStyle: 'italic' },
-      title: '斜体（Ctrl+I）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => applyRichCmd('italic', onAfterSync, singleLine),
-    }, 'I'),
-    h('button', {
-      key: 'fmt-u',
-      type: 'button',
-      className: 'sw-be-btn' + (fmtState.underline ? ' on' : ''),
-      style: { textDecoration: 'underline' },
-      title: '下划线（Ctrl+U）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => applyRichCmd('underline', onAfterSync, singleLine),
-    }, 'U'),
-    h('button', {
-      key: 'fmt-s',
-      type: 'button',
-      className: 'sw-be-btn' + (fmtState.strike ? ' on' : ''),
-      style: { textDecoration: 'line-through' },
-      title: '删除线（Ctrl+Shift+X）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => applyRichCmd('strikeThrough', onAfterSync, singleLine),
-    }, 'S'),
-    h(FontColorPickerButton, {
-      key: 'fmt-color',
-      btnClassName: 'sw-be-btn',
-      title: '选中文字颜色',
-      onBeforeOpen: saveRichColorSelection,
-      onSelectColor: (hex) => applyRichColor(hex, onAfterSync, singleLine),
-      onClearColor: () => applyRichColor(null, onAfterSync, singleLine),
-    }),
-    h('button', {
-      key: 'fmt-clear',
-      type: 'button',
-      className: 'sw-be-btn',
-      title: '清除格式（Ctrl+\\，清除选中文字或当前块的加粗/斜体/下划线/删除线/颜色，并重置块级样式为跟随格式）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => clearRichFormatting(onAfterSync, singleLine, onClearBlockStyle),
-    }, useRibbonPortal ? '清除' : '清除格式'),
-  ]
-
-  const FONT_OPTIONS = ['仿宋', '宋体', '黑体', '楷体', '微软雅黑'] as const
-  const ALIGN_OPTIONS: Array<{ value: BlockTextAlign; label: string; title: string }> = [
-    { value: 'left', label: '左', title: '左对齐（Ctrl+L）' },
-    { value: 'center', label: '中', title: '居中对齐（Ctrl+E）' },
-    { value: 'right', label: '右', title: '右对齐（Ctrl+R）' },
-    { value: 'justify', label: '齐', title: '两端对齐（Ctrl+J）' },
+  const FONT_OPTIONS = WORD_ALL_FONT_OPTIONS
+  const BODY_BLOCK_TYPE_OPTIONS = [
+    { value: 'para', label: '正文' },
+    ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((lv) => ({ value: 'h' + String(lv), label: '标题 ' + String(lv), group: '标题' })),
+    { value: 'cap-fig', label: '图注', group: '题注' },
+    { value: 'cap-tbl', label: '表注', group: '题注' },
   ]
 
   const mergeBlockStyle = (
@@ -349,62 +330,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       ...(size != null ? { fontSize: String(size) + 'pt' } : {}),
       ...(align != null ? { textAlign: align } : {}),
       ...(firstLineIndent != null ? { textIndent: firstLineIndent > 0 ? String(firstLineIndent) + 'em' : '0' } : {}),
-      ...(lineSpacing != null ? { lineHeight: String(lineSpacing) } : {}),
+      ...(lineSpacing != null ? { lineHeight: wordAutoLineHeightCss(lineSpacing, font ?? effFormat?.body.font) } : {}),
       ...(color != null && color !== '' ? { color } : {}),
     }
   }
-
-  const renderTypeSelect = (
-    curType: string,
-    onSelectType: (nextType: string) => void,
-  ): unknown => h(ToolbarSelect, {
-    btnClassName: 'sw-be-sel',
-    style: { maxWidth: '84px' },
-    ariaLabel: '块类型',
-    title: '切换块类型（正文 / 标题 1–9 / 图注 / 表注）',
-    value: curType,
-    menuMinWidth: 124,
-    options: [
-      { value: 'para', label: '正文' },
-      ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((lv) => ({ value: 'h' + String(lv), label: '标题 ' + String(lv), group: '标题' })),
-      { value: 'cap-fig', label: '图注', group: '题注' },
-      { value: 'cap-tbl', label: '表注', group: '题注' },
-    ],
-    onChange: onSelectType,
-  })
-
-  const renderFontSelect = (
-    curFont: string | undefined,
-    onSelectFont: (nextFont: string | undefined) => void,
-  ): unknown => h(ToolbarSelect, {
-    btnClassName: 'sw-be-sel',
-    style: { maxWidth: '92px' },
-    ariaLabel: '字体',
-    title: '块级字体覆盖（同时生效于直编、预览与 Word 出稿）',
-    value: curFont ?? '',
-    menuMinWidth: 136,
-    options: [
-      { value: '', label: '跟随格式' },
-      ...FONT_OPTIONS.map((fn) => ({ value: fn, label: fn })),
-      ...(curFont != null && curFont !== '' && !(FONT_OPTIONS as readonly string[]).includes(curFont)
-        ? [{ value: curFont, label: curFont }]
-        : []),
-    ],
-    onChange: (v) => onSelectFont(v !== '' ? v : undefined),
-  })
-
-  const renderAlignButtons = (
-    curAlign: BlockTextAlign | undefined,
-    onSelectAlign: (nextAlign: BlockTextAlign | undefined) => void,
-  ): unknown[] => ALIGN_OPTIONS.map((opt) => h('button', {
-    key: 'al-' + opt.value,
-    type: 'button',
-    className: 'sw-be-btn' + (curAlign === opt.value ? ' on' : ''),
-    style: { padding: '0 5px' },
-    title: curAlign === opt.value ? opt.title + '（再次点击恢复默认）' : opt.title,
-    onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-    onClick: () => onSelectAlign(curAlign === opt.value ? undefined : opt.value),
-  }, opt.label))
 
   const convertBlockType = (
     b: EditableBlock,
@@ -431,112 +360,87 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     }
   }
 
-  const renderBarTouchActions = (b: EditableBlock, idx: number): unknown[] => {
-    const canPolish = b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption'
-    const hasPartialSel = canPolish
-      && selBar != null
+  const renderMoreBtn = (b: EditableBlock, idx: number): unknown => h('button', {
+    key: 'bar-more',
+    type: 'button',
+    className: 'sw-be-btn sw-be-more-btn sw-tb-iconbtn',
+    'aria-label': '更多块操作',
+    title: '更多块操作',
+    onMouseDown: (e: { preventDefault(): void }) => {
+      e.preventDefault()
+      snapshotSelectionForBlock(b.id)
+    },
+    onTouchStart: () => {
+      snapshotSelectionForBlock(b.id)
+    },
+    onPointerDown: (e: { preventDefault(): void }) => {
+      snapshotSelectionForBlock(b.id)
+      e.preventDefault()
+    },
+    onClick: (e: { preventDefault(): void; stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+      if (ctxMenu != null && ctxMenu.fromToolbarMore === true && ctxMenu.block.id === b.id) {
+        e.preventDefault()
+        e.stopPropagation()
+        setCtxMenu(null)
+        return
+      }
+      const btn = e.currentTarget as HTMLElement | null
+      const r = btn?.getBoundingClientRect?.()
+      openBlockContextMenu({
+        preventDefault: () => e.preventDefault(),
+        stopPropagation: () => e.stopPropagation(),
+        clientX: r != null ? Math.round(r.left) : (e.clientX ?? 0),
+        clientY: r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 0),
+      }, b, idx, { fromToolbarMore: true })
+    },
+  }, toolbarMoreDotsIconSvg(14))
+
+  const renderCommentBtn = (
+    b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock,
+  ): unknown => {
+    if (props.dir === '' || props.dir.startsWith('kb:')) return null
+    const hasPartialSel = selBar != null
       && selBar.blockId === b.id
       && selBar.text.trim() !== ''
       && selBar.text.trim() !== b.text.trim()
-    return [
-      canPolish
-        ? h('button', {
-          key: 'bar-polish',
-          type: 'button',
-          className: 'sw-be-btn pri sw-be-polish-btn',
-          disabled: polishTarget != null,
-          title: hasPartialSel
-            ? 'AI 润色选中文字（' + String(selBar!.text.trim().length) + ' 字）'
-            : 'AI 润色当前整段',
-          onMouseDown: (e: { preventDefault(): void }) => {
-            e.preventDefault()
-            snapshotSelectionForBlock(b.id)
-          },
-          onTouchStart: () => {
-            snapshotSelectionForBlock(b.id)
-          },
-          onPointerDown: (e: { preventDefault(): void }) => {
-            snapshotSelectionForBlock(b.id)
-            e.preventDefault()
-          },
-          onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-            e.stopPropagation()
-            triggerBlockPolish(b, e.currentTarget as HTMLElement | null)
-          },
-        }, '✨ AI 润色')
-        : null,
-      canPolish && props.dir !== ''
-        ? h('button', {
-          key: 'bar-comment',
-          type: 'button',
-          className: 'sw-be-btn',
-          title: hasPartialSel
-            ? '对选中文字添加批注（' + String(selBar!.text.trim().length) + ' 字）'
-            : '对当前段添加批注',
-          onMouseDown: (e: { preventDefault(): void }) => {
-            e.preventDefault()
-            snapshotSelectionForBlock(b.id)
-          },
-          onTouchStart: () => {
-            snapshotSelectionForBlock(b.id)
-          },
-          onPointerDown: (e: { preventDefault(): void }) => {
-            snapshotSelectionForBlock(b.id)
-            e.preventDefault()
-          },
-          onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
-            e.stopPropagation()
-            const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-            const resolved = resolvePolishTargetText(liveSel, lastSelectionRef.current, b.id, b.text)
-            const btn = e.currentTarget as HTMLElement | null
-            const r = btn?.getBoundingClientRect?.()
-            const pos = clampCtxMenuPos(
-              r != null ? Math.round(r.left) : (e.clientX ?? 120),
-              r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120),
-              420,
-              260,
-            )
-            setCtxMenu(null)
-            clearSelectionTracking()
-            setCommentTarget({ x: pos.left, y: pos.top, selectedText: resolved.text })
-          },
-        }, '💬 批注')
-        : null,
-      h('button', {
-        key: 'bar-more',
-        type: 'button',
-        className: 'sw-be-btn sw-be-more-btn',
-        'aria-label': '块更多操作',
-        title: '更多块操作（上下插段、分页/独立页、删除）',
-        onMouseDown: (e: { preventDefault(): void }) => {
-          e.preventDefault()
-          snapshotSelectionForBlock(b.id)
-        },
-        onTouchStart: () => {
-          snapshotSelectionForBlock(b.id)
-        },
-        onPointerDown: (e: { preventDefault(): void }) => {
-          snapshotSelectionForBlock(b.id)
-          e.preventDefault()
-        },
-        onClick: (e: { preventDefault(): void; stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
-          if (ctxMenu != null && ctxMenu.fromToolbarMore === true && ctxMenu.block.id === b.id) {
-            e.preventDefault()
-            e.stopPropagation()
-            setCtxMenu(null)
-            return
-          }
-          const btn = e.currentTarget as HTMLElement | null
-          const r = btn?.getBoundingClientRect?.()
-          openBlockContextMenu({
-            preventDefault: () => e.preventDefault(),
-            stopPropagation: () => e.stopPropagation(),
-            clientX: r != null ? Math.round(r.left) : (e.clientX ?? 0),
-            clientY: r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 0),
-          }, b, idx, { fromToolbarMore: true })
-        },
-      }, '更多选项'),
-    ]
+    return h('button', {
+      key: 'bar-comment',
+      type: 'button',
+      className: 'sw-be-btn sw-tb-cmt-btn',
+      title: hasPartialSel
+        ? '对选中文字添加批注（' + String(selBar!.text.trim().length) + ' 字）'
+        : '对当前段添加批注',
+      onMouseDown: (e: { preventDefault(): void }) => {
+        e.preventDefault()
+        snapshotSelectionForBlock(b.id)
+      },
+      onTouchStart: () => {
+        snapshotSelectionForBlock(b.id)
+      },
+      onPointerDown: (e: { preventDefault(): void }) => {
+        snapshotSelectionForBlock(b.id)
+        e.preventDefault()
+      },
+      onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null; clientX?: number; clientY?: number }) => {
+        e.stopPropagation()
+        const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+        const resolved = resolvePolishTargetText(liveSel, lastSelectionRef.current, b.id, b.text)
+        const btn = e.currentTarget as HTMLElement | null
+        const r = btn?.getBoundingClientRect?.()
+        const pos = clampCtxMenuPos(
+          r != null ? Math.round(r.left) : (e.clientX ?? 120),
+          r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120),
+          420,
+          260,
+        )
+        setCtxMenu(null)
+        clearSelectionTracking()
+        setCommentTarget({ x: pos.left, y: pos.top, selectedText: resolved.text })
+      },
+    },
+      toolbarCommentIconSvg(14),
+      h('span', null, '批注'),
+    )
   }
 
   const renderBlockToolbar = (b: EditableBlock, idx: number): unknown => {
@@ -552,41 +456,79 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       const savePara = (nextText: string, nextStyle = curStyle): void => {
         updateBlock(b, formatBlockWithStyle(nextText, nextStyle))
       }
+      const hasPartialSel = selBar != null && selBar.blockId === b.id && selBar.text.trim() !== '' && selBar.text.trim() !== b.text.trim()
       return h('div', { ref: useFixedBar ? undefined : fltBarRef, className: barCls, style: barStyle, role: 'toolbar', 'aria-label': '段落编辑工具条' },
-        renderTypeSelect('para', (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align })),
-        renderFontSelect(b.font, (font) => savePara(b.text, { ...curStyle, font })),
-        h(FontSizeSelect, {
-          value: b.size,
-          defaultSizePt: curStyle.size ?? effFormat?.body.size ?? 12,
-          compact: useRibbonPortal,
-          onChange: (size) => savePara(b.text, { ...curStyle, size }),
+        ...renderUnifiedTextFormatControls({
+          blockType: {
+            value: 'para',
+            options: BODY_BLOCK_TYPE_OPTIONS,
+            onChange: (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align }),
+          },
+          font: {
+            value: b.font ?? '',
+            defaultLabel: '跟随格式',
+            options: FONT_OPTIONS,
+            title: '块级字体覆盖（同时生效于直编、预览与 Word 出稿）',
+            onChange: (font) => savePara(b.text, { ...curStyle, font }),
+          },
+          fontSize: {
+            value: b.size,
+            defaultSizePt: curStyle.size ?? effFormat?.body.size ?? 12,
+            onChange: (size) => savePara(b.text, { ...curStyle, size }),
+          },
+          inline: {
+            boldActive: fmtState.bold,
+            italicActive: fmtState.italic,
+            underlineActive: fmtState.underline,
+            strikeActive: fmtState.strike,
+            onToggleBold: () => applyRichCmd('bold', (nextMd) => savePara(nextMd), false),
+            onToggleItalic: () => applyRichCmd('italic', (nextMd) => savePara(nextMd), false),
+            onToggleUnderline: () => applyRichCmd('underline', (nextMd) => savePara(nextMd), false),
+            onToggleStrike: () => applyRichCmd('strikeThrough', (nextMd) => savePara(nextMd), false),
+            color: fmtState.color,
+            colorTitle: '选中文字颜色',
+            onBeforeOpenColor: saveRichColorSelection,
+            onSelectColor: (hex) => applyRichColor(hex, (nextMd) => savePara(nextMd), false),
+            onClearColor: () => applyRichColor(null, (nextMd) => savePara(nextMd), false),
+          },
+          formatPainter: {
+            compact: !useRibbonPortal,
+            onSample: () => sampleActiveTextBlockFormat(b),
+            toast: props.toast,
+          },
+          align: {
+            value: b.align,
+            toggleOff: true,
+            justifyValue: 'justify',
+            onChange: (align) => savePara(b.text, { ...curStyle, align: align as BlockTextAlign | undefined }),
+          },
+          firstLineIndent: {
+            value: b.firstLineIndent,
+            defaultChars: effFormat?.body.firstLineIndent ?? 0,
+            onChange: (firstLineIndent) => savePara(b.text, { ...curStyle, firstLineIndent }),
+          },
+          lineSpacing: {
+            value: b.lineSpacing,
+            onChange: (lineSpacing) => savePara(b.text, { ...curStyle, lineSpacing }),
+          },
+          clearFormat: {
+            title: '清除格式（Ctrl+\\，清除行内格式并重置块级样式为跟随格式）',
+            onClick: () => clearRichFormatting(
+              (nextMd) => savePara(nextMd),
+              false,
+              (plainMd) => savePara(plainMd, { font: undefined, size: undefined, align: undefined, firstLineIndent: undefined, lineSpacing: undefined, color: undefined }),
+            ),
+          },
+          insertSlot: renderBarInsertDrop(b, idx, true, true),
+          polish: {
+            disabled: polishTarget != null,
+            title: hasPartialSel ? 'AI 润色选中文字（' + String(selBar!.text.trim().length) + ' 字）' : 'AI 润色当前整段',
+            onPrepareSelection: () => snapshotSelectionForBlock(b.id),
+            onClick: (btnEl) => triggerBlockPolish(b, btnEl),
+          },
+          extraSlots: [renderCommentBtn(b)],
+          moreSlot: renderMoreBtn(b, idx),
         }),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderRichFmtButtons(
-          (nextMd) => savePara(nextMd),
-          false,
-          (plainMd) => savePara(plainMd, { font: undefined, size: undefined, align: undefined, firstLineIndent: undefined, lineSpacing: undefined, color: undefined }),
-        ),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderAlignButtons(b.align, (align) => savePara(b.text, { ...curStyle, align })),
-        h('span', { className: 'sw-be-sep' }),
-        h(FirstLineIndentSelect, {
-          value: b.firstLineIndent,
-          defaultChars: effFormat?.body.firstLineIndent ?? 0,
-          className: 'sw-be-sel',
-          onChange: (firstLineIndent) => savePara(b.text, { ...curStyle, firstLineIndent }),
-        }),
-        h(LineSpacingSelect, {
-          value: b.lineSpacing,
-          className: 'sw-be-sel',
-          onChange: (lineSpacing) => savePara(b.text, { ...curStyle, lineSpacing }),
-        }),
-        h('span', { className: 'sw-be-sep' }),
-        renderBarInsertDrop(b, idx, true, true),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', title: '退出编辑回到渲染态（Esc）', onClick: () => setActiveIdx(null) }, '完成'),
       )
     }
     if (b.kind === 'heading') {
@@ -594,34 +536,74 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       const saveHeading = (nextMd: string, nextStyle = curHStyle): void => {
         updateBlock(b, '#'.repeat(b.level) + ' ' + formatBlockWithStyle(nextMd.replace(/\r?\n/g, ' '), nextStyle))
       }
+      const hasPartialSel = selBar != null && selBar.blockId === b.id && selBar.text.trim() !== '' && selBar.text.trim() !== b.text.trim()
       return h('div', { ref: useFixedBar ? undefined : fltBarRef, className: barCls, style: barStyle, role: 'toolbar', 'aria-label': '标题编辑工具条' },
-        renderTypeSelect('h' + String(Math.max(1, Math.min(9, b.level))), (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align })),
-        renderFontSelect(b.font, (font) => saveHeading(b.text, { ...curHStyle, font })),
-        h(FontSizeSelect, {
-          value: b.size,
-          defaultSizePt: curHStyle.size ?? effFormat?.headings[Math.max(1, Math.min(9, b.level))]?.size ?? Math.max(12, 22 - (b.level - 1) * 2),
-          compact: useRibbonPortal,
-          onChange: (size) => saveHeading(b.text, { ...curHStyle, size }),
+        ...renderUnifiedTextFormatControls({
+          blockType: {
+            value: 'h' + String(Math.max(1, Math.min(9, b.level))),
+            options: BODY_BLOCK_TYPE_OPTIONS,
+            onChange: (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align }),
+          },
+          font: {
+            value: b.font ?? '',
+            defaultLabel: '跟随格式',
+            options: FONT_OPTIONS,
+            title: '块级字体覆盖（同时生效于直编、预览与 Word 出稿）',
+            onChange: (font) => saveHeading(b.text, { ...curHStyle, font }),
+          },
+          fontSize: {
+            value: b.size,
+            defaultSizePt: curHStyle.size ?? effFormat?.headings[Math.max(1, Math.min(9, b.level))]?.size ?? Math.max(12, 22 - (b.level - 1) * 2),
+            onChange: (size) => saveHeading(b.text, { ...curHStyle, size }),
+          },
+          inline: {
+            boldActive: fmtState.bold,
+            italicActive: fmtState.italic,
+            underlineActive: fmtState.underline,
+            strikeActive: fmtState.strike,
+            onToggleBold: () => applyRichCmd('bold', (nextMd) => saveHeading(nextMd), true),
+            onToggleItalic: () => applyRichCmd('italic', (nextMd) => saveHeading(nextMd), true),
+            onToggleUnderline: () => applyRichCmd('underline', (nextMd) => saveHeading(nextMd), true),
+            onToggleStrike: () => applyRichCmd('strikeThrough', (nextMd) => saveHeading(nextMd), true),
+            color: fmtState.color,
+            colorTitle: '选中文字颜色',
+            onBeforeOpenColor: saveRichColorSelection,
+            onSelectColor: (hex) => applyRichColor(hex, (nextMd) => saveHeading(nextMd), true),
+            onClearColor: () => applyRichColor(null, (nextMd) => saveHeading(nextMd), true),
+          },
+          formatPainter: {
+            compact: !useRibbonPortal,
+            onSample: () => sampleActiveTextBlockFormat(b),
+            toast: props.toast,
+          },
+          align: {
+            value: b.align,
+            toggleOff: true,
+            justifyValue: 'justify',
+            onChange: (align) => saveHeading(b.text, { ...curHStyle, align: align as BlockTextAlign | undefined }),
+          },
+          lineSpacing: {
+            value: b.lineSpacing,
+            onChange: (lineSpacing) => saveHeading(b.text, { ...curHStyle, lineSpacing }),
+          },
+          clearFormat: {
+            title: '清除格式（Ctrl+\\）',
+            onClick: () => clearRichFormatting(
+              (nextMd) => saveHeading(nextMd),
+              true,
+              (plainMd) => saveHeading(plainMd, { font: undefined, size: undefined, align: undefined, lineSpacing: undefined, color: undefined }),
+            ),
+          },
+          insertSlot: renderBarInsertDrop(b, idx, true, true),
+          polish: {
+            disabled: polishTarget != null,
+            title: hasPartialSel ? 'AI 润色选中文字（' + String(selBar!.text.trim().length) + ' 字）' : 'AI 润色当前标题',
+            onPrepareSelection: () => snapshotSelectionForBlock(b.id),
+            onClick: (btnEl) => triggerBlockPolish(b, btnEl),
+          },
+          extraSlots: [renderCommentBtn(b)],
+          moreSlot: renderMoreBtn(b, idx),
         }),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderRichFmtButtons(
-          (nextMd) => saveHeading(nextMd),
-          true,
-          (plainMd) => saveHeading(plainMd, { font: undefined, size: undefined, align: undefined, lineSpacing: undefined, color: undefined }),
-        ),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderAlignButtons(b.align, (align) => saveHeading(b.text, { ...curHStyle, align })),
-        h(LineSpacingSelect, {
-          value: b.lineSpacing,
-          className: 'sw-be-sel',
-          onChange: (lineSpacing) => saveHeading(b.text, { ...curHStyle, lineSpacing }),
-        }),
-        h('span', { className: 'sw-be-sep' }),
-        renderBarInsertDrop(b, idx, true, true),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
       )
     }
     if (b.kind === 'caption') {
@@ -629,96 +611,201 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         updateBlock(b, '〖' + b.tag + '〗' + nextMd.replace(/\r?\n/g, ' ') + '〖/' + b.tag + '〗')
       }
       return h('div', { ref: useFixedBar ? undefined : fltBarRef, className: barCls, style: barStyle, role: 'toolbar', 'aria-label': '题注编辑工具条' },
-        renderTypeSelect(b.tag === '图' ? 'cap-fig' : 'cap-tbl', (t) => convertBlockType(b, b.text, t)),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderRichFmtButtons(saveCaption, true),
-        h('span', { className: 'sw-be-sep' }),
-        renderBarInsertDrop(b, idx, true, false),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
+        ...renderUnifiedTextFormatControls({
+          blockType: {
+            value: b.tag === '图' ? 'cap-fig' : 'cap-tbl',
+            options: BODY_BLOCK_TYPE_OPTIONS,
+            onChange: (t) => convertBlockType(b, b.text, t),
+          },
+          inline: {
+            boldActive: fmtState.bold,
+            italicActive: fmtState.italic,
+            underlineActive: fmtState.underline,
+            strikeActive: fmtState.strike,
+            onToggleBold: () => applyRichCmd('bold', saveCaption, true),
+            onToggleItalic: () => applyRichCmd('italic', saveCaption, true),
+            onToggleUnderline: () => applyRichCmd('underline', saveCaption, true),
+            onToggleStrike: () => applyRichCmd('strikeThrough', saveCaption, true),
+            color: fmtState.color,
+            colorTitle: '选中文字颜色',
+            onBeforeOpenColor: saveRichColorSelection,
+            onSelectColor: (hex) => applyRichColor(hex, saveCaption, true),
+            onClearColor: () => applyRichColor(null, saveCaption, true),
+          },
+          formatPainter: {
+            compact: !useRibbonPortal,
+            onSample: () => sampleActiveTextBlockFormat(b),
+            toast: props.toast,
+          },
+          clearFormat: {
+            title: '清除格式（Ctrl+\\）',
+            onClick: () => clearRichFormatting(saveCaption, true),
+          },
+          insertSlot: renderBarInsertDrop(b, idx, true, false),
+          polish: {
+            disabled: polishTarget != null,
+            title: 'AI 润色当前题注',
+            onPrepareSelection: () => snapshotSelectionForBlock(b.id),
+            onClick: (btnEl) => triggerBlockPolish(b, btnEl),
+          },
+          extraSlots: [renderCommentBtn(b)],
+          moreSlot: renderMoreBtn(b, idx),
+        }),
+      )
+    }
+    if (b.kind === 'ai') {
+      const saveAi = (patch: Partial<EditableAiBlock>): void => {
+        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch }))
+      }
+      const configOpen = aiConfigOpenId === b.id
+      const generating = aiGeneratingId === b.id
+      const hasGenerated = b.text.trim() !== ''
+      return h('div', { ref: useFixedBar ? undefined : fltBarRef, className: barCls, style: barStyle, role: 'toolbar', 'aria-label': 'AI段落编辑工具条' },
+        ...renderUnifiedTextFormatControls({
+          font: {
+            value: b.font ?? '',
+            defaultLabel: '跟随格式',
+            options: FONT_OPTIONS,
+            title: '块级字体覆盖',
+            onChange: (font) => saveAi({ font }),
+          },
+          fontSize: {
+            value: b.size,
+            defaultSizePt: b.size ?? effFormat?.body.size ?? 12,
+            onChange: (size) => saveAi({ size }),
+          },
+          inline: {
+            boldActive: fmtState.bold,
+            italicActive: fmtState.italic,
+            underlineActive: fmtState.underline,
+            strikeActive: fmtState.strike,
+            onToggleBold: () => applyRichCmd('bold', (nextMd) => saveAi({ text: nextMd }), false),
+            onToggleItalic: () => applyRichCmd('italic', (nextMd) => saveAi({ text: nextMd }), false),
+            onToggleUnderline: () => applyRichCmd('underline', (nextMd) => saveAi({ text: nextMd }), false),
+            onToggleStrike: () => applyRichCmd('strikeThrough', (nextMd) => saveAi({ text: nextMd }), false),
+            color: fmtState.color,
+            colorTitle: '选中文字颜色',
+            onBeforeOpenColor: saveRichColorSelection,
+            onSelectColor: (hex) => applyRichColor(hex, (nextMd) => saveAi({ text: nextMd }), false),
+            onClearColor: () => applyRichColor(null, (nextMd) => saveAi({ text: nextMd }), false),
+          },
+          formatPainter: {
+            compact: !useRibbonPortal,
+            onSample: () => sampleActiveTextBlockFormat(b),
+            toast: props.toast,
+          },
+          align: {
+            value: b.align,
+            toggleOff: true,
+            justifyValue: 'justify',
+            onChange: (align) => saveAi({ align: align as BlockTextAlign | undefined }),
+          },
+          firstLineIndent: {
+            value: b.firstLineIndent,
+            defaultChars: effFormat?.body.firstLineIndent ?? 0,
+            onChange: (firstLineIndent) => saveAi({ firstLineIndent }),
+          },
+          lineSpacing: {
+            value: b.lineSpacing,
+            onChange: (lineSpacing) => saveAi({ lineSpacing }),
+          },
+          clearFormat: {
+            title: '清除格式',
+            onClick: () => clearRichFormatting(
+              (nextMd) => saveAi({ text: nextMd }),
+              false,
+              (plainMd) => saveAi({ text: plainMd, font: undefined, size: undefined, align: undefined, firstLineIndent: undefined, lineSpacing: undefined, color: undefined }),
+            ),
+          },
+          insertSlot: renderBarInsertDrop(b, idx, true, true),
+          polish: hasGenerated
+            ? {
+              disabled: polishTarget != null,
+              title: 'AI 润色当前已生成正文',
+              onPrepareSelection: () => snapshotSelectionForBlock(b.id),
+              onClick: (btnEl) => triggerBlockPolish(b, btnEl),
+            }
+            : undefined,
+          extraSlots: [
+            h('button', {
+              key: 'ai-cfg',
+              type: 'button',
+              'data-sw-ai-cfg-trigger': '1',
+              className: 'sw-be-btn sw-cov-ai-cfgbtn' + (configOpen ? ' on' : ''),
+              title: configOpen ? '收起 AI段落配置' : '打开 AI段落配置（提示词与参考素材）',
+              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+              onClick: () => setAiConfigOpenId((prev) => (prev === b.id ? null : b.id)),
+            }, '✨ AI段落配置'),
+            h('button', {
+              key: 'ai-regen',
+              type: 'button',
+              className: 'sw-be-btn',
+              disabled: generating,
+              style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+              title: hasGenerated ? '按当前提示词与参考素材重新生成本块正文' : '立即按配置生成本块正文',
+              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+              onClick: () => { void generateBodyAiBlock(b) },
+            },
+              generating ? h('span', { className: 'sw-spin' }) : null,
+              generating ? '生成中…' : (hasGenerated ? '重新生成' : '立即生成'),
+            ),
+            renderCommentBtn(b),
+          ],
+          moreSlot: renderMoreBtn(b, idx),
+        }),
       )
     }
     if (b.kind === 'image') {
       const src = contentMediaUrl(props.dir, b.path, props.rev)
       const openable = !/^https?:/i.test(b.path) && props.dir !== ''
+      const hasFigCap = findAdjacentFigureCaptionIdx(blocks, idx) >= 0
+      const updateImg = (patch: { width?: number; align?: 'left' | 'center' | 'right'; rotate?: 0 | 90 | 180 | 270 }): void => {
+        const nextW = 'width' in patch ? patch.width : b.width
+        const nextAl = 'align' in patch ? patch.align : b.align
+        const nextRot = 'rotate' in patch ? patch.rotate : b.rotate
+        updateBlock(b, formatImageBlock(b.alt, b.path, { width: nextW, align: nextAl, rotate: nextRot }))
+      }
       return h('div', { className: barCls, role: 'toolbar', 'aria-label': '图片编辑工具条' },
-        h('input', {
-          ref: activeInputRef,
-          type: 'text',
-          className: 'sw-be-altin',
-          style: { flex: '0 1 130px', minWidth: '90px' },
-          value: b.alt,
-          placeholder: '图片说明',
-          onInput: (e: { target: { value: string } }) => {
-            const nextAlt = e.target.value.replace(/[\r\n\]]/g, '')
-            updateBlock(b, formatImageBlock(nextAlt, b.path, b.rotate))
+        ...renderUnifiedImageFormatControls({
+          width: {
+            value: b.width,
+            maxCm: blockIsLandscape[idx] ? 24 : 16,
+            presets: [4, 8, 14],
+            onChange: (nextW) => updateImg({ width: nextW }),
           },
-          onKeyDown: handleCommonKeyDown,
+          align: {
+            value: b.align ?? (effFormat?.image?.align ?? 'center'),
+            onChange: (nextAl) => updateImg({ align: nextAl }),
+          },
+          caption: {
+            hasCaption: hasFigCap,
+            onClick: () => addOrFocusFigureCaption(idx),
+          },
+          rotate: {
+            value: (b.rotate ?? 0) as 0 | 90 | 180 | 270,
+            onChange: (nextRot) => updateImg({ rotate: nextRot }),
+          },
+          replace: {
+            busy: props.imgBusy === true,
+            title: '替换图片（当前路径：' + b.path + '）',
+            onClick: () => triggerUpload({ mode: 'replace', block: b }),
+          },
+          onEditSvg: openable && props.onEditSvg != null && /\.svg$/i.test(b.path)
+            ? () => props.onEditSvg?.(b.path)
+            : undefined,
+          onBackfill: openable && props.onBackfill != null
+            ? () => props.onBackfill?.(b.path, null)
+            : undefined,
+          preview: props.onPreview != null
+            ? {
+              title: '查看大图（路径：' + b.path + '）',
+              onClick: () => props.onPreview?.(src),
+            }
+            : undefined,
+          insertSlot: renderBarInsertDrop(b, idx, true, true),
+          moreSlot: renderMoreBtn(b, idx),
+          onDelete: () => removeBlock(b),
         }),
-        h('button', {
-          type: 'button',
-          className: 'sw-be-btn',
-          title: '逆时针旋转 90°',
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: () => {
-            const next = (((b.rotate ?? 0) + 270) % 360) as 0 | 90 | 180 | 270
-            updateBlock(b, formatImageBlock(b.alt, b.path, next))
-          },
-        }, '↺ 左旋'),
-        h('button', {
-          type: 'button',
-          className: 'sw-be-btn',
-          title: '顺时针旋转 90°',
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: () => {
-            const next = (((b.rotate ?? 0) + 90) % 360) as 0 | 90 | 180 | 270
-            updateBlock(b, formatImageBlock(b.alt, b.path, next))
-          },
-        }, '↻ 右旋'),
-        (b.rotate ?? 0) !== 0
-          ? h('button', {
-            type: 'button',
-            className: 'sw-be-btn on',
-            title: '点击复位 0°',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: () => updateBlock(b, formatImageBlock(b.alt, b.path, 0)),
-          }, String(b.rotate) + '°')
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'sw-be-btn pri',
-          disabled: props.imgBusy === true,
-          onClick: () => triggerUpload({ mode: 'replace', block: b }),
-        }, props.imgBusy === true ? '上传中…' : '替换图'),
-        openable && props.onEditSvg != null && /\.svg$/i.test(b.path)
-          ? h('button', {
-            type: 'button',
-            className: 'sw-be-btn pri',
-            onClick: () => props.onEditSvg?.(b.path),
-          }, '编辑 SVG')
-          : null,
-        openable && props.onBackfill != null
-          ? h('button', {
-            type: 'button',
-            className: 'sw-be-btn',
-            onClick: () => props.onBackfill?.(b.path, null),
-          }, '回填')
-          : null,
-        props.onPreview != null
-          ? h('button', {
-            type: 'button',
-            className: 'sw-be-btn',
-            onClick: () => props.onPreview?.(src),
-          }, '大图')
-          : null,
-        h('span', { className: 'sw-be-sep' }),
-        renderBarInsertDrop(b, idx, true, true),
-        h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
-        h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
       )
     }
     if (b.kind === 'code') {
@@ -727,9 +814,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         h('span', { className: 'sw-be-sep' }),
         renderBarInsertDrop(b, idx, true, false),
         h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
+        renderMoreBtn(b, idx),
         h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
       )
     }
     if (b.kind === 'pendingTip') {
@@ -738,16 +824,14 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         h('span', { className: 'sw-be-sep' }),
         renderBarInsertDrop(b, idx, false, false),
         h('span', { className: 'sw-be-sep' }),
-        ...renderBarTouchActions(b, idx),
+        renderMoreBtn(b, idx),
         h('button', { type: 'button', className: 'sw-be-btn danger', onClick: () => removeBlock(b) }, '删除'),
-        useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
       )
     }
     return h('div', { className: barCls, role: 'toolbar', 'aria-label': '表格编辑工具条' },
       h('span', { className: 'sw-be-lbl' }, '表格编辑中（使用表内工具调整行列/对齐）'),
       h('span', { className: 'sw-grow' }),
-      ...renderBarTouchActions(b, idx),
-      useRibbonPortal ? null : h('button', { type: 'button', className: 'sw-be-btn', onClick: () => setActiveIdx(null) }, '完成'),
+      renderMoreBtn(b, idx),
     )
   }
 
@@ -791,7 +875,13 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         : bodyParaStyleOf(effFormat)
       const pStyle = mergeBlockStyle(baseParaStyle, b.font, b.align, b.firstLineIndent, b.size, b.lineSpacing, b.color)
       const isFrozen = polishingBlockId === b.id
-      return h('div', { className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''), 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
+      return h('div', {
+        className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''),
+        'data-be-block-id': b.id,
+        key: b.id,
+        ref: bindBlockRef(b.id),
+        onMouseUp: () => { if (!isFrozen) applyPainterToRichSelection(b) },
+      },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         isFrozen && polishTarget != null
           ? h('div', {
@@ -843,7 +933,13 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         updateBlock(b, '#'.repeat(b.level) + ' ' + formatBlockWithStyle(nextMd.replace(/\r?\n/g, ' '), nextStyle))
       }
       const isFrozen = polishingBlockId === b.id
-      return h('div', { className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''), 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
+      return h('div', {
+        className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''),
+        'data-be-block-id': b.id,
+        key: b.id,
+        ref: bindBlockRef(b.id),
+        onMouseUp: () => { if (!isFrozen) applyPainterToRichSelection(b) },
+      },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('div', { className: 'sw-be-hrow', style: hRowStyle },
           hPrefix !== '' ? h('span', { className: 'sw-md-h', 'data-be-prefix': 'true', style: { ...hInnerStyle, whiteSpace: 'nowrap', flex: 'none' } }, hPrefix) : null,
@@ -893,7 +989,13 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         updateBlock(b, '〖' + b.tag + '〗' + nextMd.replace(/\r?\n/g, ' ') + '〖/' + b.tag + '〗')
       }
       const isFrozen = polishingBlockId === b.id
-      return h('div', { className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''), 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
+      return h('div', {
+        className: 'sw-be-item active' + (isFrozen ? ' sw-be-frozen' : ''),
+        'data-be-block-id': b.id,
+        key: b.id,
+        ref: bindBlockRef(b.id),
+        onMouseUp: () => { if (!isFrozen) applyPainterToRichSelection(b) },
+      },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('div', { className: 'sw-be-capwrap' },
           capPrefix !== '' ? h('span', { className: 'sw-md-cap', 'data-be-prefix': 'true', style: { ...captionStyleOf(effFormat, b.tag), whiteSpace: 'nowrap', userSelect: 'none' } }, capPrefix) : null,
@@ -923,17 +1025,103 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       )
     }
 
+    // 3.5 AI 生成块就地编辑
+    if (b.kind === 'ai') {
+      const baseParaStyle = props.bodyStyleOverride != null
+        ? { ...(bodyParaStyleOf(effFormat) ?? {}), ...props.bodyStyleOverride }
+        : bodyParaStyleOf(effFormat)
+      const aiStyle = mergeBlockStyle(baseParaStyle, b.font, b.align, b.firstLineIndent, b.size, b.lineSpacing, b.color)
+      const configOpen = aiConfigOpenId === b.id
+      const generating = aiGeneratingId === b.id
+      const hasGenerated = b.text.trim() !== ''
+      const saveAi = (patch: Partial<EditableAiBlock>): void => {
+        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch }))
+      }
+      const cfgBadge = h('button', {
+        type: 'button',
+        'data-sw-ai-cfg-trigger': '1',
+        className: 'sw-cov-ai-badge' + (generating ? ' busy' : '') + (configOpen ? ' on' : ''),
+        title: configOpen ? '收起 AI段落配置' : '打开 AI段落配置（提示词与参考素材）',
+        onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => { e.preventDefault(); e.stopPropagation() },
+        onClick: (e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          setAiConfigOpenId((prev) => (prev === b.id ? null : b.id))
+        },
+      },
+        generating ? h('span', { className: 'sw-spin' }) : null,
+        generating ? 'AI 生成中…' : '✨ AI段落配置',
+      )
+      const popover = h(AiBlockConfigPopover, {
+        open: configOpen,
+        anchorRef: activeAiAnchorRef,
+        blockName: b.aiKey,
+        prompt: b.prompt,
+        deps: b.deps,
+        chapters: props.chapters,
+        generating,
+        hasGeneratedText: hasGenerated,
+        repositionDeps: [b.id, idx],
+        onChangeBlockName: (nextName) => saveAi({ aiKey: nextName }),
+        onChangePrompt: (nextPrompt) => saveAi({ prompt: nextPrompt }),
+        onChangeDeps: (nextDeps) => saveAi({ deps: nextDeps }),
+        onGenerate: () => { void generateBodyAiBlock(b) },
+        onDelete: () => { setAiConfigOpenId(null); removeBlock(b) },
+        onClose: () => setAiConfigOpenId(null),
+      })
+      return h('div', {
+        className: 'sw-be-item active sw-cov-ai-wrap' + (hasGenerated ? ' sw-cov-ai-rendered' : ''),
+        'data-be-block-id': b.id,
+        key: b.id,
+        ref: (el: HTMLDivElement | null) => {
+          bindBlockRef(b.id)(el)
+          activeAiAnchorRef.current = el
+        },
+      },
+        useFixedBar ? null : renderBlockToolbar(b, idx),
+        hasGenerated ? cfgBadge : null,
+        hasGenerated
+          ? h(RichInlineEditable, {
+            blockKey: b.id,
+            initialMd: b.text,
+            className: 'sw-be-rich sw-md-p',
+            style: aiStyle,
+            placeholder: '输入正文内容',
+            editorRef: (el) => { activeRichRef.current = el },
+            onChangeMd: (nextMd) => saveAi({ text: nextMd }),
+            onSelectionSync: refreshFmtState,
+            onKeyDown: handleCommonKeyDown,
+          })
+          : h('div', {
+            className: 'sw-cov-ai-placeholder active',
+            'data-sw-ai-cfg-trigger': '1',
+            title: '点击配置提示词并生成正文',
+            onClick: (e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              setAiConfigOpenId((prev) => (prev === b.id ? null : b.id))
+            },
+          },
+            h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + b.aiKey + '}}'),
+            generating
+              ? h('span', { className: 'sw-cov-ai-ph-hint' }, h('span', { className: 'sw-spin' }), 'AI 生成中…')
+              : h('span', { className: 'sw-cov-ai-ph-hint' }, '点击配置提示词并生成'),
+          ),
+        popover,
+      )
+    }
+
     // 4. 图片就地编辑
     if (b.kind === 'image') {
       const src = contentMediaUrl(props.dir, b.path, props.rev)
       const isSvgEditable = !/^https?:/i.test(b.path) && props.dir !== '' && props.onEditSvg != null && /\.svg$/i.test(b.path)
       const isStandaloneRuleImg = standaloneImageRuleByIdx.has(idx)
       const fmtImg = !isStandaloneRuleImg && effFormat != null
-        ? resolveFormatImageStyle(effFormat.image, { landscape: blockIsLandscape[idx] })
+        ? resolveFormatImageStyle(effFormat.image, { landscape: blockIsLandscape[idx], paperSize: effBasePaperSize })
         : null
+      const effAlign = b.align ?? (fmtImg?.align ?? 'center')
+      const effMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
       return h('div', { className: 'sw-be-item active', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
-        h('figure', { className: 'sw-md-fig' },
+        h('figure', { className: 'sw-md-fig', style: { textAlign: effAlign } },
           h(RotatedImage, {
             className: 'sw-md-img',
             src,
@@ -953,6 +1141,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               }
               : {
                 ...(fmtImg?.imgStyle ?? {}),
+                margin: effMargin,
+                ...(b.width != null ? { width: String(b.width) + 'cm', maxWidth: '100%' } : {}),
                 ...(isSvgEditable ? { cursor: 'pointer' } : {}),
               },
             onClick: !isSvgEditable && props.onPreview != null ? () => props.onPreview?.(src) : undefined,
@@ -960,7 +1150,6 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               ? (e: { stopPropagation(): void }) => { e.stopPropagation(); props.onEditSvg?.(b.path) }
               : undefined,
           }),
-          h('div', { className: 'sw-dim', style: { fontSize: '11.5px' } }, '路径：' + b.path + (isSvgEditable ? '（双击图片编辑 SVG）' : '')),
         ),
       )
     }
@@ -1024,12 +1213,18 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           mode: 'inline',
           format: effFormat,
           colAligns: b.colAligns,
-          contentWidthCm: blockIsLandscape[idx] ? 24.0 : 14.6,
+          contentWidthCm: Math.max(
+            4,
+            Number((((blockIsLandscape[idx] ? 29.7 : 21.0) - (effFormat?.page?.margins?.left ?? 3.17) - (effFormat?.page?.margins?.right ?? 3.17))).toFixed(2)),
+          ),
           barCls,
           barRef: useFixedBar ? undefined : fltBarRef,
           barStyle,
           toolbarPortalTarget: props.toolbarPortalTarget,
           initialCell: pendingTableCell ?? (isSingleBlockMode ? (props.initialTableCell ?? null) : null),
+          hasTableCaption: hasTableCaptionAbove(blocks, idx),
+          onAddTableCaption: () => addOrFocusTableCaption(idx),
+          toast: props.toast,
           onChange: (nextTbl) => updateBlock(b, serializeMdTable(nextTbl)),
           onOpenModal: () => {
             selectActiveIdx(null)
@@ -1101,19 +1296,62 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       content = h('pre', { className: 'sw-md-code' }, b.text)
     } else if (b.kind === 'table') {
       content = renderMergedTable(b, b.id, effFormat, (r, c) => activateBlock(b, idx, { r, c }), blockIsLandscape[idx], props.highlight, hlCounter)
+    } else if (b.kind === 'ai') {
+      const baseParaStyle = props.bodyStyleOverride != null
+        ? { ...(bodyParaStyleOf(effFormat) ?? {}), ...props.bodyStyleOverride }
+        : bodyParaStyleOf(effFormat)
+      const aiStyle = mergeBlockStyle(baseParaStyle, b.font, b.align, b.firstLineIndent, b.size, b.lineSpacing, b.color)
+      const generating = aiGeneratingId === b.id
+      if (b.text.trim() === '') {
+        content = h('div', {
+          className: 'sw-cov-ai-placeholder',
+          title: '点击配置提示词并生成正文',
+          onClick: (e: { stopPropagation(): void }) => {
+            e.stopPropagation()
+            setAiConfigOpenId(b.id)
+            activateBlock(b, idx)
+          },
+        },
+          h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + b.aiKey + '}}'),
+          generating
+            ? h('span', { className: 'sw-cov-ai-ph-hint' }, h('span', { className: 'sw-spin' }), 'AI 生成中…')
+            : h('span', { className: 'sw-cov-ai-ph-hint' }, '点击配置提示词并生成'),
+        )
+      } else {
+        content = h('div', { className: 'sw-cov-ai-wrap sw-cov-ai-rendered' },
+          h('button', {
+            type: 'button',
+            'data-sw-ai-cfg-trigger': '1',
+            className: 'sw-cov-ai-badge' + (generating ? ' busy' : ''),
+            title: '打开 AI段落配置（提示词与参考素材）',
+            onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => { e.preventDefault(); e.stopPropagation() },
+            onClick: (e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              setAiConfigOpenId(b.id)
+              activateBlock(b, idx)
+            },
+          }, generating ? 'AI 生成中…' : '✨ AI段落配置'),
+          h('div', { className: 'sw-md-p', style: aiStyle },
+            isPolishLocked ? renderPolishLockedRich(b.text, polishTarget.selectedText, b.id) : renderBlockRich(b.text, b.id + '-ai'),
+          ),
+        )
+      }
     } else if (b.kind === 'image') {
       const src = contentMediaUrl(props.dir, b.path, props.rev)
       const isSvgEditable = !/^https?:/i.test(b.path) && props.dir !== '' && props.onEditSvg != null && /\.svg$/i.test(b.path)
       const isStandaloneRuleImg = standaloneImageRuleByIdx.has(idx)
       const fmtImg = !isStandaloneRuleImg && effFormat != null
-        ? resolveFormatImageStyle(effFormat.image, { landscape: blockIsLandscape[idx] })
+        ? resolveFormatImageStyle(effFormat.image, { landscape: blockIsLandscape[idx], paperSize: effBasePaperSize })
         : null
+      const effAlign = b.align ?? (fmtImg?.align ?? 'center')
+      const effMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
+      const hasAdjFigCap = findAdjacentFigureCaptionIdx(blocks, idx) >= 0
       const next = blocks[idx + 1]
-      const altEcho = b.alt.trim() !== '' && next != null
-        && (next.kind === 'caption' || next.kind === 'paragraph')
+      const altEchoPara = b.alt.trim() !== '' && next != null
+        && next.kind === 'paragraph'
         && next.text.trim() === b.alt.trim()
-      const hasCaption = b.alt !== '' && !altEcho
-      content = h('figure', { className: 'sw-md-fig' },
+      const hasCaption = !hasAdjFigCap && b.alt.trim() !== '' && !altEchoPara
+      content = h('figure', { className: 'sw-md-fig', style: { textAlign: effAlign } },
         h(RotatedImage, {
           className: 'sw-md-img',
           src,
@@ -1133,6 +1371,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             }
             : {
               ...(fmtImg?.imgStyle ?? {}),
+              margin: effMargin,
+              ...(b.width != null ? { width: String(b.width) + 'cm', maxWidth: '100%' } : {}),
               ...(isSvgEditable ? { cursor: 'pointer' } : {}),
             },
           onDoubleClick: isSvgEditable
@@ -1150,7 +1390,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       const isPb = b.kind === 'pagebreak'
       const lbl = isPb
         ? '分页符'
-        : (b.orientation === 'landscape' ? '分节符 · 横向页面 (A4 横)' : '分节符 · 纵向页面 (A4 纵)')
+        : (b.orientation === 'landscape'
+          ? '分节符 · 横向页面 (' + effBasePaperSize + ' 横)'
+          : '分节符 · 纵向页面 (' + effBasePaperSize + ' 纵)')
       content = h('div', {
         className: 'sw-be-divider' + (isPb ? '' : ' is-section'),
         onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
@@ -1275,8 +1517,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
   const usePaperSheets = !isSingleBlockMode && !isDocked && props.paperVisual?.enabled === true && (props.paperVisual.alwaysSheet === true || hasPageDirective)
   let bodyContent: unknown = renderedBlocks
   if (usePaperSheets) {
-    const initOri = props.paperVisual!.initialOrientation
+    const initOri = effBaseOrientation
     const sheets: SheetSeg<unknown>[] = splitEditableBlocksIntoSheets(blocks, {
+      initialPaperSize: effBasePaperSize,
       initialOrientation: initOri,
       matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
       matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
@@ -1290,7 +1533,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         const isPb = divBlk.kind === 'pagebreak'
         const gapLabel = isPb
           ? '分页符'
-          : (divBlk.orientation === 'landscape' ? '分节 · 切换横向 (A4 横)' : '分节 · 切换纵向 (A4 纵)')
+          : (divBlk.orientation === 'landscape'
+            ? '分节 · 切换横向 (' + seg.paperSize + ' 横)'
+            : '分节 · 切换纵向 (' + seg.paperSize + ' 纵)')
         sheetNodes.push(h('div', {
           key: 'gap-' + divBlk.id,
           className: 'sw-be-pagegap' + (isPb ? '' : ' is-section'),
@@ -1335,12 +1580,14 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       if (seg.items.length === 0 && sheets.length > 1) continue
       sheetNodes.push(h('div', {
         key: 'sheet-' + String(si),
-        className: 'sw-be-sheet'
-          + (seg.paperSize === 'A3' ? ' a3' : '')
-          + (seg.orientation === 'landscape' ? ' landscape' : '')
-          + (seg.standaloneImage === true ? ' standalone-img' : ''),
+        className: a4PaperClassName('sw-be-sheet', {
+          paperSize: seg.paperSize,
+          landscape: seg.orientation === 'landscape',
+          standaloneImage: seg.standaloneImage === true,
+        }),
         style: props.paperVisual?.padStyle,
       },
+        si === 0 && props.paperVisual?.firstSheetHeader != null ? props.paperVisual.firstSheetHeader : null,
         seg.standaloneImage === true && seg.ruleLabel != null
           ? h('div', { className: 'sw-be-sheet-badge' }, seg.ruleLabel)
           : null,
@@ -1361,22 +1608,71 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     onInsertHeading: () => insertDirectiveAfter(insertAnchorBlk, '### 新小节标题'),
     onInsertTable: () => insertDirectiveAfter(insertAnchorBlk, '| 列1 | 列2 |\n| :-- | :-- |\n| 内容 | 内容 |'),
     onUploadImage: () => triggerUpload({ mode: 'insertAfter', block: insertAnchorBlk }),
+    onInsertFigureCaption: () => insertCaptionAfter(insertAnchorBlk, insertAnchorIdx, '图'),
+    onInsertTableCaption: () => insertCaptionAfter(insertAnchorBlk, insertAnchorIdx, '表'),
+    onInsertAiBlock: () => insertAiBlockAfter(insertAnchorBlk, insertAnchorIdx),
     onInsertPageBreak: () => insertDirectiveAtCaret(insertAnchorBlk, '<!-- pagebreak -->'),
     onInsertLandscape: () => insertDirectiveAtCaret(insertAnchorBlk, '<!-- orientation: landscape -->'),
     onInsertPortrait: () => insertDirectiveAtCaret(insertAnchorBlk, '<!-- orientation: portrait -->'),
   })
 
-  const ribbonPortalEl = useRibbonPortal
-    ? (activeBlk != null && safeActiveIdx != null
-      ? (activeBlk.kind === 'table'
-        ? null
-        : createPortal(renderBlockToolbar(activeBlk, safeActiveIdx), props.toolbarPortalTarget!))
-      : createPortal(h(RibbonPlaceholderBar, { extraActions: docInsertBar }), props.toolbarPortalTarget!))
+  const multiSelSummary = selBar != null && selBar.isMultiBlock && selBar.canDelete
+    ? buildMultiSelectionSummary({
+      nodeCount: 1,
+      totalBlocks: selBar.blockCount,
+      hasDeleteTargets: selBar.canDelete,
+    })
+    : { isMultiSelection: false, canDelete: false, label: '' }
+
+  const multiSelBarEl = multiSelSummary.canDelete && selBar != null
+    ? h('div', {
+      className: 'sw-sel-ribbon',
+      role: 'toolbar',
+      'aria-label': '多块选区删除操作',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+    },
+      h('span', { className: 'sw-sel-ribbon-lbl' }, multiSelSummary.label),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini sw-sel-ribbon-del',
+        title: '删除选中内容（Backspace / Delete）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: (e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          deleteSelectedRange(selBar.spec)
+        },
+      }, '🗑 删除选中'),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        title: '取消选区',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: (e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          clearSelectionTracking()
+          try { window.getSelection?.()?.removeAllRanges() } catch { /* ignore */ }
+        },
+      }, '取消'),
+    )
     : null
 
+  const ribbonPortalEl = useRibbonPortal
+    ? (multiSelBarEl != null
+      ? createPortal(multiSelBarEl, props.toolbarPortalTarget!)
+      : (activeBlk != null && safeActiveIdx != null
+        ? (activeBlk.kind === 'table'
+          ? null
+          : createPortal(renderBlockToolbar(activeBlk, safeActiveIdx), props.toolbarPortalTarget!))
+        : createPortal(h(RibbonPlaceholderBar, { extraActions: docInsertBar }), props.toolbarPortalTarget!)))
+    : null
+
+  const isTextPainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'text-block'
   return h('div', {
     ref: rootRef,
-    className: (isDocked ? 'sw-be sw-be-docked' : 'sw-be sw-md') + (useFixedBar ? ' is-quiet' : '') + (isSingleBlockMode ? ' is-single-block' : ''),
+    className: (isDocked ? 'sw-be sw-be-docked' : 'sw-be sw-md')
+      + (useFixedBar ? ' is-quiet' : '')
+      + (isSingleBlockMode ? ' is-single-block' : '')
+      + (isTextPainting ? ' is-format-painting' : ''),
     onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
       if (safeActiveIdx == null) return
       const b = blocks[safeActiveIdx]
@@ -1390,9 +1686,11 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       ? h('div', { className: 'sw-be-dock' },
         docInsertBar,
         h('span', { className: 'sw-be-sep' }),
-        activeBlk != null && safeActiveIdx != null
-          ? renderBlockToolbar(activeBlk, safeActiveIdx)
-          : h('span', { className: 'sw-be-dock-hint' }, '点击下方任意段落或标题开始编辑 · 支持 Ctrl+Z/Y 撤销重做与右键 AI 润色'),
+        multiSelBarEl != null
+          ? multiSelBarEl
+          : (activeBlk != null && safeActiveIdx != null
+            ? renderBlockToolbar(activeBlk, safeActiveIdx)
+            : h('span', { className: 'sw-be-dock-hint' }, '点击下方任意段落或标题开始编辑 · 支持 Ctrl+Z/Y 撤销重做与右键 AI 润色')),
       )
       : null,
     isDocked
@@ -1421,7 +1719,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                   void navigator.clipboard.writeText(t).then(() => props.toast?.('已复制选中文字'))
                 }
               },
-            }, '📋 复制选中文字')
+            }, '复制选中文字')
             : null,
           ctxMenu.fromToolbarMore !== true && isTextBlk
             ? h('button', {
@@ -1434,7 +1732,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                 const resolved = resolvePolishTargetText(selectedText, lastSelectionRef.current, b.id, b.text)
                 openBlockPolish(b, x, y, resolved.text, resolved.isPartial)
               },
-            }, '✨ AI 润色…')
+            }, toolbarSparkleIconSvg(13), h('span', null, 'AI 润色…'))
             : null,
           ctxMenu.fromToolbarMore !== true && isTextBlk && props.dir !== ''
             ? h('button', {
@@ -1447,10 +1745,34 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                 setCtxMenu(null)
                 setCommentTarget({ x, y, selectedText: quote })
               },
-            }, '💬 添加批注')
+            }, toolbarCommentIconSvg(13), h('span', null, '添加批注'))
             : null,
           (ctxMenu.fromToolbarMore !== true && isTextBlk) || ctxMenu.selectedText !== ''
             ? h('div', { className: 'sw-ctxsep', role: 'separator' })
+            : null,
+          b.kind === 'image'
+            ? h('button', {
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-be-ctx-item',
+              onClick: () => {
+                const { idx } = ctxMenu
+                setCtxMenu(null)
+                addOrFocusFigureCaption(idx)
+              },
+            }, findAdjacentFigureCaptionIdx(blocks, ctxMenu.idx) >= 0 ? '编辑图注' : '增加图注')
+            : null,
+          b.kind === 'table'
+            ? h('button', {
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-be-ctx-item',
+              onClick: () => {
+                const { idx } = ctxMenu
+                setCtxMenu(null)
+                addOrFocusTableCaption(idx)
+              },
+            }, hasTableCaptionAbove(blocks, ctxMenu.idx) ? '编辑表注' : '增加表注')
             : null,
           h('button', {
             type: 'button',
@@ -1496,7 +1818,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->', '<!-- pagebreak -->')
                     },
-                  }, '✂ 将选中内容单独一页')
+                  }, '将选中内容单独一页')
                   : h('button', {
                     key: 'sec-pb',
                     type: 'button',
@@ -1507,7 +1829,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->')
                     },
-                  }, '⤓ 插入分页符'),
+                  }, '插入分页符'),
                 !hasLocalSel
                   ? h('button', {
                     key: 'sec-wrap-blk',
@@ -1519,7 +1841,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                       setCtxMenu(null)
                       applyCtxDirective(curCtx, '<!-- pagebreak -->', '<!-- pagebreak -->')
                     },
-                  }, '✂ 将本块单独一页')
+                  }, '将本块单独一页')
                   : null,
                 h('button', {
                   key: 'sec-ori',
@@ -1532,8 +1854,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
                     applyCtxDirective(curCtx, targetOriDir, restoreOriDir)
                   },
                 }, hasLocalSel
-                  ? (curIsLand ? '⇄ 选中内容单独纵向页' : '⇄ 选中内容单独横向页')
-                  : (curIsLand ? '⇄ 本块单独纵向页' : '⇄ 本块单独横向页')),
+                  ? (curIsLand ? '选中内容单独纵向页' : '选中内容单独横向页')
+                  : (curIsLand ? '本块单独纵向页' : '本块单独横向页')),
               ]
             })()
             : null,
@@ -1546,118 +1868,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               setCtxMenu(null)
               removeBlock(b)
             },
-          }, '🗑 删除本块'),
+          }, '删除此块'),
         )
       })())
-      : null,
-    selBar != null && polishTarget == null && ctxMenu == null && commentTarget == null
-      ? (() => {
-        const selBlk = blocks.find((x: EditableBlock) => x.id === selBar.blockId) ?? blocks[selBar.idx]
-        const cleanSel = selBar.text.trim()
-        const showSingleTextTools = !selBar.isMultiBlock
-          && selBar.canPolishOrComment
-          && cleanSel !== ''
-          && selBlk != null
-          && (selBlk.kind === 'paragraph' || selBlk.kind === 'heading' || selBlk.kind === 'caption')
-        const showDeleteBtn = selBar.canDelete
-        if (!showSingleTextTools && !showDeleteBtn) return null
-        return renderInBodyPortal(h('div', {
-          className: 'sw-sel-fab',
-          role: 'toolbar',
-          'aria-label': '选区快捷操作',
-          style: kbBottomOffset > 0 ? { bottom: String(kbBottomOffset + 10) + 'px' } : undefined,
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-        },
-          selBar.isMultiBlock
-            ? h('span', { className: 'sw-sel-fab-meta' }, '已选 ' + String(selBar.blockCount) + ' 块')
-            : null,
-          showSingleTextTools
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              onMouseDown: (e: { preventDefault(): void }) => {
-                e.preventDefault()
-                snapshotSelectionForBlock(selBlk.id)
-              },
-              onTouchStart: () => {
-                snapshotSelectionForBlock(selBlk.id)
-              },
-              onPointerDown: (e: { preventDefault(): void }) => {
-                snapshotSelectionForBlock(selBlk.id)
-                e.preventDefault()
-              },
-              onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-                e.stopPropagation()
-                const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                const resolved = resolvePolishTargetText(
-                  live !== '' ? live : cleanSel,
-                  lastSelectionRef.current,
-                  selBlk.id,
-                  selBlk.text,
-                )
-                const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
-                openBlockPolish(selBlk, r != null ? r.left : 120, r != null ? Math.max(48, r.top - 280) : 120, resolved.text, resolved.isPartial)
-              },
-            }, '✨ AI 润色')
-            : null,
-          showSingleTextTools && props.dir !== ''
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              onMouseDown: (e: { preventDefault(): void }) => {
-                e.preventDefault()
-                snapshotSelectionForBlock(selBlk.id)
-              },
-              onTouchStart: () => {
-                snapshotSelectionForBlock(selBlk.id)
-              },
-              onPointerDown: (e: { preventDefault(): void }) => {
-                snapshotSelectionForBlock(selBlk.id)
-                e.preventDefault()
-              },
-              onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-                e.stopPropagation()
-                const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                const resolved = resolvePolishTargetText(
-                  live !== '' ? live : cleanSel,
-                  lastSelectionRef.current,
-                  selBlk.id,
-                  selBlk.text,
-                )
-                const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
-                const pos = clampCtxMenuPos(r != null ? r.left : 120, r != null ? Math.max(48, r.top - 260) : 120, 420, 260)
-                clearSelectionTracking()
-                setCommentTarget({ x: pos.left, y: pos.top, selectedText: resolved.text })
-              },
-            }, '💬 批注')
-            : null,
-          showDeleteBtn
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn sw-sel-fab-del',
-              title: '删除选中内容（Backspace / Delete）',
-              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-              onPointerDown: (e: { preventDefault(): void }) => e.preventDefault(),
-              onClick: (e: { stopPropagation(): void }) => {
-                e.stopPropagation()
-                deleteSelectedRange(selBar.spec)
-              },
-            }, selBar.isMultiBlock ? '🗑 删除选中' : '🗑 删除')
-            : null,
-          h('button', {
-            type: 'button',
-            className: 'sw-btn sw-sel-fab-x',
-            'aria-label': '关闭选区快捷条',
-            title: '关闭',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: (e: { stopPropagation(): void }) => {
-              e.stopPropagation()
-              clearSelectionTracking()
-            },
-          }, '×'),
-        ))
-      })()
       : null,
     commentTarget != null && props.dir !== ''
       ? renderInBodyPortal(h(CommentPopover, {
@@ -1698,6 +1911,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             }))
           } else if (block.kind === 'caption') {
             updateBlock(block, '〖' + block.tag + '〗' + nextBody.replace(/\r?\n/g, ' ') + '〖/' + block.tag + '〗')
+          } else if (block.kind === 'ai') {
+            updateBlock(block, serializeBodyAiBlock({ ...block, text: nextBody }))
           } else {
             updateBlock(block, formatBlockWithStyle(nextBody, {
               font: block.font,

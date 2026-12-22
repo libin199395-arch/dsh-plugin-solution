@@ -8,8 +8,8 @@ import { addVarBreak, parseVarKeyAndBreaks, removeVarBreak } from '../varbreaks.
 import type { DocFormatRecord } from '../formatlib.js'
 import { cellBorderStylesOf, cssFontFamily, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
-import { isImeComposing, isModKey, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
-import { type createCoverVarResolver, expandCoverVarToPlainText, insertTokenAtCaret, serializeLiveTokensToMd, setCoverVarBreaks, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
+import { isImeComposing, isModKey, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
+import { type createCoverVarResolver, insertTokenAtCaret, serializeLiveTokensToMd, setCoverVarBreaks, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
 import type { CoverPreviewCellLite, CoverPreviewLineLite } from './cover-render.js'
 
 export type FormFieldCatalogLite = {
@@ -50,19 +50,9 @@ export const TABLE_STYLE_LABELS: Record<CoverTableStyle, string> = {
   borderless: '无边框',
 }
 
-export const COVER_FONT_OPTIONS: string[] = ['黑体', '宋体', '仿宋', '楷体', '微软雅黑', '等线']
+export const COVER_FONT_OPTIONS: readonly string[] = WORD_ALL_FONT_OPTIONS
 
-export const COVER_SIZE_OPTIONS: Array<{ pt: number; label: string }> = [
-  { pt: 10.5, label: '10.5pt (五号)' },
-  { pt: 12, label: '12pt (小四)' },
-  { pt: 14, label: '14pt (四号)' },
-  { pt: 16, label: '16pt (三号)' },
-  { pt: 18, label: '18pt (小二)' },
-  { pt: 20, label: '20pt' },
-  { pt: 22, label: '22pt (二号)' },
-  { pt: 26, label: '26pt (一号)' },
-  { pt: 36, label: '36pt (小初)' },
-]
+export const COVER_SIZE_OPTIONS: ReadonlyArray<{ pt: number; label: string }> = WORD_FONT_SIZE_OPTIONS
 
 export const ALIGN_OPTIONS: Array<{ align: CoverBlockAlign; label: string; title: string }> = [
   { align: 'left', label: '左', title: '左对齐 (Ctrl+L)' },
@@ -236,7 +226,7 @@ export function renderInteractiveTable(
     : null
   const refContentW = contentWidthCm != null && Number.isFinite(contentWidthCm) && contentWidthCm > 0
     ? contentWidthCm
-    : (landscape ? 24.0 : 14.6)
+    : (landscape ? 23.36 : 14.66)
   const wPct = computeTableWidthPct(colWidths, refContentW)
   return h('table', {
     className: 'sw-covtbl' + (borderless ? ' noborder' : ''),
@@ -308,11 +298,10 @@ export interface CoverEditorCommandHandle {
 
 export type CoverVarResolver = ReturnType<typeof createCoverVarResolver>
 
-/** 实值调版富编辑器命令句柄（供工具栏「↵ 换行」「展开为纯文本」与顶栏「+ 插入 ▾」在真实光标处精准操作） */
+/** 实值调版富编辑器命令句柄（供工具栏「段内软换行」与顶栏「+ 插入 ▾」在真实光标处精准操作） */
 export interface CoverLiveEditableHandle {
   insertBreakAtCaret: () => void
   insertTokenAtCaret: (token: string) => void
-  expandAtCaretToPlainText: () => boolean
   getRawSelection: () => { start: number; end: number } | null
   getRawValue: () => string
   focusAt: (rawOffset: number) => void
@@ -921,22 +910,17 @@ export function CoverLiveEditable(props: {
   }
 
   const expandVarByIndex = (varIdx: number): boolean => {
+    if (varIdx < 0) return false
     const curRaw = elRef.current != null ? serializeLiveTokensToMd(readDomToLiveTokens(elRef.current)) : propsRef.current.value
-    const spans = buildLiveTokenSpans(curRaw)
-    let targetSpan: CoverLiveTokenSpan | null = null
-    if (varIdx >= 0) {
-      targetSpan = spans.find((s) => s.varIndex === varIdx) ?? null
-    }
-    const res = expandCoverVarToPlainText(curRaw, varIdx, propsRef.current.resolver.resolveVar)
-    if (!res.changed) return false
-    const nextCaret = targetSpan != null && targetSpan.token.kind === 'var'
-      ? targetSpan.start + propsRef.current.resolver.resolveVarWithBreaks(
-        targetSpan.token.key,
-        targetSpan.token.fallback,
-        targetSpan.token.breaks,
-      ).length
-      : res.text.length
-    applyRawEdit(res.text, nextCaret)
+    const targetSpan = buildLiveTokenSpans(curRaw).find((s) => s.varIndex === varIdx) ?? null
+    if (targetSpan == null || targetSpan.token.kind !== 'var') return false
+    const resolved = propsRef.current.resolver.resolveVarWithBreaks(
+      targetSpan.token.key,
+      targetSpan.token.fallback,
+      targetSpan.token.breaks,
+    )
+    const nextRaw = curRaw.slice(0, targetSpan.start) + resolved + curRaw.slice(targetSpan.end)
+    applyRawEdit(nextRaw, targetSpan.start + resolved.length)
     propsRef.current.onToast?.('已转为当前项目纯文本，可在任意字间换行')
     return true
   }
@@ -1053,23 +1037,6 @@ export function CoverLiveEditable(props: {
     if (nextRaw !== propsRef.current.value) propsRef.current.onChange(nextRaw)
   }
 
-  const pickAdjacentVarIndex = (raw: string, caretPos: number): number => {
-    const spans = buildLiveTokenSpans(raw)
-    const varSpans = spans.filter((s) => s.varIndex >= 0)
-    if (varSpans.length === 0) return -1
-    if (varSpans.length === 1) return varSpans[0].varIndex
-    const hitBefore = varSpans.find((s) => s.end === caretPos)
-    if (hitBefore != null) return hitBefore.varIndex
-    const hitAfter = varSpans.find((s) => s.start === caretPos)
-    if (hitAfter != null) return hitAfter.varIndex
-    const hitInside = varSpans.find((s) => caretPos > s.start && caretPos < s.end)
-    if (hitInside != null) return hitInside.varIndex
-    if (lastVarIdxRef.current != null && varSpans.some((s) => s.varIndex === lastVarIdxRef.current)) {
-      return lastVarIdxRef.current
-    }
-    return -1
-  }
-
   useLayoutEffect(() => {
     const el = elRef.current
     if (el == null) return
@@ -1126,14 +1093,6 @@ export function CoverLiveEditable(props: {
         const e = Math.max(s, Math.min(sel.end, curRaw.length))
         const ins = insertTokenAtCaret(curRaw, s, e, token)
         applyRawEdit(ins.text, ins.caret)
-      },
-      expandAtCaretToPlainText: () => {
-        if (propsRef.current.readOnly === true) return false
-        const el = elRef.current
-        const curRaw = el != null ? serializeLiveTokensToMd(readDomToLiveTokens(el)) : propsRef.current.value
-        const sel = (el != null ? getDomRawSelection(el) : null) ?? lastSelRef.current
-        const targetIdx = pickAdjacentVarIndex(curRaw, sel.start)
-        return expandVarByIndex(targetIdx)
       },
       getRawSelection: () => {
         const el = elRef.current

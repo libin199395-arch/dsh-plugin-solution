@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { extractAiParagraphText } from '../aislot.js'
 import { outputAbs } from '../artifact.js'
 import { safeNamePart } from '../cover.js'
 import { importCoverDocx } from '../coverimport.js'
@@ -16,6 +17,7 @@ import { generatePptxBuffer } from '../pptxgen.js'
 import { parsePptxBufferToDeck } from '../pptximport.js'
 import { DeliverableLibError, createDeliverableTemplate, deleteDeliverableTemplate, deliverablesRoot, instantiateTemplateToProject, isSafeTemplateId, listDeliverableTemplates, newDeliverableTemplateId, readDeliverableTemplate, saveProjectDeliverableAsTemplate, updateDeliverableTemplate } from '../deliverablelib.js'
 import { driverWithRunOptions, runScopedSubagent } from '../driver.js'
+import { runQuickLlmText } from '../quickllm.js'
 import { addUnit, removeUnit } from '../edit.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, removeInstructionText, writeInstructionText } from '../instruction.js'
@@ -686,18 +688,50 @@ export function createDeliverablesHandlers(deps: RouteDeps): RouteHandler[] {
 
             const drv = driverWithRunOptions(project, deps.driver)
             const runner: DeliverableAiRunner = async (r) => {
+              const billingLabel = (unit.title || id) + ' · ' + r.label
+              const quick = await runQuickLlmText(drv, {
+                system: '你是专业的方案文档撰写助手。严格按要求输出可直接落入文档的纯净正文 Markdown，不得输出多余寒暄或代码块围栏。',
+                prompt: r.prompt,
+                maxTokens: 4096,
+                timeoutMs: 60_000,
+                billing: {
+                  stateDir: deps.stateDir,
+                  category: 'deliverable',
+                  project,
+                  projectName: board.plan.name || undefined,
+                  label: billingLabel,
+                },
+              })
+              if (quick.ok) {
+                const cleaned = extractAiParagraphText({ text: quick.text })
+                if (cleaned !== '') {
+                  return { ok: true, text: cleaned }
+                }
+              }
+              const quickReason = !quick.ok ? quick.reason : '直连 LLM 返回空正文'
+              const fallbackPrompt = r.prompt
+                + '\n- 若环境提供 structured_output 工具，请调用 structured_output 并将最终正文放入 text 字段；否则直接输出最终正文 Markdown。'
               const out = await runScopedSubagent(project, board, drv, {
                 ...r,
+                prompt: fallbackPrompt,
                 readOnly: r.readOnly ?? true,
+                role: 'text_only',
               })
               recordSubagentBillingAsync(deps, {
                 childId: out.childId,
                 category: 'deliverable',
                 project,
                 projectName: board.plan.name || undefined,
-                label: (unit.title || id) + ' · ' + r.label,
+                label: billingLabel,
               })
-              return out
+              if (!out.ok) {
+                return { ...out, error: out.error || quickReason }
+              }
+              const cleaned = extractAiParagraphText(out)
+              if (cleaned === '') {
+                return { ...out, ok: false, error: out.error || `AI 未返回有效正文（${quickReason}）` }
+              }
+              return { ...out, text: cleaned }
             }
             const gen = await generateDeliverableAiSlots(board, project, unit, runner, {
               ...(slotKey !== '' ? { slotKey } : {}),

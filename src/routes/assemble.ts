@@ -412,14 +412,34 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             }
           }
           const effectiveFormat = resolveEffectiveFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
-          result.spec.page = { size: effectiveFormat.page.size, margins: { ...effectiveFormat.page.margins } }
+          result.spec.page = {
+            size: effectiveFormat.page.size,
+            orientation: effectiveFormat.page.orientation,
+            margins: { ...effectiveFormat.page.margins },
+          }
+          const bodyLineRule = effectiveFormat.body.lineRule ?? effectiveFormat.body.lineSpacingRule
+          const bodyLinePt = effectiveFormat.body.linePt
+            ?? (bodyLineRule === 'exact' && effectiveFormat.body.lineSpacing != null && effectiveFormat.body.lineSpacing > 0
+              ? effectiveFormat.body.lineSpacing
+              : undefined)
+          const bodyLine = bodyLinePt != null ? undefined : effectiveFormat.body.lineSpacing
           result.spec.styles.body = {
             ...result.spec.styles.body,
             font: effectiveFormat.body.font,
             westFont: effectiveFormat.body.westFont,
             size: effectiveFormat.body.size,
-            line: effectiveFormat.body.lineSpacing,
-            firstLineIndent: effectiveFormat.body.firstLineIndent,
+            ...(bodyLine != null ? { line: bodyLine } : {}),
+            ...(bodyLinePt != null ? { linePt: bodyLinePt } : {}),
+            ...(bodyLineRule != null ? { lineRule: bodyLineRule } : {}),
+            before: effectiveFormat.body.spaceBefore ?? 0,
+            after: effectiveFormat.body.spaceAfter ?? 0,
+            ...(effectiveFormat.body.align != null ? { align: effectiveFormat.body.align } : {}),
+            firstLineIndent: effectiveFormat.body.firstLineIndent ?? 0,
+          }
+          if (bodyLinePt != null) {
+            delete result.spec.styles.body.line
+          } else {
+            delete result.spec.styles.body.linePt
           }
           result.spec.styles.heading = effectiveFormat.headings.map((h) => ({
             level: h.level,
@@ -427,9 +447,56 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             westFont: h.westFont,
             size: h.size,
             bold: h.bold,
-            spaceBefore: h.spaceBefore,
-            spaceAfter: h.spaceAfter,
+            ...(h.align != null ? { align: h.align } : {}),
+            ...(h.spaceBefore != null ? { before: h.spaceBefore } : {}),
+            ...(h.spaceAfter != null ? { after: h.spaceAfter } : {}),
+            ...(h.linePt != null ? { linePt: h.linePt } : h.lineSpacing != null ? { line: h.lineSpacing } : {}),
+            ...(h.lineRule != null ? { lineRule: h.lineRule } : {}),
+            ...(h.keepNext != null ? { keepNext: h.keepNext } : {}),
+            ...(h.pageBreakBefore != null ? { pageBreakBefore: h.pageBreakBefore } : {}),
           }))
+          result.spec.styles.caption = {
+            font: effectiveFormat.figureCaption.font ?? effectiveFormat.tableCaption.font,
+            ...(effectiveFormat.figureCaption.westFont != null || effectiveFormat.tableCaption.westFont != null
+              ? { westFont: effectiveFormat.figureCaption.westFont ?? effectiveFormat.tableCaption.westFont }
+              : {}),
+            size: effectiveFormat.figureCaption.size ?? effectiveFormat.tableCaption.size,
+            ...(effectiveFormat.figureCaption.bold != null || effectiveFormat.tableCaption.bold != null
+              ? { bold: effectiveFormat.figureCaption.bold ?? effectiveFormat.tableCaption.bold }
+              : {}),
+            ...(effectiveFormat.figureCaption.align != null || effectiveFormat.tableCaption.align != null
+              ? { align: effectiveFormat.figureCaption.align ?? effectiveFormat.tableCaption.align }
+              : {}),
+          }
+          result.spec.styles.figureCaption = {
+            ...(effectiveFormat.figureCaption.font != null ? { font: effectiveFormat.figureCaption.font } : {}),
+            ...(effectiveFormat.figureCaption.westFont != null ? { westFont: effectiveFormat.figureCaption.westFont } : {}),
+            ...(effectiveFormat.figureCaption.size != null ? { size: effectiveFormat.figureCaption.size } : {}),
+            ...(effectiveFormat.figureCaption.bold != null ? { bold: effectiveFormat.figureCaption.bold } : {}),
+            ...(effectiveFormat.figureCaption.align != null ? { align: effectiveFormat.figureCaption.align } : {}),
+            ...(effectiveFormat.figureCaption.spaceBefore != null ? { spaceBefore: effectiveFormat.figureCaption.spaceBefore } : {}),
+            ...(effectiveFormat.figureCaption.spaceAfter != null ? { spaceAfter: effectiveFormat.figureCaption.spaceAfter } : {}),
+            ...(effectiveFormat.figureCaption.lineSpacing != null ? { lineSpacing: effectiveFormat.figureCaption.lineSpacing } : {}),
+          }
+          result.spec.styles.tableCaption = {
+            ...(effectiveFormat.tableCaption.font != null ? { font: effectiveFormat.tableCaption.font } : {}),
+            ...(effectiveFormat.tableCaption.westFont != null ? { westFont: effectiveFormat.tableCaption.westFont } : {}),
+            ...(effectiveFormat.tableCaption.size != null ? { size: effectiveFormat.tableCaption.size } : {}),
+            ...(effectiveFormat.tableCaption.bold != null ? { bold: effectiveFormat.tableCaption.bold } : {}),
+            ...(effectiveFormat.tableCaption.align != null ? { align: effectiveFormat.tableCaption.align } : {}),
+            ...(effectiveFormat.tableCaption.spaceBefore != null ? { spaceBefore: effectiveFormat.tableCaption.spaceBefore } : {}),
+            ...(effectiveFormat.tableCaption.spaceAfter != null ? { spaceAfter: effectiveFormat.tableCaption.spaceAfter } : {}),
+            ...(effectiveFormat.tableCaption.lineSpacing != null ? { lineSpacing: effectiveFormat.tableCaption.lineSpacing } : {}),
+          }
+          result.spec.styles.tableText = {
+            font: effectiveFormat.table.font,
+            ...(effectiveFormat.table.westFont != null ? { westFont: effectiveFormat.table.westFont } : {}),
+            size: effectiveFormat.table.size,
+            line: effectiveFormat.table.lineSpacing,
+            ...(effectiveFormat.table.linePt != null ? { linePt: effectiveFormat.table.linePt } : {}),
+            ...(effectiveFormat.table.lineRule != null ? { lineRule: effectiveFormat.table.lineRule } : {}),
+            ...(effectiveFormat.table.headerBg != null ? { headerBg: effectiveFormat.table.headerBg } : {}),
+          }
           result.spec.table = {
             threeLine: effectiveFormat.table.style === 'threeLine',
             headerBold: effectiveFormat.table.headerBold ?? true,

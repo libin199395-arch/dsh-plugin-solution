@@ -1,6 +1,7 @@
 /**
  * OOXML 段落/跨页表格/目录域/分节页眉页脚组装与 buildDocx 主构建器（docout 层）。
  */
+import { computeAutoTableColWidthsCm, TABLE_ROW_CANT_SPLIT_MAX_LINES, visualTableTextWeight } from '../doc-metrics.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocCaptionStyle, DocSpec, DocStyle, DocTableTextStyle } from '../docgen.js'
@@ -19,6 +20,8 @@ function buildParaXml(
     size?: number
     bold?: boolean
     italic?: boolean
+    underline?: boolean
+    strike?: boolean
     color?: string
     align?: TextAlign
     spaceBefore?: number
@@ -71,6 +74,8 @@ function buildParaXml(
     size: opts.size,
     bold: opts.bold,
     italic: opts.italic,
+    underline: opts.underline,
+    strike: opts.strike,
     color: opts.color,
   }
   const runs = opts.revisions != null && opts.revisions.length > 0 && opts.revCounter != null
@@ -133,20 +138,13 @@ function buildCaptionXml(
 }
 
 function visualTextWeight(s: string): number {
-  const clean = s.replace(/\*\*|〖\/?粗〗|【\/?粗】/g, '')
-  let maxSeg = 0
-  for (const part of clean.split(/\n|<br\s*\/?>/i)) {
-    let w = 0
-    for (let i = 0; i < part.length; i += 1) w += part.charCodeAt(i) > 255 ? 1 : 0.52
-    if (w > maxSeg) maxSeg = w
-  }
-  return maxSeg
+  return visualTableTextWeight(s)
 }
 
 /**
- * 与前端 `estimateTableColWidths` 同口径的智能列宽权重估算（单位：twips）：
- * - 按每列单元格视觉宽度 90 分位计算弹性权重，短列（序号/是否在用）自动收窄、长文本列（备注/建设内容）自动加宽；
- * - 为最窄列保留合理最小宽度（至少容纳 2 字表头 + 单元格边距，避免竖排换行）。
+ * 与前端共用 `src/doc-metrics.ts` 的 `computeAutoTableColWidthsCm`（单位转换为 twips）：
+ *  - 确保导出 Word `<w:tblGrid><w:gridCol>` 与前端 `<colgroup>` 100% 同源对齐；
+ *  - 末列吸收四舍五入尾差，保证列宽总和精确等于 `totalTwips`。
  */
 function estimateAutoColTwips(
   rows: string[][],
@@ -154,45 +152,16 @@ function estimateAutoColTwips(
   colCount: number,
   totalTwips: number,
   fontSizePt: number,
+  compact = false,
 ): number[] {
-  const rowCount = cells != null ? cells.length : rows.length
-  const minW: number[] = []
-  const score: number[] = []
-  const charTwips = Math.max(160, fontSizePt * 20)
-  for (let c = 0; c < colCount; c += 1) {
-    const weights: number[] = []
-    for (let r = 0; r < rowCount; r += 1) {
-      if (cells != null) {
-        const cell = cells[r]?.[c]
-        if (cell == null || cell.merged === true || cell.vmerge === 'continue') continue
-        const txt = String(cell.text ?? '')
-        if (txt === '【合并左】' || txt === '【合并上】') continue
-        weights.push(visualTextWeight(txt))
-      } else {
-        const txt = String(rows[r]?.[c] ?? '')
-        if (txt === '【合并左】' || txt === '【合并上】') continue
-        weights.push(visualTextWeight(txt))
-      }
-    }
-    weights.sort((a, b) => a - b)
-    const p90 = weights.length > 0 ? weights[Math.min(weights.length - 1, Math.floor(weights.length * 0.9))] : 2
-    const headTxt = cells != null ? String(cells[0]?.[c]?.text ?? '') : String(rows[0]?.[c] ?? '')
-    const headW = visualTextWeight(headTxt)
-    // 最小列宽：至少容纳 2 字表头 + 左右边距（~260 twips），上限 3 字表头宽
-    const baseMin = Math.max(680, Math.min(1080, Math.ceil(Math.min(Math.max(headW, 2), 3) * charTwips) + 260))
-    minW.push(baseMin)
-    score.push(Math.pow(Math.max(1.2, p90), 0.95))
-  }
-  const sumMin = minW.reduce((s, x) => s + x, 0)
-  const raw: number[] = []
-  if (sumMin >= totalTwips) {
-    const scale = totalTwips / Math.max(1, sumMin)
-    for (let c = 0; c < colCount; c += 1) raw.push(Math.max(360, Math.round(minW[c] * scale)))
-  } else {
-    const extra = totalTwips - sumMin
-    const sumScore = score.reduce((s, x) => s + x, 0) || colCount
-    for (let c = 0; c < colCount; c += 1) raw.push(Math.round(minW[c] + extra * (score[c] / sumScore)))
-  }
+  const contentWidthCm = (totalTwips * 2.54) / 1440
+  const widthsCm = computeAutoTableColWidthsCm(rows, contentWidthCm, {
+    cells,
+    colCount,
+    fontSizePt,
+    compact,
+  })
+  const raw = widthsCm.map((cm) => Math.max(360, cmToTwips(cm)))
   let used = 0
   const out: number[] = []
   for (let c = 0; c < colCount; c += 1) {
@@ -251,7 +220,7 @@ function buildTableXml(
     const scale = sum > contentWidthCm ? contentWidthCm / sum : 1
     for (const w of raw) colTwips.push(cmToTwips(w * scale))
   } else if (tbl.autoWeightCols !== false && colCount > 1) {
-    colTwips.push(...estimateAutoColTwips(tbl.rows, tbl.cells, colCount, totalTwips, tSize))
+    colTwips.push(...estimateAutoColTwips(tbl.rows, tbl.cells, colCount, totalTwips, tSize, tbl.style === 'borderless'))
   } else {
     const each = Math.floor(totalTwips / colCount)
     for (let c = 0; c < colCount; c += 1) {
@@ -261,16 +230,163 @@ function buildTableXml(
   const actualTblW = colTwips.reduce((a, b) => a + b, 0)
 
   const hasHeader = tbl.header !== false
-  const styleId = tableStyleIdFor(tbl.style)
+
+  // 预计算每个物理格归属的 <w:tc> 列索引与初始框线（含 vmerge=continue 继承），
+  // 再做共享边双向压制兜底与全表无框线检测，避免相邻格默认边线在 Word/LibreOffice 中复活。
+  const gridCells: OoxmlTableCellSpec[][] = []
+  const rowOwnerCol: Array<Array<number | null>> = []
+  const cellSpans: number[][] = []
+  const baseBorders: Array<Array<TableCellBorders | undefined>> = []
+
+  for (let r = 0; r < rowCount; r += 1) {
+    const rawRow: OoxmlTableCellSpec[] = tbl.cells != null
+      ? (tbl.cells[r] ?? [])
+      : (tbl.rows[r] ?? []).map((text) => ({ text }))
+    const normRow: OoxmlTableCellSpec[] = []
+    const owners = new Array<number | null>(colCount).fill(null)
+    const spans = new Array<number>(colCount).fill(0)
+    const bRow = new Array<TableCellBorders | undefined>(colCount).fill(undefined)
+    for (let c = 0; c < colCount; c += 1) {
+      normRow.push(rawRow[c] ?? { text: '' })
+    }
+    gridCells.push(normRow)
+    for (let c = 0; c < colCount; c += 1) {
+      const cell = normRow[c]
+      if (cell.merged === true) continue
+      const span = cell.colspan != null && cell.colspan > 1 ? Math.min(cell.colspan, colCount - c) : 1
+      spans[c] = span
+      for (let k = 0; k < span; k += 1) owners[c + k] = c
+    }
+    rowOwnerCol.push(owners)
+    cellSpans.push(spans)
+    baseBorders.push(bRow)
+  }
+
+  for (let r = 0; r < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      const cell = gridCells[r][c]
+      if (cell.merged === true) continue
+      let eff: TableCellBorders | undefined = cell.borders != null ? { ...cell.borders } : undefined
+      if (cell.vmerge === 'continue' && tbl.cells != null) {
+        let headR = r - 1
+        while (headR > 0 && gridCells[headR]?.[c]?.vmerge === 'continue') headR -= 1
+        const headBorders = gridCells[headR]?.[c]?.borders
+        if (headBorders != null) {
+          const isLastMergedRow = gridCells[r + 1]?.[c]?.vmerge !== 'continue'
+          const inherited: TableCellBorders = {
+            ...(headBorders.left != null ? { left: headBorders.left } : {}),
+            ...(headBorders.right != null ? { right: headBorders.right } : {}),
+            ...(isLastMergedRow && headBorders.bottom != null ? { bottom: headBorders.bottom } : {}),
+            ...(eff ?? {}),
+          }
+          if (Object.keys(inherited).length > 0) eff = inherited
+        }
+      }
+      baseBorders[r][c] = eff
+    }
+  }
+
+  const resolvedBorders: Array<Array<TableCellBorders | undefined>> = baseBorders.map((row) =>
+    row.map((b) => (b != null ? { ...b } : undefined)),
+  )
+  const isExplicitVisible = (v: TableCellBorders[CellBorderSide]): boolean => v === 'single' || v === 'double'
+  const setSuppressedSide = (r: number, c: number, side: CellBorderSide): void => {
+    const cur = resolvedBorders[r][c]
+    if (isExplicitVisible(cur?.[side])) return
+    resolvedBorders[r][c] = { ...(cur ?? {}), [side]: 'none' }
+  }
+
+  // 水平共享边双向压制（同行相邻 <w:tc>）
+  for (let r = 0; r < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      const span = cellSpans[r][c]
+      if (span <= 0) continue
+      const nextCol = c + span
+      if (nextCol >= colCount) continue
+      const rightC = rowOwnerCol[r][nextCol]
+      if (rightC == null) continue
+      if (baseBorders[r][c]?.right === 'none') setSuppressedSide(r, rightC, 'left')
+      if (baseBorders[r][rightC]?.left === 'none') setSuppressedSide(r, c, 'right')
+    }
+  }
+
+  // 垂直共享边双向压制（相邻行物理列区间全覆盖才压制，兼顾 colspan 与 vmerge）
+  for (let r = 0; r + 1 < rowCount; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      const span = cellSpans[r][c]
+      if (span <= 0) continue
+      if (gridCells[r + 1][c]?.vmerge === 'continue') continue
+      let allBelowSuppressTop = true
+      for (let x = c; x < c + span; x += 1) {
+        const belowC = rowOwnerCol[r + 1][x]
+        if (belowC == null || gridCells[r + 1][belowC]?.vmerge === 'continue' || baseBorders[r + 1][belowC]?.top !== 'none') {
+          allBelowSuppressTop = false
+          break
+        }
+      }
+      if (allBelowSuppressTop) setSuppressedSide(r, c, 'bottom')
+    }
+    for (let c = 0; c < colCount; c += 1) {
+      const span = cellSpans[r + 1][c]
+      if (span <= 0) continue
+      if (gridCells[r + 1][c]?.vmerge === 'continue') continue
+      let allAboveSuppressBottom = true
+      for (let x = c; x < c + span; x += 1) {
+        const aboveC = rowOwnerCol[r][x]
+        if (aboveC == null || gridCells[r + 1][x]?.vmerge === 'continue' || baseBorders[r][aboveC]?.bottom !== 'none') {
+          allAboveSuppressBottom = false
+          break
+        }
+      }
+      if (allAboveSuppressBottom) setSuppressedSide(r + 1, c, 'top')
+    }
+  }
+
+  // 检测是否全表所有可见单元格四边均已被设为 'none'
+  let visibleCellCount = 0
+  let allVisibleCellsBorderless = true
+  for (let r = 0; r < rowCount && allVisibleCellsBorderless; r += 1) {
+    for (let c = 0; c < colCount; c += 1) {
+      if (cellSpans[r][c] <= 0) continue
+      visibleCellCount += 1
+      const cell = gridCells[r][c]
+      const rb = resolvedBorders[r][c]
+      const needTop = cell.vmerge !== 'continue'
+      const needBottom = !(r + 1 < rowCount && gridCells[r + 1][c]?.vmerge === 'continue')
+      if (
+        rb == null
+        || rb.left !== 'none'
+        || rb.right !== 'none'
+        || (needTop && rb.top !== 'none')
+        || (needBottom && rb.bottom !== 'none')
+      ) {
+        allVisibleCellsBorderless = false
+        break
+      }
+    }
+  }
+  const isBorderlessTable = tbl.style === 'borderless' || (visibleCellCount > 0 && allVisibleCellsBorderless)
+  const styleId = tableStyleIdFor(isBorderlessTable ? 'borderless' : tbl.style)
   const tblLook = hasHeader
     ? '<w:tblLook w:val="04A0" w:firstRow="1" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/>'
     : '<w:tblLook w:val="0000" w:firstRow="0" w:lastRow="0" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>'
+  const inlineBorderlessTblBorders = isBorderlessTable
+    ? '<w:tblBorders>'
+      + '<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '<w:left w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '<w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+      + '</w:tblBorders>'
+    : ''
 
   const tblPr =
     `<w:tblPr>` +
     `<w:tblStyle w:val="${styleId}"/>` +
     `<w:tblW w:w="${actualTblW}" w:type="dxa"/>` +
     `<w:jc w:val="center"/>` +
+    inlineBorderlessTblBorders +
     `<w:tblLayout w:type="fixed"/>` +
     tblLook +
     `</w:tblPr>`
@@ -311,14 +427,14 @@ function buildTableXml(
       }
     }
     const trPrParts: string[] = []
-    if (isHeaderRow || maxEstLines <= 8) trPrParts.push('<w:cantSplit/>')
+    if (isHeaderRow || maxEstLines <= TABLE_ROW_CANT_SPLIT_MAX_LINES) trPrParts.push('<w:cantSplit/>')
     if (isHeaderRow) trPrParts.push('<w:tblHeader/>')
     const rowH = tbl.rowHeights?.[r]
     if (rowH != null && Number.isFinite(rowH) && rowH > 0) {
       // rowHeights 语义为「整行物理总高（pt，含单元格上下内边距与框线）」；
       // Word / LibreOffice 对 <w:trHeight> 解释为单元格内容区高度并在外侧额外叠加 tblCellMar + border，
       // 写出前扣除对应表格样式的垂直开销（有框线表 3+3+0.5=6.5pt，无边框表 2+2=4pt），下限 6pt。
-      const cellVertOverheadPt = tbl.style === 'borderless' ? 4 : 6.5
+      const cellVertOverheadPt = isBorderlessTable ? 4 : 6.5
       const innerTrH = Math.max(6, rowH - cellVertOverheadPt)
       trPrParts.push(`<w:trHeight w:val="${ptToTwips(innerTrH)}" w:hRule="atLeast"/>`)
     }
@@ -338,22 +454,7 @@ function buildTableXml(
       if (cell.vmerge === 'restart') tcPrParts.push('<w:vMerge w:val="restart"/>')
       else if (cell.vmerge === 'continue') tcPrParts.push('<w:vMerge/>')
 
-      let effBorders = cell.borders
-      if (cell.vmerge === 'continue' && tbl.cells != null) {
-        let headR = r - 1
-        while (headR > 0 && tbl.cells[headR]?.[c]?.vmerge === 'continue') headR -= 1
-        const headBorders = tbl.cells[headR]?.[c]?.borders
-        if (headBorders != null) {
-          const isLastMergedRow = tbl.cells[r + 1]?.[c]?.vmerge !== 'continue'
-          const inherited: TableCellBorders = {
-            ...(headBorders.left != null ? { left: headBorders.left } : {}),
-            ...(headBorders.right != null ? { right: headBorders.right } : {}),
-            ...(isLastMergedRow && headBorders.bottom != null ? { bottom: headBorders.bottom } : {}),
-            ...(effBorders ?? {}),
-          }
-          if (Object.keys(inherited).length > 0) effBorders = inherited
-        }
-      }
+      const effBorders = resolvedBorders[r][c]
 
       if (effBorders != null) {
         const tcBorderSides: string[] = []
@@ -361,7 +462,7 @@ function buildTableXml(
         for (const side of sideOrder) {
           const bv = effBorders[side]
           if (bv === 'none') {
-            tcBorderSides.push(`<w:${side} w:val="none" w:sz="0" w:space="0" w:color="auto"/>`)
+            tcBorderSides.push(`<w:${side} w:val="nil"/>`)
           } else if (bv === 'single') {
             tcBorderSides.push(`<w:${side} w:val="single" w:sz="4" w:space="0" w:color="000000"/>`)
           } else if (bv === 'double') {
@@ -399,7 +500,7 @@ function buildTableXml(
       const cellFont = rawCellFont !== '' ? rawCellFont : tFont
       const tWestFont = tableText?.westFont ?? westFont
       const cellWestFont = rawCellFont !== '' && /^[A-Za-z0-9 _-]+$/.test(rawCellFont) ? rawCellFont : tWestFont
-      const cellSize = cell.fontSize != null && Number.isFinite(cell.fontSize) && cell.fontSize >= 6 && cell.fontSize <= 72
+      const cellSize = cell.fontSize != null && Number.isFinite(cell.fontSize) && cell.fontSize >= 5 && cell.fontSize <= 72
         ? cell.fontSize
         : tSize
       const pXml = buildParaXml(cell.vmerge === 'continue' ? '' : (cell.text ?? ''), {
@@ -639,6 +740,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   const captionNumbering = spec.captionNumbering ?? 'field'
 
   const baseSize = spec.page?.size ?? 'A4'
+  const baseOrientation: PageOrientation = ooxmlSpec.page?.orientation === 'landscape' ? 'landscape' : 'portrait'
   const baseMargins: PageMarginsCm = {
     top: spec.page?.margins?.top ?? DEFAULT_MARGINS.top,
     bottom: spec.page?.margins?.bottom ?? DEFAULT_MARGINS.bottom,
@@ -671,7 +773,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   /* ---- 1. 封面 / 自由排版节（支持单块显式属性、多节横竖页切换、独立分页与页眉/页脚/背景图） ---- */
   if (ooxmlSpec.cover?.enabled === true && (ooxmlSpec.cover.lines?.length ?? 0) > 0) {
     const coverSize = ooxmlSpec.cover.size ?? baseSize
-    let curCoverOrient: PageOrientation = ooxmlSpec.cover.orientation ?? 'portrait'
+    let curCoverOrient: PageOrientation = ooxmlSpec.cover.orientation ?? baseOrientation
     const useDocHF = ooxmlSpec.cover.useDocHeaderFooter === true
     // 封面自包含隔离：未显式指定边距时使用固定标准 A4 边距（2.54/2.54/3.17/3.17cm），不随全局样式预设漂移
     const COVER_STD_MARGINS: PageMarginsCm = { top: 2.54, bottom: 2.54, left: 3.17, right: 3.17 }
@@ -917,6 +1019,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           size: effSize,
           bold: line.bold ?? false,
           italic: line.italic,
+          underline: line.underline,
+          strike: line.strike,
           color: line.color,
           align: line.align ?? defaultCoverAlign,
           spaceBefore: line.spaceBefore ?? 0,
@@ -959,10 +1063,11 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   /* ---- 3. 正文分节（首节阿拉伯页码从 1 起，后续节默认连续页码；纯封面/配套材料无正文块时不补空节） ---- */
   const rawBodyBlocks = ooxmlSpec.blocks ?? []
   if (rawBodyBlocks.length > 0 || sections.length === 0) {
+    let curFlowOrientation: PageOrientation = baseOrientation
     let currentSec: SectionChunk = {
       props: {
         size: baseSize,
-        orientation: 'portrait',
+        orientation: curFlowOrientation,
         margins: baseMargins,
         headerRId: bodyHeaderRId,
         footerRId: bodyFooterRId,
@@ -982,8 +1087,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     let estPage = 1
     let estUsedPt = 0
     const availHeightPtOf = (props: SectionProps): number => {
-      const sz = props.size === 'A3' ? { w: 29.7, h: 42.0 } : { w: 21.0, h: 29.7 }
-      const hCm = props.orientation === 'landscape' ? sz.w : sz.h
+      const hCm = paperSizeCm(props.size, props.orientation).h
       return Math.max(200, (hCm - props.margins.top - props.margins.bottom) * 28.346)
     }
     const startEstNewPage = (): void => {
@@ -1029,10 +1133,12 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const nextFooterRId = block.footer === false || nextPageNum === 'none' ? emptyFooterRId : bodyFooterRId
 
       if (currentSec.elements.length > 0 && !hadPendingBreak) startEstNewPage()
+      const nextOrient: PageOrientation = block.orientation ?? baseOrientation
+      curFlowOrientation = nextOrient
       currentSec = {
         props: {
           size: block.size ?? baseSize,
-          orientation: block.orientation ?? 'portrait',
+          orientation: nextOrient,
           margins: nextMargins,
           headerRId: nextHeaderRId,
           footerRId: nextFooterRId,
@@ -1056,14 +1162,15 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     if (block.kind === 'orientation') {
       const hadPendingBreak = pendingPageBreakBefore
       pendingPageBreakBefore = false
+      curFlowOrientation = block.orientation
       if (currentSec.elements.length === 0) {
-        currentSec.props.orientation = block.orientation
+        currentSec.props.orientation = curFlowOrientation
       } else {
         if (!hadPendingBreak) startEstNewPage()
         currentSec = {
           props: {
             ...currentSec.props,
-            orientation: block.orientation,
+            orientation: curFlowOrientation,
             pageNumberStart: undefined,
           },
           elements: [],
@@ -1306,7 +1413,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec = {
             props: {
               size: baseSize,
-              orientation: 'portrait',
+              orientation: curFlowOrientation,
               margins: baseMargins,
               headerRId: bodyHeaderRId,
               footerRId: bodyFooterRId,
@@ -1452,7 +1559,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec = {
             props: {
               size: baseSize,
-              orientation: 'portrait',
+              orientation: curFlowOrientation,
               margins: baseMargins,
               headerRId: bodyHeaderRId,
               footerRId: bodyFooterRId,
@@ -1536,7 +1643,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       : footerCfg
     const tocProps: SectionProps = {
       size: baseSize,
-      orientation: 'portrait',
+      orientation: baseOrientation,
       margins: baseMargins,
       headerRId: headerCfg?.showOnToc === true ? bodyHeaderRId : emptyHeaderRId,
       footerRId: tocPageNum === 'none'

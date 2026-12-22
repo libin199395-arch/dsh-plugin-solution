@@ -1,20 +1,47 @@
 /**
- * 工作台在线 Excel 表格编辑弹窗（标准 <Sheet> 外壳，1:1 对齐单节点编辑页面 UI 与 44px 安全区全屏）。
+ * 工作台在线 Excel 表格编辑弹窗（标准 <Sheet> 外壳 + UnifiedDocRibbon + 共用 TableFormulaBar/StatsBar）。
  *
  * 特点：
  *  - 通过 `GET /unit/xlsx` 加载多工作表网格、公式原文与合并单元格；
  *  - 顶栏支持 `[浏览 | 编辑]` 双态分段切换、刷新、本地打开、帮助说明与桌面全屏切换；
- *  - 编辑态提供次级工具带（上方/下方插行、删当前行、标黄/清除底色、撤销/重做）与 `fx` 公式栏；
- *  - 表格区展示真实列字母（A/B/C…）与 1 起行号、正确渲染 `rowSpan`/`colSpan` 合并区，底部提供紧凑工作表标签栏；
- *  - 支持 `Ctrl+S` 保存、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做、`Esc` 分层退出及未保存/冲突守卫；
- *  - 严格复用标准 `.sw-*` 样式体系，完美兼容三套浅色配色、深色模式与鸿蒙移动端。
+ *  - 编辑态统一接入 `UnifiedDocRibbon`（顶部/底部/自由悬浮工具栏 + 撤销/重做 + 未保存胶囊 + 放弃修改 + 保存修改），
+ *    桌面端移除底部冗余 Footer，底部仅保留紧凑多 Sheet 工作表标签切换栏；
+ *  - 复用标准表格样式控件（`行列 ▾`、`连选多格`/鼠标拖拽矩形框选、`底纹 ▾`、`B`、`A`、`格式刷`）与
+ *    共用 `TableFormulaBar`（函数自动补全、`Σ 求和`、数值格式快捷切换）+ `TableSelectionStatsBar`（多格实时统计）；
+ *  - 支持 `Ctrl+S` 保存、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做、`Esc` 分层退出及未保存/冲突守卫。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
 import { resolveCellDisplayColors } from './xlsx-cell-colors.js'
 import { HScrollBar, InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared-base.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { UnifiedDocRibbon } from './unified-doc-shell.js'
+import { ColorSwatchDropdown, FontColorPickerButton, ToolbarDropdown } from './unified-toolbar.js'
+import {
+  FormatPainterButton,
+  clearSharedFormatPainter,
+  consumeSharedFormatPainter,
+  getFormatPainterState,
+  useFormatPainter,
+} from './format-painter-state.js'
+import type { FormatPainterSample } from './editor-format-painter-core.js'
+import {
+  TableFormulaBar,
+  TableSelectionStatsBar,
+  computeSelectionStats,
+  type NumberFormatAction,
+  type TableFormulaBarHandle,
+} from './table-formula-bar.js'
+import {
+  formatFormulaValue,
+  parseCellNumericValue,
+  recalculateTableGrid,
+  stepNumberFormat,
+  type FormulaCellResult,
+  type TableFormulaMap,
+} from '../formula.js'
 import {
   XLSX_FULLSCREEN_KEY,
   XLSX_HISTORY_LIMIT,
@@ -26,10 +53,18 @@ import {
   pushXlsxHistory,
   undoXlsxHistory,
   redoXlsxHistory,
+  xlsxColLetters,
+  normalizeXlsxSelection,
+  formatXlsxRangeRef,
+  applyXlsxStyleRangeOptimistic,
+  computeXlsxAutoSumFormula,
   type XlsxModalEscapeAction,
   type XlsxModalEscapeState,
   type XlsxEditSnapshot,
   type XlsxHistoryState,
+  type XlsxSelectionRect,
+  type XlsxStylePatchInput,
+  type XlsxPendingOpState,
 } from './xlsx-modal-state.js'
 
 export { resolveCellDisplayColors } from './xlsx-cell-colors.js'
@@ -44,10 +79,18 @@ export {
   pushXlsxHistory,
   undoXlsxHistory,
   redoXlsxHistory,
+  xlsxColLetters,
+  normalizeXlsxSelection,
+  formatXlsxRangeRef,
+  applyXlsxStyleRangeOptimistic,
+  computeXlsxAutoSumFormula,
   type XlsxModalEscapeAction,
   type XlsxModalEscapeState,
   type XlsxEditSnapshot,
   type XlsxHistoryState,
+  type XlsxSelectionRect,
+  type XlsxStylePatchInput,
+  type XlsxPendingOpState,
 } from './xlsx-modal-state.js'
 
 export type XlsxEditorViewMode = 'view' | 'edit'
@@ -91,27 +134,12 @@ export interface XlsxEditorModalProps {
   onClose: () => void
 }
 
-type PendingOp =
-  | { op: 'set_cell'; sheet: string; cell: string; value?: string | number | boolean | null; formula?: string; fill?: string; fontColor?: string; bold?: boolean }
-  | { op: 'style_range'; sheet: string; range: string; fill?: string; fontColor?: string; bold?: boolean }
-  | { op: 'insert_rows'; sheet: string; atRow: number; count: number }
-  | { op: 'delete_rows'; sheet: string; startRow: number; count: number }
+type PendingOp = XlsxPendingOpState
 
 function readIsDarkTheme(): boolean {
   if (typeof document === 'undefined') return false
   if (document.documentElement?.getAttribute('data-sw-theme') === 'dark') return true
   return document.querySelector('[data-sw-theme="dark"]') != null
-}
-
-function colLetters(index: number): string {
-  let n = index + 1
-  let out = ''
-  while (n > 0) {
-    const rem = (n - 1) % 26
-    out = String.fromCharCode(65 + rem) + out
-    n = Math.floor((n - 1) / 26)
-  }
-  return out
 }
 
 function parseInputToOpValue(rawInput: string): { value?: string | number | boolean | null; formula?: string } {
@@ -142,6 +170,18 @@ function formatCellFormulaValue(cell: ClientXlsxCell | undefined): string {
   return cell.text
 }
 
+function inferNumericFmtFromText(text: string): string | undefined {
+  const s = text.trim()
+  if (s === '') return undefined
+  const isPct = s.endsWith('%')
+  const useComma = s.includes(',')
+  const body = isPct ? s.slice(0, -1).trim() : s
+  const dotIdx = body.indexOf('.')
+  const dec = dotIdx >= 0 ? Math.min(6, body.slice(dotIdx + 1).replace(/[^0-9]/g, '').length) : 0
+  if (!isPct && !useComma && dec === 0) return '0'
+  return (useComma ? '#,##0' : '0') + (dec > 0 ? '.' + '0'.repeat(dec) : '') + (isPct ? '%' : '')
+}
+
 export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -153,8 +193,12 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const [sheets, setSheets] = useState<ClientXlsxSheet[]>([])
   const [activeIdx, setActiveIdx] = useState(0)
   const [selected, setSelected] = useState<{ r: number; c: number }>({ r: 0, c: 0 })
+  const [selExtent, setSelExtent] = useState<{ r: number; c: number }>({ r: 0, c: 0 })
+  const [rangeSelectMode, setRangeSelectMode] = useState(false)
+  const [rangeAwaitingEnd, setRangeAwaitingEnd] = useState(false)
+  const [showCoords, setShowCoords] = useState(true)
   const [inlineEditing, setInlineEditing] = useState(false)
-  const [formulaInput, setFormulaInput] = useState('')
+  const [inlineDraft, setInlineDraft] = useState('')
   const [pendingOps, setPendingOps] = useState<PendingOp[]>([])
   const [dirtyCellKeys, setDirtyCellKeys] = useState<Set<string>>(() => new Set())
   const [history, setHistory] = useState<XlsxHistoryState<ClientXlsxSheet, PendingOp>>(() => createEmptyXlsxHistory())
@@ -164,11 +208,12 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const [fullscreen, setFullscreen] = useState<boolean>(() => readXlsxFullscreenPref())
   const isFullscreen = !isMobile && fullscreen
   const [vvRect, setVvRect] = useState<{ h: number; top: number; kbOpen: boolean } | null>(null)
+  const formatPainter = useFormatPainter()
 
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
-  const formulaInputRef = useRef<HTMLInputElement | null>(null)
+  const formulaBarHandleRef = useRef<TableFormulaBarHandle | null>(null)
   const cancelInlineBlurRef = useRef(false)
-  const cancelFormulaBlurRef = useRef(false)
+  const dragSelectingRef = useRef(false)
   const baseSha1Ref = useRef<string>('')
   const effectiveNodeId = String(props.nodeId ?? '').trim()
   const effectiveFileRel = (String(props.fileRel ?? '').trim() || String(props.outputRel ?? '').trim()).replace(/\\/g, '/')
@@ -177,18 +222,34 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const sheetsRef = useRef<ClientXlsxSheet[]>(sheets)
   const activeIdxRef = useRef<number>(activeIdx)
   const selectedRef = useRef<{ r: number; c: number }>(selected)
+  const selExtentRef = useRef<{ r: number; c: number }>(selExtent)
   const pendingOpsRef = useRef<PendingOp[]>(pendingOps)
   const dirtyCellKeysRef = useRef<Set<string>>(dirtyCellKeys)
   const historyRef = useRef<XlsxHistoryState<ClientXlsxSheet, PendingOp>>(history)
   const loadWorkbookRef = useRef<() => Promise<boolean>>(async () => false)
+  const applyPainterToSelRef = useRef<() => void>(() => { /* updated per render */ })
 
   resolvedNodeIdRef.current = effectiveNodeId !== '' ? effectiveNodeId : resolvedNodeIdRef.current
   sheetsRef.current = sheets
   activeIdxRef.current = activeIdx
   selectedRef.current = selected
+  selExtentRef.current = selExtent
   pendingOpsRef.current = pendingOps
   dirtyCellKeysRef.current = dirtyCellKeys
   historyRef.current = history
+
+  const setSingleSelection = (r: number, c: number): void => {
+    const pos = { r, c }
+    selectedRef.current = pos
+    selExtentRef.current = pos
+    setSelected(pos)
+    setSelExtent(pos)
+  }
+
+  const exitRangeSelectMode = (): void => {
+    setRangeSelectMode(false)
+    setRangeAwaitingEnd(false)
+  }
 
   const resetHistory = (): void => {
     const empty = createEmptyXlsxHistory<ClientXlsxSheet, PendingOp>()
@@ -293,7 +354,6 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       const targetNodeId = effectiveNodeId !== '' ? effectiveNodeId : resolvedNodeIdRef.current
       if (evProj === '' || normProject(evProj) !== normProject(props.dir)) return
       if (targetNodeId === '' || evUnitId !== targetNodeId) return
-      // 情况 A：弹窗内无未保存手改 → 静默刷新为最新表格与新 sha1；情况 B：已有未保存手改 → 保留草稿与旧 baseSha1
       if (pendingOpsRef.current.length === 0) {
         void loadWorkbookRef.current()
       }
@@ -320,6 +380,25 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   useEffect(() => {
     writeXlsxFullscreenPref(fullscreen)
   }, [fullscreen])
+
+  // 全局松手结束矩形拖拽框选，并在格式刷激活时直接对框选区刷入样式
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onUp = (): void => {
+      if (!dragSelectingRef.current) return
+      dragSelectingRef.current = false
+      const fp = getFormatPainterState()
+      if (fp.mode !== 'off' && fp.sample?.kind === 'table-cell') {
+        applyPainterToSelRef.current()
+      }
+    }
+    window.addEventListener('mouseup', onUp)
+    window.addEventListener('pointerup', onUp)
+    return () => {
+      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('pointerup', onUp)
+    }
+  }, [])
 
   const activeSheet = sheets[activeIdx] ?? null
 
@@ -349,13 +428,43 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const rowCount = Math.max(12, (activeSheet?.rowsCount ?? 0) + 2)
   const colCount = Math.max(6, (activeSheet?.colsCount ?? 0) + 1)
 
-  const syncFormulaBar = (r: number, c: number, map: Map<string, ClientXlsxCell>): void => {
-    setFormulaInput(formatCellFormulaValue(map.get(`${r}:${c}`)))
-  }
+  const selRect = useMemo(() => normalizeXlsxSelection(selected, selExtent), [selected, selExtent])
+  const isMultiSel = selRect.r1 > selRect.r0 || selRect.c1 > selRect.c0
+  const selRef = xlsxColLetters(selected.c) + String(selected.r + 1)
+  const selRangeRef = formatXlsxRangeRef(selRect)
+  const selCell = cellMap.get(`${selected.r}:${selected.c}`)
+  const activeFormulaValue = formatCellFormulaValue(selCell)
+  const activeHasFormula = selCell?.formula != null && selCell.formula !== ''
 
-  useEffect(() => {
-    syncFormulaBar(selected.r, selected.c, cellMap)
-  }, [selected.r, selected.c, activeIdx, cellMap])
+  // 构建当前工作表的客户端轻量公式重算与多格选区实时统计
+  const { gridRows, formulaResults } = useMemo(() => {
+    if (activeSheet == null) {
+      return { gridRows: [] as string[][], formulaResults: {} as Record<string, FormulaCellResult> }
+    }
+    const maxR = Math.min(2000, Math.max(activeSheet.rowsCount, selRect.r1 + 1))
+    const maxC = Math.min(200, Math.max(activeSheet.colsCount, selRect.c1 + 1))
+    const rows: string[][] = Array.from({ length: maxR }, () => Array.from({ length: maxC }, () => ''))
+    const fMap: TableFormulaMap = {}
+    let hasF = false
+    for (const c of activeSheet.cells) {
+      if (c.r >= 0 && c.r < maxR && c.c >= 0 && c.c < maxC) {
+        rows[c.r][c.c] = c.text
+        if (c.formula != null && c.formula !== '') {
+          fMap[xlsxColLetters(c.c) + String(c.r + 1)] = { f: '=' + c.formula }
+          hasF = true
+        }
+      }
+    }
+    const results = hasF ? recalculateTableGrid(rows, fMap).results : {}
+    return { gridRows: rows, formulaResults: results }
+  }, [activeSheet, selRect.r1, selRect.c1])
+
+  const selStats = useMemo(
+    () => computeSelectionStats(gridRows, selRect.r0, selRect.r1, selRect.c0, selRect.c1, formulaResults),
+    [gridRows, selRect.r0, selRect.r1, selRect.c0, selRect.c1, formulaResults],
+  )
+
+  const activeFormulaResult: FormulaCellResult | null = activeHasFormula ? (formulaResults[selRef] ?? null) : null
 
   useEffect(() => {
     if (inlineEditing) {
@@ -363,16 +472,16 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     }
   }, [inlineEditing])
 
-  const commitCellEdit = (r: number, c: number, rawVal: string): void => {
+  const commitCellEdit = (r: number, c: number, rawVal: string, skipHistory = false): void => {
     const curIdx = activeIdxRef.current
     const curSheet = sheetsRef.current[curIdx]
     if (curSheet == null) return
-    const ref = colLetters(c) + String(r + 1)
+    const ref = xlsxColLetters(c) + String(r + 1)
     const prev = curSheet.cells.find((x) => x.r === r && x.c === c)
     const prevExpr = formatCellFormulaValue(prev)
     if (prevExpr === rawVal) return
 
-    pushHistoryBeforeMutation()
+    if (!skipHistory) pushHistoryBeforeMutation()
 
     const parsed = parseInputToOpValue(rawVal)
     const op: PendingOp = {
@@ -402,7 +511,6 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     dirtyCellKeysRef.current = nextDirty
     setDirtyCellKeys(nextDirty)
 
-    // 本地乐观更新预览
     const nextSheets = sheetsRef.current.map((sh, idx) => {
       if (idx !== curIdx) return sh
       const nextCells = sh.cells.filter((x) => !(x.r === r && x.c === c))
@@ -440,8 +548,9 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       setInlineEditing(false)
       return
     }
-    if (typeof document !== 'undefined' && formulaInputRef.current != null && document.activeElement === formulaInputRef.current) {
-      commitCellEdit(selectedRef.current.r, selectedRef.current.c, formulaInputRef.current.value)
+    const barSnap = formulaBarHandleRef.current?.getEditSnapshot()
+    if (barSnap != null && barSnap.focused) {
+      commitCellEdit(selectedRef.current.r, selectedRef.current.c, barSnap.draft)
     }
   }
 
@@ -462,7 +571,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       const nextCells = sh.cells.map((cell) => {
         if (cell.r >= atZero) {
           const nr = cell.r + 1
-          return { ...cell, r: nr, ref: colLetters(cell.c) + String(nr + 1) }
+          return { ...cell, r: nr, ref: xlsxColLetters(cell.c) + String(nr + 1) }
         }
         return cell
       })
@@ -470,11 +579,11 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         if (m.s.r >= atZero) {
           const ns = { r: m.s.r + 1, c: m.s.c }
           const ne = { r: m.e.r + 1, c: m.e.c }
-          return { s: ns, e: ne, ref: colLetters(ns.c) + String(ns.r + 1) + ':' + colLetters(ne.c) + String(ne.r + 1) }
+          return { s: ns, e: ne, ref: xlsxColLetters(ns.c) + String(ns.r + 1) + ':' + xlsxColLetters(ne.c) + String(ne.r + 1) }
         }
         if (m.e.r >= atZero) {
           const ne = { r: m.e.r + 1, c: m.e.c }
-          return { s: m.s, e: ne, ref: colLetters(m.s.c) + String(m.s.r + 1) + ':' + colLetters(ne.c) + String(ne.r + 1) }
+          return { s: m.s, e: ne, ref: xlsxColLetters(m.s.c) + String(m.s.r + 1) + ':' + xlsxColLetters(ne.c) + String(ne.r + 1) }
         }
         return m
       })
@@ -482,124 +591,174 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     })
     sheetsRef.current = nextSheets
     setSheets(nextSheets)
-    setSelected({ r: atZero, c: selectedRef.current.c })
+    setSingleSelection(atZero, selectedRef.current.c)
   }
 
-  const handleDeleteRow = (row1: number): void => {
+  const handleDeleteSelectedRows = (): void => {
     const curIdx = activeIdxRef.current
     const curSheet = sheetsRef.current[curIdx]
     if (curSheet == null) return
     flushActiveInput()
     pushHistoryBeforeMutation()
 
-    const delZero = row1 - 1
-    const nextOps: PendingOp[] = [...pendingOpsRef.current, { op: 'delete_rows', sheet: curSheet.name, startRow: row1, count: 1 }]
+    const rect = normalizeXlsxSelection(selectedRef.current, selExtentRef.current)
+    const startRow1 = rect.r0 + 1
+    const delCount = Math.max(1, rect.r1 - rect.r0 + 1)
+    const delStart = rect.r0
+    const delEnd = rect.r1
+
+    const nextOps: PendingOp[] = [...pendingOpsRef.current, { op: 'delete_rows', sheet: curSheet.name, startRow: startRow1, count: delCount }]
     pendingOpsRef.current = nextOps
     setPendingOps(nextOps)
 
     const nextSheets = sheetsRef.current.map((sh, idx) => {
       if (idx !== curIdx) return sh
       const nextCells = sh.cells
-        .filter((cell) => cell.r !== delZero)
+        .filter((cell) => cell.r < delStart || cell.r > delEnd)
         .map((cell) => {
-          if (cell.r > delZero) {
-            const nr = cell.r - 1
-            return { ...cell, r: nr, ref: colLetters(cell.c) + String(nr + 1) }
+          if (cell.r > delEnd) {
+            const nr = cell.r - delCount
+            return { ...cell, r: nr, ref: xlsxColLetters(cell.c) + String(nr + 1) }
           }
           return cell
         })
       const nextMerges: ClientXlsxMerge[] = []
       for (const m of sh.merges) {
-        if (m.s.r === delZero && m.e.r === delZero) continue
-        let sr = m.s.r
-        let er = m.e.r
-        if (sr > delZero) { sr -= 1; er -= 1 }
-        else if (er >= delZero) { er -= 1 }
+        if (m.s.r >= delStart && m.e.r <= delEnd) continue
+        const sr = m.s.r > delEnd ? m.s.r - delCount : (m.s.r >= delStart ? delStart : m.s.r)
+        const er = m.e.r > delEnd ? m.e.r - delCount : (m.e.r >= delStart ? delStart - 1 : m.e.r)
         if (er >= sr && (er > sr || m.e.c > m.s.c)) {
           nextMerges.push({
             s: { r: sr, c: m.s.c },
             e: { r: er, c: m.e.c },
-            ref: colLetters(m.s.c) + String(sr + 1) + ':' + colLetters(m.e.c) + String(er + 1),
+            ref: xlsxColLetters(m.s.c) + String(sr + 1) + ':' + xlsxColLetters(m.e.c) + String(er + 1),
           })
         }
       }
-      return { ...sh, rowsCount: Math.max(0, sh.rowsCount - 1), cells: nextCells, merges: nextMerges }
+      return { ...sh, rowsCount: Math.max(0, sh.rowsCount - delCount), cells: nextCells, merges: nextMerges }
     })
     sheetsRef.current = nextSheets
     setSheets(nextSheets)
-    setSelected({ r: Math.max(0, delZero - 1), c: selectedRef.current.c })
+    setSingleSelection(Math.max(0, delStart - 1), selectedRef.current.c)
   }
 
-  const handleToggleHighlight = (): void => {
+  const handleStyleRangeOnRect = (rect: XlsxSelectionRect, patch: XlsxStylePatchInput): void => {
     const curIdx = activeIdxRef.current
     const curSheet = sheetsRef.current[curIdx]
     if (curSheet == null) return
     flushActiveInput()
     pushHistoryBeforeMutation()
 
-    const { r, c } = selectedRef.current
-    const ref = colLetters(c) + String(r + 1)
-    const prev = curSheet.cells.find((x) => x.r === r && x.c === c)
-    const hasFill = prev?.fill != null && prev.fill !== ''
-    const nextFill = hasFill ? 'none' : '#FFFF00'
-    const op: PendingOp = {
-      op: 'style_range',
-      sheet: curSheet.name,
-      range: ref,
-      fill: nextFill,
-    }
-    const nextOps = [...pendingOpsRef.current]
-    let merged = false
-    for (let i = nextOps.length - 1; i >= 0; i -= 1) {
-      const it = nextOps[i]
-      if (it.op === 'insert_rows' || it.op === 'delete_rows') break
-      if (it.op === 'style_range' && it.sheet === op.sheet && it.range === op.range && it.fontColor === undefined && it.bold === undefined) {
-        nextOps[i] = op
-        merged = true
-        break
-      }
-    }
-    if (!merged) nextOps.push(op)
-    pendingOpsRef.current = nextOps
-    setPendingOps(nextOps)
+    const applied = applyXlsxStyleRangeOptimistic(
+      sheetsRef.current,
+      curIdx,
+      rect,
+      patch,
+      pendingOpsRef.current,
+      dirtyCellKeysRef.current,
+    )
+    if (applied == null) return
+    sheetsRef.current = applied.sheets
+    pendingOpsRef.current = applied.pendingOps
+    dirtyCellKeysRef.current = applied.dirtyCellKeys
+    setSheets(applied.sheets)
+    setPendingOps(applied.pendingOps)
+    setDirtyCellKeys(applied.dirtyCellKeys)
+  }
 
-    const nextDirty = new Set(dirtyCellKeysRef.current)
-    nextDirty.add(`${curSheet.name}!${ref}`)
-    dirtyCellKeysRef.current = nextDirty
-    setDirtyCellKeys(nextDirty)
+  const handleStyleSelection = (patch: XlsxStylePatchInput): void => {
+    const rect = normalizeXlsxSelection(selectedRef.current, selExtentRef.current)
+    handleStyleRangeOnRect(rect, patch)
+  }
 
-    const nextSheets = sheetsRef.current.map((sh, idx) => {
-      if (idx !== curIdx) return sh
-      const existingIdx = sh.cells.findIndex((x) => x.r === r && x.c === c)
-      const nextCells = [...sh.cells]
-      if (existingIdx >= 0) {
-        const cur = nextCells[existingIdx]
-        if (nextFill === 'none') {
-          const { fill: _drop, ...rest } = cur
-          nextCells[existingIdx] = rest
-        } else {
-          nextCells[existingIdx] = { ...cur, fill: nextFill }
+  const sampleActiveExcelCellFormat = (): FormatPainterSample | null => {
+    const curSheet = sheetsRef.current[activeIdxRef.current]
+    if (curSheet == null) return null
+    const cell = curSheet.cells.find((x) => x.r === selectedRef.current.r && x.c === selectedRef.current.c)
+    return {
+      kind: 'table-cell',
+      ...(cell?.fill != null && cell.fill !== '' ? { shading: cell.fill.replace(/^#/, '') } : {}),
+      ...(cell?.fontColor != null && cell.fontColor !== '' ? { color: cell.fontColor } : {}),
+      ...(cell?.bold === true ? { bold: true } : {}),
+    }
+  }
+
+  const applyPainterToCurrentSelection = (): void => {
+    const fp = getFormatPainterState()
+    if (fp.mode === 'off' || fp.sample == null || fp.sample.kind !== 'table-cell') return
+    const sample = fp.sample
+    const rect = normalizeXlsxSelection(selectedRef.current, selExtentRef.current)
+    const patch: XlsxStylePatchInput = {
+      fill: sample.shading != null && sample.shading !== '' && sample.shading !== 'none'
+        ? (sample.shading.startsWith('#') ? sample.shading : '#' + sample.shading)
+        : 'none',
+      fontColor: sample.color != null && sample.color !== '' && sample.color !== 'none'
+        ? (sample.color.startsWith('#') ? sample.color : '#' + sample.color)
+        : 'none',
+      bold: sample.bold === true,
+    }
+    handleStyleRangeOnRect(rect, patch)
+    consumeSharedFormatPainter()
+  }
+  applyPainterToSelRef.current = applyPainterToCurrentSelection
+
+  const handleAutoSum = (): void => {
+    const curSheet = sheetsRef.current[activeIdxRef.current]
+    if (curSheet == null) return
+    const suggested = computeXlsxAutoSumFormula(curSheet, selectedRef.current.r, selectedRef.current.c)
+    if (suggested != null) {
+      commitCellEdit(selectedRef.current.r, selectedRef.current.c, suggested)
+      return
+    }
+    formulaBarHandleRef.current?.focusWithText('=SUM()', 5)
+  }
+
+  const handleNumberFormat = (action: NumberFormatAction): void => {
+    const curSheet = sheetsRef.current[activeIdxRef.current]
+    if (curSheet == null) return
+    const rect = normalizeXlsxSelection(selectedRef.current, selExtentRef.current)
+    const map = buildCellMap(curSheet)
+    const updates: Array<{ r: number; c: number; nextVal: string }> = []
+
+    for (let r = rect.r0; r <= rect.r1; r += 1) {
+      for (let c = rect.c0; c <= rect.c1; c += 1) {
+        const cell = map.get(`${r}:${c}`)
+        if (cell == null) continue
+        if (cell.formula != null && cell.formula !== '') {
+          if (action === 'decInc' || action === 'decDec') {
+            const m = /^ROUND\((.+),\s*(\d+)\)$/i.exec(cell.formula.trim())
+            const inner = m != null ? m[1].trim() : cell.formula.trim()
+            const curDec = m != null ? Number(m[2]) : 2
+            const nextDec = Math.max(0, Math.min(6, curDec + (action === 'decInc' ? 1 : -1)))
+            updates.push({ r, c, nextVal: `=ROUND(${inner},${nextDec})` })
+          }
+          continue
         }
-      } else if (nextFill !== 'none') {
-        nextCells.push({
-          ref,
-          r,
-          c,
-          t: 'empty',
-          raw: null,
-          text: '',
-          fill: nextFill,
-        })
+        const num = typeof cell.raw === 'number' && Number.isFinite(cell.raw)
+          ? cell.raw
+          : parseCellNumericValue(cell.text)
+        if (num == null) continue
+        const curFmt = inferNumericFmtFromText(cell.text)
+        let nextFmt: string | undefined
+        if (action === 'comma') {
+          nextFmt = curFmt != null && curFmt.includes(',') && !curFmt.includes('%') ? '0' : '#,##0.00'
+        } else if (action === 'percent') {
+          nextFmt = curFmt != null && curFmt.includes('%') ? '0.00' : '0.00%'
+        } else {
+          nextFmt = stepNumberFormat(curFmt, action === 'decInc' ? 1 : -1)
+        }
+        const formatted = formatFormulaValue(num, nextFmt)
+        if (formatted !== cell.text) {
+          updates.push({ r, c, nextVal: formatted })
+        }
       }
-      return {
-        ...sh,
-        rowsCount: Math.max(sh.rowsCount, r + 1),
-        colsCount: Math.max(sh.colsCount, c + 1),
-        cells: nextCells,
-      }
-    })
-    sheetsRef.current = nextSheets
-    setSheets(nextSheets)
+    }
+
+    if (updates.length === 0) return
+    pushHistoryBeforeMutation()
+    for (const u of updates) {
+      commitCellEdit(u.r, u.c, u.nextVal, true)
+    }
   }
 
   const applyRestoredSnapshot = (
@@ -755,6 +914,13 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     }
   }
 
+  const handleDiscardChanges = (): void => {
+    if (loading || saving || pendingOpsRef.current.length === 0) return
+    flushActiveInput()
+    setAskCancel(false)
+    setAskRefresh(true)
+  }
+
   const requestClose = (): void => {
     if (saving) return
     flushActiveInput()
@@ -768,19 +934,24 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
 
   const cancelInlineEdit = (): void => {
     cancelInlineBlurRef.current = true
-    syncFormulaBar(selectedRef.current.r, selectedRef.current.c, cellMap)
     setInlineEditing(false)
   }
 
   const handleEscape = (): void => {
+    if (getFormatPainterState().mode !== 'off') {
+      clearSharedFormatPainter()
+      return
+    }
+    if (rangeSelectMode) {
+      exitRangeSelectMode()
+      return
+    }
     if (inlineEditing) {
       cancelInlineEdit()
       return
     }
-    if (typeof document !== 'undefined' && formulaInputRef.current != null && document.activeElement === formulaInputRef.current) {
-      cancelFormulaBlurRef.current = true
-      syncFormulaBar(selectedRef.current.r, selectedRef.current.c, cellMap)
-      formulaInputRef.current.blur()
+    const barSnap = formulaBarHandleRef.current?.getEditSnapshot()
+    if (barSnap != null && barSnap.focused) {
       return
     }
     const hasFloatingImOverlay = typeof document !== 'undefined' && document.querySelector('.sw-im-mask:not(.is-pinned)') != null
@@ -809,11 +980,12 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     if (next === 'view') {
       flushActiveInput()
       setInlineEditing(false)
+      exitRangeSelectMode()
     }
     setEditView(next)
   }
 
-  // 全局快捷键：Ctrl+S / Cmd+S 保存、Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做
+  // 全局快捷键：Ctrl+S 保存、Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做、Ctrl+B 加粗
   useEffect(() => {
     if (typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
@@ -835,6 +1007,14 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       if (editView !== 'edit') return
       const tag = (evtTarget?.tagName ?? '').toUpperCase()
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (!e.shiftKey && k === 'b') {
+        e.preventDefault()
+        e.stopPropagation()
+        const curSheet = sheetsRef.current[activeIdxRef.current]
+        const curCell = curSheet?.cells.find((x) => x.r === selectedRef.current.r && x.c === selectedRef.current.c)
+        handleStyleSelection({ bold: !(curCell?.bold === true) })
+        return
+      }
       if (!e.shiftKey && k === 'z') {
         if (historyRef.current.past.length > 0) {
           e.preventDefault()
@@ -853,10 +1033,6 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     return () => { document.removeEventListener('keydown', onKey, true) }
   }, [editView, loading, saving, inlineEditing, activeIdx, selected.r, selected.c])
 
-  const selRef = colLetters(selected.c) + String(selected.r + 1)
-  const selCell = cellMap.get(`${selected.r}:${selected.c}`)
-  const selHasFill = selCell?.fill != null && selCell.fill !== ''
-
   const resolvedSub = (props.sub ?? '').trim() !== '' ? props.sub!.trim() : props.title
   const mobileTitle = (() => {
     const firstPart = resolvedSub.split('·')[0]?.trim() ?? ''
@@ -867,12 +1043,11 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     return parts.length > 1 ? parts.slice(1).join(' · ') : ''
   })()
 
-  const footerStats = loading
+  const desktopSubMeta = loading
     ? '正在读取工作簿…'
     : activeSheet == null
       ? '共 0 个工作表'
-      : '共 ' + String(sheets.length) + ' 个工作表 · 当前 ' + String(activeSheet.rowsCount) + ' 行 × ' + String(activeSheet.colsCount) + ' 列'
-        + (pendingOps.length > 0 ? ' · 已修改 ' + String(pendingOps.length) + ' 处' : '')
+      : '共 ' + String(sheets.length) + ' 个工作表 · ' + String(activeSheet.rowsCount) + ' 行 × ' + String(activeSheet.colsCount) + ' 列'
 
   const mobileSubMeta = (() => {
     const parts: string[] = []
@@ -884,7 +1059,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     return parts.join(' · ')
   })()
 
-  const saveBtnLabel = effectiveNodeId !== '' ? '保存为新版本' : '保存'
+  const saveBtnLabel = effectiveNodeId !== '' ? '保存为新版本' : '保存修改'
 
   const helpItems = useMemo(() => {
     const items: Array<string | { label: string; value: string }> = []
@@ -894,8 +1069,9 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     if (sheets.length > 0) {
       items.push({ label: '工作表数', value: String(sheets.length) + ' 个' })
     }
-    items.push('双击单元格或通过 fx 公式栏修改并回车提交，支持 =SUM(...) 等公式自动重算并保留原表样式与合并单元格。')
-    items.push('快捷键：Ctrl+S 保存 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Esc 取消输入或退出全屏。')
+    items.push('支持鼠标拖拽、Shift+点击或开启「连选多格」框选矩形区域，批量设置底纹色、加粗、文字颜色或使用格式刷。')
+    items.push('双击单元格或通过 fx 公式栏修改并回车提交，支持函数自动补全、Σ 求和与多格选区实时统计。')
+    items.push('快捷键：Ctrl+S 保存 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Ctrl+B 加粗 · Esc 取消输入或退出全屏。')
     return items
   }, [effectiveFileRel, sheets.length])
 
@@ -914,7 +1090,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     h('button', {
       type: 'button',
       className: 'sw-edseg-b' + (editView === 'edit' ? ' on' : ''),
-      title: '编辑模式（支持双击单元格、公式栏与行列操作）',
+      title: '编辑模式（支持框选样式、公式栏与行列操作）',
       onClick: () => switchEditView('edit'),
     }, '编辑'),
   )
@@ -978,333 +1154,441 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       ),
     )
 
+  const preventBlur = (e: { preventDefault(): void }): void => { e.preventDefault() }
+  const btnCls = 'sw-be-btn'
+  const sepCls = 'sw-be-sep'
+  const toolDisabled = loading || saving || activeSheet == null
+  const isPaintingExcel = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'table-cell'
+
+  const excelToolbarNode = h('div', {
+    className: 'sw-ribbon-bar sw-utbl-ribbon',
+    role: 'toolbar',
+    'aria-label': '在线表格样式与行列工具条',
+  },
+    h(ToolbarDropdown, {
+      key: 'xlsx-rc',
+      label: '行列 ▾',
+      title: '插入或删除选中行',
+      btnClassName: btnCls,
+      disabled: toolDisabled,
+    },
+      h('button', { type: 'button', className: btnCls, disabled: toolDisabled, onMouseDown: preventBlur, onClick: () => handleInsertRow(selRect.r0 + 1) }, '↑ 上方插行'),
+      h('button', { type: 'button', className: btnCls, disabled: toolDisabled, onMouseDown: preventBlur, onClick: () => handleInsertRow(selRect.r1 + 2) }, '↓ 下方插行'),
+      h('div', { style: { height: '1px', background: '#e2e8f0', margin: '3px 0' } }),
+      h('button', {
+        type: 'button',
+        className: btnCls + ' danger',
+        disabled: toolDisabled,
+        onMouseDown: preventBlur,
+        onClick: handleDeleteSelectedRows,
+      }, selRect.r1 > selRect.r0 ? `删除选中 ${selRect.r1 - selRect.r0 + 1} 行` : '删除选中行'),
+    ),
+    h('button', {
+      key: 'xlsx-rng',
+      type: 'button',
+      className: btnCls + (rangeSelectMode ? ' on' : '') + ' sw-utbl-range-btn',
+      'aria-pressed': rangeSelectMode,
+      disabled: toolDisabled,
+      title: rangeSelectMode
+        ? (rangeAwaitingEnd ? '已选起点，请点击终点单元格完成框选（再次点击退出）' : '请先点击起点单元格，再点击终点单元格（再次点击退出）')
+        : '开启连选多格模式：无需鼠标拖拽，依次点击起点与终点即可框选矩形区域',
+      onMouseDown: preventBlur,
+      onClick: () => {
+        if (rangeSelectMode) exitRangeSelectMode()
+        else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
+      },
+    }, rangeSelectMode ? (rangeAwaitingEnd ? '连选·选终点' : '连选·选起点') : '连选多格'),
+    h('span', { key: 'xlsx-s1', className: sepCls }),
+    h(ColorSwatchDropdown, {
+      key: 'xlsx-fill',
+      mode: 'shading',
+      color: selCell?.fill ?? '',
+      btnClassName: btnCls,
+      title: `设置 ${selRangeRef} 单元格底纹色`,
+      onSelectColor: (hex) => { if (!toolDisabled) handleStyleSelection({ fill: hex }) },
+      onClearColor: () => { if (!toolDisabled) handleStyleSelection({ fill: 'none' }) },
+    }),
+    h('button', {
+      key: 'xlsx-bold',
+      type: 'button',
+      className: btnCls + (selCell?.bold === true ? ' on' : ''),
+      style: { fontWeight: 700, padding: '0 6px' },
+      disabled: toolDisabled,
+      title: `切换 ${selRangeRef} 加粗（Ctrl+B）`,
+      onMouseDown: preventBlur,
+      onClick: () => handleStyleSelection({ bold: !(selCell?.bold === true) }),
+    }, 'B'),
+    h(FontColorPickerButton, {
+      key: 'xlsx-fcol',
+      color: selCell?.fontColor ?? '',
+      btnClassName: btnCls,
+      title: `设置 ${selRangeRef} 文字颜色`,
+      onSelectColor: (hex) => { if (!toolDisabled) handleStyleSelection({ fontColor: hex }) },
+      onClearColor: () => { if (!toolDisabled) handleStyleSelection({ fontColor: 'none' }) },
+    }),
+    h(FormatPainterButton, {
+      key: 'xlsx-fp',
+      btnClassName: btnCls,
+      compact: true,
+      expectedKind: 'table-cell',
+      onSample: sampleActiveExcelCellFormat,
+      toast: props.toast,
+    }),
+  )
+
   const vvKbOpen = vvRect?.kbOpen === true
   const vvWrapStyle: Record<string, string> | undefined = (isMobile || vvKbOpen) && vvRect != null
     ? { '--sw-vv-h': String(vvRect.h) + 'px', '--sw-vv-top': String(vvRect.top) + 'px' }
     : undefined
 
-  const modalBody = h('div', { className: 'sw-art-editmodal sw-xlsx-body' },
-    // 移动端非冲突保存错误条
-    isMobile && error !== '' && !conflictDetected
-      ? h('div', { className: 'sw-artedit-moberr', role: 'alert' }, error)
+  const modalBody = h(UnifiedDocRibbon, {
+    active: editView === 'edit',
+    isMobile,
+    hideFollow: true,
+    canUndo: history.past.length > 0,
+    canRedo: history.future.length > 0,
+    undoDisabled: loading || saving,
+    redoDisabled: loading || saving,
+    onUndo: handleUndo,
+    onRedo: handleRedo,
+    dirtyPill: pendingOps.length > 0
+      ? h('span', { className: 'sw-inline-dirty' }, '已修改 ' + String(pendingOps.length) + ' 处')
       : null,
+    discard: isMobile
+      ? null
+      : {
+        label: '放弃修改',
+        disabled: loading || saving || pendingOps.length === 0,
+        title: '放弃所有未保存的修改并重新加载表格',
+        onClick: handleDiscardChanges,
+      },
+    save: isMobile
+      ? null
+      : {
+        label: saving ? '保存中…' : saveBtnLabel,
+        icon: h(UiIcon, { name: 'save' }),
+        disabled: saving || loading || pendingOps.length === 0,
+        title: '保存表格修改（Ctrl+S）',
+        onClick: () => { void handleSave(false) },
+      },
+    ariaLabel: '在线表格编辑功能区',
+    slotAriaLabel: '在线表格样式按钮区',
+    floatAriaLabel: '自由悬浮表格样式工具栏',
+    floatIdleHint: '选择单元格以调整表格样式',
+    render: (ribbon) => h('div', { className: 'sw-art-editmodal sw-xlsx-body' },
+      ribbon.portalTarget != null ? createPortal(excelToolbarNode, ribbon.portalTarget) : null,
 
-    // 冲突守卫提示条（409 XLSX_CONFLICT）
-    conflictDetected && error !== ''
-      ? h('div', { className: 'sw-closeguard', role: 'alert' },
-        h('span', null, '该表格内容已在外部更新：' + error),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: loading || saving,
-          onClick: () => {
-            setInlineEditing(false)
-            void loadWorkbook()
-          },
-        }, loading ? '加载中…' : '重新加载最新内容'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn danger',
-          disabled: loading || saving,
-          onClick: () => { void handleSave(true) },
-        }, saving ? '保存中…' : '仍以当前编辑覆盖保存'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn',
-          disabled: loading || saving,
-          onClick: () => {
-            setConflictDetected(false)
-            setError('')
-          },
-        }, '关闭提示'),
-      )
-      : null,
+      // 非冲突错误提示条（桌面端与移动端共用）
+      error !== '' && !conflictDetected
+        ? h('div', { className: 'sw-artedit-moberr', role: 'alert' }, error)
+        : null,
 
-    // 未保存关闭守卫提示条
-    askCancel
-      ? h('div', { className: 'sw-closeguard', role: 'alert' },
-        h('span', null, '表格内容有改动未保存，关闭会丢掉。'),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: saving,
-          onClick: () => { void handleSave(false, true) },
-        }, saving ? '保存中…' : '保存'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn danger',
-          disabled: saving,
-          onClick: props.onClose,
-        }, '放弃'),
-      )
-      : null,
-
-    // 未保存刷新确认提示条
-    askRefresh
-      ? h('div', { className: 'sw-closeguard', role: 'alert' },
-        h('span', null, '表格内容有改动未保存，刷新将丢弃当前修改并重新加载最新文件。'),
-        h('span', { className: 'sw-grow' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn danger',
-          disabled: loading || saving,
-          onClick: () => {
-            setAskRefresh(false)
-            setInlineEditing(false)
-            void loadWorkbook().then((loaded) => {
-              if (loaded) props.toast('已刷新表格最新内容')
-            })
-          },
-        }, loading ? '加载中…' : '放弃修改并刷新'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn',
-          disabled: loading || saving,
-          onClick: () => setAskRefresh(false),
-        }, '取消'),
-      )
-      : null,
-
-    // 第二层 A：次级编辑工具带（仅编辑态显示）
-    editView === 'edit'
-      ? h('div', { className: 'sw-edbar sw-xlsx-toolbar', role: 'toolbar', 'aria-label': '表格编辑工具栏' },
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: loading || saving || activeSheet == null,
-          title: '在当前选中行上方插入 1 行',
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: () => handleInsertRow(selected.r + 1),
-        }, '+ 上方插行'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: loading || saving || activeSheet == null,
-          title: '在当前选中行下方插入 1 行',
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: () => handleInsertRow(selected.r + 2),
-        }, '+ 下方插行'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: loading || saving || activeSheet == null,
-          title: '删除当前选中行（第 ' + String(selected.r + 1) + ' 行）',
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: () => handleDeleteRow(selected.r + 1),
-        }, '删当前行'),
-        h('span', { className: 'sw-edbar-sep', 'aria-hidden': 'true' }),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini' + (selHasFill ? ' on' : ''),
-          disabled: loading || saving || activeSheet == null,
-          title: selHasFill ? `清除 ${selRef} 单元格底色` : `将 ${selRef} 单元格标为黄色`,
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-          onClick: handleToggleHighlight,
-        }, selHasFill ? '清除底色' : '标黄'),
-        h('div', { className: 'sw-xlsx-toolbar-r' },
+      // 冲突守卫提示条（409 XLSX_CONFLICT）
+      conflictDetected && error !== ''
+        ? h('div', { className: 'sw-closeguard', role: 'alert' },
+          h('span', null, '该表格内容已在外部更新：' + error),
+          h('span', { className: 'sw-grow' }),
           h('button', {
             type: 'button',
-            className: 'sw-mini',
-            disabled: loading || saving || history.past.length === 0,
-            title: '撤销上一步编辑（Ctrl+Z）',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: handleUndo,
-          }, '↶ 撤销'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: loading || saving || history.future.length === 0,
-            title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: handleRedo,
-          }, '↷ 重做'),
-        ),
-      )
-      : null,
-
-    // 第二层 B：公式编辑栏（仅编辑态显示）
-    editView === 'edit' && activeSheet != null
-      ? h('div', { className: 'sw-xlsx-fxbar' },
-        h('span', { className: 'sw-xlsx-fxcoord', title: '当前选中单元格坐标' }, selRef),
-        h('span', { className: 'sw-xlsx-fxtag', 'aria-hidden': 'true' }, 'fx'),
-        h('input', {
-          ref: formulaInputRef,
-          type: 'text',
-          className: 'sw-xlsx-fxinput',
-          value: formulaInput,
-          placeholder: '输入数字、文本或以 = 开头的公式（回车确认，Esc 取消）',
-          'aria-label': '公式与单元格内容输入框',
-          onInput: (ev: { target: { value: string } }) => setFormulaInput(ev.target.value),
-          onChange: (ev: { target: { value: string } }) => setFormulaInput(ev.target.value),
-          onKeyDown: (ev: { key: string; preventDefault(): void }) => {
-            if (ev.key === 'Enter') {
-              ev.preventDefault()
-              commitCellEdit(selected.r, selected.c, formulaInput)
-            } else if (ev.key === 'Escape') {
-              ev.preventDefault()
-              cancelFormulaBlurRef.current = true
-              syncFormulaBar(selected.r, selected.c, cellMap)
-              formulaInputRef.current?.blur()
-            }
-          },
-          onBlur: () => {
-            if (cancelFormulaBlurRef.current) {
-              cancelFormulaBlurRef.current = false
-              return
-            }
-            commitCellEdit(selected.r, selected.c, formulaInput)
-          },
-        }),
-      )
-      : null,
-
-    // 第三层：主表格画布 + 底部紧凑工作表（Sheet）标签栏
-    h('div', { className: 'sw-xlsx-stage' },
-      h('div', { className: 'sw-xlsx-gridwrap' },
-        loading
-          ? h('div', { className: 'sw-xlsx-empty' }, '正在读取 Excel 工作簿…')
-          : activeSheet == null
-            ? h('div', { className: 'sw-xlsx-empty' }, error !== '' ? error : '未找到可编辑的工作表')
-            : h('table', {
-              className: 'sw-xlsx-table' + (editView === 'view' ? ' is-readonly' : ''),
-            },
-              h('thead', null,
-                h('tr', null,
-                  h('th', { className: 'sw-xlsx-corner' }, '#'),
-                  Array.from({ length: colCount }, (_, c) => h('th', {
-                    key: 'col-' + String(c),
-                    className: 'sw-xlsx-colhd' + (selected.c === c ? ' is-sel' : ''),
-                  }, colLetters(c))),
-                ),
-              ),
-              h('tbody', null,
-                Array.from({ length: rowCount }, (_, r) => h('tr', { key: 'row-' + String(r) },
-                  h('td', {
-                    className: 'sw-xlsx-rowhd' + (selected.r === r ? ' is-sel' : ''),
-                    onClick: () => {
-                      if (inlineEditing) {
-                        commitCellEdit(selected.r, selected.c, formulaInput)
-                        setInlineEditing(false)
-                      }
-                      setSelected({ r, c: 0 })
-                    },
-                  }, String(r + 1)),
-                  Array.from({ length: colCount }, (_, c) => {
-                    const key = `${r}:${c}`
-                    if (mergeMeta.covered.has(key)) return null
-                    const span = mergeMeta.spans.get(key)
-                    const cell = cellMap.get(key)
-                    const isSel = selected.r === r && selected.c === c
-                    const ref = colLetters(c) + String(r + 1)
-                    const isDirty = dirtyCellKeys.has(`${activeSheet.name}!${ref}`)
-                    const hasFormula = cell?.formula != null && cell.formula !== ''
-                    const displayColors = resolveCellDisplayColors(cell?.fill, cell?.fontColor, isDark)
-                    const cellInlineStyle: Record<string, string> | undefined =
-                      displayColors.background != null || displayColors.color != null
-                        ? {
-                          ...(displayColors.background != null ? { background: displayColors.background } : {}),
-                          ...(displayColors.color != null ? { color: displayColors.color } : {}),
-                        }
-                        : undefined
-                    const cellCls = 'sw-xlsx-cell'
-                      + (isSel ? ' is-sel' : '')
-                      + (isSel && inlineEditing && editView === 'edit' ? ' is-editing' : '')
-                      + (isDirty ? ' is-dirty' : '')
-                      + (hasFormula ? ' is-formula' : '')
-                      + (cell?.bold === true ? ' is-bold' : '')
-                      + (displayColors.background != null ? ' has-fill' : '')
-                    return h('td', {
-                      key: 'cell-' + key,
-                      className: cellCls,
-                      ...(span != null && span.rowSpan > 1 ? { rowSpan: span.rowSpan } : {}),
-                      ...(span != null && span.colSpan > 1 ? { colSpan: span.colSpan } : {}),
-                      title: hasFormula ? `公式：=${cell!.formula}` : ref,
-                      ...(cellInlineStyle != null ? { style: cellInlineStyle } : {}),
-                      onClick: () => {
-                        if (isSel) return
-                        if (inlineEditing) {
-                          commitCellEdit(selected.r, selected.c, formulaInput)
-                          setInlineEditing(false)
-                        }
-                        setSelected({ r, c })
-                      },
-                      onDoubleClick: () => {
-                        if (editView !== 'edit') return
-                        setSelected({ r, c })
-                        setInlineEditing(true)
-                      },
-                    },
-                      isDirty && displayColors.background != null
-                        ? h('span', { className: 'sw-xlsx-dirty-mark', 'aria-hidden': 'true' })
-                        : null,
-                      isSel && inlineEditing && editView === 'edit'
-                        ? h('input', {
-                          ref: inlineInputRef,
-                          type: 'text',
-                          className: 'sw-xlsx-inline-in',
-                          value: formulaInput,
-                          onInput: (ev: { target: { value: string } }) => setFormulaInput(ev.target.value),
-                          onChange: (ev: { target: { value: string } }) => setFormulaInput(ev.target.value),
-                          onKeyDown: (ev: { key: string; preventDefault(): void }) => {
-                            if (ev.key === 'Enter') {
-                              ev.preventDefault()
-                              cancelInlineBlurRef.current = true
-                              commitCellEdit(r, c, formulaInput)
-                              setInlineEditing(false)
-                              setSelected({ r: Math.min(rowCount - 1, r + 1), c })
-                            } else if (ev.key === 'Escape') {
-                              ev.preventDefault()
-                              cancelInlineEdit()
-                            }
-                          },
-                          onBlur: () => {
-                            if (cancelInlineBlurRef.current) {
-                              cancelInlineBlurRef.current = false
-                              return
-                            }
-                            commitCellEdit(r, c, formulaInput)
-                            setInlineEditing(false)
-                          },
-                        })
-                        : (cell?.text ?? ''),
-                    )
-                  }),
-                )),
-              ),
-            ),
-      ),
-
-      // 底部紧凑工作表切换标签栏
-      sheets.length > 0
-        ? h('div', { className: 'sw-xlsx-tabs', role: 'tablist', 'aria-label': '工作表切换' },
-          sheets.map((sh, idx) => h('button', {
-            key: sh.name + ':' + String(idx),
-            type: 'button',
-            role: 'tab',
-            'aria-selected': idx === activeIdx,
-            className: 'sw-xlsx-tab' + (idx === activeIdx ? ' on' : ''),
+            className: 'sw-btn pri',
+            disabled: loading || saving,
             onClick: () => {
-              if (inlineEditing) {
-                commitCellEdit(selected.r, selected.c, formulaInput)
-                setInlineEditing(false)
-              }
-              activeIdxRef.current = idx
-              setActiveIdx(idx)
-              setSelected({ r: 0, c: 0 })
+              setInlineEditing(false)
+              void loadWorkbook()
             },
-          }, sh.name)),
+          }, loading ? '加载中…' : '重新加载最新内容'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn danger',
+            disabled: loading || saving,
+            onClick: () => { void handleSave(true) },
+          }, saving ? '保存中…' : '仍以当前编辑覆盖保存'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            disabled: loading || saving,
+            onClick: () => {
+              setConflictDetected(false)
+              setError('')
+            },
+          }, '关闭提示'),
         )
         : null,
+
+      // 未保存关闭守卫提示条
+      askCancel
+        ? h('div', { className: 'sw-closeguard', role: 'alert' },
+          h('span', null, '表格内容有改动未保存，关闭会丢掉。'),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: saving,
+            onClick: () => { void handleSave(false, true) },
+          }, saving ? '保存中…' : '保存'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn danger',
+            disabled: saving,
+            onClick: props.onClose,
+          }, '放弃'),
+        )
+        : null,
+
+      // 未保存刷新/放弃确认提示条
+      askRefresh
+        ? h('div', { className: 'sw-closeguard', role: 'alert' },
+          h('span', null, '表格内容有改动未保存，确认放弃当前修改并重新加载最新文件？'),
+          h('span', { className: 'sw-grow' }),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn danger',
+            disabled: loading || saving,
+            onClick: () => {
+              setAskRefresh(false)
+              setInlineEditing(false)
+              void loadWorkbook().then((loaded) => {
+                if (loaded) props.toast('已放弃修改并重新加载表格')
+              })
+            },
+          }, loading ? '加载中…' : '放弃修改并重载'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn',
+            disabled: loading || saving,
+            onClick: () => setAskRefresh(false),
+          }, '取消'),
+        )
+        : null,
+
+      ribbon.topRibbonEl,
+
+      // 共用公式栏（仅编辑态显示）
+      editView === 'edit' && activeSheet != null
+        ? h(TableFormulaBar, {
+          coord: isMultiSel ? selRangeRef : selRef,
+          value: activeFormulaValue,
+          hasFormula: activeHasFormula,
+          result: activeFormulaResult,
+          showCoords,
+          barHandleRef: formulaBarHandleRef,
+          onToggleCoords: () => setShowCoords((v) => !v),
+          onAutoSum: handleAutoSum,
+          onNumberFormat: handleNumberFormat,
+          onCommit: (nextVal) => commitCellEdit(selected.r, selected.c, nextVal),
+        })
+        : null,
+
+      // 主表格画布 + 多格选区实时统计条 + 底部紧凑工作表切换标签栏
+      h('div', { className: 'sw-xlsx-stage' },
+        h('div', { className: 'sw-xlsx-gridwrap' },
+          loading
+            ? h('div', { className: 'sw-xlsx-empty' }, '正在读取 Excel 工作簿…')
+            : activeSheet == null
+              ? h('div', { className: 'sw-xlsx-empty' }, error !== '' ? error : '未找到可编辑的工作表')
+              : h('table', {
+                className: 'sw-xlsx-table'
+                  + (editView === 'view' ? ' is-readonly' : '')
+                  + (rangeSelectMode ? ' range-mode' : '')
+                  + (isPaintingExcel ? ' is-format-painting' : ''),
+              },
+                showCoords
+                  ? h('thead', null,
+                    h('tr', null,
+                      h('th', { className: 'sw-xlsx-corner' }, '#'),
+                      Array.from({ length: colCount }, (_, c) => h('th', {
+                        key: 'col-' + String(c),
+                        className: 'sw-xlsx-colhd' + (c >= selRect.c0 && c <= selRect.c1 ? ' is-sel' : ''),
+                        onClick: () => {
+                          if (inlineEditing) {
+                            commitCellEdit(selected.r, selected.c, inlineDraft)
+                            setInlineEditing(false)
+                          }
+                          const lastR = Math.max(0, activeSheet.rowsCount - 1)
+                          selectedRef.current = { r: 0, c }
+                          selExtentRef.current = { r: lastR, c }
+                          setSelected({ r: 0, c })
+                          setSelExtent({ r: lastR, c })
+                        },
+                      }, xlsxColLetters(c))),
+                    ),
+                  )
+                  : null,
+                h('tbody', null,
+                  Array.from({ length: rowCount }, (_, r) => h('tr', { key: 'row-' + String(r) },
+                    showCoords
+                      ? h('td', {
+                        className: 'sw-xlsx-rowhd' + (r >= selRect.r0 && r <= selRect.r1 ? ' is-sel' : ''),
+                        onClick: () => {
+                          if (inlineEditing) {
+                            commitCellEdit(selected.r, selected.c, inlineDraft)
+                            setInlineEditing(false)
+                          }
+                          const lastC = Math.max(0, activeSheet.colsCount - 1)
+                          selectedRef.current = { r, c: 0 }
+                          selExtentRef.current = { r, c: lastC }
+                          setSelected({ r, c: 0 })
+                          setSelExtent({ r, c: lastC })
+                        },
+                      }, String(r + 1))
+                      : null,
+                    Array.from({ length: colCount }, (_, c) => {
+                      const key = `${r}:${c}`
+                      if (mergeMeta.covered.has(key)) return null
+                      const span = mergeMeta.spans.get(key)
+                      const cell = cellMap.get(key)
+                      const isAnchor = selected.r === r && selected.c === c
+                      const inRange = isMultiSel && r >= selRect.r0 && r <= selRect.r1 && c >= selRect.c0 && c <= selRect.c1
+                      const ref = xlsxColLetters(c) + String(r + 1)
+                      const isDirty = dirtyCellKeys.has(`${activeSheet.name}!${ref}`)
+                      const hasFormula = cell?.formula != null && cell.formula !== ''
+                      const displayColors = resolveCellDisplayColors(cell?.fill, cell?.fontColor, isDark)
+                      const cellInlineStyle: Record<string, string> | undefined =
+                        displayColors.background != null || displayColors.color != null
+                          ? {
+                            ...(displayColors.background != null ? { background: displayColors.background } : {}),
+                            ...(displayColors.color != null ? { color: displayColors.color } : {}),
+                          }
+                          : undefined
+                      const cellCls = 'sw-xlsx-cell'
+                        + (isAnchor ? ' is-sel' : '')
+                        + (inRange ? ' is-in-range' : '')
+                        + (isAnchor && inlineEditing && editView === 'edit' ? ' is-editing' : '')
+                        + (isDirty ? ' is-dirty' : '')
+                        + (hasFormula ? ' is-formula' : '')
+                        + (cell?.bold === true ? ' is-bold' : '')
+                        + (displayColors.background != null ? ' has-fill' : '')
+                      return h('td', {
+                        key: 'cell-' + key,
+                        className: cellCls,
+                        ...(span != null && span.rowSpan > 1 ? { rowSpan: span.rowSpan } : {}),
+                        ...(span != null && span.colSpan > 1 ? { colSpan: span.colSpan } : {}),
+                        title: hasFormula ? `公式：=${cell!.formula}` : ref,
+                        ...(cellInlineStyle != null ? { style: cellInlineStyle } : {}),
+                        onMouseDown: (ev: { button?: number; shiftKey?: boolean }) => {
+                          if (ev.button != null && ev.button !== 0) return
+                          if (inlineEditing && !isAnchor) {
+                            commitCellEdit(selected.r, selected.c, inlineDraft)
+                            setInlineEditing(false)
+                          }
+                          if (inlineEditing && isAnchor) return
+                          if (rangeSelectMode && editView === 'edit') {
+                            if (!rangeAwaitingEnd) {
+                              setSingleSelection(r, c)
+                              setRangeAwaitingEnd(true)
+                            } else {
+                              selExtentRef.current = { r, c }
+                              setSelExtent({ r, c })
+                              exitRangeSelectMode()
+                              if (getFormatPainterState().mode !== 'off' && getFormatPainterState().sample?.kind === 'table-cell') {
+                                applyPainterToCurrentSelection()
+                              }
+                            }
+                            return
+                          }
+                          if (ev.shiftKey) {
+                            selExtentRef.current = { r, c }
+                            setSelExtent({ r, c })
+                            if (getFormatPainterState().mode !== 'off' && getFormatPainterState().sample?.kind === 'table-cell') {
+                              applyPainterToCurrentSelection()
+                            }
+                            return
+                          }
+                          setSingleSelection(r, c)
+                          if (editView === 'edit') {
+                            dragSelectingRef.current = true
+                          }
+                        },
+                        onMouseEnter: () => {
+                          if (!dragSelectingRef.current) return
+                          selExtentRef.current = { r, c }
+                          setSelExtent({ r, c })
+                        },
+                        onDoubleClick: () => {
+                          if (editView !== 'edit') return
+                          if (getFormatPainterState().mode !== 'off') return
+                          setSingleSelection(r, c)
+                          setInlineDraft(formatCellFormulaValue(cell))
+                          setInlineEditing(true)
+                        },
+                      },
+                        isDirty && displayColors.background != null
+                          ? h('span', { className: 'sw-xlsx-dirty-mark', 'aria-hidden': 'true' })
+                          : null,
+                        isAnchor && inlineEditing && editView === 'edit'
+                          ? h('input', {
+                            ref: inlineInputRef,
+                            type: 'text',
+                            className: 'sw-xlsx-inline-in',
+                            value: inlineDraft,
+                            onInput: (ev: { target: { value: string } }) => setInlineDraft(ev.target.value),
+                            onChange: (ev: { target: { value: string } }) => setInlineDraft(ev.target.value),
+                            onKeyDown: (ev: { key: string; preventDefault(): void }) => {
+                              if (ev.key === 'Enter') {
+                                ev.preventDefault()
+                                cancelInlineBlurRef.current = true
+                                commitCellEdit(r, c, inlineDraft)
+                                setInlineEditing(false)
+                                setSingleSelection(Math.min(rowCount - 1, r + 1), c)
+                              } else if (ev.key === 'Escape') {
+                                ev.preventDefault()
+                                cancelInlineEdit()
+                              }
+                            },
+                            onBlur: () => {
+                              if (cancelInlineBlurRef.current) {
+                                cancelInlineBlurRef.current = false
+                                return
+                              }
+                              commitCellEdit(r, c, inlineDraft)
+                              setInlineEditing(false)
+                            },
+                          })
+                          : (cell?.text ?? ''),
+                      )
+                    }),
+                  )),
+                ),
+              ),
+        ),
+
+        h(TableSelectionStatsBar, { stats: selStats }),
+
+        // 底部紧凑工作表切换标签栏
+        sheets.length > 0
+          ? h('div', { className: 'sw-xlsx-tabs', role: 'tablist', 'aria-label': '工作表切换' },
+            sheets.map((sh, idx) => h('button', {
+              key: sh.name + ':' + String(idx),
+              type: 'button',
+              role: 'tab',
+              'aria-selected': idx === activeIdx,
+              className: 'sw-xlsx-tab' + (idx === activeIdx ? ' on' : ''),
+              onClick: () => {
+                if (inlineEditing) {
+                  commitCellEdit(selected.r, selected.c, inlineDraft)
+                  setInlineEditing(false)
+                }
+                activeIdxRef.current = idx
+                setActiveIdx(idx)
+                setSingleSelection(0, 0)
+              },
+            }, sh.name)),
+          )
+          : null,
+      ),
+
+      ribbon.bottomRibbonEl,
+      ribbon.floatingCardEl,
     ),
-  )
+  })
 
   return h(Sheet, {
     key: 'xlsx-edit',
     title: isMobile ? mobileTitle : '编辑表格',
     sub: isMobile ? undefined : resolvedSub,
-    subMeta: isMobile && mobileSubMeta !== '' ? h('span', null, mobileSubMeta) : undefined,
+    subMeta: isMobile
+      ? (mobileSubMeta !== '' ? h('span', null, mobileSubMeta) : undefined)
+      : h('span', { className: 'sw-hint' }, desktopSubMeta),
     wide: true,
     className: 'sw-sheet-artedit sw-xlsx-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
     wrapClassName: 'sw-artedit-fullwrap'
@@ -1314,19 +1598,5 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     onClose: requestClose,
     onEscape: handleEscape,
     headAction: headControls,
-    footer: isMobile
-      ? undefined
-      : h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-hint' }, footerStats),
-        h('span', { className: 'sw-grow' }),
-        error !== '' && !conflictDetected ? h('span', { className: 'sw-warn' }, error) : null,
-        h('button', { type: 'button', className: 'sw-btn', disabled: saving, onClick: requestClose }, '取消'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: saving || loading || pendingOps.length === 0,
-          onClick: () => { void handleSave(false) },
-        }, h(UiIcon, { name: 'save' }), saving ? '保存中…' : saveBtnLabel),
-      ),
   }, modalBody)
 }

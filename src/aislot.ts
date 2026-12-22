@@ -103,6 +103,100 @@ export function stripMarkdownCodeFence(raw: string): string {
   return m != null ? m[1].trim() : withoutThink
 }
 
+const AI_PARAGRAPH_OBJECT_KEYS = ['text', 'content', 'markdown', 'body', 'output', 'result'] as const
+const IGNORED_AI_CONTENT_BLOCK_TYPES = new Set(['thinking', 'reasoning', 'thought', 'tool_use', 'tool_result'])
+
+function extractAiTextValue(val: unknown): string {
+  if (typeof val === 'string') {
+    return stripMarkdownCodeFence(val).trim()
+  }
+  if (!Array.isArray(val)) return ''
+  const parts: string[] = []
+  for (const item of val) {
+    if (typeof item === 'string') {
+      if (item !== '') parts.push(item)
+      continue
+    }
+    if (item == null || typeof item !== 'object') continue
+    const block = item as Record<string, unknown>
+    const bType = typeof block.type === 'string' ? block.type.trim().toLowerCase() : ''
+    if (bType !== '' && (IGNORED_AI_CONTENT_BLOCK_TYPES.has(bType) || bType !== 'text')) continue
+    if (typeof block.text === 'string' && block.text !== '') {
+      parts.push(block.text)
+    } else if (typeof block.content === 'string' && block.content !== '') {
+      parts.push(block.content)
+    }
+  }
+  return parts.length > 0 ? stripMarkdownCodeFence(parts.join('\n')).trim() : ''
+}
+
+function extractAiTextFromObject(obj: Record<string, unknown>): string {
+  for (const key of AI_PARAGRAPH_OBJECT_KEYS) {
+    const val = extractAiTextValue(obj[key])
+    if (val !== '') return val
+  }
+  return ''
+}
+
+function tryUnwrapAiJsonText(cleaned: string): string {
+  const trimmed = cleaned.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return ''
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return extractAiTextFromObject(parsed as Record<string, unknown>)
+    }
+  } catch {
+    // 非合法 JSON 对象，按普通 Markdown 正文处理
+  }
+  return ''
+}
+
+/**
+ * 统一从直连 LLM 或子代理返回值中提取 AI段落纯净正文 Markdown：
+ *  1) 优先解包 `structured`（字符串 / 普通对象上的 text|content|markdown|body|output|result / ContentBlock[]）；
+ *  2) 回退 `text`（或原始字符串），若整体或代码围栏内为含正文键的 JSON 对象（如 `{"text":"..."}`）自动解包；
+ *  3) 全部经 `stripMarkdownCodeFence` 清理 `<think>` 与最外层代码围栏后 `.trim()`。
+ */
+export function extractAiParagraphText(raw: { structured?: unknown; text?: unknown } | unknown): string {
+  if (raw == null) return ''
+  if (typeof raw === 'string') {
+    const cleaned = stripMarkdownCodeFence(raw).trim()
+    if (cleaned === '') return ''
+    return tryUnwrapAiJsonText(cleaned) || cleaned
+  }
+  if (Array.isArray(raw)) {
+    const cleaned = extractAiTextValue(raw)
+    if (cleaned === '') return ''
+    return tryUnwrapAiJsonText(cleaned) || cleaned
+  }
+  if (typeof raw !== 'object') return ''
+  const rec = raw as Record<string, unknown>
+
+  const structured = rec.structured
+  if (structured != null) {
+    if (typeof structured === 'string') {
+      const cleaned = stripMarkdownCodeFence(structured).trim()
+      if (cleaned !== '') return tryUnwrapAiJsonText(cleaned) || cleaned
+    } else if (Array.isArray(structured)) {
+      const cleaned = extractAiTextValue(structured)
+      if (cleaned !== '') return tryUnwrapAiJsonText(cleaned) || cleaned
+    } else if (typeof structured === 'object') {
+      const fromObj = extractAiTextFromObject(structured as Record<string, unknown>)
+      if (fromObj !== '') return fromObj
+    }
+  }
+
+  if (rec.text != null) {
+    const cleaned = extractAiTextValue(rec.text)
+    if (cleaned !== '') {
+      return tryUnwrapAiJsonText(cleaned) || cleaned
+    }
+  }
+
+  return extractAiTextFromObject(rec)
+}
+
 /** 判断一行文本是否为 Markdown 管道表格行（去首尾空白后以 `|` 开头且至少包含 2 个 `|`）。 */
 export function isMarkdownTableLine(line: string): boolean {
   const t = String(line ?? '').trim()

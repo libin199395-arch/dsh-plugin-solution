@@ -172,6 +172,8 @@ export interface RedlineViewProps {
   nodeId?: string
   /** 可选：节点标题（供 ArtifactEditModal 标题与副标题展示） */
   nodeTitle?: string
+  /** 可选：节点真实章节编号（供 ArtifactEditModal 计算图/表真实编号） */
+  chapterNum?: string
   /** 是否允许在顶栏开启「编辑」（仅当右侧为当前最新版本且非文件/表单节点时传入 true） */
   canEditRight?: boolean
   /** 可选：右侧当前最新版本的磁盘基线 SHA-1（供编辑弹窗做乐观锁防覆盖） */
@@ -917,6 +919,9 @@ export function RedlineView(props: RedlineViewProps): unknown {
         nodeId: props.nodeId!,
         title: '编辑生成内容',
         sub: (props.nodeTitle != null && props.nodeTitle !== '' ? props.nodeTitle + ' · ' : '') + (props.rightLabel ?? '当前版'),
+        headingNum: props.chapterNum,
+        chapterNum: props.chapterNum,
+        nodeTitle: props.nodeTitle,
         initialText: props.right,
         initialSha1: props.rightSha1,
         defaultView: 'edit',
@@ -2377,6 +2382,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     dir: props.dir,
                     nodeId: sel,
                     nodeTitle: selDisplayTitle,
+                    chapterNum: selStat != null ? (detailNums?.[selStat.id] ?? treeNums?.[selStat.id]) : undefined,
                     leftResolveImageSrc: createVersionImageResolver(
                       props.dir, sel, cmpA, detail?.versions ?? [], (rel) => contentMediaUrl(props.dir, rel),
                     ),

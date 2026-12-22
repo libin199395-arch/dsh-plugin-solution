@@ -8,7 +8,94 @@
  *  - `stepFontSizePt`：按常用中文字号阶梯步进调整字号（pt）。
  */
 
-export const DEFAULT_FONT_SIZE_LADDER = [8, 9, 10.5, 12, 14, 15, 16, 18, 20, 22, 26, 36] as const
+export interface WordFontSizeOption {
+  pt: number
+  label: string
+}
+
+const WORD_FONT_SIZE_CN_NAME: Readonly<Record<string, string>> = {
+  '5': '八号',
+  '5.5': '七号',
+  '6.5': '小六',
+  '7.5': '六号',
+  '9': '小五',
+  '10.5': '五号',
+  '12': '小四',
+  '14': '四号',
+  '15': '小三',
+  '16': '三号',
+  '18': '小二',
+  '22': '二号',
+  '24': '小一',
+  '26': '一号',
+  '36': '小初',
+  '42': '初号',
+}
+
+/** 统一格式化 Word 标准字号标签（如 `三号 (16pt)`、`五号 (10.5pt)`、`11pt`） */
+export function formatWordFontSizeLabel(pt: number): string {
+  const rounded = Math.round(pt * 10) / 10
+  const key = String(rounded)
+  const cn = WORD_FONT_SIZE_CN_NAME[key]
+  return cn != null ? `${cn} (${key}pt)` : `${key}pt`
+}
+
+const WORD_FONT_SIZE_PTS = [
+  5, 5.5, 6.5, 7.5, 8, 9, 10, 10.5, 11, 12, 14, 15, 16, 18, 20, 22, 24, 26, 28, 36, 42, 48, 72,
+] as const
+
+/** 全站唯一真源：对照 Word 中文标准字号（八号 5pt ～ 初号 42pt）及常用西文磅值（升序） */
+export const WORD_FONT_SIZE_OPTIONS: ReadonlyArray<WordFontSizeOption> = WORD_FONT_SIZE_PTS.map((pt) => ({
+  pt,
+  label: formatWordFontSizeLabel(pt),
+}))
+
+export const DEFAULT_FONT_SIZE_LADDER: readonly number[] = WORD_FONT_SIZE_PTS
+
+/**
+ * 全站唯一真源：国标公文（GB/T 9704）与政企方案常用中文字体（按公文与办公高频习惯分组排序）。
+ * 正文、封面/配套材料、表格单元格、格式管理与 SVG 编辑器均从此单一真源引用。
+ */
+export const WORD_CN_FONT_OPTIONS = [
+  // 核心公文与正文标准字体
+  '宋体',
+  '仿宋',
+  '仿宋_GB2312',
+  '方正仿宋_GBK',
+  '黑体',
+  '方正黑体_GBK',
+  '楷体',
+  '楷体_GB2312',
+  '方正楷体_GBK',
+  '方正小标宋简体',
+  '方正小标宋_GBK',
+  '华文中宋',
+  '华文仿宋',
+  '华文楷体',
+  '华文宋体',
+  // 现代办公与排版常用字体
+  '微软雅黑',
+  '等线',
+  '思源宋体',
+  '思源黑体',
+  '隶书',
+  '幼圆',
+] as const
+
+/** 全站唯一真源：常用西文与数字字体 */
+export const WORD_WEST_FONT_OPTIONS = [
+  'Times New Roman',
+  'Arial',
+  'Calibri',
+  'Cambria',
+  'Consolas',
+] as const
+
+/** 全站唯一真源：中英文混合字体选项（正文、封面/配套材料、表格单元格与 SVG 共用） */
+export const WORD_ALL_FONT_OPTIONS: readonly string[] = [
+  ...WORD_CN_FONT_OPTIONS,
+  ...WORD_WEST_FONT_OPTIONS,
+]
 
 export interface ModKeyEventLike {
   ctrlKey?: boolean
@@ -304,4 +391,54 @@ export function formatHexWithRgbTitle(hex: string): string {
   const g = parseInt(norm.slice(3, 5), 16)
   const b = parseInt(norm.slice(5, 7), 16)
   return `${norm} (RGB ${r}, ${g}, ${b})`
+}
+
+/** 根据 #RRGGBB 相对亮度判定色块明暗等级：深色在暗底加亮描边，极浅色在亮底加深描边 */
+export function classifyColorSwatchTone(hex: string): 'dark' | 'light' | 'mid' {
+  const norm = parseColorInputToHex(hex)
+  if (norm == null) return 'mid'
+  const r = parseInt(norm.slice(1, 3), 16)
+  const g = parseInt(norm.slice(3, 5), 16)
+  const b = parseInt(norm.slice(5, 7), 16)
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+  if (lum < 0.26) return 'dark'
+  if (lum > 0.84) return 'light'
+  return 'mid'
+}
+
+/** 归一化工具栏颜色值：空值、none/auto/inherit/transparent 或非法值统一归空，严禁拼成 #NONE */
+export function normalizeToolbarColorHex(raw: string | undefined | null): string {
+  const s = (raw ?? '').trim()
+  if (s === '' || /^(none|auto|inherit|transparent)$/i.test(s)) return ''
+  return parseColorInputToHex(s) ?? ''
+}
+
+/** 检测富文本容器内当前光标/选区的显式行内文字颜色（不含容器自身计算色），无显式着色返回 '' */
+export function detectExplicitSelectionColorHex(containerEl: HTMLElement | null): string {
+  if (containerEl == null || typeof window === 'undefined') return ''
+  const sel = window.getSelection?.()
+  if (sel == null || sel.rangeCount === 0) return ''
+  const range = sel.getRangeAt(0)
+  if (!containerEl.contains(range.startContainer)) return ''
+  let cur: Node | null = range.startContainer
+  if (cur.nodeType !== 1) cur = cur.parentElement
+  while (cur != null && cur !== containerEl) {
+    if (cur.nodeType === 1) {
+      const he = cur as HTMLElement
+      const inlineColor = he.style?.color?.trim() ?? ''
+      if (inlineColor !== '') {
+        const parsed = parseColorInputToHex(inlineColor)
+        if (parsed != null) return parsed
+      }
+      if (he.tagName === 'FONT') {
+        const attrColor = he.getAttribute('color')?.trim() ?? ''
+        if (attrColor !== '') {
+          const parsed = parseColorInputToHex(attrColor)
+          if (parsed != null) return parsed
+        }
+      }
+    }
+    cur = cur.parentElement
+  }
+  return ''
 }

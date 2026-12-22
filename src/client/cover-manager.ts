@@ -8,7 +8,8 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
-import type { ProjectFormCatalogLite } from './coverblock.js'
+import type { CoverChapterOptionLite, ProjectFormCatalogLite } from './coverblock.js'
+import { requestEditorAiBlockGenerate } from './ai-block-popover.js'
 import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared-base.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
@@ -51,6 +52,30 @@ export function CoverLibraryModal(props: {
   const [previewBusy, setPreviewBusy] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
+  const [aiSlotValues, setAiSlotValues] = useState<Record<string, string>>({})
+  const [aiGeneratingKeys, setAiGeneratingKeys] = useState<string[]>([])
+
+  const handleGenerateLibAiSlot = async (slot: { key: string; prompt: string; deps: string[] }): Promise<void> => {
+    const key = slot.key.trim() || 'AI段落'
+    setAiGeneratingKeys((prev) => (prev.includes(key) ? prev : [...prev, key]))
+    try {
+      const r = await requestEditorAiBlockGenerate({
+        dialog: props.dir,
+        blockName: key,
+        prompt: slot.prompt.trim() || ('围绕「' + key + '」撰写封面模板内容'),
+        deps: slot.deps,
+        docContext: editMd,
+      })
+      if (r.ok && r.text != null) {
+        setAiSlotValues((prev) => ({ ...prev, [key]: r.text! }))
+        props.toast('✨ 已生成 AI段落「' + key + '」')
+      } else {
+        props.toast('AI 生成失败：' + (r.error ?? '未知错误'))
+      }
+    } finally {
+      setAiGeneratingKeys((prev) => prev.filter((k) => k !== key))
+    }
+  }
 
   // 内联导入条
   const [importOpen, setImportOpen] = useState(false)
@@ -439,6 +464,11 @@ export function CoverLibraryModal(props: {
     },
     format: null,
     formCatalog,
+    enableAiBlock: true,
+    aiSlotValues,
+    aiGeneratingKeys,
+    onRegenerateAiSlot: (slot) => { void handleGenerateLibAiSlot(slot) },
+    onUpdateAiSlotValue: (key, val) => setAiSlotValues((prev) => ({ ...prev, [key]: val })),
     helpTitle: '封面管理说明',
     helpItems: [
       { label: '模板总数', value: String(covers.length) + ' 份' },
@@ -517,6 +547,42 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   const [saveLibName, setSaveLibName] = useState('')
   const [saveLibBusy, setSaveLibBusy] = useState(false)
   const [saveLibErr, setSaveLibErr] = useState('')
+  const [chapters, setChapters] = useState<CoverChapterOptionLite[]>([])
+  const [aiSlotValues, setAiSlotValues] = useState<Record<string, string>>({})
+  const [aiGeneratingKeys, setAiGeneratingKeys] = useState<string[]>([])
+
+  useEffect(() => {
+    let alive = true
+    if (props.dir === '') return () => { alive = false }
+    void apiGet<{ ok?: boolean; chapters?: CoverChapterOptionLite[] }>(
+      API + '/deliverables?project=' + encodeURIComponent(props.dir),
+    ).then((j) => {
+      if (alive && j.ok === true && Array.isArray(j.chapters)) setChapters(j.chapters)
+    }).catch(() => { /* ignore */ })
+    return () => { alive = false }
+  }, [props.dir])
+
+  const handleGenerateProjectCoverAiSlot = async (slot: { key: string; prompt: string; deps: string[] }): Promise<void> => {
+    const key = slot.key.trim() || 'AI段落'
+    setAiGeneratingKeys((prev) => (prev.includes(key) ? prev : [...prev, key]))
+    try {
+      const r = await requestEditorAiBlockGenerate({
+        dialog: props.dir,
+        blockName: key,
+        prompt: slot.prompt.trim() || ('围绕「' + key + '」撰写项目封面正文'),
+        deps: slot.deps,
+        docContext: editMd,
+      })
+      if (r.ok && r.text != null) {
+        setAiSlotValues((prev) => ({ ...prev, [key]: r.text! }))
+        props.toast('✨ 已生成封面 AI段落「' + key + '」')
+      } else {
+        props.toast('AI 生成失败：' + (r.error ?? '未知错误'))
+      }
+    } finally {
+      setAiGeneratingKeys((prev) => prev.filter((k) => k !== key))
+    }
+  }
 
   const previewSeq = useRef(0)
   const lastPreviewedRef = useRef<{ md: string; source: string; id: string; renderMode: string }>({
@@ -1116,6 +1182,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       title: '项目封面',
       entityLabel: '项目封面',
       allowMaximize: true,
+      projectDir: props.dir,
+      uploadId: 'cover',
       onClose: props.onClose,
       onToast: props.toast,
       items: workbenchItems,
@@ -1184,6 +1252,12 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       },
       format: null,
       formCatalog,
+      chapters,
+      enableAiBlock: true,
+      aiSlotValues,
+      aiGeneratingKeys,
+      onRegenerateAiSlot: (slot) => { void handleGenerateProjectCoverAiSlot(slot) },
+      onUpdateAiSlotValue: (key, val) => setAiSlotValues((prev) => ({ ...prev, [key]: val })),
       renderMode,
       onRenderModeChange: setRenderMode,
       helpTitle: '项目封面说明',

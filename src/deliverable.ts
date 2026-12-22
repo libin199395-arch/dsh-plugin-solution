@@ -14,10 +14,10 @@ import {
   AI_SLOT_OUTPUT_SCHEMA,
   AI_SLOT_RE,
   escapeAiField,
+  extractAiParagraphText,
   isMarkdownTableLine,
   parseAiSlotBody,
   sanitizeMarkdownTableCell,
-  stripMarkdownCodeFence,
 } from './aislot.js'
 import { outputAbs } from './artifact.js'
 import { collectProjectFormCatalog, safeNamePart } from './cover.js'
@@ -195,7 +195,7 @@ export function buildStarterTemplate(
     if (deps.length > 0) segs.push('deps=' + deps.join(','))
     return `【段落|字号=16pt|加粗|居中】{{project.name}} ${cleanTitle}\n\n{{ai: ${segs.join(' | ')}}}`
   }
-  return `【段落|字号=16pt|加粗|居中】{{project.name}} ${cleanTitle}\n\n【段落】请在此编辑内容，或点击下方工具条插入表单变量、表格与 AI 块。`
+  return `【段落|字号=16pt|加粗|居中】{{project.name}} ${cleanTitle}\n\n【段落】请在此编辑内容，或点击下方工具条插入表单变量、表格与 AI段落。`
 }
 
 /** 配套材料状态存储路径 */
@@ -608,7 +608,7 @@ export function buildAiSlotPrompt(
   }
 
   const lines: string[] = [
-    `你正在撰写配套材料《${unit.title}》中的 AI 生成块「${slot.key}」。`,
+    `你正在撰写配套材料《${unit.title}》中的 AI段落「${slot.key}」。`,
     board.plan?.name ? `所属项目：${board.plan.name}` : '',
     '',
     '## 本块写作要求',
@@ -666,14 +666,7 @@ export async function generateDeliverableAiSlots(
         readOnly: true,
         outputSchema: AI_SLOT_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
       })
-      const structuredText = res.structured != null
-        && typeof res.structured === 'object'
-        && !Array.isArray(res.structured)
-        && typeof (res.structured as Record<string, unknown>).text === 'string'
-        ? String((res.structured as Record<string, unknown>).text)
-        : ''
-      const rawOutput = structuredText.trim() !== '' ? structuredText : (typeof res.text === 'string' ? res.text : '')
-      const cleaned = stripMarkdownCodeFence(rawOutput)
+      const cleaned = extractAiParagraphText(res)
       if (res.ok && cleaned !== '') {
         nextAiSlots[slot.key] = cleaned
         generatedKeys.push(slot.key)
@@ -793,6 +786,8 @@ export function parseDeliverableLines(
       if (im != null) return '【封面图片】' + im[2].trim()
       const cm = /^[〖【](图|表)[〗】](.+?)(?:[〖【]\/\1[〗】])?$/.exec(t)
       if (cm != null) return (cm[1] === '图' ? '【图注】' : '【表注】') + cm[2].trim()
+      const tm = /^<!--\s*表格\s*[|｜](.+?)\s*-->$/.exec(t) ?? /^[【〖]表格[|｜]([^】〗]+)[】〗]$/.exec(t)
+      if (tm != null && !/[】〗]/.test(tm[1])) return '【封面表格|' + tm[1].trim() + '】'
       return line
     })
     .join('\n')
@@ -976,6 +971,8 @@ export function coverLinesToOoxml(
         size: eff.size,
         bold: eff.bold,
         italic: eff.italic,
+        ...(eff.underline ? { underline: true } : {}),
+        ...(eff.strike ? { strike: true } : {}),
         ...(eff.color != null ? { color: eff.color } : {}),
         align: eff.align,
         spaceBefore: eff.spaceBefore,
@@ -1004,6 +1001,8 @@ export function coverLinesToOoxml(
         size: eff.size,
         bold: eff.bold,
         italic: eff.italic,
+        ...(eff.underline ? { underline: true } : {}),
+        ...(eff.strike ? { strike: true } : {}),
         ...(eff.color != null ? { color: eff.color } : {}),
         align: eff.align,
         spaceBefore: eff.spaceBefore,
@@ -1022,6 +1021,8 @@ export function coverLinesToOoxml(
       size: eff.size,
       bold: eff.bold,
       italic: eff.italic,
+      ...(eff.underline ? { underline: true } : {}),
+      ...(eff.strike ? { strike: true } : {}),
       ...(eff.color != null ? { color: eff.color } : {}),
       align: eff.align,
       spaceBefore: eff.spaceBefore,

@@ -13,8 +13,7 @@ export const KNOWLEDGE_CSS = `
 
 /* 编辑态格式丝带：清零 preview.ts 负边距，防止在 padding:0 的知识库右栏被吸顶栏切半或裁切左右边缘 */
 .sw-kb-sheet .sw-ed-ribbon{margin:0;padding:0 14px;height:40px;min-height:40px;box-sizing:border-box}
-.sw-kb-sheet .sw-ed-ribbon .sw-ribbon-slot{flex:1 1 auto;min-width:0;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}
-.sw-kb-sheet .sw-ed-ribbon .sw-ribbon-slot::-webkit-scrollbar{display:none}
+.sw-kb-sheet .sw-ed-ribbon .sw-ribbon-scroll-wrap{--sw-hscroll-bg:#f8fafc}
 .sw-kb-sheet .sw-ed-ribbon .sw-ribbon-fixed-r{display:inline-flex;align-items:center;gap:6px;flex:none;white-space:nowrap}
 
 /* 详情吸顶栏：紧凑贴合左栏 48px 基准高度、清晰标题与只读标签胶囊、副行元数据与 28px 等高操作组 */

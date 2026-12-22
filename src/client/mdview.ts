@@ -8,6 +8,7 @@
  */
 import { createElement as h, memo, useMemo } from 'react'
 import { API } from './http.js'
+import { wordAutoLineHeightCss } from '../doc-metrics.js'
 import {
   cellBorderStylesOf,
   cssFontFamily,
@@ -26,7 +27,8 @@ import {
   type TableCellSpec,
   type TableColAlign,
 } from '../tablemerge.js'
-import { parseBlockStyleDirective, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+import { BODY_AI_BLOCK_END_RE, parseBlockStyleDirective, parseBodyAiBlockHeader, parseBodyAiToken, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+import { findAdjacentFigureCaptionIdx } from './editor-format-painter-core.js'
 import { RotatedImage } from './ui-shared.js'
 
 /* ---------------- v0.30.0：生成内容预览（Markdown 表格 / 图片） ---------------- */
@@ -36,7 +38,8 @@ type ArtMdBlock =
   | { kind: 'p'; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
   | { kind: 'code'; text: string }
   | { kind: 'table'; rows: string[][]; cells?: TableCellSpec[][]; colAligns?: TableColAlign[]; tableStyle?: TableMetaLine['tableStyle']; fontSize?: number; colWidths?: number[]; rowHeights?: Array<number | null> }
-  | { kind: 'image'; alt: string; path: string; rotate?: BlockImageRotate }
+  | { kind: 'image'; alt: string; path: string; rotate?: BlockImageRotate; width?: number; align?: 'left' | 'center' | 'right' }
+  | { kind: 'ai'; aiKey: string; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
   /** v0.48.2：`〖表〗…〖/表〗` / `〖图〗…〖/图〗`（含方括号别名）→ 题注样式，不再把标记露出来 */
   | { kind: 'caption'; tag?: '表' | '图'; text: string }
 
@@ -236,10 +239,12 @@ function artInline(
 export function artBodyStyleFor(fmt: DocFormatRecord, density: ArtDensity = 'normal'): Record<string, string> {
   const bodyPx = artEffectiveBodyPx(fmt, density)
   if (density === 'paper') {
+    const linePt = fmt.body.linePt ?? (fmt.body.lineSpacingRule === 'exact' ? fmt.body.lineSpacing : undefined)
+    const lineRule = fmt.body.lineRule ?? fmt.body.lineSpacingRule
     return {
       fontFamily: cssFontFamily(fmt.body.font, fmt.body.westFont),
       fontSize: bodyPx.toFixed(2) + 'px',
-      lineHeight: String(fmt.body.lineSpacing ?? 1.5),
+      lineHeight: wordAutoLineHeightCss(fmt.body.lineSpacing ?? 1.5, { font: fmt.body.font, linePt, lineRule }),
       color: '#111',
     }
   }
@@ -267,7 +272,11 @@ export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density:
       fontFamily: cssFontFamily(hd.font, hd.westFont ?? fmt.body.westFont),
       fontSize: headPx.toFixed(2) + 'px',
       fontWeight: hd.bold !== false ? 700 : 400,
-      lineHeight: hd.lineSpacing ?? 1.35,
+      lineHeight: wordAutoLineHeightCss(hd.lineSpacing ?? 1.35, {
+        font: hd.font,
+        linePt: hd.linePt,
+        lineRule: hd.lineRule,
+      }),
       textAlign: artAlign(hd.align) ?? (level === 1 ? 'center' : 'left'),
       marginTop: artPtPx(hd.spaceBefore ?? 10, 1),
       marginBottom: artPtPx(hd.spaceAfter ?? 6, 1),
@@ -320,6 +329,7 @@ export function artCaptionStyle(fmt: DocFormatRecord, tag?: '表' | '图', densi
       fontFamily: cssFontFamily(cap.font, fmt.body.westFont),
       fontSize: capPx.toFixed(2) + 'px',
       fontWeight: cap.bold ? 700 : 400,
+      lineHeight: wordAutoLineHeightCss(cap.lineSpacing ?? 1.25, cap.font),
       textAlign: artAlign(cap.align) ?? 'center',
       color: '#111',
     }
@@ -399,6 +409,8 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
   }
   let pendingTblMeta: TableMetaLine | null = null
   let pendingImageRotate: BlockImageRotate | undefined
+  let pendingImageWidth: number | undefined
+  let pendingImageAlign: 'left' | 'center' | 'right' | undefined
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
     if (/^\s{0,3}(`{3,}|~{3,})/.test(line)) {
@@ -408,19 +420,85 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
       continue
     }
     if (inFence) { buf.push(line); continue }
-    if (line.trim() === '') { flush(); pendingImageRotate = undefined; continue }
+    if (line.trim() === '') {
+      flush()
+      pendingImageRotate = undefined
+      pendingImageWidth = undefined
+      pendingImageAlign = undefined
+      continue
+    }
+    const aiHead = parseBodyAiBlockHeader(line.trim())
+    if (aiHead != null) {
+      let endIdx = -1
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (BODY_AI_BLOCK_END_RE.test(lines[j].trim())) { endIdx = j; break }
+      }
+      if (endIdx >= 0) {
+        flush()
+        out.push({
+          kind: 'ai',
+          aiKey: aiHead.aiKey,
+          text: lines.slice(i + 1, endIdx).join('\n').trim(),
+          ...(aiHead.font != null ? { font: aiHead.font } : {}),
+          ...(aiHead.size != null ? { size: aiHead.size } : {}),
+          ...(aiHead.align != null ? { align: aiHead.align } : {}),
+          ...(aiHead.firstLineIndent != null ? { firstLineIndent: aiHead.firstLineIndent } : {}),
+          ...(aiHead.lineSpacing != null ? { lineSpacing: aiHead.lineSpacing } : {}),
+          ...(aiHead.color != null ? { color: aiHead.color } : {}),
+        })
+        i = endIdx
+        continue
+      }
+    }
     const imgFmt = parseBlockStyleDirective(line)
-    if (imgFmt.text.trim() === '' && imgFmt.rotate != null && i + 1 < lines.length && /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.test(lines[i + 1])) {
+    const aiTok = parseBodyAiToken(imgFmt.text)
+    if (aiTok != null) {
+      flush()
+      out.push({
+        kind: 'ai',
+        aiKey: aiTok.aiKey,
+        text: '',
+        ...(imgFmt.font != null ? { font: imgFmt.font } : {}),
+        ...(imgFmt.size != null ? { size: imgFmt.size } : {}),
+        ...(imgFmt.align != null ? { align: imgFmt.align } : {}),
+        ...(imgFmt.firstLineIndent != null ? { firstLineIndent: imgFmt.firstLineIndent } : {}),
+        ...(imgFmt.lineSpacing != null ? { lineSpacing: imgFmt.lineSpacing } : {}),
+        ...(imgFmt.color != null ? { color: imgFmt.color } : {}),
+      })
+      continue
+    }
+    const imgFmtAlign = imgFmt.align === 'left' || imgFmt.align === 'center' || imgFmt.align === 'right'
+      ? imgFmt.align
+      : undefined
+    if (
+      imgFmt.text.trim() === ''
+      && (imgFmt.rotate != null || imgFmt.width != null || imgFmtAlign != null)
+      && i + 1 < lines.length
+      && /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.test(lines[i + 1])
+    ) {
       flush()
       pendingImageRotate = imgFmt.rotate
+      pendingImageWidth = imgFmt.width
+      pendingImageAlign = imgFmtAlign
       continue
     }
     const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(imgFmt.text)
     if (im != null) {
       flush()
       const rot = imgFmt.rotate ?? pendingImageRotate
+      const width = imgFmt.width ?? pendingImageWidth
+      const align = imgFmtAlign ?? pendingImageAlign
       pendingImageRotate = undefined
-      out.push({ kind: 'image', alt: im[1], path: im[2], ...(rot != null && rot !== 0 ? { rotate: rot } : {}) })
+      pendingImageWidth = undefined
+      pendingImageAlign = undefined
+      out.push({
+        kind: 'image',
+        alt: im[1],
+        path: im[2],
+        ...(rot != null && rot !== 0 ? { rotate: rot } : {}),
+        ...(width != null ? { width } : {}),
+        ...(align != null ? { align } : {}),
+      })
       continue
     }
     // v0.48.2：题注标记独占一行（`【表】表名【/表】` / `〖图〗图名〖/图〗`）→ 题注样式，与合稿一致
@@ -554,6 +632,10 @@ function ArtPreviewImpl(props: {
   docFormat?: DocFormatRecord | null
   /** 可选：所属章号（用于图注/表注实时算号，缺省按正文标题或 1 起算） */
   chapterNum?: number | string
+  /** 可选：当前节点在所属顶层章内之前的图数量偏移（默认 0，使图 X-Y 与合稿预览一致） */
+  figureOffset?: number
+  /** 可选：当前节点在所属顶层章内之前的表数量偏移（默认 0，使表 X-Y 与合稿预览一致） */
+  tableOffset?: number
   /** 渲染密度：'sidebar' 用于节点详情窄侧栏，微调字号与行距提升屏幕清晰度 */
   density?: ArtDensity
   /** 可选：覆盖图片 URL 解析（版本管理查看历史版本 vN 时用于指向 /unit/version/media 历史快照） */
@@ -569,8 +651,8 @@ function ArtPreviewImpl(props: {
   const rawChap = props.chapterNum != null ? String(props.chapterNum).trim() : ''
   const chapMatch = /^(\d+)/.exec(rawChap)
   let capChap = chapMatch != null ? Math.max(1, Number(chapMatch[1])) : 0
-  let capFigSeq = 0
-  let capTblSeq = 0
+  let capFigSeq = Math.max(0, Math.floor(Number(props.figureOffset ?? 0) || 0))
+  let capTblSeq = Math.max(0, Math.floor(Number(props.tableOffset ?? 0) || 0))
   return h('div', {
     className: 'sw-md' + (density === 'sidebar' ? ' sw-md-sidebar' : density === 'paper' ? ' sw-md-paper' : ''),
     style: fmt != null ? artBodyStyleFor(fmt, density) : (density === 'paper' ? { color: '#111' } : undefined),
@@ -608,26 +690,67 @@ function ArtPreviewImpl(props: {
       }, capPrefix, artInline(b.text, hl, counter, 'cap' + bIdx))
     }
     if (b.kind === 'code') return h('pre', { className: 'sw-md-code', key: 'c' + bIdx, 'data-block-idx': bIdx }, highlightChunk(b.text, hl, counter, 'c' + bIdx))
+    if (b.kind === 'ai') {
+      if (b.text.trim() === '') {
+        return h('div', {
+          key: 'ai' + bIdx,
+          className: 'sw-cov-ai-placeholder',
+          'data-block-idx': bIdx,
+        },
+          h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + b.aiKey + '}}'),
+          h('span', { className: 'sw-cov-ai-ph-hint' }, '未生成（切换编辑态生成）'),
+        )
+      }
+      const aiPStyle: Record<string, string | number> | undefined = (fmt != null || b.font != null || b.size != null || b.align != null || b.firstLineIndent != null || b.lineSpacing != null || b.color != null)
+        ? {
+          ...(fmt != null ? artParaStyleFor(fmt, density) : {}),
+          ...(b.font != null ? { fontFamily: cssFontFamily(b.font, fmt?.body.westFont) } : {}),
+          ...(b.size != null ? { fontSize: String(b.size) + 'pt' } : {}),
+          ...(b.align != null ? { textAlign: b.align } : {}),
+          ...(b.firstLineIndent != null ? { textIndent: b.firstLineIndent > 0 ? String(b.firstLineIndent) + 'em' : '0' } : {}),
+          ...(b.lineSpacing != null
+            ? { lineHeight: density === 'paper' ? wordAutoLineHeightCss(b.lineSpacing, b.font ?? fmt?.body.font) : String(b.lineSpacing) }
+            : {}),
+          ...(b.color != null ? { color: b.color } : {}),
+        }
+        : undefined
+      return h('div', {
+        key: 'ai' + bIdx,
+        'data-block-idx': bIdx,
+      }, ...b.text.split(/\r?\n\s*\r?\n/).map((seg, si) => h('p', {
+        key: 'aip' + String(si),
+        className: 'sw-md-p',
+        ...(aiPStyle != null ? { style: aiPStyle } : {}),
+      }, artInline(seg, hl, counter, 'ai' + bIdx + '-' + String(si)))))
+    }
     if (b.kind === 'image') {
       // 只读查看态保持纯粹浏览：单击放大看原图，不挂打开文件/编辑 SVG/回填按钮，不触发双击开 SVG 编辑器
       const src = props.resolveImageSrc != null
         ? props.resolveImageSrc(b.path)
         : contentMediaUrl(props.dir, b.path, props.rev)
+      const hasAdjFigCap = findAdjacentFigureCaptionIdx(blocks, i) >= 0
       const next = blocks[i + 1]
-      const altEcho = b.alt.trim() !== '' && next != null
-        && (next.kind === 'caption' || next.kind === 'p')
+      const altEchoPara = b.alt.trim() !== '' && next != null
+        && next.kind === 'p'
         && next.text.trim() === b.alt.trim()
-      const hasCaption = b.alt !== '' && !altEcho
+      const hasCaption = !hasAdjFigCap && b.alt.trim() !== '' && !altEchoPara
+      const effAlign = b.align ?? (fmt?.image?.align ?? 'center')
+      const imgMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
       return h('figure', {
         className: 'sw-md-fig',
         key: 'i' + String(i),
         'data-block-idx': String(i),
+        style: { textAlign: effAlign },
       },
         h(RotatedImage, {
           className: 'sw-md-img', src, alt: b.alt, loading: 'lazy',
           rotate: b.rotate,
           title: '点一下看原图',
-          style: { cursor: 'zoom-in' },
+          style: {
+            cursor: 'zoom-in',
+            margin: imgMargin,
+            ...(b.width != null ? { width: String(b.width) + 'cm', maxWidth: '100%' } : {}),
+          },
           onError: (e: { currentTarget: HTMLImageElement }) => {
             const img = e.currentTarget
             img.style.display = 'none'
@@ -681,6 +804,7 @@ function ArtPreviewImpl(props: {
             data,
             table: fmt?.table ?? null,
             scale: density === 'paper' ? 1 : (fmt != null ? tblScale : 1),
+            contentWidthCm: Math.max(4, Number((21.0 - (fmt?.page?.margins?.left ?? 3.17) - (fmt?.page?.margins?.right ?? 3.17)).toFixed(2))),
             className: 'sw-md-table',
             keyPrefix: 't' + String(i),
             renderText: (text: string, key: string) => (text.trim() === '' ? '\u00a0' : artInline(text, hl, counter, key)),
@@ -736,7 +860,9 @@ function ArtPreviewImpl(props: {
         ...(b.size != null ? { fontSize: String(b.size) + 'pt' } : {}),
         ...(b.align != null ? { textAlign: b.align } : {}),
         ...(b.firstLineIndent != null ? { textIndent: b.firstLineIndent > 0 ? String(b.firstLineIndent) + 'em' : '0' } : {}),
-        ...(b.lineSpacing != null ? { lineHeight: String(b.lineSpacing) } : {}),
+        ...(b.lineSpacing != null
+          ? { lineHeight: density === 'paper' ? wordAutoLineHeightCss(b.lineSpacing, b.font ?? fmt?.body.font) : String(b.lineSpacing) }
+          : {}),
         ...(b.color != null ? { color: b.color } : {}),
       }
       : undefined

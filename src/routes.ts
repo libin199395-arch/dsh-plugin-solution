@@ -75,6 +75,7 @@ const SKIP_AUTO_SYNC_POST = new Set([
   '/im/attachment/open',
   '/im/alert/clear',
   '/polish',
+  '/editor/ai-block-generate',
   '/knowledge/rewrite',
   '/originals/open-file',
   '/originals/export-open-file',

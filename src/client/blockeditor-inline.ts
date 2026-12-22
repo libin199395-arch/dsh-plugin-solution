@@ -2,8 +2,10 @@
  * 正文块级编辑器行内富文本编辑组件（RichInlineEditable）、合并表格预览与段落样式计算辅助（从 blockeditor.ts 拆出）。
  */
 import { createElement as h, useEffect, useRef } from 'react'
+import type { AiBlockChapterOption } from './ai-block-popover.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { HighlightSpec } from './mdview.js'
+import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, tableBorderStylesOf } from './doc-render.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { computeTableWidthPct, type MdTable } from './mdtable.js'
@@ -77,6 +79,10 @@ export interface RenderedBlockEditorProps {
   toolbarPortalTarget?: HTMLElement | null
   /** 可选：当前节所属章号（用于图注/表注实时算号，如 '4.2' -> 图 4-1 / 表 4-1，仅作视觉前缀，不污染源 Markdown） */
   chapterNum?: number | string
+  /** 可选：当前节点所在顶层章内在它之前的图数量偏移（默认 0，使图 X-Y 与全局预览一致） */
+  figureOffset?: number
+  /** 可选：当前节点所在顶层章内在它之前的表数量偏移（默认 0，使表 X-Y 与全局预览一致） */
+  tableOffset?: number
   /** 可选：当前节点 ID 与节标题（用于右键「添加批注」写入意见修订中心） */
   nodeId?: string
   sectionTitle?: string
@@ -88,15 +94,20 @@ export interface RenderedBlockEditorProps {
   toast?: (s: string) => void
   /** 可选：隐藏【待确认】提示块（全局合稿预览传入 true：不渲染、不可键盘跳转、不进入编辑态；单节详情页默认 false） */
   hidePendingTips?: boolean
+  /** 可选：项目内参考素材候选列表（供正文内嵌 AI 生成块 `AiBlockConfigPopover` 选择参考章节；缺省或空时自动隐藏参考素材区） */
+  chapters?: AiBlockChapterOption[]
   /** 可选：编辑态纸面实时分页与横/纵向视觉渲染（合稿预览就地直编 / 独立正文编辑弹窗传入） */
   paperVisual?: {
     enabled: boolean
+    initialPaperSize?: 'A4' | 'A3'
     initialOrientation: 'portrait' | 'landscape'
     /** 为 true 时即使正文无分页/方向指令也渲染标准 A4 纸面（默认 false，合稿预览内嵌仅含指令时拆纸） */
     alwaysSheet?: boolean
     /** 独立弹窗纸面模式（附加 .standalone 类名，按标准 A4 纵向 794px / 横向 1123px 展示） */
     standalone?: boolean
     padStyle?: Record<string, string | number>
+    /** 可选：挂载于首张 .sw-be-sheet 顶部的节标题头节点（与合稿全文预览版心结构对齐） */
+    firstSheetHeader?: unknown
   }
 }
 
@@ -428,21 +439,39 @@ export function renderMergedTable(
   const bdr = tableBorderStylesOf(effStyle)
   const headerBg = fmt?.table.headerBg
   const headerBold = fmt?.table.headerBold ?? true
-  const tblFont = fmt != null ? cssFontFamily(fmt.table.font, fmt.body.westFont) : undefined
-  const tblSize = b.fontSize != null ? String(b.fontSize) + 'pt' : (fmt != null ? String(fmt.table.size) + 'pt' : undefined)
-  const tblLine = fmt?.table.lineSpacing
+  const tblFont = fmt != null ? cssFontFamily(fmt.table.font, fmt.table.westFont ?? fmt.body.westFont) : undefined
+  const effSizePt = b.fontSize ?? fmt?.table.size ?? 10.5
+  const tblSize = String(effSizePt) + 'pt'
+  const tblLine = fmt != null
+    ? wordAutoLineHeightCss(fmt.table.lineSpacing ?? 1.15, {
+      font: fmt.table.font,
+      linePt: fmt.table.linePt,
+      lineRule: fmt.table.lineRule,
+    })
+    : undefined
+  const cellPad = tableCellPaddingCss(effStyle === 'borderless')
   const rowSpanOf = (r: number, c: number): number => {
     if (cells[r]?.[c]?.vmerge !== 'restart') return 1
     let n = 1
     while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
     return n
   }
+  const mLeftCm = fmt?.page?.margins?.left ?? 3.17
+  const mRightCm = fmt?.page?.margins?.right ?? 3.17
+  const refWidthCm = Math.max(4, Number(((landscape ? 29.7 : 21.0) - mLeftCm - mRightCm).toFixed(2)))
   const colWidths = b.colWidths != null && b.colWidths.length >= b.headers.length ? b.colWidths.slice(0, b.headers.length) : null
   const colSum = colWidths != null ? colWidths.reduce((a, c) => a + Math.max(0.5, c), 0) : 0
   const colPcts = colWidths != null && colSum > 0
     ? colWidths.map((w) => ((Math.max(0.5, w) / colSum) * 100).toFixed(2) + '%')
-    : null
-  const wPct = computeTableWidthPct(colWidths, landscape ? 24.0 : 14.6)
+    : (b.headers.length > 1
+      ? colWidthsCmToPcts(computeAutoTableColWidthsCm(b.rawRows, refWidthCm, {
+        cells,
+        colCount: b.headers.length,
+        fontSizePt: effSizePt,
+        compact: effStyle === 'borderless',
+      }))
+      : null)
+  const wPct = computeTableWidthPct(colWidths, refWidthCm)
   return h('div', { className: 'sw-md-tblwrap' },
     h('table', {
       className: 'sw-md-table',
@@ -488,6 +517,7 @@ export function renderMergedTable(
           attrs.style = {
             ...(isHeader ? bdr.th : bdr.td),
             ...cellBorderStylesOf(cell.borders),
+            padding: cellPad,
             verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
             ...(align != null ? { textAlign: align } : {}),
             ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, fmt?.body.westFont) } : {}),
@@ -513,10 +543,12 @@ export function bodyParaStyleOf(fmt: DocFormatRecord | null): Record<string, str
   if (fmt == null) return undefined
   const b = fmt.body
   const indent = b.firstLineIndent != null && Number.isFinite(b.firstLineIndent) ? Math.max(0, b.firstLineIndent) : 0
+  const linePt = b.linePt ?? (b.lineSpacingRule === 'exact' ? b.lineSpacing : undefined)
+  const lineRule = b.lineRule ?? b.lineSpacingRule
   return {
     fontFamily: cssFontFamily(b.font, b.westFont),
     fontSize: String(b.size) + 'pt',
-    lineHeight: b.lineSpacing ?? 1.5,
+    lineHeight: wordAutoLineHeightCss(b.lineSpacing ?? 1.5, { font: b.font, linePt, lineRule }),
     marginTop: String(b.spaceBefore ?? 0) + 'pt',
     marginBottom: String(b.spaceAfter ?? 0) + 'pt',
     textIndent: indent > 0 ? String(indent) + 'em' : '0',
@@ -527,13 +559,17 @@ export function bodyParaStyleOf(fmt: DocFormatRecord | null): Record<string, str
 export function headingStyleOf(fmt: DocFormatRecord | null, level: number): Record<string, string | number> | undefined {
   if (fmt == null) return undefined
   const lv = Math.max(1, Math.min(9, level))
-  const hs = fmt.headings[lv]
+  const hs = fmt.headings.find((x) => x.level === lv) ?? fmt.headings[lv - 1] ?? fmt.headings[lv]
   if (hs == null) return undefined
   return {
     fontFamily: cssFontFamily(hs.font, hs.westFont ?? fmt.body.westFont),
     fontSize: String(hs.size) + 'pt',
     fontWeight: hs.bold === false ? 400 : 700,
-    lineHeight: hs.lineSpacing ?? 1.35,
+    lineHeight: wordAutoLineHeightCss(hs.lineSpacing ?? 1.35, {
+      font: hs.font,
+      linePt: hs.linePt,
+      lineRule: hs.lineRule,
+    }),
     marginTop: String(hs.spaceBefore ?? 10) + 'pt',
     marginBottom: String(hs.spaceAfter ?? 6) + 'pt',
     ...(hs.align != null ? { textAlign: hs.align === 'both' ? 'justify' : hs.align } : {}),
@@ -547,6 +583,7 @@ export function captionStyleOf(fmt: DocFormatRecord | null, tag: '图' | '表'):
     fontFamily: cssFontFamily(c.font, fmt.body.westFont),
     fontSize: String(c.size) + 'pt',
     fontWeight: c.bold ? 700 : 400,
+    lineHeight: wordAutoLineHeightCss(c.lineSpacing ?? 1.25, c.font),
     ...(c.align != null ? { textAlign: c.align === 'both' ? 'justify' : c.align } : {}),
   }
 }

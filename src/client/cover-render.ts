@@ -3,12 +3,14 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { resolveCoverTextStyle } from '../covermd.js'
+import { WORD_AUTO_LINE_HEIGHT_RATIO, wordAutoLineHeightValue } from '../doc-metrics.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { TableCellBorders } from '../tablemerge.js'
 import { cellBorderStylesOf, cssFontFamily, headingPrefixOf, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { computeTableWidthPct } from './mdtable.js'
 import { RotatedImage } from './ui-shared-base.js'
+import { a4PaperClassName } from './unified-doc-shell.js'
 
 /**
  * 「填写关键信息」弹窗（v0.11.0 起；v0.12.0 重排）。老板的两条原话是"太乱""提示词看不懂"：
@@ -21,13 +23,13 @@ import { RotatedImage } from './ui-shared-base.js'
 /**
  * 封面渲染预览（v0.58.0）：按真实 A4 纸张（21×29.7cm，默认内边距 2.54cm 3.17cm，与 ooxml.ts 的 COVER_STD_MARGINS 同源）
  * 分页渲染封面 MD：
- *  - 字号用 CSS `pt`（26/20/16pt）、行高按黑体 1.29× 单倍行高系数换算、图片按 `line.width`（cm，缺省 4cm、纵向最大 14.66cm、横向最大 23.36cm）限制真实宽，折行与高度比例对齐关闭 snapToGrid 后的真 Word；
+ *  - 字号用 CSS `pt`（26/20/16pt）、行高按黑体 1.25× 单倍行高系数换算、图片按 `line.width`（cm，缺省 4cm、纵向最大 14.66cm、横向最大 23.36cm）限制真实宽，折行与高度比例对齐关闭 snapToGrid 后的真 Word；
  *  - 按 `kind === 'pagebreak'` 拆成多张独立白纸卡片，外层容器窄于 21cm 时等比缩放并按缩放后高度占位；
  *  - 实测每张白纸渲染高度：超过单页 A4（29.7cm）时叠加整数倍底线虚线标尺，并在右上角给琥珀色提醒。
  */
-/** Word 对黑体/宋体（SimHei/SimSun）在 w:lineRule="auto" 下的真实单倍行高比例约为 1.29× 字号（16pt × 1.5 × 1.29 ≈ 30.96pt） */
-export const COVER_WORD_LH_RATIO = 1.29
-export const coverWordLineHeight = (mult: number): number => Number((mult * COVER_WORD_LH_RATIO).toFixed(3))
+/** Word 对黑体/宋体（SimHei/SimSun）在 w:lineRule="auto" + snapToGrid=0 下的真实单倍行高比例约为 1.25× 字号（16pt × 1.5 × 1.25 = 30pt） */
+export const COVER_WORD_LH_RATIO = WORD_AUTO_LINE_HEIGHT_RATIO
+export const coverWordLineHeight = (mult: number): number => wordAutoLineHeightValue(mult)
 
 /** 与 src/ooxml.ts 的 COVER_STD_MARGINS 单一真相源对齐（纵向版心 14.66cm，横向版心 23.36cm） */
 export const COVER_STD_MARGINS_CM = { top: 2.54, bottom: 2.54, left: 3.17, right: 3.17 } as const
@@ -69,6 +71,8 @@ export type CoverPreviewLine = {
   size?: number
   bold?: boolean
   italic?: boolean
+  underline?: boolean
+  strike?: boolean
   color?: string
   level?: number
   align?: 'left' | 'center' | 'right' | 'both'
@@ -102,8 +106,11 @@ export type CoverPreviewPage = {
 }
 
 /** 按 `kind === 'pagebreak'` 把封面拆成多张独立白纸，同时跟踪每页的纵向/横向与显式页边距设置 */
-export function splitCoverPages(lines: CoverPreviewLine[]): CoverPreviewPage[] {
-  let curOrient: 'portrait' | 'landscape' = 'portrait'
+export function splitCoverPages(
+  lines: CoverPreviewLine[],
+  initialOrientation: 'portrait' | 'landscape' = 'portrait',
+): CoverPreviewPage[] {
+  let curOrient: 'portrait' | 'landscape' = initialOrientation === 'landscape' ? 'landscape' : 'portrait'
   let curMargins: CoverPageMargins | undefined
   const pages: CoverPreviewPage[] = [{ lines: [], orientation: curOrient }]
   for (const l of lines) {
@@ -322,12 +329,12 @@ export function CoverPageCard(props: {
   const bodyLines = props.lines.filter((l) => !(l.kind === 'image' && (l.role === 'background' || l.role === 'header' || l.role === 'footer')))
 
   return h('div', {
-    className: 'sw-covslot' + (overflow ? ' over' : ''),
+    className: a4PaperClassName('sw-covslot' + (overflow ? ' over' : '')),
     style: { width: String(slotW) + 'px', height: String(slotH) + 'px' },
   },
     h('div', {
       ref: pageRef,
-      className: 'sw-covpage' + (landscape ? ' landscape' : ''),
+      className: a4PaperClassName('sw-covpage', { landscape }),
       style: (scale < 1 || hasExplicitMargins)
         ? {
           ...(scale < 1 ? { transform: 'scale(' + String(scale) + ')' } : {}),
@@ -422,13 +429,19 @@ export function CoverPageCard(props: {
               ? headingPrefixOf(props.format.headingNumbering, lv, Array.from({ length: lv }, () => 1))
               : ''
             const hText = prefix !== '' ? stripLeadingHeadingNumber(String(l.text ?? '')) : String(l.text ?? '')
+            const hDeco = [l.underline ? 'underline' : '', l.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+            const effFont = l.font ?? fmtH?.font
+            const effWest = l.westFont ?? fmtH?.westFont ?? props.format?.body.westFont
             return h('div', {
               key: i,
               className: 'sw-covline',
               style: {
-                fontFamily: fmtH != null ? cssFontFamily(fmtH.font, fmtH.westFont ?? props.format?.body.westFont) : undefined,
-                fontSize: String(fmtH?.size ?? Math.max(12, 22 - (lv - 1) * 2)) + 'pt',
-                fontWeight: (fmtH?.bold ?? true) ? 700 : 400,
+                ...(effFont != null ? { fontFamily: cssFontFamily(effFont, effWest) } : {}),
+                fontSize: String(l.size ?? fmtH?.size ?? Math.max(12, 22 - (lv - 1) * 2)) + 'pt',
+                fontWeight: (l.bold ?? fmtH?.bold ?? true) ? 700 : 400,
+                ...(l.italic ? { fontStyle: 'italic' } : {}),
+                ...(hDeco !== '' ? { textDecoration: hDeco } : {}),
+                ...(l.color != null ? { color: l.color } : {}),
                 textAlign: (l.align === 'both' ? 'justify' : l.align) ?? (fmtH?.align === 'both' ? 'justify' : fmtH?.align) ?? 'left',
                 lineHeight: l.lineSpacing != null
                   ? coverWordLineHeight(l.lineSpacing)
@@ -440,17 +453,23 @@ export function CoverPageCard(props: {
           }
           if (l.kind === 'figureCaption' || l.kind === 'tableCaption') {
             const cap = l.kind === 'figureCaption' ? props.format?.figureCaption : props.format?.tableCaption
+            const capDeco = [l.underline ? 'underline' : '', l.strike ? 'line-through' : ''].filter(Boolean).join(' ')
+            const effFont = l.font ?? cap?.font
+            const effWest = l.westFont ?? props.format?.body.westFont
             return h('div', {
               key: i,
               className: 'sw-covline',
               style: {
-                fontFamily: cap != null ? cssFontFamily(cap.font, props.format?.body.westFont) : undefined,
-                fontSize: String(cap?.size ?? 10.5) + 'pt',
-                fontWeight: cap?.bold ? 700 : 400,
+                ...(effFont != null ? { fontFamily: cssFontFamily(effFont, effWest) } : {}),
+                fontSize: String(l.size ?? cap?.size ?? 10.5) + 'pt',
+                fontWeight: (l.bold ?? cap?.bold ?? false) ? 700 : 400,
+                ...(l.italic ? { fontStyle: 'italic' } : {}),
+                ...(capDeco !== '' ? { textDecoration: capDeco } : {}),
+                ...(l.color != null ? { color: l.color } : {}),
                 textAlign: (l.align === 'both' ? 'justify' : l.align) ?? (cap?.align === 'both' ? 'justify' : cap?.align) ?? 'center',
-                lineHeight: coverWordLineHeight(1.15),
-                marginTop: '4pt',
-                marginBottom: '6pt',
+                lineHeight: coverWordLineHeight(l.lineSpacing ?? 1.15),
+                marginTop: String(l.spaceBefore ?? 4) + 'pt',
+                marginBottom: String(l.spaceAfter ?? 6) + 'pt',
               },
             }, renderInlineRich(String(l.text ?? '')))
           }
@@ -484,6 +503,7 @@ export function CoverPageCard(props: {
             : rawText.endsWith('\n')
               ? rawText + '\u00a0'
               : (rawText.trim() === '' && !hasVisibleSpaces ? '\u00a0' : rawText)
+          const textDeco = [st.underline ? 'underline' : '', st.strike ? 'line-through' : ''].filter(Boolean).join(' ')
           return h('div', {
             key: i,
             className: 'sw-covline',
@@ -492,6 +512,7 @@ export function CoverPageCard(props: {
               fontSize: String(st.size) + 'pt',
               fontWeight: st.bold ? 700 : 400,
               ...(st.italic ? { fontStyle: 'italic' } : {}),
+              ...(textDeco !== '' ? { textDecoration: textDeco } : {}),
               ...(st.color != null ? { color: st.color } : {}),
               textAlign,
               lineHeight: coverWordLineHeight(st.lineSpacing),

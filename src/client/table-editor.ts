@@ -10,15 +10,25 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { DocFormatRecord } from '../formatlib.js'
 import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../formula.js'
+import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
 import { contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
 import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
-import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
+import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, detectExplicitSelectionColorHex, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
 import { computeCellRectRange, stepRangeSelection } from './touch-gestures.js'
 import { isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
+import {
+  applyTableCellFormatToCell,
+  consumeSharedFormatPainter,
+  FormatPainterButton,
+  getFormatPainterState,
+  sampleTableCellFormat,
+  useFormatPainter,
+  type FormatPainterSample,
+} from './editor-format-painter.js'
 import { applyTsvPasteToTable, computeTableWidthPct, deleteMdTableCols, deleteMdTableRows, distributeTableColsWidth, equalizeTableRowsHeight, insertMdTableCol, insertMdTableRow, isMergeLeftCell, isMergeUpCell, scaleTableColWidths, scaleTableRowHeights, setTableColsWidth, setTableRowsHeight, updateTableColWidth, updateTableRowHeight, type MdTable, type MdTableAlign, type MdTableStyle } from './mdtable.js'
-import { DEFAULT_TABLE_WIDTH_CM, placeCaretAtEnd, TABLE_FONT_OPTIONS, TABLE_SIZE_SELECT_OPTIONS, TABLE_STYLE_OPTIONS, TableCellEditable } from './table-editor-cell.js'
+import { DEFAULT_TABLE_WIDTH_CM, placeCaretAtEnd, TABLE_FONT_OPTIONS, TABLE_SIZE_SELECT_OPTIONS, TABLE_STYLE_OPTIONS, TableCellEditable, tableCellMdToHtml } from './table-editor-cell.js'
 export {
   applyTsvPasteToTable,
   computeTableWidthPct,
@@ -117,6 +127,11 @@ export interface UnifiedTableGridProps {
   contentWidthCm?: number
   /** 是否启用相邻同名格自动纵向合并（默认 `true`，与正文预览/Word 出稿一致；封面/配套材料自由排版传 `false`） */
   autoMerge?: boolean
+  /** 可选：一键在表格上方新增或定位已有表注 */
+  onAddTableCaption?: () => void
+  /** 可选：当前表格正上方是否已存在表注 */
+  hasTableCaption?: boolean
+  toast?: (msg: string) => void
   onOpenModal?: () => void
   onRemove?: () => void
   onDone?: () => void
@@ -139,10 +154,23 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
 
   const [anchor, setAnchor] = useState<{ r: number; c: number }>(() => props.initialCell ?? { r: 0, c: 0 })
   const [extent, setExtent] = useState<{ r: number; c: number }>(() => props.initialCell ?? { r: 0, c: 0 })
+  const anchorRef = useRef(anchor)
+  anchorRef.current = anchor
+  const extentRef = useRef(extent)
+  extentRef.current = extent
+  const formatPainter = useFormatPainter()
+  const painterBrushPendingRef = useRef(false)
+  const applyTablePainterRef = useRef<() => void>(() => {})
   const [rangeSelectMode, setRangeSelectMode] = useState(false)
   const [rangeAwaitingEnd, setRangeAwaitingEnd] = useState(false)
   const [scrollHint, setScrollHint] = useState<{ left: boolean; right: boolean }>({ left: false, right: false })
-  const [fmtState, setFmtState] = useState({ bold: false, italic: false, underline: false, strike: false })
+  const [fmtState, setFmtState] = useState<{ bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: string }>({
+    bold: false,
+    italic: false,
+    underline: false,
+    strike: false,
+    color: '',
+  })
   const [resizeTip, setResizeTip] = useState<string | null>(null)
   const [rowHeightInput, setRowHeightInput] = useState<string>('24')
   const [colWidthInput, setColWidthInput] = useState<string>('3.00')
@@ -293,6 +321,10 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }
     const onUp = (e: Event): void => {
       draggingRef.current = false
+      if (painterBrushPendingRef.current) {
+        painterBrushPendingRef.current = false
+        applyTablePainterRef.current()
+      }
       const rd = resizeDragRef.current
       const pid = 'pointerId' in e ? (e as PointerEvent).pointerId : undefined
       if (rd != null && (pid == null || rd.pointerId == null || pid === rd.pointerId)) {
@@ -355,12 +387,21 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const refreshFmt = (): void => {
     if (typeof document === 'undefined' || typeof document.queryCommandState !== 'function') return
     try {
-      setFmtState({
+      const curCellEl = cellRefs.current.get(cellKey(anchorRef.current.r, anchorRef.current.c)) ?? null
+      const next = {
         bold: document.queryCommandState('bold'),
         italic: document.queryCommandState('italic'),
         underline: document.queryCommandState('underline'),
         strike: document.queryCommandState('strikeThrough'),
-      })
+        color: detectExplicitSelectionColorHex(curCellEl),
+      }
+      setFmtState((prev) => (
+        prev.bold === next.bold && prev.italic === next.italic
+        && prev.underline === next.underline && prev.strike === next.strike
+        && prev.color === next.color
+          ? prev
+          : next
+      ))
     } catch { /* ignore */ }
   }
 
@@ -899,7 +940,14 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const tblFont = format != null ? cssFontFamily(format.table.font, format.body.westFont) : undefined
   const effSizePt = table.fontSize ?? format?.table.size
   const tblSize = effSizePt != null ? String(effSizePt) + 'pt' : undefined
-  const tblLine = format?.table.lineSpacing
+  const tblLine = format != null
+    ? wordAutoLineHeightCss(format.table.lineSpacing ?? 1.15, {
+      font: format.table.font,
+      linePt: format.table.linePt,
+      lineRule: format.table.lineRule,
+    })
+    : undefined
+  const cellPad = !isFreeLayout ? tableCellPaddingCss(effStyle === 'borderless') : undefined
   const rowSpanOf = (r: number, c: number): number => {
     if (cells[r]?.[c]?.vmerge !== 'restart') return 1
     let n = 1
@@ -1116,7 +1164,14 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const colWidthSum = colWidths != null ? colWidths.reduce((a, b) => a + Math.max(0.5, b), 0) : 0
   const colWidthPcts = colWidths != null && colWidthSum > 0
     ? colWidths.map((w) => ((Math.max(0.5, w) / colWidthSum) * 100).toFixed(2) + '%')
-    : null
+    : (!isFreeLayout && totalCols > 1
+      ? colWidthsCmToPcts(computeAutoTableColWidthsCm(table.rows, refContentWidthCm, {
+        cells,
+        colCount: totalCols,
+        fontSizePt: effSizePt,
+        compact: effStyle === 'borderless',
+      }))
+      : null)
   const tableWidthPct = computeTableWidthPct(colWidths, refContentWidthCm)
   const hasCustomDims = colWidths != null || (table.rowHeights != null && table.rowHeights.some((x) => x != null && x > 0))
 
@@ -1395,11 +1450,13 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const rawCellShading = cells[anchor.r]?.[anchor.c]?.shading ?? ''
   const curCellShading = rawCellShading === 'none' ? '' : rawCellShading
   const isModal = props.mode === 'modal'
-  const usePortalBar = !isModal && props.toolbarPortalTarget != null
-  const btnCls = isModal ? 'sw-mini' : 'sw-be-btn'
-  const sepCls = isModal ? 'sw-edbar-sep' : 'sw-be-sep'
-  // 接入外部顶部固定功能区时渲染为单行 .sw-ribbon-bar；否则回落吸顶条
-  const toolbarCls = isModal ? 'sw-tbl-bar' : (usePortalBar ? 'sw-ribbon-bar sw-utbl-ribbon' : (props.barCls ?? 'sw-be-tbl-sticky'))
+  const usePortalBar = props.toolbarPortalTarget != null
+  const btnCls = 'sw-be-btn'
+  const sepCls = 'sw-be-sep'
+  // 接入外部功能区（UnifiedDocRibbon）时渲染为单行 .sw-ribbon-bar；否则回落吸顶条或弹窗内嵌条
+  const toolbarCls = usePortalBar
+    ? 'sw-ribbon-bar sw-utbl-ribbon'
+    : (isModal ? 'sw-tbl-bar' : (props.barCls ?? 'sw-be-tbl-sticky'))
 
   const curStyleVal = table.tableStyle ?? ''
   const ancOwner = ownerOf(anchor.r, anchor.c)
@@ -1531,8 +1588,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     h(ToolbarSelect, {
       key: keyPrefix + '-bdr',
       btnClassName: btnCls,
-      compact: !isModal,
-      style: { height: isModal ? '24px' : '22px', maxWidth: '94px' },
+      style: { maxWidth: '94px' },
       title: '表格框线样式',
       ariaLabel: '表格框线样式',
       value: curStyleVal,
@@ -1571,8 +1627,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     h(ToolbarSelect, {
       key: keyPrefix + '-ff',
       btnClassName: btnCls,
-      compact: !isModal,
-      style: { height: isModal ? '24px' : '22px', maxWidth: '104px' },
+      style: { maxWidth: '104px' },
       title: '单元格字体',
       ariaLabel: '单元格字体',
       value: curCellFont,
@@ -1588,11 +1643,9 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       value: curCellFontSize,
       defaultSizePt: table.fontSize ?? format?.table.size ?? 10.5,
       options: TABLE_SIZE_SELECT_OPTIONS,
-      defaultLabel: '字号:默认',
+      defaultLabel: '默认',
       ariaLabel: '单元格字号',
       title: '单元格字号（Ctrl+[ / Ctrl+] 步进）',
-      compact: !isModal,
-      style: { height: isModal ? '24px' : '22px' },
       onChange: (size) => setSelectedFontSize(size != null ? String(size) : ''),
     }),
   ]
@@ -1602,82 +1655,100 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     onImportTable: (imp) => props.onChange({ ...table, headers: imp.headers, aligns: imp.aligns, rows: imp.rows, formulas: imp.formulas }),
   })
 
-  const renderModalToolbarItems = (): unknown[] => [
-    h('button', { key: 'ra', type: 'button', className: btnCls, title: '在当前行上方插入新行', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(minR - 1) }, '+上方插行'),
-    h('button', { key: 'rb', type: 'button', className: btnCls, title: '在当前行下方插入新行', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(Math.max(0, maxR)) }, '+下方插行'),
-    h('button', { key: 'rd', type: 'button', className: btnCls + ' danger', disabled: table.rows.length <= 1, title: '删除选中行', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedRows }, '删行'),
-    h('span', { key: 's1', className: sepCls }),
-    h('button', { key: 'cl', type: 'button', className: btnCls, title: '在当前列左侧插入新列', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(minC) }, '+左侧插列'),
-    h('button', { key: 'cr', type: 'button', className: btnCls, title: '在当前列右侧插入新列', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(maxC + 1) }, '+右侧插列'),
-    h('button', { key: 'cd', type: 'button', className: btnCls + ' danger', disabled: table.headers.length <= 1, title: '删除选中列', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedCols }, '删列'),
-    h('span', { key: 's2', className: sepCls }),
-    h('button', {
-      key: 'rng',
+  const sampleAnchorCellFormat = (): FormatPainterSample | null => {
+    const o = ownerOf(anchor.r, anchor.c)
+    if (o == null) return null
+    const raw = getRawCell(table, o.r, o.c)
+    const { shading, text: s1 } = extractCellShading(raw)
+    const { align, text: s2 } = extractCellAlign(s1)
+    const { vAlign, text: s3 } = extractCellVAlign(s2)
+    const { font, text: s4 } = extractCellFont(s3)
+    const { fontSize, text: s5 } = extractCellFontSize(s4)
+    const { borders, text: body } = extractCellBorders(s5)
+    const colAl = table.aligns[o.c]
+    const fallbackAlign = colAl === 'left' || colAl === 'center' || colAl === 'right'
+      ? colAl
+      : undefined
+    return sampleTableCellFormat(
+      { text: body, font, fontSize, shading, align, vAlign, borders },
+      fallbackAlign,
+    )
+  }
+
+  const applyTablePainterToCurrentSelection = (): void => {
+    const st = getFormatPainterState()
+    if (st.mode === 'off' || st.sample == null || st.sample.kind !== 'table-cell') return
+    const sample = st.sample
+    const r0 = Math.min(anchorRef.current.r, extentRef.current.r)
+    const r1 = Math.max(anchorRef.current.r, extentRef.current.r)
+    const c0 = Math.min(anchorRef.current.c, extentRef.current.c)
+    const c1 = Math.max(anchorRef.current.c, extentRef.current.c)
+    const owners = new Map<string, CellBox>()
+    for (let rr = r0; rr <= r1; rr += 1) {
+      for (let cc = c0; cc <= c1; cc += 1) {
+        const o = ownerOf(rr, cc)
+        if (o != null) owners.set(cellKey(o.r, o.c), o)
+      }
+    }
+    if (owners.size === 0) return
+    const g = cloneGrid()
+    const selectedKeys = new Set(owners.keys())
+    const touchedBorders = new Map<string, { box: CellBox; borders: TableCellBorders }>()
+    for (const [k, box] of owners) {
+      const prevRaw = getRawCell(g, box.r, box.c)
+      const { text: s1 } = extractCellShading(prevRaw)
+      const { text: s2 } = extractCellAlign(s1)
+      const { text: s3 } = extractCellVAlign(s2)
+      const { text: s4 } = extractCellFont(s3)
+      const { text: s5 } = extractCellFontSize(s4)
+      const { text: cleanBody } = extractCellBorders(s5)
+      const applied = applyTableCellFormatToCell({ text: cleanBody }, sample)
+      let nextRaw = applied.text
+      nextRaw = setCellShading(nextRaw, applied.shading ?? null)
+      nextRaw = setCellAlign(nextRaw, applied.align ?? null)
+      nextRaw = setCellVAlign(nextRaw, applied.vAlign ?? null)
+      nextRaw = setCellFont(nextRaw, applied.font ?? null)
+      nextRaw = setCellFontSize(nextRaw, applied.fontSize ?? null)
+      nextRaw = setCellBorders(nextRaw, applied.borders ?? null)
+      setRawCell(g, box.r, box.c, nextRaw)
+      if (applied.borders != null) {
+        touchedBorders.set(k, { box, borders: { ...applied.borders } })
+        for (const side of ['top', 'right', 'bottom', 'left'] as const) {
+          const sv = applied.borders[side]
+          if (sv != null) syncNeighborSide(g, touchedBorders, box, side, sv, selectedKeys)
+        }
+      }
+      const domEl = cellRefs.current.get(k)
+      if (domEl != null) domEl.innerHTML = tableCellMdToHtml(applied.text)
+    }
+    if (touchedBorders.size > 0) flushTouchedBorders(g, touchedBorders)
+    props.onChange(g)
+    consumeSharedFormatPainter()
+  }
+  applyTablePainterRef.current = applyTablePainterToCurrentSelection
+
+  const renderTableCaptionBtn = (keyPrefix: string): unknown => props.onAddTableCaption != null
+    ? h('button', {
+      key: keyPrefix + '-tcap',
       type: 'button',
-      className: btnCls + (rangeSelectMode ? ' on' : '') + ' sw-utbl-range-btn',
-      'aria-pressed': rangeSelectMode,
-      title: rangeSelectMode
-        ? (rangeAwaitingEnd ? '已选起点，请点击终点单元格完成框选（再次点击退出）' : '请先点击起点单元格，再点击终点单元格（再次点击退出）')
-        : '开启连选多格模式：无需鼠标拖拽，依次点击起点与终点即可框选矩形区域',
+      className: btnCls + (props.hasTableCaption === true ? ' on' : ''),
+      title: props.hasTableCaption === true ? '定位并编辑当前表格上方的表注' : '在当前表格正上方插入标准表注',
       onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => {
-        if (rangeSelectMode) exitRangeSelectMode()
-        else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
-      },
-    }, rangeSelectMode ? (rangeAwaitingEnd ? '连选多格·选终点' : '连选多格·选起点') : '连选多格'),
-    h('button', { key: 'mg', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并单元格'),
-    h('button', { key: 'sp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
-    h('span', { key: 's3', className: sepCls }),
-    h(ColorSwatchDropdown, {
-      key: 'shd',
-      mode: 'shading',
-      color: curCellShading,
-      btnClassName: btnCls,
-      title: '设置选中单元格底纹色',
-      onSelectColor: (hex) => setSelectedShading(hex.replace(/^#/, '')),
-      onClearColor: () => setSelectedShading(''),
-    }),
-    h(FontColorPickerButton, {
-      key: 'fcol',
-      btnClassName: btnCls,
-      title: '单元格文字颜色',
-      onBeforeOpen: saveCellColorSelection,
-      onSelectColor: (hex) => execCellColor(hex),
-      onClearColor: () => execCellColor(null),
-    }),
-    h('button', { key: 'fb', type: 'button', className: btnCls + (fmtState.bold ? ' on' : ''), style: { fontWeight: 700 }, title: '加粗（Ctrl+B）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('bold') }, 'B'),
-    h('button', { key: 'fi', type: 'button', className: btnCls + (fmtState.italic ? ' on' : ''), style: { fontStyle: 'italic' }, title: '斜体（Ctrl+I）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('italic') }, 'I'),
-    h('button', { key: 'fu', type: 'button', className: btnCls + (fmtState.underline ? ' on' : ''), style: { textDecoration: 'underline' }, title: '下划线（Ctrl+U）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('underline') }, 'U'),
-    h('button', { key: 'fs', type: 'button', className: btnCls + (fmtState.strike ? ' on' : ''), style: { textDecoration: 'line-through' }, title: '删除线（Ctrl+Shift+X）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('strikeThrough') }, 'S'),
-    h('span', { key: 's4', className: sepCls }),
-    ...(['left', 'center', 'right'] as TableCellAlign[]).map((al) => h('button', {
-      key: 'tal-' + al,
-      type: 'button',
-      className: btnCls + (curCellAlign === al ? ' on' : ''),
-      title: al === 'left' ? '单元格左对齐（Ctrl+L）' : al === 'center' ? '单元格居中（Ctrl+E）' : '单元格右对齐（Ctrl+R）',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => setSelectedAlign(al),
-    }, al === 'left' ? '左' : al === 'center' ? '中' : '右')),
-    h('span', { key: 's4b', className: sepCls }),
-    ...(['top', 'center', 'bottom'] as TableCellVAlign[]).map((va) => h('button', {
-      key: 'tval-' + va,
-      type: 'button',
-      className: btnCls + (curCellVAlign === va ? ' on' : ''),
-      title: va === 'top' ? '单元格靠顶对齐' : va === 'center' ? '单元格垂直居中' : '单元格靠底对齐',
-      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-      onClick: () => setSelectedVAlign(va),
-    }, va === 'top' ? '顶' : va === 'center' ? '垂中' : '底')),
-    h('span', { key: 's5', className: sepCls }),
-    ...renderStyleAndSizeSelects('m'),
-    h('span', { key: 's6', className: sepCls }),
-    renderDimensionsDropdown('m'),
-    h('span', { key: 's6x', className: sepCls }),
-    renderExcelActions('m'),
-    ...(formFields.length > 0 ? [h('span', { key: 's7', className: sepCls }), renderVarDropdown('m')] : []),
-  ]
+      onClick: () => props.onAddTableCaption?.(),
+    }, props.hasTableCaption === true ? '编辑表注' : '添加表注')
+    : null
+
+  const renderTablePainterBtn = (keyPrefix: string): unknown => h(FormatPainterButton, {
+    key: keyPrefix + '-fp',
+    btnClassName: btnCls,
+    compact: true,
+    expectedKind: 'table-cell',
+    onSample: sampleAnchorCellFormat,
+    toast: props.toast,
+  })
 
   const renderCompactAlignDropdown = (): unknown => h(ToolbarDropdown, {
-    key: 'i-align-drop',
+    key: 'u-align-drop',
     label: '对齐 ▾',
     title: '单元格水平与垂直对齐',
     btnClassName: btnCls,
@@ -1709,6 +1780,86 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     ),
   )
 
+  const renderUnifiedTableToolbarItems = (): unknown[] => [
+    h(ToolbarDropdown, {
+      key: 'rc-drop',
+      label: '行列 ▾',
+      title: '插入/移动/删除行与列',
+      btnClassName: btnCls,
+    },
+      h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(minR - 1) }, '↑ 上方插行'),
+      h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(Math.max(0, maxR)) }, '↓ 下方插行'),
+      h('button', { type: 'button', className: btnCls, disabled: anchor.r <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(-1) }, '↑ 上移行'),
+      h('button', { type: 'button', className: btnCls, disabled: anchor.r < 1 || anchor.r >= table.rows.length, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(1) }, '↓ 下移行'),
+      h('button', { type: 'button', className: btnCls + ' danger', disabled: table.rows.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedRows }, '删除当前行'),
+      h('div', { style: { height: '1px', background: '#e2e8f0', margin: '3px 0' } }),
+      h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(minC) }, '← 左侧插列'),
+      h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(maxC + 1) }, '→ 右侧插列'),
+      h('button', { type: 'button', className: btnCls + ' danger', disabled: table.headers.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedCols }, '删除当前列'),
+    ),
+    h('button', {
+      key: 'ur-rng',
+      type: 'button',
+      className: btnCls + (rangeSelectMode ? ' on' : '') + ' sw-utbl-range-btn',
+      'aria-pressed': rangeSelectMode,
+      title: rangeSelectMode
+        ? (rangeAwaitingEnd ? '已选起点，请点击终点单元格完成框选（再次点击退出）' : '请先点击起点单元格，再点击终点单元格（再次点击退出）')
+        : '开启连选多格模式：无需鼠标拖拽，依次点击起点与终点即可框选矩形区域',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: () => {
+        if (rangeSelectMode) exitRangeSelectMode()
+        else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
+      },
+    }, rangeSelectMode ? (rangeAwaitingEnd ? '连选·选终点' : '连选·选起点') : '连选多格'),
+    h('button', { key: 'ur-mg', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
+    h('button', { key: 'ur-sp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
+    renderTableCaptionBtn('u'),
+    h('span', { key: 'us1', className: sepCls }),
+    h(ColorSwatchDropdown, {
+      key: 'ushd',
+      mode: 'shading',
+      color: curCellShading,
+      btnClassName: btnCls,
+      title: '设置选中单元格底纹色',
+      onSelectColor: (hex) => setSelectedShading(hex.replace(/^#/, '')),
+      onClearColor: () => setSelectedShading(''),
+    }),
+    ...renderStyleAndSizeSelects('u'),
+    h('span', { key: 'us2', className: sepCls }),
+    h('button', { key: 'ub', type: 'button', className: btnCls + (fmtState.bold ? ' on' : ''), style: { fontWeight: 700, padding: '0 5px' }, title: '加粗（Ctrl+B）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('bold') }, 'B'),
+    h('button', { key: 'ui', type: 'button', className: btnCls + (fmtState.italic ? ' on' : ''), style: { fontStyle: 'italic', padding: '0 5px' }, title: '斜体（Ctrl+I）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('italic') }, 'I'),
+    h('button', { key: 'uu', type: 'button', className: btnCls + (fmtState.underline ? ' on' : ''), style: { textDecoration: 'underline', padding: '0 5px' }, title: '下划线（Ctrl+U）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('underline') }, 'U'),
+    h('button', { key: 'us', type: 'button', className: btnCls + (fmtState.strike ? ' on' : ''), style: { textDecoration: 'line-through', padding: '0 5px' }, title: '删除线（Ctrl+Shift+X）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('strikeThrough') }, 'S'),
+    h(FontColorPickerButton, {
+      key: 'ufcol',
+      color: fmtState.color,
+      btnClassName: btnCls,
+      title: '单元格文字颜色',
+      onBeforeOpen: saveCellColorSelection,
+      onSelectColor: (hex) => execCellColor(hex),
+      onClearColor: () => execCellColor(null),
+    }),
+    renderTablePainterBtn('u'),
+    h('span', { key: 'us3', className: sepCls }),
+    renderCompactAlignDropdown(),
+    h('span', { key: 'us4', className: sepCls }),
+    renderDimensionsDropdown('u'),
+    renderExcelActions('u'),
+    ...(formFields.length > 0 ? [h('span', { key: 'us4v', className: sepCls }), renderVarDropdown('u')] : []),
+    ...(!isModal && props.onOpenModal != null
+      ? [
+        h('span', { key: 'us5', className: sepCls }),
+        h('button', { key: 'umod', type: 'button', className: btnCls, title: '打开大窗口表格编辑器', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: props.onOpenModal }, '放大编辑'),
+      ]
+      : []),
+    ...(props.onRemove != null
+      ? [
+        ...(isModal || props.onOpenModal == null ? [h('span', { key: 'us5r', className: sepCls })] : []),
+        h('button', { key: 'urm', type: 'button', className: btnCls + ' danger', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: props.onRemove }, '删除表'),
+      ]
+      : []),
+  ]
+
   const toolbarNode = h('div', {
     ref: props.mode === 'inline' && !usePortalBar ? props.barRef : undefined,
     className: toolbarCls,
@@ -1716,176 +1867,14 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     role: 'toolbar',
     'aria-label': '统一表格编辑工具条',
   },
-    ...(isModal
-      ? renderModalToolbarItems()
-      : usePortalBar
-        ? [
-          h(ToolbarDropdown, {
-            key: 'rc-drop',
-            label: '行列 ▾',
-            title: '插入/移动/删除行与列',
-            btnClassName: btnCls,
-          },
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(minR - 1) }, '↑ 上方插行'),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(Math.max(0, maxR)) }, '↓ 下方插行'),
-            h('button', { type: 'button', className: btnCls, disabled: anchor.r <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(-1) }, '↑ 上移行'),
-            h('button', { type: 'button', className: btnCls, disabled: anchor.r < 1 || anchor.r >= table.rows.length, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(1) }, '↓ 下移行'),
-            h('button', { type: 'button', className: btnCls + ' danger', disabled: table.rows.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedRows }, '删除当前行'),
-            h('div', { style: { height: '1px', background: '#e2e8f0', margin: '3px 0' } }),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(minC) }, '← 左侧插列'),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(maxC + 1) }, '→ 右侧插列'),
-            h('button', { type: 'button', className: btnCls + ' danger', disabled: table.headers.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedCols }, '删除当前列'),
-          ),
-          h('button', {
-            key: 'irng',
-            type: 'button',
-            className: btnCls + (rangeSelectMode ? ' on' : '') + ' sw-utbl-range-btn',
-            'aria-pressed': rangeSelectMode,
-            title: rangeSelectMode
-              ? (rangeAwaitingEnd ? '已选起点，请点击终点单元格完成框选（再次点击退出）' : '请先点击起点单元格，再点击终点单元格（再次点击退出）')
-              : '开启连选多格模式：无需鼠标拖拽，依次点击起点与终点即可框选矩形区域',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: () => {
-              if (rangeSelectMode) exitRangeSelectMode()
-              else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
-            },
-          }, rangeSelectMode ? (rangeAwaitingEnd ? '连选·选终点' : '连选·选起点') : '连选多格'),
-          h('button', { key: 'img', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
-          h('button', { key: 'isp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
-          h('span', { key: 'is1', className: sepCls }),
-          h(ColorSwatchDropdown, {
-            key: 'ishd',
-            mode: 'shading',
-            color: curCellShading,
-            btnClassName: btnCls,
-            title: '设置选中单元格底纹色',
-            onSelectColor: (hex) => setSelectedShading(hex.replace(/^#/, '')),
-            onClearColor: () => setSelectedShading(''),
-          }),
-          ...renderStyleAndSizeSelects('i'),
-          h('span', { key: 'is2', className: sepCls }),
-          h('button', { key: 'ib', type: 'button', className: btnCls + (fmtState.bold ? ' on' : ''), style: { fontWeight: 700, padding: '0 5px' }, title: '加粗（Ctrl+B）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('bold') }, 'B'),
-          h('button', { key: 'ii', type: 'button', className: btnCls + (fmtState.italic ? ' on' : ''), style: { fontStyle: 'italic', padding: '0 5px' }, title: '斜体（Ctrl+I）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('italic') }, 'I'),
-          h('button', { key: 'iu', type: 'button', className: btnCls + (fmtState.underline ? ' on' : ''), style: { textDecoration: 'underline', padding: '0 5px' }, title: '下划线（Ctrl+U）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('underline') }, 'U'),
-          h('button', { key: 'is', type: 'button', className: btnCls + (fmtState.strike ? ' on' : ''), style: { textDecoration: 'line-through', padding: '0 5px' }, title: '删除线（Ctrl+Shift+X）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('strikeThrough') }, 'S'),
-          h(FontColorPickerButton, {
-            key: 'ifcol',
-            btnClassName: btnCls,
-            title: '单元格文字颜色',
-            onBeforeOpen: saveCellColorSelection,
-            onSelectColor: (hex) => execCellColor(hex),
-            onClearColor: () => execCellColor(null),
-          }),
-          h('span', { key: 'is3', className: sepCls }),
-          renderCompactAlignDropdown(),
-          h('span', { key: 'is4', className: sepCls }),
-          renderDimensionsDropdown('i'),
-          renderExcelActions('ip'),
-          ...(formFields.length > 0 ? [h('span', { key: 'is4v', className: sepCls }), renderVarDropdown('i')] : []),
-          h('span', { key: 'is5', className: sepCls }),
-          props.onOpenModal != null
-            ? h('button', { key: 'imod', type: 'button', className: btnCls, title: '打开大窗口表格编辑器', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: props.onOpenModal }, '放大编辑')
-            : null,
-          props.onRemove != null
-            ? h('button', { key: 'irm', type: 'button', className: btnCls + ' danger', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: props.onRemove }, '删除表')
-            : null,
-        ]
-        : [
-          h(ToolbarDropdown, {
-            key: 'rc-drop',
-            label: '行列 ▾',
-            title: '插入/移动/删除行与列',
-            btnClassName: btnCls,
-          },
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(minR - 1) }, '↑ 上方插行'),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertRowAt(Math.max(0, maxR)) }, '↓ 下方插行'),
-            h('button', { type: 'button', className: btnCls, disabled: anchor.r <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(-1) }, '↑ 上移行'),
-            h('button', { type: 'button', className: btnCls, disabled: anchor.r < 1 || anchor.r >= table.rows.length, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => moveActiveRow(1) }, '↓ 下移行'),
-            h('button', { type: 'button', className: btnCls + ' danger', disabled: table.rows.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedRows }, '删除当前行'),
-            h('div', { style: { height: '1px', background: '#e2e8f0', margin: '3px 0' } }),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(minC) }, '← 左侧插列'),
-            h('button', { type: 'button', className: btnCls, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertColAt(maxC + 1) }, '→ 右侧插列'),
-            h('button', { type: 'button', className: btnCls + ' danger', disabled: table.headers.length <= 1, onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: deleteSelectedCols }, '删除当前列'),
-          ),
-          h('span', { key: 'is1', className: sepCls }),
-          h('button', {
-            key: 'irng',
-            type: 'button',
-            className: btnCls + (rangeSelectMode ? ' on' : '') + ' sw-utbl-range-btn',
-            'aria-pressed': rangeSelectMode,
-            title: rangeSelectMode
-              ? (rangeAwaitingEnd ? '已选起点，请点击终点单元格完成框选（再次点击退出）' : '请先点击起点单元格，再点击终点单元格（再次点击退出）')
-              : '开启连选多格模式：无需鼠标拖拽，依次点击起点与终点即可框选矩形区域',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: () => {
-              if (rangeSelectMode) exitRangeSelectMode()
-              else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
-            },
-          }, rangeSelectMode ? (rangeAwaitingEnd ? '连选多格·选终点' : '连选多格·选起点') : '连选多格'),
-          h('button', { key: 'img', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
-          h('button', { key: 'isp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
-          h(ColorSwatchDropdown, {
-            key: 'ishd',
-            mode: 'shading',
-            color: curCellShading,
-            btnClassName: btnCls,
-            title: '设置选中单元格底纹色',
-            onSelectColor: (hex) => setSelectedShading(hex.replace(/^#/, '')),
-            onClearColor: () => setSelectedShading(''),
-          }),
-          h('span', { key: 'is2', className: sepCls }),
-          h('button', { key: 'ib', type: 'button', className: btnCls + (fmtState.bold ? ' on' : ''), style: { fontWeight: 700, padding: '0 5px' }, title: '加粗（Ctrl+B）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('bold') }, 'B'),
-          h('button', { key: 'ii', type: 'button', className: btnCls + (fmtState.italic ? ' on' : ''), style: { fontStyle: 'italic', padding: '0 5px' }, title: '斜体（Ctrl+I）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('italic') }, 'I'),
-          h('button', { key: 'iu', type: 'button', className: btnCls + (fmtState.underline ? ' on' : ''), style: { textDecoration: 'underline', padding: '0 5px' }, title: '下划线（Ctrl+U）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('underline') }, 'U'),
-          h('button', { key: 'is', type: 'button', className: btnCls + (fmtState.strike ? ' on' : ''), style: { textDecoration: 'line-through', padding: '0 5px' }, title: '删除线（Ctrl+Shift+X）', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => execCellFmt('strikeThrough') }, 'S'),
-          h(FontColorPickerButton, {
-            key: 'ifcol',
-            btnClassName: btnCls,
-            title: '单元格文字颜色',
-            onBeforeOpen: saveCellColorSelection,
-            onSelectColor: (hex) => execCellColor(hex),
-            onClearColor: () => execCellColor(null),
-          }),
-          h('span', { key: 'is3', className: sepCls }),
-          ...(['left', 'center', 'right'] as TableCellAlign[]).map((al) => h('button', {
-            key: 'tal-' + al,
-            type: 'button',
-            className: btnCls + (curCellAlign === al ? ' on' : ''),
-            style: { padding: '0 5px' },
-            title: al === 'left' ? '单元格左对齐（Ctrl+L）' : al === 'center' ? '单元格居中（Ctrl+E）' : '单元格右对齐（Ctrl+R）',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: () => setSelectedAlign(al),
-          }, al === 'left' ? '左' : al === 'center' ? '中' : '右')),
-          h('span', { key: 'is3b', className: sepCls }),
-          ...(['top', 'center', 'bottom'] as TableCellVAlign[]).map((va) => h('button', {
-            key: 'tval-' + va,
-            type: 'button',
-            className: btnCls + (curCellVAlign === va ? ' on' : ''),
-            style: { padding: '0 5px' },
-            title: va === 'top' ? '单元格靠顶对齐' : va === 'center' ? '单元格垂直居中' : '单元格靠底对齐',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: () => setSelectedVAlign(va),
-          }, va === 'top' ? '顶' : va === 'center' ? '垂中' : '底')),
-          h('span', { key: 'is4', className: sepCls }),
-          ...renderStyleAndSizeSelects('i'),
-          h('span', { key: 'is5', className: sepCls }),
-          renderDimensionsDropdown('i'),
-          renderExcelActions('if'),
-          props.onOpenModal != null
-            ? h('button', { key: 'imod', type: 'button', className: btnCls, title: '打开大窗口表格编辑器', onClick: props.onOpenModal }, '放大编辑')
-            : null,
-          ...(formFields.length > 0 ? [renderVarDropdown('f')] : []),
-          props.onRemove != null
-            ? h('button', { key: 'irm', type: 'button', className: btnCls + ' danger', onClick: props.onRemove }, '删除')
-            : null,
-          props.onDone != null
-            ? h('button', { key: 'idn', type: 'button', className: btnCls, title: '退出表格编辑（Esc）', onClick: props.onDone }, '完成')
-            : null,
-        ]),
+    ...renderUnifiedTableToolbarItems(),
   )
 
+  const isTablePainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'table-cell'
   return h('div', {
-    className: (props.mode === 'inline' ? 'sw-be-tbl-active' : 'sw-utbl-modal-inner') + (rangeSelectMode ? ' range-mode' : ''),
+    className: (props.mode === 'inline' ? 'sw-be-tbl-active' : 'sw-utbl-modal-inner')
+      + (rangeSelectMode ? ' range-mode' : '')
+      + (isTablePainting ? ' is-format-painting' : ''),
     tabIndex: -1,
     onKeyDown: handleTableContainerKeyDown,
   },
@@ -2014,6 +2003,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                 style: {
                   ...(isHeader ? bdr.th : bdr.td),
                   ...cellBorderStylesOf(cell.borders),
+                  ...(cellPad != null ? { padding: cellPad } : {}),
                   verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
                   ...(align != null ? { textAlign: align } : {}),
                   ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, format?.body.westFont) } : {}),
@@ -2036,6 +2026,11 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                     e.preventDefault()
                     setExtent({ r: ri, c: ci })
                     return
+                  }
+                  const curFp = getFormatPainterState()
+                  if (curFp.mode !== 'off' && curFp.sample?.kind === 'table-cell') {
+                    e.preventDefault()
+                    painterBrushPendingRef.current = true
                   }
                   draggingRef.current = true
                   setAnchor({ r: ri, c: ci })

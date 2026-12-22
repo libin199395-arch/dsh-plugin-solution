@@ -10,18 +10,25 @@
  *  - 两种数据接入：直接传入 initialText（零等待）或 autoLoad: true（GET /artifact?...&full=1，含截断校验）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx } from '../doc-metrics.js'
 import type { DocFormatRecord } from '../formatlib.js'
+import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { matchStandalonePageRule } from '../imagepagerule.js'
 import { API, apiGet, apiPost } from './http.js'
-import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
+import { FORMAT_CHANGED_EVENT, headingPrefixOf, loadEffectiveFormat } from './doc-render.js'
 import { ArtPreview, type HighlightSpec } from './mdview.js'
 import { createEmptyMdTable, serializeMdTable, type MdTable } from './mdtable.js'
 import { RenderedBlockEditor, insertBlockAfter, replaceBlockSlice, type BlockImageUploadTarget, type EditableBlock } from './blockeditor.js'
+import { headingStyleOf } from './blockeditor-inline.js'
+import { parseEditableBlocks, splitEditableBlocksIntoSheets, type SheetSeg } from './blockparse.js'
 import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import { findAllMatchOffsets, replaceAllLiteral } from './search-modal.js'
 import { SvgEditorModal } from './svg-editor.js'
 import { VersionNoteModal } from './version-note.js'
 import { KnowledgeInsertModal } from './knowledge-project-modals.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName, usePaperWheelZoom } from './unified-doc-shell.js'
+import type { AiBlockChapterOption } from './ai-block-popover.js'
 import { resolveExternalArtifactSync } from './preview-draft-reconcile.js'
 
 export type ArtifactEditViewMode = 'view' | 'edit'
@@ -53,12 +60,45 @@ export function writeArtEditFullscreenPref(
 
 /** 与合稿预览（assemblepreview.ts）一致的 cm → px 换算比例（96dpi 下 1cm ≈ 37.795px） */
 const CM_PX = 37.795
+const ART_ZOOM_STEPS = [0.5, 0.65, 0.75, 0.85, 1, 1.15, 1.25, 1.5]
+const ART_ZOOM_MIN = 0.5
+const ART_ZOOM_MAX = 1.5
+
+function clampArtZoom(z: number): number {
+  if (!Number.isFinite(z)) return 1
+  return Math.max(ART_ZOOM_MIN, Math.min(ART_ZOOM_MAX, Math.round(z * 100) / 100))
+}
+
+function computeSectionHeadingPrefix(fmt: DocFormatRecord | null, level: number, rawNum: string): string {
+  const numStr = rawNum.trim()
+  if (numStr === '') return ''
+  if (fmt?.headingNumbering === 'none') return ''
+  if (fmt?.headingNumbering != null && /^\d+(?:\.\d+)*$/.test(numStr)) {
+    const parts = numStr.split('.').map((x) => Math.max(1, Number(x) || 1))
+    return headingPrefixOf(fmt.headingNumbering, Math.max(1, Math.min(9, level)), parts)
+  }
+  return numStr + ' '
+}
 
 export interface ArtifactEditModalProps {
   dir: string
   nodeId: string
   title: string
   sub?: string
+  /** 可选：当前节点的真实章节编号（如 "3.2.1"，优先级高于 chapterNum） */
+  headingNum?: string
+  /** 可选：当前节点的标题层级 1..9（缺省由 GET /artifact 或 headingNum 段数推断） */
+  headingLevel?: number
+  /** 可选：当前节点标题原文（用于首张 A4 纸顶节标题头展示与原地改名） */
+  nodeTitle?: string
+  /** 可选：原地修改节点标题成功后的回调（用于父组件同步刷新树与详情栏） */
+  onNodeTitleSaved?: (nextTitle: string) => void
+  /** 可选：当前节点的真实章节编号（如 "3.2.1"，缺省由 GET /artifact 元数据补充） */
+  chapterNum?: string
+  /** 可选：当前节点所在顶层章内在它之前的图数量偏移（缺省由 GET /artifact 元数据补充） */
+  figureOffset?: number
+  /** 可选：当前节点所在顶层章内在它之前的表数量偏移（缺省由 GET /artifact 元数据补充） */
+  tableOffset?: number
   /** 方式 1：直接传入已有正文（零等待） */
   initialText?: string
   /** 可选：与 initialText 对应的磁盘基线 SHA-1（未传时不强传 expectedSha1 以保兼容） */
@@ -160,6 +200,41 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   })
 
   const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  const [chapters, setChapters] = useState<AiBlockChapterOption[]>([])
+  const [loadedCapMeta, setLoadedCapMeta] = useState<{
+    headingNum?: string
+    headingLevel?: number
+    nodeTitle?: string
+    figureOffset?: number
+    tableOffset?: number
+  } | null>(null)
+  const normalizeCleanTitle = (raw: string): string => {
+    const trimmed = raw.trim()
+    if (trimmed === '') return ''
+    return stripLeadingHeadingNumber(trimmed).trim() || trimmed
+  }
+  const fallbackTitleFromSub = useMemo(() => {
+    const rawSub = (props.sub ?? '').trim()
+    if (rawSub === '') return ''
+    return (rawSub.split('·')[0] ?? '').trim()
+  }, [props.sub])
+  const serverRawNodeTitle = (props.nodeTitle ?? '').trim() !== ''
+    ? props.nodeTitle!.trim()
+    : ((loadedCapMeta?.nodeTitle ?? '').trim() !== '' ? loadedCapMeta!.nodeTitle!.trim() : fallbackTitleFromSub)
+  const serverCleanNodeTitle = normalizeCleanTitle(serverRawNodeTitle)
+  const [origNodeTitle, setOrigNodeTitle] = useState<string>(() => serverCleanNodeTitle)
+  const [draftNodeTitle, setDraftNodeTitle] = useState<string>(() => serverCleanNodeTitle)
+  const origNodeTitleRef = useRef<string>(origNodeTitle)
+  origNodeTitleRef.current = origNodeTitle
+  const draftNodeTitleRef = useRef<string>(draftNodeTitle)
+  draftNodeTitleRef.current = draftNodeTitle
+  const [editingTitle, setEditingTitle] = useState<{ origTitle: string; draft: string } | null>(null)
+  const editingTitleRef = useRef<{ origTitle: string; draft: string } | null>(editingTitle)
+  editingTitleRef.current = editingTitle
+  const titleInputRef = useRef<HTMLInputElement | null>(null)
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const [fitWidthMode, setFitWidthMode] = useState<boolean>(false)
+  const canvasRef = useRef<HTMLDivElement | null>(null)
   const [imgBusy, setImgBusy] = useState(false)
   const [localMediaRev, setLocalMediaRev] = useState(0)
   const mediaRev = (props.mediaRev ?? 0) + localMediaRev
@@ -171,13 +246,12 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     insertAfterBlock?: EditableBlock | null
   } | null>(null)
   const [, setHistTick] = useState(0)
-  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
 
   const workRef = useRef<HTMLDivElement | null>(null)
   const editFindInRef = useRef<HTMLInputElement | null>(null)
   const editRepInRef = useRef<HTMLInputElement | null>(null)
-  const undoStackRef = useRef<string[]>([])
-  const redoStackRef = useRef<string[]>([])
+  const undoStackRef = useRef<Array<{ md: string; title: string }>>([])
+  const redoStackRef = useRef<Array<{ md: string; title: string }>>([])
   const draftRef = useRef<string>(draft)
   draftRef.current = draft
   const baseSha1Ref = useRef<string | undefined>(autoLoad ? undefined : props.initialSha1)
@@ -195,6 +269,11 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       void loadEffectiveFormat(props.dir, true).then((f) => { if (alive) setDocFormat(f) })
     }
     if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    void apiGet<{ ok?: boolean; chapters?: AiBlockChapterOption[] }>(
+      API + '/deliverables?project=' + encodeURIComponent(props.dir),
+    ).then((j) => {
+      if (alive && j.ok === true && Array.isArray(j.chapters)) setChapters(j.chapters)
+    }).catch(() => { /* ignore */ })
     return () => {
       alive = false
       if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
@@ -219,11 +298,31 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     setLoadErr('')
     setTruncated(false)
     setConflictState(null)
-    void apiGet<{ ok?: boolean; text?: string; sha1?: string; truncated?: boolean; error?: string }>(
+    void apiGet<{
+      ok?: boolean
+      text?: string
+      sha1?: string
+      truncated?: boolean
+      error?: string
+      headingNum?: string
+      headingLevel?: number
+      nodeTitle?: string
+      chapterFigureOffset?: number
+      chapterTableOffset?: number
+    }>(
       API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&full=1',
     )
       .then((j) => {
         if (!alive) return
+        if (j.headingNum != null || j.headingLevel != null || j.nodeTitle != null || j.chapterFigureOffset != null || j.chapterTableOffset != null) {
+          setLoadedCapMeta({
+            ...(typeof j.headingNum === 'string' && j.headingNum !== '' ? { headingNum: j.headingNum } : {}),
+            ...(typeof j.headingLevel === 'number' && Number.isFinite(j.headingLevel) ? { headingLevel: Math.max(1, Math.min(9, Math.floor(j.headingLevel))) } : {}),
+            ...(typeof j.nodeTitle === 'string' && j.nodeTitle.trim() !== '' ? { nodeTitle: j.nodeTitle.trim() } : {}),
+            ...(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? { figureOffset: Math.max(0, Math.floor(j.chapterFigureOffset)) } : {}),
+            ...(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? { tableOffset: Math.max(0, Math.floor(j.chapterTableOffset)) } : {}),
+          })
+        }
         if (j.ok !== true || typeof j.text !== 'string') {
           setLoadErr(String(j.error ?? '读不到该节正文'))
           return
@@ -238,6 +337,15 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         draftRef.current = loadedText
         setDraft(loadedText)
         setEditOrig(loadedText)
+        if (typeof j.nodeTitle === 'string' && j.nodeTitle.trim() !== '') {
+          const cleanT = normalizeCleanTitle(j.nodeTitle)
+          origNodeTitleRef.current = cleanT
+          draftNodeTitleRef.current = cleanT
+          setOrigNodeTitle(cleanT)
+          setDraftNodeTitle(cleanT)
+        }
+        editingTitleRef.current = null
+        setEditingTitle(null)
         undoStackRef.current = []
         redoStackRef.current = []
         const q = (props.initialQuery ?? '').trim()
@@ -260,6 +368,136 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       })
     return () => { alive = false }
   }, [autoLoad, props.dir, props.nodeId])
+
+  // 方式 1（直传 initialText）且未显式提供偏移元数据时，轻量拉取一次本节真实章节号与同章前序图表计数
+  useEffect(() => {
+    if (autoLoad) return
+    if (props.dir === '' || props.nodeId === '') return
+    const hasHeading = ((props.headingNum ?? props.chapterNum ?? '').trim() !== '')
+    const hasTitle = (props.nodeTitle ?? '').trim() !== ''
+    if (props.figureOffset != null && props.tableOffset != null && hasHeading && hasTitle && props.headingLevel != null) return
+    let alive = true
+    void apiGet<{
+      ok?: boolean
+      headingNum?: string
+      headingLevel?: number
+      nodeTitle?: string
+      chapterFigureOffset?: number
+      chapterTableOffset?: number
+    }>(
+      API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&meta=1',
+    )
+      .then((j) => {
+        if (!alive || j.ok !== true) return
+        setLoadedCapMeta({
+          ...(typeof j.headingNum === 'string' && j.headingNum !== '' ? { headingNum: j.headingNum } : {}),
+          ...(typeof j.headingLevel === 'number' && Number.isFinite(j.headingLevel) ? { headingLevel: Math.max(1, Math.min(9, Math.floor(j.headingLevel))) } : {}),
+          ...(typeof j.nodeTitle === 'string' && j.nodeTitle.trim() !== '' ? { nodeTitle: j.nodeTitle.trim() } : {}),
+          ...(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? { figureOffset: Math.max(0, Math.floor(j.chapterFigureOffset)) } : {}),
+          ...(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? { tableOffset: Math.max(0, Math.floor(j.chapterTableOffset)) } : {}),
+        })
+      })
+      .catch(() => { /* 元数据缺失时安全降级 */ })
+    return () => { alive = false }
+  }, [autoLoad, props.dir, props.nodeId, props.headingNum, props.chapterNum, props.headingLevel, props.nodeTitle, props.figureOffset, props.tableOffset])
+
+  const effectiveChapterNum = (props.headingNum ?? '').trim() !== ''
+    ? props.headingNum
+    : ((props.chapterNum ?? '').trim() !== '' ? props.chapterNum : loadedCapMeta?.headingNum)
+  const effectiveFigureOffset = props.figureOffset ?? loadedCapMeta?.figureOffset ?? 0
+  const effectiveTableOffset = props.tableOffset ?? loadedCapMeta?.tableOffset ?? 0
+  const effectiveHeadingLevel = props.headingLevel
+    ?? loadedCapMeta?.headingLevel
+    ?? ((effectiveChapterNum ?? '').trim() !== '' && /^\d+(?:\.\d+)*$/.test(String(effectiveChapterNum).trim())
+      ? Math.max(1, Math.min(9, String(effectiveChapterNum).trim().split('.').length))
+      : 1)
+  useEffect(() => {
+    if (saveBusy) return
+    if (serverCleanNodeTitle === '') return
+    if (draftNodeTitleRef.current === origNodeTitleRef.current && serverCleanNodeTitle !== origNodeTitleRef.current) {
+      origNodeTitleRef.current = serverCleanNodeTitle
+      draftNodeTitleRef.current = serverCleanNodeTitle
+      setOrigNodeTitle(serverCleanNodeTitle)
+      setDraftNodeTitle(serverCleanNodeTitle)
+    }
+  }, [serverCleanNodeTitle, saveBusy])
+  const effectiveNodeTitle = draftNodeTitle !== '' ? draftNodeTitle : serverCleanNodeTitle
+
+  const effPaperSize = normalizeDocPaperSize(docFormat?.page?.size)
+  const effOrientation = normalizeDocOrientation(docFormat?.page?.orientation)
+
+  const allSheetSegs = useMemo(() => {
+    if (isMobile) return [] as SheetSeg<EditableBlock>[]
+    const blocks = parseEditableBlocks(draft)
+    const rules = docFormat?.image?.pageRules
+    return splitEditableBlocksIntoSheets(blocks, {
+      initialPaperSize: effPaperSize,
+      initialOrientation: effOrientation,
+      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, rules),
+      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, rules),
+      mapItem: (blk) => blk,
+    })
+  }, [isMobile, draft, docFormat, effPaperSize, effOrientation])
+
+  const viewSheets = useMemo(() => {
+    if (isMobile || editView !== 'view') return [] as Array<{
+      seg: SheetSeg<EditableBlock>
+      md: string
+      figOffset: number
+      tblOffset: number
+    }>
+    let runningFig = effectiveFigureOffset
+    let runningTbl = effectiveTableOffset
+    return allSheetSegs.map((seg) => {
+      const figOffset = runningFig
+      const tblOffset = runningTbl
+      for (const blk of seg.items) {
+        if (blk.kind === 'caption') {
+          if (blk.tag === '图') runningFig += 1
+          else runningTbl += 1
+        }
+      }
+      return {
+        seg,
+        md: seg.items.map((blk) => blk.raw).join('\n\n'),
+        figOffset,
+        tblOffset,
+      }
+    })
+  }, [isMobile, editView, allSheetSegs, effectiveFigureOffset, effectiveTableOffset])
+
+  const maxSheetWidthPx = useMemo(() => {
+    let maxW = resolvePaperSizePx(effPaperSize, effOrientation).widthPx
+    for (const seg of allSheetSegs) {
+      const w = resolvePaperSizePx(seg.paperSize, seg.orientation).widthPx
+      if (w > maxW) maxW = w
+    }
+    return maxW
+  }, [allSheetSegs, effPaperSize, effOrientation])
+
+  const computeFitWidthZoom = (): number => {
+    const el = canvasRef.current
+    const availW = el != null && el.clientWidth > 120 ? el.clientWidth - 48 : 820
+    return clampArtZoom(availW / maxSheetWidthPx)
+  }
+
+  useEffect(() => {
+    if (!fitWidthMode || isMobile || typeof window === 'undefined') return
+    const sync = (): void => setPaperZoom(computeFitWidthZoom())
+    sync()
+    window.addEventListener('resize', sync)
+    return () => { window.removeEventListener('resize', sync) }
+  }, [fitWidthMode, isMobile, isFullscreen, maxSheetWidthPx])
+
+  // Ctrl + 鼠标滚轮平滑缩放 A4 纸面（桌面端，复用全局统一 Hook）
+  usePaperWheelZoom(canvasRef, {
+    enabled: !isMobile,
+    onZoomDelta: (delta) => {
+      setFitWidthMode(false)
+      setPaperZoom((z) => clampArtZoom(z + delta))
+    },
+    deps: [loading, editView],
+  })
 
   // 方式 1（!autoLoad）：用户尚未手改时，若外部 initialText / initialSha1 因助手落盘刷新则静默同步；
   // 若用户已有未保存手改，保留草稿与原 baseSha1Ref.current，由保存时触发 409 ARTIFACT_CONFLICT 冲突栏。
@@ -317,43 +555,66 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     setEditFindIdx(nextIdx)
   }
 
-  const pushUndoSnapshot = (text: string): void => {
+  const pushUndoSnapshot = (snap: { md: string; title: string }): void => {
     const stack = undoStackRef.current
     const top = stack[stack.length - 1]
-    if (top != null && top === text) return
-    stack.push(text)
+    if (top != null && top.md === snap.md && top.title === snap.title) return
+    stack.push(snap)
     if (stack.length > 80) stack.shift()
     redoStackRef.current = []
     setHistTick((t) => t + 1)
   }
 
+  const commitNodeTitleEdit = (cur: { origTitle: string; draft: string } | null = editingTitleRef.current): boolean => {
+    if (cur == null) return false
+    editingTitleRef.current = null
+    setEditingTitle(null)
+    const nextTitle = normalizeCleanTitle(cur.draft)
+    if (nextTitle === '') return false
+    const curNodeTitle = draftNodeTitleRef.current
+    if (nextTitle === curNodeTitle) return false
+    pushUndoSnapshot({ md: draftRef.current, title: curNodeTitle })
+    draftNodeTitleRef.current = nextTitle
+    setDraftNodeTitle(nextTitle)
+    setSaveErr('')
+    return true
+  }
+
+  const flushEditingTitleSync = (): boolean => commitNodeTitleEdit(editingTitleRef.current)
+
   const applyDraftEdit = (nextText: string): void => {
     const cur = draftRef.current
     if (nextText === cur) return
-    pushUndoSnapshot(cur)
+    pushUndoSnapshot({ md: cur, title: draftNodeTitleRef.current })
     draftRef.current = nextText
     setDraft(nextText)
   }
 
   const undoEdit = (): void => {
     editorFlushRef.current?.()
+    flushEditingTitleSync()
     const stack = undoStackRef.current
     if (stack.length === 0) return
     const prev = stack.pop()!
-    redoStackRef.current.push(draftRef.current)
-    draftRef.current = prev
-    setDraft(prev)
+    redoStackRef.current.push({ md: draftRef.current, title: draftNodeTitleRef.current })
+    draftRef.current = prev.md
+    setDraft(prev.md)
+    draftNodeTitleRef.current = prev.title
+    setDraftNodeTitle(prev.title)
     setHistTick((t) => t + 1)
   }
 
   const redoEdit = (): void => {
     editorFlushRef.current?.()
+    flushEditingTitleSync()
     const stack = redoStackRef.current
     if (stack.length === 0) return
     const next = stack.pop()!
-    undoStackRef.current.push(draftRef.current)
-    draftRef.current = next
-    setDraft(next)
+    undoStackRef.current.push({ md: draftRef.current, title: draftNodeTitleRef.current })
+    draftRef.current = next.md
+    setDraft(next.md)
+    draftNodeTitleRef.current = next.title
+    setDraftNodeTitle(next.title)
     setHistTick((t) => t + 1)
   }
 
@@ -363,7 +624,8 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     const idx = editSafeIdx
     const [start, end] = matches[idx]
     const nextDraft = draft.slice(0, start) + editRepText + draft.slice(end)
-    pushUndoSnapshot(draft)
+    pushUndoSnapshot({ md: draft, title: draftNodeTitleRef.current })
+    draftRef.current = nextDraft
     setDraft(nextDraft)
     const nextMatches = findAllMatchOffsets(nextDraft, editFindQ, editFindCase)
     if (nextMatches.length === 0) {
@@ -380,7 +642,8 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     if (editFindQ === '') return
     const { next, count } = replaceAllLiteral(draft, editFindQ, editRepText, editFindCase)
     if (count === 0) return
-    pushUndoSnapshot(draft)
+    pushUndoSnapshot({ md: draft, title: draftNodeTitleRef.current })
+    draftRef.current = next
     setDraft(next)
     setEditFindIdx(0)
     props.toast('本节已替换 ' + String(count) + ' 处（保存后生效）')
@@ -457,8 +720,11 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const requestClose = (): void => {
     if (saveBusy) return
     editorFlushRef.current?.()
+    flushEditingTitleSync()
     if (askCancel) { setAskCancel(false); return }
-    if (draftRef.current !== editOrig) { setAskCancel(true); return }
+    const dirtyBody = draftRef.current !== editOrig
+    const dirtyTitle = props.nodeId !== '' && draftNodeTitleRef.current !== origNodeTitleRef.current
+    if (dirtyBody || dirtyTitle) { setAskCancel(true); return }
     props.onClose()
   }
 
@@ -497,14 +763,46 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     }
   }
 
+  const saveNodeTitleToServer = async (nextTitle: string): Promise<boolean> => {
+    try {
+      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
+        dialog: props.dir,
+        id: props.nodeId,
+        fields: { title: nextTitle },
+        syncMergedParent: true,
+      })
+      if (j.ok !== true) {
+        setSaveErr('修改标题失败：' + String(j.error ?? '未知错误'))
+        return false
+      }
+      origNodeTitleRef.current = nextTitle
+      setOrigNodeTitle(nextTitle)
+      props.onNodeTitleSaved?.(nextTitle)
+      return true
+    } catch (e: unknown) {
+      setSaveErr('修改标题失败：' + (e instanceof Error ? e.message : String(e)))
+      return false
+    }
+  }
+
   const commitSaveContent = async (note: string, opts?: { forceOverwrite?: boolean }): Promise<boolean> => {
     if (saveBusy || loading || truncated || loadErr !== '') return false
     editorFlushRef.current?.()
+    flushEditingTitleSync()
     const latestDraft = draftRef.current
     if (latestDraft.trim() === '') { setSaveErr('内容为空，不能保存（空白产物等于未产出）'); return false }
     setSaveBusy(true)
     setSaveErr('')
     try {
+      const latestTitle = draftNodeTitleRef.current
+      const titleDirty = props.nodeId !== '' && latestTitle !== origNodeTitleRef.current
+      if (titleDirty) {
+        const titleOk = await saveNodeTitleToServer(latestTitle)
+        if (!titleOk) {
+          setNoteModalOpen(false)
+          return false
+        }
+      }
       const trimmedNote = note.trim()
       const expectedSha1 = baseSha1Ref.current
       const j = await apiPost<{
@@ -543,10 +841,16 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       }
       setConflictState(null)
       setEditOrig(latestDraft)
+      undoStackRef.current = []
+      redoStackRef.current = []
+      setHistTick((t) => t + 1)
+      setAskCancel(false)
       setNoteModalOpen(false)
       const msg = props.savedToastText != null
         ? props.savedToastText(j)
-        : (j.unchanged === true ? '内容没有变化，未新建版本' : '已保存为 v' + String(j.n) + '（新版本，确认已取消）')
+        : (j.unchanged === true
+          ? (titleDirty ? '已更新标题' : '内容没有变化，未新建版本')
+          : '已保存为 v' + String(j.n) + '（新版本，确认已取消）')
       props.toast(msg)
       props.onSavedResult?.({ text: latestDraft, n: j.n, unchanged: j.unchanged })
       props.onSaved()
@@ -563,12 +867,36 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const saveContent = (): void => {
     if (saveBusy || loading || truncated || loadErr !== '') return
     editorFlushRef.current?.()
+    flushEditingTitleSync()
     const latestDraft = draftRef.current
-    if (latestDraft.trim() === '') { setSaveErr('内容为空，不能保存（空白产物等于未产出）'); return }
-    if (latestDraft === editOrig) {
+    const latestTitle = draftNodeTitleRef.current
+    const titleDirty = props.nodeId !== '' && latestTitle !== origNodeTitleRef.current
+    const bodyDirty = latestDraft !== editOrig
+    if (!bodyDirty && !titleDirty) {
       props.toast('内容没有变化，未新建版本')
       return
     }
+    if (titleDirty && !bodyDirty) {
+      setSaveBusy(true)
+      setSaveErr('')
+      setConflictState(null)
+      void (async () => {
+        try {
+          const ok = await saveNodeTitleToServer(latestTitle)
+          if (!ok) return
+          undoStackRef.current = []
+          redoStackRef.current = []
+          setHistTick((t) => t + 1)
+          setAskCancel(false)
+          props.toast('已更新标题')
+          props.onSaved()
+        } finally {
+          setSaveBusy(false)
+        }
+      })()
+      return
+    }
+    if (latestDraft.trim() === '') { setSaveErr('内容为空，不能保存（空白产物等于未产出）'); return }
     setSaveErr('')
     setConflictState(null)
     setNoteModalOpen(true)
@@ -578,6 +906,11 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     if (typeof document !== 'undefined' && document.querySelector('.sw-be-ctx') != null) return
     if (svgEditRel !== '') return
     if (noteModalOpen) { if (!saveBusy) setNoteModalOpen(false); return }
+    if (editingTitleRef.current != null) {
+      editingTitleRef.current = null
+      setEditingTitle(null)
+      return
+    }
     if (tableModal != null) { setTableModal(null); return }
     if (editFindOpen) {
       setEditFindOpen(false)
@@ -711,6 +1044,105 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     ],
   })
 
+  const isTitleDirty = props.nodeId !== '' && draftNodeTitle !== origNodeTitle
+  const isBodyDirty = draft !== editOrig
+  const isDirty = isBodyDirty || isTitleDirty
+  const canDiscard = isDirty || undoStackRef.current.length > 0 || redoStackRef.current.length > 0
+  const saveBtnLabel = props.saveLabel ?? '保存修改'
+
+  const discardChanges = (): void => {
+    if (saveBusy) return
+    editorFlushRef.current?.()
+    flushEditingTitleSync()
+    draftRef.current = editOrig
+    setDraft(editOrig)
+    draftNodeTitleRef.current = origNodeTitleRef.current
+    setDraftNodeTitle(origNodeTitleRef.current)
+    undoStackRef.current = []
+    redoStackRef.current = []
+    setHistTick((t) => t + 1)
+    setSaveErr('')
+    setAskCancel(false)
+    setConflictState(null)
+    props.toast('已放弃未保存修改')
+  }
+
+  const canRenderSectionHeading = props.dir !== '' && props.nodeId !== '' && effectiveNodeTitle !== ''
+  const sectionHeadingEl = (() => {
+    if (!canRenderSectionHeading) return null
+    const lv = Math.max(1, Math.min(9, effectiveHeadingLevel))
+    const pfx = computeSectionHeadingPrefix(docFormat, lv, String(effectiveChapterNum ?? ''))
+    const displayTxt = pfx !== '' ? stripLeadingHeadingNumber(effectiveNodeTitle) : effectiveNodeTitle
+    const hStyle = headingStyleOf(docFormat, lv) ?? {
+      fontSize: String(Math.max(12, 22 - (lv - 1) * 2)) + 'pt',
+      fontWeight: 700,
+      marginTop: '8pt',
+      marginBottom: '6pt',
+    }
+    const canEditHeading = editView === 'edit' && props.dir !== '' && props.nodeId !== ''
+    const isEditingNow = canEditHeading && editingTitle != null
+    const hAlign = (hStyle.textAlign as 'left' | 'center' | 'right' | 'justify' | undefined) ?? (lv === 1 ? 'center' : 'left')
+    return h('div', {
+      className: 'sw-ap-h sw-ap-h' + String(Math.min(6, lv))
+        + (canEditHeading && !isEditingNow ? ' sw-ap-h-editable' : '')
+        + (isEditingNow ? ' sw-ap-h-editing' : ''),
+      'data-node-heading': '1',
+      style: { ...hStyle, marginTop: 0 },
+      title: canEditHeading && !isEditingNow ? '点击原地修改本节标题名称' : undefined,
+      onClick: canEditHeading && !isEditingNow
+        ? (e: { stopPropagation(): void }) => {
+          if (typeof window !== 'undefined' && (window.getSelection?.()?.toString().trim() ?? '') !== '') return
+          e.stopPropagation()
+          editorFlushRef.current?.()
+          const nextEdit = { origTitle: displayTxt, draft: displayTxt }
+          editingTitleRef.current = nextEdit
+          setEditingTitle(nextEdit)
+          if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(() => { titleInputRef.current?.focus(); titleInputRef.current?.select() })
+          }
+        }
+        : (isEditingNow ? (e: { stopPropagation(): void }) => e.stopPropagation() : undefined),
+    },
+      pfx !== '' ? h('span', { key: 'hp', className: 'sw-ap-h-num', 'data-be-prefix': 'true' }, pfx) : null,
+      isEditingNow
+        ? h('input', {
+          key: 'ht-in',
+          ref: titleInputRef,
+          type: 'text',
+          className: 'sw-ap-h-input',
+          value: editingTitle.draft,
+          'aria-label': '修改本节标题名称',
+          style: { textAlign: hAlign },
+          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          onInput: (e: { target: { value: string } }) => {
+            const v = e.target.value
+            if (editingTitleRef.current != null) {
+              editingTitleRef.current = { ...editingTitleRef.current, draft: v }
+            }
+            setEditingTitle((prev) => (prev != null ? { ...prev, draft: v } : prev))
+          },
+          onBlur: () => { commitNodeTitleEdit() },
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              e.stopPropagation()
+              commitNodeTitleEdit()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              editingTitleRef.current = null
+              setEditingTitle(null)
+            }
+          },
+        })
+        : h('span', { key: 'ht' }, displayTxt),
+    )
+  })()
+
+  const paperZoomStyle: Record<string, string | number> | undefined = !isMobile && paperZoom !== 1
+    ? { zoom: paperZoom }
+    : undefined
+
   const headControls = isMobile
     ? h(HScrollBar, { className: 'sw-edhead-acts-hs', innerClassName: 'sw-edhead-acts is-mobile', size: 'sub', fadeBg: '#ffffff' },
       h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '视图模式' },
@@ -718,7 +1150,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           type: 'button',
           className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
           title: '纯净渲染成品浏览态',
-          onClick: () => setEditView('view'),
+          onClick: () => { flushEditingTitleSync(); setEditView('view') },
         }, '浏览'),
         h('button', {
           type: 'button',
@@ -764,7 +1196,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           type: 'button',
           className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
           title: '切换为纯净渲染成品浏览态（隐藏编辑框与悬浮条）',
-          onClick: () => setEditView('view'),
+          onClick: () => { flushEditingTitleSync(); setEditView('view') },
         }, '浏览'),
         h('button', {
           type: 'button',
@@ -773,6 +1205,43 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           onClick: () => setEditView('edit'),
         }, '编辑'),
       ),
+      h(UnifiedPaperZoomBar, {
+        zoom: paperZoom,
+        fitWidthActive: fitWidthMode,
+        steps: ART_ZOOM_STEPS,
+        min: ART_ZOOM_MIN,
+        max: ART_ZOOM_MAX,
+        onFitWidth: () => {
+          setFitWidthMode(true)
+          setPaperZoom(computeFitWidthZoom())
+        },
+        onChangeZoom: (next) => {
+          setFitWidthMode(false)
+          setPaperZoom(clampArtZoom(next))
+        },
+        ariaLabel: '纸面缩放控制',
+        selectAriaLabel: '纸面缩放比例',
+      }),
+      editView === 'view' && (isDirty || saveErr !== '')
+        ? [
+          h('button', {
+            key: 'view-discard',
+            type: 'button',
+            className: 'sw-mini',
+            disabled: !canDiscard || saveBusy,
+            title: '放弃所有未保存改动并恢复为打开时的基线版本',
+            onClick: discardChanges,
+          }, '放弃修改'),
+          h('button', {
+            key: 'view-save',
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: saveBusy || loading || loadErr !== '',
+            title: saveBtnLabel + '（Ctrl+S）',
+            onClick: () => { void saveContent() },
+          }, h(UiIcon, { name: 'save' }), saveBusy ? '保存中…' : saveBtnLabel),
+        ]
+        : null,
       h('button', {
         type: 'button',
         className: 'sw-mini',
@@ -815,8 +1284,37 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       ),
     )
 
-  const editorBody = h('div', { className: 'sw-art-editmodal' },
-    isMobile && saveErr !== ''
+  const editorBody = h(UnifiedDocRibbon, {
+    active: !loading && loadErr === '' && editView === 'edit',
+    isMobile,
+    variant: 'editor',
+    canUndo: undoStackRef.current.length > 0,
+    canRedo: redoStackRef.current.length > 0,
+    onUndo: undoEdit,
+    onRedo: redoEdit,
+    discard: !isMobile
+      ? {
+        key: 'ribbon-discard',
+        disabled: !canDiscard || saveBusy,
+        title: '放弃未保存改动并恢复到初始基线',
+        onClick: discardChanges,
+      }
+      : undefined,
+    save: !isMobile
+      ? {
+        key: 'ribbon-save',
+        label: saveBusy ? '保存中…' : saveBtnLabel,
+        icon: h(UiIcon, { name: 'save' }),
+        disabled: saveBusy || loading || loadErr !== '',
+        title: saveBtnLabel + '（Ctrl+S）',
+        onClick: () => { void saveContent() },
+      }
+      : undefined,
+    ariaLabel: '正文与表格格式工具栏',
+    slotAriaLabel: '正文与表格格式按钮区',
+    floatAriaLabel: '自由悬浮格式工具栏',
+    render: (ribbon) => h('div', { className: 'sw-art-editmodal' },
+    saveErr !== ''
       ? h('div', { className: 'sw-artedit-moberr', role: 'alert' }, saveErr)
       : null,
     conflictState != null
@@ -947,101 +1445,153 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           : null,
       )
       : null,
-    !loading && loadErr === '' && editView === 'edit'
-      ? h('div', { className: 'sw-ed-ribbon', role: 'region', 'aria-label': '正文与表格格式工具栏' },
-        h('div', { className: 'sw-ribbon-slot', ref: setRibbonSlotEl }),
-        h('span', { className: 'sw-ribbon-div' }),
-        h('div', { className: 'sw-ribbon-fixed-r' },
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: undoStackRef.current.length === 0,
-            title: '撤销上一步编辑（Ctrl+Z）',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: undoEdit,
-          }, '↶ 撤销'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: redoStackRef.current.length === 0,
-            title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: redoEdit,
-          }, '↷ 重做'),
-        ),
-      )
-      : null,
+    ribbon.topRibbonEl,
     loading
       ? h('div', { className: 'sw-vempty', style: { padding: '24px', textAlign: 'center' } }, '正在加载正文…')
       : loadErr !== ''
         ? h('div', { className: 'sw-warn', style: { margin: '14px' } }, loadErr)
         : h('div', { className: 'sw-edwork', ref: workRef },
           editView === 'edit'
-            ? h('div', { className: 'sw-edpane-prev is-paper-canvas' },
-              h(RenderedBlockEditor, {
-                value: draft,
-                onChange: (next: string) => applyDraftEdit(next),
-                flushRef: editorFlushRef,
-                dir: props.dir,
-                rev: mediaRev,
-                format: docFormat,
-                highlight: activeHlSpec,
-                toolbarPortalTarget: ribbonSlotEl,
-                ...(isMobile
-                  ? {}
-                  : {
-                    paperVisual: {
-                      enabled: true,
-                      initialOrientation: 'portrait',
-                      alwaysSheet: true,
-                      standalone: true,
-                      padStyle,
-                    },
-                  }),
-                focusQuery: initQ !== '' ? initQ : undefined,
-                focusSeq: blockFocusSeq,
-                toast: props.toast,
-                onSave: () => { void saveContent() },
-                onPreview: props.onPreviewImage,
-                onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
-                  setTableModal({ initial: tbl, range })
-                },
-                onInsertTableAfter: (block: EditableBlock | null) => {
-                  setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
-                },
-                onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
-                onEditSvg: (rel: string) => setSvgEditRel(rel),
-                imgBusy,
-                onBackfill: props.onBackfill,
-              }),
+            ? h('div', { className: 'sw-edpane-prev is-paper-canvas', ref: canvasRef },
+              h('div', { style: paperZoomStyle },
+                h(RenderedBlockEditor, {
+                  value: draft,
+                  onChange: (next: string) => applyDraftEdit(next),
+                  flushRef: editorFlushRef,
+                  dir: props.dir,
+                  rev: mediaRev,
+                  format: docFormat,
+                  chapterNum: effectiveChapterNum,
+                  chapters,
+                  figureOffset: effectiveFigureOffset,
+                  tableOffset: effectiveTableOffset,
+                  highlight: activeHlSpec,
+                  toolbarPortalTarget: ribbon.portalTarget,
+                  ...(isMobile
+                    ? {}
+                    : {
+                      paperVisual: {
+                        enabled: true,
+                        initialPaperSize: effPaperSize,
+                        initialOrientation: effOrientation,
+                        alwaysSheet: true,
+                        standalone: true,
+                        padStyle,
+                        firstSheetHeader: sectionHeadingEl,
+                      },
+                    }),
+                  focusQuery: initQ !== '' ? initQ : undefined,
+                  focusSeq: blockFocusSeq,
+                  toast: props.toast,
+                  onSave: () => { void saveContent() },
+                  onPreview: props.onPreviewImage,
+                  onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
+                    setTableModal({ initial: tbl, range })
+                  },
+                  onInsertTableAfter: (block: EditableBlock | null) => {
+                    setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
+                  },
+                  onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
+                  onEditSvg: (rel: string) => setSvgEditRel(rel),
+                  imgBusy,
+                  onBackfill: props.onBackfill,
+                }),
+              ),
             )
-            : h('div', { className: 'sw-edpane-prev' + (isMobile ? '' : ' is-paper-canvas') },
+            : h('div', { className: 'sw-edpane-prev' + (isMobile ? '' : ' is-paper-canvas'), ref: canvasRef },
               draft.trim() === ''
-                ? h('div', { className: 'sw-edpane-prev-empty' }, '当前正文为空，切换至「编辑」开始撰写')
+                ? (isMobile
+                  ? h('div', { className: 'sw-edpane-prev-empty' }, '当前正文为空，切换至「编辑」开始撰写')
+                  : h('div', { className: 'sw-be-sheets standalone', style: paperZoomStyle },
+                    h('div', { className: a4PaperClassName('sw-be-sheet', { paperSize: effPaperSize, landscape: effOrientation === 'landscape' }), style: padStyle },
+                      sectionHeadingEl,
+                      h('div', { className: 'sw-edpane-prev-empty' }, '当前正文为空，切换至「编辑」开始撰写'),
+                    ),
+                  ))
                 : isMobile
                   ? h(ArtPreview, {
                     text: draft,
                     dir: props.dir,
                     docFormat,
+                    chapterNum: effectiveChapterNum,
+                    figureOffset: effectiveFigureOffset,
+                    tableOffset: effectiveTableOffset,
                     onPreview: props.onPreviewImage,
                     rev: mediaRev,
                     highlight: activeHlSpec,
                   })
-                  : h('div', { className: 'sw-be-sheets standalone' },
-                    h('div', { className: 'sw-be-sheet', style: padStyle },
-                      h(ArtPreview, {
-                        text: draft,
-                        dir: props.dir,
-                        docFormat,
-                        density: 'paper',
-                        onPreview: props.onPreviewImage,
-                        rev: mediaRev,
-                        highlight: activeHlSpec,
-                      }),
-                    ),
+                  : h('div', { className: 'sw-be-sheets standalone', style: paperZoomStyle },
+                    ...(() => {
+                      const nodes: unknown[] = []
+                      for (let si = 0; si < viewSheets.length; si += 1) {
+                        const item = viewSheets[si]
+                        const seg = item.seg
+                        if (seg.divider != null) {
+                          const divBlk = seg.divider
+                          const isPb = divBlk.kind === 'pagebreak'
+                          const gapLabel = divBlk.kind === 'pagebreak'
+                            ? '分页符'
+                            : (divBlk.orientation === 'landscape'
+                              ? '分节 · 切换横向 (' + seg.paperSize + ' 横)'
+                              : '分节 · 切换纵向 (' + seg.paperSize + ' 纵)')
+                          nodes.push(h('div', {
+                            key: 'vgap-' + divBlk.id,
+                            className: 'sw-be-pagegap' + (isPb ? '' : ' is-section'),
+                          },
+                            h('div', { className: 'sw-be-pagegap-pill' },
+                              h('span', { className: 'sw-be-pagegap-lbl' }, gapLabel),
+                            ),
+                          ))
+                        } else if (si > 0 && seg.items.length > 0) {
+                          const autoLabel = seg.standaloneImage === true
+                            ? '自动分页 · ' + (seg.ruleLabel ?? '独立分页')
+                            : '自动恢复 · ' + (seg.paperSize === 'A3' ? 'A3 ' : 'A4 ') + (seg.orientation === 'landscape' ? '横向' : '纵向')
+                          nodes.push(h('div', {
+                            key: 'vgap-auto-' + String(si),
+                            className: 'sw-be-pagegap is-auto-rule' + (seg.standaloneImage === true ? ' is-section' : ''),
+                          },
+                            h('div', { className: 'sw-be-pagegap-pill' },
+                              h('span', { className: 'sw-be-pagegap-lbl' }, autoLabel),
+                            ),
+                          ))
+                        }
+                        if (seg.items.length === 0 && viewSheets.length > 1) continue
+                        nodes.push(h('div', {
+                          key: 'vsheet-' + String(si),
+                          className: a4PaperClassName('sw-be-sheet', {
+                            paperSize: seg.paperSize,
+                            landscape: seg.orientation === 'landscape',
+                            standaloneImage: seg.standaloneImage === true,
+                          }),
+                          style: padStyle,
+                        },
+                          si === 0 ? sectionHeadingEl : null,
+                          seg.standaloneImage === true && seg.ruleLabel != null
+                            ? h('div', { className: 'sw-be-sheet-badge' }, seg.ruleLabel)
+                            : null,
+                          item.md.trim() !== ''
+                            ? h(ArtPreview, {
+                              text: item.md,
+                              dir: props.dir,
+                              docFormat,
+                              chapterNum: effectiveChapterNum,
+                              figureOffset: item.figOffset,
+                              tableOffset: item.tblOffset,
+                              density: 'paper',
+                              onPreview: props.onPreviewImage,
+                              rev: mediaRev,
+                              highlight: activeHlSpec,
+                            })
+                            : null,
+                        ))
+                      }
+                      return nodes
+                    })(),
                   ),
             ),
         ),
+    ribbon.bottomRibbonEl,
+    ribbon.floatingCardEl,
     tableModal != null
       ? h(MdTableModal, {
         initial: tableModal.initial,
@@ -1090,10 +1640,10 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         onClose: () => setSvgEditRel(''),
       })
       : null,
-  )
+  ),
+  })
 
-  const footerWordCount = '当前 ' + String(draft.length) + ' 字'
-  const saveBtnLabel = props.saveLabel ?? '保存为新版本'
+  const desktopSubMeta = String(draft.length) + ' 字'
   const mobileTitle = (() => {
     const rawSub = (props.sub ?? '').trim()
     if (rawSub !== '') {
@@ -1114,7 +1664,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     key: 'art-edit',
     title: isMobile ? mobileTitle : props.title,
     sub: isMobile ? undefined : props.sub,
-    subMeta: isMobile ? h('span', null, mobileSubMeta) : undefined,
+    subMeta: h('span', null, isMobile ? mobileSubMeta : desktopSubMeta),
     wide: true,
     className: 'sw-sheet-artedit' + (isFullscreen ? ' is-fullscreen' : ''),
     wrapClassName: 'sw-artedit-fullwrap'
@@ -1125,15 +1675,5 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     onClose: requestClose,
     onEscape: handleEscape,
     headAction: headControls,
-    footer: isMobile
-      ? undefined
-      : h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-hint' }, footerWordCount),
-        h('span', { className: 'sw-grow' }),
-        saveErr !== '' ? h('span', { className: 'sw-warn' }, saveErr) : null,
-        h('button', { type: 'button', className: 'sw-btn', disabled: saveBusy, onClick: requestClose }, '取消'),
-        h('button', { type: 'button', className: 'sw-btn pri', disabled: saveBusy || loading || loadErr !== '', onClick: () => { void saveContent() } },
-          h(UiIcon, { name: 'save' }), saveBusy ? '保存中…' : saveBtnLabel),
-      ),
   }, editorBody)
 }

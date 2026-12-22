@@ -559,7 +559,7 @@ export function DeliverableLibraryModal(props: {
           h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
             createKind === 'ppt'
               ? '沉淀跨项目可复用的 PPT 汇报模板（支持 16:9 / 16:10 / 4:3）：支持导入 .pptx 或选风格主题新建，所有项目可一键选用。'
-              : '沉淀跨项目可复用的 Word 文档模板：纯自由排版，支持导入 .docx 或新建空白模板并插入表单变量与 AI 块。'),
+              : '沉淀跨项目可复用的 Word 文档模板：纯自由排版，支持导入 .docx 或新建空白模板并插入表单变量与 AI段落。'),
         ),
         items.length > 0
           ? h('button', {
@@ -659,7 +659,7 @@ export function DeliverableLibraryModal(props: {
             },
               h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '新建空白模板'),
               h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '从空白自由排版文档起步，可随时插入表单变量、动态表格与 ✨ AI 生成块。'),
+                '从空白自由排版文档起步，可随时插入表单变量、动态表格与 ✨ AI段落。'),
             ),
           ),
           panelMode === 'import'

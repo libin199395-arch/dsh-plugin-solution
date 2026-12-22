@@ -58,7 +58,7 @@ export const BILLING_CATEGORY_LABELS: Readonly<Record<BillingCategory, string>> 
   chat: '项目会话与助手',
   polish: 'AI 润色与改写',
   ppt: 'PPT 生成与拆页',
-  deliverable: '配套材料 AI 块',
+  deliverable: '配套材料 AI段落',
   title: '主题总结等后台',
   asr: '语音转文字 (ASR)',
 }

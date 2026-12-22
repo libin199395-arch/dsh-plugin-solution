@@ -23,6 +23,15 @@ import {
   normalizeImageRotate,
   type CoverAlign, type CoverOrientation, type ImageRotateDeg,
 } from './covermd.js'
+import {
+  OOXML_PR_CHANGE_TAGS,
+  extractDirectXmlChildren,
+  extractEffectiveDirectPropFromInner,
+  extractEffectiveOoxmlProp,
+  innerXmlOf,
+  stripOoxmlPrChanges,
+  stripXmlBlocks,
+} from './docparse.js'
 import { setCellFont } from './tablemerge.js'
 
 export interface CoverImportResult {
@@ -266,7 +275,7 @@ function extractXmlImages(xml: string): ExtractedXmlImage[] {
   const paraRe = /<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi
   const chunks = cleaned.match(paraRe) ?? [cleaned]
   for (const chunk of chunks) {
-    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i.exec(chunk)?.[1] ?? ''
+    const pPr = extractEffectiveOoxmlProp(chunk, 'w:pPr')
     const paraAlign = parseAlignVal(/<w:jc\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1])
 
     const blockRe = /<w:drawing\b[^>]*>[\s\S]*?<\/w:drawing>|<w:pict\b[^>]*>[\s\S]*?<\/w:pict>/gi
@@ -312,12 +321,13 @@ function extractXmlImages(xml: string): ExtractedXmlImage[] {
 
 /** 从 `<w:sectPr>` 选取生效的页眉/页脚关系 id（尊重 `<w:titlePg/>` 首页不同） */
 function pickSectRefIds(sectXml: string, refTag: 'w:headerReference' | 'w:footerReference'): string[] {
-  const titlePg = /<w:titlePg\b/i.test(sectXml)
+  const effectiveSect = stripOoxmlPrChanges(sectXml)
+  const titlePg = /<w:titlePg\b/i.test(effectiveSect)
   const re = new RegExp('<' + refTag + '\\b([^>]*)\\/?>', 'gi')
   let firstId: string | null = null
   let defaultId: string | null = null
   let m: RegExpExecArray | null
-  while ((m = re.exec(sectXml)) != null) {
+  while ((m = re.exec(effectiveSect)) != null) {
     const attrs = m[1]
     const type = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? 'default').toLowerCase()
     const rId = /\br:id\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? null
@@ -329,47 +339,19 @@ function pickSectRefIds(sectXml: string, refTag: 'w:headerReference' | 'w:footer
   return defaultId != null ? [defaultId] : (firstId != null ? [firstId] : [])
 }
 
-/** 提取 `word/document.xml` 里 `<w:body>` 直接子级的指定标签（跳过嵌套表格/文本框） */
-function extractDirectXmlChildren(parentXml: string, tagName: string): string[] {
-  const out: string[] = []
-  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
-  let depth = 0
-  let inStart = -1
-  let innerDepth = 0
-  let m: RegExpExecArray | null
-  while ((m = tagRe.exec(parentXml)) != null) {
-    const slash = m[1]
-    const name = m[2]
-    const selfClose = m[3]
-    if (inStart >= 0) {
-      if (slash === '' && selfClose === '') innerDepth += 1
-      else if (slash === '/') {
-        innerDepth -= 1
-        if (innerDepth === 0) {
-          out.push(parentXml.slice(inStart, m.index + m[0].length))
-          inStart = -1
-        }
-      }
-      continue
-    }
-    if (depth === 0 && slash === '' && name === tagName) {
-      if (selfClose === '/') out.push(m[0])
-      else { inStart = m.index; innerDepth = 1 }
-    } else if (slash === '' && selfClose === '') {
-      depth += 1
-    } else if (slash === '/' && depth > 0) {
-      depth -= 1
-    }
-  }
-  return out
-}
+const SKIP_COVER_PARA_CONTENT_TAGS: ReadonlySet<string> = new Set([
+  'w:pPr',
+  'w:txbxContent',
+  'w:del',
+  'w:moveFrom',
+  ...OOXML_PR_CHANGE_TAGS,
+])
 
-function innerXmlOf(elXml: string): string {
-  const openEnd = elXml.indexOf('>')
-  const closeStart = elXml.lastIndexOf('</')
-  if (openEnd < 0 || closeStart <= openEnd) return ''
-  return elXml.slice(openEnd + 1, closeStart)
-}
+const SKIP_COVER_FORMAT_HIST_TAGS: ReadonlySet<string> = new Set([
+  'w:del',
+  'w:moveFrom',
+  ...OOXML_PR_CHANGE_TAGS,
+])
 
 function bodyInnerXmlOf(docXml: string): string | null {
   const cleaned = docXml.replace(/<!--[\s\S]*?-->/g, '')
@@ -529,20 +511,21 @@ function extractSizeFromXml(xml: string): number | undefined {
 function parseStylePropsMap(stylesXml: string | null): Map<string, ExtractedStyleProps> {
   const map = new Map<string, ExtractedStyleProps>()
   if (stylesXml == null) return map
+  const cleanedStyles = stripOoxmlPrChanges(stylesXml.replace(/<!--[\s\S]*?-->/g, ''))
   const styleRe = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/gi
   let m: RegExpExecArray | null
-  while ((m = styleRe.exec(stylesXml)) != null) {
+  while ((m = styleRe.exec(cleanedStyles)) != null) {
     const styleId = /\bw:styleId\s*=\s*["']([^"']+)["']/i.exec(m[1])?.[1]
     if (styleId == null) continue
     const inner = m[2]
-    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(inner)?.[1] ?? ''
-    const rPr = /<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/.exec(inner)?.[1] ?? ''
+    const pPr = extractEffectiveDirectPropFromInner(inner, 'w:pPr')
+    const rPr = extractEffectiveDirectPropFromInner(inner, 'w:rPr')
     const font = extractFontFromXml(rPr)
     const size = extractSizeFromXml(rPr)
     const bold = extractBoldFromXml(rPr)
     const jc = /<w:jc\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1]
     const align = parseAlignVal(jc)
-    const sp = spacingOfPara({}, inner, size ?? 12)
+    const sp = spacingOfPara({}, m[0], size ?? 12)
     map.set(styleId, {
       ...(font != null ? { font } : {}),
       ...(size != null ? { size } : {}),
@@ -598,7 +581,8 @@ function marginsFromSectXml(
   sectXml: string | null | undefined,
 ): { top: number; bottom: number; left: number; right: number } | null {
   if (sectXml == null || sectXml === '') return null
-  const m = /<w:pgMar\b([^>]*)\/?>/i.exec(sectXml)
+  const effectiveSect = stripOoxmlPrChanges(sectXml)
+  const m = /<w:pgMar\b([^>]*)\/?>/i.exec(effectiveSect)
   if (m == null) return null
   const attrs = m[1]
   const pick = (name: string): number | null => {
@@ -623,7 +607,8 @@ function marginsFromSectXml(
 }
 
 function orientationFromSectXml(sectXml: string): CoverOrientation {
-  const pgSz = /<w:pgSz\b[^>]*>/.exec(sectXml)?.[0] ?? ''
+  const effectiveSect = stripOoxmlPrChanges(sectXml)
+  const pgSz = /<w:pgSz\b[^>]*>/.exec(effectiveSect)?.[0] ?? ''
   if (pgSz === '') return 'portrait'
   if (/\bw:orient\s*=\s*["']landscape["']/i.test(pgSz)) return 'landscape'
   if (/\bw:orient\s*=\s*["']portrait["']/i.test(pgSz)) return 'portrait'
@@ -637,7 +622,7 @@ function alignOfPara(p: Rec, pXml?: string): CoverAlign | undefined {
   const direct = parseAlignVal(fmt.align) ?? parseAlignVal(fmt['effective.align'])
   if (direct != null) return direct
   if (pXml != null) {
-    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)?.[1] ?? ''
+    const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
     const jc = /<w:jc\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1]
     return parseAlignVal(jc)
   }
@@ -706,7 +691,7 @@ function spacingOfPara(p: Rec, pXml: string | undefined, fontSizePt: number): Pa
   let lineSpacing: number | undefined
 
   if (pXml != null) {
-    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)?.[1] ?? ''
+    const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
     const spTag = /<w:spacing\b([^>]*)\/?>/i.exec(pPr)?.[1]
     if (spTag != null) {
       const beforeTw = /\bw:before\s*=\s*["'](\d+)["']/i.exec(spTag)?.[1]
@@ -761,7 +746,7 @@ function spacingOfPara(p: Rec, pXml: string | undefined, fontSizePt: number): Pa
 /** 读取段落的首行缩进（字符数，参考 formatimport.ts:148-151） */
 function indentOfPara(pXml: string | undefined, fontSizePt: number): number | undefined {
   if (pXml == null) return undefined
-  const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)?.[1] ?? ''
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
   const indTag = /<w:ind\b([^>]*)\/?>/i.exec(pPr)?.[1]
   if (indTag == null) return undefined
   const charsRaw = /\bw:firstLineChars\s*=\s*["'](\d+)["']/i.exec(indTag)?.[1]
@@ -822,26 +807,25 @@ interface XmlParaBreakInfo {
  * 段内混排分页符及 `<w:pPr><w:sectPr>` 分节，统一落到对应位置的 `【封面分页】`。
  */
 function parseXmlParaBreaks(pXml: string): XmlParaBreakInfo {
-  const pPrMatch = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
   let sectionBreakAfter = false
   let sectionOrientation: CoverOrientation | undefined
   let sectPrXml: string | undefined
-  if (pPrMatch != null) {
-    const sectMatch = /<w:sectPr\b[^>]*>([\s\S]*?)<\/w:sectPr>/.exec(pPrMatch[1])
-    if (sectMatch != null) {
-      const typeMatch = /<w:type\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(sectMatch[1])
+  if (pPr !== '') {
+    const sectEl = extractDirectXmlChildren(pPr, 'w:sectPr')[0]
+    if (sectEl != null) {
+      const cleanSectEl = stripOoxmlPrChanges(sectEl)
+      const typeMatch = /<w:type\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(innerXmlOf(cleanSectEl))
       const sectType = (typeMatch?.[1] ?? 'nextPage').toLowerCase()
       if (sectType !== 'continuous') {
         sectionBreakAfter = true
-        sectionOrientation = orientationFromSectXml(sectMatch[0])
-        sectPrXml = sectMatch[0]
+        sectionOrientation = orientationFromSectXml(cleanSectEl)
+        sectPrXml = cleanSectEl
       }
     }
   }
-  // 剥掉 pPr 与文本框内部，只按正文 run 顺序切分文字 / 图片 / 手动分页符
-  const content = pXml
-    .replace(/<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/g, '')
-    .replace(/<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/g, '')
+  // 栈式剥掉 pPr、文本框与已删修订，避免被内层 <w:pPrChange><w:pPr> 截断
+  const content = stripXmlBlocks(pXml, SKIP_COVER_PARA_CONTENT_TAGS)
 
   const events: XmlParaEvent[] = []
   let textBuf = ''
@@ -898,7 +882,7 @@ function isBorderVisible(val: string | undefined): boolean {
 
 function hasVisibleTcBorder(tcXml: string): boolean {
   const tcInner = innerXmlOf(tcXml)
-  const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
+  const tcPr = extractEffectiveDirectPropFromInner(tcInner, 'w:tcPr')
   const tcBorders = /<w:tcBorders\b[^>]*>([\s\S]*?)<\/w:tcBorders>/.exec(tcPr)?.[1] ?? ''
   if (tcBorders === '') return false
   const vals = [...tcBorders.matchAll(/\bw:val\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1])
@@ -908,7 +892,7 @@ function hasVisibleTcBorder(tcXml: string): boolean {
 /** 判定 `<w:tbl>` 是否无边框（显式全 none/nil 或无表样式且无可见框线，且直接单元格无可见 `<w:tcBorders>`） */
 function isTableBorderlessXml(tblXml: string, officeFmt: Rec): boolean {
   const inner = innerXmlOf(tblXml)
-  const tblPr = extractDirectXmlChildren(inner, 'w:tblPr')[0] ?? ''
+  const tblPr = extractEffectiveDirectPropFromInner(inner, 'w:tblPr')
   const tblBorders = /<w:tblBorders\b[^>]*>([\s\S]*?)<\/w:tblBorders>/.exec(tblPr)?.[1] ?? ''
   const hasTblStyle = /<w:tblStyle\b/i.test(tblPr)
   let borderless = false
@@ -932,7 +916,7 @@ function isTableBorderlessXml(tblXml: string, officeFmt: Rec): boolean {
 }
 
 function isPureEmptyParaXml(pXml: string): boolean {
-  const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)?.[1] ?? ''
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
   if (/<w:pageBreakBefore\b(?![^>]*\bw:val\s*=\s*["'](?:0|false)["'])/i.test(pPr)) return false
   if (/<w:pict\b/i.test(pXml)) return false
   const info = parseXmlParaBreaks(pXml)
@@ -957,7 +941,7 @@ export function isSingleColLayoutTable(tblXml: string, officeFmt: Rec): boolean 
     for (const k of kids) {
       if (k.tag === 'w:tbl') return true
       if (k.tag === 'w:p') {
-        const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(k.xml)?.[1] ?? ''
+        const pPr = extractEffectiveOoxmlProp(k.xml, 'w:pPr')
         if (/<w:pageBreakBefore\b(?![^>]*\bw:val\s*=\s*["'](?:0|false)["'])/i.test(pPr)) return true
         const info = parseXmlParaBreaks(k.xml)
         if (info.breakCount > 0) return true
@@ -1008,9 +992,7 @@ function flattenBlockNodes(nodes: BlockTopNode[], depth = 0): BlockTopNode[] {
 }
 
 function extractParaPlainText(pXml: string): string {
-  const cleanP = pXml
-    .replace(/<w:pPr\b[^>]*>[\s\S]*?<\/w:pPr>/g, '')
-    .replace(/<w:txbxContent\b[^>]*>[\s\S]*?<\/w:txbxContent>/g, '')
+  const cleanP = stripXmlBlocks(pXml, SKIP_COVER_PARA_CONTENT_TAGS)
   let buf = ''
   const tRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>|<w:br\b([^>]*)\/?>/gi
   let tm: RegExpExecArray | null
@@ -1075,7 +1057,7 @@ function parseCoverTableXml(tblXml: string, officeFmt: Rec, warnings?: string[])
     const spans: number[] = []
     for (const tcXml of tcXmls) {
       const tcInner = innerXmlOf(tcXml)
-      const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
+      const tcPr = extractEffectiveDirectPropFromInner(tcInner, 'w:tcPr')
       const spanRaw = Number(/<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)?.[1] ?? '1')
       const span = Number.isInteger(spanRaw) && spanRaw > 1 ? spanRaw : 1
       const vMergeTag = /<w:vMerge\b([^>]*)\/?>/i.exec(tcPr)
@@ -1091,12 +1073,12 @@ function parseCoverTableXml(tblXml: string, officeFmt: Rec, warnings?: string[])
           const t = extractParaPlainText(node.xml)
           if (t !== '') pTexts.push(t)
           if (cellAlign == null) {
-            const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(node.xml)?.[1] ?? ''
+            const pPr = extractEffectiveOoxmlProp(node.xml, 'w:pPr')
             const jc = /<w:jc\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1]
             cellAlign = parseAlignVal(jc)
           }
           if (cellFont == null) {
-            const fn = extractFontFromXml(node.xml)
+            const fn = extractFontFromXml(stripXmlBlocks(node.xml, SKIP_COVER_FORMAT_HIST_TAGS))
             if (fn != null && fn !== '') cellFont = fn
           }
         } else if (node.tag === 'w:tbl') {
@@ -1265,16 +1247,17 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     } else if (node.tag === 'w:p') {
       const pXml = node.xml
       xmlParas.push(pXml)
-      const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(pXml)?.[1] ?? ''
+      const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
       const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1] ?? ''
       const stProps = stylePropsMap.get(styleId)
       const jc = /<w:jc\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1]
       const pageBreakBefore = /<w:pageBreakBefore\b(?![^>]*\bw:val\s*=\s*["'](?:0|false)["'])/i.test(pPr)
-      const directFont = extractFontFromXml(pXml)
+      const pEffectiveXml = stripXmlBlocks(pXml, SKIP_COVER_FORMAT_HIST_TAGS)
+      const directFont = extractFontFromXml(pEffectiveXml)
       const font = directFont ?? stProps?.font
-      const directSize = extractSizeFromXml(pXml)
+      const directSize = extractSizeFromXml(pEffectiveXml)
       const sizePt = directSize ?? stProps?.size ?? 0
-      const directBold = extractBoldFromXml(pXml)
+      const directBold = extractBoldFromXml(pEffectiveXml)
       const bold = directBold ?? stProps?.bold
       const xmlImgs = extractXmlImages(pXml)
       const xmlInfo = parseXmlParaBreaks(pXml)

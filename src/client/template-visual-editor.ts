@@ -658,7 +658,7 @@ export function FixedTemplateCanvas(props: {
         onClick: (e: MouseEvent) => { e.stopPropagation(); setActiveBlockId(b.id); setActiveCell(null) },
       },
         renderBlockToolbar(b, bi, [
-          h('span', { key: 'badge', className: 'sw-ftpl-aibadge' }, '✨ AI 生成块'),
+          h('span', { key: 'badge', className: 'sw-ftpl-aibadge' }, '✨ AI段落'),
           h('span', { key: 'name', className: 'sw-ftpl-aititle' }, b.key || '未命名槽位'),
           b.deps.length > 0
             ? h('span', { key: 'deps', className: 'sw-ftpl-aideps' }, '引用：' + b.deps.join(','))
@@ -959,7 +959,7 @@ export function FixedTemplateCanvas(props: {
         onClick: (e: MouseEvent) => e.stopPropagation(),
       },
         h('div', { className: 'sw-ftpl-aimodal-h' },
-          h('strong', null, aiModal.mode === 'edit' ? '编辑 AI 槽位' : (aiModal.target === 'new-block' ? '新建 ✨ AI 生成块' : '插入行内 / 单元格 AI 槽位')),
+          h('strong', null, aiModal.mode === 'edit' ? '编辑 AI 槽位' : (aiModal.target === 'new-block' ? '新建 ✨ AI段落' : '插入行内 / 单元格 AI 槽位')),
           h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '派工时自动按槽位由只读 AI 填充并保护表格骨架'),
         ),
         h('div', { className: 'sw-ftpl-airow' },
@@ -1038,7 +1038,7 @@ export function FixedTemplateCanvas(props: {
             type: 'button',
             className: 'sw-mini',
             onClick: () => openInsertAiModal(true),
-          }, '+ ✨ 添加 AI 生成块'),
+          }, '+ ✨ 添加 AI段落'),
         ),
       )
       : h('div', { className: 'sw-ftpl-list' },
@@ -1070,7 +1070,7 @@ export function FixedTemplateCanvas(props: {
           type: 'button',
           className: 'sw-cov-edbtn',
           onClick: () => openInsertAiModal(true),
-        }, '+ ✨ AI 生成块'),
+        }, '+ ✨ AI段落'),
       )
       : null,
   )

@@ -11,6 +11,7 @@ import type { Board, Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { readArtifact, withinDialog } from '../artifact.js'
+import { computeUnitChapterCaptionMeta } from '../docgen.js'
 import { recalculateMarkdownTables } from '../formula.js'
 import {
   SEARCH_MAX_BYTES, extractReferencedSvgRels, replaceSvgTextNodes, replaceTextOccurrences,
@@ -364,13 +365,43 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         const unitId = u.searchParams.get('unit') ?? ''
         if (unitId === '') return sendErr(res, 400, '需要 unit 查询参数（单元 id）')
         let output = ''
+        let nodeTitle = ''
+        let board: Board
         try {
-          const node = load(project).board.nodes.find((n) => n.id === unitId)
+          board = load(project).board
+          const node = board.nodes.find((n) => n.id === unitId)
           if (node == null) return sendErr(res, 404, '单元不存在：' + unitId)
           output = node.output ?? ''
+          nodeTitle = node.title ?? ''
         } catch (e) {
           const code = (e as { code?: string }).code
           return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+        }
+        const capMeta = computeUnitChapterCaptionMeta(
+          board,
+          unitId,
+          (rel) => {
+            const ar = readArtifact(project, rel)
+            return ar.ok ? ar.text : null
+          },
+          (rel) => {
+            const abs = outputAbs(project, rel)
+            return abs !== '' && withinDialog(project, abs) && existsSync(abs)
+          },
+        )
+        const resolvedNodeTitle = (capMeta?.nodeTitle ?? nodeTitle).trim()
+        const capMetaExtra = {
+          ...(capMeta?.headingNum != null ? { headingNum: capMeta.headingNum } : {}),
+          ...(capMeta?.headingLevel != null ? { headingLevel: capMeta.headingLevel } : {}),
+          ...(resolvedNodeTitle !== '' ? { nodeTitle: resolvedNodeTitle } : {}),
+          ...(capMeta != null ? {
+            chapterFigureOffset: capMeta.chapterFigureOffset,
+            chapterTableOffset: capMeta.chapterTableOffset,
+          } : {}),
+        }
+        // meta=1：仅返回轻量章节号与同章前序图表计数，供已有正文打开编辑时快速补齐真实图/表序号
+        if (u.searchParams.get('meta') === '1') {
+          return sendJson(res, 200, { ok: true, unit: unitId, ...capMetaExtra })
         }
         // v0.30.0：面板内直接编辑生成内容，不能读到截断稿（截断后保存会丢掉尾部）。
         // 只有显式 full=1 才放宽到 8MB（与 /unit/artifact 的写入上限一致）；默认仍是 200KB。
@@ -379,9 +410,10 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         // 2026-11-24：二进制产物不是"读失败"，是一种正常结果 —— 前端要拿 binary/bytes
         // 显示「文件名 + 类型 + 打开文件」，别只回一句 error（面板原来直接把这句话印在正文区）
         if (!r.ok) {
-          return sendErr(res, 400, r.error, r.binary === true
-            ? { binary: true, bytes: r.bytes ?? 0 }
-            : {})
+          return sendErr(res, 400, r.error, {
+            ...(r.binary === true ? { binary: true, bytes: r.bytes ?? 0 } : {}),
+            ...capMetaExtra,
+          })
         }
         let sha1 = ''
         if (r.bytes > 0) {
@@ -395,7 +427,16 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
             sha1 = sha1OfText(r.text)
           }
         }
-        return sendJson(res, 200, { ok: true, unit: unitId, path: r.path, text: r.text, bytes: r.bytes, truncated: r.truncated, sha1 })
+        return sendJson(res, 200, {
+          ok: true,
+          unit: unitId,
+          path: r.path,
+          text: r.text,
+          bytes: r.bytes,
+          truncated: r.truncated,
+          sha1,
+          ...capMetaExtra,
+        })
       },
     },
     {

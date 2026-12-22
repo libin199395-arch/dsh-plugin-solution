@@ -4,21 +4,21 @@
 import { createElement as h } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { createEmptyMdTable, serializeMdTable } from './mdtable.js'
-import { ArtifactEditModal } from './artifact-edit.js'
 import { SvgEditorModal } from './svg-editor.js'
 import { CommentPopover, PolishPopover } from './polish-popover.js'
 import type { CommentSourceFilter, ProjectCommentView } from './comments-shared.js'
 import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
-import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, clampPreviewZoom } from './touch-gestures.js'
+import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN } from './touch-gestures.js'
 import { insertBlockAfter, type FocusTableHint } from './blockeditor.js'
 import { computeTableSliceRowIndex } from './blockparse.js'
-import { RibbonPlaceholderBar } from './unified-toolbar.js'
+import { RibbonPlaceholderBar, ToolbarSelect, type ToolbarSelectOption } from './unified-toolbar.js'
 import { notifyFormatChanged } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { classifyAssembleWarning, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
 import { CoverInteractivePreview, replaceCoverBlockSlice, serializeCoverBlock } from './coverblock.js'
+import { requestEditorAiBlockGenerate } from './ai-block-popover.js'
 import { ProjectCoverModal } from './cover-manager.js'
 import { FormatLibraryModal } from './format-manager.js'
 import { ConfirmDialog, HScrollBar, MdTableModal, UiIcon } from './ui-shared.js'
@@ -28,11 +28,14 @@ import { VersionNoteModal } from './version-note.js'
 import { PreviewSaveGuardModal } from './preview-save-guard-modal.js'
 import type { PendingDeleteSummary } from './preview-node-delete.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName } from './unified-doc-shell.js'
+import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx } from '../doc-metrics.js'
 import type { DocPreviewResult, DocPreviewSpec, DocPreviewTocItem } from '../docgen.js'
-import { A4_H, A4_W, computeCaretOffsetFromPoint, headingPrefixFor, type BodyPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage } from './assemblepreview-paginate.js'
+import { computeCaretOffsetFromPoint, headingPrefixFor, type BodyPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, type NodeDraft, ZOOM_STEPS } from './assemblepreview-actions.js'
 import type { PreviewSelBarState, PreviewSelectionWithNodes } from './block-selection-delete.js'
+import { buildMultiSelectionSummary, resolvePreviewContextMenuCapabilities } from './selection-ribbon-helpers.js'
 
 export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nodeId: string, anchorEl?: HTMLElement | null, clientY?: number) => void; activateSingleBlock: (nodeId: string, blockIdx: number, caretOffset: number | null, tableCell: { r: number; c: number } | null, anchorEl?: HTMLElement | null, clientY?: number) => boolean; activeBlockHostPageIdx: any; activeDraft: InlineDraft | null; activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; applyPolishResult: (resultText: string) => Promise<void>; applyStaticCtxDirective: any; canRedo: any; canUndo: any; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; clearSelectionTracking: () => void; closeGuardOpen: boolean; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtDelConfirmKey: string; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; collapseTocStep: () => void; collapsedToc: Set<string>; commentChapterLabel: (c: ProjectCommentView) => string; commentPanel: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null; commentsDrawerMode: boolean; commentsLoading: boolean; commentsOpen: boolean; conflictDraftKeys: string[]; convertEmptyDraftsToDelete: () => void; copySelection: (text: string) => void; coverDraft: any; ctxCanConfirm: any; ctxMenu: {
     x: number
@@ -44,24 +47,23 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     fromToolbarMore?: boolean
     blockIdx?: number | null
     isNodeHeading?: boolean
-  } | null; ctxMenuRef: { current: HTMLDivElement | null }; ctxNode: any; curPage: number; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; deletePreviewSelection: (resolved: PreviewSelectionWithNodes) => Promise<boolean>; deleteProjectCommentItem: (c: ProjectCommentView) => Promise<void>; dialogRef: { current: HTMLDivElement | null }; dirtyCount: any; dirtyDrafts: InlineDraft[]; discardAllDrafts: () => void; dismissErrorBar: () => void; docFormat: DocFormatRecord | null; draftsRef: { current: Record<string, InlineDraft> }; editCoverOpen: boolean; editNode: { nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null; editingInnerElsRef: { current: Map<number, HTMLDivElement> }; editingInnerHeights: Record<number, number>; editingTitle: {
+  } | null; ctxMenuRef: { current: HTMLDivElement | null }; ctxNode: any; curPage: number; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; deletePreviewSelection: (resolved: PreviewSelectionWithNodes) => Promise<boolean>; deleteProjectCommentItem: (c: ProjectCommentView) => Promise<void>; dialogRef: { current: HTMLDivElement | null }; dirtyCount: any; dirtyDrafts: InlineDraft[]; dirtyTitleIds: string[]; discardAllDrafts: () => void; dismissErrorBar: () => void; docFormat: DocFormatRecord | null; draftsRef: { current: Record<string, InlineDraft> }; editCoverOpen: boolean; editingInnerElsRef: { current: Map<number, HTMLDivElement> }; editingInnerHeights: Record<number, number>; editingTitle: {
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
   } | null; effectiveLayout: PreviewLayoutMode; effectiveTocItems: DocPreviewTocItem[]; emptyDraftNodeIds: string[]; err: string; executeSaveAllDrafts: any; exitActiveBlockEdit: () => void; expandTocStep: () => void; filteredProjectComments: any; findCase: boolean; findHits: PreviewFindHit[]; findIdx: number; findInRef: { current: HTMLInputElement | null }; findOpen: boolean; findQuery: string; findQueryRef: { current: string }; findReplaceBusy: boolean; findReplaceConfirm: {
     unitIds: string[]
     nodeCount: number
     query: string
     replacement: string
-  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hasCustomFormat: boolean; hfEdit: | null
-    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; kbBottomOffset: number; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; performRedo: () => void; performUndo: () => void; polishPanel: {
+  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hasCustomFormat: boolean; hfEdit: | null
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFormatPainting: boolean; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; pendingTitles: Record<string, string>; performRedo: () => void; performUndo: () => void; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null, portalTargetOverride?: HTMLDivElement | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -91,7 +93,7 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     fromToolbarMore?: boolean
     blockIdx?: number | null
     isNodeHeading?: boolean
-  } | null)) => void; setDocFormat: (value: (DocFormatRecord | null) | ((prev: DocFormatRecord | null) => DocFormatRecord | null)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditCoverOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditNode: (value: ({ nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null) | ((prev: { nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null) => { nodeId: string; title: string; headingNum: string; query: string; hasOutput?: boolean } | null)) => void; setFindCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindIdx: (value: (number) | ((prev: number) => number)) => void; setFindOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindQuery: (value: (string) | ((prev: string) => string)) => void; setFindReplaceBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindReplaceConfirm: (value: ({
+  } | null)) => void; setDocFormat: (value: (DocFormatRecord | null) | ((prev: DocFormatRecord | null) => DocFormatRecord | null)) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditCoverOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindIdx: (value: (number) | ((prev: number) => number)) => void; setFindOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindQuery: (value: (string) | ((prev: string) => string)) => void; setFindReplaceBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setFindReplaceConfirm: (value: ({
     unitIds: string[]
     nodeCount: number
     query: string
@@ -127,8 +129,8 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRibbonSlotEl: (value: (HTMLDivElement | null) | ((prev: HTMLDivElement | null) => HTMLDivElement | null)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number }): any {
-  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editNode, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, kbBottomOffset, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, ribbonSlotEl, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setEditNode, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setRibbonSlotEl, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, snapshotSelectionForNode, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
+  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: ('browse' | 'edit')) => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number }): any {
+  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
 const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + findHits.length) % findHits.length
   const curFindHit = safeFindIdx >= 0 ? findHits[safeFindIdx] : null
 
@@ -345,7 +347,125 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
     setFindReplaceConfirm({ unitIds, nodeCount: unitIds.length, query: findQuery, replacement: findReplaceText })
   }
 
-  return h('div', {
+  const hasCoverRibbonHost = !reviewMode && activeDraft != null && activeDraft.kind === 'cover' && !activeDraft.loading
+  const hasNodeRibbonHost = activeDraft != null && activeDraft.kind === 'node' && !activeDraft.loading && (isSingleBlockActive || mountedNodeIds.has(activeDraft.nodeId))
+  const hasRibbonHost = hasNodeRibbonHost || hasCoverRibbonHost
+  const titleRibbonEl = !hasRibbonHost && editingTitle != null
+    ? h('div', { className: 'sw-ap-title-ribbon', role: 'toolbar', 'aria-label': '标题分页与分节操作' },
+      h('span', { className: 'sw-ap-title-ribbon-lbl' }, '标题前插入'),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        disabled: savingAll,
+        title: '在此标题上方插入分页符（标题连同正文移至下一页）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: () => { void insertDirectiveForEditingTitle('<!-- pagebreak -->', '已在标题前插入分页符') },
+      }, '⤓ 插入分页符'),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        disabled: savingAll,
+        title: '从此标题起切换为横向页面（标题连同正文进入横向新节）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: landscape -->', '已将此标题切至横向新页') },
+      }, '⇄ 下页切横向'),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        disabled: savingAll,
+        title: '从此标题起切换为纵向页面（标题连同正文进入纵向新节）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: portrait -->', '已将此标题切至纵向新页') },
+      }, '⇅ 下页切纵向'),
+    )
+    : null
+
+  const multiSelSummary = viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && selBar != null
+    ? buildMultiSelectionSummary({
+      crossNode: selBar.crossNode,
+      nodeCount: selBar.nodeCount,
+      totalBlocks: selBar.totalBlocks,
+      hasDeleteTargets: selBar.deleteTargets.length > 0,
+      plannedDeleteModules: selBar.plannedDeleteModules,
+      plannedDeleteNodes: selBar.plannedDeleteNodes,
+      plannedDeleteTotal: selBar.plannedDeleteTotal,
+    })
+    : { isMultiSelection: false, canDelete: false, label: '' }
+
+  const multiSelRibbonEl = multiSelSummary.canDelete && selBar != null
+    ? h('div', {
+      className: 'sw-sel-ribbon',
+      role: 'toolbar',
+      'aria-label': '跨块选区删除操作',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+    },
+      h('span', { className: 'sw-sel-ribbon-lbl' }, multiSelSummary.label),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini sw-sel-ribbon-del',
+        title: '删除选中内容（Backspace / Delete）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: (e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          void deletePreviewSelection({
+            targets: selBar.deleteTargets,
+            headingHits: selBar.headingHits ?? [],
+            nonTextNodeIds: selBar.nonTextNodeIds ?? [],
+            crossNode: selBar.crossNode === true,
+          })
+        },
+      }, '🗑 删除选中'),
+      h('button', {
+        type: 'button',
+        className: 'sw-mini',
+        title: '取消选区',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: (e: { stopPropagation(): void }) => {
+          e.stopPropagation()
+          clearSelectionTracking()
+          try { window.getSelection?.()?.removeAllRanges() } catch { /* ignore */ }
+        },
+      }, '取消'),
+    )
+    : null
+
+  const hasMultiSelRibbon = multiSelRibbonEl != null
+
+  return h(UnifiedDocRibbon, {
+    active: viewMode === 'edit',
+    isMobile: isMobile === true,
+    variant: 'preview',
+    slotVisible: !hasMultiSelRibbon && hasRibbonHost,
+    fallback: multiSelRibbonEl ?? titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' }),
+    followFallback: multiSelRibbonEl ?? titleRibbonEl,
+    floatExtraContent: multiSelRibbonEl ?? (!hasRibbonHost ? titleRibbonEl : null),
+    floatIdleHint: '点击段落或表格开始编辑',
+    canUndo: canUndo === true,
+    canRedo: canRedo === true,
+    undoDisabled: savingAll,
+    redoDisabled: savingAll,
+    onUndo: performUndo,
+    onRedo: performRedo,
+    dirtyPill: dirtyCount > 0
+      ? h('span', { className: 'sw-ap-draft-pill' + (pendingDeleteCount > 0 ? ' has-del' : '') },
+        '未保存 ' + String(dirtyCount) + ' 处' + (pendingDeleteCount > 0 ? '（含删 ' + String(pendingDeleteCount) + ' 节）' : ''),
+      )
+      : null,
+    discard: {
+      disabled: savingAll || (dirtyCount === 0 && !canUndo && !canRedo),
+      title: '放弃所有未保存的封面与正文改动',
+      onClick: discardAllDrafts,
+    },
+    save: {
+      label: savingAll ? '保存中…' : (dirtyCount > 0 ? '保存修改 (' + String(dirtyCount) + ')' : '保存修改'),
+      disabled: savingAll || dirtyCount === 0,
+      title: '保存已修改的封面与正文节点（Ctrl+S）',
+      onClick: () => { requestSaveAllDrafts() },
+    },
+    ariaLabel: '直编格式与保存功能区',
+    slotAriaLabel: '直编格式按钮区',
+    floatAriaLabel: '自由悬浮格式工具栏',
+    render: (ribbon) => h('div', {
     className: 'sw-ap-mask' + (isFullscreen ? ' is-fullscreen' : ''),
     role: 'dialog',
     'aria-modal': 'true',
@@ -354,7 +474,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
       maskDownRef.current = e.target === e.currentTarget
     },
     onClick: (e: { target: unknown; currentTarget: unknown }) => {
-      if (maskDownRef.current && e.target === e.currentTarget && editNode == null && !editCoverOpen && svgEditTarget == null && props.suspended !== true) {
+      if (maskDownRef.current && e.target === e.currentTarget && !editCoverOpen && svgEditTarget == null && props.suspended !== true) {
         requestClosePreview()
       }
       maskDownRef.current = false
@@ -366,12 +486,13 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         h('div', { className: 'sw-ap-top-l' },
           h('button', {
             type: 'button',
-            className: 'sw-ap-ghost sw-ap-iconbtn' + (tocOpen ? ' on' : ''),
+            className: 'sw-ap-ghost sw-ap-iconbtn sw-ap-toc-toggle' + (tocOpen ? ' on' : ''),
             title: tocOpen ? '收起左侧目录' : '展开左侧目录',
             'aria-label': tocOpen ? '收起左侧目录' : '展开左侧目录',
             onClick: () => setTocOpen((v) => !v),
           },
             h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+              tocOpen ? h('rect', { x: 1.5, y: 2.5, width: 4, height: 11, rx: 1.2, fill: 'currentColor', fillOpacity: 0.22 }) : null,
               h('rect', { x: 1.5, y: 2.5, width: 13, height: 11, rx: 2, stroke: 'currentColor', strokeWidth: 1.3 }),
               h('line', { x1: 5.5, y1: 2.5, x2: 5.5, y2: 13.5, stroke: 'currentColor', strokeWidth: 1.3 }),
             ),
@@ -476,6 +597,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               className: 'sw-ap-seg-b' + (!reviewMode && viewMode === 'browse' ? ' on' : ''),
               title: '浏览模式（双击任意正文块/表格/封面仍可就地直编）',
               onClick: () => {
+                flushEditingTitleSync()
                 captureExitAnchor(activeDraftKey)
                 frozenDraftRef.current = null
                 setActiveEditBlock(null)
@@ -490,6 +612,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               className: 'sw-ap-seg-b' + (!reviewMode && viewMode === 'edit' ? ' on' : ''),
               title: '直接编辑模式：点击仿真 A4 纸页内任意正文块/表格/封面/页眉页脚就地 WYSIWYG 编辑',
               onClick: () => {
+                flushEditingTitleSync()
                 setReviewMode(false)
                 setViewMode('edit')
               },
@@ -500,6 +623,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               'aria-label': '审阅修订',
               title: '审阅修订模式：实时留痕展示人工修改与 AI 润色差异，确认合稿时自动预勾选 Word 修订留痕版',
               onClick: () => {
+                flushEditingTitleSync()
                 setReviewMode(true)
                 setViewMode('edit')
               },
@@ -550,35 +674,19 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 onClick: () => switchLayout(m),
               }, m === 'single' ? '单页' : '多页')),
             ),
-          h('div', { className: 'sw-ap-zoom', role: 'group', 'aria-label': '缩放控制' },
-            h('button', {
-              type: 'button',
-              className: 'sw-ap-ghost sw-ap-iconbtn',
-              title: '缩小（Ctrl+滚轮）',
-              'aria-label': '缩小',
-              onClick: () => { fitWidthModeRef.current = false; setZoom((z) => Math.max(0.35, Math.round((z - 0.1) * 100) / 100)) },
-            }, '−'),
-            h('select', {
-              className: 'sw-ap-zsel-bare',
-              'aria-label': '缩放比例',
-              value: String(ZOOM_STEPS.reduce((a, b) => (Math.abs(b - zoom) < Math.abs(a - zoom) ? b : a))),
-              onChange: (e: { target: { value: string } }) => {
-                if (e.target.value === '__fit__') { fitWidth(layout); return }
-                fitWidthModeRef.current = false
-                setZoom(Number(e.target.value) || 1)
-              },
+          h(UnifiedPaperZoomBar, {
+            zoom,
+            steps: ZOOM_STEPS,
+            min: PREVIEW_ZOOM_MIN,
+            max: PREVIEW_ZOOM_MAX,
+            onFitWidth: () => fitWidth(layout),
+            onChangeZoom: (next) => {
+              fitWidthModeRef.current = false
+              setZoom(next)
             },
-              h('option', { key: '__fit__', value: '__fit__' }, '适合宽度'),
-              ...ZOOM_STEPS.map((z) => h('option', { key: String(z), value: String(z) }, String(Math.round(z * 100)) + '%')),
-            ),
-            h('button', {
-              type: 'button',
-              className: 'sw-ap-ghost sw-ap-iconbtn',
-              title: '放大（Ctrl+滚轮）',
-              'aria-label': '放大',
-              onClick: () => { fitWidthModeRef.current = false; setZoom((z) => clampPreviewZoom(z + 0.1, PREVIEW_ZOOM_MIN, PREVIEW_ZOOM_MAX)) },
-            }, '+'),
-          ),
+            ariaLabel: '缩放控制',
+            selectAriaLabel: '缩放比例',
+          }),
           h('span', { className: 'sw-ap-pgctrl' },
             h('input', {
               type: 'text',
@@ -656,32 +764,39 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               openCommentCount > 0 ? h('span', { className: 'sw-ap-cmt-cnt' }, String(openCommentCount)) : null,
             ),
             formatList.length > 0
-              ? h('div', {
-                className: 'sw-ap-fmtbox',
-                title: '切换当前项目的正文排版与合稿格式',
-              },
-                h('span', { className: 'sw-ap-fmtlbl' }, '排版格式'),
-                h('select', {
-                  className: 'sw-ap-fmtsel',
-                  'aria-label': '排版格式',
+              ? (() => {
+                const fmtOpts: ToolbarSelectOption[] = [
+                  ...(docFormat != null && !formatList.some((f) => f.id === docFormat.id)
+                    ? [{ value: docFormat.id, label: docFormat.name }]
+                    : []),
+                  ...formatList.map((f) => ({ value: f.id, label: f.name })),
+                ]
+                return h('div', {
+                  className: 'sw-ap-fmtbox',
                   title: '切换当前项目的正文排版与合稿格式',
-                  value: docFormat?.id ?? '',
-                  disabled: formatBusy,
-                  onChange: (e: { target: { value: string } }) => { void switchProjectFormat(e.target.value) },
                 },
-                  docFormat != null && !formatList.some((f) => f.id === docFormat.id)
-                    ? h('option', { key: '__cur__', value: docFormat.id }, docFormat.name)
-                    : null,
-                  ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name)),
-                ),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-ap-fmtcust' + (hasCustomFormat ? ' has-custom' : ''),
-                  title: '调整本项目专属排版格式，仅影响本项目，不改动全局格式库',
-                  disabled: formatBusy,
-                  onClick: () => setFormatModalOpen(true),
-                }, '定制', hasCustomFormat ? h('span', { className: 'sw-ap-fmtdot', 'aria-hidden': 'true' }) : null),
-              )
+                  h('span', { className: 'sw-ap-fmtlbl' }, '排版格式'),
+                  h(ToolbarSelect, {
+                    btnClassName: 'sw-ap-fmtsel',
+                    value: docFormat?.id ?? '',
+                    options: fmtOpts,
+                    disabled: formatBusy,
+                    ariaLabel: '排版格式',
+                    title: '切换当前项目的正文排版与合稿格式',
+                    menuMinWidth: 188,
+                    searchable: formatList.length > 8,
+                    searchPlaceholder: '搜索排版格式…',
+                    onChange: (nextId) => { void switchProjectFormat(nextId) },
+                  }),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-ap-fmtcust' + (hasCustomFormat ? ' has-custom' : ''),
+                    title: '调整本项目专属排版格式，仅影响本项目，不改动全局格式库',
+                    disabled: formatBusy,
+                    onClick: () => setFormatModalOpen(true),
+                  }, '定制', hasCustomFormat ? h('span', { className: 'sw-ap-fmtdot', 'aria-hidden': 'true' }) : null),
+                )
+              })()
               : null,
             h('button', {
               type: 'button',
@@ -752,101 +867,19 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
             h('button', {
               type: 'button',
               className: 'sw-ap-seg-b' + (reviewDisplay === 'markup' ? ' on' : ''),
-              onClick: () => setReviewDisplay('markup'),
+              onClick: () => { flushEditingTitleSync(); setReviewDisplay('markup') },
             }, '显示修订'),
             h('button', {
               type: 'button',
               className: 'sw-ap-seg-b' + (reviewDisplay === 'clean' ? ' on' : ''),
-              onClick: () => setReviewDisplay('clean'),
+              onClick: () => { flushEditingTitleSync(); setReviewDisplay('clean') },
             }, '预览净稿'),
           ),
         )
         : null,
-      // 编辑态常驻固定高度单行统一可滑动功能区（格式工具条与撤销/重做/放弃/保存整合进同一横向轨道）
+      // 编辑态常驻固定高度单行统一可滑动功能区（支持 顶部固定 / 底部停靠 / 跟随编辑块 / 自由拖动悬浮）
       viewMode === 'edit'
-        ? (() => {
-          const hasCoverRibbonHost = !reviewMode && activeDraft != null && activeDraft.kind === 'cover' && !activeDraft.loading
-          const hasNodeRibbonHost = activeDraft != null && activeDraft.kind === 'node' && !activeDraft.loading && (isSingleBlockActive || mountedNodeIds.has(activeDraft.nodeId))
-          const hasRibbonHost = hasNodeRibbonHost || hasCoverRibbonHost
-          const titleRibbonEl = !hasRibbonHost && editingTitle != null
-            ? h('div', { className: 'sw-ap-title-ribbon', role: 'toolbar', 'aria-label': '标题分页与分节操作' },
-              h('span', { className: 'sw-ap-title-ribbon-lbl' }, '标题前插入'),
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: editingTitle.saving,
-                title: '在此标题上方插入分页符（标题连同正文移至下一页）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: () => { void insertDirectiveForEditingTitle('<!-- pagebreak -->', '已在标题前插入分页符') },
-              }, '⤓ 插入分页符'),
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: editingTitle.saving,
-                title: '从此标题起切换为横向页面（标题连同正文进入横向新节）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: landscape -->', '已将此标题切至横向新页') },
-              }, '⇄ 下页切横向'),
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: editingTitle.saving,
-                title: '从此标题起切换为纵向页面（标题连同正文进入纵向新节）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: () => { void insertDirectiveForEditingTitle('<!-- orientation: portrait -->', '已将此标题切至纵向新页') },
-              }, '⇅ 下页切纵向'),
-            )
-            : null
-          return h('div', { className: 'sw-ap-ribbon', role: 'region', 'aria-label': '直编格式与保存功能区' },
-            h('div', { className: 'sw-ap-ribbon-scroll' },
-              h('div', {
-                className: 'sw-ribbon-slot sw-ap-ribbon-slot',
-                ref: setRibbonSlotEl,
-                style: hasRibbonHost ? undefined : { display: 'none' },
-              }),
-              !hasRibbonHost
-                ? (titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' }))
-                : null,
-            ),
-            h('div', { className: 'sw-ap-ribbon-acts' },
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: !canUndo || savingAll,
-                title: '撤销上一步编辑（Ctrl+Z）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: performUndo,
-              }, '↶ 撤销'),
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: !canRedo || savingAll,
-                title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: performRedo,
-              }, '↷ 重做'),
-              dirtyCount > 0
-                ? h('span', { className: 'sw-ap-draft-pill' + (pendingDeleteCount > 0 ? ' has-del' : '') },
-                  '未保存 ' + String(dirtyCount) + ' 处' + (pendingDeleteCount > 0 ? '（含删 ' + String(pendingDeleteCount) + ' 节）' : ''),
-                )
-                : null,
-              h('button', {
-                type: 'button',
-                className: 'sw-mini',
-                disabled: savingAll || (dirtyCount === 0 && !canUndo && !canRedo),
-                title: '放弃所有未保存的封面与正文改动',
-                onClick: discardAllDrafts,
-              }, '放弃修改'),
-              h('button', {
-                type: 'button',
-                className: 'sw-btn pri',
-                disabled: savingAll || dirtyCount === 0,
-                title: '保存已修改的封面与正文节点（Ctrl+S）',
-                onClick: () => { requestSaveAllDrafts() },
-              }, savingAll ? '保存中…' : (dirtyCount > 0 ? '保存修改 (' + String(dirtyCount) + ')' : '保存修改')),
-            ),
-          )
-        })()
+        ? ribbon.topRibbonEl
         : (dirtyCount > 0
           ? h('div', { className: 'sw-ap-draftbar', role: 'region', 'aria-label': '未保存改动操作栏' },
             h('span', { className: 'sw-ap-draft-pill' + (pendingDeleteCount > 0 ? ' has-del' : '') },
@@ -1171,7 +1204,10 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
           )
           : null,
         h('div', {
-          className: 'sw-ap-canvas' + (viewMode === 'edit' ? ' edit-mode' : '') + (loadingInlineNodeId !== '' ? ' inline-loading' : ''),
+          className: 'sw-ap-canvas'
+            + (viewMode === 'edit' ? ' edit-mode' : '')
+            + (loadingInlineNodeId !== '' ? ' inline-loading' : '')
+            + (isFormatPainting ? ' is-format-painting' : ''),
           ref: canvasRef,
           onScroll: syncScrollState,
           onContextMenu: handleContextMenu,
@@ -1184,10 +1220,13 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               ? h('div', { className: 'sw-ap-state' }, '当前项目暂无可预览的入稿章节')
               : h('div', { className: 'sw-ap-pages mode-' + effectiveLayout },
                 pages.map((pg, idx) => {
-                  const isLand = (pg.kind === 'cover' || pg.kind === 'body') && pg.orientation === 'landscape'
-                  const isA3 = pg.kind === 'body' && pg.paperSize === 'A3'
-                  const pgW = isA3 ? (isLand ? A4_W * 2 : A4_H) : (isLand ? A4_H : A4_W)
-                  const pgH = isA3 ? (isLand ? A4_H : A4_W * 2) : (isLand ? A4_W : A4_H)
+                  const effPageCfg = data?.spec.isTemplateShell !== true && docFormat?.page != null ? docFormat.page : data?.spec.page
+                  const basePaperSize = normalizeDocPaperSize(effPageCfg?.size ?? data?.spec.page?.size)
+                  const baseOrientation = normalizeDocOrientation(effPageCfg?.orientation ?? data?.spec.page?.orientation)
+                  const effPaperSize = normalizeDocPaperSize(pg.paperSize ?? basePaperSize)
+                  const effOrientation = normalizeDocOrientation(pg.orientation ?? baseOrientation)
+                  const isLand = effOrientation === 'landscape'
+                  const { widthPx: pgW, heightPx: pgH } = resolvePaperSizePx(effPaperSize, effOrientation)
                   const sW = Math.round(pgW * zoom)
                   const sH = Math.round(pgH * zoom)
 
@@ -1229,7 +1268,57 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                             formCatalog: coverDraft.formCatalog,
                             renderMode: coverDraft.renderMode,
                             fitMode: 'width',
-                            toolbarPortalTarget: !reviewMode && viewMode === 'edit' && activeDraft?.kind === 'cover' ? ribbonSlotEl : null,
+                            dir: props.dir,
+                            uploadId: 'cover',
+                            enableAiBlock: true,
+                            chapters: data != null
+                              ? Object.entries(data.nodeStates).map(([id, st]) => ({
+                                id,
+                                title: st.title,
+                                headingNum: st.headingNum || undefined,
+                                groupTitle: '项目章节',
+                                hasContent: st.hasOutput,
+                              }))
+                              : [],
+                            aiSlotValues: coverDraft.aiSlotValues,
+                            aiGeneratingKeys: coverDraft.aiGeneratingKeys,
+                            onUpdateAiSlotValue: (key, val) => {
+                              setDrafts((prev) => {
+                                const c = prev.__cover__
+                                if (c == null || c.kind !== 'cover') return prev
+                                return { ...prev, __cover__: { ...c, aiSlotValues: { ...(c.aiSlotValues ?? {}), [key]: val } } }
+                              })
+                            },
+                            onRegenerateAiSlot: (slot) => {
+                              const k = slot.key.trim() || 'AI段落'
+                              setDrafts((prev) => {
+                                const c = prev.__cover__
+                                if (c == null || c.kind !== 'cover') return prev
+                                const cur = c.aiGeneratingKeys ?? []
+                                return { ...prev, __cover__: { ...c, aiGeneratingKeys: cur.includes(k) ? cur : [...cur, k] } }
+                              })
+                              void requestEditorAiBlockGenerate({
+                                dialog: props.dir,
+                                blockName: k,
+                                prompt: slot.prompt.trim() || ('围绕「' + k + '」撰写项目封面内容'),
+                                deps: slot.deps,
+                                docContext: coverDraft.md,
+                              }).then((r) => {
+                                setDrafts((prev) => {
+                                  const c = prev.__cover__
+                                  if (c == null || c.kind !== 'cover') return prev
+                                  const nextBusy = (c.aiGeneratingKeys ?? []).filter((x) => x !== k)
+                                  const nextVals = r.ok && r.text != null
+                                    ? { ...(c.aiSlotValues ?? {}), [k]: r.text }
+                                    : c.aiSlotValues
+                                  return { ...prev, __cover__: { ...c, aiGeneratingKeys: nextBusy, aiSlotValues: nextVals } }
+                                })
+                                if (r.ok && r.text != null) props.toast('✨ 已生成封面 AI段落「' + k + '」')
+                                else props.toast('AI 生成失败：' + (r.error ?? '未知错误'))
+                              })
+                            },
+                            onToast: props.toast,
+                            toolbarPortalTarget: !reviewMode && viewMode === 'edit' && activeDraft?.kind === 'cover' ? ribbon.portalTarget : null,
                             onEditTable: (block) => {
                               setActiveDraftKey('__cover__')
                               setDrafts((prev) => {
@@ -1330,11 +1419,14 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                         }
                         void openInlineNode(nid, q, clickedCell, e.clientY, tableHint)
                       } else {
-                        const blockEl = rawTarget?.closest<HTMLElement>('p, h1, h2, h3, h4, h5, h6, li, .sw-ap-p, .sw-ap-h, .sw-ap-cap, .sw-ap-emptysec')
+                        const blockEl = rawTarget?.closest<HTMLElement>('p, h1, h2, h3, h4, h5, h6, li, .sw-ap-p, .sw-ap-h, .sw-ap-cap, .sw-ap-emptysec, .sw-cov-ai-placeholder')
                         const anchor = blockEl != null && (target === blockEl || target.contains(blockEl)) ? blockEl : target
                         if (anchor.classList.contains('sw-ap-emptysec') && !(reviewMode && reviewDisplay === 'markup')) {
                           activateEmptySection(nid, anchor, e.clientY)
                           return
+                        }
+                        if (anchor.classList.contains('sw-cov-ai-placeholder') && parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
+                          if (activateSingleBlock(nid, parsedBlockIdx, null, null, anchor, e.clientY)) return
                         }
                         const q = (anchor.textContent ?? '').trim().slice(0, 32)
                         if (parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
@@ -1366,7 +1458,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                         h('div', { className: 'sw-ap-pagegap-pill' },
                           h('span', { className: 'sw-ap-pagegap-lbl' },
                             pg.breakKind === 'orientation'
-                              ? (pg.orientation === 'landscape' ? '分节 · 下页横向 (A4 横)' : '分节 · 下页纵向 (A4 纵)')
+                              ? (effOrientation === 'landscape'
+                                ? '分节 · 下页横向 (' + effPaperSize + ' 横)'
+                                : '分节 · 下页纵向 (' + effPaperSize + ' 纵)')
                               : '分页符',
                           ),
                           pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
@@ -1412,7 +1506,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                                 void insertPageGapDirective(
                                   pg,
                                   '<!-- orientation: ' + nextOri + ' -->',
-                                  nextOri === 'landscape' ? '已将下页切换为横向 (A4 横)' : '已将下页切换为纵向 (A4 纵)',
+                                  nextOri === 'landscape'
+                                    ? '已将下页切换为横向 (' + effPaperSize + ' 横)'
+                                    : '已将下页切换为纵向 (' + effPaperSize + ' 纵)',
                                 )
                               },
                             }, pg.orientation === 'landscape' ? '⇄ 下页切纵向' : '⇄ 下页切横向'),
@@ -1439,7 +1535,13 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                     },
                   },
                     h('div', {
-                      className: 'sw-ap-page' + (pg.kind === 'cover' ? ' cover-page' : '') + (isLand ? ' landscape' : '') + (isInlineNodeHost ? ' editing' : ''),
+                      className: a4PaperClassName(
+                        'sw-ap-page'
+                          + (pg.kind === 'cover' ? ' cover-page' : '')
+                          + (pg.kind === 'body' && pg.softFlowTop === true ? ' soft-flow-top' : '')
+                          + (isInlineNodeHost ? ' editing' : ''),
+                        { paperSize: effPaperSize, landscape: isLand },
+                      ),
                       'data-edit-page': isInlineNodeHost ? String(pg.pageNum) : undefined,
                       ref: isInlineNodeHost
                         ? (el: HTMLDivElement | null) => {
@@ -1469,7 +1571,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                       onDoubleClick: viewMode === 'edit' ? openFromPageMouseEvent : undefined,
                     },
                       shouldRender && data != null
-                        ? renderPageContent(effectivePg, data.spec, hostNodeSet, curFindHit, hostSingleBlock)
+                        ? renderPageContent(effectivePg, data.spec, hostNodeSet, curFindHit, hostSingleBlock, ribbon.portalTarget)
                         : h('div', { className: 'sw-ap-placeholder' }, '第 ' + String(pg.pageNum) + ' 页'),
                     ),
                   )
@@ -1511,6 +1613,8 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         onClose: () => setCommentsOpen(false),
       }),
     ),
+      ribbon.bottomRibbonEl,
+      ribbon.floatingCardEl,
     ),
     // 就地直编表格编辑弹窗（正文 / 封面）
     activeDraft?.kind === 'node' && (activeDraft.tblEdit != null || activeDraft.insertTableTarget != null)
@@ -1606,9 +1710,20 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         onClose: () => setSvgEditTarget(null),
       })
       : null,
-    // 右键上下文菜单
+    // 右键上下文菜单（浏览态仅保留只读与添加批注；编辑态保留全部编辑能力）
     ctxMenu != null
       ? (() => {
+        const caps = resolvePreviewContextMenuCapabilities({
+          viewMode,
+          fromToolbarMore: ctxMenu.fromToolbarMore === true,
+          isCover: ctxMenu.nodeId === '__cover__',
+          isTextNode: ctxNode != null && ctxNode.isText === true,
+          hasSelection: ctxMenu.selectedText !== '',
+          hasBlockText: ctxMenu.blockText !== '',
+          isNodeHeading: ctxMenu.isNodeHeading === true,
+          canConfirm: Boolean(ctxCanConfirm),
+        })
+        if (!caps.hasAnyAction) return null
         const pos = clampCtxMenuPos(ctxMenu.x, ctxMenu.y, 200, 240)
         return h('div', {
           ref: ctxMenuRef,
@@ -1616,7 +1731,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
           role: 'menu',
           style: { left: String(pos.left) + 'px', top: String(pos.top) + 'px' },
         },
-        ctxMenu.selectedText !== ''
+        caps.showCopySelection
           ? h('button', {
             type: 'button',
             className: 'sw-ap-ctx-item',
@@ -1624,13 +1739,15 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
           }, '📋 复制选中文字')
           : null,
         ctxMenu.nodeId === '__cover__'
-          ? h('button', {
-            type: 'button',
-            className: 'sw-ap-ctx-item',
-            onClick: () => { setCtxMenu(null); setEditCoverOpen(true) },
-          }, '✎ 编辑封面')
+          ? (caps.showEditCover
+            ? h('button', {
+              type: 'button',
+              className: 'sw-ap-ctx-item',
+              onClick: () => { setCtxMenu(null); setEditCoverOpen(true) },
+            }, '✎ 编辑封面')
+            : null)
           : h('div', null,
-            ctxMenu.fromToolbarMore !== true && ctxNode != null && ctxNode.isText && (ctxMenu.selectedText !== '' || ctxMenu.blockText !== '')
+            caps.showPolish
               ? h('button', {
                 type: 'button',
                 className: 'sw-ap-ctx-item',
@@ -1642,7 +1759,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 },
               }, '✨ AI 润色…')
               : null,
-            ctxMenu.fromToolbarMore !== true
+            caps.showAddComment
               ? h('button', {
                 type: 'button',
                 className: 'sw-ap-ctx-item',
@@ -1657,7 +1774,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 },
               }, '💬 添加批注')
               : null,
-            ctxNode != null && (ctxNode.isText || ctxMenu.isNodeHeading === true)
+            caps.showLayoutDirectives
               ? (() => {
                 const isLand = ctxMenu.pageOrientation === 'landscape'
                 const targetOri = isLand ? 'portrait' : 'landscape'
@@ -1667,7 +1784,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 const targetOpts = { blockIdx, isNodeHeading }
                 const keepFocusOnMouseDown = (e: { preventDefault(): void }): void => { e.preventDefault() }
                 return [
-                  ctxMenu.fromToolbarMore !== true || ctxMenu.selectedText !== ''
+                  caps.showCopySelection || caps.showPolish || caps.showAddComment
                     ? h('div', { key: 'sep-ap-sec', className: 'sw-ctxsep', role: 'separator' })
                     : null,
                   hasSel
@@ -1728,20 +1845,24 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                   h('div', { key: 'sep-ap-sec2', className: 'sw-ctxsep', role: 'separator' }),
                 ]
               })()
-              : null,
-            ctxNode != null && ctxNode.isText
+              : (caps.showCopySelection || caps.showAddComment
+                ? h('div', { key: 'sep-ap-browse', className: 'sw-ctxsep', role: 'separator' })
+                : null),
+            caps.showEditSection
               ? h('button', {
                 type: 'button',
                 className: 'sw-ap-ctx-item',
                 onClick: () => {
                   const q = ctxMenu.selectedText
                   const nid = ctxMenu.nodeId
+                  const cy = ctxMenu.y
                   setCtxMenu(null)
-                  setEditNode({ nodeId: nid, title: ctxNode.title, headingNum: ctxNode.headingNum, query: q, hasOutput: ctxNode.hasOutput })
+                  setViewMode('edit')
+                  void openInlineNode(nid, q, null, cy, null)
                 },
               }, '✎ 编辑本节内容')
               : null,
-            ctxCanConfirm
+            caps.showConfirmSection
               ? h('button', {
                 type: 'button',
                 className: 'sw-ap-ctx-item',
@@ -1753,149 +1874,18 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 },
               }, '✓ 确认本节')
               : null,
-            h('button', {
-              type: 'button',
-              className: 'sw-ap-ctx-item',
-              onClick: () => {
-                const nid = ctxMenu.nodeId
-                setCtxMenu(null)
-                props.onJumpToNode(nid)
-              },
-            }, '↗ 跳转到对应节点'),
+            caps.showJumpToNode
+              ? h('button', {
+                type: 'button',
+                className: 'sw-ap-ctx-item',
+                onClick: () => {
+                  const nid = ctxMenu.nodeId
+                  setCtxMenu(null)
+                  props.onJumpToNode(nid)
+                },
+              }, '↗ 跳转到对应节点')
+              : null,
           ),
-        )
-      })()
-      : null,
-    // 视口底部选区快捷操作胶囊（浏览态支持润色与批注；编辑态支持单块/跨块/跨章节一键删除）
-    selBar != null && polishPanel == null && ctxMenu == null && commentPanel == null
-      ? (() => {
-        const st = data?.nodeStates[selBar.nodeId]
-        const cleanSel = selBar.text.trim()
-        const canDeleteNow = viewMode === 'edit'
-          && !(reviewMode && reviewDisplay === 'markup')
-          && (selBar.deleteTargets.length > 0 || (selBar.plannedDeleteTotal ?? 0) > 0)
-        const showPolishComment = selBar.canPolishOrComment && st != null && st.isText && cleanSel !== ''
-        if (!showPolishComment && !canDeleteNow) return null
-        const secTitle = st != null ? ((st.headingNum !== '' ? st.headingNum + ' ' : '') + st.title) : ''
-        const delParts: string[] = []
-        if ((selBar.plannedDeleteModules ?? 0) > 0) delParts.push(String(selBar.plannedDeleteModules) + ' 章')
-        if ((selBar.plannedDeleteNodes ?? 0) > 0) delParts.push(String(selBar.plannedDeleteNodes) + ' 节')
-        const summaryLabel = delParts.length > 0
-          ? (selBar.nodeCount > 0 ? '已选 ' + String(selBar.nodeCount) + ' 节（含删 ' + delParts.join(' ') + '）' : '将删除 ' + delParts.join(' '))
-          : (selBar.nodeCount > 1
-            ? '已选 ' + String(selBar.nodeCount) + ' 节 · ' + String(selBar.totalBlocks) + ' 块'
-            : '已选 ' + String(selBar.totalBlocks) + ' 块')
-        return h('div', {
-          className: 'sw-sel-fab',
-          role: 'toolbar',
-          'aria-label': '选区快捷操作',
-          style: kbBottomOffset > 0 ? { bottom: String(kbBottomOffset + 10) + 'px' } : undefined,
-          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-        },
-          !showPolishComment && canDeleteNow
-            ? h('span', { className: 'sw-sel-fab-meta' }, summaryLabel)
-            : null,
-          showPolishComment
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              onMouseDown: (e: { preventDefault(): void }) => {
-                e.preventDefault()
-                snapshotSelectionForNode(selBar.nodeId)
-              },
-              onTouchStart: () => {
-                snapshotSelectionForNode(selBar.nodeId)
-              },
-              onPointerDown: (e: { preventDefault(): void }) => {
-                snapshotSelectionForNode(selBar.nodeId)
-                e.preventDefault()
-              },
-              onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-                e.stopPropagation()
-                const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                const resolved = resolvePolishTargetText(
-                  live !== '' ? live : cleanSel,
-                  lastSelectionRef.current,
-                  selBar.nodeId,
-                  cleanSel,
-                )
-                const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
-                openPolishPanel(
-                  r != null ? Math.round(r.left) : 120,
-                  r != null ? Math.max(48, Math.round(r.top - 280)) : 120,
-                  selBar.nodeId,
-                  resolved.text,
-                  true,
-                )
-              },
-            }, '✨ AI 润色')
-            : null,
-          showPolishComment && props.dir !== ''
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              onMouseDown: (e: { preventDefault(): void }) => {
-                e.preventDefault()
-                snapshotSelectionForNode(selBar.nodeId)
-              },
-              onTouchStart: () => {
-                snapshotSelectionForNode(selBar.nodeId)
-              },
-              onPointerDown: (e: { preventDefault(): void }) => {
-                snapshotSelectionForNode(selBar.nodeId)
-                e.preventDefault()
-              },
-              onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
-                e.stopPropagation()
-                const live = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                const resolved = resolvePolishTargetText(
-                  live !== '' ? live : cleanSel,
-                  lastSelectionRef.current,
-                  selBar.nodeId,
-                  cleanSel,
-                )
-                const r = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.()
-                const pos = clampCtxMenuPos(
-                  r != null ? Math.round(r.left) : 120,
-                  r != null ? Math.max(48, Math.round(r.top - 260)) : 120,
-                  420,
-                  260,
-                )
-                clearSelectionTracking()
-                setCommentPanel({ x: pos.left, y: pos.top, selectedText: resolved.text, nodeId: selBar.nodeId, sectionTitle: secTitle })
-              },
-            }, '💬 批注')
-            : null,
-          canDeleteNow
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn sw-sel-fab-del',
-              title: '删除选中内容（Backspace / Delete）',
-              onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-              onPointerDown: (e: { preventDefault(): void }) => e.preventDefault(),
-              onClick: (e: { stopPropagation(): void }) => {
-                e.stopPropagation()
-                void deletePreviewSelection({
-                  targets: selBar.deleteTargets,
-                  headingHits: selBar.headingHits ?? [],
-                  nonTextNodeIds: selBar.nonTextNodeIds ?? [],
-                  crossNode: selBar.crossNode === true,
-                })
-              },
-            }, showPolishComment ? '🗑 删除' : '🗑 删除选中')
-            : null,
-          h('button', {
-            type: 'button',
-            className: 'sw-btn sw-sel-fab-x',
-            'aria-label': '关闭选区快捷条',
-            title: '关闭',
-            onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-            onClick: (e: { stopPropagation(): void }) => {
-              e.stopPropagation()
-              clearSelectionTracking()
-            },
-          }, '×'),
         )
       })()
       : null,
@@ -1999,35 +1989,6 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         ),
       )
       : null,
-    // 预览上层就地编辑节点内容弹窗
-    editNode != null
-      ? h(ArtifactEditModal, {
-        dir: props.dir,
-        nodeId: editNode.nodeId,
-        title: '编辑本节内容 · ' + (editNode.headingNum !== '' ? editNode.headingNum + ' ' : '') + editNode.title,
-        autoLoad: editNode.hasOutput !== false,
-        initialText: editNode.hasOutput === false ? '' : undefined,
-        initialSha1: editNode.hasOutput === false ? '' : undefined,
-        defaultView: 'edit',
-        initialQuery: editNode.query,
-        variant: 'preview',
-        saveLabel: '保存并刷新预览',
-        footerHint: 'Ctrl+S 保存为新版本并原地刷新全文预览',
-        savedToastText: (j) => (j.unchanged === true ? '内容未变化，未新建版本' : '已保存为 v' + String(j.n) + '（已原地刷新预览）'),
-        mediaRev,
-        onMediaRevChange: () => {
-          setMediaRev((x) => x + 1)
-          props.onRefresh()
-        },
-        toast: props.toast,
-        onSaved: () => {
-          setEditNode(null)
-          void loadPreview(true)
-          props.onRefresh()
-        },
-        onClose: () => setEditNode(null),
-      })
-      : null,
     // 预览上层就地编辑项目封面弹窗（统一复用 ProjectCoverModal）
     editCoverOpen
       ? h(ProjectCoverModal, {
@@ -2114,12 +2075,29 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
     saveDeleteGuard != null && pendingDeleteSummary.totalCount > 0
       ? h(PreviewSaveGuardModal, {
         summary: pendingDeleteSummary,
-        textChangeTitles: dirtyDrafts
-          .filter((d): d is NodeDraft => d.kind === 'node')
-          .map((d) => {
-            const label = (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title
-            return d.md.trim() === '' ? label + '（清空正文）' : label
-          }),
+        textChangeTitles: (() => {
+          const titleSet = new Set(dirtyTitleIds)
+          const seenNodeIds = new Set<string>()
+          const out: string[] = []
+          for (const d of dirtyDrafts) {
+            if (d.kind !== 'node') continue
+            seenNodeIds.add(d.nodeId)
+            const titleText = pendingTitles[d.nodeId] ?? d.title
+            const label = (d.headingNum !== '' ? d.headingNum + ' ' : '') + titleText
+            const tags: string[] = []
+            if (titleSet.has(d.nodeId)) tags.push('修改标题')
+            if (d.md.trim() === '') tags.push('清空正文')
+            out.push(tags.length > 0 ? label + '（' + tags.join('、') + '）' : label)
+          }
+          for (const nid of dirtyTitleIds) {
+            if (seenNodeIds.has(nid)) continue
+            const st = data?.nodeStates[nid]
+            const hNum = st?.headingNum ?? ''
+            const titleText = pendingTitles[nid] ?? st?.title ?? nid
+            out.push((hNum !== '' ? hNum + ' ' : '') + titleText + '（修改标题）')
+          }
+          return out
+        })(),
         hasCoverChange: dirtyDrafts.some((d) => d.kind === 'cover'),
         busy: savingAll,
         onCancel: () => { if (!savingAll) setSaveDeleteGuard(null) },
@@ -2162,5 +2140,6 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
         onClose: () => setFormatModalOpen(false),
       })
       : null,
-  )
+  ),
+  })
 }

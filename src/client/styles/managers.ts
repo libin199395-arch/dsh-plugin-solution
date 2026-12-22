@@ -583,10 +583,10 @@ export const MANAGERS_CSS = `
 .sw-covruler{position:absolute;left:0;right:0;z-index:2;border-top:2px dashed #d97706;pointer-events:none;display:flex;justify-content:center}
 .sw-covruler-tag{margin-top:-11px;background:#fffbeb;border:1px solid #f59e0b;color:#b45309;border-radius:999px;padding:1px 10px;font-size:11.5px;line-height:1.45;font-weight:600;font-family:var(--sw-font-sans);white-space:nowrap;box-shadow:0 1px 3px rgba(180,83,9,.14)}
 .sw-covline{white-space:pre-wrap;word-break:break-word}
-.sw-covblank{font-size:16pt;line-height:1.935}
+.sw-covblank{font-size:16pt;line-height:1.875}
 .sw-covimg{text-align:center;margin:6px 0}
 .sw-covimg img{display:inline-block;max-width:100%;height:auto;border-radius:2px;vertical-align:top}
-.sw-covtbl{width:100%;border-collapse:collapse;margin:0;font-family:宋体,SimSun,"Microsoft YaHei",sans-serif;font-size:10.5pt;line-height:1.48;color:#111827}
+.sw-covtbl{width:100%;border-collapse:collapse;margin:0;font-family:宋体,SimSun,"Microsoft YaHei",sans-serif;font-size:10.5pt;line-height:1.438;color:#111827}
 .sw-covtbl th,.sw-covtbl td{box-sizing:border-box;border:1px solid #000;padding:3pt 5.4pt;vertical-align:middle;word-break:break-word;white-space:pre-wrap}
 .sw-covtbl th{font-weight:400;background:transparent}
 .sw-covtbl.noborder th,.sw-covtbl.noborder td{border:none;background:transparent;padding:2pt 4pt;font-weight:400}

@@ -70,16 +70,73 @@ export const PPT_CSS = `
 .sw-ppt-embedded{flex:1;min-width:0;min-height:0;width:100%;height:100%;display:flex;flex-direction:column;background:#f8fafc;overflow:hidden}
 .sw-ppt-nav{width:246px;flex-shrink:0;background:#ffffff;border-right:1px solid #e2e8f0;display:flex;flex-direction:column;overflow:hidden}
 .sw-ppt-nav-hd{padding:10px 10px 8px;border-bottom:1px solid #f1f5f9;display:flex;flex-direction:column;gap:6px}
-.sw-ppt-nav-item{padding:7px 8px;border-radius:7px;border:1px solid #e2e8f0;background:#ffffff;cursor:pointer;display:flex;flex-direction:column;gap:4px;min-width:0;transition:border-color .12s,background-color .12s}
+.sw-ppt-nav-list{flex:1;overflow:auto;padding:6px;display:flex;flex-direction:column;gap:3px}
+.sw-ppt-nav-list.is-dragging-list,.sw-ppt-inspector.is-dragging-list{cursor:grabbing;user-select:none}
+.sw-ppt-drag-grip{display:inline-flex;align-items:center;justify-content:center;width:14px;min-width:14px;height:20px;border-radius:4px;color:#64748b;font-size:12px;line-height:1;letter-spacing:-1px;cursor:grab;flex-shrink:0;touch-action:none;user-select:none;transition:color .12s,background-color .12s,opacity .12s}
+.sw-ppt-nav-item .sw-ppt-drag-grip{opacity:.48}
+.sw-ppt-nav-item:hover .sw-ppt-drag-grip,
+.sw-ppt-nav-item.on .sw-ppt-drag-grip,
+.sw-ppt-nav-item:focus-within .sw-ppt-drag-grip{opacity:1}
+.sw-ppt-drag-grip:hover{color:#1e293b;background:#f1f5f9}
+.sw-ppt-drag-grip:active{cursor:grabbing;color:#2563eb;background:#eff6ff}
+.sw-ppt-drag-grip.is-disabled{opacity:.3;cursor:default;pointer-events:none}
+.sw-ppt-nav-item{position:relative;min-height:32px;padding:5px 6px;border-radius:6px;border:1px solid #e2e8f0;background:#ffffff;cursor:pointer;display:flex;flex-direction:row;align-items:center;gap:5px;min-width:0;box-sizing:border-box;user-select:none;transition:border-color .12s,background-color .12s,opacity .12s,box-shadow .12s}
 .sw-ppt-nav-item:hover{background:#f8fafc;border-color:#cbd5e1}
 .sw-ppt-nav-item.on{border:1.5px solid #2563eb;background:#eff6ff}
-.sw-ppt-nav-idx{font-size:11.5px;font-weight:700;color:#64748b;min-width:20px;flex-shrink:0;font-variant-numeric:tabular-nums}
+.sw-ppt-nav-item.is-confirm-del{background:#fef2f2;border-color:#fca5a5}
+.sw-ppt-nav-item.is-confirm-del:hover{background:#fef2f2;border-color:#f87171}
+.sw-ppt-nav-tail{display:inline-flex;align-items:center;gap:4px;flex-shrink:0;white-space:nowrap}
+.sw-ppt-nav-meta{font-size:12px;color:#64748b;max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-ppt-nav-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0;display:inline-block}
+.sw-ppt-nav-dot.is-stale{width:7px;height:7px;background:#f59e0b}
+.sw-ppt-nav-dot.is-gen{background:#10b981}
+.sw-ppt-nav-del,
+.sw-ppt-item-del{width:20px;min-width:20px;height:20px;min-height:20px;padding:0;border:none;border-radius:5px;background:transparent;color:#64748b;font:inherit;font-size:14px;font-weight:500;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;transition:background-color .12s,color .12s,opacity .12s}
+.sw-ppt-nav-del:hover:not(:disabled),
+.sw-ppt-item-del:hover:not(:disabled){background:#fee2e2;color:#dc2626}
+.sw-ppt-nav-del:disabled,
+.sw-ppt-item-del:disabled{opacity:.32;cursor:not-allowed}
+@media (hover:hover) and (pointer:fine){
+  .sw-ppt-nav-del{display:none}
+  .sw-ppt-nav-item.has-del:not(.is-confirm-del):hover .sw-ppt-nav-meta,
+  .sw-ppt-nav-item.has-del:not(.is-confirm-del):focus-within .sw-ppt-nav-meta{display:none}
+  .sw-ppt-nav-item.has-del:not(.is-confirm-del):hover .sw-ppt-nav-del,
+  .sw-ppt-nav-item.has-del:not(.is-confirm-del):focus-within .sw-ppt-nav-del{display:inline-flex}
+}
+@media (pointer:coarse){
+  .sw-ppt-nav-item .sw-ppt-drag-grip{opacity:.85}
+  .sw-ppt-nav-del{display:inline-flex}
+}
+.sw-ppt-nav-del-ok{height:20px;padding:0 6px;border-radius:4px;border:1px solid #dc2626;background:#dc2626;color:#ffffff;font:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color .12s,border-color .12s}
+.sw-ppt-nav-del-ok:hover{background:#b91c1c;border-color:#b91c1c}
+.sw-ppt-nav-del-cancel{height:20px;padding:0 6px;border-radius:4px;border:1px solid #cbd5e1;background:#ffffff;color:#334155;font:inherit;font-size:12px;font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background-color .12s,border-color .12s}
+.sw-ppt-nav-del-cancel:hover{background:#f8fafc;border-color:#94a3b8;color:#0f172a}
+.sw-ppt-nav-item.is-dragging{opacity:.48;box-shadow:0 6px 18px rgba(15,23,42,.16);border-color:#93c5fd;cursor:grabbing}
+.sw-ppt-item-card{position:relative;border:1px solid #e2e8f0;border-radius:6px;padding:7px 8px;background:#ffffff;display:flex;flex-direction:column;gap:5px;min-width:0;box-sizing:border-box;transition:border-color .12s,background-color .12s,opacity .12s,box-shadow .12s}
+.sw-ppt-item-card.is-toc{padding:6px 7px;gap:4px}
+.sw-ppt-item-card.is-dragging{opacity:.48;box-shadow:0 6px 18px rgba(15,23,42,.16);border-color:#93c5fd}
+.sw-ppt-nav-item.is-drop-before::before,
+.sw-ppt-nav-item.is-drop-after::before,
+.sw-ppt-item-card.is-drop-before::before,
+.sw-ppt-item-card.is-drop-after::before{content:'';position:absolute;left:6px;right:0;height:2px;background:#2563eb;border-radius:1px;pointer-events:none;z-index:5}
+.sw-ppt-nav-item.is-drop-before::after,
+.sw-ppt-nav-item.is-drop-after::after,
+.sw-ppt-item-card.is-drop-before::after,
+.sw-ppt-item-card.is-drop-after::after{content:'';position:absolute;left:0;width:8px;height:8px;border-radius:50%;background:#2563eb;box-shadow:0 0 0 2px #ffffff;pointer-events:none;z-index:6}
+.sw-ppt-nav-item.is-drop-before::before{top:-3px}
+.sw-ppt-nav-item.is-drop-before::after{top:-6px}
+.sw-ppt-nav-item.is-drop-after::before{bottom:-3px}
+.sw-ppt-nav-item.is-drop-after::after{bottom:-6px}
+.sw-ppt-item-card.is-drop-before::before{top:-4px}
+.sw-ppt-item-card.is-drop-before::after{top:-7px}
+.sw-ppt-item-card.is-drop-after::before{bottom:-4px}
+.sw-ppt-item-card.is-drop-after::after{bottom:-7px}
+.sw-ppt-nav-idx{font-size:12px;font-weight:700;color:#64748b;min-width:18px;flex-shrink:0;font-variant-numeric:tabular-nums}
 .sw-ppt-nav-item.on .sw-ppt-nav-idx{color:#1d4ed8}
-.sw-ppt-nav-kind{font-size:10.5px;line-height:1.35;padding:1px 6px;border-radius:4px;background:#f1f5f9;color:#475569;flex-shrink:0;white-space:nowrap}
+.sw-ppt-nav-kind{font-size:12px;line-height:1.3;padding:0 5px;border-radius:4px;background:#f1f5f9;color:#475569;flex-shrink:0;white-space:nowrap}
 .sw-ppt-nav-kind.is-special{background:#e2e8f0}
-.sw-ppt-nav-title{flex:1;min-width:0;font-size:12px;font-weight:500;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-ppt-nav-title{flex:1;min-width:0;font-size:12.5px;font-weight:500;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sw-ppt-nav-item.on .sw-ppt-nav-title{font-weight:600}
-.sw-ppt-nav-sub{flex:1;min-width:0;font-size:11px;color:#64748b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-ppt-ctl-lbl{color:#64748b}
 .sw-ppt-stalebar{background:#fffbeb;border-bottom:1px solid #fde68a;padding:7px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:#92400e;flex-shrink:0}
 .sw-ppt-mobtabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:6px 10px;background:#f8fafc;border-bottom:1px solid #e5e7eb;flex:none;box-sizing:border-box}

@@ -10,9 +10,12 @@ import { createPortal } from 'react-dom'
 import { parseTableMerges } from '../tablemerge.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { RibbonPlaceholderBar } from './unified-toolbar.js'
+import { useFormatPainter } from './editor-format-painter.js'
+import { API, apiPost } from './http.js'
+import { contentMediaUrl } from './mdview.js'
 import type { UnifiedTableGridHandle } from './table-editor.js'
 import { clampCtxMenuPos } from './ctxmenu-pos.js'
-import { coverAlignLabel, createCoverVarResolver, deleteCoverBlockSlice, hasLiveCoverValues, insertCoverBlockAfter, insertCoverDirectiveAround, insertCoverParagraphAround, insertTokenAtCaret, parseCoverBlocks, replaceCoverBlockSlice, serializeAiSlotToken, serializeCoverBlock, type CoverBlock, type CoverSplitOriginRecord, type CoverTableBlock } from './coverparse.js'
+import { coverAlignLabel, createCoverVarResolver, deleteCoverBlockSlice, hasLiveCoverValues, insertCoverBlockAfter, insertCoverDirectiveAround, insertCoverParagraphAround, insertTokenAtCaret, parseCoverBlocks, replaceCoverBlockSlice, serializeAiSlotToken, serializeCoverBlock, type CoverBlock, type CoverImageBlock, type CoverSplitOriginRecord, type CoverTableBlock } from './coverparse.js'
 import type { CoverPreviewCellLite, CoverPreviewLineLite } from './cover-render.js'
 import { buildRenderHints, type CoverChapterOptionLite, type CoverEditorCommandHandle, type CoverLiveEditableHandle, type ProjectFormCatalogLite, splitBlocksIntoPages } from './coverblock-live.js'
 import { CoverInteractivePage } from './coverblock-page.js'
@@ -21,7 +24,8 @@ export {
   coverAlignLabel,
   createCoverVarResolver,
   deleteCoverBlockSlice,
-  expandCoverVarToPlainText,
+  findAdjacentCoverFigureCaptionIdx,
+  findCoverTableCaptionAboveIdx,
   hasLiveCoverValues,
   insertCoverBlockAfter,
   insertCoverBlockBefore,
@@ -32,6 +36,8 @@ export {
   parseCoverBlocks,
   removeCoverDirectiveBlockSmart,
   replaceCoverBlockSlice,
+  resolveCoverFigureCaptionAction,
+  resolveCoverTableCaptionAction,
   serializeAiSlotToken,
   serializeCoverBlock,
   serializeLiveTokensToMd,
@@ -45,6 +51,7 @@ export {
   type CoverBlockImageRole,
   type CoverBlockMargins,
   type CoverBlockOrientation,
+  type CoverCaptionActionResult,
   type CoverLiveToken,
   type CoverMarginsBlock,
   type CoverCaptionBlock,
@@ -88,8 +95,17 @@ export function CoverInteractivePreview(props: {
   onUpdateAiSlotValue?: (key: string, value: string) => void
   onToast?: (msg: string) => void
   toolbarPortalTarget?: HTMLElement | null
+  /** 可选：项目目录（传入后图片工具栏支持「替换图」直接上传至项目媒体目录） */
+  dir?: string
+  /** 可选：上传图片命名分组前缀（默认 'cover'） */
+  uploadId?: string
+  /** 可选：自定义图片上传回调（返回相对路径 relPath；未传且提供了 dir 时默认走 POST /unit/editor-image） */
+  onUploadImage?: (file: File) => Promise<string | null>
 }): unknown {
   const deskRef = useRef<HTMLDivElement | null>(null)
+  const formatPainter = useFormatPainter()
+  const [imgBusy, setImgBusy] = useState(false)
+  const [uploadedImgUrls, setUploadedImgUrls] = useState<Map<string, string>>(() => new Map())
   const splitOriginRef = useRef<CoverSplitOriginRecord[]>([])
   const activeTextAreaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeTextSelRef = useRef<{ blockId: string; start: number; end: number } | null>(null)
@@ -364,7 +380,7 @@ export function CoverInteractivePreview(props: {
       } else if (kind === 'formTable') {
         snippet = '【动态表格|全网格】' + (payload ?? '')
       } else if (kind === 'ai') {
-        snippet = payload ?? serializeAiSlotToken('AI内容块', '请结合项目资料与依赖章节，撰写本块正文内容。', [])
+        snippet = payload ?? serializeAiSlotToken('AI段落', '请结合项目资料与依赖章节，撰写本块正文内容。', [])
       }
       if (snippet === '') return
       const afterOffset = cur != null ? cur.end : baseMd.length
@@ -572,8 +588,63 @@ export function CoverInteractivePreview(props: {
     })())
     : null
 
+  const canUploadImage = props.onUploadImage != null || (props.dir != null && props.dir.trim() !== '')
+  const mergedImageUrls = useMemo(() => {
+    if (uploadedImgUrls.size === 0) return hints.imageUrls
+    const next = new Map(hints.imageUrls)
+    for (const [k, v] of uploadedImgUrls.entries()) next.set(k, v)
+    return next
+  }, [hints.imageUrls, uploadedImgUrls])
+
+  const handleReplaceImage = async (file: File, target: CoverImageBlock): Promise<void> => {
+    if (!canUploadImage || imgBusy) return
+    setImgBusy(true)
+    try {
+      let relPath: string | null = null
+      if (props.onUploadImage != null) {
+        relPath = await props.onUploadImage(file)
+      } else if (props.dir != null && props.dir.trim() !== '') {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const fr = new FileReader()
+          fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : '')
+          fr.onerror = () => reject(new Error('读取图片文件失败'))
+          fr.readAsDataURL(file)
+        })
+        const res = await apiPost<{ ok?: boolean; relPath?: string; error?: string }>(API + '/unit/editor-image', {
+          dialog: props.dir,
+          id: (props.uploadId ?? '').trim() || 'cover',
+          data: dataUrl,
+        })
+        if (res.ok !== true || typeof res.relPath !== 'string' || res.relPath.trim() === '') {
+          throw new Error(String(res.error ?? '上传图片失败'))
+        }
+        relPath = res.relPath.trim()
+      }
+      if (relPath == null || relPath.trim() === '') return
+      const nextMd = replaceCoverBlockSlice(props.md, target, serializeCoverBlock({ ...target, path: relPath }))
+      props.onChange(nextMd)
+      const previewUrl = props.dir != null && props.dir.trim() !== ''
+        ? contentMediaUrl(props.dir, relPath, Date.now())
+        : (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(file) : '')
+      if (previewUrl !== '') {
+        setUploadedImgUrls((prev) => {
+          const m = new Map(prev)
+          m.set(relPath!, previewUrl)
+          const base = relPath!.replace(/^.*[\\/]/, '')
+          if (base !== '') m.set(base, previewUrl)
+          return m
+        })
+      }
+      triggerToast('已替换图片')
+    } catch (e: unknown) {
+      triggerToast('替换图片失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setImgBusy(false)
+    }
+  }
+
   return h('div', {
-    className: 'sw-covdesk',
+    className: 'sw-covdesk' + (formatPainter.mode !== 'off' ? ' is-format-painting' : ''),
     ref: deskRef,
     onClick: () => setActiveId(null),
   },
@@ -605,7 +676,10 @@ export function CoverInteractivePreview(props: {
       onSelect: setActiveId,
       onChange: props.onChange,
       onEditTable: props.onEditTable,
-      imageUrls: hints.imageUrls,
+      imageUrls: mergedImageUrls,
+      onReplaceImage: canUploadImage ? handleReplaceImage : undefined,
+      imgBusy,
+      dir: props.dir,
       tableHintMap,
       format: props.format,
       formCatalog: props.formCatalog,
@@ -676,16 +750,37 @@ export function coverMdToPreviewLines(
         kind: 'heading',
         level: b.level,
         text: isPlaceholder ? b.text : resolver.resolveText(b.text),
+        ...(b.font != null ? { font: b.font } : {}),
+        ...(b.westFont != null ? { westFont: b.westFont } : {}),
+        ...(b.size != null ? { size: b.size } : {}),
+        ...(b.bold != null ? { bold: b.bold } : {}),
+        ...(b.italic != null ? { italic: b.italic } : {}),
+        ...(b.underline != null ? { underline: b.underline } : {}),
+        ...(b.strike != null ? { strike: b.strike } : {}),
+        ...(b.color != null ? { color: b.color } : {}),
         ...(b.align != null ? { align: b.align } : {}),
         ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),
         ...(b.spaceAfter != null ? { spaceAfter: b.spaceAfter } : {}),
         ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+        ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
       })
     } else if (b.kind === 'figureCaption' || b.kind === 'tableCaption') {
       out.push({
         kind: b.kind,
         text: isPlaceholder ? b.text : resolver.resolveText(b.text),
+        ...(b.font != null ? { font: b.font } : {}),
+        ...(b.westFont != null ? { westFont: b.westFont } : {}),
+        ...(b.size != null ? { size: b.size } : {}),
+        ...(b.bold != null ? { bold: b.bold } : {}),
+        ...(b.italic != null ? { italic: b.italic } : {}),
+        ...(b.underline != null ? { underline: b.underline } : {}),
+        ...(b.strike != null ? { strike: b.strike } : {}),
+        ...(b.color != null ? { color: b.color } : {}),
         ...(b.align != null ? { align: b.align } : {}),
+        ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),
+        ...(b.spaceAfter != null ? { spaceAfter: b.spaceAfter } : {}),
+        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+        ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
       })
     } else if (b.kind === 'formTable') {
       const hint = hints.tableRendered[tbli]
@@ -738,6 +833,8 @@ export function coverMdToPreviewLines(
           ...(b.size != null ? { size: b.size } : {}),
           ...(b.bold != null ? { bold: b.bold } : {}),
           ...(b.italic != null ? { italic: b.italic } : {}),
+          ...(b.underline != null ? { underline: b.underline } : {}),
+          ...(b.strike != null ? { strike: b.strike } : {}),
           ...(b.color != null ? { color: b.color } : {}),
           ...(b.align != null ? { align: b.align } : {}),
           ...(b.spaceBefore != null ? { spaceBefore: b.spaceBefore } : {}),

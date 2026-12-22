@@ -7,15 +7,16 @@ import { clearRecentColors, formatHexWithRgbTitle, parseColorInputToHex, recordR
 import { PptCanvas } from './ppt-canvas.js'
 import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_FONT_SCALE_MAX, PPT_FONT_SCALE_MIN, PPT_LAYOUTS, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
 import { KIND_LABELS, PPT_ZOOM_MAX, PPT_ZOOM_MIN, PPT_ZOOM_STEP, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, resolvePptTemplateText } from './ppt-editor-inspector.js'
+import type { PptListDragState, PptPointerDownLike } from './ppt-reorder.js'
 
-export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffScale: any; activeSlide: PptSlide | null; activeSlideIndex: any; addSlide: (kind: PptSlideKind) => void; allThemes: readonly PptThemeSpec[]; applyCanvasFit: (mode: 'page' | 'width') => void; busy: any; canvasFit: 'page' | 'width' | 'manual'; canvasZoom: number; chapterImgCounts: any; contCardElsRef: { current: Map<string, HTMLDivElement> }; contScrollRef: { current: HTMLDivElement | null }; contentLogoInputRef: { current: HTMLInputElement | null }; coverLogoInputRef: { current: HTMLInputElement | null }; curLayoutMeta: any; curTheme: PptThemeSpec; customThemes: PptThemeSpec[]; deck: PptDeck | null; delConfirmOpen: boolean; delThemeTarget: PptThemeSpec | null; deleteSlide: (id: string) => void; deleting: boolean; diagramLayouts: any; doApplyPlanDrafts: (generateAfter: boolean) => Promise<void>; doDeleteCustomTheme: (target: PptThemeSpec) => Promise<void>; doGenerateSingle: (slideId: string) => Promise<void>; doRunPlanChapters: () => Promise<void>; doSaveCustomTheme: () => Promise<void>; embeddedTopbar: any; endingLogoInputRef: { current: HTMLInputElement | null }; err: string; formVars: Record<string, string>; generatingSlideId: string; goToSlideIndex: (nextIdx: number, opts?: { scrollContinuous?: boolean }) => void; handleContinuousScroll: () => void; handlePickThemeLogo: (slot: 'cover' | 'ending' | 'content', file: File | null) => Promise<void>; handleSingleStageWheel: (e: { deltaY: number; deltaX: number; ctrlKey?: boolean; metaKey?: boolean; preventDefault: () => void }) => void; isCurrentStale: any; isEmbedded: boolean; isMobile: any; isTemplateMode: boolean; layoutMenuOpen: boolean; layoutPopRef: { current: HTMLDivElement | null }; loading: boolean; mobileTab: 'nav' | 'canvas' | 'edit'; moveSlide: (index: number, delta: -1 | 1) => void; navItemElsRef: { current: Map<string, HTMLDivElement> }; notesDragging: boolean; notesHeadRef: { current: HTMLButtonElement | null }; notesOpen: boolean; notesTextareaRef: { current: HTMLTextAreaElement | null }; openPlanModal: () => void; openThemeModal: (editing?: PptThemeSpec) => void; planChapterGroups: any; planDensity: PptPlanDensity; planDrafts: PptPlannedDraftItem[]; planErr: string; planIncludeDivider: boolean; planInsertPos: 'before-ending' | 'after-current'; planLoading: boolean; planMeta: { totalChars: number; imageCount: number } | null; planModalOpen: boolean; planSearch: string; planStep: 1 | 2; planSubmitting: boolean; planUnitIds: string[]; props: PptEditorProps; recentColors: any; renderRightInspector: () => unknown; resetActiveFontScale: () => void; resetNotesAutoHeight: () => void; resolveImageUrl: (rel: string) => string; resolvedNotesH: any; selectSlideById: (slideId: string, opts?: { scrollContinuous?: boolean }) => void; setDelConfirmOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDelThemeTarget: (value: (PptThemeSpec | null) | ((prev: PptThemeSpec | null) => PptThemeSpec | null)) => void; setDeleting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLayoutMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileTab: (value: ('nav' | 'canvas' | 'edit') | ((prev: 'nav' | 'canvas' | 'edit') => 'nav' | 'canvas' | 'edit')) => void; setNotesOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanDensity: (value: (PptPlanDensity) | ((prev: PptPlanDensity) => PptPlanDensity)) => void; setPlanDrafts: (value: (PptPlannedDraftItem[]) | ((prev: PptPlannedDraftItem[]) => PptPlannedDraftItem[])) => void; setPlanErr: (value: (string) | ((prev: string) => string)) => void; setPlanIncludeDivider: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanInsertPos: (value: ('before-ending' | 'after-current') | ((prev: 'before-ending' | 'after-current') => 'before-ending' | 'after-current')) => void; setPlanModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanSearch: (value: (string) | ((prev: string) => string)) => void; setPlanStep: (value: (1 | 2) | ((prev: 1 | 2) => 1 | 2)) => void; setPlanUnitIds: (value: (string[]) | ((prev: string[]) => string[])) => void; setThemeAccent: (value: (string) | ((prev: string) => string)) => void; setThemeClearContentLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearCoverLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearEndingLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeContentLogoAlign: (value: (PptContentLogoAlign) | ((prev: PptContentLogoAlign) => PptContentLogoAlign)) => void; setThemeContentLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeContentLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverStyle: (value: (PptCoverStyle) | ((prev: PptCoverStyle) => PptCoverStyle)) => void; setThemeEndingLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeEndingLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeEndingSameAsCover: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeErr: (value: (string) | ((prev: string) => string)) => void; setThemeModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeName: (value: (string) | ((prev: string) => string)) => void; setThemePrimary: (value: (string) | ((prev: string) => string)) => void; setViewMode: (value: ('single' | 'continuous') | ((prev: 'single' | 'continuous') => 'single' | 'continuous')) => void; singleStageRef: { current: HTMLDivElement | null }; slideDisplayW: any; stageColRef: { current: HTMLDivElement | null }; staleSet: any; standaloneTopbar: any; startNotesDrag: (e: {
+export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffScale: any; activeSlide: PptSlide | null; activeSlideIndex: any; addSlide: (kind: PptSlideKind) => void; allThemes: readonly PptThemeSpec[]; applyCanvasFit: (mode: 'page' | 'width') => void; busy: any; canvasFit: 'page' | 'width' | 'manual'; canvasZoom: number; chapterImgCounts: any; confirmDeleteSlideId: string; contCardElsRef: { current: Map<string, HTMLDivElement> }; contScrollRef: { current: HTMLDivElement | null }; contentLogoInputRef: { current: HTMLInputElement | null }; coverLogoInputRef: { current: HTMLInputElement | null }; curLayoutMeta: any; curTheme: PptThemeSpec; customThemes: PptThemeSpec[]; deck: PptDeck | null; delConfirmOpen: boolean; delThemeTarget: PptThemeSpec | null; deleteSlide: (id: string) => void; deleting: boolean; diagramLayouts: any; doApplyPlanDrafts: (generateAfter: boolean) => Promise<void>; doDeleteCustomTheme: (target: PptThemeSpec) => Promise<void>; doGenerateSingle: (slideId: string) => Promise<void>; doRunPlanChapters: () => Promise<void>; doSaveCustomTheme: () => Promise<void>; embeddedTopbar: any; endingLogoInputRef: { current: HTMLInputElement | null }; err: string; formVars: Record<string, string>; generatingSlideId: string; goToSlideIndex: (nextIdx: number, opts?: { scrollContinuous?: boolean }) => void; handleContinuousScroll: () => void; handlePickThemeLogo: (slot: 'cover' | 'ending' | 'content', file: File | null) => Promise<void>; handleSingleStageWheel: (e: { deltaY: number; deltaX: number; ctrlKey?: boolean; metaKey?: boolean; preventDefault: () => void }) => void; isCurrentStale: any; isEmbedded: boolean; isMobile: any; isTemplateMode: boolean; layoutMenuOpen: boolean; layoutPopRef: { current: HTMLDivElement | null }; listDrag: PptListDragState | null; loading: boolean; mobileTab: 'nav' | 'canvas' | 'edit'; navItemElsRef: { current: Map<string, HTMLDivElement> }; navListRef: { current: HTMLDivElement | null }; notesDragging: boolean; notesHeadRef: { current: HTMLButtonElement | null }; notesOpen: boolean; notesTextareaRef: { current: HTMLTextAreaElement | null }; openPlanModal: () => void; openThemeModal: (editing?: PptThemeSpec) => void; planChapterGroups: any; planDensity: PptPlanDensity; planDrafts: PptPlannedDraftItem[]; planErr: string; planIncludeDivider: boolean; planInsertPos: 'before-ending' | 'after-current'; planLoading: boolean; planMeta: { totalChars: number; imageCount: number } | null; planModalOpen: boolean; planSearch: string; planStep: 1 | 2; planSubmitting: boolean; planUnitIds: string[]; props: PptEditorProps; recentColors: any; renderRightInspector: () => unknown; resetActiveFontScale: () => void; resetNotesAutoHeight: () => void; resolveImageUrl: (rel: string) => string; resolvedNotesH: any; selectSlideById: (slideId: string, opts?: { scrollContinuous?: boolean }) => void; setConfirmDeleteSlideId: (value: (string) | ((prev: string) => string)) => void; setDelConfirmOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDelThemeTarget: (value: (PptThemeSpec | null) | ((prev: PptThemeSpec | null) => PptThemeSpec | null)) => void; setDeleting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setLayoutMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileTab: (value: ('nav' | 'canvas' | 'edit') | ((prev: 'nav' | 'canvas' | 'edit') => 'nav' | 'canvas' | 'edit')) => void; setNotesOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanDensity: (value: (PptPlanDensity) | ((prev: PptPlanDensity) => PptPlanDensity)) => void; setPlanDrafts: (value: (PptPlannedDraftItem[]) | ((prev: PptPlannedDraftItem[]) => PptPlannedDraftItem[])) => void; setPlanErr: (value: (string) | ((prev: string) => string)) => void; setPlanIncludeDivider: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanInsertPos: (value: ('before-ending' | 'after-current') | ((prev: 'before-ending' | 'after-current') => 'before-ending' | 'after-current')) => void; setPlanModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlanSearch: (value: (string) | ((prev: string) => string)) => void; setPlanStep: (value: (1 | 2) | ((prev: 1 | 2) => 1 | 2)) => void; setPlanUnitIds: (value: (string[]) | ((prev: string[]) => string[])) => void; setThemeAccent: (value: (string) | ((prev: string) => string)) => void; setThemeClearContentLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearCoverLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeClearEndingLogo: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeContentLogoAlign: (value: (PptContentLogoAlign) | ((prev: PptContentLogoAlign) => PptContentLogoAlign)) => void; setThemeContentLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeContentLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeCoverLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeCoverStyle: (value: (PptCoverStyle) | ((prev: PptCoverStyle) => PptCoverStyle)) => void; setThemeEndingLogoDataUrl: (value: (string) | ((prev: string) => string)) => void; setThemeEndingLogoFileName: (value: (string) | ((prev: string) => string)) => void; setThemeEndingSameAsCover: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeErr: (value: (string) | ((prev: string) => string)) => void; setThemeModalOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setThemeName: (value: (string) | ((prev: string) => string)) => void; setThemePrimary: (value: (string) | ((prev: string) => string)) => void; setViewMode: (value: ('single' | 'continuous') | ((prev: 'single' | 'continuous') => 'single' | 'continuous')) => void; singleStageRef: { current: HTMLDivElement | null }; slideDisplayW: any; stageColRef: { current: HTMLDivElement | null }; staleSet: any; standaloneTopbar: any; startNotesDrag: (e: {
     button?: number
     clientY: number
     pointerId?: number
     preventDefault: () => void
     currentTarget?: { setPointerCapture?: (id: number) => void; releasePointerCapture?: (id: number) => void } | null
-  }) => void; stepActiveFontScale: (delta: number) => void; stepCanvasZoom: (delta: number) => void; switchLayout: (nextLayout: PptLayoutId) => void; themeAccent: string; themeAccentDirtyRef: { current: string | null }; themeAccentPickerRef: { current: string }; themeBusy: boolean; themeClearContentLogo: boolean; themeClearCoverLogo: boolean; themeClearEndingLogo: boolean; themeContentLogoAlign: PptContentLogoAlign; themeContentLogoDataUrl: string; themeCoverLogoDataUrl: string; themeCoverStyle: PptCoverStyle; themeEditId: string; themeEndingLogoDataUrl: string; themeEndingSameAsCover: boolean; themeErr: string; themeExistingContentLogoUrl: string; themeExistingCoverLogoUrl: string; themeExistingEndingLogoUrl: string; themeModalOpen: boolean; themeName: string; themePrimary: string; themePrimaryDirtyRef: { current: string | null }; themePrimaryPickerRef: { current: string }; togglePlanGroup: (ids: readonly string[]) => void; togglePlanUnit: (unitId: string) => void; updateActiveSlide: (updater: (s: PptSlide) => PptSlide) => void; updateDeck: (updater: (cur: PptDeck) => PptDeck) => void; viewMode: 'single' | 'continuous'; visualLayouts: any; zoomPct: any }): any {
-  const { activeAutoScale, activeEffScale, activeSlide, activeSlideIndex, addSlide, allThemes, applyCanvasFit, busy, canvasFit, canvasZoom, chapterImgCounts, contCardElsRef, contScrollRef, contentLogoInputRef, coverLogoInputRef, curLayoutMeta, curTheme, customThemes, deck, delConfirmOpen, delThemeTarget, deleteSlide, deleting, diagramLayouts, doApplyPlanDrafts, doDeleteCustomTheme, doGenerateSingle, doRunPlanChapters, doSaveCustomTheme, embeddedTopbar, endingLogoInputRef, err, formVars, generatingSlideId, goToSlideIndex, handleContinuousScroll, handlePickThemeLogo, handleSingleStageWheel, isCurrentStale, isEmbedded, isMobile, isTemplateMode, layoutMenuOpen, layoutPopRef, loading, mobileTab, moveSlide, navItemElsRef, notesDragging, notesHeadRef, notesOpen, notesTextareaRef, openPlanModal, openThemeModal, planChapterGroups, planDensity, planDrafts, planErr, planIncludeDivider, planInsertPos, planLoading, planMeta, planModalOpen, planSearch, planStep, planSubmitting, planUnitIds, props, recentColors, renderRightInspector, resetActiveFontScale, resetNotesAutoHeight, resolveImageUrl, resolvedNotesH, selectSlideById, setDelConfirmOpen, setDelThemeTarget, setDeleting, setLayoutMenuOpen, setMobileTab, setNotesOpen, setPlanDensity, setPlanDrafts, setPlanErr, setPlanIncludeDivider, setPlanInsertPos, setPlanModalOpen, setPlanSearch, setPlanStep, setPlanUnitIds, setThemeAccent, setThemeClearContentLogo, setThemeClearCoverLogo, setThemeClearEndingLogo, setThemeContentLogoAlign, setThemeContentLogoDataUrl, setThemeContentLogoFileName, setThemeCoverLogoDataUrl, setThemeCoverLogoFileName, setThemeCoverStyle, setThemeEndingLogoDataUrl, setThemeEndingLogoFileName, setThemeEndingSameAsCover, setThemeErr, setThemeModalOpen, setThemeName, setThemePrimary, setViewMode, singleStageRef, slideDisplayW, stageColRef, staleSet, standaloneTopbar, startNotesDrag, stepActiveFontScale, stepCanvasZoom, switchLayout, themeAccent, themeAccentDirtyRef, themeAccentPickerRef, themeBusy, themeClearContentLogo, themeClearCoverLogo, themeClearEndingLogo, themeContentLogoAlign, themeContentLogoDataUrl, themeCoverLogoDataUrl, themeCoverStyle, themeEditId, themeEndingLogoDataUrl, themeEndingSameAsCover, themeErr, themeExistingContentLogoUrl, themeExistingCoverLogoUrl, themeExistingEndingLogoUrl, themeModalOpen, themeName, themePrimary, themePrimaryDirtyRef, themePrimaryPickerRef, togglePlanGroup, togglePlanUnit, updateActiveSlide, updateDeck, viewMode, visualLayouts, zoomPct } = ctx
+  }) => void; startSlideDrag: (index: number, e: PptPointerDownLike) => void; stepActiveFontScale: (delta: number) => void; stepCanvasZoom: (delta: number) => void; suppressNavClickUntilRef: { current: number }; switchLayout: (nextLayout: PptLayoutId) => void; themeAccent: string; themeAccentDirtyRef: { current: string | null }; themeAccentPickerRef: { current: string }; themeBusy: boolean; themeClearContentLogo: boolean; themeClearCoverLogo: boolean; themeClearEndingLogo: boolean; themeContentLogoAlign: PptContentLogoAlign; themeContentLogoDataUrl: string; themeCoverLogoDataUrl: string; themeCoverStyle: PptCoverStyle; themeEditId: string; themeEndingLogoDataUrl: string; themeEndingSameAsCover: boolean; themeErr: string; themeExistingContentLogoUrl: string; themeExistingCoverLogoUrl: string; themeExistingEndingLogoUrl: string; themeModalOpen: boolean; themeName: string; themePrimary: string; themePrimaryDirtyRef: { current: string | null }; themePrimaryPickerRef: { current: string }; togglePlanGroup: (ids: readonly string[]) => void; togglePlanUnit: (unitId: string) => void; updateActiveSlide: (updater: (s: PptSlide) => PptSlide, opts?: { coalesceKey?: string }) => void; updateDeck: (updater: (cur: PptDeck) => PptDeck, opts?: { coalesceKey?: string; nextActiveSlideId?: string }) => void; viewMode: 'single' | 'continuous'; visualLayouts: any; zoomPct: any }): any {
+  const { activeAutoScale, activeEffScale, activeSlide, activeSlideIndex, addSlide, allThemes, applyCanvasFit, busy, canvasFit, canvasZoom, chapterImgCounts, confirmDeleteSlideId, contCardElsRef, contScrollRef, contentLogoInputRef, coverLogoInputRef, curLayoutMeta, curTheme, customThemes, deck, delConfirmOpen, delThemeTarget, deleteSlide, deleting, diagramLayouts, doApplyPlanDrafts, doDeleteCustomTheme, doGenerateSingle, doRunPlanChapters, doSaveCustomTheme, embeddedTopbar, endingLogoInputRef, err, formVars, generatingSlideId, goToSlideIndex, handleContinuousScroll, handlePickThemeLogo, handleSingleStageWheel, isCurrentStale, isEmbedded, isMobile, isTemplateMode, layoutMenuOpen, layoutPopRef, listDrag, loading, mobileTab, navItemElsRef, navListRef, notesDragging, notesHeadRef, notesOpen, notesTextareaRef, openPlanModal, openThemeModal, planChapterGroups, planDensity, planDrafts, planErr, planIncludeDivider, planInsertPos, planLoading, planMeta, planModalOpen, planSearch, planStep, planSubmitting, planUnitIds, props, recentColors, renderRightInspector, resetActiveFontScale, resetNotesAutoHeight, resolveImageUrl, resolvedNotesH, selectSlideById, setConfirmDeleteSlideId, setDelConfirmOpen, setDelThemeTarget, setDeleting, setLayoutMenuOpen, setMobileTab, setNotesOpen, setPlanDensity, setPlanDrafts, setPlanErr, setPlanIncludeDivider, setPlanInsertPos, setPlanModalOpen, setPlanSearch, setPlanStep, setPlanUnitIds, setThemeAccent, setThemeClearContentLogo, setThemeClearCoverLogo, setThemeClearEndingLogo, setThemeContentLogoAlign, setThemeContentLogoDataUrl, setThemeContentLogoFileName, setThemeCoverLogoDataUrl, setThemeCoverLogoFileName, setThemeCoverStyle, setThemeEndingLogoDataUrl, setThemeEndingLogoFileName, setThemeEndingSameAsCover, setThemeErr, setThemeModalOpen, setThemeName, setThemePrimary, setViewMode, singleStageRef, slideDisplayW, stageColRef, staleSet, standaloneTopbar, startNotesDrag, startSlideDrag, stepActiveFontScale, stepCanvasZoom, suppressNavClickUntilRef, switchLayout, themeAccent, themeAccentDirtyRef, themeAccentPickerRef, themeBusy, themeClearContentLogo, themeClearCoverLogo, themeClearEndingLogo, themeContentLogoAlign, themeContentLogoDataUrl, themeCoverLogoDataUrl, themeCoverStyle, themeEditId, themeEndingLogoDataUrl, themeEndingSameAsCover, themeErr, themeExistingContentLogoUrl, themeExistingCoverLogoUrl, themeExistingEndingLogoUrl, themeModalOpen, themeName, themePrimary, themePrimaryDirtyRef, themePrimaryPickerRef, togglePlanGroup, togglePlanUnit, updateActiveSlide, updateDeck, viewMode, visualLayouts, zoomPct } = ctx
   return [
       // 顶栏（嵌入态对齐 Word 极简子工具栏：左侧新建/拆页，右侧历史成稿+导出；独立全屏态保持完整顶栏）
       isEmbedded ? embeddedTopbar : standaloneTopbar,
@@ -77,84 +78,119 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 )
                 : null,
             ),
-            h('div', { style: { flex: 1, overflow: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '5px' } },
+            h('div', {
+              ref: navListRef,
+              className: 'sw-ppt-nav-list' + (listDrag?.kind === 'slides' ? ' is-dragging-list' : ''),
+            },
               ...deck.slides.map((s, idx) => {
                 const selected = activeSlide?.id === s.id
                 const stale = staleSet.has(s.id)
                 const isGen = (s.generatedAt ?? '').trim() !== ''
                 const isRunning = generatingSlideId === s.id
                 const displayTitle = resolvePptTemplateText(s.title, formVars) || s.title
-                const displaySectionTitle = resolvePptTemplateText(s.sectionTitle, formVars)
+                const pageNumStr = String(idx + 1).padStart(2, '0')
+                const layoutLabel = s.kind === 'content'
+                  ? (PPT_LAYOUTS.find((l) => l.id === s.layout)?.label ?? '卡片')
+                  : ''
+                const metaText = isRunning ? '生成中…' : layoutLabel
+                const fullTip = `${pageNumStr} · ${s.kind === 'content' ? layoutLabel : KIND_LABELS[s.kind]} · ${displayTitle}`
+                const canDelete = deck.slides.length > 1
+                const isDragging = listDrag?.kind === 'slides' && listDrag.fromIndex === idx
+                const isConfirmDel = confirmDeleteSlideId === s.id
+                const dropCls = listDrag?.kind === 'slides' && listDrag.effective && listDrag.targetIndex === idx
+                  ? (listDrag.position === 'before' ? ' is-drop-before' : ' is-drop-after')
+                  : ''
                 return h('div', {
                   key: s.id,
-                  className: 'sw-ppt-nav-item' + (selected ? ' on' : ''),
+                  title: fullTip,
+                  className: 'sw-ppt-nav-item'
+                    + (selected ? ' on' : '')
+                    + (canDelete ? ' has-del' : '')
+                    + (isConfirmDel ? ' is-confirm-del' : '')
+                    + (isDragging ? ' is-dragging' : '')
+                    + dropCls,
                   ref: (el: HTMLDivElement | null) => {
                     if (el != null) navItemElsRef.current.set(s.id, el)
                     else navItemElsRef.current.delete(s.id)
                   },
+                  onPointerDown: (e: PptPointerDownLike) => startSlideDrag(idx, e),
                   onClick: () => {
+                    if (Date.now() < suppressNavClickUntilRef.current) return
                     selectSlideById(s.id)
                     if (isMobile) setMobileTab('canvas')
                   },
                 },
-                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 } },
-                    h('span', { className: 'sw-ppt-nav-idx' },
-                      String(idx + 1).padStart(2, '0')),
-                    h('span', {
-                      className: 'sw-ppt-nav-kind' + (s.kind !== 'content' ? ' is-special' : ''),
-                    }, KIND_LABELS[s.kind]),
-                    h('span', {
-                      title: displayTitle,
-                      className: 'sw-ppt-nav-title',
-                    }, displayTitle),
-                    stale
-                      ? h('span', {
-                        title: '绑定来源章节正文已更新，建议重新生成本页',
-                        style: { width: '7px', height: '7px', borderRadius: '50%', background: '#f59e0b', flexShrink: 0 },
-                      })
-                      : isGen
-                        ? h('span', {
-                          title: '已由 AI 生成',
-                          style: { width: '6px', height: '6px', borderRadius: '50%', background: '#10b981', flexShrink: 0 },
-                        })
-                        : null,
-                  ),
-                  h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', paddingLeft: '26px', minWidth: 0 } },
-                    h('span', { className: 'sw-ppt-nav-sub' },
-                      isRunning
-                        ? 'AI 生成中…'
-                        : (s.kind === 'content'
-                          ? (PPT_LAYOUTS.find((l) => l.id === s.layout)?.label ?? '卡片')
-                          : displaySectionTitle)),
-                    h('div', {
-                      style: { display: 'flex', gap: '3px', flexShrink: 0 },
-                      onClick: (e: { stopPropagation: () => void }) => e.stopPropagation(),
-                    },
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: idx === 0,
-                        title: '上移',
-                        style: { padding: '0 4px', fontSize: '10.5px' },
-                        onClick: () => moveSlide(idx, -1),
-                      }, '↑'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: idx === deck.slides.length - 1,
-                        title: '下移',
-                        style: { padding: '0 4px', fontSize: '10.5px' },
-                        onClick: () => moveSlide(idx, 1),
-                      }, '↓'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: deck.slides.length <= 1,
-                        title: '删除页',
-                        style: { padding: '0 4px', fontSize: '10.5px' },
-                        onClick: () => deleteSlide(s.id),
-                      }, '×'),
-                    ),
+                  h('span', {
+                    className: 'sw-ppt-drag-grip' + (deck.slides.length <= 1 ? ' is-disabled' : ''),
+                    title: '按住上下拖动调整页面顺序',
+                    'aria-hidden': 'true',
+                  }, '⋮⋮'),
+                  h('span', { className: 'sw-ppt-nav-idx' }, pageNumStr),
+                  s.kind !== 'content'
+                    ? h('span', { className: 'sw-ppt-nav-kind is-special' }, KIND_LABELS[s.kind])
+                    : null,
+                  h('span', {
+                    title: fullTip,
+                    className: 'sw-ppt-nav-title',
+                  }, displayTitle),
+                  h('div', {
+                    className: 'sw-ppt-nav-tail',
+                    onClick: (e: { stopPropagation: () => void }) => e.stopPropagation(),
+                  },
+                    isConfirmDel
+                      ? [
+                        h('button', {
+                          key: 'del-ok',
+                          type: 'button',
+                          className: 'sw-ppt-nav-del-ok',
+                          title: '确认删除该页（删除后可用 Ctrl+Z 恢复）',
+                          onClick: (e: { stopPropagation: () => void }) => {
+                            e.stopPropagation()
+                            deleteSlide(s.id)
+                          },
+                        }, '确认删'),
+                        h('button', {
+                          key: 'del-cancel',
+                          type: 'button',
+                          className: 'sw-ppt-nav-del-cancel',
+                          title: '取消删除',
+                          onClick: (e: { stopPropagation: () => void }) => {
+                            e.stopPropagation()
+                            setConfirmDeleteSlideId('')
+                          },
+                        }, '取消'),
+                      ]
+                      : [
+                        metaText !== ''
+                          ? h('span', { key: 'meta', className: 'sw-ppt-nav-meta' }, metaText)
+                          : null,
+                        stale
+                          ? h('span', {
+                            key: 'dot-stale',
+                            title: '绑定来源章节正文已更新，建议重新生成本页',
+                            className: 'sw-ppt-nav-dot is-stale',
+                          })
+                          : isGen
+                            ? h('span', {
+                              key: 'dot-gen',
+                              title: '已由 AI 生成',
+                              className: 'sw-ppt-nav-dot is-gen',
+                            })
+                            : null,
+                        canDelete
+                          ? h('button', {
+                            key: 'del-ask',
+                            type: 'button',
+                            className: 'sw-ppt-nav-del',
+                            title: '删除页',
+                            'aria-label': '删除页',
+                            onClick: (e: { stopPropagation: () => void }) => {
+                              e.stopPropagation()
+                              setConfirmDeleteSlideId(s.id)
+                            },
+                          }, '×')
+                          : null,
+                      ],
                   ),
                 )
               }),
@@ -590,7 +626,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       },
                       placeholder: '在此填写本页口语化汇报词与讲解提示（AI 生成内容页时也会自动同步生成演讲备注）',
                       value: activeSlide.speakerNotes ?? '',
-                      onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, speakerNotes: e.target.value })),
+                      onInput: (e: { target: { value: string } }) => updateActiveSlide((s) => ({ ...s, speakerNotes: e.target.value }), { coalesceKey: 'text:' + activeSlide.id }),
                     }),
                   )
                   : null,

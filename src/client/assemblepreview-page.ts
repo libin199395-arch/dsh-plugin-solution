@@ -10,17 +10,19 @@ import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } fr
 import { compareTexts, diffSegments } from './redline.js'
 import { RenderedBlockEditor, type BlockImageUploadTarget } from './blockeditor.js'
 import { parseEditableBlocks } from './blockparse.js'
-import { HeaderFieldInsertMenu, type FormVarMenuField } from './unified-toolbar.js'
+import { HeaderFieldInsertMenu, toolbarMoreDotsIconSvg, toolbarSparkleIconSvg, type FormVarMenuField } from './unified-toolbar.js'
+import { a4PaperClassName } from './unified-doc-shell.js'
 import { cssFontFamily, formatPageNumByFmt, headingPrefixOf, renderInlineRich } from './doc-render.js'
 import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { normalizeDocPaperSize, resolvePaperSizeCm, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { matchWarningChapter } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_H_CM, COVER_A4_LANDSCAPE_MAX_IMG_CM, COVER_A4_MAX_IMG_CM, COVER_A4_W_CM, COVER_STD_MARGINS_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
+import { COVER_A4_DEFAULT_IMG_CM, COVER_STD_MARGINS_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
 import { RotatedImage } from './ui-shared.js'
 import { countLiteralOccurrences } from './preview-find-replace.js'
 import type { DocHeadingStyle, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
-import { effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
+import { CM_PX, effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewCaptionMetrics, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
 
 export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; activeStaticNodeId: string; canvasRef: { current: HTMLDivElement | null }; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtPulseTimerRef: any; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; commentsDrawerMode: boolean; ctxMenu: {
@@ -37,14 +39,13 @@ export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string;
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
-  } | null; editorDeactivateSeq: number; ensureHeaderFormFields: () => void; exitActiveBlockEdit: () => void; findCase: boolean; findOpen: boolean; findQuery: string; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; handleInlineUploadImage: (nodeId: string, file: File, target: BlockImageUploadTarget) => Promise<void>; hasHeaderOverride: boolean; headerFormFields: FormVarMenuField[]; hfSaving: boolean; hlNodeId: string; inlineHdrInputRef: { current: HTMLInputElement | null }; inlineHeaderEdit: { pageNum: number; text: string } | null; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; mediaRev: any; openCommentsByNode: any; openPolishPanel: any; openReqSeqRef: { current: number }; pageByNodeId: any; pages: any; polishBusy: boolean; polishPanel: {
+  } | null; editingTitleRef: { current: { nodeId: string; origTitle: string; draft: string } | null }; editorDeactivateSeq: number; ensureHeaderFormFields: () => void; exitActiveBlockEdit: () => void; findCase: boolean; findOpen: boolean; findQuery: string; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; getOrigCleanNodeTitle: (nodeId: string) => string; handleInlineUploadImage: (nodeId: string, file: File, target: BlockImageUploadTarget) => Promise<void>; hasHeaderOverride: boolean; headerFormFields: FormVarMenuField[]; hfSaving: boolean; hlNodeId: string; inlineHdrInputRef: { current: HTMLInputElement | null }; inlineHeaderEdit: { pageNum: number; text: string } | null; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; mediaRev: any; openCommentsByNode: any; openPolishPanel: any; openReqSeqRef: { current: number }; pageByNodeId: any; pages: any; pendingTitles: Record<string, string>; pendingTitlesRef: { current: Record<string, string> }; polishBusy: boolean; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; polishPanelRef: any; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; pulseCommentKey: string; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resetInlineHeaderToFormat: () => void; resolvedHeaderText: string | null; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveInlineHeaderText: (nextText: string) => void; selBar: { nodeId: string; text: string } | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCmtBusyKey: (value: (string) | ((prev: string) => string)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; polishPanelRef: any; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; pulseCommentKey: string; reportLoadedImgDims?: (path: string, naturalWidth: number, naturalHeight: number, knownW?: number, knownH?: number) => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resetInlineHeaderToFormat: () => void; resolvedHeaderText: string | null; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveInlineHeaderText: (nextText: string) => void; selBar: { nodeId: string; text: string } | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCmtBusyKey: (value: (string) | ((prev: string) => string)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -78,22 +79,19 @@ export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string;
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
   } | null) | ((prev: {
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
   } | null) => {
     nodeId: string
     origTitle: string
     draft: string
-    saving: boolean
   } | null)) => void; setEditorDeactivateSeq: (value: (number) | ((prev: number) => number)) => void; setFocusedCommentKey: (value: (string) | ((prev: string) => string)) => void; setHfEdit: (value: (| null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) | ((prev: | null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) => | null
-    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; titleCommitRef: { current: boolean }; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
-  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushPendingDraftSync, frozenDraftRef, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleCommitRef, titleInputRef, updateDraftMd, viewMode } = ctx
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
+  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleInputRef, updateDraftMd, viewMode } = ctx
 const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const cmtKey = c.roundId + ':' + c.itemId
     setFocusedCommentKey(cmtKey)
@@ -239,7 +237,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const blockText = isNodeHeading
       ? (editingTitle?.nodeId === nodeId
         ? editingTitle.draft
-        : (host.querySelector(':scope > span:not(.sw-ap-h-num):not(.sw-ap-unconf)')?.textContent ?? '')).trim()
+        : (pendingTitles[nodeId] ?? (host.querySelector(':scope > span:not(.sw-ap-h-num):not(.sw-ap-unconf)')?.textContent ?? ''))).trim()
       : (host.textContent ?? '').trim()
     const pageEl = host.closest?.('.sw-ap-page') as HTMLElement | null
     const pageOri: 'portrait' | 'landscape' = pageEl?.classList.contains('landscape') ? 'landscape' : 'portrait'
@@ -269,7 +267,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       canPolish
         ? h('button', {
           type: 'button',
-          className: 'sw-mini pri sw-ap-node-act',
+          className: 'sw-mini pri sw-ap-node-act sw-be-polish-btn',
           title: hasPartialSel
             ? 'AI 润色选中文字（' + String(selBar!.text.trim().length) + ' 字）'
             : 'AI 润色当前整节',
@@ -298,11 +296,11 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             const y = r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120)
             openPolishPanel(x, y, nodeId, resolved.text, resolved.isPartial)
           },
-        }, '✨ AI 润色')
+        }, toolbarSparkleIconSvg(14), h('span', null, 'AI 润色'))
         : null,
       h('button', {
         type: 'button',
-        className: 'sw-mini sw-ap-node-act',
+        className: 'sw-mini sw-ap-node-act sw-tb-iconbtn',
         'aria-label': '章节更多操作',
         title: '章节更多操作（确认本节、分页/独立页、编辑本节、跳转节点）',
         onMouseDown: (e: { preventDefault(): void }) => {
@@ -324,7 +322,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           const y = r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 120)
           openContextMenuForNode(nodeId, x, y, fallbackText.trim(), undefined, 'portrait', { fromToolbarMore: true })
         },
-      }, '更多选项'),
+      }, toolbarMoreDotsIconSvg(14)),
     )
   }
 
@@ -379,10 +377,21 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     }
   }
 
+  const editorChapterOptions = data != null
+    ? Object.entries(data.nodeStates).map(([id, st]) => ({
+      id,
+      title: st.title,
+      headingNum: st.headingNum || undefined,
+      groupTitle: '项目章节',
+      hasContent: st.hasOutput,
+    }))
+    : undefined
+
   const renderInlineNodeEditor = (
     nodeId: string,
     paraStyle?: Record<string, string | number>,
     landscape = false,
+    portalTargetOverride?: HTMLDivElement | null,
   ): unknown => {
     const d = drafts[nodeId]
     if (d == null || d.kind !== 'node') return null
@@ -404,11 +413,12 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           rev: mediaRev,
           format: docFormat,
           chapterNum: d.headingNum,
+          chapters: editorChapterOptions,
           nodeId: d.nodeId,
           sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
           flushRef: isAct ? activeEditorFlushRef : undefined,
           deactivateSeq: editorDeactivateSeq,
-          toolbarPortalTarget: isAct ? ribbonSlotEl : null,
+          toolbarPortalTarget: isAct ? (portalTargetOverride !== undefined ? portalTargetOverride : ribbonSlotEl) : null,
           toast: props.toast,
           hidePendingTips: true,
           focusQuery: isAct ? d.focusQuery : '',
@@ -448,6 +458,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     target: ActiveEditBlockState,
     paraStyle?: Record<string, string | number>,
     landscape = false,
+    portalTargetOverride?: HTMLDivElement | null,
   ): unknown => {
     const d = drafts[target.nodeId]
     if (d == null || d.kind !== 'node') return null
@@ -467,11 +478,12 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         rev: mediaRev,
         format: docFormat,
         chapterNum: d.headingNum,
+        chapters: editorChapterOptions,
         nodeId: d.nodeId,
         sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
         flushRef: activeEditorFlushRef,
         deactivateSeq: editorDeactivateSeq,
-        toolbarPortalTarget: ribbonSlotEl,
+        toolbarPortalTarget: portalTargetOverride !== undefined ? portalTargetOverride : ribbonSlotEl,
         toast: props.toast,
         hidePendingTips: true,
         onlyBlockIndex: target.blockIdx,
@@ -539,29 +551,34 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     hostNodeSet: Set<string> = new Set(),
     activeFindHit: PreviewFindHit | null = null,
     hostSingleBlock: ActiveEditBlockState | null = null,
+    portalTargetOverride?: HTMLDivElement | null,
   ): unknown => {
-    const { mTop, mBot, mLeft, mRight } = resolveBodyMargins(spec)
+    const { leftCm, rightCm, mTop, mBot, mLeft, mRight } = resolveBodyMargins(spec, docFormat)
     const padStyle = { padding: `${mTop}px ${mRight}px ${mBot}px ${mLeft}px` }
+    // 对齐 OOXML buildSectPrXml: w:header="851"(1.50cm), w:footer="992"(1.75cm), 左右齐平当前页版心
+    const hdrTopPx = Math.max(16, Math.min(Math.round(1.5 * CM_PX), mTop - 26))
+    const ftrBotPx = Math.max(14, Math.min(Math.round(1.75 * CM_PX) - 18, mBot - 22))
+    const hdrPosStyle = { top: `${hdrTopPx}px`, left: `${mLeft}px`, right: `${mRight}px` }
+    const ftrPosStyle = { bottom: `${ftrBotPx}px`, left: `${mLeft}px`, right: `${mRight}px` }
 
     if (page.kind === 'cover') {
+      const effCoverSize = normalizeDocPaperSize(
+        page.paperSize ?? (spec.isTemplateShell !== true ? docFormat?.page?.size : undefined) ?? spec.page?.size,
+      )
       const landscape = page.orientation === 'landscape'
-      const paperWCm = landscape ? COVER_A4_H_CM : COVER_A4_W_CM
-      const hasExplicitMargins = page.margins != null
-        && (page.margins.top != null || page.margins.bottom != null || page.margins.left != null || page.margins.right != null)
+      const { widthCm: paperWCm } = resolvePaperSizeCm(effCoverSize, page.orientation)
       const covTop = page.margins?.top ?? COVER_STD_MARGINS_CM.top
       const covBot = page.margins?.bottom ?? COVER_STD_MARGINS_CM.bottom
       const covLeft = page.margins?.left ?? COVER_STD_MARGINS_CM.left
       const covRight = page.margins?.right ?? COVER_STD_MARGINS_CM.right
-      const maxImgCm = hasExplicitMargins
-        ? Math.max(4, Number((paperWCm - covLeft - covRight).toFixed(2)))
-        : (landscape ? COVER_A4_LANDSCAPE_MAX_IMG_CM : COVER_A4_MAX_IMG_CM)
+      const maxImgCm = Math.max(4, Number((paperWCm - covLeft - covRight).toFixed(2)))
       const bgImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'background')
       const hdrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'header')
       const ftrImages = page.lines.filter((l) => l.kind === 'image' && l.role === 'footer')
       const bodyLines = page.lines.filter((l) => !(l.kind === 'image' && (l.role === 'background' || l.role === 'header' || l.role === 'footer')))
 
       return h('div', {
-        className: 'sw-covpage' + (landscape ? ' landscape' : ''),
+        className: a4PaperClassName('sw-covpage', { paperSize: effCoverSize, landscape }),
         'data-node-id': '__cover__',
         style: { padding: `${covTop}cm ${covRight}cm ${covBot}cm ${covLeft}cm` },
       },
@@ -742,7 +759,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const effHdrFontFamily = docFormat?.header?.font != null && docFormat.header.font !== ''
       ? cssFontFamily(docFormat.header.font, docFormat.header.westFont)
       : undefined
-    const effHdrFontSize = docFormat?.header?.size != null ? String(docFormat.header.size) + 'pt' : undefined
+    const effHdrFontSize = docFormat?.header?.size != null ? String(docFormat.header.size) + 'pt' : '9pt'
 
     if (page.kind === 'toc') {
       const isFigOrTblToc = page.tocKind === 'lof' || page.tocKind === 'lot'
@@ -775,10 +792,11 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           ? h('div', {
             className: 'sw-ap-hdr',
             style: {
+              ...hdrPosStyle,
               textAlign: effHdrAlign,
               borderBottom: effHdrUnderline ? '1px solid #cbd5e1' : 'none',
               ...(effHdrFontFamily != null ? { fontFamily: effHdrFontFamily } : {}),
-              ...(effHdrFontSize != null ? { fontSize: effHdrFontSize } : {}),
+              fontSize: effHdrFontSize,
             },
           }, effHdrText)
           : null,
@@ -850,9 +868,10 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           ? h('div', {
             className: 'sw-ap-ftr',
             style: {
+              ...ftrPosStyle,
               textAlign: tocFtrAlign,
               ...(tocFtrFont ? { fontFamily: cssFontFamily(tocFtrFont, tocFtrWestFont) } : {}),
-              ...(tocFtrSize != null ? { fontSize: String(tocFtrSize) + 'pt' } : {}),
+              fontSize: tocFtrSize != null ? String(tocFtrSize) + 'pt' : '9pt',
             },
           }, tocOwnPgText)
           : null,
@@ -862,13 +881,50 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     // Body page
     const headingMap = new Map<number, DocHeadingStyle>()
     for (const hs of spec.styles.heading) headingMap.set(hs.level, hs)
+    if (spec.isTemplateShell !== true && docFormat?.headings != null && docFormat.headings.length > 0) {
+      for (const fh of docFormat.headings) {
+        const prev = headingMap.get(fh.level)
+        const isFixedLine = fh.linePt != null && fh.linePt > 0 && (fh.lineRule === 'exact' || fh.lineRule === 'atLeast')
+        headingMap.set(fh.level, {
+          ...(prev ?? { level: fh.level, font: fh.font, size: fh.size }),
+          level: fh.level,
+          font: fh.font ?? prev?.font ?? '黑体',
+          westFont: fh.westFont ?? prev?.westFont,
+          size: fh.size ?? prev?.size ?? 12,
+          ...(fh.bold != null ? { bold: fh.bold } : {}),
+          ...(fh.align != null ? { align: fh.align } : {}),
+          ...(fh.spaceBefore != null ? { before: fh.spaceBefore } : {}),
+          ...(fh.spaceAfter != null ? { after: fh.spaceAfter } : {}),
+          ...(isFixedLine
+            ? { line: undefined, linePt: fh.linePt, lineRule: fh.lineRule }
+            : (fh.lineSpacing != null ? { line: fh.lineSpacing, linePt: undefined, lineRule: 'auto' } : {})),
+          ...(fh.keepNext != null ? { keepNext: fh.keepNext } : {}),
+          ...(fh.pageBreakBefore != null ? { pageBreakBefore: fh.pageBreakBefore } : {}),
+        })
+      }
+    }
     const effectiveBody = effectiveBodyStyleOf(spec.styles.body, docFormat)
     const bodyFont = cssFontFamily(effectiveBody.font, effectiveBody.westFont)
     const bodyMetrics = resolveBodyLineMetrics(effectiveBody)
-    const tblFont = cssFontFamily(spec.styles.tableText?.font, spec.styles.body.westFont)
-    const tblSizePt = spec.styles.tableText?.size ?? 10
+    const capMetrics = resolvePreviewCaptionMetrics(spec, docFormat)
+    const figCapStyle = capMetrics.figureCaption
+    const tblCapStyle = capMetrics.tableCaption
+    const effTblFmt = spec.isTemplateShell === true ? null : (docFormat?.table ?? null)
+    const tblFont = cssFontFamily(
+      effTblFmt?.font ?? spec.styles.tableText?.font,
+      effTblFmt?.westFont ?? spec.styles.tableText?.westFont ?? effectiveBody.westFont,
+    )
+    const tblSizePt = effTblFmt?.size ?? spec.styles.tableText?.size ?? 10.5
     const threeLine = spec.table?.threeLine === true && spec.isTemplateShell !== true
-    const tblStyle = { fontFamily: tblFont, fontSize: String(tblSizePt) + 'pt' }
+    const tblStyle = {
+      fontFamily: tblFont,
+      fontSize: String(tblSizePt) + 'pt',
+      lineHeight: wordAutoLineHeightCss(effTblFmt?.lineSpacing ?? spec.styles.tableText?.line ?? 1.15, {
+        font: effTblFmt?.font ?? spec.styles.tableText?.font,
+        linePt: effTblFmt?.linePt ?? spec.styles.tableText?.linePt,
+        lineRule: effTblFmt?.lineRule ?? spec.styles.tableText?.lineRule,
+      }),
+    }
 
     const renderBodyItem = (it: BodyRenderItem, idx: number, captionEditor?: unknown): unknown => {
       const k = 'b-' + String(page.pageNum) + '-' + String(idx)
@@ -884,41 +940,17 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         const isHl = targetKey != null && targetKey === hlNodeId
         const p = headingPrefixFor(docFormat, it.level, it.headingNum)
         const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
-        const canEditTitle = viewMode === 'edit' && it.isNodeHeading === true && nid != null && nid !== ''
+        const canEditTitle = viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && it.isNodeHeading === true && nid != null && nid !== ''
         const isEditingThisTitle = canEditTitle && editingTitle != null && editingTitle.nodeId === nid
         const hAlign = it.align ?? hs?.align ?? (it.level === 1 ? 'center' : 'left')
-        const commitTitle = async (cur: { nodeId: string; origTitle: string; draft: string; saving: boolean }): Promise<void> => {
-          if (cur.saving || titleCommitRef.current) return
-          const nextTitle = cur.draft.trim()
-          if (nextTitle === '' || nextTitle === cur.origTitle.trim()) {
-            setEditingTitle(null)
-            return
-          }
-          titleCommitRef.current = true
-          setEditingTitle((prev) => (prev != null && prev.nodeId === cur.nodeId ? { ...prev, saving: true } : prev))
-          try {
-            const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
-              dialog: props.dir,
-              id: cur.nodeId,
-              fields: { title: nextTitle },
-              syncMergedParent: true,
-            })
-            if (j.ok !== true) {
-              props.toast('修改标题失败：' + String(j.error ?? '未知错误'))
-              setEditingTitle(null)
-              return
-            }
-            setEditingTitle(null)
-            await loadPreview(true)
-            props.onRefresh?.()
-            props.toast('已更新标题')
-          } catch (e) {
-            props.toast('修改标题失败：' + (e instanceof Error ? e.message : String(e)))
-            setEditingTitle(null)
-          } finally {
-            titleCommitRef.current = false
-          }
-        }
+        const pendingTitle = it.isNodeHeading === true && nid != null ? pendingTitles[nid] : undefined
+        const origCleanTitle = it.isNodeHeading === true && nid != null ? getOrigCleanNodeTitle(nid) : ''
+        const showTitleRevMarkup = reviewMode
+          && reviewDisplay === 'markup'
+          && it.isNodeHeading === true
+          && pendingTitle != null
+          && origCleanTitle !== ''
+          && pendingTitle !== origCleanTitle
         return h('div', {
           key: k,
           className: 'sw-ap-h sw-ap-h' + String(Math.min(6, it.level)) + (isHl ? ' hl' : '') + (canEditTitle && !isEditingThisTitle ? ' sw-ap-h-editable' : '') + (isEditingThisTitle ? ' sw-ap-h-editing' : ''),
@@ -930,6 +962,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             ? (e: { stopPropagation(): void }) => {
               if (typeof window !== 'undefined' && (window.getSelection?.()?.toString().trim() ?? '') !== '') return
               e.stopPropagation()
+              flushEditingTitleSync()
               activeEditorFlushRef.current?.()
               if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
                 document.activeElement.blur()
@@ -938,8 +971,10 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               frozenDraftRef.current = null
               if (activeEditBlock != null) setActiveEditBlock(null)
               if (activeDraftKey !== '') setActiveDraftKey('')
-              titleCommitRef.current = false
-              setEditingTitle({ nodeId: nid, origTitle: txt, draft: txt, saving: false })
+              const startDraft = pendingTitlesRef.current[nid] ?? txt
+              const nextEdit = { nodeId: nid, origTitle: startDraft, draft: startDraft }
+              editingTitleRef.current = nextEdit
+              setEditingTitle(nextEdit)
               if (typeof requestAnimationFrame === 'function') {
                 requestAnimationFrame(() => { titleInputRef.current?.focus(); titleInputRef.current?.select() })
               }
@@ -951,7 +986,13 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             fontSize: String(it.size ?? hs?.size ?? 12) + 'pt',
             textAlign: hAlign,
             fontWeight: hs?.bold === false ? 400 : 700,
-            ...(it.lineSpacing != null ? { lineHeight: String(it.lineSpacing) } : {}),
+            lineHeight: it.lineSpacing != null
+              ? wordAutoLineHeightCss(it.lineSpacing, it.font ?? hs?.font)
+              : wordAutoLineHeightCss(hs?.line ?? 1.35, {
+                font: hs?.font,
+                linePt: hs?.linePt,
+                lineRule: hs?.lineRule,
+              }),
             ...(it.color != null ? { color: it.color } : {}),
             marginTop: String(hs?.before ?? 8) + 'pt',
             marginBottom: String(hs?.after ?? 4) + 'pt',
@@ -965,36 +1006,44 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               type: 'text',
               className: 'sw-ap-h-input',
               value: editingTitle.draft,
-              disabled: editingTitle.saving,
               'aria-label': '修改标题名称',
               style: { textAlign: hAlign },
               onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
               onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
               onInput: (e: { target: { value: string } }) => {
                 const v = e.target.value
+                if (editingTitleRef.current != null && editingTitleRef.current.nodeId === nid) {
+                  editingTitleRef.current = { ...editingTitleRef.current, draft: v }
+                }
                 setEditingTitle((prev) => (prev != null && prev.nodeId === nid ? { ...prev, draft: v } : prev))
               },
-              onBlur: () => { void commitTitle(editingTitle) },
+              onBlur: () => { flushEditingTitleSync() },
               onKeyDown: (e: KeyboardEvent) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
                   e.stopPropagation()
-                  void commitTitle(editingTitle)
+                  flushEditingTitleSync()
                 } else if (e.key === 'Escape') {
                   e.preventDefault()
                   e.stopPropagation()
-                  if (!editingTitle.saving) setEditingTitle(null)
+                  editingTitleRef.current = null
+                  setEditingTitle(null)
                 }
               },
             })
-            : h('span', { key: 'ht' }, (() => {
-              const renderSeg = (t: string): unknown => (activeQ !== ''
-                ? renderRichWithFindMarks(t, activeQ, findCase, isActiveHitBlock ? activeFindHit.occInBlock : null, k + '-ht')
-                : renderInlineRich(t))
-              return polishPanel != null && nid === polishPanel.nodeId
-                ? renderRichWithPolishLock(txt, polishPanel.selectedText, polishBusy, k + '-hpl', renderSeg)
-                : renderSeg(txt)
-            })()),
+            : (showTitleRevMarkup
+              ? h('span', { key: 'ht', className: 'sw-ap-h-rev' },
+                h('del', { key: 'ht-del', className: 'sw-ap-rev-del' }, origCleanTitle),
+                h('ins', { key: 'ht-ins', className: 'sw-ap-rev-ins' }, pendingTitle),
+              )
+              : h('span', { key: 'ht' }, (() => {
+                const renderSeg = (t: string): unknown => (activeQ !== ''
+                  ? renderRichWithFindMarks(t, activeQ, findCase, isActiveHitBlock ? activeFindHit.occInBlock : null, k + '-ht')
+                  : renderInlineRich(t))
+                return polishPanel != null && nid === polishPanel.nodeId
+                  ? renderRichWithPolishLock(txt, polishPanel.selectedText, polishBusy, k + '-hpl', renderSeg)
+                  : renderSeg(txt)
+              })())),
           showUnconfirmed ? h('span', { className: 'sw-ap-unconf' }, '未确认') : null,
           viewMode !== 'edit' && it.isNodeHeading === true && nid != null && (openCommentsByNode.get(nid)?.length ?? 0) > 0
             ? h('button', {
@@ -1016,6 +1065,41 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         const emptyHintText = viewMode === 'edit' ? '（本节暂无正文，点击此处输入内容）' : '（本节暂无正文）'
         return h('div', { key: k, className: 'sw-ap-emptysec', 'data-node-id': nid, 'data-block-idx': '0' }, emptyHintText)
       }
+      if (it.kind === 'aiPlaceholder') {
+        if (viewMode === 'edit') {
+          return h('div', {
+            key: k,
+            className: 'sw-cov-ai-placeholder',
+            'data-node-id': nid,
+            'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+            'data-ai-placeholder': '1',
+            title: '点击配置提示词并生成正文',
+            style: {
+              marginTop: String(bodyMetrics.beforePt) + 'pt',
+              marginBottom: String(bodyMetrics.afterPt) + 'pt',
+              cursor: 'pointer',
+            },
+          },
+            h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + it.aiKey + '}}'),
+            h('span', { className: 'sw-cov-ai-ph-hint' }, '点击配置提示词并生成'),
+          )
+        }
+        return h('div', {
+          key: k,
+          className: 'sw-cov-ai-placeholder',
+          'data-node-id': nid,
+          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-ai-placeholder': '1',
+          style: {
+            marginTop: String(bodyMetrics.beforePt) + 'pt',
+            marginBottom: String(bodyMetrics.afterPt) + 'pt',
+            opacity: 0.85,
+          },
+        },
+          h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + it.aiKey + '}}'),
+          h('span', { className: 'sw-cov-ai-ph-hint' }, '未生成（切换编辑态可配置生成）'),
+        )
+      }
       if (it.kind === 'para') {
         const nodeOpenCmts = viewMode !== 'edit' && nid != null ? (openCommentsByNode.get(nid) ?? []) : []
         const renderParaText = (t: string): unknown => {
@@ -1027,6 +1111,9 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           }
           return renderInlineRich(t)
         }
+        const rawParaAlign = it.align ?? effectiveBody.align ?? 'justify'
+        const paraAlign = rawParaAlign === 'both' ? 'justify' : rawParaAlign
+        const isJustify = paraAlign === 'justify'
         return h('div', {
           key: k,
           className: 'sw-ap-p',
@@ -1036,7 +1123,9 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           style: {
             fontFamily: it.font != null && it.font !== '' ? cssFontFamily(it.font, spec.styles.body.westFont) : bodyFont,
             fontSize: String(it.size ?? bodyMetrics.fontSizePt) + 'pt',
-            lineHeight: it.lineSpacing != null ? String(it.lineSpacing) : bodyMetrics.lineHeightCss,
+            lineHeight: it.lineSpacing != null
+              ? wordAutoLineHeightCss(it.lineSpacing, it.font ?? effectiveBody.font)
+              : bodyMetrics.lineHeightCss,
             ...(it.color != null ? { color: it.color } : {}),
             marginTop: it.continued === true ? '0' : String(bodyMetrics.beforePt) + 'pt',
             marginBottom: it.splitBottom === true ? '0' : String(bodyMetrics.afterPt) + 'pt',
@@ -1045,7 +1134,8 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               : (it.firstLineIndent != null
                 ? (it.firstLineIndent > 0 ? String(it.firstLineIndent) + 'em' : '0')
                 : (bodyMetrics.firstIndentChars > 0 ? String(bodyMetrics.firstIndentChars) + 'em' : '0')),
-            textAlign: it.align ?? effectiveBody.align ?? 'justify',
+            textAlign: paraAlign,
+            textAlignLast: it.splitBottom === true && isJustify ? 'justify' : 'auto',
           },
         }, polishPanel != null && nid === polishPanel.nodeId
           ? renderRichWithPolishLock(
@@ -1064,14 +1154,19 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       if (it.kind === 'image') {
         const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
         const isStandalone = page.standaloneImage === true
+        const effPageSize = normalizeDocPaperSize(
+          page.paperSize ?? (spec.isTemplateShell !== true ? docFormat?.page?.size : undefined) ?? spec.page?.size,
+        )
         const imgFmt = !isStandalone
-          ? resolvePreviewImageMaxHeightPx(docFormat?.image, page.orientation === 'landscape')
+          ? resolvePreviewImageMaxHeightPx(spec.isTemplateShell === true ? null : docFormat?.image, page.orientation === 'landscape', effPageSize)
           : null
-        const figCapAlign = docFormat?.figureCaption?.align === 'justify' ? 'center' : (docFormat?.figureCaption?.align ?? 'center')
+        const hasFigCaption = captionEditor != null || (it.captionLabel != null && it.captionLabel.trim() !== '')
         const svgHitCount = activeQ !== '' && it.svgText != null && it.svgText !== ''
           ? countLiteralOccurrences(it.svgText, activeQ, findCase)
           : 0
         const isActiveSvgHit = isActiveHitBlock && activeFindHit?.isSvgText === true
+        const effImgAlign = it.align ?? imgFmt?.align ?? 'center'
+        const effImgMargin = effImgAlign === 'left' ? '0 auto 0 0' : (effImgAlign === 'right' ? '0 0 0 auto' : '0 auto')
         return h('figure', {
           key: k,
           className: 'sw-ap-fig' + (canEditSvgNow ? ' sw-ap-fig-editable' : ''),
@@ -1087,7 +1182,11 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               justifyContent: 'center',
               gap: '8px',
             }
-            : { textAlign: imgFmt?.align ?? 'center' },
+            : {
+              textAlign: effImgAlign,
+              marginTop: String(capMetrics.imgBeforePt) + 'pt',
+              marginBottom: String(hasFigCaption ? figCapStyle.spaceAfterPt : capMetrics.imgAfterPt) + 'pt',
+            },
         },
           canEditSvgNow
             ? h('button', {
@@ -1121,6 +1220,8 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               }
               : {
                 ...(imgFmt?.imgStyle ?? {}),
+                margin: effImgMargin,
+                ...(it.width != null && it.width > 0 ? { width: String(it.width) + 'cm', maxWidth: '100%' } : {}),
                 ...(canEditSvgNow ? { cursor: 'pointer' } : {}),
               },
             onClick: canEditSvgNow
@@ -1128,6 +1229,14 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               : undefined,
             onDoubleClick: canEditSvgNow
               ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
+              : undefined,
+            onLoad: !isStandalone && reportLoadedImgDims != null
+              ? (e?: unknown) => {
+                const target = (e as { currentTarget?: HTMLImageElement } | undefined)?.currentTarget
+                if (target != null && target.naturalWidth > 0 && target.naturalHeight > 0) {
+                  reportLoadedImgDims(it.path, target.naturalWidth, target.naturalHeight, it.widthPx, it.heightPx)
+                }
+              }
               : undefined,
             onError: isWordNativeVectorPath(it.path)
               ? (e: { currentTarget: HTMLImageElement }) => {
@@ -1161,7 +1270,15 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               ? h('figcaption', {
                 className: 'sw-ap-cap',
                 'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
-                style: { textAlign: figCapAlign },
+                style: {
+                  fontFamily: figCapStyle.fontFamily,
+                  fontSize: String(figCapStyle.sizePt) + 'pt',
+                  fontWeight: figCapStyle.bold ? 700 : 400,
+                  lineHeight: figCapStyle.lineHeightCss,
+                  textAlign: figCapStyle.align,
+                  marginTop: isStandalone ? '0' : String(capMetrics.imgAfterPt + figCapStyle.spaceBeforePt) + 'pt',
+                  marginBottom: '0',
+                },
               }, activeQ !== ''
                 ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit?.isSvgText !== true ? activeFindHit.occInBlock : null, k + '-fc')
                 : (() => {
@@ -1182,12 +1299,17 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             activeOcc: isActiveHitBlock ? activeFindHit.occInBlock : null,
           }
           : null
+        const hasTblCaption = captionEditor != null || (it.captionLabel != null && it.captionLabel.trim() !== '')
         return h('div', {
           key: k,
           className: 'sw-ap-tblbox',
           'data-node-id': nid,
           'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
           'data-tbl-row-offset': it.sliceRowOffset != null && it.sliceRowOffset > 0 ? String(it.sliceRowOffset) : undefined,
+          style: {
+            marginTop: hasTblCaption ? String(tblCapStyle.spaceBeforePt) + 'pt' : '0',
+            marginBottom: String(capMetrics.tblAfterPt) + 'pt',
+          },
         },
           captionEditor != null
             ? captionEditor
@@ -1195,6 +1317,15 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               ? h('div', {
                 className: 'sw-ap-cap',
                 'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+                style: {
+                  fontFamily: tblCapStyle.fontFamily,
+                  fontSize: String(tblCapStyle.sizePt) + 'pt',
+                  fontWeight: tblCapStyle.bold ? 700 : 400,
+                  lineHeight: tblCapStyle.lineHeightCss,
+                  textAlign: tblCapStyle.align,
+                  marginTop: '0',
+                  marginBottom: String(tblCapStyle.spaceAfterPt) + 'pt',
+                },
               }, activeQ !== ''
                 ? renderRichWithFindMarks(it.captionLabel, activeQ, findCase, isActiveHitBlock && activeFindHit.cellKey === 'cap' ? activeFindHit.occInBlock : null, k + '-tc')
                 : (() => {
@@ -1223,7 +1354,16 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             spec.isTemplateShell === true ? null : (docFormat?.table ?? null),
             it.rowHeights,
             tblFindHl,
-            computeTableWidthPct(it.colWidths, page.orientation === 'landscape' ? 24.0 : 14.6),
+            computeTableWidthPct(
+              it.colWidths,
+              Math.max(
+                4,
+                resolvePaperSizeCm(
+                  page.paperSize ?? (spec.isTemplateShell !== true ? docFormat?.page?.size : undefined) ?? spec.page?.size,
+                  page.orientation,
+                ).widthCm - leftCm - rightCm,
+              ),
+            ),
           ),
         )
       }
@@ -1259,7 +1399,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           }, '继续编辑'),
           h('button', {
             type: 'button',
-            className: 'sw-mini pri',
+            className: 'sw-mini pri sw-be-polish-btn',
             title: selBar != null && selBar.nodeId === nid && selBar.text.trim() !== '' && selBar.text.trim() !== d.md.trim()
               ? 'AI 润色选中文字（' + String(selBar.text.trim().length) + ' 字）'
               : 'AI 润色当前整节',
@@ -1283,10 +1423,10 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               const r = btn?.getBoundingClientRect?.()
               openPolishPanel(r != null ? Math.round(r.left) : (e.clientX ?? 120), r != null ? Math.round(r.bottom + 6) : (e.clientY ?? 120), nid, resolved.text, resolved.isPartial)
             },
-          }, '✨ AI 润色'),
+          }, toolbarSparkleIconSvg(14), h('span', null, 'AI 润色')),
           h('button', {
             type: 'button',
-            className: 'sw-mini',
+            className: 'sw-mini sw-tb-iconbtn',
             'aria-label': '章节更多操作',
             title: '章节更多操作（确认本节、分页/独立页、编辑本节、跳转节点）',
             onMouseDown: (e: { preventDefault(): void }) => {
@@ -1306,7 +1446,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               const r = btn?.getBoundingClientRect?.()
               openContextMenuForNode(nid, r != null ? Math.round(r.right) : (e.clientX ?? 120), r != null ? Math.round(r.bottom + 4) : (e.clientY ?? 120), d.md.trim(), undefined, 'portrait', { fromToolbarMore: true })
             },
-          }, '更多选项'),
+          }, toolbarMoreDotsIconSvg(14)),
           h('button', {
             type: 'button',
             className: 'sw-mini pri',
@@ -1383,7 +1523,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       ) {
         if (!insertedSingleBlock) {
           insertedSingleBlock = true
-          bodyChildren.push(renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape'))
+          bodyChildren.push(renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape', portalTargetOverride))
         }
         continue
       }
@@ -1395,7 +1535,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         && !insertedSingleBlock
       ) {
         insertedSingleBlock = true
-        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape')))
+        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape', portalTargetOverride)))
         continue
       }
       if (nid !== '' && hostNodeSet.has(nid)) {
@@ -1408,7 +1548,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           const showMarkup = reviewMode && reviewDisplay === 'markup' && activeDraftKey !== nid && draftItem?.kind === 'node' && draftItem.md !== draftItem.origMd
           bodyChildren.push(showMarkup
             ? renderReviewMarkupNode(nid)
-            : renderInlineNodeEditor(nid, inlineParaStyle, page.orientation === 'landscape'))
+            : renderInlineNodeEditor(nid, inlineParaStyle, page.orientation === 'landscape', portalTargetOverride))
         }
         continue
       }
@@ -1421,7 +1561,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const effFtrFontFamily = docFormat?.footer?.font != null && docFormat.footer.font !== ''
       ? cssFontFamily(docFormat.footer.font, docFormat.footer.westFont)
       : undefined
-    const effFtrFontSize = docFormat?.footer?.size != null ? String(docFormat.footer.size) + 'pt' : undefined
+    const effFtrFontSize = docFormat?.footer?.size != null ? String(docFormat.footer.size) + 'pt' : '9pt'
 
     const insertTokenIntoInlineHeader = (token: string): void => {
       const el = inlineHdrInputRef.current
@@ -1443,7 +1583,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       })
     }
 
-    return h('div', { className: 'sw-ap-page-in', style: padStyle },
+    return h('div', { className: 'sw-ap-page-in' + (page.softFlowTop === true ? ' soft-flow-top' : ''), style: padStyle },
       page.standaloneImage === true || page.standaloneTable === true
         ? h('div', { className: 'sw-ap-pagebadge' },
           (page.paperSize === 'A3' ? 'A3' : 'A4')
@@ -1457,6 +1597,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           ? h('div', {
             className: 'sw-ap-hdr',
             style: {
+              ...hdrPosStyle,
               display: 'flex',
               alignItems: 'center',
               gap: '5px',
@@ -1526,11 +1667,12 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           : h('div', {
             className: 'sw-ap-hdr' + (viewMode === 'edit' ? ' sw-ap-hf-editable' : ''),
             style: {
+              ...hdrPosStyle,
               textAlign: effHdrAlign,
               borderBottom: effHdrUnderline ? '1px solid #cbd5e1' : 'none',
               color: effHdrText !== '' ? '#4b5563' : '#94a3b8',
               ...(effHdrFontFamily != null ? { fontFamily: effHdrFontFamily } : {}),
-              ...(effHdrFontSize != null ? { fontSize: effHdrFontSize } : {}),
+              fontSize: effHdrFontSize,
             },
             title: viewMode === 'edit' ? '点击就地修改页眉文字（样式/开关请在样式管理中配置）' : undefined,
             onClick: viewMode === 'edit'
@@ -1551,9 +1693,10 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         ? h('div', {
           className: 'sw-ap-ftr' + (viewMode === 'edit' ? ' sw-ap-hf-editable' : ''),
           style: {
+            ...ftrPosStyle,
             textAlign: effFtrAlign,
             ...(effFtrFontFamily != null ? { fontFamily: effFtrFontFamily } : {}),
-            ...(effFtrFontSize != null ? { fontSize: effFtrFontSize } : {}),
+            fontSize: effFtrFontSize,
           },
           title: viewMode === 'edit' ? '点击就地编辑页脚与页码（写入本项目 _源/格式.json）' : undefined,
           onClick: viewMode === 'edit'

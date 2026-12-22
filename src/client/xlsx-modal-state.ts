@@ -145,3 +145,264 @@ export function redoXlsxHistory<TSheet, TOp>(
     snapshot: createXlsxSnapshot(next.sheets, next.pendingOps, next.dirtyCellKeys),
   }
 }
+
+/* ================================ 矩形选区、样式乐观更新与自动求和纯函数 ================================ */
+
+export interface XlsxSelectionRect {
+  r0: number
+  c0: number
+  r1: number
+  c1: number
+}
+
+export interface XlsxStylePatchInput {
+  fill?: string
+  fontColor?: string
+  bold?: boolean
+}
+
+export interface XlsxCellStateLike {
+  ref: string
+  r: number
+  c: number
+  t: string
+  raw: string | number | boolean | null
+  text: string
+  formula?: string
+  fill?: string
+  fontColor?: string
+  bold?: boolean
+}
+
+export interface XlsxSheetStateLike {
+  name: string
+  rowsCount: number
+  colsCount: number
+  merges: Array<{ s: { r: number; c: number }; e: { r: number; c: number }; ref: string }>
+  cells: XlsxCellStateLike[]
+}
+
+export type XlsxPendingOpState =
+  | { op: 'set_cell'; sheet: string; cell: string; value?: string | number | boolean | null; formula?: string; fill?: string; fontColor?: string; bold?: boolean }
+  | { op: 'style_range'; sheet: string; range: string; fill?: string; fontColor?: string; bold?: boolean }
+  | { op: 'insert_rows'; sheet: string; atRow: number; count: number }
+  | { op: 'delete_rows'; sheet: string; startRow: number; count: number }
+
+export function xlsxColLetters(index: number): string {
+  let n = Math.max(0, Math.floor(index)) + 1
+  let out = ''
+  while (n > 0) {
+    const rem = (n - 1) % 26
+    out = String.fromCharCode(65 + rem) + out
+    n = Math.floor((n - 1) / 26)
+  }
+  return out
+}
+
+export function normalizeXlsxSelection(
+  anchor: { r: number; c: number },
+  extent: { r: number; c: number },
+): XlsxSelectionRect {
+  return {
+    r0: Math.max(0, Math.min(anchor.r, extent.r)),
+    c0: Math.max(0, Math.min(anchor.c, extent.c)),
+    r1: Math.max(0, Math.max(anchor.r, extent.r)),
+    c1: Math.max(0, Math.max(anchor.c, extent.c)),
+  }
+}
+
+export function formatXlsxRangeRef(rect: XlsxSelectionRect): string {
+  const a = xlsxColLetters(rect.c0) + String(rect.r0 + 1)
+  const b = xlsxColLetters(rect.c1) + String(rect.r1 + 1)
+  return a === b ? a : a + ':' + b
+}
+
+function normalizeStyleColorValue(raw: string): string {
+  const s = raw.trim()
+  if (s === '' || s.toLowerCase() === 'none') return 'none'
+  const hex = s.startsWith('#') ? s.slice(1) : s
+  return '#' + hex.toUpperCase()
+}
+
+/**
+ * 纯函数：对指定工作表的矩形选区应用 `style_range`（`fill` / `fontColor` / `bold`），
+ * 同步生成/合并待提交操作、标记脏单元格并乐观更新工作表单元格数据。
+ */
+export function applyXlsxStyleRangeOptimistic<TSheet extends XlsxSheetStateLike>(
+  sheets: ReadonlyArray<TSheet>,
+  sheetIdx: number,
+  rect: XlsxSelectionRect,
+  patch: XlsxStylePatchInput,
+  pendingOps: ReadonlyArray<XlsxPendingOpState>,
+  dirtyCellKeys: Iterable<string>,
+): {
+  sheets: TSheet[]
+  pendingOps: XlsxPendingOpState[]
+  dirtyCellKeys: Set<string>
+  rangeRef: string
+} | null {
+  const curSheet = sheets[sheetIdx]
+  if (curSheet == null) return null
+  const normPatch: XlsxStylePatchInput = {}
+  if (patch.fill !== undefined) normPatch.fill = normalizeStyleColorValue(patch.fill)
+  if (patch.fontColor !== undefined) normPatch.fontColor = normalizeStyleColorValue(patch.fontColor)
+  if (patch.bold !== undefined) normPatch.bold = Boolean(patch.bold)
+  if (normPatch.fill === undefined && normPatch.fontColor === undefined && normPatch.bold === undefined) return null
+
+  const rangeRef = formatXlsxRangeRef(rect)
+  const op: XlsxPendingOpState = {
+    op: 'style_range',
+    sheet: curSheet.name,
+    range: rangeRef,
+    ...(normPatch.fill !== undefined ? { fill: normPatch.fill } : {}),
+    ...(normPatch.fontColor !== undefined ? { fontColor: normPatch.fontColor } : {}),
+    ...(normPatch.bold !== undefined ? { bold: normPatch.bold } : {}),
+  }
+
+  const nextOps = [...pendingOps]
+  let merged = false
+  for (let i = nextOps.length - 1; i >= 0; i -= 1) {
+    const it = nextOps[i]
+    if (it.op === 'insert_rows' || it.op === 'delete_rows') break
+    if (it.op === 'style_range' && it.sheet === op.sheet && it.range === op.range) {
+      nextOps[i] = {
+        ...it,
+        ...(normPatch.fill !== undefined ? { fill: normPatch.fill } : {}),
+        ...(normPatch.fontColor !== undefined ? { fontColor: normPatch.fontColor } : {}),
+        ...(normPatch.bold !== undefined ? { bold: normPatch.bold } : {}),
+      }
+      merged = true
+      break
+    }
+  }
+  if (!merged) nextOps.push(op)
+
+  const nextDirty = new Set<string>(dirtyCellKeys)
+  const nextSheets = sheets.map((sh, idx) => {
+    if (idx !== sheetIdx) return sh
+    const byKey = new Map<string, XlsxCellStateLike>()
+    for (const cell of sh.cells) byKey.set(`${cell.r}:${cell.c}`, cell)
+
+    for (let r = rect.r0; r <= rect.r1; r += 1) {
+      for (let c = rect.c0; c <= rect.c1; c += 1) {
+        const ref = xlsxColLetters(c) + String(r + 1)
+        nextDirty.add(`${sh.name}!${ref}`)
+        const k = `${r}:${c}`
+        const existing = byKey.get(k)
+        if (existing != null) {
+          const updated: XlsxCellStateLike = { ...existing }
+          if (normPatch.fill !== undefined) {
+            if (normPatch.fill === 'none') delete updated.fill
+            else updated.fill = normPatch.fill
+          }
+          if (normPatch.fontColor !== undefined) {
+            if (normPatch.fontColor === 'none') delete updated.fontColor
+            else updated.fontColor = normPatch.fontColor
+          }
+          if (normPatch.bold !== undefined) {
+            if (normPatch.bold) updated.bold = true
+            else delete updated.bold
+          }
+          byKey.set(k, updated)
+        } else {
+          const hasVisibleStyle =
+            (normPatch.fill !== undefined && normPatch.fill !== 'none')
+            || (normPatch.fontColor !== undefined && normPatch.fontColor !== 'none')
+            || normPatch.bold === true
+          if (hasVisibleStyle) {
+            const created: XlsxCellStateLike = {
+              ref,
+              r,
+              c,
+              t: 'empty',
+              raw: null,
+              text: '',
+              ...(normPatch.fill !== undefined && normPatch.fill !== 'none' ? { fill: normPatch.fill } : {}),
+              ...(normPatch.fontColor !== undefined && normPatch.fontColor !== 'none' ? { fontColor: normPatch.fontColor } : {}),
+              ...(normPatch.bold === true ? { bold: true } : {}),
+            }
+            byKey.set(k, created)
+          }
+        }
+      }
+    }
+
+    return {
+      ...sh,
+      rowsCount: Math.max(sh.rowsCount, rect.r1 + 1),
+      colsCount: Math.max(sh.colsCount, rect.c1 + 1),
+      cells: Array.from(byKey.values()),
+    } as TSheet
+  })
+
+  return {
+    sheets: nextSheets,
+    pendingOps: nextOps,
+    dirtyCellKeys: nextDirty,
+    rangeRef,
+  }
+}
+
+function isNumericXlsxCell(cell: XlsxCellStateLike | undefined): boolean {
+  if (cell == null) return false
+  if (typeof cell.raw === 'number' && Number.isFinite(cell.raw)) return true
+  const txt = String(cell.text ?? '').replace(/[,，\s%￥$¥]/g, '').trim()
+  if (txt === '') return false
+  const n = Number(txt)
+  return Number.isFinite(n)
+}
+
+function isSumFormulaCell(cell: XlsxCellStateLike | undefined): boolean {
+  if (cell?.formula == null) return false
+  return /\bSUM\s*\(/i.test(cell.formula)
+}
+
+/**
+ * 纯函数：为在线 Excel 活动单元格自动嗅探求和范围（优先向上扫描、其次向左，遇到已有 SUM 小计自动防重复累加）。
+ */
+export function computeXlsxAutoSumFormula(
+  sheet: XlsxSheetStateLike | null | undefined,
+  targetR: number,
+  targetC: number,
+): string | null {
+  if (sheet == null) return null
+  const byKey = new Map<string, XlsxCellStateLike>()
+  for (const c of sheet.cells) byKey.set(`${c.r}:${c.c}`, c)
+
+  let upEnd = -1
+  let upStart = -1
+  for (let r = targetR - 1; r >= 0; r -= 1) {
+    const cell = byKey.get(`${r}:${targetC}`)
+    if (isSumFormulaCell(cell)) break
+    if (isNumericXlsxCell(cell)) {
+      if (upEnd < 0) upEnd = r
+      upStart = r
+    } else if (upEnd >= 0) {
+      break
+    }
+  }
+  if (upStart >= 0 && upEnd >= upStart) {
+    const a = xlsxColLetters(targetC) + String(upStart + 1)
+    const b = xlsxColLetters(targetC) + String(upEnd + 1)
+    return `=SUM(${a}:${b})`
+  }
+
+  let leftEnd = -1
+  let leftStart = -1
+  for (let c = targetC - 1; c >= 0; c -= 1) {
+    const cell = byKey.get(`${targetR}:${c}`)
+    if (isSumFormulaCell(cell)) break
+    if (isNumericXlsxCell(cell)) {
+      if (leftEnd < 0) leftEnd = c
+      leftStart = c
+    } else if (leftEnd >= 0) {
+      break
+    }
+  }
+  if (leftStart >= 0 && leftEnd >= leftStart) {
+    const a = xlsxColLetters(leftStart) + String(targetR + 1)
+    const b = xlsxColLetters(leftEnd) + String(targetR + 1)
+    return `=SUM(${a}:${b})`
+  }
+  return null
+}

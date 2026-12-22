@@ -35,6 +35,7 @@ import {
   resolveProjectDraftPreview,
   type ProjectFormatApiResponse,
 } from './format-manager-project.js'
+import { formatWordFontSizeLabel, WORD_CN_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS, WORD_WEST_FONT_OPTIONS } from './editor-shortcuts.js'
 import type { DocFormatCaption, DocFormatMeta, DocFormatRecord } from '../formatlib.js'
 import type {
   OoxmlTableOfFiguresStyle,
@@ -46,25 +47,9 @@ import type {
   TocTabLeader,
 } from '../ooxml.js'
 
-const CN_FONTS = ['宋体', '仿宋', '仿宋_GB2312', '黑体', '楷体', '微软雅黑', '方正小标宋简体', '思源黑体']
-const WEST_FONTS = ['Times New Roman', 'Arial', 'Calibri', 'Cambria', 'Consolas']
-const WORD_SIZES: Array<{ label: string; pt: number }> = [
-  { label: '初号 (42pt)', pt: 42 },
-  { label: '小初 (36pt)', pt: 36 },
-  { label: '一号 (26pt)', pt: 26 },
-  { label: '小一 (24pt)', pt: 24 },
-  { label: '二号 (22pt)', pt: 22 },
-  { label: '20pt', pt: 20 },
-  { label: '小二 (18pt)', pt: 18 },
-  { label: '三号 (16pt)', pt: 16 },
-  { label: '小三 (15pt)', pt: 15 },
-  { label: '四号 (14pt)', pt: 14 },
-  { label: '小四 (12pt)', pt: 12 },
-  { label: '五号 (10.5pt)', pt: 10.5 },
-  { label: '小五 (9pt)', pt: 9 },
-  { label: '六号 (7.5pt)', pt: 7.5 },
-  { label: '小六 (6.5pt)', pt: 6.5 },
-]
+const CN_FONTS: readonly string[] = WORD_CN_FONT_OPTIONS
+const WEST_FONTS: readonly string[] = WORD_WEST_FONT_OPTIONS
+const WORD_SIZES: ReadonlyArray<{ label: string; pt: number }> = WORD_FONT_SIZE_OPTIONS
 
 const TABLE_STYLE_LABEL: Record<string, string> = {
   doubleOuter: '外双内单',
@@ -99,12 +84,14 @@ const GROUPS: Array<{ id: string; sec: FormatSectionKey; label: string }> = [
   { id: 'grp-toc', sec: 'toc', label: '目录' },
 ]
 
-function fontOptions(current: string, presets: string[]): string[] {
+function fontOptions(current: string, presets: readonly string[]): readonly string[] {
   return current && !presets.includes(current) ? [current, ...presets] : presets
 }
 
-function sizeOptions(current: number): Array<{ label: string; pt: number }> {
-  return WORD_SIZES.some((s) => s.pt === current) ? WORD_SIZES : [{ label: `${current}pt`, pt: current }, ...WORD_SIZES]
+function sizeOptions(current: number): ReadonlyArray<{ label: string; pt: number }> {
+  return WORD_SIZES.some((s) => Math.abs(s.pt - current) < 1e-6)
+    ? WORD_SIZES
+    : [{ label: formatWordFontSizeLabel(current), pt: current }, ...WORD_SIZES]
 }
 
 function fileToDataUrl(file: File): Promise<string> {

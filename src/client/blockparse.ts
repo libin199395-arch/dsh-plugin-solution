@@ -103,6 +103,25 @@ export interface EditableImageBlock extends EditableBlockBase {
   alt: string
   path: string
   rotate?: BlockImageRotate
+  /** 显式宽度（cm，缺省随格式库） */
+  width?: number
+  /** 显式水平对齐（缺省随格式库） */
+  align?: 'left' | 'center' | 'right'
+}
+
+export interface EditableAiBlock extends EditableBlockBase {
+  kind: 'ai'
+  aiKey: string
+  prompt: string
+  deps: string[]
+  /** 已生成的正文内容（空字符串表示未生成占位态） */
+  text: string
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
 }
 
 export interface EditableCodeBlock extends EditableBlockBase {
@@ -132,6 +151,7 @@ export type EditableBlock =
   | EditableCaptionBlock
   | EditableTableBlock
   | EditableImageBlock
+  | EditableAiBlock
   | EditableCodeBlock
   | EditablePendingTipBlock
   | EditablePageBreakBlock
@@ -248,7 +268,7 @@ const PENDING_TIP_LINE_RE = /^\s*(?:(?:[-*+>]|\d+[.)])\s*|[（(]?\s*[>*_]*\s*)[�
  * 将 Markdown 原文解析为带精确字符起止偏移 `[start, end]` 的可编辑块列表。
  * 与 `mdview.ts`（parseArtMarkdown）及 `mdtable.ts` 保持一致口径。
  */
-/** 解析段首/标题首/图片首的 `<!-- fmt: font=仿宋; size=12; align=center; indent=2; line=1.5; color=#DC2626; rotate=90 -->` 块级样式指令 */
+/** 解析段首/标题首/图片首的 `<!-- fmt: ... -->` 或 `<!-- style: ... -->` 块级样式指令 */
 export function parseBlockStyleDirective(raw: string): {
   text: string
   font?: string
@@ -258,8 +278,9 @@ export function parseBlockStyleDirective(raw: string): {
   lineSpacing?: number
   color?: string
   rotate?: BlockImageRotate
+  width?: number
 } {
-  const m = /^<!--\s*fmt:\s*([^>]+?)\s*-->\s*/i.exec(raw)
+  const m = /^<!--\s*(?:fmt|style):\s*([^>]+?)\s*-->\s*/i.exec(raw)
   if (m == null) return { text: raw }
   let font: string | undefined
   let size: number | undefined
@@ -268,6 +289,7 @@ export function parseBlockStyleDirective(raw: string): {
   let lineSpacing: number | undefined
   let color: string | undefined
   let rotate: BlockImageRotate | undefined
+  let width: number | undefined
   for (const part of m[1].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
@@ -294,6 +316,9 @@ export function parseBlockStyleDirective(raw: string): {
     } else if (k === 'rotate' || k === 'rot') {
       const r = normalizeImageRotate(v)
       if (r !== 0) rotate = r
+    } else if (k === 'width' || k === 'w') {
+      const n = Number(v.replace(/cm$/i, '').trim())
+      if (Number.isFinite(n) && n >= 0.5 && n <= 35) width = Math.round(n * 10) / 10
     }
   }
   return {
@@ -305,6 +330,7 @@ export function parseBlockStyleDirective(raw: string): {
     ...(lineSpacing != null ? { lineSpacing } : {}),
     ...(color != null ? { color } : {}),
     ...(rotate != null ? { rotate } : {}),
+    ...(width != null ? { width } : {}),
   }
 }
 
@@ -316,9 +342,10 @@ export interface BlockStyleMeta {
   lineSpacing?: number
   color?: string
   rotate?: BlockImageRotate
+  width?: number
 }
 
-/** 序列化块级样式指令注释（无有效属性时返回空串，归 0 时不写冗余注释） */
+/** 序列化块级样式指令注释（无有效属性时返回空串，归默认时不写冗余注释） */
 export function serializeBlockStyleDirective(style?: BlockStyleMeta): string {
   const parts: string[] = []
   const font = (style?.font ?? '').trim()
@@ -328,8 +355,10 @@ export function serializeBlockStyleDirective(style?: BlockStyleMeta): string {
   const line = style?.lineSpacing
   const color = (style?.color ?? '').trim()
   const rotate = normalizeImageRotate(style?.rotate)
+  const width = style?.width
   if (font !== '') parts.push('font=' + font)
   if (size != null && Number.isFinite(size) && size >= 6 && size <= 72) parts.push('size=' + String(Math.round(size * 10) / 10))
+  if (width != null && Number.isFinite(width) && width >= 0.5 && width <= 35) parts.push('width=' + String(Math.round(width * 10) / 10))
   if (align != null) parts.push('align=' + align)
   if (indent != null && Number.isFinite(indent) && indent >= 0) parts.push('indent=' + String(Math.round(indent * 100) / 100))
   if (line != null && Number.isFinite(line) && line >= 0.8 && line <= 4) parts.push('line=' + String(Math.round(line * 100) / 100))
@@ -339,7 +368,7 @@ export function serializeBlockStyleDirective(style?: BlockStyleMeta): string {
   return '<!-- fmt: ' + parts.join('; ') + ' -->'
 }
 
-/** 序列化块级字体/字号/对齐/首行缩进/行距/颜色/旋转指令前缀（均为空时不写任何注释，保持纯净 Markdown） */
+/** 序列化块级字体/字号/对齐/首行缩进/行距/颜色/旋转/宽度指令前缀（均为空时不写任何注释，保持纯净 Markdown） */
 export function formatBlockWithStyle(
   text: string,
   style?: BlockStyleMeta,
@@ -348,11 +377,195 @@ export function formatBlockWithStyle(
   return prefix === '' ? text : prefix + text
 }
 
-/** 序列化图片块（含可选旋转指令；rotate=0 或缺省时输出纯净 `![alt](path)`） */
-export function formatImageBlock(alt: string, path: string, rotate?: BlockImageRotate): string {
-  const rot = normalizeImageRotate(rotate)
+export interface ImageBlockFormatOpts {
+  rotate?: BlockImageRotate
+  width?: number
+  align?: 'left' | 'center' | 'right'
+}
+
+/** 序列化图片块（含可选宽 cm / 对齐 / 旋转指令；全默认时输出纯净 `![alt](path)`） */
+export function formatImageBlock(
+  alt: string,
+  path: string,
+  rotateOrOpts?: BlockImageRotate | ImageBlockFormatOpts,
+): string {
+  const opts: ImageBlockFormatOpts = typeof rotateOrOpts === 'number'
+    ? { rotate: rotateOrOpts }
+    : (rotateOrOpts ?? {})
+  const rot = normalizeImageRotate(opts.rotate)
+  const width = opts.width != null && Number.isFinite(opts.width) && opts.width >= 0.5 && opts.width <= 35
+    ? Math.round(opts.width * 10) / 10
+    : undefined
+  const align = opts.align === 'left' || opts.align === 'center' || opts.align === 'right' ? opts.align : undefined
+  const prefix = serializeBlockStyleDirective({
+    ...(width != null ? { width } : {}),
+    ...(align != null ? { align } : {}),
+    ...(rot !== 0 ? { rotate: rot } : {}),
+  })
   const imgMd = '![' + alt + '](' + path + ')'
-  return rot === 0 ? imgMd : serializeBlockStyleDirective({ rotate: rot }) + imgMd
+  return prefix === '' ? imgMd : prefix + imgMd
+}
+
+function encodeBodyAiAttr(v: string): string {
+  return String(v ?? '')
+    .replace(/%/g, '%25')
+    .replace(/;/g, '%3B')
+    .replace(/\r/g, '%0D')
+    .replace(/\n/g, '%0A')
+    .replace(/>/g, '%3E')
+    .replace(/--/g, '%2D%2D')
+}
+
+function decodeBodyAiAttr(v: string): string {
+  try {
+    return decodeURIComponent(v)
+  } catch {
+    return v
+      .replace(/%2D%2D/gi, '--')
+      .replace(/%3E/gi, '>')
+      .replace(/%0A/gi, '\n')
+      .replace(/%0D/gi, '\r')
+      .replace(/%3B/gi, ';')
+      .replace(/%25/gi, '%')
+  }
+}
+
+/** 解析单行 `{{ai: 块名 | 写作提示词 | deps=u1,u2}}`（与封面/配套材料兼容） */
+export function parseBodyAiToken(raw: string): { aiKey: string; prompt: string; deps: string[] } | null {
+  const m = /^\{\{\s*ai\s*[:：]([\s\S]+?)\}\}$/i.exec(raw.trim())
+  if (m == null) return null
+  const segs = m[1].split(/[|｜]/).map((s) => s.trim())
+  const aiKey = (segs[0] ?? '').trim() || 'AI段落'
+  const deps: string[] = []
+  const promptParts: string[] = []
+  for (let i = 1; i < segs.length; i += 1) {
+    const seg = segs[i]
+    if (seg === '') continue
+    const dm = /^(?:deps|依赖|参考)\s*[:：=]\s*(.*)$/i.exec(seg)
+    if (dm != null) {
+      for (const d of dm[1].split(/[,，、\s]+/)) {
+        const dt = d.trim()
+        if (dt !== '' && !deps.includes(dt)) deps.push(dt)
+      }
+    } else if (i === segs.length - 1 && segs.length >= 3 && /^[a-zA-Z0-9_.\-:]+(?:\s*,\s*[a-zA-Z0-9_.\-:]+)*$/.test(seg)) {
+      for (const d of seg.split(',')) {
+        const dt = d.trim()
+        if (dt !== '' && !deps.includes(dt)) deps.push(dt)
+      }
+    } else {
+      promptParts.push(seg)
+    }
+  }
+  return { aiKey, prompt: promptParts.join(' | '), deps }
+}
+
+/** 解析正文 AI 块起始头 `<!-- ai-block: key=...; prompt=...; deps=...; ... -->` */
+export function parseBodyAiBlockHeader(raw: string): {
+  aiKey: string
+  prompt: string
+  deps: string[]
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+} | null {
+  const m = /^<!--\s*ai-block:\s*([\s\S]+?)\s*-->$/i.exec(raw.trim())
+  if (m == null) return null
+  let aiKey = 'AI段落'
+  let prompt = ''
+  const deps: string[] = []
+  let font: string | undefined
+  let size: number | undefined
+  let align: BlockTextAlign | undefined
+  let firstLineIndent: number | undefined
+  let lineSpacing: number | undefined
+  let color: string | undefined
+  for (const part of m[1].split(';')) {
+    const kv = part.trim()
+    const eq = kv.indexOf('=')
+    if (eq <= 0) continue
+    const k = kv.slice(0, eq).trim().toLowerCase()
+    const v = kv.slice(eq + 1).trim()
+    if (k === 'key' || k === 'name') {
+      const dec = decodeBodyAiAttr(v).trim()
+      if (dec !== '') aiKey = dec
+    } else if (k === 'prompt') {
+      prompt = decodeBodyAiAttr(v)
+    } else if (k === 'deps') {
+      for (const d of decodeBodyAiAttr(v).split(/[,，]+/)) {
+        const dt = d.trim()
+        if (dt !== '' && !deps.includes(dt)) deps.push(dt)
+      }
+    } else if (k === 'font' && v !== '') font = decodeBodyAiAttr(v)
+    else if (k === 'size') {
+      const n = Number(v.replace(/pt$/i, ''))
+      if (Number.isFinite(n) && n >= 6 && n <= 72) size = Math.round(n * 10) / 10
+    } else if (k === 'align' && (v === 'left' || v === 'center' || v === 'right' || v === 'justify')) align = v
+    else if (k === 'indent') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0 && n <= 12) firstLineIndent = Math.round(n * 100) / 100
+    } else if (k === 'line' || k === 'linespacing') {
+      const n = Number(v)
+      if (Number.isFinite(n) && n >= 0.8 && n <= 4) lineSpacing = Math.round(n * 100) / 100
+    } else if (k === 'color') {
+      const cm = /^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(v)
+      if (cm != null) {
+        const h = cm[1]
+        color = '#' + (h.length === 3 ? h[0] + h[0] + h[1] + h[1] + h[2] + h[2] : h).toUpperCase()
+      }
+    }
+  }
+  return {
+    aiKey,
+    prompt,
+    deps,
+    ...(font != null ? { font } : {}),
+    ...(size != null ? { size } : {}),
+    ...(align != null ? { align } : {}),
+    ...(firstLineIndent != null ? { firstLineIndent } : {}),
+    ...(lineSpacing != null ? { lineSpacing } : {}),
+    ...(color != null ? { color } : {}),
+  }
+}
+
+export const BODY_AI_BLOCK_END_RE = /^<!--\s*\/ai-block\s*-->$/i
+
+/** 序列化正文 AI段落（同时无损保留块名/提示词/依赖/格式与已生成正文） */
+export function serializeBodyAiBlock(block: {
+  aiKey: string
+  prompt: string
+  deps?: string[]
+  text?: string
+  font?: string
+  size?: number
+  align?: BlockTextAlign
+  firstLineIndent?: number
+  lineSpacing?: number
+  color?: string
+}): string {
+  const attrs: string[] = ['key=' + encodeBodyAiAttr((block.aiKey ?? '').trim() || 'AI段落')]
+  if ((block.prompt ?? '').trim() !== '') attrs.push('prompt=' + encodeBodyAiAttr(block.prompt))
+  const cleanDeps = (block.deps ?? []).map((d) => d.trim()).filter(Boolean)
+  if (cleanDeps.length > 0) attrs.push('deps=' + encodeBodyAiAttr(cleanDeps.join(',')))
+  if ((block.font ?? '').trim() !== '') attrs.push('font=' + encodeBodyAiAttr(block.font!.trim()))
+  if (block.size != null && Number.isFinite(block.size) && block.size >= 6 && block.size <= 72) {
+    attrs.push('size=' + String(Math.round(block.size * 10) / 10))
+  }
+  if (block.align != null) attrs.push('align=' + block.align)
+  if (block.firstLineIndent != null && Number.isFinite(block.firstLineIndent) && block.firstLineIndent >= 0) {
+    attrs.push('indent=' + String(Math.round(block.firstLineIndent * 100) / 100))
+  }
+  if (block.lineSpacing != null && Number.isFinite(block.lineSpacing) && block.lineSpacing >= 0.8 && block.lineSpacing <= 4) {
+    attrs.push('line=' + String(Math.round(block.lineSpacing * 100) / 100))
+  }
+  if (block.color != null && /^#[0-9a-fA-F]{6}$/.test(block.color.trim())) {
+    attrs.push('color=' + block.color.trim().toUpperCase())
+  }
+  const head = '<!-- ai-block: ' + attrs.join('; ') + ' -->'
+  const body = (block.text ?? '').replace(/^\r?\n+|\r?\n+$/g, '')
+  return body !== '' ? head + '\n' + body + '\n<!-- /ai-block -->' : head + '\n<!-- /ai-block -->'
 }
 
 /** 清除行内富文本格式标记（加粗/斜体/下划线/删除线/字体颜色/HTML 标签），保留纯文本与换行 */
@@ -430,10 +643,10 @@ export function parseTableMetaLine(line: string): TableMetaLine | null {
       tableStyle = bareStyle
       continue
     }
-    const fs = /^(?:字号|fontSize|size)\s*[=:]\s*([\d.]+)\s*(?:pt|磅)?$/i.exec(t)
+    const fs = /^(?:字号|fontSize|size)\s*[=:：]\s*([\d.]+)\s*(?:pt|磅)?$/i.exec(t)
     if (fs != null) {
       const n = Number(fs[1])
-      if (Number.isFinite(n) && n >= 6 && n <= 72) fontSize = Math.round(n * 10) / 10
+      if (Number.isFinite(n) && n >= 5 && n <= 72) fontSize = Math.round(n * 10) / 10
       continue
     }
     const cw = /^(?:列宽|colWidths?)\s*[=:]\s*([0-9.,\s]+)$/i.exec(t)
@@ -475,7 +688,7 @@ export function formatTableMetaLine(
   if (meta.tableStyle != null && BP_TABLE_STYLE_LABEL[meta.tableStyle] != null) {
     mods.push('框线=' + BP_TABLE_STYLE_LABEL[meta.tableStyle])
   }
-  if (meta.fontSize != null && Number.isFinite(meta.fontSize) && meta.fontSize >= 6 && meta.fontSize <= 72) {
+  if (meta.fontSize != null && Number.isFinite(meta.fontSize) && meta.fontSize >= 5 && meta.fontSize <= 72) {
     mods.push('字号=' + String(Math.round(meta.fontSize * 10) / 10) + 'pt')
   }
   if (meta.colWidths != null && meta.colWidths.length > 0) {
@@ -517,7 +730,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     || p.firstLineIndent != null
     || p.lineSpacing != null
     || p.color != null
-  const STANDALONE_FMT_RE = /^<!--\s*fmt:\s*[^>]+?\s*-->$/i
+  const STANDALONE_FMT_RE = /^<!--\s*(?:fmt|style):\s*[^>]+?\s*-->$/i
 
   const flushParagraph = (): void => {
     if (paraStartIdx < 0 || paraEndIdx < paraStartIdx) {
@@ -643,9 +856,87 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       continue
     }
 
-    // 3. 独占一行的图片（支持行首 `<!-- fmt: rotate=N -->` 或紧邻前一行独立 `<!-- fmt: rotate=N -->`）
+    // 2.6 正文 AI 生成块（`<!-- ai-block: ... --> ... <!-- /ai-block -->` 或单行 `{{ai:...}}`）
+    const aiHead = parseBodyAiBlockHeader(trimmedDir)
+    if (aiHead != null) {
+      flushParagraph()
+      pendingFmt = null
+      let endIdx = i
+      const bodyLines: string[] = []
+      let foundEnd = false
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (BODY_AI_BLOCK_END_RE.test(lines[j].text.trim())) {
+          endIdx = j
+          foundEnd = true
+          break
+        }
+        bodyLines.push(lines[j].text)
+      }
+      if (foundEnd) {
+        const start = span.start
+        const end = lines[endIdx].end
+        out.push({
+          kind: 'ai',
+          id: nextId('ai'),
+          start,
+          end,
+          raw: rawText.slice(start, end),
+          aiKey: aiHead.aiKey,
+          prompt: aiHead.prompt,
+          deps: aiHead.deps,
+          text: bodyLines.join('\n').replace(/^\r?\n+|\r?\n+$/g, ''),
+          ...(aiHead.font != null ? { font: aiHead.font } : {}),
+          ...(aiHead.size != null ? { size: aiHead.size } : {}),
+          ...(aiHead.align != null ? { align: aiHead.align } : {}),
+          ...(aiHead.firstLineIndent != null ? { firstLineIndent: aiHead.firstLineIndent } : {}),
+          ...(aiHead.lineSpacing != null ? { lineSpacing: aiHead.lineSpacing } : {}),
+          ...(aiHead.color != null ? { color: aiHead.color } : {}),
+        })
+        i = endIdx
+        continue
+      }
+    }
+
+    // 3. 独占一行的图片（支持行首或紧邻前一行独立 `<!-- fmt/style: width=N; align=...; rotate=N -->`）
     const imgFmtParsed = parseBlockStyleDirective(line)
-    if (imgFmtParsed.text.trim() === '' && imgFmtParsed.rotate != null && i + 1 < lines.length) {
+    const aiTok = parseBodyAiToken(imgFmtParsed.text)
+    if (aiTok != null) {
+      flushParagraph()
+      const effStart = pendingFmt != null ? pendingFmt.start : span.start
+      const effFont = imgFmtParsed.font ?? pendingFmt?.font
+      const effSize = imgFmtParsed.size ?? pendingFmt?.size
+      const effAlign = imgFmtParsed.align ?? pendingFmt?.align
+      const effIndent = imgFmtParsed.firstLineIndent ?? pendingFmt?.firstLineIndent
+      const effLine = imgFmtParsed.lineSpacing ?? pendingFmt?.lineSpacing
+      const effColor = imgFmtParsed.color ?? pendingFmt?.color
+      pendingFmt = null
+      out.push({
+        kind: 'ai',
+        id: nextId('ai'),
+        start: effStart,
+        end: span.end,
+        raw: rawText.slice(effStart, span.end),
+        aiKey: aiTok.aiKey,
+        prompt: aiTok.prompt,
+        deps: aiTok.deps,
+        text: '',
+        ...(effFont != null ? { font: effFont } : {}),
+        ...(effSize != null ? { size: effSize } : {}),
+        ...(effAlign != null ? { align: effAlign } : {}),
+        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
+        ...(effLine != null ? { lineSpacing: effLine } : {}),
+        ...(effColor != null ? { color: effColor } : {}),
+      })
+      continue
+    }
+    const imgFmtAlign = imgFmtParsed.align === 'left' || imgFmtParsed.align === 'center' || imgFmtParsed.align === 'right'
+      ? imgFmtParsed.align
+      : undefined
+    if (
+      imgFmtParsed.text.trim() === ''
+      && (imgFmtParsed.rotate != null || imgFmtParsed.width != null || imgFmtAlign != null)
+      && i + 1 < lines.length
+    ) {
       const nextIm = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(lines[i + 1].text)
       if (nextIm != null) {
         flushParagraph()
@@ -660,7 +951,9 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
           raw: rawText.slice(start, end),
           alt: nextIm[1],
           path: nextIm[2],
-          rotate: imgFmtParsed.rotate,
+          ...(imgFmtParsed.rotate != null ? { rotate: imgFmtParsed.rotate } : {}),
+          ...(imgFmtParsed.width != null ? { width: imgFmtParsed.width } : {}),
+          ...(imgFmtAlign != null ? { align: imgFmtAlign } : {}),
         })
         i += 1
         continue
@@ -679,6 +972,8 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         alt: im[1],
         path: im[2],
         ...(imgFmtParsed.rotate != null ? { rotate: imgFmtParsed.rotate } : {}),
+        ...(imgFmtParsed.width != null ? { width: imgFmtParsed.width } : {}),
+        ...(imgFmtAlign != null ? { align: imgFmtAlign } : {}),
       })
       continue
     }
@@ -1463,11 +1758,12 @@ export const hasAutoPageRuleBlocks = hasAutoPageRuleImageBlocks
  * 将块序列拆分为多纸页渲染段（`SheetSeg`）：
  *  - 支持手工 `<!-- pagebreak -->` 与 `<!-- orientation: landscape|portrait -->`；
  *  - 支持格式库 `image.pageRules`（`ownPage !== false`）：命中规则的图片（含紧随其后的独立图题注）或表格（含紧邻前置的 `〖表〗` 题注）
- *    单独拆为对应纸张尺寸与方向的独立纸页，并在其后有其他内容块时自动新起一张恢复到先前方向（`curOri`）与 `A4` 尺寸的纸页。
+ *    单独拆为对应纸张尺寸与方向的独立纸页，并在其后有其他内容块时自动新起一张恢复到先前方向（`curOri`）与基准尺寸（`basePaperSize`）的纸页。
  */
 export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   blocks: readonly EditableBlock[],
   options: {
+    initialPaperSize?: 'A4' | 'A3'
     initialOrientation: 'portrait' | 'landscape'
     matchRule?: ImagePageRuleMatcher | null
     matchTableRule?: TablePageRuleMatcher | null
@@ -1477,8 +1773,9 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   const mapItem = options.mapItem ?? ((blk: EditableBlock) => blk as unknown as T)
   const matchRule = options.matchRule ?? null
   const matchTableRule = options.matchTableRule ?? null
+  const basePaperSize: 'A4' | 'A3' = options.initialPaperSize === 'A3' ? 'A3' : 'A4'
   let curOri: 'portrait' | 'landscape' = options.initialOrientation
-  const sheets: SheetSeg<T>[] = [{ paperSize: 'A4', orientation: curOri, divider: null, items: [] }]
+  const sheets: SheetSeg<T>[] = [{ paperSize: basePaperSize, orientation: curOri, divider: null, items: [] }]
 
   const pushStandaloneSheet = (matched: DocFormatImagePageRule, kind: 'image' | 'table', segItems: T[]): void => {
     const last = sheets[sheets.length - 1]
@@ -1506,12 +1803,12 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
   for (let i = 0; i < blocks.length; i += 1) {
     const blk = blocks[i]
     if (blk.kind === 'pagebreak') {
-      sheets.push({ paperSize: 'A4', orientation: curOri, divider: blk, items: [] })
+      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: blk, items: [] })
       continue
     }
     if (blk.kind === 'orientation') {
       curOri = blk.orientation
-      sheets.push({ paperSize: 'A4', orientation: curOri, divider: blk, items: [] })
+      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: blk, items: [] })
       continue
     }
     if (blk.kind === 'image' && matchRule != null) {
@@ -1550,7 +1847,7 @@ export function splitEditableBlocksIntoSheets<T = EditableBlock>(
     }
     const last = sheets[sheets.length - 1]
     if (last.standaloneImage === true) {
-      sheets.push({ paperSize: 'A4', orientation: curOri, divider: null, items: [mapItem(blk, i)] })
+      sheets.push({ paperSize: basePaperSize, orientation: curOri, divider: null, items: [mapItem(blk, i)] })
     } else {
       last.items.push(mapItem(blk, i))
     }
@@ -1839,6 +2136,38 @@ export function projectNodeMdToPreviewBlocks(
       } as DocPreviewBlock)
       continue
     }
+    if (b.kind === 'ai') {
+      if (b.text.trim() === '') {
+        out.push({
+          kind: 'aiPlaceholder',
+          aiKey: b.aiKey,
+          ...(b.prompt !== '' ? { prompt: b.prompt } : {}),
+          sourceNodeId: nid,
+          sourceTitle: title,
+          sourceBlockIdx: i,
+        })
+      } else {
+        for (const para of b.text.split(/\r?\n\s*\r?\n/)) {
+          const t = para.trim()
+          if (t === '') continue
+          out.push({
+            kind: 'para',
+            text: t,
+            ...(b.font != null ? { font: b.font } : {}),
+            ...(b.size != null ? { size: b.size } : {}),
+            ...(b.align != null ? { align: b.align } : {}),
+            ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
+            ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+            ...(b.color != null ? { color: b.color } : {}),
+            sourceNodeId: nid,
+            sourceTitle: title,
+            sourceBlockIdx: i,
+            aiKey: b.aiKey,
+          })
+        }
+      }
+      continue
+    }
     if (b.kind === 'image') {
       const capIdx = imgCapIdxByImg.get(i)
       const cap = resolveImageBlockCaption(parsed, i)
@@ -1847,8 +2176,12 @@ export function projectNodeMdToPreviewBlocks(
       out.push({
         kind: 'image',
         path: origImg?.path ?? b.path,
+        ...(origImg?.widthPx != null && origImg.widthPx > 0 ? { widthPx: origImg.widthPx } : {}),
+        ...(origImg?.heightPx != null && origImg.heightPx > 0 ? { heightPx: origImg.heightPx } : {}),
         ...(origImg?.svgText != null ? { svgText: origImg.svgText } : {}),
         ...(cap !== '' ? { caption: cap } : {}),
+        ...(b.width != null ? { width: b.width } : {}),
+        ...(b.align != null ? { align: b.align } : {}),
         ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
         sourceNodeId: nid,
         sourceTitle: title,
@@ -1864,156 +2197,12 @@ export function projectNodeMdToPreviewBlocks(
   return out
 }
 
-const ASCII_TOKEN_CHAR_RE = /[A-Za-z0-9_+./%-]/
-const CN_BREAK_PUNCT_RE = /[。；！？，、）]/
-
-/**
- * 估算段落视觉行数（字宽参数校准：中文 1.02×fontSize、ASCII/数字 0.56，
- * 贴合真实宋体 + 中文标点避头尾 + 两端对齐渲染宽度，避免页底挤出 3~5 字碎行）。
- */
-export function estimateParaLines(
-  text: string,
-  contentW: number,
-  fontSizePx: number,
-  firstIndentChars: number,
-): number {
-  const clean = text.replace(/\*\*|〖\/?粗〗|【\/?粗】/g, '')
-  const paragraphs = clean.split('\n')
-  const avgCharW = fontSizePx * 1.02
-  const charsPerLine = Math.max(12, Math.floor(contentW / avgCharW))
-  let totalLines = 0
-  for (let pi = 0; pi < paragraphs.length; pi += 1) {
-    const seg = paragraphs[pi]
-    if (seg.trim() === '') { totalLines += 1; continue }
-    let weight = pi === 0 ? firstIndentChars : 0
-    for (let i = 0; i < seg.length; i += 1) {
-      weight += seg.charCodeAt(i) > 255 ? 1 : 0.56
-    }
-    totalLines += Math.max(1, Math.ceil(weight / charsPerLine))
-  }
-  return Math.max(1, totalLines)
-}
-
-/**
- * 按当前页可容纳行数（maxLines >= 2）自然切分长段落：
- *  - 切分点绝不截断 `〖粗〗…〖/粗〗`、`【粗】…【/粗】` 或 `**…**` 成对标记（落在标记内时回退到起始标记之前）；
- *  - 绝不截断连续 ASCII 字母/数字/表达式（如 `2026`、`1+10+N`），落在中间时回退到词首；
- *  - 切分点前 1~4 个字符内若有中文句读（`。；！？，、）`），优先在句读后断行；
- *  - 双边孤行控制 + 孤行回退：当 `firstLines >= 2` 但 `restLines < 2` 且 `maxLines > 2` 时，
- *    自动以 `maxLines - 1` 回退重切，使前后段均 >= 2 行，彻底消除标题下整页空白。
- */
-export function splitParaAtLines(
-  text: string,
-  maxLines: number,
-  contentW: number,
-  fontSizePx: number,
-  firstIndentChars: number,
-): { first: string; rest: string } | null {
-  if (maxLines < 2) return null
-  const avgCharW = fontSizePx * 1.02
-  const charsPerLine = Math.max(12, Math.floor(contentW / avgCharW))
-  let visualLine = 1
-  let lineWeight = firstIndentChars
-  let inZhuBold = false
-  let inStarBold = false
-  let openMarkStart = -1
-  let splitIdx = -1
-
-  let i = 0
-  while (i < text.length) {
-    if (text.startsWith('〖粗〗', i) || text.startsWith('【粗】', i)) {
-      if (!inZhuBold && !inStarBold) openMarkStart = i
-      inZhuBold = true
-      i += 3
-      continue
-    }
-    if (text.startsWith('〖/粗〗', i) || text.startsWith('【/粗】', i)) {
-      inZhuBold = false
-      if (!inStarBold) openMarkStart = -1
-      i += 4
-      continue
-    }
-    if (text.startsWith('**', i)) {
-      if (!inStarBold) {
-        if (!inZhuBold) openMarkStart = i
-        inStarBold = true
-      } else {
-        inStarBold = false
-        if (!inZhuBold) openMarkStart = -1
-      }
-      i += 2
-      continue
-    }
-    const ch = text[i]
-    if (ch === '\n') {
-      visualLine += 1
-      lineWeight = 0
-      if (visualLine > maxLines) {
-        splitIdx = i
-        break
-      }
-      i += 1
-      continue
-    }
-    const w = text.charCodeAt(i) > 255 ? 1 : 0.56
-    if (lineWeight + w > charsPerLine) {
-      visualLine += 1
-      lineWeight = w
-      if (visualLine > maxLines) {
-        splitIdx = i
-        break
-      }
-    } else {
-      lineWeight += w
-    }
-    i += 1
-  }
-
-  if (splitIdx <= 0 || splitIdx >= text.length) return null
-  if ((inZhuBold || inStarBold) && openMarkStart >= 0) {
-    if (openMarkStart === 0) return null
-    splitIdx = openMarkStart
-  }
-
-  // 词边界保护：切分点落在连续 ASCII 字母/数字/组合词（如 2026、1+10+N）中间时，向前回退到该词之前
-  if (
-    splitIdx > 0
-    && splitIdx < text.length
-    && ASCII_TOKEN_CHAR_RE.test(text[splitIdx - 1])
-    && ASCII_TOKEN_CHAR_RE.test(text[splitIdx])
-  ) {
-    let back = splitIdx
-    while (back > 0 && ASCII_TOKEN_CHAR_RE.test(text[back - 1])) back -= 1
-    if (back > 0) splitIdx = back
-  }
-
-  // 中文句读优先断行：切分点前 1~4 个字符内恰好有中文句读（。；！？，、））时，回退至句读之后
-  if (splitIdx > 1 && !CN_BREAK_PUNCT_RE.test(text[splitIdx - 1])) {
-    for (let back = 1; back <= 4; back += 1) {
-      const cand = splitIdx - back
-      if (cand <= 0) break
-      const skipped = text[cand]
-      if (skipped === '\n' || skipped === '〗' || skipped === '】' || skipped === '*') break
-      if (CN_BREAK_PUNCT_RE.test(text[cand - 1])) {
-        splitIdx = cand
-        break
-      }
-    }
-  }
-
-  const first = text.slice(0, splitIdx).replace(/[ \t]+$/, '')
-  const rest = text.slice(splitIdx).replace(/^\n+/, '')
-  if (first.trim() === '' || rest.trim() === '') {
-    if (maxLines > 2) return splitParaAtLines(text, maxLines - 1, contentW, fontSizePx, firstIndentChars)
-    return null
-  }
-
-  const firstLines = estimateParaLines(first, contentW, fontSizePx, firstIndentChars)
-  const restLines = estimateParaLines(rest, contentW, fontSizePx, 0)
-  if (firstLines >= 2 && restLines < 2 && maxLines > 2) {
-    return splitParaAtLines(text, maxLines - 1, contentW, fontSizePx, firstIndentChars)
-  }
-  if (firstLines < 2 || restLines < 2) return null
-
-  return { first, rest }
-}
+export {
+  fallbackMeasureCharWidthPx,
+  layoutParaLines,
+  estimateParaLines,
+  splitParaAtLines,
+  type ParaMeasureOpts,
+  type ParaVisualLine,
+  type ParaSplitResult,
+} from './doc-layout-measure.ts'

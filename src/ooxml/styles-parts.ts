@@ -1,6 +1,7 @@
 /**
  * OOXML 文本 Run 序列化、文档与表格样式表（styles.xml / numbering.xml）及 PackageBuilder 部件关系管理器（docout 层）。
  */
+import { tableCellMarginDxaOf } from '../doc-metrics.js'
 import type { DocCaptionStyle, DocHeadingStyle, DocStyle, DocTableTextStyle } from '../docgen.js'
 import { A_NS, buildRPrXml, buildSpacingXml, cmToTwips, CT_NS, DEFAULT_BODY_FONT, DEFAULT_HEADING_FONT, DEFAULT_WEST_FONT, escXml, getFallback1x1Png, HEADING_FALLBACKS, type HeadingNumberingPreset, type ImageCropRect, type ImageInfo, mapAlign, normalizeHexColor, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTocLevelStyle, type OoxmlTocStyles, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, parseImageInfo, parseInlineRichText, PIC_NS, R_NS, REL_NS, type RunStyleOpts, type TableStylePreset, W_NS, WP_NS } from './types-media.js'
 
@@ -118,7 +119,10 @@ function buildTableStylesXml(tableText: DocTableTextStyle | undefined, defaultWe
     linePt: tableText?.linePt,
     lineRule: tableText?.lineRule,
   })}</w:pPr>`
-  const stdMar = '<w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar>'
+  const stdMarDxa = tableCellMarginDxaOf(false)
+  const stdMar = `<w:tblCellMar><w:top w:w="${stdMarDxa.top}" w:type="dxa"/><w:left w:w="${stdMarDxa.left}" w:type="dxa"/><w:bottom w:w="${stdMarDxa.bottom}" w:type="dxa"/><w:right w:w="${stdMarDxa.right}" w:type="dxa"/></w:tblCellMar>`
+  const compactMarDxa = tableCellMarginDxaOf(true)
+  const compactMar = `<w:tblCellMar><w:top w:w="${compactMarDxa.top}" w:type="dxa"/><w:left w:w="${compactMarDxa.left}" w:type="dxa"/><w:bottom w:w="${compactMarDxa.bottom}" w:type="dxa"/><w:right w:w="${compactMarDxa.right}" w:type="dxa"/></w:tblCellMar>`
 
   // 1. 外双内单表（doubleOuter）
   const doubleOuter =
@@ -214,7 +218,7 @@ function buildTableStylesXml(tableText: DocTableTextStyle | undefined, defaultWe
     `<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
     `<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>` +
     `</w:tblBorders>` +
-    `<w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="80" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="80" w:type="dxa"/></w:tblCellMar>` +
+    compactMar +
     `</w:tblPr>` +
     `<w:tcPr><w:vAlign w:val="center"/></w:tcPr>` +
     `</w:style>`
@@ -492,12 +496,12 @@ export function buildStylesXml(
     `<w:styles xmlns:w="${W_NS}">` +
     `<w:docDefaults>` +
     `<w:rPrDefault>${defaultBodyRPr}</w:rPrDefault>` +
-    `<w:pPrDefault><w:pPr><w:kinsoku/><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
+    `<w:pPrDefault><w:pPr><w:kinsoku/><w:overflowPunct w:val="0"/><w:snapToGrid w:val="0"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
     `</w:docDefaults>` +
     `<w:style w:type="paragraph" w:default="1" w:styleId="Normal">` +
     `<w:name w:val="Normal"/>` +
     `<w:qFormat/>` +
-    `<w:pPr><w:widowControl w:val="0"/><w:kinsoku/><w:snapToGrid w:val="0"/>${normalSpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
+    `<w:pPr><w:widowControl w:val="0"/><w:kinsoku/><w:overflowPunct w:val="0"/><w:snapToGrid w:val="0"/>${normalSpacing}${bodyJc != null ? `<w:jc w:val="${bodyJc}"/>` : ''}</w:pPr>` +
     defaultBodyRPr +
     `</w:style>` +
     bodyTextStyle +
@@ -679,7 +683,7 @@ export function buildSettingsXml(trackRevisions = false): string {
     `<w:settings xmlns:w="${W_NS}">` +
     (trackRevisions ? `<w:trackRevisions/>` : '') +
     `<w:defaultTabStop w:val="420"/>` +
-    `<w:characterSpacingControl w:val="compressPunctuation"/>` +
+    `<w:characterSpacingControl w:val="doNotCompress"/>` +
     `<w:updateFields w:val="true"/>` +
     `<w:compat>` +
     `<w:spaceForUL/>` +

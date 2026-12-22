@@ -1776,6 +1776,7 @@ export interface ScopedSubagentOptions {
   label: string
   prompt: string
   readOnly: boolean
+  role?: 'reviewer' | 'text_only'
   allowReadPaths?: string[]
   writeUnit?: Unit
   outputSchema?: Record<string, unknown>
@@ -1831,8 +1832,11 @@ export function extractSubagentText(raw: unknown): string | undefined {
   if (structured != null) {
     if (typeof structured === 'string' && structured.trim() !== '') return structured
     if (typeof structured === 'object' && !Array.isArray(structured)) {
-      const fromStructured = extractTextBlocks((structured as Record<string, unknown>).text)
-      if (fromStructured !== undefined) return fromStructured
+      const sRec = structured as Record<string, unknown>
+      for (const key of ['text', 'content', 'markdown', 'body', 'output', 'result'] as const) {
+        const fromStructured = extractTextBlocks(sRec[key])
+        if (fromStructured !== undefined) return fromStructured
+      }
     }
   }
   for (const key of ['text', 'output', 'finalText', 'reply', 'summary', 'content'] as const) {
@@ -1915,7 +1919,7 @@ export async function runScopedSubagent(
   const ac = new AbortController()
   let act: Activation | null = null
   let childId = ''
-  const scopedRole = opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer'
+  const scopedRole = opts.role ?? (opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer')
   try {
     act = direct
       ? await startDirectAgentActivation({
@@ -1956,6 +1960,19 @@ export async function runScopedSubagent(
     const raw = await withTimeout(act.result, timeoutMs)
     const rec = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
     const structured = rec.structured ?? undefined
+    const stopReason = typeof rec.stopReason === 'string' ? rec.stopReason : ''
+    const rawError = typeof rec.error === 'string' ? rec.error.trim() : ''
+    if ((stopReason === 'error' || stopReason === 'aborted') && structured == null) {
+      const errMsg = rawError !== ''
+        ? rawError
+        : (stopReason === 'aborted' ? '子代理执行已中止' : '子代理执行异常')
+      deps.log('scoped subagent failed', {
+        label: opts.label,
+        stopReason,
+        error: errMsg,
+      })
+      return { ok: false, error: errMsg, ...(childId !== '' ? { childId } : {}) }
+    }
     const text = extractSubagentText(raw)
     if (text == null && structured == null) {
       deps.log('scoped subagent returned no text', {

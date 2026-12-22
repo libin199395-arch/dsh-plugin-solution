@@ -28,6 +28,7 @@ import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { parseInlineRichRuns, FORMAT_CHANGED_EVENT, invalidateEffectiveFormatCache, loadEffectiveFormat } from './doc-render.js'
+import { clearLayoutMeasureCaches } from './doc-layout-measure.js'
 import { stampName } from './unit-content.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { SW_OPEN_IM_SCRIPT_ASSIST_EVENT, type OpenImScriptAssistDetail } from './script-editor.js'
@@ -1268,7 +1269,7 @@ function Work(props: {
             h('span', { className: 'sw-h1-sep', 'aria-hidden': 'true' }),
             h('button', {
               className: 'sw-btn sw-h1-sub',
-              title: '配套材料管理（独立出稿节点：导入 Word / 可视化编辑 / AI 生成块 + 一键导出 Word / PDF）',
+              title: '配套材料管理（独立出稿节点：导入 Word / 可视化编辑 / AI段落 + 一键导出 Word / PDF）',
               onClick: () => setDelivOpen(true),
             }, navIcon(['M3 3h7l3 3v7H3z', 'M10 3v3h3', 'M5.5 8.5h5', 'M5.5 10.8h3.5']), '配套材料'),
           ),
@@ -2465,7 +2466,10 @@ function ensureStyleInjected(): () => void {
     document.head.appendChild(el)
   }
   el.setAttribute('data-rev', UI_REV)
-  if (el.textContent !== CSS) el.textContent = CSS
+  if (el.textContent !== CSS) {
+    el.textContent = CSS
+    clearLayoutMeasureCaches()
+  }
   return () => {
     try {
       const cur = document.getElementById(STYLE_ID)

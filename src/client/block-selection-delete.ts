@@ -916,7 +916,7 @@ const EXCLUDED_UI_SELECTOR = [
   '.sw-flt-bar',
   '.sw-be-ctx',
   '.sw-ap-polish',
-  '.sw-sel-fab',
+  '.sw-sel-ribbon',
   '.sw-be-dock',
   '.sw-be-acts',
   '.sw-be-insmenu',
@@ -1402,7 +1402,7 @@ function collectPreviewCandidateUnits(
       || el.classList.contains('sw-ap-emptysec')
       || el.classList.contains('sw-ap-ctx')
       || el.classList.contains('sw-ap-polish')
-      || el.classList.contains('sw-sel-fab')
+      || el.classList.contains('sw-sel-ribbon')
     ) {
       return
     }

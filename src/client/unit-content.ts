@@ -33,7 +33,7 @@ export function stripDeliverableMarkers(md: string): string {
       if (/^【(?:页面方向|分页|分节|页眉|页脚)(?:\|[^】]*)?】$/.test(trimmed)) return ''
       return line
         .replace(/^(\s*)【(?:段落|标题|居中|右对齐|左对齐|空行)(?:\|[^】]*)?】\s*/, '$1')
-        .replace(/\{\{ai:\s*([^|}]+)(?:\|[^}]*)?\}\}/g, (_m, title: string) => '（AI 生成块：' + title.trim() + '）')
+        .replace(/\{\{ai:\s*([^|}]+)(?:\|[^}]*)?\}\}/g, (_m, title: string) => '（AI段落：' + title.trim() + '）')
     })
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -110,6 +110,12 @@ export type UnitContentProps = {
   docFormat?: DocFormatRecord | null
   /** 外部变更序号（工作台助手改图/改稿后自增，驱动媒体缓存刷新） */
   externalMediaRev?: number
+  /** 当前节点在合稿中的真实章节编号（如 "3.2.1"，用于图注/表注实时算号） */
+  headingNum?: string
+  /** 当前节点所在顶层章内在它之前的图数量偏移 */
+  figureOffset?: number
+  /** 当前节点所在顶层章内在它之前的表数量偏移 */
+  tableOffset?: number
 }
 
 export function UnitContent(p: UnitContentProps): unknown {
@@ -485,7 +491,18 @@ export function UnitContent(p: UnitContentProps): unknown {
                       className: 'sw-art-view',
                       ref: viewRef,
                     },
-                      h(ArtPreview, { text: displayBody ?? '', dir: p.dir, onPreview: setArtZoom, rev: mediaRev, highlight: hlSpec, density: 'sidebar' })),
+                      h(ArtPreview, {
+                        text: displayBody ?? '',
+                        dir: p.dir,
+                        docFormat: p.docFormat ?? null,
+                        onPreview: setArtZoom,
+                        rev: mediaRev,
+                        highlight: hlSpec,
+                        density: 'sidebar',
+                        chapterNum: p.headingNum,
+                        figureOffset: p.figureOffset,
+                        tableOffset: p.tableOffset,
+                      })),
                   )),
       // v0.35.4：图片点开看原图（与补充内容的缩略图预览共用同一个遮罩）
       h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
@@ -496,6 +513,12 @@ export function UnitContent(p: UnitContentProps): unknown {
         nodeId: n.id,
         title: '编辑生成内容',
         sub: n.title + (n.outputVersion != null ? ' · v' + String(n.outputVersion.n) : ''),
+        headingNum: p.headingNum,
+        chapterNum: p.headingNum,
+        nodeTitle: n.title,
+        figureOffset: p.figureOffset,
+        tableOffset: p.tableOffset,
+        onNodeTitleSaved: () => p.onContentChanged(),
         initialText: art ?? '',
         initialSha1: p.artSha1 ?? n.outputVersion?.sha1,
         defaultView: 'edit',

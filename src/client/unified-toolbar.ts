@@ -9,16 +9,24 @@
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { FormatPainterButton } from './format-painter-state.js'
+import type { FormatPainterSample } from './editor-format-painter-core.js'
 import {
+  classifyColorSwatchTone,
   DEFAULT_FONT_SIZE_LADDER,
+  detectExplicitSelectionColorHex,
   formatHexWithRgbTitle,
+  formatWordFontSizeLabel,
   getFontSizeStepBounds,
+  normalizeToolbarColorHex,
   parseColorInputToHex,
   pushRecentColor,
   resolveFontSizeStep,
+  WORD_ALL_FONT_OPTIONS,
+  WORD_FONT_SIZE_OPTIONS,
 } from './editor-shortcuts.js'
 
-export { formatHexWithRgbTitle, parseColorInputToHex, pushRecentColor }
+export { classifyColorSwatchTone, detectExplicitSelectionColorHex, formatHexWithRgbTitle, normalizeToolbarColorHex, parseColorInputToHex, pushRecentColor }
 
 const RECENT_COLORS_STORAGE_KEY = 'sw:recent-colors:v1'
 const RECENT_COLORS_CAP = 8
@@ -133,20 +141,7 @@ export const TABLE_SHADING_SWATCHES: readonly ColorSwatch[] = [
   { hex: '#F5F3FF', label: '浅紫' },
 ]
 
-export const COMMON_SIZE_OPTIONS: ReadonlyArray<{ pt: number; label: string }> = [
-  { pt: 8, label: '8pt' },
-  { pt: 9, label: '小五 9pt' },
-  { pt: 10.5, label: '五号 10.5pt' },
-  { pt: 12, label: '小四 12pt' },
-  { pt: 14, label: '四号 14pt' },
-  { pt: 15, label: '小三 15pt' },
-  { pt: 16, label: '三号 16pt' },
-  { pt: 18, label: '小二 18pt' },
-  { pt: 20, label: '20pt' },
-  { pt: 22, label: '二号 22pt' },
-  { pt: 26, label: '一号 26pt' },
-  { pt: 36, label: '小初 36pt' },
-]
+export const COMMON_SIZE_OPTIONS: ReadonlyArray<{ pt: number; label: string }> = WORD_FONT_SIZE_OPTIONS
 
 const DEFAULT_HOST_SEL = '.sw-ap-canvas, .sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll, .sw-cov-split-r, .sw-covlib-right, .sw-sheet-bd'
 
@@ -215,7 +210,7 @@ export function useFloatingBarClamp(
 }
 
 /** 轻量 14px 单色 stroke SVG 图标（供 unified-toolbar 零循环依赖复用，与 ui-shared.UiIcon 同口径） */
-function toolbarIconSvg(paths: readonly string[], size = 14): unknown {
+function toolbarIconSvg(paths: readonly string[], size = 14, strokeWidth = 1.65): unknown {
   return h('svg', {
     className: 'sw-ui-ico',
     width: size,
@@ -223,11 +218,69 @@ function toolbarIconSvg(paths: readonly string[], size = 14): unknown {
     viewBox: '0 0 16 16',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.75,
+    strokeWidth,
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
     'aria-hidden': 'true',
   }, ...paths.map((d, i) => h('path', { key: i, d })))
+}
+
+const ALIGN_ICON_PATHS: Readonly<Record<'left' | 'center' | 'right' | 'justify', readonly string[]>> = {
+  left: ['M2.5 3.5h11', 'M2.5 6.5h7.5', 'M2.5 9.5h11', 'M2.5 12.5h7.5'],
+  center: ['M2.5 3.5h11', 'M4.25 6.5h7.5', 'M2.5 9.5h11', 'M4.25 12.5h7.5'],
+  right: ['M2.5 3.5h11', 'M6 6.5h7.5', 'M2.5 9.5h11', 'M6 12.5h7.5'],
+  justify: ['M2.5 3.5h11', 'M2.5 6.5h11', 'M2.5 9.5h11', 'M2.5 12.5h11'],
+}
+
+/** 14px 单色线条对齐 SVG 图标（左对齐 / 居中对齐 / 右对齐 / 两端对齐） */
+export function toolbarAlignIconSvg(align: 'left' | 'center' | 'right' | 'justify', size = 14): unknown {
+  return toolbarIconSvg(ALIGN_ICON_PATHS[align], size, 1.55)
+}
+
+/** 14px 单色「行距/缩进」SVG 图标 */
+export function toolbarParaLayoutIconSvg(size = 14): unknown {
+  return toolbarIconSvg(['M3.8 3v10', 'M2.2 4.6L3.8 3l1.6 1.6', 'M2.2 11.4L3.8 13l1.6-1.6', 'M7.8 4h5.7', 'M7.8 8h5.7', 'M7.8 12h5.7'], size, 1.5)
+}
+
+/** 14px 单色双星芒 SVG 图标（供全站「AI 润色」按钮统一使用，取代彩色 Emoji ✨） */
+export function toolbarSparkleIconSvg(size = 14): unknown {
+  return toolbarIconSvg([
+    'M6.5 2.4L7.8 6.7L12 8L7.8 9.3L6.5 13.6L5.2 9.3L1 8L5.2 6.7Z',
+    'M12.4 1.6L13 3.1L14.5 3.7L13 4.3L12.4 5.8L11.8 4.3L10.3 3.7L11.8 3.1Z',
+  ], size, 1.35)
+}
+
+/** 14px 单色对话气泡 SVG 图标（供全站「批注」按钮统一使用，取代彩色 Emoji 💬） */
+export function toolbarCommentIconSvg(size = 14): unknown {
+  return toolbarIconSvg([
+    'M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H6.5L3.6 14v-2.5H2.5a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z',
+  ], size, 1.45)
+}
+
+/** 14px 单色水平三点 `⋯` SVG 图标（供全站统一「更多操作」按钮使用） */
+export function toolbarMoreDotsIconSvg(size = 14): unknown {
+  return h('svg', {
+    className: 'sw-ui-ico',
+    width: size,
+    height: size,
+    viewBox: '0 0 16 16',
+    fill: 'currentColor',
+    'aria-hidden': 'true',
+  },
+    h('circle', { key: 'c1', cx: 3.5, cy: 8, r: 1.25 }),
+    h('circle', { key: 'c2', cx: 8, cy: 8, r: 1.25 }),
+    h('circle', { key: 'c3', cx: 12.5, cy: 8, r: 1.25 }),
+  )
+}
+
+/** 14px 单色「清除格式」SVG 图标（斜体 T + 右下角小 × 擦除标） */
+export function toolbarClearFormatIconSvg(size = 14): unknown {
+  return toolbarIconSvg([
+    'M3 3h8.5',
+    'M7.25 3L5.2 12.6',
+    'M9.6 9.6L13.4 13.4',
+    'M13.4 9.6L9.6 13.4',
+  ], size, 1.5)
 }
 
 /** 统一弹出式下拉菜单（用于 `[图标+插入]`、`行列 ▾`、`更多 ▾`、`ToolbarSelect`；支持自动 fixed 防裁切、视口避让翻转与内部滚动） */
@@ -530,9 +583,8 @@ export function ColorSwatchDropdown(props: {
   const prevOpenRef = useRef(false)
   const dirtyCustomHexRef = useRef<string | null>(null)
   const recentColors = useRecentColors()
-  const rawHex = (props.color ?? '').trim()
-  const normHex = parseColorInputToHex(rawHex) ?? (rawHex !== '' ? (rawHex.startsWith('#') ? rawHex.toUpperCase() : '#' + rawHex.toUpperCase()) : '')
-  const displayHex = normHex !== '' ? normHex : (props.mode === 'text' ? '#111827' : 'transparent')
+  const normHex = normalizeToolbarColorHex(props.color)
+  const displayHex = normHex !== '' ? normHex : 'transparent'
   const fallbackHex = props.mode === 'text' ? '#111827' : '#F3F4F6'
   const [draftHex, setDraftHex] = useState<string>(() => parseColorInputToHex(normHex) ?? fallbackHex)
   const [textVal, setTextVal] = useState<string>(() => parseColorInputToHex(normHex) ?? fallbackHex)
@@ -674,10 +726,15 @@ export function ColorSwatchDropdown(props: {
       },
     },
       props.mode === 'text'
-        ? [
+        ? h('span', { key: 'glyph', className: 'sw-flt-color-glyph' },
           h('span', { key: 'a', className: 'sw-flt-color-a' }, 'A'),
-          h('span', { key: 'b', className: 'sw-flt-color-bar', style: { backgroundColor: displayHex } }),
-        ]
+          h('span', {
+            key: 'b',
+            className: 'sw-flt-color-bar'
+              + (normHex === '' ? ' is-default' : (' is-' + classifyColorSwatchTone(normHex) + '-tone')),
+            style: normHex !== '' ? { backgroundColor: normHex } : undefined,
+          }),
+        )
         : [
           h('span', {
             key: 'chip',
@@ -715,7 +772,7 @@ export function ColorSwatchDropdown(props: {
           ...swatches.map((sw) => h('button', {
             key: sw.hex,
             type: 'button',
-            className: 'sw-flt-swatch' + (normHex === sw.hex ? ' on' : ''),
+            className: 'sw-flt-swatch is-' + classifyColorSwatchTone(sw.hex) + '-tone' + (normHex === sw.hex ? ' on' : ''),
             title: sw.label + ' · ' + formatHexWithRgbTitle(sw.hex),
             style: { backgroundColor: sw.hex },
             onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
@@ -742,7 +799,7 @@ export function ColorSwatchDropdown(props: {
               ...recentColors.map((hex) => h('button', {
                 key: 'rec-' + hex,
                 type: 'button',
-                className: 'sw-flt-swatch' + (normHex === hex ? ' on' : ''),
+                className: 'sw-flt-swatch is-' + classifyColorSwatchTone(hex) + '-tone' + (normHex === hex ? ' on' : ''),
                 title: formatHexWithRgbTitle(hex),
                 style: { backgroundColor: hex },
                 onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
@@ -857,11 +914,16 @@ export function FontSizeSelect(props: FontSizeSelectProps): unknown {
     + (props.className != null && props.className !== '' ? ' ' + props.className : '')
   const preventFocusLoss = (e: { preventDefault(): void }): void => { e.preventDefault() }
 
+  const defaultTriggerLabel = (props.defaultLabel ?? '默认').replace(/^字号[:：]\s*/, '') || '默认'
   const selectOpts: ToolbarSelectOption[] = [
-    { value: '', label: props.defaultLabel ?? '字号:默认' },
-    ...(custom != null ? [{ value: String(custom), label: String(custom) + 'pt' }] : []),
+    { value: '', label: '跟随格式（默认）' },
+    ...(custom != null ? [{ value: String(custom), label: formatWordFontSizeLabel(custom) }] : []),
     ...options.map((opt) => ({ value: String(opt.pt), label: opt.label })),
   ]
+  const activeOpt = props.value != null ? selectOpts.find((o) => o.value === String(props.value)) : undefined
+  const triggerDisplay = props.value == null
+    ? defaultTriggerLabel
+    : (activeOpt?.label.replace(/\s*\([^)]*\)$/, '') ?? formatWordFontSizeLabel(props.value).replace(/\s*\([^)]*\)$/, ''))
 
   return h('div', {
     className: groupCls,
@@ -884,6 +946,7 @@ export function FontSizeSelect(props: FontSizeSelectProps): unknown {
       ariaLabel: props.ariaLabel ?? '字号',
       title: props.title ?? '选择字号（默认跟随格式库，Ctrl+[ / Ctrl+] 步进）',
       value: props.value != null ? String(props.value) : '',
+      displayLabel: triggerDisplay,
       options: selectOpts,
       menuMinWidth: 136,
       onChange: (v) => {
@@ -903,72 +966,127 @@ export function FontSizeSelect(props: FontSizeSelectProps): unknown {
   )
 }
 
-/** 共用「行距」自定义下拉控件 */
-export function LineSpacingSelect(props: {
-  value?: number
-  className?: string
-  onChange: (next: number | undefined) => void
-}): unknown {
-  const presets = [1, 1.25, 1.5, 2]
-  const custom = props.value != null && !presets.includes(props.value) ? props.value : null
-  const opts: ToolbarSelectOption[] = [
-    { value: '', label: '行距:默认' },
-    ...(custom != null ? [{ value: String(custom), label: '行距 ' + String(custom) + '×' }] : []),
-    ...presets.map((ls) => ({ value: String(ls), label: '行距 ' + String(ls) + '×' })),
-  ]
-  return h(ToolbarSelect, {
-    btnClassName: props.className,
-    style: { maxWidth: '92px' },
-    ariaLabel: '行距',
-    title: '选择块级倍行距（默认跟随格式库）',
-    value: props.value != null ? String(props.value) : '',
-    options: opts,
-    menuMinWidth: 120,
-    onChange: (v) => {
-      const n = Number(v)
-      props.onChange(Number.isFinite(n) && n > 0 ? n : undefined)
-    },
-  })
+export interface ParagraphLayoutPopoverProps {
+  firstLineIndent?: {
+    value?: number
+    defaultChars: number
+    onChange: (next: number | undefined) => void
+  }
+  lineSpacing?: {
+    value?: number
+    onChange: (next: number | undefined) => void
+  }
+  btnClassName?: string
 }
 
-/** 共用「首行缩进」自定义下拉控件（跟随格式 / 无缩进 / 首行 2 字符） */
-export function FirstLineIndentSelect(props: {
-  value?: number
-  defaultChars?: number
-  className?: string
-  onChange: (next: number | undefined) => void
-}): unknown {
-  const valStr = props.value == null ? '' : (props.value <= 0 ? '0' : String(props.value))
-  const defChars = props.defaultChars != null && Number.isFinite(props.defaultChars) ? props.defaultChars : 2
-  const defaultOptText = defChars > 0
-    ? ('缩进:' + String(defChars) + '字(默认)')
-    : '缩进:无(默认)'
-  const followHint = defChars > 0
-    ? ('跟随格式（当前 ' + String(defChars) + ' 字）')
-    : '跟随格式（当前无缩进）'
-  const opts: ToolbarSelectOption[] = [
-    { value: '', label: followHint },
-    { value: '0', label: '无缩进（0 字）' },
-    { value: '2', label: '首行 2 字符' },
-    ...(valStr !== '' && valStr !== '0' && valStr !== '2' ? [{ value: valStr, label: '首行 ' + valStr + ' 字符' }] : []),
-  ]
-  const displayLabel = valStr === ''
-    ? defaultOptText
-    : (valStr === '0' ? '无缩进' : ('缩进 ' + valStr + '字'))
-  return h(ToolbarSelect, {
-    btnClassName: props.className,
-    style: { maxWidth: '122px' },
-    ariaLabel: '首行缩进',
-    title: '首行缩进：' + followHint + ' / 无缩进（0 字） / 首行 2 字符',
-    value: valStr,
-    displayLabel,
-    options: opts,
-    menuMinWidth: 172,
-    onChange: (v) => {
-      if (v === '') props.onChange(undefined)
-      else props.onChange(Number(v))
-    },
-  })
+const PARA_LINE_SPACING_PRESETS = [1, 1.15, 1.25, 1.5, 2] as const
+
+/** 共用「段落缩进与行距」二合一紧凑图标浮层控件（存在非默认块级覆盖时自动高亮 `.on`） */
+export function ParagraphLayoutPopover(props: ParagraphLayoutPopoverProps): unknown {
+  const [open, setOpen] = useState(false)
+  const ind = props.firstLineIndent
+  const ls = props.lineSpacing
+  if (ind == null && ls == null) return null
+  const hasOverride = ind?.value != null || ls?.value != null
+  const baseCls = props.btnClassName ?? 'sw-be-btn'
+  const btnCls = baseCls + ' sw-para-layout-btn' + (hasOverride && !open ? ' on' : '')
+  const onDown = (e: { preventDefault(): void }): void => e.preventDefault()
+
+  const defChars = ind != null && Number.isFinite(ind.defaultChars) ? ind.defaultChars : 0
+  const followIndentLabel = defChars > 0
+    ? ('跟随格式（默认 ' + String(defChars) + '字）')
+    : '跟随格式（默认 无）'
+  const customIndent = ind?.value != null && ind.value !== 0 && ind.value !== 2 ? ind.value : null
+  const customLs = ls?.value != null && !PARA_LINE_SPACING_PRESETS.some((p) => Math.abs(p - ls.value!) < 1e-6)
+    ? ls.value
+    : null
+
+  return h(ToolbarDropdown, {
+    open,
+    onOpenChange: setOpen,
+    closeOnContentClick: false,
+    btnClassName: btnCls,
+    menuClassName: 'sw-para-layout-pop',
+    title: '段落缩进与行距',
+    ariaLabel: '段落缩进与行距',
+    label: [
+      h('span', { key: 'ic', style: { display: 'inline-flex', alignItems: 'center' } }, toolbarParaLayoutIconSvg(14)),
+      h('span', { key: 'caret', className: 'sw-tb-selbtn-caret' }, toolbarIconSvg(['M4.2 6.2L8 10l3.8-3.8'], 10)),
+    ],
+  },
+    ind != null
+      ? h('div', { key: 'pl-indent', className: 'sw-para-layout-grp' },
+        h('div', { className: 'sw-para-layout-sec' }, '首行缩进'),
+        h('div', { className: 'sw-para-layout-pills' },
+          h('button', {
+            key: 'ind-def',
+            type: 'button',
+            className: 'sw-para-layout-pill' + (ind.value == null ? ' on' : ''),
+            onMouseDown: onDown,
+            onClick: () => ind.onChange(undefined),
+          }, followIndentLabel),
+          h('button', {
+            key: 'ind-0',
+            type: 'button',
+            className: 'sw-para-layout-pill' + (ind.value === 0 ? ' on' : ''),
+            onMouseDown: onDown,
+            onClick: () => ind.onChange(0),
+          }, '无缩进'),
+          h('button', {
+            key: 'ind-2',
+            type: 'button',
+            className: 'sw-para-layout-pill' + (ind.value === 2 ? ' on' : ''),
+            onMouseDown: onDown,
+            onClick: () => ind.onChange(2),
+          }, '缩进 2 字符'),
+          customIndent != null
+            ? h('button', {
+              key: 'ind-custom',
+              type: 'button',
+              className: 'sw-para-layout-pill on',
+              onMouseDown: onDown,
+              onClick: () => ind.onChange(customIndent),
+            }, '缩进 ' + String(customIndent) + ' 字符')
+            : null,
+        ),
+      )
+      : null,
+    ind != null && ls != null ? h('div', { key: 'pl-sep', className: 'sw-flt-drop-sep' }) : null,
+    ls != null
+      ? h('div', { key: 'pl-ls', className: 'sw-para-layout-grp' },
+        h('div', { className: 'sw-para-layout-sec' }, '行距'),
+        h('div', { className: 'sw-para-layout-pills' },
+          h('button', {
+            key: 'ls-def',
+            type: 'button',
+            className: 'sw-para-layout-pill' + (ls.value == null ? ' on' : ''),
+            onMouseDown: onDown,
+            onClick: () => ls.onChange(undefined),
+          }, '跟随格式（默认）'),
+          ...PARA_LINE_SPACING_PRESETS.map((v) => {
+            const isOn = ls.value != null && Math.abs(ls.value - v) < 1e-6
+            const lbl = v === 1 ? '1.0' : (v === 2 ? '2.0' : String(v))
+            return h('button', {
+              key: 'ls-' + lbl,
+              type: 'button',
+              className: 'sw-para-layout-pill' + (isOn ? ' on' : ''),
+              onMouseDown: onDown,
+              onClick: () => ls.onChange(v),
+            }, lbl)
+          }),
+          customLs != null
+            ? h('button', {
+              key: 'ls-custom',
+              type: 'button',
+              className: 'sw-para-layout-pill on',
+              onMouseDown: onDown,
+              onClick: () => ls.onChange(customLs),
+            }, String(customLs) + '×')
+            : null,
+        ),
+      )
+      : null,
+  )
 }
 
 export interface FormVarMenuField {
@@ -1213,7 +1331,7 @@ export function DocInsertToolbar(props: DocInsertToolbarProps): unknown {
   }
   if (hasAiBlock) {
     sections.push([
-      h('div', { key: 'sec-ai', className: 'sw-flt-drop-sec' }, 'AI 生成块'),
+      h('div', { key: 'sec-ai', className: 'sw-flt-drop-sec' }, 'AI段落'),
       h('button', {
         key: 'ins-ai',
         type: 'button',
@@ -1221,7 +1339,7 @@ export function DocInsertToolbar(props: DocInsertToolbarProps): unknown {
         style: { color: '#0369a1', fontWeight: 600 },
         onMouseDown: onDown,
         onClick: runAndClose(props.onInsertAiBlock),
-      }, '✨ 插入 AI 生成块'),
+      }, '✨ 插入 AI段落'),
     ])
   }
   if (pageItems.length > 0) {
@@ -1255,7 +1373,7 @@ export function DocInsertToolbar(props: DocInsertToolbarProps): unknown {
         h('span', { key: 'ic-d', style: { display: 'inline-flex', alignItems: 'center' } }, toolbarIconSvg(['M4.2 6.2L8 10l3.8-3.8'], 12)),
       ],
       title: hasPage
-        ? '插入内容块（段落、空行、表格、图片、表单变量、AI 块）或页面与分节（分页符、横向/纵向新页）'
+        ? '插入内容块（段落、空行、表格、图片、表单变量、AI段落）或页面与分节（分页符、横向/纵向新页）'
         : '插入内容块（段落、小节标题、表格、图片）',
       btnClassName: btnCls,
       disabled,
@@ -1273,7 +1391,7 @@ export interface RibbonPlaceholderBarProps {
 }
 
 /**
- * 顶部固定功能区未聚焦占位骨架（单行紧凑，与真实编辑工具条像素级等高，避免画布上下跳动）。
+ * 顶部固定功能区未聚焦占位骨架（单行紧凑 4 区结构，与真实编辑工具条 1:1 像素级等高，避免画布上下跳动）。
  */
 export function RibbonPlaceholderBar(props: RibbonPlaceholderBarProps): unknown {
   const caret = h('span', { className: 'sw-tb-selbtn-caret' }, toolbarIconSvg(['M4.2 6.2L8 10l3.8-3.8'], 11))
@@ -1282,38 +1400,65 @@ export function RibbonPlaceholderBar(props: RibbonPlaceholderBarProps): unknown 
     role: 'toolbar',
     'aria-label': '格式工具栏（未选中编辑块）',
   },
-    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, 'aria-label': '样式' },
+    // 第 1 区：样式与字体
+    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, style: { maxWidth: '78px' }, 'aria-label': '样式' },
       h('span', { className: 'sw-tb-selbtn-lbl' }, '正文'),
       caret,
     ),
-    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, style: { maxWidth: '84px' }, 'aria-label': '字体' },
+    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, style: { maxWidth: '90px' }, 'aria-label': '字体' },
       h('span', { className: 'sw-tb-selbtn-lbl' }, '跟随格式'),
       caret,
     ),
-    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, style: { minWidth: '52px' }, 'aria-label': '字号' },
-      h('span', { className: 'sw-tb-selbtn-lbl' }, '字号'),
+    h('button', { type: 'button', className: 'sw-tb-selbtn sw-be-sel', disabled: true, style: { minWidth: '48px' }, 'aria-label': '字号' },
+      h('span', { className: 'sw-tb-selbtn-lbl' }, '默认'),
       caret,
     ),
     h('span', { className: 'sw-be-sep' }),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { fontWeight: 700 } }, 'B'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { fontStyle: 'italic' } }, 'I'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { textDecoration: 'underline' } }, 'U'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { textDecoration: 'line-through' } }, 'S'),
+    // 第 2 区：字形、对齐、段落间距、格式刷与清除格式
+    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { fontWeight: 700 }, 'aria-label': '加粗' }, 'B'),
+    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { fontStyle: 'italic' }, 'aria-label': '斜体' }, 'I'),
+    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { textDecoration: 'underline' }, 'aria-label': '下划线' }, 'U'),
+    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { textDecoration: 'line-through' }, 'aria-label': '删除线' }, 'S'),
+    h('button', { type: 'button', className: 'sw-be-btn sw-flt-colorbtn', disabled: true, 'aria-label': '字体颜色' },
+      h('span', { className: 'sw-flt-color-glyph' },
+        h('span', { className: 'sw-flt-color-a' }, 'A'),
+        h('span', { className: 'sw-flt-color-bar is-default' }),
+      ),
+    ),
     h('span', { className: 'sw-be-sep' }),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { padding: '0 5px' } }, '左'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { padding: '0 5px' } }, '中'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { padding: '0 5px' } }, '右'),
-    h('button', { type: 'button', className: 'sw-be-btn', disabled: true, style: { padding: '0 5px' } }, '齐'),
-    props.extraActions != null ? h('span', { className: 'sw-be-sep' }) : null,
+    h('button', { type: 'button', className: 'sw-be-btn sw-tb-iconbtn', disabled: true, 'aria-label': '左对齐' }, toolbarAlignIconSvg('left', 14)),
+    h('button', { type: 'button', className: 'sw-be-btn sw-tb-iconbtn', disabled: true, 'aria-label': '居中对齐' }, toolbarAlignIconSvg('center', 14)),
+    h('button', { type: 'button', className: 'sw-be-btn sw-tb-iconbtn', disabled: true, 'aria-label': '右对齐' }, toolbarAlignIconSvg('right', 14)),
+    h('button', { type: 'button', className: 'sw-be-btn sw-tb-iconbtn', disabled: true, 'aria-label': '两端对齐' }, toolbarAlignIconSvg('justify', 14)),
+    h('button', { type: 'button', className: 'sw-be-btn sw-para-layout-btn', disabled: true, 'aria-label': '段落缩进与行距' },
+      toolbarParaLayoutIconSvg(14),
+      h('span', { className: 'sw-tb-selbtn-caret' }, toolbarIconSvg(['M4.2 6.2L8 10l3.8-3.8'], 10)),
+    ),
+    h('button', { type: 'button', className: 'sw-be-btn sw-fp-btn', disabled: true },
+      h('span', { className: 'sw-fp-ic' }, toolbarIconSvg(['M3 2.5h9v3.8H3z', 'M12 4.4h1.3c.6 0 1 .4 1 1v1.2c0 .6-.4 1-1 1H8.4c-.5 0-.9.4-.9.9v1.5', 'M6.3 10h2.4v3.8H6.3z'], 13)),
+      h('span', { className: 'sw-fp-lbl' }, '格式刷'),
+    ),
+    h('button', { type: 'button', className: 'sw-be-btn sw-tb-iconbtn', disabled: true, 'aria-label': '清除格式' }, toolbarClearFormatIconSvg(14)),
+    // 第 3 区：创作与插入
+    props.extraActions != null || props.hideDocActions !== true ? h('span', { className: 'sw-be-sep' }) : null,
     props.extraActions ?? null,
     props.hideDocActions === true
       ? null
       : [
-        h('span', { key: 'ph-sep-ai', className: 'sw-be-sep' }),
-        h('button', { key: 'ph-ai', type: 'button', className: 'sw-be-btn pri sw-be-polish-btn', disabled: true }, '✨ AI 润色'),
-        h('button', { key: 'ph-cmt', type: 'button', className: 'sw-be-btn', disabled: true }, '💬 批注'),
-        h('button', { key: 'ph-more', type: 'button', className: 'sw-be-btn sw-be-more-btn', disabled: true }, '更多选项'),
+        h('button', { key: 'ph-ai', type: 'button', className: 'sw-be-btn pri sw-be-polish-btn', disabled: true },
+          toolbarSparkleIconSvg(14),
+          h('span', null, 'AI 润色'),
+        ),
+        h('button', { key: 'ph-cmt', type: 'button', className: 'sw-be-btn sw-tb-cmt-btn', disabled: true },
+          toolbarCommentIconSvg(14),
+          h('span', null, '批注'),
+        ),
       ],
+    // 第 4 区：统一更多菜单
+    h('span', { className: 'sw-be-sep' }),
+    h('button', { key: 'ph-more', type: 'button', className: 'sw-be-btn sw-be-more-btn sw-tb-iconbtn', disabled: true, 'aria-label': '更多操作' },
+      toolbarMoreDotsIconSvg(14),
+    ),
     h('span', { className: 'sw-ribbon-hint' }, props.hint ?? '点击下方正文或表格开始编辑'),
   )
 }
@@ -1428,4 +1573,597 @@ export function HeaderFieldInsertMenu(props: HeaderFieldInsertMenuProps): unknow
       )
       : null,
   )
+}
+
+/* ================================ 9. 全局唯一文字与图片格式控件生成器（Prompt 484） ================================ */
+
+const preventUnifiedBlur = (e: { preventDefault(): void }): void => {
+  e.preventDefault()
+}
+
+export interface UnifiedTextFormatControlsOptions {
+  blockType?: {
+    value: string
+    options: readonly ToolbarSelectOption[]
+    title?: string
+    maxWidth?: string
+    menuMinWidth?: number
+    onChange: (nextType: string) => void
+  }
+  font?: {
+    value: string
+    defaultLabel?: string
+    options?: readonly string[]
+    title?: string
+    maxWidth?: string
+    menuMinWidth?: number
+    onChange: (nextFont: string | undefined) => void
+  }
+  fontSize?: {
+    value?: number
+    defaultSizePt: number
+    options?: ReadonlyArray<FontSizeOption>
+    defaultLabel?: string
+    compact?: boolean
+    title?: string
+    onChange: (nextSize: number | undefined) => void
+  }
+  inline: {
+    boldActive?: boolean
+    italicActive?: boolean
+    underlineActive?: boolean
+    strikeActive?: boolean
+    onToggleBold: () => void
+    onToggleItalic: () => void
+    onToggleUnderline: () => void
+    onToggleStrike: () => void
+    boldTitle?: string
+    italicTitle?: string
+    underlineTitle?: string
+    strikeTitle?: string
+    color?: string
+    colorTitle?: string
+    onBeforeOpenColor?: () => void
+    onSelectColor: (hex: string) => void
+    onClearColor: () => void
+  }
+  formatPainter?: {
+    onSample: () => FormatPainterSample | null
+    toast?: (msg: string) => void
+    compact?: boolean
+  }
+  align?: {
+    value?: 'left' | 'center' | 'right' | 'justify' | 'both'
+    toggleOff?: boolean
+    justifyValue?: 'justify' | 'both'
+    onChange: (nextAlign: 'left' | 'center' | 'right' | 'justify' | 'both' | undefined) => void
+  }
+  firstLineIndent?: {
+    value?: number
+    defaultChars: number
+    onChange: (nextIndent: number | undefined) => void
+  }
+  lineSpacing?: {
+    value?: number
+    onChange: (nextLineSpacing: number | undefined) => void
+  }
+  clearFormat?: {
+    disabled?: boolean
+    title?: string
+    onClick: () => void
+  }
+  insertSlot?: unknown
+  polish?: {
+    disabled?: boolean
+    title?: string
+    onPrepareSelection?: () => void
+    onClick: (btnEl: HTMLElement | null) => void
+  }
+  extraSlots?: readonly unknown[]
+  /** 正文编辑器等自定义 `⋯` 触发器（传入后由调用方自管更多菜单；否则由本生成器内置统一 `⋯` 下拉收拢删除线/清除格式/结构微调/删除） */
+  moreSlot?: unknown
+  /** 内置 `⋯` 更多菜单中「块结构微调」分组的扩展项（如封面软换行、上下插空行、上下移块） */
+  moreMenuItems?: readonly unknown[]
+  onDelete?: () => void
+  btnClassName?: string
+  selectClassName?: string
+}
+
+/**
+ * 全站唯一文字格式工具栏生成器（4 区清爽单行结构，正文与封面/配套材料文字块共用）：
+ *  - 第 1 区（样式与字体）：`块类型 ▾`、`字体 ▾`、`A- 字号 ▾ A+`
+ *  - 第 2 区（字形、对齐与间距）：`B I U S A` | `左/中/右/齐 SVG`、`缩进/行距浮层 SVG`、`格式刷`、`清除格式 SVG`
+ *  - 第 3 区（创作与插入）：`+ 插入 ▾`、`单色星芒 AI 润色`、`[批注 / AI段落配置]`
+ *  - 第 4 区（纯块级更多菜单）：`⋯`（仅承载块结构微调与删除此块）
+ */
+export function renderUnifiedTextFormatControls(opts: UnifiedTextFormatControlsOptions): unknown[] {
+  const btnCls = opts.btnClassName ?? 'sw-be-btn'
+  const selCls = opts.selectClassName ?? 'sw-be-sel'
+  const nodes: unknown[] = []
+
+  // ---- 第 1 区：样式与字体 ----
+  if (opts.blockType != null) {
+    nodes.push(h(ToolbarSelect, {
+      key: 'utb-type',
+      btnClassName: selCls,
+      style: { maxWidth: opts.blockType.maxWidth ?? '78px' },
+      ariaLabel: '块类型',
+      title: opts.blockType.title ?? '切换块类型（正文 / 标题 1–9 / 图注 / 表注）',
+      value: opts.blockType.value,
+      menuMinWidth: opts.blockType.menuMinWidth ?? 124,
+      options: opts.blockType.options,
+      onChange: opts.blockType.onChange,
+    }))
+  }
+
+  if (opts.font != null) {
+    const f = opts.font
+    const fontOpts = f.options != null && f.options.length > 0 ? f.options : WORD_ALL_FONT_OPTIONS
+    const curVal = f.value ?? ''
+    const hasCustom = curVal !== '' && !fontOpts.includes(curVal)
+    nodes.push(h(ToolbarSelect, {
+      key: 'fmt-font',
+      btnClassName: selCls,
+      style: { maxWidth: f.maxWidth ?? '90px' },
+      ariaLabel: '字体',
+      title: f.title ?? '选择字体（默认跟随格式库）',
+      value: curVal,
+      menuMinWidth: f.menuMinWidth ?? 160,
+      options: [
+        { value: '', label: f.defaultLabel ?? '跟随格式' },
+        ...(hasCustom ? [{ value: curVal, label: curVal }] : []),
+        ...fontOpts.map((fn) => ({ value: fn, label: fn })),
+      ],
+      onChange: (v) => {
+        const t = v.trim()
+        f.onChange(t !== '' ? t : undefined)
+      },
+    }))
+  }
+
+  if (opts.fontSize != null) {
+    const fs = opts.fontSize
+    nodes.push(h(FontSizeSelect, {
+      key: 'fmt-size',
+      value: fs.value,
+      defaultSizePt: fs.defaultSizePt,
+      options: fs.options,
+      defaultLabel: fs.defaultLabel,
+      compact: fs.compact,
+      title: fs.title ?? '选择字号（Ctrl+[ / Ctrl+] 步进）',
+      onChange: fs.onChange,
+    }))
+  }
+
+  if (nodes.length > 0) {
+    nodes.push(h('span', { key: 'fmt-sep-inline', className: 'sw-be-sep' }))
+  }
+
+  // ---- 第 2 区：字形、对齐、合并段落间距浮层与格式刷 ----
+  const inl = opts.inline
+  nodes.push(
+    h('button', {
+      key: 'fmt-bold',
+      type: 'button',
+      className: btnCls + (inl.boldActive === true ? ' on' : ''),
+      title: inl.boldTitle ?? (inl.boldActive === true ? '取消加粗 (Ctrl+B)' : '加粗 (Ctrl+B)'),
+      'aria-label': '加粗',
+      'aria-pressed': inl.boldActive === true,
+      style: { fontWeight: 700 },
+      onMouseDown: preventUnifiedBlur,
+      onClick: inl.onToggleBold,
+    }, 'B'),
+    h('button', {
+      key: 'fmt-italic',
+      type: 'button',
+      className: btnCls + (inl.italicActive === true ? ' on' : ''),
+      title: inl.italicTitle ?? (inl.italicActive === true ? '取消斜体 (Ctrl+I)' : '斜体 (Ctrl+I)'),
+      'aria-label': '斜体',
+      'aria-pressed': inl.italicActive === true,
+      style: { fontStyle: 'italic' },
+      onMouseDown: preventUnifiedBlur,
+      onClick: inl.onToggleItalic,
+    }, 'I'),
+    h('button', {
+      key: 'fmt-underline',
+      type: 'button',
+      className: btnCls + (inl.underlineActive === true ? ' on' : ''),
+      title: inl.underlineTitle ?? (inl.underlineActive === true ? '取消下划线 (Ctrl+U)' : '下划线 (Ctrl+U)'),
+      'aria-label': '下划线',
+      'aria-pressed': inl.underlineActive === true,
+      style: { textDecoration: 'underline' },
+      onMouseDown: preventUnifiedBlur,
+      onClick: inl.onToggleUnderline,
+    }, 'U'),
+    h('button', {
+      key: 'fmt-strike',
+      type: 'button',
+      className: btnCls + (inl.strikeActive === true ? ' on' : ''),
+      title: inl.strikeTitle ?? (inl.strikeActive === true ? '取消删除线' : '删除线'),
+      'aria-label': '删除线',
+      'aria-pressed': inl.strikeActive === true,
+      style: { textDecoration: 'line-through' },
+      onMouseDown: preventUnifiedBlur,
+      onClick: inl.onToggleStrike,
+    }, 'S'),
+    h(FontColorPickerButton, {
+      key: 'fmt-color',
+      color: inl.color,
+      btnClassName: btnCls,
+      title: inl.colorTitle ?? '设置字体颜色',
+      onBeforeOpen: inl.onBeforeOpenColor,
+      onSelectColor: inl.onSelectColor,
+      onClearColor: inl.onClearColor,
+    }),
+  )
+
+  const hasParaControls = opts.align != null || opts.firstLineIndent != null || opts.lineSpacing != null || opts.formatPainter != null || opts.clearFormat != null
+  if (hasParaControls) {
+    nodes.push(h('span', { key: 'fmt-sep-al', className: 'sw-be-sep' }))
+  }
+
+  if (opts.align != null) {
+    const al = opts.align
+    const jVal = al.justifyValue ?? 'justify'
+    const alignItems: Array<{ value: 'left' | 'center' | 'right' | 'justify' | 'both'; icon: 'left' | 'center' | 'right' | 'justify'; title: string }> = [
+      { value: 'left', icon: 'left', title: '左对齐' },
+      { value: 'center', icon: 'center', title: '居中对齐' },
+      { value: 'right', icon: 'right', title: '右对齐' },
+      { value: jVal, icon: 'justify', title: '两端对齐' },
+    ]
+    for (const item of alignItems) {
+      const isOn = al.value === item.value || (item.value === jVal && (al.value === 'justify' || al.value === 'both'))
+      nodes.push(h('button', {
+        key: 'fmt-align-' + item.value,
+        type: 'button',
+        className: btnCls + ' sw-tb-iconbtn' + (isOn ? ' on' : ''),
+        title: isOn && al.toggleOff === true ? item.title + '（再次点击恢复默认）' : item.title,
+        'aria-label': item.title,
+        'aria-pressed': isOn,
+        onMouseDown: preventUnifiedBlur,
+        onClick: () => al.onChange(isOn && al.toggleOff === true ? undefined : item.value),
+      }, toolbarAlignIconSvg(item.icon, 14)))
+    }
+  }
+
+  if (opts.firstLineIndent != null || opts.lineSpacing != null) {
+    nodes.push(h(ParagraphLayoutPopover, {
+      key: 'fmt-para-layout',
+      firstLineIndent: opts.firstLineIndent,
+      lineSpacing: opts.lineSpacing,
+      btnClassName: btnCls,
+    }))
+  }
+
+  if (opts.formatPainter != null) {
+    nodes.push(h(FormatPainterButton, {
+      key: 'fmt-painter',
+      btnClassName: btnCls,
+      compact: opts.formatPainter.compact === true,
+      expectedKind: 'text-block',
+      toast: opts.formatPainter.toast,
+      onSample: opts.formatPainter.onSample,
+    }))
+  }
+
+  if (opts.clearFormat != null) {
+    nodes.push(h('button', {
+      key: 'fmt-clear',
+      type: 'button',
+      className: btnCls + ' sw-tb-iconbtn',
+      disabled: opts.clearFormat.disabled === true,
+      title: opts.clearFormat.title ?? '清除格式 (Ctrl+\\)',
+      'aria-label': '清除格式',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.clearFormat.onClick,
+    }, toolbarClearFormatIconSvg(14)))
+  }
+
+  // ---- 第 3 区：创作与插入 ----
+  const validExtraSlots = opts.extraSlots != null ? opts.extraSlots.filter((x) => x != null) : []
+  const hasZone3 = opts.insertSlot != null || opts.polish != null || validExtraSlots.length > 0
+  if (hasZone3) {
+    nodes.push(h('span', { key: 'fmt-sep-act', className: 'sw-be-sep' }))
+  }
+
+  if (opts.insertSlot != null) {
+    nodes.push(opts.insertSlot)
+  }
+
+  if (opts.polish != null) {
+    const pol = opts.polish
+    nodes.push(h('button', {
+      key: 'bar-polish',
+      type: 'button',
+      className: btnCls + ' pri sw-be-polish-btn',
+      disabled: pol.disabled === true,
+      title: pol.title ?? 'AI 润色当前文字或选区',
+      onMouseDown: (e: { preventDefault(): void }) => {
+        e.preventDefault()
+        pol.onPrepareSelection?.()
+      },
+      onTouchStart: () => {
+        pol.onPrepareSelection?.()
+      },
+      onPointerDown: (e: { preventDefault(): void }) => {
+        pol.onPrepareSelection?.()
+        e.preventDefault()
+      },
+      onClick: (e: { stopPropagation(): void; currentTarget?: EventTarget | null }) => {
+        e.stopPropagation()
+        pol.onClick((e.currentTarget as HTMLElement | null) ?? null)
+      },
+    },
+      toolbarSparkleIconSvg(14),
+      h('span', null, 'AI 润色'),
+    ))
+  }
+
+  for (const s of validExtraSlots) {
+    nodes.push(s)
+  }
+
+  // ---- 第 4 区：纯块级 `⋯` 更多菜单 ----
+  let moreNode: unknown = null
+  if (opts.moreSlot != null) {
+    moreNode = opts.moreSlot
+  } else {
+    const extraMore = (opts.moreMenuItems ?? []).filter((x) => x != null)
+    const menuRows: unknown[] = [...extraMore]
+    if (opts.onDelete != null) {
+      if (menuRows.length > 0) {
+        menuRows.push(h('div', { key: 'more-sep-del', className: 'sw-flt-drop-sep', role: 'separator' }))
+      }
+      menuRows.push(h('button', {
+        key: 'utb-del',
+        type: 'button',
+        role: 'menuitem',
+        className: 'sw-tb-selopt danger',
+        onMouseDown: preventUnifiedBlur,
+        onClick: opts.onDelete,
+      },
+        h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+        h('span', { className: 'sw-tb-selopt-main' }, '删除此块'),
+      ))
+    }
+    if (menuRows.length > 0) {
+      moreNode = h(ToolbarDropdown, {
+        key: 'utb-more',
+        btnClassName: btnCls + ' sw-tb-iconbtn',
+        alignRight: true,
+        ariaLabel: '更多块操作',
+        title: '更多块操作',
+        menuStyle: { minWidth: '180px' },
+        label: toolbarMoreDotsIconSvg(14),
+      }, ...menuRows)
+    }
+  }
+
+  if (moreNode != null) {
+    nodes.push(h('span', { key: 'fmt-sep-more', className: 'sw-be-sep' }), moreNode)
+  }
+
+  return nodes
+}
+
+export interface UnifiedImageFormatControlsOptions {
+  width: {
+    value?: number
+    defaultDisplayCm?: number
+    maxCm?: number
+    presets?: readonly number[]
+    onChange: (nextWidth: number | undefined) => void
+  }
+  align: {
+    value?: 'left' | 'center' | 'right'
+    onChange: (nextAlign: 'left' | 'center' | 'right') => void
+  }
+  caption?: {
+    hasCaption: boolean
+    onClick: () => void
+  }
+  rotate: {
+    value?: 0 | 90 | 180 | 270
+    onChange: (nextRotate: 0 | 90 | 180 | 270) => void
+  }
+  replace?: {
+    busy?: boolean
+    title?: string
+    onClick: () => void
+  }
+  onEditSvg?: () => void
+  onBackfill?: () => void
+  preview?: {
+    title?: string
+    onClick: () => void
+  }
+  insertSlot?: unknown
+  moreSlot?: unknown
+  onDelete?: () => void
+}
+
+/**
+ * 全站唯一图片格式工具栏生成器（正文/知识库图片与封面/配套材料图片共用）：
+ * `宽(cm) + [4cm | 8cm | 14cm | 默认] | 左 中 右 | 添加图注/编辑图注 | ↺ 左旋 | ↻ 右旋 | [角度复位] | 替换图 | [编辑 SVG] | [回填] | [大图] | [+ 插入 ▾] | [更多选项] | 删除 | 完成`
+ */
+export function renderUnifiedImageFormatControls(opts: UnifiedImageFormatControlsOptions): unknown[] {
+  const maxCm = opts.width.maxCm ?? 24
+  const presets = opts.width.presets ?? [4, 8, 14]
+  const curW = opts.width.value
+  const curAlign = opts.align.value ?? 'center'
+  const curRot = (opts.rotate.value ?? 0) as 0 | 90 | 180 | 270
+  const nodes: unknown[] = [
+    h('span', { key: 'img-lbl', className: 'sw-cov-edlbl' }, '宽(cm)'),
+    h('input', {
+      key: 'img-w',
+      type: 'number',
+      min: 0.5,
+      max: maxCm,
+      step: 0.5,
+      className: 'sw-cov-ednum',
+      placeholder: '默认',
+      value: curW != null ? String(curW) : (opts.width.defaultDisplayCm != null ? String(opts.width.defaultDisplayCm) : ''),
+      title: '设置图片宽度（厘米），清空或点「默认」恢复跟随格式库',
+      onChange: (e: { target: { value: string } }) => {
+        const raw = e.target.value.trim()
+        if (raw === '') {
+          opts.width.onChange(undefined)
+          return
+        }
+        const n = Number(raw)
+        if (Number.isFinite(n) && n >= 0.5) {
+          opts.width.onChange(Math.min(maxCm, Math.round(n * 10) / 10))
+        }
+      },
+    }),
+    ...presets.map((w) => h('button', {
+      key: 'img-w-' + String(w),
+      type: 'button',
+      className: 'sw-be-btn' + (curW === w ? ' on' : ''),
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.width.onChange(w),
+    }, String(w) + 'cm')),
+    h('button', {
+      key: 'img-w-default',
+      type: 'button',
+      className: 'sw-be-btn' + (curW == null ? ' on' : ''),
+      title: '恢复默认宽度（跟随格式库）',
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.width.onChange(undefined),
+    }, '默认'),
+    h('span', { key: 'img-sep-al', className: 'sw-be-sep' }),
+    ...([
+      { align: 'left' as const, label: '左', title: '图片左对齐' },
+      { align: 'center' as const, label: '中', title: '图片居中对齐' },
+      { align: 'right' as const, label: '右', title: '图片右对齐' },
+    ]).map((a) => h('button', {
+      key: 'img-al-' + a.align,
+      type: 'button',
+      className: 'sw-be-btn' + (curAlign === a.align ? ' on' : ''),
+      title: a.title,
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.align.onChange(a.align),
+    }, a.label)),
+  ]
+
+  if (opts.caption != null) {
+    nodes.push(
+      h('span', { key: 'img-sep-cap', className: 'sw-be-sep' }),
+      h('button', {
+        key: 'img-figcap',
+        type: 'button',
+        className: 'sw-be-btn' + (opts.caption.hasCaption ? ' on' : ''),
+        title: opts.caption.hasCaption ? '定位并编辑当前图片关联的图注' : '在当前图片正下方插入标准图注',
+        onMouseDown: preventUnifiedBlur,
+        onClick: opts.caption.onClick,
+      }, opts.caption.hasCaption ? '编辑图注' : '添加图注'),
+    )
+  }
+
+  nodes.push(
+    h('span', { key: 'img-sep-rot', className: 'sw-be-sep' }),
+    h('button', {
+      key: 'img-rot-l',
+      type: 'button',
+      className: 'sw-be-btn',
+      title: '逆时针旋转 90°',
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.rotate.onChange((((curRot + 270) % 360) as 0 | 90 | 180 | 270)),
+    }, '↺ 左旋'),
+    h('button', {
+      key: 'img-rot-r',
+      type: 'button',
+      className: 'sw-be-btn',
+      title: '顺时针旋转 90°',
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.rotate.onChange((((curRot + 90) % 360) as 0 | 90 | 180 | 270)),
+    }, '↻ 右旋'),
+  )
+
+  if (curRot !== 0) {
+    nodes.push(h('button', {
+      key: 'img-rot-reset',
+      type: 'button',
+      className: 'sw-be-btn on',
+      title: '点击复位 0°',
+      onMouseDown: preventUnifiedBlur,
+      onClick: () => opts.rotate.onChange(0),
+    }, String(curRot) + '°'))
+  }
+
+  if (opts.replace != null || opts.onEditSvg != null || opts.onBackfill != null || opts.preview != null) {
+    nodes.push(h('span', { key: 'img-sep-media', className: 'sw-be-sep' }))
+  }
+
+  if (opts.replace != null) {
+    nodes.push(h('button', {
+      key: 'img-replace',
+      type: 'button',
+      className: 'sw-be-btn pri',
+      disabled: opts.replace.busy === true,
+      title: opts.replace.title ?? '从本地选择新图片替换当前图片',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.replace.onClick,
+    }, opts.replace.busy === true ? '上传中…' : '替换图'))
+  }
+
+  if (opts.onEditSvg != null) {
+    nodes.push(h('button', {
+      key: 'img-edit-svg',
+      type: 'button',
+      className: 'sw-be-btn pri',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.onEditSvg,
+    }, '编辑 SVG'))
+  }
+
+  if (opts.onBackfill != null) {
+    nodes.push(h('button', {
+      key: 'img-backfill',
+      type: 'button',
+      className: 'sw-be-btn',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.onBackfill,
+    }, '回填'))
+  }
+
+  if (opts.preview != null) {
+    nodes.push(h('button', {
+      key: 'img-preview',
+      type: 'button',
+      className: 'sw-be-btn',
+      title: opts.preview.title ?? '查看大图',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.preview.onClick,
+    }, '大图'))
+  }
+
+  if (opts.insertSlot != null) {
+    nodes.push(
+      h('span', { key: 'img-sep-ins', className: 'sw-be-sep' }),
+      opts.insertSlot,
+    )
+  }
+
+  if (opts.moreSlot != null) {
+    nodes.push(
+      h('span', { key: 'img-sep-more', className: 'sw-be-sep' }),
+      opts.moreSlot,
+    )
+  }
+
+  if (opts.onDelete != null) {
+    nodes.push(
+      h('span', { key: 'img-sep-del', className: 'sw-be-sep' }),
+      h('button', {
+        key: 'img-del',
+        type: 'button',
+        className: 'sw-be-btn danger',
+        onMouseDown: preventUnifiedBlur,
+        onClick: opts.onDelete,
+      }, '删除'),
+    )
+  }
+
+  return nodes
 }

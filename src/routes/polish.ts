@@ -5,7 +5,10 @@
  *  - `POST /polish`：极简润色接口，仅接收 `{ selectedText, instruction }`（不读节点提示词/无关上下文），
  *    复用宿主 subagents / LLM 能力直接返回润色后纯正文。
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { extractAiParagraphText } from '../aislot.js'
+import { outputAbs } from '../artifact.js'
+import { collectProjectFormCatalog } from '../cover.js'
 import {
   POLISH_OUTPUT_SCHEMA,
   POLISH_QUICK_SYSTEM,
@@ -105,6 +108,12 @@ async function runDirectPolish(
     })
     const rec = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
     const structured = rec.structured ?? undefined
+    const stopReason = typeof rec.stopReason === 'string' ? rec.stopReason : ''
+    const rawError = typeof rec.error === 'string' ? rec.error.trim() : ''
+    if ((stopReason === 'error' || stopReason === 'aborted') && structured == null) {
+      const errMsg = rawError !== '' ? rawError : (stopReason === 'aborted' ? 'AI 执行已中止' : 'AI 执行异常')
+      return { ok: false, error: errMsg, ...(childId !== '' ? { childId } : {}) }
+    }
     const text = extractSubagentText(raw)
     if (text == null || text.trim() === '') {
       deps.log('ai-polish direct returned no text: keys=' + Object.keys(rec).join(','))
@@ -245,6 +254,161 @@ export function createPolishHandlers(deps: RouteDeps): RouteHandler[] {
         deps.log(`ai-polish done channel=subagent durationMs=${durationMs} fallback=${quick.reason}`)
         deps.driver.log?.('ai-polish done', { channel: 'subagent', durationMs, fallbackReason: quick.reason })
         sendJson(res, 200, { ok: true, text: stripPolishFences(rawText), channel: 'subagent' })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/editor/ai-block-generate',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const blockName = typeof body.blockName === 'string' && body.blockName.trim() !== ''
+          ? body.blockName.trim().slice(0, 80)
+          : 'AI段落'
+        const promptText = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+        if (promptText === '') return sendErr(res, 400, '写作提示词不能为空')
+        if (promptText.length > 4_000) return sendErr(res, 400, '写作提示词过长（上限 4000 字）')
+        const rawDocCtx = typeof body.docContext === 'string' ? body.docContext.trim() : ''
+        const docContext = rawDocCtx.length > 12_000 ? rawDocCtx.slice(0, 12_000) + '\n…（后略）' : rawDocCtx
+        const rawDeps = Array.isArray(body.deps)
+          ? body.deps.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
+          : []
+
+        const dialog = projectOf(u) || (typeof body.dialog === 'string' ? body.dialog.trim() : '')
+        let board: ReturnType<typeof load>['board'] | null = null
+        if (dialog !== '' && existsSync(dialog)) {
+          try { board = load(dialog).board } catch { board = null }
+        }
+        const effDriver = dialog !== '' && board != null ? driverWithRunOptions(dialog, deps.driver) : deps.driver
+
+        const promptLines: string[] = [
+          `你正在撰写文档中的 AI段落「${blockName}」。`,
+          board?.plan?.name ? `所属项目：${board.plan.name}` : '',
+          '',
+          '## 本块写作要求',
+          promptText,
+        ].filter((x, idx) => (idx < 2 ? x !== '' : true))
+
+        const allowReadPaths: string[] = []
+        if (dialog !== '' && board != null) {
+          try {
+            const catalog = collectProjectFormCatalog(dialog)
+            const filledFields = catalog.fields.filter((f) => f.value.trim() !== '').slice(0, 40)
+            if (filledFields.length > 0) {
+              promptLines.push('', '## 项目表单关键信息')
+              for (const f of filledFields) {
+                promptLines.push(`- ${f.label}（${f.key}）：${f.value}`)
+              }
+            }
+          } catch { /* ignore */ }
+
+          if (rawDeps.length > 0) {
+            const byId = new Map(board.nodes.map((n) => [n.id, n]))
+            const depSections: string[] = []
+            let totalDepChars = 0
+            const MAX_TOTAL_DEP_CHARS = 36_000
+            const MAX_ONE_DEP_CHARS = 12_000
+            for (const depId of rawDeps) {
+              const depUnit = byId.get(depId)
+              if (depUnit == null || !depUnit.output) continue
+              const abs = outputAbs(dialog, depUnit.output)
+              if (abs === '' || !existsSync(abs)) continue
+              allowReadPaths.push(abs)
+              if (totalDepChars >= MAX_TOTAL_DEP_CHARS) continue
+              try {
+                const content = readFileSync(abs, 'utf8').replace(/^\uFEFF/, '').trim()
+                if (content === '') continue
+                const remain = Math.min(MAX_ONE_DEP_CHARS, MAX_TOTAL_DEP_CHARS - totalDepChars)
+                const snippet = content.length > remain ? content.slice(0, remain) + '\n…（后略）' : content
+                totalDepChars += snippet.length
+                depSections.push(`### 参考章节：${depUnit.title}（${depUnit.id}）\n${snippet}`)
+              } catch { /* ignore */ }
+            }
+            if (depSections.length > 0) {
+              promptLines.push('', '## 参考依赖章节正文', ...depSections)
+            }
+          }
+        }
+
+        if (docContext !== '') {
+          promptLines.push('', '## 当前文档上下文', docContext)
+        }
+
+        promptLines.push(
+          '',
+          '## 输出规范',
+          '- 直接输出该块的正文 Markdown 内容，不要包含多余的开场白、解释语或外层 ```markdown 代码块。',
+          '- 若引用数据，必须与上方项目表单信息、参考章节或文档上下文保持严格一致，不得编造数据。',
+        )
+
+        const fullPrompt = promptLines.join('\n')
+        const t0 = Date.now()
+        const billingLabel = 'AI段落：' + blockName
+
+        // 统一优先直连 runQuickLlmText（零子代理启动与工具干扰开销），失败或返回空再回退 text_only 子代理
+        const quick = await runQuickLlmText(effDriver, {
+          system: '你是专业的方案文档撰写助手。严格按要求输出可直接落入文档的纯净正文 Markdown，不得输出多余寒暄或代码块围栏。',
+          prompt: fullPrompt,
+          maxTokens: 4096,
+          timeoutMs: 60_000,
+          billing: {
+            stateDir: deps.stateDir,
+            category: 'polish',
+            project: dialog || undefined,
+            projectName: board?.plan?.name || undefined,
+            label: billingLabel,
+          },
+        })
+        if (quick.ok) {
+          const cleaned = extractAiParagraphText({ text: quick.text })
+          if (cleaned !== '') {
+            deps.log(`editor-ai-block done channel=quickllm durationMs=${quick.durationMs} model=${quick.model}`)
+            return sendJson(res, 200, { ok: true, text: cleaned, channel: 'quickllm' })
+          }
+        }
+
+        const quickReason = !quick.ok ? quick.reason : '直连 LLM 返回空正文'
+        const fallbackPrompt = fullPrompt
+          + '\n- 若环境提供 structured_output 工具，请调用 structured_output 并将最终正文放入 text 字段；否则直接输出最终正文 Markdown。'
+        let r: { ok: boolean; structured?: unknown; text?: string; childId?: string; error?: string }
+        let channel: 'subagent' | 'direct' = 'subagent'
+        if (dialog !== '' && board != null) {
+          r = await runScopedSubagent(dialog, board, effDriver, {
+            label: 'editor-ai-block',
+            prompt: fallbackPrompt,
+            allowReadPaths,
+            readOnly: true,
+            role: 'text_only',
+            outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+            timeoutMs: 90_000,
+          })
+          recordSubagentBillingAsync(deps, {
+            childId: r.childId,
+            category: 'polish',
+            project: dialog,
+            projectName: board.plan.name || undefined,
+            label: billingLabel,
+          })
+        } else {
+          channel = 'direct'
+          r = await runDirectPolish({ ...deps, driver: effDriver }, assetRoot, fallbackPrompt, 60_000)
+          if (r.childId != null && r.childId !== '') {
+            recordSubagentBillingAsync(deps, {
+              childId: r.childId,
+              category: 'polish',
+              label: billingLabel,
+            })
+          }
+        }
+        const cleaned = extractAiParagraphText(r)
+        if (!r.ok || cleaned === '') {
+          const errDetail = (r.error != null && r.error.trim() !== '')
+            ? r.error.trim()
+            : (quickReason !== '' ? `AI段落未返回有效正文（${quickReason}）` : 'AI段落未返回有效正文')
+          return sendErr(res, 502, errDetail)
+        }
+        deps.log(`editor-ai-block done channel=${channel} durationMs=${Date.now() - t0} fallback=${quickReason}`)
+        return sendJson(res, 200, { ok: true, text: cleaned, channel })
       },
     },
   ]

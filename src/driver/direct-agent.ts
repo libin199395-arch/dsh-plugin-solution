@@ -601,9 +601,6 @@ export async function startDirectAgentActivation(
       if (text === '' && replyRaw !== undefined) {
         text = extractTextFromUnknown(replyRaw).trim()
       }
-      if (text === '' && stopReason === 'error' && errorMessage !== '') {
-        text = errorMessage
-      }
 
       let structured = capturedStructured
       if (structured === undefined && opts.outputSchema != null && text !== '') {
@@ -626,7 +623,6 @@ export async function startDirectAgentActivation(
       opts.deps.log('direct-agent turn failed', { sessionId: sid, role: opts.role, error: errMsg })
       return {
         stopReason: 'error',
-        text: errMsg,
         error: errMsg,
       }
     }

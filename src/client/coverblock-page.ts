@@ -7,13 +7,18 @@ import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { cssFontFamily, headingPrefixOf, renderInlineRich } from './doc-render.js'
-import { FirstLineIndentSelect, FontColorPickerButton, FontSizeSelect, LineSpacingSelect, ToolbarDropdown, ToolbarSelect, useFloatingBarClamp } from './unified-toolbar.js'
+import { DocInsertToolbar, ToolbarSelect, renderUnifiedImageFormatControls, renderUnifiedTextFormatControls, useFloatingBarClamp } from './unified-toolbar.js'
+import { a4PaperClassName } from './unified-doc-shell.js'
+import { AiBlockConfigPopover } from './ai-block-popover.js'
+import { PolishPopover } from './polish-popover.js'
+import { clampCtxMenuPos } from './ctxmenu-pos.js'
+import { consumeSharedFormatPainter, useFormatPainter, type FormatPainterSample } from './editor-format-painter.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
 import { RotatedImage } from './ui-shared-base.js'
 import { stepFontSizePt } from './editor-shortcuts.js'
-import { deleteCoverBlockSlice, expandCoverVarToPlainText, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, serializeCoverBlock, tokenizeCoverLiveText, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
+import { deleteCoverBlockSlice, findAdjacentCoverFigureCaptionIdx, findCoverTableCaptionAboveIdx, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, resolveCoverFigureCaptionAction, resolveCoverTableCaptionAction, serializeAiSlotToken, serializeCoverBlock, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
 import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_FALLBACK_H_PX, COVER_A4_FALLBACK_W_PX, COVER_A4_H_CM, COVER_A4_W_CM, COVER_OVERFLOW_TOL_PX, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
-import { ALIGN_OPTIONS, clampMarginCm, COVER_FONT_OPTIONS, COVER_SIZE_OPTIONS, CoverAutoTextarea, type CoverChapterOptionLite, CoverLiveEditable, type CoverLiveEditableHandle, type CoverVarResolver, formatMarginsDirective, type InteractivePage, marginsSame, PAGE_MARGIN_PRESETS, type ProjectFormCatalogLite, renderInteractiveTable, renderLiveRichDisplay, type ResolvedPageMargins, STD_PAGE_MARGINS, TABLE_STYLE_LABELS, TEXT_ALIGN_OPTIONS } from './coverblock-live.js'
+import { clampMarginCm, COVER_FONT_OPTIONS, COVER_SIZE_OPTIONS, CoverAutoTextarea, type CoverChapterOptionLite, CoverLiveEditable, type CoverLiveEditableHandle, type CoverVarResolver, formatMarginsDirective, type InteractivePage, marginsSame, PAGE_MARGIN_PRESETS, type ProjectFormCatalogLite, renderInteractiveTable, renderLiveRichDisplay, type ResolvedPageMargins, STD_PAGE_MARGINS, TABLE_STYLE_LABELS } from './coverblock-live.js'
 
 export function CoverInteractivePage(props: {
   page: InteractivePage
@@ -40,6 +45,9 @@ export function CoverInteractivePage(props: {
   onChange: (nextMd: string) => void
   onEditTable: (block: CoverTableBlock) => void
   imageUrls: Map<string, string>
+  onReplaceImage?: (file: File, block: CoverImageBlock) => void | Promise<void>
+  imgBusy?: boolean
+  dir?: string
   tableHintMap: Map<string, CoverPreviewLineLite>
   format?: DocFormatRecord | null
   formCatalog?: ProjectFormCatalogLite | null
@@ -73,7 +81,16 @@ export function CoverInteractivePage(props: {
   const [dragBlockId, setDragBlockId] = useState<string | null>(null)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
   const [aiConfigOpenId, setAiConfigOpenId] = useState<string | null>(null)
-  const [aiDepQuery, setAiDepQuery] = useState('')
+  const activeAiAnchorRef = useRef<HTMLDivElement | null>(null)
+  const [polishTarget, setPolishTarget] = useState<{
+    x: number
+    y: number
+    block: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock | CoverAiBlock
+    selectedText: string
+    rangeStart?: number
+    rangeEnd?: number
+    isPartial: boolean
+  } | null>(null)
   const [marginsOpen, setMarginsOpen] = useState(false)
   const [marginDraft, setMarginDraft] = useState<{ top: string; bottom: string; left: string; right: string }>(() => ({
     top: String(mTop),
@@ -82,26 +99,40 @@ export function CoverInteractivePage(props: {
     right: String(mRight),
   }))
   const fltBarRef = useRef<HTMLDivElement | null>(null)
+  const formatPainter = useFormatPainter()
+  const replaceImgInputRef = useRef<HTMLInputElement | null>(null)
+  const replaceImgTargetRef = useRef<CoverImageBlock | null>(null)
   const useRibbonPortal = props.toolbarPortalTarget != null
   const barClamp = useFloatingBarClamp(fltBarRef, props.activeId, { disabled: useRibbonPortal })
   const covBarCls = 'sw-flt-bar sw-cov-edbar' + (barClamp.flipBelow ? ' flip-below' : '')
   const covBarStyle = { '--sw-bar-shift': String(barClamp.shiftX) + 'px' } as Record<string, string>
 
   useEffect(() => {
-    setAiConfigOpenId(null)
-    setAiDepQuery('')
+    if (props.activeId == null) {
+      setAiConfigOpenId(null)
+      return
+    }
+    const targetAi = props.page.blocks.find((blk): blk is CoverAiBlock => blk.kind === 'ai' && blk.id === props.activeId)
+    if (targetAi == null) {
+      setAiConfigOpenId(null)
+      return
+    }
+    const val = (props.aiSlotValues?.[targetAi.aiKey] ?? '').trim()
+    setAiConfigOpenId((prev) => (val === '' || prev === targetAi.id ? targetAi.id : null))
   }, [props.activeId])
 
   useEffect(() => {
     if (props.activeId == null || typeof document === 'undefined') return
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
-        props.onSelect(null)
+        if (polishTarget != null) setPolishTarget(null)
+        else if (aiConfigOpenId != null) setAiConfigOpenId(null)
+        else props.onSelect(null)
       }
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [props.activeId, props.onSelect])
+  }, [props.activeId, props.onSelect, aiConfigOpenId, polishTarget])
 
   const measurePage = (): void => {
     const el = pageRef.current
@@ -268,7 +299,7 @@ export function CoverInteractivePage(props: {
       h('button', {
         key: 'mv-up',
         type: 'button',
-        className: 'sw-cov-edbtn',
+        className: 'sw-be-btn',
         disabled: idx === 0,
         title: '上移该块',
         onMouseDown: (e: MouseEvent) => e.preventDefault(),
@@ -277,7 +308,7 @@ export function CoverInteractivePage(props: {
       h('button', {
         key: 'mv-dn',
         type: 'button',
-        className: 'sw-cov-edbtn',
+        className: 'sw-be-btn',
         disabled: idx === bodyBlocks.length - 1,
         title: '下移该块',
         onMouseDown: (e: MouseEvent) => e.preventDefault(),
@@ -316,6 +347,8 @@ export function CoverInteractivePage(props: {
     size?: number
     bold?: boolean
     italic?: boolean
+    underline?: boolean
+    strike?: boolean
     color?: string
     align?: CoverBlockAlign
     firstLineIndent?: number
@@ -324,111 +357,260 @@ export function CoverInteractivePage(props: {
     spaceAfter?: number
   }
 
+  const textDecoOf = (underline?: boolean, strike?: boolean): string | undefined => {
+    const parts: string[] = []
+    if (underline === true) parts.push('underline')
+    if (strike === true) parts.push('line-through')
+    return parts.length > 0 ? parts.join(' ') : undefined
+  }
+
+  const applyFormatPainterToCoverBlock = (
+    target: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock | CoverAiBlock,
+  ): boolean => {
+    if (formatPainter.mode === 'off' || formatPainter.sample?.kind !== 'text-block') return false
+    const s = formatPainter.sample
+    const mappedAlign: CoverBlockAlign | undefined = s.align === 'justify' ? 'both' : s.align
+    const patch: Partial<ParaFormatFields> = {
+      ...(s.font != null ? { font: s.font } : {}),
+      ...(s.size != null ? { size: s.size } : {}),
+      ...(s.inline?.bold != null ? { bold: s.inline.bold } : {}),
+      ...(s.inline?.italic != null ? { italic: s.inline.italic } : {}),
+      ...(s.inline?.underline != null ? { underline: s.inline.underline } : {}),
+      ...(s.inline?.strike != null ? { strike: s.inline.strike } : {}),
+      ...(s.color != null ? { color: s.color } : {}),
+      ...(mappedAlign != null ? { align: mappedAlign } : {}),
+      ...(s.lineSpacing != null ? { lineSpacing: s.lineSpacing } : {}),
+      ...(target.kind === 'text' || target.kind === 'ai'
+        ? (s.firstLineIndent != null ? { firstLineIndent: s.firstLineIndent } : {})
+        : {}),
+    }
+    updateBlock(target, { ...target, ...patch })
+    const wasOnce = formatPainter.mode === 'once'
+    consumeSharedFormatPainter()
+    if (wasOnce) props.onToast('已应用格式刷样式')
+    return true
+  }
+
+  const handleAddOrFocusCoverFigureCaption = (imgBlock: CoverImageBlock): void => {
+    const imgIdx = props.allBlocks.findIndex((x) => x.id === imgBlock.id)
+    if (imgIdx < 0) return
+    const res = resolveCoverFigureCaptionAction(props.md, props.allBlocks, imgIdx)
+    if (res == null) return
+    if (res.action === 'insert') {
+      props.onChange(res.nextMd)
+      if (res.targetId !== '') props.onSelect(res.targetId, 'end', true)
+      return
+    }
+    props.onSelect(res.targetId, 'end', true)
+  }
+
+  const handleAddOrFocusCoverTableCaption = (tblBlock: CoverTableBlock): void => {
+    const tblIdx = props.allBlocks.findIndex((x) => x.id === tblBlock.id)
+    if (tblIdx < 0) return
+    const res = resolveCoverTableCaptionAction(props.md, props.allBlocks, tblIdx)
+    if (res == null) return
+    if (res.action === 'insert') {
+      props.onChange(res.nextMd)
+      if (res.targetId !== '') props.onSelect(res.targetId, 'end', true)
+      return
+    }
+    props.onSelect(res.targetId, 'end', true)
+  }
+
+  const nextCoverAiKey = (): string => {
+    const used = new Set(props.allBlocks.filter((x): x is CoverAiBlock => x.kind === 'ai').map((x) => x.aiKey))
+    let idx = used.size + 1
+    while (used.has('AI段落' + String(idx))) idx += 1
+    return 'AI段落' + String(idx)
+  }
+
+  const renderBlockInsertDrop = (b: CoverBlock): unknown => h(DocInsertToolbar, {
+    key: 'cov-ins-drop',
+    btnClassName: 'sw-be-btn',
+    onInsertParagraph: () => props.onChange(insertCoverBlockAfter(props.md, b, '【段落】')),
+    onInsertHeading: () => props.onChange(insertCoverBlockAfter(props.md, b, '【标题1】新标题')),
+    onInsertTable: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面表格|全网格】\n| 列1 | 列2 |\n| :-- | :-- |\n|  |  |')),
+    onInsertBlank: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面空行】')),
+    onInsertFigureCaption: () => props.onChange(insertCoverBlockAfter(props.md, b, '【图注】图 1 示例图注')),
+    onInsertTableCaption: () => props.onChange(insertCoverBlockAfter(props.md, b, '【表注】表 1 示例表注')),
+    formFields: props.formCatalog?.fields,
+    onInsertFormField: (props.formCatalog?.fields.length ?? 0) > 0
+      ? (k, lbl) => props.onChange(insertCoverBlockAfter(props.md, b, '【段落】' + lbl + '：{{' + k + '}}'))
+      : undefined,
+    formTables: props.formCatalog?.tables,
+    onInsertFormTable: (props.formCatalog?.tables.length ?? 0) > 0
+      ? (k) => props.onChange(insertCoverBlockAfter(props.md, b, '【动态表格|全网格】' + k))
+      : undefined,
+    onInsertAiBlock: props.enableAiBlock !== false
+      ? () => {
+        const tok = serializeAiSlotToken(nextCoverAiKey(), '请结合项目资料与依赖章节，撰写本块正文内容。', [])
+        props.onChange(insertCoverBlockAfter(props.md, b, tok))
+      }
+      : undefined,
+    onInsertPageBreak: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面分页】')),
+    onInsertLandscape: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面分页|横向】')),
+    onInsertPortrait: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面分页|纵向】')),
+  })
+
+  const openCoverBlockPolish = (
+    b: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock | CoverAiBlock,
+    btnEl: HTMLElement | null,
+  ): void => {
+    const fullText = b.kind === 'ai' ? (props.aiSlotValues?.[b.aiKey] ?? '') : b.text
+    if (fullText.trim() === '') {
+      props.onToast('当前块内容为空，暂无法润色')
+      return
+    }
+    let rangeStart: number | undefined
+    let rangeEnd: number | undefined
+    let selectedText = fullText
+    let isPartial = false
+    if (b.kind !== 'ai') {
+      const sel = props.isLiveMode ? props.activeLiveSelRef.current : props.activeTextSelRef.current
+      if (sel != null && sel.blockId === b.id && sel.end > sel.start) {
+        const sub = fullText.slice(sel.start, sel.end)
+        if (sub.trim() !== '' && sub.trim() !== fullText.trim()) {
+          selectedText = sub
+          rangeStart = sel.start
+          rangeEnd = sel.end
+          isPartial = true
+        }
+      }
+    }
+    const r = btnEl?.getBoundingClientRect?.()
+    const pos = clampCtxMenuPos(
+      r != null ? Math.round(r.left) : 160,
+      r != null ? Math.round(r.bottom + 6) : 160,
+      460,
+      300,
+    )
+    setPolishTarget({
+      x: pos.left,
+      y: pos.top,
+      block: b,
+      selectedText,
+      rangeStart,
+      rangeEnd,
+      isPartial,
+    })
+  }
+
+  const coverTypeOptions = [
+    { value: 'text', label: '段落' },
+    ...[1, 2, 3, 4, 5, 6].map((lv) => ({ value: 'heading:' + String(lv), label: '标题 ' + String(lv), group: '章节标题（样式库）' })),
+    { value: 'figureCaption', label: '图注', group: '图注 / 表注' },
+    { value: 'tableCaption', label: '表注', group: '图注 / 表注' },
+  ]
+
   const renderParaFormatControls = (
-    b: ParaFormatFields,
-    st: { bold: boolean; italic: boolean; size: number },
+    b: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock | CoverAiBlock,
+    st: { font: string; bold: boolean; italic: boolean; underline: boolean; strike: boolean; size: number; color?: string; lineSpacing: number; firstLineIndent?: number },
     effAlign: CoverBlockAlign,
     onPatch: (patch: Partial<ParaFormatFields>) => void,
+    opts?: {
+      showIndent?: boolean
+      blockKind?: 'paragraph' | 'heading' | 'caption'
+      typeCode?: string
+      onTypeChange?: (code: string) => void
+      canPolish?: boolean
+      extraSlots?: readonly unknown[]
+      moreMenuItems?: readonly unknown[]
+      onDelete?: () => void
+    },
   ): unknown[] => {
-    const customFont = b.font != null && !COVER_FONT_OPTIONS.includes(b.font) ? b.font : null
     const hasExplicitStyle =
       b.font != null || b.westFont != null || b.size != null || b.bold != null || b.italic != null
+      || b.underline != null || b.strike != null
       || b.color != null || b.align != null || b.firstLineIndent != null || b.lineSpacing != null
       || b.spaceBefore != null || b.spaceAfter != null
-    const preventFocus = (e: MouseEvent): void => { e.preventDefault() }
-    const selBtnCls = useRibbonPortal ? 'sw-be-sel' : undefined
-    return [
-      h(ToolbarSelect, {
-        key: 'fmt-font',
-        btnClassName: selBtnCls,
-        style: { maxWidth: '94px' },
-        ariaLabel: '字体',
-        title: '选择字体（默认跟随格式库）',
+    const showIndent = opts?.showIndent !== false
+    return renderUnifiedTextFormatControls({
+      blockType: opts?.typeCode != null && opts.onTypeChange != null
+        ? {
+          value: opts.typeCode,
+          options: coverTypeOptions,
+          title: '切换块类型（段落 / 1-6级标题 / 图注 / 表注）',
+          menuMinWidth: 140,
+          onChange: opts.onTypeChange,
+        }
+        : undefined,
+      font: {
         value: b.font ?? '',
-        menuMinWidth: 132,
-        options: [
-          { value: '', label: '字体:默认' },
-          ...(customFont != null ? [{ value: customFont, label: customFont }] : []),
-          ...COVER_FONT_OPTIONS.map((fn) => ({ value: fn, label: fn })),
-        ],
-        onChange: (v) => {
-          const t = v.trim()
-          onPatch({ font: t !== '' ? t : undefined })
-        },
-      }),
-      h(FontSizeSelect, {
-        key: 'fmt-size',
+        defaultLabel: '跟随格式',
+        options: COVER_FONT_OPTIONS,
+        title: '选择字体（默认跟随格式库）',
+        onChange: (font) => onPatch({ font }),
+      },
+      fontSize: {
         value: b.size,
         defaultSizePt: st.size,
         options: COVER_SIZE_OPTIONS,
-        defaultLabel: '字号:默认',
-        compact: useRibbonPortal,
         title: '选择字号（默认跟随格式库，Ctrl+[ / Ctrl+] 步进）',
         onChange: (size) => onPatch({ size }),
-      }),
-      h('span', { key: 'fmt-sep1', className: 'sw-cov-edsep' }),
-      h('button', {
-        key: 'fmt-bold',
-        type: 'button',
-        className: 'sw-cov-edbtn' + (st.bold ? ' on' : ''),
-        title: st.bold ? '取消加粗 (Ctrl+B)' : '加粗 (Ctrl+B)',
-        style: { fontWeight: 700 },
-        onMouseDown: preventFocus,
-        onClick: () => onPatch({ bold: !st.bold }),
-      }, 'B'),
-      h('button', {
-        key: 'fmt-italic',
-        type: 'button',
-        className: 'sw-cov-edbtn' + (st.italic ? ' on' : ''),
-        title: st.italic ? '取消斜体 (Ctrl+I)' : '斜体 (Ctrl+I)',
-        style: { fontStyle: 'italic' },
-        onMouseDown: preventFocus,
-        onClick: () => onPatch({ italic: !st.italic }),
-      }, 'I'),
-      h(FontColorPickerButton, {
-        key: 'fmt-color',
+      },
+      inline: {
+        boldActive: st.bold,
+        italicActive: st.italic,
+        underlineActive: st.underline,
+        strikeActive: st.strike,
+        onToggleBold: () => onPatch({ bold: !st.bold }),
+        onToggleItalic: () => onPatch({ italic: !st.italic }),
+        onToggleUnderline: () => onPatch({ underline: !st.underline }),
+        onToggleStrike: () => onPatch({ strike: !st.strike }),
         color: b.color,
-        btnClassName: 'sw-cov-edbtn',
-        title: '设置字体颜色',
         onSelectColor: (hex) => onPatch({ color: hex }),
         onClearColor: () => onPatch({ color: undefined }),
-      }),
-      h('span', { key: 'fmt-sep2', className: 'sw-cov-edsep' }),
-      ...TEXT_ALIGN_OPTIONS.map((opt) => h('button', {
-        key: 'fmt-align-' + opt.align,
-        type: 'button',
-        className: 'sw-cov-edbtn' + (effAlign === opt.align ? ' on' : ''),
-        title: opt.title,
-        onMouseDown: preventFocus,
-        onClick: () => onPatch({ align: opt.align }),
-      }, opt.label)),
-      h('span', { key: 'fmt-sep3', className: 'sw-cov-edsep' }),
-      h(FirstLineIndentSelect, {
-        key: 'fmt-indent',
-        value: b.firstLineIndent,
-        defaultChars: props.format?.body?.firstLineIndent ?? 0,
-        className: selBtnCls,
-        onChange: (firstLineIndent) => onPatch({ firstLineIndent }),
-      }),
-      h(LineSpacingSelect, {
-        key: 'fmt-ls',
+      },
+      formatPainter: {
+        compact: !useRibbonPortal,
+        toast: props.onToast,
+        onSample: (): FormatPainterSample => ({
+          kind: 'text-block',
+          blockKind: opts?.blockKind ?? 'paragraph',
+          font: b.font ?? st.font,
+          size: b.size ?? st.size,
+          align: effAlign === 'both' ? 'justify' : effAlign,
+          ...(showIndent ? { firstLineIndent: b.firstLineIndent ?? st.firstLineIndent } : {}),
+          lineSpacing: b.lineSpacing ?? st.lineSpacing,
+          color: b.color ?? st.color,
+          inline: {
+            bold: st.bold,
+            italic: st.italic,
+            underline: st.underline,
+            strike: st.strike,
+          },
+        }),
+      },
+      align: {
+        value: effAlign,
+        toggleOff: false,
+        justifyValue: 'both',
+        onChange: (next) => {
+          if (next != null) onPatch({ align: (next === 'justify' ? 'both' : next) as CoverBlockAlign })
+        },
+      },
+      firstLineIndent: showIndent
+        ? {
+          value: b.firstLineIndent,
+          defaultChars: props.format?.body?.firstLineIndent ?? 0,
+          onChange: (firstLineIndent) => onPatch({ firstLineIndent }),
+        }
+        : undefined,
+      lineSpacing: {
         value: b.lineSpacing,
-        className: selBtnCls,
         onChange: (lineSpacing) => onPatch({ lineSpacing }),
-      }),
-      h('button', {
-        key: 'fmt-clear',
-        type: 'button',
-        className: 'sw-cov-edbtn',
+      },
+      clearFormat: {
         disabled: !hasExplicitStyle,
         title: '清除格式 (Ctrl+\\，重置为跟随文档格式)',
-        onMouseDown: preventFocus,
         onClick: () => onPatch({
           font: undefined,
           westFont: undefined,
           size: undefined,
           bold: undefined,
           italic: undefined,
+          underline: undefined,
+          strike: undefined,
           color: undefined,
           align: undefined,
           firstLineIndent: undefined,
@@ -436,8 +618,21 @@ export function CoverInteractivePage(props: {
           spaceBefore: undefined,
           spaceAfter: undefined,
         }),
-      }, '清除格式'),
-    ]
+      },
+      insertSlot: renderBlockInsertDrop(b),
+      polish: opts?.canPolish !== false
+        ? {
+          disabled: polishTarget != null,
+          title: 'AI 润色当前文字或选区',
+          onClick: (btnEl) => openCoverBlockPolish(b, btnEl),
+        }
+        : undefined,
+      extraSlots: opts?.extraSlots,
+      moreMenuItems: opts?.moreMenuItems,
+      onDelete: opts?.onDelete,
+      btnClassName: 'sw-be-btn',
+      selectClassName: 'sw-be-sel',
+    })
   }
 
   const renderAiBlock = (b: CoverAiBlock): unknown => {
@@ -446,20 +641,18 @@ export function CoverInteractivePage(props: {
     const generatedText = rawSlotValue.trim()
     const generating = props.aiGeneratingKeys?.includes(b.aiKey) === true
     const chapters = props.chapters ?? []
-    const toggleDep = (depId: string): void => {
-      const nextDeps = b.deps.includes(depId) ? b.deps.filter((x) => x !== depId) : [...b.deps, depId]
-      updateBlock(b, { ...b, deps: nextDeps })
-    }
     const bodyFmt = props.format?.body
     const st = resolveCoverTextStyle(b, bodyFmt)
     const effIndent = st.firstLineIndent != null && Number.isFinite(st.firstLineIndent) ? Math.max(0, st.firstLineIndent) : 0
     const effAlign: CoverBlockAlign = b.align
       ?? (bodyFmt?.align === 'both' || bodyFmt?.align === 'justify' ? 'both' : (bodyFmt?.align ?? 'both'))
+    const aiDeco = textDecoOf(st.underline, st.strike)
     const paraStyle: Record<string, string | number> = {
       fontFamily: cssFontFamily(st.font, st.westFont),
       fontSize: String(st.size) + 'pt',
       fontWeight: st.bold ? 700 : 400,
       ...(st.italic ? { fontStyle: 'italic' } : {}),
+      ...(aiDeco != null ? { textDecoration: aiDeco } : {}),
       lineHeight: coverWordLineHeight(st.lineSpacing),
       textAlign: effAlign === 'both' ? 'justify' : effAlign,
       textIndent: effIndent > 0 ? String(effIndent) + 'em' : '0',
@@ -469,250 +662,116 @@ export function CoverInteractivePage(props: {
       overflowWrap: 'anywhere',
       color: st.color ?? '#111827',
     }
-    const configOpen = active && (generatedText === '' || aiConfigOpenId === b.id)
+    const configOpen = active && aiConfigOpenId === b.id
 
     const formatToolbar = active
-      ? renderBlockBar('AI 生成块编辑工具条', [
-        ...renderParaFormatControls(b, st, effAlign, (patch) => updateBlock(b, { ...b, ...patch })),
-        h('span', { key: 'ai-sep1', className: 'sw-cov-edsep' }),
-        h('button', {
-          key: 'ai-cfg',
-          type: 'button',
-          className: 'sw-cov-edbtn' + (configOpen ? ' on' : ''),
-          style: { color: configOpen ? undefined : '#0369a1', fontWeight: 600 },
-          title: configOpen ? '收起 AI 生成块配置' : '配置提示词与参考素材',
-          onMouseDown: (e: MouseEvent) => e.preventDefault(),
-          onClick: () => {
-            if (generatedText === '') props.onSelect(null)
-            else setAiConfigOpenId(configOpen ? null : b.id)
-          },
-        }, '✨ AI 配置'),
-        props.onRegenerateAiSlot != null
-          ? h('button', {
-            key: 'ai-regen',
-            type: 'button',
-            className: 'sw-cov-edbtn',
-            disabled: generating,
-            style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
-            title: generatedText !== '' ? '按当前提示词与参考素材重新生成本块正文' : '立即按配置生成本块正文',
-            onMouseDown: (e: MouseEvent) => e.preventDefault(),
-            onClick: () => props.onRegenerateAiSlot?.({ key: b.aiKey, prompt: b.prompt, deps: b.deps }),
-          },
-            generating ? h('span', { className: 'sw-spin' }) : null,
-            generating ? '生成中…' : (generatedText !== '' ? '重新生成' : '立即生成'),
-          )
-          : null,
-        h('span', { key: 'ai-sep2', className: 'sw-cov-edsep' }),
-        h('button', {
-          key: 'ai-del',
-          type: 'button',
-          className: 'sw-cov-edbtn danger',
-          onMouseDown: (e: MouseEvent) => e.preventDefault(),
-          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
-        }, '删除'),
-        useRibbonPortal
-          ? null
-          : h('button', {
-            key: 'ai-done',
-            type: 'button',
-            className: 'sw-cov-edbtn',
-            onMouseDown: (e: MouseEvent) => e.preventDefault(),
-            onClick: () => props.onSelect(null),
-          }, '完成'),
-      ])
-      : null
-
-    const chapterById = new Map(chapters.map((c) => [c.id, c]))
-    const queryTokens = aiDepQuery.trim().toLowerCase().split(/\s+/).filter(Boolean)
-    const filteredChapters = queryTokens.length === 0
-      ? chapters
-      : chapters.filter((c) => {
-        const hay = [c.headingNum ?? '', c.title, c.groupTitle ?? '', c.parentTitle ?? '', c.id].join(' ').toLowerCase()
-        return queryTokens.every((t) => hay.includes(t))
-      })
-    const groupedChapters: Array<{ group: string; items: CoverChapterOptionLite[] }> = []
-    const groupIdx = new Map<string, number>()
-    for (const c of filteredChapters) {
-      const gName = (c.groupTitle ?? '').trim() || '其他素材'
-      const idx = groupIdx.get(gName)
-      if (idx == null) {
-        groupIdx.set(gName, groupedChapters.length)
-        groupedChapters.push({ group: gName, items: [c] })
-      } else {
-        groupedChapters[idx].items.push(c)
-      }
-    }
-
-    const popover = configOpen
-      ? h('div', {
-        className: 'sw-cov-ai-pop',
-        role: 'dialog',
-        'aria-label': '配置 AI 生成块',
-        onClick: (e: MouseEvent) => e.stopPropagation(),
-        onMouseDown: (e: MouseEvent) => e.stopPropagation(),
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-          h('span', { style: { fontSize: '12.5px', fontWeight: 650, color: '#0369a1' } }, '✨ AI 生成块配置'),
-          h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
-            renderMoveButtons(b),
+      ? renderBlockBar('AI段落编辑工具条', renderParaFormatControls(
+        b,
+        st,
+        effAlign,
+        (patch) => updateBlock(b, { ...b, ...patch }),
+        {
+          canPolish: generatedText !== '' && props.onUpdateAiSlotValue != null,
+          extraSlots: [
             h('button', {
+              key: 'ai-cfg',
               type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '收起配置浮窗',
-              onClick: () => {
-                if (generatedText === '') props.onSelect(null)
-                else setAiConfigOpenId(null)
-              },
-            }, '×'),
-          ),
-        ),
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-          h('label', { style: { fontSize: '11.5px', fontWeight: 600, color: '#334155', whiteSpace: 'nowrap' } }, '块名称'),
-          h('input', {
-            className: 'sw-input',
-            style: { flex: 1, fontSize: '12px', padding: '4px 8px', background: '#fff' },
-            value: b.aiKey,
-            placeholder: '如：核心结论、建设背景',
-            onInput: (e: { target: { value: string } }) => updateBlock(b, { ...b, aiKey: e.target.value }),
-          }),
-        ),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('label', { style: { fontSize: '11.5px', fontWeight: 600, color: '#334155' } }, '写作提示词'),
-          h('textarea', {
-            className: 'sw-input',
-            rows: 3,
-            style: { fontSize: '12px', padding: '6px 8px', background: '#fff', lineHeight: 1.5, resize: 'vertical' },
-            value: b.prompt,
-            placeholder: '描述该 AI 生成块的写作目标、要点、口径与字数要求…',
-            onInput: (e: { target: { value: string } }) => updateBlock(b, { ...b, prompt: e.target.value }),
-          }),
-        ),
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
-          h('label', { style: { fontSize: '11.5px', fontWeight: 600, color: '#334155' } },
-            '参考素材（多选，已选 ' + String(b.deps.length) + ' 项）'),
-          b.deps.length > 0
-            ? h('div', { className: 'sw-cov-dep-pills' },
-              ...b.deps.map((depId) => {
-                const c = chapterById.get(depId)
-                const label = c != null
-                  ? ((c.headingNum ? c.headingNum + ' ' : '') + c.title)
-                  : depId
-                return h('span', { key: depId, className: 'sw-cov-dep-pill', title: label },
-                  h('span', { className: 'sw-cov-dep-pill-txt' }, label),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-cov-dep-pill-x',
-                    title: '移除参考素材',
-                    onClick: () => toggleDep(depId),
-                  }, '×'),
-                )
-              }),
-              h('button', {
+              'data-sw-ai-cfg-trigger': '1',
+              className: 'sw-be-btn sw-cov-ai-cfgbtn' + (configOpen ? ' on' : ''),
+              title: configOpen ? '收起 AI段落配置' : '打开 AI段落配置（提示词与参考素材）',
+              onMouseDown: (e: MouseEvent) => e.preventDefault(),
+              onClick: () => setAiConfigOpenId((prev) => (prev === b.id ? null : b.id)),
+            }, '✨ AI段落配置'),
+            props.onRegenerateAiSlot != null
+              ? h('button', {
+                key: 'ai-regen',
                 type: 'button',
-                className: 'sw-cov-dep-clear',
-                title: '清空已选参考素材',
-                onClick: () => updateBlock(b, { ...b, deps: [] }),
-              }, '清空'),
-            )
-            : null,
-          chapters.length > 0
-            ? h('div', { className: 'sw-cov-dep-search' },
-              h('input', {
-                type: 'text',
-                className: 'sw-input',
-                value: aiDepQuery,
-                placeholder: '搜索参考素材（按名称、编号、所属大章筛选）…',
-                onInput: (e: { target: { value: string } }) => setAiDepQuery(e.target.value),
-              }),
-              queryTokens.length > 0
-                ? h('span', { className: 'sw-cov-dep-cnt' }, String(filteredChapters.length) + '/' + String(chapters.length))
-                : null,
-              aiDepQuery !== ''
-                ? h('button', {
-                  type: 'button',
-                  className: 'sw-cov-dep-sclr',
-                  title: '清空搜索',
-                  onClick: () => setAiDepQuery(''),
-                }, '×')
-                : null,
-            )
-            : null,
-          chapters.length > 0
-            ? h('div', { className: 'sw-cov-dep-list' },
-              groupedChapters.length === 0
-                ? h('div', { className: 'sw-cov-dep-empty' }, '未找到匹配「' + aiDepQuery.trim() + '」的参考素材')
-                : groupedChapters.map((g) => h('div', { key: g.group, className: 'sw-cov-dep-sec' },
-                  h('div', { className: 'sw-cov-dep-grp' }, g.group),
-                  ...g.items.map((c) => {
-                    const pTitle = (c.parentTitle ?? '').trim()
-                    const gTitle = (c.groupTitle ?? '').trim()
-                    const showSub = pTitle !== '' && pTitle !== c.title.trim() && pTitle !== gTitle
-                    const fullTip = [c.headingNum, c.title, showSub ? pTitle : ''].filter(Boolean).join(' ')
-                    return h('label', {
-                      key: c.id,
-                      className: 'sw-cov-dep-item' + (b.deps.includes(c.id) ? ' on' : ''),
-                      title: fullTip,
-                    },
-                      h('input', {
-                        type: 'checkbox',
-                        checked: b.deps.includes(c.id),
-                        onChange: () => toggleDep(c.id),
-                      }),
-                      h('span', {
-                        className: 'sw-cov-dep-dot' + (c.hasContent === true ? ' ready' : ''),
-                        title: c.hasContent === true ? '已有内容' : '待生成',
-                      }),
-                      c.headingNum
-                        ? h('span', { className: 'sw-cov-dep-num' }, c.headingNum)
-                        : null,
-                      h('span', { className: 'sw-cov-dep-title' }, c.title),
-                      showSub
-                        ? h('span', { className: 'sw-cov-dep-sub' }, '· ' + pTitle)
-                        : null,
-                    )
-                  }),
-                )),
-            )
-            : h('div', { style: { fontSize: '11.5px', color: '#64748b' } },
-              b.deps.length > 0
-                ? '已绑定参考素材：' + b.deps.join('、')
-                : '当前项目暂无可选参考素材，生成时将自动引用项目表单信息。'),
-        ),
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', paddingTop: '4px', borderTop: '1px solid #e2e8f0' } },
-          h('button', {
-            type: 'button',
-            className: 'sw-cov-edbtn danger',
-            onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
-          }, '删除此 AI 块'),
-          props.onRegenerateAiSlot != null
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              style: { height: '28px', padding: '0 12px', fontSize: '12px', display: 'inline-flex', alignItems: 'center', gap: '5px' },
-              disabled: generating,
-              onClick: () => props.onRegenerateAiSlot?.({ key: b.aiKey, prompt: b.prompt, deps: b.deps }),
-            },
-              generating ? h('span', { className: 'sw-spin' }) : null,
-              generating ? 'AI 生成中…' : (generatedText !== '' ? '重新生成' : '立即生成'),
-            )
-            : null,
-        ),
-      )
+                className: 'sw-be-btn',
+                disabled: generating,
+                style: { display: 'inline-flex', alignItems: 'center', gap: '4px' },
+                title: generatedText !== '' ? '按当前提示词与参考素材重新生成本块正文' : '立即按配置生成本块正文',
+                onMouseDown: (e: MouseEvent) => e.preventDefault(),
+                onClick: () => props.onRegenerateAiSlot?.({ key: b.aiKey, prompt: b.prompt, deps: b.deps }),
+              },
+                generating ? h('span', { className: 'sw-spin' }) : null,
+                generating ? '生成中…' : (generatedText !== '' ? '重新生成' : '立即生成'),
+              )
+              : null,
+          ],
+          moreMenuItems: renderCoverBlockMoreItems(b),
+          onDelete: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
+        },
+      ))
       : null
+
+    const popover = h(AiBlockConfigPopover, {
+      open: configOpen,
+      anchorRef: activeAiAnchorRef,
+      blockName: b.aiKey,
+      prompt: b.prompt,
+      deps: b.deps,
+      chapters,
+      generating,
+      hasGeneratedText: generatedText !== '',
+      headerExtra: renderMoveButtons(b),
+      repositionDeps: [props.deskW, props.deskH, props.fitMode, b.id],
+      onChangeBlockName: (nextName) => updateBlock(b, { ...b, aiKey: nextName }),
+      onChangePrompt: (nextPrompt) => updateBlock(b, { ...b, prompt: nextPrompt }),
+      onChangeDeps: (nextDeps) => updateBlock(b, { ...b, deps: nextDeps }),
+      onGenerate: props.onRegenerateAiSlot != null
+        ? () => props.onRegenerateAiSlot?.({ key: b.aiKey, prompt: b.prompt, deps: b.deps })
+        : undefined,
+      onDelete: () => {
+        setAiConfigOpenId(null)
+        props.onChange(deleteCoverBlockSlice(props.md, b))
+        props.onSelect(null)
+      },
+      onClose: () => setAiConfigOpenId(null),
+    })
+
+    const cfgBadge = h('button', {
+      type: 'button',
+      'data-sw-ai-cfg-trigger': '1',
+      className: 'sw-cov-ai-badge' + (generating ? ' busy' : '') + (configOpen ? ' on' : ''),
+      title: configOpen ? '收起 AI段落配置' : '打开 AI段落配置（提示词与参考素材）',
+      onMouseDown: (e: MouseEvent) => { e.preventDefault(); e.stopPropagation() },
+      onClick: (e: MouseEvent) => {
+        e.stopPropagation()
+        if (!active) {
+          setAiConfigOpenId(b.id)
+          props.onSelect(b.id)
+        } else {
+          setAiConfigOpenId((prev) => (prev === b.id ? null : b.id))
+        }
+      },
+    },
+      generating ? h('span', { className: 'sw-spin' }) : null,
+      generating ? 'AI 生成中…' : '✨ AI段落配置',
+    )
 
     // 状态 1：未生成内容时，以极轻量紧凑单行占位块呈现，点击直接打开配置浮窗
     if (generatedText === '') {
       return h('div', {
         key: b.id,
+        ref: active ? activeAiAnchorRef : undefined,
+        'data-sw-ai-cfg-trigger': '1',
         className: 'sw-cov-ai-wrap' + (active ? ' active' : ''),
-        onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(active ? null : b.id) },
+        onClick: (e: MouseEvent) => {
+          e.stopPropagation()
+          if (!active) {
+            setAiConfigOpenId(b.id)
+            props.onSelect(b.id)
+          } else {
+            setAiConfigOpenId((prev) => (prev === b.id ? null : b.id))
+          }
+        },
       },
         formatToolbar,
         h('div', {
           className: 'sw-cov-ai-placeholder' + (active ? ' active' : ''),
           title: '点击配置提示词并生成正文',
         },
-          h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI生成：' + b.aiKey + '}}'),
+          h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + b.aiKey + '}}'),
           generating
             ? h('span', { className: 'sw-cov-ai-ph-hint' }, h('span', { className: 'sw-spin' }), 'AI 生成中…')
             : h('span', { className: 'sw-cov-ai-ph-hint' }, '点击配置提示词并生成'),
@@ -721,18 +780,19 @@ export function CoverInteractivePage(props: {
       )
     }
 
-    // 状态 2：已生成内容时，未选中按真实文档排版渲染，点击直接在 A4 纸面原地编辑正文
+    // 状态 2：已生成内容时，未选中按真实文档排版渲染，右上角胶囊可直达配置，点击正文原地编辑
     if (!active) {
       return h('div', {
         key: b.id,
         className: 'sw-cov-ai-wrap sw-cov-ai-rendered',
-        title: '点击直接在纸面编辑正文，或在上方工具栏打开 AI 配置',
-        onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(b.id) },
+        title: '点击直接在纸面编辑正文，或点击右上角「✨ AI段落配置」调整提示词',
+        onClick: (e: MouseEvent) => {
+          e.stopPropagation()
+          if (applyFormatPainterToCoverBlock(b)) return
+          props.onSelect(b.id)
+        },
       },
-        h('span', { className: 'sw-cov-ai-badge' + (generating ? ' busy' : '') },
-          generating ? h('span', { className: 'sw-spin' }) : null,
-          generating ? 'AI 生成中…' : '✨ AI',
-        ),
+        cfgBadge,
         ...generatedText.split(/\r?\n/).map((ln, pIdx) => (
           ln.trim() === ''
             ? h('div', {
@@ -756,13 +816,12 @@ export function CoverInteractivePage(props: {
 
     return h('div', {
       key: b.id,
+      ref: activeAiAnchorRef,
       className: 'sw-cov-ai-wrap sw-cov-ai-rendered active',
       onClick: (e: MouseEvent) => e.stopPropagation(),
     },
       formatToolbar,
-      generating
-        ? h('span', { className: 'sw-cov-ai-badge busy' }, h('span', { className: 'sw-spin' }), 'AI 生成中…')
-        : null,
+      cfgBadge,
       h(CoverAutoTextarea, {
         value: rawSlotValue,
         multiline: true,
@@ -781,87 +840,45 @@ export function CoverInteractivePage(props: {
     )
   }
 
-  const renderImageEditorBar = (b: CoverImageBlock): unknown => renderBlockBar('图片编辑工具条', [
-    h('span', { key: 'img-lbl', className: 'sw-cov-edlbl' }, '宽(cm)'),
-    h('input', {
-      key: 'img-w',
-      type: 'number',
-      min: 0.5,
-      max: maxImgCm,
-      step: 0.5,
-      className: 'sw-cov-ednum',
-      value: b.width != null ? String(b.width) : String(COVER_A4_DEFAULT_IMG_CM),
-      onChange: (e: { target: { value: string } }) => {
-        const n = Number(e.target.value)
-        if (Number.isFinite(n) && n > 0) updateBlock(b, { ...b, width: Math.min(maxImgCm, Math.round(n * 10) / 10) })
+  const renderImageEditorBar = (b: CoverImageBlock): unknown => {
+    const imgIdx = b.role === 'body' ? props.allBlocks.findIndex((x) => x.id === b.id) : -1
+    const hasFigCap = imgIdx >= 0 && findAdjacentCoverFigureCaptionIdx(props.allBlocks, imgIdx) >= 0
+    return renderBlockBar('图片编辑工具条', renderUnifiedImageFormatControls({
+      width: {
+        value: b.width,
+        defaultDisplayCm: COVER_A4_DEFAULT_IMG_CM,
+        maxCm: maxImgCm,
+        presets: [4, 8, 14],
+        onChange: (nextW) => updateBlock(b, { ...b, width: nextW }),
       },
-    }),
-    ...[4, 8, 14].map((w) => h('button', {
-      key: 'w-' + String(w),
-      type: 'button',
-      className: 'sw-cov-edbtn' + (b.width === w ? ' on' : ''),
-      onMouseDown: (e: MouseEvent) => e.preventDefault(),
-      onClick: () => updateBlock(b, { ...b, width: w }),
-    }, String(w) + 'cm')),
-    h('span', { key: 'img-sep1', className: 'sw-cov-edsep' }),
-    ...ALIGN_OPTIONS.map((opt) => h('button', {
-      key: opt.align,
-      type: 'button',
-      className: 'sw-cov-edbtn' + ((b.align ?? 'center') === opt.align ? ' on' : ''),
-      onMouseDown: (e: MouseEvent) => e.preventDefault(),
-      onClick: () => updateBlock(b, { ...b, align: opt.align }),
-    }, opt.label)),
-    h('span', { key: 'img-sep-rot', className: 'sw-cov-edsep' }),
-    h('button', {
-      key: 'img-rot-l',
-      type: 'button',
-      className: 'sw-cov-edbtn',
-      title: '逆时针旋转 90°',
-      onMouseDown: (e: MouseEvent) => e.preventDefault(),
-      onClick: () => {
-        const next = (((b.rotate ?? 0) + 270) % 360) as 0 | 90 | 180 | 270
-        updateBlock(b, { ...b, rotate: next === 0 ? undefined : next })
+      align: {
+        value: b.align === 'both' ? 'center' : (b.align ?? 'center'),
+        onChange: (nextAlign) => updateBlock(b, { ...b, align: nextAlign }),
       },
-    }, '↺ 左旋'),
-    h('button', {
-      key: 'img-rot-r',
-      type: 'button',
-      className: 'sw-cov-edbtn',
-      title: '顺时针旋转 90°',
-      onMouseDown: (e: MouseEvent) => e.preventDefault(),
-      onClick: () => {
-        const next = (((b.rotate ?? 0) + 90) % 360) as 0 | 90 | 180 | 270
-        updateBlock(b, { ...b, rotate: next === 0 ? undefined : next })
+      caption: b.role === 'body'
+        ? {
+          hasCaption: hasFigCap,
+          onClick: () => handleAddOrFocusCoverFigureCaption(b),
+        }
+        : undefined,
+      rotate: {
+        value: (b.rotate ?? 0) as 0 | 90 | 180 | 270,
+        onChange: (nextRot) => updateBlock(b, { ...b, rotate: nextRot === 0 ? undefined : nextRot }),
       },
-    }, '↻ 右旋'),
-    (b.rotate ?? 0) !== 0
-      ? h('button', {
-        key: 'img-rot-reset',
-        type: 'button',
-        className: 'sw-cov-edbtn on',
-        title: '点击复位 0°',
-        onMouseDown: (e: MouseEvent) => e.preventDefault(),
-        onClick: () => updateBlock(b, { ...b, rotate: undefined }),
-      }, String(b.rotate) + '°')
-      : null,
-    h('span', { key: 'img-sep2', className: 'sw-cov-edsep' }),
-    h('button', {
-      key: 'img-del',
-      type: 'button',
-      className: 'sw-cov-edbtn danger',
-      onMouseDown: (e: MouseEvent) => e.preventDefault(),
-      onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
-    }, '删除'),
-    useRibbonPortal
-      ? null
-      : h('button', {
-        key: 'img-done',
-        type: 'button',
-        className: 'sw-cov-edbtn',
-        onMouseDown: (e: MouseEvent) => e.preventDefault(),
-        onClick: () => props.onSelect(null),
-      }, '完成'),
-  ])
+      replace: props.onReplaceImage != null
+        ? {
+          busy: props.imgBusy === true,
+          title: '从本地选择新图片替换当前图片',
+          onClick: () => {
+            replaceImgTargetRef.current = b
+            replaceImgInputRef.current?.click()
+          },
+        }
+        : undefined,
+      insertSlot: b.role === 'body' ? renderBlockInsertDrop(b) : undefined,
+      onDelete: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
+    }))
+  }
 
   const splitBlockAtCaret = (b: CoverTextBlock | CoverHeadingBlock, start: number, end: number): void => {
     const s = Math.max(0, Math.min(start, b.text.length))
@@ -934,16 +951,85 @@ export function CoverInteractivePage(props: {
     updateBlock(b, { ...b, text: b.text.slice(0, s) + '\n' + b.text.slice(e) })
   }
 
-  const triggerLiveExpandPlain = (b: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock): void => {
-    if (props.activeLiveEditRef.current != null) {
-      props.activeLiveEditRef.current.expandAtCaretToPlainText()
-      return
+  /** 收拢进统一 `⋯` 更多菜单的封面块结构微调项（实值态软换行、上下插空行、上下移块） */
+  const renderCoverBlockMoreItems = (
+    b: CoverBlock,
+    liveTextBlock?: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock,
+  ): unknown[] => {
+    const onDown = (e: MouseEvent): void => e.preventDefault()
+    const items: unknown[] = []
+    if (liveTextBlock != null && props.isLiveMode) {
+      items.push(
+        h('button', {
+          key: 'more-live-br',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-tb-selopt',
+          title: '在当前光标处插入段内软换行（同 Shift+Enter；光标在动态字段内也可直接字间换行并保留绑定）',
+          onMouseDown: onDown,
+          onClick: () => triggerLiveBreak(liveTextBlock),
+        },
+          h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+          h('span', { className: 'sw-tb-selopt-main' }, '段内软换行'),
+          h('span', { className: 'sw-tb-selopt-sub' }, 'Shift+Enter'),
+        ),
+        h('button', {
+          key: 'more-blank-up',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-tb-selopt',
+          onMouseDown: onDown,
+          onClick: () => props.onChange(insertCoverBlockBefore(props.md, b, '【封面空行】')),
+        },
+          h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+          h('span', { className: 'sw-tb-selopt-main' }, '在上方插入空行'),
+        ),
+        h('button', {
+          key: 'more-blank-dn',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-tb-selopt',
+          onMouseDown: onDown,
+          onClick: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面空行】')),
+        },
+          h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+          h('span', { className: 'sw-tb-selopt-main' }, '在下方插入空行'),
+        ),
+      )
     }
-    const res = expandCoverVarToPlainText(b.text, -1, props.varResolver.resolveVar)
-    if (res.changed) {
-      updateBlock(b, { ...b, text: res.text })
-      props.onToast('已转为当前项目纯文本，可在任意字间换行')
+    const idx = bodyBlocks.findIndex((x) => x.id === b.id)
+    if (idx >= 0 && bodyBlocks.length > 1) {
+      if (items.length > 0) {
+        items.push(h('div', { key: 'more-sep-mv', className: 'sw-flt-drop-sep', role: 'separator' }))
+      }
+      items.push(
+        h('button', {
+          key: 'more-mv-up',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-tb-selopt',
+          disabled: idx === 0,
+          onMouseDown: onDown,
+          onClick: () => moveBodyBlockBy(b, -1),
+        },
+          h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+          h('span', { className: 'sw-tb-selopt-main' }, '上移一块'),
+        ),
+        h('button', {
+          key: 'more-mv-dn',
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-tb-selopt',
+          disabled: idx === bodyBlocks.length - 1,
+          onMouseDown: onDown,
+          onClick: () => moveBodyBlockBy(b, 1),
+        },
+          h('span', { className: 'sw-tb-selopt-chk', 'aria-hidden': 'true' }, ''),
+          h('span', { className: 'sw-tb-selopt-main' }, '下移一块'),
+        ),
+      )
     }
+    return items
   }
 
   const switchBlockType = (
@@ -993,36 +1079,18 @@ export function CoverInteractivePage(props: {
     }
   }
 
-  const renderTypeSelect = (
-    b: CoverTextBlock | CoverHeadingBlock | CoverCaptionBlock,
-    curCode: string,
-  ): unknown => h(ToolbarSelect, {
-    btnClassName: useRibbonPortal ? 'sw-be-sel' : undefined,
-    style: { maxWidth: '88px' },
-    ariaLabel: '块类型',
-    title: '切换块类型（段落 / 1-6级标题 / 图注 / 表注）',
-    value: curCode,
-    menuMinWidth: 140,
-    options: [
-      { value: 'text', label: '段落' },
-      ...[1, 2, 3, 4, 5, 6].map((lv) => ({ value: 'heading:' + String(lv), label: '标题 ' + String(lv), group: '章节标题（样式库）' })),
-      { value: 'figureCaption', label: '图注', group: '图注 / 表注' },
-      { value: 'tableCaption', label: '表注', group: '图注 / 表注' },
-    ],
-    onChange: (v) => switchBlockType(b, v),
-  })
-
   const renderTextBlock = (b: CoverTextBlock): unknown => {
     const st = resolveCoverTextStyle(b, props.format?.body)
     const effIndent = st.firstLineIndent != null && Number.isFinite(st.firstLineIndent) ? Math.max(0, st.firstLineIndent) : 0
     const active = props.activeId === b.id
     const isLiveLayout = props.isLiveMode
-    const hasVars = tokenizeCoverLiveText(b.text).some((t) => t.kind === 'var')
+    const txtDeco = textDecoOf(st.underline, st.strike)
     const typoStyle = {
       fontFamily: cssFontFamily(st.font, st.westFont),
       fontSize: String(st.size) + 'pt',
       fontWeight: st.bold ? 700 : 400,
       ...(st.italic ? { fontStyle: 'italic' } : {}),
+      ...(txtDeco != null ? { textDecoration: txtDeco } : {}),
       ...(st.color != null ? { color: st.color } : {}),
       textAlign: st.align === 'both' ? ('justify' as const) : st.align,
       textIndent: effIndent > 0 ? String(effIndent) + 'em' : '0',
@@ -1045,13 +1113,15 @@ export function CoverInteractivePage(props: {
         className: 'sw-covline sw-cov-edblock',
         style: needsMinHeight ? { ...typoStyle, minHeight: '1em' } : typoStyle,
         title: '点击直接编辑该行（支持字体、字号、加粗、对齐、行距、表单变量）',
-        onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(b.id) },
+        onClick: (e: MouseEvent) => {
+          e.stopPropagation()
+          if (applyFormatPainterToCoverBlock(b)) return
+          props.onSelect(b.id)
+        },
       }, isLiveLayout
         ? renderLiveRichDisplay(b.text, props.varResolver)
         : (displayText === '\u00a0' ? '\u00a0' : renderInlineRich(displayText)))
     }
-
-    const onDown = (e: MouseEvent): void => e.preventDefault()
 
     return h('div', {
       key: b.id,
@@ -1059,75 +1129,18 @@ export function CoverInteractivePage(props: {
       style: { marginTop: typoStyle.marginTop, marginBottom: typoStyle.marginBottom },
       onClick: (e: MouseEvent) => e.stopPropagation(),
     },
-      renderBlockBar('段落编辑工具条', [
-        renderTypeSelect(b, 'text'),
-        ...renderParaFormatControls(b, st, st.align, (patch) => updateBlock(b, { ...b, ...patch })),
-        ...(isLiveLayout
-          ? [
-            h('span', { key: 'txt-sep-live', className: 'sw-cov-edsep' }),
-            h('button', {
-              key: 'live-br',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在当前光标处插入段内软换行（同 Shift+Enter；光标在动态字段内也可直接字间换行并保留绑定）',
-              onMouseDown: onDown,
-              onClick: () => triggerLiveBreak(b),
-            }, '↵ 换行'),
-            h('button', {
-              key: 'live-blank-up',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在当前段落上方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockBefore(props.md, b, '【封面空行】')),
-            }, '↑ 空行'),
-            h('button', {
-              key: 'live-blank-dn',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在当前段落下方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面空行】')),
-            }, '↓ 空行'),
-            ...(hasVars
-              ? [h('button', {
-                key: 'live-expand-plain',
-                type: 'button',
-                className: 'sw-cov-edbtn',
-                title: '将光标处变量转为当前项目纯文本，以便在超长文字中间手动换行',
-                onMouseDown: onDown,
-                onClick: () => triggerLiveExpandPlain(b),
-              }, '展开为纯文本')]
-              : []),
-          ]
-          : []),
-        bodyBlocks.length > 1
-          ? h(ToolbarDropdown, {
-            key: 'txt-more',
-            btnClassName: 'sw-cov-edbtn',
-            alignRight: true,
-            label: '更多 ▾',
-            title: '块位置调整',
-          }, renderMoveButtons(b))
-          : null,
-        h('span', { key: 'txt-sep2', className: 'sw-cov-edsep' }),
-        h('button', {
-          key: 'txt-del',
-          type: 'button',
-          className: 'sw-cov-edbtn danger',
-          onMouseDown: onDown,
-          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null, 'end', true) },
-        }, '删除'),
-        useRibbonPortal
-          ? null
-          : h('button', {
-            key: 'txt-done',
-            type: 'button',
-            className: 'sw-cov-edbtn',
-            onMouseDown: onDown,
-            onClick: () => props.onSelect(null),
-          }, '完成'),
-      ]),
+      renderBlockBar('段落编辑工具条', renderParaFormatControls(
+        b,
+        st,
+        st.align,
+        (patch) => updateBlock(b, { ...b, ...patch }),
+        {
+          typeCode: 'text',
+          onTypeChange: (v) => switchBlockType(b, v),
+          moreMenuItems: renderCoverBlockMoreItems(b, b),
+          onDelete: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null, 'end', true) },
+        },
+      )),
       isLiveLayout
         ? h(CoverLiveEditable, {
           value: b.text,
@@ -1182,23 +1195,35 @@ export function CoverInteractivePage(props: {
   const renderHeadingBlock = (b: CoverHeadingBlock): unknown => {
     const lv = Math.max(1, Math.min(9, b.level || 1))
     const fmtH = props.format?.headings[lv]
-    const align = b.align ?? (fmtH?.align === 'both' ? 'left' : fmtH?.align) ?? 'left'
+    const st = resolveCoverTextStyle(b, {
+      font: fmtH?.font ?? props.format?.body.font ?? '黑体',
+      westFont: fmtH?.westFont ?? props.format?.body.westFont ?? 'Times New Roman',
+      size: fmtH?.size ?? Math.max(12, 22 - (lv - 1) * 2),
+      bold: fmtH?.bold ?? true,
+      align: fmtH?.align === 'both' ? 'left' : (fmtH?.align ?? 'left'),
+      lineSpacing: fmtH?.lineSpacing ?? 1.25,
+      spaceBefore: fmtH?.spaceBefore ?? 10,
+      spaceAfter: fmtH?.spaceAfter ?? 6,
+      firstLineIndent: 0,
+    })
+    const align = st.align
     const active = props.activeId === b.id
     const isLiveLayout = props.isLiveMode
-    const hasVars = tokenizeCoverLiveText(b.text).some((t) => t.kind === 'var')
     const prefix = props.format?.headingNumbering
       ? headingPrefixOf(props.format.headingNumbering, lv, Array.from({ length: lv }, () => 1))
       : ''
+    const hDeco = textDecoOf(st.underline, st.strike)
     const typoStyle = {
-      ...(fmtH != null ? { fontFamily: cssFontFamily(fmtH.font, fmtH.westFont ?? props.format?.body.westFont) } : {}),
-      fontSize: String(fmtH?.size ?? Math.max(12, 22 - (lv - 1) * 2)) + 'pt',
-      fontWeight: (fmtH?.bold ?? true) ? 700 : 400,
+      fontFamily: cssFontFamily(st.font, st.westFont),
+      fontSize: String(st.size) + 'pt',
+      fontWeight: st.bold ? 700 : 400,
+      ...(st.italic ? { fontStyle: 'italic' } : {}),
+      ...(hDeco != null ? { textDecoration: hDeco } : {}),
+      ...(st.color != null ? { color: st.color } : {}),
       textAlign: align === 'both' ? ('justify' as const) : align,
-      lineHeight: b.lineSpacing != null
-        ? coverWordLineHeight(b.lineSpacing)
-        : coverWordLineHeight(fmtH?.lineSpacing ?? 1.25),
-      marginTop: String(b.spaceBefore ?? fmtH?.spaceBefore ?? 10) + 'pt',
-      marginBottom: String(b.spaceAfter ?? fmtH?.spaceAfter ?? 6) + 'pt',
+      lineHeight: coverWordLineHeight(st.lineSpacing),
+      marginTop: String(st.spaceBefore) + 'pt',
+      marginBottom: String(st.spaceAfter) + 'pt',
     }
     if (!active) {
       const cleanRaw = prefix !== '' ? stripLeadingHeadingNumber(b.text) : b.text
@@ -1207,7 +1232,11 @@ export function CoverInteractivePage(props: {
         className: 'sw-covline sw-cov-edblock',
         style: typoStyle,
         title: '点击编辑标题 ' + String(lv),
-        onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(b.id) },
+        onClick: (e: MouseEvent) => {
+          e.stopPropagation()
+          if (applyFormatPainterToCoverBlock(b)) return
+          props.onSelect(b.id)
+        },
       },
         prefix !== '' ? prefix : null,
         cleanRaw !== ''
@@ -1215,73 +1244,26 @@ export function CoverInteractivePage(props: {
           : '（空标题）',
       )
     }
-    const onDown = (e: MouseEvent): void => e.preventDefault()
     return h('div', {
       key: b.id,
       className: 'sw-cov-edwrap active' + (isLiveLayout ? ' is-live' : ''),
       style: { marginTop: typoStyle.marginTop, marginBottom: typoStyle.marginBottom },
       onClick: (e: MouseEvent) => e.stopPropagation(),
     },
-      renderBlockBar('标题编辑工具条', [
-        renderTypeSelect(b, 'heading:' + String(lv)),
-        h('span', { key: 'h-sep1', className: 'sw-cov-edsep' }),
-        ...ALIGN_OPTIONS.map((opt) => h('button', {
-          key: opt.align,
-          type: 'button',
-          className: 'sw-cov-edbtn' + (align === opt.align ? ' on' : ''),
-          title: opt.title,
-          onMouseDown: onDown,
-          onClick: () => updateBlock(b, { ...b, align: opt.align }),
-        }, opt.label)),
-        ...(isLiveLayout
-          ? [
-            h('span', { key: 'h-sep-live', className: 'sw-cov-edsep' }),
-            h('button', {
-              key: 'h-live-br',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在当前光标处插入段内软换行（同 Shift+Enter；光标在动态字段内也可直接字间换行并保留绑定）',
-              onMouseDown: onDown,
-              onClick: () => triggerLiveBreak(b),
-            }, '↵ 换行'),
-            h('button', {
-              key: 'h-live-up',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在标题上方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockBefore(props.md, b, '【封面空行】')),
-            }, '↑ 空行'),
-            h('button', {
-              key: 'h-live-dn',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在标题下方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面空行】')),
-            }, '↓ 空行'),
-            ...(hasVars
-              ? [h('button', {
-                key: 'h-live-expand-plain',
-                type: 'button',
-                className: 'sw-cov-edbtn',
-                title: '将光标处变量转为当前项目纯文本，以便在超长文字中间手动换行',
-                onMouseDown: onDown,
-                onClick: () => triggerLiveExpandPlain(b),
-              }, '展开为纯文本')]
-              : []),
-          ]
-          : []),
-        h('span', { key: 'h-sep3', className: 'sw-cov-edsep' }),
-        renderMoveButtons(b),
-        h('button', {
-          key: 'h-del',
-          type: 'button',
-          className: 'sw-cov-edbtn danger',
-          onMouseDown: onDown,
-          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
-        }, '删除'),
-      ]),
+      renderBlockBar('标题编辑工具条', renderParaFormatControls(
+        b,
+        st,
+        align,
+        (patch) => updateBlock(b, { ...b, ...patch }),
+        {
+          showIndent: false,
+          blockKind: 'heading',
+          typeCode: 'heading:' + String(lv),
+          onTypeChange: (v) => switchBlockType(b, v),
+          moreMenuItems: renderCoverBlockMoreItems(b, b),
+          onDelete: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
+        },
+      )),
       isLiveLayout
         ? (prefix !== ''
           ? h('div', { style: { ...typoStyle, marginTop: 0, marginBottom: 0 } },
@@ -1296,8 +1278,12 @@ export function CoverInteractivePage(props: {
               onChange: (next) => updateBlock(b, { ...b, text: next }),
               onCommit: () => props.onSelect(null),
               onToast: props.onToast,
+              onToggleBold: () => updateBlock(b, { ...b, bold: !st.bold }),
+              onToggleItalic: () => updateBlock(b, { ...b, italic: !st.italic }),
+              onClearBlockFormat: () => updateBlock(b, { ...b, font: undefined, size: undefined, bold: undefined, italic: undefined, underline: undefined, strike: undefined, color: undefined }),
               onSetAlign: (al) => updateBlock(b, { ...b, align: al }),
-              allowJustify: false,
+              allowJustify: true,
+              onStepFontSize: (delta) => updateBlock(b, { ...b, size: stepFontSizePt(st.size, delta) }),
             }),
           )
           : h(CoverLiveEditable, {
@@ -1310,8 +1296,12 @@ export function CoverInteractivePage(props: {
             onChange: (next) => updateBlock(b, { ...b, text: next }),
             onCommit: () => props.onSelect(null),
             onToast: props.onToast,
+            onToggleBold: () => updateBlock(b, { ...b, bold: !st.bold }),
+            onToggleItalic: () => updateBlock(b, { ...b, italic: !st.italic }),
+            onClearBlockFormat: () => updateBlock(b, { ...b, font: undefined, size: undefined, bold: undefined, italic: undefined, underline: undefined, strike: undefined, color: undefined }),
             onSetAlign: (al) => updateBlock(b, { ...b, align: al }),
-            allowJustify: false,
+            allowJustify: true,
+            onStepFontSize: (delta) => updateBlock(b, { ...b, size: stepFontSizePt(st.size, delta) }),
           }))
         : h(CoverAutoTextarea, {
           value: b.text,
@@ -1323,26 +1313,44 @@ export function CoverInteractivePage(props: {
           style: { ...typoStyle, marginTop: 0, marginBottom: 0 },
           onChange: (next) => updateBlock(b, { ...b, text: next }),
           onCommit: () => props.onSelect(null),
+          onToggleBold: () => updateBlock(b, { ...b, bold: !st.bold }),
+          onToggleItalic: () => updateBlock(b, { ...b, italic: !st.italic }),
+          onClearBlockFormat: () => updateBlock(b, { ...b, font: undefined, size: undefined, bold: undefined, italic: undefined, underline: undefined, strike: undefined, color: undefined }),
           onSetAlign: (al) => updateBlock(b, { ...b, align: al }),
-          allowJustify: false,
+          allowJustify: true,
+          onStepFontSize: (delta) => updateBlock(b, { ...b, size: stepFontSizePt(st.size, delta) }),
         }),
     )
   }
 
   const renderCaptionBlock = (b: CoverCaptionBlock): unknown => {
     const cap = b.kind === 'figureCaption' ? props.format?.figureCaption : props.format?.tableCaption
-    const align = b.align ?? (cap?.align === 'both' ? 'center' : cap?.align) ?? 'center'
+    const st = resolveCoverTextStyle(b, {
+      font: cap?.font ?? props.format?.body.font ?? '黑体',
+      westFont: cap?.westFont ?? props.format?.body.westFont ?? 'Times New Roman',
+      size: cap?.size ?? 10.5,
+      bold: cap?.bold ?? false,
+      align: cap?.align === 'both' ? 'center' : (cap?.align ?? 'center'),
+      lineSpacing: 1.15,
+      spaceBefore: 4,
+      spaceAfter: 6,
+      firstLineIndent: 0,
+    })
+    const align = st.align
     const active = props.activeId === b.id
     const isLiveLayout = props.isLiveMode
-    const hasVars = tokenizeCoverLiveText(b.text).some((t) => t.kind === 'var')
+    const capDeco = textDecoOf(st.underline, st.strike)
     const typoStyle = {
-      ...(cap != null ? { fontFamily: cssFontFamily(cap.font, props.format?.body.westFont) } : {}),
-      fontSize: String(cap?.size ?? 10.5) + 'pt',
-      fontWeight: cap?.bold ? 700 : 400,
+      fontFamily: cssFontFamily(st.font, st.westFont),
+      fontSize: String(st.size) + 'pt',
+      fontWeight: st.bold ? 700 : 400,
+      ...(st.italic ? { fontStyle: 'italic' } : {}),
+      ...(capDeco != null ? { textDecoration: capDeco } : {}),
+      ...(st.color != null ? { color: st.color } : {}),
       textAlign: align === 'both' ? ('justify' as const) : align,
-      lineHeight: coverWordLineHeight(1.15),
-      marginTop: '4pt',
-      marginBottom: '6pt',
+      lineHeight: coverWordLineHeight(st.lineSpacing),
+      marginTop: String(st.spaceBefore) + 'pt',
+      marginBottom: String(st.spaceAfter) + 'pt',
     }
     if (!active) {
       return h('div', {
@@ -1350,76 +1358,34 @@ export function CoverInteractivePage(props: {
         className: 'sw-covline sw-cov-edblock',
         style: typoStyle,
         title: '点击编辑' + (b.kind === 'figureCaption' ? '图注' : '表注'),
-        onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(b.id) },
+        onClick: (e: MouseEvent) => {
+          e.stopPropagation()
+          if (applyFormatPainterToCoverBlock(b)) return
+          props.onSelect(b.id)
+        },
       }, b.text !== ''
         ? (isLiveLayout ? renderLiveRichDisplay(b.text, props.varResolver) : renderInlineRich(b.text))
         : '（空注）')
     }
-    const onDown = (e: MouseEvent): void => e.preventDefault()
     return h('div', {
       key: b.id,
       className: 'sw-cov-edwrap active' + (isLiveLayout ? ' is-live' : ''),
       onClick: (e: MouseEvent) => e.stopPropagation(),
     },
-      renderBlockBar('题注编辑工具条', [
-        renderTypeSelect(b, b.kind),
-        h('span', { key: 'cap-sep1', className: 'sw-cov-edsep' }),
-        ...ALIGN_OPTIONS.map((opt) => h('button', {
-          key: opt.align,
-          type: 'button',
-          className: 'sw-cov-edbtn' + (align === opt.align ? ' on' : ''),
-          title: opt.title,
-          onMouseDown: onDown,
-          onClick: () => updateBlock(b, { ...b, align: opt.align }),
-        }, opt.label)),
-        ...(isLiveLayout
-          ? [
-            h('span', { key: 'cap-sep-live', className: 'sw-cov-edsep' }),
-            h('button', {
-              key: 'cap-live-br',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在当前光标处插入段内软换行（同 Shift+Enter；光标在动态字段内也可直接字间换行并保留绑定）',
-              onMouseDown: onDown,
-              onClick: () => triggerLiveBreak(b),
-            }, '↵ 换行'),
-            h('button', {
-              key: 'cap-live-up',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在题注上方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockBefore(props.md, b, '【封面空行】')),
-            }, '↑ 空行'),
-            h('button', {
-              key: 'cap-live-dn',
-              type: 'button',
-              className: 'sw-cov-edbtn',
-              title: '在题注下方插入空行',
-              onMouseDown: onDown,
-              onClick: () => props.onChange(insertCoverBlockAfter(props.md, b, '【封面空行】')),
-            }, '↓ 空行'),
-            ...(hasVars
-              ? [h('button', {
-                key: 'cap-live-expand-plain',
-                type: 'button',
-                className: 'sw-cov-edbtn',
-                title: '将光标处变量转为当前项目纯文本，以便手动换行',
-                onMouseDown: onDown,
-                onClick: () => triggerLiveExpandPlain(b),
-              }, '展开为纯文本')]
-              : []),
-          ]
-          : []),
-        h('span', { key: 'cap-sep2', className: 'sw-cov-edsep' }),
-        h('button', {
-          key: 'cap-del',
-          type: 'button',
-          className: 'sw-cov-edbtn danger',
-          onMouseDown: onDown,
-          onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
-        }, '删除'),
-      ]),
+      renderBlockBar('题注编辑工具条', renderParaFormatControls(
+        b,
+        st,
+        align,
+        (patch) => updateBlock(b, { ...b, ...patch }),
+        {
+          showIndent: false,
+          blockKind: 'caption',
+          typeCode: b.kind,
+          onTypeChange: (v) => switchBlockType(b, v),
+          moreMenuItems: renderCoverBlockMoreItems(b, b),
+          onDelete: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
+        },
+      )),
       isLiveLayout
         ? h(CoverLiveEditable, {
           value: b.text,
@@ -1431,8 +1397,12 @@ export function CoverInteractivePage(props: {
           onChange: (next) => updateBlock(b, { ...b, text: next }),
           onCommit: () => props.onSelect(null),
           onToast: props.onToast,
+          onToggleBold: () => updateBlock(b, { ...b, bold: !st.bold }),
+          onToggleItalic: () => updateBlock(b, { ...b, italic: !st.italic }),
+          onClearBlockFormat: () => updateBlock(b, { ...b, font: undefined, size: undefined, bold: undefined, italic: undefined, underline: undefined, strike: undefined, color: undefined }),
           onSetAlign: (al) => updateBlock(b, { ...b, align: al }),
-          allowJustify: false,
+          allowJustify: true,
+          onStepFontSize: (delta) => updateBlock(b, { ...b, size: stepFontSizePt(st.size, delta) }),
         })
         : h(CoverAutoTextarea, {
           value: b.text,
@@ -1443,8 +1413,12 @@ export function CoverInteractivePage(props: {
           style: { ...typoStyle, marginTop: 0, marginBottom: 0 },
           onChange: (next) => updateBlock(b, { ...b, text: next }),
           onCommit: () => props.onSelect(null),
+          onToggleBold: () => updateBlock(b, { ...b, bold: !st.bold }),
+          onToggleItalic: () => updateBlock(b, { ...b, italic: !st.italic }),
+          onClearBlockFormat: () => updateBlock(b, { ...b, font: undefined, size: undefined, bold: undefined, italic: undefined, underline: undefined, strike: undefined, color: undefined }),
           onSetAlign: (al) => updateBlock(b, { ...b, align: al }),
-          allowJustify: false,
+          allowJustify: true,
+          onStepFontSize: (delta) => updateBlock(b, { ...b, size: stepFontSizePt(st.size, delta) }),
         }),
     )
   }
@@ -1498,7 +1472,7 @@ export function CoverInteractivePage(props: {
           h('button', {
             key: 'ft-del',
             type: 'button',
-            className: 'sw-cov-edbtn danger',
+            className: 'sw-be-btn danger',
             onMouseDown: (e: MouseEvent) => e.preventDefault(),
             onClick: () => { props.onChange(deleteCoverBlockSlice(props.md, b)); props.onSelect(null) },
           }, '删除'),
@@ -1559,13 +1533,13 @@ export function CoverInteractivePage(props: {
         h('span', { className: 'sw-cov-edlbl' }, '空行 ×' + String(n)),
         h('button', {
           type: 'button',
-          className: 'sw-cov-edbtn',
+          className: 'sw-be-btn',
           title: '增加一行空行',
           onClick: () => updateBlock(b, { ...b, count: Math.min(30, n + 1) }),
         }, '+'),
         h('button', {
           type: 'button',
-          className: 'sw-cov-edbtn',
+          className: 'sw-be-btn',
           title: n > 1 ? '减少一行空行' : '删除该空行',
           onClick: () => {
             if (n > 1) updateBlock(b, { ...b, count: n - 1 })
@@ -1574,7 +1548,7 @@ export function CoverInteractivePage(props: {
         }, '−'),
         h('button', {
           type: 'button',
-          className: 'sw-cov-edbtn danger',
+          className: 'sw-be-btn danger',
           onClick: () => props.onChange(deleteCoverBlockSlice(props.md, b)),
         }, '删除'),
       ),
@@ -1609,6 +1583,8 @@ export function CoverInteractivePage(props: {
     const active = props.activeId === b.id
     const styleLbl = b.tableStyle != null ? TABLE_STYLE_LABELS[b.tableStyle] : (b.borderless ? '无边框' : '')
     const effTblStyle = b.tableStyle ?? (b.borderless ? 'borderless' : undefined)
+    const tblIdx = props.allBlocks.findIndex((x) => x.id === b.id)
+    const hasTableCaption = tblIdx >= 0 && findCoverTableCaptionAboveIdx(props.allBlocks, tblIdx) >= 0
     if (active) {
       return h('div', {
         key: b.id,
@@ -1635,6 +1611,8 @@ export function CoverInteractivePage(props: {
           tableStyleOverride: effTblStyle,
           contentWidthCm,
           toolbarPortalTarget: props.toolbarPortalTarget,
+          hasTableCaption,
+          onAddTableCaption: () => handleAddOrFocusCoverTableCaption(b),
           onChange: (nextTbl) => {
             updateBlock(b, {
               ...b,
@@ -1690,14 +1668,29 @@ export function CoverInteractivePage(props: {
     className: 'sw-covslot-wrap',
     style: { width: String(slotW) + 'px' },
   },
+    props.onReplaceImage != null
+      ? h('input', {
+        ref: replaceImgInputRef,
+        type: 'file',
+        accept: 'image/png,image/jpeg,image/gif,image/webp,image/*',
+        style: { display: 'none' },
+        onChange: (e: { target: HTMLInputElement }) => {
+          const f = e.target.files?.[0]
+          e.target.value = ''
+          const target = replaceImgTargetRef.current
+          replaceImgTargetRef.current = null
+          if (f != null && target != null) void props.onReplaceImage?.(f, target)
+        },
+      })
+      : null,
     h('div', {
-      className: 'sw-covslot' + (overflow ? ' over' : ''),
+      className: a4PaperClassName('sw-covslot' + (overflow ? ' over' : '')),
       style: { width: String(slotW) + 'px', height: String(slotH) + 'px' },
       onClick: () => props.onSelect(null),
     },
       h('div', {
         ref: pageRef,
-        className: 'sw-covpage' + (landscape ? ' landscape' : ''),
+        className: a4PaperClassName('sw-covpage' + (formatPainter.mode !== 'off' ? ' is-format-painting' : ''), { landscape }),
         style: {
           ...(scale < 1 ? { transform: 'scale(' + String(scale) + ')' } : {}),
           padding: `${mTop}cm ${mRight}cm ${mBot}cm ${mLeft}cm`,
@@ -1760,7 +1753,7 @@ export function CoverInteractivePage(props: {
           ),
         h('div', { className: 'sw-covbody' },
           bodyBlocks.length === 0
-            ? h('div', { className: 'sw-cov-empty-page' }, '本页暂无内容，点击纸页下方按钮添加文字、表格或 AI 块')
+            ? h('div', { className: 'sw-cov-empty-page' }, '本页暂无内容，点击纸页下方按钮添加文字、表格或 AI段落')
             : bodyBlocks.map((b) => {
               let inner: unknown = null
               if (b.kind === 'text') inner = renderTextBlock(b)
@@ -1958,5 +1951,38 @@ export function CoverInteractivePage(props: {
         h('span', { className: 'sw-covbadge' }, pageBadge),
       ),
     ),
+    polishTarget != null && typeof document !== 'undefined' && document.body != null
+      ? createPortal(
+        h(PolishPopover, {
+          x: polishTarget.x,
+          y: polishTarget.y,
+          selectedText: polishTarget.selectedText,
+          scopeLabel: polishTarget.isPartial ? '选中文字' : '当前块',
+          dialog: props.dir,
+          toast: props.onToast,
+          onApply: (polishedText: string) => {
+            const target = polishTarget
+            setPolishTarget(null)
+            if (target.block.kind === 'ai') {
+              const cur = props.aiSlotValues?.[target.block.aiKey] ?? ''
+              const nextVal = target.isPartial && target.rangeStart != null && target.rangeEnd != null
+                ? cur.slice(0, target.rangeStart) + polishedText + cur.slice(target.rangeEnd)
+                : polishedText
+              props.onUpdateAiSlotValue?.(target.block.aiKey, nextVal)
+              props.onToast('已应用 AI 润色结果')
+              return
+            }
+            const cur = target.block.text
+            const nextText = target.isPartial && target.rangeStart != null && target.rangeEnd != null
+              ? cur.slice(0, target.rangeStart) + polishedText + cur.slice(target.rangeEnd)
+              : polishedText
+            updateBlock(target.block, { ...target.block, text: nextText })
+            props.onToast('已应用 AI 润色结果')
+          },
+          onClose: () => setPolishTarget(null),
+        }),
+        document.body,
+      )
+      : null,
   )
 }

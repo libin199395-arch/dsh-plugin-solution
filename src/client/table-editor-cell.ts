@@ -4,10 +4,10 @@
 import { createElement as h, useEffect, useRef } from 'react'
 import { domToInlineMd } from './blockparse.js'
 import { parseInlineRichRuns } from './doc-render.js'
-import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
 import { parseTsvClipboard, type MdTableStyle } from './mdtable.js'
 
-export const DEFAULT_TABLE_WIDTH_CM = 14.6
+export const DEFAULT_TABLE_WIDTH_CM = 14.66
 
 export const TABLE_STYLE_OPTIONS: Array<{ value: '' | MdTableStyle; label: string }> = [
   { value: '', label: '框线:默认' },
@@ -19,36 +19,10 @@ export const TABLE_STYLE_OPTIONS: Array<{ value: '' | MdTableStyle; label: strin
 
 export const TABLE_FONT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: '', label: '字体:默认' },
-  { value: '宋体', label: '宋体' },
-  { value: '仿宋', label: '仿宋' },
-  { value: '仿宋_GB2312', label: '仿宋_GB2312' },
-  { value: '黑体', label: '黑体' },
-  { value: '楷体', label: '楷体' },
-  { value: '楷体_GB2312', label: '楷体_GB2312' },
-  { value: '微软雅黑', label: '微软雅黑' },
-  { value: '等线', label: '等线' },
-  { value: 'Times New Roman', label: 'Times New Roman' },
+  ...WORD_ALL_FONT_OPTIONS.map((f) => ({ value: f, label: f })),
 ]
 
-const TABLE_FONT_SIZE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: '字号:默认' },
-  { value: '7.5', label: '六号 7.5pt' },
-  { value: '9', label: '小五 9pt' },
-  { value: '10', label: '10pt' },
-  { value: '10.5', label: '五号 10.5pt' },
-  { value: '11', label: '11pt' },
-  { value: '12', label: '小四 12pt' },
-  { value: '14', label: '四号 14pt' },
-  { value: '15', label: '小三 15pt' },
-  { value: '16', label: '三号 16pt' },
-  { value: '18', label: '小二 18pt' },
-  { value: '20', label: '20pt' },
-  { value: '22', label: '二号 22pt' },
-]
-
-export const TABLE_SIZE_SELECT_OPTIONS = TABLE_FONT_SIZE_OPTIONS
-  .filter((o) => o.value !== '')
-  .map((o) => ({ pt: Number(o.value), label: o.label }))
+export const TABLE_SIZE_SELECT_OPTIONS: ReadonlyArray<{ pt: number; label: string }> = WORD_FONT_SIZE_OPTIONS
 
 function escapeHtmlText(s: string): string {
   return s

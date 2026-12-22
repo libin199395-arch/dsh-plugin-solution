@@ -934,7 +934,7 @@ export function DeliverableModal(props: {
       }
       const genCount = Array.isArray(j.generatedKeys) ? j.generatedKeys.length : 0
       if (slotKey !== '') {
-        props.toast('已完成 AI 块「' + slotKey + '」重新生成')
+        props.toast('已完成 AI段落「' + slotKey + '」重新生成')
       } else {
         props.toast('已完成 AI 生成内容（' + String(genCount) + ' 块）')
       }
@@ -1041,7 +1041,7 @@ export function DeliverableModal(props: {
         h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
           newKind === 'ppt'
             ? '支持 16:9 / 16:10 / 4:3 画面比例与多套内置及自定义品牌主题，可按关联章节智能拆页生成或导入现有 PPT 在线编辑。'
-            : '默认走「自由排版（沿用文档自身格式）」，支持导入 Word 直编并随时插入表单变量、动态表格与 AI 块。'),
+            : '默认走「自由排版（沿用文档自身格式）」，支持导入 Word 直编并随时插入表单变量、动态表格与 AI段落。'),
       ),
       items.length > 0
         ? h('button', { type: 'button', className: 'sw-btn', onClick: () => setCreateOpen(false) }, '返回列表')
@@ -1379,7 +1379,7 @@ export function DeliverableModal(props: {
         },
           h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '空白文档'),
           h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '从简洁的标题与正文起步，不强套章节编号，随时插入表单变量、表格与 AI 块。'),
+            '从简洁的标题与正文起步，不强套章节编号，随时插入表单变量、表格与 AI段落。'),
         ),
         h('button', {
           type: 'button',
@@ -1395,7 +1395,7 @@ export function DeliverableModal(props: {
         },
           h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, 'AI 全文生成'),
           h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '预置 1 个覆盖全文的 AI 生成块，可直接填写提示词与依赖章节并一键生成。'),
+            '预置 1 个覆盖全文的 AI段落，可直接填写提示词与依赖章节并一键生成。'),
         ),
       ),
     ),
@@ -1785,7 +1785,7 @@ export function DeliverableModal(props: {
     badge: it.kind === 'ppt' ? 'PPT' : 'Word',
     sub: it.kind === 'ppt'
       ? ('PPT · ' + String(it.slideCount ?? 0) + ' 页')
-      : (it.aiSlots.length > 0 ? String(it.aiSlots.length) + ' 个 AI 块' : '自由排版'),
+      : (it.aiSlots.length > 0 ? String(it.aiSlots.length) + ' 个 AI段落' : '自由排版'),
   }))
 
   const filesBtn = h('button', {
@@ -1874,6 +1874,8 @@ export function DeliverableModal(props: {
   return h('div', { style: { display: 'contents' } }, h(TemplateDocWorkbench, {
     title: '配套材料管理',
     entityLabel: '配套材料',
+    projectDir: props.dir,
+    uploadId: selId !== '' ? selId : 'deliverable',
     onClose: props.onClose,
     onToast: props.toast,
     items: workbenchItems,

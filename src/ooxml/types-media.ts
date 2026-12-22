@@ -2,6 +2,7 @@
  * OOXML 排版规格契约、物理单位换算、PNG/JPEG/SVG 图像尺寸解析、行内富文本词法与 ZIP 打包器（docout 层）。
  */
 import { deflateRawSync, deflateSync } from 'node:zlib'
+import { WORD_AUTO_LINE_HEIGHT_RATIO } from '../doc-metrics.js'
 import { buildZip, crc32 } from '../zip.js'
 import {
   computeEmfAsymmetricCrop,
@@ -386,8 +387,8 @@ export const DEFAULT_WEST_FONT = 'Times New Roman'
 export const DEFAULT_BODY_FONT = '宋体'
 export const DEFAULT_HEADING_FONT = '黑体'
 export const DEFAULT_MARGINS: PageMarginsCm = { top: 2.54, bottom: 2.54, left: 3.17, right: 3.17 }
-/** Word 对黑体/宋体（SimHei/SimSun）在 w:lineRule="auto" 下的真实单倍行高比例（与 src/client/cover-render.ts 同源） */
-export const COVER_WORD_LH_RATIO = 1.29
+/** Word 对黑体/宋体（SimHei/SimSun）在 w:lineRule="auto" 下的真实单倍行高比例（与 src/doc-metrics.ts 同源） */
+export const COVER_WORD_LH_RATIO = WORD_AUTO_LINE_HEIGHT_RATIO
 
 export const HEADING_FALLBACKS: DocHeadingStyle[] = [
   { level: 1, font: '黑体', westFont: DEFAULT_WEST_FONT, size: 16, bold: true, align: 'center', before: 12, after: 12, line: 1.5, keepNext: true },
@@ -502,9 +503,9 @@ export function resolveImageSizeCm(
   const effInfo = isQuarter ? { widthPx: info.heightPx, heightPx: info.widthPx } : info
   const aspect = effInfo.widthPx > 0 && effInfo.heightPx > 0 ? effInfo.heightPx / effInfo.widthPx : 0.75
   const keep = spec.keepAspect !== false
-  const reqW = spec.widthPct != null && spec.widthPct > 0
-    ? contentWidthCm * (spec.widthPct / 100)
-    : (spec.width != null && spec.width > 0 ? spec.width : undefined)
+  const reqW = spec.width != null && spec.width > 0
+    ? spec.width
+    : (spec.widthPct != null && spec.widthPct > 0 ? contentWidthCm * (spec.widthPct / 100) : undefined)
   const reqH = spec.height != null && spec.height > 0 ? spec.height : undefined
 
   let w: number

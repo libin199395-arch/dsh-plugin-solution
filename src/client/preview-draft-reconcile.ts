@@ -116,8 +116,15 @@ export interface ReconcilableHistoryChange {
   afterMd: string
 }
 
+export interface ReconcilableHistoryTitleChange {
+  nodeId: string
+  beforeTitle: string
+  afterTitle: string
+}
+
 export interface ReconcilableHistoryEntry {
   changes: ReconcilableHistoryChange[]
+  titleChanges?: ReconcilableHistoryTitleChange[]
   beforeDeletedIds?: string[]
   afterDeletedIds?: string[]
   ts: number
@@ -136,6 +143,7 @@ export interface PartialSaveReconcileInput<
   drafts: Record<string, TDraft>
   submittedSnapshots: ReadonlyArray<SubmittedDraftSnapshot>
   savedKeys: ReadonlySet<string>
+  savedTitleIds?: ReadonlySet<string>
   savedSha1ByKey?: ReadonlyMap<string, string>
   removedIds?: ReadonlySet<string>
   undoStack: ReadonlyArray<THistory>
@@ -171,6 +179,14 @@ function isSameHistoryEntry(a: ReconcilableHistoryEntry, b: ReconcilableHistoryE
     const cb = b.changes[i]
     if (ca.key !== cb.key || ca.beforeMd !== cb.beforeMd || ca.afterMd !== cb.afterMd) return false
   }
+  const aTitles = a.titleChanges ?? []
+  const bTitles = b.titleChanges ?? []
+  if (aTitles.length !== bTitles.length) return false
+  for (let i = 0; i < aTitles.length; i += 1) {
+    const ta = aTitles[i]
+    const tb = bTitles[i]
+    if (ta.nodeId !== tb.nodeId || ta.beforeTitle !== tb.beforeTitle || ta.afterTitle !== tb.afterTitle) return false
+  }
   const aHasDel = a.beforeDeletedIds != null || a.afterDeletedIds != null
   const bHasDel = b.beforeDeletedIds != null || b.afterDeletedIds != null
   if (aHasDel !== bHasDel) return false
@@ -185,8 +201,9 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
   stack: ReadonlyArray<THistory>,
   savedKeys: ReadonlySet<string>,
   removedIds: ReadonlySet<string>,
+  savedTitleIds: ReadonlySet<string> = new Set(),
 ): { nextStack: THistory[]; changed: boolean } {
-  if (stack.length === 0 || (savedKeys.size === 0 && removedIds.size === 0)) {
+  if (stack.length === 0 || (savedKeys.size === 0 && removedIds.size === 0 && savedTitleIds.size === 0)) {
     return { nextStack: [...stack], changed: false }
   }
   let changed = false
@@ -198,6 +215,12 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
       (ch) => !savedKeys.has(ch.key) && !removedIds.has(ch.key) && ch.beforeMd !== ch.afterMd,
     )
     const changesModified = nextChanges.length !== origChanges.length
+
+    const origTitles = entry.titleChanges ?? []
+    const nextTitles = origTitles.filter(
+      (tc) => !savedTitleIds.has(tc.nodeId) && !removedIds.has(tc.nodeId) && tc.beforeTitle !== tc.afterTitle,
+    )
+    const titlesModified = nextTitles.length !== origTitles.length
 
     const hadDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
     let nextBeforeDel: string[] | undefined
@@ -223,17 +246,22 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
       }
     }
 
-    if (nextChanges.length === 0 && !hasRemainingDeletedDelta) {
+    if (nextChanges.length === 0 && nextTitles.length === 0 && !hasRemainingDeletedDelta) {
       changed = true
       continue
     }
 
     let candidate: THistory
-    if (changesModified || deletedModified) {
+    if (changesModified || titlesModified || deletedModified) {
       changed = true
       const cloned: ReconcilableHistoryEntry = {
         ...entry,
         changes: nextChanges,
+      }
+      if (nextTitles.length > 0) {
+        cloned.titleChanges = nextTitles
+      } else {
+        delete cloned.titleChanges
       }
       if (hasRemainingDeletedDelta) {
         cloned.beforeDeletedIds = nextBeforeDel
@@ -273,6 +301,7 @@ export function reconcilePartialSaveDraftsAndHistory<
 ): PartialSaveReconcileResult<TDraft, THistory> {
   const { drafts, submittedSnapshots, savedKeys, undoStack, redoStack } = input
   const removedIds = input.removedIds ?? new Set<string>()
+  const savedTitleIds = input.savedTitleIds ?? new Set<string>()
   const submittedByKey = new Map<string, string>()
   for (const snap of submittedSnapshots) {
     submittedByKey.set(snap.key, snap.submittedMd)
@@ -305,8 +334,8 @@ export function reconcilePartialSaveDraftsAndHistory<
     nextDrafts[key] = d
   }
 
-  const prunedUndo = pruneHistoryStackForSaved(undoStack, savedKeys, removedIds)
-  const prunedRedo = pruneHistoryStackForSaved(redoStack, savedKeys, removedIds)
+  const prunedUndo = pruneHistoryStackForSaved(undoStack, savedKeys, removedIds, savedTitleIds)
+  const prunedRedo = pruneHistoryStackForSaved(redoStack, savedKeys, removedIds, savedTitleIds)
 
   return {
     nextDrafts: draftsChanged ? nextDrafts : drafts,

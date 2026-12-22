@@ -377,7 +377,7 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
                 if (mode !== 'edit') setMode('edit')
                 canvasHandleRef.current?.openAiModal(true)
               },
-            }, aiSparkIconSvg(), 'AI 生成块'),
+            }, aiSparkIconSvg(), 'AI段落'),
           ),
         ),
         h('div', { className: 'sw-ftpl-inssec' },

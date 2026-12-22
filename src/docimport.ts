@@ -18,6 +18,16 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
+import {
+  extractDirectXmlChildren,
+  extractEffectiveDirectPropFromInner,
+  extractEffectiveOoxmlProp,
+  innerXmlOf,
+  mergeDeletedParaBreaks,
+  mergeDeletedParaBreaksInBlocks,
+  stripOoxmlPrChanges,
+  stripXmlBlocks,
+} from './docparse.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import type { ImageCropRect } from './ooxml.js'
 import { setCellShading } from './tablemerge.js'
@@ -603,7 +613,7 @@ function parseNumberingMap(numberingXml: string | null): NumberingInfo {
   if (numberingXml == null) {
     return { levelsByNumId, multiLevelNumIds, bulletNumIds, styleNumPr }
   }
-  const cleaned = numberingXml.replace(/<!--[\s\S]*?-->/g, '')
+  const cleaned = stripOoxmlPrChanges(numberingXml.replace(/<!--[\s\S]*?-->/g, ''))
   const abstractLevels = new Map<string, Map<number, NumberingLvlMeta>>()
   const absRe = /<w:abstractNum\b([^>]*)>([\s\S]*?)<\/w:abstractNum>/gi
   let am: RegExpExecArray | null
@@ -658,9 +668,10 @@ function isBulletAtLevel(numbering: NumberingInfo, numId: string, ilvl: number):
 function parseStylesMap(stylesXml: string | null): Map<string, StyleMeta> {
   const map = new Map<string, StyleMeta>()
   if (stylesXml == null) return map
+  const cleanedStyles = stripOoxmlPrChanges(stylesXml.replace(/<!--[\s\S]*?-->/g, ''))
   const styleRe = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/gi
   let m: RegExpExecArray | null
-  while ((m = styleRe.exec(stylesXml)) != null) {
+  while ((m = styleRe.exec(cleanedStyles)) != null) {
     const attrs = m[1]
     const body = m[2]
     const type = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '').toLowerCase()
@@ -669,10 +680,11 @@ function parseStylesMap(stylesXml: string | null): Map<string, StyleMeta> {
     if (id == null || id === '') continue
     const name = /<w:name\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1] ?? id
     const basedOn = /<w:basedOn\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]
-    const olRaw = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(body)?.[1]
+    const pPr = extractEffectiveDirectPropFromInner(body, 'w:pPr')
+    const pPrScope = pPr !== '' ? pPr : body
+    const olRaw = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPrScope)?.[1]
     const ol = olRaw != null ? Number(olRaw) : undefined
-    const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i.exec(body)?.[1] ?? body
-    const numPr = parseNumPr(pPr)
+    const numPr = parseNumPr(pPrScope)
     map.set(id, {
       name,
       ...(ol != null && Number.isInteger(ol) ? { outlineLvl: ol } : {}),
@@ -781,11 +793,12 @@ function headingLevelOfPPr(
   styleMap: ReadonlyMap<string, StyleMeta>,
   numbering: NumberingInfo,
 ): PPrHeadingInfo {
-  const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1] ?? ''
+  const effectivePPr = stripOoxmlPrChanges(pPr)
+  const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(effectivePPr)?.[1] ?? ''
   const styleName = styleMap.get(styleId)?.name ?? styleId
   const excludedStyle = isExcludedHeadingStyle(styleId) || isExcludedHeadingStyle(styleName)
 
-  const directNumPr = parseNumPr(pPr)
+  const directNumPr = parseNumPr(effectivePPr)
   let numId = directNumPr?.numId
   let ilvl = directNumPr?.ilvl
   let hasDirectIlvl = directNumPr?.ilvl != null
@@ -806,7 +819,7 @@ function headingLevelOfPPr(
 
   let level = 0
   let explicitBodyOutline = false
-  const directOl = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPr)?.[1]
+  const directOl = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(effectivePPr)?.[1]
   if (directOl != null) {
     const n = Number(directOl)
     if (Number.isInteger(n) && n >= 0 && n <= 8) level = n + 1
@@ -1029,7 +1042,7 @@ function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: bool
     const row: RawCell[] = []
     for (const tcXml of tcXmls) {
       const tcInner = innerXmlOf(tcXml)
-      const tcPr = extractDirectXmlChildren(tcInner, 'w:tcPr')[0] ?? ''
+      const tcPr = extractEffectiveDirectPropFromInner(tcInner, 'w:tcPr')
       const rawSpan = Number(/<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)?.[1] ?? '1')
       const span = Number.isInteger(rawSpan) && rawSpan > 1 ? rawSpan : 1
 
@@ -1050,7 +1063,7 @@ function parseTableXml(tblXml: string): { rows: string[][]; suspectedMerge: bool
       } else if (isVMergeCont) {
         row.push({ text: '【合并上】', isCont: true, shading: null })
       } else {
-        const pXmls = extractDirectXmlChildren(tcInner, 'w:p')
+        const pXmls = mergeDeletedParaBreaks(extractDirectXmlChildren(tcInner, 'w:p'))
         const parts: string[] = []
         for (const pXml of pXmls) {
           const runs = parseParagraphRunsXml(pXml)
@@ -1208,77 +1221,9 @@ function decodeXmlEntities(s: string): string {
   })
 }
 
-function extractDirectXmlChildren(parentXml: string, tagName: string): string[] {
-  const out: string[] = []
-  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
-  let depth = 0
-  let inStart = -1
-  let innerDepth = 0
-  let m: RegExpExecArray | null
-  while ((m = tagRe.exec(parentXml)) != null) {
-    const slash = m[1]
-    const name = m[2]
-    const selfClose = m[3]
-    if (inStart >= 0) {
-      if (slash === '' && selfClose === '') innerDepth += 1
-      else if (slash === '/') {
-        innerDepth -= 1
-        if (innerDepth === 0) {
-          out.push(parentXml.slice(inStart, m.index + m[0].length))
-          inStart = -1
-        }
-      }
-      continue
-    }
-    if (depth === 0 && slash === '' && name === tagName) {
-      if (selfClose === '/') out.push(m[0])
-      else { inStart = m.index; innerDepth = 1 }
-    } else if (slash === '' && selfClose === '') {
-      depth += 1
-    } else if (slash === '/' && depth > 0) {
-      depth -= 1
-    }
-  }
-  return out
-}
-
-function innerXmlOf(elXml: string): string {
-  const openEnd = elXml.indexOf('>')
-  const closeStart = elXml.lastIndexOf('</')
-  if (openEnd < 0 || closeStart <= openEnd) return ''
-  return elXml.slice(openEnd + 1, closeStart)
-}
-
-function stripXmlBlocks(xml: string, skipTags: ReadonlySet<string>): string {
-  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
-  let out = ''
-  let last = 0
-  let skipDepth = 0
-  let m: RegExpExecArray | null
-  while ((m = tagRe.exec(xml)) != null) {
-    const slash = m[1]
-    const name = m[2]
-    const selfClose = m[3]
-    if (skipDepth > 0) {
-      if (slash === '' && selfClose === '') skipDepth += 1
-      else if (slash === '/') {
-        skipDepth -= 1
-        if (skipDepth === 0) last = m.index + m[0].length
-      }
-      continue
-    }
-    if (slash === '' && skipTags.has(name)) {
-      out += xml.slice(last, m.index)
-      if (selfClose === '/') last = m.index + m[0].length
-      else skipDepth = 1
-    }
-  }
-  if (skipDepth === 0) out += xml.slice(last)
-  return out
-}
-
 const SKIP_PARA_SUBTREES = new Set(['w:pPr', 'w:del', 'w:moveFrom', 'mc:Fallback', 'w:txbxContent', 'w:drawing', 'w:pict'])
 const SKIP_RUN_SUBTREES = new Set(['w:rPr', 'w:drawing', 'w:pict', 'mc:Fallback', 'w:instrText', 'w:delText'])
+const SKIP_TXBX_OUTER = new Set(['mc:Fallback', 'w:del', 'w:moveFrom'])
 
 function parseOoxmlBool(attrs: string): boolean {
   const val = /\bw:val\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
@@ -1288,41 +1233,62 @@ function parseOoxmlBool(attrs: string): boolean {
   return s === '1' || s === 'true' || s === 'on'
 }
 
-/** 精确判断 `<w:rPr>` 是否加粗：显式 `<w:b w:val="0|false"/>` 为 false，`<w:b/>` / `1` / `true` 为 true */
-function isRunBold(rPr: string): boolean {
+/** 精确判断 `<w:rPr>` 是否加粗：先剥离 `*PrChange` 历史快照，显式 `<w:b w:val="0|false"/>` 为 false，`<w:b/>` / `1` / `true` 为 true */
+export function isRunBold(rPr: string): boolean {
   if (rPr === '') return false
-  const bMatch = /<w:b(?:\s([^>]*))?\/?>/.exec(rPr)
+  const effective = stripOoxmlPrChanges(rPr)
+  const bMatch = /<w:b(?:\s([^>]*))?\/?>/.exec(effective)
   if (bMatch != null) return parseOoxmlBool(bMatch[1] ?? '')
-  const bCsMatch = /<w:bCs(?:\s([^>]*))?\/?>/.exec(rPr)
+  const bCsMatch = /<w:bCs(?:\s([^>]*))?\/?>/.exec(effective)
   if (bCsMatch != null) return parseOoxmlBool(bCsMatch[1] ?? '')
   return false
 }
 
 function extractTextBoxElements(xml: string): Array<{ type: 'textbox'; text: string } | { type: 'table'; xml: string }> {
   if (!xml.includes('txbxContent')) return []
-  const cleaned = stripXmlBlocks(xml, new Set(['mc:Fallback', 'w:del', 'w:moveFrom']))
-  const tagRe = /<(\/?)w:txbxContent(?:\s[^<>]*?)?(\/?)>/g
+  // 跳过位于 <mc:Fallback>/<w:del>/<w:moveFrom> 内的已删或回退文本框，但保留有效文本框内部 <w:pPr><w:rPr><w:del/> 以支持合段
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
   const blocks: string[] = []
-  let depth = 0
+  let skipDepth = 0
+  let txbxDepth = 0
   let start = -1
   let m: RegExpExecArray | null
-  while ((m = tagRe.exec(cleaned)) != null) {
+  while ((m = tagRe.exec(xml)) != null) {
     const slash = m[1]
-    const selfClose = m[2]
-    if (slash === '' && selfClose === '') {
-      if (depth === 0) start = m.index + m[0].length
-      depth += 1
-    } else if (slash === '/' && depth > 0) {
-      depth -= 1
-      if (depth === 0 && start >= 0) {
-        blocks.push(cleaned.slice(start, m.index))
-        start = -1
+    const name = m[2]
+    const selfClose = m[3]
+    if (skipDepth > 0) {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/') skipDepth -= 1
+      continue
+    }
+    if (txbxDepth > 0) {
+      if (name === 'w:txbxContent') {
+        if (slash === '' && selfClose === '') txbxDepth += 1
+        else if (slash === '/') {
+          txbxDepth -= 1
+          if (txbxDepth === 0 && start >= 0) {
+            blocks.push(xml.slice(start, m.index))
+            start = -1
+          }
+        }
       }
+      continue
+    }
+    if (slash === '' && SKIP_TXBX_OUTER.has(name)) {
+      if (selfClose === '') skipDepth = 1
+    } else if (slash === '' && name === 'w:txbxContent' && selfClose === '') {
+      txbxDepth = 1
+      start = m.index + m[0].length
     }
   }
   const out: Array<{ type: 'textbox'; text: string } | { type: 'table'; xml: string }> = []
   for (const blk of blocks) {
-    const children = extractBodyDirectNodes(blk)
+    const children = mergeDeletedParaBreaksInBlocks(
+      extractBodyDirectNodes(blk),
+      (n) => n.tag === 'w:p',
+      (n, nextXml) => ({ ...n, xml: nextXml }),
+    )
     for (const child of children) {
       if (child.tag === 'w:p') {
         const runs = parseParagraphRunsXml(child.xml)
@@ -1377,7 +1343,7 @@ function parseParagraphRunsXml(pXml: string): AnnotatedRun[] {
   for (const runXml of runXmls) {
     const runInner = innerXmlOf(runXml)
     if (runInner === '') continue
-    const rPr = /<w:rPr\b[^>]*>([\s\S]*?)<\/w:rPr>/.exec(runInner)?.[1] ?? ''
+    const rPr = extractEffectiveDirectPropFromInner(runInner, 'w:rPr')
     const bold = isRunBold(rPr)
     const content = stripXmlBlocks(runInner, SKIP_RUN_SUBTREES)
     const tokRe = /<w:t\b[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/?>/g
@@ -1412,7 +1378,12 @@ export function readBodyRunsFromDocx(docxPath: string): Map<string, AnnotatedRun
   if (bodyClose < bodyStart) return null
   const bodyXml = cleaned.slice(bodyStart, bodyClose)
 
-  const paraXmls = extractDirectXmlChildren(bodyXml, 'w:p')
+  const directNodes = mergeDeletedParaBreaksInBlocks(
+    extractBodyDirectNodes(bodyXml),
+    (n) => n.tag === 'w:p',
+    (n, nextXml) => ({ ...n, xml: nextXml }),
+  )
+  const paraXmls = directNodes.filter((n) => n.tag === 'w:p').map((n) => n.xml)
   const map = new Map<string, AnnotatedRun[]>()
   for (let i = 0; i < paraXmls.length; i += 1) {
     const pXml = paraXmls[i]
@@ -1605,7 +1576,11 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const docRels = parseRelsMap(zip.readText('word/_rels/document.xml.rels'), 'word')
   const styleMap = parseStylesMap(zip.readText('word/styles.xml'))
   const numbering = parseNumberingMap(zip.readText('word/numbering.xml'))
-  const directNodes = extractBodyDirectNodes(bodyXml)
+  const directNodes = mergeDeletedParaBreaksInBlocks(
+    extractBodyDirectNodes(bodyXml),
+    (n) => n.tag === 'w:p',
+    (n, nextXml) => ({ ...n, xml: nextXml }),
+  )
 
   const warnings: string[] = []
   const elements: Element[] = []
@@ -1668,7 +1643,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
         }
       }
       elements.push({ path, type: 'paragraph', text })
-      const pPr = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/.exec(node.xml)?.[1] ?? ''
+      const pPr = extractEffectiveOoxmlProp(node.xml, 'w:pPr')
       const pInfo: ParaParseInfo = {
         ...headingLevelOfPPr(pPr, styleMap, numbering),
         line: pCount,

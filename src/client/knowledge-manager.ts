@@ -32,6 +32,7 @@ import {
   stripMarkdownForSpeech,
 } from './dshm-file.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { UnifiedDocRibbon, a4PaperClassName } from './unified-doc-shell.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
 import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
@@ -632,7 +633,6 @@ export function KnowledgeBaseModal(props: {
   const redoStackRef = useRef<string[]>([])
   const [, setHistTick] = useState(0)
   const editorFlushRef = useRef<(() => void) | null>(null)
-  const [ribbonSlotEl, setRibbonSlotEl] = useState<HTMLDivElement | null>(null)
 
   const [saving, setSaving] = useState(false)
   const [uploadingDoc, setUploadingDoc] = useState(false)
@@ -1951,97 +1951,90 @@ export function KnowledgeBaseModal(props: {
                   ),
                 ),
 
-                /* 2. 编辑态专属：标准 Word 丝带格式工具栏（与全局预览 / 编辑生成内容同款） */
-                editView === 'edit'
-                  ? h('div', { key: 'ribbon', className: 'sw-ed-ribbon', role: 'region', 'aria-label': '正文与表格格式工具栏' },
-                    h('div', { className: 'sw-ribbon-slot', 'data-sw-no-swipe-back': '1', ref: setRibbonSlotEl }),
-                    h('span', { className: 'sw-ribbon-div' }),
-                    h('div', { className: 'sw-ribbon-fixed-r' },
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: undoStackRef.current.length === 0,
-                        title: '撤销上一步编辑（Ctrl+Z）',
-                        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                        onClick: undoEdit,
-                      }, '↶ 撤销'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: redoStackRef.current.length === 0,
-                        title: '重做（Ctrl+Y）',
-                        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                        onClick: redoEdit,
-                      }, '↷ 重做'),
-                    ),
-                  )
-                  : null,
-
-                /* 5. 标准 A4 纸面工作区：浏览态 ArtPreview / 编辑态 RenderedBlockEditor 所见即所得 */
-                h('div', { key: 'work', className: 'sw-edwork' },
-                  editView === 'edit'
-                    ? h('div', { className: 'sw-edpane-prev is-paper-canvas' },
-                      h(RenderedBlockEditor, {
-                        value: editContent,
-                        onChange: applyContentEdit,
-                        flushRef: editorFlushRef,
-                        dir: 'kb:' + detail.meta.id,
-                        rev: assetRev,
-                        format: docFormat,
-                        toolbarPortalTarget: ribbonSlotEl,
-                        ...(isCompactMobile
-                          ? {}
-                          : {
-                            paperVisual: {
-                              enabled: true,
-                              initialOrientation: 'portrait',
-                              alwaysSheet: true,
-                              standalone: true,
-                              padStyle,
-                            },
-                          }),
-                        toast: props.toast,
-                        onSave: () => { void doSave() },
-                        onPreview: setZoomSrc,
-                        onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
-                          setTableModal({ initial: tbl, range })
-                        },
-                        onInsertTableAfter: (block: EditableBlock | null) => {
-                          setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
-                        },
-                        onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
-                        imgBusy: uploadingImg,
-                      }),
-                    )
-                    : h('div', {
-                      className: 'sw-edpane-prev' + (isCompactMobile ? '' : ' is-paper-canvas'),
-                      onDoubleClick: () => setEditView('edit'),
-                      title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
-                    },
-                      editContent.trim() === ''
-                        ? h('div', { className: 'sw-edpane-prev-empty' }, '当前知识内容为空，点击右上角「编辑」开始撰写')
-                        : isCompactMobile
-                          ? h(ArtPreview, {
-                            text: editContent,
-                            dir: 'kb:' + detail.meta.id,
-                            rev: assetRev,
-                            docFormat,
-                            onPreview: setZoomSrc,
-                          })
-                          : h('div', { className: 'sw-be-sheets standalone' },
-                            h('div', { className: 'sw-be-sheet', style: padStyle },
-                              h(ArtPreview, {
-                                text: editContent,
-                                dir: 'kb:' + detail.meta.id,
-                                rev: assetRev,
-                                docFormat,
-                                density: 'paper',
-                                onPreview: setZoomSrc,
-                              }),
+                /* 2. 编辑态专属：统一文档功能区（支持 4 档工具栏位置 + 水平拖滚箭头 + 清爽悬浮格式卡）与标准 A4 纸面 */
+                h(UnifiedDocRibbon, {
+                  key: 'kb-doc-ribbon',
+                  active: editView === 'edit',
+                  isMobile: isCompactMobile,
+                  variant: 'editor',
+                  canUndo: undoStackRef.current.length > 0,
+                  canRedo: redoStackRef.current.length > 0,
+                  onUndo: undoEdit,
+                  onRedo: redoEdit,
+                  ariaLabel: '正文与表格格式工具栏',
+                  slotAriaLabel: '正文与表格格式按钮区',
+                  floatAriaLabel: '自由悬浮格式工具栏',
+                  render: (ribbon) => [
+                  ribbon.topRibbonEl,
+                  h('div', { key: 'work', className: 'sw-edwork' },
+                    editView === 'edit'
+                      ? h('div', { className: 'sw-edpane-prev is-paper-canvas' },
+                        h(RenderedBlockEditor, {
+                          value: editContent,
+                          onChange: applyContentEdit,
+                          flushRef: editorFlushRef,
+                          dir: 'kb:' + detail.meta.id,
+                          rev: assetRev,
+                          format: docFormat,
+                          toolbarPortalTarget: ribbon.portalTarget,
+                          ...(isCompactMobile
+                            ? {}
+                            : {
+                              paperVisual: {
+                                enabled: true,
+                                initialPaperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
+                                initialOrientation: docFormat?.page?.orientation === 'landscape' ? 'landscape' : 'portrait',
+                                alwaysSheet: true,
+                                standalone: true,
+                                padStyle,
+                              },
+                            }),
+                          toast: props.toast,
+                          onSave: () => { void doSave() },
+                          onPreview: setZoomSrc,
+                          onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
+                            setTableModal({ initial: tbl, range })
+                          },
+                          onInsertTableAfter: (block: EditableBlock | null) => {
+                            setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
+                          },
+                          onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
+                          imgBusy: uploadingImg,
+                        }),
+                      )
+                      : h('div', {
+                        className: 'sw-edpane-prev' + (isCompactMobile ? '' : ' is-paper-canvas'),
+                        onDoubleClick: () => setEditView('edit'),
+                        title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
+                      },
+                        editContent.trim() === ''
+                          ? h('div', { className: 'sw-edpane-prev-empty' }, '当前知识内容为空，点击右上角「编辑」开始撰写')
+                          : isCompactMobile
+                            ? h(ArtPreview, {
+                              text: editContent,
+                              dir: 'kb:' + detail.meta.id,
+                              rev: assetRev,
+                              docFormat,
+                              onPreview: setZoomSrc,
+                            })
+                            : h('div', { className: 'sw-be-sheets standalone' },
+                              h('div', { className: a4PaperClassName('sw-be-sheet'), style: padStyle },
+                                h(ArtPreview, {
+                                  text: editContent,
+                                  dir: 'kb:' + detail.meta.id,
+                                  rev: assetRev,
+                                  docFormat,
+                                  density: 'paper',
+                                  onPreview: setZoomSrc,
+                                }),
+                              ),
                             ),
-                          ),
-                    ),
-                ),
+                      ),
+                  ),
+                  ribbon.bottomRibbonEl,
+                  ribbon.floatingCardEl,
+                ],
+                }),
               ],
           )
           : null,

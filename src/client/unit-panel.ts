@@ -957,6 +957,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
    */
   const [artBinary, setArtBinary] = useState(false)
   const [artBytes, setArtBytes] = useState(0)
+  const [artHeadingNum, setArtHeadingNum] = useState('')
+  const [artFigureOffset, setArtFigureOffset] = useState(0)
+  const [artTableOffset, setArtTableOffset] = useState(0)
   /** `/unit/instruction` 的同一套守卫（R4 P1-3：以后去掉 key 重挂载也不会把 A 节内容写进 B 节） */
   const instrReq = useRef(0)
   /**
@@ -1040,10 +1043,25 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     lastArtKeyRef.current = curArtKey
     if (nodeChanged) {
       setArt(null); setArtSha1(undefined); setArtErr(''); setArtBinary(false); setArtBytes(0)
+      setArtHeadingNum(''); setArtFigureOffset(0); setArtTableOffset(0)
     }
-    void apiGet<{ ok?: boolean; text?: string; sha1?: string; error?: string; truncated?: boolean; binary?: boolean; bytes?: number }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
+    void apiGet<{
+      ok?: boolean
+      text?: string
+      sha1?: string
+      error?: string
+      truncated?: boolean
+      binary?: boolean
+      bytes?: number
+      headingNum?: string
+      chapterFigureOffset?: number
+      chapterTableOffset?: number
+    }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
       .then((j) => {
         if (!alive) return
+        setArtHeadingNum(typeof j.headingNum === 'string' ? j.headingNum : '')
+        setArtFigureOffset(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? Math.max(0, Math.floor(j.chapterFigureOffset)) : 0)
+        setArtTableOffset(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? Math.max(0, Math.floor(j.chapterTableOffset)) : 0)
         if (j.ok === false) {
           setArt(null)
           setArtSha1(undefined)
@@ -2144,6 +2162,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         key: 'content-' + n.id,
         artifactBtn: null,
         n, primary, isForm, art, artSha1, artErr, artBinary, artBytes, formLabels,
+        headingNum: props.headingNum ?? (artHeadingNum !== '' ? artHeadingNum : undefined),
+        figureOffset: artFigureOffset,
+        tableOffset: artTableOffset,
         dir: props.dir, toast: props.toast,
         docFormat: props.docFormat ?? null,
         externalMediaRev: props.externalMediaRev,

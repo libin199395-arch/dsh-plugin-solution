@@ -21,9 +21,9 @@ import { dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
   AI_SLOT_OUTPUT_SCHEMA,
+  extractAiParagraphText,
   extractAiSlotsWithContext,
   fillAiSlotsInTemplate,
-  stripMarkdownCodeFence,
   type AiSlotSpec,
 } from './aislot.js'
 import { outputAbs as safeOutputAbs } from './artifact.js'
@@ -310,14 +310,7 @@ async function renderTemplateAndWrite(
       if (input.isAborted?.() === true || res.error === '已中止') {
         return failed('snippet', ['已中止'], outputAbs)
       }
-      const structuredText = res.structured != null
-        && typeof res.structured === 'object'
-        && !Array.isArray(res.structured)
-        && typeof (res.structured as Record<string, unknown>).text === 'string'
-        ? String((res.structured as Record<string, unknown>).text)
-        : ''
-      const rawOutput = structuredText.trim() !== '' ? structuredText : (typeof res.text === 'string' ? res.text : '')
-      const cleaned = stripMarkdownCodeFence(rawOutput)
+      const cleaned = extractAiParagraphText(res)
       if (res.ok && cleaned !== '') {
         slotValues[slot.key] = cleaned
         aiSlotsUsed.push(slot.key)

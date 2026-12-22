@@ -939,6 +939,228 @@ export function parseDocFile(filePath: string): ParseDocResult {
 
 /* ---------------- 5. 纯 TS .docx / .pptx 轻量文本与表格提取（OOXML） ---------------- */
 
+/** ECMA-376 OOXML 属性修订历史快照标签集合（终稿解析前必须整子树剥离） */
+export const OOXML_PR_CHANGE_TAGS: ReadonlySet<string> = new Set([
+  'w:pPrChange',
+  'w:rPrChange',
+  'w:tblPrChange',
+  'w:tblGridChange',
+  'w:trPrChange',
+  'w:tcPrChange',
+  'w:sectPrChange',
+  'w:numberingChange',
+])
+
+export function extractDirectXmlChildren(parentXml: string, tagName: string): string[] {
+  const out: string[] = []
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let depth = 0
+  let inStart = -1
+  let innerDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(parentXml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (inStart >= 0) {
+      if (slash === '' && selfClose === '') innerDepth += 1
+      else if (slash === '/') {
+        innerDepth -= 1
+        if (innerDepth === 0) {
+          out.push(parentXml.slice(inStart, m.index + m[0].length))
+          inStart = -1
+        }
+      }
+      continue
+    }
+    if (depth === 0 && slash === '' && name === tagName) {
+      if (selfClose === '/') out.push(m[0])
+      else { inStart = m.index; innerDepth = 1 }
+    } else if (slash === '' && selfClose === '') {
+      depth += 1
+    } else if (slash === '/' && depth > 0) {
+      depth -= 1
+    }
+  }
+  return out
+}
+
+export function innerXmlOf(elXml: string): string {
+  const openEnd = elXml.indexOf('>')
+  const closeStart = elXml.lastIndexOf('</')
+  if (openEnd < 0 || closeStart <= openEnd) return ''
+  return elXml.slice(openEnd + 1, closeStart)
+}
+
+export function stripXmlBlocks(xml: string, skipTags: ReadonlySet<string>): string {
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let out = ''
+  let last = 0
+  let skipDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(xml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (skipDepth > 0) {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/') {
+        skipDepth -= 1
+        if (skipDepth === 0) last = m.index + m[0].length
+      }
+      continue
+    }
+    if (slash === '' && skipTags.has(name)) {
+      out += xml.slice(last, m.index)
+      if (selfClose === '/') last = m.index + m[0].length
+      else skipDepth = 1
+    }
+  }
+  if (skipDepth === 0) out += xml.slice(last)
+  return out
+}
+
+/** 剥离全部 OOXML 属性修订历史快照子树（`*PrChange` / `w:numberingChange`），不影响正文 `<w:ins>`/`<w:del>` */
+export function stripOoxmlPrChanges(xml: string): string {
+  if (xml === '' || !xml.includes('Change')) return xml
+  return stripXmlBlocks(xml, OOXML_PR_CHANGE_TAGS)
+}
+
+/** 从元素内部 XML 提取直接子级属性块（如 `w:pPr`/`w:rPr`/`w:tcPr`/`w:tblPr`）的生效内部 XML（已剥离 `*PrChange`） */
+export function extractEffectiveDirectPropFromInner(innerXml: string, propTag: string): string {
+  if (innerXml === '') return ''
+  const direct = extractDirectXmlChildren(innerXml, propTag)[0]
+  if (direct == null) return ''
+  return stripOoxmlPrChanges(innerXmlOf(direct))
+}
+
+/** 从完整 XML 元素提取直接子级属性块的生效内部 XML（栈式平衡提取，严禁被内层 `*PrChange` 截断或嵌套文本框污染） */
+export function extractEffectiveOoxmlProp(elXml: string, propTag: string): string {
+  const inner = innerXmlOf(elXml)
+  if (inner === '') return ''
+  return extractEffectiveDirectPropFromInner(inner, propTag)
+}
+
+function stripDirectXmlChildren(parentInnerXml: string, tagName: string): string {
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let out = ''
+  let last = 0
+  let depth = 0
+  let skipDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(parentInnerXml)) != null) {
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (skipDepth > 0) {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/') {
+        skipDepth -= 1
+        if (skipDepth === 0) last = m.index + m[0].length
+      }
+      continue
+    }
+    if (depth === 0 && slash === '' && name === tagName) {
+      out += parentInnerXml.slice(last, m.index)
+      if (selfClose === '/') last = m.index + m[0].length
+      else skipDepth = 1
+    } else if (slash === '' && selfClose === '') {
+      depth += 1
+    } else if (slash === '/' && depth > 0) {
+      depth -= 1
+    }
+  }
+  if (skipDepth === 0) out += parentInnerXml.slice(last)
+  return out
+}
+
+/** ECMA-376 §17.13.5.15 / §17.13.5.22：检测段落生效 `<w:pPr><w:rPr>` 是否标记了已删除或移出的段落回车符 */
+export function hasDeletedParaMark(pXml: string): boolean {
+  if (!pXml.includes('<w:del') && !pXml.includes('<w:moveFrom')) return false
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
+  if (pPr === '' || (!pPr.includes('<w:del') && !pPr.includes('<w:moveFrom'))) return false
+  const pPrRPr = extractDirectXmlChildren(pPr, 'w:rPr')[0]
+  if (pPrRPr == null) return false
+  return /<w:(?:del|moveFrom)(?=[\s/>])/.test(innerXmlOf(pPrRPr))
+}
+
+function extractParaBodyWithoutPPr(pXml: string): string {
+  const inner = innerXmlOf(pXml)
+  if (inner === '') return ''
+  return stripDirectXmlChildren(inner, 'w:pPr')
+}
+
+function prependContentToPara(paraXml: string, prefixContent: string): string {
+  if (prefixContent === '') return paraXml
+  const openEnd = paraXml.indexOf('>')
+  if (openEnd < 0) return paraXml
+  if (paraXml[openEnd - 1] === '/') {
+    const openTag = paraXml.slice(0, openEnd - 1).trimEnd() + '>'
+    return openTag + prefixContent + '</w:p>'
+  }
+  const closeStart = paraXml.lastIndexOf('</')
+  if (closeStart <= openEnd) return paraXml
+  const openTag = paraXml.slice(0, openEnd + 1)
+  const closeTag = paraXml.slice(closeStart)
+  const inner = paraXml.slice(openEnd + 1, closeStart)
+  const directPPr = extractDirectXmlChildren(inner, 'w:pPr')[0]
+  if (directPPr != null) {
+    const rest = stripDirectXmlChildren(inner, 'w:pPr')
+    return openTag + directPPr + prefixContent + rest + closeTag
+  }
+  return openTag + prefixContent + inner + closeTag
+}
+
+/**
+ * 按 ECMA-376 §17.13.5.15 合并修订模式下「已删除段落回车符」的相邻 `<w:p>`：
+ *  - 丢弃被删回车符段落自身的 `<w:pPr>`，保留正文 runs/修订/图片/批注锚点并前置拼入紧随的下一个 `<w:p>`；
+ *  - 合并后的完整段落严格采用最终保留回车符的 `<w:p>` 的 `<w:pPr>`；
+ *  - 支持连续多个 `<w:p>` 链式合段；容器末尾或紧跟非 `<w:p>` 时原样保留不丢字。
+ */
+export function mergeDeletedParaBreaksInBlocks<T extends { xml: string }>(
+  blocks: readonly T[],
+  isPara: (item: T) => boolean,
+  withXml: (item: T, xml: string) => T,
+): T[] {
+  const out: T[] = []
+  let pendingContent = ''
+  for (let i = 0; i < blocks.length; i += 1) {
+    const cur = blocks[i]
+    if (!isPara(cur)) {
+      out.push(cur)
+      continue
+    }
+    const mergedXml = pendingContent !== '' ? prependContentToPara(cur.xml, pendingContent) : cur.xml
+    pendingContent = ''
+    const next = blocks[i + 1]
+    if (next != null && isPara(next) && hasDeletedParaMark(mergedXml)) {
+      pendingContent = extractParaBodyWithoutPPr(mergedXml)
+      continue
+    }
+    out.push(mergedXml === cur.xml ? cur : withXml(cur, mergedXml))
+  }
+  return out
+}
+
+export function mergeDeletedParaBreaks(paraXmls: readonly string[]): string[] {
+  if (paraXmls.length <= 1) return [...paraXmls]
+  const wrapped = paraXmls.map((xml) => ({ xml }))
+  return mergeDeletedParaBreaksInBlocks(
+    wrapped,
+    () => true,
+    (_item, xml) => ({ xml }),
+  ).map((item) => item.xml)
+}
+
+const SKIP_DOCX_INLINE_TAGS: ReadonlySet<string> = new Set([
+  'w:pPr',
+  'w:del',
+  'w:moveFrom',
+  'w:instrText',
+  'w:delText',
+  ...OOXML_PR_CHANGE_TAGS,
+])
+
 export type ExtractOoxmlMarkdownResult =
   | { ok: true; text: string; warnings: string[] }
   | { ok: false; error: string }
@@ -1025,13 +1247,16 @@ function extractOrderedWordBlocks(xml: string): Array<{ kind: 'p' | 'tbl'; xml: 
 function parseDocxHeadingStyleMap(stylesXml: string | undefined): Map<string, number> {
   const map = new Map<string, number>()
   if (stylesXml == null || stylesXml === '') return map
-  const styles = extractBalancedElements(stylesXml, 'w:style')
+  const cleanedStyles = stripOoxmlPrChanges(stylesXml.replace(/<!--[\s\S]*?-->/g, ''))
+  const styles = extractBalancedElements(cleanedStyles, 'w:style')
   for (const stXml of styles) {
     const idMatch = /\bw:styleId\s*=\s*["']([^"']+)["']/i.exec(stXml)
     if (idMatch == null) continue
     const styleId = idMatch[1].trim().toLowerCase()
     if (styleId === '') continue
-    const outlineMatch = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(stXml)
+    const pPr = extractEffectiveOoxmlProp(stXml, 'w:pPr')
+    const olScope = pPr !== '' ? pPr : stXml
+    const outlineMatch = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(olScope)
     if (outlineMatch != null) {
       const lvl = Number.parseInt(outlineMatch[1], 10) + 1
       if (lvl >= 1 && lvl <= 6) {
@@ -1057,13 +1282,14 @@ function detectDocxParagraphHeadingLevel(
   pXml: string,
   headingStyles: ReadonlyMap<string, number>,
 ): number {
-  const pPrMatch = /<w:pPr\b[^>]*>([\s\S]*?)<\/w:pPr>/i.exec(pXml)
-  if (pPrMatch == null) return 0
-  const pPr = pPrMatch[1]
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
+  if (pPr === '') return 0
   const outlineMatch = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPr)
   if (outlineMatch != null) {
-    const lvl = Number.parseInt(outlineMatch[1], 10) + 1
+    const raw = Number.parseInt(outlineMatch[1], 10)
+    const lvl = raw + 1
     if (lvl >= 1 && lvl <= 6) return lvl
+    if (raw >= 9) return 0
   }
   const styleMatch = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)
   if (styleMatch == null) return 0
@@ -1078,10 +1304,8 @@ function detectDocxParagraphHeadingLevel(
 }
 
 function extractWordInlineText(pXmlWithoutTextboxes: string): string {
-  // 去掉已删除修订（<w:del>）和域指令（<w:instrText>）
-  const cleaned = pXmlWithoutTextboxes
-    .replace(/<w:del\b[\s\S]*?<\/w:del>/gi, '')
-    .replace(/<w:instrText\b[\s\S]*?<\/w:instrText>/gi, '')
+  // 栈式去掉 <w:pPr>、已删除/移出修订（<w:del>/<w:moveFrom>）、属性修订历史与域指令（<w:instrText>）
+  const cleaned = stripXmlBlocks(pXmlWithoutTextboxes, SKIP_DOCX_INLINE_TAGS)
   const parts: string[] = []
   const tokenRe = /<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>|<w:(tab|br|cr)\b[^>]*\/?>/gi
   let m: RegExpExecArray | null
@@ -1110,8 +1334,7 @@ function renderDocxTableToMarkdown(
     const tcList = extractBalancedElements(trXml, 'w:tc')
     const cells: string[] = []
     for (const tcXml of tcList) {
-      const tcPrMatch = /<w:tcPr\b[^>]*>([\s\S]*?)<\/w:tcPr>/i.exec(tcXml)
-      const tcPr = tcPrMatch?.[1] ?? ''
+      const tcPr = extractEffectiveOoxmlProp(tcXml, 'w:tcPr')
       const gridSpanMatch = /<w:gridSpan\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(tcPr)
       const span = Math.max(1, Math.min(32, gridSpanMatch != null ? Number.parseInt(gridSpanMatch[1], 10) || 1 : 1))
       const vMergeMatch = /<w:vMerge\b([^>]*)\/?>/i.exec(tcPr)
@@ -1136,7 +1359,11 @@ function renderDocxContainerBlocks(
   insideCell = false,
 ): string[] {
   const blocks: string[] = []
-  const items = extractOrderedWordBlocks(containerXml)
+  const items = mergeDeletedParaBreaksInBlocks(
+    extractOrderedWordBlocks(containerXml),
+    (item) => item.kind === 'p',
+    (item, xml) => ({ ...item, xml }),
+  )
   for (const item of items) {
     if (item.kind === 'tbl') {
       const mdTbl = renderDocxTableToMarkdown(item.xml, headingStyles)

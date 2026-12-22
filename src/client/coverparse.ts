@@ -78,6 +78,8 @@ export interface CoverTextBlock extends CoverBlockBase {
   size?: number
   bold?: boolean
   italic?: boolean
+  underline?: boolean
+  strike?: boolean
   color?: string
   firstLineIndent?: number
   extraModifiers: string[]
@@ -122,16 +124,39 @@ export interface CoverHeadingBlock extends CoverBlockBase {
   kind: 'heading'
   level: number
   text: string
+  font?: string
+  westFont?: string
+  size?: number
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  strike?: boolean
+  color?: string
   align?: CoverBlockAlign
   spaceBefore?: number
   spaceAfter?: number
   lineSpacing?: number
+  firstLineIndent?: number
+  extraModifiers?: string[]
 }
 
 export interface CoverCaptionBlock extends CoverBlockBase {
   kind: 'figureCaption' | 'tableCaption'
   text: string
+  font?: string
+  westFont?: string
+  size?: number
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  strike?: boolean
+  color?: string
   align?: CoverBlockAlign
+  spaceBefore?: number
+  spaceAfter?: number
+  lineSpacing?: number
+  firstLineIndent?: number
+  extraModifiers?: string[]
 }
 
 export interface CoverFormTableBlock extends CoverBlockBase {
@@ -151,6 +176,8 @@ export interface CoverAiBlock extends CoverBlockBase {
   size?: number
   bold?: boolean
   italic?: boolean
+  underline?: boolean
+  strike?: boolean
   color?: string
   align?: CoverBlockAlign
   spaceBefore?: number
@@ -303,11 +330,11 @@ function parseWestFontToken(raw: string): string | null {
 }
 
 function parseSizeToken(raw: string): number | null {
-  const m = /^(?:字号|size)\s*[=:]\s*([\d.]+)\s*(pt|磅)?$/i.exec(raw.trim())
+  const m = /^(?:字号|fontSize|size)\s*[=:：]\s*([\d.]+)\s*(pt|磅)?$/i.exec(raw.trim())
   if (m == null) return null
   const n = Number(m[1])
   if (!Number.isFinite(n) || n <= 0) return null
-  return round1(Math.min(120, Math.max(6, n)))
+  return round1(Math.min(120, Math.max(5, n)))
 }
 
 function parseBoldToken(raw: string): boolean | null {
@@ -321,6 +348,20 @@ function parseItalicToken(raw: string): boolean | null {
   const t = raw.trim().toLowerCase()
   if (t === '斜体' || t === 'italic' || t === 'italic=true') return true
   if (t === '不斜体' || t === 'italic=false') return false
+  return null
+}
+
+function parseUnderlineToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '下划线' || t === 'underline' || t === 'underline=true' || t === 'u') return true
+  if (t === '无下划线' || t === '不下划线' || t === 'no-underline' || t === 'underline=false') return false
+  return null
+}
+
+function parseStrikeToken(raw: string): boolean | null {
+  const t = raw.trim().toLowerCase()
+  if (t === '删除线' || t === 'strike' || t === 'strikethrough' || t === 'strike=true' || t === 's') return true
+  if (t === '无删除线' || t === '不删除线' || t === 'no-strike' || t === 'strike=false') return false
   return null
 }
 
@@ -361,7 +402,7 @@ function parseFirstLineIndentToken(raw: string): number | null {
 
 function parseTableColWidthsMod(mods: string[]): number[] | undefined {
   for (const mod of mods) {
-    const m = /^(?:列宽|colWidths?)\s*[=:]\s*([0-9.,\s]+)$/i.exec(mod.trim())
+    const m = /^(?:列宽|colWidths?)\s*[=:：]\s*([0-9.,\s]+)$/i.exec(mod.trim())
     if (m == null) continue
     const arr = m[1].split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
     if (arr.length > 0) return arr.map((n) => round2(n))
@@ -371,7 +412,7 @@ function parseTableColWidthsMod(mods: string[]): number[] | undefined {
 
 function parseTableRowHeightsMod(mods: string[]): Array<number | null> | undefined {
   for (const mod of mods) {
-    const m = /^(?:行高|rowHeights?)\s*[=:]\s*([0-9.,\s-]+)$/i.exec(mod.trim())
+    const m = /^(?:行高|rowHeights?)\s*[=:：]\s*([0-9.,\s-]+)$/i.exec(mod.trim())
     if (m == null) continue
     const arr = m[1].split(',').map((s) => {
       const t = s.trim()
@@ -386,7 +427,7 @@ function parseTableRowHeightsMod(mods: string[]): Array<number | null> | undefin
 
 function parseTableFormulasMod(mods: string[]): TableFormulaMap | undefined {
   for (const mod of mods) {
-    const m = /^(?:公式|formulas?)\s*[=:]\s*(.+)$/i.exec(mod.trim())
+    const m = /^(?:公式|formulas?)\s*[=:：]\s*(.+)$/i.exec(mod.trim())
     if (m == null) continue
     const parsed = parseFormulaMapJson(m[1])
     if (parsed != null) return parsed
@@ -814,35 +855,6 @@ export function setCoverVarBreaks(
   return { text: changed ? serializeLiveTokensToMd(nextTokens) : raw, changed }
 }
 
-/**
- * 将模板中的指定第 `varIndex` 个变量（或传 `-1` 展开全部变量）替换为当前实值纯文本，
- * 保留已设置的 `#br=` 折行，绝不破坏同一段内未转换的其它 `{{...}}` 变量。
- */
-export function expandCoverVarToPlainText(
-  raw: string,
-  varIndex: number,
-  resolveVar: (key: string, fallback?: string) => string,
-): { text: string; changed: boolean } {
-  const tokens = tokenizeCoverLiveText(raw)
-  let seenVar = 0
-  let changed = false
-  const nextTokens: CoverLiveToken[] = tokens.map((tok) => {
-    if (tok.kind !== 'var') return tok
-    const idx = seenVar
-    seenVar += 1
-    if (varIndex < 0 || idx === varIndex) {
-      changed = true
-      const resolved = resolveVar(tok.key, tok.fallback)
-      const text = tok.breaks != null && tok.breaks.length > 0
-        ? applyVarLineBreaks(resolved, tok.breaks)
-        : resolved
-      return { kind: 'text', text }
-    }
-    return tok
-  })
-  return { text: serializeLiveTokensToMd(nextTokens), changed }
-}
-
 function encodeEdgeSpaces(s: string): string {
   return s
     .replace(/^ +/, (m) => '&nbsp;'.repeat(m.length))
@@ -922,7 +934,7 @@ export function parseAiSlotToken(line: string): { aiKey: string; prompt: string;
 
 /** 序列化 AI 生成块为 `{{ai: ...}}` 槽位文本 */
 export function serializeAiSlotToken(aiKey: string, prompt: string, deps: string[] = []): string {
-  const cleanKey = escapeAiField(aiKey) || 'AI块'
+  const cleanKey = escapeAiField(aiKey) || 'AI段落'
   const cleanPrompt = escapeAiField(prompt)
   const cleanDeps = deps.map((d) => d.trim()).filter((d) => d !== '')
   const segs: string[] = [cleanKey]
@@ -932,11 +944,13 @@ export function serializeAiSlotToken(aiKey: string, prompt: string, deps: string
 }
 
 function parseTableStyleMods(mods: string[], body = ''): CoverTableStyle | undefined {
-  for (const x of [...mods, body.trim()]) {
-    if (/^(?:无边框|无框|borderless|noborder)$/i.test(x)) return 'borderless'
+  for (const raw of [...mods, body.trim()]) {
+    const x = raw.trim().replace(/^(?:框线|边框|样式|style|tableStyle)\s*[=:：]\s*/i, '').trim()
+    if (x === '') continue
+    if (/^(?:无边框|无框线|无框|borderless|noborder)$/i.test(x)) return 'borderless'
     if (/^(?:三线表|三线|threeLine)$/i.test(x)) return 'threeLine'
     if (/^(?:外双内单|doubleOuter)$/i.test(x)) return 'doubleOuter'
-    if (/^(?:全网格|网格|grid)$/i.test(x)) return 'grid'
+    if (/^(?:全网格|网格|有边框|grid)$/i.test(x)) return 'grid'
   }
   return undefined
 }
@@ -1009,70 +1023,79 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
       continue
     }
 
-    // 1. 可选前置标记 `【封面表格|无边框/三线表/外双内单/全网格】` + 管道表
+    // 1. 可选前置标记 `【封面表格|...】`、`<!-- 表格|... -->` 或 `【表格|...】` + 管道表
     let tableStartIdx = i
     let borderless = false
     let tableStyle: CoverTableStyle | undefined
     const tm = MARK_RE.exec(trimmed)
-    if (tm != null) {
+    const tblCommentMeta = /^<!--\s*表格\s*[|｜](.+?)\s*-->$/.exec(trimmed)
+    let tblMetaMods: string[] | null = null
+    let tblMetaBody = ''
+    if (tblCommentMeta != null) {
+      tblMetaMods = tblCommentMeta[1].split(/[|｜]/).map((s) => s.trim()).filter((s) => s !== '')
+    } else if (tm != null) {
       const parts = tm[1].split(/[|｜]/).map((s) => s.trim()).filter((s) => s !== '')
       const headName = parts[0] ?? ''
-      if (headName === '封面表格') {
-        tableStyle = parseTableStyleMods(parts.slice(1), tm[2] ?? '')
-        borderless = tableStyle === 'borderless'
-        let fontSize: number | undefined
-        for (const mod of parts.slice(1)) {
-          const sz = parseSizeToken(mod)
-          if (sz != null) { fontSize = sz; break }
+      if (headName === '封面表格' || headName === '表格') {
+        tblMetaMods = parts.slice(1)
+        tblMetaBody = tm[2] ?? ''
+      }
+    }
+    if (tblMetaMods != null) {
+      tableStyle = parseTableStyleMods(tblMetaMods, tblMetaBody)
+      borderless = tableStyle === 'borderless'
+      let fontSize: number | undefined
+      for (const mod of tblMetaMods) {
+        const sz = parseSizeToken(mod)
+        if (sz != null) { fontSize = sz; break }
+      }
+      const colWidths = parseTableColWidthsMod(tblMetaMods)
+      const rowHeights = parseTableRowHeightsMod(tblMetaMods)
+      const formulas = parseTableFormulasMod(tblMetaMods)
+      // 向下找紧随其后的管道表（允许中间夹空行）
+      let k = i + 1
+      while (k < lines.length && lines[k].text.trim() === '') k += 1
+      if (isTableAt(lines, k)) {
+        const headerRaw = splitPipeRow(lines[k].text)
+        const sepRaw = splitPipeRow(lines[k + 1].text)
+        const dataRaw: string[][] = []
+        let j = k + 2
+        while (
+          j < lines.length &&
+          lines[j].text.trim() !== '' &&
+          lines[j].text.includes('|') &&
+          !MARK_RE.test(lines[j].text.trim())
+        ) {
+          dataRaw.push(splitPipeRow(lines[j].text))
+          j += 1
         }
-        const colWidths = parseTableColWidthsMod(parts.slice(1))
-        const rowHeights = parseTableRowHeightsMod(parts.slice(1))
-        const formulas = parseTableFormulasMod(parts.slice(1))
-        // 向下找紧随其后的管道表（允许中间夹空行）
-        let k = i + 1
-        while (k < lines.length && lines[k].text.trim() === '') k += 1
-        if (isTableAt(lines, k)) {
-          const headerRaw = splitPipeRow(lines[k].text)
-          const sepRaw = splitPipeRow(lines[k + 1].text)
-          const dataRaw: string[][] = []
-          let j = k + 2
-          while (
-            j < lines.length &&
-            lines[j].text.trim() !== '' &&
-            lines[j].text.includes('|') &&
-            !MARK_RE.test(lines[j].text.trim())
-          ) {
-            dataRaw.push(splitPipeRow(lines[j].text))
-            j += 1
-          }
-          const endIdx = j - 1
-          let cols = Math.max(headerRaw.length, sepRaw.length, 1)
-          for (const r of dataRaw) if (r.length > cols) cols = r.length
-          const headers = Array.from({ length: cols }, (_, c) => unescapeCell(headerRaw[c] ?? ''))
-          const aligns = parseAlignsFromSep(sepRaw, cols)
-          const rows = dataRaw.map((r) => Array.from({ length: cols }, (_, c) => unescapeCell(r[c] ?? '')))
-          const start = lines[tableStartIdx].start
-          const end = lines[endIdx].end
-          out.push({
-            kind: 'table',
-            id: nextId('tbl'),
-            start,
-            end,
-            raw: md.slice(start, end),
-            borderless,
-            ...(tableStyle != null ? { tableStyle } : {}),
-            ...(fontSize != null ? { fontSize } : {}),
-            ...(colWidths != null ? { colWidths } : {}),
-            ...(rowHeights != null ? { rowHeights } : {}),
-            ...(formulas != null ? { formulas } : {}),
-            headers,
-            aligns,
-            rows,
-            rawRows: [headerRaw, ...dataRaw],
-          })
-          i = endIdx
-          continue
-        }
+        const endIdx = j - 1
+        let cols = Math.max(headerRaw.length, sepRaw.length, 1)
+        for (const r of dataRaw) if (r.length > cols) cols = r.length
+        const headers = Array.from({ length: cols }, (_, c) => unescapeCell(headerRaw[c] ?? ''))
+        const aligns = parseAlignsFromSep(sepRaw, cols)
+        const rows = dataRaw.map((r) => Array.from({ length: cols }, (_, c) => unescapeCell(r[c] ?? '')))
+        const start = lines[tableStartIdx].start
+        const end = lines[endIdx].end
+        out.push({
+          kind: 'table',
+          id: nextId('tbl'),
+          start,
+          end,
+          raw: md.slice(start, end),
+          borderless,
+          ...(tableStyle != null ? { tableStyle } : {}),
+          ...(fontSize != null ? { fontSize } : {}),
+          ...(colWidths != null ? { colWidths } : {}),
+          ...(rowHeights != null ? { rowHeights } : {}),
+          ...(formulas != null ? { formulas } : {}),
+          headers,
+          aligns,
+          rows,
+          rawRows: [headerRaw, ...dataRaw],
+        })
+        i = endIdx
+        continue
       }
     }
 
@@ -1262,24 +1285,76 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
         continue
       }
 
-      // 3d-3) 标题1..9
-      const hm = HEADING_MARKER_RE.exec(markerName)
-      if (hm != null) {
-        const level = Number(hm[1])
+      const parseBlockStyleMods = (modList: string[], defaultPt: number) => {
+        let font: string | undefined
+        let westFont: string | undefined
+        let size: number | undefined
+        let bold: boolean | undefined
+        let italic: boolean | undefined
+        let underline: boolean | undefined
+        let strike: boolean | undefined
+        let color: string | undefined
         let align: CoverBlockAlign | undefined
         let spaceBefore: number | undefined
         let spaceAfter: number | undefined
         let lineSpacing: number | undefined
-        for (const m of mods) {
+        let firstLineIndent: number | undefined
+        const extraModifiers: string[] = []
+        for (const m of modList) {
+          const sz = parseSizeToken(m)
+          if (sz != null) size = sz
+        }
+        const refPt = size ?? defaultPt
+        for (const m of modList) {
+          const fn = parseFontToken(m)
+          if (fn != null) { font = fn; continue }
+          const wf = parseWestFontToken(m)
+          if (wf != null) { westFont = wf; continue }
+          if (parseSizeToken(m) != null) continue
+          const bd = parseBoldToken(m)
+          if (bd != null) { bold = bd; continue }
+          const it = parseItalicToken(m)
+          if (it != null) { italic = it; continue }
+          const ul = parseUnderlineToken(m)
+          if (ul != null) { underline = ul; continue }
+          const st = parseStrikeToken(m)
+          if (st != null) { strike = st; continue }
+          const cl = parseColorToken(m)
+          if (cl != null) { color = cl; continue }
           const a = parseAlignToken(m)
           if (a != null) { align = a; continue }
-          const sb = parseSpaceToken(m, 'before', 16)
+          const sb = parseSpaceToken(m, 'before', refPt)
           if (sb != null) { spaceBefore = sb; continue }
-          const sa = parseSpaceToken(m, 'after', 16)
+          const sa = parseSpaceToken(m, 'after', refPt)
           if (sa != null) { spaceAfter = sa; continue }
           const ls = parseLineSpacingToken(m)
           if (ls != null) { lineSpacing = ls; continue }
+          const ind = parseFirstLineIndentToken(m)
+          if (ind != null) { firstLineIndent = ind; continue }
+          extraModifiers.push(m)
         }
+        return {
+          ...(font != null ? { font } : {}),
+          ...(westFont != null ? { westFont } : {}),
+          ...(size != null ? { size } : {}),
+          ...(bold != null ? { bold } : {}),
+          ...(italic != null ? { italic } : {}),
+          ...(underline != null ? { underline } : {}),
+          ...(strike != null ? { strike } : {}),
+          ...(color != null ? { color } : {}),
+          ...(align != null ? { align } : {}),
+          ...(spaceBefore != null ? { spaceBefore } : {}),
+          ...(spaceAfter != null ? { spaceAfter } : {}),
+          ...(lineSpacing != null ? { lineSpacing } : {}),
+          ...(firstLineIndent != null ? { firstLineIndent } : {}),
+          ...(extraModifiers.length > 0 ? { extraModifiers } : {}),
+        }
+      }
+
+      // 3d-3) 标题1..9
+      const hm = HEADING_MARKER_RE.exec(markerName)
+      if (hm != null) {
+        const level = Number(hm[1])
         out.push({
           kind: 'heading',
           id: nextId('hd'),
@@ -1288,21 +1363,13 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
           raw: md.slice(span.start, span.end),
           level,
           text: decodeCoverSoftBreaks(bodyRaw.trim()),
-          ...(align != null ? { align } : {}),
-          ...(spaceBefore != null ? { spaceBefore } : {}),
-          ...(spaceAfter != null ? { spaceAfter } : {}),
-          ...(lineSpacing != null ? { lineSpacing } : {}),
+          ...parseBlockStyleMods(mods, 16),
         })
         continue
       }
 
       // 3d-4) 图注 / 表注
       if (markerName === '图注' || markerName === '表注') {
-        let align: CoverBlockAlign | undefined
-        for (const m of mods) {
-          const a = parseAlignToken(m)
-          if (a != null) align = a
-        }
         out.push({
           kind: markerName === '图注' ? 'figureCaption' : 'tableCaption',
           id: nextId(markerName === '图注' ? 'fc' : 'tc'),
@@ -1310,7 +1377,7 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
           end: span.end,
           raw: md.slice(span.start, span.end),
           text: decodeCoverSoftBreaks(bodyRaw.trim()),
-          ...(align != null ? { align } : {}),
+          ...parseBlockStyleMods(mods, 10.5),
         })
         continue
       }
@@ -1323,6 +1390,8 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
         let size: number | undefined
         let bold: boolean | undefined
         let italic: boolean | undefined
+        let underline: boolean | undefined
+        let strike: boolean | undefined
         let color: string | undefined
         let align: CoverBlockAlign | undefined
         let spaceBefore: number | undefined
@@ -1345,6 +1414,10 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
           if (bd != null) { bold = bd; continue }
           const it = parseItalicToken(m)
           if (it != null) { italic = it; continue }
+          const ul = parseUnderlineToken(m)
+          if (ul != null) { underline = ul; continue }
+          const st = parseStrikeToken(m)
+          if (st != null) { strike = st; continue }
           const cl = parseColorToken(m)
           if (cl != null) { color = cl; continue }
           const a = parseAlignToken(m)
@@ -1381,6 +1454,8 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
             ...(effSize != null ? { size: effSize } : {}),
             ...(effBold != null ? { bold: effBold } : {}),
             ...(italic != null ? { italic } : {}),
+            ...(underline != null ? { underline } : {}),
+            ...(strike != null ? { strike } : {}),
             ...(color != null ? { color } : {}),
             ...(effAlign != null ? { align: effAlign } : {}),
             ...(spaceBefore != null ? { spaceBefore } : {}),
@@ -1403,6 +1478,8 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
           ...(effSize != null ? { size: effSize } : {}),
           ...(effBold != null ? { bold: effBold } : {}),
           ...(italic != null ? { italic } : {}),
+          ...(underline != null ? { underline } : {}),
+          ...(strike != null ? { strike } : {}),
           ...(color != null ? { color } : {}),
           ...(effAlign != null ? { align: effAlign } : {}),
           ...(spaceBefore != null ? { spaceBefore } : {}),
@@ -1438,6 +1515,8 @@ function buildParaStyleMods(b: {
   size?: number
   bold?: boolean
   italic?: boolean
+  underline?: boolean
+  strike?: boolean
   color?: string
   align?: CoverBlockAlign
   spaceBefore?: number
@@ -1453,6 +1532,8 @@ function buildParaStyleMods(b: {
   if (b.bold === true) mods.push('加粗')
   else if (b.bold === false) mods.push('常规')
   if (b.italic === true) mods.push('斜体')
+  if (b.underline === true) mods.push('下划线')
+  if (b.strike === true) mods.push('删除线')
   if (b.color != null && b.color.trim() !== '') mods.push('颜色=' + b.color.trim())
   if (b.align != null) mods.push(coverAlignLabel(b.align))
   if (b.spaceBefore != null) mods.push('段前=' + String(b.spaceBefore) + 'pt')
@@ -1513,17 +1594,12 @@ export function serializeCoverBlock(b: CoverBlock): string {
   }
   if (b.kind === 'heading') {
     const lv = Math.max(1, Math.min(9, b.level || 1))
-    const mods: string[] = []
-    if (b.align != null) mods.push(coverAlignLabel(b.align))
-    if (b.spaceBefore != null) mods.push('段前=' + String(b.spaceBefore) + 'pt')
-    if (b.spaceAfter != null) mods.push('段后=' + String(b.spaceAfter) + 'pt')
-    if (b.lineSpacing != null) mods.push('行距=' + String(b.lineSpacing))
+    const mods = buildParaStyleMods(b)
     return '【标题' + String(lv) + (mods.length > 0 ? '|' + mods.join('|') : '') + '】' + encodeCoverSoftBreaks(b.text)
   }
   if (b.kind === 'figureCaption' || b.kind === 'tableCaption') {
     const marker = b.kind === 'figureCaption' ? '图注' : '表注'
-    const mods: string[] = []
-    if (b.align != null) mods.push(coverAlignLabel(b.align))
+    const mods = buildParaStyleMods(b)
     return '【' + marker + (mods.length > 0 ? '|' + mods.join('|') : '') + '】' + encodeCoverSoftBreaks(b.text)
   }
   if (b.kind === 'table') {
@@ -1808,4 +1884,86 @@ export function moveCoverBlock(
   return pos === 'after'
     ? insertCoverBlockAfter(removed, to, from.raw)
     : insertCoverBlockBefore(removed, to, from.raw)
+}
+
+export type CoverCaptionActionResult =
+  | { action: 'focus'; targetIdx: number; targetId: string; selectText: string }
+  | { action: 'insert'; nextMd: string; targetIdx: number; targetId: string; selectText: string }
+
+/** 检查封面/配套材料图片块相邻（优先正下方，兼容正上方前置图注）是否已有 figureCaption */
+export function findAdjacentCoverFigureCaptionIdx(blocks: ReadonlyArray<CoverBlock>, imgIdx: number): number {
+  if (imgIdx < 0 || imgIdx >= blocks.length) return -1
+  if (blocks[imgIdx + 1]?.kind === 'figureCaption') return imgIdx + 1
+  if (blocks[imgIdx - 1]?.kind === 'figureCaption') return imgIdx - 1
+  return -1
+}
+
+/** 检查封面/配套材料表格块紧邻正上方是否已有 tableCaption */
+export function findCoverTableCaptionAboveIdx(blocks: ReadonlyArray<CoverBlock>, tblIdx: number): number {
+  if (tblIdx <= 0 || tblIdx >= blocks.length) return -1
+  return blocks[tblIdx - 1]?.kind === 'tableCaption' ? tblIdx - 1 : -1
+}
+
+/** 封面/配套材料图片一键「+ 图注 / 编辑图注」：已有紧邻图注直接聚焦，否则在图片正下方插入 `【图注】图名` */
+export function resolveCoverFigureCaptionAction(
+  md: string,
+  blocks: ReadonlyArray<CoverBlock>,
+  imgIdx: number,
+): CoverCaptionActionResult | null {
+  const blk = blocks[imgIdx]
+  if (blk == null || blk.kind !== 'image') return null
+  const existingIdx = findAdjacentCoverFigureCaptionIdx(blocks, imgIdx)
+  if (existingIdx >= 0) {
+    const existing = blocks[existingIdx] as CoverCaptionBlock
+    return {
+      action: 'focus',
+      targetIdx: existingIdx,
+      targetId: existing.id,
+      selectText: existing.text,
+    }
+  }
+  const nextMd = insertCoverBlockAfter(md, blk, '【图注】图名')
+  const reparsed = parseCoverBlocks(nextMd)
+  const insertedIdx = reparsed.findIndex((b) => b.kind === 'figureCaption' && b.start >= blk.end)
+  const safeIdx = insertedIdx >= 0 ? insertedIdx : imgIdx + 1
+  const inserted = reparsed[safeIdx]
+  return {
+    action: 'insert',
+    nextMd,
+    targetIdx: safeIdx,
+    targetId: inserted?.id ?? '',
+    selectText: '图名',
+  }
+}
+
+/** 封面/配套材料表格一键「+ 表注 / 编辑表注」：正上方已有表注直接聚焦，否则在表格正上方插入 `【表注】表名` */
+export function resolveCoverTableCaptionAction(
+  md: string,
+  blocks: ReadonlyArray<CoverBlock>,
+  tblIdx: number,
+): CoverCaptionActionResult | null {
+  const blk = blocks[tblIdx]
+  if (blk == null || blk.kind !== 'table') return null
+  const existingIdx = findCoverTableCaptionAboveIdx(blocks, tblIdx)
+  if (existingIdx >= 0) {
+    const existing = blocks[existingIdx] as CoverCaptionBlock
+    return {
+      action: 'focus',
+      targetIdx: existingIdx,
+      targetId: existing.id,
+      selectText: existing.text,
+    }
+  }
+  const nextMd = insertCoverBlockBefore(md, blk, '【表注】表名')
+  const reparsed = parseCoverBlocks(nextMd)
+  const insertedIdx = reparsed.findIndex((b) => b.kind === 'tableCaption' && b.start >= blk.start)
+  const safeIdx = insertedIdx >= 0 ? insertedIdx : tblIdx
+  const inserted = reparsed[safeIdx]
+  return {
+    action: 'insert',
+    nextMd,
+    targetIdx: safeIdx,
+    targetId: inserted?.id ?? '',
+    selectText: '表名',
+  }
 }
