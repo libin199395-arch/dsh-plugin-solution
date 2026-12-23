@@ -394,6 +394,8 @@ export interface DocGenCtx {
   readBaseline?: (nodeId: string, rel: string) => string | null
   /** 修订留痕元数据（作者/时间） */
   revisionMeta?: OoxmlRevisionMeta
+  /** 可选单节点 Markdown 解析缓存包装（未提供时默认直调 parseBodyMarkdown） */
+  parseBody?: (text: string, opts: { baseLevel?: number; rel?: string; nodeId?: string }) => ParsedBody
 }
 
 /**
@@ -748,7 +750,9 @@ function buildDocSpecCore(
         ...(safeMergedParentId != null ? { mergedParentId: safeMergedParentId } : {}),
       }
     }
-    const parsed = parseBodyMarkdown(text, { baseLevel: nodeLevel })
+    const parsed = ctx.parseBody != null
+      ? ctx.parseBody(text, { baseLevel: nodeLevel, rel, nodeId: it.id })
+      : parseBodyMarkdown(text, { baseLevel: nodeLevel })
     const sectionPrefix = formatSectionWarnPrefix(it.title, hNum)
     for (const w of parsed.warnings) warn(`${sectionPrefix}${w}`)
     let nodeBlocks: DocBlock[] = parsed.blocks

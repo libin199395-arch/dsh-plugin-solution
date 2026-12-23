@@ -2587,4 +2587,8 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-pcfg-model-row:hover{background:#202025}
 [data-sw-theme="dark"] .sw-pcfg-model-reset{background:#232329;border-color:#3a3a44;color:#e4e4e7}
 [data-sw-theme="dark"] .sw-pcfg-model-reset:hover:not(:disabled){background:#2d2d35;border-color:#52525e;color:#ffffff}
+
+/* 合稿全文预览光标锚点 1.2s 脉冲高亮深色模式兼容 */
+[data-sw-theme="dark"] .sw-ap-anchor-pulse:not(.sw-ap-page){animation:sw-ap-anchor-pulse-kf 1.2s ease-out both}
+[data-sw-theme="dark"] .sw-ap-page.sw-ap-anchor-pulse{animation:sw-ap-page-anchor-pulse-kf 1.2s ease-out both}
 `

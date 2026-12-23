@@ -546,6 +546,55 @@ export function splitParaAtAtomIndex(
   }
 }
 
+export const PARA_LAYOUT_CACHE_MAX = 80_000
+const PARA_LAYOUT_CACHE_EVICT_BATCH = 10_000
+const PARA_LAYOUT_CACHE = new Map<string, readonly ParaVisualLine[]>()
+
+function buildParaLayoutCacheKey(
+  text: string,
+  contentW: number,
+  fontSizePx: number,
+  firstIndentChars: number,
+  opts?: ParaMeasureOpts,
+): string {
+  const safeFontPx = Number.isFinite(fontSizePx) && fontSizePx > 0 ? fontSizePx : 16
+  const safeContentW = Math.max(safeFontPx * 1.5, Number.isFinite(contentW) ? contentW : 604)
+  const safeIndent = Math.max(0, Number.isFinite(firstIndentChars) ? firstIndentChars : 0)
+  const fontFamily = opts?.fontFamily != null && opts.fontFamily.trim() !== ''
+    ? opts.fontFamily
+    : DEFAULT_MEASURE_FONT_FAMILY
+  const fontSizePt = opts?.fontSizePt != null && Number.isFinite(opts.fontSizePt) && opts.fontSizePt > 0
+    ? String(opts.fontSizePt)
+    : ''
+  return `${safeContentW}|${safeFontPx}|${safeIndent}|${fontSizePt}|${fontFamily}\0${text}`
+}
+
+function getCachedParaLayoutLines(
+  text: string,
+  contentW: number,
+  fontSizePx: number,
+  firstIndentChars: number,
+  opts?: ParaMeasureOpts,
+): readonly ParaVisualLine[] {
+  if (opts?.measureWidthPx != null) {
+    return layoutParaAtoms(parseParaAtoms(text), contentW, fontSizePx, firstIndentChars, opts)
+  }
+  const key = buildParaLayoutCacheKey(text, contentW, fontSizePx, firstIndentChars, opts)
+  const cached = PARA_LAYOUT_CACHE.get(key)
+  if (cached != null) return cached
+  const computed = layoutParaAtoms(parseParaAtoms(text), contentW, fontSizePx, firstIndentChars, opts)
+  if (PARA_LAYOUT_CACHE.size >= PARA_LAYOUT_CACHE_MAX) {
+    let removed = 0
+    for (const oldKey of PARA_LAYOUT_CACHE.keys()) {
+      PARA_LAYOUT_CACHE.delete(oldKey)
+      removed += 1
+      if (removed >= PARA_LAYOUT_CACHE_EVICT_BATCH) break
+    }
+  }
+  PARA_LAYOUT_CACHE.set(key, computed)
+  return computed
+}
+
 /**
  * 按真实富文本可见 Run、Canvas（或校准无膨胀系数 Node 回退）字宽与 Word 标准 `<w:kinsoku/>` 避头尾规则逐行排版。
  * 供 `estimateParaLines` 与 `splitParaAtLines` 同源复用，确保行数估算与跨页断行 100% 一致。
@@ -557,8 +606,8 @@ export function layoutParaLines(
   firstIndentChars: number,
   opts?: ParaMeasureOpts,
 ): ParaVisualLine[] {
-  const atoms = parseParaAtoms(text)
-  return layoutParaAtoms(atoms, contentW, fontSizePx, firstIndentChars, opts)
+  const lines = getCachedParaLayoutLines(text, contentW, fontSizePx, firstIndentChars, opts)
+  return opts?.measureWidthPx != null ? (lines as ParaVisualLine[]) : lines.slice()
 }
 
 function layoutParaAtoms(
@@ -699,7 +748,7 @@ export function estimateParaLines(
   firstIndentChars: number,
   opts?: ParaMeasureOpts,
 ): number {
-  return layoutParaLines(text, contentW, fontSizePx, firstIndentChars, opts).length
+  return getCachedParaLayoutLines(text, contentW, fontSizePx, firstIndentChars, opts).length
 }
 
 /**
@@ -749,13 +798,15 @@ export function splitParaAtLines(
 
 let offscreenHost: HTMLDivElement | null = null
 
-const TABLE_MEASURE_CACHE_MAX = 400
-const HEADING_MEASURE_CACHE_MAX = 500
-const PARA_MEASURE_CACHE_MAX = 1000
+export const TABLE_MEASURE_CACHE_MAX = 8_000
+export const HEADING_MEASURE_CACHE_MAX = 20_000
+export const PARA_MEASURE_CACHE_MAX = 80_000
+export const PARA_SPLIT_CACHE_MAX = 20_000
 
 const TABLE_MEASURE_CACHE = new Map<string, TableRowMeasureResult>()
 const HEADING_MEASURE_CACHE = new Map<string, number>()
 const PARA_MEASURE_CACHE = new Map<string, number>()
+const PARA_SPLIT_CACHE = new Map<string, (ParaSplitResult & { firstHeightPx?: number }) | null>()
 
 function lruGet<V>(map: Map<string, V>, key: string): V | undefined {
   const val = map.get(key)
@@ -775,11 +826,88 @@ function lruSet<V>(map: Map<string, V>, key: string, val: V, max: number): void 
   map.set(key, val)
 }
 
-/** 清理离屏 DOM 测量缓存（供单测或字体变更时主动失效） */
+/** 清理离屏 DOM 测量与段落折行缓存（供单测或字体变更时主动失效） */
 export function clearLayoutMeasureCaches(): void {
   TABLE_MEASURE_CACHE.clear()
   HEADING_MEASURE_CACHE.clear()
   PARA_MEASURE_CACHE.clear()
+  PARA_SPLIT_CACHE.clear()
+  PARA_LAYOUT_CACHE.clear()
+}
+
+/** 返回离屏 DOM 测量与段落折行各 LRU 缓存当前条数（供监控与单测校验） */
+export function getLayoutMeasureCacheStats(): {
+  table: number
+  heading: number
+  para: number
+  paraSplit: number
+  paraLayout: number
+} {
+  return {
+    table: TABLE_MEASURE_CACHE.size,
+    heading: HEADING_MEASURE_CACHE.size,
+    para: PARA_MEASURE_CACHE.size,
+    paraSplit: PARA_SPLIT_CACHE.size,
+    paraLayout: PARA_LAYOUT_CACHE.size,
+  }
+}
+
+export interface ParaMeasureKeyInput {
+  contentW: number
+  fontFamily: string
+  fontSizePt: number
+  lineHeightCss: string
+  firstIndentChars: number
+  align?: string
+  splitBottom?: boolean
+  text: string
+}
+
+/** 构造段落离屏 DOM 高度缓存唯一键（单测与批量预测 100% 同源，零碰撞） */
+export function paraMeasureCacheKey(input: ParaMeasureKeyInput): string {
+  const effIndent = Math.max(0, input.firstIndentChars)
+  const effAlign = input.align ?? 'justify'
+  return `${Math.round(input.contentW * 10)}|${input.fontFamily}|${input.fontSizePt}|${input.lineHeightCss}|${effIndent}|${effAlign}|${input.splitBottom === true ? '1' : '0'}\0${input.text}`
+}
+
+export interface HeadingMeasureKeyInput {
+  contentW: number
+  fontFamily: string
+  fontSizePt: number
+  bold?: boolean
+  lineHeightCss: string
+  text: string
+  prefix?: string
+}
+
+/** 构造标题离屏 DOM 高度缓存唯一键（单测与批量预测 100% 同源，零碰撞） */
+export function headingMeasureCacheKey(input: HeadingMeasureKeyInput): string {
+  const fullText = (input.prefix ?? '') + input.text
+  return `${Math.round(input.contentW * 10)}|${input.fontFamily}|${input.fontSizePt}|${input.bold === false ? '400' : '700'}|${input.lineHeightCss}\0${fullText}`
+}
+
+export interface ParaSplitKeyInput {
+  contentW: number
+  fontFamily: string
+  fontSizePt: number
+  lineHeightCss: string
+  lineHeightPx?: number
+  firstIndentChars: number
+  align?: string
+  maxLines: number
+  minRestLines?: number
+  text: string
+}
+
+/** 构造跨页段落切分结果缓存唯一键（覆盖全部样式与行限维度） */
+export function paraSplitCacheKey(input: ParaSplitKeyInput): string {
+  const effIndent = Math.max(0, input.firstIndentChars)
+  const effAlign = input.align ?? 'justify'
+  const minRest = Math.max(1, input.minRestLines ?? 2)
+  const lhPxTag = input.lineHeightPx != null && Number.isFinite(input.lineHeightPx)
+    ? String(Math.round(input.lineHeightPx * 100))
+    : ''
+  return `${Math.round(input.contentW * 10)}|${input.fontFamily}|${input.fontSizePt}|${input.lineHeightCss}|${lhPxTag}|${effIndent}|${effAlign}|${input.maxLines}|${minRest}\0${input.text}`
 }
 
 function getOffscreenMeasureHost(): HTMLDivElement | null {
@@ -1204,6 +1332,28 @@ export interface HeadingMeasureInput {
   isPageTop?: boolean
 }
 
+function buildHeadingDomElement(
+  contentW: number,
+  fontFamily: string,
+  fontSizePt: number,
+  bold: boolean,
+  lineHeightCss: string,
+): HTMLDivElement {
+  const el = document.createElement('div')
+  el.className = 'sw-ap-h'
+  el.style.width = String(contentW) + 'px'
+  el.style.boxSizing = 'border-box'
+  el.style.margin = '0'
+  el.style.padding = '0'
+  el.style.fontFamily = fontFamily
+  el.style.fontSize = String(fontSizePt) + 'pt'
+  el.style.fontWeight = bold ? '700' : '400'
+  el.style.lineHeight = lineHeightCss
+  el.style.whiteSpace = 'pre-wrap'
+  el.style.overflowWrap = 'anywhere'
+  return el
+}
+
 /**
  * 测量标题块总高度（px，浏览器走离屏真实 DOM + LRU 缓存，Node 回退 `layoutParaLines`）。
  */
@@ -1213,29 +1363,25 @@ export function measureHeadingDom(input: HeadingMeasureInput): number {
   const fullText = (input.prefix ?? '') + input.text
   const host = getOffscreenMeasureHost()
   if (host != null) {
-    const sig = fnv1aHash([
-      String(Math.round(input.contentW * 10)),
-      input.fontFamily,
-      String(input.fontSizePt),
-      input.bold === false ? '400' : '700',
-      input.lineHeightCss,
-      fullText,
-    ].join('\0'))
+    const sig = headingMeasureCacheKey({
+      contentW: input.contentW,
+      fontFamily: input.fontFamily,
+      fontSizePt: input.fontSizePt,
+      bold: input.bold,
+      lineHeightCss: input.lineHeightCss,
+      text: input.text,
+      prefix: input.prefix,
+    })
     const cachedH = lruGet(HEADING_MEASURE_CACHE, sig)
     if (cachedH != null) return Math.ceil(cachedH + topPx + botPx)
 
-    const el = document.createElement('div')
-    el.className = 'sw-ap-h'
-    el.style.width = String(input.contentW) + 'px'
-    el.style.boxSizing = 'border-box'
-    el.style.margin = '0'
-    el.style.padding = '0'
-    el.style.fontFamily = input.fontFamily
-    el.style.fontSize = String(input.fontSizePt) + 'pt'
-    el.style.fontWeight = input.bold === false ? '400' : '700'
-    el.style.lineHeight = input.lineHeightCss
-    el.style.whiteSpace = 'pre-wrap'
-    el.style.overflowWrap = 'anywhere'
+    const el = buildHeadingDomElement(
+      input.contentW,
+      input.fontFamily,
+      input.fontSizePt,
+      input.bold !== false,
+      input.lineHeightCss,
+    )
     const atoms = parseParaAtoms(fullText)
     if (atoms.length === 0) el.textContent = '\u00a0'
     else appendAtomsToDom(el, atoms)
@@ -1314,16 +1460,16 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
 
   const host = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureHost() : null
   if (host != null) {
-    const sig = fnv1aHash([
-      String(Math.round(input.contentW * 10)),
-      input.fontFamily,
-      String(input.fontSizePt),
-      input.lineHeightCss,
-      String(effIndent),
-      effAlign,
-      input.splitBottom === true ? '1' : '0',
-      input.text,
-    ].join('\0'))
+    const sig = paraMeasureCacheKey({
+      contentW: input.contentW,
+      fontFamily: input.fontFamily,
+      fontSizePt: input.fontSizePt,
+      lineHeightCss: input.lineHeightCss,
+      firstIndentChars: effIndent,
+      align: effAlign,
+      splitBottom: input.splitBottom === true,
+      text: input.text,
+    })
     const cachedH = lruGet(PARA_MEASURE_CACHE, sig)
     if (cachedH != null) return Math.ceil(cachedH + topPx + botPx)
 
@@ -1353,6 +1499,134 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
 
   const lines = estimateParaLines(input.text, input.contentW, input.fontSizePx, effIndent, input.measureOpts)
   return Math.ceil(lines * input.lineHeightPx + topPx + botPx)
+}
+
+export interface ParaBatchTask {
+  text: string
+  contentW: number
+  fontFamily: string
+  fontSizePt: number
+  lineHeightCss: string
+  firstIndentChars: number
+  align?: string
+  splitBottom?: boolean
+}
+
+export interface HeadingBatchTask {
+  text: string
+  prefix?: string
+  contentW: number
+  fontFamily: string
+  fontSizePt: number
+  bold?: boolean
+  lineHeightCss: string
+}
+
+/**
+ * 批量离屏真实 DOM 预测（Batch Pre-Measure）：
+ *  - 先按同源缓存键去重并过滤已命中缓存的任务；
+ *  - 剩余未命中项按 `batchSize`（默认 400）分批拼入 `DocumentFragment` 一次性挂载，
+ *    统一只读一轮 `getBoundingClientRect().height` 写入 `PARA_MEASURE_CACHE` / `HEADING_MEASURE_CACHE`，
+ *    再一次性 `host.textContent = ''` 清空，消除逐段 Layout Thrashing，且单元素高度与逐个测量 100% 逐像素等价。
+ */
+export function preMeasureParaAndHeadingHeightsDom(
+  tasks: {
+    paras: readonly ParaBatchTask[]
+    headings: readonly HeadingBatchTask[]
+  },
+  batchSize = 400,
+): { measuredParas: number; measuredHeadings: number } {
+  const host = getOffscreenMeasureHost()
+  if (host == null) return { measuredParas: 0, measuredHeadings: 0 }
+
+  type PendingItem =
+    | { kind: 'heading'; sig: string; fullText: string; task: HeadingBatchTask }
+    | { kind: 'para'; sig: string; task: ParaBatchTask }
+
+  const pending: PendingItem[] = []
+  const seenHeadings = new Set<string>()
+  for (let i = 0; i < tasks.headings.length; i += 1) {
+    const task = tasks.headings[i]
+    const sig = headingMeasureCacheKey(task)
+    if (seenHeadings.has(sig) || HEADING_MEASURE_CACHE.has(sig)) continue
+    seenHeadings.add(sig)
+    pending.push({ kind: 'heading', sig, fullText: (task.prefix ?? '') + task.text, task })
+  }
+
+  const seenParas = new Set<string>()
+  for (let i = 0; i < tasks.paras.length; i += 1) {
+    const task = tasks.paras[i]
+    const sig = paraMeasureCacheKey(task)
+    if (seenParas.has(sig) || PARA_MEASURE_CACHE.has(sig)) continue
+    seenParas.add(sig)
+    pending.push({ kind: 'para', sig, task })
+  }
+
+  if (pending.length === 0) return { measuredParas: 0, measuredHeadings: 0 }
+
+  const chunkSize = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : 400))
+  let measuredParas = 0
+  let measuredHeadings = 0
+
+  for (let offset = 0; offset < pending.length; offset += chunkSize) {
+    const end = Math.min(pending.length, offset + chunkSize)
+    const frag = document.createDocumentFragment()
+    const batch: Array<{ kind: 'heading' | 'para'; sig: string; el: HTMLDivElement }> = []
+    for (let k = offset; k < end; k += 1) {
+      const item = pending[k]
+      if (item.kind === 'heading') {
+        const el = buildHeadingDomElement(
+          item.task.contentW,
+          item.task.fontFamily,
+          item.task.fontSizePt,
+          item.task.bold !== false,
+          item.task.lineHeightCss,
+        )
+        const atoms = parseParaAtoms(item.fullText)
+        if (atoms.length === 0) el.textContent = '\u00a0'
+        else appendAtomsToDom(el, atoms)
+        frag.appendChild(el)
+        batch.push({ kind: 'heading', sig: item.sig, el })
+      } else {
+        const effIndent = Math.max(0, item.task.firstIndentChars)
+        const effAlign = item.task.align ?? 'justify'
+        const el = buildParaDomElement(
+          item.task.contentW,
+          item.task.fontFamily,
+          item.task.fontSizePt,
+          item.task.lineHeightCss,
+          effIndent,
+          effAlign,
+          item.task.splitBottom === true,
+        )
+        const atoms = parseParaAtoms(item.task.text)
+        if (atoms.length === 0) el.textContent = '\u00a0'
+        else appendAtomsToDom(el, atoms)
+        frag.appendChild(el)
+        batch.push({ kind: 'para', sig: item.sig, el })
+      }
+    }
+    host.appendChild(frag)
+    try {
+      for (let k = 0; k < batch.length; k += 1) {
+        const entry = batch[k]
+        const h = entry.el.getBoundingClientRect().height
+        if (Number.isFinite(h) && h > 0) {
+          if (entry.kind === 'para') {
+            lruSet(PARA_MEASURE_CACHE, entry.sig, h, PARA_MEASURE_CACHE_MAX)
+            measuredParas += 1
+          } else {
+            lruSet(HEADING_MEASURE_CACHE, entry.sig, h, HEADING_MEASURE_CACHE_MAX)
+            measuredHeadings += 1
+          }
+        }
+      }
+    } finally {
+      host.textContent = ''
+    }
+  }
+
+  return { measuredParas, measuredHeadings }
 }
 
 function locateTextNodeOffset(
@@ -1432,19 +1706,48 @@ export function measureAndSplitParaDom(
     ? { ...input.measureOpts, minRestLines: minRest }
     : input.measureOpts
   const host = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureHost() : null
-  if (host == null || typeof document.createRange !== 'function') {
-    return splitParaAtLines(
+  const useDom = host != null && typeof document.createRange === 'function'
+  const canCache = input.measureOpts?.measureWidthPx == null
+  const splitSig = canCache
+    ? (useDom ? 'D|' : 'F|') + paraSplitCacheKey({
+      contentW: input.contentW,
+      fontFamily: input.fontFamily,
+      fontSizePt: input.fontSizePt,
+      lineHeightCss: input.lineHeightCss,
+      lineHeightPx: input.lineHeightPx,
+      firstIndentChars: input.firstIndentChars,
+      align: input.align,
+      maxLines: input.maxLines,
+      minRestLines: minRest,
+      text: input.text,
+    })
+    : ''
+  if (canCache && PARA_SPLIT_CACHE.has(splitSig)) {
+    const hit = lruGet(PARA_SPLIT_CACHE, splitSig)
+    return hit == null ? null : { ...hit }
+  }
+  const cacheAndReturn = (
+    res: (ParaSplitResult & { firstHeightPx?: number }) | null,
+  ): (ParaSplitResult & { firstHeightPx?: number }) | null => {
+    if (canCache) {
+      lruSet(PARA_SPLIT_CACHE, splitSig, res == null ? null : { ...res }, PARA_SPLIT_CACHE_MAX)
+    }
+    return res
+  }
+
+  if (!useDom || host == null) {
+    return cacheAndReturn(splitParaAtLines(
       input.text,
       input.maxLines,
       input.contentW,
       input.fontSizePx,
       input.firstIndentChars,
       effOpts,
-    )
+    ))
   }
 
   const atoms = parseParaAtoms(input.text)
-  if (atoms.length < 4) return null
+  if (atoms.length < 4) return cacheAndReturn(null)
 
   const effAlign = input.align ?? 'justify'
   const el = buildParaDomElement(
@@ -1462,25 +1765,25 @@ export function measureAndSplitParaDom(
   try {
     const totalH = el.getBoundingClientRect().height
     if (!Number.isFinite(totalH) || totalH <= 0) {
-      return splitParaAtLines(
+      return cacheAndReturn(splitParaAtLines(
         input.text,
         input.maxLines,
         input.contentW,
         input.fontSizePx,
         input.firstIndentChars,
         effOpts,
-      )
+      ))
     }
     const totalLines = Math.max(1, Math.round(totalH / input.lineHeightPx))
-    if (totalLines <= input.maxLines) return null
+    if (totalLines <= input.maxLines) return cacheAndReturn(null)
 
     let targetLines = input.maxLines
     if (totalLines - targetLines < minRest) {
       const deficit = minRest - (totalLines - targetLines)
       if (targetLines - deficit >= 2 && totalLines >= 2 + minRest) targetLines -= deficit
-      else return null
+      else return cacheAndReturn(null)
     }
-    if (targetLines < 2 || totalLines - targetLines < minRest) return null
+    if (targetLines < 2 || totalLines - targetLines < minRest) return cacheAndReturn(null)
 
     const trySplitAtTarget = (wantLines: number): (ParaSplitResult & { firstHeightPx?: number }) | null => {
       if (wantLines < 2) return null
@@ -1548,9 +1851,9 @@ export function measureAndSplitParaDom(
     }
 
     const res = trySplitAtTarget(targetLines)
-    if (res != null) return res
-    if (targetLines > 2) return trySplitAtTarget(targetLines - 1)
-    return null
+    if (res != null) return cacheAndReturn(res)
+    if (targetLines > 2) return cacheAndReturn(trySplitAtTarget(targetLines - 1))
+    return cacheAndReturn(null)
   } finally {
     host.removeChild(el)
   }

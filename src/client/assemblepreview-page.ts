@@ -10,6 +10,8 @@ import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } fr
 import { compareTexts, diffSegments } from './redline.js'
 import { RenderedBlockEditor, type BlockImageUploadTarget } from './blockeditor.js'
 import { parseEditableBlocks } from './blockparse.js'
+import { buildNodeBlockIdxLookup, type NodeBlockIdxLookup, type NodeBlockIdxLookupOccurrenceHint, type NodeBlockIdxMatch } from './preview-block-lookup.js'
+import { parseTableMerges } from '../tablemerge.js'
 import { HeaderFieldInsertMenu, toolbarMoreDotsIconSvg, toolbarSparkleIconSvg, type FormVarMenuField } from './unified-toolbar.js'
 import { a4PaperClassName } from './unified-doc-shell.js'
 import { cssFontFamily, formatPageNumByFmt, headingPrefixOf, renderInlineRich } from './doc-render.js'
@@ -22,7 +24,7 @@ import { COVER_A4_DEFAULT_IMG_CM, COVER_STD_MARGINS_CM, coverWordLineHeight, typ
 import { RotatedImage } from './ui-shared.js'
 import { ResizableImageFrame } from './resizable-image-frame.js'
 import { countLiteralOccurrences, type FigureLayoutState } from './preview-find-replace.js'
-import type { DocHeadingStyle, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
+import type { DocHeadingStyle, DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
 import { CM_PX, effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewCaptionMetrics, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
 
@@ -40,13 +42,13 @@ export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string;
     nodeId: string
     origTitle: string
     draft: string
-  } | null; editingTitleRef: { current: { nodeId: string; origTitle: string; draft: string } | null }; editorDeactivateSeq: number; ensureHeaderFormFields: () => void; exitActiveBlockEdit: () => void; findCase: boolean; findOpen: boolean; findQuery: string; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; getOrigCleanNodeTitle: (nodeId: string) => string; handleInlineUploadImage: (nodeId: string, file: File, target: BlockImageUploadTarget) => Promise<void>; hasHeaderOverride: boolean; headerFormFields: FormVarMenuField[]; hfSaving: boolean; hlNodeId: string; inlineHdrInputRef: { current: HTMLInputElement | null }; inlineHeaderEdit: { pageNum: number; text: string } | null; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; mediaRev: any; openCommentsByNode: any; openPolishPanel: any; openReqSeqRef: { current: number }; pageByNodeId: any; pages: any; pendingTitles: Record<string, string>; pendingTitlesRef: { current: Record<string, string> }; polishBusy: boolean; polishPanel: {
+  } | null; editingTitleRef: { current: { nodeId: string; origTitle: string; draft: string } | null }; editorDeactivateSeq: number; ensureHeaderFormFields: () => void; exitActiveBlockEdit: () => void; findCase: boolean; findOpen: boolean; findQuery: string; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; getOrigCleanNodeTitle: (nodeId: string) => string; handleInlineUploadImage: (nodeId: string, file: File, target: BlockImageUploadTarget) => Promise<void>; hasHeaderOverride: boolean; headerFormFields: FormVarMenuField[]; hfSaving: boolean; hlNodeId: string; inlineHdrInputRef: { current: HTMLInputElement | null }; inlineHeaderEdit: { pageNum: number; text: string } | null; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; mediaRev: any; openCommentsByNode: any; openPolishPanel: any; openReqSeqRef: { current: number }; origSpansByNodeId: Map<string, DocPreviewBlock[]>; pageByNodeId: any; pages: any; pendingTitles: Record<string, string>; pendingTitlesRef: { current: Record<string, string> }; polishBusy: boolean; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; polishPanelRef: any; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; pulseCommentKey: string; reportLoadedImgDims?: (path: string, naturalWidth: number, naturalHeight: number, knownW?: number, knownH?: number) => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resetInlineHeaderToFormat: () => void; resolvedHeaderText: string | null; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveInlineHeaderText: (nextText: string) => void; selBar: { nodeId: string; text: string } | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCmtBusyKey: (value: (string) | ((prev: string) => string)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; polishPanelRef: any; projectComments: ProjectCommentView[]; projectionCacheRef: { current: Map<string, { md: string; origFirst: DocPreviewBlock | undefined; blocks: DocPreviewBlock[]; lookup?: NodeBlockIdxLookup }> }; props: AssemblePreviewModalProps; pulseCommentKey: string; reportLoadedImgDims?: (path: string, naturalWidth: number, naturalHeight: number, knownW?: number, knownH?: number) => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resetInlineHeaderToFormat: () => void; resolvedHeaderText: string | null; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; ribbonSlotEl: HTMLDivElement | null; saveInlineHeaderText: (nextText: string) => void; selBar: { nodeId: string; text: string } | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCmtBusyKey: (value: (string) | ((prev: string) => string)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -92,7 +94,7 @@ export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string;
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) | ((prev: | null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) => | null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; selectedFigureId: string; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; stageFigureLayoutEdit: (nodeId: string, patch: Partial<FigureLayoutState>) => boolean; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
-  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSelectedFigureId, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, stageFigureLayoutEdit, titleInputRef, updateDraftMd, viewMode } = ctx
+  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, origSpansByNodeId, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, projectionCacheRef, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSelectedFigureId, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, stageFigureLayoutEdit, titleInputRef, updateDraftMd, viewMode } = ctx
 const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const cmtKey = c.roundId + ':' + c.itemId
     setFocusedCommentKey(cmtKey)
@@ -106,18 +108,28 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     if (cmtPulseTimerRef.current != null) clearTimeout(cmtPulseTimerRef.current)
     cmtPulseTimerRef.current = setTimeout(() => setPulseCommentKey(''), 1800)
     if (commentsDrawerMode) setCommentsOpen(false)
-    if (typeof window !== 'undefined') {
-      window.setTimeout(() => {
-        const host = canvasRef.current
-        if (host == null) return
-        const marks = host.querySelectorAll<HTMLElement>('[data-cmt-id]')
-        for (const el of Array.from(marks)) {
-          if (el.getAttribute('data-cmt-id') === cmtKey) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' })
-            break
-          }
+    const tryLocateMark = (attempt: number): void => {
+      const host = canvasRef.current
+      if (host == null) return
+      const marks = host.querySelectorAll<HTMLElement>('[data-cmt-id]')
+      for (const el of Array.from(marks)) {
+        if (el.getAttribute('data-cmt-id') === cmtKey) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+          return
         }
-      }, 90)
+      }
+      if (attempt < 5) {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => tryLocateMark(attempt + 1))
+        } else if (typeof window !== 'undefined') {
+          window.setTimeout(() => tryLocateMark(attempt + 1), 45)
+        }
+      }
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => requestAnimationFrame(() => tryLocateMark(0)))
+    } else if (typeof window !== 'undefined') {
+      window.setTimeout(() => tryLocateMark(0), 90)
     }
   }
 
@@ -507,15 +519,28 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             exitActiveBlockEdit()
             return
           }
-          activeEditorFlushRef.current?.()
+          // 若同一事件循环内已先通过 onChange(nextMd) 写入 draftsRef（如添加图注/表注、插段），
+          // 绝不再次调用持有旧 props.value 的 activeEditorFlushRef，直接复用最新 draftsRef 与 frozenDraftRef 避免双次全册重排
+          const preLatest = draftsRef.current[target.nodeId]
+          if (preLatest == null || preLatest.kind !== 'node' || preLatest.md === d.md) {
+            activeEditorFlushRef.current?.()
+          }
           flushPendingDraftSync()
           const latest = draftsRef.current[target.nodeId]
           const latestMd = latest?.kind === 'node' ? latest.md : d.md
-          frozenDraftRef.current = {
-            nodeId: target.nodeId,
-            blockIdx: nextIdx,
-            md: latestMd,
-            blockCount: parseEditableBlocks(latestMd).length,
+          const curFrozen = frozenDraftRef.current
+          if (curFrozen != null && curFrozen.nodeId === target.nodeId && curFrozen.md === latestMd) {
+            frozenDraftRef.current = {
+              ...curFrozen,
+              blockIdx: nextIdx,
+            }
+          } else {
+            frozenDraftRef.current = {
+              nodeId: target.nodeId,
+              blockIdx: nextIdx,
+              md: latestMd,
+              blockCount: parseEditableBlocks(latestMd).length,
+            }
           }
           const nextSeq = (openReqSeqRef.current += 1)
           setActiveEditBlock({
@@ -546,6 +571,52 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         onEditSvg: (rel) => setSvgEditTarget({ rel, nodeId: target.nodeId }),
       }),
     )
+  }
+
+  const getNodeBlockIdxLookup = (nid: string): NodeBlockIdxLookup | null => {
+    if (data == null || nid === '') return null
+    const st = data.nodeStates[nid]
+    if (st == null || !st.isText) return null
+    const draftItem = drafts[nid]
+    const preloadedMd = data.nodeSources?.[nid]
+    const rawMd = draftItem != null && draftItem.kind === 'node' && !draftItem.loading
+      ? draftItem.md
+      : (typeof preloadedMd === 'string' ? preloadedMd : null)
+    if (rawMd == null || rawMd === '') return null
+    const span = origSpansByNodeId.get(nid) ?? []
+    const origFirst = span[0]
+    const cached = projectionCacheRef.current.get(nid)
+    if (cached != null && cached.md === rawMd && cached.origFirst === origFirst) {
+      if (cached.lookup != null) return cached.lookup
+      const title = pendingTitles[nid] ?? (draftItem?.kind === 'node' ? draftItem.title : undefined) ?? st.title
+      const lookup = buildNodeBlockIdxLookup(nid, title, rawMd, span, parseTableMerges, cached.blocks)
+      cached.lookup = lookup
+      return lookup
+    }
+    const title = pendingTitles[nid] ?? (draftItem?.kind === 'node' ? draftItem.title : undefined) ?? st.title
+    const lookup = buildNodeBlockIdxLookup(nid, title, rawMd, span, parseTableMerges)
+    projectionCacheRef.current.set(nid, { md: rawMd, origFirst, blocks: lookup.projected, lookup })
+    return lookup
+  }
+
+  const resolveBodyItemBlockIdx = (
+    it: BodyRenderItem,
+    hint?: NodeBlockIdxLookupOccurrenceHint,
+  ): NodeBlockIdxMatch => {
+    if (it.kind === 'emptyHint') return { sourceBlockIdx: 0 }
+    if (it.kind === 'heading' && it.isNodeHeading === true) return {}
+    if (it.sourceBlockIdx != null) {
+      const capIdx = (it.kind === 'image' || it.kind === 'table') ? it.captionSourceBlockIdx : undefined
+      return {
+        sourceBlockIdx: it.sourceBlockIdx,
+        ...(capIdx != null ? { captionSourceBlockIdx: capIdx } : {}),
+      }
+    }
+    const nid = it.sourceNodeId ?? ''
+    if (nid === '') return {}
+    const lookup = getNodeBlockIdxLookup(nid)
+    if (lookup == null) return {}
+    return lookup.resolveItem(it, hint)
   }
 
   const renderPageContent = (
@@ -929,7 +1000,15 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       }),
     }
 
-    const renderBodyItem = (it: BodyRenderItem, idx: number, captionEditor?: unknown): unknown => {
+    const renderBodyItem = (
+      it: BodyRenderItem,
+      idx: number,
+      captionEditor?: unknown,
+      effBlockIdx?: number,
+      effCaptionBlockIdx?: number,
+    ): unknown => {
+      const resolvedBlockIdx = effBlockIdx ?? (it.kind !== 'emptyHint' ? it.sourceBlockIdx : undefined)
+      const resolvedCapBlockIdx = effCaptionBlockIdx ?? ((it.kind === 'image' || it.kind === 'table') ? it.captionSourceBlockIdx : undefined)
       const k = 'b-' + String(page.pageNum) + '-' + String(idx)
       const nid = it.sourceNodeId
       const activeQ = findOpen ? findQuery : ''
@@ -959,7 +1038,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           className: 'sw-ap-h sw-ap-h' + String(Math.min(6, it.level)) + (isHl ? ' hl' : '') + (canEditTitle && !isEditingThisTitle ? ' sw-ap-h-editable' : '') + (isEditingThisTitle ? ' sw-ap-h-editing' : ''),
           'data-node-id': nid,
           'data-node-heading': it.isNodeHeading === true ? '1' : undefined,
-          'data-block-idx': it.isNodeHeading !== true && it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-block-idx': it.isNodeHeading !== true && resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
           title: canEditTitle && !isEditingThisTitle ? '点击原地修改标题名称' : undefined,
           onClick: canEditTitle && !isEditingThisTitle
             ? (e: { stopPropagation(): void }) => {
@@ -1075,7 +1154,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             key: k,
             className: 'sw-cov-ai-placeholder',
             'data-node-id': nid,
-            'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+            'data-block-idx': resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
             'data-ai-placeholder': '1',
             title: '点击配置提示词并生成正文',
             style: {
@@ -1092,7 +1171,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           key: k,
           className: 'sw-cov-ai-placeholder',
           'data-node-id': nid,
-          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-block-idx': resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
           'data-ai-placeholder': '1',
           style: {
             marginTop: String(bodyMetrics.beforePt) + 'pt',
@@ -1122,7 +1201,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           key: k,
           className: 'sw-ap-p',
           'data-node-id': nid,
-          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-block-idx': resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
           'data-para-offset': it.paraCharOffset != null && it.paraCharOffset > 0 ? String(it.paraCharOffset) : undefined,
           style: {
             fontFamily: it.font != null && it.font !== '' ? cssFontFamily(it.font, spec.styles.body.westFont) : bodyFont,
@@ -1157,7 +1236,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       }
       if (it.kind === 'image') {
         const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
-        const isFigureNode = it.sourceBlockIdx == null && nid != null && nid !== '' && data?.nodeStates[nid]?.kind === 'figure'
+        const isFigureNode = resolvedBlockIdx == null && nid != null && nid !== '' && data?.nodeStates[nid]?.kind === 'figure'
         const isFigureSelected = viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && isFigureNode && selectedFigureId === nid
         const isStandalone = page.standaloneImage === true
         const effPageSize = normalizeDocPaperSize(
@@ -1185,7 +1264,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             + (viewMode === 'edit' && isFigureNode ? ' sw-ap-fig-clickable' : '')
             + (isFigureSelected ? ' sw-ap-fig-selected' : ''),
           'data-node-id': nid,
-          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-block-idx': resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
           'data-figure-node': isFigureNode ? '1' : undefined,
           style: isStandalone
             ? {
@@ -1294,7 +1373,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             : (it.captionLabel != null
               ? h('figcaption', {
                 className: 'sw-ap-cap',
-                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+                'data-block-idx': resolvedCapBlockIdx != null ? String(resolvedCapBlockIdx) : undefined,
                 style: {
                   fontFamily: figCapStyle.fontFamily,
                   fontSize: String(figCapStyle.sizePt) + 'pt',
@@ -1329,7 +1408,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           key: k,
           className: 'sw-ap-tblbox',
           'data-node-id': nid,
-          'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-block-idx': resolvedBlockIdx != null ? String(resolvedBlockIdx) : undefined,
           'data-tbl-row-offset': it.sliceRowOffset != null && it.sliceRowOffset > 0 ? String(it.sliceRowOffset) : undefined,
           style: {
             marginTop: hasTblCaption ? String(tblCapStyle.spaceBeforePt) + 'pt' : '0',
@@ -1341,7 +1420,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
             : (it.captionLabel != null
               ? h('div', {
                 className: 'sw-ap-cap',
-                'data-block-idx': it.captionSourceBlockIdx != null ? String(it.captionSourceBlockIdx) : undefined,
+                'data-block-idx': resolvedCapBlockIdx != null ? String(resolvedCapBlockIdx) : undefined,
                 style: {
                   fontFamily: tblCapStyle.fontFamily,
                   fontSize: String(tblCapStyle.sizePt) + 'pt',
@@ -1535,14 +1614,39 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const bodyChildren: unknown[] = []
     const insertedNodeIds = new Set<string>()
     let insertedSingleBlock = false
+    const pageOccMap = viewMode === 'edit' ? new Map<string, number>() : null
+    const nextOcc = (key: string): number => {
+      if (pageOccMap == null) return 0
+      const cur = pageOccMap.get(key) ?? 0
+      pageOccMap.set(key, cur + 1)
+      return cur
+    }
     for (let idx = 0; idx < page.items.length; idx += 1) {
       const it = page.items[idx]
       const nid = it.sourceNodeId ?? ''
+      let effBlockIdx: number | undefined = it.kind !== 'emptyHint' ? it.sourceBlockIdx : 0
+      let effCaptionBlockIdx: number | undefined = (it.kind === 'image' || it.kind === 'table') ? it.captionSourceBlockIdx : undefined
+      if (viewMode === 'edit' && it.kind !== 'emptyHint' && effBlockIdx == null && nid !== '') {
+        const hint: NodeBlockIdxLookupOccurrenceHint | undefined = pageOccMap != null
+          ? (it.kind === 'para'
+            ? { paraExactOrdinal: nextOcc(nid + '\0p\0' + it.text) }
+            : it.kind === 'heading' && it.isNodeHeading !== true
+              ? { subHeadingOrdinal: nextOcc(nid + '\0h\0' + it.text) }
+              : it.kind === 'image'
+                ? { imageOrdinal: nextOcc(nid + '\0i\0' + it.path) }
+                : it.kind === 'table'
+                  ? { tableOrdinal: nextOcc(nid + '\0t\0' + (it.caption ?? '')) }
+                  : undefined)
+          : undefined
+        const mapped = resolveBodyItemBlockIdx(it, hint)
+        effBlockIdx = mapped.sourceBlockIdx
+        effCaptionBlockIdx = mapped.captionSourceBlockIdx
+      }
       if (
         hostSingleBlock != null
         && nid === hostSingleBlock.nodeId
         && (
-          (it.kind !== 'emptyHint' && it.sourceBlockIdx === hostSingleBlock.blockIdx)
+          (it.kind !== 'emptyHint' && effBlockIdx === hostSingleBlock.blockIdx)
           || (it.kind === 'emptyHint' && hostSingleBlock.blockIdx === 0)
         )
       ) {
@@ -1556,18 +1660,18 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         hostSingleBlock != null
         && nid === hostSingleBlock.nodeId
         && (it.kind === 'image' || it.kind === 'table')
-        && it.captionSourceBlockIdx === hostSingleBlock.blockIdx
+        && effCaptionBlockIdx === hostSingleBlock.blockIdx
         && !insertedSingleBlock
       ) {
         insertedSingleBlock = true
-        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape', portalTargetOverride)))
+        bodyChildren.push(renderBodyItem(it, idx, renderInlineBlockEditor(hostSingleBlock, inlineParaStyle, page.orientation === 'landscape', portalTargetOverride), effBlockIdx, effCaptionBlockIdx))
         continue
       }
       if (nid !== '' && hostNodeSet.has(nid)) {
         if (!insertedNodeIds.has(nid)) {
           insertedNodeIds.add(nid)
           if (it.kind === 'heading' && it.isNodeHeading === true) {
-            bodyChildren.push(renderBodyItem(it, idx))
+            bodyChildren.push(renderBodyItem(it, idx, undefined, effBlockIdx, effCaptionBlockIdx))
           }
           const draftItem = drafts[nid]
           const showMarkup = reviewMode && reviewDisplay === 'markup' && activeDraftKey !== nid && draftItem?.kind === 'node' && draftItem.md !== draftItem.origMd
@@ -1577,7 +1681,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         }
         continue
       }
-      bodyChildren.push(renderBodyItem(it, idx))
+      bodyChildren.push(renderBodyItem(it, idx, undefined, effBlockIdx, effCaptionBlockIdx))
     }
 
     const effFtrText = docFormat?.footer?.text ?? spec.footer.text ?? ''
@@ -1779,14 +1883,13 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
   }
   const isSingleBlockActive = activeEditBlock != null && !(reviewMode && reviewDisplay === 'markup')
   const activeBlockHostPageIdx = isSingleBlockActive
-    ? pages.findIndex((p) => p.kind === 'body' && p.items.some((it) => (
-      it.sourceNodeId === activeEditBlock.nodeId
-      && (
-        (it.kind !== 'emptyHint' && it.sourceBlockIdx === activeEditBlock.blockIdx)
-        || ((it.kind === 'image' || it.kind === 'table') && it.captionSourceBlockIdx === activeEditBlock.blockIdx)
-        || (it.kind === 'emptyHint' && activeEditBlock.blockIdx === 0)
-      )
-    )))
+    ? pages.findIndex((p: SimPage) => p.kind === 'body' && p.items.some((it) => {
+      if (it.sourceNodeId !== activeEditBlock.nodeId) return false
+      if (it.kind === 'emptyHint') return activeEditBlock.blockIdx === 0
+      const resolved = resolveBodyItemBlockIdx(it)
+      return resolved.sourceBlockIdx === activeEditBlock.blockIdx
+        || ((it.kind === 'image' || it.kind === 'table') && resolved.captionSourceBlockIdx === activeEditBlock.blockIdx)
+    }))
     : -1
   const editingPageNums: number[] = []
   for (const pIdx of firstPageIdxByNodeId.values()) {
@@ -1799,5 +1902,5 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
   }
   editingPageNums.sort((a, b) => a - b)
   const editingPageKey = editingPageNums.join(',')
-  return { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount }
+  return { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, resolveBodyItemBlockIdx, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount }
 }

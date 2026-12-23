@@ -2232,6 +2232,79 @@ export function projectNodeMdToPreviewBlocks(
   return out
 }
 
+/**
+ * 极速跳转编辑态点击尚未完成前端投射的节点时，按点击文本/表格线索同步反查 `parseEditableBlocks(md)` 中的精确块下标。
+ */
+export function resolveUnprojectedClickBlockIdx(
+  md: string | null | undefined,
+  hint: {
+    isTable?: boolean
+    cellText?: string
+    headerTexts?: readonly string[]
+    clickedText?: string
+    isHeading?: boolean
+    isCaption?: boolean
+  },
+): number | null {
+  if (md == null || md.trim() === '') return null
+  const blocks = parseEditableBlocks(md)
+  if (blocks.length === 0) return null
+  const norm = (s: string): string => s.replace(/\s+/g, '').trim()
+
+  if (hint.isTable === true) {
+    const tableIndices: number[] = []
+    const wantCell = norm(hint.cellText ?? '')
+    const wantHeaders = (hint.headerTexts ?? []).map(norm).filter((x) => x !== '')
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      if (b.kind !== 'table') continue
+      tableIndices.push(i)
+      const hdrs = b.headers.map((h) => norm(stripInlineFormatMd(h)))
+      const headerHit = wantHeaders.length > 0 && wantHeaders.every((wh, idx) => hdrs[idx] === wh || hdrs.includes(wh))
+      if (headerHit) {
+        if (wantCell === '') return i
+        const cellHit = hdrs.some((h) => h.includes(wantCell))
+          || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell)))
+        if (cellHit) return i
+      }
+    }
+    if (wantCell !== '') {
+      for (const idx of tableIndices) {
+        const b = blocks[idx]
+        if (b.kind !== 'table') continue
+        if (
+          b.headers.some((h) => norm(stripInlineFormatMd(h)).includes(wantCell))
+          || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell)))
+        ) {
+          return idx
+        }
+      }
+    }
+    return tableIndices.length === 1 ? tableIndices[0] : null
+  }
+
+  const want = norm(hint.clickedText ?? '')
+  if (want === '') return null
+  let fallbackIdx: number | null = null
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i]
+    let txt = ''
+    if (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption' || b.kind === 'code' || b.kind === 'ai') {
+      txt = norm(stripInlineFormatMd(b.text))
+    } else {
+      continue
+    }
+    if (txt === '') continue
+    const matches = txt === want || txt.includes(want) || want.includes(txt)
+    if (!matches) continue
+    if (hint.isHeading === true && b.kind === 'heading') return i
+    if (hint.isCaption === true && b.kind === 'caption') return i
+    if (hint.isHeading !== true && hint.isCaption !== true && (b.kind === 'paragraph' || b.kind === 'ai')) return i
+    if (fallbackIdx == null) fallbackIdx = i
+  }
+  return fallbackIdx
+}
+
 export {
   fallbackMeasureCharWidthPx,
   layoutParaLines,

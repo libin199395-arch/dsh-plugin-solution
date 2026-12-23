@@ -10,7 +10,7 @@ import type { CommentSourceFilter, ProjectCommentView } from './comments-shared.
 import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
 import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN } from './touch-gestures.js'
 import { insertBlockAfter, type FocusTableHint } from './blockeditor.js'
-import { computeTableSliceRowIndex } from './blockparse.js'
+import { computeTableSliceRowIndex, resolveUnprojectedClickBlockIdx } from './blockparse.js'
 import { RibbonPlaceholderBar, ToolbarSelect, renderUnifiedImageFormatControls, type ToolbarSelectOption } from './unified-toolbar.js'
 import { notifyFormatChanged } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
@@ -36,9 +36,17 @@ import { AssemblePreviewCommentsPane } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, type NodeDraft, ZOOM_STEPS } from './assemblepreview-actions.js'
 import type { PreviewSelBarState, PreviewSelectionWithNodes } from './block-selection-delete.js'
 import { buildMultiSelectionSummary, resolvePreviewContextMenuCapabilities } from './selection-ribbon-helpers.js'
-import { buildMultiPageTrackStyle } from './assemblepreview-layout.js'
+import { MULTI_PAGE_GAP_PX, buildMultiPageTrackStyle } from './assemblepreview-layout.js'
+import {
+  SINGLE_PAGE_GAP_PX,
+  TOC_VIRTUAL_ROW_HEIGHT_PX,
+  resolveVirtualSpacerStyle,
+  type FixedRowWindow,
+  type MultiPageRowWindow,
+  type SinglePageVirtualWindow,
+} from './preview-virtual-layout.js'
 
-export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nodeId: string, anchorEl?: HTMLElement | null, clientY?: number) => void; activateSingleBlock: (nodeId: string, blockIdx: number, caretOffset: number | null, tableCell: { r: number; c: number } | null, anchorEl?: HTMLElement | null, clientY?: number) => boolean; activeBlockHostPageIdx: any; activeDraft: InlineDraft | null; activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; applyPolishResult: (resultText: string) => Promise<void>; applyStaticCtxDirective: any; canRedo: any; canUndo: any; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; clearSelectionTracking: () => void; closeGuardOpen: boolean; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtDelConfirmKey: string; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; collapseTocStep: () => void; collapsedToc: Set<string>; commentChapterLabel: (c: ProjectCommentView) => string; commentPanel: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null; commentsDrawerMode: boolean; commentsLoading: boolean; commentsOpen: boolean; conflictDraftKeys: string[]; convertEmptyDraftsToDelete: () => void; copySelection: (text: string) => void; coverDraft: any; ctxCanConfirm: any; ctxMenu: {
+export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nodeId: string, anchorEl?: HTMLElement | null, clientY?: number) => void; activateSingleBlock: (nodeId: string, blockIdx: number, caretOffset: number | null, tableCell: { r: number; c: number } | null, anchorEl?: HTMLElement | null, clientY?: number) => boolean; activeBlockHostPageIdx: any; activeDraft: InlineDraft | null; activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; applyPolishResult: (resultText: string) => Promise<void>; applyStaticCtxDirective: any; canRedo: any; canUndo: any; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; captureViewportAnchor: (reason: 'layout' | 'zoom' | 'toc' | 'fullscreen' | 'pagesetup' | 'mode', opts?: { preferredPageNum?: number; nodeId?: string; keepMs?: number; preserveExisting?: boolean }) => void; clearSelectionTracking: () => void; closeGuardOpen: boolean; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtDelConfirmKey: string; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; collapseTocStep: () => void; collapsedToc: Set<string>; commentChapterLabel: (c: ProjectCommentView) => string; commentPanel: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null; commentsDrawerMode: boolean; commentsLoading: boolean; commentsOpen: boolean; conflictDraftKeys: string[]; convertEmptyDraftsToDelete: () => void; copySelection: (text: string) => void; coverDraft: any; ctxCanConfirm: any; ctxMenu: {
     x: number
     y: number
     nodeId: string
@@ -57,14 +65,14 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     nodeCount: number
     query: string
     replacement: string
-  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; getOrigFigureLayout: (nodeId: string) => FigureLayoutState; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hasCustomFormat: boolean; hfEdit: | null
-    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFormatPainting: boolean; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; multiCols: number; multiTrackW: number; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; pendingTitles: Record<string, string>; performRedo: () => void; performUndo: () => void; polishPanel: {
+  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; getOrigFigureLayout: (nodeId: string) => FigureLayoutState; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; handleTocScroll: () => void; hasCustomFormat: boolean; hfEdit: | null
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFormatPainting: boolean; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; multiCols: number; multiTrackW: number; multiVirtualWindow: MultiPageRowWindow; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; pendingTitles: Record<string, string>; performRedo: () => void; performUndo: () => void; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null, portalTargetOverride?: HTMLDivElement | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; selectedFigureId: string; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null, portalTargetOverride?: HTMLDivElement | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; resolveBodyItemBlockIdx: (it: any) => { sourceBlockIdx?: number; captionSourceBlockIdx?: number }; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; selectedFigureId: string; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -130,20 +138,28 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: ('browse' | 'edit')) => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; stageFigureLayoutEdit: (nodeId: string, patch: Partial<FigureLayoutState>) => boolean; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleSinglePageSetup: (pageIdx: number, nextPaperSize: DocPaperSize, nextOrientation: DocPageOrientation, mode?: 'set' | 'clear') => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number; pendingFigureLayouts: Record<string, FigureLayoutState> }): any {
-  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, stageFigureLayoutEdit, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
+  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: ('browse' | 'edit')) => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; singleVirtualWindow: SinglePageVirtualWindow; stageFigureLayoutEdit: (nodeId: string, patch: Partial<FigureLayoutState>) => boolean; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocBodyRef: { current: HTMLDivElement | null }; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; tocVirtualWindow: FixedRowWindow | null; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleSinglePageSetup: (pageIdx: number, nextPaperSize: DocPaperSize, nextOrientation: DocPageOrientation, mode?: 'set' | 'clear') => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; visibleTocItems: DocPreviewTocItem[]; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number; pendingFigureLayouts: Record<string, FigureLayoutState> }): any {
+  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, captureViewportAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, handleTocScroll, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, multiVirtualWindow, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, resolveBodyItemBlockIdx, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, singleVirtualWindow, stageFigureLayoutEdit, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocBodyRef, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, tocVirtualWindow, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visibleTocItems, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
 const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + findHits.length) % findHits.length
   const curFindHit = safeFindIdx >= 0 ? findHits[safeFindIdx] : null
 
-  const scrollCurrentMarkIntoView = (): void => {
+  const scrollCurrentMarkIntoView = (targetPageNum?: number): void => {
+    if (targetPageNum != null && !pageRefs.current.has(targetPageNum)) {
+      jumpToPage(targetPageNum)
+    }
     if (typeof requestAnimationFrame !== 'function') return
+    const tryFocusMark = (attempt: number): void => {
+      const mk = canvasRef.current?.querySelector<HTMLElement>('.sw-ap-mark.cur')
+      if (mk != null && typeof mk.scrollIntoView === 'function') {
+        mk.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        return
+      }
+      if (attempt < 5) {
+        requestAnimationFrame(() => tryFocusMark(attempt + 1))
+      }
+    }
     requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const mk = canvasRef.current?.querySelector<HTMLElement>('.sw-ap-mark.cur')
-        if (mk != null && typeof mk.scrollIntoView === 'function') {
-          mk.scrollIntoView({ behavior: 'smooth', block: 'center' })
-        }
-      })
+      requestAnimationFrame(() => tryFocusMark(0))
     })
   }
 
@@ -151,8 +167,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
     if (findHits.length === 0) return
     const next = (((safeFindIdx < 0 ? 0 : safeFindIdx) + delta) % findHits.length + findHits.length) % findHits.length
     setFindIdx(next)
-    jumpToPage(findHits[next].pageNum)
-    scrollCurrentMarkIntoView()
+    const targetPageNum = findHits[next].pageNum
+    jumpToPage(targetPageNum)
+    scrollCurrentMarkIntoView(targetPageNum)
   }
 
   const ensureNodeDraftsLoaded = async (
@@ -660,6 +677,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               title: '直接编辑模式：点击仿真 A4 纸页内任意正文块/表格/封面/页眉页脚就地 WYSIWYG 编辑',
               onClick: () => {
                 flushEditingTitleSync()
+                captureViewportAnchor('mode')
                 setReviewMode(false)
                 setViewMode('edit')
               },
@@ -671,6 +689,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               title: '审阅修订模式：实时留痕展示人工修改与 AI 润色差异，确认合稿时自动预勾选 Word 修订留痕版',
               onClick: () => {
                 flushEditingTitleSync()
+                captureViewportAnchor('mode')
                 setReviewMode(true)
                 setViewMode('edit')
               },
@@ -914,12 +933,12 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
             h('button', {
               type: 'button',
               className: 'sw-ap-seg-b' + (reviewDisplay === 'markup' ? ' on' : ''),
-              onClick: () => { flushEditingTitleSync(); setReviewDisplay('markup') },
+              onClick: () => { flushEditingTitleSync(); captureViewportAnchor('mode'); setReviewDisplay('markup') },
             }, '显示修订'),
             h('button', {
               type: 'button',
               className: 'sw-ap-seg-b' + (reviewDisplay === 'clean' ? ' on' : ''),
-              onClick: () => { flushEditingTitleSync(); setReviewDisplay('clean') },
+              onClick: () => { flushEditingTitleSync(); captureViewportAnchor('mode'); setReviewDisplay('clean') },
             }, '预览净稿'),
           ),
         )
@@ -1039,7 +1058,11 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               )
               : null,
           ),
-          h('div', { className: 'sw-ap-toc-b' },
+          h('div', {
+            className: 'sw-ap-toc-b',
+            ref: tocBodyRef,
+            onScroll: handleTocScroll,
+          },
             firstCoverPage != null
               ? h('div', {
                 key: 'toc-__cover__',
@@ -1097,57 +1120,83 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               : null,
             data == null || effectiveTocItems.length === 0
               ? h('div', { className: 'sw-dim', style: { padding: '12px' } }, loading ? '加载中…' : '暂无目录项')
-              : effectiveTocItems.map((it) => {
-                if (isTocHiddenByAncestor(it.id)) return null
-                const hasChildren = tocMeta.hasChildrenSet.has(it.id)
-                const isCollapsed = hasChildren && collapsedToc.has(it.id)
-                const stateOwner = data.nodeStates[it.parentNodeId ?? it.id]
-                const isUnconf = !it.isFigure && stateOwner?.kind !== 'module'
-                  && (!it.confirmed || (it.reconfirm !== '' && it.reconfirm !== 'none'))
-                const isEmpty = !it.hasOutput
-                const dotCls = isEmpty ? 'empty' : isUnconf ? 'unconf' : 'ok'
-                const dotTitle = isEmpty ? '暂无正文' : isUnconf ? '未确认' : '已就绪'
-                return h('div', {
-                  key: 'toc-' + it.id,
-                  className: 'sw-ap-toci' + (hlNodeId === it.id ? ' on' : ''),
-                  style: { paddingLeft: String(6 + (Math.min(7, it.level) - 1) * 12) + 'px' },
-                  title: (() => {
-                    const p = headingPrefixFor(docFormat, it.level, it.headingNum)
-                    return (p !== '' ? p + stripLeadingHeadingNumber(it.title) : it.title) + '（' + dotTitle + '）'
-                  })(),
-                  onClick: () => { jumpToNode(it.id); if (tocDrawerMode) setTocOpen(false) },
-                },
-                  hasChildren
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-ap-toc-caret',
-                      title: isCollapsed ? '展开子级' : '折叠子级',
-                      'aria-label': isCollapsed ? '展开子级' : '折叠子级',
-                      onClick: (e: { stopPropagation(): void }) => {
-                        e.stopPropagation()
-                        toggleTocBranch(it.id)
-                      },
-                    }, isCollapsed ? '▸' : '▾')
-                    : h('span', { className: 'sw-ap-toc-caret-sp', 'aria-hidden': 'true' }),
-                  h('span', { className: 'sw-ap-dot ' + dotCls }),
-                  h('span', { className: 'sw-ap-tocilbl' }, (() => {
-                    const p = headingPrefixFor(docFormat, it.level, it.headingNum)
-                    return p !== '' ? p + stripLeadingHeadingNumber(it.title) : it.title
-                  })()),
-                  !it.isSubHeading && (openCommentsByNode.get(it.id)?.length ?? 0) > 0
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-ap-toc-cmt',
-                      title: '查看本节 ' + String(openCommentsByNode.get(it.id)?.length ?? 0) + ' 条未处理批注',
-                      onClick: (e: { stopPropagation(): void }) => {
-                        e.stopPropagation()
-                        if (tocDrawerMode) setTocOpen(false)
-                        focusCommentsForNode(it.id)
-                      },
-                    }, String(openCommentsByNode.get(it.id)?.length ?? 0))
-                    : null,
-                )
-              }),
+              : (() => {
+                const isVirtualToc = tocVirtualWindow != null
+                const renderTocItem = (it: DocPreviewTocItem): unknown => {
+                  const hasChildren = tocMeta.hasChildrenSet.has(it.id)
+                  const isCollapsed = hasChildren && collapsedToc.has(it.id)
+                  const stateOwner = data.nodeStates[it.parentNodeId ?? it.id]
+                  const isUnconf = !it.isFigure && stateOwner?.kind !== 'module'
+                    && (!it.confirmed || (it.reconfirm !== '' && it.reconfirm !== 'none'))
+                  const isEmpty = !it.hasOutput
+                  const dotCls = isEmpty ? 'empty' : isUnconf ? 'unconf' : 'ok'
+                  const dotTitle = isEmpty ? '暂无正文' : isUnconf ? '未确认' : '已就绪'
+                  const p = headingPrefixFor(docFormat, it.level, it.headingNum)
+                  const displayTitle = p !== '' ? p + stripLeadingHeadingNumber(it.title) : it.title
+                  return h('div', {
+                    key: 'toc-' + it.id,
+                    className: 'sw-ap-toci' + (hlNodeId === it.id ? ' on' : '') + (isVirtualToc ? ' is-virtual' : ''),
+                    style: {
+                      paddingLeft: String(6 + (Math.min(7, it.level) - 1) * 12) + 'px',
+                      ...(isVirtualToc ? { height: String(TOC_VIRTUAL_ROW_HEIGHT_PX) + 'px', boxSizing: 'border-box' as const } : {}),
+                    },
+                    title: displayTitle + '（' + dotTitle + '）',
+                    onClick: () => { jumpToNode(it.id); if (tocDrawerMode) setTocOpen(false) },
+                  },
+                    hasChildren
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-ap-toc-caret',
+                        title: isCollapsed ? '展开子级' : '折叠子级',
+                        'aria-label': isCollapsed ? '展开子级' : '折叠子级',
+                        onClick: (e: { stopPropagation(): void }) => {
+                          e.stopPropagation()
+                          toggleTocBranch(it.id)
+                        },
+                      }, isCollapsed ? '▸' : '▾')
+                      : h('span', { className: 'sw-ap-toc-caret-sp', 'aria-hidden': 'true' }),
+                    h('span', { className: 'sw-ap-dot ' + dotCls }),
+                    h('span', { className: 'sw-ap-tocilbl' }, displayTitle),
+                    !it.isSubHeading && (openCommentsByNode.get(it.id)?.length ?? 0) > 0
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-ap-toc-cmt',
+                        title: '查看本节 ' + String(openCommentsByNode.get(it.id)?.length ?? 0) + ' 条未处理批注',
+                        onClick: (e: { stopPropagation(): void }) => {
+                          e.stopPropagation()
+                          if (tocDrawerMode) setTocOpen(false)
+                          focusCommentsForNode(it.id)
+                        },
+                      }, String(openCommentsByNode.get(it.id)?.length ?? 0))
+                      : null,
+                  )
+                }
+                if (!isVirtualToc) {
+                  return visibleTocItems.map(renderTocItem)
+                }
+                const out: unknown[] = []
+                if (tocVirtualWindow.topSpacerPx > 0) {
+                  out.push(h('div', {
+                    key: 'toc-spacer-top',
+                    className: 'sw-ap-toc-spacer',
+                    'aria-hidden': 'true',
+                    style: { height: String(tocVirtualWindow.topSpacerPx) + 'px' },
+                  }))
+                }
+                for (let ti = tocVirtualWindow.start; ti <= tocVirtualWindow.end; ti += 1) {
+                  const it = visibleTocItems[ti]
+                  if (it != null) out.push(renderTocItem(it))
+                }
+                if (tocVirtualWindow.bottomSpacerPx > 0) {
+                  out.push(h('div', {
+                    key: 'toc-spacer-bottom',
+                    className: 'sw-ap-toc-spacer',
+                    'aria-hidden': 'true',
+                    style: { height: String(tocVirtualWindow.bottomSpacerPx) + 'px' },
+                  }))
+                }
+                return out
+              })(),
           ),
         )
         : null,
@@ -1271,444 +1320,498 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                   ? buildMultiPageTrackStyle({ cols: multiCols, trackW: multiTrackW })
                   : undefined,
               },
-                pages.map((pg, idx) => {
+                (() => {
                   const effPageCfg = data?.spec.isTemplateShell !== true && docFormat?.page != null ? docFormat.page : data?.spec.page
                   const basePaperSize = normalizeDocPaperSize(effPageCfg?.size ?? data?.spec.page?.size)
                   const baseOrientation = normalizeDocOrientation(effPageCfg?.orientation ?? data?.spec.page?.orientation)
-                  const effPaperSize = normalizeDocPaperSize(pg.paperSize ?? basePaperSize)
-                  const effOrientation = normalizeDocOrientation(pg.orientation ?? baseOrientation)
-                  const isLand = effOrientation === 'landscape'
-                  const { widthPx: pgW, heightPx: pgH } = resolvePaperSizePx(effPaperSize, effOrientation)
-                  const sW = Math.round(pgW * zoom)
-                  const sH = Math.round(pgH * zoom)
 
-                  // 封面原地直编：严格保持当前缩放宽度 sW，绝不放大跳变
-                  if (mountCoverEditor && coverDraft != null && pg.kind === 'cover') {
-                    if (idx !== firstCoverIdx) return null
-                    return h('div', {
-                      key: 'pg-inline-cover-' + String(pg.pageNum),
-                      className: 'sw-ap-inline-cover-slot',
-                      style: { width: String(sW) + 'px' },
+                  const renderPageAt = (idx: number): unknown => {
+                    const pg: SimPage | undefined = pages[idx]
+                    if (pg == null) return null
+                    const effPaperSize = normalizeDocPaperSize(pg.paperSize ?? basePaperSize)
+                    const effOrientation = normalizeDocOrientation(pg.orientation ?? baseOrientation)
+                    const isLand = effOrientation === 'landscape'
+                    const { widthPx: pgW, heightPx: pgH } = resolvePaperSizePx(effPaperSize, effOrientation)
+                    const sW = Math.round(pgW * zoom)
+                    const sH = Math.round(pgH * zoom)
+
+                    // 封面原地直编：严格保持当前缩放宽度 sW，绝不放大跳变
+                    if (mountCoverEditor && coverDraft != null && pg.kind === 'cover') {
+                      if (idx !== firstCoverIdx) return null
+                      return h('div', {
+                        key: 'pg-inline-cover-' + String(pg.pageNum),
+                        className: 'sw-ap-inline-cover-slot',
+                        'data-page-num': String(pg.pageNum),
+                        style: { width: String(sW) + 'px' },
+                        ref: (el: HTMLElement | null) => {
+                          if (el != null) pageRefs.current.set(pg.pageNum, el)
+                          else pageRefs.current.delete(pg.pageNum)
+                        },
+                        onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); setViewMode('edit'); setActiveDraftKey('__cover__') },
+                        onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                        onContextMenu: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                        onKeyDown: (e: { ctrlKey: boolean; metaKey: boolean; altKey?: boolean; shiftKey?: boolean; key: string; code?: string; preventDefault(): void; stopPropagation?: () => void }) => {
+                          if (isModKey(e) && !e.shiftKey && shortcutKeyOf(e) === 's') {
+                            e.preventDefault()
+                            e.stopPropagation?.()
+                            activeEditorFlushRef.current?.()
+                            flushPendingDraftSync()
+                            requestSaveAllDrafts()
+                          }
+                        },
+                      },
+                        h('div', { className: 'sw-ap-inline-cover-inner', style: { width: String(sW) + 'px' } },
+                          coverDraft.loading
+                            ? h('div', { className: 'sw-ap-state', style: { margin: '24px auto' } }, '正在加载封面源文档…')
+                            : h(CoverInteractivePreview, {
+                              md: coverDraft.md,
+                              onChange: (nextMd) => {
+                                setActiveDraftKey('__cover__')
+                                updateDraftMd('__cover__', nextMd)
+                              },
+                              previewLines: coverDraft.lines,
+                              format: null,
+                              formCatalog: coverDraft.formCatalog,
+                              renderMode: coverDraft.renderMode,
+                              fitMode: 'width',
+                              dir: props.dir,
+                              uploadId: 'cover',
+                              enableAiBlock: true,
+                              chapters: data != null
+                                ? Object.entries(data.nodeStates).map(([id, st]) => ({
+                                  id,
+                                  title: st.title,
+                                  headingNum: st.headingNum || undefined,
+                                  groupTitle: '项目章节',
+                                  hasContent: st.hasOutput,
+                                }))
+                                : [],
+                              aiSlotValues: coverDraft.aiSlotValues,
+                              aiGeneratingKeys: coverDraft.aiGeneratingKeys,
+                              onUpdateAiSlotValue: (key, val) => {
+                                setDrafts((prev) => {
+                                  const c = prev.__cover__
+                                  if (c == null || c.kind !== 'cover') return prev
+                                  return { ...prev, __cover__: { ...c, aiSlotValues: { ...(c.aiSlotValues ?? {}), [key]: val } } }
+                                })
+                              },
+                              onRegenerateAiSlot: (slot) => {
+                                const k = slot.key.trim() || 'AI段落'
+                                setDrafts((prev) => {
+                                  const c = prev.__cover__
+                                  if (c == null || c.kind !== 'cover') return prev
+                                  const cur = c.aiGeneratingKeys ?? []
+                                  return { ...prev, __cover__: { ...c, aiGeneratingKeys: cur.includes(k) ? cur : [...cur, k] } }
+                                })
+                                void requestEditorAiBlockGenerate({
+                                  dialog: props.dir,
+                                  blockName: k,
+                                  prompt: slot.prompt.trim() || ('围绕「' + k + '」撰写项目封面内容'),
+                                  deps: slot.deps,
+                                  docContext: coverDraft.md,
+                                }).then((r) => {
+                                  setDrafts((prev) => {
+                                    const c = prev.__cover__
+                                    if (c == null || c.kind !== 'cover') return prev
+                                    const nextBusy = (c.aiGeneratingKeys ?? []).filter((x) => x !== k)
+                                    const nextVals = r.ok && r.text != null
+                                      ? { ...(c.aiSlotValues ?? {}), [k]: r.text }
+                                      : c.aiSlotValues
+                                    return { ...prev, __cover__: { ...c, aiGeneratingKeys: nextBusy, aiSlotValues: nextVals } }
+                                  })
+                                  if (r.ok && r.text != null) props.toast('✨ 已生成封面 AI段落「' + k + '」')
+                                  else props.toast('AI 生成失败：' + (r.error ?? '未知错误'))
+                                })
+                              },
+                              onToast: props.toast,
+                              toolbarPortalTarget: !reviewMode && viewMode === 'edit' && activeDraft?.kind === 'cover' ? ribbon.portalTarget : null,
+                              onEditTable: (block) => {
+                                setActiveDraftKey('__cover__')
+                                setDrafts((prev) => {
+                                  const c = prev.__cover__
+                                  return c?.kind === 'cover'
+                                    ? { ...prev, __cover__: { ...c, tblEdit: { block, borderless: block.borderless, tableStyle: block.tableStyle } } }
+                                    : prev
+                                })
+                              },
+                            }),
+                        ),
+                      )
+                    }
+
+                    // 多节点原地直编：审阅修订/兜底整节挂入 hostNodeSet；常态单块直编仅替换命中的 1 个块，绝不整章合页拉长
+                    let effectivePg: SimPage = pg
+                    const hostNodeSet = new Set<string>()
+                    const stripNodeSet = new Set<string>()
+                    if (pg.kind === 'body' && mountedNodeIds.size > 0) {
+                      for (const [nid, firstIdx] of firstPageIdxByNodeId.entries()) {
+                        if (idx === firstIdx) hostNodeSet.add(nid)
+                        else if (idx > firstIdx) stripNodeSet.add(nid)
+                      }
+                      if (stripNodeSet.size > 0) {
+                        const hasStrip = pg.items.some((it) => it.sourceNodeId != null && stripNodeSet.has(it.sourceNodeId))
+                        if (hasStrip) {
+                          const remaining = pg.items.filter((it) => it.sourceNodeId == null || !stripNodeSet.has(it.sourceNodeId))
+                          if (remaining.length === 0 && hostNodeSet.size === 0) return null
+                          effectivePg = { ...pg, items: remaining }
+                        }
+                      }
+                    }
+                    let hostSingleBlock: ActiveEditBlockState | null = null
+                    if (isSingleBlockActive && pg.kind === 'body' && activeBlockHostPageIdx >= 0 && activeEditBlock != null) {
+                      if (idx === activeBlockHostPageIdx) {
+                        hostSingleBlock = activeEditBlock
+                      } else if (idx > activeBlockHostPageIdx && effectivePg.kind === 'body') {
+                        const contItems = effectivePg.items
+                        const isContOfActive = (it: typeof contItems[number]): boolean => (
+                          it.sourceNodeId === activeEditBlock.nodeId
+                          && it.kind !== 'emptyHint'
+                          && resolveBodyItemBlockIdx(it).sourceBlockIdx === activeEditBlock.blockIdx
+                        )
+                        const hasCont = contItems.some(isContOfActive)
+                        if (hasCont) {
+                          const remaining = contItems.filter((it) => !isContOfActive(it))
+                          if (remaining.length === 0 && hostNodeSet.size === 0) return null
+                          effectivePg = { ...effectivePg, items: remaining }
+                        }
+                      }
+                    }
+
+                    const isFullNodeHost = hostNodeSet.size > 0
+                    const isInlineNodeHost = isFullNodeHost || hostSingleBlock != null
+                    const measuredInnerH = editingInnerHeights[pg.pageNum]
+                    const editSlotH = isInlineNodeHost ? Math.max(sH, Math.ceil((measuredInnerH ?? pgH) * zoom)) : sH
+                    const openFromPageMouseEvent = (e: MouseEvent): void => {
+                      if (pg.kind === 'cover') {
+                        setSelectedFigureId('')
+                        void openInlineCover()
+                        return
+                      }
+                      const rawTarget = e.target as HTMLElement | null
+                      const target = rawTarget?.closest<HTMLElement>('[data-node-id]')
+                      const nid = target?.getAttribute('data-node-id') ?? ''
+                      if (nid !== '' && nid !== '__cover__' && target != null) {
+                        const nodeSt = data?.nodeStates[nid]
+                        if (nodeSt?.kind === 'figure' && !(reviewMode && reviewDisplay === 'markup')) {
+                          const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+                          if (liveSel !== '') return
+                          flushEditingTitleSync()
+                          activeEditorFlushRef.current?.()
+                          frozenDraftRef.current = null
+                          setActiveEditBlock(null)
+                          setActiveDraftKey('')
+                          setActiveStaticNodeId('')
+                          setSelectedFigureId(nid)
+                          return
+                        }
+                        if (nodeSt == null || !nodeSt.isText) {
+                          setSelectedFigureId('')
+                          setActiveStaticNodeId(nid)
+                          return
+                        }
+                        const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+                        if (liveSel !== '') return
+                        setActiveStaticNodeId('')
+                        setSelectedFigureId('')
+                        const blockElHost = rawTarget?.closest<HTMLElement>('[data-block-idx]')
+                        const rawBlockIdx = blockElHost != null && (target === blockElHost || target.contains(blockElHost))
+                          ? blockElHost.getAttribute('data-block-idx')
+                          : target.getAttribute('data-block-idx')
+                        const parsedBlockIdx = rawBlockIdx != null && /^\d+$/.test(rawBlockIdx) ? Number(rawBlockIdx) : null
+                        const clickedCell = rawTarget?.closest<HTMLElement>('td, th')
+                        if (clickedCell != null) {
+                          const cellText = (clickedCell.textContent ?? '').trim()
+                          const tr = clickedCell.closest('tr')
+                          const rowCells = tr != null ? Array.from(tr.querySelectorAll<HTMLElement>('td, th')) : []
+                          const rowTexts = rowCells.map((c) => (c.textContent ?? '').trim())
+                          const colIdx = Math.max(0, rowCells.indexOf(clickedCell))
+                          const tbl = clickedCell.closest('table')
+                          const allTrs = tbl != null ? Array.from(tbl.querySelectorAll('tr')) : []
+                          const localRowIdx = tr != null ? Math.max(0, allTrs.indexOf(tr)) : 0
+                          const firstTr = allTrs[0] ?? null
+                          const headerTexts = firstTr != null
+                            ? Array.from(firstTr.querySelectorAll<HTMLElement>('th, td')).map((c) => (c.textContent ?? '').trim())
+                            : []
+                          const tableHint: FocusTableHint = { cellText, rowTexts, colIdx, headerTexts }
+                          const q = (cellText || rowTexts.find(Boolean) || '').slice(0, 40)
+                          const effTblBlockIdx = parsedBlockIdx ?? resolveUnprojectedClickBlockIdx(
+                            draftsRef.current[nid]?.kind === 'node' ? draftsRef.current[nid].md : data?.nodeSources?.[nid],
+                            { isTable: true, cellText, headerTexts },
+                          )
+                          if (effTblBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
+                            const sliceRowOffset = Number(target.getAttribute('data-tbl-row-offset') ?? '0') || 0
+                            const origRowIdx = computeTableSliceRowIndex(localRowIdx, sliceRowOffset)
+                            if (activateSingleBlock(nid, effTblBlockIdx, null, { r: origRowIdx, c: colIdx }, clickedCell, e.clientY)) return
+                          }
+                          void openInlineNode(nid, q, clickedCell, e.clientY, tableHint)
+                        } else {
+                          const blockEl = rawTarget?.closest<HTMLElement>('p, h1, h2, h3, h4, h5, h6, li, .sw-ap-p, .sw-ap-h, .sw-ap-cap, .sw-ap-emptysec, .sw-cov-ai-placeholder')
+                          const anchor = blockEl != null && (target === blockEl || target.contains(blockEl)) ? blockEl : target
+                          if (anchor.classList.contains('sw-ap-emptysec') && !(reviewMode && reviewDisplay === 'markup')) {
+                            activateEmptySection(nid, anchor, e.clientY)
+                            return
+                          }
+                          if (anchor.classList.contains('sw-cov-ai-placeholder') && parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
+                            if (activateSingleBlock(nid, parsedBlockIdx, null, null, anchor, e.clientY)) return
+                          }
+                          const q = (anchor.textContent ?? '').trim().slice(0, 32)
+                          const measureEl = anchor.classList.contains('sw-ap-h')
+                            ? (anchor.querySelector<HTMLElement>(':scope > span:not(.sw-ap-h-num)') ?? anchor)
+                            : anchor
+                          const effTextBlockIdx = parsedBlockIdx ?? resolveUnprojectedClickBlockIdx(
+                            draftsRef.current[nid]?.kind === 'node' ? draftsRef.current[nid].md : data?.nodeSources?.[nid],
+                            {
+                              clickedText: (measureEl.textContent ?? '').trim(),
+                              isHeading: anchor.classList.contains('sw-ap-h'),
+                              isCaption: anchor.classList.contains('sw-ap-cap'),
+                            },
+                          )
+                          if (effTextBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
+                            const localOff = computeCaretOffsetFromPoint(measureEl, e.clientX, e.clientY)
+                            const paraOff = Number(anchor.getAttribute('data-para-offset') ?? '0') || 0
+                            const caretOffset = localOff != null ? localOff + paraOff : null
+                            if (activateSingleBlock(nid, effTextBlockIdx, caretOffset, null, anchor, e.clientY)) return
+                          }
+                          void openInlineNode(nid, q, anchor, e.clientY, null)
+                        }
+                      } else {
+                        if (activeEditBlock != null) exitActiveBlockEdit()
+                        if (selectedFigureId !== '') setSelectedFigureId('')
+                      }
+                    }
+                    const prevPg = idx > 0 ? pages[idx - 1] : null
+                    const showBodyGap = effectiveLayout === 'single' && pg.kind === 'body' && prevPg != null && prevPg.kind === 'body'
+                    const isExplicitBreak = showBodyGap && (pg.breakKind === 'orientation' || pg.breakKind === 'pagebreak')
+                    const pageGapEl = showBodyGap
+                      ? (isExplicitBreak
+                        ? h('div', {
+                          key: 'pg-gap-' + String(pg.pageNum),
+                          className: 'sw-ap-pagegap is-explicit' + (pg.breakKind === 'orientation' ? ' is-section' : ''),
+                          style: { width: String(sW) + 'px' },
+                          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                        },
+                          h('div', { className: 'sw-ap-pagegap-pill' },
+                            h('span', { className: 'sw-ap-pagegap-lbl' },
+                              pg.breakKind === 'orientation'
+                                ? (effOrientation === 'landscape'
+                                  ? '分节 · 下页横向 (' + effPaperSize + ' 横)'
+                                  : '分节 · 下页纵向 (' + effPaperSize + ' 纵)')
+                                : '分页符',
+                            ),
+                            pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-ap-pagegap-btn',
+                                onClick: () => {
+                                  const nextOri: 'landscape' | 'portrait' = pg.orientation === 'landscape' ? 'portrait' : 'landscape'
+                                  void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, nextOri)
+                                },
+                              }, pg.breakKind === 'orientation'
+                                ? (pg.orientation === 'landscape' ? '切为纵向' : '切为横向')
+                                : (pg.orientation === 'landscape' ? '下页切纵向' : '下页切横向'))
+                              : null,
+                            pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-ap-pagegap-btn danger',
+                                onClick: () => {
+                                  void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, 'delete')
+                                },
+                              }, pg.breakKind === 'orientation' ? '删除分节' : '删除')
+                              : null,
+                          ),
+                        )
+                        : (viewMode === 'edit'
+                          ? h('div', {
+                            key: 'pg-gap-' + String(pg.pageNum),
+                            className: 'sw-ap-pagegap is-auto' + (touchedGapPage === pg.pageNum ? ' is-open' : ''),
+                            style: { width: String(sW) + 'px' },
+                            onClick: (e: { stopPropagation(): void }) => {
+                              e.stopPropagation()
+                              setTouchedGapPage((cur) => (cur === pg.pageNum ? null : pg.pageNum))
+                            },
+                          },
+                            h('div', { className: 'sw-ap-pagegap-pill' },
+                              h('button', {
+                                type: 'button',
+                                className: 'sw-ap-pagegap-btn',
+                                onClick: (e: { stopPropagation(): void }) => {
+                                  e.stopPropagation()
+                                  const nextOri = pg.orientation === 'landscape' ? 'portrait' : 'landscape'
+                                  void insertPageGapDirective(
+                                    pg,
+                                    '<!-- orientation: ' + nextOri + ' -->',
+                                    nextOri === 'landscape'
+                                      ? '已将下页切换为横向 (' + effPaperSize + ' 横)'
+                                      : '已将下页切换为纵向 (' + effPaperSize + ' 纵)',
+                                  )
+                                },
+                              }, pg.orientation === 'landscape' ? '⇄ 下页切纵向' : '⇄ 下页切横向'),
+                              h('button', {
+                                type: 'button',
+                                className: 'sw-ap-pagegap-btn',
+                                onClick: (e: { stopPropagation(): void }) => {
+                                  e.stopPropagation()
+                                  void insertPageGapDirective(pg, '<!-- pagebreak -->', '已在此页缝插入分页符')
+                                },
+                              }, '＋ 分页符'),
+                            ),
+                          )
+                          : null))
+                      : null
+
+                    const pageEl = h('div', {
+                      className: a4PaperClassName(
+                        'sw-ap-page'
+                          + (pg.kind === 'cover' ? ' cover-page' : '')
+                          + (pg.kind === 'body' && pg.softFlowTop === true ? ' soft-flow-top' : '')
+                          + (isInlineNodeHost ? ' editing' : ''),
+                        { paperSize: effPaperSize, landscape: isLand },
+                      ),
+                      'data-page-num': String(pg.pageNum),
+                      'data-edit-page': isInlineNodeHost ? String(pg.pageNum) : undefined,
+                      ref: isInlineNodeHost
+                        ? (el: HTMLDivElement | null) => {
+                          const map = editingInnerElsRef.current
+                          const prevEl = map.get(pg.pageNum)
+                          if (el == null) {
+                            if (prevEl != null) map.delete(pg.pageNum)
+                          } else if (prevEl !== el) {
+                            map.set(pg.pageNum, el)
+                          }
+                        }
+                        : undefined,
+                      style: isInlineNodeHost
+                        ? {
+                          width: String(pgW) + 'px',
+                          minHeight: String(pgH) + 'px',
+                          height: 'auto',
+                          transform: 'scale(' + String(zoom) + ')',
+                        }
+                        : {
+                          width: String(pgW) + 'px',
+                          height: String(pgH) + 'px',
+                          transform: 'scale(' + String(zoom) + ')',
+                          ...(viewMode === 'edit' ? { cursor: 'default' } : {}),
+                        },
+                      onClick: viewMode === 'edit' ? openFromPageMouseEvent : undefined,
+                      onDoubleClick: viewMode === 'edit' ? openFromPageMouseEvent : undefined,
+                    },
+                      data != null
+                        ? renderPageContent(effectivePg, data.spec, hostNodeSet, curFindHit, hostSingleBlock, ribbon.portalTarget)
+                        : null,
+                    )
+
+                    const pageBadgesEl = (() => {
+                      if (pg.kind !== 'body') return null
+                      const isSpecialPage = effPaperSize !== basePaperSize || effOrientation !== baseOrientation
+                      const isReviewReadonly = reviewMode && reviewDisplay === 'markup'
+                      const isStandaloneRule = pg.standaloneImage === true || pg.standaloneTable === true
+                      const canEditPageSetup = !isReviewReadonly && !isStandaloneRule
+                      const isMultiTiny = effectiveLayout === 'multi' && sW < 200
+                      const isMultiNarrow = effectiveLayout === 'multi' && sW < 340
+                      if (isMultiTiny && !isSpecialPage) return null
+                      const showActions = canEditPageSetup && !isMultiTiny
+                      const badgeCls = isMultiTiny
+                        ? 'sw-covbadges sw-ap-badges is-compact'
+                        : (effectiveLayout === 'single' && viewMode === 'edit'
+                          ? 'sw-covbadges sw-ap-badges'
+                          : ('sw-covbadges sw-ap-badges'
+                            + (isMultiNarrow ? ' is-compact' : '')
+                            + (isSpecialPage ? ' is-hover-acts' : ' is-hover-all')))
+                      const pageBadgeText = '第 ' + String(pg.pageNum) + ' 页' + formatPageBadgeSuffix(effPaperSize, effOrientation, basePaperSize, baseOrientation)
+                      return h('div', {
+                        className: badgeCls,
+                        onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                      },
+                        showActions
+                          ? h('button', {
+                            type: 'button',
+                            className: 'sw-covbadge act sw-ap-pageact',
+                            title: effPaperSize === 'A3' ? '仅将本页切换为 A4 纸张（不影响下一页）' : '仅将本页切换为 A3 纸张（不影响下一页）',
+                            onClick: () => { void toggleSinglePageSetup(idx, effPaperSize === 'A3' ? 'A4' : 'A3', effOrientation) },
+                          }, effPaperSize === 'A3' ? '切A4' : '切A3')
+                          : null,
+                        showActions
+                          ? h('button', {
+                            type: 'button',
+                            className: 'sw-covbadge act sw-ap-pageact',
+                            title: isLand ? '仅将本页切换为纵向（不影响下一页）' : '仅将本页切换为横向（不影响下一页）',
+                            onClick: () => { void toggleSinglePageSetup(idx, effPaperSize, isLand ? 'portrait' : 'landscape') },
+                          }, isLand ? '切纵向' : '切横向')
+                          : null,
+                        showActions && pg.breakKind === 'pagebreak' && pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
+                          ? h('button', {
+                            type: 'button',
+                            className: 'sw-covbadge act danger sw-ap-pageact',
+                            title: '删除此分页符',
+                            onClick: () => { void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, 'delete') },
+                          }, '删分页')
+                          : null,
+                        h('span', { className: 'sw-covbadge sw-ap-pagenum' }, pageBadgeText),
+                      )
+                    })()
+
+                    const slotEl = h('div', {
+                      key: 'pg-' + String(pg.pageNum),
+                      className: 'sw-ap-page-slot'
+                        + (isInlineNodeHost ? ' editing' : '')
+                        + (isFullNodeHost ? ' is-fullrow-editing' : ''),
+                      'data-page-num': String(pg.pageNum),
+                      style: { width: String(sW) + 'px', height: String(editSlotH) + 'px' },
                       ref: (el: HTMLElement | null) => {
                         if (el != null) pageRefs.current.set(pg.pageNum, el)
                         else pageRefs.current.delete(pg.pageNum)
                       },
-                      onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); setViewMode('edit'); setActiveDraftKey('__cover__') },
-                      onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                      onContextMenu: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                      onKeyDown: (e: { ctrlKey: boolean; metaKey: boolean; altKey?: boolean; shiftKey?: boolean; key: string; code?: string; preventDefault(): void; stopPropagation?: () => void }) => {
-                        if (isModKey(e) && !e.shiftKey && shortcutKeyOf(e) === 's') {
-                          e.preventDefault()
-                          e.stopPropagation?.()
-                          activeEditorFlushRef.current?.()
-                          flushPendingDraftSync()
-                          requestSaveAllDrafts()
-                        }
-                      },
                     },
-                      h('div', { className: 'sw-ap-inline-cover-inner', style: { width: String(sW) + 'px' } },
-                        coverDraft.loading
-                          ? h('div', { className: 'sw-ap-state', style: { margin: '24px auto' } }, '正在加载封面源文档…')
-                          : h(CoverInteractivePreview, {
-                            md: coverDraft.md,
-                            onChange: (nextMd) => {
-                              setActiveDraftKey('__cover__')
-                              updateDraftMd('__cover__', nextMd)
-                            },
-                            previewLines: coverDraft.lines,
-                            format: null,
-                            formCatalog: coverDraft.formCatalog,
-                            renderMode: coverDraft.renderMode,
-                            fitMode: 'width',
-                            dir: props.dir,
-                            uploadId: 'cover',
-                            enableAiBlock: true,
-                            chapters: data != null
-                              ? Object.entries(data.nodeStates).map(([id, st]) => ({
-                                id,
-                                title: st.title,
-                                headingNum: st.headingNum || undefined,
-                                groupTitle: '项目章节',
-                                hasContent: st.hasOutput,
-                              }))
-                              : [],
-                            aiSlotValues: coverDraft.aiSlotValues,
-                            aiGeneratingKeys: coverDraft.aiGeneratingKeys,
-                            onUpdateAiSlotValue: (key, val) => {
-                              setDrafts((prev) => {
-                                const c = prev.__cover__
-                                if (c == null || c.kind !== 'cover') return prev
-                                return { ...prev, __cover__: { ...c, aiSlotValues: { ...(c.aiSlotValues ?? {}), [key]: val } } }
-                              })
-                            },
-                            onRegenerateAiSlot: (slot) => {
-                              const k = slot.key.trim() || 'AI段落'
-                              setDrafts((prev) => {
-                                const c = prev.__cover__
-                                if (c == null || c.kind !== 'cover') return prev
-                                const cur = c.aiGeneratingKeys ?? []
-                                return { ...prev, __cover__: { ...c, aiGeneratingKeys: cur.includes(k) ? cur : [...cur, k] } }
-                              })
-                              void requestEditorAiBlockGenerate({
-                                dialog: props.dir,
-                                blockName: k,
-                                prompt: slot.prompt.trim() || ('围绕「' + k + '」撰写项目封面内容'),
-                                deps: slot.deps,
-                                docContext: coverDraft.md,
-                              }).then((r) => {
-                                setDrafts((prev) => {
-                                  const c = prev.__cover__
-                                  if (c == null || c.kind !== 'cover') return prev
-                                  const nextBusy = (c.aiGeneratingKeys ?? []).filter((x) => x !== k)
-                                  const nextVals = r.ok && r.text != null
-                                    ? { ...(c.aiSlotValues ?? {}), [k]: r.text }
-                                    : c.aiSlotValues
-                                  return { ...prev, __cover__: { ...c, aiGeneratingKeys: nextBusy, aiSlotValues: nextVals } }
-                                })
-                                if (r.ok && r.text != null) props.toast('✨ 已生成封面 AI段落「' + k + '」')
-                                else props.toast('AI 生成失败：' + (r.error ?? '未知错误'))
-                              })
-                            },
-                            onToast: props.toast,
-                            toolbarPortalTarget: !reviewMode && viewMode === 'edit' && activeDraft?.kind === 'cover' ? ribbon.portalTarget : null,
-                            onEditTable: (block) => {
-                              setActiveDraftKey('__cover__')
-                              setDrafts((prev) => {
-                                const c = prev.__cover__
-                                return c?.kind === 'cover'
-                                  ? { ...prev, __cover__: { ...c, tblEdit: { block, borderless: block.borderless, tableStyle: block.tableStyle } } }
-                                  : prev
-                              })
-                            },
-                          }),
-                      ),
-                    )
-                  }
-
-                  // 多节点原地直编：审阅修订/兜底整节挂入 hostNodeSet；常态单块直编仅替换命中的 1 个块，绝不整章合页拉长
-                  let effectivePg: SimPage = pg
-                  const hostNodeSet = new Set<string>()
-                  const stripNodeSet = new Set<string>()
-                  if (pg.kind === 'body' && mountedNodeIds.size > 0) {
-                    for (const [nid, firstIdx] of firstPageIdxByNodeId.entries()) {
-                      if (idx === firstIdx) hostNodeSet.add(nid)
-                      else if (idx > firstIdx) stripNodeSet.add(nid)
-                    }
-                    if (stripNodeSet.size > 0) {
-                      const hasStrip = pg.items.some((it) => it.sourceNodeId != null && stripNodeSet.has(it.sourceNodeId))
-                      if (hasStrip) {
-                        const remaining = pg.items.filter((it) => it.sourceNodeId == null || !stripNodeSet.has(it.sourceNodeId))
-                        if (remaining.length === 0 && hostNodeSet.size === 0) return null
-                        effectivePg = { ...pg, items: remaining }
-                      }
-                    }
-                  }
-                  let hostSingleBlock: ActiveEditBlockState | null = null
-                  if (isSingleBlockActive && pg.kind === 'body' && activeBlockHostPageIdx >= 0 && activeEditBlock != null) {
-                    if (idx === activeBlockHostPageIdx) {
-                      hostSingleBlock = activeEditBlock
-                    } else if (idx > activeBlockHostPageIdx && effectivePg.kind === 'body') {
-                      const hasCont = effectivePg.items.some(
-                        (it) => it.sourceNodeId === activeEditBlock.nodeId && it.kind !== 'emptyHint' && it.sourceBlockIdx === activeEditBlock.blockIdx,
-                      )
-                      if (hasCont) {
-                        const remaining = effectivePg.items.filter(
-                          (it) => !(it.sourceNodeId === activeEditBlock.nodeId && it.kind !== 'emptyHint' && it.sourceBlockIdx === activeEditBlock.blockIdx),
-                        )
-                        if (remaining.length === 0 && hostNodeSet.size === 0) return null
-                        effectivePg = { ...effectivePg, items: remaining }
-                      }
-                    }
-                  }
-
-                  const isFullNodeHost = hostNodeSet.size > 0
-                  const isInlineNodeHost = isFullNodeHost || hostSingleBlock != null
-                  const vBuf = effectiveLayout === 'multi'
-                    ? Math.max(6, multiCols * 2)
-                    : (activeEditBlock != null || mountedNodeIds.size > 0 ? 6 : 3)
-                  const shouldRender = isInlineNodeHost || idx <= 1 || (idx >= visRange.start - vBuf && idx <= visRange.end + vBuf)
-                  const measuredInnerH = editingInnerHeights[pg.pageNum]
-                  const editSlotH = isInlineNodeHost ? Math.max(sH, Math.ceil((measuredInnerH ?? pgH) * zoom)) : sH
-                  const openFromPageMouseEvent = (e: MouseEvent): void => {
-                    if (pg.kind === 'cover') {
-                      setSelectedFigureId('')
-                      void openInlineCover()
-                      return
-                    }
-                    const rawTarget = e.target as HTMLElement | null
-                    const target = rawTarget?.closest<HTMLElement>('[data-node-id]')
-                    const nid = target?.getAttribute('data-node-id') ?? ''
-                    if (nid !== '' && nid !== '__cover__' && target != null) {
-                      const nodeSt = data?.nodeStates[nid]
-                      if (nodeSt?.kind === 'figure' && !(reviewMode && reviewDisplay === 'markup')) {
-                        const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                        if (liveSel !== '') return
-                        flushEditingTitleSync()
-                        activeEditorFlushRef.current?.()
-                        frozenDraftRef.current = null
-                        setActiveEditBlock(null)
-                        setActiveDraftKey('')
-                        setActiveStaticNodeId('')
-                        setSelectedFigureId(nid)
-                        return
-                      }
-                      if (nodeSt == null || !nodeSt.isText) {
-                        setSelectedFigureId('')
-                        setActiveStaticNodeId(nid)
-                        return
-                      }
-                      const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-                      if (liveSel !== '') return
-                      setActiveStaticNodeId('')
-                      setSelectedFigureId('')
-                      const blockElHost = rawTarget?.closest<HTMLElement>('[data-block-idx]')
-                      const rawBlockIdx = blockElHost != null && (target === blockElHost || target.contains(blockElHost))
-                        ? blockElHost.getAttribute('data-block-idx')
-                        : target.getAttribute('data-block-idx')
-                      const parsedBlockIdx = rawBlockIdx != null && /^\d+$/.test(rawBlockIdx) ? Number(rawBlockIdx) : null
-                      const clickedCell = rawTarget?.closest<HTMLElement>('td, th')
-                      if (clickedCell != null) {
-                        const cellText = (clickedCell.textContent ?? '').trim()
-                        const tr = clickedCell.closest('tr')
-                        const rowCells = tr != null ? Array.from(tr.querySelectorAll<HTMLElement>('td, th')) : []
-                        const rowTexts = rowCells.map((c) => (c.textContent ?? '').trim())
-                        const colIdx = Math.max(0, rowCells.indexOf(clickedCell))
-                        const tbl = clickedCell.closest('table')
-                        const allTrs = tbl != null ? Array.from(tbl.querySelectorAll('tr')) : []
-                        const localRowIdx = tr != null ? Math.max(0, allTrs.indexOf(tr)) : 0
-                        const firstTr = allTrs[0] ?? null
-                        const headerTexts = firstTr != null
-                          ? Array.from(firstTr.querySelectorAll<HTMLElement>('th, td')).map((c) => (c.textContent ?? '').trim())
-                          : []
-                        const tableHint: FocusTableHint = { cellText, rowTexts, colIdx, headerTexts }
-                        const q = (cellText || rowTexts.find(Boolean) || '').slice(0, 40)
-                        if (parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
-                          const sliceRowOffset = Number(target.getAttribute('data-tbl-row-offset') ?? '0') || 0
-                          const origRowIdx = computeTableSliceRowIndex(localRowIdx, sliceRowOffset)
-                          if (activateSingleBlock(nid, parsedBlockIdx, null, { r: origRowIdx, c: colIdx }, clickedCell, e.clientY)) return
-                        }
-                        void openInlineNode(nid, q, clickedCell, e.clientY, tableHint)
-                      } else {
-                        const blockEl = rawTarget?.closest<HTMLElement>('p, h1, h2, h3, h4, h5, h6, li, .sw-ap-p, .sw-ap-h, .sw-ap-cap, .sw-ap-emptysec, .sw-cov-ai-placeholder')
-                        const anchor = blockEl != null && (target === blockEl || target.contains(blockEl)) ? blockEl : target
-                        if (anchor.classList.contains('sw-ap-emptysec') && !(reviewMode && reviewDisplay === 'markup')) {
-                          activateEmptySection(nid, anchor, e.clientY)
-                          return
-                        }
-                        if (anchor.classList.contains('sw-cov-ai-placeholder') && parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
-                          if (activateSingleBlock(nid, parsedBlockIdx, null, null, anchor, e.clientY)) return
-                        }
-                        const q = (anchor.textContent ?? '').trim().slice(0, 32)
-                        if (parsedBlockIdx != null && !(reviewMode && reviewDisplay === 'markup')) {
-                          const measureEl = anchor.classList.contains('sw-ap-h')
-                            ? (anchor.querySelector<HTMLElement>(':scope > span:not(.sw-ap-h-num)') ?? anchor)
-                            : anchor
-                          const localOff = computeCaretOffsetFromPoint(measureEl, e.clientX, e.clientY)
-                          const paraOff = Number(anchor.getAttribute('data-para-offset') ?? '0') || 0
-                          const caretOffset = localOff != null ? localOff + paraOff : null
-                          if (activateSingleBlock(nid, parsedBlockIdx, caretOffset, null, anchor, e.clientY)) return
-                        }
-                        void openInlineNode(nid, q, anchor, e.clientY, null)
-                      }
-                    } else {
-                      if (activeEditBlock != null) exitActiveBlockEdit()
-                      if (selectedFigureId !== '') setSelectedFigureId('')
-                    }
-                  }
-                  const prevPg = idx > 0 ? pages[idx - 1] : null
-                  const showBodyGap = effectiveLayout === 'single' && pg.kind === 'body' && prevPg != null && prevPg.kind === 'body'
-                  const isExplicitBreak = showBodyGap && (pg.breakKind === 'orientation' || pg.breakKind === 'pagebreak')
-                  const pageGapEl = showBodyGap
-                    ? (isExplicitBreak
-                      ? h('div', {
-                        key: 'pg-gap-' + String(pg.pageNum),
-                        className: 'sw-ap-pagegap is-explicit' + (pg.breakKind === 'orientation' ? ' is-section' : ''),
-                        style: { width: String(sW) + 'px' },
-                        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                      },
-                        h('div', { className: 'sw-ap-pagegap-pill' },
-                          h('span', { className: 'sw-ap-pagegap-lbl' },
-                            pg.breakKind === 'orientation'
-                              ? (effOrientation === 'landscape'
-                                ? '分节 · 下页横向 (' + effPaperSize + ' 横)'
-                                : '分节 · 下页纵向 (' + effPaperSize + ' 纵)')
-                              : '分页符',
-                          ),
-                          pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
-                            ? h('button', {
-                              type: 'button',
-                              className: 'sw-ap-pagegap-btn',
-                              onClick: () => {
-                                const nextOri: 'landscape' | 'portrait' = pg.orientation === 'landscape' ? 'portrait' : 'landscape'
-                                void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, nextOri)
-                              },
-                            }, pg.breakKind === 'orientation'
-                              ? (pg.orientation === 'landscape' ? '切为纵向' : '切为横向')
-                              : (pg.orientation === 'landscape' ? '下页切纵向' : '下页切横向'))
-                            : null,
-                          pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
-                            ? h('button', {
-                              type: 'button',
-                              className: 'sw-ap-pagegap-btn danger',
-                              onClick: () => {
-                                void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, 'delete')
-                              },
-                            }, pg.breakKind === 'orientation' ? '删除分节' : '删除')
-                            : null,
-                        ),
-                      )
-                      : (viewMode === 'edit'
+                      isFullNodeHost
                         ? h('div', {
-                          key: 'pg-gap-' + String(pg.pageNum),
-                          className: 'sw-ap-pagegap is-auto' + (touchedGapPage === pg.pageNum ? ' is-open' : ''),
-                          style: { width: String(sW) + 'px' },
-                          onClick: (e: { stopPropagation(): void }) => {
-                            e.stopPropagation()
-                            setTouchedGapPage((cur) => (cur === pg.pageNum ? null : pg.pageNum))
-                          },
-                        },
-                          h('div', { className: 'sw-ap-pagegap-pill' },
-                            h('button', {
-                              type: 'button',
-                              className: 'sw-ap-pagegap-btn',
-                              onClick: (e: { stopPropagation(): void }) => {
-                                e.stopPropagation()
-                                const nextOri = pg.orientation === 'landscape' ? 'portrait' : 'landscape'
-                                void insertPageGapDirective(
-                                  pg,
-                                  '<!-- orientation: ' + nextOri + ' -->',
-                                  nextOri === 'landscape'
-                                    ? '已将下页切换为横向 (' + effPaperSize + ' 横)'
-                                    : '已将下页切换为纵向 (' + effPaperSize + ' 纵)',
-                                )
-                              },
-                            }, pg.orientation === 'landscape' ? '⇄ 下页切纵向' : '⇄ 下页切横向'),
-                            h('button', {
-                              type: 'button',
-                              className: 'sw-ap-pagegap-btn',
-                              onClick: (e: { stopPropagation(): void }) => {
-                                e.stopPropagation()
-                                void insertPageGapDirective(pg, '<!-- pagebreak -->', '已在此页缝插入分页符')
-                              },
-                            }, '＋ 分页符'),
-                          ),
-                        )
-                        : null))
-                    : null
+                          className: 'sw-ap-page-slot-anchor',
+                          style: { width: String(sW) + 'px', height: String(editSlotH) + 'px' },
+                        }, pageEl, pageBadgesEl)
+                        : pageEl,
+                      isFullNodeHost ? null : pageBadgesEl,
+                    )
+                    return pageGapEl != null ? [pageGapEl, slotEl] : slotEl
+                  }
 
-                  const pageEl = h('div', {
-                    className: a4PaperClassName(
-                      'sw-ap-page'
-                        + (pg.kind === 'cover' ? ' cover-page' : '')
-                        + (pg.kind === 'body' && pg.softFlowTop === true ? ' soft-flow-top' : '')
-                        + (isInlineNodeHost ? ' editing' : ''),
-                      { paperSize: effPaperSize, landscape: isLand },
-                    ),
-                    'data-edit-page': isInlineNodeHost ? String(pg.pageNum) : undefined,
-                    ref: isInlineNodeHost
-                      ? (el: HTMLDivElement | null) => {
-                        const map = editingInnerElsRef.current
-                        const prevEl = map.get(pg.pageNum)
-                        if (el == null) {
-                          if (prevEl != null) map.delete(pg.pageNum)
-                        } else if (prevEl !== el) {
-                          map.set(pg.pageNum, el)
+                  const renderedNodes: unknown[] = []
+                  if (effectiveLayout === 'multi') {
+                    for (const seg of multiVirtualWindow.segments) {
+                      if (seg.kind === 'spacer') {
+                        renderedNodes.push(h('div', {
+                          key: 'ap-msp-' + seg.position + '-' + String(seg.startRow),
+                          className: 'sw-ap-vspacer is-multi',
+                          'aria-hidden': 'true',
+                          style: resolveVirtualSpacerStyle(seg.heightPx, MULTI_PAGE_GAP_PX, seg.position, true),
+                        }))
+                      } else {
+                        for (let idx = seg.startIndex; idx <= seg.endIndex; idx += 1) {
+                          const node = renderPageAt(idx)
+                          if (node != null) renderedNodes.push(node)
                         }
                       }
-                      : undefined,
-                    style: isInlineNodeHost
-                      ? {
-                        width: String(pgW) + 'px',
-                        minHeight: String(pgH) + 'px',
-                        height: 'auto',
-                        transform: 'scale(' + String(zoom) + ')',
+                    }
+                  } else {
+                    for (const seg of singleVirtualWindow.segments) {
+                      if (seg.kind === 'spacer') {
+                        renderedNodes.push(h('div', {
+                          key: 'ap-sp-' + seg.position + '-' + String(seg.startIndex),
+                          className: 'sw-ap-vspacer',
+                          'aria-hidden': 'true',
+                          style: resolveVirtualSpacerStyle(seg.heightPx, SINGLE_PAGE_GAP_PX, seg.position, false),
+                        }))
+                      } else {
+                        for (let idx = seg.startIndex; idx <= seg.endIndex; idx += 1) {
+                          const node = renderPageAt(idx)
+                          if (node != null) renderedNodes.push(node)
+                        }
                       }
-                      : {
-                        width: String(pgW) + 'px',
-                        height: String(pgH) + 'px',
-                        transform: 'scale(' + String(zoom) + ')',
-                        ...(viewMode === 'edit' ? { cursor: 'default' } : {}),
-                      },
-                    onClick: viewMode === 'edit' ? openFromPageMouseEvent : undefined,
-                    onDoubleClick: viewMode === 'edit' ? openFromPageMouseEvent : undefined,
-                  },
-                    shouldRender && data != null
-                      ? renderPageContent(effectivePg, data.spec, hostNodeSet, curFindHit, hostSingleBlock, ribbon.portalTarget)
-                      : h('div', { className: 'sw-ap-placeholder' }, '第 ' + String(pg.pageNum) + ' 页'),
-                  )
-
-                  const pageBadgesEl = (() => {
-                    if (pg.kind !== 'body') return null
-                    const isSpecialPage = effPaperSize !== basePaperSize || effOrientation !== baseOrientation
-                    const isReviewReadonly = reviewMode && reviewDisplay === 'markup'
-                    const isStandaloneRule = pg.standaloneImage === true || pg.standaloneTable === true
-                    const canEditPageSetup = !isReviewReadonly && !isStandaloneRule
-                    const isMultiTiny = effectiveLayout === 'multi' && sW < 200
-                    const isMultiNarrow = effectiveLayout === 'multi' && sW < 340
-                    if (isMultiTiny && !isSpecialPage) return null
-                    const showActions = canEditPageSetup && !isMultiTiny
-                    const badgeCls = isMultiTiny
-                      ? 'sw-covbadges sw-ap-badges is-compact'
-                      : (effectiveLayout === 'single' && viewMode === 'edit'
-                        ? 'sw-covbadges sw-ap-badges'
-                        : ('sw-covbadges sw-ap-badges'
-                          + (isMultiNarrow ? ' is-compact' : '')
-                          + (isSpecialPage ? ' is-hover-acts' : ' is-hover-all')))
-                    const pageBadgeText = '第 ' + String(pg.pageNum) + ' 页' + formatPageBadgeSuffix(effPaperSize, effOrientation, basePaperSize, baseOrientation)
-                    return h('div', {
-                      className: badgeCls,
-                      onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                    },
-                      showActions
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-covbadge act sw-ap-pageact',
-                          title: effPaperSize === 'A3' ? '仅将本页切换为 A4 纸张（不影响下一页）' : '仅将本页切换为 A3 纸张（不影响下一页）',
-                          onClick: () => { void toggleSinglePageSetup(idx, effPaperSize === 'A3' ? 'A4' : 'A3', effOrientation) },
-                        }, effPaperSize === 'A3' ? '切A4' : '切A3')
-                        : null,
-                      showActions
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-covbadge act sw-ap-pageact',
-                          title: isLand ? '仅将本页切换为纵向（不影响下一页）' : '仅将本页切换为横向（不影响下一页）',
-                          onClick: () => { void toggleSinglePageSetup(idx, effPaperSize, isLand ? 'portrait' : 'landscape') },
-                        }, isLand ? '切纵向' : '切横向')
-                        : null,
-                      showActions && pg.breakKind === 'pagebreak' && pg.breakNodeId != null && pg.breakDirectiveOrdinal != null
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-covbadge act danger sw-ap-pageact',
-                          title: '删除此分页符',
-                          onClick: () => { void modifyPageBreakDirective(pg.breakNodeId!, pg.breakDirectiveOrdinal!, 'delete') },
-                        }, '删分页')
-                        : null,
-                      h('span', { className: 'sw-covbadge sw-ap-pagenum' }, pageBadgeText),
-                    )
-                  })()
-
-                  const slotEl = h('div', {
-                    key: 'pg-' + String(pg.pageNum),
-                    className: 'sw-ap-page-slot'
-                      + (isInlineNodeHost ? ' editing' : '')
-                      + (isFullNodeHost ? ' is-fullrow-editing' : ''),
-                    style: { width: String(sW) + 'px', height: String(editSlotH) + 'px' },
-                    ref: (el: HTMLElement | null) => {
-                      if (el != null) pageRefs.current.set(pg.pageNum, el)
-                      else pageRefs.current.delete(pg.pageNum)
-                    },
-                  },
-                    isFullNodeHost
-                      ? h('div', {
-                        className: 'sw-ap-page-slot-anchor',
-                        style: { width: String(sW) + 'px', height: String(editSlotH) + 'px' },
-                      }, pageEl, pageBadgesEl)
-                      : pageEl,
-                    isFullNodeHost ? null : pageBadgesEl,
-                  )
-                  return pageGapEl != null ? [pageGapEl, slotEl] : slotEl
-                }),
+                    }
+                  }
+                  return renderedNodes
+                })(),
               ),
         ),
       ),

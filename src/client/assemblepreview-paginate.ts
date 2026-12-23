@@ -13,7 +13,10 @@ import {
   measureHeadingDom,
   measureParaHeightDom,
   measureTableRowsDom,
+  preMeasureParaAndHeadingHeightsDom,
   splitOversizedTableRow,
+  type HeadingBatchTask,
+  type ParaBatchTask,
   type ParaMeasureOpts,
 } from './doc-layout-measure.js'
 import {
@@ -968,6 +971,92 @@ export function paginateDocPreview(
       continue
     }
     flatItems.push(b)
+  }
+
+  // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项且浏览器 DOM 可用时执行；将数千次逐段回流压缩至十余次）
+  if (flatItems.length > 60 && typeof document !== 'undefined' && document.body != null) {
+    const scanLimit = stopBodyLimit != null ? Math.min(flatItems.length, stopBodyLimit * 40) : flatItems.length
+    let scanPaperSize: DocPaperSize = basePaperSize
+    let scanOrientation: DocPageOrientation = baseOrientation
+    let scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
+    const batchParas: ParaBatchTask[] = []
+    const batchHeadings: HeadingBatchTask[] = []
+    for (let k = 0; k < scanLimit; k += 1) {
+      const it = flatItems[k]
+      if (it.kind === 'orientation') {
+        scanOrientation = it.orientation
+        scanPaperSize = normalizeDocPaperSize(it.paperSize ?? basePaperSize)
+        scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
+        continue
+      }
+      if (it.kind === 'heading') {
+        const hs = headingStyleByLv.get(it.level)
+        const sizePt = it.size ?? hs?.size ?? 12
+        const prefix = it.headingNum != null && it.headingNum !== '' ? it.headingNum + ' ' : ''
+        const hFont = cssFontFamily(it.font ?? hs?.font, hs?.westFont)
+        const lineHeightCss = it.lineSpacing != null
+          ? wordAutoLineHeightCss(it.lineSpacing, it.font ?? hs?.font)
+          : wordAutoLineHeightCss(hs?.line ?? 1.35, {
+            font: hs?.font,
+            linePt: hs?.linePt,
+            lineRule: hs?.lineRule,
+          })
+        batchHeadings.push({
+          text: it.text,
+          prefix,
+          contentW: scanContentW,
+          fontFamily: hFont,
+          fontSizePt: sizePt,
+          bold: hs?.bold !== false,
+          lineHeightCss,
+        })
+        continue
+      }
+      if (it.kind === 'para') {
+        if (it.text.trim() === '') continue
+        const fontSizePt = it.size ?? bodyMetrics.fontSizePt
+        const lineHeightCss = it.lineSpacing != null
+          ? wordAutoLineHeightCss(it.lineSpacing, it.font ?? effectiveBodyStyle.font)
+          : bodyMetrics.lineHeightCss
+        const firstIndentChars = it.firstLineIndent != null
+          ? Math.max(0, it.firstLineIndent)
+          : bodyMetrics.firstIndentChars
+        const paraFontCss = it.font != null && it.font !== ''
+          ? cssFontFamily(it.font, effectiveBodyStyle.westFont)
+          : bodyFontCss
+        const paraAlign = it.align ?? effectiveBodyStyle.align ?? 'justify'
+        let hasCtrlAfter = false
+        let afterIdx = k + 1
+        while (
+          afterIdx < flatItems.length
+          && (flatItems[afterIdx].kind === 'orientation' || flatItems[afterIdx].kind === 'pagebreak')
+        ) {
+          hasCtrlAfter = true
+          afterIdx += 1
+        }
+        const afterIt = hasCtrlAfter && afterIdx < flatItems.length ? flatItems[afterIdx] : undefined
+        const isSplitBeforeCtrl = afterIt?.kind === 'para'
+          && (
+            (afterIt.firstLineIndent === 0 && it.firstLineIndent !== 0)
+            || !/[。！？.!?;；]$/.test(
+              stripInlineFormatMd(it.text)
+                .replace(/〖\/?(?:粗|色(?::#[0-9a-fA-F]{3,6})?)〗|【\/?粗】/g, '')
+                .trimEnd(),
+            )
+          )
+        batchParas.push({
+          text: it.text,
+          contentW: scanContentW,
+          fontFamily: paraFontCss,
+          fontSizePt,
+          lineHeightCss,
+          firstIndentChars,
+          align: paraAlign,
+          splitBottom: isSplitBeforeCtrl,
+        })
+      }
+    }
+    preMeasureParaAndHeadingHeightsDom({ paras: batchParas, headings: batchHeadings })
   }
 
   // 3. 正文装箱分页（含强制换页、杜绝孤儿标题 keepNext 与超长表自动拆页重复表头）

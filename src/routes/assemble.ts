@@ -4,19 +4,18 @@
  * 包含：/assemble/files、/assemble/files/delete、/assemble/files/rename、/assemble/to-pdf、/assemble/to-pdf/status、
  * /assemble/to-pdf/cancel、/assemble/preview、/assemble。
  */
-import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import type { Board } from '../schema.js'
 import { appendEvent, boardFile } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { projectKey, withinDialog } from '../artifact.js'
-import { extractSvgTextNodes } from '../search.js'
-import { buildDocPreviewSpec, resolveEffectiveFormat, resolveHeaderForFormat } from '../docgen.js'
-import { parseImageInfo } from '../ooxml.js'
-import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt } from '../emfraster.js'
+import { buildDocPreviewSpec, parseBodyMarkdown, resolveBaseFormat, resolveEffectiveFormat, resolveHeaderForFormat } from '../docgen.js'
+import { hasEffectiveHeaderOverride, listProjectCustomSections, readProjectFormatOverrides } from '../formatlib.js'
+import { EMF_PREVIEW_DIR_NAME } from '../emfraster.js'
 import { resolveCoverForDoc } from '../coverlib.js'
+import { parsePreviewBodyCached, readPreviewImageMetaCached, readPreviewNodeFileCached } from './assemble-preview-cache.js'
 import {
   assetRootOf, deleteOutputFiles, projectOf, readBody, renameOutputFile, sameOrigin, sendErr, sendJson, targetOf,
   type AssembleState, type RouteDeps, type RouteHandler,
@@ -439,26 +438,45 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (!ctxRes.ok) return sendErr(res, ctxRes.code, ctxRes.error, ctxRes.extra)
         try {
           const assetRoot = assetRootOf(deps)
-          const sha1ByRel = new Map<string, string>()
+          const fileMetaByRel = new Map<string, { absPath: string; mtimeMs: number; size: number; sha1: string }>()
           const result = buildDocPreviewSpec(ctxRes.board, ctxRes.effectiveScenario.doc, (rel) => {
             const abs = outputAbs(project, rel)
             if (abs === '') return null
-            try {
-              const buf = readFileSync(abs)
-              sha1ByRel.set(rel, buf.length > 0 ? createHash('sha1').update(buf).digest('hex') : '')
-              return buf.toString('utf8')
-            } catch { return null }
-          }, { project, dataRoot: assetRoot })
+            const cachedFile = readPreviewNodeFileCached(abs)
+            if (cachedFile == null) return null
+            fileMetaByRel.set(rel, {
+              absPath: abs,
+              mtimeMs: cachedFile.mtimeMs,
+              size: cachedFile.size,
+              sha1: cachedFile.sha1,
+            })
+            return cachedFile.text
+          }, {
+            project,
+            dataRoot: assetRoot,
+            parseBody: (text, opts) => {
+              const meta = opts.rel != null ? fileMetaByRel.get(opts.rel) : undefined
+              const cacheKey = meta != null
+                ? `${meta.absPath}|${meta.mtimeMs}|${meta.size}|${meta.sha1}`
+                : ''
+              return parsePreviewBodyCached(cacheKey, text, opts.baseLevel ?? 1, parseBodyMarkdown)
+            },
+          })
           const nodeSha1s: Record<string, string> = {}
           for (const [nid, st] of Object.entries(result.nodeStates)) {
             if (!st.isText) continue
-            if (st.output !== '' && sha1ByRel.has(st.output)) {
-              nodeSha1s[nid] = sha1ByRel.get(st.output)!
+            const meta = st.output !== '' ? fileMetaByRel.get(st.output) : undefined
+            if (meta != null) {
+              nodeSha1s[nid] = meta.sha1
             } else if (!st.hasOutput) {
               nodeSha1s[nid] = ''
             }
           }
+          const baseFormat = resolveBaseFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
           const effectiveFormat = resolveEffectiveFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
+          const formatOverrides = readProjectFormatOverrides(project)
+          const hasHeaderOverride = hasEffectiveHeaderOverride(formatOverrides?.header, baseFormat.header)
+          const hasCustomOverrides = listProjectCustomSections(formatOverrides, baseFormat).length > 0
           result.spec.page = {
             size: effectiveFormat.page.size,
             orientation: effectiveFormat.page.orientation,
@@ -611,72 +629,43 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             }
             return null
           }
-          const imageDimCache = new Map<string, { widthPx: number; heightPx: number } | null>()
-          const svgTextCache = new Map<string, string>()
+          const imageMetaReqCache = new Map<string, { dims: { widthPx: number; heightPx: number } | null; svgText: string }>()
           const emfCacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
           for (const blk of result.spec.blocks) {
             if (blk.kind !== 'image') continue
             const normRel = blk.path.replace(/\\/g, '/')
             const key = process.platform === 'win32' ? normRel.toLowerCase() : normRel
 
-            let dim = imageDimCache.get(key)
-            if (dim === undefined) {
-              dim = null
+            let meta = imageMetaReqCache.get(key)
+            if (meta === undefined) {
               const imgAbs = resolvePreviewImageAbs(normRel)
+              const svgDirectAbs = /\.svg$/i.test(blk.path) ? resolvePath(project, normRel) : ''
               if (imgAbs != null && withinDialog(project, imgAbs)) {
-                try {
-                  const st = statSync(imgAbs)
-                  if (st.isFile() && st.size > 0 && st.size <= MAX_PREVIEW_IMG_BYTES) {
-                    if (isEmfOrWmfExt(imgAbs)) {
-                      const rawBuf = readFileSync(imgAbs)
-                      let info = null
-                      const { path: cachePath } = emfPreviewCachePath(emfCacheDir, rawBuf)
-                      if (existsSync(cachePath)) {
-                        try {
-                          const cst = statSync(cachePath)
-                          if (cst.isFile() && cst.size > 0 && cst.size <= MAX_PREVIEW_IMG_BYTES) {
-                            info = parseImageInfo(readFileSync(cachePath))
-                          }
-                        } catch { info = null }
-                      }
-                      if (info == null) info = parseImageInfo(rawBuf)
-                      if (info != null && info.widthPx > 0 && info.heightPx > 0) {
-                        dim = { widthPx: info.widthPx, heightPx: info.heightPx }
-                      }
-                    } else if (/\.(?:png|jpe?g|gif|webp|bmp|svg)$/i.test(imgAbs)) {
-                      const buf = readFileSync(imgAbs)
-                      const info = parseImageInfo(buf)
-                      if (info != null && info.widthPx > 0 && info.heightPx > 0) {
-                        dim = { widthPx: info.widthPx, heightPx: info.heightPx }
-                      }
-                    }
-                  }
-                } catch { dim = null }
+                const includeSvgText = /\.svg$/i.test(blk.path) && imgAbs === svgDirectAbs
+                meta = readPreviewImageMetaCached(imgAbs, {
+                  emfCacheDir,
+                  maxImageBytes: MAX_PREVIEW_IMG_BYTES,
+                  maxSvgBytes: 2 * 1024 * 1024,
+                  includeSvgText,
+                })
+                if (/\.svg$/i.test(blk.path) && !includeSvgText && withinDialog(project, svgDirectAbs) && existsSync(svgDirectAbs)) {
+                  const svgMeta = readPreviewImageMetaCached(svgDirectAbs, {
+                    maxImageBytes: MAX_PREVIEW_IMG_BYTES,
+                    maxSvgBytes: 2 * 1024 * 1024,
+                    includeSvgText: true,
+                  })
+                  meta = { dims: meta.dims, svgText: svgMeta.svgText }
+                }
+              } else {
+                meta = { dims: null, svgText: '' }
               }
-              imageDimCache.set(key, dim)
+              imageMetaReqCache.set(key, meta)
             }
-            if (dim != null) {
-              blk.widthPx = dim.widthPx
-              blk.heightPx = dim.heightPx
+            if (meta.dims != null) {
+              blk.widthPx = meta.dims.widthPx
+              blk.heightPx = meta.dims.heightPx
             }
-
-            if (!/\.svg$/i.test(blk.path)) continue
-            let txt = svgTextCache.get(key)
-            if (txt === undefined) {
-              const svgAbs = resolvePath(project, normRel)
-              txt = ''
-              if (withinDialog(project, svgAbs) && existsSync(svgAbs)) {
-                try {
-                  const st = statSync(svgAbs)
-                  if (st.isFile() && st.size > 0 && st.size <= 2 * 1024 * 1024) {
-                    const joined = extractSvgTextNodes(readFileSync(svgAbs, 'utf8')).join(' ')
-                    txt = joined.length > 20000 ? joined.slice(0, 20000) : joined
-                  }
-                } catch { txt = '' }
-              }
-              svgTextCache.set(key, txt)
-            }
-            if (txt !== '') blk.svgText = txt
+            if (meta.svgText !== '') blk.svgText = meta.svgText
           }
           return sendJson(res, 200, {
             ok: true,
@@ -688,6 +677,10 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             nodeSha1s,
             unconfirmedCount: result.unconfirmedCount,
             warnings: result.warnings,
+            effectiveFormat,
+            resolvedHeaderText: result.spec.header?.text ?? '',
+            hasHeaderOverride,
+            hasCustomOverrides,
           })
         } catch (e) {
           return sendErr(res, 500, '生成合稿预览失败：' + (e instanceof Error ? e.message : String(e)))

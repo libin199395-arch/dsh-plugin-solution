@@ -11,11 +11,13 @@ import type { FormVarMenuField } from './unified-toolbar.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { renderCoverTable, type CoverPreviewLineLite } from './cover-render.js'
 import type { CoverTableBlock, CoverTableStyle, ProjectFormCatalogLite } from './coverblock.js'
-import { pushBatchHistory, sameFigureLayoutState, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
+import { countLiteralOccurrences, pushBatchHistory, sameFigureLayoutState, stripMarkdownBlockMarkers, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { findEmptyDraftTargets } from './preview-node-delete.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import type { TableCellSpec } from '../tablemerge.js'
 import type { DocPreviewResult } from '../docgen.js'
 import { formatSectionDirectiveComment, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
-import type { BodyPage, SimPage } from './assemblepreview-paginate.js'
+import { headingPrefixFor, type BodyPage, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { computeSinglePageSetupEdits, resolvePageEditableAnchor, type NodeMdPatch } from './section-pagesetup.js'
 import type { PreviewSelBarState } from './block-selection-delete.js'
 import {
@@ -1030,7 +1032,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
   return { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode }
 }
 
-export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; activeEditorFlushRef: { current: (() => void) | null }; clearSelectionTracking: () => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitle: {
+export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; activeEditorFlushRef: { current: (() => void) | null }; capturePageSetupAnchor?: (pageNum: number, nodeId?: string) => void; clearSelectionTracking: () => void; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitle: {
     nodeId: string
     origTitle: string
     draft: string
@@ -1089,7 +1091,7 @@ export function buildAssemblePreviewActionsPart2(ctx: { activeDraftKey: string; 
     selectedText: string
     isPartial?: boolean
   } | null)) => void; docBaseOrientationRef: { current: DocPageOrientation }; docBasePaperSizeRef: { current: DocPaperSize }; pagesRef: { current: SimPage[] }; redoStackRef: { current: HistoryEntry[] }; repackPagesWithPatchesRef: { current: ((patches: readonly NodeMdPatch[], hints?: { stopAfterBodyPageCount?: number }) => SimPage[] | null) | null }; setHistVer: (value: (number) | ((prev: number) => number)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any }) {
-  const { activeDraftKey, activeEditorFlushRef, clearSelectionTracking, data, dataRef, docBaseOrientationRef, docBasePaperSizeRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, pagesRef, polishPanel, props, redoStackRef, repackPagesWithPatchesRef, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setHistVer, setPolishPanel, setTouchedGapPage, setViewMode, undoStackRef, updateDraftMd } = ctx
+  const { activeDraftKey, activeEditorFlushRef, capturePageSetupAnchor, clearSelectionTracking, data, dataRef, docBaseOrientationRef, docBasePaperSizeRef, draftsRef, editingTitle, editingTitleRef, ensureNodeDraftSync, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, pagesRef, polishPanel, props, redoStackRef, repackPagesWithPatchesRef, setActiveDraftKey, setActiveEditBlock, setCtxMenu, setDrafts, setHistVer, setPolishPanel, setTouchedGapPage, setViewMode, undoStackRef, updateDraftMd } = ctx
 const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: string, isPartial = false): void => {
     activeEditorFlushRef.current?.()
     flushPendingDraftSync()
@@ -1715,6 +1717,8 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
       return
     }
 
+    capturePageSetupAnchor?.(pg.pageNum, pgAnchor?.nodeId)
+
     const touchedIds = new Set(patches.map((p) => p.nodeId))
     if (touchedIds.has(activeDraftKey)) {
       frozenDraftRef.current = null
@@ -1750,4 +1754,105 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
   }
 
   return { applyPolishResult, applyStaticCtxDirective, handleInlineUploadImage, insertDirectiveForEditingTitle, insertPageGapDirective, modifyPageBreakDirective, openPolishPanel, toggleSinglePageSetup }
+}
+
+/** 扫描全部仿真页面与脏草稿收集全文查找命中列表（纯函数） */
+export function collectPreviewFindHits(
+  pages: readonly SimPage[],
+  findQuery: string,
+  findCase: boolean,
+  docFormat: DocFormatRecord | null,
+  drafts: Record<string, InlineDraft>,
+): PreviewFindHit[] {
+  if (findQuery === '') return []
+  const hits: PreviewFindHit[] = []
+  const countedDirtyDrafts = new Set<string>()
+  const nodeBodyOcc = new Map<string, number>()
+  const nextNodeOcc = (nid: string): number => {
+    const cur = nodeBodyOcc.get(nid) ?? 0
+    nodeBodyOcc.set(nid, cur + 1)
+    return cur
+  }
+  for (const pg of pages) {
+    if (pg.kind !== 'body') continue
+    for (let bi = 0; bi < pg.items.length; bi += 1) {
+      const it = pg.items[bi]
+      const nid = it.sourceNodeId ?? ''
+      const draftItem = nid !== '' ? drafts[nid] : undefined
+      const isDirtyDraft = draftItem != null && draftItem.kind === 'node' && !draftItem.loading && draftItem.md !== draftItem.origMd
+      if (isDirtyDraft) {
+        if (it.kind === 'heading' && it.isNodeHeading === true) {
+          const p = headingPrefixFor(docFormat, it.level, it.headingNum)
+          const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
+          const n = countLiteralOccurrences(txt, findQuery, findCase)
+          for (let o = 0; o < n; o += 1) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, isNodeHeading: true, blockText: txt })
+          }
+        }
+        if (!countedDirtyDrafts.has(nid)) {
+          countedDirtyDrafts.add(nid)
+          const visible = stripMarkdownBlockMarkers(draftItem.md)
+          const n = countLiteralOccurrences(visible, findQuery, findCase)
+          for (let o = 0; o < n; o += 1) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: -1, occInBlock: o, occInNode: o, fromDraft: true })
+          }
+        }
+        continue
+      }
+      if (it.kind === 'heading') {
+        const p = headingPrefixFor(docFormat, it.level, it.headingNum)
+        const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
+        const n = countLiteralOccurrences(txt, findQuery, findCase)
+        for (let o = 0; o < n; o += 1) {
+          if (it.isNodeHeading === true) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, isNodeHeading: true, blockText: txt })
+          } else {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: txt, occInNode: nextNodeOcc(nid) })
+          }
+        }
+      } else if (it.kind === 'para') {
+        const n = countLiteralOccurrences(it.text, findQuery, findCase)
+        for (let o = 0; o < n; o += 1) {
+          hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.text, occInNode: nextNodeOcc(nid) })
+        }
+      } else if (it.kind === 'image') {
+        if (it.captionLabel != null) {
+          const n = countLiteralOccurrences(it.captionLabel, findQuery, findCase)
+          for (let o = 0; o < n; o += 1) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.captionLabel, occInNode: nextNodeOcc(nid) })
+          }
+        }
+        if (it.svgText != null && it.svgText !== '') {
+          const n = countLiteralOccurrences(it.svgText, findQuery, findCase)
+          for (let o = 0; o < n; o += 1) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, isSvgText: true, blockText: it.svgText })
+          }
+        }
+      } else if (it.kind === 'table') {
+        if (it.continued !== true && it.captionLabel != null) {
+          const n = countLiteralOccurrences(it.captionLabel, findQuery, findCase)
+          for (let o = 0; o < n; o += 1) {
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: 'cap', blockText: it.captionLabel, occInNode: nextNodeOcc(nid) })
+          }
+        }
+        const grid: TableCellSpec[][] = it.cells ?? it.rows.map((r) => r.map((text) => ({ text })))
+        for (let ri = 0; ri < grid.length; ri += 1) {
+          if (it.continued === true && ri === 0) continue
+          const row = grid[ri]
+          for (let ci = 0; ci < row.length; ci += 1) {
+            const cell = row[ci]
+            if (cell.merged === true || cell.vmerge === 'continue') continue
+            const n = countLiteralOccurrences(cell.text, findQuery, findCase)
+            if (n > 0) {
+              const ck = String(ri) + ':' + String(ci)
+              for (let o = 0; o < n; o += 1) {
+                hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: ck, blockText: cell.text, occInNode: nextNodeOcc(nid) })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return hits
 }
