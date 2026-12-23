@@ -270,3 +270,168 @@ export function createVersionImageResolver(
     return fallbackUrl(rawRel)
   }
 }
+
+export interface StageBoxSize {
+  width: number
+  height: number
+}
+
+export interface NaturalImageSize {
+  width: number
+  height: number
+}
+
+/**
+ * 基于「自适应（Fit = 100%）」基准尺寸计算双图对比灯箱中单张图像的真实等比渲染像素尺寸：
+ * - 浏览器默认无宽高 SVG 占位盒（`natural.width <= 300 && natural.height <= 150`）不设 `1.0` 上限，允许小矢量微图自适应铺满视口；
+ * - 具备真实画布像素尺寸的流程图/截图（`natural.width > 300 || natural.height > 150`）将 `100%` 自适应基准限制为
+ *   `Math.min(1, stage.width / natural.width, stage.height / natural.height)`，避免紧凑简图在「自适应」下被强行放大成巨型方框，
+ *   同时大图仍严格等比缩小完整装入画布；
+ * - `zoomPct <= 0` 等价于 100% 自适应基准，缩放档位严格围绕该基准等比缩放，彻底杜绝高竖图点「缩小」反而按容器宽度暴涨溢出；
+ * - 任一输入尺寸尚未就绪（<= 0 或非有限数）时返回 `null`，交由 CSS `max-width/max-height: 100%; object-fit: contain` 无缝兜底。
+ */
+export function computeFittedImageSize(
+  stage: StageBoxSize,
+  natural: NaturalImageSize | null | undefined,
+  zoomPct: number,
+): { width: number; height: number } | null {
+  if (
+    stage == null
+    || !Number.isFinite(stage.width)
+    || !Number.isFinite(stage.height)
+    || stage.width <= 0
+    || stage.height <= 0
+  ) {
+    return null
+  }
+  if (
+    natural == null
+    || !Number.isFinite(natural.width)
+    || !Number.isFinite(natural.height)
+    || natural.width <= 0
+    || natural.height <= 0
+  ) {
+    return null
+  }
+  const rawFitScale = Math.min(stage.width / natural.width, stage.height / natural.height)
+  const isDefaultTinyBox = natural.width <= 300 && natural.height <= 150
+  const fitScale = isDefaultTinyBox ? rawFitScale : Math.min(1, rawFitScale)
+  const fitW = natural.width * fitScale
+  const fitH = natural.height * fitScale
+  const effectivePct = !Number.isFinite(zoomPct) || zoomPct <= 0 ? 100 : zoomPct
+  const scale = effectivePct / 100
+  return {
+    width: Math.max(24, Math.round(fitW * scale)),
+    height: Math.max(24, Math.round(fitH * scale)),
+  }
+}
+
+export interface RedlineSideLineLike {
+  kind: string
+  tag?: string
+}
+
+export interface RedlineDiffItemLike {
+  kind: string
+  lp?: RedlineSideLineLike | null
+  rp?: RedlineSideLineLike | null
+}
+
+function getRedlineItemSideLine(
+  item: RedlineDiffItemLike | undefined,
+  side: 'left' | 'right',
+): RedlineSideLineLike | null {
+  if (item == null) return null
+  if (item.kind === 'del') return side === 'left' ? (item.lp ?? null) : null
+  if (item.kind === 'ins') return side === 'right' ? (item.rp ?? null) : null
+  if (
+    item.kind === 'replace-table'
+    || item.kind === 'table-same'
+    || item.kind === 'table-diff'
+    || item.kind === 'table-del'
+    || item.kind === 'table-ins'
+    || item.kind === 'replace-directive'
+  ) {
+    return null
+  }
+  return side === 'left' ? (item.lp ?? null) : (item.rp ?? null)
+}
+
+function findImmediateNeighborSideLine(
+  items: ReadonlyArray<RedlineDiffItemLike>,
+  index: number,
+  side: 'left' | 'right',
+  step: -1 | 1,
+): RedlineSideLineLike | null {
+  for (let j = index + step; j >= 0 && j < items.length; j += step) {
+    const it = items[j]
+    if (it == null) break
+    if (
+      it.kind === 'replace-table'
+      || it.kind === 'table-same'
+      || it.kind === 'table-diff'
+      || it.kind === 'table-del'
+      || it.kind === 'table-ins'
+      || it.kind === 'replace-directive'
+    ) {
+      return null
+    }
+    const line = getRedlineItemSideLine(it, side)
+    if (line != null) return line
+  }
+  return null
+}
+
+/**
+ * 检查版本差异对照表 `items[index]` 在 `side` 侧的紧邻前/后一行是否为正式图注块（`〖图〗…〖/图〗`）。
+ * 存在相邻正式图注时隐藏图片盒内重复渲染的 `.sw-rl-imgcap`（alt 回退文字），孤立无图注图片仍保留显示。
+ */
+export function hasAdjacentFigureCaption(
+  items: ReadonlyArray<RedlineDiffItemLike>,
+  index: number,
+  side: 'left' | 'right',
+): boolean {
+  const prev = findImmediateNeighborSideLine(items, index, side, -1)
+  if (prev != null && prev.kind === 'caption' && prev.tag === '图') return true
+  const next = findImmediateNeighborSideLine(items, index, side, 1)
+  return next != null && next.kind === 'caption' && next.tag === '图'
+}
+
+/**
+ * 计算卷帘叠图模式下的公共外接画布尺寸：
+ * - 取左右两版各自在 100% 自适应基准下的外接包络盒（并再次约束在 stage 可用区域内）作为公共叠图画布基准；
+ * - 再按 `(zoomPct <= 0 ? 100 : zoomPct) / 100` 等比缩放，确保异构宽高比两图叠放时均不拉伸、不溢出。
+ */
+export function computeSharedCurtainBoxSize(
+  stage: StageBoxSize,
+  leftNat: NaturalImageSize | null | undefined,
+  rightNat: NaturalImageSize | null | undefined,
+  zoomPct: number,
+): { width: number; height: number } | null {
+  if (
+    stage == null
+    || !Number.isFinite(stage.width)
+    || !Number.isFinite(stage.height)
+    || stage.width <= 0
+    || stage.height <= 0
+  ) {
+    return null
+  }
+  const leftFit = computeFittedImageSize(stage, leftNat, 100)
+  const rightFit = computeFittedImageSize(stage, rightNat, 100)
+  if (leftFit == null && rightFit == null) return null
+  const rawW = leftFit != null && rightFit != null
+    ? Math.max(leftFit.width, rightFit.width)
+    : (leftFit ?? rightFit)!.width
+  const rawH = leftFit != null && rightFit != null
+    ? Math.max(leftFit.height, rightFit.height)
+    : (leftFit ?? rightFit)!.height
+  const baseW = Math.min(stage.width, rawW)
+  const baseH = Math.min(stage.height, rawH)
+  const effectivePct = !Number.isFinite(zoomPct) || zoomPct <= 0 ? 100 : zoomPct
+  const scale = effectivePct / 100
+  return {
+    width: Math.max(24, Math.round(baseW * scale)),
+    height: Math.max(24, Math.round(baseH * scale)),
+  }
+}

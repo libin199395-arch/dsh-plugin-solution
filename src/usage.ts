@@ -23,6 +23,22 @@
 
 import { join } from 'node:path'
 
+/** 单个 `(provider, model)` 维度切片（逐次调用累计，用于多模型/多渠道精准拆分） */
+export interface UsageModelSlice {
+  provider: string
+  model: string
+  in: number
+  cacheRead: number
+  cacheWrite: number
+  out: number
+  total: number
+  cost: number
+  searches?: number
+  fetches?: number
+  toolCost?: number
+  calls: number
+}
+
 /** 一次或多次模型调用折出来的用量（时间是折叠时的本机毫秒，仅用于缓存失效判断） */
 export interface UsageEntry {
   /** 输入（不含缓存命中） */
@@ -35,7 +51,7 @@ export interface UsageEntry {
   out: number
   /** 合计 = 上四项之和 */
   total: number
-  /** 按官方价折算的 token 金额（元）；未知模型按 flash 计 */
+  /** 按官方价折算的 token 金额（元）；外接未设价渠道为 0 */
   cost: number
   /** 联网搜索调用次数（tool/call: web_search） */
   searches: number
@@ -45,6 +61,8 @@ export interface UsageEntry {
   toolCost: number
   /** 逐次调用里出现过的模型（去重；空 = 老日志没记模型） */
   models: string[]
+  /** 可选：按 `(provider, model)` 精准拆分的逐次切片（旧缓存缺失时不补空数组以保持向后兼容） */
+  byModel?: UsageModelSlice[]
   at: number
 }
 
@@ -139,22 +157,276 @@ export function costOf(usage: { input?: number; cacheRead?: number; cacheWrite?:
   return (miss * p.miss[i] + hit * p.hit[i] + out * p.out[i]) / 1e6
 }
 
-/** 一条会话的事件日志 → 用量与金额。只认 assistant/message 的 usage 与 tool/call 的搜索/抓取。 */
+/** 计费口径：DeepSeek 官方高低峰价 / 外接或覆写自定义单价 / 套餐或未设价（0 元） */
+export type PricingMode = 'deepseek-official' | 'custom' | 'unpriced'
+
+/** 自定义模型/渠道单价规则（单位：元 / 百万 Token） */
+export interface ModelPriceRule {
+  mode: 'unpriced' | 'custom'
+  /** 未命中输入（含缓存写入）单价（元 / 百万 Token） */
+  inputPerM?: number
+  /** 缓存命中读取单价（元 / 百万 Token） */
+  cacheHitPerM?: number
+  /** 输出单价（元 / 百万 Token） */
+  outputPerM?: number
+}
+
+/** 归一化后的 `(provider, model)` 路由信息 */
+export interface NormalizedModelRoute {
+  providerKey: string
+  providerLabel: string
+  modelId: string
+  modelKey: string
+  isOfficialDeepSeek: boolean
+}
+
+const KNOWN_ROUTE_PREFIXES = new Set([
+  'deepseek',
+  'deepseek-account',
+  'workbuddy',
+  'qwenwork',
+  'openai',
+  'anthropic',
+  'google',
+  'gemini',
+  'openrouter',
+  'qwen',
+  'dashscope',
+  'aliyun',
+  'moonshot',
+  'kimi',
+  'zhipu',
+  'glm',
+  'minimax',
+  'doubao',
+  'volcengine',
+  'ark',
+  'azure',
+  'bedrock',
+  'vertex',
+  'ollama',
+  'lmstudio',
+  'vllm',
+  'siliconflow',
+  'together',
+  'groq',
+  'fireworks',
+  'xai',
+  'mistral',
+  'cohere',
+  'perplexity',
+  'baichuan',
+  'stepfun',
+  'yi',
+  'hunyuan',
+  'spark',
+  'tencent',
+  'baidu',
+  'qianfan',
+  'ernie',
+  'huawei',
+  'modelarts',
+  'github',
+  'copilot',
+  'cursor',
+  'custom',
+])
+
+const nonNegFinite = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0)
+
+/**
+ * 规范化 `(provider, model)` 路由标识：
+ *  - 支持 `provider::model` 或常见外接前缀 `prov/model` 自动拆分；
+ *  - `deepseek` / `deepseek-account` 以及缺省渠道下的 `deepseek*` 或空模型归一为 `deepseek`（展示名 `DeepSeek`）；
+ *  - 外接渠道（如 `workbuddy`、`qwenwork`）原样保留渠道键（小写）与展示名，绝不误归入 DeepSeek。
+ */
+export function normalizeModelRoute(
+  providerRaw: unknown,
+  modelRaw: unknown,
+  providerNames?: Readonly<Record<string, string>>,
+): NormalizedModelRoute {
+  let prov = typeof providerRaw === 'string' ? providerRaw.trim() : ''
+  let mod = typeof modelRaw === 'string' ? modelRaw.trim() : ''
+
+  if (prov === '' && mod !== '') {
+    const sep = mod.indexOf('::')
+    if (sep > 0) {
+      const p = mod.slice(0, sep).trim()
+      const m = mod.slice(sep + 2).trim()
+      if (p !== '' && m !== '') {
+        prov = p
+        mod = m
+      }
+    } else {
+      const slash = mod.indexOf('/')
+      if (slash > 0 && slash < mod.length - 1) {
+        const prefix = mod.slice(0, slash).trim()
+        const rest = mod.slice(slash + 1).trim()
+        const prefixLower = prefix.toLowerCase()
+        if (
+          prefix !== ''
+          && rest !== ''
+          && (KNOWN_ROUTE_PREFIXES.has(prefixLower) || (providerNames != null && typeof providerNames[prefixLower] === 'string'))
+        ) {
+          prov = prefix
+          mod = rest
+        }
+      }
+    }
+  }
+
+  const provLower = prov.toLowerCase()
+  const modLower = mod.toLowerCase()
+  const isDeepSeekChannel =
+    provLower === 'deepseek'
+    || provLower === 'deepseek-account'
+    || (prov === '' && (mod === '' || modLower === 'deepseek-asr' || modLower.startsWith('deepseek')))
+
+  const providerKey = isDeepSeekChannel ? 'deepseek' : (provLower !== '' ? provLower : 'unknown')
+  const mappedName = providerNames != null && typeof providerNames[providerKey] === 'string'
+    ? providerNames[providerKey].trim()
+    : ''
+  const providerLabel = isDeepSeekChannel
+    ? 'DeepSeek'
+    : (mappedName !== '' ? mappedName : (prov !== '' ? prov : 'unknown'))
+
+  const modelId = mod !== '' ? mod : 'default'
+  const modelKey = `${providerKey}::${modelId}`
+  const isOfficialDeepSeek = providerKey === 'deepseek' && modelId.toLowerCase() !== 'deepseek-asr'
+
+  return { providerKey, providerLabel, modelId, modelKey, isOfficialDeepSeek }
+}
+
+/**
+ * 判断该次调用是否适用内置 DeepSeek 官方高低峰价格表：
+ *  - `providerKey === 'deepseek'` 且 `modelId !== 'deepseek-asr'` 返回 `true`；
+ *  - 显式指定外接渠道（如 `workbuddy`、`qwenwork`）严格返回 `false`，即使模型名含 `deepseek` 或 `pro` 也不套用官方扣费。
+ */
+export function isOfficialDeepSeekRoute(providerRaw: unknown, modelRaw: unknown): boolean {
+  return normalizeModelRoute(providerRaw, modelRaw).isOfficialDeepSeek
+}
+
+/**
+ * 按路由与可选自定义单价规则估算单次调用费用与 KV 缓存节省额：
+ *  1. 优先命中 `customRules["${providerKey}::${modelId}"]`，次之 `customRules["${providerKey}::*"]`；
+ *  2. 未配置规则且为 DeepSeek 官方渠道 → 沿用内置高低峰官方价；
+ *  3. 未配置规则的外接非 DeepSeek 渠道 → 返回 `cost: 0, savedByCache: 0, pricingMode: 'unpriced'`。
+ */
+export function estimateCallCost(
+  usage: { input?: number; cacheRead?: number; cacheWrite?: number; output?: number },
+  route: { provider?: unknown; model?: unknown },
+  timeMs: unknown,
+  customRules?: Readonly<Record<string, ModelPriceRule>>,
+): { cost: number; savedByCache: number; pricingMode: PricingMode } {
+  const norm = normalizeModelRoute(route?.provider, route?.model)
+  const rule = customRules != null
+    ? (customRules[norm.modelKey] ?? customRules[`${norm.providerKey}::*`])
+    : undefined
+
+  const miss = (usage.input ?? 0) + (usage.cacheWrite ?? 0)
+  const hit = usage.cacheRead ?? 0
+  const out = usage.output ?? 0
+
+  if (rule != null) {
+    if (rule.mode === 'unpriced') {
+      return { cost: 0, savedByCache: 0, pricingMode: 'unpriced' }
+    }
+    if (rule.mode === 'custom') {
+      const inP = nonNegFinite(rule.inputPerM)
+      const hitP = nonNegFinite(rule.cacheHitPerM)
+      const outP = nonNegFinite(rule.outputPerM)
+      const cost = (miss * inP + hit * hitP + out * outP) / 1e6
+      const savedByCache = hit > 0 ? (hit * Math.max(0, inP - hitP)) / 1e6 : 0
+      return { cost, savedByCache, pricingMode: 'custom' }
+    }
+  }
+
+  if (norm.isOfficialDeepSeek) {
+    const tier = priceTierOf(norm.modelId)
+    const peak = isPeak(timeMs)
+    const cost = costOf(usage, tier, peak)
+    const p = PRICES[tier]
+    const i = peak ? 1 : 0
+    const savedByCache = hit > 0 ? (hit * Math.max(0, p.miss[i] - p.hit[i])) / 1e6 : 0
+    return { cost, savedByCache, pricingMode: 'deepseek-official' }
+  }
+
+  return { cost: 0, savedByCache: 0, pricingMode: 'unpriced' }
+}
+
+const strTrim = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+/** 一条会话的事件日志 → 用量与金额。只认 assistant/message 的 usage 与 tool/call 的搜索/抓取，并按 `(provider, model)` 记录可选切片。 */
 export function foldEvents(events: readonly unknown[], at = 0): UsageEntry {
   const acc = emptyUsage(at)
   const models = new Set<string>()
+  const sliceMap = new Map<string, UsageModelSlice>()
+  let activeProvider = ''
+  let activeModel = ''
+  let lastSliceKey = ''
+  let pendingSearches = 0
+  let pendingFetches = 0
+
   for (const raw of events) {
     if (raw == null || typeof raw !== 'object') continue
     const e = raw as {
       type?: unknown
       time?: unknown
-      data?: { usage?: Record<string, unknown>; name?: unknown; message?: { source?: { model?: unknown } } }
+      data?: {
+        usage?: Record<string, unknown>
+        name?: unknown
+        agentProvider?: unknown
+        agentModel?: unknown
+        provider?: unknown
+        model?: unknown
+        header?: { config?: { provider?: unknown; model?: unknown } }
+        message?: { source?: { provider?: unknown; model?: unknown } }
+      }
+    }
+    if (e.type === 'subagent/descriptor') {
+      const p = strTrim(e.data?.agentProvider ?? e.data?.provider)
+      const m = strTrim(e.data?.agentModel ?? e.data?.model)
+      if (p !== '') activeProvider = p
+      if (m !== '') activeModel = m
+      continue
+    }
+    if (e.type === 'request/header') {
+      const cfg = e.data?.header?.config
+      const p = strTrim(cfg?.provider ?? e.data?.provider)
+      const m = strTrim(cfg?.model ?? e.data?.model)
+      if (p !== '') activeProvider = p
+      if (m !== '') activeModel = m
+      continue
+    }
+    if (e.type === 'request/context') {
+      const p = strTrim(e.data?.provider)
+      const m = strTrim(e.data?.model)
+      if (p !== '') activeProvider = p
+      if (m !== '') activeModel = m
+      continue
     }
     // 按次计费的工具调用：web_search / web_fetch 各算一次（OCR / 语音不在这条流水线里）
     if (e.type === 'tool/call') {
       const name = typeof e.data?.name === 'string' ? e.data.name : ''
-      if (name === 'web_search') acc.searches += 1
-      else if (name === 'web_fetch') acc.fetches += 1
+      if (name === 'web_search') {
+        acc.searches += 1
+        const sl = lastSliceKey !== '' ? sliceMap.get(lastSliceKey) : undefined
+        if (sl != null) {
+          sl.searches = (sl.searches ?? 0) + 1
+          sl.toolCost = (sl.toolCost ?? 0) + TOOL_CALL_PRICE.search
+        } else {
+          pendingSearches += 1
+        }
+      } else if (name === 'web_fetch') {
+        acc.fetches += 1
+        const sl = lastSliceKey !== '' ? sliceMap.get(lastSliceKey) : undefined
+        if (sl != null) {
+          sl.fetches = (sl.fetches ?? 0) + 1
+          sl.toolCost = (sl.toolCost ?? 0) + TOOL_CALL_PRICE.fetch
+        } else {
+          pendingFetches += 1
+        }
+      }
       continue
     }
     if (e.type !== 'assistant/message') continue
@@ -165,20 +437,107 @@ export function foldEvents(events: readonly unknown[], at = 0): UsageEntry {
     const cacheWrite = num(u.cacheWriteTokens)
     const out = num(u.outputTokens)
     const total = num(u.totalTokens)
-    acc.in += input
+    const stepIn = input + cacheRead + cacheWrite + out === 0 && total > 0 ? total : input
+    const stepTotal = stepIn + cacheRead + cacheWrite + out
+    acc.in += stepIn
     acc.cacheRead += cacheRead
     acc.cacheWrite += cacheWrite
     acc.out += out
-    // 极少数 provider 只给 totalTokens：四个分项都为 0 时把它记到输入，别让合计丢掉
-    if (input + cacheRead + cacheWrite + out === 0 && total > 0) acc.in += total
-    const model = typeof e.data?.message?.source?.model === 'string' ? e.data.message.source.model : ''
-    if (model !== '') models.add(model)
-    acc.cost += costOf({ input, cacheRead, cacheWrite, output: out }, priceTierOf(model), isPeak(e.time))
+
+    const srcProvider = strTrim(e.data?.message?.source?.provider)
+    const srcModel = strTrim(e.data?.message?.source?.model)
+    if (srcProvider !== '') activeProvider = srcProvider
+    if (srcModel !== '') activeModel = srcModel
+    const effProvider = srcProvider || activeProvider
+    const effModel = srcModel || activeModel
+    if (effModel !== '') models.add(effModel)
+
+    const est = estimateCallCost(
+      { input: stepIn, cacheRead, cacheWrite, output: out },
+      { provider: effProvider, model: effModel },
+      e.time,
+    )
+    acc.cost += est.cost
+
+    if (stepTotal > 0) {
+      const route = normalizeModelRoute(effProvider, effModel)
+      let sl = sliceMap.get(route.modelKey)
+      if (sl == null) {
+        sl = {
+          provider: route.providerKey,
+          model: route.modelId,
+          in: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          out: 0,
+          total: 0,
+          cost: 0,
+          calls: 0,
+        }
+        sliceMap.set(route.modelKey, sl)
+      }
+      sl.in += stepIn
+      sl.cacheRead += cacheRead
+      sl.cacheWrite += cacheWrite
+      sl.out += out
+      sl.total += stepTotal
+      sl.cost += est.cost
+      sl.calls += 1
+      if (pendingSearches > 0 || pendingFetches > 0) {
+        if (pendingSearches > 0) sl.searches = (sl.searches ?? 0) + pendingSearches
+        if (pendingFetches > 0) sl.fetches = (sl.fetches ?? 0) + pendingFetches
+        sl.toolCost = (sl.toolCost ?? 0) + pendingSearches * TOOL_CALL_PRICE.search + pendingFetches * TOOL_CALL_PRICE.fetch
+        pendingSearches = 0
+        pendingFetches = 0
+      }
+      lastSliceKey = route.modelKey
+    }
   }
   acc.total = acc.in + acc.cacheRead + acc.cacheWrite + acc.out
   acc.toolCost = acc.searches * TOOL_CALL_PRICE.search + acc.fetches * TOOL_CALL_PRICE.fetch
   acc.models = [...models]
+  if (sliceMap.size > 0) {
+    acc.byModel = [...sliceMap.values()]
+  }
   return acc
+}
+
+function sanitizeUsageModelSlices(raw: unknown): UsageModelSlice[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: UsageModelSlice[] = []
+  for (const item of raw) {
+    if (item == null || typeof item !== 'object') continue
+    const o = item as Record<string, unknown>
+    const provider = strTrim(o.provider)
+    const model = strTrim(o.model)
+    const inTok = num(o.in)
+    const cacheRead = num(o.cacheRead)
+    const cacheWrite = num(o.cacheWrite)
+    const outTok = num(o.out)
+    const total = num(o.total) || (inTok + cacheRead + cacheWrite + outTok)
+    const searches = num(o.searches)
+    const fetches = num(o.fetches)
+    if (total === 0 && searches === 0 && fetches === 0) continue
+    const cost = nonNegFinite(o.cost)
+    const toolCost = nonNegFinite(o.toolCost) || (searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch)
+    const calls = Math.max(1, num(o.calls))
+    const route = normalizeModelRoute(provider, model)
+    out.push({
+      provider: route.providerKey,
+      model: route.modelId,
+      in: inTok,
+      cacheRead,
+      cacheWrite,
+      out: outTok,
+      total,
+      cost,
+      ...(searches > 0 ? { searches } : {}),
+      ...(fetches > 0 ? { fetches } : {}),
+      ...(toolCost > 0 ? { toolCost } : {}),
+      calls,
+    })
+  }
+  return out.length > 0 ? out : undefined
 }
 
 const isEntry = (x: unknown): x is UsageEntry =>
@@ -204,6 +563,7 @@ export function parseUsageCache(raw: string): UsageCache {
       const toolCost = typeof v.toolCost === 'number' && Number.isFinite(v.toolCost) && v.toolCost > 0
         ? v.toolCost
         : searches * TOOL_CALL_PRICE.search + fetches * TOOL_CALL_PRICE.fetch
+      const byModel = sanitizeUsageModelSlices((v as { byModel?: unknown }).byModel)
       sessions[k] = {
         in: v.in,
         cacheRead: v.cacheRead,
@@ -215,6 +575,7 @@ export function parseUsageCache(raw: string): UsageCache {
         fetches,
         toolCost,
         models: Array.isArray(v.models) ? v.models.filter((m): m is string => typeof m === 'string') : [],
+        ...(byModel != null ? { byModel } : {}),
         at: typeof v.at === 'number' ? v.at : 0,
       }
     }

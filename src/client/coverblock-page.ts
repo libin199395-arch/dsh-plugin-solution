@@ -16,6 +16,7 @@ import { clampCtxMenuPos } from './ctxmenu-pos.js'
 import { consumeSharedFormatPainter, useFormatPainter, type FormatPainterSample } from './editor-format-painter.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
 import { RotatedImage } from './ui-shared-base.js'
+import { ResizableImageFrame } from './resizable-image-frame.js'
 import { stepFontSizePt } from './editor-shortcuts.js'
 import { deleteCoverBlockSlice, findAdjacentCoverFigureCaptionIdx, findCoverTableCaptionAboveIdx, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, resolveCoverFigureCaptionAction, resolveCoverTableCaptionAction, serializeAiSlotToken, serializeCoverBlock, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
 import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_FALLBACK_H_PX, COVER_A4_FALLBACK_W_PX, COVER_A4_H_CM, COVER_A4_W_CM, COVER_OVERFLOW_TOL_PX, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
@@ -1593,6 +1594,7 @@ export function CoverInteractivePage(props: {
     const imgW = b.width != null && b.width > 0 ? Math.min(b.width, maxImgCm) : COVER_A4_DEFAULT_IMG_CM
     const url = resolveImgUrl(b.path)
     const active = props.activeId === b.id
+    const align: 'left' | 'center' | 'right' = b.align === 'left' || b.align === 'right' ? b.align : 'center'
     return h('div', {
       key: b.id,
       className: 'sw-covimg sw-cov-edblock' + (active ? ' active' : ''),
@@ -1602,13 +1604,23 @@ export function CoverInteractivePage(props: {
     },
       active ? renderImageEditorBar(b) : null,
       url !== ''
-        ? h(RotatedImage, {
-          key: b.id + ':' + url,
-          src: url,
-          alt: '封面图片',
-          rotate: b.rotate,
-          style: { width: String(imgW) + 'cm' },
-          onLoad: measurePage,
+        ? h(ResizableImageFrame, {
+          enabled: active,
+          align,
+          currentWidthCm: imgW,
+          maxWidthCm: maxImgCm,
+          onCommitWidthCm: (nextCm) => {
+            updateBlock(b, { ...b, width: Math.min(maxImgCm, nextCm) })
+            measurePage()
+          },
+          renderImage: (liveWidthCm) => h(RotatedImage, {
+            key: b.id + ':' + url,
+            src: url,
+            alt: '封面图片',
+            rotate: b.rotate,
+            style: { width: String(liveWidthCm ?? imgW) + 'cm' },
+            onLoad: measurePage,
+          }),
         })
         : h('span', { className: 'sw-dim' }, '[图片] ' + b.path),
     )
@@ -1629,7 +1641,6 @@ export function CoverInteractivePage(props: {
         h(UnifiedTableGrid, {
           tableId: b.id,
           mode: 'inline',
-          autoMerge: false,
           table: {
             headers: b.headers,
             aligns: b.aligns,

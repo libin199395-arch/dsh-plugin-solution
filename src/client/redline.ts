@@ -55,10 +55,10 @@ export interface RedlineResult {
 const AUTO_HEAD = /^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/
 const CAPTION_HEAD = /^(?:表|图)\s*\d+(?:\s*[-‑–—.．]\s*\d+)?\s*[:：、.]?\s*/
 
-const LEADING_FMT_RE = /^[ \t]*<!--\s*fmt:\s*([\s\S]*?)-->[ \t]*/i
-const TRAILING_FMT_RE = /[ \t]*<!--\s*fmt:\s*([\s\S]*?)-->[ \t]*$/i
+const LEADING_FMT_RE = /^[ \t]*<!--\s*(?:fmt|style):\s*([\s\S]*?)-->[ \t]*/i
+const TRAILING_FMT_RE = /[ \t]*<!--\s*(?:fmt|style):\s*([\s\S]*?)-->[ \t]*$/i
 
-type BlockFmtKey = 'font' | 'size' | 'align' | 'indent' | 'lineSpacing' | 'color' | 'rotate'
+type BlockFmtKey = 'font' | 'size' | 'align' | 'indent' | 'lineSpacing' | 'color' | 'rotate' | 'width'
 
 interface ParsedBlockFmt {
   body: string
@@ -71,6 +71,7 @@ function normalizeFmtKey(rawKey: string): string {
   if (k === 'line' || k === 'linespacing' || k === 'line-spacing') return 'lineSpacing'
   if (k === 'firstlineindent' || k === 'first-line-indent') return 'indent'
   if (k === 'rot') return 'rotate'
+  if (k === 'w') return 'width'
   return k
 }
 
@@ -109,11 +110,16 @@ function normalizeFmtValue(key: string, rawVal: string): string {
     }
     return v
   }
+  if (key === 'width') {
+    const num = Number(v.replace(/cm$/i, '').trim())
+    if (Number.isFinite(num) && num >= 0.5 && num <= 35) return String(Math.round(num * 10) / 10)
+    return v
+  }
   return v
 }
 
 function isKnownBlockFmtKey(k: string): k is BlockFmtKey {
-  return k === 'font' || k === 'size' || k === 'align' || k === 'indent' || k === 'lineSpacing' || k === 'color' || k === 'rotate'
+  return k === 'font' || k === 'size' || k === 'align' || k === 'indent' || k === 'lineSpacing' || k === 'color' || k === 'rotate' || k === 'width'
 }
 
 function parseFmtDirectivePayload(
@@ -187,6 +193,7 @@ function formatBlockFmtValue(key: BlockFmtKey, val: string | undefined): string 
   if (key === 'align') return ALIGN_CN[val] ?? val
   if (key === 'indent') return /^\d+(?:\.\d+)?$/.test(val) ? val + '字符' : val
   if (key === 'rotate') return /^\d+$/.test(val) ? val + '°' : val
+  if (key === 'width') return /^\d+(?:\.\d+)?$/.test(val) ? val + 'cm' : val
   return val
 }
 
@@ -198,6 +205,7 @@ const BLOCK_FMT_FIELDS: ReadonlyArray<{ key: BlockFmtKey; label: string }> = [
   { key: 'lineSpacing', label: '行距' },
   { key: 'color', label: '颜色' },
   { key: 'rotate', label: '旋转' },
+  { key: 'width', label: '宽度' },
 ]
 
 /**

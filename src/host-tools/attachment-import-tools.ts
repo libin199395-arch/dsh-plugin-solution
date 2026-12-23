@@ -1,7 +1,7 @@
 /**
  * 工作台助手附件解析与存量方案导入工具：纯 TS 多格式附件只读读取（solution_read_attachment）与导入建项目（solution_import_project）。
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -23,6 +23,14 @@ import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import {
+  buildAttachmentCacheKey,
+  estimateWorkbookCacheBytes,
+  getCachedAttachmentParse,
+  searchParagraphsByKeywords,
+  selectXlsxSheetsByQueries,
+  setCachedAttachmentParse,
+} from './attachment-read-helpers.js'
 
 /** 按章节号/标题查询匹配章节（供 solution_read_attachment 精准读取 .docx / .md） */
 function matchSectionsByQuery(sections: readonly ImportedSection[], queryRaw: string): ImportedSection[] {
@@ -96,88 +104,6 @@ function sliceWithOffset(
   }
 }
 
-/**
- * sectionQuery 标题未命中时的全文关键词/条款号段落降级检索：
- * 提取全部命中段落及前后各 2 段上下文，合并重叠区间并去重。
- */
-function searchParagraphsByKeywords(
-  fullText: string,
-  queryRaw: string,
-): { matchedCount: number; text: string } {
-  const q = queryRaw.trim()
-  if (q === '' || fullText.trim() === '') return { matchedCount: 0, text: '' }
-  const qLower = q.toLowerCase()
-
-  const rawBlocks = fullText.split(/\r?\n\s*\r?\n+/).map((p) => p.trim()).filter((p) => p !== '')
-  const paras: string[] = []
-  for (const b of rawBlocks) {
-    if (b.length > 1200 && b.includes('\n')) {
-      for (const line of b.split(/\r?\n/)) {
-        const t = line.trim()
-        if (t !== '') paras.push(t)
-      }
-    } else {
-      paras.push(b)
-    }
-  }
-  if (paras.length === 0) return { matchedCount: 0, text: '' }
-
-  // 1) 完整短语精确子串命中
-  let hitIndices: number[] = []
-  for (let i = 0; i < paras.length; i += 1) {
-    if (paras[i].toLowerCase().includes(qLower)) hitIndices.push(i)
-  }
-
-  // 2) 分词降级匹配（先全词命中，再任一词命中）
-  if (hitIndices.length === 0) {
-    const tokens = qLower
-      .split(/[\s,，、;；/|:：()（）【】[\]]+/)
-      .map((t) => t.trim())
-      .filter((t) => t.length >= 2)
-    if (tokens.length > 0) {
-      const allHit: number[] = []
-      const anyHit: Array<{ idx: number; score: number }> = []
-      for (let i = 0; i < paras.length; i += 1) {
-        const low = paras[i].toLowerCase()
-        let score = 0
-        for (const tk of tokens) {
-          if (low.includes(tk)) score += 1
-        }
-        if (score === tokens.length) allHit.push(i)
-        else if (score > 0) anyHit.push({ idx: i, score })
-      }
-      if (allHit.length > 0) {
-        hitIndices = allHit
-      } else if (anyHit.length > 0) {
-        anyHit.sort((a, b) => b.score - a.score || a.idx - b.idx)
-        hitIndices = anyHit.slice(0, 30).map((x) => x.idx).sort((a, b) => a - b)
-      }
-    }
-  }
-
-  if (hitIndices.length === 0) return { matchedCount: 0, text: '' }
-
-  // 合并 [idx - 2, idx + 2] 上下文窗口
-  const ranges: Array<[number, number]> = []
-  for (const idx of hitIndices) {
-    const s = Math.max(0, idx - 2)
-    const e = Math.min(paras.length - 1, idx + 2)
-    const prev = ranges[ranges.length - 1]
-    if (prev != null && s <= prev[1] + 1) {
-      prev[1] = Math.max(prev[1], e)
-    } else {
-      ranges.push([s, e])
-    }
-  }
-
-  const snippets = ranges.map(([s, e]) => paras.slice(s, e + 1).join('\n\n'))
-  const header = `> 标题未直接命中「${q}」，已自动降级为全文关键词检索（命中 ${hitIndices.length} 处，含前后各 2 段上下文）：`
-  return {
-    matchedCount: hitIndices.length,
-    text: `${header}\n\n${snippets.join('\n\n---\n\n')}`,
-  }
-}
-
 /** 解析页号查询（如 "3"、"第3页"、"P3"、"page 3"） */
 function parsePageNumberQuery(queryRaw: string): number | null {
   const q = queryRaw.trim()
@@ -200,9 +126,18 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         enum: ['full', 'outline'],
         description: "可选（仅影响 .docx）：'full'（默认，全量无损读取含文首条款/表格/文本框，兼容无标题文档）或 'outline'（沿用方案建树口径跳过封面/目录前置内容）",
       },
-      sectionQuery: { type: 'string', description: '可选：按章节号/标题/页号精准读取；对 .xlsx 按工作表名或 1 起序号筛选；标题未命中时自动降级为全文关键词/条款号段落检索' },
+      sectionQuery: { type: 'string', description: '可选：按章节号/标题/页号精准读取；对 .xlsx 按工作表名或 1 起序号筛选；标题未命中时自动降级为表格感知全文关键词/条款号段落检索并返回精确 offset' },
+      sheets: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '可选（仅 .xlsx）：单次批量读取多张工作表，支持传入多个表名、1 起序号字符串、子串或 ["*"] 全部工作表；匹配多张表且未传 maxRows 时默认每表取前 30 行',
+      },
+      includeToc: {
+        type: 'boolean',
+        description: '可选：是否输出完整章节目录/工作表清单；默认仅首次全览或查询未命中时输出完整清单，续读（offset>0）或定向查询命中时自动折叠为 1 行摘要以节省上下文',
+      },
       rowStart: { type: 'integer', description: '可选（仅 .xlsx）：1 起 Excel 行号，读取大表指定行区间（与首行表头一并返回）' },
-      maxRows: { type: 'integer', description: '可选（仅 .xlsx）：单表最大返回行数（范围 10–2000；省略时单表精准读取默认 2000 行，整本多表浏览默认 200 行）' },
+      maxRows: { type: 'integer', description: '可选（仅 .xlsx）：单表最大返回行数（范围 10–2000；省略时单表精准读取默认 2000 行，sheets 批量多表默认 30 行，整本浏览默认 200 行）' },
       tailRows: { type: 'integer', description: '可选（仅 .xlsx）：大于 0 时直读每张匹配工作表的首行表头 + 末尾 N 个非空行（便于查看底部合计行）' },
       offset: { type: 'integer', description: '可选：分页续读起始字符偏移量（非负整数，默认 0）；当上次返回 truncated=true 时传入 nextOffset 续读后文' },
       maxChars: { type: 'integer', description: '返回正文的最大字符数（默认 12000，范围 500–40000）' },
@@ -226,6 +161,11 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           truncated: { type: 'boolean' },
           sectionsCount: { type: 'integer' },
           matchedSections: { type: 'integer' },
+          tocOmitted: { type: 'boolean' },
+          sheetsTotal: { type: 'integer' },
+          matchedSheetsCount: { type: 'integer' },
+          sheetsOmitted: { type: 'boolean' },
+          cacheHit: { type: 'boolean' },
           toc: {
             type: 'array',
             items: {
@@ -281,12 +221,20 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           if ((value.sectionsCount ?? value.toc.length) > 80) {
             lines.push(`- … 其余 ${(value.sectionsCount ?? value.toc.length) - 80} 节已省略，可传 sectionQuery 精准读取`)
           }
+        } else if (value.tocOmitted === true && (value.sectionsCount ?? 0) > 0) {
+          const hitHint = value.matchedSections != null && value.matchedSections > 0 && value.matchedSections < value.sectionsCount!
+            ? `本次命中 ${value.matchedSections} 节；`
+            : ''
+          lines.push(`- 目录摘要：全书共 ${value.sectionsCount} 节（${hitHint}如需完整目录传 includeToc=true）`)
         }
         if (value.sheets != null && value.sheets.length > 0) {
           lines.push('', `## 工作表清单（共 ${value.sheets.length} 张）`)
           for (const sh of value.sheets) {
             lines.push(`- [${sh.index}] ${sh.name}（${sh.rows} 行 × ${sh.cols} 列${sh.merges > 0 ? `，合并区 ${sh.merges}` : ''}）`)
           }
+        } else if (value.sheetsOmitted === true && (value.sheetsTotal ?? 0) > 0) {
+          const shownCount = value.matchedSheetsCount ?? value.sheetsTotal!
+          lines.push(`- 工作簿共 ${value.sheetsTotal} 张工作表（本次展示 ${shownCount} 张；如需完整工作表清单传 includeToc=true）`)
         }
         if ((value.content ?? '') !== '') {
           lines.push('', '## 正文内容', value.content!)
@@ -327,6 +275,16 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         : 0
       const offset = Math.max(0, offsetRaw)
       const sectionQuery = String(args.sectionQuery ?? '').trim()
+      const requestedSheets = Array.isArray(args.sheets)
+        ? args.sheets.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
+        : []
+      const includeTocArg = typeof args.includeToc === 'boolean' ? args.includeToc : undefined
+      const isFirstOverview = offset === 0 && sectionQuery === '' && requestedSheets.length === 0
+      const shouldIncludeFullToc = (isMiss: boolean): boolean => {
+        if (includeTocArg === true) return true
+        if (includeTocArg === false) return false
+        return isMiss || isFirstOverview
+      }
       const xlsxRowStart = typeof args.rowStart === 'number' && Number.isFinite(args.rowStart) && args.rowStart >= 1
         ? Math.floor(args.rowStart)
         : undefined
@@ -336,40 +294,65 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       const xlsxTailRows = typeof args.tailRows === 'number' && Number.isFinite(args.tailRows) && args.tailRows > 0
         ? Math.max(1, Math.min(500, Math.floor(args.tailRows)))
         : undefined
+      let fileMtimeMs = 0
+      let fileSize = bytes
+      try {
+        const st = statSync(abs)
+        fileMtimeMs = st.mtimeMs
+        fileSize = st.size
+      } catch { /* 沿用已解析 bytes */ }
 
       const readAsDocx = async (extraWarnings: string[] = []) => {
-        const pr = await parseDocx({
-          docxPath: abs,
-          mediaDir: '',
-          mediaRel: '_源/媒体',
-          skipMedia: true,
-          ...(mode === 'full' ? {
-            includeFrontMatter: true,
-            allowNoHeadings: true,
-            includeTextBoxes: true,
-          } : {}),
-        })
-        if (!pr.ok) {
-          return {
-            ok: false as const,
-            error: `解析 .${ext} 失败：${pr.error}。请直接向用户说明失败原因，严禁改用其它无关工具反复重试或空转。`,
-          }
+        const cacheKey = buildAttachmentCacheKey(abs, fileMtimeMs, fileSize, `docx:${mode}`)
+        type CachedDocx = {
+          parsed: ParsedImport
+          toc: Array<{ index: number; level: number; rawTitle: string; title: string; bodyChars: number }>
+          allFullText: string
         }
-        const parsed = pr.parsed
-        const toc = parsed.sections.slice(0, 200).map((s) => ({
-          index: s.i,
-          level: s.level,
-          rawTitle: s.rawTitle,
-          title: s.title,
-          bodyChars: s.bodyMd.length,
-        }))
-        const allBlocks = parsed.sections.map((s) => {
-          const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-          const body = s.bodyMd.trim()
-          return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
-        })
-        const allFullText = allBlocks.join('\n\n')
+        let cached = getCachedAttachmentParse<CachedDocx>(cacheKey)
+        const cacheHit = cached != null
+        if (cached == null) {
+          const pr = await parseDocx({
+            docxPath: abs,
+            mediaDir: '',
+            mediaRel: '_源/媒体',
+            skipMedia: true,
+            ...(mode === 'full' ? {
+              includeFrontMatter: true,
+              allowNoHeadings: true,
+              includeTextBoxes: true,
+            } : {}),
+          })
+          if (!pr.ok) {
+            return {
+              ok: false as const,
+              error: `解析 .${ext} 失败：${pr.error}。请直接向用户说明失败原因，严禁改用其它无关工具反复重试或空转。`,
+            }
+          }
+          const parsed = pr.parsed
+          const toc = parsed.sections.slice(0, 200).map((s) => ({
+            index: s.i,
+            level: s.level,
+            rawTitle: s.rawTitle,
+            title: s.title,
+            bodyChars: s.bodyMd.length,
+          }))
+          const allBlocks = parsed.sections.map((s) => {
+            const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+            const body = s.bodyMd.trim()
+            return body !== '' ? `${hashes} ${s.rawTitle}\n\n${body}` : `${hashes} ${s.rawTitle}`
+          })
+          const allFullText = allBlocks.join('\n\n')
+          cached = { parsed, toc, allFullText }
+          setCachedAttachmentParse(cacheKey, cached, allFullText.length * 2 + 4096)
+        }
+        const { parsed, toc, allFullText } = cached
         const combinedWarnings = [...extraWarnings, ...parsed.warnings].slice(0, 10)
+        const tocFields = (isMiss: boolean) => (
+          shouldIncludeFullToc(isMiss)
+            ? { toc }
+            : (toc.length > 0 ? { tocOmitted: true as const } : {})
+        )
 
         if (sectionQuery !== '') {
           const targetSections = matchSectionsByQuery(parsed.sections, sectionQuery)
@@ -389,8 +372,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: parsed.sections.length,
               matchedSections: targetSections.length,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
-              toc,
+              ...tocFields(false),
               warnings: combinedWarnings,
             }
           }
@@ -406,8 +390,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: parsed.sections.length,
               matchedSections: kw.matchedCount,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
-              toc,
+              ...tocFields(false),
               warnings: combinedWarnings,
             }
           }
@@ -420,11 +405,12 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             bytes,
             sectionsCount: parsed.sections.length,
             matchedSections: 0,
+            ...(cacheHit ? { cacheHit: true } : {}),
             totalChars: 0,
             offset: 0,
             remainingChars: 0,
             truncated: false,
-            toc,
+            ...tocFields(true),
             content: `未在目录标题或正文中找到与「${sectionQuery}」匹配的内容，请参考上方目录清单调整 sectionQuery 或省略后分页浏览全文。`,
             warnings: combinedWarnings,
           }
@@ -440,8 +426,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           bytes,
           sectionsCount: parsed.sections.length,
           matchedSections: parsed.sections.length,
+          ...(cacheHit ? { cacheHit: true } : {}),
           ...page,
-          toc,
+          ...tocFields(false),
           warnings: combinedWarnings,
         }
       }
@@ -453,7 +440,16 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
 
       // 2) 传统 Word 文档（.doc：OLE2 / RTF / HTML / XML / 改后缀 ZIP）
       if (ext === 'doc') {
-        const parsed = parseDocFile(abs)
+        const docCacheKey = buildAttachmentCacheKey(abs, fileMtimeMs, fileSize, `doc:${mode}`)
+        type CachedDoc = ReturnType<typeof parseDocFile>
+        let parsed = getCachedAttachmentParse<CachedDoc>(docCacheKey)
+        const cacheHit = parsed != null
+        if (parsed == null) {
+          parsed = parseDocFile(abs)
+          if (parsed.ok) {
+            setCachedAttachmentParse(docCacheKey, parsed, (parsed.text?.length ?? 0) * 2 + 2048)
+          }
+        }
         if (!parsed.ok) {
           return {
             ok: false,
@@ -476,6 +472,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               displayPath,
               bytes,
               matchedSections: kw.matchedCount,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
               warnings: parsed.warnings.slice(0, 10),
             }
@@ -488,6 +485,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             displayPath,
             bytes,
             matchedSections: 0,
+            ...(cacheHit ? { cacheHit: true } : {}),
             totalChars: 0,
             offset: 0,
             remainingChars: 0,
@@ -504,6 +502,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           source,
           displayPath,
           bytes,
+          ...(cacheHit ? { cacheHit: true } : {}),
           ...page,
           warnings: parsed.warnings.slice(0, 10),
         }
@@ -514,22 +513,40 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         if (bytes > 30 * 1024 * 1024) {
           return { ok: false, error: 'PPTX 文件体积超过 30MB 上限' }
         }
-        let buf: Buffer
-        try { buf = readFileSync(abs) } catch (e) {
-          return { ok: false, error: `读取 .pptx 失败：${e instanceof Error ? e.message : String(e)}` }
-        }
-        const pptRes = extractPptxSlidesText(buf)
-        if (!pptRes.ok) return { ok: false, error: `解析 .pptx 失败：${pptRes.error}` }
-        const toc = pptRes.slides.slice(0, 200).map((s) => ({
-          index: s.index,
-          level: 1,
-          rawTitle: `第 ${s.index} 页：${s.title}`,
-          title: s.title,
-          bodyChars: s.bodyMd.length,
-        }))
+        const pptCacheKey = buildAttachmentCacheKey(abs, fileMtimeMs, fileSize, `pptx:${mode}`)
         const formatSlide = (s: { index: number; title: string; bodyMd: string }): string =>
           s.bodyMd !== '' ? `## 第 ${s.index} 页：${s.title}\n\n${s.bodyMd}` : `## 第 ${s.index} 页：${s.title}`
-        const allFullText = pptRes.slides.map(formatSlide).join('\n\n')
+        type CachedPptx = {
+          pptRes: Extract<ReturnType<typeof extractPptxSlidesText>, { ok: true }>
+          toc: Array<{ index: number; level: number; rawTitle: string; title: string; bodyChars: number }>
+          allFullText: string
+        }
+        let cachedPptx = getCachedAttachmentParse<CachedPptx>(pptCacheKey)
+        const cacheHit = cachedPptx != null
+        if (cachedPptx == null) {
+          let buf: Buffer
+          try { buf = readFileSync(abs) } catch (e) {
+            return { ok: false, error: `读取 .pptx 失败：${e instanceof Error ? e.message : String(e)}` }
+          }
+          const pptRes = extractPptxSlidesText(buf)
+          if (!pptRes.ok) return { ok: false, error: `解析 .pptx 失败：${pptRes.error}` }
+          const toc = pptRes.slides.slice(0, 200).map((s) => ({
+            index: s.index,
+            level: 1,
+            rawTitle: `第 ${s.index} 页：${s.title}`,
+            title: s.title,
+            bodyChars: s.bodyMd.length,
+          }))
+          const allFullText = pptRes.slides.map(formatSlide).join('\n\n')
+          cachedPptx = { pptRes, toc, allFullText }
+          setCachedAttachmentParse(pptCacheKey, cachedPptx, allFullText.length * 2 + 2048)
+        }
+        const { pptRes, toc, allFullText } = cachedPptx
+        const tocFields = (isMiss: boolean) => (
+          shouldIncludeFullToc(isMiss)
+            ? { toc }
+            : (toc.length > 0 ? { tocOmitted: true as const } : {})
+        )
 
         if (sectionQuery !== '') {
           const pageNo = parsePageNumberQuery(sectionQuery)
@@ -550,8 +567,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: pptRes.slides.length,
               matchedSections: matchedSlides.length,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
-              toc,
+              ...tocFields(false),
               warnings: pptRes.warnings.slice(0, 10),
             }
           }
@@ -567,8 +585,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: pptRes.slides.length,
               matchedSections: kw.matchedCount,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
-              toc,
+              ...tocFields(false),
               warnings: pptRes.warnings.slice(0, 10),
             }
           }
@@ -581,11 +600,12 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             bytes,
             sectionsCount: pptRes.slides.length,
             matchedSections: 0,
+            ...(cacheHit ? { cacheHit: true } : {}),
             totalChars: 0,
             offset: 0,
             remainingChars: 0,
             truncated: false,
-            toc,
+            ...tocFields(true),
             content: `未在幻灯片标题或正文中找到与「${sectionQuery}」匹配的内容，请参考上方页目录重试。`,
             warnings: pptRes.warnings.slice(0, 10),
           }
@@ -601,23 +621,41 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           bytes,
           sectionsCount: pptRes.slides.length,
           matchedSections: pptRes.slides.length,
+          ...(cacheHit ? { cacheHit: true } : {}),
           ...page,
-          toc,
+          ...tocFields(false),
           warnings: pptRes.warnings.slice(0, 10),
         }
       }
 
       // 4) PDF 文档（.pdf）
       if (ext === 'pdf') {
-        const pdfRes = parsePdfFile(abs)
-        if (!pdfRes.ok) return { ok: false, error: `解析 .pdf 失败：${pdfRes.error}` }
-        const toc = pdfRes.pages.slice(0, 200).map((p) => ({
-          index: p.page,
-          level: 1,
-          rawTitle: `第 ${p.page} 页`,
-          title: `第 ${p.page} 页`,
-          bodyChars: p.text.length,
-        }))
+        const pdfCacheKey = buildAttachmentCacheKey(abs, fileMtimeMs, fileSize, `pdf:${mode}`)
+        type CachedPdf = {
+          pdfRes: Extract<ReturnType<typeof parsePdfFile>, { ok: true }>
+          toc: Array<{ index: number; level: number; rawTitle: string; title: string; bodyChars: number }>
+        }
+        let cachedPdf = getCachedAttachmentParse<CachedPdf>(pdfCacheKey)
+        const cacheHit = cachedPdf != null
+        if (cachedPdf == null) {
+          const pdfRes = parsePdfFile(abs)
+          if (!pdfRes.ok) return { ok: false, error: `解析 .pdf 失败：${pdfRes.error}` }
+          const toc = pdfRes.pages.slice(0, 200).map((p) => ({
+            index: p.page,
+            level: 1,
+            rawTitle: `第 ${p.page} 页`,
+            title: `第 ${p.page} 页`,
+            bodyChars: p.text.length,
+          }))
+          cachedPdf = { pdfRes, toc }
+          setCachedAttachmentParse(pdfCacheKey, cachedPdf, pdfRes.text.length * 2 + 2048)
+        }
+        const { pdfRes, toc } = cachedPdf
+        const tocFields = (isMiss: boolean) => (
+          shouldIncludeFullToc(isMiss)
+            ? { toc }
+            : (toc.length > 0 ? { tocOmitted: true as const } : {})
+        )
 
         if (sectionQuery !== '') {
           const pageNo = parsePageNumberQuery(sectionQuery)
@@ -635,8 +673,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 bytes,
                 sectionsCount: pdfRes.pageCount,
                 matchedSections: 1,
+                ...(cacheHit ? { cacheHit: true } : {}),
                 ...page,
-                toc,
+                ...tocFields(false),
                 warnings: pdfRes.warnings.slice(0, 10),
               }
             }
@@ -653,8 +692,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: pdfRes.pageCount,
               matchedSections: kw.matchedCount,
+              ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
-              toc,
+              ...tocFields(false),
               warnings: pdfRes.warnings.slice(0, 10),
             }
           }
@@ -667,11 +707,12 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             bytes,
             sectionsCount: pdfRes.pageCount,
             matchedSections: 0,
+            ...(cacheHit ? { cacheHit: true } : {}),
             totalChars: 0,
             offset: 0,
             remainingChars: 0,
             truncated: false,
-            toc,
+            ...tocFields(true),
             content: `未在 PDF 页码或正文中找到与「${sectionQuery}」匹配的内容，请调整关键词或传页号（如 "1"）。`,
             warnings: pdfRes.warnings.slice(0, 10),
           }
@@ -687,8 +728,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           bytes,
           sectionsCount: pdfRes.pageCount,
           matchedSections: pdfRes.pageCount,
+          ...(cacheHit ? { cacheHit: true } : {}),
           ...page,
-          toc,
+          ...tocFields(false),
           warnings: pdfRes.warnings.slice(0, 10),
         }
       }
@@ -696,16 +738,57 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       // 5) Excel 工作簿（.xlsx）
       if (ext === 'xlsx') {
         try {
-          const wb = parseXlsxFile(abs)
-          const sheets = wb.sheets.map((sh, idx) => ({
-            index: idx + 1,
-            name: sh.name,
-            rows: sh.rows.length,
-            cols: sh.maxCol >= 0 ? sh.maxCol + 1 : 0,
-            merges: sh.merges.length,
-          }))
+          const xlsxCacheKey = buildAttachmentCacheKey(abs, fileMtimeMs, fileSize, `xlsx:${mode}`)
+          type CachedXlsx = {
+            wb: ReturnType<typeof parseXlsxFile>
+            sheets: Array<{ index: number; name: string; rows: number; cols: number; merges: number }>
+          }
+          let cachedXlsx = getCachedAttachmentParse<CachedXlsx>(xlsxCacheKey)
+          const cacheHit = cachedXlsx != null
+          if (cachedXlsx == null) {
+            const wb = parseXlsxFile(abs)
+            const sheets = wb.sheets.map((sh, idx) => ({
+              index: idx + 1,
+              name: sh.name,
+              rows: sh.rows.length,
+              cols: sh.maxCol >= 0 ? sh.maxCol + 1 : 0,
+              merges: sh.merges.length,
+            }))
+            cachedXlsx = { wb, sheets }
+            setCachedAttachmentParse(xlsxCacheKey, cachedXlsx, estimateWorkbookCacheBytes(wb))
+          }
+          const { wb, sheets } = cachedXlsx
+          const sheetMetaFields = (isMiss: boolean, matchedCount: number) => (
+            shouldIncludeFullToc(isMiss)
+              ? { sheets, sheetsTotal: sheets.length, matchedSheetsCount: matchedCount }
+              : { sheetsTotal: sheets.length, matchedSheetsCount: matchedCount, sheetsOmitted: true as const }
+          )
+
           let selectedWb = wb
-          if (sectionQuery !== '') {
+          let usedMultiSheetsParam = false
+          if (requestedSheets.length > 0) {
+            usedMultiSheetsParam = true
+            const filtered = selectXlsxSheetsByQueries(wb, requestedSheets)
+            if (filtered.length === 0) {
+              return {
+                ok: true,
+                fileName,
+                ext,
+                source,
+                displayPath,
+                bytes,
+                ...(cacheHit ? { cacheHit: true } : {}),
+                ...sheetMetaFields(true, 0),
+                matchedSections: 0,
+                totalChars: 0,
+                offset: 0,
+                remainingChars: 0,
+                truncated: false,
+                content: `未找到与 sheets=${JSON.stringify(requestedSheets)} 匹配的工作表，请参考上方工作表清单重试。`,
+              }
+            }
+            selectedWb = { ...wb, sheets: filtered }
+          } else if (sectionQuery !== '') {
             const qLower = sectionQuery.toLowerCase()
             const filtered = wb.sheets.filter((sh, idx) => {
               if (/^\d+$/.test(sectionQuery) && Number(sectionQuery) === idx + 1) return true
@@ -725,7 +808,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                   source,
                   displayPath,
                   bytes,
-                  sheets,
+                  ...(cacheHit ? { cacheHit: true } : {}),
+                  ...sheetMetaFields(false, kwRes.sheetsMatched),
+                  matchedSections: kwRes.matchCount,
                   ...page,
                 }
               }
@@ -736,7 +821,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 source,
                 displayPath,
                 bytes,
-                sheets,
+                ...(cacheHit ? { cacheHit: true } : {}),
+                ...sheetMetaFields(true, 0),
+                matchedSections: 0,
                 totalChars: 0,
                 offset: 0,
                 remainingChars: 0,
@@ -747,8 +834,15 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             selectedWb = { ...wb, sheets: filtered }
           }
           const isSingleSheetView = selectedWb.sheets.length === 1
-          const effMaxRowsPerSheet = xlsxMaxRows ?? (isSingleSheetView ? 2000 : 200)
-          const renderMaxChars = Math.max(offset + maxChars + 2000, isSingleSheetView ? 200000 : 120000)
+          const effMaxRowsPerSheet = xlsxMaxRows ?? (
+            isSingleSheetView
+              ? 2000
+              : (usedMultiSheetsParam ? 30 : 200)
+          )
+          const renderMaxChars = Math.min(
+            500000,
+            Math.max(offset + maxChars + 2000, isSingleSheetView ? 200000 : Math.max(120000, selectedWb.sheets.length * 6000)),
+          )
           const fullMd = renderXlsxForEdit(selectedWb, {
             maxChars: renderMaxChars,
             maxRowsPerSheet: effMaxRowsPerSheet,
@@ -764,7 +858,9 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             source,
             displayPath,
             bytes,
-            sheets,
+            ...(cacheHit ? { cacheHit: true } : {}),
+            ...sheetMetaFields(false, selectedWb.sheets.length),
+            matchedSections: selectedWb.sheets.length,
             ...page,
           }
         } catch (e) {
@@ -794,6 +890,11 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               title: s.title,
               bodyChars: s.bodyMd.length,
             }))
+            const mdTocFields = (isMiss: boolean) => (
+              shouldIncludeFullToc(isMiss)
+                ? { toc }
+                : (toc.length > 0 ? { tocOmitted: true as const } : {})
+            )
             if (sectionQuery !== '') {
               const matched = matchSectionsByQuery(mdParsed.parsed.sections, sectionQuery)
               if (matched.length > 0) {
@@ -809,7 +910,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                   sectionsCount: mdParsed.parsed.sections.length,
                   matchedSections: matched.length,
                   ...page,
-                  toc,
+                  ...mdTocFields(false),
                 }
               }
               const kw = searchParagraphsByKeywords(rawText, sectionQuery)
@@ -825,7 +926,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                   sectionsCount: mdParsed.parsed.sections.length,
                   matchedSections: kw.matchedCount,
                   ...page,
-                  toc,
+                  ...mdTocFields(false),
                 }
               }
               return {
@@ -841,7 +942,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 offset: 0,
                 remainingChars: 0,
                 truncated: false,
-                toc,
+                ...mdTocFields(true),
                 content: `未在目录标题或正文中找到与「${sectionQuery}」匹配的内容，请参考上方目录清单调整 sectionQuery。`,
               }
             }
@@ -855,7 +956,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               bytes,
               sectionsCount: mdParsed.parsed.sections.length,
               ...page,
-              toc,
+              ...mdTocFields(false),
             }
           }
         }

@@ -28,7 +28,7 @@ import {
   type TableColAlign,
 } from '../tablemerge.js'
 import { BODY_AI_BLOCK_END_RE, parseBlockStyleDirective, parseBodyAiBlockHeader, parseBodyAiToken, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
-import { findAdjacentFigureCaptionIdx } from './editor-format-painter-core.js'
+import { computeBlockCaptionPrefixes, type CaptionNumberingMode } from './editor-format-painter-core.js'
 import { RotatedImage } from './ui-shared.js'
 
 /* ---------------- v0.30.0：生成内容预览（Markdown 表格 / 图片） ---------------- */
@@ -636,35 +636,44 @@ function ArtPreviewImpl(props: {
   figureOffset?: number
   /** 可选：当前节点在所属顶层章内之前的表数量偏移（默认 0，使表 X-Y 与合稿预览一致） */
   tableOffset?: number
+  /** 可选：图表编号模式（'seq' 全文顺序编号；其余按章编号，与合稿预览一致） */
+  captionNumbering?: CaptionNumberingMode
   /** 渲染密度：'sidebar' 用于节点详情窄侧栏，微调字号与行距提升屏幕清晰度 */
   density?: ArtDensity
   /** 可选：覆盖图片 URL 解析（版本管理查看历史版本 vN 时用于指向 /unit/version/media 历史快照） */
   resolveImageSrc?: (rel: string) => string
 }): unknown {
   const blocks = useMemo(() => parseArtMarkdown(props.text), [props.text])
+  const capPrefixes = useMemo(
+    () => computeBlockCaptionPrefixes(
+      blocks.map((b, i) => ({
+        id: String(i),
+        kind: b.kind === 'h' ? 'heading' : b.kind,
+        level: b.kind === 'h' ? b.level : undefined,
+        tag: b.kind === 'caption' ? b.tag : undefined,
+        text: b.kind === 'h' || b.kind === 'caption' ? b.text : undefined,
+      })),
+      {
+        chapterNum: props.chapterNum,
+        figureOffset: props.figureOffset,
+        tableOffset: props.tableOffset,
+        captionNumbering: props.captionNumbering,
+      },
+    ),
+    [blocks, props.chapterNum, props.figureOffset, props.tableOffset, props.captionNumbering],
+  )
   if (blocks.length === 0) return h('span', { className: 'sw-dim' }, '（空内容）')
   const hl = props.highlight != null && props.highlight.query !== '' ? props.highlight : null
   const fmt = props.docFormat ?? null
   const density: ArtDensity = props.density ?? 'normal'
   const tblScale = density === 'paper' ? 1 : (fmt != null ? artEffectiveScale(fmt, density) : ART_DOC_SCALE)
   const counter = { n: 0 }
-  const rawChap = props.chapterNum != null ? String(props.chapterNum).trim() : ''
-  const chapMatch = /^(\d+)/.exec(rawChap)
-  let capChap = chapMatch != null ? Math.max(1, Number(chapMatch[1])) : 0
-  let capFigSeq = Math.max(0, Math.floor(Number(props.figureOffset ?? 0) || 0))
-  let capTblSeq = Math.max(0, Math.floor(Number(props.tableOffset ?? 0) || 0))
   return h('div', {
     className: 'sw-md' + (density === 'sidebar' ? ' sw-md-sidebar' : density === 'paper' ? ' sw-md-paper' : ''),
     style: fmt != null ? artBodyStyleFor(fmt, density) : (density === 'paper' ? { color: '#111' } : undefined),
   }, blocks.map((b, i) => {
     const bIdx = String(i)
     if (b.kind === 'h') {
-      if (b.level === 1 && chapMatch == null) {
-        const hm = /^(\d+)/.exec(b.text.trim())
-        capChap = hm != null ? Math.max(1, Number(hm[1])) : capChap + 1
-        capFigSeq = 0
-        capTblSeq = 0
-      }
       return h('div', {
         className: 'sw-md-h sw-md-h' + String(Math.min(6, b.level)),
         key: 'h' + bIdx,
@@ -673,15 +682,7 @@ function ArtPreviewImpl(props: {
       }, artInline(b.text, hl, counter, 'h' + bIdx))
     }
     if (b.kind === 'caption') {
-      const curChap = Math.max(1, capChap || 1)
-      let capPrefix = ''
-      if (b.tag === '图') {
-        capFigSeq += 1
-        if (!/^图\s*\d/.test(b.text.trim())) capPrefix = '图 ' + String(curChap) + '-' + String(capFigSeq) + ' '
-      } else if (b.tag === '表') {
-        capTblSeq += 1
-        if (!/^表\s*\d/.test(b.text.trim())) capPrefix = '表 ' + String(curChap) + '-' + String(capTblSeq) + ' '
-      }
+      const capPrefix = capPrefixes.get(bIdx) ?? ''
       return h('div', {
         className: 'sw-md-cap',
         key: 'cap' + bIdx,
@@ -724,16 +725,10 @@ function ArtPreviewImpl(props: {
       }, artInline(seg, hl, counter, 'ai' + bIdx + '-' + String(si)))))
     }
     if (b.kind === 'image') {
-      // 只读查看态保持纯粹浏览：单击放大看原图，不挂打开文件/编辑 SVG/回填按钮，不触发双击开 SVG 编辑器
+      // 只读查看态保持纯粹浏览：单击放大看原图；图片 alt 仅作无障碍属性，正式图注唯一来自独立 〖图〗…〖/图〗
       const src = props.resolveImageSrc != null
         ? props.resolveImageSrc(b.path)
         : contentMediaUrl(props.dir, b.path, props.rev)
-      const hasAdjFigCap = findAdjacentFigureCaptionIdx(blocks, i) >= 0
-      const next = blocks[i + 1]
-      const altEchoPara = b.alt.trim() !== '' && next != null
-        && next.kind === 'p'
-        && next.text.trim() === b.alt.trim()
-      const hasCaption = !hasAdjFigCap && b.alt.trim() !== '' && !altEchoPara
       const effAlign = b.align ?? (fmt?.image?.align ?? 'center')
       const imgMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
       return h('figure', {
@@ -768,11 +763,6 @@ function ArtPreviewImpl(props: {
           },
           onClick: props.onPreview == null ? undefined : () => props.onPreview?.(src),
         }),
-        hasCaption
-          ? h('div', { className: 'sw-md-figcap' },
-            h('span', { className: 'sw-md-cap' }, inlineBold(b.alt, hl, counter, 'img' + String(i))),
-          )
-          : null,
       )
     }
     if (b.kind === 'table') {

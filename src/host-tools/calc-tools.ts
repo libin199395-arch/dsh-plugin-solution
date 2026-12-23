@@ -328,7 +328,7 @@ function asNumber(v: CalcVal, ctxLabel: string): number {
     return v
   }
   if (typeof v === 'boolean') return v ? 1 : 0
-  throw new Error(`${ctxLabel} 期望标量数值，但得到数组序列（请使用 SUM/AVERAGE/NPV/IRR 等函数处理序列）`)
+  throw new Error(`${ctxLabel} 期望标量数值，但得到数组序列（请使用 SUM / AVERAGE / LAST / FIRST / MIN / MAX / NPV / IRR / PAYBACK 等聚合函数处理序列）`)
 }
 
 function asBool(v: CalcVal): boolean {
@@ -612,6 +612,31 @@ function evalCalcCall(name: string, argNodes: CalcAst[], env: CalcEvalEnv): Calc
       const res = computeIrr(flows, guess)
       if (isFormulaErrorObj(res)) throw new Error(`IRR 无法收敛或现金流无正负变号（${res.code}）`)
       return res
+    }
+    case 'PAYBACK': {
+      if (args.length === 0) throw new Error('PAYBACK 需要现金流参数：PAYBACK(现金流序列)')
+      const flows = flattenNumbers(args, 'PAYBACK')
+      if (flows.length === 0) throw new Error('PAYBACK 现金流序列不能为空')
+      let cum = 0
+      let sawNegative = false
+      for (let t = 0; t < flows.length; t += 1) {
+        const flow = flows[t]
+        const prevCum = cum
+        cum += flow
+        if (cum < 0) {
+          sawNegative = true
+          continue
+        }
+        if (!sawNegative) {
+          return 0
+        }
+        if (flow <= 0) return t
+        const prevT = Math.max(0, t - 1)
+        const pb = prevT + Math.abs(prevCum) / flow
+        if (!Number.isFinite(pb)) throw new Error('PAYBACK 计算产生非有限数值')
+        return pb
+      }
+      throw new Error('PAYBACK 静态投资回收期无法计算：全计算期内累计净现金流未转正')
     }
     case 'PMT': {
       if (args.length < 3 || args.length > 5) throw new Error('PMT 需要 3–5 个参数：PMT(利率, 期数, 现值, [终值], [期初类型0/1])')
@@ -1259,7 +1284,7 @@ const calcSeriesRowSchema = {
 export function buildEvalCalcTool(): ToolDefinition {
   return defineTool({
     name: 'solution_eval_calc',
-    description: '纯内存只读数学/财务测算与目标反推（Goal Seek）工具，免二次确认、零磁盘与网络访问。适用于投资估算汇总、多期现金流量表推演与按目标 IRR/NPV 反推参数（如反推收入缩放系数 k 使 IRR=5.3%），一次调用直接返回精确数值与可直接粘贴的 Markdown 表格，避免多轮手工试算。支持 3 种模式：1）expressions：按顺序求值批量参数化算式（支持四则/幂/百分比/比较运算符、数组字面量 [v1, v2, ...] 与 IF/AND/OR/NOT/SUM/AVERAGE/MIN/MAX/COUNT/ROUND/ROUNDUP/ROUNDDOWN/ABS/SQRT/POW/EXP/LN/LOG/NPV/IRR/PMT/CONCAT/SLICE/AT/FIRST/LAST）；2）series：1–60 期多期财务序列推演（行公式支持 T、PREV(行名, 0)、PREV(行名, k, 0)、LAG(行名, k, 0)，summary 支持对整列序列执行 SUM/IRR/NPV），自动输出紧凑 Markdown 表格预览；3）goal_seek：在 [min, max] 区间自动采样定位变号区间并二分收敛求解 variable 使 targetExpr = targetValue，同时返回精确解下的完整多期序列与汇总指标。示例：IRR(CONCAT(initial, net))、IRR([-1000, 400, 400, 400])、PREV(end_bal, 1, 0)。',
+    description: '纯内存只读数学/财务测算与目标反推（Goal Seek）工具，免二次确认、零磁盘与网络访问。适用于投资估算汇总、多期现金流量表推演与按目标 IRR/NPV 反推参数（如反推收入缩放系数 k 使 IRR=5.3%），一次调用直接返回精确数值与可直接粘贴的 Markdown 表格，避免多轮手工试算。支持 3 种模式：1）expressions：按顺序求值批量参数化算式（支持四则/幂/百分比/比较运算符、数组字面量 [v1, v2, ...] 与 IF/AND/OR/NOT/SUM/AVERAGE/MIN/MAX/COUNT/ROUND/ROUNDUP/ROUNDDOWN/ABS/SQRT/POW/EXP/LN/LOG/NPV/IRR/PAYBACK/PMT/CONCAT/SLICE/AT/FIRST/LAST）；2）series：1–60 期多期财务序列推演（行公式支持 T、PREV(行名, 0)、PREV(行名, k, 0)、LAG(行名, k, 0)，summary 支持对整列序列执行 SUM/IRR/NPV/PAYBACK），自动输出紧凑 Markdown 表格预览；3）goal_seek：在 [min, max] 区间自动采样定位变号区间并二分收敛求解 variable 使 targetExpr = targetValue，同时返回精确解下的完整多期序列与汇总指标。示例：IRR(CONCAT(initial, net))、PAYBACK(CONCAT(-12690, net))、IRR([-1000, 400, 400, 400])、PREV(end_bal, 1, 0)。',
     parameters: {
       mode: {
         type: 'string',
@@ -1294,7 +1319,7 @@ export function buildEvalCalcTool(): ToolDefinition {
       summary: {
         type: 'array',
         items: calcExprItemSchema,
-        description: '可选：多期序列完成后的汇总指标公式（可引用整列序列执行 SUM/IRR/NPV 等）',
+        description: '可选：多期序列完成后的汇总指标公式（可引用整列序列执行 SUM/AVERAGE/LAST/FIRST/MIN/MAX/NPV/IRR/PAYBACK 等）',
       },
       goalSeek: {
         type: 'object',

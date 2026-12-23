@@ -11,7 +11,7 @@ import { clampCtxMenuPos, resolvePolishTargetText, type CachedTextSelection } fr
 import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN } from './touch-gestures.js'
 import { insertBlockAfter, type FocusTableHint } from './blockeditor.js'
 import { computeTableSliceRowIndex } from './blockparse.js'
-import { RibbonPlaceholderBar, ToolbarSelect, type ToolbarSelectOption } from './unified-toolbar.js'
+import { RibbonPlaceholderBar, ToolbarSelect, renderUnifiedImageFormatControls, type ToolbarSelectOption } from './unified-toolbar.js'
 import { notifyFormatChanged } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { classifyAssembleWarning, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
@@ -23,14 +23,14 @@ import { ProjectCoverModal } from './cover-manager.js'
 import { FormatLibraryModal } from './format-manager.js'
 import { ConfirmDialog, HScrollBar, MdTableModal, UiIcon } from './ui-shared.js'
 import { replaceAllLiteral } from './search-modal.js'
-import { countLiteralOccurrences, pushBatchHistory, replaceHitInMarkdown, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
+import { countLiteralOccurrences, pushBatchHistory, replaceHitInMarkdown, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { VersionNoteModal } from './version-note.js'
 import { PreviewSaveGuardModal } from './preview-save-guard-modal.js'
 import type { PendingDeleteSummary } from './preview-node-delete.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName } from './unified-doc-shell.js'
 import { formatPageBadgeSuffix, normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
-import type { DocPreviewResult, DocPreviewSpec, DocPreviewTocItem } from '../docgen.js'
+import type { DocPreviewBlock, DocPreviewResult, DocPreviewSpec, DocPreviewTocItem } from '../docgen.js'
 import { computeCaretOffsetFromPoint, headingPrefixFor, type BodyPage, type PreviewFindHit, type PreviewLayoutMode, type SimPage } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, type NodeDraft, ZOOM_STEPS } from './assemblepreview-actions.js'
@@ -52,19 +52,19 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     nodeId: string
     origTitle: string
     draft: string
-  } | null; effectiveLayout: PreviewLayoutMode; effectiveTocItems: DocPreviewTocItem[]; emptyDraftNodeIds: string[]; err: string; executeSaveAllDrafts: any; exitActiveBlockEdit: () => void; expandTocStep: () => void; filteredProjectComments: any; findCase: boolean; findHits: PreviewFindHit[]; findIdx: number; findInRef: { current: HTMLInputElement | null }; findOpen: boolean; findQuery: string; findQueryRef: { current: string }; findReplaceBusy: boolean; findReplaceConfirm: {
+  } | null; effectiveLayout: PreviewLayoutMode; effectiveSpec: DocPreviewSpec | null; effectiveTocItems: DocPreviewTocItem[]; emptyDraftNodeIds: string[]; err: string; executeSaveAllDrafts: any; exitActiveBlockEdit: () => void; expandTocStep: () => void; filteredProjectComments: any; findCase: boolean; findHits: PreviewFindHit[]; findIdx: number; findInRef: { current: HTMLInputElement | null }; findOpen: boolean; findQuery: string; findQueryRef: { current: string }; findReplaceBusy: boolean; findReplaceConfirm: {
     unitIds: string[]
     nodeCount: number
     query: string
     replacement: string
-  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hasCustomFormat: boolean; hfEdit: | null
+  } | null; findReplaceOpen: boolean; findReplaceText: string; firstCoverIdx: any; firstCoverPage: any; firstLofPage: any; firstLotPage: any; firstPageIdxByNodeId: Map<string, number>; firstTocPage: any; fitWidth: (targetLayout?: PreviewLayoutMode) => void; fitWidthModeRef: any; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; focusCommentsForNode: (nodeId: string, specificKey?: string) => void; focusedCommentKey: string; forceSaveConflictDrafts: () => Promise<void>; formatBusy: boolean; formatList: Array<{ id: string; name: string }>; formatModalOpen: boolean; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; fullscreen: boolean; getOrigFigureLayout: (nodeId: string) => FigureLayoutState; handleContextMenu: (e: { preventDefault(): void; clientX: number; clientY: number; target: unknown }) => void; hasCustomFormat: boolean; hfEdit: | null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }; hfSaving: boolean; hlNodeId: string; insertDirectiveForEditingTitle: (directive: '<!-- pagebreak -->' | '<!-- orientation: landscape -->' | '<!-- orientation: portrait -->', toastMsg: string) => Promise<void>; insertPageGapDirective: (nextPg: BodyPage, directive: string, toastMsg: string) => Promise<void>; isFormatPainting: boolean; isFullscreen: any; isMobile: any; isOnCover: boolean; isOnLof: any; isOnLot: any; isOnToc: any; isSingleBlockActive: any; isTocHiddenByAncestor: (id: string) => boolean; jumpFromWarning: (msg: string) => void; jumpToNode: (nodeId: string) => void; jumpToPage: (pNum: number) => void; lastSelectionRef: { current: CachedTextSelection | null }; layout: PreviewLayoutMode; loadPreview: any; loadProjectComments: any; loading: boolean; loadingInlineNodeId: string; locateCommentInCanvas: (c: ProjectCommentView) => void; maskDownRef: { current: boolean }; mediaRev: any; modifyPageBreakDirective: (nodeId: string, ordinal: number, action: 'delete' | 'landscape' | 'portrait') => Promise<void>; mountCoverEditor: any; mountedNodeIds: Set<string>; multiCols: number; multiTrackW: number; openCommentCount: any; openCommentsByNode: any; openInlineCover: () => Promise<void>; openInlineNode: any; openPolishPanel: any; pageByNodeId: any; pageInput: string; pageRefs: { current: Map<number, HTMLElement> }; pages: any; pendingDeleteCount: number; pendingDeleteSummary: PendingDeleteSummary; pendingTitles: Record<string, string>; performRedo: () => void; performUndo: () => void; polishPanel: {
     x: number
     y: number
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null, portalTargetOverride?: HTMLDivElement | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
+  } | null; projectComments: ProjectCommentView[]; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; refreshInlineCoverPreview: (md: string, renderMode: 'values' | 'placeholder') => Promise<void>; reloadConflictDrafts: () => Promise<void>; renderPageContent: (page: SimPage, spec: DocPreviewSpec, hostNodeSet?: Set<string>, activeFindHit?: PreviewFindHit | null, hostSingleBlock?: ActiveEditBlockState | null, portalTargetOverride?: HTMLDivElement | null) => unknown; replaceInRef: { current: HTMLInputElement | null }; requestClosePreview: () => void; requestSaveAllDrafts: (opts?: { closeAfter?: boolean }) => void; reviewDisplay: 'markup' | 'clean'; reviewMode: boolean; saveAllErr: string; saveDeleteGuard: { closeAfter: boolean } | null; saveNoteModal: { sub: string; closeAfter: boolean } | null; savingAll: boolean; selBar: PreviewSelBarState | null; selectedFigureId: string; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setActiveStaticNodeId: (value: (string) | ((prev: string) => string)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCmtDelConfirmKey: (value: (string) | ((prev: string) => string)) => void; setCmtQuery: (value: (string) | ((prev: string) => string)) => void; setCmtSourceFilter: (value: (CommentSourceFilter) | ((prev: CommentSourceFilter) => CommentSourceFilter)) => void; setCmtStatusFilter: (value: ('open' | 'closed' | 'all') | ((prev: 'open' | 'closed' | 'all') => 'open' | 'closed' | 'all')) => void; setCommentPanel: (value: ({ x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) | ((prev: { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null) => { x: number; y: number; selectedText: string; nodeId?: string; sectionTitle?: string } | null)) => void; setCommentsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     nodeId: string
@@ -130,8 +130,8 @@ export function renderAssemblePreviewModalView(ctx: { activateEmptySection: (nod
     nodeId: string
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: ('browse' | 'edit')) => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleSinglePageSetup: (pageIdx: number, nextPaperSize: DocPaperSize, nextOrientation: DocPageOrientation, mode?: 'set' | 'clear') => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number }): any {
-  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
+  } | null)) => void; setReviewDisplay: (value: ('markup' | 'clean') | ((prev: 'markup' | 'clean') => 'markup' | 'clean')) => void; setReviewMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setTocOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTouchedGapPage: (value: (number | null) | ((prev: number | null) => number | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: ('browse' | 'edit')) => 'browse' | 'edit')) => void; setWarnFilter: (value: ('all' | AssembleWarningKind) | ((prev: 'all' | AssembleWarningKind) => 'all' | AssembleWarningKind)) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setZoom: (value: (number) | ((prev: number) => number)) => void; signNodeInPlace: (nodeId: string) => Promise<void>; signingId: string; stageFigureLayoutEdit: (nodeId: string, patch: Partial<FigureLayoutState>) => boolean; svgEditTarget: { rel: string; nodeId?: string } | null; switchLayout: (next: PreviewLayoutMode) => void; switchProjectFormat: (nextFormatId: string) => Promise<void>; syncScrollState: () => void; tocCollapseState: any; tocDrawerMode: boolean; tocMeta: any; tocOpen: boolean; toggleProjectCommentStatus: (c: ProjectCommentView) => Promise<void>; toggleSinglePageSetup: (pageIdx: number, nextPaperSize: DocPaperSize, nextOrientation: DocPageOrientation, mode?: 'set' | 'clear') => Promise<void>; toggleTocBranch: (id: string) => void; toggleWarnOpen: () => void; totalPages: any; touchedGapPage: number | null; unconfCount: any; undoPendingDeletes: () => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: any; viewMode: 'browse' | 'edit'; visRange: { start: number; end: number }; warnBtnRef: { current: HTMLButtonElement | null }; warnCount: any; warnFilter: 'all' | AssembleWarningKind; warnOpen: boolean; warnPos: { top: number; left: number }; zoom: number; pendingFigureLayouts: Record<string, FigureLayoutState> }): any {
+  const { activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting, isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, stageFigureLayoutEdit, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom } = ctx
 const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + findHits.length) % findHits.length
   const curFindHit = safeFindIdx >= 0 ? findHits[safeFindIdx] : null
 
@@ -432,15 +432,60 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
 
   const hasMultiSelRibbon = multiSelRibbonEl != null
 
+  const selectedFigureBlock = !hasRibbonHost && !hasMultiSelRibbon && viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && selectedFigureId !== ''
+    ? ((effectiveSpec?.blocks ?? []).find(
+      (b): b is Extract<DocPreviewBlock, { kind: 'image' }> => b.kind === 'image' && b.sourceNodeId === selectedFigureId && b.sourceBlockIdx == null,
+    ) ?? null)
+    : null
+  const selectedFigurePage = selectedFigureBlock != null
+    ? ((pages as SimPage[]).find(
+      (p) => p.kind === 'body' && p.items.some((it) => it.kind === 'image' && it.sourceNodeId === selectedFigureId && it.sourceBlockIdx == null),
+    ) ?? null)
+    : null
+  const figureRibbonEl = selectedFigureBlock != null
+    ? (() => {
+      const curLayout = pendingFigureLayouts[selectedFigureId] ?? getOrigFigureLayout(selectedFigureId)
+      const figIsLand = selectedFigurePage != null && selectedFigurePage.kind === 'body' && selectedFigurePage.orientation === 'landscape'
+      const figIsA3 = selectedFigurePage != null && selectedFigurePage.kind === 'body' && selectedFigurePage.paperSize === 'A3'
+      const maxCm = figIsA3 ? (figIsLand ? 38 : 26) : (figIsLand ? 24 : 16)
+      return h('div', {
+        className: 'sw-be-bar in-ribbon',
+        role: 'toolbar',
+        'aria-label': '独立图节点格式工具条',
+        onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      },
+        ...renderUnifiedImageFormatControls({
+          width: {
+            value: curLayout.width,
+            maxCm,
+            presets: [4, 8, 14],
+            onChange: (nextW) => { stageFigureLayoutEdit(selectedFigureId, { width: nextW }) },
+          },
+          align: {
+            value: curLayout.align ?? (docFormat?.image?.align ?? 'center'),
+            onChange: (nextAl) => { stageFigureLayoutEdit(selectedFigureId, { align: nextAl }) },
+          },
+          rotate: {
+            value: (curLayout.rotate ?? 0) as 0 | 90 | 180 | 270,
+            onChange: (nextRot) => { stageFigureLayoutEdit(selectedFigureId, { rotate: nextRot }) },
+          },
+          onEditSvg: /\.svg$/i.test(selectedFigureBlock.path)
+            ? () => setSvgEditTarget({ rel: selectedFigureBlock.path, nodeId: selectedFigureId })
+            : undefined,
+        }),
+      )
+    })()
+    : null
+
   return h(UnifiedDocRibbon, {
     active: viewMode === 'edit',
     isMobile: isMobile === true,
     variant: 'preview',
     slotVisible: !hasMultiSelRibbon && hasRibbonHost,
-    fallback: multiSelRibbonEl ?? titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题或表格开始编辑' }),
-    followFallback: multiSelRibbonEl ?? titleRibbonEl,
-    floatExtraContent: multiSelRibbonEl ?? (!hasRibbonHost ? titleRibbonEl : null),
-    floatIdleHint: '点击段落或表格开始编辑',
+    fallback: multiSelRibbonEl ?? figureRibbonEl ?? titleRibbonEl ?? h(RibbonPlaceholderBar, { hint: '点击下方任意段落、标题、图片或表格开始编辑' }),
+    followFallback: multiSelRibbonEl ?? figureRibbonEl ?? titleRibbonEl,
+    floatExtraContent: multiSelRibbonEl ?? (!hasRibbonHost ? (figureRibbonEl ?? titleRibbonEl) : null),
+    floatIdleHint: '点击段落、图片或表格开始编辑',
     canUndo: canUndo === true,
     canRedo: canRedo === true,
     undoDisabled: savingAll,
@@ -606,6 +651,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 setViewMode('browse')
                 setActiveDraftKey('')
                 setActiveStaticNodeId('')
+                setSelectedFigureId('')
               },
             }, '浏览'),
             h('button', {
@@ -1385,6 +1431,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                   const editSlotH = isInlineNodeHost ? Math.max(sH, Math.ceil((measuredInnerH ?? pgH) * zoom)) : sH
                   const openFromPageMouseEvent = (e: MouseEvent): void => {
                     if (pg.kind === 'cover') {
+                      setSelectedFigureId('')
                       void openInlineCover()
                       return
                     }
@@ -1393,13 +1440,27 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                     const nid = target?.getAttribute('data-node-id') ?? ''
                     if (nid !== '' && nid !== '__cover__' && target != null) {
                       const nodeSt = data?.nodeStates[nid]
+                      if (nodeSt?.kind === 'figure' && !(reviewMode && reviewDisplay === 'markup')) {
+                        const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+                        if (liveSel !== '') return
+                        flushEditingTitleSync()
+                        activeEditorFlushRef.current?.()
+                        frozenDraftRef.current = null
+                        setActiveEditBlock(null)
+                        setActiveDraftKey('')
+                        setActiveStaticNodeId('')
+                        setSelectedFigureId(nid)
+                        return
+                      }
                       if (nodeSt == null || !nodeSt.isText) {
+                        setSelectedFigureId('')
                         setActiveStaticNodeId(nid)
                         return
                       }
                       const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
                       if (liveSel !== '') return
                       setActiveStaticNodeId('')
+                      setSelectedFigureId('')
                       const blockElHost = rawTarget?.closest<HTMLElement>('[data-block-idx]')
                       const rawBlockIdx = blockElHost != null && (target === blockElHost || target.contains(blockElHost))
                         ? blockElHost.getAttribute('data-block-idx')
@@ -1449,8 +1510,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                         }
                         void openInlineNode(nid, q, anchor, e.clientY, null)
                       }
-                    } else if (activeEditBlock != null) {
-                      exitActiveBlockEdit()
+                    } else {
+                      if (activeEditBlock != null) exitActiveBlockEdit()
+                      if (selectedFigureId !== '') setSelectedFigureId('')
                     }
                   }
                   const prevPg = idx > 0 ? pages[idx - 1] : null

@@ -960,6 +960,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [artHeadingNum, setArtHeadingNum] = useState('')
   const [artFigureOffset, setArtFigureOffset] = useState(0)
   const [artTableOffset, setArtTableOffset] = useState(0)
+  const [artCaptionNumbering, setArtCaptionNumbering] = useState<'seq' | 'chapter' | 'field' | undefined>(undefined)
   /** `/unit/instruction` 的同一套守卫（R4 P1-3：以后去掉 key 重挂载也不会把 A 节内容写进 B 节） */
   const instrReq = useRef(0)
   /**
@@ -1043,7 +1044,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     lastArtKeyRef.current = curArtKey
     if (nodeChanged) {
       setArt(null); setArtSha1(undefined); setArtErr(''); setArtBinary(false); setArtBytes(0)
-      setArtHeadingNum(''); setArtFigureOffset(0); setArtTableOffset(0)
+      setArtHeadingNum(''); setArtFigureOffset(0); setArtTableOffset(0); setArtCaptionNumbering(undefined)
     }
     void apiGet<{
       ok?: boolean
@@ -1056,12 +1057,14 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       headingNum?: string
       chapterFigureOffset?: number
       chapterTableOffset?: number
+      captionNumbering?: 'seq' | 'chapter' | 'field'
     }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
       .then((j) => {
         if (!alive) return
         setArtHeadingNum(typeof j.headingNum === 'string' ? j.headingNum : '')
         setArtFigureOffset(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? Math.max(0, Math.floor(j.chapterFigureOffset)) : 0)
         setArtTableOffset(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? Math.max(0, Math.floor(j.chapterTableOffset)) : 0)
+        setArtCaptionNumbering(j.captionNumbering === 'seq' || j.captionNumbering === 'chapter' || j.captionNumbering === 'field' ? j.captionNumbering : undefined)
         if (j.ok === false) {
           setArt(null)
           setArtSha1(undefined)
@@ -2165,6 +2168,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         headingNum: props.headingNum ?? (artHeadingNum !== '' ? artHeadingNum : undefined),
         figureOffset: artFigureOffset,
         tableOffset: artTableOffset,
+        captionNumbering: artCaptionNumbering,
         dir: props.dir, toast: props.toast,
         docFormat: props.docFormat ?? null,
         externalMediaRev: props.externalMediaRev,

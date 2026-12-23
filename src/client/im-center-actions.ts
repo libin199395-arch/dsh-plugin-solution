@@ -8,12 +8,14 @@ import { API, apiGet, apiPost } from './http.js'
 import { formatOriginalBytes, originalKindBadgeMeta } from './originals-logic.js'
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
+import { formatBatchConfirmToast } from './im-transcript.js'
+import { resolveLocalProjectDir } from './ui-shared.js'
 import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
 
 const IM_DETAIL_CACHE_MAX = 20
 
-export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab } }) {
-  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef } = ctx
+export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; modelPickSeqRef: { current: number }; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab }; userPickedModelThreadRef: { current: { key: string; provider: string; model: string; effort: string; seq: number } | null } }) {
+  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef } = ctx
 activeIdRef.current = activeId
 
   const getCachedDetail = (dir: string, tid: string): ImMessagesResp | undefined => {
@@ -94,10 +96,26 @@ activeIdRef.current = activeId
         setLoadingMsgs(true)
       }
     }
+    const reqModelSeq = modelPickSeqRef.current
     try {
-      const j = await apiGet<ImMessagesResp>(
+      let j = await apiGet<ImMessagesResp>(
         API + '/im/messages?project=' + encodeURIComponent(reqDir) + '&threadId=' + encodeURIComponent(tid),
       )
+      const picked = userPickedModelThreadRef.current
+      if (
+        j.ok === true
+        && j.threadId === tid
+        && picked != null
+        && picked.key === imThreadCacheKey(reqDir, tid)
+        && picked.seq > reqModelSeq
+      ) {
+        j = {
+          ...j,
+          llmProvider: picked.provider || null,
+          model: picked.model || null,
+          reasoningEffort: picked.effort || null,
+        }
+      }
       if (j.ok === true && j.threadId === tid) {
         putCachedDetail(reqDir, tid, j)
       }
@@ -141,9 +159,9 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
         API + '/im/thread/create',
         {
           project: reqDir,
-          ...(curModelSpec.provider !== '' ? { llmProvider: curModelSpec.provider } : {}),
-          ...(curModelSpec.model !== '' ? { model: curModelSpec.model } : {}),
-          ...(curModelSpec.effort !== '' ? { reasoningEffort: curModelSpec.effort } : {}),
+          llmProvider: curModelSpec.provider || null,
+          model: curModelSpec.model || null,
+          reasoningEffort: curModelSpec.effort || null,
         },
       )
       if (j.ok !== true || j.thread == null) {
@@ -527,7 +545,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
 export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: string; activeIdRef: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; draft: string; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
+  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; diagDismissKeyOf: (threadId: string, diag: { code?: string; at?: string } | null | undefined) => string; draft: string; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }) | ((prev: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
@@ -539,8 +557,8 @@ export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: s
     [token: string]: ConfirmLocalEntry | undefined
   }) => {
     [token: string]: ConfirmLocalEntry | undefined
-  })) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null } }) {
-  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef } = ctx
+  })) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDismissedDiagMap: (value: (Record<string, 1>) | ((prev: Record<string, 1>) => Record<string, 1>)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null }; writeDismissedDiagMap: (map: Record<string, 1>) => void }) {
+  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap } = ctx
 const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }): Promise<void> => {
     if (sending || sendingRef.current) return
     const text = (typeof overrideText === 'string' ? overrideText : draft).trim()
@@ -557,9 +575,9 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           API + '/im/thread/create',
           {
             project: reqDir,
-            ...(selProvider !== '' ? { llmProvider: selProvider } : {}),
-            ...(selModel !== '' ? { model: selModel } : {}),
-            ...(selEffort !== '' ? { reasoningEffort: selEffort } : {}),
+            llmProvider: selProvider || null,
+            model: selModel || null,
+            reasoningEffort: selEffort || null,
           },
         )
         if (created.ok !== true || created.thread == null) {
@@ -588,9 +606,9 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
         threadId: tid,
         text,
         stagedFiles: filesToSend,
-        ...(selProvider !== '' ? { llmProvider: selProvider } : {}),
-        ...(selModel !== '' ? { model: selModel } : {}),
-        ...(selEffort !== '' ? { reasoningEffort: selEffort } : {}),
+        llmProvider: selProvider || null,
+        model: selModel || null,
+        reasoningEffort: selEffort || null,
       })
       if (j.ok !== true) {
         const msg = j.error ?? '发送失败'
@@ -770,10 +788,29 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
         }
         return finalStatus
       }
-      if (!opts?.silentToast) props.toast(resp.message || '执行失败，请重试')
+      const errMsg = typeof resp.message === 'string' && resp.message.trim() !== ''
+        ? resp.message.trim()
+        : '执行失败，请重试'
+      setConfirmLocalMap((prev) => ({
+        ...prev,
+        [cleanToken]: {
+          status: 'error',
+          message: errMsg,
+        },
+      }))
+      if (!opts?.silentToast) props.toast(errMsg)
       return 'error'
     } catch (e) {
-      if (!opts?.silentToast) props.toast('确认请求失败：' + (e instanceof Error ? e.message : String(e)))
+      const rawErr = e instanceof Error ? e.message : String(e)
+      const errMsg = rawErr.trim() !== '' ? rawErr.trim() : '执行失败，请重试'
+      setConfirmLocalMap((prev) => ({
+        ...prev,
+        [cleanToken]: {
+          status: 'error',
+          message: errMsg,
+        },
+      }))
+      if (!opts?.silentToast) props.toast('确认请求失败：' + errMsg)
       return 'error'
     } finally {
       setConfirmBusyMap((prev) => {
@@ -819,17 +856,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           props.onRefreshState()
           void loadThreads()
         }
-        const failCount = summary.failed + summary.expired
-        if (failCount === 0 && summary.superseded === 0) {
-          props.toast(`全部确认执行完成（共 ${summary.confirmed} 项）`)
-        } else if (failCount === 0 && summary.superseded > 0) {
-          props.toast(summary.confirmed > 0
-            ? `批量确认完成：成功 ${summary.confirmed} 项，已由新方案替代 ${summary.superseded} 项`
-            : `所选 ${summary.superseded} 项已由新方案替代，无需重复执行`)
-        } else {
-          const supersededPart = summary.superseded > 0 ? `，已由新方案替代 ${summary.superseded} 项` : ''
-          props.toast(`批量确认完成：成功 ${summary.confirmed} 项${supersededPart}，失败/已过期 ${failCount} 项，请查看各项状态`)
-        }
+        props.toast(formatBatchConfirmToast('confirm', summary))
         if (
           opts?.autoReceipt === true
           && summary.confirmed > 0
@@ -856,17 +883,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           }
         }
       } else {
-        const failCount = summary.failed + summary.expired
-        if (failCount === 0 && summary.superseded === 0) {
-          props.toast(`已全部取消（共 ${summary.cancelled} 项）`)
-        } else if (failCount === 0 && summary.superseded > 0) {
-          props.toast(summary.cancelled > 0
-            ? `批量取消完成：已取消 ${summary.cancelled} 项，已由新方案替代 ${summary.superseded} 项`
-            : `所选 ${summary.superseded} 项已由新方案替代`)
-        } else {
-          const supersededPart = summary.superseded > 0 ? `，已由新方案替代 ${summary.superseded} 项` : ''
-          props.toast(`批量取消完成：已取消 ${summary.cancelled} 项${supersededPart}，其余 ${failCount} 项已过期或失败`)
-        }
+        props.toast(formatBatchConfirmToast('cancel', summary))
       }
     } finally {
       setBatchConfirmState((prev) => {
@@ -887,6 +904,27 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
     if (activeId !== '') void loadMessages(activeId, true)
   }
 
+  const dismissDiagAlert = async (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }): Promise<void> => {
+    const tid = String(target.threadId ?? '').trim()
+    if (tid === '') return
+    const key = diagDismissKeyOf(tid, { code: target.code, at: target.at })
+    setDismissedDiagMap((prev) => {
+      const next: Record<string, 1> = { ...prev, [key]: 1 }
+      writeDismissedDiagMap(next)
+      return next
+    })
+    setDiagExpanded(false)
+    try {
+      await apiPost(API + '/im/alert/clear', {
+        project: scopeDirRef.current,
+        threadId: tid,
+        ...(target.unitId ? { unitId: target.unitId } : {}),
+        ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+      })
+    } catch { /* 忽略远端清理失败，本地已记住忽略态 */ }
+    void loadThreads()
+  }
+
   const togglePlusMenu = (): void => {
     if (plusOpen) {
       setPlusOpen(false)
@@ -904,10 +942,10 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
     setOrigPopOpen(false)
     setPlusOpen(true)
   }
-  return { clearAlertAndRerun, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
+  return { clearAlertAndRerun, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
 }
 
-export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
+export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MIN_VP_W: number; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
     pointerId: number
     startX: number
     startY: number
@@ -934,8 +972,9 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_MOBILE_
     curH: number
     changed: boolean
   } | null }; saveModalPinned: any; saveModalSize: any; sending: boolean; setCustomSize: (value: ({ w: number; h: number } | null) | ((prev: { w: number; h: number } | null) => { w: number; h: number } | null)) => void; setDockedRight: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDockedUnitId: (value: (string) | ((prev: string) => string)) => void; setInteracting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMaximized: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOffset: (value: ({ x: number; y: number }) | ((prev: { x: number; y: number }) => { x: number; y: number })) => void; setPinnedWindow: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; shouldShowHighContextHint: any; stagedFiles: string[]; uploading: boolean; vp: { w: number; h: number } }) {
-  const { HOME_IM_SCOPE, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp } = ctx
+  const { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp } = ctx
 const isDesktop = vp.w > IM_MOBILE_BP
+  const canDockRight = isDesktop && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500
   const isPinnedActive = isDesktop && pinnedWindow
   const exitDockMode = (opts?: { restoreModal?: boolean }): void => {
     const wasDocked = dockedRight || dockedUnitId !== ''
@@ -994,7 +1033,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
 
   /** 通用桌面端右贴边并排停靠（供节点定位、全局日常会话、封面/节点/格式/场景/配套材料管理与全文预览共用） */
   const enterRightDock = (unitId = '', preserveScopeSwitch = false): void => {
-    if (!isDesktop) return
+    if (!canDockRight) return
     if (!dockedRight && preDockModalSnapRef.current == null) {
       preDockModalSnapRef.current = {
         customSize: customSize != null ? { ...customSize } : null,
@@ -1018,7 +1057,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
   }
 
   const focusAndDockUnit = (uid: string): void => {
-    if (!isDesktop) {
+    if (!canDockRight) {
       props.onFocusUnit(uid, false)
       return
     }
@@ -1027,23 +1066,53 @@ const isDesktop = vp.w > IM_MOBILE_BP
   }
 
   /**
-   * Prompt 253 + 全场景并排升级：统一分发消息气泡内 uiActions 按钮点击：
-   *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（桌面右贴边分栏，移动自动收起）；
-   *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动端自动收起，桌面端进入右贴边分栏并同步右侧留白；
-   *  - open_manager / open_deliverable / open_view / open_project：桌面端自动进入右贴边并排分屏（左侧展示对应管理页/预览页，右侧保留对话），移动端自动收起防遮挡。
+   * Prompt 253 + 全场景并排升级 + Prompt 514 跨设备路径映射与折叠屏视口守卫：
+   *  - 统一先通过 resolveLocalProjectDir 将跨设备异构项目路径映射为本机真实项目目录；
+   *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（宽屏右贴边分栏，移动/折叠屏窄视口自动收起）；
+   *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动/折叠屏自动收起，宽屏桌面端进入右贴边分栏；
+   *  - open_manager / open_deliverable / open_view / open_project / open_xlsx：宽屏桌面端自动进入右贴边分屏，移动/折叠屏自动收起防遮挡。
    */
   const triggerUiAction = (act: ChatUiActionView): void => {
+    const isProjAction = act.kind === 'open_unit'
+      || act.kind === 'open_project'
+      || act.kind === 'open_deliverable'
+      || act.kind === 'open_view'
+      || act.kind === 'open_xlsx'
+    const actProj = isProjAction ? (act.project ?? '').trim() : ''
+    const resolvedProj = isProjAction
+      ? resolveLocalProjectDir(actProj, {
+        currentDir: props.dir,
+        isHome: props.isHome,
+        projects: props.projects,
+        hintName: act.name,
+      })
+      : ''
+
     if (act.kind === 'open_unit' && (act.unitId ?? '').trim() !== '') {
       const uid = act.unitId!.trim()
-      const actProj = (act.project ?? '').trim()
-      const sameProject = !props.isHome && (actProj === '' || isSameProjectDir(actProj, props.dir))
+      if (actProj !== '' && resolvedProj === '') {
+        props.toast('当前设备尚未同步该项目，请先执行云同步')
+        return
+      }
+      const sameProject = !props.isHome && (actProj === '' || (resolvedProj !== '' && isSameProjectDir(resolvedProj, props.dir)))
       if (sameProject) {
         props.onRefreshState()
+        if (act.openDiff === true) {
+          const nextAct: ChatUiActionView = resolvedProj !== '' ? { ...act, project: resolvedProj } : act
+          props.onUiAction?.(nextAct)
+          if (canDockRight) {
+            enterRightDock(uid, false)
+          } else {
+            props.onClose()
+          }
+          return
+        }
         focusAndDockUnit(uid)
         return
       }
-      props.onUiAction?.(act)
-      if (!isDesktop) {
+      const nextAct: ChatUiActionView = resolvedProj !== '' ? { ...act, project: resolvedProj } : act
+      props.onUiAction?.(nextAct)
+      if (!canDockRight) {
         props.onClose()
         return
       }
@@ -1067,7 +1136,12 @@ const isDesktop = vp.w > IM_MOBILE_BP
       onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
       return
     }
-    props.onUiAction?.(act)
+    if (isProjAction && actProj !== '' && resolvedProj === '') {
+      props.toast('当前设备尚未同步该项目，请先执行云同步')
+      return
+    }
+    const nextAct: ChatUiActionView = isProjAction && resolvedProj !== '' ? { ...act, project: resolvedProj } : act
+    props.onUiAction?.(nextAct)
     if (
       act.kind === 'open_manager'
       || act.kind === 'open_project'
@@ -1075,13 +1149,11 @@ const isDesktop = vp.w > IM_MOBILE_BP
       || act.kind === 'open_view'
       || act.kind === 'open_xlsx'
     ) {
-      if (isDesktop) {
+      if (canDockRight) {
         enterRightDock('', true)
         return
       }
-      if (!isDesktop || !pinnedWindow) {
-        props.onClose()
-      }
+      props.onClose()
     }
   }
 
@@ -1329,7 +1401,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       document.body,
     )
     : null
-  return { canDesktopResize, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
+  return { canDesktopResize, canDockRight, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
 }
 
 export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; filteredOrigItems: OriginalItemMeta[]; fmtAttachBytes: any; imOrigNameByRef: Map<string, string>; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; origItems: OriginalItemMeta[]; origLoading: boolean; origPopOpen: boolean; origPopRef: { current: HTMLDivElement | null }; origSearch: string; plusPos: { bottom: number; left: number } | null; previewImg: {

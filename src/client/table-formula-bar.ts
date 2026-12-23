@@ -31,6 +31,7 @@ import {
   type TableFormulaMap,
 } from '../formula.js'
 import { serializeMdTable, type MdTable } from './mdtable.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 const FORMULA_ERROR_TIPS: Record<FormulaErrorCode, string> = {
   '#DIV/0!': '#DIV/0!：除数不能为 0',
@@ -536,7 +537,7 @@ export function TableFormulaBar(props: TableFormulaBarProps): unknown {
       if (el == null) return
       const rect = el.getBoundingClientRect()
       const dropW = Math.min(360, Math.max(260, rect.width))
-      const maxLeft = Math.max(8, window.innerWidth - dropW - 12)
+      const maxLeft = Math.max(8, getWorkspaceAvailWidth() - dropW - 12)
       const left = Math.max(8, Math.min(rect.left, maxLeft))
       const estH = Math.min(240, candidates.length * 42 + 12)
       const belowTop = rect.bottom + 4

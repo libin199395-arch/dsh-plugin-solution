@@ -11,6 +11,7 @@ import { computeTableWidthPct } from './mdtable.js'
 import { isImeComposing, isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf, stripInlineMarkdownFormatting, toggleTextareaWrap, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
 import { type createCoverVarResolver, insertTokenAtCaret, serializeLiveTokensToMd, setCoverVarBreaks, tokenizeCoverLiveText, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverLiveToken, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverTableBlock, type CoverTableStyle } from './coverparse.js'
 import type { CoverPreviewCellLite, CoverPreviewLineLite } from './cover-render.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 export type FormFieldCatalogLite = {
   key: string
@@ -196,7 +197,7 @@ export function renderInteractiveTable(
   isPlaceholder = false,
 ): unknown {
   const rawRows = [b.headers, ...b.rows]
-  const fallbackGrid = parseTableMerges(rawRows, { auto: false })
+  const fallbackGrid = parseTableMerges(rawRows)
   const useHintCells = resolveCellText == null && !isPlaceholder && hint?.cells != null && hint.cells.length === rawRows.length
   const cells: CoverPreviewCellLite[][] = useHintCells
     ? hint.cells!
@@ -1202,7 +1203,7 @@ export function CoverLiveEditable(props: {
       h('div', {
         className: 'sw-cov-varctx',
         style: {
-          left: String(Math.min(ctxMenu.x, Math.max(12, window.innerWidth - 240))) + 'px',
+          left: String(Math.min(ctxMenu.x, Math.max(12, getWorkspaceAvailWidth() - 240))) + 'px',
           top: String(Math.min(ctxMenu.y, Math.max(12, window.innerHeight - 140))) + 'px',
         },
         onMouseDown: (e: MouseEvent) => e.stopPropagation(),

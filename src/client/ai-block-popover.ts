@@ -7,6 +7,7 @@
 import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiPost } from './http.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 export interface AiBlockChapterOption {
   id: string
@@ -104,7 +105,7 @@ export function AiBlockConfigPopover(props: AiBlockConfigPopoverProps): unknown 
       const anchor = props.anchorRef.current
       if (anchor == null) return
       const rect = anchor.getBoundingClientRect()
-      const vw = window.innerWidth || 1280
+      const vw = getWorkspaceAvailWidth()
       const vh = window.innerHeight || 800
       const pad = 12
       const gap = 6

@@ -7,6 +7,7 @@
  * 100% 同源复用 `src/versions.ts`、`src/mergeversions.ts` 与 `src/routes/versions.ts` 底层函数。
  */
 import { existsSync } from 'node:fs'
+import { basename } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { coverVersionOverviewStat, listCoverVersions, readCoverVersion } from '../coverversions.js'
 import { emitImEvent } from '../driver.js'
@@ -21,6 +22,7 @@ import {
 import { headingNumbersOf } from '../outline.js'
 import {
   diffProjectMergeVersions,
+  inferOverviewNodesOutcomes,
   listProjectUnitVersions,
   readProjectUnitVersion,
   rebuildProjectMergeVersion,
@@ -29,10 +31,12 @@ import {
   updateProjectUnitVersionNote,
 } from '../routes/versions.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
+import type { ChatUiAction } from '../session-diag.js'
 import { load } from '../store.js'
 import {
   COVER_VERSION_UNIT_ID,
   isCoverVersionAlias,
+  isFileArtifactOutput,
   listVersions,
   readVersionBytes,
   versionsOverview,
@@ -174,9 +178,11 @@ function notifyVersionMutated(deps: HostToolsDeps, projectDir: string, unitId?: 
 
 function outcomeLabel(outcome: string): string {
   if (outcome === 'restore') return '回滚'
-  if (outcome === 'manual') return '人工编辑'
-  if (outcome === 'check') return '初审'
-  if (outcome === 'ok') return '生成'
+  if (outcome === 'ai') return 'AI改'
+  if (outcome === 'import') return '导入'
+  if (outcome === 'manual') return '人工改'
+  if (outcome === 'check') return '判定'
+  if (outcome === 'ok') return 'AI生成'
   if (outcome === 'init') return '初始快照'
   if (outcome === 'save') return '保存'
   if (outcome === 'switch') return '切换模板'
@@ -484,6 +490,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         }
         const nums = headingNumbersOf(loaded.board)
         const ov = versionsOverview(projectDir, loaded.board)
+        const inferredNodes = inferOverviewNodesOutcomes(projectDir, ov.nodes)
         const coverStat = coverVersionOverviewStat(projectDir)
         const merges = listMergeVersions(projectDir)
         const coverNodeItem = {
@@ -503,12 +510,12 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
           action,
           project: projectDir,
           projectName,
-          totalNodes: ov.nodes.length + 1,
+          totalNodes: inferredNodes.length + 1,
           totalVersions: ov.totalVersions + coverStat.count,
           totalBytes: ov.totalBytes + coverStat.bytes,
           nodes: [
             coverNodeItem,
-            ...ov.nodes.map((n) => {
+            ...inferredNodes.map((n) => {
               const hNum = headingNumOf(nums, n.id)
               return {
                 id: n.id,
@@ -893,6 +900,39 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         })
         if (!r.ok) return { ok: false, action, project: projectDir, projectName, unitId: unit.id, unitTitle: unit.title, error: r.error }
         if (!r.unchanged) notifyVersionMutated(deps, projectDir, unit.id)
+        const outRel = String(r.output ?? '').trim().replace(/\\/g, '/')
+        const isXlsxOut = /\.xlsx$/i.test(outRel)
+        const isPreviewable = isCoverTarget
+          || !isFileArtifactOutput(outRel)
+          || /\.(svg|png|jpe?g|webp|gif|bmp)$/i.test(outRel)
+        const restoreUiAction: ChatUiAction | undefined = !r.unchanged
+          ? (isXlsxOut && outRel !== ''
+            ? {
+              kind: 'open_xlsx',
+              project: projectDir,
+              name: projectName,
+              fileRel: outRel,
+              label: `在线查看/编辑「${basename(outRel)}」`,
+            }
+            : (isPreviewable && currentVer >= 1 && r.to > currentVer
+              ? {
+                kind: 'open_unit',
+                openDiff: true,
+                project: projectDir,
+                name: projectName,
+                unitId: unit.id,
+                fromVersion: currentVer,
+                toVersion: r.to,
+                label: `查看「${unit.title}」版本对比（v${currentVer} → v${r.to}）→`,
+              }
+              : {
+                kind: 'open_unit',
+                project: projectDir,
+                name: projectName,
+                unitId: unit.id,
+                label: `定位到「${unit.title}」 →`,
+              }))
+          : undefined
         return {
           ok: true,
           action,
@@ -911,6 +951,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
           preview: r.unchanged
             ? `节点 [${unit.id}] ${unit.title} 当前内容与 v${r.from} 相同，无需回滚`
             : `已将节点 [${unit.id}] ${unit.title} 回滚自 v${r.from} 并归档为 v${r.to}`,
+          ...(restoreUiAction != null ? { uiAction: restoreUiAction } : {}),
         }
       }
 

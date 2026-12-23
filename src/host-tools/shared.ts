@@ -1191,6 +1191,21 @@ export const uiActionSchema = {
     project: { type: 'string' },
     name: { type: 'string' },
     unitId: { type: 'string' },
+    openDiff: { type: 'boolean' },
+    fromVersion: { type: 'integer' },
+    toVersion: { type: 'integer' },
+    changedUnits: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          unitId: { type: 'string', required: true },
+          fromVersion: { type: 'integer' },
+          toVersion: { type: 'integer' },
+        },
+      },
+    },
     fileRel: { type: 'string' },
     deliverableId: { type: 'string' },
     view: { type: 'string' },

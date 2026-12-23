@@ -9,9 +9,13 @@ import type { Unit, ReasoningEffort } from '../schema.js'
 import { inflight } from '../control.js'
 import { buildReadScope, clearImChatGuard, clearReadScope, readScopeOf, setImChatGuard, setReadScope } from '../readscope.js'
 import {
+  applyScopedAgentModelSelection,
   applyScopedToolRestriction,
   attachScopedHostIsolation,
+  clearScopedAgentLlmTarget,
   collectToolsFromService,
+  ensureScopedAgentLlmTargetInstalled,
+  hasAgentModelSelectApi,
   installScopedCleanSystemPrompt,
   markScopedBuiltinTools,
   mountAgentPresetForSession,
@@ -19,20 +23,23 @@ import {
   registerPluginSession,
   safeGetScopedService,
   safeScopeKeyOf,
+  setScopedAgentLlmTarget,
   unregisterPluginSession,
   type PluginSessionRole,
+  type ScopedAgentLlmTargetRef,
 } from '../host-isolation.js'
 import { installMissingBuiltinFsTools } from './builtin-fs-tools.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { existingMaterials, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from '../materials.js'
 import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
-import { attachmentBaseName, extractChatMessagesFromEvents, extractTurnEndFromEvents, matchPendingToPersisted, safeRelativeAttachRef, type ChatMessageItem, type SessionMetrics } from '../session-diag.js'
+import { attachmentBaseName, extractChatMessagesFromEvents, formatImModelErrorMessage, matchPendingToPersisted, safeRelativeAttachRef, sanitizeImErrorText, type ChatMessageItem, type ImModelErrorSource, type SessionMetrics } from '../session-diag.js'
+import { captureImTurnBaseline, extractFreshImTurnReply, sliceImTurnDeltaEvents, type ExtractFreshImTurnReplyResult } from './im-turn-delta.js'
 import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeThreadsToShared, prependWorkbenchHandbook, readImHistorySnapshot, resolveImHistoryDir, stripContinuationPromptPrefix, writeImHistorySnapshot, type ImHistorySnapshot } from '../imhistory.js'
 import { persistImSessionSeed, readImSessionSeed, resolveImSeedsDir } from '../imseeds.js'
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
-import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, imAbortedSessions, imActiveSessions, imAgentHandles, imSessionErrors, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
+import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, clearImSessionError, clearSessionAlert, clearUnitTransientAlert, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, getImPendingMessages, imAbortedSessions, imActiveSessions, imAgentHandles, type ImAgentOptionsSnapshot, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pruneStaleIdleImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, setImSessionError, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
 import { resolveEffectiveAiModel } from './ai-model-config.js'
 import { extractSubagentText } from './wave-runner.js'
 
@@ -641,6 +648,7 @@ async function refineIdeaTitleWithLlm(params: {
           project: isHome === true ? HOME_BILLING_PROJECT : project,
           projectName: projName,
           label: '自动总结对话主题',
+          provider: titleProvider,
           model: titleModel,
           in: usageIn,
           cacheRead: usageCacheRead,
@@ -677,6 +685,120 @@ async function refineIdeaTitleWithLlm(params: {
     clearTimeout(timer)
     inFlightIdeaTitleThreads.delete(inflightKey)
   }
+}
+
+function formatRequestErrorDetailValue(val: unknown): string {
+  if (typeof val === 'string') return val.trim()
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val)
+  if (val != null && typeof val === 'object') {
+    const rec = val as { message?: unknown; error?: unknown; detail?: unknown }
+    if (typeof rec.message === 'string' && rec.message.trim() !== '') return rec.message.trim()
+    if (typeof rec.detail === 'string' && rec.detail.trim() !== '') return rec.detail.trim()
+    if (typeof rec.error === 'string' && rec.error.trim() !== '') return rec.error.trim()
+    try {
+      const serialized = JSON.stringify(val)
+      if (serialized != null && serialized !== '{}' && serialized !== '[]') return serialized.slice(0, 260)
+    } catch { /* 忽略不可序列化对象 */ }
+  }
+  return ''
+}
+
+/** 从 `agent/request-error` 载荷中提取脱敏后的单行上游失败摘要（绝不抛错） */
+function extractRequestErrorSummary(payload: unknown): string {
+  if (payload == null) return ''
+  if (typeof payload === 'string') {
+    return sanitizeImErrorText(payload).replace(/\s+/g, ' ').trim().slice(0, 500)
+  }
+  if (payload instanceof Error) {
+    return sanitizeImErrorText(payload.message).replace(/\s+/g, ' ').trim().slice(0, 500)
+  }
+  if (typeof payload !== 'object') return ''
+
+  const top = payload as Record<string, unknown>
+  const rawFailure = top.failure ?? top.error ?? top
+  if (typeof rawFailure === 'string') {
+    return sanitizeImErrorText(rawFailure).replace(/\s+/g, ' ').trim().slice(0, 500)
+  }
+
+  const sources: Array<Record<string, unknown>> = []
+  const pushObj = (obj: unknown): void => {
+    if (obj != null && typeof obj === 'object' && !Array.isArray(obj)) {
+      sources.push(obj as Record<string, unknown>)
+    }
+  }
+  pushObj(rawFailure)
+  if (rawFailure != null && typeof rawFailure === 'object') {
+    const rf = rawFailure as Record<string, unknown>
+    pushObj(rf.error)
+    pushObj(rf.cause)
+    pushObj(rf.response)
+  }
+  if (rawFailure !== top) pushObj(top)
+
+  const pickString = (keys: readonly string[], exclude?: ReadonlySet<string>): string => {
+    for (const src of sources) {
+      for (const k of keys) {
+        const v = src[k]
+        if (typeof v === 'string') {
+          const clean = v.trim()
+          if (clean !== '' && !(exclude?.has(clean.toLowerCase()))) return clean
+        } else if (typeof v === 'number' && Number.isFinite(v)) {
+          return String(v)
+        }
+      }
+    }
+    return ''
+  }
+
+  const status = pickString(['status', 'statusCode', 'httpStatus'])
+  const code = pickString(['code', 'errorCode'])
+  const type = pickString(['type', 'errorType', 'name'], new Set(['error', 'object']))
+  let message = ''
+  if (rawFailure instanceof Error && rawFailure.message.trim() !== '') {
+    message = rawFailure.message.trim()
+  }
+  if (message === '') {
+    message = pickString(['message', 'msg', 'reason', 'errorMessage', 'statusText'])
+  }
+  let detail = ''
+  for (const src of sources) {
+    for (const k of ['detail', 'details', 'body']) {
+      if (src[k] !== undefined) {
+        const formatted = formatRequestErrorDetailValue(src[k])
+        if (formatted !== '') {
+          detail = formatted
+          break
+        }
+      }
+    }
+    if (detail !== '') break
+  }
+
+  const headParts: string[] = []
+  if (status !== '' && !new RegExp(`\\b${status.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(message)) {
+    headParts.push(`HTTP ${status}`)
+  }
+  const tagParts: string[] = []
+  if (code !== '' && !message.toLowerCase().includes(code.toLowerCase())) {
+    tagParts.push(code)
+  }
+  if (type !== '' && type.toLowerCase() !== code.toLowerCase() && !message.toLowerCase().includes(type.toLowerCase())) {
+    tagParts.push(type)
+  }
+  if (tagParts.length > 0) {
+    headParts.push(`[${tagParts.join(' / ')}]`)
+  }
+
+  const bodyParts: string[] = []
+  if (message !== '') bodyParts.push(message)
+  if (detail !== '' && (message === '' || !message.toLowerCase().includes(detail.toLowerCase()))) {
+    bodyParts.push(detail)
+  }
+
+  const head = headParts.join(' ')
+  const body = bodyParts.join(' - ')
+  const combined = head !== '' && body !== '' ? `${head}: ${body}` : (body || head)
+  return sanitizeImErrorText(combined).replace(/\s+/g, ' ').trim().slice(0, 500)
 }
 
 /**
@@ -774,6 +896,7 @@ export async function sendImSessionMessage(
     targetId: string,
     onCapturedCtx?: (ctx: unknown) => void,
     sessionIdRef?: { current: string },
+    onLlmTargetMounted?: () => void,
   ) => async (agentCtx: unknown): Promise<void> => {
     onCapturedCtx?.(agentCtx)
     const boundSidRef = sessionIdRef ?? { current: targetId }
@@ -800,6 +923,18 @@ export async function sendImSessionMessage(
       })
     } catch (err) {
       deps.log('im-session setup mountAgentPresetForSession failed', {
+        sessionId: targetId,
+        role: sessionRole,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+    try {
+      if (agentCtx != null && typeof (agentCtx as { on?: unknown }).on === 'function') {
+        ensureScopedAgentLlmTargetInstalled(agentCtx, () => boundSidRef.current || targetId, deps.log)
+        onLlmTargetMounted?.()
+      }
+    } catch (err) {
+      deps.log('im-session setup ensureScopedAgentLlmTargetInstalled failed', {
         sessionId: targetId,
         role: sessionRole,
         error: err instanceof Error ? err.message : String(err),
@@ -883,8 +1018,11 @@ export async function sendImSessionMessage(
     if (loadedSeed == null || loadedSeed.events.length === 0) return null
     const hadRoleBeforeSeed = pluginSessionRoleOf(targetSid) != null
     registerPluginSession(targetSid, sessionRole)
+    setScopedAgentLlmTarget(targetSid, agentOptions)
     let seedCapturedCtx: unknown = undefined
     const seedSidRef = { current: targetSid }
+    const seedLlmTargetRef: ScopedAgentLlmTargetRef = { current: agentOptions }
+    let seedLlmTargetMounted = false
     try {
       const handle = await agents.create({
         sessionId: targetSid,
@@ -897,7 +1035,7 @@ export async function sendImSessionMessage(
           seedLength: loadedSeed.events.length,
         },
         agentOptions,
-        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }, seedSidRef),
+        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }, seedSidRef, () => { seedLlmTargetMounted = true }),
       })
       const extracted = agentOfHandle(handle)
       if (extracted != null) {
@@ -907,8 +1045,11 @@ export async function sendImSessionMessage(
         if (actualSid !== targetSid) {
           if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
             unregisterPluginSession(targetSid)
+          } else {
+            clearScopedAgentLlmTarget(targetSid)
           }
           registerPluginSession(actualSid, sessionRole)
+          setScopedAgentLlmTarget(actualSid, agentOptions)
         }
         try {
           const readyCtx = seedCapturedCtx ?? (restoredAgent as { ctx?: unknown }).ctx
@@ -921,7 +1062,8 @@ export async function sendImSessionMessage(
           })
         }
         const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
-        touchImAgentHandle(actualSid, { agent: restoredAgent, dispose, project: storeProject, threadId: opts.threadId })
+        await applyScopedAgentModelSelection(restoredAgent, agentOptions, deps.log)
+        touchImAgentHandle(actualSid, { agent: restoredAgent, dispose, project: storeProject, threadId: opts.threadId, agentOptions, ...(seedLlmTargetMounted ? { llmTargetRef: seedLlmTargetRef } : {}) })
         void evictIdleImHandles({ protectSessionIds: new Set([actualSid]) }).catch(() => {})
         deps.log('im session restored from cloud seed', {
           threadId: opts.threadId,
@@ -973,40 +1115,113 @@ export async function sendImSessionMessage(
     return false
   }
 
+  const hasHandleConfigChanged = (
+    cachedOpts: ImAgentOptionsSnapshot | undefined,
+    fallbackIdea: { llmProvider?: string | null; model?: string | null; reasoningEffort?: string | null } | null,
+    next: ImAgentOptionsSnapshot,
+  ): boolean => {
+    const nProv = String(next.provider ?? '').trim().toLowerCase()
+    const nMod = String(next.model ?? '').trim()
+    const nEff = String(next.reasoningEffort ?? '').trim()
+    if (cachedOpts != null) {
+      const pProv = String(cachedOpts.provider ?? '').trim().toLowerCase()
+      const pMod = String(cachedOpts.model ?? '').trim()
+      const pEff = String(cachedOpts.reasoningEffort ?? '').trim()
+      return pProv !== nProv || pMod !== nMod || pEff !== nEff
+    }
+    if (fallbackIdea != null) {
+      const pProv = String(fallbackIdea.llmProvider ?? '').trim().toLowerCase()
+      const pMod = String(fallbackIdea.model ?? '').trim()
+      const pEff = String(fallbackIdea.reasoningEffort ?? '').trim()
+      if (pProv !== '' && nProv !== '' && pProv !== nProv) return true
+      if (pMod !== '' && nMod !== '' && pMod !== nMod) return true
+      if (pEff !== '' && nEff !== '' && pEff !== nEff) return true
+    }
+    return false
+  }
+
+  const hasAgentCtxOn = (raw: unknown): boolean => {
+    if (raw == null || typeof raw !== 'object') return false
+    const ag = (agentOfHandle(raw) ?? raw) as { ctx?: { on?: unknown } }
+    return typeof ag?.ctx?.on === 'function'
+  }
+
   try {
     if (sid !== '') {
-      const live = typeof agents.get === 'function' ? agents.get(sid) : null
+      let live = typeof agents.get === 'function' ? agents.get(sid) : null
+      let cachedEntry = imAgentHandles.get(sid)
+      const liveSupportsModelSelect = hasAgentModelSelectApi(live) || hasAgentModelSelectApi(cachedEntry?.agent)
+      const liveSupportsDynamicHook = hasAgentCtxOn(live) || hasAgentCtxOn(cachedEntry?.agent)
+      if ((live != null || cachedEntry != null) && (liveSupportsModelSelect || cachedEntry?.llmTargetRef != null || liveSupportsDynamicHook)) {
+        // 支持 agent.model.select 或已挂/可补挂最外层模型路由钩子的内存句柄，均支持零销毁原地热切模型与推理等级
+        setScopedAgentLlmTarget(sid, agentOptions)
+        if (cachedEntry?.llmTargetRef != null) cachedEntry.llmTargetRef.current = agentOptions
+      } else if ((live != null || cachedEntry != null) && hasHandleConfigChanged(cachedEntry?.agentOptions, existingIdea, agentOptions)) {
+        if (typeof agents.resume === 'function') {
+          const oldDispose = (live as { dispose?: () => Promise<void> } | null)?.dispose ?? cachedEntry?.dispose
+          imAgentHandles.delete(sid)
+          if (typeof oldDispose === 'function') {
+            try {
+              await Promise.race([
+                Promise.resolve().then(() => oldDispose()),
+                new Promise<void>((r) => setTimeout(r, 3000)),
+              ])
+            } catch { /* 旧句柄释放失败仍继续原地 resume */ }
+          }
+          deps.log('im session config changed, reopening handle via resume', {
+            threadId: opts.threadId,
+            sessionId: sid,
+            provider: agentOptions.provider,
+            model: agentOptions.model,
+            reasoningEffort: agentOptions.reasoningEffort,
+          })
+          live = null
+          cachedEntry = undefined
+        }
+      }
       if (live != null && typeof live === 'object') {
         agent = (agentOfHandle(live) ?? live) as Record<string, unknown>
         registerPluginSession(sid, sessionRole)
+        await applyScopedAgentModelSelection(agent, agentOptions, deps.log)
         const liveDispose = (live as { dispose?: () => Promise<void> } | null)?.dispose
+        const nextRef = cachedEntry?.llmTargetRef ?? (hasAgentCtxOn(agent) ? { current: agentOptions } : undefined)
+        if (nextRef != null) nextRef.current = agentOptions
         touchImAgentHandle(sid, {
           agent,
           ...(typeof liveDispose === 'function' ? { dispose: liveDispose } : {}),
           project: storeProject,
           threadId: opts.threadId,
+          agentOptions,
+          ...(nextRef != null ? { llmTargetRef: nextRef } : {}),
         })
-      } else if (imAgentHandles.has(sid)) {
-        const existingHandle = imAgentHandles.get(sid)!
-        agent = existingHandle.agent as Record<string, unknown>
+      } else if (cachedEntry != null) {
+        agent = cachedEntry.agent as Record<string, unknown>
         registerPluginSession(sid, sessionRole)
+        await applyScopedAgentModelSelection(agent, agentOptions, deps.log)
+        const nextRef = cachedEntry.llmTargetRef ?? (hasAgentCtxOn(agent) ? { current: agentOptions } : undefined)
+        if (nextRef != null) nextRef.current = agentOptions
         touchImAgentHandle(sid, {
           agent,
-          dispose: existingHandle.dispose,
+          dispose: cachedEntry.dispose,
           project: storeProject,
           threadId: opts.threadId,
+          agentOptions,
+          ...(nextRef != null ? { llmTargetRef: nextRef } : {}),
         })
       } else if (typeof agents.resume === 'function') {
         const resumeTargetId = sid
         const hadRoleBeforeResume = pluginSessionRoleOf(resumeTargetId) != null
         registerPluginSession(resumeTargetId, sessionRole)
+        setScopedAgentLlmTarget(resumeTargetId, agentOptions)
         let resumeCapturedCtx: unknown = undefined
         const resumeSidRef = { current: resumeTargetId }
+        const resumeLlmTargetRef: ScopedAgentLlmTargetRef = { current: agentOptions }
+        let resumeLlmTargetMounted = false
         try {
           const handle = await agents.resume({
             resumeSessionId: resumeTargetId,
             agentOptions,
-            setup: buildImSetup(resumeTargetId, (ctx) => { resumeCapturedCtx = ctx }, resumeSidRef),
+            setup: buildImSetup(resumeTargetId, (ctx) => { resumeCapturedCtx = ctx }, resumeSidRef, () => { resumeLlmTargetMounted = true }),
           })
           const extracted = agentOfHandle(handle)
           if (extracted != null) {
@@ -1016,8 +1231,11 @@ export async function sendImSessionMessage(
             if (actualSid !== resumeTargetId) {
               if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
                 unregisterPluginSession(resumeTargetId)
+              } else {
+                clearScopedAgentLlmTarget(resumeTargetId)
               }
               registerPluginSession(actualSid, sessionRole)
+              setScopedAgentLlmTarget(actualSid, agentOptions)
               sid = actualSid
             }
             try {
@@ -1031,7 +1249,8 @@ export async function sendImSessionMessage(
               })
             }
             const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
-            touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId })
+            await applyScopedAgentModelSelection(agent, agentOptions, deps.log)
+            touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId, agentOptions, ...(resumeLlmTargetMounted ? { llmTargetRef: resumeLlmTargetRef } : {}) })
             void evictIdleImHandles({ protectSessionIds: new Set([sid]) }).catch(() => {})
           } else {
             if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
@@ -1109,8 +1328,11 @@ export async function sendImSessionMessage(
       const proposedId = sid !== '' ? sid : (idPrefix + randomUUID().slice(0, 12))
       const hadRoleBeforeCreate = pluginSessionRoleOf(proposedId) != null
       registerPluginSession(proposedId, sessionRole)
+      setScopedAgentLlmTarget(proposedId, agentOptions)
       let createCapturedCtx: unknown = undefined
       const createSidRef = { current: proposedId }
+      const createLlmTargetRef: ScopedAgentLlmTargetRef = { current: agentOptions }
+      let createLlmTargetMounted = false
       let handle: unknown
       try {
         handle = await agents.create({
@@ -1122,7 +1344,7 @@ export async function sendImSessionMessage(
             delegationDepth: 1,
           },
           agentOptions,
-          setup: buildImSetup(proposedId, (ctx) => { createCapturedCtx = ctx }, createSidRef),
+          setup: buildImSetup(proposedId, (ctx) => { createCapturedCtx = ctx }, createSidRef, () => { createLlmTargetMounted = true }),
         })
       } catch (createErr) {
         if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
@@ -1143,8 +1365,11 @@ export async function sendImSessionMessage(
       if (sid !== proposedId) {
         if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
           unregisterPluginSession(proposedId)
+        } else {
+          clearScopedAgentLlmTarget(proposedId)
         }
         registerPluginSession(sid, sessionRole)
+        setScopedAgentLlmTarget(sid, agentOptions)
       }
       try {
         const readyCtx = createCapturedCtx ?? (agent as { ctx?: unknown }).ctx
@@ -1157,20 +1382,33 @@ export async function sendImSessionMessage(
         })
       }
       const dispose = (handle as { dispose?: () => Promise<void> } | null)?.dispose
-      touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId })
+      await applyScopedAgentModelSelection(agent, agentOptions, deps.log)
+      touchImAgentHandle(sid, { agent, dispose, project: storeProject, threadId: opts.threadId, agentOptions, ...(createLlmTargetMounted ? { llmTargetRef: createLlmTargetRef } : {}) })
       void evictIdleImHandles({ protectSessionIds: new Set([sid]) }).catch(() => {})
       if (opts.kind === 'idea') {
         nameIdeaSession(deps, handle, effectiveTitle, isHome)
         try {
+          const explicitCreateModel = typeof opts.model === 'string' && opts.model.trim() !== ''
+          const createEffortPatch = opts.reasoningEffort === null
+            ? { reasoningEffort: null }
+            : (opts.reasoningEffort !== undefined
+              ? { reasoningEffort: agentOptions.reasoningEffort ?? null }
+              : {})
           await withLock(lockKey, () => {
             updateIdeaThread(storeProject, opts.threadId, {
               sessionId: sid,
               lastPreview: userVisibleText.slice(0, 120),
               ...(shouldAutoTitle ? { ...(stage1Title !== '' ? { title: stage1Title } : {}), titleAuto: false } : {}),
               ...(needsStaleTitleAutoHeal ? { titleAuto: false } : {}),
-              model: agentOptions.model,
-              llmProvider: agentOptions.provider,
-              ...(agentOptions.reasoningEffort != null ? { reasoningEffort: agentOptions.reasoningEffort } : {}),
+              ...(explicitCreateModel
+                ? { model: agentOptions.model, llmProvider: agentOptions.provider }
+                : (opts.model !== undefined || opts.llmProvider !== undefined
+                  ? {
+                    ...(opts.model !== undefined ? { model: opts.model } : {}),
+                    ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
+                  }
+                  : {})),
+              ...createEffortPatch,
             }, threadsFile)
           })
         } catch { /* 元数据写失败不阻断对话 */ }
@@ -1305,7 +1543,7 @@ export async function sendImSessionMessage(
     ? prependWorkbenchHandbook(continuationBuilt.prompt)
     : continuationBuilt.prompt
 
-  imSessionErrors.delete(sid)
+  clearImSessionError(sid)
 
   const cleanPendingAttachments = (() => {
     const out: Array<{ name: string; ref?: string; bytes?: number }> = []
@@ -1333,6 +1571,60 @@ export async function sendImSessionMessage(
     return out
   })()
 
+  const readAgentEvents = (): readonly unknown[] | null => {
+    const evs = (agent as { session?: { events?: unknown } })?.session?.events
+    return Array.isArray(evs) ? evs : null
+  }
+  const collectPersistedChat = (): { messages: ChatMessageItem[]; metrics: SessionMetrics | null } => {
+    const cleanMsgs = (msgs: ChatMessageItem[]): ChatMessageItem[] => msgs.map((m) => (
+      m.role === 'user' ? { ...m, text: stripContinuationPromptPrefix(m.text) } : m
+    ))
+    const evs = readAgentEvents()
+    if (evs != null && evs.length > 0) {
+      const ex = extractChatMessagesFromEvents(evs, {
+        projectDir: isHome ? undefined : opts.project,
+        expectedProvider: agentOptions.provider,
+        expectedModel: agentOptions.model,
+        expectedReasoningEffort: agentOptions.reasoningEffort,
+      })
+      return {
+        messages: cleanMsgs(ex.messages),
+        metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+      }
+    }
+    if (typeof opts.readSessionEvents === 'function') {
+      try {
+        const fallback = opts.readSessionEvents(sid)
+        if (Array.isArray(fallback) && fallback.length > 0) {
+          const ex = extractChatMessagesFromEvents(fallback, {
+            projectDir: isHome ? undefined : opts.project,
+            expectedProvider: agentOptions.provider,
+            expectedModel: agentOptions.model,
+            expectedReasoningEffort: agentOptions.reasoningEffort,
+          })
+          return {
+            messages: cleanMsgs(ex.messages),
+            metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
+          }
+        }
+      } catch { /* 回退读取失败静默忽略 */ }
+    }
+    return { messages: [], metrics: null }
+  }
+  const collectPersistedChatMessages = (): ChatMessageItem[] => collectPersistedChat().messages
+
+  // Prompt 510：开启新回合前会话处于空闲态，先用持久化消息与历史快照清理已落盘项，再清空仍残留的旧回合 im-a-* 及超时残留项
+  if (!imActiveSessions.has(sid) && getImPendingMessages(sid).length > 0) {
+    try {
+      const preSnap = historyDir !== '' ? readImHistorySnapshot(historyDir, opts.threadId) : null
+      const preKnown = [...collectPersistedChatMessages(), ...(preSnap?.messages ?? [])]
+      if (preKnown.length > 0) {
+        pruneImPendingMessages(sid, preKnown)
+      }
+      pruneStaleIdleImPendingMessages(sid, Date.now())
+    } catch { /* 清理陈旧残留失败不阻断新回合 */ }
+  }
+
   const userMsg: ChatMessageItem = {
     id: 'im-u-' + Date.now().toString(36),
     role: 'user',
@@ -1352,15 +1644,31 @@ export async function sendImSessionMessage(
 
   if (opts.kind === 'idea') {
     try {
+      const explicitNonEmptyModel = typeof opts.model === 'string' && opts.model.trim() !== ''
+      const existingHasExplicitModel = String(existingIdea?.model ?? '').trim() !== ''
+      const shouldPersistHealedRoute = explicitNonEmptyModel
+        || (opts.model === undefined && existingHasExplicitModel && agentOptions.model !== '' && (
+          String(existingIdea?.llmProvider ?? '').trim() !== agentOptions.provider
+          || String(existingIdea?.model ?? '').trim() !== agentOptions.model
+        ))
+      const effortPatch = opts.reasoningEffort === null
+        ? { reasoningEffort: null }
+        : (opts.reasoningEffort !== undefined
+          ? { reasoningEffort: agentOptions.reasoningEffort ?? null }
+          : {})
       await withLock(lockKey, () => {
         updateIdeaThread(storeProject, opts.threadId, {
           sessionId: sid,
           lastPreview: userVisibleText.slice(0, 120),
           ...(shouldAutoTitle ? { ...(stage1Title !== '' ? { title: stage1Title } : {}), titleAuto: false } : {}),
           ...(needsStaleTitleAutoHeal ? { titleAuto: false } : {}),
-          ...(opts.model !== undefined ? { model: opts.model } : {}),
-          ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
-          ...(opts.reasoningEffort !== undefined ? { reasoningEffort: opts.reasoningEffort } : {}),
+          ...(shouldPersistHealedRoute
+            ? { model: agentOptions.model, llmProvider: agentOptions.provider }
+            : {
+              ...(opts.model !== undefined ? { model: opts.model } : {}),
+              ...(opts.llmProvider !== undefined ? { llmProvider: opts.llmProvider } : {}),
+            }),
+          ...effortPatch,
         }, threadsFile)
       })
     } catch { /* ignore */ }
@@ -1382,47 +1690,24 @@ export async function sendImSessionMessage(
     return { ok: false, mode: 'chat', sessionId: sid, error: '当前宿主会话对象不支持 followup / prompt 调用' }
   }
 
-  const readAgentEvents = (): readonly unknown[] | null => {
-    const evs = (agent as { session?: { events?: unknown } })?.session?.events
-    return Array.isArray(evs) ? evs : null
-  }
-  const collectPersistedChat = (): { messages: ChatMessageItem[]; metrics: SessionMetrics | null } => {
-    const cleanMsgs = (msgs: ChatMessageItem[]): ChatMessageItem[] => msgs.map((m) => (
-      m.role === 'user' ? { ...m, text: stripContinuationPromptPrefix(m.text) } : m
-    ))
-    const evs = readAgentEvents()
-    if (evs != null && evs.length > 0) {
-      const ex = extractChatMessagesFromEvents(evs, {
-        projectDir: isHome ? undefined : opts.project,
-        expectedModel: agentOptions.model,
-        expectedReasoningEffort: agentOptions.reasoningEffort,
-      })
-      return {
-        messages: cleanMsgs(ex.messages),
-        metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
-      }
+  const preTurnPersistedMessages = collectPersistedChatMessages()
+  const preTurnSnapshotMessages = (() => {
+    try {
+      return historyDir !== '' ? (readImHistorySnapshot(historyDir, opts.threadId)?.messages ?? []) : []
+    } catch {
+      return []
     }
-    if (typeof opts.readSessionEvents === 'function') {
-      try {
-        const fallback = opts.readSessionEvents(sid)
-        if (Array.isArray(fallback) && fallback.length > 0) {
-          const ex = extractChatMessagesFromEvents(fallback, {
-            projectDir: isHome ? undefined : opts.project,
-            expectedModel: agentOptions.model,
-            expectedReasoningEffort: agentOptions.reasoningEffort,
-          })
-          return {
-            messages: cleanMsgs(ex.messages),
-            metrics: (ex.metrics.steps > 0 || ex.metrics.totalTokens > 0) ? ex.metrics : null,
-          }
-        }
-      } catch { /* 回退读取失败静默忽略 */ }
-    }
-    return { messages: [], metrics: null }
-  }
-  const collectPersistedChatMessages = (): ChatMessageItem[] => collectPersistedChat().messages
-  const prevLen = readAgentEvents()?.length ?? 0
-  const prevPersistedCount = collectPersistedChatMessages().length
+  })()
+  const prevPersistedCount = preTurnPersistedMessages.length
+  const turnBaseline = captureImTurnBaseline({
+    memEvents: readAgentEvents(),
+    readFallbackEvents: typeof opts.readSessionEvents === 'function'
+      ? () => opts.readSessionEvents!(sid)
+      : null,
+    prevKnownMessages: [...preTurnPersistedMessages, ...preTurnSnapshotMessages],
+  })
+  let turnAssistantMsg: ChatMessageItem | null = null
+  let savedTurnSnapshot: ImHistorySnapshot | null = null
 
   imAbortedSessions.delete(sid)
   imActiveSessions.add(sid)
@@ -1502,107 +1787,256 @@ export async function sendImSessionMessage(
     ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
     threadId: opts.threadId,
     role: opts.kind === 'idea' ? 'idea' : 'write',
+    expectedProvider: agentOptions.provider,
     expectedModel: agentOptions.model,
     expectedReasoningEffort: agentOptions.reasoningEffort,
     deps,
   })
 
-  // Prompt 183 / Prompt 184：对齐 DSH 真实 UserMessage + whenIdle 契约，原样发送纯净用户消息并从内存 session.events 提取 AI 回复
+  // Prompt 515：全部 4 条路径（agents.get / imAgentHandles / agents.resume / seed / create）在发起本轮调用前统一刷新目标表并幂等补挂钩子
+  setScopedAgentLlmTarget(sid, agentOptions)
+  try {
+    ensureScopedAgentLlmTargetInstalled((agent as { ctx?: unknown }).ctx, () => sid, deps.log)
+  } catch (err) {
+    deps.log('im-session pre-invoke ensureScopedAgentLlmTargetInstalled failed', {
+      sessionId: sid,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+  const liveHandleBeforeInvoke = imAgentHandles.get(sid)
+  if (liveHandleBeforeInvoke != null) {
+    liveHandleBeforeInvoke.agentOptions = agentOptions
+    if (liveHandleBeforeInvoke.llmTargetRef != null) {
+      liveHandleBeforeInvoke.llmTargetRef.current = agentOptions
+    }
+  }
+
+  // Prompt 183 / Prompt 184 / Prompt 515 / Prompt 529：对齐 DSH 真实 UserMessage + whenIdle + agent.model.select 契约，单轮监听 agent/error 与只读 agent/request-error
+  let lastRequestErrorMsg = ''
   void Promise.resolve()
     .then(async () => {
-      const invokeAgent = async (p: unknown): Promise<unknown> => (
-        (dshAgent && callFn === agent.followup)
+      const invokeAgent = async (p: unknown): Promise<unknown> => {
+        await applyScopedAgentModelSelection(agent, agentOptions, deps.log)
+        return (dshAgent && callFn === agent.followup)
           ? await callFn.call(agent, p)
           : await callFn.call(agent, p, { agentOptions })
-      )
+      }
       const payload = dshAgent ? buildDshUserMessage(modelPrompt, 'user', imageBlocks) : modelPrompt
-      let replyRaw: unknown
+      let agentErrorMsg = ''
+      let disposeAgentErrorListener: (() => void) | null = null
+      let disposeRequestErrorListener: (() => void) | null = null
       try {
-        replyRaw = await invokeAgent(payload)
-      } catch (sendErr) {
-        if (dshAgent && imageBlocks.length > 0 && isImageUnsupportedError(sendErr)) {
-          deps.log('im send image blocks rejected by model, retrying text-only', {
-            sessionId: sid,
-            model: agentOptions.model,
-            imageCount: imageBlocks.length,
-            error: sendErr instanceof Error ? sendErr.message : String(sendErr),
+        const agentCtx = (agent as { ctx?: { on?: (event: string, listener: (...args: unknown[]) => unknown) => unknown } }).ctx
+        if (agentCtx != null && typeof agentCtx.on === 'function') {
+          const rawDisposer = agentCtx.on('agent/error', (...args: unknown[]) => {
+            const evPayload = args[0] as { error?: unknown; message?: unknown } | undefined
+            const errObj = evPayload != null && typeof evPayload === 'object' && 'error' in evPayload
+              ? evPayload.error
+              : evPayload
+            let raw = ''
+            if (errObj instanceof Error) raw = errObj.message
+            else if (errObj != null && typeof errObj === 'object' && typeof (errObj as { message?: unknown }).message === 'string') {
+              raw = String((errObj as { message: string }).message)
+            } else if (typeof errObj === 'string') {
+              raw = errObj
+            } else if (errObj != null) {
+              raw = String(errObj)
+            }
+            const clean = raw.trim()
+            if (clean !== '') agentErrorMsg = clean
           })
-          const fallbackPrompt = modelPrompt
-            + '\n\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本重试；请在回复中提醒用户切换支持视觉能力的模型。）'
-          replyRaw = await invokeAgent(buildDshUserMessage(fallbackPrompt, 'user'))
-        } else {
-          throw sendErr
-        }
-      }
-      if (typeof agent.whenIdle === 'function') {
-        await (agent.whenIdle as () => Promise<unknown>).call(agent)
-      }
-      if (imAbortedSessions.has(sid)) return
+          if (typeof rawDisposer === 'function') disposeAgentErrorListener = rawDisposer as () => void
 
-      // 优先从内存 agent.session.events 新增区间提取 AI 回复与 uiActions（零磁盘刷盘延迟）
-      let replyText = ''
-      let replyUiActions: ChatMessageItem['uiActions']
-      let turnDeltaEvents: readonly unknown[] = []
-      const curEvents = readAgentEvents()
-      if (curEvents != null && curEvents.length > prevLen) {
-        turnDeltaEvents = curEvents.slice(prevLen)
-        const delta = extractChatMessagesFromEvents(turnDeltaEvents, {
+          const rawReqErrDisposer = agentCtx.on('agent/request-error', async (...args: unknown[]) => {
+            const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+              ? (args[args.length - 1] as () => Promise<unknown> | unknown)
+              : null
+            try {
+              const summary = extractRequestErrorSummary(args[0])
+              if (summary !== '') lastRequestErrorMsg = summary
+            } catch { /* 只读观察绝不干扰 DSH 原有重试链 */ }
+            return next != null ? await next() : undefined
+          })
+          if (typeof rawReqErrDisposer === 'function') disposeRequestErrorListener = rawReqErrDisposer as () => void
+        }
+      } catch { /* 静默降级 */ }
+
+      const readTurnDelta = () => {
+        const nextSliceRes = sliceImTurnDeltaEvents({
+          baseline: turnBaseline,
+          memEvents: readAgentEvents(),
+          readFallbackEvents: typeof opts.readSessionEvents === 'function'
+            ? () => opts.readSessionEvents!(sid)
+            : null,
+        })
+        const nextFresh = extractFreshImTurnReply({
+          deltaEvents: nextSliceRes.deltaEvents,
+          baseline: turnBaseline,
           projectDir: isHome ? undefined : opts.project,
+          expectedProvider: agentOptions.provider,
           expectedModel: agentOptions.model,
           expectedReasoningEffort: agentOptions.reasoningEffort,
         })
-        const lastUserInDelta = (() => {
-          for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
-            if (delta.messages[i]?.role === 'user') return i
-          }
-          return -1
-        })()
-        const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
-        const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
-        if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
-        const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
-        if (collectedActions.length > 0) replyUiActions = collectedActions
+        return { sliceRes: nextSliceRes, fresh: nextFresh }
       }
-      if (replyText === '' && replyRaw !== undefined) {
-        replyText = (extractSubagentText(replyRaw) ?? extractTextFromUnknown(replyRaw)).trim()
-      }
-      if (replyText === '' && curEvents == null && typeof opts.readSessionEvents === 'function') {
-        try {
-          const fallbackEvents = opts.readSessionEvents(sid)
-          if (fallbackEvents.length > prevLen) {
-            turnDeltaEvents = fallbackEvents.slice(prevLen)
-            const delta = extractChatMessagesFromEvents(turnDeltaEvents, { projectDir: isHome ? undefined : opts.project })
-            const lastUserInDelta = (() => {
-              for (let i = delta.messages.length - 1; i >= 0; i -= 1) {
-                if (delta.messages[i]?.role === 'user') return i
-              }
-              return -1
-            })()
-            const turnDeltaMsgs = lastUserInDelta >= 0 ? delta.messages.slice(lastUserInDelta + 1) : delta.messages
-            const asstMsgs = turnDeltaMsgs.filter((m) => m.role === 'assistant' && m.text.trim() !== '')
-            if (asstMsgs.length > 0) replyText = asstMsgs[asstMsgs.length - 1].text.trim()
-            const collectedActions = turnDeltaMsgs.flatMap((m) => m.uiActions ?? [])
-            if (collectedActions.length > 0) replyUiActions = collectedActions
-          }
-        } catch { /* 回退读取失败静默忽略 */ }
-      }
+      const hasTurnErrorOf = (f: ExtractFreshImTurnReplyResult): boolean => (
+        agentErrorMsg !== ''
+        || f.turnEnd.stopReason === 'error'
+        || lastRequestErrorMsg !== ''
+      )
 
-      const turnEnd = extractTurnEndFromEvents(turnDeltaEvents)
-      if (turnEnd.stopReason === 'error' && replyText === '' && !imAbortedSessions.has(sid)) {
-        const errMsg = turnEnd.errorMessage !== ''
-          ? turnEnd.errorMessage
-          : (turnEnd.kind === 'blocked'
-            ? '本轮请求被宿主前置策略拦截'
+      let replyRaw: unknown
+      let replyRawText = ''
+      let sliceRes = sliceImTurnDeltaEvents({ baseline: turnBaseline, memEvents: null })
+      let fresh: ExtractFreshImTurnReplyResult = extractFreshImTurnReply({ deltaEvents: [], baseline: turnBaseline })
+      let retriedCount = 0
+      try {
+        try {
+          replyRaw = await invokeAgent(payload)
+        } catch (sendErr) {
+          if (dshAgent && imageBlocks.length > 0 && isImageUnsupportedError(sendErr)) {
+            deps.log('im send image blocks rejected by model, retrying text-only', {
+              sessionId: sid,
+              model: agentOptions.model,
+              imageCount: imageBlocks.length,
+              error: sendErr instanceof Error ? sendErr.message : String(sendErr),
+            })
+            const fallbackPrompt = modelPrompt
+              + '\n\n（系统提示：当前模型不支持图像输入，已自动剥离原图并以纯文本重试；请在回复中提醒用户切换支持视觉能力的模型。）'
+            replyRaw = await invokeAgent(buildDshUserMessage(fallbackPrompt, 'user'))
+          } else {
+            throw sendErr
+          }
+        }
+        if (typeof agent.whenIdle === 'function') {
+          await (agent.whenIdle as () => Promise<unknown>).call(agent)
+        }
+        if (imAbortedSessions.has(sid)) return
+
+        // Prompt 525 / Prompt 531：双源独立基线游标切取本轮增量事件，首轮未见正文且无报错时执行有界短窗复检
+        replyRawText = replyRaw !== undefined
+          ? (extractSubagentText(replyRaw) ?? extractTextFromUnknown(replyRaw)).trim()
+          : ''
+        ;({ sliceRes, fresh } = readTurnDelta())
+        if (
+          !imAbortedSessions.has(sid)
+          && !hasTurnErrorOf(fresh)
+          && fresh.replyText === ''
+          && !fresh.hasNewToolActivity
+          && replyRawText === ''
+        ) {
+          for (const delayMs of [80, 160, 260] as const) {
+            if (imAbortedSessions.has(sid)) break
+            await new Promise<void>((resolveP) => {
+              const timer = setTimeout(resolveP, delayMs)
+              timer.unref?.()
+            })
+            if (imAbortedSessions.has(sid)) break
+            if (
+              (agent as { status?: unknown }).status === 'running'
+              && typeof agent.whenIdle === 'function'
+            ) {
+              await (agent.whenIdle as () => Promise<unknown>).call(agent)
+              if (imAbortedSessions.has(sid)) break
+            }
+            retriedCount += 1
+            ;({ sliceRes, fresh } = readTurnDelta())
+            if (fresh.replyText !== '' || fresh.hasNewToolActivity || hasTurnErrorOf(fresh)) {
+              break
+            }
+          }
+        }
+      } finally {
+        if (disposeAgentErrorListener != null) {
+          try { disposeAgentErrorListener() } catch { /* 静默忽略 */ }
+          disposeAgentErrorListener = null
+        }
+        if (disposeRequestErrorListener != null) {
+          try { disposeRequestErrorListener() } catch { /* 静默忽略 */ }
+          disposeRequestErrorListener = null
+        }
+      }
+      if (imAbortedSessions.has(sid)) return
+
+      const combinedErrReason = agentErrorMsg || fresh.turnEnd.errorMessage || lastRequestErrorMsg
+      const hasTurnError = hasTurnErrorOf(fresh)
+      if (hasTurnError && !fresh.hasNewAssistantText && !imAbortedSessions.has(sid)) {
+        const rawErr = combinedErrReason !== ''
+          ? combinedErrReason
+          : (fresh.turnEnd.kind === 'blocked'
+            ? '本轮请求被安全策略拦截'
             : '模型请求未完成，请检查模型配置或稍后重试')
-        imSessionErrors.set(sid, errMsg)
+        const errSource: ImModelErrorSource = agentErrorMsg !== ''
+          ? 'agent_error'
+          : (fresh.turnEnd.errorMessage !== '' || fresh.turnEnd.stopReason === 'error'
+            ? 'turn_end'
+            : 'request_failed')
+        const errKind = agentErrorMsg !== ''
+          ? 'agent/error'
+          : (fresh.turnEnd.errorMessage !== ''
+            ? (fresh.turnEnd.kind ?? 'error')
+            : (lastRequestErrorMsg !== '' ? 'agent/request-error' : (fresh.turnEnd.kind ?? 'error')))
+        const errMetrics = collectPersistedChat().metrics
+        const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
+        const errMsg = formatImModelErrorMessage(rawErr, {
+          model: agentOptions.model,
+          contextTokens: errContextTokens,
+          source: errSource,
+        })
+        setImSessionError(sid, errMsg, { atMs: Date.now(), source: errSource })
         deps.log('im session turn ended with error', {
           threadId: opts.threadId,
           sessionId: sid,
-          kind: turnEnd.kind ?? 'error',
+          kind: errKind,
+          blockedBlindScan: sliceRes.blockedBlindScan,
+          rejectedStaleCount: fresh.rejectedStaleCount,
           error: errMsg,
         })
         emitImEvent(storeProject, {
-          type: 'message',
+          type: 'error',
+          threadId: opts.threadId,
+          ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
+          sessionId: sid,
+          status: 'error',
+          error: errMsg,
+        })
+        return
+      }
+
+      let replyText = fresh.replyText
+      const replyUiActions = fresh.replyUiActions
+      const deltaMetricsModel = fresh.deltaMetricsModel
+      if (replyText === '' && replyRawText !== '') {
+        replyText = replyRawText
+      }
+
+      if (replyText === '' && !fresh.hasNewToolActivity && !imAbortedSessions.has(sid)) {
+        const errMetrics = collectPersistedChat().metrics
+        const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
+        const errMsg = formatImModelErrorMessage('', {
+          model: agentOptions.model,
+          contextTokens: errContextTokens,
+          source: 'empty_reply',
+        })
+        const curMemEvents = readAgentEvents()
+        setImSessionError(sid, errMsg, { atMs: Date.now(), source: 'empty_reply' })
+        deps.log('im session turn ended with empty reply', {
+          threadId: opts.threadId,
+          sessionId: sid,
+          model: agentOptions.model,
+          contextTokens: errContextTokens,
+          sliceSource: sliceRes.source,
+          deltaLen: sliceRes.deltaEvents.length,
+          memLen: curMemEvents != null ? curMemEvents.length : null,
+          prevMemLen: turnBaseline.prevMemLen,
+          prevFallbackLen: turnBaseline.prevFallbackLen,
+          retriedCount,
+          blockedBlindScan: sliceRes.blockedBlindScan,
+          rejectedStaleCount: fresh.rejectedStaleCount,
+          error: errMsg,
+        })
+        emitImEvent(storeProject, {
+          type: 'error',
           threadId: opts.threadId,
           ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
           sessionId: sid,
@@ -1620,16 +2054,33 @@ export async function sendImSessionMessage(
         pruneImPendingMessages(sid, turnTailPersisted)
       }
 
+      let inferredTurn = 0
+      for (let idx = persistedAfterTurn.length - 1; idx >= 0; idx -= 1) {
+        const t = persistedAfterTurn[idx]?.turn
+        if (typeof t === 'number' && Number.isFinite(t) && t > 0) {
+          inferredTurn = t
+          break
+        }
+      }
+
       let assistantMsg: ChatMessageItem | null = null
       if (replyText !== '') {
+        // 单轮正常回复收尾时清理本会话非熔断轻告警，避免历史瞬时提示永久残留
+        clearSessionAlert(sid, { onlyNonAbort: true })
+        if (opts.kind === 'unit' && opts.unitId != null && opts.unitId.trim() !== '') {
+          clearUnitTransientAlert(opts.project, opts.unitId, sid)
+        }
+        const actualTurnModel = deltaMetricsModel || agentOptions.model
         assistantMsg = {
           id: 'im-a-' + Date.now().toString(36),
           role: 'assistant',
           text: replyText,
           at: new Date().toISOString(),
-          model: agentOptions.model,
+          ...(inferredTurn > 0 ? { turn: inferredTurn } : {}),
+          model: actualTurnModel,
           ...(replyUiActions != null && replyUiActions.length > 0 ? { uiActions: replyUiActions } : {}),
         }
+        turnAssistantMsg = assistantMsg
         if (matchPendingToPersisted(turnTailPersisted, [assistantMsg]).size === 0) {
           pushImPendingMessage(sid, assistantMsg)
         }
@@ -1697,13 +2148,16 @@ export async function sendImSessionMessage(
           ? [prevSid]
           : undefined
         if (historyDir !== '' && snapshotMessages.length > 0) {
-          writeImHistorySnapshot(historyDir, {
+          savedTurnSnapshot = writeImHistorySnapshot(historyDir, {
             threadId: opts.threadId,
             sessionId: sid,
             messages: snapshotMessages,
             metrics: persistedChatAfterTurn.metrics,
             ...(continuedFrom != null ? { continuedFrom } : {}),
           })
+          if (savedTurnSnapshot != null) {
+            pruneImPendingMessages(sid, [...persistedAfterTurn, ...savedTurnSnapshot.messages])
+          }
         }
         if (seedsDir !== '' && sid !== '') {
           try {
@@ -1732,11 +2186,18 @@ export async function sendImSessionMessage(
         deps.log('im session followup aborted by user', { threadId: opts.threadId, sessionId: sid })
         return
       }
-      const errMsg = e instanceof Error ? e.message : String(e)
-      imSessionErrors.set(sid, errMsg)
+      const rawErr = (e instanceof Error ? e.message : String(e)).trim() || lastRequestErrorMsg
+      const errMetrics = collectPersistedChat().metrics
+      const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
+      const errMsg = formatImModelErrorMessage(rawErr, {
+        model: agentOptions.model,
+        contextTokens: errContextTokens,
+        source: 'request_failed',
+      })
+      setImSessionError(sid, errMsg, { atMs: Date.now(), source: 'request_failed' })
       deps.log('im session followup failed', { threadId: opts.threadId, sessionId: sid, error: errMsg })
       emitImEvent(storeProject, {
-        type: 'message',
+        type: 'error',
         threadId: opts.threadId,
         ...(opts.unitId != null ? { unitId: opts.unitId } : {}),
         sessionId: sid,
@@ -1748,8 +2209,13 @@ export async function sendImSessionMessage(
       try {
         const finalPersisted = collectPersistedChatMessages()
         const finalTail = finalPersisted.slice(Math.min(prevPersistedCount, finalPersisted.length))
-        if (finalTail.length > 0) {
-          pruneImPendingMessages(sid, finalTail)
+        const snapAfter = savedTurnSnapshot ?? (historyDir !== '' ? readImHistorySnapshot(historyDir, opts.threadId) : null)
+        const knownAfter = [...finalTail, ...(snapAfter?.messages ?? [])]
+        if (knownAfter.length > 0) {
+          pruneImPendingMessages(sid, knownAfter)
+        }
+        if (savedTurnSnapshot != null && turnAssistantMsg != null) {
+          pruneImPendingMessages(sid, [turnAssistantMsg])
         }
       } catch { /* 清理 pending 失败不影响收尾 */ }
       imActiveSessions.delete(sid)
@@ -1788,7 +2254,7 @@ export async function abortImSession(
   }
   const wasBusy = imActiveSessions.has(sid) || activeChildMeta.has(sid) || liveProgressByChild.has(sid)
   imAbortedSessions.add(sid)
-  imSessionErrors.delete(sid)
+  clearImSessionError(sid)
 
   let signaled = false
   try {

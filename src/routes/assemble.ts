@@ -1,7 +1,7 @@
 /**
  * 合稿组路由（adapter 层薄包装，核心执行逻辑复用 `./assemble-runner.js`）。
  *
- * 包含：/assemble/files、/assemble/files/delete、/assemble/to-pdf、/assemble/to-pdf/status、
+ * 包含：/assemble/files、/assemble/files/delete、/assemble/files/rename、/assemble/to-pdf、/assemble/to-pdf/status、
  * /assemble/to-pdf/cancel、/assemble/preview、/assemble。
  */
 import { createHash } from 'node:crypto'
@@ -9,7 +9,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import type { Board } from '../schema.js'
-import { boardFile } from '../store.js'
+import { appendEvent, boardFile } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { projectKey, withinDialog } from '../artifact.js'
 import { extractSvgTextNodes } from '../search.js'
@@ -18,7 +18,7 @@ import { parseImageInfo } from '../ooxml.js'
 import { EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt } from '../emfraster.js'
 import { resolveCoverForDoc } from '../coverlib.js'
 import {
-  assetRootOf, deleteOutputFiles, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
+  assetRootOf, deleteOutputFiles, projectOf, readBody, renameOutputFile, sameOrigin, sendErr, sendJson, targetOf,
   type AssembleState, type RouteDeps, type RouteHandler,
 } from './shared.js'
 import { coverPreviewLines, coverPreviewVarsOf } from './covers.js'
@@ -232,6 +232,53 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           return sendErr(res, r.status, r.error ?? '删除成稿失败', { deleted: r.deleted, failed: r.failed })
         }
         return sendJson(res, 200, { ok: true, deleted: r.deleted, failed: r.failed })
+      },
+    },
+    {
+      match: (method, sub) => method === 'POST' && sub === '/assemble/files/rename',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
+        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
+
+        const pk = projectKey(project)
+        if (assembles.has(pk) && assembles.get(pk)?.finishedAt === undefined) {
+          return sendErr(res, 409, '合稿正在进行中，请完成后再重命名成稿')
+        }
+        if (isPdfJobRunning(pk)) {
+          return sendErr(res, 409, '正在转换 PDF，请稍候再重命名成稿')
+        }
+
+        const rawFile = typeof body.file === 'string' ? body.file.trim() : ''
+        const newName = typeof body.newName === 'string' ? body.newName : ''
+        const outDir = resolvePath(project, '成果')
+        const r = renameOutputFile({
+          project,
+          outDir,
+          relPrefix: '成果',
+          rawFile,
+          newName,
+          allowedExts: ['.docx', '.pdf', '.xlsx'],
+        })
+        if (!r.ok) {
+          return sendErr(res, r.status, r.error ?? '重命名成稿失败')
+        }
+        if (r.unchanged !== true) {
+          try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
+          appendEvent(project, { kind: 'assemble_file_rename', from: r.oldName, to: r.newName })
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          unchanged: r.unchanged === true,
+          oldName: r.oldName,
+          newName: r.newName,
+          oldRel: r.oldRel,
+          newRel: r.newRel,
+          newAbs: r.newAbs,
+        })
       },
     },
     {
@@ -596,7 +643,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                       if (info != null && info.widthPx > 0 && info.heightPx > 0) {
                         dim = { widthPx: info.widthPx, heightPx: info.heightPx }
                       }
-                    } else if (/\.(?:png|jpe?g|gif|bmp|svg)$/i.test(imgAbs)) {
+                    } else if (/\.(?:png|jpe?g|gif|webp|bmp|svg)$/i.test(imgAbs)) {
                       const buf = readFileSync(imgAbs)
                       const info = parseImageInfo(buf)
                       if (info != null && info.widthPx > 0 && info.heightPx > 0) {

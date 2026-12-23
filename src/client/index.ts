@@ -11,7 +11,7 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
-import { readVersionsFullscreenPref, writeVersionsFullscreenPref } from './versions.js'
+import { readVersionsFullscreenPref, writeVersionsFullscreenPref, type VersionsInitialCompareReq } from './versions.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
 import { ChapterKnowledgeModal, KnowledgeReplaceUnitModal, ProjectKnowledgeModal, type KnowledgeReplaceUnitCandidate } from './knowledge-project-modals.js'
 import { OriginalsManagerModal } from './originals-manager.js'
@@ -32,11 +32,11 @@ import { clearLayoutMeasureCaches } from './doc-layout-measure.js'
 import { stampName } from './unit-content.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { SW_OPEN_IM_SCRIPT_ASSIST_EVENT, type OpenImScriptAssistDetail } from './script-editor.js'
-import { HOME_IM_SCOPE, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
+import { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
 import { WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
-import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, notifyLibraryMutated, syncDocumentImDock, useHorizontalScrollEnhancer, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
+import { HScrollBar, MdTableModal, ThemeModePicker, UiIcon, fmtLocalFull, SW_LIBRARY_MUTATED_EVENT, isForeignOsPath, notifyLibraryMutated, resolveLocalProjectDir, sameProjDir, syncDocumentImDock, useHorizontalScrollEnhancer, useMobileNarrow, type AuditData, type MaterialCard, type Mod, type Node, type RNode, type RState, type RUnit, type TokUsage } from './ui-shared.js'
 import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { depsActionOf, isRegenReasons } from '../gatelogic.js'
@@ -45,6 +45,7 @@ import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detect
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
+  IM_DOCK_MIN_VP_W,
   IM_MODAL_MARGIN,
   IM_MODAL_TOP_SAFE,
   clampImModalOffset,
@@ -104,6 +105,7 @@ function Work(props: {
   startDeliverableId?: string
   startUnitId?: string
   startView?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''
+  startCompareReq?: VersionsInitialCompareReq | null
   startViewSeq?: number
   onOpenIm?: (threadId?: string) => void
   onImBridge?: (bridge: WorkImBridge | null) => void
@@ -375,8 +377,10 @@ function Work(props: {
   /** 用户主动关掉了详情（窄屏抽屉的 ×）：本轮不再自动选中，免得关了又弹回来 */
   const closedRef = useRef(false)
   /** v0.29.0：整页视图（版本中心 / 导入比对都是整页，不叠 Sheet） */
-  const [versionsOpen, setVersionsOpen] = useState(false)
+  const [versionsOpen, setVersionsOpen] = useState(() => props.startView === 'versions' || props.startCompareReq != null)
   const [versionsFullscreen, setVersionsFullscreenState] = useState<boolean>(() => readVersionsFullscreenPref())
+  const [versionsInitialNodeId, setVersionsInitialNodeId] = useState(() => props.startCompareReq?.nodeId ?? '')
+  const [versionsCompareReq, setVersionsCompareReq] = useState<VersionsInitialCompareReq | null>(() => props.startCompareReq ?? null)
   const toggleVersionsFullscreen = (): void => {
     setVersionsFullscreenState((prev) => {
       const next = !prev
@@ -385,7 +389,11 @@ function Work(props: {
     })
   }
   useEffect(() => {
-    if (props.startView === 'versions') setVersionsOpen(true)
+    if (props.startCompareReq != null) {
+      setVersionsInitialNodeId(props.startCompareReq.nodeId)
+      setVersionsCompareReq(props.startCompareReq)
+      setVersionsOpen(true)
+    } else if (props.startView === 'versions') setVersionsOpen(true)
     else if (props.startView === 'assemble') setAsmPreviewOpen(true)
     else if (props.startView === 'assemble_history') {
       setAsmDefaultTrackChanges(false)
@@ -395,10 +403,15 @@ function Work(props: {
       if ((props.startDeliverableId ?? '') !== '') setDelivInitId(props.startDeliverableId!)
       setDelivOpen(true)
     }
-  }, [props.startView, props.startDeliverableId, props.startViewSeq])
-  const [versionsInitialNodeId, setVersionsInitialNodeId] = useState('')
+  }, [props.startView, props.startDeliverableId, props.startCompareReq, props.startViewSeq])
   const openVersionsModal = (nodeId = ''): void => {
+    setVersionsCompareReq(null)
     setVersionsInitialNodeId(nodeId)
+    setVersionsOpen(true)
+  }
+  const openVersionsCompare = (req: VersionsInitialCompareReq): void => {
+    setVersionsInitialNodeId(req.nodeId)
+    setVersionsCompareReq(req)
     setVersionsOpen(true)
   }
   const [kbProjOpen, setKbProjOpen] = useState(false)
@@ -1009,6 +1022,7 @@ function Work(props: {
   const imBridgeCbRef = useRef({
     onDockLayoutChange: handleImDockLayoutChange,
     onFocusUnit: (uid: string) => focusUnitInTree(uid),
+    onOpenVersionsCompare: (req: VersionsInitialCompareReq) => openVersionsCompare(req),
     onPickFiles: (uid: string) => openPick(uid, false),
     onRunUnit: (uid: string) => { void gen(uid) },
     onRerunUnit: (uid: string) => { void regenBy(uid, 'manual') },
@@ -1017,6 +1031,7 @@ function Work(props: {
   imBridgeCbRef.current = {
     onDockLayoutChange: handleImDockLayoutChange,
     onFocusUnit: (uid: string) => focusUnitInTree(uid),
+    onOpenVersionsCompare: (req: VersionsInitialCompareReq) => openVersionsCompare(req),
     onPickFiles: (uid: string) => openPick(uid, false),
     onRunUnit: (uid: string) => { void gen(uid) },
     onRerunUnit: (uid: string) => { void regenBy(uid, 'manual') },
@@ -1038,6 +1053,7 @@ function Work(props: {
       runningCount: imRunningCount,
       onDockLayoutChange: (next) => imBridgeCbRef.current.onDockLayoutChange(next),
       onFocusUnit: (uid) => imBridgeCbRef.current.onFocusUnit(uid),
+      onOpenVersionsCompare: (req) => imBridgeCbRef.current.onOpenVersionsCompare(req),
       onPickFiles: (uid) => imBridgeCbRef.current.onPickFiles(uid),
       onRunUnit: (uid) => imBridgeCbRef.current.onRunUnit(uid),
       onRerunUnit: (uid) => imBridgeCbRef.current.onRerunUnit(uid),
@@ -1084,7 +1100,10 @@ function Work(props: {
         h('div', { className: 'sw-setup' },
           h('div', { className: 'sw-setup-t' }, '这个对话还没有节点表'),
           h('div', { className: 'sw-setup-d' }, err),
-          h('div', { className: 'sw-hint' }, '节点表文件应为：' + path + '\\.plan-board\\plan.board.json'),
+          h('div', { className: 'sw-hint' }, (() => {
+            const sep = path.includes('\\') ? '\\' : '/'
+            return `节点表文件应为：${path}${sep}.plan-board${sep}plan.board.json`
+          })()),
           h('button', { className: 'sw-btn', onClick: () => { void refresh() } }, '重试'),
           h('button', { className: 'sw-btn', onClick: props.onBack }, '返回入口'),
         ),
@@ -1661,7 +1680,7 @@ function Work(props: {
         toast: props.toast,
       })
       : null,
-    ...renderWorkOverlaysPart2({ closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
+    ...renderWorkOverlaysPart2({ closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsCompareReq, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
     kbProjOpen
       ? h(ProjectKnowledgeModal, {
         key: 'proj-kb-modal',
@@ -1833,7 +1852,15 @@ function Dock(props?: { sessionId?: string }): unknown {
     return () => { cancelled = true }
   }, [])
 
-  const [dialog, setDialog] = useState<string | null>(() => readCurrent())
+  const pendingHealDirRef = useRef<string | null>(null)
+  const [dialog, setDialog] = useState<string | null>(() => {
+    const cur = readCurrent()
+    if (cur != null && isForeignOsPath(cur)) {
+      pendingHealDirRef.current = cur
+      return null
+    }
+    return cur
+  })
   /** 手动关闭隐藏的页签目录（持久化在本机，避免下次自动弹出） */
   const [hiddenDirs, setHiddenDirs] = useState<string[]>(() => readHiddenTabs())
   const hiddenRef = useRef<string[]>(hiddenDirs)
@@ -1842,9 +1869,11 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [allProjects, setAllProjects] = useState<ProjTab[]>([])
   /** 顶部展示的项目页签（初始按最新修改时间倒序，点选切换时不跳序） */
   const [tabs, setTabs] = useState<ProjTab[]>(() => {
-    const list = readTabs()
+    const list = readTabs().filter((t) => !isForeignOsPath(t.dir))
     const cur = readCurrent()
-    if (cur != null && !list.some((t) => t.dir === cur)) list.unshift({ dir: cur, name: dialogName(cur) })
+    if (cur != null && !isForeignOsPath(cur) && !list.some((t) => t.dir === cur)) {
+      list.unshift({ dir: cur, name: dialogName(cur) })
+    }
     return list
   })
   /** 只看在跑的项目（当前页签始终保留），随本机记忆 */
@@ -1859,7 +1888,9 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [startDeliverableId, setStartDeliverableId] = useState('')
   const [startUnitId, setStartUnitId] = useState('')
   const [startView, setStartView] = useState<'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' | ''>('')
+  const [startCompareReq, setStartCompareReq] = useState<VersionsInitialCompareReq | null>(null)
   const [startViewSeq, setStartViewSeq] = useState(0)
+  const compareReqSeqRef = useRef(0)
   /** Prompt 202：全工作台唯一「工作台助手」顶层状态（跨首页 ↔ 项目不断线，仅主列工作台挂载） */
   const [imOpen, setImOpen] = useState(false)
   const [imThreadId, setImThreadId] = useState('')
@@ -1926,12 +1957,40 @@ function Dock(props?: { sessionId?: string }): unknown {
           done: d.done,
           total: d.tasks,
         }))
-      const cur = dialogRef.current
-      if (cur != null && !sorted.some((p) => p.dir === cur)) {
-        sorted.unshift({ dir: cur, name: dialogName(cur) })
+      let cur = dialogRef.current
+      const pendingHeal = pendingHealDirRef.current
+      pendingHealDirRef.current = null
+      const candidateCur = cur ?? pendingHeal
+      if (candidateCur != null && !sorted.some((p) => sameProjDir(p.dir, candidateCur))) {
+        const healedDir = resolveLocalProjectDir(candidateCur, { projects: sorted })
+        const matchedHealed = healedDir !== '' ? sorted.find((p) => sameProjDir(p.dir, healedDir)) : undefined
+        if (matchedHealed != null) {
+          cur = matchedHealed.dir
+          dialogRef.current = matchedHealed.dir
+          writeCurrent(matchedHealed.dir)
+          setDialog(matchedHealed.dir)
+        } else if (isForeignOsPath(candidateCur, { projects: sorted })) {
+          cur = null
+          dialogRef.current = null
+          writeCurrent(null)
+          setDialog(null)
+        } else if (cur != null) {
+          sorted.unshift({ dir: cur, name: dialogName(cur) })
+        }
+      } else if (candidateCur != null) {
+        const matched = sorted.find((p) => sameProjDir(p.dir, candidateCur))
+        if (matched != null && (cur == null || matched.dir !== cur)) {
+          cur = matched.dir
+          dialogRef.current = matched.dir
+          writeCurrent(matched.dir)
+          setDialog(matched.dir)
+        }
       }
       setAllProjects(sorted)
-      setTabs((prev) => mergeSyncedProjTabs(prev, sorted, hiddenRef.current, cur))
+      setTabs((prev) => {
+        const cleanedPrev = prev.filter((t) => !isForeignOsPath(t.dir, { projects: sorted }))
+        return mergeSyncedProjTabs(cleanedPrev, sorted, hiddenRef.current, cur)
+      })
     } catch { /* 接口失败时沿用本地缓存页签 */ }
   }
 
@@ -2025,16 +2084,27 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
   }
 
-  /** Prompt 198 / Prompt 202 / Prompt 245：支持从工作台助手携带目标交付物、节点或视图直达项目工作台 */
+  /** Prompt 198 / Prompt 202 / Prompt 245 / Prompt 517：支持从工作台助手携带目标交付物、节点、视图或版本对比请求直达项目工作台 */
   const openFromEntry = (
     dir: string,
     name: string,
-    opts?: { deliverableId?: string; unitId?: string; view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history' },
+    opts?: {
+      deliverableId?: string
+      unitId?: string
+      view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
+      compareReq?: VersionsInitialCompareReq | null
+    },
   ): void => {
     setStartDeliverableId(opts?.deliverableId ?? '')
     setStartUnitId(opts?.unitId ?? '')
-    setStartView(opts?.view ?? '')
-    if ((opts?.deliverableId ?? '') !== '' || (opts?.unitId ?? '') !== '' || (opts?.view ?? '') !== '') {
+    setStartView(opts?.compareReq != null ? 'versions' : (opts?.view ?? ''))
+    setStartCompareReq(opts?.compareReq ?? null)
+    if (
+      (opts?.deliverableId ?? '') !== ''
+      || (opts?.unitId ?? '') !== ''
+      || (opts?.view ?? '') !== ''
+      || opts?.compareReq != null
+    ) {
       setStartViewSeq((s) => s + 1)
     }
     open(dir, name)
@@ -2107,17 +2177,6 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
   }, [props?.sessionId, approvalRefreshSeq, imOpen])
 
-  /** Prompt 253：归一化比较项目目录路径（统一正反斜杠、去末尾斜杠、Windows 盘符大小写无关） */
-  const sameProjDir = (a: string | null | undefined, b: string | null | undefined): boolean => {
-    const norm = (p: string | null | undefined): string => {
-      const raw = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
-      return /^[A-Za-z]:\//.test(raw) ? raw.toLowerCase() : raw
-    }
-    const na = norm(a)
-    const nb = norm(b)
-    return na !== '' && na === nb
-  }
-
   /** Prompt 253 + 全场景并排升级：顶层统一维护右贴边分栏宽度，同步驱动 .sw-root、首页、全站 Sheet 与 Portal 顶层弹层 */
   const imDockLayoutRef = useRef<ImDockLayoutState>({ active: false, width: 0 })
   const [projManagerReq, setProjManagerReq] = useState<EntryOpenManagerReq | null>(null)
@@ -2141,12 +2200,28 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
   }
 
-  /** Prompt 202 / Prompt 245 / Prompt 253 + 全场景并排：统一处理「工作台助手」返回的 uiActions 一键跳转 */
+  /** Prompt 202 / Prompt 245 / Prompt 253 / Prompt 514：统一处理「工作台助手」返回的 uiActions 一键跳转（含跨设备路径自适应解析） */
+  const resolveUiActionProjDir = (action: ChatUiActionView): string | null => {
+    const rawProj = (action.project ?? '').trim()
+    const resolved = resolveLocalProjectDir(rawProj, {
+      currentDir: dialogRef.current,
+      isHome: dialogRef.current == null,
+      projects: allProjects,
+      hintName: action.name,
+    })
+    if (rawProj !== '' && resolved === '') {
+      const label = (action.name ?? '').trim() || dialogName(rawProj) || rawProj
+      toast(`当前设备未找到同步项目《${label}》，请先完成云同步`)
+      return null
+    }
+    return resolved
+  }
+
   const handleUiAction = (action: ChatUiActionView): void => {
     if (action.kind === 'open_xlsx') {
-      const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
+      const projDir = resolveUiActionProjDir(action)
       const fileRel = (action.fileRel ?? '').trim().replace(/\\/g, '/')
-      if (projDir === '' || fileRel === '') return
+      if (projDir == null || projDir === '' || fileRel === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
       if (!sameProjDir(dialogRef.current, projDir)) {
@@ -2160,25 +2235,60 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
     if (action.kind === 'open_unit') {
       setProjManagerReq(null)
-      const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
+      const projDir = resolveUiActionProjDir(action)
       const unitId = (action.unitId ?? '').trim()
-      if (projDir === '') return
+      if (projDir == null || projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
+      const compareReq: VersionsInitialCompareReq | null = action.openDiff === true && unitId !== ''
+        ? (() => {
+          compareReqSeqRef.current += 1
+          const fromVersion = typeof action.fromVersion === 'number' && Number.isInteger(action.fromVersion) && action.fromVersion >= 1
+            ? action.fromVersion
+            : undefined
+          const toVersion = typeof action.toVersion === 'number' && Number.isInteger(action.toVersion) && action.toVersion >= 1
+            ? action.toVersion
+            : undefined
+          const changedUnits = Array.isArray(action.changedUnits) && action.changedUnits.length > 0
+            ? action.changedUnits
+              .filter((u) => u != null && typeof u.unitId === 'string' && u.unitId.trim() !== '')
+              .map((u) => ({
+                unitId: u.unitId.trim(),
+                ...(typeof u.fromVersion === 'number' && Number.isInteger(u.fromVersion) && u.fromVersion >= 1 ? { fromVersion: u.fromVersion } : {}),
+                ...(typeof u.toVersion === 'number' && Number.isInteger(u.toVersion) && u.toVersion >= 1 ? { toVersion: u.toVersion } : {}),
+              }))
+            : undefined
+          return {
+            seq: compareReqSeqRef.current,
+            nodeId: unitId,
+            ...(fromVersion != null ? { fromVersion } : {}),
+            ...(toVersion != null ? { toVersion } : {}),
+            ...(changedUnits != null && changedUnits.length > 0 ? { changedUnits } : {}),
+          }
+        })()
+        : null
       if (sameProjDir(dialogRef.current, projDir)) {
         activeWorkIm?.onRefreshState()
-        if (unitId !== '') activeWorkIm?.onFocusUnit(unitId, true)
+        if (compareReq != null) {
+          activeWorkIm?.onOpenVersionsCompare(compareReq)
+        } else if (unitId !== '') {
+          activeWorkIm?.onFocusUnit(unitId, true)
+        }
         return
       }
       const matched = allProjects.find((p) => sameProjDir(p.dir, projDir))
       const projName = (action.name ?? '').trim() || matched?.name || dialogName(projDir)
-      openFromEntry(projDir, projName, unitId !== '' ? { unitId } : undefined)
+      if (compareReq != null) {
+        openFromEntry(projDir, projName, { unitId, compareReq })
+      } else {
+        openFromEntry(projDir, projName, unitId !== '' ? { unitId } : undefined)
+      }
       return
     }
     if (action.kind === 'open_project' || action.kind === 'open_deliverable' || action.kind === 'open_view') {
       setProjManagerReq(null)
-      const projDir = (action.project ?? '').trim() || (dialogRef.current ?? '')
-      if (projDir === '') return
+      const projDir = resolveUiActionProjDir(action)
+      if (projDir == null || projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
       void syncDialogsToTabs()
       const matched = allProjects.find((p) => sameProjDir(p.dir, projDir))
@@ -2217,6 +2327,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
+    setStartCompareReq(null)
     setDialog(t.dir)
   }
 
@@ -2228,11 +2339,12 @@ function Dock(props?: { sessionId?: string }): unknown {
     setTabs(next)
     if (dir !== dialog) return
     const fallback = next[idx] ?? next[idx - 1] ?? null
-    if (fallback == null) { writeCurrent(null); setStartDeliverableId(''); setStartUnitId(''); setStartView(''); setDialog(null); return }
+    if (fallback == null) { writeCurrent(null); setStartDeliverableId(''); setStartUnitId(''); setStartView(''); setStartCompareReq(null); setDialog(null); return }
     writeCurrent(fallback.dir)
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
+    setStartCompareReq(null)
     setDialog(fallback.dir)
   }
 
@@ -2242,6 +2354,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
+    setStartCompareReq(null)
     setDialog(null)
   }
 
@@ -2275,7 +2388,7 @@ function Dock(props?: { sessionId?: string }): unknown {
           // key = 项目目录：切页签必须整块重挂，否则 Work 的 state 还是上一个项目的
           h(Work, {
             key: dialog, dir: dialog, name: dialogName(dialog), toast, onBack: back,
-            startDeliverableId, startUnitId, startView, startViewSeq, onOpenIm: openIm, onImBridge: handleImBridge,
+            startDeliverableId, startUnitId, startView, startCompareReq, startViewSeq, onOpenIm: openIm, onImBridge: handleImBridge,
             themeMode, themePref, hostDark, onChangeThemePref,
             // v0.24.3：页签条交给 Work 渲染在标题下方（不再压在标题上方）
             tabsbar: h(TabBar, {

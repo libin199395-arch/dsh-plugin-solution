@@ -15,6 +15,7 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ArtPreview } from './mdview.js'
 import { HScrollBar, InfoHelpButton, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { RedlineView } from './versions.js'
 import type {
@@ -93,7 +94,7 @@ function RevisionRoundDropdown(props: {
       const el = btnRef.current
       if (el == null) return
       const rect = el.getBoundingClientRect()
-      const vw = window.innerWidth
+      const vw = getWorkspaceAvailWidth()
       const maxWidth = Math.min(380, Math.max(220, vw - 16))
       const minWidth = Math.min(maxWidth, Math.max(240, rect.width))
       const left = Math.max(8, Math.min(rect.left, vw - minWidth - 8))

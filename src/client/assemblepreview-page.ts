@@ -20,7 +20,8 @@ import { matchWarningChapter } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { COVER_A4_DEFAULT_IMG_CM, COVER_STD_MARGINS_CM, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
 import { RotatedImage } from './ui-shared.js'
-import { countLiteralOccurrences } from './preview-find-replace.js'
+import { ResizableImageFrame } from './resizable-image-frame.js'
+import { countLiteralOccurrences, type FigureLayoutState } from './preview-find-replace.js'
 import type { DocHeadingStyle, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
 import { CM_PX, effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewCaptionMetrics, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
@@ -90,8 +91,8 @@ export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string;
   } | null)) => void; setEditorDeactivateSeq: (value: (number) | ((prev: number) => number)) => void; setFocusedCommentKey: (value: (string) | ((prev: string) => string)) => void; setHfEdit: (value: (| null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) | ((prev: | null
     | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' }) => | null
-    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
-  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleInputRef, updateDraftMd, viewMode } = ctx
+    | { kind: 'footer'; x: number; y: number; text: string; pageNumber: boolean; align: 'left' | 'center' | 'right' })) => void; setInlineHeaderEdit: (value: ({ pageNum: number; text: string } | null) | ((prev: { pageNum: number; text: string } | null) => { pageNum: number; text: string } | null)) => void; setProjectComments: (value: (ProjectCommentView[]) | ((prev: ProjectCommentView[]) => ProjectCommentView[])) => void; setPulseCommentKey: (value: (string) | ((prev: string) => string)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setSigningId: (value: (string) | ((prev: string) => string)) => void; setSvgEditTarget: (value: ({ rel: string; nodeId?: string } | null) | ((prev: { rel: string; nodeId?: string } | null) => { rel: string; nodeId?: string } | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; setWarnOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; selectedFigureId: string; signingId: string; snapshotSelectionForNode: (nodeId: string) => void; stageFigureLayoutEdit: (nodeId: string, patch: Partial<FigureLayoutState>) => boolean; titleInputRef: { current: HTMLInputElement | null }; updateDraftMd: any; viewMode: 'browse' | 'edit' }) {
+  const { activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl, saveInlineHeaderText, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSelectedFigureId, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, stageFigureLayoutEdit, titleInputRef, updateDraftMd, viewMode } = ctx
 const locateCommentInCanvas = (c: ProjectCommentView): void => {
     const cmtKey = c.roundId + ':' + c.itemId
     setFocusedCommentKey(cmtKey)
@@ -413,6 +414,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
           rev: mediaRev,
           format: docFormat,
           chapterNum: d.headingNum,
+          captionNumbering: data?.spec?.captionNumbering,
           chapters: editorChapterOptions,
           nodeId: d.nodeId,
           sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
@@ -478,6 +480,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         rev: mediaRev,
         format: docFormat,
         chapterNum: d.headingNum,
+        captionNumbering: data?.spec?.captionNumbering,
         chapters: editorChapterOptions,
         nodeId: d.nodeId,
         sectionTitle: (d.headingNum !== '' ? d.headingNum + ' ' : '') + d.title,
@@ -971,6 +974,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               frozenDraftRef.current = null
               if (activeEditBlock != null) setActiveEditBlock(null)
               if (activeDraftKey !== '') setActiveDraftKey('')
+              if (selectedFigureId !== '') setSelectedFigureId('')
               const startDraft = pendingTitlesRef.current[nid] ?? txt
               const nextEdit = { nodeId: nid, origTitle: startDraft, draft: startDraft }
               editingTitleRef.current = nextEdit
@@ -1153,6 +1157,8 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
       }
       if (it.kind === 'image') {
         const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
+        const isFigureNode = it.sourceBlockIdx == null && nid != null && nid !== '' && data?.nodeStates[nid]?.kind === 'figure'
+        const isFigureSelected = viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && isFigureNode && selectedFigureId === nid
         const isStandalone = page.standaloneImage === true
         const effPageSize = normalizeDocPaperSize(
           page.paperSize ?? (spec.isTemplateShell !== true ? docFormat?.page?.size : undefined) ?? spec.page?.size,
@@ -1167,18 +1173,27 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         const isActiveSvgHit = isActiveHitBlock && activeFindHit?.isSvgText === true
         const effImgAlign = it.align ?? imgFmt?.align ?? 'center'
         const effImgMargin = effImgAlign === 'left' ? '0 auto 0 0' : (effImgAlign === 'right' ? '0 0 0 auto' : '0 auto')
+        const standaloneAlignItems = it.align === 'left' ? 'flex-start' : (it.align === 'right' ? 'flex-end' : 'center')
+        const figMaxCm = effPageSize === 'A3'
+          ? (page.orientation === 'landscape' ? 38 : 26)
+          : (page.orientation === 'landscape' ? 24 : 16)
+        const figDefaultWidthPct = isStandalone ? 100 : (imgFmt?.widthPct ?? 100)
         return h('figure', {
           key: k,
-          className: 'sw-ap-fig' + (canEditSvgNow ? ' sw-ap-fig-editable' : ''),
+          className: 'sw-ap-fig'
+            + (canEditSvgNow ? ' sw-ap-fig-editable' : '')
+            + (viewMode === 'edit' && isFigureNode ? ' sw-ap-fig-clickable' : '')
+            + (isFigureSelected ? ' sw-ap-fig-selected' : ''),
           'data-node-id': nid,
           'data-block-idx': it.sourceBlockIdx != null ? String(it.sourceBlockIdx) : undefined,
+          'data-figure-node': isFigureNode ? '1' : undefined,
           style: isStandalone
             ? {
               margin: 0,
               height: '100%',
               display: 'flex',
               flexDirection: 'column',
-              alignItems: 'center',
+              alignItems: standaloneAlignItems,
               justifyContent: 'center',
               gap: '8px',
             }
@@ -1202,63 +1217,73 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               },
             }, '编辑 SVG')
             : null,
-          h(RotatedImage, {
-            className: 'sw-ap-img',
-            src: contentMediaUrl(props.dir, it.path, mediaRev),
-            alt: it.caption ?? '',
-            rotate: it.rotate,
-            loading: 'lazy',
-            title: canEditSvgNow ? '双击编辑 SVG' : undefined,
-            style: isStandalone
-              ? {
-                width: '100%',
-                maxWidth: '100%',
-                height: 'auto',
-                maxHeight: 'calc(100% - 34px)',
-                objectFit: 'contain',
-                ...(canEditSvgNow ? { cursor: 'pointer' } : {}),
-              }
-              : {
-                ...(imgFmt?.imgStyle ?? {}),
-                margin: effImgMargin,
-                ...(it.width != null && it.width > 0 ? { width: String(it.width) + 'cm', maxWidth: '100%' } : {}),
-                ...(canEditSvgNow ? { cursor: 'pointer' } : {}),
-              },
-            onClick: canEditSvgNow
-              ? (e: { stopPropagation(): void }) => { e.stopPropagation() }
-              : undefined,
-            onDoubleClick: canEditSvgNow
-              ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
-              : undefined,
-            onLoad: !isStandalone && reportLoadedImgDims != null
-              ? (e?: unknown) => {
-                const target = (e as { currentTarget?: HTMLImageElement } | undefined)?.currentTarget
-                if (target != null && target.naturalWidth > 0 && target.naturalHeight > 0) {
-                  reportLoadedImgDims(it.path, target.naturalWidth, target.naturalHeight, it.widthPx, it.heightPx)
-                }
-              }
-              : undefined,
-            onError: isWordNativeVectorPath(it.path)
-              ? (e: { currentTarget: HTMLImageElement }) => {
-                const img = e.currentTarget
-                img.style.display = 'none'
-                const box = img.closest('.sw-ap-fig') ?? img.parentElement
-                if (box == null || box.querySelector('.sw-md-img-vector') != null) return
-                const tip = document.createElement('div')
-                tip.className = 'sw-md-img-vector'
-                tip.textContent = wordVectorFallbackText(it.path)
-                box.insertBefore(tip, img.nextSibling)
-              }
-              : undefined,
+          h(ResizableImageFrame, {
+            enabled: isFigureSelected,
+            align: effImgAlign,
+            currentWidthCm: it.width,
+            defaultWidthPct: figDefaultWidthPct,
+            maxWidthCm: figMaxCm,
+            onCommitWidthCm: (nextCm) => {
+              if (nid != null && nid !== '') stageFigureLayoutEdit(nid, { width: nextCm })
+            },
+            renderImage: (liveWidthCm) => {
+              const effWidthCm = liveWidthCm ?? it.width
+              return h(RotatedImage, {
+                className: 'sw-ap-img',
+                src: contentMediaUrl(props.dir, it.path, mediaRev),
+                alt: it.caption ?? '',
+                rotate: it.rotate,
+                loading: 'lazy',
+                title: canEditSvgNow ? '单击选中调整尺寸/对齐/旋转，双击编辑 SVG' : (viewMode === 'edit' ? '单击选中调整尺寸/对齐/旋转' : undefined),
+                style: isStandalone
+                  ? {
+                    width: effWidthCm != null && effWidthCm > 0 ? String(effWidthCm) + 'cm' : '100%',
+                    maxWidth: '100%',
+                    height: 'auto',
+                    maxHeight: 'calc(100% - 34px)',
+                    objectFit: 'contain',
+                    margin: isFigureSelected ? '0 auto' : (it.align != null ? effImgMargin : '0 auto'),
+                    ...(canEditSvgNow || viewMode === 'edit' ? { cursor: 'pointer' } : {}),
+                  }
+                  : {
+                    ...(imgFmt?.imgStyle ?? {}),
+                    ...(isFigureSelected
+                      ? { width: effWidthCm != null && effWidthCm > 0 ? String(effWidthCm) + 'cm' : '100%', maxWidth: '100%', margin: '0 auto' }
+                      : { margin: effImgMargin, ...(effWidthCm != null && effWidthCm > 0 ? { width: String(effWidthCm) + 'cm', maxWidth: '100%' } : {}) }),
+                    ...(canEditSvgNow || viewMode === 'edit' ? { cursor: 'pointer' } : {}),
+                  },
+                onDoubleClick: canEditSvgNow
+                  ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
+                  : undefined,
+                onLoad: !isStandalone && reportLoadedImgDims != null
+                  ? (e?: unknown) => {
+                    const target = (e as { currentTarget?: HTMLImageElement } | undefined)?.currentTarget
+                    if (target != null && target.naturalWidth > 0 && target.naturalHeight > 0) {
+                      reportLoadedImgDims(it.path, target.naturalWidth, target.naturalHeight, it.widthPx, it.heightPx)
+                    }
+                  }
+                  : undefined,
+                onError: isWordNativeVectorPath(it.path)
+                  ? (e: { currentTarget: HTMLImageElement }) => {
+                    const img = e.currentTarget
+                    img.style.display = 'none'
+                    const host = img.parentElement
+                    const box = img.closest('.sw-ap-fig') ?? host
+                    if (host == null || box == null || box.querySelector('.sw-md-img-vector') != null) return
+                    const tip = document.createElement('div')
+                    tip.className = 'sw-md-img-vector'
+                    tip.textContent = wordVectorFallbackText(it.path)
+                    host.insertBefore(tip, img.nextSibling)
+                  }
+                  : undefined,
+              })
+            },
           }),
           svgHitCount > 0
             ? h('div', {
               className: 'sw-ap-svghit' + (isActiveSvgHit ? ' cur sw-ap-mark' : ''),
               title: canEditSvgNow ? '双击编辑 SVG' : '切到编辑模式后双击图片可编辑 SVG',
               style: canEditSvgNow ? { cursor: 'pointer' } : undefined,
-              onClick: canEditSvgNow
-                ? (e: { stopPropagation(): void }) => { e.stopPropagation() }
-                : undefined,
               onDoubleClick: canEditSvgNow
                 ? (e: { stopPropagation(): void }) => { e.stopPropagation(); setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined }) }
                 : undefined,

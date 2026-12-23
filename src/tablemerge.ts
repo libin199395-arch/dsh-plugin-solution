@@ -21,20 +21,19 @@
  *  - `rows`：把标记格清空后的纯文字表（兼容只认 `string[][]` 的老调用方）；
  *  - `warnings`：标记写错（左边没格、表头向上合并、上方是横向合并格…）时的中文说明，进合稿提醒。
  *
- * v0.48.3（老板：「这个合并是不是更适合让脚本做？让 AI 做会有些有、有些没有」）：
- * **自动合并同类**（默认开，`opts.auto !== false`）—— 不靠 AI 逐格写标记，规则完全确定：
- *  1. **所有列默认参与**（2026-11-25 老板：纵向默认合并）：相邻行文字完全相同 → 纵向合并；
- *     表头写 `【不合并】` 的列不动；
- *  2. `-` / `—` / `－` 当「同上」：并入上方那一组（不单独留一个破折号格）；
- *  3. 值型文字（是/否/有/无/可/宜/应/数字/日期）不自动合并；
- *  4. **只做纵向**；横向（跨列）永远要显式 `【合并左】`。
- * 显式标记仍然优先/可覆盖。
+ * 显式合并口径（所见即所存，全链路唯一真值）：
+ *  - 默认仅解析显式 `【合并左】`（横向跨列）与 `【合并上】`（纵向跨行）及单元格内联样式标记，
+ *    不再在渲染期隐式自动纵向合并同类或把短横线 `-` / `—` 当“同上”吞并；
+ *  - 表头历史遗留的 `【不合并】` / `【合并列】` 标记始终静默剥离，绝不残留到预览与导出；
+ *  - 若显式传入 `{ auto: true }`（仅作历史兼容保留），先执行横向 `【合并左】` 再按 `colspan` 一致性
+ *    执行自动纵向合并，且不再无条件合并短横线 `-` / `—` / `－` / `–`；
+ *  - 提供纯函数 `applyVerticalSameMerge` 供表格编辑器一键显式写入 `【合并上】`。
  */
 
 /** 表格单元格标记写作规范摘要（纯常量，供对话上下文与提示词复用，与本模块解析口径一致） */
 export const TABLE_WRITING_SPEC_HINT = [
   '表格单元格受支持标记（预览与 DOCX/PDF 导出均自动剥离）：',
-  '- 合并：`【合并左】`（横向跨列）、`【合并上】`（纵向跨行）、`【不合并】`（关闭该列自动纵向合并）；',
+  '- 合并：`【合并左】`（横向跨列）、`【合并上】`（纵向跨行，分类列同类项需要合并时显式填写；系统不做隐式自动合并）；',
   '- 底纹：`【底纹=#RRGGBB】`（如 `【底纹=#7F7F7F】`、`【底纹=#D9D9D9】`）或语义色 `浅灰`/#D9D9D9、`中灰`/#BFBFBF、`深灰`/#7F7F7F、`浅蓝`/#D9E1F2、`浅绿`/#E2EFDA、`浅黄`/#FFF2CC、`浅红`/#FCE4D6、`无`；甘特图进度格优先使用 `【底纹=#7F7F7F】`；',
   '- 框线与样式：`【框线=上:双,下:双,左:无,右:无】`、`【对齐=左|中|右】`、`【垂直=顶|中|底】`、`【字体=黑体】`、`【字号=9pt】`。',
 ].join('\n')
@@ -132,7 +131,8 @@ export function contrastTextColorForBg(bg: string | null | undefined): '#111827'
   return yiq < 145 ? '#FFFFFF' : '#111827'
 }
 
-const CELL_VALIGN_RE = /[【〖](?:垂直|纵对齐|valign)\s*[=:]\s*(顶|上|中|居中|底|下|top|middle|center|bottom)[】〗]/i
+const CELL_VALIGN_RE = /[【〖](?:垂直|竖齐|竖对齐|纵对齐|valign)\s*[=:：＝]\s*(顶|上|中|居中|底|下|top|middle|center|bottom)[】〗]/i
+const CELL_VALIGN_RE_G = /[【〖](?:垂直|竖齐|竖对齐|纵对齐|valign)\s*[=:：＝]\s*(顶|上|中|居中|底|下|top|middle|center|bottom)[】〗]/gi
 
 /** 从单元格原始文本提取垂直对齐方式并返回去除标记后的正文（与底纹标记正交） */
 export function extractCellVAlign(raw: string): { vAlign?: TableCellVAlign; text: string } {
@@ -143,13 +143,13 @@ export function extractCellVAlign(raw: string): { vAlign?: TableCellVAlign; text
   let vAlign: TableCellVAlign = 'center'
   if (low === '顶' || low === '上' || low === 'top') vAlign = 'top'
   else if (low === '底' || low === '下' || low === 'bottom') vAlign = 'bottom'
-  const cleaned = s.replace(CELL_VALIGN_RE, '')
+  const cleaned = s.replace(CELL_VALIGN_RE_G, '')
   return { vAlign, text: cleaned }
 }
 
 /** 设置或清除单元格文本中的垂直对齐标记（默认 `'center'` 或 `null` 时清除标记，与底纹标记正交） */
 export function setCellVAlign(raw: string, vAlign: TableCellVAlign | null | undefined): string {
-  const cleaned = String(raw ?? '').replace(CELL_VALIGN_RE, '')
+  const cleaned = String(raw ?? '').replace(CELL_VALIGN_RE_G, '')
   if (vAlign === 'top') return '【垂直=顶】' + cleaned
   if (vAlign === 'bottom') return '【垂直=底】' + cleaned
   return cleaned
@@ -362,8 +362,8 @@ export function parseTableColAligns(cells: string[], cols: number): TableColAlig
 
 export interface TableMergeOptions {
   /**
-   * 自动纵向合并相邻同值（默认 **开**，所有列；`【不合并】` 可关单列）。
-   * 关掉只认显式标记（单测/特殊场景用）。
+   * 兼容选项：是否启用渲染期自动纵向合并相邻同值（默认 **关** `false`）。
+   * 仅在显式传入 `{ auto: true }` 时启用历史兼容模式。
    */
   auto?: boolean
 }
@@ -374,15 +374,29 @@ export interface TableMergeResult {
   warnings: string[]
 }
 
+export interface ApplyVerticalSameMergeOptions {
+  /** 指定要参与同类合并的列索引集合；缺省为全部列 */
+  cols?: readonly number[]
+}
+
+export interface ApplyVerticalSameMergeResult {
+  /** 生成的新二维原始字符串数组（不修改入参） */
+  rows: string[][]
+  /** 实际改写为 `【合并上】` 的单元格数量 */
+  mergedCount: number
+  /** 产生新合并的分组数量 */
+  groupCount: number
+}
+
 /** `【合并上】` 一族（方括号与方头括号都认） */
 const MERGE_UP = /^[【〖](?:合并|合并上|合并↑|向上合并|纵向合并)[】〗]$/
 /** `【合并左】` 一族 */
 const MERGE_LEFT = /^[【〖](?:合并左|合并←|向左合并|横向合并)[】〗]$/
-/** 表头里的按列开关：`【不合并】` = 这一列不自动合并（`【合并列】` 仍认，兼容旧提示词） */
+/** 表头里的历史按列开关：`【不合并】` / `【合并列】`（默认始终静默剥离，仅 `{ auto: true }` 兼容模式下按列生效） */
 const COL_MERGE_OFF = /[【〖]不合并[】〗]/
-/** 值型文字（这些格子即使同值也不自动合并：是/否、可/宜/应、数字、日期） */
-const VALUE_LIKE = /^(?:是|否|有|无|可|宜|应|不适用|\d+(?:\.\d+)?%?|\d{4}\s*年(?:\d{1,2}\s*月)?)$/
-/** 「同上」占位：纵向并入上方那一组 */
+/** 值型文字（这些格子即使同值也不参与同类合并：是/否/有/无/可/宜/应/不适用、数字/百分比、日期） */
+const VALUE_LIKE = /^(?:是|否|有|无|可|宜|应|不适用|[-+]?\d+(?:,\d{3})*(?:\.\d+)?%?|\d{4}\s*年(?:\d{1,2}\s*月(?:\d{1,2}\s*[日号])?)?|\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?)$/
+/** 短横线占位（代表“无/空”，绝不无条件当“同上”合并） */
 const DASH_LIKE = /^(?:—|－|-|–)$/
 /** 汇总行精确标签（去空白与粗体标记后匹配） */
 const SUMMARY_ROW_EXACT = /^(?:小计|合计|总计|汇总|分项小计|分项合计)$/
@@ -424,23 +438,15 @@ export function isSummaryRow(row: readonly TableCellSpec[]): boolean {
 }
 
 /**
- * 自动纵向合并（2026-11-25：默认所有列；`-` 当同上）。
- * 直接改 `cells`（首格 restart、后续 continue 并清空文字），不动表头行与汇总行。
+ * 历史兼容模式的自动纵向合并（仅在 `parseTableMerges(rows, { auto: true })` 时调用）。
+ * 必须在横向 `【合并左】` 之后执行：严格校验 `merged !== true` 且 `colspan` 与底纹一致，
+ * 不动表头行与汇总行，且不再把短横线 `-` / `—` / `－` / `–` 无条件当“同上”合并。
  */
-function autoMergeColumns(cells: TableCellSpec[][]): void {
+function autoMergeColumns(cells: TableCellSpec[][], optOutCols: ReadonlySet<number>): void {
   const width = cells.reduce((m, r) => Math.max(m, r.length), 0)
-  const header = cells[0] ?? []
   const summaryRows = cells.map((row, idx) => idx > 0 && isSummaryRow(row))
   for (let c = 0; c < width; c += 1) {
-    const headCell = header[c]
-    if (headCell == null) continue
-    const raw = String(headCell.text ?? '')
-    const optOut = COL_MERGE_OFF.test(raw)
-    // 开关标记本身不该印进 Word（【合并列】已不是必需，但仍去掉）
-    headCell.text = raw
-      .replace(/[【〖]合并列[】〗]/g, '')
-      .replace(/[【〖]不合并[】〗]/g, '')
-    if (optOut) continue
+    if (optOutCols.has(c)) continue
     let runTop = -1
     let runText = ''
     for (let r = 1; r < cells.length; r += 1) {
@@ -450,25 +456,35 @@ function autoMergeColumns(cells: TableCellSpec[][]): void {
         continue
       }
       const cell = cells[r]?.[c]
-      if (cell == null) { runTop = -1; runText = ''; continue }
-      const text = String(cell.text ?? '').trim()
-      if (isLeft(text) || isUp(text)) {
+      if (cell == null || cell.merged === true) {
         runTop = -1
         runText = ''
         continue
       }
-      const dash = DASH_LIKE.test(text)
-      const shadingDiffers = runTop >= 0 && cell.shading !== cells[runTop][c].shading
-      const same = runTop >= 0 && !shadingDiffers && text !== '' && text.length <= 30 && (
-        dash
-          // 同上：上方那一组是正常文字（不是数字/是/否这类值）才并
-          ? runText !== '' && !VALUE_LIKE.test(runText)
-          : text === runText && !VALUE_LIKE.test(text)
-      )
-      if (!same) { runTop = r; runText = text; continue }
-      cells[runTop][c].vmerge = 'restart'
-      cell.vmerge = 'continue'
-      cell.text = ''
+      const text = String(cell.text ?? '').trim()
+      if (
+        text === ''
+        || text.length > 30
+        || isLeft(text)
+        || isUp(text)
+        || DASH_LIKE.test(text)
+        || VALUE_LIKE.test(text)
+      ) {
+        runTop = -1
+        runText = ''
+        continue
+      }
+      const topCell = runTop >= 0 ? cells[runTop]?.[c] : undefined
+      const sameSpan = topCell != null && (cell.colspan ?? 1) === (topCell.colspan ?? 1)
+      const sameShading = topCell != null && cell.shading === topCell.shading
+      if (runTop >= 0 && topCell != null && topCell.merged !== true && sameSpan && sameShading && text === runText) {
+        topCell.vmerge = 'restart'
+        cell.vmerge = 'continue'
+        cell.text = ''
+      } else {
+        runTop = r
+        runText = text
+      }
     }
   }
 }
@@ -476,6 +492,7 @@ function autoMergeColumns(cells: TableCellSpec[][]): void {
 /**
  * 把一张字符串表格解析成"带合并规格的表格"。
  * 纯函数：不读盘、不抛错，写错只进 `warnings` 并忽略该标记（宁可少合并，不要排版崩）。
+ * 默认关闭隐式自动合并（`opts.auto === true` 才启用兼容模式）。
  */
 export function parseTableMerges(
   rows: readonly (readonly string[])[],
@@ -500,13 +517,23 @@ export function parseTableMerges(
   const warnings: string[] = []
   const width = cells.reduce((m, r) => Math.max(m, r.length), 0)
 
-  // ⓪ 自动纵向合并（默认开，确定性，不依赖 AI 写标记）
-  if (opts.auto !== false) autoMergeColumns(cells)
+  // ⓪ 无论 opts.auto 取值如何，表头始终静默剥离历史遗留的【不合并】/【合并列】标记
+  const headerOptOutCols = new Set<number>()
+  const header = cells[0] ?? []
+  for (let c = 0; c < header.length; c += 1) {
+    const headCell = header[c]
+    if (headCell == null) continue
+    const raw = String(headCell.text ?? '')
+    if (COL_MERGE_OFF.test(raw)) headerOptOutCols.add(c)
+    headCell.text = raw
+      .replace(/[【〖]合并列[】〗]/g, '')
+      .replace(/[【〖]不合并[】〗]/g, '')
+  }
 
   // ① 表头行向上合并：没有上一行，直接忽略（清掉标记，别把标记印进 Word）
-  for (let c = 0; c < (cells[0]?.length ?? 0); c += 1) {
-    if (!isUp(cells[0][c].text)) continue
-    cells[0][c].text = ''
+  for (let c = 0; c < header.length; c += 1) {
+    if (!isUp(header[c].text)) continue
+    header[c].text = ''
     warnings.push(`表第 1 行第 ${c + 1} 列的【合并上】没有上一行，已忽略`)
   }
 
@@ -530,7 +557,10 @@ export function parseTableMerges(
     }
   }
 
-  // ③ 纵向：`合并上` → 上方同列那格 restart、这一格 continue；顺着 continue 链找顶格
+  // ③ 兼容模式：仅当显式传入 `{ auto: true }` 时，在横向 colspan 计算完成后执行自动纵向合并
+  if (opts.auto === true) autoMergeColumns(cells, headerOptOutCols)
+
+  // ④ 纵向：`合并上` → 上方同列那格 restart、这一格 continue；顺着 continue 链找顶格
   for (let c = 0; c < width; c += 1) {
     for (let r = 1; r < cells.length; r += 1) {
       const cell = cells[r]?.[c]
@@ -574,4 +604,119 @@ export function parseTableMerges(
     cells,
     warnings,
   }
+}
+
+/**
+ * 显式同类纵向合并（纯函数，不修改入参）：
+ *  - 在目标列（缺省为全部列）的数据行（`r >= 1`）中，将与上方分组顶格纯文本、底纹、横向 `colspan` 一致的相邻格显式改写为 `【合并上】`；
+ *  - 自动跳过表头行、汇总行（`isSummaryRow`）、空行/空串、`VALUE_LIKE` 值型文字（是/否/数字/百分比/日期）、短横线（`-`/`—`/`－`/`–`）、超 30 字长段落与 `merged === true` 格；
+ *  - 若当前格本身带有 `colspan > 1`，仅改写首格为 `【合并上】`，右侧延续格保持 `【合并左】`，产物经 `parseTableMerges` 解析零告警；
+ *  - 若上方已有显式 `【合并上】` 链，可自然向下延续归入同一组。
+ */
+export function applyVerticalSameMerge(
+  rawRows: readonly (readonly string[])[],
+  opts?: ApplyVerticalSameMergeOptions,
+): ApplyVerticalSameMergeResult {
+  const outRows: string[][] = rawRows.map((r) => [...r])
+  if (outRows.length < 3) {
+    return { rows: outRows, mergedCount: 0, groupCount: 0 }
+  }
+  const parsed = parseTableMerges(rawRows, { auto: false })
+  const cells = parsed.cells
+  const width = cells.reduce((m, r) => Math.max(m, r.length), 0)
+  if (width === 0) {
+    return { rows: outRows, mergedCount: 0, groupCount: 0 }
+  }
+
+  let targetCols: Set<number>
+  if (opts?.cols != null) {
+    targetCols = new Set<number>()
+    for (const c of opts.cols) {
+      if (Number.isInteger(c) && c >= 0 && c < width) targetCols.add(c)
+    }
+  } else {
+    targetCols = new Set<number>(Array.from({ length: width }, (_, i) => i))
+  }
+  if (targetCols.size === 0) {
+    return { rows: outRows, mergedCount: 0, groupCount: 0 }
+  }
+
+  const summaryRows = cells.map((row, idx) => idx > 0 && isSummaryRow(row))
+  const emptyRows = cells.map((row, idx) => (
+    idx > 0
+    && row.every((cell) => cell.vmerge !== 'continue' && String(cell.text ?? '').trim() === '')
+  ))
+
+  let mergedCount = 0
+  let groupCount = 0
+
+  for (let c = 0; c < width; c += 1) {
+    if (!targetCols.has(c)) continue
+    let runTop = -1
+    let runText = ''
+    let runShading: string | undefined
+    let runSpan = 1
+    let runCounted = false
+
+    const resetRun = (): void => {
+      runTop = -1
+      runText = ''
+      runShading = undefined
+      runSpan = 1
+      runCounted = false
+    }
+
+    for (let r = 1; r < cells.length; r += 1) {
+      if (summaryRows[r] || emptyRows[r]) {
+        resetRun()
+        continue
+      }
+      const cell = cells[r]?.[c]
+      if (cell == null || cell.merged === true) {
+        resetRun()
+        continue
+      }
+      if (cell.vmerge === 'continue') {
+        if (runTop >= 0 && (cell.colspan ?? 1) === runSpan) {
+          continue
+        }
+        resetRun()
+        continue
+      }
+      const text = String(cell.text ?? '').trim()
+      if (
+        text === ''
+        || text.length > 30
+        || isLeft(text)
+        || isUp(text)
+        || DASH_LIKE.test(text)
+        || VALUE_LIKE.test(text)
+      ) {
+        resetRun()
+        continue
+      }
+      const curSpan = cell.colspan ?? 1
+      if (
+        runTop >= 0
+        && text === runText
+        && cell.shading === runShading
+        && curSpan === runSpan
+      ) {
+        outRows[r][c] = '【合并上】'
+        mergedCount += 1
+        if (!runCounted) {
+          groupCount += 1
+          runCounted = true
+        }
+      } else {
+        runTop = r
+        runText = text
+        runShading = cell.shading
+        runSpan = curSpan
+        runCounted = false
+      }
+    }
+  }
+
+  return { rows: outRows, mergedCount, groupCount }
 }

@@ -61,6 +61,7 @@ function recordAsrBilling(
     category: 'asr',
     project: pDir !== '' ? pDir : HOME_BILLING_PROJECT,
     projectName: pDir !== '' ? (pName || undefined) : HOME_BILLING_PROJECT_NAME,
+    provider: 'deepseek',
     model: 'deepseek-asr',
     label: `语音便签转写（${secText}s）`,
     audioMs: safeMs,

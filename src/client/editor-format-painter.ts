@@ -6,6 +6,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ToolbarDropdown } from './unified-toolbar.js'
 import { useHorizontalScrollEnhancer } from './ui-shared-base.js'
+import { getWorkspaceAvailWidth, SW_IM_DOCK_CHANGE_EVENT } from './im-dock-state.js'
 import {
   clampFloatingToolbarPos,
   DEFAULT_EDITOR_TOOLBAR_LAYOUT,
@@ -266,7 +267,7 @@ export function useFloatingRibbonDrag(
         base,
         rect?.width ?? 420,
         rect?.height ?? 44,
-        window.innerWidth,
+        getWorkspaceAvailWidth(),
         window.innerHeight,
       )
       setLivePos((prev) => (prev.x === clamped.x && prev.y === clamped.y ? prev : clamped))
@@ -279,6 +280,7 @@ export function useFloatingRibbonDrag(
     clampFromSaved()
     const rafId = window.requestAnimationFrame(clampFromSaved)
     window.addEventListener('resize', clampFromLive)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, clampFromLive)
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver === 'function' && barRef.current != null) {
       ro = new ResizeObserver(clampFromLive)
@@ -287,6 +289,7 @@ export function useFloatingRibbonDrag(
     return () => {
       window.cancelAnimationFrame(rafId)
       window.removeEventListener('resize', clampFromLive)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, clampFromLive)
       ro?.disconnect()
     }
   }, [enabled, savedPos.x, savedPos.y])
@@ -301,7 +304,7 @@ export function useFloatingRibbonDrag(
         { x: d.originX + (e.clientX - d.startX), y: d.originY + (e.clientY - d.startY) },
         rect?.width ?? 420,
         rect?.height ?? 44,
-        window.innerWidth,
+        getWorkspaceAvailWidth(),
         window.innerHeight,
       )
       d.lastPos = next

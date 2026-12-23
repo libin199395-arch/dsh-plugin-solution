@@ -29,7 +29,7 @@ import {
 import { UNIT_SCRIPT_COMPACT_HINT } from './node-authoring-guide.js'
 import { load, readAllEvents } from '../store.js'
 import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import { listProjectWorkspaceFiles, readUnitOutputOrFixedTemplate } from './project-search-tools.js'
 
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
@@ -134,13 +134,14 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/、成果/ 与 _源/ 高价值文件清单（自动排除版本快照目录）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、"素材库"、"成果"）筛选工作区文件清单。只读。',
+    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/、成果/ 与 _源/ 高价值文件清单（自动排除版本快照目录；传入 fileQuery 时会穿透扫描 _源/媒体/）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、".svg"、"素材库"、"成果"、"_源/媒体"）筛选工作区文件清单。仅传 fileQuery（未传 query / includeAllOutline）时默认启用 filesOnly 精简返回。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
       query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
       includeAllOutline: { type: 'boolean', description: '可选：总节点超过 500 时是否返回更多目录项（默认 false，仅先返回全部章节骨架以节省上下文）' },
-      fileQuery: { type: 'string', description: '可选：按路径、文件名或扩展名忽略大小写子串过滤项目文件清单（如 ".xlsx"、"素材库"、"成果"）' },
-      fileLimit: { type: 'integer', description: '可选：工作区文件清单最多返回条目数（默认 40，上限 120）' },
+      fileQuery: { type: 'string', description: '可选：按路径、文件名或扩展名忽略大小写子串过滤项目文件清单（如 ".xlsx"、".svg"、"素材库"、"成果"、"_源/媒体"；会穿透扫描 _源/媒体/）' },
+      fileLimit: { type: 'integer', description: '可选：工作区文件清单最多返回条目数（范围 1–200，默认 40）' },
+      filesOnly: { type: 'boolean', description: '可选：仅返回项目基础进度与匹配的文件清单，省略目录树、表单摘要与模板变量以节省上下文；当仅传 fileQuery 而未传 query / includeAllOutline 时默认自动启用' },
     },
     output: {
       schema: {
@@ -342,8 +343,9 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           if (value.workspaceFilesTruncated === true) {
-            lines.push(`> [文件清单已截断] 共 ${total} 项，仅展示前 ${value.workspaceFiles.length} 项；可传 \`fileQuery\` 按文件名或后缀（如 ".xlsx"、"素材库"）精准筛选，或调大 \`fileLimit\`（上限 120）。`)
+            lines.push(`> [文件清单已截断] 共 ${total} 项，仅展示前 ${value.workspaceFiles.length} 项；可传 \`fileQuery\` 按文件名或后缀（如 ".xlsx"、"素材库"）精准筛选，或调大 \`fileLimit\`（上限 200）。`)
           }
+          lines.push('> 提示：以上 `.docx/.doc/.xlsx/.pdf/.pptx/.md/.png/.jpg` 等文件均可直接传给 `solution_read_attachment` 安全读取（图片会自动附带原图视觉块）。')
         } else if (value.fileQuery) {
           lines.push('', `## 项目文件与素材清单（筛选：${value.fileQuery}，共 0 项）`, `- 未找到与「${value.fileQuery}」匹配的工作区文件。`)
         }
@@ -398,6 +400,34 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
       }
       const board = loaded.board
       const stats = computeBoardStats(board)
+      const queryStr = typeof args.query === 'string' ? args.query.trim() : ''
+      const fileQueryStr = typeof args.fileQuery === 'string' ? args.fileQuery.trim() : ''
+      const fileLimitNum = typeof args.fileLimit === 'number' && Number.isFinite(args.fileLimit)
+        ? Math.max(1, Math.min(200, Math.floor(args.fileLimit)))
+        : undefined
+      const effectiveFilesOnly = args.filesOnly === true
+        || (args.filesOnly !== false && fileQueryStr !== '' && queryStr === '' && args.includeAllOutline !== true)
+
+      if (effectiveFilesOnly) {
+        const wsFiles = listProjectWorkspaceFiles(projectDir, {
+          ...(fileQueryStr !== '' ? { query: fileQueryStr } : {}),
+          ...(fileLimitNum !== undefined ? { limit: fileLimitNum } : {}),
+        })
+        return {
+          ok: true,
+          project: projectDir,
+          name: resolved.entry.name,
+          scenario: resolved.entry.scenario,
+          ...(fileQueryStr !== '' ? { fileQuery: fileQueryStr } : {}),
+          stats,
+          ...(wsFiles.files.length > 0 || fileQueryStr !== '' ? {
+            workspaceFiles: wsFiles.files,
+            workspaceFilesTotal: wsFiles.totalCount,
+            workspaceFilesTruncated: wsFiles.truncated,
+          } : {}),
+        }
+      }
+
       const notesByUnit = collectActiveNotesByUnit(readAllEvents(projectDir))
       const nums = headingNumbersOf(board)
 
@@ -411,7 +441,6 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         childrenByParent.set(pid, arr)
       }
 
-      const queryStr = typeof args.query === 'string' ? args.query.trim() : ''
       let selectedNodes: Unit[]
       let outlineTruncated = false
 
@@ -588,10 +617,6 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           currentValue: v.currentValue.length > 60 ? v.currentValue.slice(0, 60) + '…' : v.currentValue,
         }))
 
-      const fileQueryStr = typeof args.fileQuery === 'string' ? args.fileQuery.trim() : ''
-      const fileLimitNum = typeof args.fileLimit === 'number' && Number.isFinite(args.fileLimit)
-        ? Math.max(1, Math.min(120, Math.floor(args.fileLimit)))
-        : undefined
       const wsFiles = listProjectWorkspaceFiles(projectDir, {
         ...(fileQueryStr !== '' ? { query: fileQueryStr } : {}),
         ...(fileLimitNum !== undefined ? { limit: fileLimitNum } : {}),
@@ -1740,6 +1765,7 @@ export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
         { projectDir, unitId: unit.id, noteText, files },
         args.confirmed,
         args.confirmToken,
+        buildConfirmTargetKey('solution_add_unit_note', projectDir, unit.id),
       )
       if (!noteGuard.ok) {
         const noteSnippet = noteText.length > 60 ? noteText.slice(0, 60) + '…' : noteText

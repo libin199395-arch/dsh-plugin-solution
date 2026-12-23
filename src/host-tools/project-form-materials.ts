@@ -24,9 +24,10 @@ import { normalizeInputs, placeInLibrary, recordImport } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { displayStage, type Board, type Unit, type UnitForm } from '../schema.js'
+import type { ChatUiAction } from '../session-diag.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   agentCwdOf,
   resolveNodeOrModuleInBoard,
@@ -381,6 +382,7 @@ export async function handleAttachMaterialAction(ctx: {
     { projectDir: ctx.projectDir, files: names, targetUnitIds },
     ctx.confirmed,
     ctx.confirmToken,
+    buildConfirmTargetKey('attach_material', ctx.projectDir, targetUnitIds.length > 0 ? [...targetUnitIds].sort().join(',') : '*'),
   )
   if (!guard.ok) {
     const targetListText = targetUnits.length > 0
@@ -920,6 +922,7 @@ export async function handleFillFormAction(ctx: {
   const primaryUnitId = orderedPlans[0].node.id
   const wantSubmit = ctx.submit === true
 
+  const formUnitKey = orderedPlans.map((p) => p.node.id).sort().join(',') || '*'
   const fillGuard = checkLibraryConfirmGuard(
     ctx.exec,
     'project:fill_form',
@@ -934,6 +937,7 @@ export async function handleFillFormAction(ctx: {
     },
     ctx.confirmed,
     ctx.confirmToken,
+    buildConfirmTargetKey('fill_form', ctx.projectDir, formUnitKey),
   )
 
   const summaryParts: string[] = []
@@ -1035,6 +1039,7 @@ export async function handleFillFormAction(ctx: {
   // 确认落盘：写草稿或正式提交表单产出 `_源/*.md`
   const warnings: string[] = []
   const submittedFormUnits: string[] = []
+  const changedFormDiffs: Array<{ unitId: string; title: string; fromVersion: number; toVersion: number }> = []
   const filledFormsOut: FilledFormResult[] = []
 
   await withLock(ctx.projectDir, () => {
@@ -1094,6 +1099,10 @@ export async function handleFillFormAction(ctx: {
           if (hadArtifactBefore && listVersions(ctx.projectDir, liveNode.id).versions.length === 0) {
             ensureFirstVersion(ctx.projectDir, liveNode)
           }
+          const beforeVerList = listVersions(ctx.projectDir, liveNode.id)
+          const prevVer = beforeVerList.versions.length > 0
+            ? beforeVerList.versions[beforeVerList.versions.length - 1].n
+            : (liveNode.outputVersion?.n ?? 0)
           const prevStored = readStoredFormData(ctx.projectDir, liveNode.id)
           writeStoredFormData(ctx.projectDir, liveNode.id, { at, values: check.values, tables: check.tables })
           mkdirSync(dirname(abs), { recursive: true })
@@ -1112,12 +1121,29 @@ export async function handleFillFormAction(ctx: {
             if (existsSync(fvFile) && statSync(fvFile).isFile()) nextFormBuf = readFileSync(fvFile)
           } catch { nextFormBuf = null }
 
-          const arch = archiveVersion(ctx.projectDir, liveNode, 'manual', 0, {
+          const arch = archiveVersion(ctx.projectDir, liveNode, 'ai', 0, {
             clearConfirm: false,
             force: prevStored == null || !hadArtifactBefore || true,
             now: at,
             ...(nextFormBuf != null && nextFormBuf.length > 0 ? { formChange: { prevBuf: prevFormBuf, nextBuf: nextFormBuf } } : {}),
           })
+          if (arch.ok && !arch.unchanged) {
+            appendEvent(ctx.projectDir, {
+              kind: 'unit_version',
+              id: liveNode.id,
+              n: arch.n,
+              outcome: 'ai',
+              via: 'host-tool',
+            })
+            if (prevVer >= 1 && arch.n > prevVer) {
+              changedFormDiffs.push({
+                unitId: liveNode.id,
+                title: liveNode.title,
+                fromVersion: prevVer,
+                toVersion: arch.n,
+              })
+            }
+          }
 
           liveNode.answer = summaryOf(effectiveForm, check.values, check.tables)
           liveNode.output = outRel
@@ -1190,6 +1216,38 @@ export async function handleFillFormAction(ctx: {
         ? `已将 ${summaryJoined} 写入${targetDesc}草稿${warningReason}`
         : `已将 ${summaryJoined} 写入${targetDesc}草稿（尚未锁定确认，可继续核对修改）`
 
+  const formUiAction: ChatUiAction = changedFormDiffs.length >= 1
+    ? (() => {
+      const first = changedFormDiffs[0]
+      return {
+        kind: 'open_unit',
+        openDiff: true,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        unitId: first.unitId,
+        fromVersion: first.fromVersion,
+        toVersion: first.toVersion,
+        ...(changedFormDiffs.length >= 2
+          ? {
+            changedUnits: changedFormDiffs.slice(0, 60).map((x) => ({
+              unitId: x.unitId,
+              fromVersion: x.fromVersion,
+              toVersion: x.toVersion,
+            })),
+          }
+          : {}),
+        label: changedFormDiffs.length >= 2
+          ? `查看本次 ${changedFormDiffs.length} 节修改的版本对比 →`
+          : `查看「${first.title}」版本对比（v${first.fromVersion} → v${first.toVersion}）→`,
+      }
+    })()
+    : {
+      kind: 'open_project',
+      label: `查看项目「${ctx.projectName}」表单`,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+    }
+
   return {
     ok: true,
     action,
@@ -1204,11 +1262,6 @@ export async function handleFillFormAction(ctx: {
     filledForms: filledFormsOut,
     ...(warnings.length > 0 ? { warnings } : {}),
     preview,
-    uiAction: {
-      kind: 'open_project',
-      label: `查看项目「${ctx.projectName}」表单`,
-      project: ctx.projectDir,
-      name: ctx.projectName,
-    },
+    uiAction: formUiAction,
   }
 }

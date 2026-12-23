@@ -8,11 +8,12 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename as baseName, dirname, extname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path'
 import { writeFileSyncRetry } from '../fsretry.js'
-import { appendEvent, boardFile, load, save, withLock } from '../store.js'
+import { appendEvent, boardFile, load, readAllEvents, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import {
   COVER_VERSION_UNIT_ID, ensureFirstVersion, isCoverVersionUnitId, isFileArtifactOutput, isSafeVersionId,
-  listVersions, readVersionBytes, rollbackVersion, updateVersionNote, versionsDir, versionsOverview,
+  listVersions, readVersionBytes, rollbackVersion, updateVersionNote, VERSION_OUTCOMES, versionsDir, versionsOverview,
+  type NodeVersionStat, type VersionOutcome,
 } from '../versions.js'
 import {
   coverVersionOverviewStat, ensureInitialCoverVersion, listCoverVersions,
@@ -40,6 +41,173 @@ import { effectiveFormOf, scenarioOfBoard } from './units-form-files.js'
 
 export interface VersionsCtx {
   deps: RouteDeps
+}
+
+const SYSTEM_AI_DEFAULT_NOTES = new Set(['AI 对话修订', 'AI 修订 SVG', 'AI 修订表格'])
+
+/**
+ * 依据 `.plan-board/events.jsonl` 中 `board_saved.actor` 字段推断历史写盘来源：
+ *  - 导入类优先返回 `'import'`；
+ *  - AI 工具/修订/续跑返回 `'ai'`；
+ *  - 人工操作前缀 `human:` 返回 `'manual'`；
+ *  - 其余未知值返回 `undefined`。
+ */
+export function classifyBoardSavedActor(actor: string | undefined): 'ai' | 'import' | 'manual' | undefined {
+  const a = (actor ?? '').trim()
+  if (a === '') return undefined
+  if (
+    a === 'solution:import_create'
+    || a === 'chat:tool-import-project'
+    || a === 'human:import'
+    || a === 'human:kb-replace'
+  ) {
+    return 'import'
+  }
+  if (
+    a === 'solution:edit-svg'
+    || a === 'solution:edit-xlsx'
+    || a === 'solution:revision'
+    || a === 'solution:im-continue'
+    || a.startsWith('chat:tool-')
+  ) {
+    return 'ai'
+  }
+  if (a.startsWith('human:')) return 'manual'
+  return undefined
+}
+
+interface VersionEventIndex {
+  unitMetaByKey: Map<string, { via?: string; source?: string; outcome?: string }>
+  boardSaves: Array<{ tsMs: number; actor: string }>
+}
+
+/**
+ * 在时间窗口 `[verMs - 300, verMs + 4000]` 内匹配与版本归档时间 `versionAtIso` 紧邻的 `board_saved.actor`。
+ * 因 `archiveVersion` 先取 `at`、`save()` 紧接着写 `board_saved.ts`，优先选取 `tsMs >= verMs - 50` 内时间差最小的一条；
+ * 若该子区间无记录，再取窗口内 `Math.abs(tsMs - verMs)` 最小的一条。
+ */
+export function matchClosestBoardSavedActor(
+  boardSaves: readonly { tsMs: number; actor: string }[],
+  versionAtIso: string | undefined,
+): string | undefined {
+  const verMs = Date.parse(versionAtIso ?? '')
+  if (!Number.isFinite(verMs) || boardSaves.length === 0) return undefined
+  const minMs = verMs - 300
+  const prefMinMs = verMs - 50
+  const maxMs = verMs + 4000
+
+  let bestPrefActor: string | undefined
+  let bestPrefDiff = Infinity
+  let bestAnyActor: string | undefined
+  let bestAnyDiff = Infinity
+
+  for (const item of boardSaves) {
+    if (item.tsMs < minMs) continue
+    if (item.tsMs > maxMs) break
+    const diff = Math.abs(item.tsMs - verMs)
+    if (item.tsMs >= prefMinMs) {
+      if (diff < bestPrefDiff) {
+        bestPrefDiff = diff
+        bestPrefActor = item.actor
+      }
+    }
+    if (diff < bestAnyDiff) {
+      bestAnyDiff = diff
+      bestAnyActor = item.actor
+    }
+  }
+  return bestPrefActor ?? bestAnyActor
+}
+
+/**
+ * 存量历史版本 `outcome === 'manual'` 零写盘只读兼容推断：
+ *  - 仅在 `rawOutcome === 'manual'` 时结合 `events.jsonl`（`unit_version` + `board_saved.actor`）与备注语义纠偏；
+ *  - 绝不改写磁盘旧 `index.json`。
+ */
+export function inferHistoricalVersionOutcome(
+  rawOutcome: VersionOutcome,
+  note: string | undefined,
+  eventMeta?: { via?: string; source?: string; outcome?: string; boardSavedActor?: string },
+): VersionOutcome {
+  if (rawOutcome !== 'manual') return rawOutcome
+  const via = typeof eventMeta?.via === 'string' ? eventMeta.via.trim() : ''
+  const source = typeof eventMeta?.source === 'string' ? eventMeta.source.trim() : ''
+  const evOutcome = typeof eventMeta?.outcome === 'string' ? eventMeta.outcome.trim() : ''
+  const cleanNote = typeof note === 'string' ? note.trim() : ''
+  if (
+    evOutcome === 'ai'
+    || via === 'host-tool'
+    || via === 'host-tool-batch'
+    || via === 'create-node'
+    || SYSTEM_AI_DEFAULT_NOTES.has(cleanNote)
+  ) {
+    return 'ai'
+  }
+  if (
+    evOutcome === 'import'
+    || source === 'kb-replace'
+    || via === 'knowledge_replace'
+    || cleanNote.startsWith('导入方案：')
+  ) {
+    return 'import'
+  }
+  const actorOutcome = classifyBoardSavedActor(eventMeta?.boardSavedActor)
+  if (actorOutcome === 'ai' || actorOutcome === 'import') return actorOutcome
+  if (actorOutcome === 'manual') return 'manual'
+  return rawOutcome
+}
+
+/** 一次性从 `events.jsonl` 提取 `unit_version` 元数据与按时间戳升序排列的 `board_saved` 列表（无文件或坏行零报错回退） */
+function buildVersionEventIndex(project: string): VersionEventIndex {
+  const unitMetaByKey = new Map<string, { via?: string; source?: string; outcome?: string }>()
+  const boardSaves: Array<{ tsMs: number; actor: string }> = []
+  let events: ReturnType<typeof readAllEvents>
+  try {
+    events = readAllEvents(project)
+  } catch {
+    return { unitMetaByKey, boardSaves }
+  }
+  for (const ev of events) {
+    if (ev == null) continue
+    if (ev.kind === 'unit_version') {
+      const id = typeof ev.id === 'string' ? ev.id.trim() : ''
+      const n = typeof ev.n === 'number' && Number.isInteger(ev.n) && ev.n >= 1 ? ev.n : 0
+      if (id === '' || n < 1) continue
+      const via = typeof ev.via === 'string' && ev.via.trim() !== '' ? ev.via.trim() : undefined
+      const source = typeof ev.source === 'string' && ev.source.trim() !== '' ? ev.source.trim() : undefined
+      const outcome = typeof ev.outcome === 'string' && ev.outcome.trim() !== '' ? ev.outcome.trim() : undefined
+      if (via === undefined && source === undefined && outcome === undefined) continue
+      const key = `${id}#${n}`
+      const prev = unitMetaByKey.get(key)
+      unitMetaByKey.set(key, {
+        via: via ?? prev?.via,
+        source: source ?? prev?.source,
+        outcome: outcome ?? prev?.outcome,
+      })
+      continue
+    }
+    if (ev.kind === 'board_saved') {
+      const actor = typeof ev.actor === 'string' ? ev.actor.trim() : ''
+      const tsMs = typeof ev.ts === 'string' ? Date.parse(ev.ts) : NaN
+      if (actor !== '' && Number.isFinite(tsMs)) {
+        boardSaves.push({ tsMs, actor })
+      }
+    }
+  }
+  boardSaves.sort((a, b) => a.tsMs - b.tsMs)
+  return { unitMetaByKey, boardSaves }
+}
+
+/** 对总览节点列表只读套用历史来源纠偏（供 `/versions/overview` 与 `solution_versions(action="overview")` 复用） */
+export function inferOverviewNodesOutcomes(project: string, nodes: readonly NodeVersionStat[]): NodeVersionStat[] {
+  const eventIndex = buildVersionEventIndex(project)
+  return nodes.map((node) => {
+    if (node.lastOutcome !== 'manual') return node
+    const evMeta = node.current > 0 ? eventIndex.unitMetaByKey.get(`${node.id}#${node.current}`) : undefined
+    const boardSavedActor = matchClosestBoardSavedActor(eventIndex.boardSaves, node.lastAt)
+    const inferred = inferHistoricalVersionOutcome('manual', node.lastNote, { ...evMeta, boardSavedActor })
+    return inferred === node.lastOutcome ? node : { ...node, lastOutcome: inferred }
+  })
 }
 
 export interface MergeNodeChangeItem {
@@ -349,6 +517,7 @@ export async function listProjectUnitVersions(project: string, id: string): Prom
       }
     }
     const list = listVersions(project, id)
+    const eventIndex = buildVersionEventIndex(project)
     return {
       ok: true as const,
       id,
@@ -358,13 +527,24 @@ export async function listProjectUnitVersions(project: string, id: string): Prom
       isForm: node.form != null,
       current: node.outputVersion?.n ?? list.current,
       confirmed: node.confirmedVersion ?? null,
-      versions: list.versions.map((v) => ({
-        n: v.n, sha1: v.sha1, bytes: v.bytes, at: v.at, attempt: v.attempt, outcome: v.outcome,
-        ...(v.note !== undefined ? { note: v.note } : {}),
-        ...(v.mediaSnapshots != null && v.mediaSnapshots.length > 0
-          ? { mediaSnapshots: v.mediaSnapshots.map((m) => ({ rel: m.rel, sha1: m.sha1 })) }
-          : {}),
-      })),
+      versions: list.versions.map((v) => {
+        const evMeta = eventIndex.unitMetaByKey.get(`${id}#${v.n}`)
+        const boardSavedActor = v.outcome === 'manual'
+          ? matchClosestBoardSavedActor(eventIndex.boardSaves, v.at)
+          : undefined
+        return {
+          n: v.n,
+          sha1: v.sha1,
+          bytes: v.bytes,
+          at: v.at,
+          attempt: v.attempt,
+          outcome: inferHistoricalVersionOutcome(v.outcome, v.note, { ...evMeta, boardSavedActor }),
+          ...(v.note !== undefined ? { note: v.note } : {}),
+          ...(v.mediaSnapshots != null && v.mediaSnapshots.length > 0
+            ? { mediaSnapshots: v.mediaSnapshots.map((m) => ({ rel: m.rel, sha1: m.sha1 })) }
+            : {}),
+        }
+      }),
     }
   })
 }
@@ -432,6 +612,14 @@ export async function readProjectUnitVersion(project: string, id: string, n: num
     const r = readVersionBytes(project, id, n)
     if (!r.ok) return { ok: false as const, status: 404, error: r.error }
     const isBinary = isFileArtifactOutput(node.output) || r.bytes.includes(0)
+    const eventIndex = buildVersionEventIndex(project)
+    const evMeta = eventIndex.unitMetaByKey.get(`${id}#${r.entry.n}`)
+    const boardSavedActor = r.entry.outcome === 'manual'
+      ? matchClosestBoardSavedActor(eventIndex.boardSaves, r.entry.at)
+      : undefined
+    const inferredOutcome = (VERSION_OUTCOMES as readonly string[]).includes(r.entry.outcome)
+      ? inferHistoricalVersionOutcome(r.entry.outcome, r.entry.note, { ...evMeta, boardSavedActor })
+      : r.entry.outcome
     return {
       ok: true as const,
       binary: isBinary,
@@ -439,7 +627,7 @@ export async function readProjectUnitVersion(project: string, id: string, n: num
       sha1: r.entry.sha1,
       bytes: r.entry.bytes,
       at: r.entry.at,
-      outcome: r.entry.outcome,
+      outcome: inferredOutcome,
       ...(r.entry.note !== undefined ? { note: r.entry.note } : {}),
       output: node.output,
       ...(isBinary ? {} : { text: r.bytes.toString('utf8') }),
@@ -634,6 +822,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         try {
           const loaded = load(project)
           const ov = versionsOverview(project, loaded.board)
+          const inferredNodes = inferOverviewNodesOutcomes(project, ov.nodes)
           const coverStat = coverVersionOverviewStat(project)
           const coverNode = {
             id: COVER_VERSION_UNIT_ID,
@@ -659,7 +848,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             ok: true,
             version: loaded.board.version,
             errors: loaded.errors,
-            nodes: [coverNode, ...ov.nodes],
+            nodes: [coverNode, ...inferredNodes],
             totalVersions: ov.totalVersions + coverStat.count,
             totalBytes: ov.totalBytes + coverStat.bytes,
           })
@@ -931,7 +1120,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
         if (!r.ok) return sendErr(res, r.status, r.error)
         if (r.binary) {
           return sendJson(res, 200, {
-            ok: true, binary: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, output: r.output,
+            ok: true, binary: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, outcome: r.outcome, output: r.output,
           })
         }
         if (r.isCover === true) {
@@ -966,7 +1155,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           })
         }
         return sendJson(res, 200, {
-          ok: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, text: r.text ?? '',
+          ok: true, n: r.n, sha1: r.sha1, bytes: r.bytes, at: r.at, outcome: r.outcome, text: r.text ?? '',
         })
       },
     },

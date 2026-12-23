@@ -1224,7 +1224,7 @@ export async function applyRevisionItem(opts: {
           if (node.status === 'doing') { archiveErr = '节点已被其他任务占用（doing）'; return }
           const noteSummary = (summary || latestItem.title || '').trim().slice(0, 60)
           const revNote = '意见修订 · ' + latestItem.code + (noteSummary !== '' ? '：' + noteSummary : '')
-          const arch = archiveVersion(projectDir, node, 'manual', node.attempts ?? 0, { note: revNote })
+          const arch = archiveVersion(projectDir, node, 'ai', node.attempts ?? 0, { note: revNote })
           if (!arch.ok) {
             archiveErr = arch.error ?? '归档新版本失败'
             return

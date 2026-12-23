@@ -13,7 +13,7 @@ import type { Scenario } from '../scenario.js'
 import { notesOfEvents } from '../packet.js'
 import type { RenderNote } from '../render.js'
 import { clearDialog, inflight, requestAbort, requestUnitAbort } from '../control.js'
-import { clearAllPluginSessions, pluginSessionRoleOf, registerPluginSession, unregisterPluginSession } from '../host-isolation.js'
+import { clearAllPluginSessions, clearScopedAgentLlmTarget, getScopedAgentLlmTarget, pluginSessionRoleOf, registerPluginSession, unregisterPluginSession, type ScopedAgentLlmTargetRef } from '../host-isolation.js'
 import { clearImChatGuard, clearReadScope, imChatGuardOf, readScopeOf } from '../readscope.js'
 import { HOME_IM_SCOPE } from '../imstore.js'
 import type { AuditCheck } from '../aicheck.js'
@@ -23,8 +23,8 @@ import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
 import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachOutcome } from '../attach.js'
-import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory } from '../session-diag.js'
-import { costOf, isPeak, priceTierOf } from '../usage.js'
+import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory, type ImModelErrorSource } from '../session-diag.js'
+import { estimateCallCost, normalizeModelRoute } from '../usage.js'
 import { normalizeWorkspacePath } from '../workspaces.js'
 
 export interface DriverDeps {
@@ -108,9 +108,128 @@ export function agentOptionsOf(
   }
 }
 
+interface HostLlmCatalogServiceLike {
+  listProviders?: () => Promise<Array<{ id?: unknown } | string>> | Array<{ id?: unknown } | string>
+  listModels?: (providerId: string) => Promise<Array<{ id?: unknown } | string>> | Array<{ id?: unknown } | string>
+  resolveModelInfo?: (provider: string, model: string) => Promise<unknown> | unknown
+}
+
+interface LlmCatalogCacheEntry {
+  at: number
+  /** modelIdLower -> 宿主原始 providerId 列表 */
+  providersByModelLower: Map<string, string[]>
+  /** providerIdLower -> 该渠道下所有 modelIdLower 集合 */
+  modelsByProviderLower: Map<string, Set<string>>
+}
+
+const LLM_CATALOG_CACHE_TTL_MS = 30_000
+const llmCatalogCache = new WeakMap<object, LlmCatalogCacheEntry>()
+
+function withLlmTimeout<T>(work: () => Promise<T> | T, timeoutMs = 2000): Promise<T> {
+  return new Promise<T>((resolveP, rejectP) => {
+    let done = false
+    const t = setTimeout(() => {
+      if (!done) { done = true; rejectP(new Error('llm service timeout')) }
+    }, timeoutMs)
+    if (typeof (t as { unref?: () => void }).unref === 'function') {
+      (t as { unref: () => void }).unref()
+    }
+    Promise.resolve()
+      .then(work)
+      .then(
+        (v) => { if (!done) { done = true; clearTimeout(t); resolveP(v) } },
+        (e) => { if (!done) { done = true; clearTimeout(t); rejectP(e) } },
+      )
+  })
+}
+
+async function getHostLlmCatalogIndex(llm: HostLlmCatalogServiceLike): Promise<LlmCatalogCacheEntry | null> {
+  if (typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') return null
+  const now = Date.now()
+  const cached = llmCatalogCache.get(llm)
+  if (cached != null && now - cached.at < LLM_CATALOG_CACHE_TTL_MS) {
+    return cached
+  }
+  let rawProviders: unknown
+  try {
+    rawProviders = await withLlmTimeout(() => llm.listProviders!())
+  } catch {
+    return null
+  }
+  if (!Array.isArray(rawProviders) || rawProviders.length === 0) return null
+
+  const providerIds: string[] = []
+  const seenProv = new Set<string>()
+  for (const item of rawProviders) {
+    const pid = typeof item === 'string'
+      ? item.trim()
+      : (item != null && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'
+        ? String((item as { id: string }).id).trim()
+        : '')
+    if (pid === '' || seenProv.has(pid.toLowerCase())) continue
+    seenProv.add(pid.toLowerCase())
+    providerIds.push(pid)
+  }
+  if (providerIds.length === 0) return null
+
+  const settled = await Promise.allSettled(
+    providerIds.map(async (pid) => {
+      const list = await withLlmTimeout(() => llm.listModels!(pid))
+      return { pid, list: Array.isArray(list) ? list : [] }
+    }),
+  )
+  const providersByModelLower = new Map<string, string[]>()
+  const modelsByProviderLower = new Map<string, Set<string>>()
+  for (const res of settled) {
+    if (res.status !== 'fulfilled') continue
+    const { pid, list } = res.value
+    const pLower = pid.toLowerCase()
+    let mSet = modelsByProviderLower.get(pLower)
+    if (mSet == null) {
+      mSet = new Set<string>()
+      modelsByProviderLower.set(pLower, mSet)
+    }
+    for (const m of list) {
+      const mid = typeof m === 'string'
+        ? m.trim()
+        : (m != null && typeof m === 'object' && typeof (m as { id?: unknown }).id === 'string'
+          ? String((m as { id: string }).id).trim()
+          : '')
+      if (mid === '') continue
+      const mLower = mid.toLowerCase()
+      mSet.add(mLower)
+      let owners = providersByModelLower.get(mLower)
+      if (owners == null) {
+        owners = []
+        providersByModelLower.set(mLower, owners)
+      }
+      if (!owners.includes(pid)) owners.push(pid)
+    }
+  }
+  const entry: LlmCatalogCacheEntry = { at: Date.now(), providersByModelLower, modelsByProviderLower }
+  llmCatalogCache.set(llm, entry)
+  return entry
+}
+
+async function resolveModelInfoSafe(
+  llm: HostLlmCatalogServiceLike,
+  provider: string,
+  model: string,
+): Promise<unknown | null> {
+  if (typeof llm.resolveModelInfo !== 'function') return null
+  try {
+    const info = await withLlmTimeout(() => llm.resolveModelInfo!(provider, model))
+    return info != null && typeof info === 'object' ? info : null
+  } catch {
+    return null
+  }
+}
+
 /**
- * 异步模型能力校验封装（Prompt 159 & Prompt 505）：派工前按角色解析生效模型并向宿主 `llm.resolveModelInfo`
- * 核对目标模型的推理等级能力，自动防御不支持推理等级的模型（严格省略 `reasoningEffort` 键）或不兼容的档位。
+ * 异步模型能力校验封装（Prompt 159 / Prompt 505 / Prompt 513）：
+ * 1. 按四级优先级（`unit > roles[role] > defaultModel > startupDefault`）解析生效模型；
+ * 2. 结合宿主 `llm` 模型目录（30s TTL 进程内缓存）自动反查修正错配或缺失的 `provider`；
+ * 3. 基于修正后的 `(provider, model)` 调 `llm.resolveModelInfo` 校验 `reasoning.efforts`，防御不兼容档位。
  */
 export async function resolveAgentOptionsOf(
   deps: DriverDeps,
@@ -124,28 +243,49 @@ export async function resolveAgentOptionsOf(
     reasoningEffort: resolved.effectiveReasoningEffort,
   }
   const rawEffort = resolved.explicitReasoningEffort
-  const llm = deps.resolve('llm') as {
-    resolveModelInfo?: (provider: string, model: string) => Promise<unknown> | unknown
-  } | undefined
-  if (llm == null || typeof llm.resolveModelInfo !== 'function') return base
+  const llm = deps.resolve('llm') as HostLlmCatalogServiceLike | undefined
+  if (llm == null) return base
 
-  let info: unknown
-  try {
-    info = await new Promise<unknown>((resolveP, rejectP) => {
-      let done = false
-      const t = setTimeout(() => {
-        if (!done) { done = true; rejectP(new Error('resolveModelInfo timeout')) }
-      }, 2000)
-      Promise.resolve()
-        .then(() => llm.resolveModelInfo!(base.provider, base.model))
-        .then(
-          (v) => { if (!done) { done = true; clearTimeout(t); resolveP(v) } },
-          (e) => { if (!done) { done = true; clearTimeout(t); rejectP(e) } },
-        )
-    })
-  } catch {
-    return base
+  let info: unknown | null = null
+  if (base.model !== '') {
+    const catalog = await getHostLlmCatalogIndex(llm)
+    const modelLower = base.model.trim().toLowerCase()
+    const provLower = base.provider.trim().toLowerCase()
+    const catalogOwners = catalog?.providersByModelLower.get(modelLower) ?? []
+    const catalogCurOwns = provLower !== '' && catalog?.modelsByProviderLower.get(provLower)?.has(modelLower) === true
+
+    if (catalog != null && !catalogCurOwns && catalogOwners.length > 0) {
+      const fromProvider = base.provider
+      const toProvider = catalogOwners[0]
+      if (toProvider !== '' && toProvider.toLowerCase() !== provLower) {
+        base.provider = toProvider
+        deps.log('auto-healed model provider from host llm catalog', {
+          model: base.model,
+          fromProvider,
+          toProvider,
+        })
+      }
+      info = await resolveModelInfoSafe(llm, base.provider, base.model)
+    } else {
+      info = await resolveModelInfoSafe(llm, base.provider, base.model)
+      if (info == null && catalogOwners.length > 0) {
+        const alt = catalogOwners.find((p) => p.toLowerCase() !== provLower)
+        if (alt != null && alt !== '') {
+          const fromProvider = base.provider
+          base.provider = alt
+          deps.log('auto-healed model provider from host llm catalog', {
+            model: base.model,
+            fromProvider,
+            toProvider: alt,
+          })
+          info = await resolveModelInfoSafe(llm, base.provider, base.model)
+        }
+      }
+    }
+  } else {
+    info = await resolveModelInfoSafe(llm, base.provider, base.model)
   }
+
   if (info == null || typeof info !== 'object') return base
   const rec = info as { reasoning?: { efforts?: unknown[]; defaultEffort?: unknown } | null }
   const reasoning = rec.reasoning
@@ -1140,6 +1280,7 @@ export interface LiveProgressEntry {
   cost?: number
   tokPerSec: number
   turns?: number
+  provider?: string
   model?: string
   reasoningEffort?: string
   alert?: LiveProgressAlert
@@ -1157,6 +1298,7 @@ export interface ActiveChildMeta {
   unitId?: string
   threadId: string
   role: 'write' | 'review' | 'idea'
+  expectedProvider?: string
   expectedModel?: string
   expectedReasoningEffort?: string
   deps: DriverDeps
@@ -1170,6 +1312,10 @@ export interface ActiveChildMeta {
   abortedBySentinel?: boolean
   /** 是否已收到宿主真实 step/start 事件（收到后禁止用并行 toolCalls 虚增 step） */
   hasStepEvents?: boolean
+  /** 当前轮次内的步数（turn/start 重置为 0，用于单轮空转检测，避免跨轮累计误报） */
+  turnSteps?: number
+  /** 当前轮次内工具回报步数（无 step/start 兜底，turn/start 重置为 0） */
+  turnToolSteps?: number
   /** 当前步流式 tool-call-delta 按块键缓存的工具名（后续 delta 可能省略 name） */
   streamingToolNames?: Record<string, string>
   /** 上次 assistant/chunk 推送 SSE 的时间戳（用于 400ms 节流） */
@@ -1183,7 +1329,7 @@ const liveChildOwner = new Map<string, { projectKey: string; unitId?: string }>(
 const liveProgressStamp = new Map<string, number>()
 
 export interface ImPushEvent {
-  type: 'progress' | 'alert' | 'message' | 'thread_updated' | 'done'
+  type: 'progress' | 'alert' | 'message' | 'thread_updated' | 'done' | 'error'
   project: string
   threadId?: string
   unitId?: string
@@ -1201,12 +1347,20 @@ export interface ImPushEvent {
   updatedAt: number
 }
 
+export interface ImAgentOptionsSnapshot {
+  provider: string
+  model: string
+  reasoningEffort?: ReasoningEffort
+}
+
 export interface ImAgentHandleEntry {
   agent: unknown
   dispose?: () => Promise<void>
   projectKey?: string
   threadId?: string
   lastUsedAt?: number
+  agentOptions?: ImAgentOptionsSnapshot
+  llmTargetRef?: ScopedAgentLlmTargetRef
 }
 
 export const DEFAULT_MAX_IM_HANDLES = 10
@@ -1217,7 +1371,13 @@ const imPendingMessages = new Map<string, ChatMessageItem[]>()
 export const imAgentHandles = new Map<string, ImAgentHandleEntry>()
 export const imActiveSessions = new Set<string>()
 export const imAbortedSessions = new Set<string>()
+export interface ImSessionErrorMeta {
+  atMs: number
+  source?: ImModelErrorSource
+}
+
 export const imSessionErrors = new Map<string, string>()
+export const imSessionErrorMeta = new Map<string, ImSessionErrorMeta>()
 
 function normalizeImScopeProjectKey(project?: string): string | undefined {
   const raw = String(project ?? '').trim()
@@ -1276,10 +1436,18 @@ export function hasActiveImSessionForProject(projectDir: string): boolean {
   return false
 }
 
-/** 登记或刷新交互型 IM / 节点追问内存会话句柄及其活跃时间与归属作用域 */
+/** 登记或刷新交互型 IM / 节点追问内存会话句柄及其活跃时间、模型配置与归属作用域 */
 export function touchImAgentHandle(
   sessionId: string,
-  entry: { agent: unknown; dispose?: () => Promise<void>; project?: string; threadId?: string; now?: number },
+  entry: {
+    agent: unknown
+    dispose?: () => Promise<void>
+    project?: string
+    threadId?: string
+    now?: number
+    agentOptions?: ImAgentOptionsSnapshot
+    llmTargetRef?: ScopedAgentLlmTargetRef
+  },
 ): void {
   const sid = String(sessionId ?? '').trim()
   if (sid === '') return
@@ -1287,12 +1455,16 @@ export function touchImAgentHandle(
   const normalizedProject = normalizeImScopeProjectKey(entry.project) ?? prev?.projectKey
   const threadId = String(entry.threadId ?? '').trim() || prev?.threadId
   const dispose = entry.dispose ?? prev?.dispose
+  const agentOptions = entry.agentOptions ?? prev?.agentOptions
+  const llmTargetRef = entry.llmTargetRef ?? prev?.llmTargetRef
   const lastUsedAt = typeof entry.now === 'number' && Number.isFinite(entry.now) ? entry.now : Date.now()
   imAgentHandles.set(sid, {
     agent: entry.agent,
     ...(dispose != null ? { dispose } : {}),
     ...(normalizedProject != null ? { projectKey: normalizedProject } : {}),
     ...(threadId != null ? { threadId } : {}),
+    ...(agentOptions != null ? { agentOptions } : {}),
+    ...(llmTargetRef != null ? { llmTargetRef } : {}),
     lastUsedAt,
   })
 }
@@ -1306,12 +1478,14 @@ export async function disposeImSessionHandle(sessionId: string, timeoutMs = 5000
     || imActiveSessions.has(sid)
     || imAbortedSessions.has(sid)
     || imSessionErrors.has(sid)
+    || imSessionErrorMeta.has(sid)
     || imPendingMessages.has(sid)
     || activeChildMeta.has(sid)
     || liveProgressByChild.has(sid)
     || imChatGuardOf(sid) != null
     || readScopeOf(sid) != null
     || pluginSessionRoleOf(sid) != null
+    || getScopedAgentLlmTarget(sid) != null
   if (!hasState) return false
 
   imAgentHandles.delete(sid)
@@ -1350,9 +1524,11 @@ export async function disposeImSessionHandle(sessionId: string, timeoutMs = 5000
   imActiveSessions.delete(sid)
   imAbortedSessions.delete(sid)
   imSessionErrors.delete(sid)
+  imSessionErrorMeta.delete(sid)
   imPendingMessages.delete(sid)
   clearImChatGuard(sid)
   clearReadScope(sid)
+  clearScopedAgentLlmTarget(sid)
   unregisterPluginSession(sid)
   unregisterLiveChild(sid)
   return true
@@ -1373,6 +1549,9 @@ export async function disposeImHandlesForProject(project: string): Promise<numbe
     if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
   }
   for (const sid of imSessionErrors.keys()) {
+    if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
+  }
+  for (const sid of imSessionErrorMeta.keys()) {
     if (sessionBelongsToProject(sid, targetPk)) targetSids.add(sid)
   }
   for (const sid of imPendingMessages.keys()) {
@@ -1479,16 +1658,48 @@ export async function evictIdleImHandles(opts?: {
   return evicted
 }
 
+/** 写入会话最近一次内存错误及轻量元数据（用于识别并自愈矛盾的 empty_reply） */
+export function setImSessionError(
+  sessionId: string,
+  message: string,
+  meta?: { atMs?: number; source?: ImModelErrorSource },
+): void {
+  const sid = sessionId.trim()
+  if (sid === '') return
+  if (message === '') {
+    imSessionErrors.delete(sid)
+    imSessionErrorMeta.delete(sid)
+    return
+  }
+  imSessionErrors.set(sid, message)
+  const atMs = typeof meta?.atMs === 'number' && Number.isFinite(meta.atMs) && meta.atMs > 0
+    ? meta.atMs
+    : Date.now()
+  imSessionErrorMeta.set(sid, {
+    atMs,
+    ...(meta?.source != null ? { source: meta.source } : {}),
+  })
+}
+
 /** 供 `/im/messages` 读取会话最近一次异步调用失败原因（下次重新发送时自动清空） */
 export function getImSessionError(sessionId: string): string {
   const sid = sessionId.trim()
   return sid === '' ? '' : (imSessionErrors.get(sid) ?? '')
 }
 
-/** 清空会话最近一次内存错误记录 */
+/** 读取会话最近一次内存错误伴随元数据 */
+export function getImSessionErrorMeta(sessionId: string): ImSessionErrorMeta | null {
+  const sid = sessionId.trim()
+  return sid === '' ? null : (imSessionErrorMeta.get(sid) ?? null)
+}
+
+/** 清空会话最近一次内存错误记录及伴随元数据 */
 export function clearImSessionError(sessionId: string): void {
   const sid = sessionId.trim()
-  if (sid !== '') imSessionErrors.delete(sid)
+  if (sid !== '') {
+    imSessionErrors.delete(sid)
+    imSessionErrorMeta.delete(sid)
+  }
 }
 
 /**
@@ -1770,6 +1981,8 @@ export function registerLiveChild(
     totalGenMs: 0,
     totalGenOut: 0,
     hasStepEvents: false,
+    turnSteps: 0,
+    turnToolSteps: 0,
   })
   if (meta.unitId != null && meta.unitId !== '' && meta.role === 'write') {
     unitAlertByKey.delete(unitAlertKey(meta.project, meta.unitId))
@@ -1790,6 +2003,7 @@ export function registerLiveChild(
     outputTokens: 0,
     tokPerSec: 0,
     turns: 1,
+    ...(meta.expectedProvider != null && meta.expectedProvider !== '' ? { provider: meta.expectedProvider } : {}),
     ...(meta.expectedModel != null && meta.expectedModel !== '' ? { model: meta.expectedModel } : {}),
     ...(meta.expectedReasoningEffort != null && meta.expectedReasoningEffort !== '' ? { reasoningEffort: meta.expectedReasoningEffort } : {}),
   })
@@ -1892,6 +2106,23 @@ function clearLiveProgressAlertsForUnit(
   return cleared
 }
 
+/** 按 sessionId 清除实时内存态中的会话告警（非活跃会话无残留告警时一并回收条目） */
+export function clearSessionAlert(sessionId: string, opts?: { onlyNonAbort?: boolean }): boolean {
+  const cid = String(sessionId ?? '').trim()
+  if (cid === '') return false
+  const entry = liveProgressByChild.get(cid)
+  if (entry == null || entry.alert == null) return false
+  if (opts?.onlyNonAbort === true && entry.alert.shouldAbort) return false
+  delete entry.alert
+  if (!activeChildMeta.has(cid)) {
+    liveProgressByChild.delete(cid)
+    liveChildOwner.delete(cid)
+  } else {
+    liveProgressByChild.set(cid, entry)
+  }
+  return true
+}
+
 export function clearUnitAlert(project: string, unitId: string): void {
   unitAlertByKey.delete(unitAlertKey(project, unitId))
   clearLiveProgressAlertsForUnit(projectKey(project), unitId, false)
@@ -1988,6 +2219,24 @@ export function pruneImPendingMessages(key: string, persistedMessages: readonly 
   const matched = matchPendingToPersisted(persistedMessages, list)
   if (matched.size === 0) return
   const next = list.filter((_, idx) => !matched.has(idx))
+  if (next.length === 0) imPendingMessages.delete(key)
+  else imPendingMessages.set(key, next)
+}
+
+/**
+ * Prompt 510：在会话空闲、开启新回合之前清空仍残留的旧回合 `im-a-*` 兜底消息
+ * 以及早于当前时刻超过 5 秒的陈旧残留项，防止旧幽灵项带入新一轮。
+ */
+export function pruneStaleIdleImPendingMessages(key: string, nowMs = Date.now()): void {
+  if (key === '') return
+  const list = imPendingMessages.get(key)
+  if (list == null || list.length === 0) return
+  const next = list.filter((m) => {
+    if (m.role === 'assistant' && m.id.startsWith('im-a-')) return false
+    const ms = m.at !== '' ? Date.parse(m.at) : NaN
+    if (Number.isFinite(ms) && nowMs - ms > 5000) return false
+    return true
+  })
   if (next.length === 0) imPendingMessages.delete(key)
   else imPendingMessages.set(key, next)
 }
@@ -2408,12 +2657,16 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
     updatedAt: now,
   })
 
+  meta.turnToolSteps = (meta.turnToolSteps ?? 0) + 1
+  const spinCheckStep = meta.hasStepEvents === true
+    ? (meta.turnSteps ?? 0)
+    : (meta.turnToolSteps ?? entry.step)
   const alert = inspectToolResultAnomaly({
     toolName,
     resultText,
     isError,
     errorCode,
-    step: entry.step,
+    step: spinCheckStep > 0 ? spinCheckStep : undefined,
     cwd: cwd || undefined,
     projectDir: meta.project,
     readscopeDenials: meta.readscopeDenials,
@@ -2462,11 +2715,20 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
   if (type === 'turn/start') {
     const t = typeof data.turn === 'number' && Number.isFinite(data.turn) ? Math.floor(data.turn) : ((entry.turns ?? 0) + 1)
     entry.turns = t
+    meta.turnSteps = 0
+    meta.turnToolSteps = 0
+    meta.readscopeDenials = 0
+    meta.consecutiveToolErrors = 0
+    meta.lastErrorTool = ''
     meta.streamingToolNames = undefined
+    if (entry.alert != null && !entry.alert.shouldAbort) {
+      delete entry.alert
+    }
     entry.updatedAt = now
     changed = true
   } else if (type === 'step/start') {
     meta.hasStepEvents = true
+    meta.turnSteps = (meta.turnSteps ?? 0) + 1
     meta.streamingToolNames = undefined
     const s = typeof data.step === 'number' && Number.isFinite(data.step) ? Math.floor(data.step) : (entry.step + 1)
     entry.step = Math.max(entry.step + 1, s)
@@ -2474,7 +2736,7 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     entry.updatedAt = now
     changed = true
     const spinAlert = inspectToolResultAnomaly({
-      step: entry.step,
+      step: meta.turnSteps,
       projectDir: meta.project,
       recentTools: entry.recentTools,
       toolCounts: entry.toolCounts,
@@ -2516,10 +2778,30 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
       cwd: (data.meta as { cwd?: unknown } | undefined)?.cwd,
     })
     return
+  } else if (type === 'subagent/descriptor') {
+    const p = typeof data.agentProvider === 'string'
+      ? data.agentProvider.trim()
+      : (typeof data.provider === 'string' ? data.provider.trim() : '')
+    const m = typeof data.agentModel === 'string'
+      ? data.agentModel.trim()
+      : (typeof data.model === 'string' ? data.model.trim() : '')
+    if (p !== '') entry.provider = p
+    if (m !== '') entry.model = m
+    liveProgressByChild.set(cid, entry)
+    return
+  } else if (type === 'request/context') {
+    const p = typeof data.provider === 'string' ? data.provider.trim() : ''
+    const m = typeof data.model === 'string' ? data.model.trim() : ''
+    if (p !== '') entry.provider = p
+    if (m !== '') entry.model = m
+    liveProgressByChild.set(cid, entry)
+    return
   } else if (type === 'request/header') {
-    const cfg = (data.header as { config?: { model?: unknown; reasoningEffort?: unknown } } | undefined)?.config
+    const cfg = (data.header as { config?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } } | undefined)?.config
+    const actProvider = typeof cfg?.provider === 'string' ? cfg.provider.trim() : (typeof data.provider === 'string' ? data.provider.trim() : '')
     const actModel = typeof cfg?.model === 'string' ? cfg.model.trim() : ''
     const actEffort = typeof cfg?.reasoningEffort === 'string' ? cfg.reasoningEffort.trim() : ''
+    if (actProvider !== '') entry.provider = actProvider
     if (actModel !== '') entry.model = actModel
     if (actEffort !== '') entry.reasoningEffort = actEffort
     const mismatch = inspectToolResultAnomaly({
@@ -2603,9 +2885,10 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
       if (ext.messages.length > 0) pruneImPendingMessages(cid, ext.messages)
     } catch { /* 静默降级 */ }
     const msgObj = (data.message != null && typeof data.message === 'object' ? data.message : data) as Record<string, unknown>
-    const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
-      ? String((msgObj.source as { model: string }).model).trim()
-      : ''
+    const msgSource = msgObj.source as { provider?: unknown; model?: unknown } | undefined
+    const srcProvider = typeof msgSource?.provider === 'string' ? msgSource.provider.trim() : ''
+    const srcModel = typeof msgSource?.model === 'string' ? msgSource.model.trim() : ''
+    if (srcProvider !== '') entry.provider = srcProvider
     if (srcModel !== '') entry.model = srcModel
     const u = data.usage as Record<string, unknown> | undefined
     if (u != null && typeof u === 'object') {
@@ -2623,13 +2906,17 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
       if (stepCtx > 0) entry.contextTokens = stepCtx
       else if (tot > 0) entry.contextTokens = tot
       const evTime = typeof inner.time === 'number' && Number.isFinite(inner.time) && inner.time > 0 ? inner.time : now
+      const stepProvider = srcProvider || entry.provider || meta.expectedProvider || ''
       const stepModel = srcModel || entry.model || meta.expectedModel || ''
       const stepInp = (inp + cr + cw + out === 0 && tot > 0) ? tot : inp
-      const stepCost = costOf(
+      const effStepProvider = stepProvider !== ''
+        ? stepProvider
+        : (normalizeModelRoute('', stepModel).providerKey === 'unknown' ? 'deepseek' : '')
+      const stepCost = estimateCallCost(
         { input: stepInp, cacheRead: cr, cacheWrite: cw, output: out },
-        priceTierOf(stepModel),
-        isPeak(evTime),
-      )
+        { provider: effStepProvider, model: stepModel },
+        evTime,
+      ).cost
       if (stepCost > 0) {
         entry.cost = Math.round(((entry.cost ?? 0) + stepCost) * 10000) / 10000
       }

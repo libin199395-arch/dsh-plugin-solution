@@ -10,6 +10,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { diffSegments } from './redline.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 export interface PolishPresetItem {
   id: string
@@ -82,7 +83,7 @@ function usePopoverDrag(popRef: { current: HTMLDivElement | null }): {
   } | null>(null)
 
   const clampPos = (rawLeft: number, rawTop: number): { left: number; top: number } => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vw = getWorkspaceAvailWidth()
     const vh = typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 800
     const rect = popRef.current?.getBoundingClientRect()
     const pw = rect != null && rect.width > 0 ? rect.width : Math.min(460, vw - 16)
@@ -183,7 +184,7 @@ export function PolishPopover(props: PolishPopoverProps): unknown {
     syncTaHeight(inputRef.current)
   }, [instruction, managingPresets])
 
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vw = getWorkspaceAvailWidth()
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800
   const left = Math.max(12, Math.min(props.x, vw - 476))
   const top = Math.max(48, Math.min(props.y, vh - 380))
@@ -491,7 +492,7 @@ export function CommentPopover(props: CommentPopoverProps): unknown {
   const vvMetrics = useVisualViewportMetrics()
   const { dragPos, dragging, headerDragProps } = usePopoverDrag(popRef)
 
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const vw = getWorkspaceAvailWidth()
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800
   const left = Math.max(12, Math.min(props.x, vw - 476))
   const top = Math.max(48, Math.min(props.y, vh - 320))

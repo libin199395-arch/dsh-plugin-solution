@@ -931,7 +931,7 @@ export function coverLinesToOoxml(
       if (line.rows == null || line.rows.length === 0) continue
       const isBorderless = line.borderless === true || line.tableStyle === 'borderless'
       const tblStyle = line.tableStyle ?? (isBorderless ? 'borderless' : (format?.table.style ?? 'grid'))
-      const resolvedCells = line.cells ?? parseTableMerges(line.rows, { auto: false }).cells
+      const resolvedCells = line.cells ?? parseTableMerges(line.rows).cells
       out.push({
         text: '',
         table: {

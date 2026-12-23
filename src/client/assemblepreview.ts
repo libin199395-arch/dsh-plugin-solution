@@ -23,7 +23,7 @@ import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
 import { useMobileNarrow } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
-import { applyHistoryRedo, applyHistoryUndo, countLiteralOccurrences, pushBatchHistory, pushSingleHistory, pushTitleHistory, stripMarkdownBlockMarkers, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
+import { applyHistoryRedo, applyHistoryUndo, countLiteralOccurrences, pushBatchHistory, pushFigureLayoutHistory, pushSingleHistory, pushTitleHistory, sameFigureLayoutState, stripMarkdownBlockMarkers, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { useFormatPainter } from './editor-format-painter.js'
 import { usePaperWheelZoom } from './unified-doc-shell.js'
@@ -196,11 +196,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const lastEffectiveSpecRef = useRef<{
     baseSpec: DocPreviewSpec
     pendingTitles: Record<string, string>
+    pendingFigureLayouts: Record<string, FigureLayoutState>
     projectedRefs: DocPreviewBlock[][]
     blockCount: number
     spec: DocPreviewSpec
   } | null>(null)
   const [loadingInlineNodeId, setLoadingInlineNodeId] = useState<string>('')
+  const [selectedFigureId, setSelectedFigureId] = useState<string>('')
+  const [pendingFigureLayouts, setPendingFigureLayouts] = useState<Record<string, FigureLayoutState>>({})
+  const pendingFigureLayoutsRef = useRef<Record<string, FigureLayoutState>>(pendingFigureLayouts)
+  pendingFigureLayoutsRef.current = pendingFigureLayouts
   const [editingTitle, setEditingTitle] = useState<{
     nodeId: string
     origTitle: string
@@ -493,6 +498,68 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return stripped !== '' ? stripped : raw.trim()
   }
 
+  const getOrigFigureLayout = (nodeId: string): FigureLayoutState => {
+    const blocks = dataRef.current?.spec?.blocks ?? []
+    const blk = blocks.find(
+      (b): b is Extract<DocPreviewBlock, { kind: 'image' }> => b.kind === 'image' && b.sourceNodeId === nodeId && b.sourceBlockIdx == null,
+    )
+    if (blk == null) return {}
+    return {
+      ...(blk.width != null && blk.width > 0 ? { width: blk.width } : {}),
+      ...(blk.align != null ? { align: blk.align } : {}),
+      ...(blk.rotate === 90 || blk.rotate === 180 || blk.rotate === 270 ? { rotate: blk.rotate } : {}),
+    }
+  }
+
+  const stageFigureLayoutEdit = (nodeId: string, patch: Partial<FigureLayoutState>): boolean => {
+    if (nodeId === '') return false
+    const orig = getOrigFigureLayout(nodeId)
+    const cur = pendingFigureLayoutsRef.current[nodeId] ?? orig
+    const nextW = 'width' in patch
+      ? (patch.width != null && Number.isFinite(patch.width) && patch.width > 0 ? Math.round(patch.width * 100) / 100 : undefined)
+      : cur.width
+    const nextAl = 'align' in patch ? patch.align : cur.align
+    const nextRot = 'rotate' in patch
+      ? (patch.rotate === 90 || patch.rotate === 180 || patch.rotate === 270 ? patch.rotate : undefined)
+      : cur.rotate
+    const nextLayout: FigureLayoutState = {
+      ...(nextW != null ? { width: nextW } : {}),
+      ...(nextAl != null ? { align: nextAl } : {}),
+      ...(nextRot != null ? { rotate: nextRot } : {}),
+    }
+    if (sameFigureLayoutState(cur, nextLayout)) return false
+    pushFigureLayoutHistory(undoStackRef.current, nodeId, cur, nextLayout)
+    redoStackRef.current = []
+    const nextPending = { ...pendingFigureLayoutsRef.current }
+    if (sameFigureLayoutState(nextLayout, orig)) {
+      delete nextPending[nodeId]
+    } else {
+      nextPending[nodeId] = nextLayout
+    }
+    pendingFigureLayoutsRef.current = nextPending
+    setPendingFigureLayouts(nextPending)
+    setSaveAllErr((prev) => (prev === '' ? prev : ''))
+    setHistVer((v) => v + 1)
+    return true
+  }
+
+  const applyFigureLayoutChangesFromHistory = (
+    changes: ReadonlyArray<{ nodeId: string; layout: FigureLayoutState }>,
+  ): void => {
+    if (changes.length === 0) return
+    const nextPending = { ...pendingFigureLayoutsRef.current }
+    for (const ch of changes) {
+      const orig = getOrigFigureLayout(ch.nodeId)
+      if (sameFigureLayoutState(ch.layout, orig)) {
+        delete nextPending[ch.nodeId]
+      } else {
+        nextPending[ch.nodeId] = { ...ch.layout }
+      }
+    }
+    pendingFigureLayoutsRef.current = nextPending
+    setPendingFigureLayouts(nextPending)
+  }
+
   const stageNodeTitleEdit = (nodeId: string, rawDraftTitle: string): boolean => {
     if (nodeId === '') return false
     const nextTitle = stripLeadingHeadingNumber(rawDraftTitle).trim() || rawDraftTitle.trim()
@@ -583,6 +650,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const dirtyTitleIds = Object.keys(pendingTitles).filter(
     (nid) => !pendingDeleteIds.has(nid) && pendingTitles[nid] !== getOrigCleanNodeTitle(nid),
   )
+  const dirtyFigureIds = Object.keys(pendingFigureLayouts).filter(
+    (nid) => !pendingDeleteIds.has(nid) && !sameFigureLayoutState(pendingFigureLayouts[nid], getOrigFigureLayout(nid)),
+  )
   const pendingDeleteSummary = useMemo(
     () => summarizePendingDeleteTree(pendingDeleteIds, data?.nodeStates ?? {}, data?.tocItems ?? []),
     [pendingDeleteIds, data?.nodeStates, data?.tocItems],
@@ -597,6 +667,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const dirtyUnitKeySet = new Set<string>()
   for (const d of dirtyDrafts) dirtyUnitKeySet.add(d.key)
   for (const nid of dirtyTitleIds) dirtyUnitKeySet.add(nid)
+  for (const nid of dirtyFigureIds) dirtyUnitKeySet.add(nid)
   const dirtyCount = dirtyUnitKeySet.size + pendingDeleteCount
   const canUndo = undoStackRef.current.length > 0 && histVer >= 0
   const canRedo = redoStackRef.current.length > 0 && histVer >= 0
@@ -810,8 +881,12 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const hasDirtyTitle = Object.keys(pendingTitlesRef.current).some(
       (nid) => !delSet.has(nid) && pendingTitlesRef.current[nid] !== getOrigCleanNodeTitle(nid),
     )
+    const hasDirtyFigure = Object.keys(pendingFigureLayoutsRef.current).some(
+      (nid) => !delSet.has(nid) && !sameFigureLayoutState(pendingFigureLayoutsRef.current[nid], getOrigFigureLayout(nid)),
+    )
     const hasDirty = delSet.size > 0
       || hasDirtyTitle
+      || hasDirtyFigure
       || Object.values(draftsRef.current).some((d) => !d.loading && d.md !== d.origMd && !(d.kind === 'node' && delSet.has(d.nodeId)))
     if (hasDirty || dirtyCount > 0) {
       setCloseGuardOpen(true)
@@ -904,12 +979,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const res = applyHistoryUndo(undoStackRef.current, redoStackRef.current, draftsRef.current)
     if (res == null) return
     const hasTitleChanges = res.appliedTitleChanges != null && res.appliedTitleChanges.length > 0
-    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges) {
+    const hasFigureChanges = res.appliedFigureLayoutChanges != null && res.appliedFigureLayoutChanges.length > 0
+    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges && !hasFigureChanges) {
       setHistVer((v) => v + 1)
       return
     }
     if (hasTitleChanges) {
       applyTitleChangesFromHistory(res.appliedTitleChanges!)
+    }
+    if (hasFigureChanges) {
+      applyFigureLayoutChangesFromHistory(res.appliedFigureLayoutChanges!)
     }
     if (res.nextDeletedIds != null) {
       const nextDel = new Set(res.nextDeletedIds)
@@ -968,12 +1047,16 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const res = applyHistoryRedo(undoStackRef.current, redoStackRef.current, draftsRef.current)
     if (res == null) return
     const hasTitleChanges = res.appliedTitleChanges != null && res.appliedTitleChanges.length > 0
-    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges) {
+    const hasFigureChanges = res.appliedFigureLayoutChanges != null && res.appliedFigureLayoutChanges.length > 0
+    if (res.appliedKeys.length === 0 && res.nextDeletedIds == null && !hasTitleChanges && !hasFigureChanges) {
       setHistVer((v) => v + 1)
       return
     }
     if (hasTitleChanges) {
       applyTitleChangesFromHistory(res.appliedTitleChanges!)
+    }
+    if (hasFigureChanges) {
+      applyFigureLayoutChangesFromHistory(res.appliedFigureLayoutChanges!)
     }
     if (res.nextDeletedIds != null) {
       const nextDel = new Set(res.nextDeletedIds)
@@ -1194,16 +1277,17 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [reviewMode, reviewDisplay])
 
-  // 退出编辑态或切入审阅留痕对比态时清理可删除选区胶囊并刷出标题编辑态，严禁在只读/留痕态残留删除按钮或未提交标题框
+  // 退出编辑态或切入审阅留痕对比态时清理可删除选区胶囊、图节点选中并刷出标题编辑态，严禁在只读/留痕态残留删除按钮或未提交标题框
   useEffect(() => {
     if (viewMode !== 'edit' || (reviewMode && reviewDisplay === 'markup')) {
       flushEditingTitleSync()
+      setSelectedFigureId('')
       setSelBar((prev) => (prev != null && (prev.deleteTargets.length > 0 || (prev.plannedDeleteTotal ?? 0) > 0) ? null : prev))
     }
   }, [viewMode, reviewMode, reviewDisplay])
 
   /** 0ms 同步初始化节点草稿（直接复用预览接口预载的 data.nodeSources，无网络等待与塌缩闪动） */
-  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd })
+  const { activateEmptySection, activateSingleBlock, clearSelectionTracking, convertEmptyDraftsToDelete, discardAllDrafts, ensureNodeDraftSync, executeSaveAllDrafts, forceSaveConflictDrafts, openInlineCover, openInlineNode, reloadConflictDrafts, requestSaveAllDrafts, snapshotSelectionForNode } = buildAssemblePreviewActionsPart1({ activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, getOrigFigureLayout, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingFigureLayoutsRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingFigureLayouts, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setSelectedFigureId, setViewMode, undoStackRef, updateDraftMd })
 
   const getNodeBlocksForPreview = (nid: string) => {
     const d = draftsRef.current[nid]
@@ -1554,13 +1638,14 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const sources = data.nodeSources ?? {}
     const hasSources = Object.keys(sources).length > 0
     const hasPendingTitles = Object.keys(pendingTitles).length > 0
+    const hasPendingFigures = Object.keys(pendingFigureLayouts).length > 0
     const readyDrafts = new Map<string, NodeDraft>()
     for (const d of Object.values(drafts)) {
       if (d.kind === 'node' && !d.loading) {
         readyDrafts.set(d.nodeId, d)
       }
     }
-    if (!hasSources && readyDrafts.size === 0 && !hasPendingTitles) return data.spec
+    if (!hasSources && readyDrafts.size === 0 && !hasPendingTitles && !hasPendingFigures) return data.spec
 
     const nextBlocks: DocPreviewBlock[] = []
     const srcBlocks = data.spec.blocks
@@ -1626,21 +1711,43 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       nextBlocks.push(blk)
       i += 1
     }
-    const finalBlocks = hasPendingTitles
-      ? nextBlocks.map((b) => (
-        b.kind === 'heading'
-        && b.anchorId == null
-        && b.sourceNodeId != null
-        && pendingTitles[b.sourceNodeId] != null
-          ? { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
-          : b
-      ))
+    const finalBlocks = hasPendingTitles || hasPendingFigures
+      ? nextBlocks.map((b) => {
+        if (
+          hasPendingTitles
+          && b.kind === 'heading'
+          && b.anchorId == null
+          && b.sourceNodeId != null
+          && pendingTitles[b.sourceNodeId] != null
+        ) {
+          return { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
+        }
+        if (
+          hasPendingFigures
+          && b.kind === 'image'
+          && b.sourceBlockIdx == null
+          && b.sourceNodeId != null
+          && pendingFigureLayouts[b.sourceNodeId] != null
+        ) {
+          const lay = pendingFigureLayouts[b.sourceNodeId]
+          const nextImg = { ...b }
+          if (lay.width != null && lay.width > 0) nextImg.width = lay.width
+          else delete nextImg.width
+          if (lay.align != null) nextImg.align = lay.align
+          else delete nextImg.align
+          if (lay.rotate === 90 || lay.rotate === 180 || lay.rotate === 270) nextImg.rotate = lay.rotate
+          else delete nextImg.rotate
+          return nextImg
+        }
+        return b
+      })
       : nextBlocks
     const prevEff = lastEffectiveSpecRef.current
     if (
       prevEff != null
       && prevEff.baseSpec === data.spec
       && prevEff.pendingTitles === pendingTitles
+      && prevEff.pendingFigureLayouts === pendingFigureLayouts
       && prevEff.blockCount === finalBlocks.length
       && prevEff.projectedRefs.length === projectedRefs.length
     ) {
@@ -1657,12 +1764,13 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     lastEffectiveSpecRef.current = {
       baseSpec: data.spec,
       pendingTitles,
+      pendingFigureLayouts,
       projectedRefs,
       blockCount: finalBlocks.length,
       spec: builtSpec,
     }
     return builtSpec
-  }, [data, drafts, activeEditBlock, pendingTitles])
+  }, [data, drafts, activeEditBlock, pendingTitles, pendingFigureLayouts])
 
   const filteredPreviewView = useMemo(
     () => (data == null || baseEffectiveSpec == null
@@ -1899,15 +2007,38 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       i += 1
     }
     const hasPendingTitles = Object.keys(pendingTitles).length > 0
-    const finalBlocks = hasPendingTitles
-      ? nextBlocks.map((b) => (
-        b.kind === 'heading'
-        && b.anchorId == null
-        && b.sourceNodeId != null
-        && pendingTitles[b.sourceNodeId] != null
-          ? { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
-          : b
-      ))
+    const curPendingFigures = pendingFigureLayoutsRef.current
+    const hasPendingFigures = Object.keys(curPendingFigures).length > 0
+    const finalBlocks = hasPendingTitles || hasPendingFigures
+      ? nextBlocks.map((b) => {
+        if (
+          hasPendingTitles
+          && b.kind === 'heading'
+          && b.anchorId == null
+          && b.sourceNodeId != null
+          && pendingTitles[b.sourceNodeId] != null
+        ) {
+          return { ...b, text: pendingTitles[b.sourceNodeId], sourceTitle: pendingTitles[b.sourceNodeId] }
+        }
+        if (
+          hasPendingFigures
+          && b.kind === 'image'
+          && b.sourceBlockIdx == null
+          && b.sourceNodeId != null
+          && curPendingFigures[b.sourceNodeId] != null
+        ) {
+          const lay = curPendingFigures[b.sourceNodeId]
+          const nextImg = { ...b }
+          if (lay.width != null && lay.width > 0) nextImg.width = lay.width
+          else delete nextImg.width
+          if (lay.align != null) nextImg.align = lay.align
+          else delete nextImg.align
+          if (lay.rotate === 90 || lay.rotate === 180 || lay.rotate === 270) nextImg.rotate = lay.rotate
+          else delete nextImg.rotate
+          return nextImg
+        }
+        return b
+      })
       : nextBlocks
     const builtSpec: DocPreviewSpec = { ...curData.spec, blocks: finalBlocks }
     const filtered = buildFilteredPreviewView(builtSpec, curData.tocItems, curData.nodeStates, pendingDeleteIdsRef.current)
@@ -2106,6 +2237,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (findOpen) { setFindOpen(false); setFindReplaceOpen(false); return }
       if (tocDrawerMode && tocOpen) { setTocOpen(false); return }
       if (activeEditBlock != null) { exitActiveBlockEdit(); return }
+      if (selectedFigureId !== '') { setSelectedFigureId(''); return }
       if (activeDraftKey !== '') { setActiveDraftKey(''); return }
       if (activeStaticNodeId !== '') { setActiveStaticNodeId(''); return }
       if (!isMobile && fullscreen) { setFullscreen(false); return }
@@ -2113,7 +2245,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [ctxMenu, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
+  }, [ctxMenu, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, selectedFigureId, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
 
   useMobileBackHandler(props.suspended !== true && !formatModalOpen, () => requestClosePreview(), '关闭合稿预览', MOBILE_BACK_PRIORITY.MODAL)
   useMobileBackHandler(props.suspended !== true && !formatModalOpen && tocDrawerMode && tocOpen, () => setTocOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
@@ -2408,7 +2540,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
   }, [props.jumpTarget?.seq, data, pageByNodeId])
 
-  const { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount } = buildAssemblePreviewPageRenderers({ activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl: null, saveInlineHeaderText, selBar, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, titleInputRef, updateDraftMd, viewMode })
+  const { activeBlockHostPageIdx, copySelection, coverDraft, ctxCanConfirm, ctxNode, deleteProjectCommentItem, editingPageKey, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, focusCommentsForNode, handleContextMenu, isSingleBlockActive, jumpFromWarning, locateCommentInCanvas, mountCoverEditor, mountedNodeIds, renderPageContent, signNodeInPlace, toggleProjectCommentStatus, unconfCount, warnCount } = buildAssemblePreviewPageRenderers({ activeDraftKey, activeEditBlock, activeEditorFlushRef, activeStaticNodeId, canvasRef, cmtBusyKey, cmtCardRefs, cmtPulseTimerRef, cmtQuery, cmtSourceFilter, cmtStatusFilter, commentsDrawerMode, ctxMenu, data, docFormat, drafts, draftsRef, editingTitle, editingTitleRef, editorDeactivateSeq, ensureHeaderFormFields, exitActiveBlockEdit, findCase, findOpen, findQuery, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, handleInlineUploadImage, hasHeaderOverride, headerFormFields, hfSaving, hlNodeId, inlineHdrInputRef, inlineHeaderEdit, jumpToNode, jumpToPage, lastSelectionRef, loadPreview, mediaRev, openCommentsByNode, openPolishPanel, openReqSeqRef, pageByNodeId, pages, pendingTitles, pendingTitlesRef, polishBusy, polishPanel, polishPanelRef, projectComments, props, pulseCommentKey, reportLoadedImgDims, requestSaveAllDrafts, resetInlineHeaderToFormat, resolvedHeaderText, reviewDisplay, reviewMode, ribbonSlotEl: null, saveInlineHeaderText, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setCmtBusyKey, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentsOpen, setCtxMenu, setData, setDrafts, setEditingTitle, setEditorDeactivateSeq, setFocusedCommentKey, setHfEdit, setInlineHeaderEdit, setProjectComments, setPulseCommentKey, setSelectedFigureId, setSigningId, setSvgEditTarget, setViewMode, setWarnOpen, signingId, snapshotSelectionForNode, stageFigureLayoutEdit, titleInputRef, updateDraftMd, viewMode })
 
   // 独立 useLayoutEffect 统一维护编辑页 ResizeObserver：rAF 合并 + >=2px 阈值更新，彻底杜绝 ref 回调 setState 引发的 React #185 死循环
   useLayoutEffect(() => {
@@ -2583,5 +2715,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return hits
   }, [findOpen, findQuery, findCase, pages, docFormat, drafts])
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, isTocHiddenByAncestor, jumpFromWarning, jumpToNode, jumpToPage, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, projectComments, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom, signNodeInPlace, signingId, stageFigureLayoutEdit, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

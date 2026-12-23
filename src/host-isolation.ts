@@ -17,6 +17,7 @@ import type {
   HostObservedToolInfo,
   HostToolCategory,
 } from './api.js'
+import type { ReasoningEffort } from './schema.js'
 import { writeFileAtomic } from './fsretry.js'
 import { readScopeOf } from './readscope.js'
 import {
@@ -794,12 +795,14 @@ export function unregisterPluginSession(sessionId: string): void {
   pluginSessionRoles.delete(id)
   scopedBuiltinToolsBySession.delete(id)
   liveScopedRestrictSessions.delete(id)
+  scopedLlmTargetBySession.delete(id)
 }
 
 export function clearAllPluginSessions(): void {
   pluginSessionRoles.clear()
   scopedBuiltinToolsBySession.clear()
   liveScopedRestrictSessions.clear()
+  scopedLlmTargetBySession.clear()
 }
 
 export function pluginSessionRoleOf(sessionId: string | undefined | null): PluginSessionRole | null {
@@ -1881,4 +1884,496 @@ export function attachScopedHostIsolation(
       return await preStepHandler(enrichedPayload, next)
     }) as (...args: unknown[]) => unknown)
   } catch { /* 静默降级，绝不阻断会话创建 */ }
+}
+
+/* ---------------- 最外层作用域模型路由钩子（Prompt 513 / Prompt 515） ---------------- */
+
+export interface ScopedAgentLlmTarget {
+  provider: string
+  model: string
+  reasoningEffort?: ReasoningEffort
+}
+
+export interface ScopedAgentLlmTargetRef {
+  current: ScopedAgentLlmTarget | undefined
+}
+
+export interface ApplyScopedAgentModelSelectionResult {
+  applied: boolean
+  supported: boolean
+  error?: string
+}
+
+interface AgentModelSelectHandle {
+  modelSvc: object
+  selectFn: (selection: Record<string, unknown>) => unknown
+}
+
+const scopedLlmTargetBySession = new Map<string, ScopedAgentLlmTarget>()
+const installedScopedLlmTargetCtxs = new WeakSet<object>()
+const modelSelectKnownCtxs = new WeakSet<object>()
+
+function readModelSelectFromObject(obj: unknown): AgentModelSelectHandle | null {
+  if (obj == null || typeof obj !== 'object') return null
+  let hasGet = false
+  try {
+    hasGet = typeof (obj as { get?: unknown }).get === 'function'
+  } catch {
+    hasGet = false
+  }
+  if (!hasGet || Object.prototype.hasOwnProperty.call(obj, 'model')) {
+    try {
+      const modelSvc = (obj as { model?: unknown }).model
+      if (modelSvc != null && typeof modelSvc === 'object') {
+        const selectFn = (modelSvc as { select?: unknown }).select
+        if (typeof selectFn === 'function') {
+          return {
+            modelSvc,
+            selectFn: selectFn as (selection: Record<string, unknown>) => unknown,
+          }
+        }
+      }
+    } catch { /* 忽略 Cordis Proxy 属性访问限制 */ }
+  }
+  return null
+}
+
+function resolveAgentModelSelectHandle(agentOrCtx: unknown, depth = 0): AgentModelSelectHandle | null {
+  if (agentOrCtx == null || typeof agentOrCtx !== 'object' || depth > 2) return null
+
+  const direct = readModelSelectFromObject(agentOrCtx)
+  if (direct != null) return direct
+
+  const scopedAgent = safeGetScopedService<unknown>(agentOrCtx, 'agent')
+  if (scopedAgent != null && scopedAgent !== agentOrCtx) {
+    const fromScopedAgent = readModelSelectFromObject(scopedAgent)
+    if (fromScopedAgent != null) return fromScopedAgent
+  }
+
+  const scopedModel = safeGetScopedService<{ select?: unknown }>(agentOrCtx, 'model')
+  if (scopedModel != null && typeof scopedModel === 'object') {
+    try {
+      if (typeof scopedModel.select === 'function') {
+        return {
+          modelSvc: scopedModel,
+          selectFn: scopedModel.select as (selection: Record<string, unknown>) => unknown,
+        }
+      }
+    } catch { /* 忽略属性读取异常 */ }
+  }
+
+  let hasGet = false
+  try {
+    hasGet = typeof (agentOrCtx as { get?: unknown }).get === 'function'
+  } catch {
+    hasGet = false
+  }
+  if (!hasGet) {
+    try {
+      const innerAgent = (agentOrCtx as { agent?: unknown }).agent
+      if (innerAgent != null && innerAgent !== agentOrCtx && typeof innerAgent === 'object') {
+        const fromInner = resolveAgentModelSelectHandle(innerAgent, depth + 1)
+        if (fromInner != null) return fromInner
+      }
+    } catch { /* 忽略 */ }
+    try {
+      const innerCtx = (agentOrCtx as { ctx?: unknown }).ctx
+      if (innerCtx != null && innerCtx !== agentOrCtx && typeof innerCtx === 'object') {
+        const fromCtx = resolveAgentModelSelectHandle(innerCtx, depth + 1)
+        if (fromCtx != null) return fromCtx
+      }
+    } catch { /* 忽略 */ }
+  }
+
+  return null
+}
+
+function recordModelSelectKnownCtx(agentOrCtx: unknown): void {
+  if (agentOrCtx == null || typeof agentOrCtx !== 'object') return
+  modelSelectKnownCtxs.add(agentOrCtx)
+  let hasGet = false
+  try {
+    hasGet = typeof (agentOrCtx as { get?: unknown }).get === 'function'
+  } catch {
+    hasGet = false
+  }
+  if (!hasGet) {
+    try {
+      const innerCtx = (agentOrCtx as { ctx?: unknown }).ctx
+      if (innerCtx != null && typeof innerCtx === 'object') {
+        modelSelectKnownCtxs.add(innerCtx)
+      }
+    } catch { /* 忽略 */ }
+    try {
+      const innerAgent = (agentOrCtx as { agent?: unknown }).agent
+      if (innerAgent != null && typeof innerAgent === 'object') {
+        modelSelectKnownCtxs.add(innerAgent)
+        const nestedCtx = (innerAgent as { ctx?: unknown }).ctx
+        if (nestedCtx != null && typeof nestedCtx === 'object') {
+          modelSelectKnownCtxs.add(nestedCtx)
+        }
+      }
+    } catch { /* 忽略 */ }
+  }
+}
+
+/** 安全探测给定 live agent / agentCtx 是否支持新版 DSH `agent.model.select()` 模型切换契约 */
+export function hasAgentModelSelectApi(agentOrCtx: unknown): boolean {
+  return resolveAgentModelSelectHandle(agentOrCtx) != null
+}
+
+/**
+ * 通过新版 DSH 官方 `agent.model.select()` 契约在 step preparation 之前设置模型与推理等级：
+ *  - 依次安全探测 `agent.model?.select`、`safeGetScopedService(agentCtx, 'agent')?.model?.select`、
+ *    `safeGetScopedService(agentCtx, 'model')?.select`；
+ *  - 零第三方依赖、纯鸭子类型调用，任何异常均脱敏记录并吞回结果对象，绝不阻断主流程。
+ */
+export async function applyScopedAgentModelSelection(
+  agentOrCtx: unknown,
+  target: ScopedAgentLlmTarget | null | undefined,
+  log?: (msg: string, extra?: Record<string, unknown>) => void,
+): Promise<ApplyScopedAgentModelSelectionResult> {
+  const handle = resolveAgentModelSelectHandle(agentOrCtx)
+  if (handle == null) {
+    return { applied: false, supported: false }
+  }
+  recordModelSelectKnownCtx(agentOrCtx)
+
+  const model = String(target?.model ?? '').trim()
+  if (target == null || model === '') {
+    return { applied: false, supported: true }
+  }
+  const provider = String(target.provider ?? '').trim()
+  const reasoningEffort = target.reasoningEffort != null && String(target.reasoningEffort).trim() !== ''
+    ? target.reasoningEffort
+    : undefined
+  const selection: Record<string, unknown> = {
+    ...(provider !== '' ? { provider } : {}),
+    model,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+  }
+  try {
+    await Promise.resolve(handle.selectFn.call(handle.modelSvc, selection))
+    return { applied: true, supported: true }
+  } catch (err) {
+    const diagErr = sanitizeDiagError(err)
+    log?.('host-isolation agent.model.select failed', {
+      ...(provider !== '' ? { provider } : {}),
+      model,
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      error: diagErr,
+    })
+    return { applied: false, supported: true, error: diagErr }
+  }
+}
+
+function extractRequestPayloadAgent(args: readonly unknown[]): unknown {
+  for (let i = 0; i < args.length - 1; i += 1) {
+    const item = args[i]
+    if (item != null && typeof item === 'object' && 'agent' in item) {
+      try {
+        const ag = (item as { agent?: unknown }).agent
+        if (ag != null && typeof ag === 'object') return ag
+      } catch { /* 忽略 */ }
+    }
+  }
+  return undefined
+}
+
+function resolveAgentRequestWithContract(
+  resolved: unknown,
+  target: ScopedAgentLlmTarget | undefined,
+  agentCtx: unknown,
+  args: readonly unknown[],
+  log?: (msg: string, extra?: Record<string, unknown>) => void,
+): unknown {
+  if (target == null || target.model === '' || resolved == null || typeof resolved !== 'object') {
+    return resolved
+  }
+
+  const payloadAgent = extractRequestPayloadAgent(args)
+  const supportsModelSelect = hasAgentModelSelectApi(payloadAgent)
+    || hasAgentModelSelectApi(agentCtx)
+    || (agentCtx != null && typeof agentCtx === 'object' && modelSelectKnownCtxs.has(agentCtx))
+
+  if (supportsModelSelect) {
+    const resRec = resolved as Record<string, unknown>
+    const resProvider = typeof resRec.provider === 'string' ? resRec.provider.trim() : ''
+    const resModel = typeof resRec.model === 'string' ? resRec.model.trim() : ''
+    const targetProvider = target.provider.trim()
+    const targetModel = target.model.trim()
+    const providerMatches = targetProvider === '' || resProvider.toLowerCase() === targetProvider.toLowerCase()
+    const modelMatches = resModel === targetModel
+
+    if (!providerMatches || !modelMatches) {
+      log?.('host-isolation agent/request kept step-prepared model', {
+        resolvedProvider: resProvider,
+        resolvedModel: resModel,
+        targetProvider,
+        targetModel,
+      })
+      return resolved
+    }
+
+    const curEffort = typeof resRec.reasoningEffort === 'string' && resRec.reasoningEffort.trim() !== ''
+      ? resRec.reasoningEffort.trim()
+      : undefined
+    const nextEffort = target.reasoningEffort != null && String(target.reasoningEffort).trim() !== ''
+      ? String(target.reasoningEffort).trim()
+      : undefined
+    if (curEffort === nextEffort) {
+      return resolved
+    }
+    const { reasoningEffort: _inheritedEffort, ...withoutInheritedEffort } = resRec
+    return {
+      ...withoutInheritedEffort,
+      ...(nextEffort !== undefined ? { reasoningEffort: target.reasoningEffort } : {}),
+    }
+  }
+
+  const { reasoningEffort: _inheritedEffort, ...withoutInheritedEffort } = resolved as Record<string, unknown>
+  return {
+    ...withoutInheritedEffort,
+    ...(target.provider !== '' ? { provider: target.provider } : {}),
+    model: target.model,
+    ...(target.reasoningEffort != null && String(target.reasoningEffort).trim() !== ''
+      ? { reasoningEffort: target.reasoningEffort }
+      : {}),
+  }
+}
+
+/** 设置或清空指定会话当前轮次的动态模型目标（传 null 或空模型名即清空） */
+export function setScopedAgentLlmTarget(
+  sessionId: string,
+  target: ScopedAgentLlmTarget | null,
+): void {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return
+  if (target == null) {
+    scopedLlmTargetBySession.delete(sid)
+    return
+  }
+  const model = String(target.model ?? '').trim()
+  if (model === '') {
+    scopedLlmTargetBySession.delete(sid)
+    return
+  }
+  const provider = String(target.provider ?? '').trim()
+  const effort = target.reasoningEffort
+  scopedLlmTargetBySession.set(sid, {
+    provider,
+    model,
+    ...(effort != null && String(effort).trim() !== '' ? { reasoningEffort: effort } : {}),
+  })
+}
+
+/** 读取指定会话当前生效的动态模型目标 */
+export function getScopedAgentLlmTarget(sessionId: string): ScopedAgentLlmTarget | undefined {
+  const sid = String(sessionId ?? '').trim()
+  return sid === '' ? undefined : scopedLlmTargetBySession.get(sid)
+}
+
+/** 清理指定会话的动态模型目标（防内存泄漏） */
+export function clearScopedAgentLlmTarget(sessionId: string): void {
+  const sid = String(sessionId ?? '').trim()
+  if (sid !== '') scopedLlmTargetBySession.delete(sid)
+}
+
+/**
+ * 幂等为 `agentCtx` 安装最外层 Cordis `waterfall` 模型路由钩子（`{ prepend: true }`），
+ * 按 `sessionId` 动态查询 `scopedLlmTargetBySession`（回退检查 `agentCtx.agent?.id`）：
+ *  1. `system-prompt/assemble`：在 `next()` 后覆写 `assembled.variables.{ provider, model }`；
+ *  2. `agent/request`：在 `next()` 后先剥离历史 `request/header` 继承的 `reasoningEffort`，
+ *     再精准写入当前轮次的 `provider`、`model` 与可选 `reasoningEffort`。
+ *
+ * 通过 `WeakSet<object>` 保证对同一个内存 `agentCtx` 仅注册一次监听器，天然支持新建/resume/seed/内存复用全部 4 条路径。
+ */
+export function ensureScopedAgentLlmTargetInstalled(
+  agentCtx: unknown,
+  resolveSessionId: () => string,
+  log?: (msg: string, extra?: Record<string, unknown>) => void,
+): void {
+  if (agentCtx == null || typeof agentCtx !== 'object') return
+  if (installedScopedLlmTargetCtxs.has(agentCtx)) return
+  if (typeof (agentCtx as { on?: unknown }).on !== 'function') return
+
+  const bus = agentCtx as {
+    on: (
+      event: string,
+      listener: (...args: unknown[]) => unknown,
+      options?: { prepend?: boolean },
+    ) => unknown
+  }
+
+  const registerPrepend = (
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+  ): boolean => {
+    try {
+      bus.on(event, listener, { prepend: true })
+      return true
+    } catch {
+      try {
+        bus.on(event, listener)
+        return true
+      } catch (err) {
+        log?.('host-isolation scoped llm target hook register failed', {
+          event,
+          error: sanitizeDiagError(err),
+        })
+        return false
+      }
+    }
+  }
+
+  const resolveTarget = (): ScopedAgentLlmTarget | undefined => {
+    let primarySid = ''
+    try {
+      primarySid = String(resolveSessionId() ?? '').trim()
+    } catch {
+      primarySid = ''
+    }
+    if (primarySid !== '') {
+      const hit = getScopedAgentLlmTarget(primarySid)
+      if (hit != null) return hit
+    }
+    const ctxAgent = safeGetScopedService<{ id?: unknown }>(agentCtx, 'agent')
+      ?? (agentCtx as { agent?: { id?: unknown } }).agent
+    const fallbackSid = typeof ctxAgent?.id === 'string' ? ctxAgent.id.trim() : ''
+    if (fallbackSid !== '' && fallbackSid !== primarySid) {
+      return getScopedAgentLlmTarget(fallbackSid)
+    }
+    return undefined
+  }
+
+  const okAssemble = registerPrepend('system-prompt/assemble', async (...args: unknown[]) => {
+    const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+      ? (args[args.length - 1] as () => Promise<unknown>)
+      : null
+    const assembled = next != null ? await next() : args[0]
+    const target = resolveTarget()
+    if (target != null && target.model !== '' && assembled != null && typeof assembled === 'object') {
+      const rec = assembled as Record<string, unknown>
+      const prevVars = rec.variables != null && typeof rec.variables === 'object' && !Array.isArray(rec.variables)
+        ? (rec.variables as Record<string, unknown>)
+        : {}
+      return {
+        ...rec,
+        variables: {
+          ...prevVars,
+          ...(target.provider !== '' ? { provider: target.provider } : {}),
+          model: target.model,
+        },
+      }
+    }
+    return assembled
+  })
+
+  const okRequest = registerPrepend('agent/request', async (...args: unknown[]) => {
+    const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+      ? (args[args.length - 1] as () => Promise<unknown>)
+      : null
+    const resolved = next != null ? await next() : args[0]
+    return resolveAgentRequestWithContract(resolved, resolveTarget(), agentCtx, args, log)
+  })
+
+  if (okAssemble || okRequest) {
+    installedScopedLlmTargetCtxs.add(agentCtx)
+  }
+}
+
+/**
+ * 在直连/IM 会话的 `setup(agentCtx)` 中（于 `mountAgentPresetForSession` 之后）挂载最外层
+ * Cordis `waterfall` 模型路由钩子（`{ prepend: true }`），确保选定的外接渠道模型与推理等级
+ * 始终覆盖宿主预设默认（如 `deepseek-flash`）及续聊首轮固化的 `request/header`：
+ *  1. `system-prompt/assemble`：在 `next()` 后同步更新模板 `variables.{ provider, model }`；
+ *  2. `agent/request`：在 `next()` 后权威覆写 `provider` / `model` 并按目标配置精准保留或剥离 `reasoningEffort`。
+ *
+ * 纯 TypeScript 实现，不导入任何未声明的 `@deepseek-ai/*` 子包，100% 兼容离线单测极简替身。
+ */
+export function installScopedAgentLlmTarget(
+  agentCtx: unknown,
+  targetRef: ScopedAgentLlmTargetRef,
+  log?: (msg: string, extra?: Record<string, unknown>) => void,
+): () => void {
+  if (agentCtx == null || typeof (agentCtx as { on?: unknown }).on !== 'function') {
+    return () => {}
+  }
+
+  const bus = agentCtx as {
+    on: (
+      event: string,
+      listener: (...args: unknown[]) => unknown,
+      options?: { prepend?: boolean },
+    ) => unknown
+  }
+
+  const registerPrepend = (
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+  ): (() => void) | null => {
+    let disposer: unknown
+    try {
+      disposer = bus.on(event, listener, { prepend: true })
+    } catch {
+      try {
+        disposer = bus.on(event, listener)
+      } catch {
+        return null
+      }
+    }
+    return typeof disposer === 'function' ? (disposer as () => void) : null
+  }
+
+  let assembledTarget: ScopedAgentLlmTarget | undefined = undefined
+  let assembledForRef: ScopedAgentLlmTarget | undefined = undefined
+  const disposers: Array<() => void> = []
+
+  const dAssemble = registerPrepend('system-prompt/assemble', async (...args: unknown[]) => {
+    const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+      ? (args[args.length - 1] as () => Promise<unknown>)
+      : null
+    const selected = targetRef.current
+    const assembled = next != null ? await next() : args[0]
+    assembledTarget = selected
+    assembledForRef = selected
+    if (selected != null && selected.model !== '' && assembled != null && typeof assembled === 'object') {
+      const rec = assembled as Record<string, unknown>
+      const prevVars = rec.variables != null && typeof rec.variables === 'object' && !Array.isArray(rec.variables)
+        ? (rec.variables as Record<string, unknown>)
+        : {}
+      return {
+        ...rec,
+        variables: {
+          ...prevVars,
+          ...(selected.provider !== '' ? { provider: selected.provider } : {}),
+          model: selected.model,
+        },
+      }
+    }
+    return assembled
+  })
+  if (dAssemble != null) disposers.push(dAssemble)
+
+  const dRequest = registerPrepend('agent/request', async (...args: unknown[]) => {
+    const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+      ? (args[args.length - 1] as () => Promise<unknown>)
+      : null
+    const resolved = next != null ? await next() : args[0]
+    const cur = targetRef.current
+    const selected = cur !== assembledForRef ? cur : (assembledTarget ?? cur)
+    return resolveAgentRequestWithContract(resolved, selected, agentCtx, args, log)
+  })
+  if (dRequest != null) disposers.push(dRequest)
+
+  let cleaned = false
+  return () => {
+    if (cleaned) return
+    cleaned = true
+    assembledTarget = undefined
+    assembledForRef = undefined
+    for (const d of disposers) {
+      try { d() } catch { /* 清理异常静默忽略 */ }
+    }
+  }
 }

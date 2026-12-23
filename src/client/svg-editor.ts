@@ -22,6 +22,7 @@ import {
   useRecentColors,
 } from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 import { cssFontFamily } from './doc-render.js'
 import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
 import {
@@ -354,7 +355,7 @@ function SvgColorDropdown(props: {
     if (typeof window !== 'undefined' && btnRef.current != null) {
       const rect = btnRef.current.getBoundingClientRect()
       const popW = 228
-      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8))
+      const left = Math.max(8, Math.min(rect.left, getWorkspaceAvailWidth() - popW - 8))
       const openUp = rect.bottom + 310 > window.innerHeight && rect.top > 220
       setPopStyle(openUp
         ? { position: 'fixed', left: String(Math.round(left)) + 'px', bottom: String(Math.round(window.innerHeight - rect.top + 6)) + 'px', zIndex: 95 }

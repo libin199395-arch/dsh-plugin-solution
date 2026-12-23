@@ -12,6 +12,7 @@ import { parseSectionDirectiveComment, type DocPaperSize } from '../doc-metrics.
 import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
 import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocPreviewBlock } from '../docgen.js'
+import { parseHandwrittenTableCaption } from './editor-format-painter-core.ts'
 
 export interface EditableBlockBase {
   /** 稳定块序号（从 0 起） */
@@ -189,7 +190,7 @@ function stripPipePadding(raw: string): string {
   return s
 }
 
-function splitPipeRow(line: string): string[] {
+export function splitPipeRow(line: string): string[] {
   let s = line.trim()
   if (s.startsWith('|')) s = s.slice(1)
   if (s.endsWith('|')) {
@@ -1675,7 +1676,7 @@ export function domToInlineMd(el: InlineDomNode | null | undefined): string {
  * 解析图片块对应的有效图注文本（与 `docgen.ts` 保持同一优先级）：
  * 1. 紧随其后的独立图题注块（`〖图〗…〖/图〗`）；
  * 2. 紧邻其前且未归属上一张图的独立图题注块；
- * 3. 图片自身的 `alt` 文本。
+ * 3. 仅识别相邻 `〖图〗…〖/图〗` 块，不回退到图片自身的 `alt` 文本。
  */
 export function resolveImageBlockCaption(blocks: readonly EditableBlock[], idx: number): string {
   const blk = blocks[idx]
@@ -2030,12 +2031,24 @@ export function projectNodeMdToPreviewBlocks(
   const parsed = parseEditableBlocks(md)
   const consumedCapIdx = new Set<number>()
   const tblCapIdxByTbl = new Map<number, number>()
+  const tblCapTextByTbl = new Map<number, string>()
   const imgCapIdxByImg = new Map<number, number>()
   for (let i = 0; i < parsed.length; i += 1) {
     const b = parsed[i]
-    if (b.kind === 'table' && i > 0 && parsed[i - 1].kind === 'caption' && (parsed[i - 1] as { tag?: string }).tag === '表') {
-      consumedCapIdx.add(i - 1)
-      tblCapIdxByTbl.set(i, i - 1)
+    if (b.kind === 'table' && i > 0) {
+      const prev = parsed[i - 1]
+      if (prev.kind === 'caption' && prev.tag === '表') {
+        consumedCapIdx.add(i - 1)
+        tblCapIdxByTbl.set(i, i - 1)
+        tblCapTextByTbl.set(i, prev.text)
+      } else if (prev.kind === 'paragraph') {
+        const hw = parseHandwrittenTableCaption(prev.text)
+        if (hw != null) {
+          consumedCapIdx.add(i - 1)
+          tblCapIdxByTbl.set(i, i - 1)
+          tblCapTextByTbl.set(i, hw.text)
+        }
+      }
     }
     if (b.kind === 'image') {
       if (i + 1 < parsed.length && parsed[i + 1].kind === 'caption' && (parsed[i + 1] as { tag?: string }).tag === '图') {
@@ -2138,7 +2151,7 @@ export function projectNodeMdToPreviewBlocks(
     }
     if (b.kind === 'table') {
       const capIdx = tblCapIdxByTbl.get(i)
-      const prevCap = capIdx != null ? (parsed[capIdx] as { text: string }).text : undefined
+      const prevCap = tblCapTextByTbl.get(i)
       const rawRows = [b.headers, ...b.rows]
       const merged = parseMerges != null ? parseMerges(rawRows) : { rows: rawRows, cells: undefined }
       out.push({
@@ -2150,7 +2163,7 @@ export function projectNodeMdToPreviewBlocks(
         ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
         ...(b.tableStyle != null ? { style: b.tableStyle } : {}),
         ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
-        ...(prevCap != null ? { caption: prevCap } : {}),
+        ...(prevCap != null && prevCap !== '' ? { caption: prevCap } : {}),
         sourceNodeId: nid,
         sourceTitle: title,
         sourceBlockIdx: i,

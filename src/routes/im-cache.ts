@@ -256,7 +256,13 @@ export interface ResolveCachedMessagesInput {
   kind: 'idea' | 'unit' | 'review'
   sessionId: string
   busy: boolean
-  extractOpts: { projectDir?: string; expectedModel?: string; expectedReasoningEffort?: string }
+  extractOpts: {
+    projectDir?: string
+    expectedProvider?: string
+    expectedModel?: string
+    expectedReasoningEffort?: string
+    checkConfigMismatch?: boolean
+  }
   readSnapshot: () => ImHistorySnapshot | null
   readSeedEvents: () => readonly unknown[]
 }
@@ -327,8 +333,10 @@ export function resolveImSessionMessagesCached(
       String(logStat.size),
       String(logStat.mtimeMs),
       extractOpts.projectDir ?? '',
+      extractOpts.expectedProvider ?? '',
       extractOpts.expectedModel ?? '',
       extractOpts.expectedReasoningEffort ?? '',
+      extractOpts.checkConfigMismatch === false ? '0' : '1',
     ].join('\0')
     const cached = extractedMsgCache.get(cacheKey)
     if (cached != null) {

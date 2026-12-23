@@ -655,7 +655,7 @@ export function parseCoverMd(md: string): CoverMdParseResult {
           const cols = Math.max(colAligns.length, ...rawRows.map((r) => r.length))
           const normRows = rawRows.map((r) => (r.length >= cols ? r.slice(0, cols) : [...r, ...new Array<string>(cols - r.length).fill('')]))
           const normAligns: Array<'left' | 'center' | 'right'> = new Array<'left' | 'center' | 'right'>(cols).fill('left').map((d, c) => colAligns[c] ?? d)
-          const merged = parseTableMerges(normRows, { auto: false })
+          const merged = parseTableMerges(normRows)
           for (const w of merged.warnings) warnings.push('封面表格：' + w)
           lines.push({
             kind: 'table',

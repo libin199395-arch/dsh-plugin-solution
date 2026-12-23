@@ -12,13 +12,15 @@ import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { readArtifact, withinDialog } from '../artifact.js'
 import { computeUnitChapterCaptionMeta } from '../docgen.js'
+import { resolveBoardScenario } from '../scenario.js'
 import { recalculateMarkdownTables } from '../formula.js'
+import { parseImageInfo } from '../imgmeta.js'
 import {
   SEARCH_MAX_BYTES, extractReferencedSvgRels, replaceSvgTextNodes, replaceTextOccurrences,
   searchProjectCurrentContent,
   type SearchReplaceDetail, type SearchReplaceSkipped,
 } from '../search.js'
-import { archiveVersion, ensureFirstVersion, isSafeVersionId, type MediaChangeInput } from '../versions.js'
+import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions, type MediaChangeInput, type VersionOutcome } from '../versions.js'
 import {
   errText, projectOf, readBody, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler,
@@ -27,6 +29,123 @@ import { invalidateStateSnapshot } from './state.js'
 
 const sha1OfBuf = (buf: Buffer): string => createHash('sha1').update(buf).digest('hex')
 const sha1OfText = (text: string): string => createHash('sha1').update(Buffer.from(text, 'utf8')).digest('hex')
+
+/** 编辑器本地插图单文件上限（10MB） */
+export const EDITOR_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+
+export type EditorImageExt = 'png' | 'jpg' | 'gif' | 'webp' | 'bmp' | 'svg' | 'emf' | 'wmf'
+
+export type ValidateEditorImageResult =
+  | { ok: true; buf: Buffer; ext: EditorImageExt }
+  | { ok: false; code: number; error: string }
+
+export type SaveEditorImageResult =
+  | { ok: true; relPath: string; ext: EditorImageExt; bytes: number }
+  | { ok: false; code: number; error: string }
+
+/**
+ * 校验并解码编辑器插图 base64 内容：
+ *  - 兼容任意 `data:[^;]+;base64,` 前缀（含浏览器读取 `.emf`/`.wmf` 时生成的 `application/octet-stream`）；
+ *  - 复用 `parseImageInfo` 按文件头魔数/SVG 结构识别 `png/jpg/gif/webp/bmp/svg/emf/wmf` 全部 8 种格式；
+ *  - 对 `.svg` 严防 `<script>`、`javascript:`、内联 `on*=` 事件与 `<foreignObject>`，并校验闭合结构。
+ */
+export function validateAndDecodeEditorImage(rawData: string): ValidateEditorImageResult {
+  const trimmed = String(rawData ?? '').trim()
+  if (trimmed === '') return { ok: false, code: 400, error: '需要 data（base64 图片内容）' }
+  const stripped = trimmed.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
+  if (stripped === '') return { ok: false, code: 400, error: '图片内容为空' }
+  let buf: Buffer
+  try {
+    buf = Buffer.from(stripped, 'base64')
+  } catch {
+    return { ok: false, code: 400, error: '图片 base64 解码失败' }
+  }
+  if (buf.length === 0) return { ok: false, code: 400, error: '图片内容为空' }
+  if (buf.length > EDITOR_IMAGE_MAX_BYTES) return { ok: false, code: 413, error: '图片超过 10MB 上限' }
+
+  const info = parseImageInfo(buf)
+  let ext: EditorImageExt | '' = ''
+  if (info != null) {
+    if (info.ext === 'svg') {
+      const svgText = buf.toString('utf8').replace(/^\uFEFF/, '').trim()
+      if (svgText === '' || !/<svg(?=[\s>/])/i.test(svgText) || (!/<\/svg\s*>/i.test(svgText) && !/<svg\b[^>]*\/>/i.test(svgText))) {
+        return { ok: false, code: 400, error: 'SVG 文件结构不完整或为空，请检查后重试' }
+      }
+      if (
+        /<script\b/i.test(svgText)
+        || /\b(?:javascript|vbscript)\s*:/i.test(svgText)
+        || /\bon[a-z]+\s*=/i.test(svgText)
+        || /<foreignObject\b/i.test(svgText)
+      ) {
+        return { ok: false, code: 400, error: '出于安全策略，SVG 图片禁止包含 <script>、javascript: 链接、内联事件属性或 <foreignObject> 标签' }
+      }
+    }
+    ext = info.ext === 'jpeg' ? 'jpg' : info.ext
+  } else if (
+    buf.length >= 8
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    ext = 'png'
+  } else if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    ext = 'jpg'
+  } else if (
+    buf.length >= 6
+    && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38
+    && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    ext = 'gif'
+  } else if (
+    buf.length >= 12
+    && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    ext = 'webp'
+  }
+  if (ext === '') {
+    return {
+      ok: false,
+      code: 400,
+      error: '不支持的图片格式或文件头校验失败（仅支持 png/jpg/jpeg/gif/webp/bmp/svg/emf/wmf）',
+    }
+  }
+  return { ok: true, buf, ext }
+}
+
+/** 校验并落盘编辑器插图到项目 `_源/内容源/媒体/`，返回相对路径 */
+export function saveEditorImageToProject(
+  project: string,
+  unitId: string,
+  rawData: string,
+): SaveEditorImageResult {
+  if (project === '' || !existsSync(project)) {
+    return { ok: false, code: 400, error: '需要有效的 dialog（对话目录绝对路径）' }
+  }
+  if (!existsSync(boardFile(project))) {
+    return { ok: false, code: 404, error: '这个目录里没有项目板' }
+  }
+  const id = String(unitId ?? '').trim()
+  if (id === '' || !isSafeVersionId(id)) {
+    return { ok: false, code: 400, error: '需要合法的节点 id' }
+  }
+  const decoded = validateAndDecodeEditorImage(rawData)
+  if (!decoded.ok) return decoded
+
+  const rand4 = randomBytes(2).toString('hex')
+  const fileName = id + '_' + String(Date.now()) + '_' + rand4 + '.' + decoded.ext
+  const relPath = '_源/内容源/媒体/' + fileName
+  const abs = resolvePath(join(project, '_源', '内容源', '媒体', fileName))
+  if (!withinDialog(project, abs)) {
+    return { ok: false, code: 403, error: '路径越界：图片必须写入项目目录内' }
+  }
+  try {
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileAtomic(abs, decoded.buf)
+  } catch (e) {
+    return { ok: false, code: 500, error: '写入图片失败：' + errText(e) }
+  }
+  return { ok: true, relPath, ext: decoded.ext, bytes: decoded.buf.length }
+}
 
 export interface SearchCtx {
   deps: RouteDeps
@@ -41,6 +160,8 @@ export interface BatchReplaceProjectUnitsOpts {
   includeSvg?: boolean
   note?: string
   actor?: string
+  /** 归档版本来源标签：前端搜索替换弹窗默认 'manual'，工作台助手 batch_replace 传 'ai' */
+  outcome?: VersionOutcome
   log?: (msg: string) => void
 }
 
@@ -72,6 +193,7 @@ export async function batchReplaceProjectUnits(
   const includeSvg = opts.includeSvg === true
   const rawNote = typeof opts.note === 'string' ? opts.note.trim() : ''
   const versionNote = rawNote !== '' ? rawNote : ('全局替换：“' + query + '” → “' + replacement + '”')
+  const archiveOutcome: VersionOutcome = opts.outcome ?? 'manual'
   const log = opts.log ?? (() => {})
   const seenIds = new Set<string>()
   const unitIds: string[] = []
@@ -148,12 +270,18 @@ export async function batchReplaceProjectUnits(
         if (svgRes.next === origXml) { skipped.push({ id, reason: '替换后内容无变化' }); continue }
 
         const wasConfirmed = node.confirmed === true
+        let svgFirstN = 0
         try {
           const first = ensureFirstVersion(project, node)
+          if (first != null && first.ok) svgFirstN = first.n
           if (first != null && !first.ok) log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
         } catch (e) {
           log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
         }
+        const svgBeforeList = listVersions(project, id)
+        const svgFromVer = svgBeforeList.versions.length > 0
+          ? svgBeforeList.versions[svgBeforeList.versions.length - 1].n
+          : (svgFirstN > 0 ? svgFirstN : (node.outputVersion?.n ?? 0))
         const rollbackOne = (): void => {
           try { writeFileAtomic(outAbs, prevBuf) } catch { /* 尽力回滚 */ }
         }
@@ -164,7 +292,7 @@ export async function batchReplaceProjectUnits(
           skipped.push({ id, reason: '写 SVG 产物失败：' + errText(e) })
           continue
         }
-        const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, { force: true, note: versionNote })
+        const arch = archiveVersion(project, node, archiveOutcome, node.attempts ?? 0, { force: true, note: versionNote })
         if (!arch.ok) {
           rollbackOne()
           skipped.push({ id, reason: '归档版本失败，已回滚：' + String(arch.error) })
@@ -178,10 +306,17 @@ export async function batchReplaceProjectUnits(
         if (!arch.unchanged) node.updatedAt = new Date().toISOString()
         written.push({ outAbs, prevBuf })
         appendEvent(project, {
-          kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
+          kind: 'unit_version', id, n: arch.n, outcome: archiveOutcome, unchanged: arch.unchanged,
           source: 'search-replace', replacedCount: svgRes.count, svgReplacedCount: svgRes.count,
         })
-        details.push({ id, title: node.title ?? '', count: svgRes.count, n: arch.n, svgReplacedCount: svgRes.count })
+        details.push({
+          id,
+          title: node.title ?? '',
+          count: svgRes.count,
+          n: arch.n,
+          ...(svgFromVer > 0 ? { fromVersion: svgFromVer } : {}),
+          svgReplacedCount: svgRes.count,
+        })
         replacedNodes += 1
         replacedCount += svgRes.count
         continue
@@ -254,14 +389,20 @@ export async function batchReplaceProjectUnits(
       }
 
       const wasConfirmed = node.confirmed === true
+      let mdFirstN = 0
       try {
         const first = ensureFirstVersion(project, node)
+        if (first != null && first.ok) mdFirstN = first.n
         if (first != null && !first.ok) {
           log('search-replace ensureFirstVersion failed id=' + id + ': ' + String(first.error))
         }
       } catch (e) {
         log('search-replace ensureFirstVersion crashed id=' + id + ': ' + errText(e))
       }
+      const mdBeforeList = listVersions(project, id)
+      const mdFromVer = mdBeforeList.versions.length > 0
+        ? mdBeforeList.versions[mdBeforeList.versions.length - 1].n
+        : (mdFirstN > 0 ? mdFirstN : (node.outputVersion?.n ?? 0))
 
       const writtenThisNode: Array<{ outAbs: string; prevBuf: Buffer }> = []
       const rollbackOne = (): void => {
@@ -292,7 +433,7 @@ export async function batchReplaceProjectUnits(
         prevBuf: p.prevBuf,
         nextBuf: p.nextBuf,
       }))
-      const arch = archiveVersion(project, node, 'manual', node.attempts ?? 0, {
+      const arch = archiveVersion(project, node, archiveOutcome, node.attempts ?? 0, {
         ...(svgPlans.length > 0 ? { force: true, mediaChanges } : {}),
         note: versionNote,
       })
@@ -314,7 +455,7 @@ export async function batchReplaceProjectUnits(
 
       for (const w of writtenThisNode) written.push(w)
       appendEvent(project, {
-        kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: arch.unchanged,
+        kind: 'unit_version', id, n: arch.n, outcome: archiveOutcome, unchanged: arch.unchanged,
         source: 'search-replace', replacedCount: count,
         ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
         ...(nodeFormulaFixed > 0 ? { formulaFixed: nodeFormulaFixed } : {}),
@@ -324,6 +465,7 @@ export async function batchReplaceProjectUnits(
         title: node.title ?? '',
         count,
         n: arch.n,
+        ...(mdFromVer > 0 ? { fromVersion: mdFromVer } : {}),
         ...(svgReplacedCount > 0 ? { svgReplacedCount } : {}),
       })
       replacedNodes += 1
@@ -377,6 +519,8 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
           const code = (e as { code?: string }).code
           return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
         }
+        const sc = resolveBoardScenario(board, deps.scenarioRoots)
+        const captionNumbering = sc?.doc?.captionNumbering
         const capMeta = computeUnitChapterCaptionMeta(
           board,
           unitId,
@@ -388,12 +532,14 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
             const abs = outputAbs(project, rel)
             return abs !== '' && withinDialog(project, abs) && existsSync(abs)
           },
+          captionNumbering != null ? { captionNumbering } : undefined,
         )
         const resolvedNodeTitle = (capMeta?.nodeTitle ?? nodeTitle).trim()
         const capMetaExtra = {
           ...(capMeta?.headingNum != null ? { headingNum: capMeta.headingNum } : {}),
           ...(capMeta?.headingLevel != null ? { headingLevel: capMeta.headingLevel } : {}),
           ...(resolvedNodeTitle !== '' ? { nodeTitle: resolvedNodeTitle } : {}),
+          ...(captionNumbering != null ? { captionNumbering } : {}),
           ...(capMeta != null ? {
             chapterFigureOffset: capMeta.chapterFigureOffset,
             chapterTableOffset: capMeta.chapterTableOffset,
@@ -642,66 +788,23 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
       },
     },
     /**
-     * 编辑器内本地插图 / 剪贴板贴图：校验图片文件头魔数后落盘到 `_源/内容源/媒体/`，
+     * 编辑器内本地插图 / 剪贴板贴图：复用 `parseImageInfo` 校验全部 8 种合法图片格式后落盘到 `_源/内容源/媒体/`，
      * 返回相对项目目录的正斜杠路径供 Markdown 插入 `![...](relPath)`。
      */
     {
       match: (method, sub) => method === 'POST' && sub === '/unit/editor-image',
-      run: async (req, res, u) => {
+      run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
-        if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要有效的 dialog（对话目录绝对路径）')
-        if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
         const id = typeof body.id === 'string' ? body.id.trim() : ''
-        if (id === '' || !isSafeVersionId(id)) return sendErr(res, 400, '需要合法的节点 id')
         const rawData = typeof body.data === 'string'
           ? body.data
           : (typeof body.base64 === 'string' ? body.base64 : '')
-        if (rawData.trim() === '') return sendErr(res, 400, '需要 data（base64 图片内容）')
-        const stripped = rawData.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '')
-        let buf: Buffer
-        try {
-          buf = Buffer.from(stripped, 'base64')
-        } catch {
-          return sendErr(res, 400, '图片 base64 解码失败')
-        }
-        if (buf.length === 0) return sendErr(res, 400, '图片内容为空')
-        if (buf.length > 10 * 1024 * 1024) return sendErr(res, 413, '图片超过 10MB 上限')
-
-        // 严格按文件头魔数识别图片类型（png / jpg / gif / webp）
-        const magicExt = (() => {
-          if (buf.length >= 8
-            && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-            && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return 'png'
-          if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg'
-          if (buf.length >= 6
-            && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38
-            && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) return 'gif'
-          if (buf.length >= 12
-            && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
-            && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return 'webp'
-          return ''
-        })()
-        if (magicExt === '') {
-          return sendErr(res, 400, '不支持的图片格式或文件头校验失败（仅支持 png/jpg/jpeg/gif/webp）')
-        }
-
-        const rand4 = randomBytes(2).toString('hex')
-        const fileName = id + '_' + String(Date.now()) + '_' + rand4 + '.' + magicExt
-        const relPath = '_源/内容源/媒体/' + fileName
-        const abs = resolvePath(join(project, '_源', '内容源', '媒体', fileName))
-        if (!withinDialog(project, abs)) {
-          return sendErr(res, 403, '路径越界：图片必须写入项目目录内')
-        }
-        try {
-          mkdirSync(dirname(abs), { recursive: true })
-          writeFileAtomic(abs, buf)
-        } catch (e) {
-          return sendErr(res, 500, '写入图片失败：' + errText(e))
-        }
-        return sendJson(res, 200, { ok: true, relPath, bytes: buf.length })
+        const saved = saveEditorImageToProject(project, id, rawData)
+        if (!saved.ok) return sendErr(res, saved.code, saved.error)
+        return sendJson(res, 200, { ok: true, relPath: saved.relPath, bytes: saved.bytes })
       },
     },
   ]

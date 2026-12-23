@@ -43,7 +43,13 @@ export function formatSectionWarnPrefix(title: string, headingNum?: string): str
 /** 判定单条合稿提醒的类别 */
 export function classifyAssembleWarning(msg: string): AssembleWarningKind {
   const s = String(msg ?? '')
-  if (s.includes('缺少表注')) return 'missing-table-caption'
+  if (
+    s.includes('缺少表注')
+    || s.includes('存在手写表题')
+    || (s.includes('带了手写编号') && s.includes('表题'))
+  ) {
+    return 'missing-table-caption'
+  }
   if (s.includes('缺少图注') || s.includes('存在手写图题')) return 'missing-figure-caption'
   return 'other'
 }

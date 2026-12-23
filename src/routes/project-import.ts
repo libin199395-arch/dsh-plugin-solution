@@ -775,7 +775,7 @@ export async function executeImportCreateProject(
         const text = textForSection(si)
         mkdirSync(dirname(outAbs), { recursive: true })
         writeFileSyncRetry(outAbs, recalculateMarkdownTables(text).text, 'utf8')
-        const arch = archiveVersion(dir, node, 'manual', 0, { note: '导入方案：' + parsed.fileName })
+        const arch = archiveVersion(dir, node, 'import', 0, { note: '导入方案：' + parsed.fileName })
         if (!arch.ok) {
           return { ok: false, code: 'IO_ERROR', error: '归档初始版本失败（' + id + '）：' + String(arch.error) }
         }

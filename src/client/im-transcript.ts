@@ -223,12 +223,22 @@ export interface ImLiveProgressView {
   toolCounts?: Record<string, number>
 }
 
+export interface ChatUiActionChangedUnitView {
+  unitId: string
+  fromVersion?: number
+  toVersion?: number
+}
+
 export interface ChatUiActionView {
   kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_xlsx' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
   unitId?: string
+  openDiff?: boolean
+  fromVersion?: number
+  toVersion?: number
+  changedUnits?: ChatUiActionChangedUnitView[]
   fileRel?: string
   deliverableId?: string
   view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
@@ -255,6 +265,10 @@ export function uiActionTargetKey(act: ChatUiActionView): string {
     act.kind,
     act.project ?? '',
     act.unitId ?? '',
+    act.openDiff === true ? 1 : 0,
+    act.fromVersion ?? 0,
+    act.toVersion ?? 0,
+    Array.isArray(act.changedUnits) ? act.changedUnits.map((u) => `${u.unitId}:${u.fromVersion ?? 0}-${u.toVersion ?? 0}`).join(',') : '',
     act.fileRel ?? '',
     act.deliverableId ?? '',
     act.view ?? '',
@@ -264,6 +278,43 @@ export function uiActionTargetKey(act: ChatUiActionView): string {
     act.coverId ?? '',
     act.templateId ?? '',
   ])
+}
+
+/**
+ * 纯函数：按资源实体维度提取 `ChatUiActionView` 覆盖的全部去重键（忽略 `openDiff` / 版本号 / 按钮文案差异），
+ * 防止同一节点、表格、配套材料或视图同时出现审批行内对比钮与底部重复快捷按钮。
+ */
+export function uiActionResourceKeys(act: ChatUiActionView): string[] {
+  const keys = new Set<string>()
+  const proj = (act.project ?? '').trim()
+  const uid = (act.unitId ?? '').trim()
+  const fRel = (act.fileRel ?? '').trim().replace(/\\/g, '/').toLowerCase()
+  const deliv = (act.deliverableId ?? '').trim()
+  if (uid !== '') {
+    keys.add(`unit:${proj}:${uid}`)
+  }
+  if (Array.isArray(act.changedUnits)) {
+    for (const u of act.changedUnits) {
+      const cu = typeof u?.unitId === 'string' ? u.unitId.trim() : ''
+      if (cu !== '') keys.add(`unit:${proj}:${cu}`)
+    }
+  }
+  if (fRel !== '') {
+    keys.add(`file:${proj}:${fRel}`)
+  }
+  if (deliv !== '') {
+    keys.add(`deliv:${proj}:${deliv}`)
+  }
+  if (act.kind === 'open_view' && act.view) {
+    keys.add(`view:${proj}:${act.view}`)
+  }
+  if (act.kind === 'open_manager' && act.manager) {
+    keys.add(`mgr:${act.manager}:${act.scenario ?? ''}:${act.nodeKey ?? ''}:${act.coverId ?? ''}:${act.templateId ?? ''}`)
+  }
+  if (act.kind === 'open_project' && proj !== '') {
+    keys.add(`proj:${proj}`)
+  }
+  return Array.from(keys)
 }
 
 /**
@@ -281,24 +332,377 @@ export function isConfirmReceiptUserText(text: string): boolean {
   return false
 }
 
+const NON_DIFF_CONFIRM_DESC_RE = /前置依赖|直出脚本|按节点(?:库|预设)重置|新建章节|新增章节|创建节点|新增节点/
+const EXCEL_CONFIRM_DESC_RE = /\bExcel\b|\.xlsx\b|原位修改表格|新建表格|重建覆盖表格/i
+const SUBNODE_ATTR_LINE_RE = /^(?:关联|目标|绑定|所属|主|来源|参考|前置)节点\s*[：:]/
+const SUBNODE_PAREN_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?(.+?)[（(]([a-zA-Z]{2,12}[-_]?\d{1,5})[）)]\s*[：:]\s*(.+)$/
+const SUBNODE_BRACKET_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?\[([a-zA-Z]{2,12}[-_]?\d{1,5})\]\s*(.+?)(?:[：:]\s*(.+))?$/
+const SUBNODE_BULLET_ONLY_PAREN_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)(.+?)[（(]([a-zA-Z]{2,12}[-_]?\d{1,5})[）)]\s*$/
+
+export interface ConfirmSubNodeLeafView {
+  unitId: string
+  title: string
+  summary: string
+  rawText: string
+  fromVersion?: number
+  toVersion?: number
+  uiAction: ChatUiActionView
+}
+
+function unwrapOuterParens(text: string): string {
+  let s = text.trim()
+  while (s.length >= 2) {
+    const open = s[0]
+    const close = s[s.length - 1]
+    const pair = (open === '（' && close === '）') || (open === '(' && close === ')')
+    if (!pair) break
+    let depth = 0
+    let wrapsWhole = true
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i]
+      if (ch === '（' || ch === '(') depth += 1
+      else if (ch === '）' || ch === ')') {
+        depth -= 1
+        if (depth === 0 && i < s.length - 1) {
+          wrapsWhole = false
+          break
+        }
+      }
+    }
+    if (!wrapsWhole || depth !== 0) break
+    s = s.slice(1, -1).trim()
+  }
+  return s
+}
+
+function cleanConfirmSubNodeSummary(rawDesc: string): string {
+  let s = String(rawDesc ?? '').trim()
+  if (s === '') return ''
+  s = s.replace(/\bv\d+\s*(?:→|->)\s*v\d+\s*[，,；;\s]*/gi, '')
+  s = s.replace(/\d+\s*(?:→|->)\s*\d+\s*字\s*[，,；;\s]*/g, '')
+  s = s.replace(/[（(]\s*已确认\s*(?:→|->)\s*待确认\s*[）)]/g, '')
+  s = s.replace(/(\d+)\s*处修改/g, '改 $1 处')
+  s = s.replace(/^[，,；;、\s]+|[，,；;、\s]+$/g, '')
+  s = unwrapOuterParens(s)
+  s = s.replace(/^[，,；;、\s]+|[，,；;、\s]+$/g, '')
+  return s
+}
+
+function normalizeXlsxRelCandidate(raw: string | undefined): string {
+  const cleaned = String(raw ?? '').trim().replace(/^["'「《（(]+|["'」》）)]+$/g, '').replace(/\\/g, '/')
+  if (cleaned === '' || !/\.xlsx$/i.test(cleaned)) return ''
+  if (cleaned.startsWith('/') || /^[a-zA-Z]:/.test(cleaned) || /(?:^|\/)\.\.(?:\/|$)/.test(cleaned)) return ''
+  return cleaned
+}
+
+function extractExcelRelFromConfirm(
+  act: Pick<ChatUiActionView, 'fileRel' | 'confirmSummary' | 'confirmPreview' | 'confirmResult' | 'confirmDetails'>,
+  candFileRel?: string,
+  blob?: string,
+): string {
+  const direct = normalizeXlsxRelCandidate(act.fileRel) || normalizeXlsxRelCandidate(candFileRel)
+  if (direct !== '') return direct
+  const text = blob ?? ''
+  if (text === '') return ''
+  const targetMatch = text.match(/目标路径[：:]\s*([^\r\n]+?\.xlsx)/i)
+  if (targetMatch != null) {
+    const rel = normalizeXlsxRelCandidate(targetMatch[1])
+    if (rel !== '') return rel
+  }
+  const pathMatch = text.match(/((?:_源|成果|素材库)[\\/][^\s「」"'（）()]+?\.xlsx)/i)
+  if (pathMatch != null) {
+    const rel = normalizeXlsxRelCandidate(pathMatch[1])
+    if (rel !== '') return rel
+  }
+  return ''
+}
+
+/**
+ * 纯函数：从批量审批项解析第三层结构化章节叶子节点（兼容新老持久化历史消息，零领域硬编码）。
+ * 仅当解析出的独立 `unitId` 叶子数 `>= 2` 时返回数组，否则返回 `[]`（单目标操作严格保持为叶子）。
+ */
+export function parseConfirmSubNodeLeaves(
+  act: ChatUiActionView,
+  followAct?: ChatUiActionView | null,
+  nodeCatalog?: ReadonlyArray<{ id: string; title: string; headingNum?: string }>,
+): ConfirmSubNodeLeafView[] {
+  const changedMap = new Map<string, { fromVersion?: number; toVersion?: number }>()
+  if (Array.isArray(followAct?.changedUnits)) {
+    for (const u of followAct.changedUnits) {
+      const uid = typeof u?.unitId === 'string' ? u.unitId.trim() : ''
+      if (uid === '') continue
+      const prev = changedMap.get(uid)
+      const fv = typeof u.fromVersion === 'number' && Number.isInteger(u.fromVersion) && u.fromVersion >= 0 ? u.fromVersion : undefined
+      const tv = typeof u.toVersion === 'number' && Number.isInteger(u.toVersion) && u.toVersion >= 0 ? u.toVersion : undefined
+      if (prev == null) {
+        changedMap.set(uid, { ...(fv != null ? { fromVersion: fv } : {}), ...(tv != null ? { toVersion: tv } : {}) })
+      } else {
+        if (fv != null && (prev.fromVersion == null || fv < prev.fromVersion)) prev.fromVersion = fv
+        if (tv != null && (prev.toVersion == null || tv > prev.toVersion)) prev.toVersion = tv
+      }
+    }
+  }
+
+  const project = (followAct?.project ?? act.project ?? '').trim()
+  const name = followAct?.name ?? act.name
+
+  const catalogMap = new Map<string, { title: string; headingNum?: string }>()
+  if (Array.isArray(nodeCatalog)) {
+    for (const n of nodeCatalog) {
+      const id = typeof n?.id === 'string' ? n.id.trim() : ''
+      if (id === '') continue
+      const t = typeof n.title === 'string' ? n.title.trim() : ''
+      const hNum = typeof n.headingNum === 'string' && n.headingNum.trim() !== '' ? n.headingNum.trim() : undefined
+      catalogMap.set(id, { title: t, ...(hNum != null ? { headingNum: hNum } : {}) })
+    }
+  }
+
+  const actDesc = [act.confirmSummary, act.confirmPreview, act.label].filter(Boolean).join(' ')
+  const isNonDiffAct = NON_DIFF_CONFIRM_DESC_RE.test(actDesc)
+  const isConfirmed = followAct != null || act.confirmStatus === 'confirmed'
+  const isExplicitUnconfirmed = followAct == null && act.confirmStatus != null && act.confirmStatus !== 'confirmed'
+
+  const buildLeaf = (
+    unitId: string,
+    titleRaw: string,
+    descRaw: string,
+    rawText: string,
+  ): ConfirmSubNodeLeafView => {
+    const cleanTitle = titleRaw.trim() || (() => {
+      const cat = catalogMap.get(unitId)
+      if (cat != null && cat.title !== '') {
+        return `${cat.headingNum ? cat.headingNum + ' ' : ''}${cat.title}`
+      }
+      return unitId
+    })()
+
+    const changed = changedMap.get(unitId)
+    let fromVersion = changed?.fromVersion
+    let toVersion = changed?.toVersion
+    if (fromVersion == null || toVersion == null) {
+      const vm = descRaw.match(/\bv(\d+)\s*(?:→|->)\s*v(\d+)\b/i)
+      if (vm != null) {
+        const parsedFrom = Number(vm[1])
+        const parsedTo = Number(vm[2])
+        if (fromVersion == null && Number.isInteger(parsedFrom) && parsedFrom >= 0) fromVersion = parsedFrom
+        if (toVersion == null && Number.isInteger(parsedTo) && parsedTo >= 0) toVersion = parsedTo
+      }
+    }
+
+    const summary = cleanConfirmSubNodeSummary(descRaw)
+    const isNewNodeLeaf = fromVersion === 0
+    const hasDiffVersions = fromVersion != null && fromVersion >= 1 && toVersion != null && toVersion > fromVersion
+    const canOpenDiff = !isNonDiffAct && !isNewNodeLeaf && !isExplicitUnconfirmed && (hasDiffVersions || isConfirmed)
+    const hasVerPair = fromVersion != null && fromVersion >= 1 && toVersion != null && toVersion >= 1
+
+    const uiAction: ChatUiActionView = canOpenDiff
+      ? {
+        kind: 'open_unit',
+        project,
+        ...(name ? { name } : {}),
+        unitId,
+        openDiff: true,
+        ...(hasVerPair ? { fromVersion, toVersion } : {}),
+        label: hasVerPair
+          ? `查看「${cleanTitle}」版本对比（v${fromVersion} → v${toVersion}）→`
+          : `查看「${cleanTitle}」版本对比 →`,
+      }
+      : {
+        kind: 'open_unit',
+        project,
+        ...(name ? { name } : {}),
+        unitId,
+        openDiff: false,
+        label: `定位到「${cleanTitle}」→`,
+      }
+
+    return {
+      unitId,
+      title: cleanTitle,
+      summary,
+      rawText,
+      ...(fromVersion != null ? { fromVersion } : {}),
+      ...(toVersion != null ? { toVersion } : {}),
+      uiAction,
+    }
+  }
+
+  const leaves: ConfirmSubNodeLeafView[] = []
+  const seenUnitIds = new Set<string>()
+  const details = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
+
+  for (const rawLine of details) {
+    if (typeof rawLine !== 'string') continue
+    const line = rawLine.trim()
+    if (line === '' || SUBNODE_ATTR_LINE_RE.test(line)) continue
+
+    let unitId = ''
+    let titlePart = ''
+    let descPart = ''
+    const mParen = line.match(SUBNODE_PAREN_LINE_RE)
+    if (mParen != null) {
+      titlePart = mParen[1].trim()
+      unitId = mParen[2].trim()
+      descPart = mParen[3].trim()
+    } else {
+      const mBracket = line.match(SUBNODE_BRACKET_LINE_RE)
+      if (mBracket != null) {
+        unitId = mBracket[1].trim()
+        titlePart = mBracket[2].trim()
+        descPart = (mBracket[3] ?? '').trim()
+      } else {
+        const mBullet = line.match(SUBNODE_BULLET_ONLY_PAREN_RE)
+        if (mBullet != null) {
+          titlePart = mBullet[1].trim()
+          unitId = mBullet[2].trim()
+          descPart = ''
+        }
+      }
+    }
+
+    if (unitId === '' || seenUnitIds.has(unitId)) continue
+    seenUnitIds.add(unitId)
+    leaves.push(buildLeaf(unitId, titlePart, descPart, line))
+  }
+
+  if (leaves.length >= 2) {
+    return leaves
+  }
+
+  if (Array.isArray(followAct?.changedUnits) && followAct.changedUnits.length >= 2) {
+    const fallbackLeaves: ConfirmSubNodeLeafView[] = []
+    const fallbackSeen = new Set<string>()
+    for (const u of followAct.changedUnits) {
+      const uid = typeof u?.unitId === 'string' ? u.unitId.trim() : ''
+      if (uid === '' || fallbackSeen.has(uid)) continue
+      fallbackSeen.add(uid)
+      const cat = catalogMap.get(uid)
+      const title = cat != null && cat.title !== ''
+        ? `${cat.headingNum ? cat.headingNum + ' ' : ''}${cat.title}`
+        : uid
+      const verText = typeof u.fromVersion === 'number' && typeof u.toVersion === 'number'
+        ? `：v${u.fromVersion} → v${u.toVersion}`
+        : ''
+      const rawText = `${title}（${uid}）${verText}`
+      fallbackLeaves.push(buildLeaf(uid, title, '', rawText))
+    }
+    if (fallbackLeaves.length >= 2) {
+      return fallbackLeaves
+    }
+  }
+
+  return []
+}
+
 /**
  * 纯函数：解析单条审批项确认落盘后的行内定位/查看动作。
- * 仅当有效状态为 `confirmed` 时返回非 `confirm_action` 的后续动作（优先 `localState.uiAction`，回退持久化的 `act.followUiAction`）。
+ * 仅当有效状态为 `confirmed` 时返回非 `confirm_action` 的后续动作（优先 `localState.uiAction`，回退持久化的 `act.followUiAction`）；
+ * 对于历史持久化的内容/SVG/表格修订确认卡（`open_unit` 且未显式声明 `openDiff`），自动升级补齐 `openDiff: true` 以渲染为 `版本对比 →`；
+ * 对于历史 Excel `.xlsx` 审批卡误存为 `open_unit` 的记录，优先纠偏为 `open_xlsx`（`打开表格 →`），缺相对路径时降级为 `openDiff: false`（`定位节点 →`）。
  */
 export function resolveConfirmFollowUiAction(
-  act: Pick<ChatUiActionView, 'kind' | 'confirmStatus' | 'followUiAction'>,
+  act: Pick<ChatUiActionView, 'kind' | 'label' | 'project' | 'fileRel' | 'confirmPreview' | 'confirmSummary' | 'confirmDetails' | 'confirmStatus' | 'confirmResult' | 'followUiAction'>,
   localState?: { status?: string; uiAction?: ChatUiActionView } | null,
 ): ChatUiActionView | null {
   const status = localState?.status ?? act.confirmStatus ?? 'pending'
   if (status !== 'confirmed') return null
   const cand = localState?.uiAction ?? act.followUiAction
   if (cand == null || cand.kind === 'confirm_action') return null
+  if (act.kind === 'confirm_action' && cand.kind === 'open_unit') {
+    const blob = [
+      act.confirmSummary,
+      act.confirmPreview,
+      act.confirmResult,
+      ...(Array.isArray(act.confirmDetails) ? act.confirmDetails : []),
+    ].filter(Boolean).join('\n')
+    if (EXCEL_CONFIRM_DESC_RE.test(blob)) {
+      const xlsxRel = extractExcelRelFromConfirm(act, cand.fileRel, blob)
+      if (xlsxRel !== '') {
+        return {
+          kind: 'open_xlsx',
+          project: cand.project ?? act.project,
+          ...(cand.name != null ? { name: cand.name } : {}),
+          fileRel: xlsxRel,
+          ...(cand.unitId != null && cand.unitId.trim() !== '' ? { unitId: cand.unitId } : {}),
+        }
+      }
+      return { ...cand, openDiff: false }
+    }
+  }
+  if (
+    act.kind === 'confirm_action'
+    && cand.kind === 'open_unit'
+    && (cand.unitId ?? '').trim() !== ''
+    && cand.openDiff === undefined
+  ) {
+    const desc = [act.confirmSummary, act.confirmPreview, act.label].filter(Boolean).join(' ')
+    if (!NON_DIFF_CONFIRM_DESC_RE.test(desc)) {
+      return { ...cand, openDiff: true }
+    }
+  }
+  if (
+    act.kind === 'confirm_action'
+    && cand.kind === 'open_project'
+    && (cand.project ?? '').trim() !== ''
+  ) {
+    const detailsList = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
+    const desc = [act.confirmSummary, act.confirmPreview, ...detailsList].filter(Boolean).join('\n')
+    if (/批量修订|章节节点|节点正文/.test(desc) && !/新建项目|创建项目|导入方案/.test(desc)) {
+      const idSources = [...detailsList, act.confirmSummary, act.confirmPreview]
+        .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+      const ids: string[] = []
+      const seenIds = new Set<string>()
+      const idRe = /\b([a-z]{2,12}[-_]?\d{1,4})\b/g
+      for (const src of idSources) {
+        idRe.lastIndex = 0
+        let m: RegExpExecArray | null
+        while ((m = idRe.exec(src)) !== null) {
+          const uid = m[1]
+          if (!seenIds.has(uid)) {
+            seenIds.add(uid)
+            ids.push(uid)
+          }
+        }
+      }
+      if (ids.length >= 1) {
+        return {
+          kind: 'open_unit',
+          project: cand.project,
+          ...(cand.name != null ? { name: cand.name } : {}),
+          unitId: ids[0],
+          openDiff: true,
+          ...(ids.length >= 2 ? { changedUnits: ids.map((unitId) => ({ unitId })) } : {}),
+        }
+      }
+      return {
+        kind: 'open_view',
+        project: cand.project,
+        ...(cand.name != null ? { name: cand.name } : {}),
+        view: 'versions',
+        label: '版本历史 →',
+      }
+    }
+  }
   return cand
 }
 
 /** 纯函数：为审批行内定位按钮生成紧凑高辨识文案（完整标签仍保留在按钮 title 中） */
 export function compactFollowActionLabel(act: ChatUiActionView): string {
-  if (act.kind === 'open_unit') return '查看修改 →'
+  if (act.kind === 'open_unit') {
+    if (act.openDiff === true) {
+      if (Array.isArray(act.changedUnits) && act.changedUnits.length >= 2) {
+        return `版本对比（${act.changedUnits.length}节）→`
+      }
+      if (
+        typeof act.fromVersion === 'number' && Number.isInteger(act.fromVersion) && act.fromVersion >= 1
+        && typeof act.toVersion === 'number' && Number.isInteger(act.toVersion) && act.toVersion >= 1
+      ) {
+        return `对比 v${act.fromVersion}→v${act.toVersion} →`
+      }
+      return '版本对比 →'
+    }
+    return '定位节点 →'
+  }
   if (act.kind === 'open_xlsx') return '打开表格 →'
   if (act.kind === 'open_deliverable') return '打开材料 →'
   if (act.kind === 'open_project') return '进入项目 →'
@@ -340,6 +744,8 @@ export interface ImMessageView {
   text: string
   thinking?: string
   at: string
+  turn?: number
+  step?: number
   attachments?: ImAttachmentView[]
   tools?: ImToolSummaryView[]
   uiActions?: ChatUiActionView[]
@@ -368,6 +774,48 @@ export type ImRenderBlock =
   | { kind: 'user'; msg: ImMessageView }
   | { kind: 'assistant'; msg: ImMessageView; process?: ImProcessGroupView }
   | { kind: 'process_only'; process: ImProcessGroupView; uiActions?: ChatUiActionView[] }
+
+/**
+ * 纯函数：精准识别紧跟在「已确认卡片 → 自动回执用户消息」之后的 0 工具纯礼貌短确认收尾气泡
+ * （例如「已落盘生效。」），供视图层静默折叠并把底栏与按需可选条稳定保留在前序卡片块下方。
+ * 绝不误伤任何调用了工具、包含新审批动作、含结构化正文/列表/提问或非回执触发的正常回复。
+ */
+export function isPurePostReceiptAckBlock(
+  blocks: readonly ImRenderBlock[],
+  blockIdx: number,
+  confirmLocalMap?: Readonly<Record<string, { status?: string } | undefined>>,
+): boolean {
+  if (!Array.isArray(blocks) || blockIdx < 2 || blockIdx >= blocks.length) return false
+  const block = blocks[blockIdx]
+  if (block == null || block.kind !== 'assistant') return false
+  if (block.msg.id === 'im-streaming-live') return false
+  if (block.process != null) return false
+  if (Array.isArray(block.msg.uiActions) && block.msg.uiActions.some((a) => a.kind === 'confirm_action')) {
+    return false
+  }
+  const txt = String(block.msg.text ?? '').trim()
+  if (txt.length === 0 || txt.length > 60) return false
+  if (/[#*`|\r\n?？]/.test(txt)) return false
+
+  const prev = blocks[blockIdx - 1]
+  if (prev == null || prev.kind !== 'user') return false
+  if (Array.isArray(prev.msg.attachments) && prev.msg.attachments.length > 0) return false
+  if (!isConfirmReceiptUserText(prev.msg.text)) return false
+
+  for (let i = blockIdx - 2; i >= 0; i -= 1) {
+    const earlier = blocks[i]
+    if (earlier.kind === 'user') break
+    const acts = earlier.kind === 'assistant' ? earlier.msg.uiActions : earlier.uiActions
+    if (!Array.isArray(acts) || acts.length === 0) continue
+    for (const act of acts) {
+      if (act.kind !== 'confirm_action') continue
+      const tok = typeof act.confirmToken === 'string' ? act.confirmToken.trim() : ''
+      const effStatus = (tok !== '' ? confirmLocalMap?.[tok]?.status : undefined) ?? act.confirmStatus
+      if (effStatus === 'confirmed') return true
+    }
+  }
+  return false
+}
 
 /**
  * 纯函数：若当前渲染块紧跟在系统自动发出的确认回执（`isConfirmReceiptUserText`）之后，
@@ -405,10 +853,57 @@ export function collectPrecedingReceiptFollowKeys(
       const followAct = resolveConfirmFollowUiAction(act, localState)
       if (followAct != null) {
         keys.add(uiActionTargetKey(followAct))
+        for (const rk of uiActionResourceKeys(followAct)) {
+          keys.add(rk)
+        }
       }
     }
   }
   return keys
+}
+
+/** 纯函数：提炼单行可展示的简明失败原因（保留完整报错在 title 悬浮查看） */
+export function summarizeConfirmErrorMessage(raw: string | undefined, maxChars = 42): string {
+  const s = String(raw ?? '').replace(/\s+/g, ' ').trim()
+  if (s === '') return '执行失败，请重试'
+  if (s.length <= maxChars) return s
+  return s.slice(0, Math.max(8, maxChars - 1)) + '…'
+}
+
+/** 纯函数：拼装批量确认/取消的精确 Toast 文案，严格区分「执行失败」与「已过期」 */
+export function formatBatchConfirmToast(
+  decision: 'confirm' | 'cancel',
+  summary: { confirmed: number; cancelled: number; superseded: number; expired: number; failed: number },
+): string {
+  const failCount = summary.failed + summary.expired
+  if (decision === 'confirm') {
+    if (failCount === 0 && summary.superseded === 0) {
+      return `全部确认执行完成（共 ${summary.confirmed} 项）`
+    }
+    if (failCount === 0 && summary.superseded > 0) {
+      return summary.confirmed > 0
+        ? `批量确认完成：成功 ${summary.confirmed} 项，已由新方案替代 ${summary.superseded} 项`
+        : `所选 ${summary.superseded} 项已由新方案替代，无需重复执行`
+    }
+    const parts: string[] = [`成功 ${summary.confirmed} 项`]
+    if (summary.superseded > 0) parts.push(`已由新方案替代 ${summary.superseded} 项`)
+    if (summary.failed > 0) parts.push(`执行失败 ${summary.failed} 项`)
+    if (summary.expired > 0) parts.push(`已过期 ${summary.expired} 项`)
+    return `批量确认完成：${parts.join('，')}，请查看各项状态`
+  }
+  if (failCount === 0 && summary.superseded === 0) {
+    return `已全部取消（共 ${summary.cancelled} 项）`
+  }
+  if (failCount === 0 && summary.superseded > 0) {
+    return summary.cancelled > 0
+      ? `批量取消完成：已取消 ${summary.cancelled} 项，已由新方案替代 ${summary.superseded} 项`
+      : `所选 ${summary.superseded} 项已由新方案替代`
+  }
+  const parts: string[] = [`已取消 ${summary.cancelled} 项`]
+  if (summary.superseded > 0) parts.push(`已由新方案替代 ${summary.superseded} 项`)
+  if (summary.failed > 0) parts.push(`取消失败 ${summary.failed} 项`)
+  if (summary.expired > 0) parts.push(`已过期 ${summary.expired} 项`)
+  return `批量取消完成：${parts.join('，')}，请查看各项状态`
 }
 
 /** 剥离 `_im/`、`<unitId>/`、`素材库/` 等相对前缀，仅保留展示用纯文件名 */
@@ -438,11 +933,112 @@ export function doneLabelOfImTool(tool: ImToolSummaryView): string {
   return p || String(tool.name ?? '').trim() || '调用工具'
 }
 
+function parseImMessageAtMs(at?: string): number {
+  const s = typeof at === 'string' ? at.trim() : ''
+  return s !== '' ? Date.parse(s) : NaN
+}
+
+function mergeClientToolSummary(later: ImToolSummaryView, earlier: ImToolSummaryView): ImToolSummaryView {
+  const pickStr = (a?: string, b?: string): string | undefined => {
+    if (typeof a === 'string' && a.trim() !== '') return a
+    if (typeof b === 'string' && b.trim() !== '') return b
+    return undefined
+  }
+  const mergedResultText = pickStr(later.resultText, earlier.resultText)
+  const laterHasResult = typeof later.resultText === 'string' && later.resultText.trim() !== ''
+  const resultChars = laterHasResult
+    ? (later.resultChars ?? earlier.resultChars)
+    : (earlier.resultChars ?? later.resultChars)
+  const resultTruncated = laterHasResult
+    ? (later.resultTruncated === true ? true : undefined)
+    : (earlier.resultTruncated === true ? true : undefined)
+  const mergedOk = later.ok === false || earlier.ok === false ? false : (later.ok ?? earlier.ok)
+  const doneLabel = pickStr(later.doneLabel, earlier.doneLabel)
+  const target = pickStr(later.target, earlier.target)
+  const argsText = pickStr(later.argsText, earlier.argsText)
+  const at = pickStr(later.at, earlier.at)
+  const brief = pickStr(later.brief, earlier.brief)
+  const step = later.step != null ? later.step : earlier.step
+  const durationMs = later.durationMs != null ? later.durationMs : earlier.durationMs
+  return {
+    ...earlier,
+    ...later,
+    name: pickStr(later.name, earlier.name) ?? later.name,
+    phase: pickStr(later.phase, earlier.phase) ?? later.phase,
+    ...(doneLabel !== undefined ? { doneLabel } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(argsText !== undefined ? { argsText } : {}),
+    ...(mergedResultText !== undefined ? { resultText: mergedResultText } : {}),
+    ...(resultChars !== undefined ? { resultChars } : {}),
+    ...(resultTruncated !== undefined ? { resultTruncated } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(step !== undefined ? { step } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(brief !== undefined ? { brief } : {}),
+    ok: mergedOk,
+  }
+}
+
+function dedupeProcessStepsByCallId(steps: readonly ImProcessStepView[]): ImProcessStepView[] {
+  if (steps.length === 0) return []
+  const lastStepByCallId = new Map<string, number>()
+  let hasDup = false
+  const seen = new Set<string>()
+  for (let sIdx = 0; sIdx < steps.length; sIdx += 1) {
+    for (const t of steps[sIdx].tools) {
+      const cid = typeof t?.callId === 'string' ? t.callId.trim() : ''
+      if (cid === '') continue
+      if (seen.has(cid)) hasDup = true
+      seen.add(cid)
+      lastStepByCallId.set(cid, sIdx)
+    }
+  }
+  if (!hasDup) return [...steps]
+
+  const earlierByCallId = new Map<string, ImToolSummaryView>()
+  const out: ImProcessStepView[] = []
+  for (let sIdx = 0; sIdx < steps.length; sIdx += 1) {
+    const step = steps[sIdx]
+    const keptTools: ImToolSummaryView[] = []
+    const keptIdxByCid = new Map<string, number>()
+    for (const t of step.tools) {
+      const cid = typeof t?.callId === 'string' ? t.callId.trim() : ''
+      if (cid === '') {
+        keptTools.push(t)
+        continue
+      }
+      if (lastStepByCallId.get(cid) !== sIdx) {
+        const prevAcc = earlierByCallId.get(cid)
+        earlierByCallId.set(cid, prevAcc != null ? mergeClientToolSummary(t, prevAcc) : t)
+        continue
+      }
+      const earlierAcc = earlierByCallId.get(cid)
+      const mergedTool = earlierAcc != null ? mergeClientToolSummary(t, earlierAcc) : t
+      const prevIdx = keptIdxByCid.get(cid)
+      if (prevIdx !== undefined) {
+        keptTools[prevIdx] = mergeClientToolSummary(mergedTool, keptTools[prevIdx])
+      } else {
+        keptIdxByCid.set(cid, keptTools.length)
+        keptTools.push(mergedTool)
+      }
+    }
+    const hasThinking = typeof step.thinking === 'string' && step.thinking.trim() !== ''
+    const hasText = step.text.trim() !== ''
+    if (!hasThinking && !hasText && keptTools.length === 0) continue
+    out.push({
+      ...step,
+      tools: keptTools,
+    })
+  }
+  return out
+}
+
 /**
- * Prompt 193 / Prompt 209 / Prompt 239：将同一轮相邻连续 `role === 'assistant'` 消息中的中间工具步与过渡短句
+ * Prompt 193 / Prompt 209 / Prompt 239 / Prompt 510：将同一轮相邻连续 `role === 'assistant'` 消息中的中间工具步与过渡短句
  * 归并收拢为一条轻量可折叠的「执行过程」条，仅保留该轮最终回复正文承载底部操作栏。
  * 已完成轮次若末条附带前置 tools，将 `last.tools` 纳入上方执行过程，正文完整渲染在下方；
- * 运行中最后一轮若末条仍带 tools（尚未产出终答），留在 processSteps 中避免过渡句倒置。
+ * 运行中最后一轮若末条仍带 tools（尚未产出终答），留在 processSteps 中避免过渡句倒置；
+ * 遇到不同 `turn` 或完整终答后出现时间倒挂（`nextMs < prevMs - 2000`）时主动断开，防止跨轮吞并终答。
  */
 export function groupImMessagesForRender(messages: readonly ImMessageView[], isRunning = false): ImRenderBlock[] {
   const out: ImRenderBlock[] = []
@@ -457,8 +1053,23 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
       continue
     }
 
+    let currentTurn = typeof cur.turn === 'number' && Number.isFinite(cur.turn) && cur.turn > 0 ? cur.turn : 0
+    let hasCompleteReply = cur.text.trim() !== ''
+    let prevMs = parseImMessageAtMs(cur.at)
     let end = i + 1
-    while (end < messages.length && messages[end].role === 'assistant') end += 1
+    while (end < messages.length && messages[end].role === 'assistant') {
+      const next = messages[end]
+      const nextTurn = typeof next.turn === 'number' && Number.isFinite(next.turn) && next.turn > 0 ? next.turn : 0
+      if (currentTurn > 0 && nextTurn > 0 && nextTurn !== currentTurn) break
+      const nextMs = parseImMessageAtMs(next.at)
+      if (hasCompleteReply && Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs - 2000) {
+        break
+      }
+      if (currentTurn === 0 && nextTurn > 0) currentTurn = nextTurn
+      if (next.text.trim() !== '') hasCompleteReply = true
+      if (Number.isFinite(nextMs)) prevMs = nextMs
+      end += 1
+    }
     const run = messages.slice(i, end)
     i = end
 
@@ -478,7 +1089,7 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
       hasToolsFrom[j] = hasTools(run[j]) || (j + 1 < run.length && hasToolsFrom[j + 1])
     }
 
-    const processSteps: ImProcessStepView[] = []
+    const rawProcessSteps: ImProcessStepView[] = []
     const extraReplies: ImMessageView[] = []
 
     if (hasFinalReply) {
@@ -486,7 +1097,7 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
         const m = run[j]
         if (hasTools(m) || (j + 1 < run.length && hasToolsFrom[j + 1])) {
           const stepThinking = typeof m.thinking === 'string' && m.thinking.trim() !== '' ? m.thinking.trim() : undefined
-          processSteps.push({
+          rawProcessSteps.push({
             id: m.id,
             text: m.text.trim(),
             ...(stepThinking !== undefined ? { thinking: stepThinking } : {}),
@@ -497,7 +1108,7 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
         }
       }
       if (lastHasTools) {
-        processSteps.push({
+        rawProcessSteps.push({
           id: last.id + ':tools',
           text: '',
           tools: [...last.tools!],
@@ -506,7 +1117,7 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
     } else {
       for (const m of run) {
         const stepThinking = typeof m.thinking === 'string' && m.thinking.trim() !== '' ? m.thinking.trim() : undefined
-        processSteps.push({
+        rawProcessSteps.push({
           id: m.id,
           text: m.text.trim(),
           ...(stepThinking !== undefined ? { thinking: stepThinking } : {}),
@@ -515,6 +1126,7 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
       }
     }
 
+    const processSteps = dedupeProcessStepsByCallId(rawProcessSteps)
     const allTools = processSteps.flatMap((s) => s.tools)
     const distinctSteps = new Set<number>()
     let toolsWithoutStep = 0
@@ -724,7 +1336,17 @@ function formatToolStepDetailLine(t: ImToolSummaryView, fallbackStep: number): s
   return `${stepTag} ${call} ${mark}${dur}${brief !== '' ? ` ${brief}` : ''}`
 }
 
-function formatProcessQuoteLines(process: ImProcessGroupView, includeDetails: boolean): string[] {
+function formatStepTextQuoteLines(stepText: string): string[] {
+  const clean = sanitizeMarkdownQuoteBody(stepText, 8000)
+  if (clean === '') return []
+  return clean.split('\n').map((l) => (l === '' ? '>' : `> ${l}`))
+}
+
+function formatProcessQuoteLines(
+  process: ImProcessGroupView,
+  includeDetails: boolean,
+  includeStepText = true,
+): string[] {
   const allTools = process.steps.flatMap((s) => s.tools)
   const uniqueLabels = [...new Set(allTools.map((t) => doneLabelOfImTool(t)))]
   const toolCallCount = typeof process.toolCallCount === 'number' && Number.isFinite(process.toolCallCount) && process.toolCallCount > 0
@@ -752,6 +1374,9 @@ function formatProcessQuoteLines(process: ImProcessGroupView, includeDetails: bo
   const hasThinking = includeDetails && process.steps.some(
     (s) => typeof s.thinking === 'string' && s.thinking.trim() !== '',
   )
+  const hasStepText = includeStepText && process.steps.some(
+    (s) => typeof s.text === 'string' && s.text.trim() !== '',
+  )
   if (allTools.length > 0 && (hasTarget || hasToolDetails || process.stepCount >= 4 || toolCallCount >= 4)) {
     const countEntries = collectToolCountEntries(undefined, allTools)
     if (countEntries.some(([, n]) => n >= 2)) {
@@ -762,6 +1387,9 @@ function formatProcessQuoteLines(process: ImProcessGroupView, includeDetails: bo
     for (const step of process.steps) {
       if (includeDetails && typeof step.thinking === 'string' && step.thinking.trim() !== '') {
         lines.push(...formatThinkingQuoteLines(step.thinking))
+      }
+      if (includeStepText && typeof step.text === 'string' && step.text.trim() !== '') {
+        lines.push(...formatStepTextQuoteLines(step.text))
       }
       for (const t of step.tools) {
         toolIdx += 1
@@ -776,10 +1404,13 @@ function formatProcessQuoteLines(process: ImProcessGroupView, includeDetails: bo
         }
       }
     }
-  } else if (hasThinking) {
+  } else if (hasThinking || hasStepText) {
     for (const step of process.steps) {
-      if (typeof step.thinking === 'string' && step.thinking.trim() !== '') {
+      if (includeDetails && typeof step.thinking === 'string' && step.thinking.trim() !== '') {
         lines.push(...formatThinkingQuoteLines(step.thinking))
+      }
+      if (includeStepText && typeof step.text === 'string' && step.text.trim() !== '') {
+        lines.push(...formatStepTextQuoteLines(step.text))
       }
     }
   }
@@ -889,7 +1520,7 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
     // process_only（进行中或无终答的纯过程块；仅运行中末尾块标「进行中」，已完工写手会话标「执行过程」）
     const isActiveTailProcess = input.isRunning === true && blockIdx === blocks.length - 1
     const part: string[] = [isActiveTailProcess ? '## 助手（进行中）' : '## 助手（执行过程）']
-    part.push(formatProcessQuoteLines(block.process, includeDetails).join('\n'))
+    part.push(formatProcessQuoteLines(block.process, includeDetails, false).join('\n'))
     const stepTexts = block.process.steps
       .map((s) => String(s.text ?? '').trim())
       .filter((t) => t !== '')

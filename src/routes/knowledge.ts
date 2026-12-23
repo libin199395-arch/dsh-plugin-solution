@@ -612,7 +612,7 @@ export async function replaceProjectUnitWithKnowledge(
     }
 
     const archNote = '从知识库替换：' + kbDetail.meta.title + (sectionTitle !== '' ? '（' + sectionTitle + '）' : '')
-    const arch = archiveVersion(dialog, node, 'manual', node.attempts ?? 0, { note: archNote })
+    const arch = archiveVersion(dialog, node, 'import', node.attempts ?? 0, { note: archNote })
     if (!arch.ok) {
       rollbackArtifact()
       return { ok: false, status: 500, error: '归档新版本失败，已回滚原文件：' + String(arch.error) }
@@ -649,7 +649,7 @@ export async function replaceProjectUnitWithKnowledge(
       kind: 'unit_version',
       id: unitId,
       n: arch.n,
-      outcome: 'manual',
+      outcome: 'import',
       via: 'knowledge_replace',
       kbId,
     })

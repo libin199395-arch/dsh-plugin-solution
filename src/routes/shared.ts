@@ -5,8 +5,8 @@
  * 业务逻辑仍留在各自的路由文件里。文件放在 src/routes/ 下（与 routes.ts 同属 adapter 层，
  * layer-audit 只扫 src/*.ts 顶层，不把它们单列为一层）。
  */
-import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { shareLibraryInputs } from '../materials.js'
@@ -357,9 +357,33 @@ export function recordSubagentBillingAsync(
     .then((entry) => {
       if (entry == null) return
       if (entry.total <= 0 && entry.searches <= 0 && entry.fetches <= 0) return
+      const at = entry.at > 0 ? entry.at : Date.now()
+      if (Array.isArray(entry.byModel) && entry.byModel.length > 0) {
+        for (const sl of entry.byModel) {
+          appendBillingRecord(deps.stateDir, {
+            at,
+            category: meta.category,
+            project: meta.project,
+            projectName: meta.projectName,
+            label: meta.label,
+            provider: sl.provider,
+            model: sl.model,
+            in: sl.in,
+            cacheRead: sl.cacheRead,
+            cacheWrite: sl.cacheWrite,
+            out: sl.out,
+            total: sl.total,
+            cost: sl.cost,
+            searches: sl.searches ?? 0,
+            fetches: sl.fetches ?? 0,
+            toolCost: sl.toolCost ?? 0,
+          })
+        }
+        return
+      }
       const model = entry.models.find((m) => m.toLowerCase().includes('pro')) ?? entry.models[0] ?? ''
       appendBillingRecord(deps.stateDir, {
-        at: entry.at > 0 ? entry.at : Date.now(),
+        at,
         category: meta.category,
         project: meta.project,
         projectName: meta.projectName,
@@ -1108,4 +1132,268 @@ export function deleteOutputFiles(opts: {
     return { status: firstFailStatus || 409, ok: false, deleted, failed, error: failed[0].error }
   }
   return { status: 200, ok: true, deleted, failed }
+}
+
+export const OUTPUT_FILE_STEM_MAX_LEN = 160
+const OUTPUT_FILE_ILLEGAL_CHARS_RE = /[\\/:*?"<>|\u0000-\u001f]/
+const OUTPUT_FILE_OTHER_EXT_RE = /\.([A-Za-z][A-Za-z0-9]{0,9})$/
+const WIN_RESERVED_DEVICE_NAME_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+
+export type ValidateOutputFileNewNameResult =
+  | { ok: true; stem: string; fileName: string }
+  | { ok: false; status: number; error: string }
+
+/**
+ * 校验成品重命名的新文件名（锁死原扩展名，拦截非法字符、越界点号、超长名与 Windows 保留设备名）。
+ */
+export function validateOutputFileNewName(
+  rawNewName: string,
+  origExt: string,
+): ValidateOutputFileNewNameResult {
+  const trimmed = typeof rawNewName === 'string' ? rawNewName.trim() : ''
+  if (trimmed === '') {
+    return { ok: false, status: 400, error: '新文件名不能为空' }
+  }
+  if (OUTPUT_FILE_ILLEGAL_CHARS_RE.test(trimmed)) {
+    return { ok: false, status: 400, error: '文件名不能包含 \\ / : * ? " < > | 或控制字符' }
+  }
+  if (trimmed.includes('..')) {
+    return { ok: false, status: 400, error: '文件名不能包含连续点号 ".."' }
+  }
+  const origExtLower = origExt.toLowerCase()
+  if (origExtLower !== '' && trimmed.toLowerCase() === origExtLower) {
+    return { ok: false, status: 400, error: '主文件名不能为空' }
+  }
+  if (trimmed.startsWith('.') || trimmed.endsWith('.')) {
+    return { ok: false, status: 400, error: '文件名不能以点号 "." 开头或结尾' }
+  }
+
+  let stem: string
+  if (origExtLower !== '' && trimmed.toLowerCase().endsWith(origExtLower)) {
+    stem = trimmed.slice(0, trimmed.length - origExtLower.length)
+  } else {
+    const otherExtMatch = OUTPUT_FILE_OTHER_EXT_RE.exec(trimmed)
+    if (otherExtMatch != null) {
+      return { ok: false, status: 400, error: '不允许修改文件扩展名，请保持原扩展名 ' + origExt }
+    }
+    stem = trimmed
+  }
+
+  stem = stem.trim()
+  if (stem === '') {
+    return { ok: false, status: 400, error: '主文件名不能为空' }
+  }
+  if (stem.startsWith('.') || stem.endsWith('.')) {
+    return { ok: false, status: 400, error: '主文件名不能以点号 "." 开头或结尾' }
+  }
+  if (stem.length > OUTPUT_FILE_STEM_MAX_LEN) {
+    return {
+      ok: false,
+      status: 400,
+      error: '文件名过长，主文件名不能超过 ' + String(OUTPUT_FILE_STEM_MAX_LEN) + ' 个字符',
+    }
+  }
+  const baseHead = stem.split('.')[0].trim()
+  if (WIN_RESERVED_DEVICE_NAME_RE.test(baseHead)) {
+    return { ok: false, status: 400, error: '不能使用系统保留文件名：' + baseHead.toUpperCase() }
+  }
+  return { ok: true, stem, fileName: stem + origExt }
+}
+
+export interface RenameOutputFileResult {
+  status: number
+  ok: boolean
+  unchanged?: boolean
+  oldName?: string
+  newName?: string
+  oldRel?: string
+  newRel?: string
+  newAbs?: string
+  error?: string
+}
+
+/**
+ * 安全重命名成品目录一级 `.docx` / `.pdf` / `.xlsx` 普通文件（供 `/assemble/files/rename` 与工作台助手同源复用）。
+ * - 兼容 bare 文件名或带 `relPrefix/` 前缀的相对路径；
+ * - 拒绝空串、UNC 路径、越界路径与逃逸出 `outDir` 的符号链接；
+ * - 锁死原扩展名，严禁跨类型改名或覆盖已有成稿（409）；
+ * - 大小写仅变化场景走同目录临时名两步中转，避免 Windows / APFS 下 `EEXIST` 或无操作；
+ * - `dryRun: true` 仅执行全部安全与冲突校验，绝不落盘。
+ */
+export function renameOutputFile(opts: {
+  project: string
+  outDir: string
+  relPrefix: string
+  rawFile: string
+  newName: string
+  allowedExts?: ReadonlyArray<string>
+  dryRun?: boolean
+}): RenameOutputFileResult {
+  const outDirAbs = resolvePath(opts.outDir)
+  const relPrefix = opts.relPrefix.replace(/\\/g, '/').replace(/\/+$/, '')
+  const allowedExtList = opts.allowedExts != null && opts.allowedExts.length > 0
+    ? opts.allowedExts.map((e) => e.toLowerCase())
+    : ['.docx', '.pdf', '.xlsx']
+  const allowedExtSet = new Set(allowedExtList)
+  const sameDir = (a: string, b: string): boolean => (
+    process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+  )
+
+  const raw = typeof opts.rawFile === 'string' ? opts.rawFile.trim() : ''
+  if (raw === '') {
+    return { status: 400, ok: false, error: '请指定要重命名的成品文件' }
+  }
+  if (isUncPath(raw)) {
+    return { status: 403, ok: false, error: '不支持网络共享路径' }
+  }
+
+  const norm = raw.replace(/\\/g, '/')
+  const srcAbs = isAbsolute(raw)
+    ? resolvePath(raw)
+    : (norm.startsWith(relPrefix + '/') ? resolvePath(opts.project, norm) : resolvePath(outDirAbs, norm))
+
+  if (!sameDir(dirname(srcAbs), outDirAbs)) {
+    return { status: 403, ok: false, error: '仅允许重命名成品目录内的一级文件，禁止越界路径' }
+  }
+
+  const origExt = extname(srcAbs)
+  const origExtLower = origExt.toLowerCase()
+  if (!allowedExtSet.has(origExtLower)) {
+    return { status: 400, ok: false, error: '仅允许重命名 ' + allowedExtList.join(' / ') + ' 成品文件' }
+  }
+
+  if (!existsSync(srcAbs)) {
+    return { status: 404, ok: false, error: '源文件不存在或已被删除' }
+  }
+  let srcStat: ReturnType<typeof statSync>
+  try {
+    srcStat = statSync(srcAbs)
+  } catch {
+    return { status: 404, ok: false, error: '源文件不存在或无法读取' }
+  }
+  if (!srcStat.isFile()) {
+    return { status: 400, ok: false, error: '目标不是普通文件，无法重命名' }
+  }
+
+  let oldName = basename(srcAbs)
+  try {
+    const outDirReal = realpathSync(outDirAbs)
+    const srcReal = realpathSync(srcAbs)
+    if (!sameDir(dirname(srcReal), outDirReal)) {
+      return { status: 403, ok: false, error: '源文件符号链接指向成品目录之外，禁止重命名' }
+    }
+    const nativeReal = typeof realpathSync.native === 'function' ? realpathSync.native(srcAbs) : srcReal
+    const nativeBase = basename(nativeReal)
+    if (nativeBase !== '' && (process.platform !== 'win32' || nativeBase.toLowerCase() === oldName.toLowerCase())) {
+      oldName = nativeBase
+    }
+  } catch {
+    return { status: 403, ok: false, error: '无法验证源文件真实路径，禁止重命名' }
+  }
+
+  const actualOrigExt = extname(oldName) || origExt
+  const checked = validateOutputFileNewName(opts.newName, actualOrigExt)
+  if (!checked.ok) {
+    return { status: checked.status, ok: false, error: checked.error }
+  }
+
+  const targetName = checked.fileName
+  const oldRel = relPrefix + '/' + oldName
+  const newRel = relPrefix + '/' + targetName
+  const destAbs = resolvePath(outDirAbs, targetName)
+  if (!sameDir(dirname(destAbs), outDirAbs)) {
+    return { status: 403, ok: false, error: '目标文件名越界，禁止重命名' }
+  }
+
+  if (oldName === targetName) {
+    return {
+      status: 200,
+      ok: true,
+      unchanged: true,
+      oldName,
+      newName: targetName,
+      oldRel,
+      newRel,
+      newAbs: destAbs,
+    }
+  }
+
+  const isCaseOnlyRename = oldName.toLowerCase() === targetName.toLowerCase()
+  let useTwoStepCaseRename = false
+  if (existsSync(destAbs)) {
+    if (!isCaseOnlyRename) {
+      return { status: 409, ok: false, error: '目标文件名已存在，请换一个名称' }
+    }
+    if (process.platform === 'win32') {
+      useTwoStepCaseRename = true
+    } else {
+      let sameInode = false
+      try {
+        const dstStat = statSync(destAbs)
+        sameInode = dstStat.ino === srcStat.ino && dstStat.dev === srcStat.dev
+      } catch {
+        sameInode = false
+      }
+      if (!sameInode) {
+        return { status: 409, ok: false, error: '目标文件名已存在，请换一个名称' }
+      }
+      useTwoStepCaseRename = true
+    }
+  }
+
+  if (opts.dryRun === true) {
+    return {
+      status: 200,
+      ok: true,
+      unchanged: false,
+      oldName,
+      newName: targetName,
+      oldRel,
+      newRel,
+      newAbs: destAbs,
+    }
+  }
+
+  try {
+    if (useTwoStepCaseRename) {
+      const tmpName = `.sw-rename-${process.pid}-${randomBytes(4).toString('hex')}${actualOrigExt}`
+      const tmpAbs = resolvePath(outDirAbs, tmpName)
+      renameSync(srcAbs, tmpAbs)
+      try {
+        renameSync(tmpAbs, destAbs)
+      } catch (e2) {
+        try { renameSync(tmpAbs, srcAbs) } catch { /* best-effort rollback */ }
+        throw e2
+      }
+    } else {
+      renameSync(srcAbs, destAbs)
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code
+    if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+      return {
+        status: 409,
+        ok: false,
+        error: '文件可能正在 Word / WPS / Excel 中打开，请先关闭后再重命名',
+      }
+    }
+    if (code === 'ENOENT') {
+      return { status: 404, ok: false, error: '源文件不存在或已被删除' }
+    }
+    if (code === 'EEXIST') {
+      return { status: 409, ok: false, error: '目标文件名已存在，请换一个名称' }
+    }
+    return { status: 500, ok: false, error: '重命名失败：' + errText(e) }
+  }
+
+  return {
+    status: 200,
+    ok: true,
+    unchanged: false,
+    oldName,
+    newName: targetName,
+    oldRel,
+    newRel,
+    newAbs: destAbs,
+  }
 }

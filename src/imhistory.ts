@@ -112,22 +112,23 @@ export const WORKBENCH_HANDBOOK_TEXT = [
   '你是「方案工作台」助手。',
   '',
   '一、三层模型',
-  '1. 去项目特征：场景/节点库剥离个案抽象通用节点；① 引用范例标「范例：」；② 仅专项留专有节点。',
-  '2. 节点四形态：表单（form，exposeVars:true 共享 {{key}}）、固定模板（fixed，{{变量|兜底}}/#br=/{{ai:槽位|指引|deps=...}}）、生成（generated，标准五栏：## 【表达逻辑】/【格式要求】(6条)/【内容长短】/【下游关键信息整理】/【其他要求】+2–5条acceptance）、脚本直出（script，node:vm 0-Token 受控沙箱）。',
-  '3. 场景与项目：章树/前置/DAG/格式/封面；支持 set_unit_template、全局知识库/全局原件库继承、并行生成、初审合稿。',
+  '1. 去项目特征：场景/节点库抽象通用节点；范例标「范例：」，仅专项留专有。',
+  '2. 节点四形态：form（exposeVars 共享 {{key}}）、fixed（{{变量|兜底}}/#br=/{{ai:槽位}}）、generated（标准五栏 ## 【表达逻辑】/【格式要求】/【内容长短】/【下游关键信息整理】/【其他要求】+acceptance）、script（node:vm）。',
+  '3. 场景/项目：章树/DAG/格式/封面，set_unit_template、全局知识库/全局原件库继承、并行生成、合稿。',
   '',
   '二、核心能力',
-  '- 正文/表/资产：MD/公式重算/.xlsx/知识/原件/素材/回滚；表支持【合并左】【合并上】【框线=】【底纹=#RRGGBB】。',
-  '- 排版/出稿：封面/格式库、PPT、A4 预览、SVG、合稿 .docx/.pdf、批注修订、.zip 迁移与云同步。',
+  '- 正文/表：MD/公式/.xlsx/回滚；表注表上独占行 〖表〗表名〖/表〗，图注图下独占行 〖图〗图名〖/图〗；表支持【合并左】【合并上】【框线=】【底纹=#RRGGBB】。',
+  '- 排版/出稿：封面/格式库、PPT、SVG、A4 预览、合稿 .docx/.pdf、批注、.zip 与云同步。',
   '',
   '三、工具与纪律',
-  '- 隔离禁用：禁 cua_run_code/bash/pwsh/shell；查文件/.xlsx 用 solution_project_snapshot(fileQuery="...")；财务/IRR/NPV 用 solution_eval_calc。',
-  '- 搭体系：solution_library_query(kind="node_guide")→去项目特征→create_scenario→batch_create_nodes/batch_update_nodes→update_scenario_framework。',
-  '- 建项目 4 步：① solution_create_project（materialFiles 入 素材库/；写手用 materialUnits/attach_material）→② fill_form(submit=true)→③ start_run→④ 启动即汇报。',
-  '- 直出脚本 3 步闭环：① 第 1 步先轻量调用 solution_read_unit（项目内）或 solution_library_query(kind="node_detail")（节点库）读取目标节点与前置依赖真实文件结构/表头字段（严禁第 1 步盲写完整长代码）→ ② 编写 JS 脚本并调 solution_project_action(test_unit_script) 或 solution_library_action(test_node_script) 内存干跑确认 ok:true 且输出无误 → ③ 调 set_unit_script 或 update_node 提交审批。',
-  '- 工具分工：PPT create_deliverable/read_ppt/edit_ppt；.xlsx solution_edit_xlsx（禁副本，unit+createIfMissing=true，set_cell/set_range/insert_rows/delete_rows/merge_cells/rename_sheet/add_sheet）；solution_read_skill/solution_edit_svg/solution_personal_notes/solution_search_units/solution_versions/solution_revisions/solution_knowledge/solution_originals；封面 read_cover/edit_cover。',
-  '- 大胆原位修订原则：solution_edit_xlsx/solution_edit_unit 经审批可回滚；本轮指令高于历史口径，改表须分项与总表配平且公式自洽。',
-  '- 审批纪律：写意图直调写工具（禁反问），严禁向用户输出 lct-... 令牌及未确认宣称完成；多项获 confirmToken 合并审批清单确认；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果；有后续继续，无待办收尾，禁重复调只读列表/附件核验，禁拼本地路径或 file://。',
+  '- 禁用：禁 cua_run_code/bash/pwsh/shell；查文件用 solution_project_snapshot；财务/IRR/NPV 用 solution_eval_calc。',
+  '- 搭体系：solution_library_query(node_guide)→create_scenario→batch_create_nodes/batch_update_nodes→update_scenario_framework。',
+  '- 建项目 4 步：① solution_create_project（materialFiles 入 素材库/；materialUnits/attach_material）→② fill_form(submit=true)→③ start_run→④ 启动即汇报。',
+  '- 直出脚本 3 步闭环：① 先调 solution_read_unit/node_detail 读结构（禁盲写）→② test_unit_script/test_node_script 干跑 ok:true→③ set_unit_script/update_node 提交审批。',
+  '- 工具：.xlsx 用 solution_edit_xlsx（禁副本，unit+createIfMissing=true，含 merge_cells）；solution_read_skill/solution_edit_svg/solution_personal_notes/solution_search_units/solution_versions/solution_revisions/solution_knowledge/solution_originals；read_cover/edit_cover。',
+  '- 大胆原位修订原则：edit_xlsx/edit_unit 可回滚；本轮优先，改表配平；改 ≥2 节用 solution_edit_unit(batch=[...]) 单卡提交，禁重叠 batch_replace+patch。',
+  '- 配套材料与合稿按需隔离：仅改正文/图/表而未点名改 PPT、配套材料或合稿出稿时，严禁主动调用 read_ppt/edit_ppt/read_deliverable/edit_deliverable/generate_deliverable/export_deliverable/assemble_doc（含预读），禁承诺“落盘后更新 PPT/合稿”。',
+  '- 审批纪律：写意图直调写工具（禁反问），严禁向用户输出 lct-... 及未确认称完成；多项 confirmToken 合入审批清单；待确认只用 1～2 句说核心改动（禁复读清单）；用户点击确认按钮落盘后，系统会自动向你回传已确认的执行结果，仅原始请求含未执行下一步（建项目填表启动、分批未完或已点名更新 PPT/出稿）才续调工具，若已全部落盘则严禁再调任何工具，仅回一句 ≤15 字确认（如“已落盘生效。”）停机（禁复述正文/路径），禁重复调只读列表/附件核验，禁拼本地路径或 file://。',
 ].join('\n')
 
 export function prependWorkbenchHandbook(prompt: string): string {
@@ -284,6 +285,10 @@ function uiActionDedupKey(item: ChatUiAction): string {
     item.kind,
     item.project ?? '',
     item.unitId ?? '',
+    item.openDiff === true ? 1 : 0,
+    item.fromVersion ?? 0,
+    item.toVersion ?? 0,
+    Array.isArray(item.changedUnits) ? item.changedUnits.map((u) => `${u.unitId}:${u.fromVersion ?? 0}-${u.toVersion ?? 0}`).join(',') : '',
     item.fileRel ?? '',
     item.deliverableId ?? '',
     item.view ?? '',
@@ -356,10 +361,15 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
     }
     return [...byKey.values()]
   })()
+  const existingHasText = existing.text.trim() !== ''
+  const incomingHasText = incoming.text.trim() !== ''
   return {
     ...existing,
     ...(existing.id === '' && incoming.id !== '' ? { id: incoming.id } : {}),
-    ...(existing.at === '' && incoming.at !== '' ? { at: incoming.at } : {}),
+    ...(!existingHasText && incomingHasText ? { text: incoming.text } : {}),
+    ...((existing.at === '' || (!existingHasText && incomingHasText)) && incoming.at !== '' ? { at: incoming.at } : {}),
+    ...(existing.turn == null && incoming.turn != null ? { turn: incoming.turn } : {}),
+    ...((existing.step == null || (!existingHasText && incomingHasText)) && incoming.step != null ? { step: incoming.step } : {}),
     ...(existing.model == null && incoming.model != null ? { model: incoming.model } : {}),
     ...((existing.thinking == null || existing.thinking === '') && incoming.thinking != null && incoming.thinking !== ''
       ? { thinking: incoming.thinking }
@@ -370,6 +380,41 @@ function mergeDuplicateMessage(existing: ChatMessageItem, incoming: ChatMessageI
       if (a.length === 0 && b.length === 0) return {}
       if (a.length === 0) return { tools: b }
       if (b.length === 0) return {}
+      const aHasCid = a.some((t) => typeof t.callId === 'string' && t.callId.trim() !== '')
+      const bHasCid = b.some((t) => typeof t.callId === 'string' && t.callId.trim() !== '')
+      if (aHasCid || bHasCid) {
+        const mergedTools: ChatToolSummary[] = []
+        const idxByCid = new Map<string, number>()
+        for (const t of a) {
+          const cid = typeof t.callId === 'string' ? t.callId.trim() : ''
+          if (cid !== '') {
+            const prevIdx = idxByCid.get(cid)
+            if (prevIdx !== undefined) {
+              mergedTools[prevIdx] = mergeToolSummaryRecord(t, mergedTools[prevIdx])
+            } else {
+              idxByCid.set(cid, mergedTools.length)
+              mergedTools.push(t)
+            }
+          } else {
+            mergedTools.push(t)
+          }
+        }
+        for (const t of b) {
+          const cid = typeof t.callId === 'string' ? t.callId.trim() : ''
+          if (cid !== '') {
+            const prevIdx = idxByCid.get(cid)
+            if (prevIdx !== undefined) {
+              mergedTools[prevIdx] = mergeToolSummaryRecord(t, mergedTools[prevIdx])
+            } else {
+              idxByCid.set(cid, mergedTools.length)
+              mergedTools.push(t)
+            }
+          } else if (!aHasCid) {
+            mergedTools.push(t)
+          }
+        }
+        return { tools: mergedTools }
+      }
       const aRich = a.some((t) => t.argsText != null || t.resultText != null || t.durationMs != null)
       const bRich = b.some((t) => t.argsText != null || t.resultText != null || t.durationMs != null)
       if (!aRich && bRich && b.length >= a.length) return { tools: b }
@@ -422,6 +467,149 @@ function cleanHistorySide(list: readonly ChatMessageItem[]): ChatMessageItem[] {
     out.push(clean)
   }
   return out
+}
+
+function mergeToolSummaryRecord(later: ChatToolSummary, earlier: ChatToolSummary): ChatToolSummary {
+  const pickStr = (a?: string, b?: string): string | undefined => {
+    if (typeof a === 'string' && a.trim() !== '') return a
+    if (typeof b === 'string' && b.trim() !== '') return b
+    return undefined
+  }
+  const mergedResultText = pickStr(later.resultText, earlier.resultText)
+  const laterHasResult = typeof later.resultText === 'string' && later.resultText.trim() !== ''
+  const resultChars = laterHasResult
+    ? (later.resultChars ?? earlier.resultChars)
+    : (earlier.resultChars ?? later.resultChars)
+  const resultTruncated = laterHasResult
+    ? (later.resultTruncated === true ? true : undefined)
+    : (earlier.resultTruncated === true ? true : undefined)
+  const mergedOk = later.ok === false || earlier.ok === false ? false : (later.ok ?? earlier.ok)
+  const doneLabel = pickStr(later.doneLabel, earlier.doneLabel)
+  const target = pickStr(later.target, earlier.target)
+  const argsText = pickStr(later.argsText, earlier.argsText)
+  const at = pickStr(later.at, earlier.at)
+  const brief = pickStr(later.brief, earlier.brief)
+  const step = later.step != null ? later.step : earlier.step
+  const durationMs = later.durationMs != null ? later.durationMs : earlier.durationMs
+  return {
+    ...earlier,
+    ...later,
+    name: pickStr(later.name, earlier.name) ?? later.name,
+    phase: pickStr(later.phase, earlier.phase) ?? later.phase,
+    ...(doneLabel !== undefined ? { doneLabel } : {}),
+    ...(target !== undefined ? { target } : {}),
+    ...(argsText !== undefined ? { argsText } : {}),
+    ...(mergedResultText !== undefined ? { resultText: mergedResultText } : {}),
+    ...(resultChars !== undefined ? { resultChars } : {}),
+    ...(resultTruncated !== undefined ? { resultTruncated } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(step !== undefined ? { step } : {}),
+    ...(at !== undefined ? { at } : {}),
+    ...(brief !== undefined ? { brief } : {}),
+    ok: mergedOk,
+  }
+}
+
+/**
+ * Prompt 510：同轮连续助手消息段（两条 user 消息之间）内按非空 `callId` 去重工具调用：
+ *  - 保留归属在较后一条助手消息上的副本，并用较早副本补全缺失字段（`argsText`、`resultText`、`durationMs`、`ok` 等）；
+ *  - 从较早消息移除重复 `callId`，若移除后成为空壳纯工具消息则一并剔除；
+ *  - 兼顾新对话实时合并与磁盘已被旧版本污染的 `.plan-board/im-history/*.json` 自动自愈。
+ */
+export function dedupeTurnToolsByCallId(messages: readonly ChatMessageItem[]): ChatMessageItem[] {
+  if (messages.length === 0) return []
+  const result: ChatMessageItem[] = []
+  let i = 0
+  while (i < messages.length) {
+    if (messages[i].role !== 'assistant') {
+      result.push(messages[i])
+      i += 1
+      continue
+    }
+    let end = i + 1
+    while (end < messages.length && messages[end].role === 'assistant') end += 1
+    const seg = messages.slice(i, end)
+    i = end
+
+    // 1) 记录同一连续助手段内每个非空 callId 最后一次出现的消息下标
+    const lastOwnerByCallId = new Map<string, number>()
+    let hasAnyCallIdDup = false
+    const seenAnyCallId = new Set<string>()
+    for (let sIdx = 0; sIdx < seg.length; sIdx += 1) {
+      const tools = seg[sIdx].tools
+      if (!Array.isArray(tools) || tools.length === 0) continue
+      for (const t of tools) {
+        const cid = typeof t?.callId === 'string' ? t.callId.trim() : ''
+        if (cid === '') continue
+        if (seenAnyCallId.has(cid)) hasAnyCallIdDup = true
+        seenAnyCallId.add(cid)
+        lastOwnerByCallId.set(cid, sIdx)
+      }
+    }
+
+    if (!hasAnyCallIdDup) {
+      for (const m of seg) result.push(m)
+      continue
+    }
+
+    // 2) 自早向晚累积被移除副本的完整字段，合并回较后归属消息
+    const earlierMergedByCallId = new Map<string, ChatToolSummary>()
+    for (let sIdx = 0; sIdx < seg.length; sIdx += 1) {
+      const m = seg[sIdx]
+      const tools = m.tools
+      if (!Array.isArray(tools) || tools.length === 0) {
+        result.push(m)
+        continue
+      }
+      const keptTools: ChatToolSummary[] = []
+      const keptIdxByCid = new Map<string, number>()
+      let modified = false
+      for (const t of tools) {
+        const cid = typeof t?.callId === 'string' ? t.callId.trim() : ''
+        if (cid === '') {
+          keptTools.push(t)
+          continue
+        }
+        const ownerIdx = lastOwnerByCallId.get(cid)
+        if (ownerIdx !== sIdx) {
+          const prevAcc = earlierMergedByCallId.get(cid)
+          earlierMergedByCallId.set(cid, prevAcc != null ? mergeToolSummaryRecord(t, prevAcc) : t)
+          modified = true
+          continue
+        }
+        const earlierAcc = earlierMergedByCallId.get(cid)
+        const mergedTool = earlierAcc != null ? mergeToolSummaryRecord(t, earlierAcc) : t
+        const prevKeptIdx = keptIdxByCid.get(cid)
+        if (prevKeptIdx !== undefined) {
+          keptTools[prevKeptIdx] = mergeToolSummaryRecord(mergedTool, keptTools[prevKeptIdx])
+          modified = true
+        } else {
+          keptIdxByCid.set(cid, keptTools.length)
+          keptTools.push(mergedTool)
+          if (earlierAcc != null) modified = true
+        }
+      }
+      if (!modified) {
+        result.push(m)
+        continue
+      }
+      const hasText = typeof m.text === 'string' && m.text.trim() !== ''
+      const hasThinking = typeof m.thinking === 'string' && m.thinking.trim() !== ''
+      const hasAttach = Array.isArray(m.attachments) && m.attachments.length > 0
+      const hasActions = Array.isArray(m.uiActions) && m.uiActions.length > 0
+      if (!hasText && !hasThinking && keptTools.length === 0 && !hasAttach && !hasActions) {
+        continue
+      }
+      if (keptTools.length > 0) {
+        result.push({ ...m, tools: keptTools })
+      } else {
+        const copy: ChatMessageItem = { ...m }
+        delete copy.tools
+        result.push(copy)
+      }
+    }
+  }
+  return result
 }
 
 /**
@@ -514,7 +702,7 @@ export function mergeImHistoryMessages(
     }
   }
 
-  const sorted = sortMergedHistoryMessages(out)
+  const sorted = dedupeTurnToolsByCallId(sortMergedHistoryMessages(out))
   return sorted.length > MAX_IM_HISTORY_MESSAGES
     ? sorted.slice(sorted.length - MAX_IM_HISTORY_MESSAGES)
     : sorted

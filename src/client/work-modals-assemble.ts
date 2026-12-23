@@ -62,6 +62,7 @@ export function AssembleSheet(props: {
   type AssembleFileItem = { name: string; rel: string; abs: string; ext?: '.docx' | '.pdf' | '.xlsx'; bytes: number; mtime: string }
   const [activeTab, setActiveTab] = useState<'doc' | 'xlsx'>('doc')
   const [highlightedRel, setHighlightedRel] = useState('')
+  const [highlightedLabel, setHighlightedLabel] = useState('刚刚导出')
   const [openErr, setOpenErr] = useState('')
   const [openingPath, setOpeningPath] = useState('')
   const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -236,6 +237,26 @@ export function AssembleSheet(props: {
   const [delConfirmTargets, setDelConfirmTargets] = useState<AssembleFileItem[] | null>(null)
   const [delConfirmPruneInfo, setDelConfirmPruneInfo] = useState<{ keepCount: number; totalBytes: number } | null>(null)
   const [deletingFiles, setDeletingFiles] = useState(false)
+  const [renamingRel, setRenamingRel] = useState('')
+  const [renameDraft, setRenameDraft] = useState('')
+  const [renameExt, setRenameExt] = useState('')
+  const [renameErr, setRenameErr] = useState('')
+  const [renamingBusy, setRenamingBusy] = useState(false)
+  const renameInputRef = useRef<HTMLInputElement | null>(null)
+  useEffect(() => {
+    if (renamingRel === '') return
+    const el = renameInputRef.current
+    if (el != null) {
+      el.focus()
+      el.select()
+    }
+  }, [renamingRel])
+  useEffect(() => {
+    if (batchMode || props.assembling || pdfJobRunning) {
+      setRenamingRel('')
+      setRenameErr('')
+    }
+  }, [batchMode, props.assembling, pdfJobRunning])
   const asm = props.asm
   const rel = String(asm?.output ?? '')
   const pdfRel = String(asm?.pdfOutput ?? '')
@@ -268,6 +289,7 @@ export function AssembleSheet(props: {
       setFiles(nextFiles)
       const validRels = new Set(nextFiles.map((f) => f.rel))
       setSelectedRels((prev) => prev.filter((r) => validRels.has(r)))
+      setRenamingRel((prev) => (prev !== '' && !validRels.has(prev) ? '' : prev))
       if (nextFiles.length <= 1) setBatchMode(false)
     } catch (e) {
       setFilesErr(e instanceof Error ? e.message : String(e))
@@ -521,6 +543,106 @@ export function AssembleSheet(props: {
   }
   const toggleSelectRel = (targetRel: string): void => {
     setSelectedRels((prev) => (prev.includes(targetRel) ? prev.filter((r) => r !== targetRel) : [...prev, targetRel]))
+  }
+  const splitFileNameExt = (name: string): { stem: string; ext: string } => {
+    const m = /\.(docx|pdf|xlsx)$/i.exec(name)
+    if (m == null) return { stem: name, ext: '' }
+    return { stem: name.slice(0, m.index), ext: m[0] }
+  }
+  const startRename = (f: AssembleFileItem): void => {
+    if (batchMode || props.assembling || pdfJobRunning || deletingFiles || renamingBusy) return
+    const { stem, ext } = splitFileNameExt(f.name)
+    setRenamingRel(f.rel)
+    setRenameDraft(stem)
+    setRenameExt(ext)
+    setRenameErr('')
+    setOpenErr('')
+  }
+  const cancelRename = (): void => {
+    if (renamingBusy) return
+    setRenamingRel('')
+    setRenameDraft('')
+    setRenameExt('')
+    setRenameErr('')
+  }
+  const submitRename = async (f: AssembleFileItem): Promise<void> => {
+    if (renamingBusy) return
+    const trimmed = renameDraft.trim()
+    if (trimmed === '') {
+      setRenameErr('新文件名不能为空')
+      return
+    }
+    if (/[\\/:*?"<>|\u0000-\u001f]/.test(trimmed)) {
+      setRenameErr('文件名不能包含 \\ / : * ? " < > | 或控制字符')
+      return
+    }
+    if (trimmed.includes('..')) {
+      setRenameErr('文件名不能包含连续点号 ".."')
+      return
+    }
+    if (trimmed.startsWith('.') || trimmed.endsWith('.')) {
+      setRenameErr('文件名不能以点号 "." 开头或结尾')
+      return
+    }
+    const { stem: origStem } = splitFileNameExt(f.name)
+    const extLower = renameExt.toLowerCase()
+    const normStem = extLower !== '' && trimmed.toLowerCase().endsWith(extLower)
+      ? trimmed.slice(0, trimmed.length - extLower.length).trim()
+      : trimmed
+    if (normStem === '') {
+      setRenameErr('主文件名不能为空')
+      return
+    }
+    if (normStem.length > 160) {
+      setRenameErr('文件名过长，主文件名不能超过 160 个字符')
+      return
+    }
+    if (/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(normStem.split('.')[0].trim())) {
+      setRenameErr('不能使用系统保留文件名')
+      return
+    }
+    if (normStem === origStem) {
+      cancelRename()
+      return
+    }
+    setRenamingBusy(true)
+    setRenameErr('')
+    try {
+      const j = await apiPost<{
+        ok?: boolean
+        unchanged?: boolean
+        oldName?: string
+        newName?: string
+        oldRel?: string
+        newRel?: string
+        error?: string
+      }>(API + '/assemble/files/rename', {
+        dialog: props.dir,
+        file: f.rel,
+        newName: trimmed,
+      })
+      if (j.ok !== true) {
+        setRenameErr(String(j.error ?? '重命名失败'))
+        return
+      }
+      setRenamingRel('')
+      setRenameDraft('')
+      setRenameExt('')
+      setRenameErr('')
+      if (j.unchanged !== true) {
+        const nextRel = typeof j.newRel === 'string' ? j.newRel : ''
+        if (nextRel !== '') {
+          setHighlightedRel(nextRel)
+          setHighlightedLabel('已重命名')
+        }
+        await loadFiles()
+        props.toast('已重命名为：' + String(j.newName ?? ''))
+      }
+    } catch (e) {
+      setRenameErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      setRenamingBusy(false)
+    }
   }
   const execDeleteFiles = async (
     targets: AssembleFileItem[],
@@ -793,7 +915,13 @@ export function AssembleSheet(props: {
     sub: sheetSub,
     wrapClassName: props.overPreview ? 'sw-asm-over' : undefined,
     onClose: props.onClose,
-    onEscape: () => { if (!formatModalOpen) props.onClose() },
+    onEscape: () => {
+      if (renamingRel !== '') {
+        cancelRename()
+        return
+      }
+      if (!formatModalOpen) props.onClose()
+    },
     footer: h('div', { className: 'sw-asm-fo' },
       isXlsxTab ? null : (isHistoryMode ? null : blockerBanner),
       h('div', { className: 'sw-sheet-f' },
@@ -854,10 +982,12 @@ export function AssembleSheet(props: {
           toast: props.toast,
           onSavedToOutput: (info) => {
             setHighlightedRel(info.rel)
+            setHighlightedLabel('刚刚导出')
             void loadFiles()
           },
           onOpenOutputRel: (savedRel) => {
             setHighlightedRel(savedRel)
+            setHighlightedLabel('刚刚导出')
             setFileFilter('all')
             setActiveTab('doc')
             void loadFiles()
@@ -1168,11 +1298,17 @@ export function AssembleSheet(props: {
                     const isXlsx = isXlsxFile(f)
                     const isCurrentAsm = asm?.ok === true && ((rel !== '' && f.rel === rel) || (pdfRel !== '' && f.rel === pdfRel))
                     const isHighlighted = highlightedRel !== '' && f.rel === highlightedRel
-                    const tag = isHighlighted ? '刚刚导出' : (isCurrentAsm ? '本次合稿' : (f.abs === latestAbs ? '最新' : ''))
+                    const tag = isHighlighted ? highlightedLabel : (isCurrentAsm ? '本次合稿' : (f.abs === latestAbs ? '最新' : ''))
                     const checked = batchMode && selectedSet.has(f.rel)
                     const extCls = isPdf ? 'sw-asm-ext-pdf' : (isXlsx ? 'sw-asm-ext-xlsx' : 'sw-asm-ext-word')
                     const extLabel = isPdf ? 'PDF' : (isXlsx ? 'Excel' : 'Word')
-                    return h('div', { key: f.abs, className: 'sw-asm-row' + (checked ? ' selected' : '') + (isHighlighted ? ' hl' : ''), title: f.abs },
+                    const isRenamingThis = renamingRel !== '' && renamingRel === f.rel
+                    const canRename = !batchMode && !props.assembling && !pdfJobRunning && !deletingFiles && !renamingBusy
+                    return h('div', {
+                      key: f.abs,
+                      className: 'sw-asm-row' + (checked ? ' selected' : '') + (isHighlighted ? ' hl' : '') + (isRenamingThis ? ' sw-asm-row-renaming' : ''),
+                      title: isRenamingThis ? undefined : f.abs,
+                    },
                       batchMode
                         ? h('input', {
                           type: 'checkbox',
@@ -1183,64 +1319,131 @@ export function AssembleSheet(props: {
                           onChange: () => toggleSelectRel(f.rel),
                         })
                         : null,
-                      h('div', { className: 'sw-asm-row-main' },
-                        h('div', { className: 'sw-asm-row-top' },
-                          h('span', { className: 'sw-asm-ext ' + extCls }, extLabel),
-                          h('span', { className: 'sw-asm-name' }, f.name),
-                          tag === '' ? null : h('span', { className: 'sw-asm-tag' }, tag),
+                      isRenamingThis
+                        ? h('div', { className: 'sw-asm-row-main' },
+                          h('div', { className: 'sw-asm-rename-box' },
+                            h('span', { className: 'sw-asm-ext ' + extCls }, extLabel),
+                            h('div', { className: 'sw-asm-rename-field' + (renameErr !== '' ? ' err' : '') },
+                              h('input', {
+                                ref: renameInputRef,
+                                type: 'text',
+                                className: 'sw-input sw-asm-rename-in',
+                                value: renameDraft,
+                                disabled: renamingBusy,
+                                'aria-label': '新文件名',
+                                placeholder: '输入新文件名（不含扩展名）',
+                                onChange: (e: { target: { value: string } }) => {
+                                  setRenameDraft(e.target.value)
+                                  if (renameErr !== '') setRenameErr('')
+                                },
+                                onKeyDown: (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    void submitRename(f)
+                                  } else if (e.key === 'Escape') {
+                                    e.preventDefault()
+                                    e.stopPropagation()
+                                    cancelRename()
+                                  }
+                                },
+                              }),
+                              renameExt !== ''
+                                ? h('span', { className: 'sw-asm-rename-ext', title: '扩展名已锁定，不可更改' }, renameExt)
+                                : null,
+                            ),
+                            h('div', { className: 'sw-asm-rename-acts' },
+                              h('button', {
+                                type: 'button',
+                                className: 'sw-mini pri',
+                                disabled: renamingBusy,
+                                onClick: () => { void submitRename(f) },
+                              }, renamingBusy ? '保存中…' : '保存'),
+                              h('button', {
+                                type: 'button',
+                                className: 'sw-mini',
+                                disabled: renamingBusy,
+                                onClick: () => cancelRename(),
+                              }, '取消'),
+                            ),
+                          ),
+                          renameErr !== ''
+                            ? h('div', { className: 'sw-asm-rename-err', role: 'alert' }, renameErr)
+                            : h('div', { className: 'sw-asm-meta' }, fmtMin(f.mtime) + ' · ' + fmtBytes(f.bytes)),
+                        )
+                        : h('div', { className: 'sw-asm-row-main' },
+                          h('div', { className: 'sw-asm-row-top' },
+                            h('span', { className: 'sw-asm-ext ' + extCls }, extLabel),
+                            h('span', {
+                              className: 'sw-asm-name' + (canRename ? ' can-rename' : ''),
+                              title: canRename ? (f.name + '（双击重命名）') : f.name,
+                              onDoubleClick: () => { if (canRename) startRename(f) },
+                            }, f.name),
+                            tag === '' ? null : h('span', { className: 'sw-asm-tag' }, tag),
+                          ),
+                          h('div', { className: 'sw-asm-meta' }, fmtMin(f.mtime) + ' · ' + fmtBytes(f.bytes)),
                         ),
-                        h('div', { className: 'sw-asm-meta' }, fmtMin(f.mtime) + ' · ' + fmtBytes(f.bytes)),
-                      ),
-                      h('div', { className: 'sw-asm-acts' },
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini',
-                          disabled: props.assembling || openingPath === f.abs,
-                          title: isPdf ? '用系统默认程序打开这份 PDF' : (isXlsx ? '用系统默认程序打开这份 Excel' : '用系统默认程序打开这份 Word'),
-                          onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
-                        }, openingPath === f.abs ? '打开中…' : '打开'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini',
-                          disabled: props.assembling,
-                          title: isPdf ? '下载这份 PDF 到本地' : (isXlsx ? '下载这份 Excel 到本地' : '下载这份 Word 到本地'),
-                          onClick: () => downloadRelFile(f.rel, f.name),
-                        }, '下载'),
-                        !isPdf && !isXlsx
-                          ? h('button', {
+                      isRenamingThis
+                        ? null
+                        : h('div', { className: 'sw-asm-acts' },
+                          h('button', {
                             type: 'button',
                             className: 'sw-mini',
-                            disabled: props.assembling || pdfJobRunning,
-                            title: '将这份 Word 成品转为同名 PDF（同步更新目录与图表目录页码）',
-                            onClick: () => { void convertToPdf(f) },
-                          }, convertingFile === f.rel ? '转换中…' : '转 PDF')
-                          : null,
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini',
-                          disabled: props.assembling || (isShareEnv && openingPath === f.abs),
-                          ...(isShareEnv
-                            ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
-                            : { title: '在文件夹中显示' }),
-                          onClick: () => {
-                            if (isShareEnv) {
-                              void openIt('/unit/open-file', { path: f.abs, share: true })
-                            } else {
-                              void openIt('/unit/open-dir', { select: f.abs })
-                            }
-                          },
-                        }, isShareEnv ? '分享' : '定位'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini sw-asm-del',
-                          disabled: props.assembling || convertingFile !== '' || deletingFiles,
-                          title: '从磁盘删除这份历史成稿',
-                          onClick: () => {
-                            setDelConfirmPruneInfo(null)
-                            setDelConfirmTargets([f])
-                          },
-                        }, '删除'),
-                      ),
+                            disabled: props.assembling || openingPath === f.abs,
+                            title: isPdf ? '用系统默认程序打开这份 PDF' : (isXlsx ? '用系统默认程序打开这份 Excel' : '用系统默认程序打开这份 Word'),
+                            onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
+                          }, openingPath === f.abs ? '打开中…' : '打开'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: props.assembling,
+                            title: isPdf ? '下载这份 PDF 到本地' : (isXlsx ? '下载这份 Excel 到本地' : '下载这份 Word 到本地'),
+                            onClick: () => downloadRelFile(f.rel, f.name),
+                          }, '下载'),
+                          !isPdf && !isXlsx
+                            ? h('button', {
+                              type: 'button',
+                              className: 'sw-mini',
+                              disabled: props.assembling || pdfJobRunning,
+                              title: '将这份 Word 成品转为同名 PDF（同步更新目录与图表目录页码）',
+                              onClick: () => { void convertToPdf(f) },
+                            }, convertingFile === f.rel ? '转换中…' : '转 PDF')
+                            : null,
+                          !batchMode
+                            ? h('button', {
+                              type: 'button',
+                              className: 'sw-mini',
+                              disabled: props.assembling || pdfJobRunning || deletingFiles || renamingBusy,
+                              title: '重命名这份历史成稿（保留原扩展名，不覆盖已有文件）',
+                              onClick: () => startRename(f),
+                            }, '重命名')
+                            : null,
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: props.assembling || (isShareEnv && openingPath === f.abs),
+                            ...(isShareEnv
+                              ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
+                              : { title: '在文件夹中显示' }),
+                            onClick: () => {
+                              if (isShareEnv) {
+                                void openIt('/unit/open-file', { path: f.abs, share: true })
+                              } else {
+                                void openIt('/unit/open-dir', { select: f.abs })
+                              }
+                            },
+                          }, isShareEnv ? '分享' : '定位'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini sw-asm-del',
+                            disabled: props.assembling || convertingFile !== '' || deletingFiles || renamingBusy,
+                            title: '从磁盘删除这份历史成稿',
+                            onClick: () => {
+                              setDelConfirmPruneInfo(null)
+                              setDelConfirmTargets([f])
+                            },
+                          }, '删除'),
+                        ),
                     )
                   }),
                 ),

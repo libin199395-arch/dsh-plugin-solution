@@ -8,7 +8,16 @@
  *  4. 会话日志轻量消息流提取（`extractChatMessagesFromEvents`），直接解析 `readSessionLog` 事件数组并输出 `metrics`。
  */
 import { basename, isAbsolute, resolve } from 'node:path'
-import { costOf, isPeak, priceTierOf } from './usage.js'
+import { estimateCallCost, normalizeModelRoute } from './usage.js'
+export {
+  classifyImModelError,
+  formatImModelErrorMessage,
+  sanitizeImErrorText,
+  type ImModelErrorClassification,
+  type ImModelErrorCode,
+  type ImModelErrorContext,
+  type ImModelErrorSource,
+} from './im-error.js'
 
 /* ---------------- 1. 工具动作自然中文映射 ---------------- */
 
@@ -778,12 +787,22 @@ export function formatSpinTraceDetail(opts: {
   return lines.join('\n')
 }
 
+export interface ChatUiActionChangedUnit {
+  unitId: string
+  fromVersion?: number
+  toVersion?: number
+}
+
 export interface ChatUiAction {
   kind: 'open_project' | 'open_deliverable' | 'open_unit' | 'open_xlsx' | 'open_view' | 'open_manager' | 'confirm_action'
   label?: string
   project?: string
   name?: string
   unitId?: string
+  openDiff?: boolean
+  fromVersion?: number
+  toVersion?: number
+  changedUnits?: ChatUiActionChangedUnit[]
   fileRel?: string
   deliverableId?: string
   view?: 'project' | 'deliverables' | 'versions' | 'assemble' | 'assemble_history'
@@ -999,7 +1018,8 @@ export function isSameChatMessage(a: ChatMessageItem, b: ChatMessageItem): boole
   if (aTurn > 0 && bTurn > 0 && aTurn !== bTurn) return false
   const ta = parseChatTimestampMs(a.at)
   const tb = parseChatTimestampMs(b.at)
-  if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > 120_000) return false
+  const maxDeltaMs = a.role === 'assistant' ? 30 * 60_000 : 120_000
+  if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > maxDeltaMs) return false
   const na = normalizedChatIdentity(a)
   const nb = normalizedChatIdentity(b)
   if (na.text === '' && na.attachKeys.length === 0) return false
@@ -1045,25 +1065,43 @@ export function matchPendingToPersisted(
 
     // 2) 内容 + 发送时间锚定 + 轮次边界锚定 1 对 1 匹配
     const pmMs = parseChatTimestampMs(pm.at)
+    const pmTurn = typeof pm.turn === 'number' && Number.isFinite(pm.turn) && pm.turn > 0 ? pm.turn : 0
     for (let mi = 0; mi < persisted.length; mi += 1) {
       if (usedPersisted.has(mi)) continue
       const m = persisted[mi]
+      const mTurn = typeof m.turn === 'number' && Number.isFinite(m.turn) && m.turn > 0 ? m.turn : 0
+      if (pmTurn > 0 && mTurn > 0 && pmTurn !== mTurn) continue
       if (!isSameChatMessage(m, pm)) continue
 
       const mMs = parseChatTimestampMs(m.at)
-      if (Number.isFinite(pmMs) && Number.isFinite(mMs) && mMs < pmMs - 5000) {
-        continue
+      if (Number.isFinite(pmMs) && Number.isFinite(mMs)) {
+        if (pm.role === 'assistant') {
+          // Prompt 510：助手 pending 的 at 打在回合完成时刻，而持久化 assistant/message 的 ev.time 打在流式开始时刻（通常 mMs <= pmMs）；
+          // 允许 mMs 早于 pmMs 最多 30 分钟且晚于 pmMs 不超过 2 分钟
+          if (mMs < pmMs - 30 * 60_000 || mMs > pmMs + 120_000) continue
+        } else if (mMs < pmMs - 5000) {
+          continue
+        }
       }
 
       if (Number.isFinite(pmMs)) {
         let crossedPriorTurn = false
         for (let k = mi + 1; k < persisted.length; k += 1) {
           const other = persisted[k]
-          if (other.role === pm.role) continue
-          const otherMs = parseChatTimestampMs(other.at)
-          if (Number.isFinite(otherMs) && otherMs < pmMs - 1000) {
-            crossedPriorTurn = true
-            break
+          if (pm.role === 'assistant') {
+            if (other.role !== 'user') continue
+            const otherMs = parseChatTimestampMs(other.at)
+            if (Number.isFinite(otherMs) && otherMs < pmMs - 1000 && (!Number.isFinite(mMs) || otherMs >= mMs)) {
+              crossedPriorTurn = true
+              break
+            }
+          } else {
+            if (other.role === pm.role) continue
+            const otherMs = parseChatTimestampMs(other.at)
+            if (Number.isFinite(otherMs) && otherMs < pmMs - 1000) {
+              crossedPriorTurn = true
+              break
+            }
           }
         }
         if (crossedPriorTurn) continue
@@ -1164,6 +1202,11 @@ function strField(obj: Record<string, unknown>, key: string): string | undefined
   return s !== '' ? s : undefined
 }
 
+const posIntField = (obj: Record<string, unknown>, key: string): number | undefined => {
+  const v = obj[key]
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : undefined
+}
+
 export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const o = raw as Record<string, unknown>
@@ -1174,6 +1217,27 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   const project = strField(o, 'project')
   const name = strField(o, 'name')
   const unitId = strField(o, 'unitId')
+  const openDiff = o.openDiff === true
+  const fromVersion = posIntField(o, 'fromVersion')
+  const toVersion = posIntField(o, 'toVersion')
+  const rawChangedUnits = Array.isArray(o.changedUnits) ? o.changedUnits : null
+  const changedUnits: ChatUiActionChangedUnit[] = []
+  if (rawChangedUnits != null) {
+    for (const item of rawChangedUnits) {
+      if (changedUnits.length >= 60) break
+      if (item == null || typeof item !== 'object' || Array.isArray(item)) continue
+      const u = item as Record<string, unknown>
+      const uid = strField(u, 'unitId')
+      if (uid == null) continue
+      const uFrom = posIntField(u, 'fromVersion')
+      const uTo = posIntField(u, 'toVersion')
+      changedUnits.push({
+        unitId: uid,
+        ...(uFrom != null ? { fromVersion: uFrom } : {}),
+        ...(uTo != null ? { toVersion: uTo } : {}),
+      })
+    }
+  }
   const fileRel = strField(o, 'fileRel')
   const deliverableId = strField(o, 'deliverableId')
   const view = strField(o, 'view')
@@ -1198,6 +1262,10 @@ export function normalizeChatUiAction(raw: unknown): ChatUiAction | null {
   if (project != null) out.project = project
   if (name != null) out.name = name
   if (unitId != null) out.unitId = unitId
+  if (openDiff) out.openDiff = true
+  if (fromVersion != null) out.fromVersion = fromVersion
+  if (toVersion != null) out.toVersion = toVersion
+  if (changedUnits.length > 0) out.changedUnits = changedUnits
   if (fileRel != null) out.fileRel = fileRel
   if (deliverableId != null) out.deliverableId = deliverableId
   if (view != null && UI_ACTION_VIEWS.has(view)) out.view = view as ChatUiAction['view']
@@ -1235,6 +1303,10 @@ export function mergeUniqueUiActions(
       item.kind,
       item.project ?? '',
       item.unitId ?? '',
+      item.openDiff === true ? 1 : 0,
+      item.fromVersion ?? 0,
+      item.toVersion ?? 0,
+      Array.isArray(item.changedUnits) ? item.changedUnits.map((u) => `${u.unitId}:${u.fromVersion ?? 0}-${u.toVersion ?? 0}`).join(',') : '',
       item.fileRel ?? '',
       item.deliverableId ?? '',
       item.view ?? '',
@@ -1337,11 +1409,20 @@ function estimateStreamDurationMs(ev: Record<string, unknown>, stepStartTime: nu
  */
 export function extractChatMessagesFromEvents(
   events: readonly unknown[],
-  opts?: { projectDir?: string; expectedModel?: string; expectedReasoningEffort?: string },
+  opts?: {
+    projectDir?: string
+    expectedProvider?: string
+    expectedModel?: string
+    expectedReasoningEffort?: string
+    checkConfigMismatch?: boolean
+  },
 ): ExtractedSessionChat {
   const messages: ChatMessageItem[] = []
   let turns = 0
   let steps = 0
+  let turnSteps = 0
+  let turnToolSteps = 0
+  let sawStepStartInTurn = false
   let inputTokens = 0
   let cachedTokens = 0
   let cacheWriteTokens = 0
@@ -1351,6 +1432,7 @@ export function extractChatMessagesFromEvents(
   let costSum = 0
   let totalGenMs = 0
   let totalGenOut = 0
+  let lastProvider = ''
   let lastModel = ''
   let lastReasoningEffort = ''
   let lastPhase = ''
@@ -1361,6 +1443,9 @@ export function extractChatMessagesFromEvents(
   let consecutiveToolErrors = 0
   let lastErrorTool = ''
   let detectedAlert: DiagAlert | null = null
+  const shouldCheckConfigMismatch = opts?.checkConfigMismatch
+    ?? ((opts?.expectedModel != null && opts.expectedModel.trim() !== '')
+      || (opts?.expectedReasoningEffort != null && opts.expectedReasoningEffort.trim() !== ''))
 
   const toolCallById = new Map<string, ChatToolSummary>()
   const toolCallStartMsById = new Map<string, number>()
@@ -1370,6 +1455,7 @@ export function extractChatMessagesFromEvents(
   const MAX_MSG_TOOLS = 200
   let pendingTools: ChatToolSummary[] = []
   let pendingUiActions: ChatUiAction[] = []
+  let lastToolAt = ''
   let msgSeq = 0
 
   const recordAlert = (a: DiagAlert | null): void => {
@@ -1387,6 +1473,11 @@ export function extractChatMessagesFromEvents(
       detectedAlert = null
     }
   }
+  const clearNonAbortAlert = (): void => {
+    if (detectedAlert != null && !detectedAlert.shouldAbort) {
+      detectedAlert = null
+    }
+  }
 
   for (const raw of events) {
     if (raw == null || typeof raw !== 'object') continue
@@ -1401,6 +1492,13 @@ export function extractChatMessagesFromEvents(
         const t = numVal(data.turn)
         currentTurn = t > 0 ? t : currentTurn + 1
         if (currentTurn > turns) turns = currentTurn
+        turnSteps = 0
+        turnToolSteps = 0
+        sawStepStartInTurn = false
+        readscopeDenials = 0
+        consecutiveToolErrors = 0
+        lastErrorTool = ''
+        clearNonAbortAlert()
         continue
       }
 
@@ -1408,13 +1506,14 @@ export function extractChatMessagesFromEvents(
         const s = numVal(data.step)
         currentStep = s > 0 ? s : currentStep + 1
         steps += 1
+        turnSteps += 1
+        sawStepStartInTurn = true
         lastStepStartTime = evTime
         const t = numVal(data.turn)
         if (t > turns) turns = t
-        const spinStep = currentStep || steps
-        if (spinStep >= STEP_SPIN_THRESHOLD) {
+        if (turnSteps >= STEP_SPIN_THRESHOLD) {
           recordAlert(inspectToolResultAnomaly({
-            step: spinStep,
+            step: turnSteps,
             projectDir: opts?.projectDir,
             recentTools: allRecentTools,
             toolCounts,
@@ -1424,21 +1523,45 @@ export function extractChatMessagesFromEvents(
         continue
       }
 
+      if (type === 'subagent/descriptor') {
+        const p = typeof data.agentProvider === 'string'
+          ? data.agentProvider.trim()
+          : (typeof data.provider === 'string' ? data.provider.trim() : '')
+        const m = typeof data.agentModel === 'string'
+          ? data.agentModel.trim()
+          : (typeof data.model === 'string' ? data.model.trim() : '')
+        if (p !== '') lastProvider = p
+        if (m !== '') lastModel = m
+        continue
+      }
+
+      if (type === 'request/context') {
+        const p = typeof data.provider === 'string' ? data.provider.trim() : ''
+        const m = typeof data.model === 'string' ? data.model.trim() : ''
+        if (p !== '') lastProvider = p
+        if (m !== '') lastModel = m
+        continue
+      }
+
       if (type === 'request/header') {
-        const header = data.header as { config?: { model?: unknown; reasoningEffort?: unknown } } | undefined
+        const header = data.header as { config?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } } | undefined
         const cfg = header?.config
+        const p = typeof cfg?.provider === 'string' ? cfg.provider.trim() : (typeof data.provider === 'string' ? data.provider.trim() : '')
         const m = typeof cfg?.model === 'string' ? cfg.model.trim() : ''
         const eff = typeof cfg?.reasoningEffort === 'string' ? cfg.reasoningEffort.trim() : ''
+        if (p !== '') lastProvider = p
         if (m !== '') lastModel = m
         if (eff !== '') lastReasoningEffort = eff
-        recordAlert(inspectToolResultAnomaly({
-          expectedModel: opts?.expectedModel,
-          actualModel: m || undefined,
-          expectedReasoningEffort: opts?.expectedReasoningEffort,
-          actualReasoningEffort: eff || undefined,
-          step: currentStep || undefined,
-          at: evTime || undefined,
-        }))
+        if (shouldCheckConfigMismatch) {
+          recordAlert(inspectToolResultAnomaly({
+            expectedModel: opts?.expectedModel,
+            actualModel: m || undefined,
+            expectedReasoningEffort: opts?.expectedReasoningEffort,
+            actualReasoningEffort: eff || undefined,
+            step: currentStep || undefined,
+            at: evTime || undefined,
+          }))
+        }
         continue
       }
 
@@ -1484,6 +1607,7 @@ export function extractChatMessagesFromEvents(
         const id = rawId !== '' ? rawId : `u-${msgSeq}`
         pendingTools = []
         pendingUiActions = []
+        lastToolAt = ''
         messages.push({
           id,
           role: 'user',
@@ -1526,6 +1650,7 @@ export function extractChatMessagesFromEvents(
           if (evTime > 0) toolCallStartMsById.set(callId, evTime)
         }
         pendingTools.push(summary)
+        if (at !== '') lastToolAt = at
         toolCounts[toolNameKey] = (toolCounts[toolNameKey] ?? 0) + 1
         allRecentTools.push(summary)
         if (allRecentTools.length > 30) allRecentTools.splice(0, allRecentTools.length - 30)
@@ -1533,6 +1658,7 @@ export function extractChatMessagesFromEvents(
       }
 
       if (type === 'tool/result') {
+        if (at !== '') lastToolAt = at
         const msg = (data.message != null && typeof data.message === 'object'
           ? data.message
           : data) as Record<string, unknown>
@@ -1611,14 +1737,16 @@ export function extractChatMessagesFromEvents(
           clearTransientInfoAlert()
           continue
         }
+        turnToolSteps += 1
         const meta = data.meta as { cwd?: unknown } | undefined
         const cwd = typeof meta?.cwd === 'string' ? meta.cwd : undefined
+        const spinCheckStep = sawStepStartInTurn ? turnSteps : turnToolSteps
         recordAlert(inspectToolResultAnomaly({
           toolName,
           resultText,
           isError,
           ...(errorCode !== '' ? { errorCode } : {}),
-          step: currentStep || steps || undefined,
+          step: spinCheckStep > 0 ? spinCheckStep : undefined,
           cwd,
           projectDir: opts?.projectDir,
           readscopeDenials,
@@ -1634,9 +1762,10 @@ export function extractChatMessagesFromEvents(
         const msgObj = (data.message != null && typeof data.message === 'object'
           ? data.message
           : data) as Record<string, unknown>
-        const srcModel = typeof (msgObj.source as { model?: unknown } | undefined)?.model === 'string'
-          ? String((msgObj.source as { model: string }).model).trim()
-          : ''
+        const msgSource = msgObj.source as { provider?: unknown; model?: unknown } | undefined
+        const srcProvider = typeof msgSource?.provider === 'string' ? msgSource.provider.trim() : ''
+        const srcModel = typeof msgSource?.model === 'string' ? msgSource.model.trim() : ''
+        if (srcProvider !== '') lastProvider = srcProvider
         if (srcModel !== '') lastModel = srcModel
         const u = data.usage as Record<string, unknown> | undefined
         if (u != null && typeof u === 'object') {
@@ -1654,13 +1783,18 @@ export function extractChatMessagesFromEvents(
           const stepCtx = inp + cr + cw
           if (stepCtx > 0) contextTokens = stepCtx
           else if (tot > 0) contextTokens = tot
+          const stepProvider = srcProvider || lastProvider || opts?.expectedProvider || ''
           const stepModel = srcModel || lastModel || opts?.expectedModel || ''
           const stepInp = (inp + cr + cw + out === 0 && tot > 0) ? tot : inp
-          costSum += costOf(
+          // 仅当事件流与上下文均未指定渠道、且模型名不含外接渠道前缀时兼容老日志/存量单测按官方口径折算
+          const effStepProvider = stepProvider !== ''
+            ? stepProvider
+            : (normalizeModelRoute('', stepModel).providerKey === 'unknown' ? 'deepseek' : '')
+          costSum += estimateCallCost(
             { input: stepInp, cacheRead: cr, cacheWrite: cw, output: out },
-            priceTierOf(stepModel),
-            isPeak(evTime > 0 ? evTime : undefined),
-          )
+            { provider: effStepProvider, model: stepModel },
+            evTime > 0 ? evTime : undefined,
+          ).cost
           const durMs = estimateStreamDurationMs(ev, lastStepStartTime, evTime)
           if (out > 0 && durMs >= 50) {
             totalGenOut += out
@@ -1681,14 +1815,13 @@ export function extractChatMessagesFromEvents(
         if (text !== '' || thinking !== '' || pendingTools.length > 0 || pendingUiActions.length > 0) {
           // 若早期出现过非熔断瞬时 info 级工具提示，但后续步骤恢复正常并产出有效助手正文，自动清除残留轻告警
           if (text.trim() !== '') clearTransientInfoAlert()
-          msgSeq += 1
-          const id = typeof msgObj.id === 'string' && msgObj.id !== '' ? msgObj.id : `a-${msgSeq}`
           const attachedTools = pendingTools.length > 0 ? pendingTools.slice(-MAX_MSG_TOOLS) : undefined
           const attachedActions = pendingUiActions.length > 0 ? pendingUiActions.slice(-12) : undefined
           pendingTools = []
           pendingUiActions = []
-          // Prompt 239：仅当上一条本身是纯工具消息（无正文且无思考）时才合并后续纯工具摘要；
-          // 若上一条已有正文或思考，新推纯工具消息以严格保留真实时间顺序
+          lastToolAt = ''
+          // Prompt 239 / 510：仅当上一条本身是纯工具消息（无正文且无思考）时才合并后续纯工具摘要；
+          // 仅在实际 push 新消息时递增 msgSeq，避免纯工具合并产生空洞序号
           const prev = messages[messages.length - 1]
           const isPureToolMsg = text.trim() === '' && thinking === '' && (attachedTools != null || attachedActions != null)
           if (
@@ -1701,6 +1834,8 @@ export function extractChatMessagesFromEvents(
             if (attachedTools != null) prev.tools = [...(prev.tools ?? []), ...attachedTools].slice(-MAX_MSG_TOOLS)
             if (attachedActions != null) prev.uiActions = mergeUniqueUiActions(prev.uiActions, attachedActions)
           } else {
+            msgSeq += 1
+            const id = typeof msgObj.id === 'string' && msgObj.id !== '' ? msgObj.id : `a-${msgSeq}`
             messages.push({
               id,
               role: 'assistant',
@@ -1722,11 +1857,16 @@ export function extractChatMessagesFromEvents(
     }
   }
 
-  // Prompt 239：仅当最后一条助手消息本身为纯工具消息时才归并尾部未附着的工具摘要/界面动作；
-  // 若上一条已有正文（如调工具前的过渡句），新推纯工具消息以严格保留真实时间顺序
+  // Prompt 239 / 510：仅当最后一条助手消息本身为纯工具消息（无正文且无思考）时才归并尾部未附着的工具摘要/界面动作；
+  // 若上一条已有正文或思考，独立 push 新纯工具消息，绝不污染前一条带 thinking 的步骤消息 a-K
   if (pendingTools.length > 0 || pendingUiActions.length > 0) {
     const prev = messages[messages.length - 1]
-    if (prev != null && prev.role === 'assistant' && prev.text.trim() === '') {
+    if (
+      prev != null
+      && prev.role === 'assistant'
+      && prev.text.trim() === ''
+      && (prev.thinking == null || prev.thinking === '')
+    ) {
       if (pendingTools.length > 0) prev.tools = [...(prev.tools ?? []), ...pendingTools].slice(-MAX_MSG_TOOLS)
       if (pendingUiActions.length > 0) prev.uiActions = mergeUniqueUiActions(prev.uiActions, pendingUiActions)
     } else {
@@ -1735,9 +1875,12 @@ export function extractChatMessagesFromEvents(
         id: `a-${msgSeq}`,
         role: 'assistant',
         text: '',
-        at: '',
+        at: lastToolAt || '',
+        ...(currentTurn > 0 ? { turn: currentTurn } : {}),
+        ...(currentStep > 0 ? { step: currentStep } : {}),
         ...(pendingTools.length > 0 ? { tools: pendingTools.slice(-MAX_MSG_TOOLS) } : {}),
         ...(pendingUiActions.length > 0 ? { uiActions: pendingUiActions.slice(-12) } : {}),
+        ...(lastModel !== '' ? { model: lastModel } : {}),
       })
     }
   }
@@ -2210,7 +2353,7 @@ export function extractLiveStreamStateFromEvents(
       if (te.stopReason === 'error') {
         turnEndError = te.errorMessage !== ''
           ? desensitizePaths(te.errorMessage, opts?.projectDir)
-          : (te.kind === 'blocked' ? '本轮请求被宿主前置策略拦截' : '模型请求异常中止')
+          : (te.kind === 'blocked' ? '本轮请求被安全策略拦截' : '模型请求异常中止')
       } else {
         turnEndError = ''
       }

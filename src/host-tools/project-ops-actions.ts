@@ -18,7 +18,8 @@ import { INSTRUCTION_MAX_BYTES } from '../instruction.js'
 import { filterBoardForAssemble, headingNumbersOf } from '../outline.js'
 import { outputAbs } from '../packet.js'
 import { scenarioIdOf, type Scenario } from '../scenario.js'
-import { isDeliverableNode, type Board, type Unit } from '../schema.js'
+import { isDeliverableNode, parseUnitImageAlign, parseUnitImageRotate, parseUnitImageWidth, type Board, type Unit, type UnitImageAlign, type UnitImageRotate } from '../schema.js'
+import type { UnitPatch } from '../edit.js'
 import {
   extractReferencedSvgRels,
   replaceSvgTextNodes,
@@ -31,11 +32,12 @@ import { listAssembledFiles, loadAssembleContext, resolveAssemblePdfTarget, runA
 import { exportDeliverableArtifact, listDeliverableOutputFiles } from '../routes/deliverables-helpers.js'
 import { updateProjectMeta } from '../routes/dialogs.js'
 import { batchReplaceProjectUnits } from '../routes/search.js'
-import type { AssembleState } from '../routes/shared.js'
+import { renameOutputFile, type AssembleState } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
+import { appendEvent } from '../store.js'
 import { editProjectUnit, moveProjectUnit, setProjectUnitInstruction } from '../routes/units-config.js'
 import { rejectProjectUnits, reviewProjectUnit, signProjectUnits } from '../routes/units-exec.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   collectModuleTasks,
   headingNumOf,
@@ -51,9 +53,11 @@ import {
 export type ProjectOpsActionName =
   | 'assemble_doc'
   | 'list_assembled_files'
+  | 'rename_assembled_file'
   | 'export_deliverable'
   | 'update_project_meta'
   | 'rename_unit'
+  | 'set_unit_image_layout'
   | 'move_unit'
   | 'set_unit_instruction'
   | 'sign_units'
@@ -64,9 +68,11 @@ export type ProjectOpsActionName =
 const PROJECT_OPS_ACTIONS = new Set<string>([
   'assemble_doc',
   'list_assembled_files',
+  'rename_assembled_file',
   'export_deliverable',
   'update_project_meta',
   'rename_unit',
+  'set_unit_image_layout',
   'move_unit',
   'set_unit_instruction',
   'sign_units',
@@ -111,6 +117,7 @@ export interface ProjectOpsActionArgs {
   regen?: boolean
   autoRun?: boolean
   file?: string
+  newName?: string
   autoSign?: boolean
   trackChanges?: boolean
   baseline?: string
@@ -133,6 +140,9 @@ export interface ProjectOpsActionArgs {
   caseSensitive?: boolean
   includeSvg?: boolean
   keepConfirmed?: boolean
+  imageWidth?: number | null
+  imageAlign?: UnitImageAlign | null
+  imageRotate?: UnitImageRotate | null
   confirmed?: boolean
   confirmToken?: unknown
 }
@@ -386,6 +396,8 @@ export function renderProjectOpsExtraLines(value: Record<string, unknown>): stri
   const actionName = typeof value.action === 'string' ? value.action : ''
   if (outputFile !== '' && actionName === 'assemble_doc') {
     lines.push('- 成品已落盘，请引导用户点击下方「历史成稿」按钮查看、打开或下载成品；无后续待办时请直接简明回复，切勿重复调用只读列表或附件解析工具核验，严禁在回复正文中拼接本地绝对路径或 file:// 形式的 Markdown 下载链接。')
+  } else if (actionName === 'rename_assembled_file' && typeof value.newName === 'string' && value.newName !== '') {
+    lines.push('- 请引导用户点击下方「历史成稿」按钮查看、打开或下载改名后的成品，严禁在回复正文中拼接本地绝对路径或 file:// 形式的 Markdown 下载链接。')
   } else if (outputFile !== '' && actionName === 'export_deliverable') {
     lines.push('- 成品已落盘且界面已提供对应跳转按钮；无后续待办时请直接简明回复，切勿重复调用只读列表或附件解析工具核验，也严禁在回复正文中拼接本地绝对路径或 file:// 形式的 Markdown 下载链接。')
   } else if (actionName === 'list_assembled_files' || assembledFiles.length > 0) {
@@ -439,6 +451,136 @@ export async function handleProjectOpsAction(
     }
   }
 
+  // 1.5) rename_assembled_file（受控重命名 成果/ 下的 .docx / .pdf / .xlsx 成稿，锁死扩展名与零覆盖）
+  if (action === 'rename_assembled_file') {
+    const pk = projectKey(projectDir)
+    if (hostAssembleStates.has(pk) && hostAssembleStates.get(pk)?.finishedAt === undefined) {
+      return { ok: false, action, error: '当前项目合稿正在进行中，请稍候完成后再重命名成稿' }
+    }
+    const rawFile = typeof args.file === 'string' ? args.file.trim() : ''
+    const rawNewName = typeof args.newName === 'string' ? args.newName : ''
+    const outDir = resolvePath(projectDir, '成果')
+    const pre = renameOutputFile({
+      project: projectDir,
+      outDir,
+      relPrefix: '成果',
+      rawFile,
+      newName: rawNewName,
+      allowedExts: ['.docx', '.pdf', '.xlsx'],
+      dryRun: true,
+    })
+    if (!pre.ok) {
+      let errMsg = pre.error ?? '重命名校验失败'
+      if (pre.status === 404) {
+        const listed = listAssembledFiles(projectDir)
+        if (listed.ok && listed.files.length > 0) {
+          errMsg += `；当前「成果/」下可用成品：${listed.files.slice(0, 6).map((f) => f.name).join('、')}`
+        }
+      }
+      return { ok: false, action, error: errMsg }
+    }
+    if (pre.unchanged === true) {
+      return {
+        ok: true,
+        action,
+        needsConfirmation: false,
+        unchanged: true,
+        project: projectDir,
+        name: projectName,
+        oldName: pre.oldName,
+        newName: pre.newName,
+        oldRel: pre.oldRel,
+        newRel: pre.newRel,
+        outputFile: pre.newRel,
+        preview: `目标文件名与原文件名一致（${pre.newName}），无需修改`,
+        uiAction: {
+          kind: 'open_view',
+          label: `打开「${projectName}」历史成稿`,
+          project: projectDir,
+          name: projectName,
+          view: 'assemble_history',
+        },
+      }
+    }
+
+    const guard = checkLibraryConfirmGuard(
+      exec,
+      'project:rename_assembled_file',
+      { projectDir, oldRel: pre.oldRel, newName: pre.newName },
+      args.confirmed === true,
+      args.confirmToken,
+      buildConfirmTargetKey('rename_assembled_file', projectDir, pre.oldRel),
+    )
+    if (!guard.ok) {
+      const preview = `将把项目《${projectName}》的历史成稿「${pre.oldName}」重命名为「${pre.newName}」（自动保留原扩展名，不覆盖已有文件）${confirmBlockSuffix(guard)}`
+      return {
+        ok: true,
+        action,
+        needsConfirmation: true,
+        confirmToken: guard.confirmToken,
+        project: projectDir,
+        name: projectName,
+        oldName: pre.oldName,
+        newName: pre.newName,
+        oldRel: pre.oldRel,
+        newRel: pre.newRel,
+        preview,
+        uiAction: {
+          kind: 'confirm_action',
+          label: '确认重命名',
+          confirmToken: guard.confirmToken,
+          confirmSummary: `重命名历史成稿为「${pre.newName}」`.slice(0, 80),
+          confirmDetails: [
+            `项目：${projectName}`,
+            `原文件：${pre.oldRel}`,
+            `新文件：${pre.newRel}`,
+          ],
+          confirmPreview: preview.slice(0, 160),
+          confirmStatus: 'pending',
+        },
+      }
+    }
+
+    const r = renameOutputFile({
+      project: projectDir,
+      outDir,
+      relPrefix: '成果',
+      rawFile,
+      newName: rawNewName,
+      allowedExts: ['.docx', '.pdf', '.xlsx'],
+    })
+    if (!r.ok) {
+      return { ok: false, action, error: r.error ?? '重命名成稿失败' }
+    }
+    if (r.unchanged !== true) {
+      appendEvent(projectDir, { kind: 'assemble_file_rename', from: r.oldName, to: r.newName })
+      notifyProjectMutated(deps, projectDir)
+    }
+    return {
+      ok: true,
+      action,
+      needsConfirmation: false,
+      unchanged: r.unchanged === true,
+      project: projectDir,
+      name: projectName,
+      oldName: r.oldName,
+      newName: r.newName,
+      oldRel: r.oldRel,
+      newRel: r.newRel,
+      outputFile: r.newRel,
+      preview: r.unchanged === true
+        ? `目标文件名与原文件名一致（${r.newName}），无需修改`
+        : `已将历史成稿「${r.oldName}」重命名为「${r.newName}」（${r.newRel}），可直接点击「历史成稿」查看或打开`,
+      uiAction: {
+        kind: 'open_view',
+        label: `打开「${projectName}」历史成稿`,
+        project: projectDir,
+        name: projectName,
+        view: 'assemble_history',
+      },
+    }
+  }
+
   // 2) assemble_doc（支持整册/局部合稿、一键确认并合稿、修订留痕版、同步转 PDF，或将已有合稿 Word 转为 PDF）
   if (action === 'assemble_doc') {
     const runnerDeps = makeAssembleRunnerDeps(deps)
@@ -468,6 +610,7 @@ export async function handleProjectOpsAction(
         { projectDir, file: target.fileRel },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('assemble_to_pdf', projectDir, target.fileRel),
       )
       if (!guard.ok) {
         const preview = `将把项目《${projectName}》的合稿 Word 成品「${target.fileRel}」转换为同目录 PDF（${target.pdfRel}）${confirmBlockSuffix(guard)}`
@@ -663,6 +806,7 @@ export async function handleProjectOpsAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('assemble_doc', projectDir),
     )
     if (!guard.ok) {
       const flags: string[] = [includeIds != null ? `局部选章合稿（${includeIds.length} 节）` : '整册全量合稿']
@@ -876,6 +1020,7 @@ export async function handleProjectOpsAction(
       { projectDir, deliverableId: target.id, exportFormat: fmt },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('export_deliverable', projectDir, target.id, fmt),
     )
     if (!guard.ok) {
       return {
@@ -972,6 +1117,7 @@ export async function handleProjectOpsAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('update_project_meta', projectDir),
     )
     if (!guard.ok) {
       const changes: string[] = []
@@ -1060,6 +1206,7 @@ export async function handleProjectOpsAction(
       { projectDir, unitId: target.id, title: nextTitle },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('rename_unit', projectDir, target.id),
     )
     if (!guard.ok) {
       return {
@@ -1097,6 +1244,103 @@ export async function handleProjectOpsAction(
         label: `查看项目「${projectName}」`,
         project: projectDir,
         name: projectName,
+      },
+    }
+  }
+
+  // 5.5) set_unit_image_layout（为独立图节点设置/清除宽度、对齐与旋转）
+  if (action === 'set_unit_image_layout') {
+    const unitQuery = String(args.unit ?? '').trim()
+    if (unitQuery === '') return { ok: false, action, error: 'set_unit_image_layout 必须提供 unit 参数（独立图节点 ID、编号或标题）' }
+    if (args.imageWidth === undefined && args.imageAlign === undefined && args.imageRotate === undefined) {
+      return { ok: false, action, error: 'set_unit_image_layout 至少需要提供 imageWidth、imageAlign 或 imageRotate 中的一项' }
+    }
+    const resolved = resolveNodeOrModuleInBoard(board, unitQuery, nums)
+    if (!resolved.ok) return { ok: false, action, error: resolved.error, unitCandidates: resolved.candidates }
+    const target = resolved.node
+    const isFigureTarget = target.type === 'task' && (
+      target.figure === true
+      || (typeof target.output === 'string' && /\.(svg|png|jpe?g|webp|gif|bmp|emf|wmf)$/i.test(target.output))
+    )
+    if (!isFigureTarget) {
+      return {
+        ok: false,
+        action,
+        error: `节点「${target.title}（${target.id}）」不是独立图节点；若要调整正文章节内插图的宽度、对齐或旋转，请改用 solution_edit_unit 在图片前添加 \`<!-- fmt: width=...; align=...; rotate=... -->\``,
+      }
+    }
+
+    const patch: UnitPatch = {}
+    const descParts: string[] = []
+    if (args.imageWidth !== undefined) {
+      const pw = parseUnitImageWidth(args.imageWidth)
+      if (!pw.ok) return { ok: false, action, error: pw.error }
+      patch.imageWidth = pw.value
+      descParts.push(pw.value == null ? '宽度恢复默认' : `宽度=${pw.value}cm`)
+    }
+    if (args.imageAlign !== undefined) {
+      const pa = parseUnitImageAlign(args.imageAlign)
+      if (!pa.ok) return { ok: false, action, error: pa.error }
+      patch.imageAlign = pa.value
+      const alignZh = pa.value === 'left' ? '左对齐' : (pa.value === 'right' ? '右对齐' : (pa.value === 'center' ? '居中对齐' : '默认对齐'))
+      descParts.push(`对齐=${alignZh}`)
+    }
+    if (args.imageRotate !== undefined) {
+      const pr = parseUnitImageRotate(args.imageRotate)
+      if (!pr.ok) return { ok: false, action, error: pr.error }
+      patch.imageRotate = pr.value
+      descParts.push(pr.value == null ? '旋转恢复 0°' : `旋转=${pr.value}°`)
+    }
+
+    const guard = checkLibraryConfirmGuard(
+      exec,
+      'project:set_unit_image_layout',
+      { projectDir, unitId: target.id, patch },
+      args.confirmed === true,
+      args.confirmToken,
+      buildConfirmTargetKey('set_unit_image_layout', projectDir, target.id),
+    )
+    if (!guard.ok) {
+      return {
+        ok: true,
+        action,
+        needsConfirmation: true,
+        confirmToken: guard.confirmToken,
+        project: projectDir,
+        name: projectName,
+        unitId: target.id,
+        affectedCount: 1,
+        affectedUnits: [mkCand(target)],
+        preview: `将调整独立图节点「${target.title}（${target.id}）」的排版参数（${descParts.join('、')}）${confirmBlockSuffix(guard)}`,
+      }
+    }
+
+    const r = await editProjectUnit(projectDir, target.id, patch, { actor: 'chat:tool-set-unit-image-layout' })
+    if (!r.ok) return { ok: false, action, error: r.error }
+    notifyProjectMutated(deps, projectDir)
+    const updatedNode = r.node ?? target
+    const imageLayout: { imageWidth?: number; imageAlign?: UnitImageAlign; imageRotate?: UnitImageRotate } = {
+      ...(updatedNode.imageWidth != null ? { imageWidth: updatedNode.imageWidth } : {}),
+      ...(updatedNode.imageAlign != null ? { imageAlign: updatedNode.imageAlign } : {}),
+      ...(updatedNode.imageRotate != null ? { imageRotate: updatedNode.imageRotate } : {}),
+    }
+    return {
+      ok: true,
+      action,
+      needsConfirmation: false,
+      project: projectDir,
+      name: projectName,
+      unitId: target.id,
+      affectedCount: 1,
+      affectedUnits: [mkCand(updatedNode)],
+      imageLayout,
+      preview: `已更新独立图节点「${updatedNode.title}（${target.id}）」排版参数：${descParts.join('、')}`,
+      uiAction: {
+        kind: 'open_view',
+        label: `查看「${projectName}」合稿预览`,
+        project: projectDir,
+        name: projectName,
+        view: 'assemble',
       },
     }
   }
@@ -1159,6 +1403,7 @@ export async function handleProjectOpsAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('move_unit', projectDir, target.id),
     )
     if (!guard.ok) {
       const descParts: string[] = []
@@ -1234,6 +1479,7 @@ export async function handleProjectOpsAction(
       { projectDir, unitId: target.id, reset: isReset, prompt: isReset ? '' : promptText },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('set_unit_instruction', projectDir, target.id),
     )
     if (!guard.ok) {
       const hNum = headingNumOf(nums, target.id)
@@ -1305,6 +1551,7 @@ export async function handleProjectOpsAction(
       { projectDir, unitIds: targetIds, note },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('sign_units', projectDir, [...targetIds].sort().join(',')),
     )
     if (!guard.ok) {
       return {
@@ -1370,6 +1617,7 @@ export async function handleProjectOpsAction(
       { projectDir, unitIds: targetIds, reasons, regen, autoRun },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('reject_units', projectDir, [...targetIds].sort().join(',')),
     )
     if (!guard.ok) {
       return {
@@ -1437,6 +1685,7 @@ export async function handleProjectOpsAction(
       { projectDir, unitId: target.id },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('review_unit', projectDir, target.id),
     )
     if (!guard.ok) {
       return {
@@ -1537,6 +1786,7 @@ export async function handleProjectOpsAction(
     },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('batch_replace', projectDir),
   )
   if (!guard.ok) {
     const detailWarnings = scanPreview.matchedUnits.slice(0, 8).map((m) => {
@@ -1571,6 +1821,7 @@ export async function handleProjectOpsAction(
     keepConfirmed,
     note: note || undefined,
     actor: 'chat:tool-batch-replace',
+    outcome: 'ai',
     log: deps.log != null ? (msg: string) => deps.log?.(msg) : undefined,
   })
   if (!r.ok) return { ok: false, action, error: r.error }
@@ -1578,6 +1829,39 @@ export async function handleProjectOpsAction(
   const replacedIdSet = new Set(r.details.map((d) => d.id))
   const affectedCands = scanPreview.matchedUnits.filter((m) => replacedIdSet.has(m.unit.id)).map((m) => mkCand(m.unit))
   const warnings = r.skipped.map((s) => `[${s.id}] 跳过：${s.reason}`)
+  const changedReplaceItems = r.details.filter(
+    (d) => typeof d.fromVersion === 'number' && d.fromVersion >= 1 && d.n > d.fromVersion,
+  )
+  const replaceChangedUnits = changedReplaceItems.slice(0, 60).map((d) => ({
+    unitId: d.id,
+    fromVersion: d.fromVersion!,
+    toVersion: d.n,
+  }))
+  const replaceUiAction: ChatUiAction = replaceChangedUnits.length >= 1
+    ? (() => {
+      const first = replaceChangedUnits[0]
+      const firstItem = changedReplaceItems[0]
+      const firstTitle = firstItem.title || first.unitId
+      return {
+        kind: 'open_unit',
+        openDiff: true,
+        project: projectDir,
+        name: projectName,
+        unitId: first.unitId,
+        fromVersion: first.fromVersion,
+        toVersion: first.toVersion,
+        ...(replaceChangedUnits.length >= 2 ? { changedUnits: replaceChangedUnits } : {}),
+        label: replaceChangedUnits.length >= 2
+          ? `查看本次 ${replaceChangedUnits.length} 节修改的版本对比 →`
+          : `查看「${firstTitle}」版本对比（v${first.fromVersion} → v${first.toVersion}）→`,
+      }
+    })()
+    : {
+      kind: 'open_project',
+      label: `查看项目「${projectName}」`,
+      project: projectDir,
+      name: projectName,
+    }
   return {
     ok: true,
     action,
@@ -1591,11 +1875,6 @@ export async function handleProjectOpsAction(
     replaceDetails: r.details,
     ...(warnings.length > 0 ? { warnings } : {}),
     preview: `已完成跨节批量替换「${query}」→「${replacement}」：共更新 ${r.replacedNodes} 个节点、${r.replacedCount} 处${r.formulaFixed > 0 ? `，自动重算表格公式 ${r.formulaFixed} 处` : ''}`,
-    uiAction: {
-      kind: 'open_project',
-      label: `查看项目「${projectName}」`,
-      project: projectDir,
-      name: projectName,
-    },
+    uiAction: replaceUiAction,
   }
 }

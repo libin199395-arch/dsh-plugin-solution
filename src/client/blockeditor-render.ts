@@ -7,8 +7,9 @@ import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { formatPageBadgeSuffix, formatSectionDirectiveComment, normalizeDocOrientation, normalizeDocPaperSize, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { applySingleSheetSetupMd } from './section-pagesetup.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
-import { contentMediaUrl } from './mdview.js'
+import { contentMediaUrl, isWordNativeVectorPath, wordVectorFallbackText } from './mdview.js'
 import { RotatedImage } from './ui-shared.js'
+import { ResizableImageFrame } from './resizable-image-frame.js'
 import { cssFontFamily, renderInlineRich, renderInlineRichHighlighted, resolveFormatImageStyle } from './doc-render.js'
 import { DocInsertToolbar, RibbonPlaceholderBar, ToolbarDropdown, renderUnifiedImageFormatControls, renderUnifiedTextFormatControls, toolbarCommentIconSvg, toolbarMoreDotsIconSvg, toolbarSparkleIconSvg } from './unified-toolbar.js'
 import { a4PaperClassName } from './unified-doc-shell.js'
@@ -1119,37 +1120,67 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         ? resolveFormatImageStyle(effFormat.image, { landscape: blockIsLandscape[idx], paperSize: effBasePaperSize })
         : null
       const effAlign = b.align ?? (fmtImg?.align ?? 'center')
-      const effMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
+      const maxImgCm = effBasePaperSize === 'A3'
+        ? (blockIsLandscape[idx] ? 38 : 26)
+        : (blockIsLandscape[idx] ? 24 : 16)
+      const defaultWidthPct = isStandaloneRuleImg ? 100 : (fmtImg?.widthPct ?? 100)
       return h('div', { className: 'sw-be-item active', 'data-be-block-id': b.id, key: b.id, ref: bindBlockRef(b.id) },
         useFixedBar ? null : renderBlockToolbar(b, idx),
         h('figure', { className: 'sw-md-fig', style: { textAlign: effAlign } },
-          h(RotatedImage, {
-            className: 'sw-md-img',
-            src,
-            alt: b.alt,
-            rotate: b.rotate,
-            loading: 'lazy',
-            title: isSvgEditable ? '双击编辑 SVG' : undefined,
-            style: isStandaloneRuleImg
-              ? {
-                width: '100%',
-                maxWidth: '100%',
-                height: 'auto',
-                objectFit: 'contain',
-                display: 'block',
-                margin: '0 auto',
-                ...(isSvgEditable ? { cursor: 'pointer' } : {}),
-              }
-              : {
-                ...(fmtImg?.imgStyle ?? {}),
-                margin: effMargin,
-                ...(b.width != null ? { width: String(b.width) + 'cm', maxWidth: '100%' } : {}),
-                ...(isSvgEditable ? { cursor: 'pointer' } : {}),
-              },
-            onClick: !isSvgEditable && props.onPreview != null ? () => props.onPreview?.(src) : undefined,
-            onDoubleClick: isSvgEditable
-              ? (e: { stopPropagation(): void }) => { e.stopPropagation(); props.onEditSvg?.(b.path) }
-              : undefined,
+          h(ResizableImageFrame, {
+            enabled: true,
+            align: effAlign,
+            currentWidthCm: b.width,
+            defaultWidthPct,
+            maxWidthCm: maxImgCm,
+            onCommitWidthCm: (nextCm) => {
+              updateBlock(b, formatImageBlock(b.alt, b.path, { width: nextCm, align: b.align, rotate: b.rotate }))
+            },
+            renderImage: (liveWidthCm) => {
+              const effWidthCm = liveWidthCm ?? b.width
+              return h(RotatedImage, {
+                className: 'sw-md-img',
+                src,
+                alt: b.alt,
+                rotate: b.rotate,
+                loading: 'lazy',
+                title: isSvgEditable ? '双击编辑 SVG' : undefined,
+                style: isStandaloneRuleImg
+                  ? {
+                    width: effWidthCm != null ? String(effWidthCm) + 'cm' : '100%',
+                    maxWidth: '100%',
+                    height: 'auto',
+                    objectFit: 'contain',
+                    display: 'block',
+                    margin: '0 auto',
+                    ...(isSvgEditable ? { cursor: 'pointer' } : {}),
+                  }
+                  : {
+                    ...(fmtImg?.imgStyle ?? {}),
+                    width: effWidthCm != null ? String(effWidthCm) + 'cm' : '100%',
+                    maxWidth: '100%',
+                    margin: '0 auto',
+                    ...(isSvgEditable ? { cursor: 'pointer' } : {}),
+                  },
+                onClick: !isSvgEditable && props.onPreview != null ? () => props.onPreview?.(src) : undefined,
+                onDoubleClick: isSvgEditable
+                  ? (e: { stopPropagation(): void }) => { e.stopPropagation(); props.onEditSvg?.(b.path) }
+                  : undefined,
+                onError: isWordNativeVectorPath(b.path)
+                  ? (e: { currentTarget: HTMLImageElement }) => {
+                    const img = e.currentTarget
+                    img.style.display = 'none'
+                    const host = img.parentElement
+                    const box = img.closest('.sw-md-fig') ?? host
+                    if (host == null || box == null || box.querySelector('.sw-md-img-vector') != null) return
+                    const tip = document.createElement('div')
+                    tip.className = 'sw-md-img-vector'
+                    tip.textContent = wordVectorFallbackText(b.path)
+                    host.insertBefore(tip, img.nextSibling)
+                  }
+                  : undefined,
+              })
+            },
           }),
         ),
       )
@@ -1348,12 +1379,6 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         : null
       const effAlign = b.align ?? (fmtImg?.align ?? 'center')
       const effMargin = effAlign === 'left' ? '0 auto 0 0' : (effAlign === 'right' ? '0 0 0 auto' : '0 auto')
-      const hasAdjFigCap = findAdjacentFigureCaptionIdx(blocks, idx) >= 0
-      const next = blocks[idx + 1]
-      const altEchoPara = b.alt.trim() !== '' && next != null
-        && next.kind === 'paragraph'
-        && next.text.trim() === b.alt.trim()
-      const hasCaption = !hasAdjFigCap && b.alt.trim() !== '' && !altEchoPara
       content = h('figure', { className: 'sw-md-fig', style: { textAlign: effAlign } },
         h(RotatedImage, {
           className: 'sw-md-img',
@@ -1364,12 +1389,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           title: isSvgEditable ? '双击编辑 SVG（单击选中）' : undefined,
           style: isStandaloneRuleImg
             ? {
-              width: '100%',
+              width: b.width != null ? String(b.width) + 'cm' : '100%',
               maxWidth: '100%',
               height: 'auto',
               objectFit: 'contain',
               display: 'block',
-              margin: '0 auto',
+              margin: effMargin,
               ...(isSvgEditable ? { cursor: 'pointer' } : {}),
             }
             : {
@@ -1381,8 +1406,19 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           onDoubleClick: isSvgEditable
             ? (e: { stopPropagation(): void }) => { e.stopPropagation(); props.onEditSvg?.(b.path) }
             : undefined,
+          onError: isWordNativeVectorPath(b.path)
+            ? (e: { currentTarget: HTMLImageElement }) => {
+              const img = e.currentTarget
+              img.style.display = 'none'
+              const box = img.closest('.sw-md-fig') ?? img.parentElement
+              if (box == null || box.querySelector('.sw-md-img-vector') != null) return
+              const tip = document.createElement('div')
+              tip.className = 'sw-md-img-vector'
+              tip.textContent = wordVectorFallbackText(b.path)
+              box.insertBefore(tip, img.nextSibling)
+            }
+            : undefined,
         }),
-        hasCaption ? h('div', { className: 'sw-md-cap', style: captionStyleOf(effFormat, '图') }, renderBlockRich(b.alt, b.id + '-alt')) : null,
       )
     } else if (b.kind === 'pendingTip') {
       content = h('div', { className: 'sw-be-tip' },

@@ -271,7 +271,7 @@ function renderTableBlockRows(
   const hasFormulas = block.formulas != null && Object.keys(block.formulas).length > 0
   const recalc = hasFormulas ? recalculateTableGrid(rawGrid, block.formulas) : null
   const effGrid = recalc != null ? recalc.rows : rawGrid
-  const merged = parseTableMerges(effGrid, { auto: false })
+  const merged = parseTableMerges(effGrid)
 
   const rowSpanOf = (r: number, c: number): number => {
     if (merged.cells[r]?.[c]?.vmerge !== 'restart') return 1

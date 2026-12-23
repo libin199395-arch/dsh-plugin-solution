@@ -8,14 +8,20 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  computeFittedImageSize,
+  computeSharedCurtainBoxSize,
   isSvgOutput,
   versionMediaUrl,
+  type NaturalImageSize,
+  type StageBoxSize,
   type VersionPreviewRow,
 } from './version-media-logic.js'
 
 export {
   buildVersionMediaSha1Map,
   collectVersionMediaMap,
+  computeFittedImageSize,
+  computeSharedCurtainBoxSize,
   createVersionImageResolver,
   findUnarchivedImageRels,
   hasImageMediaSha1Diff,
@@ -23,6 +29,8 @@ export {
   isSvgOutput,
   normalizeClientMediaRel,
   versionMediaUrl,
+  type NaturalImageSize,
+  type StageBoxSize,
   type VersionMediaSnapItem,
   type VersionPreviewRow,
 } from './version-media-logic.js'
@@ -48,7 +56,7 @@ function baseFileName(rel: string): string {
 }
 
 const OUTCOME_LABEL: Record<string, string> = {
-  ok: 'AI生成', check: '判定', restore: '回滚', manual: '人工改',
+  ok: 'AI生成', ai: 'AI改', manual: '人工改', import: '导入', restore: '回滚', check: '判定',
   init: '初始快照', save: '保存', switch: '切换模板',
 }
 
@@ -265,7 +273,7 @@ export function VersionSvgComparePanel(props: VersionSvgComparePanelProps): unkn
       h('div', { className: 'sw-vc-svg-card-h' },
         h('span', { className: 'sw-vc-svg-tag' }, tag),
         h('b', null, 'v' + String(row.n)),
-        OUTCOME_LABEL[row.outcome] != null ? h('span', { className: 'sw-hint' }, OUTCOME_LABEL[row.outcome]) : null,
+        versionOutcomeText(row.outcome) !== '' ? h('span', { className: 'sw-hint' }, versionOutcomeText(row.outcome)) : null,
         row.at !== '' ? h('span', { className: 'sw-hint' }, fmtVersionAt(row.at)) : null,
         h('span', { className: 'sw-grow' }),
         h('span', { className: 'sw-hint' }, fmtVersionBytes(row.bytes)),
@@ -373,22 +381,45 @@ export interface ImageCompareLightboxProps {
   onClose: () => void
 }
 
-const IMGCMP_MIN_ZOOM = 50
+const IMGCMP_MIN_ZOOM = 25
 const IMGCMP_MAX_ZOOM = 400
 const IMGCMP_STEP = 25
+const IMGCMP_PRESETS = [75, 150, 200] as const
+
+function readImgNaturalSize(
+  img: HTMLImageElement | null,
+  prev: NaturalImageSize | null,
+): NaturalImageSize | null {
+  if (img == null) return prev
+  const natW = img.naturalWidth
+  const natH = img.naturalHeight
+  if (Number.isFinite(natW) && Number.isFinite(natH) && natW > 0 && natH > 0) {
+    return { width: natW, height: natH }
+  }
+  if (prev != null) return prev
+  const w = img.width
+  const h = img.height
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    return { width: w, height: h }
+  }
+  return null
+}
 
 /**
  * 全屏「双图同步对比灯箱」：
- *  - 模式 1（默认）：并排同步对比（50%/50% 等大视口，双向同步滚动 + 鼠标拖拽平移 + 统一缩放倍率）；
- *  - 模式 2：卷帘叠图对比（两图同倍率重合叠放 + 可鼠标/触摸/键盘左右拖动的竖向对比滑竿）。
+ *  - 模式 1（默认）：并排同步对比（50%/50% 等大视口，双向同步滚动 + 鼠标拖拽平移 + 基于自适应基准的等比缩放）；
+ *  - 模式 2：卷帘叠图对比（两图在公共外接画布内等比重合叠放 + 可鼠标/触摸/键盘左右拖动的竖向对比滑竿）。
  */
 export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown {
   const [mode, setMode] = useState<'split' | 'curtain'>('split')
-  const [zoomPct, setZoomPct] = useState<number>(0) // 0 = 自适应 fit
+  const [zoomPct, setZoomPct] = useState<number>(0) // 0 = 自适应 fit（100% 基准）
   const [bgMode, setBgMode] = useState<'white' | 'checker'>('white')
   const [splitPct, setSplitPct] = useState<number>(50)
   const [draggingPan, setDraggingPan] = useState<boolean>(false)
   const [draggingCurtain, setDraggingCurtain] = useState<boolean>(false)
+  const [leftNat, setLeftNat] = useState<NaturalImageSize | null>(null)
+  const [rightNat, setRightNat] = useState<NaturalImageSize | null>(null)
+  const [stageInner, setStageInner] = useState<StageBoxSize | null>(null)
 
   const onCloseRef = useRef(props.onClose)
   onCloseRef.current = props.onClose
@@ -419,7 +450,46 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
     setSplitPct(50)
     setDraggingPan(false)
     setDraggingCurtain(false)
+    setLeftNat(null)
+    setRightNat(null)
   }, [props.pair?.leftSrc, props.pair?.rightSrc])
+
+  useEffect(() => {
+    if (props.pair == null) {
+      setStageInner(null)
+      return
+    }
+    const el = mode === 'split' ? leftStageRef.current : curtainStageRef.current
+    if (el == null) return
+    const measure = (): void => {
+      let padX = 40
+      let padY = 58
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const cs = window.getComputedStyle(el)
+        const pl = Number.parseFloat(cs.paddingLeft)
+        const pr = Number.parseFloat(cs.paddingRight)
+        const pt = Number.parseFloat(cs.paddingTop)
+        const pb = Number.parseFloat(cs.paddingBottom)
+        if (Number.isFinite(pl) && Number.isFinite(pr) && (pl > 0 || pr > 0)) padX = pl + pr
+        if (Number.isFinite(pt) && Number.isFinite(pb) && (pt > 0 || pb > 0)) padY = pt + pb
+      }
+      const width = Math.max(0, Math.floor(el.clientWidth - padX))
+      const height = Math.max(0, Math.floor(el.clientHeight - padY))
+      setStageInner((prev) => (prev != null && prev.width === width && prev.height === height ? prev : { width, height }))
+    }
+    measure()
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(() => measure())
+      ro.observe(el)
+    }
+    const onResize = (): void => measure()
+    if (typeof window !== 'undefined') window.addEventListener('resize', onResize)
+    return () => {
+      if (ro != null) ro.disconnect()
+      if (typeof window !== 'undefined') window.removeEventListener('resize', onResize)
+    }
+  }, [props.pair != null, mode])
 
   useEffect(() => {
     if (props.pair == null || typeof window === 'undefined') return
@@ -520,8 +590,9 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
   const pair = props.pair
   const stepZoom = (delta: number): void => {
     setZoomPct((cur) => {
-      const base = cur === 0 ? 100 : cur
-      return Math.max(IMGCMP_MIN_ZOOM, Math.min(IMGCMP_MAX_ZOOM, base + delta))
+      const base = cur <= 0 ? 100 : cur
+      const next = Math.max(IMGCMP_MIN_ZOOM, Math.min(IMGCMP_MAX_ZOOM, base + delta))
+      return next === 100 ? 0 : next
     })
   }
   const onStageWheel = (e: { ctrlKey: boolean; metaKey: boolean; deltaY: number; preventDefault(): void }): void => {
@@ -549,11 +620,47 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
     setDraggingPan(true)
   }
 
+  const handleLeftImgLoad = (e: { currentTarget: HTMLImageElement }): void => {
+    const img = e.currentTarget
+    setLeftNat((prev) => {
+      const next = readImgNaturalSize(img, prev)
+      if (next == null) return prev
+      return prev != null && prev.width === next.width && prev.height === next.height ? prev : next
+    })
+  }
+  const handleRightImgLoad = (e: { currentTarget: HTMLImageElement }): void => {
+    const img = e.currentTarget
+    setRightNat((prev) => {
+      const next = readImgNaturalSize(img, prev)
+      if (next == null) return prev
+      return prev != null && prev.width === next.width && prev.height === next.height ? prev : next
+    })
+  }
+
   const stageBgCls = bgMode === 'checker' ? ' is-checker' : ' is-white'
-  const zoomedCls = zoomPct > 0 ? ' is-zoomed' : ''
   const dragCls = draggingPan ? ' is-dragging' : ''
-  const imgStyle = zoomPct > 0
-    ? { width: String(zoomPct) + '%', maxWidth: 'none', maxHeight: 'none' }
+  const leftSize = mode === 'split' && stageInner != null
+    ? computeFittedImageSize(stageInner, leftNat, zoomPct)
+    : null
+  const rightSize = mode === 'split' && stageInner != null
+    ? computeFittedImageSize(stageInner, rightNat, zoomPct)
+    : null
+  const curtainBoxSize = mode === 'curtain' && stageInner != null
+    ? computeSharedCurtainBoxSize(stageInner, leftNat, rightNat, zoomPct)
+    : null
+  const isSizePannable = (size: { width: number; height: number } | null): boolean =>
+    size != null && stageInner != null && (size.width > stageInner.width || size.height > stageInner.height)
+  const leftPannableCls = isSizePannable(leftSize) ? ' is-pannable' : ''
+  const rightPannableCls = isSizePannable(rightSize) ? ' is-pannable' : ''
+  const curtainPannableCls = isSizePannable(curtainBoxSize) ? ' is-pannable' : ''
+  const leftImgStyle = leftSize != null
+    ? { width: String(leftSize.width) + 'px', height: String(leftSize.height) + 'px', maxWidth: 'none', maxHeight: 'none' }
+    : undefined
+  const rightImgStyle = rightSize != null
+    ? { width: String(rightSize.width) + 'px', height: String(rightSize.height) + 'px', maxWidth: 'none', maxHeight: 'none' }
+    : undefined
+  const curtainBoxStyle = curtainBoxSize != null
+    ? { width: String(curtainBoxSize.width) + 'px', height: String(curtainBoxSize.height) + 'px', maxWidth: 'none', maxHeight: 'none' }
     : undefined
 
   return h('div', {
@@ -600,6 +707,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
             h('button', {
               type: 'button',
               className: 'sw-vc-imgcmp-btn' + (zoomPct === 0 ? ' on' : ''),
+              title: '自适应（100% 基准）',
               onClick: () => setZoomPct(0),
             }, '自适应'),
             h('button', {
@@ -608,7 +716,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
               title: '缩小 25%',
               onClick: () => stepZoom(-IMGCMP_STEP),
             }, '−'),
-            ...[100, 150, 200].map((pct) => h('button', {
+            ...IMGCMP_PRESETS.map((pct) => h('button', {
               key: 'z' + String(pct),
               type: 'button',
               className: 'sw-vc-imgcmp-btn' + (zoomPct === pct ? ' on' : ''),
@@ -620,7 +728,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
               title: '放大 25%',
               onClick: () => stepZoom(IMGCMP_STEP),
             }, '+'),
-            zoomPct > 0 && zoomPct !== 100 && zoomPct !== 150 && zoomPct !== 200
+            zoomPct > 0 && !IMGCMP_PRESETS.includes(zoomPct as (typeof IMGCMP_PRESETS)[number])
               ? h('span', { className: 'sw-vc-imgcmp-zval' }, String(zoomPct) + '%')
               : null,
           ),
@@ -651,7 +759,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
             h('div', { className: 'sw-vc-imgcmp-corner is-left' }, '旧版 · ' + pair.leftLabel),
             h('div', {
               ref: leftStageRef,
-              className: 'sw-vc-imgcmp-stage' + stageBgCls + zoomedCls + dragCls,
+              className: 'sw-vc-imgcmp-stage' + stageBgCls + leftPannableCls + dragCls,
               onScroll: () => syncScroll(leftStageRef.current, rightStageRef.current),
               onWheel: onStageWheel,
               onMouseDown: (e: { button: number; clientX: number; clientY: number; preventDefault(): void }) =>
@@ -662,7 +770,8 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
                 src: pair.leftSrc,
                 alt: (pair.title || '旧版图像') + ' ' + pair.leftLabel,
                 draggable: false,
-                style: imgStyle,
+                style: leftImgStyle,
+                onLoad: handleLeftImgLoad,
               }),
             ),
           ),
@@ -670,7 +779,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
             h('div', { className: 'sw-vc-imgcmp-corner is-right' }, '新版 · ' + pair.rightLabel),
             h('div', {
               ref: rightStageRef,
-              className: 'sw-vc-imgcmp-stage' + stageBgCls + zoomedCls + dragCls,
+              className: 'sw-vc-imgcmp-stage' + stageBgCls + rightPannableCls + dragCls,
               onScroll: () => syncScroll(rightStageRef.current, leftStageRef.current),
               onWheel: onStageWheel,
               onMouseDown: (e: { button: number; clientX: number; clientY: number; preventDefault(): void }) =>
@@ -681,39 +790,44 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
                 src: pair.rightSrc,
                 alt: (pair.title || '新版图像') + ' ' + pair.rightLabel,
                 draggable: false,
-                style: imgStyle,
+                style: rightImgStyle,
+                onLoad: handleRightImgLoad,
               }),
             ),
           ),
         )
         : h('div', { className: 'sw-vc-imgcmp-curtain-wrap' },
+          h('div', { className: 'sw-vc-imgcmp-corner is-left' }, '旧版 · ' + pair.leftLabel),
+          h('div', { className: 'sw-vc-imgcmp-corner is-right' }, '新版 · ' + pair.rightLabel),
           h('div', {
             ref: curtainStageRef,
-            className: 'sw-vc-imgcmp-stage sw-vc-imgcmp-curtain-stage' + stageBgCls + zoomedCls + dragCls,
+            className: 'sw-vc-imgcmp-stage sw-vc-imgcmp-curtain-stage' + stageBgCls + curtainPannableCls + dragCls,
             onWheel: onStageWheel,
             onMouseDown: (e: { button: number; clientX: number; clientY: number; preventDefault(): void }) =>
               beginPan(e, curtainStageRef.current, null),
           },
             h('div', {
               ref: curtainBoxRef,
-              className: 'sw-vc-imgcmp-curtain-box' + (draggingCurtain ? ' is-dragging' : ''),
-              style: zoomPct > 0 ? { width: String(zoomPct) + '%' } : undefined,
+              className: 'sw-vc-imgcmp-curtain-box'
+                + (curtainBoxSize != null ? ' has-size' : '')
+                + (draggingCurtain ? ' is-dragging' : ''),
+              style: curtainBoxStyle,
             },
               h('img', {
                 className: 'sw-vc-imgcmp-curtain-img is-base',
                 src: pair.leftSrc,
                 alt: (pair.title || '旧版图像') + ' ' + pair.leftLabel,
                 draggable: false,
+                onLoad: handleLeftImgLoad,
               }),
               h('img', {
-                className: 'sw-vc-imgcmp-curtain-img is-overlay',
+                className: 'sw-vc-imgcmp-curtain-img is-overlay' + stageBgCls,
                 src: pair.rightSrc,
                 alt: (pair.title || '新版图像') + ' ' + pair.rightLabel,
                 draggable: false,
                 style: { clipPath: 'inset(0 0 0 ' + String(splitPct) + '%)' },
+                onLoad: handleRightImgLoad,
               }),
-              h('div', { className: 'sw-vc-imgcmp-corner is-left' }, '旧版 · ' + pair.leftLabel),
-              h('div', { className: 'sw-vc-imgcmp-corner is-right' }, '新版 · ' + pair.rightLabel),
               h('div', {
                 className: 'sw-vc-imgcmp-divider',
                 style: { left: String(splitPct) + '%' },

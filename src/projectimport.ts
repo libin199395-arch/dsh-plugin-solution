@@ -745,7 +745,7 @@ export function buildImportedBoard(opts: BuildImportedBoardOpts): BuildImportedB
       if (outAbs === '') throw new Error('产物路径越界：' + output)
       mkdirSync(dirname(outAbs), { recursive: true })
       writeFileSyncRetry(outAbs, bodyText, 'utf8')
-      const arch = archiveVersion(dir, unit, 'manual', 0)
+      const arch = archiveVersion(dir, unit, 'import', 0)
       if (!arch.ok) throw new Error('归档初始版本失败（' + id + '）：' + String(arch.error))
       unit.evidence = [{ check: 'file', path: output, ok: true, at: now, note: 'import:project' }]
       unit.updatedAt = now

@@ -99,6 +99,8 @@ export interface ArtifactEditModalProps {
   figureOffset?: number
   /** 可选：当前节点所在顶层章内在它之前的表数量偏移（缺省由 GET /artifact 元数据补充） */
   tableOffset?: number
+  /** 可选：图表编号模式（'seq' 全文顺序编号；其余按章编号，缺省由 GET /artifact 元数据补充） */
+  captionNumbering?: 'seq' | 'chapter' | 'field'
   /** 方式 1：直接传入已有正文（零等待） */
   initialText?: string
   /** 可选：与 initialText 对应的磁盘基线 SHA-1（未传时不强传 expectedSha1 以保兼容） */
@@ -207,6 +209,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     nodeTitle?: string
     figureOffset?: number
     tableOffset?: number
+    captionNumbering?: 'seq' | 'chapter' | 'field'
   } | null>(null)
   const normalizeCleanTitle = (raw: string): string => {
     const trimmed = raw.trim()
@@ -309,18 +312,20 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       nodeTitle?: string
       chapterFigureOffset?: number
       chapterTableOffset?: number
+      captionNumbering?: 'seq' | 'chapter' | 'field'
     }>(
       API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&full=1',
     )
       .then((j) => {
         if (!alive) return
-        if (j.headingNum != null || j.headingLevel != null || j.nodeTitle != null || j.chapterFigureOffset != null || j.chapterTableOffset != null) {
+        if (j.headingNum != null || j.headingLevel != null || j.nodeTitle != null || j.chapterFigureOffset != null || j.chapterTableOffset != null || j.captionNumbering != null) {
           setLoadedCapMeta({
             ...(typeof j.headingNum === 'string' && j.headingNum !== '' ? { headingNum: j.headingNum } : {}),
             ...(typeof j.headingLevel === 'number' && Number.isFinite(j.headingLevel) ? { headingLevel: Math.max(1, Math.min(9, Math.floor(j.headingLevel))) } : {}),
             ...(typeof j.nodeTitle === 'string' && j.nodeTitle.trim() !== '' ? { nodeTitle: j.nodeTitle.trim() } : {}),
             ...(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? { figureOffset: Math.max(0, Math.floor(j.chapterFigureOffset)) } : {}),
             ...(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? { tableOffset: Math.max(0, Math.floor(j.chapterTableOffset)) } : {}),
+            ...(j.captionNumbering === 'seq' || j.captionNumbering === 'chapter' || j.captionNumbering === 'field' ? { captionNumbering: j.captionNumbering } : {}),
           })
         }
         if (j.ok !== true || typeof j.text !== 'string') {
@@ -384,6 +389,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       nodeTitle?: string
       chapterFigureOffset?: number
       chapterTableOffset?: number
+      captionNumbering?: 'seq' | 'chapter' | 'field'
     }>(
       API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(props.nodeId) + '&meta=1',
     )
@@ -395,6 +401,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           ...(typeof j.nodeTitle === 'string' && j.nodeTitle.trim() !== '' ? { nodeTitle: j.nodeTitle.trim() } : {}),
           ...(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? { figureOffset: Math.max(0, Math.floor(j.chapterFigureOffset)) } : {}),
           ...(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? { tableOffset: Math.max(0, Math.floor(j.chapterTableOffset)) } : {}),
+          ...(j.captionNumbering === 'seq' || j.captionNumbering === 'chapter' || j.captionNumbering === 'field' ? { captionNumbering: j.captionNumbering } : {}),
         })
       })
       .catch(() => { /* 元数据缺失时安全降级 */ })
@@ -406,6 +413,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     : ((props.chapterNum ?? '').trim() !== '' ? props.chapterNum : loadedCapMeta?.headingNum)
   const effectiveFigureOffset = props.figureOffset ?? loadedCapMeta?.figureOffset ?? 0
   const effectiveTableOffset = props.tableOffset ?? loadedCapMeta?.tableOffset ?? 0
+  const effectiveCaptionNumbering = props.captionNumbering ?? loadedCapMeta?.captionNumbering
   const effectiveHeadingLevel = props.headingLevel
     ?? loadedCapMeta?.headingLevel
     ?? ((effectiveChapterNum ?? '').trim() !== '' && /^\d+(?:\.\d+)*$/.test(String(effectiveChapterNum).trim())
@@ -1466,6 +1474,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                   chapters,
                   figureOffset: effectiveFigureOffset,
                   tableOffset: effectiveTableOffset,
+                  captionNumbering: effectiveCaptionNumbering,
                   highlight: activeHlSpec,
                   toolbarPortalTarget: ribbon.portalTarget,
                   ...(isMobile
@@ -1517,6 +1526,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                     chapterNum: effectiveChapterNum,
                     figureOffset: effectiveFigureOffset,
                     tableOffset: effectiveTableOffset,
+                    captionNumbering: effectiveCaptionNumbering,
                     onPreview: props.onPreviewImage,
                     rev: mediaRev,
                     highlight: activeHlSpec,
@@ -1578,6 +1588,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                               chapterNum: effectiveChapterNum,
                               figureOffset: item.figOffset,
                               tableOffset: item.tblOffset,
+                              captionNumbering: effectiveCaptionNumbering,
                               density: 'paper',
                               onPreview: props.onPreviewImage,
                               rev: mediaRev,

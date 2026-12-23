@@ -1383,12 +1383,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         const effRuleW = isQuarterRule ? effDims.heightPx : effDims.widthPx
         const effRuleH = isQuarterRule ? effDims.widthPx : effDims.heightPx
         const ratio = effRuleH > 0 ? effRuleW / effRuleH : 4 / 3
-        let reqW = availW
+        let reqW = block.width != null && block.width > 0 ? Math.min(block.width, availW) : availW
         let reqH = reqW / Math.max(0.1, ratio)
         if (reqH > availH) {
           reqH = availH
           reqW = reqH * Math.max(0.1, ratio)
         }
+        const ruleJc = mapAlign(block.align ?? 'center') ?? 'center'
         const drawing = buildInlineDrawingXml(
           pkg.allocDocPrId(),
           rId,
@@ -1401,7 +1402,7 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         )
         const topSpacePt = Math.max(0, Math.round(((availH - reqH) / 2) * 28.346))
         targetSec.elements.push(
-          `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:snapToGrid w:val="0"/><w:spacing w:before="${Math.round(topSpacePt * 20)}" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="center"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
+          `<w:p><w:pPr>${hasCap ? '<w:keepNext/>' : ''}<w:snapToGrid w:val="0"/><w:spacing w:before="${Math.round(topSpacePt * 20)}" w:after="80" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0" w:firstLineChars="0"/><w:jc w:val="${ruleJc}"/></w:pPr><w:r>${drawing}</w:r></w:p>`,
         )
         if (hasCap) {
           figCounter += 1

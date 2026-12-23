@@ -52,16 +52,31 @@ export function resolvePolishTargetText(
   return { text: full, isPartial: false }
 }
 
+function readWorkspaceAvailWidthForCtx(fullW: number): number {
+  try {
+    const raw = typeof document !== 'undefined' ? document.documentElement?.getAttribute('data-sw-im-dock-w') : null
+    if (raw == null || raw === '') return fullW
+    const dockW = Number(raw)
+    return Number.isFinite(dockW) && dockW > 0 ? Math.max(320, fullW - Math.round(dockW)) : fullW
+  } catch {
+    return fullW
+  }
+}
+
 /** 计算右键/弹出菜单坐标：自动 clamp 在视口安全区内，确保桌面与平板端永不溢出右侧或底部 */
 export function clampCtxMenuPos(x: number, y: number, menuW = 220, menuH = 180, viewportW?: number, viewportH?: number): { left: number; top: number } {
+  const safeX = Number.isFinite(x) ? x : CTX_MENU_EDGE_PAD_PX
+  const safeY = Number.isFinite(y) ? y : CTX_MENU_EDGE_PAD_PX
   const vw = typeof viewportW === 'number' && Number.isFinite(viewportW) && viewportW > 0
     ? viewportW
-    : (typeof window !== 'undefined' ? window.innerWidth : 1280)
+    : (() => {
+        const fullW = typeof window !== 'undefined' ? window.innerWidth : 1280
+        const availW = readWorkspaceAvailWidthForCtx(fullW)
+        return safeX < availW ? availW : fullW
+      })()
   const vh = typeof viewportH === 'number' && Number.isFinite(viewportH) && viewportH > 0
     ? viewportH
     : (typeof window !== 'undefined' ? window.innerHeight : 800)
-  const safeX = Number.isFinite(x) ? x : CTX_MENU_EDGE_PAD_PX
-  const safeY = Number.isFinite(y) ? y : CTX_MENU_EDGE_PAD_PX
   const safeW = Number.isFinite(menuW) && menuW > 0 ? menuW : 220
   const safeH = Number.isFinite(menuH) && menuH > 0 ? menuH : 180
   const pad = CTX_MENU_EDGE_PAD_PX

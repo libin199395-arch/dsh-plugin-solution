@@ -1033,7 +1033,9 @@ export function OriginalsManagerModal(props: {
                 disabled: exportsLoading,
                 title: '重新扫描所有项目的导出成稿',
                 onClick: () => { void loadExports() },
-              }, exportsLoading ? '刷新中…' : '刷新列表'),
+              }, isCompactMobile
+                ? (exportsLoading ? '刷新…' : '刷新')
+                : (exportsLoading ? '刷新中…' : '刷新列表')),
             )),
         h(InfoHelpButton, {
           title: viewMode === 'exports' ? '项目成稿聚合视图说明' : '全局原件管理说明',
@@ -1099,7 +1101,7 @@ export function OriginalsManagerModal(props: {
           : null,
         listErr !== '' ? h('div', { className: 'sw-err', style: { margin: '8px 14px' } }, listErr) : null,
 
-        h('div', { className: 'sw-nlm-body' },
+        h('div', { className: 'sw-nlm-body' + (isCompactMobile ? ' sw-mob-single' : '') },
           (!isCompactMobile || mobilePane === 'list')
             ? h('div', { className: 'sw-nlm-left' },
               h('div', { className: 'sw-orig-ltop' },

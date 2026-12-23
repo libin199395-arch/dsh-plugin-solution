@@ -2,6 +2,7 @@
  * 工作台助手（IM 会话浮窗）主对话浮窗视图层纯渲染函数（零 Hook，从 ImCenterModal 拆出）。
  */
 import { createElement as h } from 'react'
+import { classifyImModelError } from '../im-error.js'
 import { isMobileOrTabletShareEnv } from './dshm-file.js'
 import { ArtPreview } from './mdview.js'
 import { ModelEffortPicker } from './node-config-editors.js'
@@ -9,16 +10,83 @@ import { imRenderBlockKey, splitImHighlightSegments } from './im-search.js'
 import {
   collectPrecedingReceiptFollowKeys,
   compactFollowActionLabel,
+  isConfirmReceiptUserText,
+  isPurePostReceiptAckBlock,
+  parseConfirmSubNodeLeaves,
   resolveConfirmFollowUiAction,
+  summarizeConfirmErrorMessage,
+  uiActionResourceKeys,
   uiActionTargetKey,
+  type ConfirmSubNodeLeafView,
 } from './im-transcript.js'
 import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
 
+function renderImErrorCard(
+  rawError: string,
+  opts: {
+    key: string
+    canNewSession: boolean
+    onNewSession: () => void
+    model?: string
+    contextTokens?: number
+  },
+): unknown {
+  const info = classifyImModelError(rawError, {
+    ...(opts.model != null && opts.model.trim() !== '' ? { model: opts.model.trim() } : {}),
+    ...(typeof opts.contextTokens === 'number' && Number.isFinite(opts.contextTokens) && opts.contextTokens > 0
+      ? { contextTokens: opts.contextTokens }
+      : {}),
+  })
+  if (!info.isModelSide && info.code !== 'route_contract') {
+    return h('div', { key: opts.key, className: 'sw-im-err', role: 'alert' },
+      '回复失败：' + (info.detail || info.advice || rawError),
+    )
+  }
+  const detailText = info.detail
+  const isLongDetail = detailText.length > 160 || detailText.includes('\n') || info.code === 'route_contract'
+  const compactDetail = isLongDetail
+    ? ((detailText.split(/\r?\n/).find((line) => line.trim() !== '') ?? detailText).trim().slice(0, 136) + (detailText.length > 136 ? '…' : ''))
+    : detailText
+
+  return h('div', {
+    key: opts.key,
+    className: 'sw-im-err is-model-card' + (info.isModelSide ? '' : ' is-route-card'),
+    role: 'alert',
+    'data-error-code': info.code,
+  },
+    h('div', { className: 'sw-im-err-hd' },
+      h('div', { className: 'sw-im-err-hd-l' },
+        h('span', { className: 'sw-im-err-badge' }, info.badge),
+        h('strong', { className: 'sw-im-err-title' }, info.title),
+      ),
+      info.suggestNewSession && opts.canNewSession
+        ? h('button', {
+          type: 'button',
+          className: 'sw-im-err-act',
+          title: '新建一条干净的日常会话继续对话',
+          onClick: opts.onNewSession,
+        }, '新建会话')
+        : null,
+    ),
+    h('div', { className: 'sw-im-err-advice' }, info.advice),
+    detailText !== ''
+      ? (isLongDetail
+        ? h('details', { className: 'sw-im-err-details' },
+          h('summary', { className: 'sw-im-err-detail-sum', title: '点击展开完整脱敏报错信息' },
+            '原始信息：' + compactDetail + '（展开详情）',
+          ),
+          h('pre', { className: 'sw-im-err-detail-pre' }, detailText),
+        )
+        : h('div', { className: 'sw-im-err-detail' }, '原始信息：' + detailText))
+      : null,
+  )
+}
+
 export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeRenderBlocks: any[]; activeThread: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; canDesktopResize: any; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
+  }; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
     [token: string]: ConfirmLocalEntry | undefined
-  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
+  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; jumpToDiagAlert: () => void; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
     pointerId: number
     pointerType?: string
     button?: number
@@ -27,7 +95,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     target: unknown
     currentTarget: HTMLElement
   }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
-  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, canDesktopResize, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
   const isDockedDesktop = dockedRight && isDesktop
   return h('div', {
     className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : '') + (isDockedDesktop ? ' is-docked' : ''),
@@ -490,7 +558,16 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 : null,
             ],
           statusText.text !== ''
-            ? h('span', { className: 'sw-im-hd-st ' + statusText.cls }, statusText.text)
+            ? (statusText.clickable === true
+              ? h('button', {
+                type: 'button',
+                className: 'sw-im-hd-st is-btn ' + statusText.cls,
+                title: statusText.title || '点击定位并展开异常诊断详情',
+                onPointerDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); jumpToDiagAlert() },
+              }, statusText.text)
+              : h('span', { className: 'sw-im-hd-st ' + statusText.cls }, statusText.text))
             : null,
           h('span', { className: 'sw-im-hd-grow' }),
           !isHomeDir && (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null && (detail.reviewSessionId != null && detail.reviewSessionId !== '')
@@ -540,7 +617,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   onClick: () => focusAndDockUnit(curUnitId),
                 }, '定位节点'))
               }
-            } else if (isDesktop) {
+            } else if (dockedRight || canDockRight) {
               if (dockedRight) {
                 items.push(h('button', {
                   key: 'dock-exit-generic',
@@ -757,7 +834,12 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     ),
                   ),
                   streamError !== ''
-                    ? h('div', { key: 'im-err-empty', className: 'sw-im-err', role: 'alert' }, '回复失败：' + streamError)
+                    ? renderImErrorCard(streamError, {
+                      key: 'im-err-empty',
+                      canNewSession: true,
+                      onNewSession: () => { void createNewIdea('已新建干净会话') },
+                      model: selModel || undefined,
+                    })
                     : null,
                 ]
               })()
@@ -815,15 +897,65 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         ),
                       )
                     }
+                    const isReceiptBlockHidden = (idx: number): boolean => {
+                      const blk = renderedBlocks[idx]
+                      if (blk == null || blk.kind !== 'user') return false
+                      const bk = imRenderBlockKey(blk)
+                      if ((imSearch.blockHitCounts[bk] ?? 0) > 0) return false
+                      const hasAtt = Array.isArray(blk.msg.attachments) && blk.msg.attachments.length > 0
+                      if (hasAtt || !isConfirmReceiptUserText(blk.msg.text)) return false
+                      const prevBlk = idx > 0 ? renderedBlocks[idx - 1] : null
+                      if (prevBlk == null || prevBlk.kind === 'user') return false
+                      const prevActs = prevBlk.kind === 'assistant' ? prevBlk.msg.uiActions : prevBlk.uiActions
+                      if (!Array.isArray(prevActs) || prevActs.length === 0) return false
+                      return prevActs.some((a) => {
+                        if (a.kind !== 'confirm_action') return false
+                        const tok = typeof a.confirmToken === 'string' ? a.confirmToken.trim() : ''
+                        const st = (tok !== '' ? confirmLocalMap[tok]?.status : undefined) ?? a.confirmStatus ?? 'pending'
+                        return st !== 'pending'
+                      })
+                    }
+                    const isAckBlockHidden = (idx: number): boolean => {
+                      const blk = renderedBlocks[idx]
+                      if (blk == null || blk.kind !== 'assistant') return false
+                      const bk = imRenderBlockKey(blk)
+                      if ((imSearch.blockHitCounts[bk] ?? 0) > 0) return false
+                      return isPurePostReceiptAckBlock(renderedBlocks, idx, confirmLocalMap)
+                    }
+                    let lastVisibleBlockIdx = -1
+                    for (let i = renderedBlocks.length - 1; i >= 0; i -= 1) {
+                      if (!isReceiptBlockHidden(i) && !isAckBlockHidden(i)) {
+                        lastVisibleBlockIdx = i
+                        break
+                      }
+                    }
+                    const hasProjectDeliverables = Array.isArray(props.nodes) && props.nodes.some(
+                      (n) => n.deliverable === true && n.status !== 'canceled',
+                    )
                     return [...prefix, ...renderedBlocks.map((block, blockIdx) => {
                     const isLatestAssistantMsg = (block.kind === 'assistant' || block.kind === 'process_only')
                       && blockIdx === renderedBlocks.length - 1
+                    const isLastVisibleAssistantBlock = (block.kind === 'assistant' || block.kind === 'process_only')
+                      && blockIdx === lastVisibleBlockIdx
+                      && (block.kind !== 'assistant' || block.msg.id !== 'im-streaming-live')
                     const bKey = imRenderBlockKey(block)
                     const isBlockHit = (imSearch.blockHitCounts[bKey] ?? 0) > 0
                     const isBlockActive = isBlockHit && imSearch.activeBlockKey === bKey
                     const searchHitCls = isBlockActive ? ' is-search-active' : (isBlockHit ? ' is-search-hit' : '')
                     if (block.kind === 'user') {
                       const m = block.msg
+                      const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0
+                      if (!hasAttachments && isConfirmReceiptUserText(m.text)) {
+                        if (isReceiptBlockHidden(blockIdx)) {
+                          return null
+                        }
+                        return h('div', {
+                          key: m.id,
+                          'data-im-block-key': bKey,
+                          className: 'sw-im-sys-receipt' + searchHitCls,
+                          title: m.text,
+                        }, '✓ 已确认执行落盘')
+                      }
                       return h('div', { key: m.id, 'data-im-block-key': bKey, className: 'sw-im-msg is-user' + searchHitCls },
                         h('div', { className: 'sw-im-ububble' },
                           m.text !== '' ? h('div', null, m.text) : null,
@@ -900,8 +1032,13 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         h('div', { className: 'sw-im-think-body' }, txt),
                       )
                     }
-                    const renderProcessBar = (proc: ImProcessGroupView): unknown => {
+                    const renderProcessBar = (proc: ImProcessGroupView, trailingThinking?: string): unknown => {
                       const expanded = expandedProcKeys[proc.key] === true
+                      const trimmedTrailing = typeof trailingThinking === 'string' ? trailingThinking.trim() : ''
+                      const lastStepThinking = proc.steps.length > 0 && typeof proc.steps[proc.steps.length - 1].thinking === 'string'
+                        ? proc.steps[proc.steps.length - 1].thinking!.trim()
+                        : ''
+                      const showTrailingThinking = trimmedTrailing !== '' && trimmedTrailing !== lastStepThinking
                       return h('div', { key: proc.key, className: 'sw-im-proc' },
                         h('button', {
                           type: 'button',
@@ -1017,6 +1154,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                 )
                                 : null,
                             )),
+                            showTrailingThinking
+                              ? h('div', { key: proc.key + '-final-think', className: 'sw-im-proc-step' },
+                                renderThinkingBlock(trimmedTrailing, 'think-final-' + proc.key),
+                              )
+                              : null,
                           )
                           : null,
                       )
@@ -1041,13 +1183,16 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         aIdx: number
                         tok: string
                         localState: ConfirmLocalEntry | undefined
-                        status: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired'
+                        status: 'pending' | 'confirmed' | 'cancelled' | 'superseded' | 'expired' | 'error'
                         details: string[]
                         titleText: string
                         followAct: ChatUiActionView | null
+                        subLeaves: ConfirmSubNodeLeafView[]
                       }
-                      const confirmEntries: ConfirmEntry[] = []
+                      const rawConfirmEntries: ConfirmEntry[] = []
                       const inlineFollowKeys = new Set<string>()
+                      const confirmMentionedUnitIds = new Set<string>()
+                      const confirmMentionedFiles = new Set<string>()
                       const otherActs: Array<{ act: ChatUiActionView; aIdx: number }> = []
 
                       acts.forEach((act, aIdx) => {
@@ -1058,47 +1203,311 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           const details = Array.isArray(act.confirmDetails) ? act.confirmDetails : []
                           const titleText = formatConfirmActionTitle(act)
                           const followAct = resolveConfirmFollowUiAction(act, localState)
+                          const actForLeaves: ChatUiActionView = act.confirmStatus === status
+                            ? act
+                            : { ...act, confirmStatus: status === 'error' ? 'pending' : status }
+                          const subLeaves = parseConfirmSubNodeLeaves(actForLeaves, followAct, props.nodes)
                           if (followAct != null) {
                             inlineFollowKeys.add(uiActionTargetKey(followAct))
+                            for (const rk of uiActionResourceKeys(followAct)) {
+                              inlineFollowKeys.add(rk)
+                            }
                           }
-                          confirmEntries.push({ act, aIdx, tok, localState, status, details, titleText, followAct })
+                          for (const leaf of subLeaves) {
+                            for (const rk of uiActionResourceKeys(leaf.uiAction)) {
+                              inlineFollowKeys.add(rk)
+                            }
+                          }
+                          for (const rk of uiActionResourceKeys(act)) {
+                            inlineFollowKeys.add(rk)
+                          }
+                          const descBlob = [act.confirmSummary, act.confirmPreview, ...details]
+                            .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+                            .join('\n')
+                          if (descBlob !== '') {
+                            const uidRe = /\b([a-z]{2,12}[-_]?\d{1,4})\b/g
+                            let um: RegExpExecArray | null
+                            while ((um = uidRe.exec(descBlob)) !== null) {
+                              confirmMentionedUnitIds.add(um[1])
+                            }
+                            const pathRe = /(_源[\\/][^\s「」"'（）()]+?\.(?:xlsx|svg|md|docx|pdf|pptx))/gi
+                            let pm: RegExpExecArray | null
+                            while ((pm = pathRe.exec(descBlob)) !== null) {
+                              const normP = pm[1].replace(/\\/g, '/').toLowerCase()
+                              confirmMentionedFiles.add(normP)
+                              const base = normP.split('/').pop()
+                              if (base) confirmMentionedFiles.add(base)
+                            }
+                            const quotedFileRe = /「([^」]+?\.(?:xlsx|svg|docx|pdf|pptx))」/gi
+                            let qm: RegExpExecArray | null
+                            while ((qm = quotedFileRe.exec(descBlob)) !== null) {
+                              const normQ = qm[1].trim().replace(/\\/g, '/').toLowerCase()
+                              confirmMentionedFiles.add(normQ)
+                              const base = normQ.split('/').pop()
+                              if (base) confirmMentionedFiles.add(base)
+                            }
+                          }
+                          rawConfirmEntries.push({ act, aIdx, tok, localState, status, details, titleText, followAct, subLeaves })
                           return
                         }
                         otherActs.push({ act, aIdx })
+                      })
+
+                      const hasNonSuperseded = rawConfirmEntries.some((e) => e.status !== 'superseded')
+                      const confirmEntries = rawConfirmEntries.length >= 2 && hasNonSuperseded
+                        ? rawConfirmEntries.filter((e) => e.status !== 'superseded')
+                        : rawConfirmEntries
+                      const hasSpecificResourceConfirm = rawConfirmEntries.some((entry) => {
+                        const fk = entry.followAct?.kind
+                        if (fk === 'open_unit' || fk === 'open_xlsx' || fk === 'open_deliverable') return true
+                        if ((entry.act.unitId ?? '').trim() !== '' || (entry.act.fileRel ?? '').trim() !== '' || (entry.act.deliverableId ?? '').trim() !== '') return true
+                        const txt = [entry.act.confirmSummary, entry.act.confirmPreview, ...entry.details].filter(Boolean).join(' ')
+                        return /节点|章节|正文|表格|\.xlsx|SVG|矢量图|PPT|配套材料|封面|格式/i.test(txt)
                       })
 
                       const seenShortcutKeys = new Set<string>(inlineFollowKeys)
                       if (extraSkipShortcutKeys != null) {
                         for (const k of extraSkipShortcutKeys) seenShortcutKeys.add(k)
                       }
+                      let usedPrimaryShortcut = false
                       for (const { act, aIdx } of otherActs) {
+                        if (hasSpecificResourceConfirm && act.kind === 'open_project') continue
                         const k = uiActionTargetKey(act)
-                        if (seenShortcutKeys.has(k)) continue
+                        const rKeys = uiActionResourceKeys(act)
+                        if (seenShortcutKeys.has(k) || rKeys.some((rk) => seenShortcutKeys.has(rk))) continue
+                        const actUid = (act.unitId ?? '').trim()
+                        if (actUid !== '' && confirmMentionedUnitIds.has(actUid)) continue
+                        const actFileRel = (act.fileRel ?? '').trim().replace(/\\/g, '/').toLowerCase()
+                        if (actFileRel !== '') {
+                          const actFileBase = actFileRel.split('/').pop() ?? ''
+                          if (confirmMentionedFiles.has(actFileRel) || (actFileBase !== '' && confirmMentionedFiles.has(actFileBase))) continue
+                        }
                         seenShortcutKeys.add(k)
+                        for (const rk of rKeys) seenShortcutKeys.add(rk)
+                        const isSoftPri = confirmEntries.length === 0
+                          && !usedPrimaryShortcut
+                          && (act.kind === 'open_project' || act.kind === 'open_unit' || act.kind === 'open_xlsx')
+                        if (isSoftPri) usedPrimaryShortcut = true
                         shortcutEls.push(
                           h('button', {
                             key: act.kind + '-' + String(aIdx),
                             type: 'button',
-                            className: 'sw-im-uiact' + (act.kind === 'open_project' || act.kind === 'open_unit' || act.kind === 'open_xlsx' ? ' is-pri' : ''),
+                            className: isSoftPri ? 'sw-im-uiact is-soft-pri' : 'sw-im-uiact',
                             onClick: () => { triggerUiAction(act) },
                           }, uiActionLabelOf(act)),
+                        )
+                      }
+
+                      const renderConfirmSubList = (subLeaves: ConfirmSubNodeLeafView[], keyPrefix: string): unknown => h(
+                        'div',
+                        { className: 'sw-im-confirm-sublist' },
+                        ...subLeaves.map((leaf, li) => h(
+                          'div',
+                          { key: keyPrefix + '-leaf-' + leaf.unitId + '-' + String(li), className: 'sw-im-confirm-subrow' },
+                          h('div', { className: 'sw-im-confirm-subrow-main', title: leaf.rawText },
+                            h('span', { className: 'sw-im-confirm-subidx' }, String(li + 1) + '.'),
+                            h('span', { className: 'sw-im-confirm-subtitle' }, leaf.title),
+                            leaf.summary !== ''
+                              ? h('span', { className: 'sw-im-confirm-subsum' }, `（${leaf.summary}）`)
+                              : null,
+                          ),
+                          h('div', { className: 'sw-im-confirm-subrow-acts' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-im-uiact sw-im-row-follow',
+                              title: leaf.uiAction.label ?? uiActionLabelOf(leaf.uiAction),
+                              onClick: (e: { stopPropagation?: () => void }) => {
+                                e?.stopPropagation?.()
+                                triggerUiAction(leaf.uiAction)
+                              },
+                            }, compactFollowActionLabel(leaf.uiAction)),
+                          ),
+                        )),
+                      )
+
+                      const renderConfirmRow = (item: ConfirmEntry, rowIdx: number): unknown => {
+                        const busy = confirmBusyMap[item.tok] === true || batchRunning
+                        const detailKey = msgKey + ':' + item.tok
+                        const detailOpen = expandedConfirmDetailMap[detailKey] === true
+                        const isSubContainer = item.subLeaves.length >= 2
+                        const isPendingOrError = item.status === 'pending' || item.status === 'error'
+                        const toggleDetail = (): void => {
+                          setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen }))
+                        }
+                        const fullErrMsg = (item.localState?.message ?? '').trim() || '执行失败，请重试'
+                        const shortErrMsg = summarizeConfirmErrorMessage(fullErrMsg, 36)
+                        const statusLabel = item.status === 'confirmed'
+                          ? '✓ 已确认'
+                          : (item.status === 'cancelled'
+                            ? '已取消'
+                            : (item.status === 'superseded'
+                              ? '已替代'
+                              : (item.status === 'error' ? `✗ 执行失败：${shortErrMsg}` : '已过期')))
+                        const rowTooltip = !isSubContainer && !isPendingOrError && item.details.length > 0
+                          ? [item.act.confirmPreview ?? item.titleText, ...item.details].filter(Boolean).join('\n')
+                          : (item.act.confirmPreview ?? item.titleText)
+                        const pendingToggleBtn = isSubContainer
+                          ? h('button', {
+                            key: 'row-subtoggle-' + item.tok,
+                            type: 'button',
+                            className: 'sw-im-confirm-donebar-toggle sw-im-row-toggle',
+                            'aria-expanded': detailOpen,
+                            onClick: (e: { stopPropagation?: () => void }) => {
+                              e?.stopPropagation?.()
+                              toggleDetail()
+                            },
+                          }, detailOpen ? '收起 ▴' : `展开 (${item.subLeaves.length}) ▾`)
+                          : (item.details.length > 0
+                            ? h('button', {
+                              key: 'row-detail-' + item.tok,
+                              type: 'button',
+                              className: 'sw-im-confirm-donebar-toggle sw-im-row-toggle',
+                              'aria-expanded': detailOpen,
+                              onClick: (e: { stopPropagation?: () => void }) => {
+                                e?.stopPropagation?.()
+                                toggleDetail()
+                              },
+                            }, detailOpen ? '收起 ▴' : '明细 ▾')
+                            : null)
+                        const remainingPendingCount = confirmEntries.filter((e) => (e.status === 'pending' || e.status === 'error') && e.tok !== item.tok).length
+                        return h('div', { key: 'confirm-row-' + item.tok + '-' + String(item.aIdx), className: 'sw-im-confirm-row' + (item.status === 'error' ? ' is-error' : '') },
+                          h('div', {
+                            className: 'sw-im-confirm-row-main' + (isSubContainer ? ' is-clickable' : ''),
+                            ...(isSubContainer ? { onClick: toggleDetail } : {}),
+                          },
+                            h('span', { className: 'sw-im-confirm-idx' }, '#' + String(rowIdx + 1)),
+                            h('span', {
+                              className: 'sw-im-confirm-row-title',
+                              title: rowTooltip,
+                            }, item.titleText),
+                          ),
+                          h('div', { className: 'sw-im-confirm-row-acts' },
+                            item.status === 'pending'
+                              ? [
+                                pendingToggleBtn,
+                                h('button', {
+                                  key: 'row-ok-' + item.tok,
+                                  type: 'button',
+                                  disabled: busy,
+                                  className: 'sw-im-uiact sw-im-row-ok',
+                                  title: item.act.confirmPreview ?? '',
+                                  onClick: () => {
+                                    const priorConfirmedItems = confirmEntries
+                                      .filter((e) => e.tok !== item.tok && e.status === 'confirmed')
+                                      .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                    void handleConfirmUiAction(item.tok, 'confirm', {
+                                      autoReceipt: {
+                                        enabled: isLatestAssistantMsg,
+                                        remainingPendingCount,
+                                        title: item.titleText,
+                                        ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                      },
+                                    })
+                                  },
+                                }, confirmBusyMap[item.tok] === true ? '执行中…' : '确认'),
+                                h('button', {
+                                  key: 'row-cancel-' + item.tok,
+                                  type: 'button',
+                                  disabled: busy,
+                                  className: 'sw-im-uiact is-cancel',
+                                  onClick: () => { void handleConfirmUiAction(item.tok, 'cancel') },
+                                }, '取消'),
+                              ]
+                              : (item.status === 'error'
+                                ? [
+                                  pendingToggleBtn,
+                                  h('span', {
+                                    key: 'row-badge-' + item.tok,
+                                    className: 'sw-im-confirm-badge is-error',
+                                    title: fullErrMsg,
+                                  }, statusLabel),
+                                  h('button', {
+                                    key: 'row-retry-' + item.tok,
+                                    type: 'button',
+                                    disabled: busy,
+                                    className: 'sw-im-uiact sw-im-row-retry',
+                                    title: '重新执行该项操作',
+                                    onClick: () => {
+                                      const priorConfirmedItems = confirmEntries
+                                        .filter((e) => e.tok !== item.tok && e.status === 'confirmed')
+                                        .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                      void handleConfirmUiAction(item.tok, 'confirm', {
+                                        autoReceipt: {
+                                          enabled: isLatestAssistantMsg,
+                                          remainingPendingCount,
+                                          title: item.titleText,
+                                          ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                        },
+                                      })
+                                    },
+                                  }, confirmBusyMap[item.tok] === true ? '执行中…' : '重试'),
+                                  h('button', {
+                                    key: 'row-cancel-' + item.tok,
+                                    type: 'button',
+                                    disabled: busy,
+                                    className: 'sw-im-uiact is-cancel',
+                                    onClick: () => { void handleConfirmUiAction(item.tok, 'cancel') },
+                                  }, '取消'),
+                                ]
+                                : [
+                                  h('span', {
+                                    key: 'row-badge-' + item.tok,
+                                    className: 'sw-im-confirm-badge is-' + item.status,
+                                    title: item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText,
+                                  }, statusLabel),
+                                  isSubContainer
+                                    ? h('button', {
+                                      key: 'row-subtoggle-' + item.tok,
+                                      type: 'button',
+                                      className: 'sw-im-confirm-donebar-toggle sw-im-row-toggle',
+                                      'aria-expanded': detailOpen,
+                                      onClick: (e: { stopPropagation?: () => void }) => {
+                                        e?.stopPropagation?.()
+                                        toggleDetail()
+                                      },
+                                    }, detailOpen ? '收起 ▴' : `展开 (${item.subLeaves.length}) ▾`)
+                                    : (item.followAct != null
+                                      ? h('button', {
+                                        key: 'row-follow-' + item.tok,
+                                        type: 'button',
+                                        className: 'sw-im-uiact sw-im-row-follow',
+                                        title: uiActionLabelOf(item.followAct),
+                                        onClick: () => { triggerUiAction(item.followAct!) },
+                                      }, compactFollowActionLabel(item.followAct))
+                                      : null),
+                                ]),
+                          ),
+                          detailOpen && isSubContainer
+                            ? renderConfirmSubList(item.subLeaves, 'row-' + item.tok)
+                            : (detailOpen && isPendingOrError && item.details.length > 0
+                              ? h('div', { className: 'sw-im-confirm-card-list sw-im-confirm-row-details' },
+                                item.details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
+                              )
+                              : null),
                         )
                       }
 
                       if (confirmEntries.length === 1) {
                         const item = confirmEntries[0]
                         const busy = confirmBusyMap[item.tok] === true || batchRunning
-                        if (item.status === 'pending') {
-                          const detailKey = msgKey + ':' + item.tok
-                          const detailOpen = expandedConfirmDetailMap[detailKey] === true
+                        const detailKey = msgKey + ':' + item.tok
+                        const detailOpen = expandedConfirmDetailMap[detailKey] === true
+                        const isSubContainer = item.subLeaves.length >= 2
+                        const toggleDetail = (): void => {
+                          setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen }))
+                        }
+                        if (item.status === 'pending' || item.status === 'error') {
+                          const isError = item.status === 'error'
+                          const fullErrMsg = (item.localState?.message ?? '').trim() || '执行失败，请重试'
+                          const shortErrMsg = summarizeConfirmErrorMessage(fullErrMsg, 64)
                           const rawLabel = (item.act.label || '').trim()
-                          const okLabel = rawLabel || '确认执行'
+                          const okLabel = isError ? '重试' : (rawLabel || '确认执行')
                           const okBtn = h('button', {
                             key: 'confirm-ok-' + item.tok + '-' + String(item.aIdx),
                             type: 'button',
                             disabled: busy,
-                            className: 'sw-im-uiact is-pri',
-                            title: item.act.confirmPreview ?? '',
+                            className: isError ? 'sw-im-uiact sw-im-row-retry' : 'sw-im-uiact is-pri',
+                            title: isError ? '重新执行该项操作' : (item.act.confirmPreview ?? ''),
                             onClick: () => {
                               void handleConfirmUiAction(item.tok, 'confirm', {
                                 autoReceipt: {
@@ -1117,210 +1526,291 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                             onClick: () => { void handleConfirmUiAction(item.tok, 'cancel') },
                           }, '取消')
                           els.push(
-                            h('div', { key: 'confirm-card-' + item.tok + '-' + String(item.aIdx), className: 'sw-im-confirm-card' },
+                            h('div', { key: 'confirm-card-' + item.tok + '-' + String(item.aIdx), className: 'sw-im-confirm-card' + (isError ? ' is-error' : '') },
                               h('div', { className: 'sw-im-confirm-card-head' },
                                 h('span', { className: 'sw-im-confirm-card-title', title: item.act.confirmPreview ?? item.titleText }, item.titleText),
-                                item.details.length > 0
+                                isSubContainer
                                   ? h('button', {
                                     type: 'button',
-                                    className: 'sw-im-confirm-card-toggle',
-                                    onClick: () => setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen })),
-                                  }, detailOpen ? `收起明细（${item.details.length}项）` : `查看明细（${item.details.length}项）`)
-                                  : null,
+                                    className: 'sw-im-confirm-donebar-toggle sw-im-row-toggle',
+                                    'aria-expanded': detailOpen,
+                                    onClick: toggleDetail,
+                                  }, detailOpen ? '收起 ▴' : `展开 (${item.subLeaves.length}) ▾`)
+                                  : (item.details.length > 0
+                                    ? h('button', {
+                                      type: 'button',
+                                      className: 'sw-im-confirm-donebar-toggle sw-im-row-toggle',
+                                      'aria-expanded': detailOpen,
+                                      onClick: toggleDetail,
+                                    }, detailOpen ? '收起 ▴' : '明细 ▾')
+                                    : null),
                               ),
-                              detailOpen && item.details.length > 0
-                                ? h('div', { className: 'sw-im-confirm-card-list' },
-                                  item.details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
-                                )
+                              isError
+                                ? h('div', { className: 'sw-im-confirm-err-line', title: fullErrMsg }, `✗ 执行失败：${shortErrMsg}`)
                                 : null,
+                              detailOpen && isSubContainer
+                                ? renderConfirmSubList(item.subLeaves, 'card-' + item.tok)
+                                : (detailOpen && item.details.length > 0
+                                  ? h('div', { className: 'sw-im-confirm-card-list' },
+                                    item.details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
+                                  )
+                                  : null),
                               h('div', { className: 'sw-im-confirm-card-btns' }, okBtn, cancelBtn),
                             ),
                           )
                         } else {
-                          const statusPrefix = item.status === 'confirmed'
-                            ? '✓ 已确认执行'
+                          const badgeLabel = item.status === 'confirmed'
+                            ? '✓ 已确认'
                             : (item.status === 'cancelled'
                               ? '已取消'
-                              : (item.status === 'superseded' ? '已由新方案替代' : '已过期，请重新发起'))
+                              : (item.status === 'superseded' ? '已替代' : '已过期'))
                           const hasShortTitle = item.titleText !== '' && item.titleText !== '确认执行' && item.titleText !== '待确认操作'
-                          const badgeText = hasShortTitle ? `${statusPrefix} · ${item.titleText}` : statusPrefix
-                          const badgeEl = h('span', {
-                            key: 'confirm-badge-' + item.tok + '-' + String(item.aIdx),
-                            className: 'sw-im-confirm-badge is-' + item.status,
-                            title: item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText,
-                          }, badgeText)
+                          const doneTitle = hasShortTitle
+                            ? item.titleText
+                            : (item.status === 'superseded'
+                              ? '已由新方案替代'
+                              : (item.status === 'expired' ? '已过期，请重新发起' : (item.status === 'cancelled' ? '已取消操作' : '已完成执行')))
+                          const baseHoverTitle = item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText
+                          const hoverTitle = !isSubContainer && item.details.length > 0
+                            ? [baseHoverTitle, ...item.details].filter(Boolean).join('\n')
+                            : baseHoverTitle
                           if (item.status === 'expired' && cls.shouldCollapseExpired) {
-                            expiredEls.push(badgeEl)
-                          } else if (item.status === 'confirmed' && item.followAct != null) {
-                            const followAct = item.followAct
+                            expiredEls.push(
+                              h('span', {
+                                key: 'confirm-badge-' + item.tok + '-' + String(item.aIdx),
+                                className: 'sw-im-confirm-badge is-expired',
+                                title: hoverTitle,
+                              }, hasShortTitle ? `已过期 · ${item.titleText}` : '已过期，请重新发起'),
+                            )
+                          } else if (isSubContainer) {
                             els.push(
                               h('div', {
-                                key: 'confirm-done-row-' + item.tok + '-' + String(item.aIdx),
-                                className: 'sw-im-confirm-single-done',
+                                key: 'confirm-done-single-group-' + item.tok + '-' + String(item.aIdx),
+                                className: 'sw-im-confirm-donewrap' + (detailOpen ? ' is-open' : ''),
                               },
-                                badgeEl,
-                                h('button', {
-                                  key: 'confirm-follow-' + item.tok + '-' + String(item.aIdx),
-                                  type: 'button',
-                                  className: 'sw-im-uiact sw-im-row-follow',
-                                  title: uiActionLabelOf(followAct),
-                                  onClick: () => { triggerUiAction(followAct) },
-                                }, compactFollowActionLabel(followAct)),
+                                h('div', {
+                                  className: 'sw-im-confirm-donebar is-' + item.status + ' is-clickable',
+                                  onClick: toggleDetail,
+                                },
+                                  h('span', { className: 'sw-im-confirm-donebar-badge is-' + item.status }, badgeLabel),
+                                  h('span', { className: 'sw-im-confirm-donebar-title', title: hoverTitle }, doneTitle),
+                                  h('div', { className: 'sw-im-confirm-donebar-acts' },
+                                    h('button', {
+                                      type: 'button',
+                                      className: 'sw-im-confirm-donebar-toggle',
+                                      'aria-expanded': detailOpen,
+                                      onClick: (e: { stopPropagation?: () => void }) => {
+                                        e?.stopPropagation?.()
+                                        toggleDetail()
+                                      },
+                                    }, detailOpen ? '收起 ▴' : `展开 (${item.subLeaves.length}) ▾`),
+                                  ),
+                                ),
+                                detailOpen
+                                  ? renderConfirmSubList(item.subLeaves, 'single-' + item.tok)
+                                  : null,
                               ),
                             )
                           } else {
-                            els.push(badgeEl)
+                            const followAct = item.status === 'confirmed' ? item.followAct : null
+                            els.push(
+                              h('div', {
+                                key: 'confirm-done-bar-' + item.tok + '-' + String(item.aIdx),
+                                className: 'sw-im-confirm-donebar is-' + item.status,
+                              },
+                                h('span', { className: 'sw-im-confirm-donebar-badge is-' + item.status }, badgeLabel),
+                                h('span', { className: 'sw-im-confirm-donebar-title', title: hoverTitle }, doneTitle),
+                                followAct != null
+                                  ? h('div', { className: 'sw-im-confirm-donebar-acts' },
+                                    h('button', {
+                                      key: 'confirm-follow-' + item.tok + '-' + String(item.aIdx),
+                                      type: 'button',
+                                      className: 'sw-im-uiact sw-im-row-follow',
+                                      title: uiActionLabelOf(followAct),
+                                      onClick: () => { triggerUiAction(followAct) },
+                                    }, compactFollowActionLabel(followAct)),
+                                  )
+                                  : null,
+                              ),
+                            )
                           }
                         }
                       } else if (confirmEntries.length >= 2) {
                         const totalCount = confirmEntries.length
                         const pendingCount = confirmEntries.filter((e) => e.status === 'pending').length
+                        const errorCount = confirmEntries.filter((e) => e.status === 'error').length
+                        const confirmedCount = confirmEntries.filter((e) => e.status === 'confirmed').length
+                        const cancelledCount = confirmEntries.filter((e) => e.status === 'cancelled').length
                         const expiredCount = confirmEntries.filter((e) => e.status === 'expired').length
                         const supersededCount = confirmEntries.filter((e) => e.status === 'superseded').length
-                        const groupTitle = pendingCount > 0
-                          ? `待确认操作 · 待处理 ${pendingCount} / 共 ${totalCount} 项`
-                          : (expiredCount === totalCount
-                            ? `审批清单 · 已过期（${totalCount}/${totalCount}）`
-                            : (supersededCount === totalCount
-                              ? `审批清单 · 已由新方案替代（${totalCount}/${totalCount}）`
-                              : `✓ 已全部处理（${totalCount}/${totalCount}）`))
-                        const GROUP_PREVIEW_LIMIT = 5
                         const groupExpanded = expandedConfirmGroupMap[msgKey] === true
-                        const visibleEntries = !groupExpanded && totalCount > GROUP_PREVIEW_LIMIT
-                          ? confirmEntries.slice(0, GROUP_PREVIEW_LIMIT)
-                          : confirmEntries
-                        const batchOkLabel = batchRunning && batchProg.decision === 'confirm'
-                          ? `正在执行（${batchProg.done}/${batchProg.total}）…`
-                          : `全部确认执行（${cls.pendingConfirmTokens.length}项）`
-                        const batchCancelLabel = batchRunning && batchProg.decision === 'cancel'
-                          ? `正在取消（${batchProg.done}/${batchProg.total}）…`
-                          : '全部取消'
-                        const titlesByToken: Record<string, string> = {}
-                        for (const entry of confirmEntries) {
-                          titlesByToken[entry.tok] = entry.titleText
+                        const toggleGroup = (): void => {
+                          setExpandedConfirmGroupMap((prev) => ({ ...prev, [msgKey]: !groupExpanded }))
                         }
 
-                        els.push(
-                          h('div', { key: 'confirm-group-' + msgKey, className: 'sw-im-confirm-group' },
-                            h('div', { className: 'sw-im-confirm-group-hd' },
-                              h('span', { className: 'sw-im-confirm-group-title' }, groupTitle),
-                              cls.shouldShowBatchBar
-                                ? h('div', { className: 'sw-im-confirm-group-acts' },
-                                  h('button', {
-                                    type: 'button',
-                                    disabled: batchRunning,
-                                    className: 'sw-im-uiact is-pri',
-                                    onClick: () => {
-                                      const priorConfirmedItems = confirmEntries
-                                        .filter((e) => e.status === 'confirmed')
-                                        .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
-                                      void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'confirm', {
-                                        autoReceipt: isLatestAssistantMsg,
-                                        titlesByToken,
-                                        ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
-                                      })
-                                    },
-                                  }, batchOkLabel),
-                                  h('button', {
-                                    type: 'button',
-                                    disabled: batchRunning,
-                                    className: 'sw-im-uiact is-cancel',
-                                    onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'cancel') },
-                                  }, batchCancelLabel),
-                                )
+                        if (pendingCount === 0 && errorCount === 0) {
+                          if (supersededCount === totalCount) {
+                            els.push(
+                              h('div', {
+                                key: 'confirm-done-superseded-' + msgKey,
+                                className: 'sw-im-confirm-donebar is-superseded',
+                              },
+                                h('span', { className: 'sw-im-confirm-donebar-badge is-superseded' }, '已替代'),
+                                h('span', {
+                                  className: 'sw-im-confirm-donebar-title',
+                                  title: `共 ${totalCount} 项前序操作已由新方案替代`,
+                                }, `已由新方案替代（${totalCount} 项）`),
+                              ),
+                            )
+                          } else {
+                            const doneTone = confirmedCount > 0
+                              ? 'confirmed'
+                              : (expiredCount === totalCount ? 'expired' : 'cancelled')
+                            const doneBadge = confirmedCount > 0
+                              ? '✓ 已确认'
+                              : (cancelledCount === totalCount
+                                ? '已取消'
+                                : (expiredCount === totalCount ? '已过期' : '已处理'))
+                            const previewPool = confirmedCount > 0
+                              ? confirmEntries.filter((e) => e.status === 'confirmed')
+                              : confirmEntries
+                            const shortPreviewNames: string[] = []
+                            for (const entry of previewPool) {
+                              if (shortPreviewNames.length >= 2) break
+                              const quoted = entry.titleText.match(/[「《]([^」》]+)[」》]/)
+                              const candName = (quoted ? quoted[1] : entry.titleText).trim()
+                              if (candName !== '' && !shortPreviewNames.includes(candName)) {
+                                shortPreviewNames.push(candName.length > 18 ? candName.slice(0, 17) + '…' : candName)
+                              }
+                            }
+                            const previewSuffix = shortPreviewNames.length > 0
+                              ? `（${shortPreviewNames.join('、')}${previewPool.length > shortPreviewNames.length ? ' 等' : ''}）`
+                              : ''
+                            const doneSummaryText = confirmedCount === totalCount
+                              ? `已确认 ${confirmedCount} 项修改${previewSuffix}`
+                              : (cancelledCount === totalCount
+                                ? `已取消 ${cancelledCount} 项操作${previewSuffix}`
+                                : (expiredCount === totalCount
+                                  ? `已过期 ${expiredCount} 项操作`
+                                  : `已处理 ${totalCount} 项（确认 ${confirmedCount}${cancelledCount > 0 ? ` · 取消 ${cancelledCount}` : ''}${expiredCount > 0 ? ` · 过期 ${expiredCount}` : ''}）`))
+                            const doneTooltip = confirmEntries.map((e, i) => `${i + 1}. ${e.titleText}`).join('\n')
+
+                            els.push(
+                              h('div', {
+                                key: 'confirm-done-group-' + msgKey,
+                                className: 'sw-im-confirm-donewrap' + (groupExpanded ? ' is-open' : ''),
+                              },
+                                h('div', {
+                                  className: 'sw-im-confirm-donebar is-' + doneTone + ' is-clickable',
+                                  onClick: toggleGroup,
+                                },
+                                  h('span', { className: 'sw-im-confirm-donebar-badge is-' + doneTone }, doneBadge),
+                                  h('span', { className: 'sw-im-confirm-donebar-title', title: doneTooltip }, doneSummaryText),
+                                  h('div', { className: 'sw-im-confirm-donebar-acts' },
+                                    h('button', {
+                                      type: 'button',
+                                      className: 'sw-im-confirm-donebar-toggle',
+                                      'aria-expanded': groupExpanded,
+                                      onClick: (e: { stopPropagation?: () => void }) => {
+                                        e?.stopPropagation?.()
+                                        toggleGroup()
+                                      },
+                                    }, groupExpanded ? '收起 ▴' : `展开 (${totalCount}) ▾`),
+                                  ),
+                                ),
+                                groupExpanded
+                                  ? h('div', { className: 'sw-im-confirm-list sw-im-confirm-donewrap-list' },
+                                    ...confirmEntries.map((item, rowIdx) => renderConfirmRow(item, rowIdx)),
+                                  )
+                                  : null,
+                              ),
+                            )
+                          }
+                        } else {
+                          const groupTitle = pendingCount > 0
+                            ? (errorCount > 0
+                              ? `待确认操作 · 待处理 ${pendingCount} / 共 ${totalCount} 项（${errorCount} 项执行失败）`
+                              : `待确认操作 · 待处理 ${pendingCount} / 共 ${totalCount} 项`)
+                            : `审批清单 · 执行失败 ${errorCount} / 共 ${totalCount} 项`
+                          const GROUP_PREVIEW_LIMIT = 5
+                          const visibleEntries = !groupExpanded && totalCount > GROUP_PREVIEW_LIMIT
+                            ? confirmEntries.slice(0, GROUP_PREVIEW_LIMIT)
+                            : confirmEntries
+                          const batchOkLabel = batchRunning && batchProg.decision === 'confirm'
+                            ? `正在执行（${batchProg.done}/${batchProg.total}）…`
+                            : `全部确认执行（${cls.pendingConfirmTokens.length}项）`
+                          const batchRetryLabel = batchRunning && batchProg.decision === 'confirm'
+                            ? `正在重试（${batchProg.done}/${batchProg.total}）…`
+                            : `全部重试（${cls.errorConfirmTokens.length}项）`
+                          const batchCancelLabel = batchRunning && batchProg.decision === 'cancel'
+                            ? `正在取消（${batchProg.done}/${batchProg.total}）…`
+                            : '全部取消'
+                          const titlesByToken: Record<string, string> = {}
+                          for (const entry of confirmEntries) {
+                            titlesByToken[entry.tok] = entry.titleText
+                          }
+
+                          els.push(
+                            h('div', { key: 'confirm-group-' + msgKey, className: 'sw-im-confirm-group' },
+                              h('div', { className: 'sw-im-confirm-group-hd' },
+                                h('span', { className: 'sw-im-confirm-group-title' }, groupTitle),
+                                cls.shouldShowBatchBar
+                                  ? h('div', { className: 'sw-im-confirm-group-acts' },
+                                    h('button', {
+                                      type: 'button',
+                                      disabled: batchRunning,
+                                      className: 'sw-im-uiact is-pri',
+                                      onClick: () => {
+                                        const priorConfirmedItems = confirmEntries
+                                          .filter((e) => e.status === 'confirmed')
+                                          .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                        void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'confirm', {
+                                          autoReceipt: isLatestAssistantMsg,
+                                          titlesByToken,
+                                          ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                        })
+                                      },
+                                    }, batchOkLabel),
+                                    h('button', {
+                                      type: 'button',
+                                      disabled: batchRunning,
+                                      className: 'sw-im-uiact is-cancel',
+                                      onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'cancel') },
+                                    }, batchCancelLabel),
+                                  )
+                                  : (cls.pendingConfirmTokens.length === 0 && cls.errorConfirmTokens.length >= 2
+                                    ? h('div', { className: 'sw-im-confirm-group-acts' },
+                                      h('button', {
+                                        type: 'button',
+                                        disabled: batchRunning,
+                                        className: 'sw-im-uiact sw-im-row-retry',
+                                        onClick: () => {
+                                          const priorConfirmedItems = confirmEntries
+                                            .filter((e) => e.status === 'confirmed')
+                                            .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                          void handleBatchConfirmUiActions(msgKey, cls.errorConfirmTokens, 'confirm', {
+                                            autoReceipt: isLatestAssistantMsg,
+                                            titlesByToken,
+                                            ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                          })
+                                        },
+                                      }, batchRetryLabel),
+                                    )
+                                    : null),
+                              ),
+                              h('div', { className: 'sw-im-confirm-list' },
+                                ...visibleEntries.map((item, rowIdx) => renderConfirmRow(item, rowIdx)),
+                              ),
+                              totalCount > GROUP_PREVIEW_LIMIT
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'sw-im-confirm-group-more',
+                                  onClick: () => setExpandedConfirmGroupMap((prev) => ({ ...prev, [msgKey]: !groupExpanded })),
+                                }, groupExpanded ? '收起清单 ▴' : `展开其余 ${totalCount - GROUP_PREVIEW_LIMIT} 项 ▾`)
                                 : null,
                             ),
-                            h('div', { className: 'sw-im-confirm-list' },
-                              ...visibleEntries.map((item, rowIdx) => {
-                                const busy = confirmBusyMap[item.tok] === true || batchRunning
-                                const detailKey = msgKey + ':' + item.tok
-                                const detailOpen = expandedConfirmDetailMap[detailKey] === true
-                                const statusLabel = item.status === 'confirmed'
-                                  ? '✓ 已确认'
-                                  : (item.status === 'cancelled'
-                                    ? '已取消'
-                                    : (item.status === 'superseded' ? '已替代' : '已过期'))
-                                const remainingPendingCount = confirmEntries.filter((e) => e.status === 'pending' && e.tok !== item.tok).length
-                                return h('div', { key: 'confirm-row-' + item.tok + '-' + String(item.aIdx), className: 'sw-im-confirm-row' },
-                                  h('div', { className: 'sw-im-confirm-row-main' },
-                                    h('span', { className: 'sw-im-confirm-idx' }, '#' + String(rowIdx + 1)),
-                                    h('span', {
-                                      className: 'sw-im-confirm-row-title',
-                                      title: item.act.confirmPreview ?? item.titleText,
-                                    }, item.titleText),
-                                    item.details.length > 0
-                                      ? h('button', {
-                                        type: 'button',
-                                        className: 'sw-im-confirm-card-toggle',
-                                        onClick: () => setExpandedConfirmDetailMap((prev) => ({ ...prev, [detailKey]: !detailOpen })),
-                                      }, detailOpen ? `收起明细 ▴` : `明细（${item.details.length}）▾`)
-                                      : null,
-                                  ),
-                                  h('div', { className: 'sw-im-confirm-row-acts' },
-                                    item.status === 'pending'
-                                      ? [
-                                        h('button', {
-                                          key: 'row-ok-' + item.tok,
-                                          type: 'button',
-                                          disabled: busy,
-                                          className: 'sw-im-uiact sw-im-row-ok',
-                                          title: item.act.confirmPreview ?? '',
-                                          onClick: () => {
-                                            const priorConfirmedItems = confirmEntries
-                                              .filter((e) => e.tok !== item.tok && e.status === 'confirmed')
-                                              .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
-                                            void handleConfirmUiAction(item.tok, 'confirm', {
-                                              autoReceipt: {
-                                                enabled: isLatestAssistantMsg,
-                                                remainingPendingCount,
-                                                title: item.titleText,
-                                                ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
-                                              },
-                                            })
-                                          },
-                                        }, confirmBusyMap[item.tok] === true ? '执行中…' : '确认'),
-                                        h('button', {
-                                          key: 'row-cancel-' + item.tok,
-                                          type: 'button',
-                                          disabled: busy,
-                                          className: 'sw-im-uiact is-cancel',
-                                          onClick: () => { void handleConfirmUiAction(item.tok, 'cancel') },
-                                        }, '取消'),
-                                      ]
-                                      : [
-                                        h('span', {
-                                          key: 'row-badge-' + item.tok,
-                                          className: 'sw-im-confirm-badge is-' + item.status,
-                                          title: item.localState?.message ?? item.act.confirmResult ?? item.act.confirmPreview ?? item.titleText,
-                                        }, statusLabel),
-                                        item.followAct != null
-                                          ? h('button', {
-                                            key: 'row-follow-' + item.tok,
-                                            type: 'button',
-                                            className: 'sw-im-uiact sw-im-row-follow',
-                                            title: uiActionLabelOf(item.followAct),
-                                            onClick: () => { triggerUiAction(item.followAct!) },
-                                          }, compactFollowActionLabel(item.followAct))
-                                          : null,
-                                      ],
-                                  ),
-                                  detailOpen && item.details.length > 0
-                                    ? h('div', { className: 'sw-im-confirm-card-list sw-im-confirm-row-details' },
-                                      item.details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
-                                    )
-                                    : null,
-                                )
-                              }),
-                            ),
-                            totalCount > GROUP_PREVIEW_LIMIT
-                              ? h('button', {
-                                type: 'button',
-                                className: 'sw-im-confirm-group-more',
-                                onClick: () => setExpandedConfirmGroupMap((prev) => ({ ...prev, [msgKey]: !groupExpanded })),
-                              }, groupExpanded ? '收起清单 ▴' : `展开其余 ${totalCount - GROUP_PREVIEW_LIMIT} 项 ▾`)
-                              : null,
-                          ),
-                        )
+                          )
+                        }
                       }
 
                       if (shortcutEls.length > 5) {
@@ -1358,8 +1848,81 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           ),
                         )
                       }
+
+                      if (
+                        !isHomeDir
+                        && !isGlobalActive
+                        && props.dir.trim() !== ''
+                        && !sending
+                        && isLastVisibleAssistantBlock
+                        && confirmEntries.length > 0
+                      ) {
+                        const hasPendingOrError = confirmEntries.some((e) => e.status === 'pending' || e.status === 'error')
+                        const confirmedEntries = confirmEntries.filter((e) => e.status === 'confirmed')
+                        if (!hasPendingOrError && confirmedEntries.length > 0) {
+                          const DELIVERABLE_OR_ASSEMBLE_RE = /\b(?:edit_ppt|create_deliverable|edit_deliverable|generate_deliverable|export_deliverable|assemble_doc)\b|PPT|幻灯片|配套材料|合稿出稿|导出\s*(?:Word|PDF|docx|pdf)|全局(?:节点|场景|格式|知识|原件)库/i
+                          const MAIN_SOURCE_EDIT_RE = /章节|正文|节点|修订|表格|\.xlsx|SVG|矢量图|流程图|架构图|拓扑图|表单|填表|封面|原位修改|批量修订/i
+                          const entryBlob = (e: ConfirmEntry): string => [
+                            e.act.confirmSummary,
+                            e.act.confirmPreview,
+                            e.act.label,
+                            e.titleText,
+                            ...e.details,
+                          ].filter(Boolean).join('\n')
+                          const isDeliverableOrAssemble = (e: ConfirmEntry): boolean => (
+                            e.followAct?.kind === 'open_deliverable'
+                            || e.followAct?.kind === 'open_manager'
+                            || (e.followAct?.kind === 'open_view' && (
+                              e.followAct.view === 'assemble'
+                              || e.followAct.view === 'assemble_history'
+                              || e.followAct.view === 'deliverables'
+                            ))
+                            || DELIVERABLE_OR_ASSEMBLE_RE.test(entryBlob(e))
+                          )
+                          const isMainSourceEdit = (e: ConfirmEntry): boolean => (
+                            !isDeliverableOrAssemble(e) && (
+                              e.followAct?.kind === 'open_unit'
+                              || e.followAct?.kind === 'open_xlsx'
+                              || MAIN_SOURCE_EDIT_RE.test(entryBlob(e))
+                            )
+                          )
+                          if (confirmedEntries.some(isMainSourceEdit) && !confirmedEntries.some(isDeliverableOrAssemble)) {
+                            els.push(
+                              h('div', { key: 'opt-next-' + msgKey, className: 'sw-im-opt-next', role: 'group', 'aria-label': '可选下一步' },
+                                h('span', { className: 'sw-im-opt-next-lbl' }, '可选：'),
+                                hasProjectDeliverables
+                                  ? h('button', {
+                                    type: 'button',
+                                    className: 'sw-im-opt-btn',
+                                    disabled: sending,
+                                    title: '按需同步已确认的正文与数据修改到项目配套材料（不点击零 Token 消耗）',
+                                    onClick: () => { void handleSend('请将刚才已确认的正文与数据修改同步更新到项目配套材料中。') },
+                                  }, '↻ 同步到配套材料')
+                                  : null,
+                                h('button', {
+                                  type: 'button',
+                                  className: 'sw-im-opt-btn',
+                                  title: '直接打开本地合稿预览界面导出 Word/PDF（零 Token 消耗）',
+                                  onClick: () => {
+                                    triggerUiAction({
+                                      kind: 'open_view',
+                                      view: 'assemble',
+                                      project: props.dir,
+                                      label: '打开合稿预览',
+                                    })
+                                  },
+                                }, '合稿预览 / 出稿 →'),
+                              ),
+                            )
+                          }
+                        }
+                      }
+
                       if (els.length === 0) return null
                       return h('div', { className: 'sw-im-uiacts', role: 'group', 'aria-label': '快捷操作' }, ...els)
+                    }
+                    if (block.kind === 'assistant' && isAckBlockHidden(blockIdx)) {
+                      return null
                     }
                     const precedingFollowKeys = collectPrecedingReceiptFollowKeys(renderedBlocks, blockIdx, confirmLocalMap)
                     if (block.kind === 'process_only') {
@@ -1370,17 +1933,27 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     }
                     const m = block.msg
                     const isStreamingLiveMsg = m.id === 'im-streaming-live'
-                    const showSavePicker = !isStreamingLiveMsg && !isHomeDir && saveTargetMsgId === m.id
+                    const nextBlock = blockIdx + 1 < renderedBlocks.length ? renderedBlocks[blockIdx + 1] : null
+                    const nextNextBlock = blockIdx + 2 < renderedBlocks.length ? renderedBlocks[blockIdx + 2] : null
+                    const isPrecedingAutoReceipt = nextBlock != null
+                      && nextBlock.kind === 'user'
+                      && (!Array.isArray(nextBlock.msg.attachments) || nextBlock.msg.attachments.length === 0)
+                      && isConfirmReceiptUserText(nextBlock.msg.text)
+                      && nextNextBlock != null
+                      && nextNextBlock.kind !== 'user'
+                      && !isAckBlockHidden(blockIdx + 2)
+                    const mergeThinkingIntoProcess = block.process != null && !isStreamingLiveMsg
+                    const showSavePicker = !isStreamingLiveMsg && !isPrecedingAutoReceipt && !isHomeDir && saveTargetMsgId === m.id
                     return h('div', { key: m.id, 'data-im-block-key': bKey, className: 'sw-im-msg is-ai' + searchHitCls },
-                      block.process != null ? renderProcessBar(block.process) : null,
-                      renderThinkingBlock(m.thinking, 'think-' + m.id),
+                      block.process != null ? renderProcessBar(block.process, mergeThinkingIntoProcess ? m.thinking : undefined) : null,
+                      mergeThinkingIntoProcess ? null : renderThinkingBlock(m.thinking, 'think-' + m.id),
                       m.text !== ''
                         ? h('div', { className: 'sw-im-aibody' },
                           h(ArtPreview, { text: m.text, dir: isGlobalActive ? '' : props.dir }),
                         )
                         : null,
                       renderUiActions(m.uiActions, m.id, precedingFollowKeys),
-                      !isStreamingLiveMsg && m.text !== ''
+                      !isStreamingLiveMsg && !isPrecedingAutoReceipt && m.text !== ''
                         ? h('div', { className: 'sw-im-ai-acts' },
                           h('button', {
                             type: 'button',
@@ -1402,6 +1975,21 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                 }
                               },
                             }, '存入节点补充')
+                            : null,
+                          typeof m.model === 'string' && m.model.trim() !== ''
+                            ? (() => {
+                              const rawModelId = m.model.trim()
+                              const matched = modelCatalog != null && Array.isArray(modelCatalog.models)
+                                ? modelCatalog.models.find((item: { id?: string; name?: string }) => item.id === rawModelId)
+                                : null
+                              const displayModel = matched != null && typeof matched.name === 'string' && matched.name.trim() !== ''
+                                ? matched.name.trim()
+                                : rawModelId
+                              return h('span', {
+                                className: 'sw-im-ai-model',
+                                title: rawModelId,
+                              }, '· ' + displayModel)
+                            })()
                             : null,
                         )
                         : null,
@@ -1460,6 +2048,22 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                 onClick: () => { void clearAlertAndRerun(detail.unitId!) },
                               }, '重跑')
                               : null,
+                            !isCrit
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-im-alert-btn',
+                                title: '已知悉并关闭此条提示',
+                                onClick: () => {
+                                  void dismissDiagAlert({
+                                    threadId: detail.threadId,
+                                    unitId: detail.unitId,
+                                    sessionId: detail.sessionId,
+                                    code: dc.code,
+                                    at: dc.at,
+                                  })
+                                },
+                              }, '关闭')
+                              : null,
                           ),
                         ),
                         diagExpanded
@@ -1481,8 +2085,15 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     )
                     : null,
                   ((detail.lastError != null && detail.lastError !== '') || streamError !== '')
-                    ? h('div', { key: 'im-err', className: 'sw-im-err', role: 'alert' },
-                      '回复失败：' + (detail.lastError != null && detail.lastError !== '' ? detail.lastError : streamError),
+                    ? renderImErrorCard(
+                      detail.lastError != null && detail.lastError !== '' ? detail.lastError : streamError,
+                      {
+                        key: 'im-err',
+                        canNewSession: detail.kind === 'idea',
+                        onNewSession: () => { void createNewIdea('已新建干净会话') },
+                        model: (detail.model ?? activeThread?.model ?? selModel) || undefined,
+                        contextTokens: metrics?.contextTokens,
+                      },
                     )
                     : null,
                 ],
@@ -1605,11 +2216,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   borderless: true,
                   disabled: isReviewView || sending,
                   ariaLabel: '会话模型与推理等级',
-                  onChange: (next) => {
-                    setSelProvider(next.provider)
-                    setSelModel(next.model)
-                    setSelEffort(next.effort)
-                  },
+                  onChange: handleModelPickerChange,
                 }),
               ),
               showStopBtn

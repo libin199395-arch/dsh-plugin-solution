@@ -162,9 +162,12 @@ export function isFrontMatterTitle(title: string): boolean {
   return SKIP_TITLES.has(skipKey(title))
 }
 const MD_HEADING_RE = /^(#{1,9})\s+(.+)$/
-const CAPTION_RE = /^附?(图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+){0,3}\s*[:：、.．]?\s*(.*)$/
-const CAPTION_SENTENCE_END_RE = /[。；！？!?]$/
+export const CAPTION_RE = /^附?(图|表)\s*\d+(?:\s*[-‑–—.．]\s*\d+){0,3}\s*[:：、.．]?\s*(.*)$/
+export const CAPTION_SENTENCE_END_RE = /[。；！？!?]$/
 const TABLE_MARK_RE = /^(?:〖表〗|【表】)([\s\S]*?)(?:〖[\/／]表〗|【[\/／]表】)$/
+export const FIGURE_MARK_RE = /^(?:〖图〗|【图】)([\s\S]*?)(?:〖[\/／]图〗|【[\/／]图】)$/
+const WORD_FIGURE_CAPTION_STYLE_ID_RE = /^(?:caption|figurecaption)$/i
+const WORD_FIGURE_CAPTION_STYLE_ZH_RE = /(?:题注|图题|图注)/
 const AUTO_NUMBER_RE = /^(?:第[一二三四五六七八九十百千零〇\d]+[章节篇]|(?:\d+\.)+\d+[、.．]?|\d+[、.．])\s*/
 const IMG_MIME_EXT: Record<string, string> = {
   'image/png': 'png',
@@ -190,7 +193,7 @@ export function plainTitle(raw: string): string {
   return s === '' ? t : s
 }
 
-interface Element { path: string; type: string; text: string }
+interface Element { path: string; type: string; text: string; styleId?: string; styleName?: string }
 interface Heading { line: number; level: number; text: string; style: string }
 
 /** body 深度视图里的一小段文字（同一段按 run 拆开） */
@@ -781,6 +784,7 @@ function resolveStyleNumPr(
 interface PPrHeadingInfo {
   level: number
   style: string
+  styleId: string
   excludedStyle: boolean
   explicitBodyOutline: boolean
   numId?: string
@@ -831,6 +835,7 @@ function headingLevelOfPPr(
   return {
     level,
     style: styleName,
+    styleId,
     excludedStyle,
     explicitBodyOutline,
     ...(numId != null ? { numId } : {}),
@@ -1443,7 +1448,7 @@ function pipeTable(rows: string[][]): string {
 }
 
 /** 图片/表格题注：`图7-1 应用架构图` → `应用架构图`、`表 4.4-1：汇总表` → `汇总表`、`附表 2 参数对照表` → `参数对照表` */
-function captionTitle(text: string): string {
+export function captionTitle(text: string): string {
   const m = CAPTION_RE.exec(text.trim())
   return m == null ? text.trim() : (m[2] ?? '').trim()
 }
@@ -1470,7 +1475,113 @@ function formatTableCaption(raw: string): string {
   return raw.trim()
 }
 
+/**
+ * 将图片题注规范化为工作台标准标记 `〖图〗纯图名〖/图〗`（与 `formatTableCaption` 完全对称）：
+ *  - 剥离最多 4 层嵌套 `〖图〗…〖/图〗` / `【图】…【/图】`；
+ *  - 用 `captionTitle` 剥离 `图 4-1：`、`图4.2-1`、`附图 2` 等静态编号前缀；
+ *  - 纯图名非空时返回 `〖图〗纯图名〖/图〗`；已包裹空标记返回 `''`；纯编号无图名原样兜底不丢字。
+ */
+export function formatFigureCaption(raw: string): string {
+  let inner = raw.trim()
+  if (inner === '') return ''
+  let unwrapped = false
+  for (let hop = 0; hop < 4; hop += 1) {
+    const m = FIGURE_MARK_RE.exec(inner)
+    if (m == null) break
+    inner = m[1].trim()
+    unwrapped = true
+  }
+  const clean = captionTitle(inner).trim()
+  if (clean !== '') return '〖图〗' + clean + '〖/图〗'
+  if (unwrapped) return ''
+  return raw.trim()
+}
+
+function extractFigureCaptionAndAlt(raw: string): { figCaptionLine: string; cleanAlt: string } {
+  const figCaptionLine = formatFigureCaption(raw)
+  const fm = FIGURE_MARK_RE.exec(figCaptionLine)
+  const cleanAlt = fm != null ? fm[1].trim() : captionTitle(raw).trim()
+  return { figCaptionLine, cleanAlt }
+}
+
+function isWordFigureCaptionParagraph(el: Element, text: string): boolean {
+  const t = text.trim()
+  if (t === '' || t.length > 120) return false
+  if (t.startsWith('#') || t.startsWith('![')) return false
+  if (CAPTION_SENTENCE_END_RE.test(t)) return false
+  if (TABLE_MARK_RE.test(t)) return false
+  if (FIGURE_MARK_RE.test(t)) return true
+  const cm = CAPTION_RE.exec(t)
+  if (cm != null) return cm[1] === '图'
+  const sid = (el.styleId ?? '').trim()
+  const sname = (el.styleName ?? '').trim()
+  if (sid === '' && sname === '') return false
+  return WORD_FIGURE_CAPTION_STYLE_ID_RE.test(sid)
+    || WORD_FIGURE_CAPTION_STYLE_ID_RE.test(sname)
+    || WORD_FIGURE_CAPTION_STYLE_ZH_RE.test(sid)
+    || WORD_FIGURE_CAPTION_STYLE_ZH_RE.test(sname)
+}
+
 const MD_PIPE_SEP_RE = /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/
+const MD_IMAGE_LINE_RE = /^(?:<!--\s*fmt:[^>]*-->\s*)?!\[[^\]]*\]\([^)\r\n]+\)\s*$/
+const MD_STANDALONE_FMT_LINE_RE = /^<!--\s*fmt:[^>]*-->$/
+
+/** 规范化 Markdown 正文中紧贴图片下方/上方的静态图注与方头括号图注（如 `图 4.2-1：系统总体架构图` / `【图】系统总体架构图【/图】` → `〖图〗系统总体架构图〖/图〗`） */
+export function normalizeMarkdownFigureCaptions(md: string): string {
+  const lines = md.split(/\r?\n/)
+  const fenceFlags: boolean[] = new Array(lines.length).fill(false)
+  let inFence = false
+  for (let i = 0; i < lines.length; i += 1) {
+    if (/^\s{0,3}(?:`{3,}|~{3,})/.test(lines[i])) {
+      inFence = !inFence
+      fenceFlags[i] = true
+      continue
+    }
+    fenceFlags[i] = inFence
+  }
+  const tryNormalizeLine = (idx: number): boolean => {
+    if (idx < 0 || idx >= lines.length || fenceFlags[idx]) return false
+    const cand = lines[idx].trim()
+    if (cand.length === 0 || cand.length > 120) return false
+    if (cand.startsWith('#') || cand.startsWith('|') || MD_IMAGE_LINE_RE.test(cand)) return false
+    if (FIGURE_MARK_RE.test(cand)) {
+      const formatted = formatFigureCaption(cand)
+      if (formatted !== '') lines[idx] = formatted
+      return true
+    }
+    const unwrapped = cand.replace(/^\*{2}(.+?)\*{2}$/, '$1').trim()
+    if (FIGURE_MARK_RE.test(unwrapped)) {
+      const formatted = formatFigureCaption(unwrapped)
+      if (formatted !== '') lines[idx] = formatted
+      return true
+    }
+    const cm = CAPTION_RE.exec(unwrapped)
+    if (cm != null && cm[1] === '图' && !CAPTION_SENTENCE_END_RE.test(unwrapped)) {
+      const formatted = formatFigureCaption(unwrapped)
+      if (formatted !== '') lines[idx] = formatted
+      return true
+    }
+    return false
+  }
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fenceFlags[i]) continue
+    if (!MD_IMAGE_LINE_RE.test(lines[i].trim())) continue
+    // 下方紧邻非空行优先
+    let nextIdx = i + 1
+    while (nextIdx < lines.length && lines[nextIdx].trim() === '') nextIdx += 1
+    if (tryNormalizeLine(nextIdx)) continue
+    // 回退上方紧邻非空行（跳过独立 fmt 注释）
+    let prevIdx = i - 1
+    while (
+      prevIdx >= 0
+      && (lines[prevIdx].trim() === '' || MD_STANDALONE_FMT_LINE_RE.test(lines[prevIdx].trim()))
+    ) {
+      prevIdx -= 1
+    }
+    tryNormalizeLine(prevIdx)
+  }
+  return lines.join('\n')
+}
 
 /** 规范化 Markdown 正文中紧贴管道表上方的静态表注行（如 `表 4.4-1：汇总表` → `〖表〗汇总表〖/表〗`） */
 function normalizeMarkdownTableCaptions(md: string): string {
@@ -1642,10 +1753,17 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
           if (paraId != null && paraId !== '') annotatedByPath.set('/body/p[@paraId=' + paraId + ']', runs)
         }
       }
-      elements.push({ path, type: 'paragraph', text })
       const pPr = extractEffectiveOoxmlProp(node.xml, 'w:pPr')
+      const hInfo = headingLevelOfPPr(pPr, styleMap, numbering)
+      elements.push({
+        path,
+        type: 'paragraph',
+        text,
+        ...(hInfo.styleId !== '' ? { styleId: hInfo.styleId } : {}),
+        ...(hInfo.style !== '' ? { styleName: hInfo.style } : {}),
+      })
       const pInfo: ParaParseInfo = {
-        ...headingLevelOfPPr(pPr, styleMap, numbering),
+        ...hInfo,
         line: pCount,
         elemIdx,
         text: text.trim(),
@@ -2096,9 +2214,15 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       if (el.type === 'paragraph' || el.type === '') {
         const pics = picturesByPara.get(el.path) ?? []
         if (pics.length > 0) {
-          let alt = ''
+          let figCaptionLine = ''
+          let cleanAlt = ''
+          const applyFigCaption = (raw: string): void => {
+            const res = extractFigureCaptionAndAlt(raw)
+            figCaptionLine = res.figCaptionLine
+            cleanAlt = res.cleanAlt
+          }
           if (pendingCaption !== '' && pendingCaptionKind === '图') {
-            alt = captionTitle(pendingCaption)
+            applyFigCaption(pendingCaption)
             pendingCaption = ''
             pendingCaptionMd = ''
             pendingCaptionKind = ''
@@ -2111,47 +2235,86 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
             }
             if (body.length > 0) {
               const last = body[body.length - 1]
-              if (!last.startsWith('#') && !last.startsWith('![') && CAPTION_RE.test(last) && !CAPTION_SENTENCE_END_RE.test(last) && last.length <= 120) {
-                alt = captionTitle(body.pop() as string)
+              const prevBeforeLast = body.length >= 2 ? body[body.length - 2].trim() : ''
+              const lastClaimedByPrevImg = prevBeforeLast !== '' && MD_IMAGE_LINE_RE.test(prevBeforeLast)
+              const lastCap = CAPTION_RE.exec(last)
+              if (
+                !lastClaimedByPrevImg
+                && !last.startsWith('#')
+                && !last.startsWith('![')
+                && last.length <= 120
+                && (
+                  FIGURE_MARK_RE.test(last)
+                  || (lastCap != null && lastCap[1] === '图' && !CAPTION_SENTENCE_END_RE.test(last))
+                )
+              ) {
+                applyFigCaption(body.pop() as string)
               }
             }
           }
-          // Word 里图题通常在图下面（本仓库转换器也是）：下一段如果是"图 N-M 标题"，当图题并跳过
-          if (alt === '' && idx + 1 < elements.length) {
+          // Word 里图题通常在图下面（本仓库转换器也是）：下一段如果是图注，当图题并跳过
+          if (figCaptionLine === '' && idx + 1 < elements.length) {
             const next = elements[idx + 1]
             const nt = next.type === 'paragraph' || next.type === '' ? next.text.trim() : ''
-            if (nt !== '' && nt.length <= 120 && !CAPTION_SENTENCE_END_RE.test(nt) && !headingByAt.has(idx + 1)) {
-              const cm = CAPTION_RE.exec(nt)
-              if (cm != null && cm[1] === '图') {
-                alt = captionTitle(nt)
-                skipIdx.add(idx + 1)
-              }
+            const nextPics = picturesByPara.get(next.path)
+            if (
+              nt !== ''
+              && (nextPics == null || nextPics.length === 0)
+              && nt.length <= 120
+              && !CAPTION_SENTENCE_END_RE.test(nt)
+              && !headingByAt.has(idx + 1)
+              && isWordFigureCaptionParagraph(next, nt)
+            ) {
+              applyFigCaption(nt)
+              skipIdx.add(idx + 1)
             }
           }
           const t = el.text.trim()
-          const isUsedCaption = CAPTION_RE.test(t) && t.length <= 120 && alt !== '' && captionTitle(t) === alt
+          let isUsedCaption = false
+          if (t !== '' && t.length <= 120 && !CAPTION_SENTENCE_END_RE.test(t)) {
+            const tCap = CAPTION_RE.exec(t)
+            const tIsFig = FIGURE_MARK_RE.test(t) || (tCap != null && tCap[1] === '图')
+            if (tIsFig) {
+              if (figCaptionLine === '') {
+                applyFigCaption(t)
+                isUsedCaption = true
+              } else {
+                const tClean = extractFigureCaptionAndAlt(t).cleanAlt
+                if (cleanAlt !== '' && tClean === cleanAlt) {
+                  isUsedCaption = true
+                }
+              }
+            }
+          }
           if (t !== '' && !isUsedCaption) {
             body.push(applyBoldMarkers(t, annotatedByPath.get(el.path)))
           }
           for (const p of pics) {
-            p.alt = alt
+            p.alt = cleanAlt
             imgs.push(p)
-            body.push(formatImportedImageMd(alt, p.relPath, p.rotate, p.crop))
+            body.push(formatImportedImageMd(cleanAlt, p.relPath, p.rotate, p.crop))
+          }
+          if (figCaptionLine !== '') {
+            body.push(figCaptionLine)
           }
           continue
         }
         const t = el.text.trim()
         if (t === '') continue
         const isTableMark = t.length <= 120 && TABLE_MARK_RE.test(t)
-        const cap = !isTableMark && t.length <= 120 && !CAPTION_SENTENCE_END_RE.test(t) ? CAPTION_RE.exec(t) : null
-        if (isTableMark || cap != null) {
+        const isFigureMark = t.length <= 120 && FIGURE_MARK_RE.test(t)
+        const cap = !isTableMark && !isFigureMark && t.length <= 120 && !CAPTION_SENTENCE_END_RE.test(t) ? CAPTION_RE.exec(t) : null
+        if (isTableMark || isFigureMark || cap != null) {
           if (pendingCaption !== '') {
             body.push(pendingCaptionMd || pendingCaption)
           }
           // 章节标题/普通"图 1 的说明见下"这类短句：先挂起，下一块是表/图才算题注
           pendingCaption = t
-          pendingCaptionMd = applyBoldMarkers(t, annotatedByPath.get(el.path))
-          pendingCaptionKind = isTableMark || cap?.[1] === '表' ? '表' : '图'
+          const isTable = isTableMark || cap?.[1] === '表'
+          pendingCaptionKind = isTable ? '表' : '图'
+          pendingCaptionMd = isTable
+            ? applyBoldMarkers(t, annotatedByPath.get(el.path))
+            : formatFigureCaption(t)
           continue
         }
         if (pendingCaption !== '') {
@@ -2171,7 +2334,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       rawTitle: h.text.trim(),
       title: plainTitle(h.text),
       path: pathOf(i),
-      bodyMd: body.join('\n\n').trim(),
+      bodyMd: normalizeMarkdownFigureCaptions(body.join('\n\n').trim()),
       startLine: h.line,
       endLine: end >= elements.length ? elements.length + 1 : (lineOfAt.get(end) ?? h.line + 1),
       children: childrenOf[i],
@@ -2378,7 +2541,7 @@ export function parseMarkdownFile(filePath: string): ParseResult {
   const sections: ImportedSection[] = kept.map((h, i) => {
     let end = lines.length
     for (let j = i + 1; j < kept.length; j += 1) if (kept[j].level <= h.level) { end = kept[j].line; break }
-    const body = normalizeMarkdownTableCaptions(lines.slice(h.line + 1, end).join('\n').trim())
+    const body = normalizeMarkdownFigureCaptions(normalizeMarkdownTableCaptions(lines.slice(h.line + 1, end).join('\n').trim()))
     const images: ImportedImage[] = []
     for (const line of body.split(/\r?\n/)) {
       const m = /^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line.trim())

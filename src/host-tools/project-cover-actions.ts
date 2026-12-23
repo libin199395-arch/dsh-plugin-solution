@@ -18,13 +18,15 @@ import {
   saveProjectCover,
 } from '../coverlib.js'
 import { parseCoverMd, type CoverMdLine } from '../covermd.js'
+import { listCoverVersions } from '../coverversions.js'
 import { emitImEvent } from '../driver.js'
 import { formOutputRel, readFormDraft, readFormFullValues } from '../form.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import type { Board } from '../schema.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { withLock } from '../store.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { COVER_VERSION_UNIT_ID } from '../versions.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import { hostAssetRootOf, type HostToolsDeps } from './shared.js'
 
 const COVER_MD_MAX_BYTES = 200_000
@@ -525,6 +527,7 @@ export async function handleProjectCoverAction(
     { projectDir, coverRef, nextMd },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('edit_cover', projectDir),
   )
 
   const baseSourceLabel = coverSourceText(baseSource)
@@ -562,10 +565,15 @@ export async function handleProjectCoverAction(
   }
 
   let saved: { id: string; name: string; md: string; version?: number }
+  let prevCoverVer = 0
   try {
-    saved = await withLock(projectDir, () => saveProjectCover(projectDir, assetRoot, coverRef, nextMd, {
-      ...(args.note !== undefined ? { note: args.note } : {}),
-    }))
+    saved = await withLock(projectDir, () => {
+      prevCoverVer = listCoverVersions(projectDir, { readonly: true }).currentVersion
+      return saveProjectCover(projectDir, assetRoot, coverRef, nextMd, {
+        outcome: 'ai',
+        ...(args.note !== undefined ? { note: args.note } : {}),
+      })
+    })
   } catch (e) {
     return {
       ok: false,
@@ -580,14 +588,26 @@ export async function handleProjectCoverAction(
   emitImEvent(projectDir, { type: 'thread_updated', boardChanged: true })
   try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
 
+  const nextCoverVer = typeof saved.version === 'number' ? saved.version : 0
   const preview = `已保存项目《${projectName}》本地封面副本（${modeLabel}，共 ${saved.md.length} 字；仅影响本项目，未修改全局封面库）`
-  const uiAction: ChatUiAction = {
-    kind: 'open_view',
-    view: 'project',
-    label: `查看项目「${projectName}」`,
-    project: projectDir,
-    name: projectName,
-  }
+  const uiAction: ChatUiAction = prevCoverVer >= 1 && nextCoverVer > prevCoverVer
+    ? {
+      kind: 'open_unit',
+      openDiff: true,
+      project: projectDir,
+      name: projectName,
+      unitId: COVER_VERSION_UNIT_ID,
+      fromVersion: prevCoverVer,
+      toVersion: nextCoverVer,
+      label: `查看「文档封面」版本对比（v${prevCoverVer} → v${nextCoverVer}）→`,
+    }
+    : {
+      kind: 'open_view',
+      view: 'project',
+      label: `查看项目「${projectName}」`,
+      project: projectDir,
+      name: projectName,
+    }
   return {
     ok: true,
     action,

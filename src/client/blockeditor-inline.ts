@@ -83,6 +83,8 @@ export interface RenderedBlockEditorProps {
   figureOffset?: number
   /** 可选：当前节点所在顶层章内在它之前的表数量偏移（默认 0，使表 X-Y 与全局预览一致） */
   tableOffset?: number
+  /** 可选：图表编号模式（'seq' 全文顺序编号；其余按章编号，与合稿预览一致） */
+  captionNumbering?: 'seq' | 'chapter' | 'field'
   /** 可选：当前节点 ID 与节标题（用于右键「添加批注」写入意见修订中心） */
   nodeId?: string
   sectionTitle?: string

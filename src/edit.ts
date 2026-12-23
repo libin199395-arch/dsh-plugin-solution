@@ -10,8 +10,20 @@
  * 机器口径以 schema.ts 的 lint() 为准：deps 悬空 / 依赖自身 / 成环 / task 共用 output 都是错误，
  * 这里必须在写入前全部拦掉，不能让板子带着 lint 错误离开这个模块。
  */
-import type { Board, Unit, UnitAction, UnitForm, UnitRole } from './schema.js'
-import { EXTENDED_REASONING_EFFORTS, isDeliverableNode, parseModelField, parseReasoningEffort, parseUnitForm, UNIT_ACTIONS, UNIT_ROLES, type ReasoningEffort } from './schema.js'
+import type { Board, Unit, UnitAction, UnitForm, UnitImageAlign, UnitImageRotate, UnitRole } from './schema.js'
+import {
+  EXTENDED_REASONING_EFFORTS,
+  isDeliverableNode,
+  parseModelField,
+  parseReasoningEffort,
+  parseUnitForm,
+  parseUnitImageAlign,
+  parseUnitImageRotate,
+  parseUnitImageWidth,
+  UNIT_ACTIONS,
+  UNIT_ROLES,
+  type ReasoningEffort,
+} from './schema.js'
 import { resolveNodeType } from './nodetype.js'
 
 export interface EditSkip { id: string; reason: string }
@@ -54,6 +66,12 @@ export interface UnitPatch {
   actionText?: string
   /** 技能白名单（2026-11-24 起节点配置可改）：空数组 = 本节不读技能目录 */
   skills?: string[]
+  /** 独立图节点图片宽度（cm，范围 1..40；传 0 或 null 清除恢复默认） */
+  imageWidth?: number | null
+  /** 独立图节点图片对齐方式（left/center/right；传 null 清除恢复默认） */
+  imageAlign?: UnitImageAlign | null
+  /** 独立图节点图片旋转角度（0/90/180/270；传 0 或 null 清除恢复默认） */
+  imageRotate?: UnitImageRotate | null
 }
 
 export interface NewUnit {
@@ -417,6 +435,26 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     nextProducts = cleaned
   }
 
+  // 独立图节点排版参数（宽度/对齐/旋转）：非法值整条 patch 拒绝，0/null 清除恢复默认
+  let nextImageWidth: number | null | undefined
+  if (patch.imageWidth !== undefined) {
+    const parsed = parseUnitImageWidth(patch.imageWidth)
+    if (!parsed.ok) return fail(id, parsed.error)
+    nextImageWidth = parsed.value
+  }
+  let nextImageAlign: UnitImageAlign | null | undefined
+  if (patch.imageAlign !== undefined) {
+    const parsed = parseUnitImageAlign(patch.imageAlign)
+    if (!parsed.ok) return fail(id, parsed.error)
+    nextImageAlign = parsed.value
+  }
+  let nextImageRotate: UnitImageRotate | null | undefined
+  if (patch.imageRotate !== undefined) {
+    const parsed = parseUnitImageRotate(patch.imageRotate)
+    if (!parsed.ok) return fail(id, parsed.error)
+    nextImageRotate = parsed.value
+  }
+
   // ---- 写回段（到这里所有校验都过了）----
   const next: Unit = { ...node }
   if (depsGiven) next.deps = [...deps]
@@ -456,6 +494,18 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     if (nextForm == null) delete next.form
     else next.form = nextForm
   }
+  if (nextImageWidth !== undefined) {
+    if (nextImageWidth == null) delete next.imageWidth
+    else next.imageWidth = nextImageWidth
+  }
+  if (nextImageAlign !== undefined) {
+    if (nextImageAlign == null) delete next.imageAlign
+    else next.imageAlign = nextImageAlign
+  }
+  if (nextImageRotate !== undefined) {
+    if (nextImageRotate == null) delete next.imageRotate
+    else next.imageRotate = nextImageRotate
+  }
   // 类型判定统一走 `nodetype.resolveNodeType`（先改完 mode/cmd，再判改完之后的类型）：
   //  - 改了 mode：waitsHuman = 类型是 manual / form；
   //  - 只改 cmd：类型落到 script / manual 时同步（补上 cmd → 脚本段不标人审；删掉 cmd → 回到人处理）；
@@ -486,6 +536,10 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
   if (patch.actionText !== undefined && String(patch.actionText).trim() === '') delete node.actionText
   // 附加产物清空 = 删键（Object.assign 不会删键）
   if (patch.products !== undefined && (nextProducts ?? []).length === 0) delete node.products
+  // 独立图节点排版属性清除 = 删键（Object.assign 不会删键）
+  if (nextImageWidth === null) delete node.imageWidth
+  if (nextImageAlign === null) delete node.imageAlign
+  if (nextImageRotate === null) delete node.imageRotate
   return { changed: [id], skipped: [] }
 }
 

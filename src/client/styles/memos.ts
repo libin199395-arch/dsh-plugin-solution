@@ -192,7 +192,7 @@ export const MEMOS_CSS = `
 
 /* ---- 长按工作台助手语音 HUD 与落盘轻提示 ---- */
 .sw-im-fab.is-voice-recording{background:#dc2626 !important;border-color:#ef4444 !important;color:#ffffff !important;box-shadow:0 0 0 6px rgba(220,38,38,.22),0 10px 26px rgba(220,38,38,.32) !important}
-.sw-voice-portal{position:fixed;inset:0;pointer-events:none;z-index:120}
+.sw-voice-portal{position:fixed;inset:0;pointer-events:none;z-index:12600}
 .sw-voice-hud{pointer-events:auto;position:fixed;left:50%;bottom:96px;transform:translateX(-50%);min-width:264px;max-width:min(360px,92vw);padding:14px 18px;border-radius:14px;background:rgba(15,23,42,.92);color:#f8fafc;border:1px solid rgba(255,255,255,.14);box-shadow:0 18px 42px rgba(15,23,42,.34);display:flex;flex-direction:column;align-items:center;gap:10px;backdrop-filter:blur(10px);box-sizing:border-box}
 .sw-voice-hud.is-cancel{background:rgba(153,27,27,.95);border-color:rgba(252,165,165,.45)}
 .sw-voice-hud-row{display:flex;align-items:center;gap:10px;font-size:13px;font-weight:500}
@@ -275,6 +275,8 @@ export const MEMOS_CSS = `
 /* ---- 贴键盘极速速记条（系统输入法语音 · 0 费用） ---- */
 .sw-qc-mask{pointer-events:auto;position:fixed;inset:0;z-index:125;background:rgba(15,23,42,.34);display:flex;align-items:flex-end;justify-content:center;padding:12px 14px calc(28px + var(--sw-qc-kb,0px));box-sizing:border-box;transition:padding-bottom .12s ease-out}
 .sw-qc-mask.has-kb{padding-bottom:calc(8px + var(--sw-qc-kb,0px))}
+[data-sw-im-dock="1"] .sw-asr-mask,
+[data-sw-im-dock="1"] .sw-qc-mask{top:var(--sw-im-dock-top,44px);left:var(--sw-im-dock-left,0px);right:var(--sw-im-dock-w,0px);bottom:0;width:auto;height:auto;box-sizing:border-box}
 .sw-qc-sheet{width:min(560px,100%);max-height:calc(100vh - var(--sw-qc-kb,0px) - 24px);border-radius:13px;border:1px solid var(--sw-line,#dce1e8);border-left-width:3px;border-left-color:#cbd5e1;background:var(--sw-card,#ffffff);color:var(--sw-ink,#1e293b);box-shadow:0 18px 46px rgba(15,23,42,.22);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box}
 .sw-qc-sheet.is-color-paper{background:#ffffff;border-color:#dce1e8;border-left-color:#cbd5e1}
 .sw-qc-sheet.is-color-butter{background:#fdfbf5;border-color:#ece4ce;border-left-color:#d6b872}

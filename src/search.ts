@@ -92,6 +92,8 @@ export interface SearchReplaceDetail {
   title: string
   count: number
   n: number
+  /** 替换前基线版本号（供工作台助手直接打开 vA→vB 版本对比） */
+  fromVersion?: number
   /** 本次在该节点中同步替换的 SVG 图内命中数（仅含 SVG 替换时附带） */
   svgReplacedCount?: number
 }

@@ -13,8 +13,8 @@
  * 格式变体（文件名版本号变了 / 宿主 zstd 不可用 / 文件正在追加）都**不抛**：
  * 能读多少读多少，读不到返回空数组，上层按"没有用量"处理。
  */
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from 'node:fs'
+import { join, resolve } from 'node:path'
 import * as zlib from 'node:zlib'
 
 const ZSTD_MAGIC = 0xfd2fb528
@@ -88,56 +88,245 @@ export function isSafeSessionId(sessionId: string): boolean {
   return s !== '' && s !== '.' && !s.includes('/') && !s.includes('\\') && !s.includes('..')
 }
 
-const MAX_SESSION_PATH_CACHE = 512
 const MAX_SESSION_PARSE_CACHE = 24
 
-const sessionPathCache = new Map<string, string>()
+/** 按 `dshHome` 维护的 O(1) 会话日志路径增量索引（Prompt 513） */
+export interface SessionLogIndex {
+  /** sessionId -> 已解析的 `.jsonl.zstd` 绝对路径 */
+  fileBySid: Map<string, string>
+  /** sessionId -> 所属工作区会话目录路径（具体 `.jsonl.zstd` 文件名在首次命中时懒解析） */
+  dirBySid: Map<string, string>
+  /** 工作区子目录名 -> 上次扫描时的 `mtimeMs` */
+  wsMtimeByDir: Map<string, number>
+  /** 工作区子目录名 -> 该工作区下已索引的 `sessionId` 集合 */
+  sidsByWs: Map<string, Set<string>>
+  /** 上次索引刷新时间戳 */
+  lastScanAt: number
+}
+
+const sessionLogIndexByHome = new Map<string, SessionLogIndex>()
+const batchDepthByHome = new Map<string, number>()
 const sessionParseCache = new Map<string, { size: number; mtimeMs: number; events: readonly unknown[] }>()
 
-function sessionPathCacheKey(dshHome: string, sessionId: string): string {
-  return `${dshHome}\0${sessionId}`
+function normalizeHomeKey(dshHome: string): string {
+  const s = String(dshHome ?? '').trim()
+  if (s === '') return ''
+  const r = resolve(s)
+  return process.platform === 'win32' ? r.toLowerCase() : r
+}
+
+function getOrCreateSessionLogIndex(homeKey: string): SessionLogIndex {
+  let idx = sessionLogIndexByHome.get(homeKey)
+  if (idx == null) {
+    idx = {
+      fileBySid: new Map<string, string>(),
+      dirBySid: new Map<string, string>(),
+      wsMtimeByDir: new Map<string, number>(),
+      sidsByWs: new Map<string, Set<string>>(),
+      lastScanAt: 0,
+    }
+    sessionLogIndexByHome.set(homeKey, idx)
+  }
+  return idx
+}
+
+/**
+ * 增量刷新 `<dshHome>/sessions` 的 O(1) 会话路径索引：
+ *  - 先对每个工作区子目录 `ws` 做 1 次 `statSync`，若 `mtimeMs` 未变且 `force !== true`，直接跳过 `readdirSync(wsPath)`；
+ *  - 仅在首次扫描、工作区目录 `mtimeMs` 变化或 `force === true` 时重扫该工作区下的 `sessionId` 目录列表。
+ */
+export function refreshSessionLogIndex(dshHome: string, force = false): SessionLogIndex {
+  const cleanHome = String(dshHome ?? '').trim()
+  const homeKey = normalizeHomeKey(cleanHome)
+  const idx = getOrCreateSessionLogIndex(homeKey)
+  if (cleanHome === '') {
+    idx.lastScanAt = Date.now()
+    return idx
+  }
+
+  const root = join(cleanHome, 'sessions')
+  if (!existsSync(root)) {
+    idx.fileBySid.clear()
+    idx.dirBySid.clear()
+    idx.wsMtimeByDir.clear()
+    idx.sidsByWs.clear()
+    idx.lastScanAt = Date.now()
+    return idx
+  }
+
+  let wsEntries: Dirent[]
+  try {
+    wsEntries = readdirSync(root, { withFileTypes: true })
+  } catch {
+    idx.lastScanAt = Date.now()
+    return idx
+  }
+
+  const seenWs = new Set<string>()
+  for (const entry of wsEntries) {
+    const ws = String(entry.name)
+    if (ws === '' || ws === '.' || ws === '..') continue
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
+    const wsPath = join(root, ws)
+    let st: ReturnType<typeof statSync>
+    try {
+      st = statSync(wsPath)
+    } catch {
+      continue
+    }
+    if (!st.isDirectory()) continue
+    seenWs.add(ws)
+
+    const prevMtime = idx.wsMtimeByDir.get(ws)
+    if (!force && prevMtime !== undefined && prevMtime === st.mtimeMs) {
+      continue
+    }
+
+    let sidEntries: Dirent[]
+    try {
+      sidEntries = readdirSync(wsPath, { withFileTypes: true })
+    } catch {
+      continue
+    }
+
+    const nextSids = new Set<string>()
+    for (const se of sidEntries) {
+      if (!se.isDirectory() && !se.isSymbolicLink()) continue
+      const sid = String(se.name)
+      if (!isSafeSessionId(sid)) continue
+      nextSids.add(sid)
+      const sidDir = join(wsPath, sid)
+      if (idx.dirBySid.get(sid) !== sidDir) {
+        idx.dirBySid.set(sid, sidDir)
+        idx.fileBySid.delete(sid)
+      }
+    }
+
+    const prevSids = idx.sidsByWs.get(ws)
+    if (prevSids != null) {
+      for (const oldSid of prevSids) {
+        if (nextSids.has(oldSid)) continue
+        if (idx.dirBySid.get(oldSid) === join(wsPath, oldSid)) {
+          idx.dirBySid.delete(oldSid)
+          idx.fileBySid.delete(oldSid)
+        }
+      }
+    }
+    idx.sidsByWs.set(ws, nextSids)
+    idx.wsMtimeByDir.set(ws, st.mtimeMs)
+  }
+
+  for (const ws of [...idx.wsMtimeByDir.keys()]) {
+    if (seenWs.has(ws)) continue
+    const prevSids = idx.sidsByWs.get(ws)
+    if (prevSids != null) {
+      const wsPath = join(root, ws)
+      for (const oldSid of prevSids) {
+        if (idx.dirBySid.get(oldSid) === join(wsPath, oldSid)) {
+          idx.dirBySid.delete(oldSid)
+          idx.fileBySid.delete(oldSid)
+        }
+      }
+    }
+    idx.sidsByWs.delete(ws)
+    idx.wsMtimeByDir.delete(ws)
+  }
+
+  idx.lastScanAt = Date.now()
+  return idx
+}
+
+/**
+ * 批量账单扫描窗口：在入口处增量刷新一次 `SessionLogIndex`，
+ * 窗口内未命中索引的 `sessionId` 直接 O(1) 返回 `null`，零额外磁盘 `stat` / `existsSync`。
+ */
+export function withSessionLogLookupBatch<T>(dshHome: string | undefined, fn: () => T): T {
+  const cleanHome = typeof dshHome === 'string' ? dshHome.trim() : ''
+  if (cleanHome === '') return fn()
+  const homeKey = normalizeHomeKey(cleanHome)
+  const prevDepth = batchDepthByHome.get(homeKey) ?? 0
+  if (prevDepth === 0) {
+    refreshSessionLogIndex(cleanHome, false)
+  }
+  batchDepthByHome.set(homeKey, prevDepth + 1)
+  try {
+    return fn()
+  } finally {
+    if (prevDepth === 0) batchDepthByHome.delete(homeKey)
+    else batchDepthByHome.set(homeKey, prevDepth)
+  }
+}
+
+/** O(1) 检查某 `sessionId` 是否存在于已建好的 `SessionLogIndex` 中（不触发磁盘扫描） */
+export function hasSessionLogInIndex(dshHome: string | undefined, sessionId: string): boolean {
+  if (!isSafeSessionId(sessionId)) return false
+  const cleanHome = typeof dshHome === 'string' ? dshHome.trim() : ''
+  if (cleanHome === '') return false
+  const idx = sessionLogIndexByHome.get(normalizeHomeKey(cleanHome))
+  return idx != null && (idx.fileBySid.has(sessionId) || idx.dirBySid.has(sessionId))
+}
+
+/** 仅单测使用：清空按 `dshHome` 索引的内存表与批次状态 */
+export function clearSessionLogIndexForTest(): void {
+  sessionLogIndexByHome.clear()
+  batchDepthByHome.clear()
 }
 
 /** 仅单测使用：清空会话路径索引与解析结果 LRU 缓存 */
 export function clearSessionLogCacheForTest(): void {
-  sessionPathCache.clear()
+  clearSessionLogIndexForTest()
   sessionParseCache.clear()
 }
 
+function resolveSessionFileFromIndex(idx: SessionLogIndex, sessionId: string): string | null {
+  const cachedFile = idx.fileBySid.get(sessionId)
+  if (cachedFile != null) {
+    if (existsSync(cachedFile)) return cachedFile
+    idx.fileBySid.delete(sessionId)
+  }
+  const sidDir = idx.dirBySid.get(sessionId)
+  if (sidDir == null) return null
+  let files: string[]
+  try {
+    files = readdirSync(sidDir)
+  } catch {
+    return null
+  }
+  const hit = files.find((f) => f.startsWith('session.') && f.endsWith('.jsonl.zstd'))
+  if (hit == null) return null
+  const fullPath = join(sidDir, hit)
+  idx.fileBySid.set(sessionId, fullPath)
+  return fullPath
+}
+
 /**
- * 按 sessionId 找会话日志文件。
- * 目录结构：`<dshHome>/sessions/<工作区转义名>/<sessionId>/session.<版本>.jsonl.zstd`；
- * 命中路径缓存且磁盘文件仍在时 O(1) 返回，避免遍历全部工作区目录。
+ * 按 sessionId 找会话日志文件（基于 `SessionLogIndex` O(1) 定位）。
+ *  - 命中 `fileBySid` 且文件仍在 → O(1) 返回；
+ *  - 处于 `withSessionLogLookupBatch` 批量窗口内未命中 → O(1) 返回 `null`（零额外磁盘 I/O）；
+ *  - 窗口外单次调用未命中 → 自动执行一次 `force = true` 刷新再查，保障同毫秒新建文件 100% 零漏检。
  */
 export function findSessionLog(dshHome: string, sessionId: string): string | null {
   if (!isSafeSessionId(sessionId)) return null
-  const cacheKey = sessionPathCacheKey(dshHome, sessionId)
-  const cached = sessionPathCache.get(cacheKey)
-  if (cached != null) {
-    if (existsSync(cached)) return cached
-    sessionPathCache.delete(cacheKey)
+  const cleanHome = String(dshHome ?? '').trim()
+  if (cleanHome === '') return null
+  const homeKey = normalizeHomeKey(cleanHome)
+  const inBatch = (batchDepthByHome.get(homeKey) ?? 0) > 0
+
+  let idx = sessionLogIndexByHome.get(homeKey)
+  if (idx != null) {
+    const found = resolveSessionFileFromIndex(idx, sessionId)
+    if (found != null) return found
+    if (inBatch) return null
+  } else {
+    idx = refreshSessionLogIndex(cleanHome, false)
+    const found = resolveSessionFileFromIndex(idx, sessionId)
+    if (found != null) return found
+    if (inBatch) return null
   }
-  const root = join(dshHome, 'sessions')
-  if (!existsSync(root)) return null
-  let dirs: string[]
-  try { dirs = readdirSync(root) } catch { return null }
-  for (const d of dirs) {
-    const dir = join(root, d, sessionId)
-    if (!existsSync(dir)) continue
-    let files: string[]
-    try { files = readdirSync(dir) } catch { continue }
-    const hit = files.find((f) => f.startsWith('session.') && f.endsWith('.jsonl.zstd'))
-    if (hit != null) {
-      const fullPath = join(dir, hit)
-      if (sessionPathCache.size >= MAX_SESSION_PATH_CACHE) {
-        const oldest = sessionPathCache.keys().next().value
-        if (oldest !== undefined) sessionPathCache.delete(oldest)
-      }
-      sessionPathCache.set(cacheKey, fullPath)
-      return fullPath
-    }
-  }
-  return null
+
+  // 批量窗口外未命中：强制重扫工作区子目录（兼容同毫秒内连续新建会话目录与文件）
+  idx = refreshSessionLogIndex(cleanHome, true)
+  return resolveSessionFileFromIndex(idx, sessionId)
 }
 
 /** 轻量查询会话日志磁盘元数据（不解压），供上层缓存指纹比对 */
@@ -151,7 +340,8 @@ export function statSessionLog(
     const st = statSync(file)
     return { file, size: st.size, mtimeMs: st.mtimeMs }
   } catch {
-    sessionPathCache.delete(sessionPathCacheKey(dshHome, sessionId))
+    const idx = sessionLogIndexByHome.get(normalizeHomeKey(dshHome))
+    idx?.fileBySid.delete(sessionId)
     return null
   }
 }

@@ -18,6 +18,7 @@ import {
   type CoverPanelControlsState,
 } from './project-cover-panel-state.js'
 import { HScrollBar, SW_LIBRARY_MUTATED_EVENT, type Mod } from './ui-shared.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 export {
   resolveCoverPanelControlsState,
@@ -384,8 +385,9 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
       const btn = warnBtnRef.current
       if (btn == null) return
       const rect = btn.getBoundingClientRect()
-      const popW = Math.min(380, Math.max(220, window.innerWidth - 24))
-      const left = Math.max(12, Math.min(rect.left, window.innerWidth - popW - 12))
+      const availW = getWorkspaceAvailWidth()
+      const popW = Math.min(380, Math.max(220, availW - 24))
+      const left = Math.max(12, Math.min(rect.left, availW - popW - 12))
       const approxH = 260
       const belowTop = rect.bottom + 6
       const top = belowTop + approxH > window.innerHeight - 12 && rect.top > approxH + 12

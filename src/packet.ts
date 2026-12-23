@@ -448,10 +448,10 @@ function materialsBlockOf(
         if (imgs.length > 0) {
           const shown = imgs.slice(0, 12).map((f) => 'assets/' + f).join('、')
             + (imgs.length > 12 ? ` 等共 ${imgs.length} 张` : '')
-          lines.push(`   └─ 附带配图（可直接复用原图，支持 png/jpg/emf/wmf/svg）：${shown}（正文直接写 ![图名](assets/<文件名>)，结算时系统自动入库到 _源/媒体/ 并保留原格式，无需强行重绘 .svg）`)
+          lines.push(`   └─ 附带配图（可直接复用原图，支持 png/jpg/emf/wmf/svg）：${shown}（正文插图须在 ![图名](assets/<文件名>) 下一行紧跟独占一行的 〖图〗纯图名〖/图〗——只写 ![图名](路径) 仅设置隐藏的图片说明 alt，正文中不会渲染图注；〖图〗内只写纯图名，勿写“图4-1”等静态编号；结算时系统自动入库到 _源/媒体/ 并保留原格式，无需强行重绘 .svg）`)
         }
       } else if (isImagePath(m.abs)) {
-        lines.push(`   └─ 图片素材：可直接复用原图，无需重绘 .svg（正文直接写 ![图名](${basename(m.abs)})，结算时系统自动入库到 _源/媒体/ 并保留原格式）`)
+        lines.push(`   └─ 图片素材：可直接复用原图，无需重绘 .svg（正文插图须在 ![图名](${basename(m.abs)}) 下一行紧跟独占一行的 〖图〗纯图名〖/图〗——只写 ![图名](路径) 仅设置隐藏的图片说明 alt，正文中不会渲染图注；〖图〗内只写纯图名，勿写“图4-1”等静态编号；结算时系统自动入库到 _源/媒体/ 并保留原格式）`)
       }
     }
   }

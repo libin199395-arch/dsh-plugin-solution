@@ -122,9 +122,16 @@ export interface ReconcilableHistoryTitleChange {
   afterTitle: string
 }
 
+export interface ReconcilableHistoryFigureLayoutChange {
+  nodeId: string
+  before: { width?: number; align?: 'left' | 'center' | 'right'; rotate?: 0 | 90 | 180 | 270 }
+  after: { width?: number; align?: 'left' | 'center' | 'right'; rotate?: 0 | 90 | 180 | 270 }
+}
+
 export interface ReconcilableHistoryEntry {
   changes: ReconcilableHistoryChange[]
   titleChanges?: ReconcilableHistoryTitleChange[]
+  figureLayoutChanges?: ReconcilableHistoryFigureLayoutChange[]
   beforeDeletedIds?: string[]
   afterDeletedIds?: string[]
   ts: number
@@ -144,6 +151,7 @@ export interface PartialSaveReconcileInput<
   submittedSnapshots: ReadonlyArray<SubmittedDraftSnapshot>
   savedKeys: ReadonlySet<string>
   savedTitleIds?: ReadonlySet<string>
+  savedFigureLayoutIds?: ReadonlySet<string>
   savedSha1ByKey?: ReadonlyMap<string, string>
   removedIds?: ReadonlySet<string>
   undoStack: ReadonlyArray<THistory>
@@ -187,6 +195,18 @@ function isSameHistoryEntry(a: ReconcilableHistoryEntry, b: ReconcilableHistoryE
     const tb = bTitles[i]
     if (ta.nodeId !== tb.nodeId || ta.beforeTitle !== tb.beforeTitle || ta.afterTitle !== tb.afterTitle) return false
   }
+  const aFigs = a.figureLayoutChanges ?? []
+  const bFigs = b.figureLayoutChanges ?? []
+  if (aFigs.length !== bFigs.length) return false
+  for (let i = 0; i < aFigs.length; i += 1) {
+    const fa = aFigs[i]
+    const fb = bFigs[i]
+    if (
+      fa.nodeId !== fb.nodeId
+      || fa.before.width !== fb.before.width || fa.before.align !== fb.before.align || (fa.before.rotate ?? 0) !== (fb.before.rotate ?? 0)
+      || fa.after.width !== fb.after.width || fa.after.align !== fb.after.align || (fa.after.rotate ?? 0) !== (fb.after.rotate ?? 0)
+    ) return false
+  }
   const aHasDel = a.beforeDeletedIds != null || a.afterDeletedIds != null
   const bHasDel = b.beforeDeletedIds != null || b.afterDeletedIds != null
   if (aHasDel !== bHasDel) return false
@@ -202,8 +222,9 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
   savedKeys: ReadonlySet<string>,
   removedIds: ReadonlySet<string>,
   savedTitleIds: ReadonlySet<string> = new Set(),
+  savedFigureLayoutIds: ReadonlySet<string> = new Set(),
 ): { nextStack: THistory[]; changed: boolean } {
-  if (stack.length === 0 || (savedKeys.size === 0 && removedIds.size === 0 && savedTitleIds.size === 0)) {
+  if (stack.length === 0 || (savedKeys.size === 0 && removedIds.size === 0 && savedTitleIds.size === 0 && savedFigureLayoutIds.size === 0)) {
     return { nextStack: [...stack], changed: false }
   }
   let changed = false
@@ -221,6 +242,12 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
       (tc) => !savedTitleIds.has(tc.nodeId) && !removedIds.has(tc.nodeId) && tc.beforeTitle !== tc.afterTitle,
     )
     const titlesModified = nextTitles.length !== origTitles.length
+
+    const origFigs = entry.figureLayoutChanges ?? []
+    const nextFigs = origFigs.filter(
+      (fc) => !savedFigureLayoutIds.has(fc.nodeId) && !removedIds.has(fc.nodeId),
+    )
+    const figsModified = nextFigs.length !== origFigs.length
 
     const hadDeletedDelta = entry.beforeDeletedIds != null || entry.afterDeletedIds != null
     let nextBeforeDel: string[] | undefined
@@ -246,13 +273,13 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
       }
     }
 
-    if (nextChanges.length === 0 && nextTitles.length === 0 && !hasRemainingDeletedDelta) {
+    if (nextChanges.length === 0 && nextTitles.length === 0 && nextFigs.length === 0 && !hasRemainingDeletedDelta) {
       changed = true
       continue
     }
 
     let candidate: THistory
-    if (changesModified || titlesModified || deletedModified) {
+    if (changesModified || titlesModified || figsModified || deletedModified) {
       changed = true
       const cloned: ReconcilableHistoryEntry = {
         ...entry,
@@ -262,6 +289,11 @@ function pruneHistoryStackForSaved<THistory extends ReconcilableHistoryEntry>(
         cloned.titleChanges = nextTitles
       } else {
         delete cloned.titleChanges
+      }
+      if (nextFigs.length > 0) {
+        cloned.figureLayoutChanges = nextFigs
+      } else {
+        delete cloned.figureLayoutChanges
       }
       if (hasRemainingDeletedDelta) {
         cloned.beforeDeletedIds = nextBeforeDel
@@ -302,6 +334,7 @@ export function reconcilePartialSaveDraftsAndHistory<
   const { drafts, submittedSnapshots, savedKeys, undoStack, redoStack } = input
   const removedIds = input.removedIds ?? new Set<string>()
   const savedTitleIds = input.savedTitleIds ?? new Set<string>()
+  const savedFigureLayoutIds = input.savedFigureLayoutIds ?? new Set<string>()
   const submittedByKey = new Map<string, string>()
   for (const snap of submittedSnapshots) {
     submittedByKey.set(snap.key, snap.submittedMd)
@@ -334,8 +367,8 @@ export function reconcilePartialSaveDraftsAndHistory<
     nextDrafts[key] = d
   }
 
-  const prunedUndo = pruneHistoryStackForSaved(undoStack, savedKeys, removedIds, savedTitleIds)
-  const prunedRedo = pruneHistoryStackForSaved(redoStack, savedKeys, removedIds, savedTitleIds)
+  const prunedUndo = pruneHistoryStackForSaved(undoStack, savedKeys, removedIds, savedTitleIds, savedFigureLayoutIds)
+  const prunedRedo = pruneHistoryStackForSaved(redoStack, savedKeys, removedIds, savedTitleIds, savedFigureLayoutIds)
 
   return {
     nextDrafts: draftsChanged ? nextDrafts : drafts,

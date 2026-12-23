@@ -23,7 +23,7 @@ import { writeFileSyncRetry } from './fsretry.js'
 import { COVER_REL, DEFAULT_COVER_SEED } from './covers.js'
 import { collectProjectFormCatalog, expandFormTablesInCoverLines } from './cover.js'
 import { parseCoverMd, renderCoverLines, type CoverMdLine } from './covermd.js'
-import { archiveProjectCoverVersion, ensureInitialCoverVersion } from './coverversions.js'
+import { archiveProjectCoverVersion, ensureInitialCoverVersion, type CoverVersionOutcome } from './coverversions.js'
 
 /** 项目封面 MD（相对项目根） */
 export const COVER_MD_REL = '_源/封面.md'
@@ -496,7 +496,7 @@ export function saveProjectCover(
   dataRoot: string,
   type: string,
   md: string,
-  opts?: { outcome?: 'save' | 'switch'; note?: string },
+  opts?: { outcome?: CoverVersionOutcome; note?: string },
 ): { id: string; name: string; md: string; version?: number } {
   const rawType = String(type ?? '').trim()
   const prevJson = readCoverJson(project)
@@ -559,8 +559,8 @@ export function saveProjectCover(
   )
   const isSwitch = opts?.outcome === 'switch'
     || (opts?.outcome == null && entry != null && prevType !== '' && entry.id !== prevType)
-  const outcome: 'save' | 'switch' = isSwitch ? 'switch' : 'save'
-  const defaultNote = isSwitch && savedName !== '' ? `切换封面模板：${savedName}` : undefined
+  const outcome: CoverVersionOutcome = opts?.outcome ?? (isSwitch ? 'switch' : 'save')
+  const defaultNote = outcome === 'switch' && savedName !== '' ? `切换封面模板：${savedName}` : undefined
   const archived = archiveProjectCoverVersion(project, {
     outcome,
     note: opts?.note ?? defaultNote,

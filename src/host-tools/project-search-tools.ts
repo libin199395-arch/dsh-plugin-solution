@@ -469,13 +469,13 @@ function workspaceFilePriority(rel: string): number {
   return 4
 }
 
-/** 扫描项目内只读白名单目录 `素材库/`、`成果/` 与 `_源/` 文件清单（严禁越界，自动排除 `.versions/` 与 `合稿版本/`，优先展示高价值业务文件，聚合 `_源/媒体/`，默认上限 40、最大 120） */
+/** 扫描项目内只读白名单目录 `素材库/`、`成果/` 与 `_源/` 文件清单（严禁越界，自动排除 `.versions/` 与 `合稿版本/`，优先展示高价值业务文件；未传 `query` 时聚合 `_源/媒体/`，传入非空 `query` 时穿透 `_源/媒体/` 列出匹配媒体文件，默认上限 40、最大 200） */
 export function listProjectWorkspaceFiles(
   projectDir: string,
   opts?: ListProjectWorkspaceFilesOptions,
 ): ProjectWorkspaceFilesResult {
   const rawLimit = opts?.limit ?? opts?.maxEntries ?? 40
-  const maxEntries = Math.max(1, Math.min(120, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 40)))
+  const maxEntries = Math.max(1, Math.min(200, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 40)))
   const queryStr = typeof opts?.query === 'string' ? opts.query.trim() : ''
   const queryLower = queryStr.toLowerCase()
   const projRoot = resolvePath(projectDir)
@@ -499,7 +499,7 @@ export function listProjectWorkspaceFiles(
       const rel = relative(projRoot, abs).replace(/\\/g, '/')
       if (rel === '' || rel.startsWith('..')) continue
       if (ent.isDirectory()) {
-        if (AGGREGATED_MEDIA_DIRS.has(rel)) {
+        if (queryLower === '' && AGGREGATED_MEDIA_DIRS.has(rel)) {
           const agg = aggregateMediaDir(rootReal, abs)
           if (agg.count > 0) {
             summaries.push({

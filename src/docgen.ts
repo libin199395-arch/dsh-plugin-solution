@@ -618,7 +618,25 @@ function buildDocSpecCore(
           warn(`图「${it.title}」的产物不存在（${safeRel}），已跳过`)
         } else {
           hasOutput = true
-          blocks.push(tagBlock({ kind: 'image', path: safeRel, caption: it.title, sourceNodeId: it.id, sourceTitle: it.title }, it))
+          const figWidth = typeof u?.imageWidth === 'number' && Number.isFinite(u.imageWidth) && u.imageWidth > 0
+            ? u.imageWidth
+            : undefined
+          const figAlign = u?.imageAlign === 'left' || u?.imageAlign === 'center' || u?.imageAlign === 'right'
+            ? u.imageAlign
+            : undefined
+          const figRotate = u?.imageRotate === 90 || u?.imageRotate === 180 || u?.imageRotate === 270
+            ? u.imageRotate
+            : undefined
+          blocks.push(tagBlock({
+            kind: 'image',
+            path: safeRel,
+            caption: it.title,
+            ...(figWidth != null ? { width: figWidth } : {}),
+            ...(figAlign != null ? { align: figAlign } : {}),
+            ...(figRotate != null ? { rotate: figRotate } : {}),
+            sourceNodeId: it.id,
+            sourceTitle: it.title,
+          }, it))
         }
       }
       if (previewMode) {
@@ -1148,11 +1166,11 @@ function isTableStart(lines: string[], i: number): boolean {
 // （v0.46.0：产物里经常先写一个没编号的表题，以前认不出，正文里多印一行、题注丢表名）
 // v0.47：连字符类扩到 U+2010–U+2015（产物的 `图 7‑3` 用的是 U+2011 不换行连字符，以前只剥掉"7"）
 const DASH = '\\u2010-\\u2015\\-－—.．'
-const CAPTION_LINE = new RegExp(`^\\s*(表|图)\\s*\\d+(?:\\s*[${DASH}]\\s*\\d+)?\\s*[:：、.]?\\s*(\\S[\\s\\S]*)$`)
+const CAPTION_LINE = new RegExp(`^\\s*附?(表|图)\\s*\\d+(?:\\s*[${DASH}]\\s*\\d+)*(?:\\s*[:：、.]\\s*|\\s+|(?=\\D))(\\S[\\s\\S]*)$`)
 /** 不带编号的表题：`表 xxx` / `图：xxx`（表/图 之后必须是空白、冒号或数字，避免吞掉「表面处理…」） */
-const CAPTION_LINE_NO_NUMBER = /^\s*(表|图)(?:\s*[：:、]|\s+)\s*(\S[\s\S]*)$/
+const CAPTION_LINE_NO_NUMBER = /^\s*附?(表|图)(?:\s*[：:、]|\s+)\s*(\S[\s\S]*)$/
 // 只把"像表题"的一行当表题：短、不带句读（避免把"表 1 中的数据说明如下。"这类正文吞掉）
-const TABLE_CAPTION_LINE = new RegExp(`^\\s*表\\s*(?:\\d+(?:\\s*[${DASH}]\\s*\\d+)?\\s*[:：、.]?|[：:、]\\s*|\\s+)[^。；！？，]{1,60}$`)
+const TABLE_CAPTION_LINE = new RegExp(`^\\s*附?表\\s*(?:\\d+(?:\\s*[${DASH}]\\s*\\d+)*(?:\\s*[:：、.]\\s*|\\s+|(?=\\D))|[：:、]\\s*|\\s+)[^。；！？，]{1,60}$`)
 
 /**
  * v0.47：写节内容时约定的三种标记（见 docs/节点格式要求-图注表注加粗.md）。
@@ -1289,6 +1307,7 @@ export function computeUnitChapterCaptionMeta(
   unitId: string,
   readText: (rel: string) => string | null,
   hasFile?: (rel: string) => boolean,
+  opts?: { captionNumbering?: 'seq' | 'chapter' | 'field' },
 ): UnitChapterCaptionMeta | null {
   const items = buildOutline(board)
   const targetIdx = items.findIndex((it) => it.id === unitId || it.mergedParentId === unitId)
@@ -1298,11 +1317,13 @@ export function computeUnitChapterCaptionMeta(
   const headingNum = hNums.detail[unitId] ?? hNums.detail[target.id]
 
   let chapterStartIdx = 0
-  for (let i = targetIdx; i >= 0; i -= 1) {
-    const it = items[i]
-    if (it.level === 1 && it.kind !== 'figure' && it.lead !== true) {
-      chapterStartIdx = i
-      break
+  if (opts?.captionNumbering !== 'seq') {
+    for (let i = targetIdx; i >= 0; i -= 1) {
+      const it = items[i]
+      if (it.level === 1 && it.kind !== 'figure' && it.lead !== true) {
+        chapterStartIdx = i
+        break
+      }
     }
   }
 
@@ -1556,7 +1577,11 @@ function imageBasename(p: string): string {
 }
 
 /** 块解析完成后执行表注/图注完整性巡检（非阻断提醒，不挡出稿） */
-function inspectBlockCaptions(blocks: readonly DocBlock[], warnings: string[]): void {
+function inspectBlockCaptions(
+  blocks: readonly DocBlock[],
+  warnings: string[],
+  rawAltByBlockIndex?: ReadonlyMap<number, string>,
+): void {
   let tableIdx = 0
   let imgIdx = 0
   for (let idx = 0; idx < blocks.length; idx += 1) {
@@ -1587,6 +1612,17 @@ function inspectBlockCaptions(blocks: readonly DocBlock[], warnings: string[]): 
             }
           }
         }
+        if ((b.caption ?? '').trim() === '') {
+          const rawAlt = rawAltByBlockIndex?.get(idx) ?? ''
+          if (!isMissingOrPlaceholderFigureCaption(rawAlt)) {
+            const normAlt = rawAlt.replace(/\s+/g, ' ').trim()
+            const altPreview = normAlt.length > 40 ? normAlt.slice(0, 39) + '…' : normAlt
+            warnings.push(
+              `第 ${imgIdx} 张图片${nameTag}缺少图注（仅有图片替代文本「${altPreview}」未转为正式图注），建议在图片下方补充 〖图〗图名〖/图〗 或在编辑态点击「添加图注」一键转换`,
+            )
+            continue
+          }
+        }
         warnings.push(`第 ${imgIdx} 张图片${nameTag}缺少图注，建议在图片下方补充 〖图〗图名〖/图〗`)
       }
     }
@@ -1596,6 +1632,7 @@ function inspectBlockCaptions(blocks: readonly DocBlock[], warnings: string[]): 
 export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {}): ParsedBody {
   const blocks: DocBlock[] = []
   const warnings: string[] = []
+  const rawAltByBlockIndex = new Map<number, string>()
   const lines = normalizeMarkBrackets(text).split(/\r?\n/)
   const baseLevel = opts.baseLevel ?? 1
   let buf: string[] = []
@@ -1905,6 +1942,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         pendingImageWidth = undefined
         pendingImageAlign = undefined
         pendingImageCrop = undefined
+        const rawAlt = mi[1].trim()
         blocks.push({
           kind: 'image',
           path: mi[2].trim(),
@@ -1914,6 +1952,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
           ...(rot != null && rot !== 0 ? { rotate: rot } : {}),
           ...(crop != null ? { crop } : {}),
         })
+        if (rawAlt !== '') rawAltByBlockIndex.set(blocks.length - 1, rawAlt)
         lastImageBoundByMark = false
         continue
       }
@@ -2065,7 +2104,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
     buf.push(line)
   }
   flush()
-  inspectBlockCaptions(blocks, warnings)
+  inspectBlockCaptions(blocks, warnings, rawAltByBlockIndex)
   return { blocks, warnings }
 }
 

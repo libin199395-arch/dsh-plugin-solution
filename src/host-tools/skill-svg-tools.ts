@@ -3,7 +3,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { writeFileAtomic } from '../fsretry.js'
@@ -11,10 +11,11 @@ import { headingNumbersOf } from '../outline.js'
 import { SKILLS_ROOT } from '../scope.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import type { Unit } from '../schema.js'
-import { load, save, withLock } from '../store.js'
+import type { ChatUiAction } from '../session-diag.js'
+import { appendEvent, load, save, withLock } from '../store.js'
 import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 
 interface InstalledSkillEntry {
   name: string
@@ -269,6 +270,178 @@ function inspectSvgMeta(xml: string): { viewBox: string; width: string; height: 
   }
 }
 
+const WIN_ONLY_CJK_FONTS = new Set([
+  'simsun',
+  'nsimsun',
+  'simhei',
+  'kaiti',
+  'fangsong',
+  'microsoft yahei',
+  'microsoft yahei ui',
+  'yahei',
+  '微软雅黑',
+  '宋体',
+  '新宋体',
+  '黑体',
+  '楷体',
+  '仿宋',
+])
+
+const MAC_ONLY_CJK_FONTS = new Set([
+  'pingfang sc',
+  'hiragino sans gb',
+  'stheiti',
+  'stsong',
+  'stkaiti',
+  'stfangsong',
+])
+
+const HARMONY_ONLY_CJK_FONTS = new Set([
+  'harmonyos sans sc',
+])
+
+function singlePlatformFontGroupOf(fontLower: string): 'win' | 'mac' | 'harmony' | null {
+  if (WIN_ONLY_CJK_FONTS.has(fontLower)) return 'win'
+  if (MAC_ONLY_CJK_FONTS.has(fontLower)) return 'mac'
+  if (HARMONY_ONLY_CJK_FONTS.has(fontLower)) return 'harmony'
+  return null
+}
+
+const GENERIC_OR_CROSS_PLATFORM_FONT_TOKENS = new Set([
+  'sans-serif',
+  'serif',
+  'monospace',
+  'system-ui',
+  'ui-sans-serif',
+  'ui-serif',
+  'noto sans cjk sc',
+  'noto serif cjk sc',
+  'noto sans sc',
+  'noto serif sc',
+  'source han sans sc',
+  'source han serif sc',
+  'source han sans cn',
+  '思源黑体',
+  '思源宋体',
+  'wenquanyi micro hei',
+])
+
+function parseSvgNumericAttr(tagAttrs: string, name: string): number | null {
+  const m = new RegExp(`\\b${name}\\s*=\\s*["']([^"']+)["']`, 'i').exec(tagAttrs)
+  if (m == null) return null
+  const raw = m[1].trim()
+  if (raw === '' || raw.endsWith('%')) return null
+  const cleaned = raw.replace(/px$/i, '').trim()
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(cleaned)) return null
+  const n = Number(cleaned)
+  return Number.isFinite(n) ? n : null
+}
+
+/**
+ * 对 SVG 源码执行非阻断轻量排版体检（绝不阻断保存，最多返回 3 条提示）：
+ *  1. 缺失或非法 4 元数值 `viewBox`；
+ *  2. `<rect>` / `<text>` 数值坐标明显超出 `viewBox` 边界（容差 4px）；
+ *  3. `font-family` 仅声明单一平台专有中文字体且无跨端回退栈。
+ */
+export function collectSvgLayoutWarnings(xml: string, meta: { viewBox: string }): string[] {
+  const warnings: string[] = []
+  const vbRaw = String(meta.viewBox ?? '').trim()
+  const vbParts = vbRaw !== '' ? vbRaw.split(/[\s,]+/).filter((s) => s !== '').map(Number) : []
+  const validViewBox = vbParts.length === 4
+    && vbParts.every((n) => Number.isFinite(n))
+    && vbParts[2] > 0
+    && vbParts[3] > 0
+
+  if (!validViewBox) {
+    warnings.push('未声明合法 4 元数值 viewBox，建议在 <svg> 根标签补充 viewBox="0 0 W H" 以保证 Word 合稿与 PPT 缩放一致')
+  } else {
+    const [minX, minY, vbW, vbH] = vbParts
+    const maxX = minX + vbW
+    const maxY = minY + vbH
+    const tol = 4
+    const bodyXml = xml.replace(/<defs\b[^>]*>[\s\S]*?<\/defs>/gi, '')
+    let oobCount = 0
+    const samples: string[] = []
+
+    const rectRe = /<rect\b([^>]*)>/gi
+    let rm: RegExpExecArray | null
+    while ((rm = rectRe.exec(bodyXml)) != null) {
+      const attrs = rm[1]
+      if (/\btransform\s*=/i.test(attrs)) continue
+      const x = parseSvgNumericAttr(attrs, 'x')
+      const y = parseSvgNumericAttr(attrs, 'y')
+      const w = parseSvgNumericAttr(attrs, 'width')
+      const h = parseSvgNumericAttr(attrs, 'height')
+      const xOut = x != null && (x < minX - tol || x > maxX + tol)
+      const yOut = y != null && (y < minY - tol || y > maxY + tol)
+      const xwOut = x != null && w != null && w > 0 && (x + w > maxX + tol)
+      const yhOut = y != null && h != null && h > 0 && (y + h > maxY + tol)
+      if (xOut || yOut || xwOut || yhOut) {
+        oobCount += 1
+        if (samples.length < 3) {
+          samples.push(`<rect x=${x ?? 0},y=${y ?? 0}${w != null ? `,w=${w}` : ''}${h != null ? `,h=${h}` : ''}>`)
+        }
+      }
+    }
+
+    const textRe = /<text\b([^>]*)>/gi
+    let tm: RegExpExecArray | null
+    while ((tm = textRe.exec(bodyXml)) != null) {
+      const attrs = tm[1]
+      if (/\btransform\s*=/i.test(attrs)) continue
+      const x = parseSvgNumericAttr(attrs, 'x')
+      const y = parseSvgNumericAttr(attrs, 'y')
+      const xOut = x != null && (x < minX - tol || x > maxX + tol)
+      const yOut = y != null && (y < minY - tol || y > maxY + tol)
+      if (xOut || yOut) {
+        oobCount += 1
+        if (samples.length < 3) {
+          samples.push(`<text x=${x ?? 0},y=${y ?? 0}>`)
+        }
+      }
+    }
+
+    if (oobCount > 0) {
+      warnings.push(`检测到 ${oobCount} 个 <rect>/<text> 元素坐标超出 viewBox（${vbRaw}）边界（如 ${samples.join('、')}），建议核对坐标避免导出裁切`)
+    }
+  }
+
+  const singlePlatformFonts: string[] = []
+  const seenFontLower = new Set<string>()
+  const inspectFontStack = (rawStack: string): void => {
+    const tokens = rawStack
+      .split(',')
+      .map((s) => s.trim().replace(/^['"]|['"]$/g, '').trim())
+      .filter((s) => s !== '')
+    if (tokens.length === 0) return
+    const hasFallback = tokens.length > 1 && tokens.some((t) => GENERIC_OR_CROSS_PLATFORM_FONT_TOKENS.has(t.toLowerCase()))
+    if (hasFallback) return
+    const groups = tokens.map((t) => singlePlatformFontGroupOf(t.toLowerCase()))
+    const firstGroup = groups[0]
+    if (firstGroup != null && groups.every((g) => g === firstGroup)) {
+      const first = tokens[0]
+      const low = first.toLowerCase()
+      if (!seenFontLower.has(low)) {
+        seenFontLower.add(low)
+        singlePlatformFonts.push(first)
+      }
+    }
+  }
+
+  const attrFontRe = /\bfont-family\s*=\s*["']([^"']+)["']/gi
+  let fm: RegExpExecArray | null
+  while ((fm = attrFontRe.exec(xml)) != null) inspectFontStack(fm[1])
+  const cssFontRe = /\bfont-family\s*:\s*([^;"'{}]+)/gi
+  let cm: RegExpExecArray | null
+  while ((cm = cssFontRe.exec(xml)) != null) inspectFontStack(cm[1])
+
+  if (singlePlatformFonts.length > 0) {
+    warnings.push(`font-family 仅声明了单一平台中文字体（${singlePlatformFonts.slice(0, 2).join('、')}），建议补充跨平台中文字体回退栈（如 PingFang SC, Hiragino Sans GB, Noto Sans CJK SC, sans-serif）以兼顾桌面端、鸿蒙移动端与无头光栅化导出`)
+  }
+
+  return warnings.slice(0, 3)
+}
+
 function validateSvgContent(xml: string): string | null {
   const trimmed = xml.trim()
   if (trimmed === '') return 'SVG 内容不能为空'
@@ -317,7 +490,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
 
   return defineTool({
     name: 'solution_edit_svg',
-    description: '安全读取、局部 patch 修改或整图创建/替换方案项目中的 .svg 矢量图（支持独立图节点与章节正文内嵌的 _源/图/*.svg、_源/媒体/*.svg）。绘制或大改 SVG 前，应先调用 solution_read_skill 查阅已安装的绘图技能规范（严格按技能规范画图）。mode="read" 读取完整 SVG 源码；mode="patch" 对已有 SVG 做精准局部替换；mode="replace" 整图新建或覆盖 SVG。在 IM 对话中，patch/replace 强制跨轮 confirmToken 二次确认：首次调用省略 confirmed 仅校验并返回预览、confirmToken 与前端确认按钮，等待用户同意后再落盘。若关联项目板节点，落盘自动备份基线版本、归档新版本、取消已确认并触发工作台实时刷新与云同步。',
+    description: '安全读取、局部 patch 修改或整图创建/替换方案项目中的 .svg 矢量图（支持独立图节点与章节正文内嵌的 _源/图/*.svg、_源/媒体/*.svg）。技能查阅指引：从零原创设计架构图、网络拓扑图、泳道业务流程图前，应先调用 solution_read_skill 查阅对应绘图技能规范；基于已有位图附件做 1:1 版式矢量化复刻并微调文字，或对既有 .svg 做局部文字 patch 时，直接按原图尺寸/配色还原或直接 patch 即可，无需预先读取完整绘图技能长文。若需新建 .svg 并替换章节正文或 PPT 中的旧位图引用，可在同一轮连续调用 solution_edit_svg 与 solution_edit_unit（及 edit_ppt），系统支持在单张聚合审批清单中按序一键确认落盘。mode="read" 读取完整 SVG 源码；mode="patch" 对已有 SVG 做精准局部替换；mode="replace" 整图新建或覆盖 SVG。在 IM 对话中，patch/replace 强制跨轮 confirmToken 二次确认：首次调用省略 confirmed 仅校验并返回预览、confirmToken 与前端确认按钮，等待用户同意后再落盘。若关联项目板节点，落盘自动备份基线版本、归档新版本、取消已确认并触发工作台实时刷新与云同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
       unit: { type: 'string', description: '可选（与 file 二选一或合用）：目标图节点或引用该 SVG 的章节节点 unitId / 章节号 / 标题' },
@@ -364,6 +537,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
           elemCount: { type: 'integer' },
           version: { type: 'integer' },
           previousVersion: { type: 'integer' },
+          warnings: { type: 'array', items: { type: 'string' } },
           uiAction: uiActionSchema,
         },
       },
@@ -405,6 +579,11 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
         }
         if (value.version != null && value.version > 0) {
           lines.push(`- 版本归档：v${value.previousVersion ?? 0} → v${value.version}`)
+        }
+        if (Array.isArray(value.warnings) && value.warnings.length > 0) {
+          for (const w of value.warnings.slice(0, 3)) {
+            lines.push(`- 排版提示：${w}`)
+          }
         }
         if (value.needsConfirmation === true) {
           lines.push('', formatConfirmPendingFooter(value.confirmToken))
@@ -602,6 +781,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const meta = inspectSvgMeta(nextText)
+      const warnings = collectSvgLayoutWarnings(nextText, meta)
       const sizeAfter = Buffer.byteLength(nextText, 'utf8')
       const dryRun = args.dryRun === true
       const note = String(args.note ?? '').trim() || 'AI 修订 SVG'
@@ -621,6 +801,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
           ...(appliedEdits > 0 ? { appliedEdits } : {}),
           textCount: meta.textCount,
           elemCount: meta.elemCount,
+          ...(warnings.length > 0 ? { warnings } : {}),
         }
       }
 
@@ -630,6 +811,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
         { projectDir, fileRel: targetRel, mode, sizeAfter, hash: createHash('sha256').update(nextText).digest('hex').slice(0, 16) },
         args.confirmed,
         args.confirmToken,
+        buildConfirmTargetKey('solution_edit_svg', projectDir, targetRel),
       )
       if (!svgGuard.ok) {
         return {
@@ -648,7 +830,24 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
           ...(appliedEdits > 0 ? { appliedEdits } : {}),
           textCount: meta.textCount,
           elemCount: meta.elemCount,
+          ...(warnings.length > 0 ? { warnings } : {}),
           preview: `将${existed ? '修改' : '新建'} SVG 矢量图「${targetRel}」（${meta.viewBox ? `viewBox ${meta.viewBox}，` : ''}${meta.elemCount} 个图形元素，${sizeBefore} → ${sizeAfter} 字节）${confirmBlockSuffix(svgGuard)}`,
+          uiAction: (() => {
+            const svgName = basename(targetRel)
+            const svgPrefix = `${existed ? '修改' : '新建'} SVG 矢量图「`
+            const svgSuffix = '」'
+            const maxNameChars = Math.max(8, 48 - svgPrefix.length - svgSuffix.length)
+            const clippedName = svgName.length > maxNameChars ? svgName.slice(0, maxNameChars - 1) + '…' : svgName
+            const previewText = `将${existed ? '修改' : '新建'} SVG 矢量图「${targetRel}」（${meta.viewBox ? `viewBox ${meta.viewBox}，` : ''}${meta.elemCount} 个图形元素，${sizeBefore} → ${sizeAfter} 字节）${confirmBlockSuffix(svgGuard)}`
+            return {
+              kind: 'confirm_action' as const,
+              label: '确认执行',
+              confirmToken: svgGuard.confirmToken,
+              confirmSummary: `${svgPrefix}${clippedName}${svgSuffix}`.slice(0, 48),
+              confirmPreview: previewText.slice(0, 160),
+              confirmStatus: 'pending' as const,
+            }
+          })(),
         }
       }
 
@@ -680,11 +879,15 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
 
           let nextVer = prevVer
           let reportNode: Unit | null = liveNode
+          const changedUnits: Array<{ unitId: string; fromVersion: number; toVersion: number }> = []
           if (isDirectSvgNode && liveNode != null) {
             const wasConfirmed = liveNode.confirmed === true
-            const arch = archiveVersion(projectDir, liveNode, 'manual', liveNode.attempts ?? 0, { force: true, note })
+            const arch = archiveVersion(projectDir, liveNode, 'ai', liveNode.attempts ?? 0, { force: true, note })
             if (arch.ok) {
               nextVer = arch.n
+              if (!arch.unchanged && prevVer >= 1 && arch.n > prevVer) {
+                changedUnits.push({ unitId: liveNode.id, fromVersion: prevVer, toVersion: arch.n })
+              }
               if (!arch.unchanged) {
                 if (wasConfirmed) {
                   liveNode.confirmed = false
@@ -693,6 +896,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
                 }
                 liveNode.updatedAt = new Date().toISOString()
                 save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+                appendEvent(projectDir, { kind: 'unit_version', id: liveNode.id, n: arch.n, outcome: 'ai', via: 'host-tool' })
               }
             }
           } else {
@@ -748,6 +952,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
             if (related.length > 0) {
               const now = new Date().toISOString()
               let archivedAny = false
+              const archivedVersionEvents: Array<{ id: string; n: number }> = []
               for (const n of related) {
                 const outAbs = outputAbs(projectDir, n.output)
                 if (outAbs === '' || !existsSync(outAbs)) continue
@@ -760,7 +965,7 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
                 const beforeN = beforeList.versions.length > 0
                   ? beforeList.versions[beforeList.versions.length - 1].n
                   : (first?.n ?? 0)
-                const arch = archiveVersion(projectDir, n, 'manual', n.attempts ?? 0, {
+                const arch = archiveVersion(projectDir, n, 'ai', n.attempts ?? 0, {
                   force: true,
                   note,
                   mediaChanges: [{ rel: targetRel, prevBuf, nextBuf }],
@@ -768,6 +973,10 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
                 if (arch.ok && !arch.unchanged) {
                   n.updatedAt = now
                   archivedAny = true
+                  archivedVersionEvents.push({ id: n.id, n: arch.n })
+                  if (beforeN >= 1 && arch.n > beforeN) {
+                    changedUnits.push({ unitId: n.id, fromVersion: beforeN, toVersion: arch.n })
+                  }
                   if (reportNode == null || reportNode.id === n.id) {
                     reportNode = n
                     prevVer = beforeN
@@ -780,16 +989,40 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
               }
               if (archivedAny) {
                 save(projectDir, curBoard, { actor: 'solution:edit-svg' })
+                for (const evItem of archivedVersionEvents) {
+                  appendEvent(projectDir, { kind: 'unit_version', id: evItem.id, n: evItem.n, outcome: 'ai', via: 'host-tool' })
+                }
               }
             }
           }
-          return { prevVer, nextVer, liveNode: reportNode }
+          return { prevVer, nextVer, liveNode: reportNode, changedUnits }
         })
 
         invalidateStateSnapshot(projectDir)
         deps.cloudDaemon?.notifyLocalProjectWrite(projectDir)
 
-        const { prevVer, nextVer, liveNode } = execResult
+        const { prevVer, nextVer, liveNode, changedUnits } = execResult
+        const svgUiAction: ChatUiAction | undefined = liveNode != null
+          ? (prevVer >= 1 && nextVer > prevVer
+            ? {
+              kind: 'open_unit',
+              openDiff: true,
+              project: projectDir,
+              unitId: liveNode.id,
+              fromVersion: prevVer,
+              toVersion: nextVer,
+              ...(changedUnits.length >= 2 ? { changedUnits: changedUnits.slice(0, 60) } : {}),
+              label: changedUnits.length >= 2
+                ? `查看本次 ${changedUnits.length} 节修改的版本对比 →`
+                : `查看「${liveNode.title}」版本对比（v${prevVer} → v${nextVer}）→`,
+            }
+            : {
+              kind: 'open_unit',
+              project: projectDir,
+              unitId: liveNode.id,
+              label: `打开节点「${liveNode.title}」`,
+            })
+          : undefined
         return {
           ok: true,
           mode,
@@ -805,14 +1038,8 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
           textCount: meta.textCount,
           elemCount: meta.elemCount,
           ...(nextVer > 0 ? { version: nextVer, previousVersion: prevVer } : {}),
-          ...(liveNode != null ? {
-            uiAction: {
-              kind: 'open_unit' as const,
-              project: projectDir,
-              unitId: liveNode.id,
-              label: `打开节点「${liveNode.title}」`,
-            },
-          } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
+          ...(svgUiAction != null ? { uiAction: svgUiAction } : {}),
         }
       } catch (e) {
         return { ok: false, error: `写入 SVG 失败：${e instanceof Error ? e.message : String(e)}` }

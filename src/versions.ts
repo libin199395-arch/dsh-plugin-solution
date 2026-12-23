@@ -51,7 +51,7 @@ export function isCoverVersionAlias(query: string): boolean {
   return clean !== '' && COVER_VERSION_ALIAS_SET.has(clean)
 }
 
-export const VERSION_OUTCOMES = ['ok', 'check', 'restore', 'manual'] as const
+export const VERSION_OUTCOMES = ['ok', 'check', 'restore', 'manual', 'ai', 'import'] as const
 export type VersionOutcome = (typeof VERSION_OUTCOMES)[number]
 
 /** 规范化版本修改备注：去首尾空白、截断上限 500 字；空串返回 undefined（不落盘字段） */
@@ -111,7 +111,7 @@ export interface VersionEntry {
   at: string
   /** 归档时的尝试次数（取节点 attempts） */
   attempt: number
-  /** ok=派工判过 / check=完工校验判过且写回 / restore=回滚 / manual=人工改产物 */
+  /** ok=AI生成 / ai=AI改 / manual=人工改 / import=导入 / restore=回滚 / check=判定 */
   outcome: VersionOutcome
   /** 版本文件名（同目录，v<N>_<sha8>.md） */
   file: string

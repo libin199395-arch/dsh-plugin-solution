@@ -240,6 +240,7 @@ export async function runQuickLlmText(
           project: opts.billing.project,
           projectName: opts.billing.projectName,
           label: opts.billing.label,
+          provider,
           model,
           in: usage.in,
           cacheRead: usage.cacheRead,

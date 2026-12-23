@@ -24,7 +24,7 @@ const COVER_MD_REL = '_源/封面.md'
 const COVER_ASSET_REL = '_源/封面'
 const MD_IMG_RE = /!\[[^\]]*\]\(([^)\r\n]+)\)/g
 
-export type CoverVersionOutcome = 'init' | 'save' | 'switch' | 'restore'
+export type CoverVersionOutcome = 'init' | 'save' | 'switch' | 'restore' | 'ai'
 
 export interface CoverVersionAsset {
   /** 封面 MD 内原始规范化相对路径（如 `_源/封面/img1.png`） */
@@ -200,7 +200,7 @@ function sanitizeEntryRecord(raw: unknown): CoverVersionEntry | null {
   const bytes = typeof r.bytes === 'number' && Number.isFinite(r.bytes) && r.bytes >= 0 ? Math.floor(r.bytes) : 0
   const at = typeof r.at === 'string' ? r.at : ''
   const rawOutcome = r.outcome
-  const outcome: CoverVersionOutcome = rawOutcome === 'init' || rawOutcome === 'save' || rawOutcome === 'switch' || rawOutcome === 'restore'
+  const outcome: CoverVersionOutcome = rawOutcome === 'init' || rawOutcome === 'save' || rawOutcome === 'switch' || rawOutcome === 'restore' || rawOutcome === 'ai'
     ? rawOutcome
     : 'save'
   const coverId = typeof r.coverId === 'string' ? r.coverId : ''

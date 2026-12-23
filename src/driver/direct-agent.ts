@@ -13,15 +13,19 @@ import { randomBytes } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { AttachBlock } from '../attach.js'
 import {
+  applyScopedAgentModelSelection,
   applyScopedToolRestriction,
   attachScopedHostIsolation,
+  clearScopedAgentLlmTarget,
   collectToolsFromService,
+  ensureScopedAgentLlmTargetInstalled,
   installScopedCleanSystemPrompt,
   markScopedBuiltinTools,
   mountAgentPresetForSession,
   registerPluginSession,
   safeGetScopedService,
   safeScopeKeyOf,
+  setScopedAgentLlmTarget,
   unregisterPluginSession,
 } from '../host-isolation.js'
 import { installMissingBuiltinFsTools } from './builtin-fs-tools.js'
@@ -281,6 +285,16 @@ export async function startDirectAgentActivation(
       })
     }
 
+    try {
+      ensureScopedAgentLlmTargetInstalled(agentCtx, () => boundSidRef.current || targetSessionId, opts.deps.log)
+    } catch (err) {
+      opts.deps.log('direct-agent setup ensureScopedAgentLlmTargetInstalled failed', {
+        sessionId: targetSessionId,
+        role: opts.role,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+
     let hostToolCount = 0
     try {
       hostToolCount = countExistingCtxTools(agentCtx)
@@ -380,6 +394,7 @@ export async function startDirectAgentActivation(
   const resumeId = String(opts.resumeSessionId ?? '').trim()
   if (resumeId !== '') {
     registerPluginSession(resumeId, opts.role)
+    setScopedAgentLlmTarget(resumeId, opts.agentOptions)
     opts.onBeforeStart?.(resumeId)
     if (typeof agents.resume === 'function') {
       try {
@@ -399,6 +414,7 @@ export async function startDirectAgentActivation(
             unregisterPluginSession(resumeId)
             opts.onSessionFallback?.(resumeId, actualId)
             registerPluginSession(actualId, opts.role)
+            setScopedAgentLlmTarget(actualId, opts.agentOptions)
             opts.onBeforeStart?.(actualId)
           }
           sid = actualId
@@ -431,6 +447,7 @@ export async function startDirectAgentActivation(
   if (agent == null) {
     const createId = pendingFreshId !== '' ? pendingFreshId : buildDirectSessionId(opts.sessionIdPrefix)
     registerPluginSession(createId, opts.role)
+    setScopedAgentLlmTarget(createId, opts.agentOptions)
     opts.onBeforeStart?.(createId)
     const createSidRef = { current: createId }
     try {
@@ -464,6 +481,7 @@ export async function startDirectAgentActivation(
       unregisterPluginSession(createId)
       opts.onSessionFallback?.(createId, actualId)
       registerPluginSession(actualId, opts.role)
+      setScopedAgentLlmTarget(actualId, opts.agentOptions)
       opts.onBeforeStart?.(actualId)
     }
     sid = actualId
@@ -485,6 +503,7 @@ export async function startDirectAgentActivation(
     try { opts.signal?.removeEventListener('abort', onAbort) } catch { /* 忽略 */ }
     cancelAgent({ kind: 'disposed' })
     activeDirectAgents.delete(sid)
+    clearScopedAgentLlmTarget(sid)
     const h = handle as { dispose?: () => Promise<void> } | null
     if (typeof h?.dispose === 'function') {
       try { await h.dispose() } catch { /* 卸载幂等 */ }
@@ -503,9 +522,12 @@ export async function startDirectAgentActivation(
   }
   opts.signal?.addEventListener('abort', onAbort, { once: true })
 
-  // Prompt 410：在 agents.create() / agents.resume() 返回之后（agent/created 已就绪）、followup() 发送之前统一执行白名单裁剪
+  // Prompt 410 / Prompt 515 / Prompt 529：在 agents.create() / agents.resume() 返回之后、followup() 发送之前统一执行白名单裁剪与新版 agent.model.select() 模型对齐
+  setScopedAgentLlmTarget(sid, opts.agentOptions)
   try {
     const readyCtx = capturedAgentCtx ?? (liveAgent as { ctx?: unknown }).ctx
+    ensureScopedAgentLlmTargetInstalled(readyCtx, () => sid, opts.deps.log)
+    await applyScopedAgentModelSelection(liveAgent, opts.agentOptions, opts.deps.log)
     applyScopedToolRestriction(readyCtx, sid, opts.role, opts.deps.log)
   } catch (err) {
     opts.deps.log('direct-agent post-create applyScopedToolRestriction failed', {
@@ -531,6 +553,7 @@ export async function startDirectAgentActivation(
       }
 
       const invokeTurn = async (textToSend: string, blocksToSend: readonly AttachBlock[]): Promise<unknown> => {
+        await applyScopedAgentModelSelection(liveAgent, opts.agentOptions, opts.deps.log)
         const payload = dshAgent ? buildDshUserMessage(textToSend, 'user', blocksToSend) : textToSend
         if (dshAgent && callFn === liveAgent.send) {
           return await callFn.call(liveAgent, payload, 'next-turn', true)

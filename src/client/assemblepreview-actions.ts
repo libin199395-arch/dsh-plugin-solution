@@ -11,7 +11,7 @@ import type { FormVarMenuField } from './unified-toolbar.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { renderCoverTable, type CoverPreviewLineLite } from './cover-render.js'
 import type { CoverTableBlock, CoverTableStyle, ProjectFormCatalogLite } from './coverblock.js'
-import { pushBatchHistory, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
+import { pushBatchHistory, sameFigureLayoutState, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { findEmptyDraftTargets } from './preview-node-delete.js'
 import type { DocPreviewResult } from '../docgen.js'
 import { formatSectionDirectiveComment, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
@@ -123,14 +123,14 @@ export type ActiveEditBlockState = {
     seq: number
   }
 
-export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; activeEditBlockRef: { current: ActiveEditBlockState | null }; activeEditorFlushRef: { current: (() => void) | null }; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; conflictDraftKeysRef: { current: string[] }; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitleRef: { current: { nodeId: string; origTitle: string; draft: string } | null }; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; getOrigCleanNodeTitle: (nodeId: string) => string; headerFormLoadedRef: { current: boolean }; lastSaveNoteRef: { current: string }; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; openReqSeqRef: { current: number }; pendingDeleteIdsRef: { current: Set<string> }; pendingDraftSyncKeysRef: { current: Set<string> }; pendingDraftSyncTimerRef: any; pendingInlineScrollRef: { current: {
+export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; activeEditBlockRef: { current: ActiveEditBlockState | null }; activeEditorFlushRef: { current: (() => void) | null }; canvasRef: { current: HTMLDivElement | null }; captureExitAnchor: (preferredNodeId?: string) => void; conflictDraftKeysRef: { current: string[] }; data: (DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null; dataRef: any; draftsRef: { current: Record<string, InlineDraft> }; editingTitleRef: { current: { nodeId: string; origTitle: string; draft: string } | null }; flushEditingTitleSync: () => boolean; flushPendingDraftSync: () => void; frozenDraftRef: { current: { nodeId: string; blockIdx: number; md: string; blockCount: number } | null }; getOrigCleanNodeTitle: (nodeId: string) => string; getOrigFigureLayout: (nodeId: string) => FigureLayoutState; headerFormLoadedRef: { current: boolean }; lastSaveNoteRef: { current: string }; lastSelectionRef: { current: CachedTextSelection | null }; loadPreview: any; openReqSeqRef: { current: number }; pendingDeleteIdsRef: { current: Set<string> }; pendingDraftSyncKeysRef: { current: Set<string> }; pendingDraftSyncTimerRef: any; pendingFigureLayoutsRef: { current: Record<string, FigureLayoutState> }; pendingInlineScrollRef: { current: {
     nodeId: string
     scrollTop: number
     origClientY: number
     query: string
     tableHint?: FocusTableHint | null
-  } | null }; pendingTitlesRef: { current: Record<string, string> }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setConflictDraftKeys: (value: (string[]) | ((prev: string[]) => string[])) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditingTitle: (value: ({ nodeId: string; origTitle: string; draft: string } | null) | ((prev: { nodeId: string; origTitle: string; draft: string } | null) => { nodeId: string; origTitle: string; draft: string } | null)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setPendingDeleteIds: (value: (Set<string>) | ((prev: Set<string>) => Set<string>)) => void; setPendingTitles: (value: (Record<string, string>) | ((prev: Record<string, string>) => Record<string, string>)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: (PreviewSelBarState | null) | ((prev: PreviewSelBarState | null) => PreviewSelBarState | null)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: (key: string, nextMd: string, recordHistory?: boolean, deferCommit?: boolean) => void }) {
-  const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setViewMode, undoStackRef, updateDraftMd } = ctx
+  } | null }; pendingTitlesRef: { current: Record<string, string> }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setConflictDraftKeys: (value: (string[]) | ((prev: string[]) => string[])) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditingTitle: (value: ({ nodeId: string; origTitle: string; draft: string } | null) | ((prev: { nodeId: string; origTitle: string; draft: string } | null) => { nodeId: string; origTitle: string; draft: string } | null)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setPendingDeleteIds: (value: (Set<string>) | ((prev: Set<string>) => Set<string>)) => void; setPendingFigureLayouts: (value: (Record<string, FigureLayoutState>) | ((prev: Record<string, FigureLayoutState>) => Record<string, FigureLayoutState>)) => void; setPendingTitles: (value: (Record<string, string>) | ((prev: Record<string, string>) => Record<string, string>)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: (PreviewSelBarState | null) | ((prev: PreviewSelBarState | null) => PreviewSelBarState | null)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: (key: string, nextMd: string, recordHistory?: boolean, deferCommit?: boolean) => void }) {
+  const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, getOrigFigureLayout, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingFigureLayoutsRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingFigureLayouts, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setSelectedFigureId, setViewMode, undoStackRef, updateDraftMd } = ctx
 const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     const existing = draftsRef.current[nodeId]
     if (existing != null && existing.kind === 'node' && !existing.loading) return existing
@@ -220,6 +220,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     }
     const nextSeq = (openReqSeqRef.current += 1)
     setLoadingInlineNodeId('')
+    setSelectedFigureId('')
     setViewMode('edit')
     setActiveDraftKey(nodeId)
     setActiveEditBlock({ nodeId, blockIdx, caretOffset, tableCell, seq: nextSeq })
@@ -477,7 +478,10 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     const submittedTitles = Object.keys(pendingTitlesRef.current)
       .filter((nid) => !delSet.has(nid) && pendingTitlesRef.current[nid] !== getOrigCleanNodeTitle(nid))
       .map((nid) => ({ nodeId: nid, title: pendingTitlesRef.current[nid] }))
-    if (targets.length === 0 && submittedTitles.length === 0 && deleteIds.length === 0) {
+    const submittedFigureLayouts = Object.keys(pendingFigureLayoutsRef.current)
+      .filter((nid) => !delSet.has(nid) && !sameFigureLayoutState(pendingFigureLayoutsRef.current[nid], getOrigFigureLayout(nid)))
+      .map((nid) => ({ nodeId: nid, layout: { ...pendingFigureLayoutsRef.current[nid] } }))
+    if (targets.length === 0 && submittedTitles.length === 0 && submittedFigureLayouts.length === 0 && deleteIds.length === 0) {
       props.toast('暂无需要保存的改动')
       return true
     }
@@ -494,6 +498,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     }))
     const savedKeys = new Set<string>()
     const savedTitleIds = new Set<string>()
+    const savedFigureLayoutIds = new Set<string>()
     const savedSha1ByKey = new Map<string, string>()
     const removedIds = new Set<string>()
     const failedKeys = new Set<string>()
@@ -600,6 +605,31 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
         errors.push(t.title + '（修改标题）：' + (e instanceof Error ? e.message : String(e)))
       }
     }
+    for (const fig of submittedFigureLayouts) {
+      try {
+        const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/unit/edit', {
+          dialog: props.dir,
+          id: fig.nodeId,
+          fields: {
+            imageWidth: fig.layout.width ?? null,
+            imageAlign: fig.layout.align ?? null,
+            imageRotate: fig.layout.rotate ?? 0,
+          },
+        })
+        if (j.ok !== true) {
+          failedKeys.add('figure:' + fig.nodeId)
+          const st = dataRef.current?.nodeStates[fig.nodeId]
+          errors.push((st?.title ?? fig.nodeId) + '（图节点排版）：' + String(j.error ?? '保存失败'))
+          continue
+        }
+        savedFigureLayoutIds.add(fig.nodeId)
+        if (!savedKeys.has(fig.nodeId) && !savedTitleIds.has(fig.nodeId)) savedCount += 1
+      } catch (e) {
+        failedKeys.add('figure:' + fig.nodeId)
+        const st = dataRef.current?.nodeStates[fig.nodeId]
+        errors.push((st?.title ?? fig.nodeId) + '（图节点排版）：' + (e instanceof Error ? e.message : String(e)))
+      }
+    }
     if (deleteIds.length > 0 && failedKeys.size === 0) {
       try {
         const j = await apiPost<{
@@ -639,12 +669,21 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       if (savedTitleIds.has(nid) && val === submittedTitleById.get(nid)) continue
       nextPendingTitles[nid] = val
     }
+    const submittedFigureById = new Map<string, FigureLayoutState>()
+    for (const f of submittedFigureLayouts) submittedFigureById.set(f.nodeId, f.layout)
+    const nextPendingFigureLayouts: Record<string, FigureLayoutState> = {}
+    for (const [nid, val] of Object.entries(pendingFigureLayoutsRef.current)) {
+      if (removedIds.has(nid)) continue
+      if (savedFigureLayoutIds.has(nid) && sameFigureLayoutState(val, submittedFigureById.get(nid))) continue
+      nextPendingFigureLayouts[nid] = val
+    }
 
     const reconciled = reconcilePartialSaveDraftsAndHistory({
       drafts: draftsRef.current,
       submittedSnapshots,
       savedKeys,
       savedTitleIds,
+      savedFigureLayoutIds,
       savedSha1ByKey,
       removedIds,
       undoStack: undoStackRef.current,
@@ -652,9 +691,13 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     })
 
     if (failedKeys.size === 0 && !deleteFailed) {
-      const hasMidFlightChanges = Object.keys(reconciled.nextDrafts).length > 0 || Object.keys(nextPendingTitles).length > 0
+      const hasMidFlightChanges = Object.keys(reconciled.nextDrafts).length > 0
+        || Object.keys(nextPendingTitles).length > 0
+        || Object.keys(nextPendingFigureLayouts).length > 0
       pendingTitlesRef.current = hasMidFlightChanges ? nextPendingTitles : {}
       setPendingTitles(hasMidFlightChanges ? nextPendingTitles : {})
+      pendingFigureLayoutsRef.current = hasMidFlightChanges ? nextPendingFigureLayouts : {}
+      setPendingFigureLayouts(hasMidFlightChanges ? nextPendingFigureLayouts : {})
       if (!hasMidFlightChanges) {
         captureExitAnchor(activeDraftKey)
         frozenDraftRef.current = null
@@ -691,6 +734,8 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     } else {
       pendingTitlesRef.current = nextPendingTitles
       setPendingTitles(nextPendingTitles)
+      pendingFigureLayoutsRef.current = nextPendingFigureLayouts
+      setPendingFigureLayouts(nextPendingFigureLayouts)
       draftsRef.current = reconciled.nextDrafts
       setDrafts(reconciled.nextDrafts)
       if (activeDraftKey !== '' && reconciled.nextDrafts[activeDraftKey] == null) {
@@ -700,7 +745,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
           setActiveEditBlock(null)
         }
       }
-      if (savedCount > 0 || removedCount > 0 || savedTitleIds.size > 0 || reconciled.historyChanged) {
+      if (savedCount > 0 || removedCount > 0 || savedTitleIds.size > 0 || savedFigureLayoutIds.size > 0 || reconciled.historyChanged) {
         undoStackRef.current = reconciled.nextUndoStack
         redoStackRef.current = reconciled.nextRedoStack
         setHistVer((v) => v + 1)
@@ -716,7 +761,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       }
     }
     setSavingAll(false)
-    if (savedCount > 0 || removedCount > 0 || savedTitleIds.size > 0) {
+    if (savedCount > 0 || removedCount > 0 || savedTitleIds.size > 0 || savedFigureLayoutIds.size > 0) {
       await loadPreview(true)
       props.onRefresh()
     }
@@ -742,7 +787,10 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     const titleTargetIds = Object.keys(pendingTitlesRef.current).filter(
       (nid) => !delSet.has(nid) && pendingTitlesRef.current[nid] !== getOrigCleanNodeTitle(nid),
     )
-    if (targets.length === 0 && titleTargetIds.length === 0 && delSet.size === 0) {
+    const figureTargetIds = Object.keys(pendingFigureLayoutsRef.current).filter(
+      (nid) => !delSet.has(nid) && !sameFigureLayoutState(pendingFigureLayoutsRef.current[nid], getOrigFigureLayout(nid)),
+    )
+    if (targets.length === 0 && titleTargetIds.length === 0 && figureTargetIds.length === 0 && delSet.size === 0) {
       if (opts?.closeAfter === true) {
         setCloseGuardOpen(false)
         props.onClose()
@@ -862,6 +910,9 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     setEditingTitle(null)
     pendingTitlesRef.current = {}
     setPendingTitles({})
+    pendingFigureLayoutsRef.current = {}
+    setPendingFigureLayouts({})
+    setSelectedFigureId('')
     setActiveEditBlock(null)
     draftsRef.current = {}
     setDrafts({})

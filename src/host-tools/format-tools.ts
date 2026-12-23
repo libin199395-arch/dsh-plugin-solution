@@ -45,7 +45,7 @@ import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import type { Board } from '../schema.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { withLock } from '../store.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import { hostAssetRootOf, type HostToolsDeps } from './shared.js'
 
 const FORMAT_NAME_MAX_LEN = 80
@@ -943,6 +943,7 @@ export async function handleProjectFormatAction(
     },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('edit_format', projectDir),
   )
 
   const changeParts: string[] = []

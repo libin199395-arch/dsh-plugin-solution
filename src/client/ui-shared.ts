@@ -13,6 +13,22 @@ import { fileDataUrl, fmtLocal, type Node, Sheet, uploadFormMaterial } from './u
 import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel } from './unit-library-preset.js'
 
 export {
+  detectLocalOsStyle,
+  extractProjectsSlug,
+  isForeignOsPath,
+  isPosixAbsPath,
+  isWinDrivePath,
+  isWinUncPath,
+  normalizeProjPath,
+  projFolderBase,
+  resolveLocalProjectDir,
+  sameProjDir,
+} from './project-path.js'
+export type {
+  LocalProjectRef,
+  ResolveLocalProjectDirOptions,
+} from './project-path.js'
+export {
   AlertBanner,
   ConfirmDialog,
   DEFAULT_NODE_FORMAT_PROMPT,

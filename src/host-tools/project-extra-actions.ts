@@ -40,7 +40,7 @@ import {
 import { appendEvent, load, save, withLock } from '../store.js'
 import { normalizeNodePromptMarkdown } from '../template.js'
 import { archiveVersion } from '../versions.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   collectModuleTasks,
   headingNumOf,
@@ -631,6 +631,7 @@ export async function handleProjectExtraAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('edit_deliverable', projectDir, unit.id),
     )
     if (!guard.ok) {
       const ops: string[] = []
@@ -773,6 +774,7 @@ export async function handleProjectExtraAction(
       { projectDir, deliverableId: unit.id, slotKey },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('generate_deliverable', projectDir, unit.id, slotKey || '*'),
     )
     if (!guard.ok) {
       const scopeDesc = slotKey !== ''
@@ -1213,6 +1215,7 @@ export async function handleProjectExtraAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('add_unit', projectDir, parentId ?? 'root', title),
     )
 
     const positionLabel = isPrepend
@@ -1368,7 +1371,7 @@ export async function handleProjectExtraAction(
           } catch (e) {
             return { ok: false, error: `写入节点「${taskNode.title}」初始正文失败：${e instanceof Error ? e.message : String(e)}` }
           }
-          const arch = archiveVersion(projectDir, taskNode, 'manual', 0, { note: '新建节点初始正文' })
+          const arch = archiveVersion(projectDir, taskNode, 'ai', 0, { note: '新建节点初始正文' })
           if (!arch.ok) {
             return { ok: false, error: `归档节点「${taskNode.title}」初始正文版本失败：${String(arch.error)}` }
           }
@@ -1381,14 +1384,14 @@ export async function handleProjectExtraAction(
           taskNode.lastReject = null
           taskNode.updatedAt = at
           taskNode.evidence = Array.isArray(taskNode.evidence) ? taskNode.evidence : []
-          taskNode.evidence.push({ check: 'file', path: taskNode.output ?? '', ok: true, at, note: 'manual · ' + String(bytes) + 'B' })
+          taskNode.evidence.push({ check: 'file', path: taskNode.output ?? '', ok: true, at, note: 'ai · ' + String(bytes) + 'B' })
           pendingEvents.push({
             kind: 'unit_version',
             id: taskNode.id,
             n: arch.n,
-            outcome: 'manual',
+            outcome: 'ai',
             unchanged: arch.unchanged,
-            via: 'host-tool',
+            via: 'create-node',
           })
         }
         return { ok: true }
@@ -1578,6 +1581,7 @@ export async function handleProjectExtraAction(
     { projectDir, unitId: target.id, deps: resolvedIds },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('update_unit_deps', projectDir, target.id),
   )
   if (!guard.ok) {
     const oldDeps = Array.isArray(target.deps) ? target.deps : []

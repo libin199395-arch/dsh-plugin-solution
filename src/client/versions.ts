@@ -19,29 +19,16 @@ import {
 } from './dshm-file.js'
 import { resolveCompareVersionChange } from './workbench-history.js'
 export { resolveCompareVersionChange } from './workbench-history.js'
-import {
-  compareRichRuns,
-  compareTexts,
-  diffSegments,
-  extractBlockFmtDiff,
-  type RedlineBlock,
-  type RedlineResult,
-  type RedlineStats,
-  type RichDiffRun,
-} from './redline.js'
+import { RedlineView } from './redline-render.js'
+export { RedlineView, type RedlineVersionOption, type RedlineViewProps } from './redline-render.js'
 import {
   ArtPreview,
   contentMediaUrl,
   localizeInfoList,
-  splitPipeRow,
 } from './mdview.js'
-import {
-  parseInlineRichRuns,
-} from './doc-render.js'
-import { ArtifactEditModal } from './artifact-edit.js'
-import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, UiIcon, useMobileNarrow, type Mod } from './ui-shared.js'
+import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, useMobileNarrow, type Mod } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
-import { VersionDiffModalHeader, useMediaQueryMatch } from './version-diff-header.js'
+import { useMediaQueryMatch } from './version-diff-header.js'
 import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem, orderedModChildren } from '../headingnum.js'
 import {
   computeModTreeFoldState, getModTreeFoldLabels, stepCollapseModTree, stepExpandModTree,
@@ -55,7 +42,6 @@ import {
   findUnarchivedImageRels,
   fmtVersionAt as fmtAt,
   fmtVersionBytes as fmtBytes,
-  hasImageMediaSha1Diff,
   ImageCompareLightbox,
   isPreviewableImageOutput,
   renderFullscreenSvgIcon,
@@ -73,7 +59,6 @@ import {
 } from './version-cover-preview.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { splitPendingTips } from '../pendingtips.js'
-import { isTableSeparatorCells } from '../tablemerge.js'
 
 interface NodeStat {
   id: string
@@ -105,8 +90,16 @@ interface Overview {
 }
 
 interface VersionRow { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string; coverId?: string; coverName?: string; assetCount?: number; mediaSnapshots?: VersionMediaSnapItem[] }
-interface VersionList { ok?: boolean; error?: string; output?: string; isFile?: boolean; isForm?: boolean; isCover?: boolean; current?: number; confirmed?: number | null; versions?: VersionRow[] }
+interface VersionList { ok?: boolean; id?: string; error?: string; output?: string; isFile?: boolean; isForm?: boolean; isCover?: boolean; current?: number; confirmed?: number | null; versions?: VersionRow[] }
 interface TextResp { ok?: boolean; error?: string; text?: string; n?: number }
+
+export interface VersionsInitialCompareReq {
+  seq: number
+  nodeId: string
+  fromVersion?: number
+  toVersion?: number
+  changedUnits?: Array<{ unitId: string; fromVersion?: number; toVersion?: number }>
+}
 
 export interface VersionsPageProps {
   dir: string
@@ -118,6 +111,8 @@ export interface VersionsPageProps {
   headingNums?: { tree?: Record<string, string>; detail?: Record<string, string> }
   /** 可选：打开时自动定位并选中的节点 ID（如从节点详情页「版本管理」进入） */
   initialNodeId?: string
+  /** 可选：打开时直接拉起指定节点 vA→vB 版本对比请求（支持批量变更节点筛选与逐节连看） */
+  initialCompareReq?: VersionsInitialCompareReq | null
   /** 可选：回滚或右侧直接编辑归档新版本后通知外层刷新主看板与节点正文 */
   onContentChanged?: () => void
   /** 可选：外部透传的当前项目生效格式（缺省自动按 dir 加载并监听格式切换） */
@@ -153,799 +148,6 @@ export function writeVersionsFullscreenPref(
   } catch { /* 隐私模式忽略 */ }
 }
 
-export interface RedlineVersionOption {
-  n: number
-  label: string
-}
-
-export interface RedlineViewProps {
-  left: string
-  right: string
-  leftLabel?: string
-  rightLabel?: string
-  /** 可选：当前节点全部版本选项，传入后在左右列头自动渲染版本下拉与 ⇄ 互换按钮 */
-  versionOptions?: ReadonlyArray<RedlineVersionOption>
-  leftVersion?: number
-  rightVersion?: number
-  onChangeLeft?: (n: number) => void
-  onChangeRight?: (n: number) => void
-  onSwap?: () => void
-  compareBusy?: boolean
-  /** 当前项目生效格式（缺省且传了 dir 时自动通过 doc-render.loadEffectiveFormat 加载） */
-  docFormat?: DocFormatRecord | null
-  /** 项目目录（加载生效格式 / 渲染图片 / 直接编辑保存用） */
-  dir?: string
-  /** 节点 ID（与 canEditRight 配合用于呼出全站统一 ArtifactEditModal 编辑并归档新版本） */
-  nodeId?: string
-  /** 可选：节点标题（供 ArtifactEditModal 标题与副标题展示） */
-  nodeTitle?: string
-  /** 可选：节点真实章节编号（供 ArtifactEditModal 计算图/表真实编号） */
-  chapterNum?: string
-  /** 是否允许在顶栏开启「编辑」（仅当右侧为当前最新版本且非文件/表单节点时传入 true） */
-  canEditRight?: boolean
-  /** 可选：右侧当前最新版本的磁盘基线 SHA-1（供编辑弹窗做乐观锁防覆盖） */
-  rightSha1?: string
-  toast?: (s: string) => void
-  /** 右侧直接编辑保存成功后的回调 */
-  onRightSaved?: (res: { text: string; n?: number; unchanged?: boolean }) => void
-  /** 右侧内嵌 SVG 编辑保存成功后的回调（用于刷新节点版本号与版本列表） */
-  onMediaSaved?: () => void
-  /** 右侧未保存编辑状态变化回调（向上同步 editingRight && dirty） */
-  onDirtyChange?: (dirty: boolean) => void
-  /** 命令式防呆拦截句柄：供外层弹窗的遮罩点击 / Esc / 版本切换统一走未保存确认 */
-  guardRef?: { current: { requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean } | null }
-  /** 紧凑单行弹窗标题栏：传入后将标题、差异统计与操作按钮合一，省去独立顶栏 */
-  modalHeader?: { title: unknown; sub?: unknown; onClose: () => void; fullscreen?: boolean; onToggleFullscreen?: () => void }
-  /** 嵌入左列列头的自定义控件（如版本选择下拉 + 互换按钮） */
-  leftHeadExtra?: unknown
-  /** 嵌入右列列头的自定义控件（如版本选择下拉） */
-  rightHeadExtra?: unknown
-  /** 可选：左右列历史版本图片 URL 解析器与指纹表（章节对比时按左右快照渲染并识别同路径图面变更） */
-  leftResolveImageSrc?: (rel: string) => string
-  rightResolveImageSrc?: (rel: string) => string
-  leftMediaSha1Map?: ReadonlyMap<string, string>
-  rightMediaSha1Map?: ReadonlyMap<string, string>
-  /** 可选：点击对比弹窗内的图像时放大预览原图 */
-  onPreviewImage?: (src: string) => void
-  /** 可选：点击左右配对图片任一侧时弹出全屏双图同步对比灯箱 */
-  onCompareImagePair?: (pair: ImageComparePair) => void
-  /** 可选：历史旧版缺少插图快照时的温和诚实提示 */
-  mediaNotice?: string
-}
-
-type ParsedDiffLine =
-  | { kind: 'h'; level: number; body: string }
-  | { kind: 'caption'; tag: '表' | '图'; body: string }
-  | { kind: 'image'; alt: string; path: string }
-  | { kind: 'table-sep' }
-  | { kind: 'table-row'; cells: string[] }
-  | { kind: 'p'; body: string }
-
-function parseDiffLine(line: string): ParsedDiffLine {
-  const clean = extractBlockFmtDiff(line, '').leftBody
-  const t = clean.trim()
-  const im = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/.exec(t)
-  if (im != null) return { kind: 'image', alt: im[1], path: im[2] }
-  const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(t)
-  if (cap != null) return { kind: 'caption', tag: cap[1] as '表' | '图', body: cap[2].trim() }
-  const hm = /^(#{1,6})\s+(.+?)\s*#*$/.exec(t)
-  if (hm != null) return { kind: 'h', level: hm[1].length, body: hm[2] }
-  if (t.includes('|') && (t.startsWith('|') || t.endsWith('|') || t.split('|').length >= 3)) {
-    const cells = splitPipeRow(t)
-    if (cells.length >= 2 && isTableSeparatorCells(cells)) return { kind: 'table-sep' }
-    if (cells.length >= 2) return { kind: 'table-row', cells }
-  }
-  return { kind: 'p', body: clean }
-}
-
-function blockKindLabel(parsed: ParsedDiffLine): string {
-  if (parsed.kind === 'h') {
-    const cn = ['', '一级标题', '二级标题', '三级标题', '四级标题', '五级标题', '六级标题']
-    return cn[Math.min(6, Math.max(1, parsed.level))] ?? ('标题 ' + String(parsed.level))
-  }
-  if (parsed.kind === 'caption') return parsed.tag + '注'
-  if (parsed.kind === 'image') return '图片'
-  if (parsed.kind === 'table-row') return '表格'
-  return '正文'
-}
-
-function renderRichDiffRuns(runs: RichDiffRun[], keyPrefix: string): unknown {
-  if (runs.length === 0) return ''
-  return runs.map((r, i) => {
-    const k = keyPrefix + '-' + String(i)
-    let node: unknown = r.text
-    if (r.strike === true) node = h('s', { key: k + 's' }, node)
-    if (r.underline === true) node = h('u', { key: k + 'u' }, node)
-    if (r.italic === true) node = h('em', { key: k + 'i' }, node)
-    if (r.bold === true) node = h('strong', { key: k + 'b' }, node)
-    if (r.color != null && r.color !== '' && (r.diff === 'same' || r.diff === 'fmt')) {
-      node = h('span', { key: k + 'c', style: { color: r.color } }, node)
-    }
-    if (r.diff === 'del') return h('span', { className: 'sw-rl-delto', key: k }, node)
-    if (r.diff === 'ins') return h('span', { className: 'sw-rl-insto', key: k }, node)
-    if (r.diff === 'fmt') return h('span', { className: 'sw-rl-fmt', key: k, title: r.fmtDesc ?? '格式变更' }, node)
-    return h('span', { key: k }, node)
-  })
-}
-
-function diffLineKindClass(parsed: ParsedDiffLine): string {
-  if (parsed.kind === 'h') return 'is-h is-h' + String(Math.min(6, parsed.level))
-  return 'is-' + parsed.kind
-}
-
-function renderSingleRenderedLine(
-  parsed: ParsedDiffLine,
-  diffMode: 'same' | 'del' | 'ins',
-  dir: string | undefined,
-  keyPrefix: string,
-  resolveImg?: (rel: string) => string,
-  onPreviewImage?: (src: string) => void,
-  imgTitle?: string,
-): unknown {
-  if (parsed.kind === 'image') {
-    const src = dir != null && dir !== ''
-      ? (resolveImg != null ? resolveImg(parsed.path) : contentMediaUrl(dir, parsed.path))
-      : ''
-    return h('div', { className: 'sw-rl-imgbox' },
-      src !== ''
-        ? h('img', {
-          className: 'sw-rl-img',
-          src,
-          alt: parsed.alt,
-          loading: 'lazy',
-          title: onPreviewImage != null ? (imgTitle ?? '点击放大查看原图') : undefined,
-          style: onPreviewImage != null ? { cursor: 'zoom-in' } : undefined,
-          onClick: onPreviewImage != null ? () => onPreviewImage(src) : undefined,
-        })
-        : null,
-      h('span', { className: 'sw-rl-imgcap' }, (parsed.alt !== '' ? parsed.alt : parsed.path)),
-    )
-  }
-  if (parsed.kind === 'table-row') {
-    return h('div', {
-      className: 'sw-rl-tblrow',
-      style: { gridTemplateColumns: 'repeat(' + String(parsed.cells.length) + ', minmax(0, 1fr))' },
-    },
-      parsed.cells.map((cell, ci) => {
-        const runs = parseInlineRichRuns(cell).map((r) => ({ ...r, diff: diffMode }))
-        return h('div', {
-          className: 'sw-rl-tblcell',
-          key: keyPrefix + '-c' + String(ci),
-        }, renderRichDiffRuns(runs, keyPrefix + '-c' + String(ci)))
-      }),
-    )
-  }
-  const body = parsed.kind === 'table-sep' ? '' : parsed.body
-  const runs = parseInlineRichRuns(body).map((r) => ({ ...r, diff: diffMode }))
-  return renderRichDiffRuns(runs, keyPrefix)
-}
-
-type PreparedDiffItem =
-  | { kind: 'same'; key: string; lp: ParsedDiffLine; rp: ParsedDiffLine }
-  | { kind: 'del'; key: string; diffIdx: number; lp: ParsedDiffLine }
-  | { kind: 'ins'; key: string; diffIdx: number; rp: ParsedDiffLine }
-  | {
-    kind: 'replace-table'
-    key: string
-    diffIdx: number
-    colCount: number
-    leftCells: RichDiffRun[][]
-    rightCells: RichDiffRun[][]
-    fmtDesc: string
-  }
-  | {
-    kind: 'replace-rich'
-    key: string
-    diffIdx: number
-    lp: ParsedDiffLine
-    rp: ParsedDiffLine
-    leftRuns: RichDiffRun[]
-    rightRuns: RichDiffRun[]
-    kindChanged: boolean
-    kindDesc: string
-    fmtDesc: string
-  }
-  | {
-    kind: 'replace-fallback'
-    key: string
-    diffIdx: number
-    lp: ParsedDiffLine | null
-    rp: ParsedDiffLine | null
-    fmtDesc: string
-  }
-
-/** 左右两列渲染对照视图：红/蓝差异高亮，支持呼出全站唯一 `ArtifactEditModal` 编辑当前最新版本并归档刷新 */
-export function RedlineView(props: RedlineViewProps): unknown {
-  const canEdit = props.canEditRight === true && props.dir != null && props.dir !== '' && props.nodeId != null && props.nodeId !== ''
-  const [showSame, setShowSame] = useState(true)
-  const [editModalOpen, setEditModalOpen] = useState(false)
-  const [activeDiffIdx, setActiveDiffIdx] = useState(-1)
-  const bodyRef = useRef<HTMLDivElement | null>(null)
-
-  // 切换版本或关闭可编辑资格时收起编辑弹窗
-  useEffect(() => {
-    setEditModalOpen(false)
-  }, [props.rightLabel, props.nodeId, canEdit])
-
-  useEffect(() => {
-    setActiveDiffIdx(-1)
-  }, [props.left, props.right])
-
-  const res = useMemo<RedlineResult>(() => compareTexts(props.left, props.right), [props.left, props.right])
-
-  // 在渲染与顶部统计前做最终真实差异校核：仅保留文字增删 / 行内样式 / 块类型变化 / 块级样式变化，确保统计与界面高亮 100% 严格一致
-  const prepared = useMemo(() => {
-    const items: PreparedDiffItem[] = []
-    const nextStats: RedlineStats = {
-      changed: 0,
-      removed: 0,
-      added: 0,
-      replaced: 0,
-      same: 0,
-      approximate: res.stats.approximate,
-    }
-    let diffCount = 0
-
-    res.blocks.forEach((blk: RedlineBlock, i: number) => {
-      if (blk.kind === 'same') {
-        const len = Math.max(blk.left.length, blk.right.length, 1)
-        let blockSame = 0
-        let blockReplaced = 0
-        for (let k = 0; k < len; k += 1) {
-          const lp = parseDiffLine(blk.left[k] ?? '')
-          const rp = parseDiffLine(blk.right[k] ?? '')
-          if (lp.kind === 'table-sep' && rp.kind === 'table-sep') continue
-          if (lp.kind === 'image' && rp.kind === 'image' && hasImageMediaSha1Diff(lp.path, props.leftMediaSha1Map, props.rightMediaSha1Map)) {
-            items.push({ kind: 'replace-fallback', key: 'imgchg-' + String(i) + '-' + String(k), diffIdx: diffCount, lp, rp, fmtDesc: '图像内容已更新' })
-            diffCount += 1
-            blockReplaced += 1
-          } else {
-            items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
-            blockSame += 1
-          }
-        }
-        if (blockReplaced > 0) {
-          nextStats.replaced += blockReplaced
-          nextStats.changed += blockReplaced
-        }
-        if (blockSame > 0) nextStats.same += 1
-        return
-      }
-      if (blk.kind === 'del') {
-        let blockRows = 0
-        blk.left.forEach((p, k) => {
-          const lp = parseDiffLine(p)
-          if (lp.kind === 'table-sep') return
-          items.push({ kind: 'del', key: 'dl-' + String(i) + '-' + String(k), diffIdx: diffCount, lp })
-          diffCount += 1
-          blockRows += 1
-        })
-        if (blockRows > 0) {
-          nextStats.removed += blockRows
-          nextStats.changed += 1
-        }
-        return
-      }
-      if (blk.kind === 'ins') {
-        let blockRows = 0
-        blk.right.forEach((p, k) => {
-          const rp = parseDiffLine(p)
-          if (rp.kind === 'table-sep') return
-          items.push({ kind: 'ins', key: 'in-' + String(i) + '-' + String(k), diffIdx: diffCount, rp })
-          diffCount += 1
-          blockRows += 1
-        })
-        if (blockRows > 0) {
-          nextStats.added += blockRows
-          nextStats.changed += 1
-        }
-        return
-      }
-      // replace
-      const len = Math.max(blk.left.length, blk.right.length, 1)
-      let replacedRows = 0
-      let sameRows = 0
-      for (let k = 0; k < len; k += 1) {
-        const lt = blk.left[k]
-        const rt = blk.right[k]
-        const lp = lt != null ? parseDiffLine(lt) : null
-        const rp = rt != null ? parseDiffLine(rt) : null
-        if (lp?.kind === 'table-sep' && rp?.kind === 'table-sep') continue
-        const fmtDesc = lt != null && rt != null ? extractBlockFmtDiff(lt, rt).fmtDesc : ''
-
-        if (lp != null && rp != null && lp.kind === 'table-row' && rp.kind === 'table-row') {
-          const colCount = Math.max(lp.cells.length, rp.cells.length)
-          const leftCells: RichDiffRun[][] = []
-          const rightCells: RichDiffRun[][] = []
-          let hasCellDiff = lp.cells.length !== rp.cells.length
-          for (let ci = 0; ci < colCount; ci += 1) {
-            const lc = lp.cells[ci] ?? ''
-            const rc = rp.cells[ci] ?? ''
-            const lRuns = parseInlineRichRuns(lc)
-            const rRuns = parseInlineRichRuns(rc)
-            const lClean = lRuns.map((x) => x.text).join('')
-            const rClean = rRuns.map((x) => x.text).join('')
-            const segs = diffSegments(lClean, rClean)
-            const cmpRuns = compareRichRuns(lRuns, rRuns, segs)
-            if (segs.some((s) => s.kind !== 'same') || cmpRuns.hasFormatDiff) hasCellDiff = true
-            leftCells.push(cmpRuns.left)
-            rightCells.push(cmpRuns.right)
-          }
-          if (!hasCellDiff && fmtDesc === '') {
-            items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
-            sameRows += 1
-          } else {
-            items.push({
-              kind: 'replace-table',
-              key: 'rp-' + String(i) + '-' + String(k),
-              diffIdx: diffCount,
-              colCount,
-              leftCells,
-              rightCells,
-              fmtDesc,
-            })
-            diffCount += 1
-            replacedRows += 1
-          }
-          continue
-        }
-
-        if (
-          lp != null && rp != null &&
-          lp.kind !== 'image' && rp.kind !== 'image' &&
-          lp.kind !== 'table-row' && rp.kind !== 'table-row' &&
-          lp.kind !== 'table-sep' && rp.kind !== 'table-sep'
-        ) {
-          const lRuns = parseInlineRichRuns(lp.body)
-          const rRuns = parseInlineRichRuns(rp.body)
-          const lClean = lRuns.map((x) => x.text).join('')
-          const rClean = rRuns.map((x) => x.text).join('')
-          const segs = diffSegments(lClean, rClean)
-          const cmpRuns = compareRichRuns(lRuns, rRuns, segs)
-          const hasTextDiff = segs.some((s) => s.kind !== 'same')
-          const kindChanged = lp.kind !== rp.kind || (lp.kind === 'h' && rp.kind === 'h' && lp.level !== rp.level)
-          const hasRealDiff = hasTextDiff || cmpRuns.hasFormatDiff || kindChanged || fmtDesc !== ''
-          if (!hasRealDiff) {
-            items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
-            sameRows += 1
-          } else {
-            const kindDesc = kindChanged ? ('格式变更：' + blockKindLabel(lp) + ' → ' + blockKindLabel(rp)) : ''
-            items.push({
-              kind: 'replace-rich',
-              key: 'rp-' + String(i) + '-' + String(k),
-              diffIdx: diffCount,
-              lp,
-              rp,
-              leftRuns: cmpRuns.left,
-              rightRuns: cmpRuns.right,
-              kindChanged,
-              kindDesc,
-              fmtDesc,
-            })
-            diffCount += 1
-            replacedRows += 1
-          }
-          continue
-        }
-
-        const imgMediaChanged = lp != null && rp != null && lp.kind === 'image' && rp.kind === 'image'
-          && hasImageMediaSha1Diff(lp.path, props.leftMediaSha1Map, props.rightMediaSha1Map)
-        if (lp != null && rp != null && lp.kind === 'image' && rp.kind === 'image' && lp.path === rp.path && lp.alt === rp.alt && fmtDesc === '' && !imgMediaChanged) {
-          items.push({ kind: 'same', key: 'sm-' + String(i) + '-' + String(k), lp, rp })
-          sameRows += 1
-          continue
-        }
-
-        items.push({
-          kind: 'replace-fallback',
-          key: 'rp-' + String(i) + '-' + String(k),
-          diffIdx: diffCount,
-          lp,
-          rp,
-          fmtDesc: imgMediaChanged ? (fmtDesc !== '' ? fmtDesc + ' · 图像内容已更新' : '图像内容已更新') : fmtDesc,
-        })
-        diffCount += 1
-        replacedRows += 1
-      }
-      if (replacedRows > 0) {
-        nextStats.replaced += replacedRows
-        nextStats.changed += 1
-      } else if (sameRows > 0) {
-        nextStats.same += sameRows
-      }
-    })
-
-    return { items, stats: nextStats, diffCount }
-  }, [res, props.leftMediaSha1Map, props.rightMediaSha1Map])
-
-  const stats = prepared.stats
-  const diffCount = prepared.diffCount
-  const summary = stats.changed === 0
-    ? '两版内容一致'
-    : '+' + String(stats.added) + ' 段新增 · −' + String(stats.removed) + ' 段删除 · ' + String(stats.replaced) + ' 段修改 · ' + String(stats.same) + ' 段未变'
-
-  const jumpToDiff = (delta: -1 | 1): void => {
-    if (diffCount <= 0) return
-    const nextIdx = activeDiffIdx < 0
-      ? (delta > 0 ? 0 : diffCount - 1)
-      : (activeDiffIdx + delta + diffCount) % diffCount
-    setActiveDiffIdx(nextIdx)
-    const root = bodyRef.current
-    if (root == null) return
-    const cells = root.querySelectorAll<HTMLElement>('[data-diff-idx="' + String(nextIdx) + '"]')
-    if (cells.length === 0) return
-    let target: HTMLElement | null = null
-    for (const cell of cells) {
-      const hit = cell.querySelector<HTMLElement>('.sw-rl-delto, .sw-rl-insto, .sw-rl-fmt, .sw-rl-fmt-tag')
-      if (hit != null) { target = hit; break }
-    }
-    if (target == null) {
-      for (const cell of cells) {
-        if (!cell.classList.contains('empty')) { target = cell; break }
-      }
-    }
-    const scrollTarget = target ?? cells[0]
-    if (scrollTarget != null && typeof scrollTarget.scrollIntoView === 'function') {
-      scrollTarget.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
-    }
-  }
-
-  const guardApiRef = useRef<{ requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean }>({
-    requestClose: () => {},
-    requestSwitch: (run) => { run() },
-    isDirty: () => false,
-  })
-  guardApiRef.current.requestClose = () => {
-    if (editModalOpen) return
-    props.modalHeader?.onClose?.()
-  }
-  guardApiRef.current.requestSwitch = (run: () => void) => {
-    if (editModalOpen) return
-    run()
-  }
-  guardApiRef.current.isDirty = () => false
-  useEffect(() => {
-    props.onDirtyChange?.(false)
-  }, [props.onDirtyChange])
-  useEffect(() => {
-    if (props.guardRef == null) return
-    props.guardRef.current = guardApiRef.current
-    return () => {
-      if (props.guardRef != null && props.guardRef.current === guardApiRef.current) {
-        props.guardRef.current = null
-      }
-    }
-  }, [props.guardRef])
-
-  const rows: unknown[] = []
-  let sameRun = 0
-  const flushSame = (key: number): void => {
-    if (sameRun <= 0) return
-    if (!showSame) {
-      rows.push(h('button', {
-        type: 'button',
-        className: 'sw-rl-samebar',
-        key: 's' + String(key),
-        onClick: () => setShowSame(true),
-      }, '⋯ ' + String(sameRun) + ' 段未变（点击展开原文）'))
-    }
-    sameRun = 0
-  }
-
-  const pairImgAction = (lp: ParsedDiffLine | null, rp: ParsedDiffLine | null, changed: boolean): { onClick?: (src: string) => void; tip?: string } => {
-    if (props.onCompareImagePair != null && lp?.kind === 'image' && rp?.kind === 'image' && props.dir != null && props.dir !== '') {
-      const leftSrc = props.leftResolveImageSrc != null ? props.leftResolveImageSrc(lp.path) : contentMediaUrl(props.dir, lp.path)
-      const rightSrc = props.rightResolveImageSrc != null ? props.rightResolveImageSrc(rp.path) : contentMediaUrl(props.dir, rp.path)
-      if (leftSrc !== '' && rightSrc !== '') {
-        return {
-          tip: '点击双图同步放大对比',
-          onClick: () => props.onCompareImagePair!({
-            leftSrc, rightSrc, leftLabel: props.leftLabel ?? '旧版', rightLabel: props.rightLabel ?? '新版',
-            title: rp.alt || lp.alt || rp.path, changed,
-          }),
-        }
-      }
-    }
-    return { onClick: props.onPreviewImage }
-  }
-
-  prepared.items.forEach((item, idx) => {
-    if (item.kind === 'same') {
-      sameRun += 1
-      if (showSame) {
-        const imgAct = pairImgAction(item.lp, item.rp, false)
-        rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-          h('div', {
-            className: 'sw-rl-cell left same ' + diffLineKindClass(item.lp),
-          }, renderSingleRenderedLine(item.lp, 'same', props.dir, item.key + '-l', props.leftResolveImageSrc, imgAct.onClick, imgAct.tip)),
-          h('div', {
-            className: 'sw-rl-cell right same ' + diffLineKindClass(item.rp),
-          }, renderSingleRenderedLine(item.rp, 'same', props.dir, item.key + '-r', props.rightResolveImageSrc, imgAct.onClick, imgAct.tip)),
-        ))
-      }
-      return
-    }
-    flushSame(idx)
-    const activeCls = activeDiffIdx === item.diffIdx ? ' is-jump-active' : ''
-    const diffAttr = String(item.diffIdx)
-
-    if (item.kind === 'del') {
-      rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-        h('div', {
-          className: 'sw-rl-cell left del ' + diffLineKindClass(item.lp) + activeCls,
-          'data-diff-idx': diffAttr,
-        }, renderSingleRenderedLine(item.lp, 'del', props.dir, item.key, props.leftResolveImageSrc, props.onPreviewImage)),
-        h('div', {
-          className: 'sw-rl-cell right empty' + activeCls,
-          'data-diff-idx': diffAttr,
-          'aria-hidden': 'true',
-        }),
-      ))
-      return
-    }
-    if (item.kind === 'ins') {
-      rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-        h('div', {
-          className: 'sw-rl-cell left empty' + activeCls,
-          'data-diff-idx': diffAttr,
-          'aria-hidden': 'true',
-        }),
-        h('div', {
-          className: 'sw-rl-cell right ins ' + diffLineKindClass(item.rp) + activeCls,
-          'data-diff-idx': diffAttr,
-        }, renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key, props.rightResolveImageSrc, props.onPreviewImage)),
-      ))
-      return
-    }
-    if (item.kind === 'replace-table') {
-      const gridStyle = { gridTemplateColumns: 'repeat(' + String(item.colCount) + ', minmax(0, 1fr))' }
-      const fmtBar = item.fmtDesc !== ''
-        ? h('div', { className: 'sw-rl-fmt-bar' }, h('span', { className: 'sw-rl-fmt-tag', title: item.fmtDesc }, item.fmtDesc))
-        : null
-      rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-        h('div', {
-          className: 'sw-rl-cell left rep-l is-table-row' + (item.fmtDesc !== '' ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          fmtBar,
-          h('div', { className: 'sw-rl-tblrow', style: gridStyle },
-            item.leftCells.map((runs, ci) => h('div', {
-              className: 'sw-rl-tblcell',
-              key: 'ltc-' + String(ci),
-            }, renderRichDiffRuns(runs, item.key + '-lc-' + String(ci)))),
-          ),
-        ),
-        h('div', {
-          className: 'sw-rl-cell right rep-r is-table-row' + (item.fmtDesc !== '' ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          fmtBar,
-          h('div', { className: 'sw-rl-tblrow', style: gridStyle },
-            item.rightCells.map((runs, ci) => h('div', {
-              className: 'sw-rl-tblcell',
-              key: 'rtc-' + String(ci),
-            }, renderRichDiffRuns(runs, item.key + '-rc-' + String(ci)))),
-          ),
-        ),
-      ))
-      return
-    }
-    if (item.kind === 'replace-rich') {
-      const hasFmt = item.kindChanged || item.fmtDesc !== ''
-      const leftTopTag = item.fmtDesc !== ''
-        ? h('div', { className: 'sw-rl-fmt-bar' },
-          item.kindChanged ? h('span', { className: 'sw-rl-fmt-tag', title: item.kindDesc }, blockKindLabel(item.lp)) : null,
-          h('span', { className: 'sw-rl-fmt-tag', title: item.fmtDesc }, item.fmtDesc),
-        )
-        : (item.kindChanged ? h('span', { className: 'sw-rl-fmt-tag', title: item.kindDesc }, blockKindLabel(item.lp)) : null)
-      const rightTopTag = item.fmtDesc !== ''
-        ? h('div', { className: 'sw-rl-fmt-bar' },
-          item.kindChanged ? h('span', { className: 'sw-rl-fmt-tag', title: item.kindDesc }, blockKindLabel(item.rp)) : null,
-          h('span', { className: 'sw-rl-fmt-tag', title: item.fmtDesc }, item.fmtDesc),
-        )
-        : (item.kindChanged ? h('span', { className: 'sw-rl-fmt-tag', title: item.kindDesc }, blockKindLabel(item.rp)) : null)
-      rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-        h('div', {
-          className: 'sw-rl-cell left rep-l ' + diffLineKindClass(item.lp) + (hasFmt ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          leftTopTag,
-          renderRichDiffRuns(item.leftRuns, item.key + '-l'),
-        ),
-        h('div', {
-          className: 'sw-rl-cell right rep-r ' + diffLineKindClass(item.rp) + (hasFmt ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          rightTopTag,
-          renderRichDiffRuns(item.rightRuns, item.key + '-r'),
-        ),
-      ))
-      return
-    }
-    const fmtBar = item.fmtDesc !== ''
-      ? h('div', { className: 'sw-rl-fmt-bar' }, h('span', { className: 'sw-rl-fmt-tag', title: item.fmtDesc }, item.fmtDesc))
-      : null
-    const fbImgAct = pairImgAction(item.lp, item.rp, true)
-    rows.push(h('div', { className: 'sw-rl-row', key: item.key },
-      item.lp != null
-        ? h('div', {
-          className: 'sw-rl-cell left rep-l ' + diffLineKindClass(item.lp) + (item.fmtDesc !== '' ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          fmtBar,
-          renderSingleRenderedLine(item.lp, 'del', props.dir, item.key + '-lf', props.leftResolveImageSrc, fbImgAct.onClick, fbImgAct.tip),
-        )
-        : h('div', {
-          className: 'sw-rl-cell left empty' + activeCls,
-          'data-diff-idx': diffAttr,
-          'aria-hidden': 'true',
-        }),
-      item.rp != null
-        ? h('div', {
-          className: 'sw-rl-cell right rep-r ' + diffLineKindClass(item.rp) + (item.fmtDesc !== '' ? ' has-fmt-chg' : '') + activeCls,
-          'data-diff-idx': diffAttr,
-        },
-          fmtBar,
-          renderSingleRenderedLine(item.rp, 'ins', props.dir, item.key + '-rf', props.rightResolveImageSrc, fbImgAct.onClick, fbImgAct.tip),
-        )
-        : h('div', {
-          className: 'sw-rl-cell right empty' + activeCls,
-          'data-diff-idx': diffAttr,
-          'aria-hidden': 'true',
-        }),
-    ))
-  })
-  flushSame(-1)
-
-  const leftTitle = '原文（' + (props.leftLabel ?? '旧版') + '）'
-  const rightTitle = '修改后（' + (props.rightLabel ?? '新版') + '）'
-
-  const openEditBtn = canEdit
-    ? h('button', {
-      type: 'button',
-      className: 'sw-mini pri',
-      title: '打开全站统一正文编辑弹窗编辑当前最新版本，保存后自动归档新版本并刷新对比',
-      onClick: () => setEditModalOpen(true),
-    }, h(UiIcon, { name: 'edit' }), '编辑')
-    : null
-
-  const jumpControls = diffCount >= 1
-    ? h('span', { className: 'sw-rl-jump', key: 'jmp' },
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        title: '定位到上一处差异',
-        onClick: () => jumpToDiff(-1),
-      }, '↑ 上一处'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        title: '定位到下一处差异',
-        onClick: () => jumpToDiff(1),
-      }, '↓ 下一处'),
-      h('span', { className: 'sw-rl-jump-pos' },
-        '第 ' + String(activeDiffIdx >= 0 ? activeDiffIdx + 1 : 0) + '/' + String(diffCount) + ' 处',
-      ),
-    )
-    : null
-
-  return h('div', { className: 'sw-rl' },
-    props.modalHeader != null
-      ? h(VersionDiffModalHeader, {
-        title: props.modalHeader.title,
-        sub: props.modalHeader.sub,
-        summary,
-        approximate: stats.approximate,
-        diffCount,
-        activeDiffIdx,
-        onJump: jumpToDiff,
-        showSame,
-        canToggleShowSame: stats.same > 0 && stats.changed > 0,
-        onToggleShowSame: () => setShowSame((v) => !v),
-        editButton: openEditBtn,
-        fullscreen: props.modalHeader.fullscreen,
-        onToggleFullscreen: props.modalHeader.onToggleFullscreen,
-        onClose: props.modalHeader.onClose,
-      })
-      : h('div', { className: 'sw-rl-top' },
-        h('span', { className: 'sw-rl-stats' }, summary),
-        stats.approximate ? h('span', { className: 'sw-warn' }, '文档过长，已退化为整段对照') : null,
-        h('span', { className: 'sw-grow' }),
-        jumpControls,
-        stats.same > 0 && stats.changed > 0
-          ? h('button', { type: 'button', className: 'sw-mini', onClick: () => setShowSame((v) => !v) },
-            showSame ? '只看变化段落' : '显示完整原文')
-          : null,
-      ),
-    props.mediaNotice != null && props.mediaNotice !== ''
-      ? h(AlertBanner, { tone: 'info' }, props.mediaNotice)
-      : null,
-    h('div', { className: 'sw-rl-body rendered', ref: bodyRef },
-      (() => {
-        const hasPickers = props.versionOptions != null && props.versionOptions.length > 0
-          && props.leftVersion != null && props.rightVersion != null
-        const resolvedLeftHead = props.leftHeadExtra ?? (hasPickers
-          ? h('div', { className: 'sw-rl-head-pick' },
-            h('span', { className: 'sw-rl-head-lbl' }, '基准'),
-            h('select', {
-              className: 'sw-cmp-sel',
-              'aria-label': '基准版（左列）',
-              disabled: props.compareBusy === true,
-              value: String(props.leftVersion),
-              onChange: (e: { target: { value: string } }) => {
-                const n = Number(e.target.value)
-                if (Number.isFinite(n) && n > 0 && props.onChangeLeft != null) props.onChangeLeft(n)
-              },
-            }, props.versionOptions!.map((opt) => h('option', { key: 'l-' + String(opt.n), value: String(opt.n) }, opt.label))),
-            props.onSwap != null
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini sw-rl-swap',
-                disabled: props.compareBusy === true,
-                title: '互换左右两版',
-                onClick: () => props.onSwap?.(),
-              }, '互换')
-              : null,
-          )
-          : null)
-        const resolvedRightHead = props.rightHeadExtra ?? (hasPickers
-          ? h('div', { className: 'sw-rl-head-pick' },
-            h('span', { className: 'sw-rl-head-lbl' }, '对比'),
-            h('select', {
-              className: 'sw-cmp-sel',
-              'aria-label': '对比版（右列）',
-              disabled: props.compareBusy === true,
-              value: String(props.rightVersion),
-              onChange: (e: { target: { value: string } }) => {
-                const n = Number(e.target.value)
-                if (Number.isFinite(n) && n > 0 && props.onChangeRight != null) props.onChangeRight(n)
-              },
-            }, props.versionOptions!.map((opt) => h('option', { key: 'r-' + String(opt.n), value: String(opt.n) }, opt.label))),
-          )
-          : null)
-        return h('div', { className: 'sw-rl-grid' },
-          h('div', { className: 'sw-rl-head left', title: resolvedLeftHead == null ? leftTitle : undefined },
-            resolvedLeftHead != null
-              ? resolvedLeftHead
-              : h('span', { className: 'sw-rl-head-t' }, leftTitle),
-          ),
-          h('div', { className: 'sw-rl-head right', title: resolvedRightHead == null ? rightTitle : undefined },
-            resolvedRightHead != null
-              ? resolvedRightHead
-              : h('span', { className: 'sw-rl-head-t' }, rightTitle),
-            props.modalHeader == null && canEdit ? h('span', { className: 'sw-grow' }) : null,
-            props.modalHeader == null ? openEditBtn : null,
-          ),
-          ...(rows.length === 0 ? [h('div', { className: 'sw-rl-empty', key: 'empty' }, '两版均为空内容')] : rows),
-        )
-      })(),
-    ),
-    editModalOpen && canEdit
-      ? h(ArtifactEditModal, {
-        dir: props.dir!,
-        nodeId: props.nodeId!,
-        title: '编辑生成内容',
-        sub: (props.nodeTitle != null && props.nodeTitle !== '' ? props.nodeTitle + ' · ' : '') + (props.rightLabel ?? '当前版'),
-        headingNum: props.chapterNum,
-        chapterNum: props.chapterNum,
-        nodeTitle: props.nodeTitle,
-        initialText: props.right,
-        initialSha1: props.rightSha1,
-        defaultView: 'edit',
-        variant: 'preview',
-        toast: props.toast ?? (() => {}),
-        onMediaRevChange: () => { props.onMediaSaved?.() },
-        onSavedResult: (saved) => {
-          setEditModalOpen(false)
-          props.onRightSaved?.(saved)
-        },
-        onSaved: () => { setEditModalOpen(false) },
-        onClose: () => setEditModalOpen(false),
-      })
-      : null,
-  )
-}
-
 interface MergeRow {
   n: number
   at: string
@@ -966,7 +168,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const isMobile = useMobileNarrow(768)
   const isShortLandscape = useMediaQueryMatch(SHORT_LANDSCAPE_MQ)
   const isCompactMobile = isMobile || isShortLandscape
-  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => ((props.initialNodeId ?? '').trim() !== '' ? 'detail' : 'list'))
+  const initialTargetNodeId = (props.initialCompareReq?.nodeId ?? props.initialNodeId ?? '').trim()
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => (initialTargetNodeId !== '' ? 'detail' : 'list'))
   const [tab, setTab] = useState<'nodes' | 'merge'>('nodes')
   const [ov, setOv] = useState<Overview | null>(null)
   const [ovErr, setOvErr] = useState('')
@@ -974,7 +177,27 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const [q, setQ] = useState('')
   const [only, setOnly] = useState<'all' | 'multi'>('all')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
-  const [sel, setSel] = useState(() => (props.initialNodeId ?? '').trim())
+  const [sel, setSel] = useState(() => initialTargetNodeId)
+  const appliedCompareSeqRef = useRef(0)
+  const [detailReloadSeq, setDetailReloadSeq] = useState(0)
+  const [pendingAutoCompare, setPendingAutoCompare] = useState<{
+    nodeId: string
+    fromVersion?: number
+    toVersion?: number
+  } | null>(null)
+  const [batchFilterUnits, setBatchFilterUnits] = useState<Array<{
+    unitId: string
+    fromVersion?: number
+    toVersion?: number
+  }>>([])
+  const [onlyBatchChanged, setOnlyBatchChanged] = useState(false)
+  const batchFilterMap = useMemo(
+    () => new Map(batchFilterUnits.map((u) => [u.unitId, u])),
+    [batchFilterUnits],
+  )
+  const batchFilterMapRef = useRef(batchFilterMap)
+  batchFilterMapRef.current = batchFilterMap
+  const batchFilterActive = onlyBatchChanged && batchFilterUnits.length >= 2
   const [detail, setDetail] = useState<VersionList | null>(null)
   const [detailErr, setDetailErr] = useState('')
   const [selectedVerN, setSelectedVerN] = useState<number>(0)
@@ -1039,7 +262,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       setOv(j)
       setSel((cur) => {
         const list = j.nodes ?? []
-        const initId = (props.initialNodeId ?? '').trim()
+        const initId = (props.initialCompareReq?.nodeId ?? props.initialNodeId ?? '').trim()
         if (cur !== '' && list.some((x) => x.id === cur)) return cur
         if (initId !== '' && list.some((x) => x.id === initId)) return initId
         const first = list.find((x) => x.count > 0) ?? list[0]
@@ -1062,6 +285,34 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     }
   }, [props.initialNodeId])
 
+  useEffect(() => {
+    const req = props.initialCompareReq
+    if (req == null || !req.nodeId || req.seq <= appliedCompareSeqRef.current) return
+    appliedCompareSeqRef.current = req.seq
+    const targetId = req.nodeId.trim()
+    if (targetId === '') return
+    setTab('nodes')
+    setSel(targetId)
+    setMobilePane('detail')
+    const batch = Array.isArray(req.changedUnits) && req.changedUnits.length >= 2
+      ? req.changedUnits.filter((u) => u != null && typeof u.unitId === 'string' && u.unitId.trim() !== '')
+      : []
+    if (batch.length >= 2) {
+      setBatchFilterUnits(batch)
+      setOnlyBatchChanged(true)
+    } else {
+      setBatchFilterUnits([])
+      setOnlyBatchChanged(false)
+    }
+    setPendingAutoCompare({
+      nodeId: targetId,
+      fromVersion: req.fromVersion,
+      toVersion: req.toVersion,
+    })
+    setDetailReloadSeq((s) => s + 1)
+    void loadOv()
+  }, [props.initialCompareReq])
+
   /** 选中节点 → 拉版本链并自动在右侧内嵌加载最新版本 */
   useEffect(() => {
     if (sel === '') { setDetail(null); setSelectedVerN(0); setReading(null); return }
@@ -1076,8 +327,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         if (j.ok !== true) { setDetailErr(String(j.error ?? '读不到版本历史')); return }
         setDetail(j)
         const vs = [...(j.versions ?? [])].sort((a, b) => a.n - b.n)
-        if (vs.length >= 2) { setCmpA(vs[vs.length - 2].n); setCmpB(vs[vs.length - 1].n) }
-        else if (vs.length === 1) { setCmpA(vs[0].n); setCmpB(vs[0].n) }
+        if (vs.length >= 2) {
+          const validSet = new Set(vs.map((v) => v.n))
+          const bRec = batchFilterMapRef.current.get(sel)
+          const defA = bRec?.fromVersion != null && validSet.has(bRec.fromVersion) ? bRec.fromVersion : vs[vs.length - 2].n
+          let defB = bRec?.toVersion != null && validSet.has(bRec.toVersion) ? bRec.toVersion : vs[vs.length - 1].n
+          if (defA === defB) defB = vs[vs.length - 1].n !== defA ? vs[vs.length - 1].n : vs[vs.length - 2].n
+          setCmpA(defA); setCmpB(defB)
+        } else if (vs.length === 1) {
+          setCmpA(vs[0].n); setCmpB(vs[0].n)
+        }
         const initN = j.current ?? vs[vs.length - 1]?.n ?? 0
         if (initN > 0) {
           setSelectedVerN(initN)
@@ -1106,7 +365,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       }
     })()
     return () => { stop = true }
-  }, [sel, props.dir])
+  }, [sel, props.dir, detailReloadSeq])
 
   const nodes = ov?.nodes ?? []
   const fallbackNums = useMemo(
@@ -1133,18 +392,20 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }
 
   const shown = useMemo(() => nodes.filter((n) => {
+    if (batchFilterActive && !batchFilterMap.has(n.id)) return false
     if (only === 'multi' && n.count < 2) return false
     const k = q.trim().toLowerCase()
     if (k === '') return true
     const num = treeNums?.[n.id] ?? detailNums?.[n.id] ?? ''
     const hay = num + ' ' + n.title + ' ' + n.parentTitle + ' ' + (Array.isArray(n.notes) ? n.notes.join(' ') : '')
     return hay.toLowerCase().includes(k)
-  }), [nodes, q, only, treeNums, detailNums])
+  }), [nodes, q, only, treeNums, detailNums, batchFilterActive, batchFilterMap])
 
   const filteredTree = useMemo<VcTreeMod[]>(() => {
     if (!hasTree || props.mods == null) return []
     const k = q.trim().toLowerCase()
     const matchLeaf = (stat: NodeStat, ancMatch: boolean): boolean => {
+      if (batchFilterActive && !batchFilterMap.has(stat.id)) return false
       if (only === 'multi' && stat.count < 2) return false
       if (k === '' || ancMatch) return true
       const num = treeNums?.[stat.id] ?? detailNums?.[stat.id] ?? ''
@@ -1179,7 +440,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       return out
     }
     return walk(props.mods, false)
-  }, [hasTree, props.mods, q, only, statById, treeNums, detailNums])
+  }, [hasTree, props.mods, q, only, statById, treeNums, detailNums, batchFilterActive, batchFilterMap])
 
   // 选中节点变更时确保其祖先章节处于展开状态
   useEffect(() => {
@@ -1214,12 +475,13 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const coverStat = useMemo(() => nodes.find((n) => n.id === COVER_VERSION_UNIT_ID) ?? null, [nodes])
   const coverShown = useMemo(() => {
     if (coverStat == null) return null
+    if (batchFilterActive && !batchFilterMap.has(COVER_VERSION_UNIT_ID)) return null
     if (only === 'multi' && coverStat.count < 2) return null
     const k = q.trim().toLowerCase()
     if (k === '') return coverStat
     const hay = '文档封面 封面 ' + coverStat.title + ' ' + (Array.isArray(coverStat.notes) ? coverStat.notes.join(' ') : '')
     return hay.toLowerCase().includes(k) ? coverStat : null
-  }, [coverStat, only, q])
+  }, [coverStat, only, q, batchFilterActive, batchFilterMap])
   const [formLabels, setFormLabels] = useState<Record<string, string>>({})
   useEffect(() => {
     if (!isFormNode || sel === '') { setFormLabels({}); return }
@@ -1321,6 +583,32 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       setCmpErr(e instanceof Error ? e.message : String(e))
     } finally { setCmpBusy(false) }
   }
+
+  /** 目标节点版本详情加载完成后自动触发 vA→vB 差异对比弹窗 */
+  useEffect(() => {
+    if (pendingAutoCompare == null || detail == null) return
+    if (pendingAutoCompare.nodeId !== sel) return
+    if (detail.id != null && detail.id !== sel) return
+    const req = pendingAutoCompare
+    setPendingAutoCompare(null)
+    if (isNonPreviewFile) return
+    const vs = [...(detail.versions ?? [])].sort((a, b) => a.n - b.n)
+    if (vs.length < 2) return
+    const validSet = new Set(vs.map((v) => v.n))
+    const fallbackA = vs[vs.length - 2].n
+    const fallbackB = vs[vs.length - 1].n
+    const batchRec = batchFilterMap.get(sel)
+    const candA = req.fromVersion ?? batchRec?.fromVersion
+    const candB = req.toVersion ?? batchRec?.toVersion
+    const a = candA != null && validSet.has(candA) ? candA : fallbackA
+    let b = candB != null && validSet.has(candB) ? candB : fallbackB
+    if (a === b) {
+      b = fallbackB !== a ? fallbackB : fallbackA
+    }
+    if (a >= 1 && b >= 1 && a !== b) {
+      void runCompare({ a, b })
+    }
+  }, [detail, sel, pendingAutoCompare, isNonPreviewFile, batchFilterMap])
 
   const doRestore = async (n: number): Promise<void> => {
     setBusy(true); setErr('')
@@ -1940,7 +1228,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     })()
     : null
 
-  const filtering = q.trim() !== ''
+  const filtering = q.trim() !== '' || batchFilterActive
   const foldTreeNodes = useMemo<ModTreeFoldNode[]>(() => {
     const convert = (list: VcTreeMod[]): ModTreeFoldNode[] => {
       const out: ModTreeFoldNode[] = []
@@ -1980,6 +1268,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       className: 'sw-vc-leaf' + (n.id === sel ? ' on' : '') + (isRootLeaf ? ' is-root' : ''),
       style: { paddingLeft: padLeft },
       onClick: () => {
+        if (onlyBatchChanged && n.id !== sel) {
+          const bRec = batchFilterMap.get(n.id)
+          if (bRec != null) {
+            setPendingAutoCompare({
+              nodeId: n.id,
+              fromVersion: bRec.fromVersion,
+              toVersion: bRec.toVersion,
+            })
+          }
+        }
         setSel(n.id)
         if (isCompactMobile) setMobilePane('detail')
       },
@@ -2051,6 +1349,20 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             className: 'sw-input sw-vc-search', placeholder: '搜章节或备注…', value: q,
             onChange: (e: { target: { value: string } }) => setQ(e.target.value),
           }),
+          batchFilterUnits.length >= 2
+            ? h('div', { className: 'sw-vc-batch-bar' },
+              h('span', { className: 'sw-vc-batch-label' },
+                onlyBatchChanged
+                  ? '本次修改（' + String(batchFilterUnits.length) + ' 节）'
+                  : '全部章节（本次改 ' + String(batchFilterUnits.length) + ' 节）',
+              ),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini' + (onlyBatchChanged ? '' : ' pri'),
+                onClick: () => setOnlyBatchChanged((v) => !v),
+              }, onlyBatchChanged ? '显示全部' : '仅看本次修改'),
+            )
+            : null,
           h('div', { className: 'sw-vc-filters' },
             h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '筛选节点' },
               h('button', { type: 'button', className: only === 'all' ? 'on' : undefined, onClick: () => setOnly('all') }, '全部'),
@@ -2098,6 +1410,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                         key: COVER_VERSION_UNIT_ID,
                         className: 'sw-vc-leaf sw-vc-leaf-cover' + (sel === COVER_VERSION_UNIT_ID ? ' on' : ''),
                         onClick: () => {
+                          if (onlyBatchChanged && sel !== COVER_VERSION_UNIT_ID) {
+                            const bRec = batchFilterMap.get(COVER_VERSION_UNIT_ID)
+                            if (bRec != null) {
+                              setPendingAutoCompare({
+                                nodeId: COVER_VERSION_UNIT_ID,
+                                fromVersion: bRec.fromVersion,
+                                toVersion: bRec.toVersion,
+                              })
+                            }
+                          }
                           setSel(COVER_VERSION_UNIT_ID)
                           if (isCompactMobile) setMobilePane('detail')
                         },

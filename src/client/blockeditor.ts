@@ -231,8 +231,9 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       chapterNum: props.chapterNum,
       figureOffset: props.figureOffset,
       tableOffset: props.tableOffset,
+      captionNumbering: props.captionNumbering,
     }),
-    [blocks, props.chapterNum, props.figureOffset, props.tableOffset],
+    [blocks, props.chapterNum, props.figureOffset, props.tableOffset, props.captionNumbering],
   )
   const activeTaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeInputRef = useRef<HTMLInputElement | null>(null)
@@ -1641,7 +1642,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const hiddenFileInput = h('input', {
     ref: fileInputRef,
     type: 'file',
-    accept: 'image/png,image/jpeg,image/gif,image/webp',
+    accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,.svg,.emf,.wmf',
     style: { display: 'none' },
     onChange: (e: { target: { files: ArrayLike<File> | null; value: string } }) => {
       const f = e.target.files?.[0]

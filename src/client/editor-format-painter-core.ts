@@ -25,6 +25,8 @@ export interface CaptionPrefixBlockLike {
   text?: string
 }
 
+export type CaptionNumberingMode = 'seq' | 'chapter' | 'field'
+
 export type CaptionActionResult =
   | { action: 'focus'; targetIdx: number; selectText: string }
   | { action: 'insert'; nextMd: string; targetIdx: number; selectText: string }
@@ -32,6 +34,58 @@ export type CaptionActionResult =
 const TABLE_META_LINE_RE = /^(?:<!--\s*表格\s*[|｜].+?\s*-->|[【〖]表格[|｜][^】〗]+[】〗])$/
 const PURE_IMAGE_FILENAME_RE = /^[^/\\:*?"<>|\r\n]+\.(?:png|jpe?g|gif|webp|bmp|svg|emf|wmf|tiff?|ico|avif)$/i
 const PLACEHOLDER_FIGURE_ALT_RE = /^(?:图片|插图|示意图|图|image|img|picture|figure)(?:[\s_\-]*\d+)?$/i
+const CAPTION_DASH = '\\u2010-\\u2015\\-－—.．'
+const HANDWRITTEN_FIGURE_LINE_RE = new RegExp(
+  `^\\s*附?图\\s*\\d+(?:\\s*[${CAPTION_DASH}]\\s*\\d+)*(?:\\s*[:：、.]|\\s+)\\s*[^。；！？，]{1,60}$`,
+)
+const HANDWRITTEN_TABLE_LINE_RE = new RegExp(
+  `^\\s*附?表\\s*(?:\\d+(?:\\s*[${CAPTION_DASH}]\\s*\\d+)*(?:\\s*[:：、.]\\s*|\\s+|(?=\\D))|[：:、]\\s*|\\s+)[^。；！？，]{1,60}$`,
+)
+const CAPTION_PREFIX_NUM_RE = new RegExp(
+  `^\\s*附?(?:表|图)\\s*\\d+(?:\\s*[${CAPTION_DASH}]\\s*\\d+)*(?:\\s*[:：、.]\\s*|\\s+|(?=\\D))(\\S[\\s\\S]*)$`,
+)
+const CAPTION_PREFIX_BARE_RE = /^\s*附?(?:表|图)(?:\s*[：:、]|\s+)\s*(\S[\s\S]*)$/
+
+function unwrapCaptionEmphasisPure(text: string): string {
+  const m = /^\s*(?:\*\*|__|〖粗〗|【粗】)\s*([\s\S]*?)\s*(?:\*\*|__|〖\/粗〗|【\/粗】|【／粗】)\s*$/.exec(text)
+  return m == null ? text : m[1]
+}
+
+function stripCaptionPrefixPure(text: string): { text: string; hadNumber: boolean } {
+  const m = CAPTION_PREFIX_NUM_RE.exec(text)
+  if (m != null) return { text: (m[1] ?? '').trim(), hadNumber: true }
+  const bare = CAPTION_PREFIX_BARE_RE.exec(text)
+  if (bare != null) return { text: (bare[1] ?? '').trim(), hadNumber: false }
+  return { text: text.trim(), hadNumber: false }
+}
+
+/** 识别紧邻图片下方的单行手写图题（如 `图 4-2 某流程` / `**图 4-2：某流程**` / `附图 1 某拓扑`），命中时返回剥离编号后的纯图名 */
+export function parseHandwrittenFigureCaption(rawText: string | undefined): string | null {
+  const src = String(rawText ?? '')
+  if (src.includes('\n')) return null
+  const trimmed = src.trim()
+  if (trimmed === '' || trimmed.length > 100) return null
+  const unwrapped = unwrapCaptionEmphasisPure(trimmed).trim()
+  if (!HANDWRITTEN_FIGURE_LINE_RE.test(unwrapped)) return null
+  const clean = stripCaptionPrefixPure(unwrapped).text.replace(/[【〖]\/?图[】〗]/g, '').trim()
+  return clean !== '' ? clean : null
+}
+
+/** 识别紧邻表格上方的单行手写表题（与 docgen.ts TABLE_CAPTION_LINE 同口径），命中时返回剥离编号后的纯表名 */
+export function parseHandwrittenTableCaption(
+  rawText: string | undefined,
+): { text: string; hadNumber: boolean; raw: string } | null {
+  const src = String(rawText ?? '')
+  if (src.includes('\n')) return null
+  const trimmed = src.trim()
+  if (trimmed === '' || trimmed.length > 100) return null
+  const unwrapped = unwrapCaptionEmphasisPure(trimmed).trim()
+  if (!HANDWRITTEN_TABLE_LINE_RE.test(unwrapped)) return null
+  const stripped = stripCaptionPrefixPure(unwrapped)
+  const clean = stripped.text.replace(/[【〖]\/?表[】〗]/g, '').trim()
+  if (clean === '') return null
+  return { text: clean, hadNumber: stripped.hadNumber, raw: unwrapped }
+}
 
 /** 判定图片 Markdown alt 是否为空或无效占位文字（纯空白、图片文件名、或「图片/image/...」占位词） */
 export function isPlaceholderFigureAlt(rawAlt: string | undefined): boolean {
@@ -52,12 +106,18 @@ export function findAdjacentFigureCaptionIdx(blocks: ReadonlyArray<CaptionBlockK
   return -1
 }
 
-/** 计算块列表内每条图注/表注的视觉编号前缀（支持真实章节号与同章前序图表偏移，与合稿预览一致） */
+/** 计算块列表内每条图注/表注的视觉编号前缀（支持真实章节号、同章/全文前序图表偏移与 seq/chapter/field 编号模式，与合稿预览一致） */
 export function computeBlockCaptionPrefixes(
   blocks: ReadonlyArray<CaptionPrefixBlockLike>,
-  opts?: { chapterNum?: number | string; figureOffset?: number; tableOffset?: number },
+  opts?: {
+    chapterNum?: number | string
+    figureOffset?: number
+    tableOffset?: number
+    captionNumbering?: CaptionNumberingMode
+  },
 ): Map<string, string> {
   const map = new Map<string, string>()
+  const byChapter = opts?.captionNumbering !== 'seq'
   const rawChap = opts?.chapterNum != null ? String(opts.chapterNum).trim() : ''
   const chapMatch = /^(\d+)/.exec(rawChap)
   let chap = chapMatch != null ? Math.max(1, Number(chapMatch[1])) : 0
@@ -68,18 +128,24 @@ export function computeBlockCaptionPrefixes(
     if (b.kind === 'heading' && b.level === 1 && chapMatch == null) {
       const hm = /^(\d+)/.exec(txt)
       chap = hm != null ? Math.max(1, Number(hm[1])) : chap + 1
-      figSeq = 0
-      tblSeq = 0
+      if (byChapter) {
+        figSeq = 0
+        tblSeq = 0
+      }
       continue
     }
     if (b.kind !== 'caption') continue
     const curChap = Math.max(1, chap || 1)
     if (b.tag === '图') {
       figSeq += 1
-      if (!/^图\s*\d/.test(txt)) map.set(b.id, '图 ' + String(curChap) + '-' + String(figSeq) + ' ')
+      if (!/^图\s*\d/.test(txt)) {
+        map.set(b.id, byChapter ? ('图 ' + String(curChap) + '-' + String(figSeq) + ' ') : ('图 ' + String(figSeq) + ' '))
+      }
     } else {
       tblSeq += 1
-      if (!/^表\s*\d/.test(txt)) map.set(b.id, '表 ' + String(curChap) + '-' + String(tblSeq) + ' ')
+      if (!/^表\s*\d/.test(txt)) {
+        map.set(b.id, byChapter ? ('表 ' + String(curChap) + '-' + String(tblSeq) + ' ') : ('表 ' + String(tblSeq) + ' '))
+      }
     }
   }
   return map
@@ -143,7 +209,7 @@ function insertBlockTextBeforeOffset(md: string, offset: number, blockText: stri
   return before + lead + blockText + trail + after
 }
 
-/** 选中图片块时一键「增加图注」：已有相邻图注直接聚焦防重，否则优先继承非占位 alt 在图片正下方插入标准 `〖图〗<图名>〖/图〗` */
+/** 选中图片块时一键「增加图注」：已有相邻图注直接聚焦防重；若紧邻下方是手写图题则原地转正为 `〖图〗...〖/图〗`；否则优先继承非占位 alt 插入标准 `〖图〗<图名>〖/图〗` */
 export function resolveFigureCaptionAction(
   md: string,
   blocks: ReadonlyArray<CaptionNavBlockLike>,
@@ -157,6 +223,19 @@ export function resolveFigureCaptionAction(
       action: 'focus',
       targetIdx: existingIdx,
       selectText: String(blocks[existingIdx]?.text ?? ''),
+    }
+  }
+  const next = blocks[imgIdx + 1]
+  if (next != null && next.kind === 'paragraph') {
+    const hwTitle = parseHandwrittenFigureCaption(next.text)
+    if (hwTitle != null) {
+      const nextMd = md.slice(0, next.start) + `〖图〗${hwTitle}〖/图〗` + md.slice(next.end)
+      return {
+        action: 'insert',
+        nextMd,
+        targetIdx: imgIdx + 1,
+        selectText: hwTitle,
+      }
     }
   }
   const cleanAlt = String(blk.alt ?? '')
@@ -173,7 +252,7 @@ export function resolveFigureCaptionAction(
   }
 }
 
-/** 选中表格块时一键「增加表注」：上方已有表注直接聚焦防重，否则在表上方（且在 `<!-- 表格|... -->` 之前）插入 `〖表〗表名〖/表〗` */
+/** 选中表格块时一键「增加表注」：上方已有表注直接聚焦防重；若紧邻上方是手写表题则原地转正为 `〖表〗...〖/表〗`；否则在表上方（且在 `<!-- 表格|... -->` 之前）插入 `〖表〗表名〖/表〗` */
 export function resolveTableCaptionAction(
   md: string,
   blocks: ReadonlyArray<CaptionNavBlockLike>,
@@ -186,6 +265,19 @@ export function resolveTableCaptionAction(
       action: 'focus',
       targetIdx: tblIdx - 1,
       selectText: String(blocks[tblIdx - 1]?.text ?? ''),
+    }
+  }
+  const prev = tblIdx > 0 ? blocks[tblIdx - 1] : null
+  if (prev != null && prev.kind === 'paragraph') {
+    const hw = parseHandwrittenTableCaption(prev.text)
+    if (hw != null) {
+      const nextMd = md.slice(0, prev.start) + `〖表〗${hw.text}〖/表〗` + md.slice(prev.end)
+      return {
+        action: 'insert',
+        nextMd,
+        targetIdx: tblIdx - 1,
+        selectText: hw.text,
+      }
     }
   }
   const insertPos = findTableMetaInsertOffset(md, blk.start)

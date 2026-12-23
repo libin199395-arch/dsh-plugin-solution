@@ -100,6 +100,72 @@ export function parseModelField(x: unknown): string | null {
   return s
 }
 
+/** 独立图节点图片对齐方式 */
+export const UNIT_IMAGE_ALIGNS = ['left', 'center', 'right'] as const
+export type UnitImageAlign = (typeof UNIT_IMAGE_ALIGNS)[number]
+
+/** 独立图节点图片旋转角度（度） */
+export const UNIT_IMAGE_ROTATES = [0, 90, 180, 270] as const
+export type UnitImageRotate = (typeof UNIT_IMAGE_ROTATES)[number]
+
+export const UNIT_IMAGE_WIDTH_MIN_CM = 1
+export const UNIT_IMAGE_WIDTH_MAX_CM = 40
+
+/**
+ * 解析独立图节点图片宽度（cm）：
+ *  - `null` / `0` / `''` → `{ ok: true, value: null }`（清除覆盖，恢复格式库默认）
+ *  - `1..40` 有限数字 → `{ ok: true, value: 保留 2 位小数 }`
+ *  - 其余非法值 → `{ ok: false, error }`
+ */
+export function parseUnitImageWidth(x: unknown): { ok: true; value: number | null } | { ok: false; error: string } {
+  if (x === null || x === 0 || (typeof x === 'string' && x.trim() === '')) {
+    return { ok: true, value: null }
+  }
+  if (typeof x !== 'number' || !Number.isFinite(x) || x < UNIT_IMAGE_WIDTH_MIN_CM || x > UNIT_IMAGE_WIDTH_MAX_CM) {
+    return {
+      ok: false,
+      error: `非法 imageWidth：${String(x)}（仅允许 ${UNIT_IMAGE_WIDTH_MIN_CM}..${UNIT_IMAGE_WIDTH_MAX_CM} cm 的有限数字，或 0 / null 恢复默认）`,
+    }
+  }
+  return { ok: true, value: Math.round(x * 100) / 100 }
+}
+
+/**
+ * 解析独立图节点图片对齐方式：
+ *  - `null` / `''` → `{ ok: true, value: null }`（清除覆盖，恢复默认）
+ *  - `'left' | 'center' | 'right'` → `{ ok: true, value }`
+ */
+export function parseUnitImageAlign(x: unknown): { ok: true; value: UnitImageAlign | null } | { ok: false; error: string } {
+  if (x === null || (typeof x === 'string' && x.trim() === '')) {
+    return { ok: true, value: null }
+  }
+  if (typeof x === 'string' && (UNIT_IMAGE_ALIGNS as readonly string[]).includes(x)) {
+    return { ok: true, value: x as UnitImageAlign }
+  }
+  return {
+    ok: false,
+    error: `非法 imageAlign：${String(x)}（仅允许 left / center / right，或 null 恢复默认）`,
+  }
+}
+
+/**
+ * 解析独立图节点图片旋转角度：
+ *  - `null` / `0` / `''` → `{ ok: true, value: null }`（清除旋转，恢复 0° 默认）
+ *  - `90 | 180 | 270` → `{ ok: true, value }`
+ */
+export function parseUnitImageRotate(x: unknown): { ok: true; value: UnitImageRotate | null } | { ok: false; error: string } {
+  if (x === null || x === 0 || (typeof x === 'string' && x.trim() === '')) {
+    return { ok: true, value: null }
+  }
+  if (x === 90 || x === 180 || x === 270) {
+    return { ok: true, value: x }
+  }
+  return {
+    ok: false,
+    error: `非法 imageRotate：${String(x)}（仅允许 0 / 90 / 180 / 270，或 null 恢复默认）`,
+  }
+}
+
 export interface Lease {
   at: string
   ms: number
@@ -260,6 +326,12 @@ export interface Unit {
   waitsHuman?: boolean
   /** true = 图节点：产出是图片，不进合稿大纲（只作为父节里插图的工作项） */
   figure?: boolean
+  /** 独立图节点图片宽度（cm，范围 1..40；缺省跟随格式库默认） */
+  imageWidth?: number
+  /** 独立图节点图片对齐方式（缺省跟随格式库默认） */
+  imageAlign?: UnitImageAlign
+  /** 独立图节点图片顺时针旋转角度（0/90/180/270；0 或缺省表示不旋转） */
+  imageRotate?: UnitImageRotate
   /** true = 父模块直属导语正文节点，合稿与编号归属父标题本身，不额外生成下级子标题 */
   lead?: boolean
   /** 本次任务的输入材料（相对对话目录或绝对路径）；另有约定目录 _源/输入/&lt;id&gt;/ 自动收 */

@@ -31,6 +31,7 @@ export function formatCoverVersionOutcome(outcome: string): string {
   if (outcome === 'save') return '保存'
   if (outcome === 'switch') return '切换模板'
   if (outcome === 'restore') return '回滚'
+  if (outcome === 'ai') return 'AI改'
   return outcome || ''
 }
 

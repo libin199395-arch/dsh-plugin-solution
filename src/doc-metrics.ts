@@ -40,6 +40,13 @@ export function wordAutoLineHeightRatio(_font?: string): number {
   return WORD_AUTO_LINE_HEIGHT_RATIO
 }
 
+/**
+ * 判断节点主产物路径是否为图片（含 Word 原生矢量图 .emf / .wmf，前后端单一真源）。
+ */
+export function isImageOutput(path: string): boolean {
+  return /\.(svg|png|jpe?g|webp|gif|bmp|tiff?|emf|wmf)$/i.test(String(path ?? '').trim())
+}
+
 /** 计算 Word 倍行距对应的无单位 CSS line-height 数值（如 1.5 -> 1.875，1.15 -> 1.438） */
 export function wordAutoLineHeightValue(mult: number, font?: string): number {
   const safe = Number.isFinite(mult) && mult > 0 ? mult : 1.5

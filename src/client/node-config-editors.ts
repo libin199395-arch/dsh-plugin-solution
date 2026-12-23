@@ -5,6 +5,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet } from './http.js'
+import { getWorkspaceAvailWidth } from './im-dock-state.js'
 import type {
   AvailableModelsResponse, AvailableModelView, AvailableReasoningEffortView,
 } from '../api.js'
@@ -451,6 +452,29 @@ function findCatalogModel(
   return catalog.models.find((m) => m.id === modelId) ?? null
 }
 
+/**
+ * 依据可用模型目录自动补齐/校准所属供应商：
+ * 若 `(provider, modelId)` 未命中但按 `m.id === modelId` 唯一命中某供应商，返回该真实供应商 ID。
+ */
+export function resolveCatalogProviderForModel(
+  catalog: AvailableModelsResponse | null,
+  provider: string | null | undefined,
+  modelId: string | null | undefined,
+): string {
+  const m = String(modelId ?? '').trim()
+  const p = String(provider ?? '').trim()
+  if (m === '' || catalog == null || !Array.isArray(catalog.models)) return p
+  if (p !== '' && catalog.models.some((item) => item.provider === p && item.id === m)) {
+    return p
+  }
+  const uniqueProviders = [...new Set(
+    catalog.models
+      .filter((item) => item.id === m && typeof item.provider === 'string' && item.provider.trim() !== '')
+      .map((item) => item.provider.trim()),
+  )]
+  return uniqueProviders.length === 1 ? uniqueProviders[0] : p
+}
+
 /** 格式化模型展示名（列表徽标与选择器共用） */
 export function resolveModelDisplayName(
   catalog: AvailableModelsResponse | null,
@@ -556,9 +580,22 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
   )
   const defaultModelName = defaultModelEntry?.name || defaultModel || '系统默认'
 
-  const selectedModelEntry = useMemo(
-    () => (!keepModel && props.model !== '' ? findCatalogModel(catalog, props.provider, props.model) : null),
+  const resolvedProvider = useMemo(
+    () => (!keepModel && props.model !== '' ? resolveCatalogProviderForModel(catalog, props.provider, props.model) : props.provider),
     [catalog, keepModel, props.provider, props.model],
+  )
+  const onChangeRef = useRef(props.onChange)
+  onChangeRef.current = props.onChange
+  useEffect(() => {
+    if (isBatch || keepModel || props.model === '') return
+    if (resolvedProvider !== '' && resolvedProvider !== props.provider) {
+      onChangeRef.current({ provider: resolvedProvider, model: props.model, effort: props.effort })
+    }
+  }, [isBatch, keepModel, resolvedProvider, props.provider, props.model, props.effort])
+
+  const selectedModelEntry = useMemo(
+    () => (!keepModel && props.model !== '' ? findCatalogModel(catalog, resolvedProvider, props.model) : null),
+    [catalog, keepModel, resolvedProvider, props.model],
   )
   const targetModelEntry = (!keepModel && props.model !== '') ? selectedModelEntry : defaultModelEntry
   const hasExplicitReasoning = targetModelEntry?.reasoning != null
@@ -596,7 +633,8 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
     const btn = triggerRef.current
     if (btn == null || typeof window === 'undefined') return
     const rect = btn.getBoundingClientRect()
-    const vw = window.innerWidth
+    const inIm = btn.closest('.sw-im-mask') != null
+    const vw = inIm ? window.innerWidth : getWorkspaceAvailWidth()
     const vh = window.innerHeight
     const mainW = Math.min(280, Math.max(248, vw - 16))
     const estMainH = 104
@@ -701,16 +739,17 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
   }
 
   const pickEffort = (nextKeep: boolean, nextEffort: string): void => {
+    const effProv = resolvedProvider !== '' ? resolvedProvider : props.provider
     if (isBatch && props.onBatchChange != null) {
       props.onBatchChange({
         keepModel,
-        provider: props.provider,
+        provider: effProv,
         model: props.model,
         keepEffort: nextKeep,
         effort: nextKeep ? '' : nextEffort,
       })
     } else {
-      props.onChange({ provider: props.provider, model: props.model, effort: nextEffort })
+      props.onChange({ provider: effProv, model: props.model, effort: nextEffort })
     }
     if (popPos?.drillDown === true) setActiveSub(null)
   }
@@ -741,7 +780,7 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
     fullTitleParts.push(triggerModelLabel)
     fullTitleParts.push(triggerEffortLabel)
   } else {
-    const effProvider = props.model !== '' ? (props.provider || defaultProvider) : defaultProvider
+    const effProvider = props.model !== '' ? (resolvedProvider || defaultProvider) : defaultProvider
     const effModel = props.model !== '' ? props.model : defaultModel
     fullTitleParts.push('模型：' + (effModel !== '' ? (effProvider !== '' ? effProvider + '/' + effModel : effModel) : '跟随默认')
       + (props.model === '' ? '（跟随默认）' : ''))
@@ -804,7 +843,7 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
           rows.push(h('div', { key: 'grp-' + grp.id, className: 'sw-mep-grph' }, grp.name))
         }
         for (const m of grp.items) {
-          const isSel = !keepModel && props.model === m.id && (props.provider === '' || props.provider === m.provider)
+          const isSel = !keepModel && props.model === m.id && (resolvedProvider === '' || resolvedProvider === m.provider)
           const cw = formatContextWindow(m.contextWindow)
           const subParts: string[] = []
           if (m.id !== m.name) subParts.push(m.id)
@@ -881,9 +920,10 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
     return rows
   }
 
+  const inImLayer = triggerRef.current?.closest('.sw-im-mask') != null
   const portalContent = open && popPos != null && typeof document !== 'undefined' && document.body != null
     ? createPortal(
-      h('div', { className: 'sw-mep-layer' },
+      h('div', { className: 'sw-mep-layer' + (inImLayer ? ' is-in-im' : '') },
         h('div', {
           ref: mainPopRef,
           className: 'sw-mep-pop',

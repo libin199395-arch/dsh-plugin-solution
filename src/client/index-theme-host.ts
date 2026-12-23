@@ -4,6 +4,7 @@
 import { Component, createElement as h, useEffect, useRef, useState } from 'react'
 import type { ImDockLayoutState } from './im-center.js'
 import type { Node, RUnit, Stage } from './ui-shared.js'
+import type { VersionsInitialCompareReq } from './versions.js'
 import { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike } from './material-source-label.js'
 
 export { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike }
@@ -492,6 +493,7 @@ export interface WorkImBridge {
   runningCount: number
   onDockLayoutChange: (next: ImDockLayoutState) => void
   onFocusUnit: (uid: string, keepOpen?: boolean) => void
+  onOpenVersionsCompare: (req: VersionsInitialCompareReq) => void
   onPickFiles: (uid: string) => void
   onRunUnit: (uid: string) => void
   onRerunUnit: (uid: string) => void

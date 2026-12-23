@@ -16,10 +16,24 @@ export interface HistoryTitleChange {
   afterTitle: string
 }
 
+export interface FigureLayoutState {
+  width?: number
+  align?: 'left' | 'center' | 'right'
+  rotate?: 0 | 90 | 180 | 270
+}
+
+export interface HistoryFigureLayoutChange {
+  nodeId: string
+  before: FigureLayoutState
+  after: FigureLayoutState
+}
+
 export interface HistoryEntry {
   changes: HistoryChange[]
   /** 章节主标题原子修改记录 */
   titleChanges?: HistoryTitleChange[]
+  /** 独立图节点排版（宽/对齐/旋转）原子修改记录 */
+  figureLayoutChanges?: HistoryFigureLayoutChange[]
   /** 操作前的待删除节点 ID 集合（含连章/节点删除的原子撤销记录） */
   beforeDeletedIds?: string[]
   /** 操作后的待删除节点 ID 集合 */
@@ -37,6 +51,18 @@ export interface HistoryApplyResult<T extends { md: string }> {
   nextDeletedIds?: string[]
   /** 若该条历史记录包含章节标题变更，返回恢复/重放后的节点标题映射 */
   appliedTitleChanges?: Array<{ nodeId: string; title: string }>
+  /** 若该条历史记录包含独立图节点排版变更，返回恢复/重放后的节点排版映射 */
+  appliedFigureLayoutChanges?: Array<{ nodeId: string; layout: FigureLayoutState }>
+}
+
+export function sameFigureLayoutState(a: FigureLayoutState | undefined, b: FigureLayoutState | undefined): boolean {
+  const aw = a?.width != null && a.width > 0 ? a.width : undefined
+  const bw = b?.width != null && b.width > 0 ? b.width : undefined
+  const aa = a?.align
+  const ba = b?.align
+  const ar = a?.rotate === 90 || a?.rotate === 180 || a?.rotate === 270 ? a.rotate : 0
+  const br = b?.rotate === 90 || b?.rotate === 180 || b?.rotate === 270 ? b.rotate : 0
+  return aw === bw && aa === ba && ar === br
 }
 
 function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
@@ -68,6 +94,7 @@ export function pushSingleHistory(
     && top.beforeDeletedIds == null
     && top.afterDeletedIds == null
     && (top.titleChanges == null || top.titleChanges.length === 0)
+    && (top.figureLayoutChanges == null || top.figureLayoutChanges.length === 0)
     && now - top.ts < 500
   ) {
     top.changes[0].afterMd = afterMd
@@ -130,6 +157,26 @@ export function pushTitleHistory(
   return true
 }
 
+/** 压入单条独立图节点排版修改原子历史记录 */
+export function pushFigureLayoutHistory(
+  undoStack: HistoryEntry[],
+  nodeId: string,
+  before: FigureLayoutState,
+  after: FigureLayoutState,
+  now = Date.now(),
+  maxSize = 200,
+): boolean {
+  if (nodeId === '' || sameFigureLayoutState(before, after)) return false
+  undoStack.push({
+    changes: [],
+    figureLayoutChanges: [{ nodeId, before: { ...before }, after: { ...after } }],
+    ts: now,
+    label: '调整图节点排版',
+  })
+  if (undoStack.length > maxSize) undoStack.shift()
+  return true
+}
+
 /** 原子撤销栈顶一条记录（同步恢复 entry.changes 正文、章节标题与待删除节点集合） */
 export function applyHistoryUndo<T extends { md: string }>(
   undoStack: HistoryEntry[],
@@ -152,7 +199,15 @@ export function applyHistoryUndo<T extends { md: string }>(
   const appliedTitleChanges = entry.titleChanges != null && entry.titleChanges.length > 0
     ? entry.titleChanges.map((c) => ({ nodeId: c.nodeId, title: c.beforeTitle }))
     : undefined
-  if (appliedKeys.length > 0 || hasDeletedDelta || (appliedTitleChanges != null && appliedTitleChanges.length > 0)) {
+  const appliedFigureLayoutChanges = entry.figureLayoutChanges != null && entry.figureLayoutChanges.length > 0
+    ? entry.figureLayoutChanges.map((c) => ({ nodeId: c.nodeId, layout: { ...c.before } }))
+    : undefined
+  if (
+    appliedKeys.length > 0
+    || hasDeletedDelta
+    || (appliedTitleChanges != null && appliedTitleChanges.length > 0)
+    || (appliedFigureLayoutChanges != null && appliedFigureLayoutChanges.length > 0)
+  ) {
     redoStack.push(entry)
   }
   return {
@@ -162,10 +217,11 @@ export function applyHistoryUndo<T extends { md: string }>(
     focusKey: appliedKeys[0] ?? entry.titleChanges?.[0]?.nodeId ?? '',
     ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
     ...(appliedTitleChanges != null ? { appliedTitleChanges } : {}),
+    ...(appliedFigureLayoutChanges != null ? { appliedFigureLayoutChanges } : {}),
   }
 }
 
-/** 原子重做栈顶一条记录（同步重放 entry.changes 正文、章节标题与待删除节点集合） */
+/** 原子重做栈顶一条记录（同步重放 entry.changes 正文、章节标题、独立图节点排版与待删除节点集合） */
 export function applyHistoryRedo<T extends { md: string }>(
   undoStack: HistoryEntry[],
   redoStack: HistoryEntry[],
@@ -187,7 +243,15 @@ export function applyHistoryRedo<T extends { md: string }>(
   const appliedTitleChanges = entry.titleChanges != null && entry.titleChanges.length > 0
     ? entry.titleChanges.map((c) => ({ nodeId: c.nodeId, title: c.afterTitle }))
     : undefined
-  if (appliedKeys.length > 0 || hasDeletedDelta || (appliedTitleChanges != null && appliedTitleChanges.length > 0)) {
+  const appliedFigureLayoutChanges = entry.figureLayoutChanges != null && entry.figureLayoutChanges.length > 0
+    ? entry.figureLayoutChanges.map((c) => ({ nodeId: c.nodeId, layout: { ...c.after } }))
+    : undefined
+  if (
+    appliedKeys.length > 0
+    || hasDeletedDelta
+    || (appliedTitleChanges != null && appliedTitleChanges.length > 0)
+    || (appliedFigureLayoutChanges != null && appliedFigureLayoutChanges.length > 0)
+  ) {
     undoStack.push(entry)
   }
   return {
@@ -197,6 +261,7 @@ export function applyHistoryRedo<T extends { md: string }>(
     focusKey: appliedKeys[0] ?? entry.titleChanges?.[0]?.nodeId ?? '',
     ...(nextDeletedIds != null ? { nextDeletedIds } : {}),
     ...(appliedTitleChanges != null ? { appliedTitleChanges } : {}),
+    ...(appliedFigureLayoutChanges != null ? { appliedFigureLayoutChanges } : {}),
   }
 }
 

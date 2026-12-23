@@ -22,7 +22,10 @@ import { pushRecentVersionNote } from './version-note.js'
 import { materialFileKind } from './work-modals.js'
 import type { ActiveSearch } from './search-modal.js'
 import type { DocFormatRecord } from '../formatlib.js'
+import { isImageOutput } from '../doc-metrics.js'
 import { splitPendingTips } from '../pendingtips.js'
+
+export { isImageOutput }
 
 /** Task L：清理配套材料模板指令标记（预览态不裸露【页面方向】/【段落|...】等原始语法） */
 export function stripDeliverableMarkers(md: string): string {
@@ -50,14 +53,6 @@ export function stampName(now = new Date()): string {
     + p2(now.getMinutes())
     + p2(now.getSeconds())
     + p3(now.getMilliseconds())
-}
-
-/**
- * 产物是不是图片（2026-11-24：图/文本节点合并后，正文节点也可能产出 svg/pdf 图；
- * 这类产物要直接渲染成图、能点开看原图，不能只当 Markdown 文本）。
- */
-export function isImageOutput(path: string): boolean {
-  return /\.(svg|png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(path ?? ''))
 }
 
 /** 一版生成内容（GET /unit/versions 的 versions 元素，v0.21.0） */
@@ -116,6 +111,8 @@ export type UnitContentProps = {
   figureOffset?: number
   /** 当前节点所在顶层章内在它之前的表数量偏移 */
   tableOffset?: number
+  /** 可选：图表编号模式（'seq' 全文顺序编号；其余按章编号） */
+  captionNumbering?: 'seq' | 'chapter' | 'field'
 }
 
 export function UnitContent(p: UnitContentProps): unknown {
@@ -502,6 +499,7 @@ export function UnitContent(p: UnitContentProps): unknown {
                         chapterNum: p.headingNum,
                         figureOffset: p.figureOffset,
                         tableOffset: p.tableOffset,
+                        captionNumbering: p.captionNumbering,
                       })),
                   )),
       // v0.35.4：图片点开看原图（与补充内容的缩略图预览共用同一个遮罩）
@@ -518,6 +516,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         nodeTitle: n.title,
         figureOffset: p.figureOffset,
         tableOffset: p.tableOffset,
+        captionNumbering: p.captionNumbering,
         onNodeTitleSaved: () => p.onContentChanged(),
         initialText: art ?? '',
         initialSha1: p.artSha1 ?? n.outputVersion?.sha1,

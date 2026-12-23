@@ -33,11 +33,14 @@ import { writeFileSyncRetry } from '../fsretry.js'
 import {
   abortImSession,
   abortUnit,
+  clearImSessionError,
+  clearSessionAlert,
   clearUnitAlert,
   disposeImSessionHandle,
   emitImEvent,
   getImPendingMessages,
   getImSessionError,
+  getImSessionErrorMeta,
   getLiveProgress,
   getLiveSessionEvents,
   getProjectAnomalyCount,
@@ -45,8 +48,10 @@ import {
   getUnitLiveProgress,
   isImSessionBusy,
   isStaleRunningReview,
+  pruneImPendingMessages,
   saveUnitNoteEntry,
   sendImSessionMessage,
+  shouldSuppressContradictoryEmptyReplyError,
   steerRunningUnit,
   subscribeImEvents,
   type ImPushEvent,
@@ -108,6 +113,7 @@ import {
   formatLivePhase,
   matchPendingToPersisted,
   safeRelativeAttachRef,
+  stripInternalAttachmentBlock,
   type ChatMessageAttachment,
   type ChatMessageItem,
   type ChatUiAction,
@@ -138,6 +144,8 @@ import {
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
 import { createImSearchHandlers } from './im-search.js'
+import { normalizeCrossDeviceUiActions } from './im-uiaction-path.js'
+import { readProjects } from './dialogs.js'
 import {
   collectNotesByUnit,
   getProjectImThreadsBase,
@@ -146,6 +154,23 @@ import {
   resolveDshHomeForIm,
   resolveImSessionMessagesCached,
 } from './im-cache.js'
+import {
+  applyUnitNodeModelPatch,
+  createImThreadModelHandler,
+  parseOptionalModelPatch,
+} from './im-thread-model.js'
+
+function resolveImLastErrorForResponse(sid: string, isDoing: boolean, messages: readonly ChatMessageItem[]): string {
+  if (sid === '') return ''
+  const err = getImSessionError(sid)
+  if (err === '' || isDoing) return err
+  const meta = getImSessionErrorMeta(sid)
+  if (shouldSuppressContradictoryEmptyReplyError({ lastError: err, errorSource: meta?.source, errorAtMs: meta?.atMs, messages })) {
+    clearImSessionError(sid)
+    return ''
+  }
+  return err
+}
 
 export interface ImRouteCtx {
   deps: RouteDeps
@@ -297,13 +322,74 @@ function withStreamingPreviewMessage(
   ]
 }
 
-export function mergePendingMessages(persisted: ChatMessageItem[], pending: ChatMessageItem[]): ChatMessageItem[] {
+function normPendingAssistantText(text: string): string {
+  return stripInternalAttachmentBlock(String(text ?? '')).text.replace(/\s+/g, ' ').trim()
+}
+
+export function mergePendingMessages(
+  persisted: ChatMessageItem[],
+  pending: ChatMessageItem[],
+  opts?: { onDropStale?: (stale: ChatMessageItem[]) => void },
+): ChatMessageItem[] {
   if (pending.length === 0) return persisted
   const matched = matchPendingToPersisted(persisted, pending)
   if (matched.size === pending.length) return persisted
+
+  let lastUserMs = NaN
+  const persistedAssistantTexts = new Set<string>()
+  for (let i = 0; i < persisted.length; i += 1) {
+    const m = persisted[i]
+    if (m.role === 'user') {
+      const ms = m.at !== '' ? Date.parse(m.at) : NaN
+      if (Number.isFinite(ms) && (!Number.isFinite(lastUserMs) || ms > lastUserMs)) {
+        lastUserMs = ms
+      }
+    } else if (m.role === 'assistant') {
+      const nt = normPendingAssistantText(m.text)
+      if (nt !== '') persistedAssistantTexts.add(nt)
+    }
+  }
+
   const out = [...persisted]
+  const staleDropped: ChatMessageItem[] = []
   for (let i = 0; i < pending.length; i += 1) {
-    if (!matched.has(i)) out.push(pending[i])
+    if (matched.has(i)) continue
+    const pm = pending[i]
+    const pmMs = pm.at !== '' ? Date.parse(pm.at) : NaN
+    if (
+      pm.role === 'assistant'
+      && Number.isFinite(pmMs)
+      && Number.isFinite(lastUserMs)
+      && pmMs < lastUserMs - 1000
+    ) {
+      const pmNormText = normPendingAssistantText(pm.text)
+      if (pmNormText !== '' && persistedAssistantTexts.has(pmNormText)) {
+        staleDropped.push(pm)
+        continue
+      }
+      const pmTurn = typeof pm.turn === 'number' && Number.isFinite(pm.turn) && pm.turn > 0 ? pm.turn : 0
+      let insertAt = -1
+      for (let k = 0; k < out.length; k += 1) {
+        const cur = out[k]
+        if (cur.role !== 'user') continue
+        const curTurn = typeof cur.turn === 'number' && Number.isFinite(cur.turn) && cur.turn > 0 ? cur.turn : 0
+        const curMs = cur.at !== '' ? Date.parse(cur.at) : NaN
+        if ((pmTurn > 0 && curTurn > 0 && curTurn > pmTurn) || (Number.isFinite(curMs) && curMs > pmMs + 1000)) {
+          insertAt = k
+          break
+        }
+      }
+      if (insertAt >= 0) {
+        out.splice(insertAt, 0, pm)
+      } else {
+        out.push(pm)
+      }
+      continue
+    }
+    out.push(pm)
+  }
+  if (staleDropped.length > 0) {
+    try { opts?.onDropStale?.(staleDropped) } catch { /* ignore */ }
   }
   return out
 }
@@ -1163,6 +1249,13 @@ export function enrichMessageAttachments(
     }
   }
   const healedPatches: HealedConfirmPatch[] = []
+  let cachedRegistryProjects: Array<{ path: string; name: string; at: string }> | null = null
+  const getRegistryProjects = (): Array<{ path: string; name: string; at: string }> => {
+    if (cachedRegistryProjects != null) return cachedRegistryProjects
+    const sd = typeof opts.stateDir === 'string' ? opts.stateDir.trim() : ''
+    cachedRegistryProjects = sd !== '' ? readProjects(sd) : []
+    return cachedRegistryProjects
+  }
   const result = messages.map((m, idx) => {
     const superseded = lastUserIdx >= 0 && idx < lastUserIdx
     let baseActions = m.uiActions
@@ -1197,7 +1290,15 @@ export function enrichMessageAttachments(
       }
     }
     const enrichedActions = enrichConfirmUiActions(baseActions, superseded, (p) => healedPatches.push(p))
-    const nextUiActions = enrichedActions ?? (baseActions !== m.uiActions ? baseActions : undefined)
+    const actionsBeforePathNorm = enrichedActions ?? baseActions
+    const normalizedPathActions = normalizeCrossDeviceUiActions(actionsBeforePathNorm, {
+      scopeProject,
+      isHome,
+      stateDir: opts.stateDir,
+      dataRoot: opts.dataRoot,
+      getProjects: getRegistryProjects,
+    })
+    const nextUiActions = normalizedPathActions ?? enrichedActions ?? (baseActions !== m.uiActions ? baseActions : undefined)
     if (!Array.isArray(m.attachments) || m.attachments.length === 0) {
       return nextUiActions != null ? { ...m, uiActions: nextUiActions } : m
     }
@@ -1553,19 +1654,24 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             busy,
             extractOpts: {
               ...(isHome ? {} : { projectDir: scopeProject }),
+              expectedProvider: idea.llmProvider ?? undefined,
               expectedModel: idea.model ?? undefined,
               expectedReasoningEffort: idea.reasoningEffort ?? undefined,
+              checkConfigMismatch: false,
             },
             readSnapshot: () => readThreadHistorySnapshot(deps, scopeProject, isHome, idea.id),
             readSeedEvents: () => readThreadSeedEvents(deps, scopeProject, isHome, idea.id, idea.sessionId || undefined),
           })
           const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const messages = enrichMessageAttachments(
-            mergePendingMessages(mergedBase, pending),
+            mergePendingMessages(mergedBase, pending, {
+              onDropStale: idea.sessionId !== ''
+                ? (stale) => { pruneImPendingMessages(idea.sessionId, stale) }
+                : undefined,
+            }),
             { project: scopeProject, threadId: idea.id, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
           )
           const lp = idea.sessionId !== '' ? getLiveProgress(idea.sessionId) : null
-          const lastError = idea.sessionId !== '' ? getImSessionError(idea.sessionId) : ''
           const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
           const liveEvs = busy && idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
           const liveStream = busy && liveEvs.length > 0
@@ -1578,6 +1684,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const responseMessages = busy
             ? withStreamingPreviewMessage(messages, liveStream, metrics.model ?? idea.model)
             : messages
+          const lastError = resolveImLastErrorForResponse(idea.sessionId, busy, responseMessages)
           const rawAlert = lp?.alert ?? extracted.detectedAlert
           const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
           const diagCard = rawAlert != null && diagObj != null
@@ -1785,18 +1892,23 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           busy: imBusy || status === 'doing' || status === 'review',
           extractOpts: {
             projectDir: project,
+            expectedProvider: node.llmProvider ?? undefined,
             expectedModel: node.model ?? undefined,
             expectedReasoningEffort: node.reasoningEffort ?? undefined,
+            checkConfigMismatch: status === 'doing' || status === 'blocked',
           },
           readSnapshot: () => readThreadHistorySnapshot(deps, project, false, fullThreadId),
           readSeedEvents: () => readThreadSeedEvents(deps, project, false, fullThreadId, sid || undefined),
         })
         const pending = sid !== '' ? getImPendingMessages(sid) : []
         const messages = enrichMessageAttachments(
-          mergePendingMessages(mergedBase, pending),
+          mergePendingMessages(mergedBase, pending, {
+            onDropStale: sid !== ''
+              ? (stale) => { pruneImPendingMessages(sid, stale) }
+              : undefined,
+          }),
           { project, threadId: fullThreadId, stateDir: deps.stateDir, dataRoot: assetRootOf(deps) },
         )
-        const lastError = sid !== '' ? getImSessionError(sid) : ''
         const effectiveStatus = imBusy ? 'doing' : status
         const metrics = useSnapshot
           ? mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
@@ -1838,6 +1950,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const responseMessages = isUnitActive
           ? withStreamingPreviewMessage(messages, liveStream, metrics.model ?? node.model)
           : messages
+        const lastError = resolveImLastErrorForResponse(sid, effectiveStatus === 'doing', responseMessages)
 
         return sendJson(res, 200, {
           ok: true,
@@ -2006,6 +2119,14 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
       },
     },
 
+    /* 5.5. POST /im/thread/model（即时持久化会话模型/推理等级并预热内存目标） */
+    createImThreadModelHandler(deps, {
+      imScopeFromBody,
+      checkStrictScopeMismatch,
+      resolveScopeWithMeta,
+      parseUnitIdFromThreadId,
+    }),
+
     /* 6. POST /im/send */
     {
       match: (method, sub) => method === 'POST' && sub === '/im/send',
@@ -2030,9 +2151,10 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         }
 
         const { scopeProject, isHome, homeMeta } = resolveScopeWithMeta(project)
-        const model = body.model !== undefined ? parseModelField(body.model) : undefined
-        const llmProvider = body.llmProvider !== undefined ? parseModelField(body.llmProvider) : undefined
-        const reasoningEffort = body.reasoningEffort !== undefined ? parseReasoningEffort(body.reasoningEffort) : undefined
+        const parsedModel = parseOptionalModelPatch(body)
+        const model = parsedModel.model
+        const llmProvider = parsedModel.llmProvider
+        const reasoningEffort = parsedModel.reasoningEffort
 
         // 日常会话（全局 home:* / 项目内 idea:*）
         if (isIdeaOrHomeThreadId(threadId)) {
@@ -2133,7 +2255,17 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           })
         }
 
-        // 已生成节点追问 → agents.get / agents.resume + followup
+        // 已生成节点追问 → 同步持久化显式模型切换，再走 agents.get / agents.resume + followup
+        const nextUnitModel = model !== undefined ? model : (node.model ?? null)
+        const nextUnitProvider = llmProvider !== undefined ? llmProvider : (node.llmProvider ?? null)
+        const nextUnitEffort = reasoningEffort !== undefined ? reasoningEffort : (node.reasoningEffort ?? null)
+        if (parsedModel.hasAny) {
+          await applyUnitNodeModelPatch(project, node.id, {
+            ...(parsedModel.hasProvider ? { llmProvider } : {}),
+            ...(parsedModel.hasModel ? { model } : {}),
+            ...(parsedModel.hasEffort ? { reasoningEffort } : {}),
+          }, deps)
+        }
         const r = await sendImSessionMessage({
           project,
           threadId: fullThreadId,
@@ -2143,9 +2275,9 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           text,
           sessionId: sid,
           stagedFiles,
-          model: model !== undefined ? model : (node.model ?? null),
-          llmProvider: llmProvider !== undefined ? llmProvider : (node.llmProvider ?? null),
-          reasoningEffort: reasoningEffort !== undefined ? reasoningEffort : (node.reasoningEffort ?? null),
+          model: nextUnitModel,
+          llmProvider: nextUnitProvider,
+          reasoningEffort: nextUnitEffort,
           readSessionEvents: (s) => readEventsForSession(deps, s),
           dataRoot: assetRootOf(deps),
           onAfterPersist: ({ project: p }) => {
@@ -2744,20 +2876,48 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
       },
     },
 
-    /* 8. POST /im/alert/clear（清理哨兵告警，便于清理并重跑） */
+    /* 8. POST /im/alert/clear（清理哨兵/会话异常提示，支持 unit:* / review:* / idea:* / home:*） */
     {
       match: (method, sub) => method === 'POST' && sub === '/im/alert/clear',
       run: async (req, res) => {
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
-        const project = targetOf(body)
-        const rawId = String(body.unitId ?? body.id ?? body.threadId ?? '').trim()
-        const unitId = rawId.startsWith('unit:') ? rawId.slice('unit:'.length) : rawId
-        if (project === '' || unitId === '') return sendErr(res, 400, '需要 project 与 unitId')
-        clearUnitAlert(project, unitId)
-        invalidateStateSnapshot(project)
-        return sendJson(res, 200, { ok: true, unitId })
+        const rawScope = imScopeFromBody(body) || targetOf(body)
+        const rawThreadId = String(body.threadId ?? '').trim()
+        const rawUnitId = String(body.unitId ?? body.id ?? '').trim()
+        const explicitSid = String(body.sessionId ?? '').trim()
+        if (rawScope === '' || (rawThreadId === '' && rawUnitId === '')) {
+          return sendErr(res, 400, '需要 project 与 unitId 或 threadId')
+        }
+        const threadId = rawThreadId || (rawUnitId.includes(':') ? rawUnitId : '')
+        if (threadId !== '' && isIdeaOrHomeThreadId(threadId)) {
+          const scopeErr = checkStrictScopeMismatch(rawScope, threadId)
+          if (scopeErr != null) return sendErr(res, 400, scopeErr)
+          const { scopeProject, homeMeta } = resolveScopeWithMeta(rawScope)
+          const idea = readIdeaThreads(scopeProject, homeMeta?.threadsFile).find((t) => t.id === threadId)
+          const sids = new Set<string>()
+          if (idea?.sessionId && idea.sessionId.trim() !== '') sids.add(idea.sessionId.trim())
+          if (explicitSid !== '') sids.add(explicitSid)
+          for (const s of sids) clearSessionAlert(s)
+          emitImEvent(scopeProject, { type: 'thread_updated', threadId })
+          return sendJson(res, 200, { ok: true, threadId })
+        }
+        if (rawScope === HOME_IM_SCOPE) return sendErr(res, 400, '首页全局助手仅支持清理 home:* / idea:* 会话提示')
+        const rawTarget = rawUnitId !== '' ? rawUnitId : rawThreadId
+        const unitId = rawTarget.startsWith('unit:')
+          ? rawTarget.slice('unit:'.length)
+          : (rawTarget.startsWith('review:') ? rawTarget.slice('review:'.length) : rawTarget)
+        if (unitId === '') return sendErr(res, 400, '需要 project 与 unitId')
+        clearUnitAlert(rawScope, unitId)
+        try {
+          const node = load(rawScope).board.nodes.find((n) => n.id === unitId)
+          if (node?.childId) clearSessionAlert(node.childId)
+          if (node?.review?.childId) clearSessionAlert(node.review.childId)
+        } catch { /* 忽略板子读取异常 */ }
+        if (explicitSid !== '') clearSessionAlert(explicitSid)
+        invalidateStateSnapshot(rawScope)
+        return sendJson(res, 200, { ok: true, unitId, ...(threadId !== '' ? { threadId } : {}) })
       },
     },
 

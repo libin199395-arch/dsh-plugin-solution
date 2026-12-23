@@ -4,7 +4,7 @@
 import { join } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { HostToolsDeps, HostToolsRegistryLike } from './host-tools/shared.js'
-import { configureConfirmStoreFile, wrapConfirmableTool } from './host-tools/confirm-guard.js'
+import { configureConfirmStoreFile, registerConfirmToolResolver, wrapConfirmableTool } from './host-tools/confirm-guard.js'
 import { buildAddUnitNoteTool, buildCheckTableFormulasTool, buildListProjectsTool, buildProjectSnapshotTool, buildReadUnitTool } from './host-tools/project-read-tools.js'
 import { buildLibraryActionTool, buildLibraryQueryTool } from './host-tools/library-tools.js'
 import { buildCreateProjectTool, buildProjectActionTool } from './host-tools/project-action-tools.js'
@@ -77,6 +77,7 @@ export {
 } from './host-tools/shared.js'
 export {
   BATCH_CREATE_NODES_MAX,
+  buildConfirmTargetKey,
   cancelPendingConfirmAction,
   checkImRequiredConfirmGuard,
   checkLibraryConfirmGuard,
@@ -86,10 +87,12 @@ export {
   confirmBlockSuffix,
   executePendingConfirmAction,
   getPendingConfirmStatus,
+  hasPendingSvgConfirmForPath,
   listPendingApprovals,
   type PendingApprovalThreadItem,
   type PendingConfirmCommitResult,
   type PendingLibraryConfirm,
+  registerConfirmToolResolver,
   resetConfirmStoreForTest,
   type ResolvedConfirmRecord,
   setPendingConfirmContext,
@@ -118,7 +121,7 @@ export {
   buildEditXlsxTool,
   type CreateXlsxSheetInput,
 } from './host-tools/unit-edit-tools.js'
-export { buildEditSvgTool, buildReadSkillTool } from './host-tools/skill-svg-tools.js'
+export { buildEditSvgTool, buildReadSkillTool, collectSvgLayoutWarnings } from './host-tools/skill-svg-tools.js'
 export { buildPersonalNotesTool } from './host-tools/personal-notes-tools.js'
 export {
   buildSearchUnitsTool,
@@ -229,11 +232,29 @@ export function createSolutionHostTools(deps: HostToolsDeps): ToolDefinition[] {
   ]
 }
 
+function registerLazySolutionConfirmResolver(
+  deps: HostToolsDeps,
+  prebuiltDefs?: readonly ToolDefinition[],
+): void {
+  let cachedMap: Map<string, ToolDefinition> | null = prebuiltDefs != null
+    ? new Map(prebuiltDefs.map((d) => [d.name, d]))
+    : null
+  registerConfirmToolResolver((toolName: string) => {
+    const clean = String(toolName ?? '').trim()
+    if (clean === '') return undefined
+    if (cachedMap == null) {
+      cachedMap = new Map(createSolutionHostTools(deps).map((d) => [d.name, d]))
+    }
+    return cachedMap.get(clean)
+  })
+}
+
 /**
- * 初始化待确认审批持久化路径：
- * 即便全局层未注册 16 个 `solution_*` 工具（默认仅在 IM 助手局部注册），插件启动时也保持审批落盘就绪。
+ * 初始化待确认审批持久化路径与工具重放解析器：
+ * 即便全局层未注册全部 `solution_*` 工具（默认仅在 IM 助手局部注册），插件启动/热重载后也保持审批落盘与动态重水化就绪。
  */
 export function initConfirmStore(deps: HostToolsDeps): void {
+  registerLazySolutionConfirmResolver(deps)
   const dataRoot = String(deps.dataRoot ?? '').trim()
   const stateDir = String(deps.stateDir ?? '').trim()
   const confirmStorePath = dataRoot !== ''
@@ -266,6 +287,7 @@ export function registerSolutionHostTools(
   }
 
   const defs = createSolutionHostTools(deps)
+  registerLazySolutionConfirmResolver(deps, defs)
   const disposers: Array<() => void> = []
   let skippedExisting = 0
   for (const def of defs) {

@@ -12,7 +12,7 @@ import type { DocFormatRecord } from '../formatlib.js'
 import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../formula.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
-import { contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
+import { applyVerticalSameMerge, contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
 import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
 import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, detectExplicitSelectionColorHex, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
@@ -125,8 +125,6 @@ export interface UnifiedTableGridProps {
   toolbarPortalTarget?: HTMLElement | null
   /** 可选版心宽度参考（cm；横页传 24.0，纵页默认 14.6） */
   contentWidthCm?: number
-  /** 是否启用相邻同名格自动纵向合并（默认 `true`，与正文预览/Word 出稿一致；封面/配套材料自由排版传 `false`） */
-  autoMerge?: boolean
   /** 可选：一键在表格上方新增或定位已有表注 */
   onAddTableCaption?: () => void
   /** 可选：当前表格正上方是否已存在表注 */
@@ -145,9 +143,8 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const refContentWidthCm = props.contentWidthCm != null && Number.isFinite(props.contentWidthCm) && props.contentWidthCm > 0
     ? props.contentWidthCm
     : DEFAULT_TABLE_WIDTH_CM
-  const autoMerge = props.autoMerge !== false
   const rawRows = useMemo(() => [table.headers, ...table.rows], [table.headers, table.rows])
-  const merged = useMemo(() => parseTableMerges(rawRows, { auto: autoMerge }), [rawRows, autoMerge])
+  const merged = useMemo(() => parseTableMerges(rawRows), [rawRows])
   const cells = merged.cells
   const totalRows = cells.length
   const totalCols = Math.max(1, table.headers.length)
@@ -424,18 +421,16 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     else if (g.rows[r - 1] != null) g.rows[r - 1][c] = val
   }
 
-  const EXPLICIT_MERGE_UP_RE = /^[【〖](?:合并|合并上|合并↑|向上合并|纵向合并)[】〗]$/
   const rebuildRawWithMeta = (prevRaw: string, nextBodyMd: string, isHeaderRow: boolean): string => {
     const { shading, text: afterShading } = extractCellShading(prevRaw)
     const { vAlign, text: afterVAlign } = extractCellVAlign(afterShading)
     const { align, text: afterAlign } = extractCellAlign(afterVAlign)
     const { font, text: afterFont } = extractCellFont(afterAlign)
     const { fontSize, text: afterFontSize } = extractCellFontSize(afterFont)
-    const { borders, text: prevClean } = extractCellBorders(afterFontSize)
-    let body = nextBodyMd
-    if (isHeaderRow && /[【〖]不合并[】〗]/.test(prevClean) && !/[【〖]不合并[】〗]/.test(body)) {
-      body = body + '【不合并】'
-    }
+    const { borders } = extractCellBorders(afterFontSize)
+    const body = isHeaderRow
+      ? nextBodyMd.replace(/[【〖](?:不合并|合并列)[】〗]/g, '')
+      : nextBodyMd
     let nextRaw = body
     if (vAlign != null) nextRaw = setCellVAlign(nextRaw, vAlign)
     if (align != null) nextRaw = setCellAlign(nextRaw, align)
@@ -451,34 +446,8 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     const prevRaw = getRawCell(g, r, c)
     const cellMd = nextInlineMd.replace(/\r?\n/g, '<br>')
     const nextRaw = rebuildRawWithMeta(prevRaw, cellMd, r === 0)
-    let changed = nextRaw !== prevRaw
-    if (changed) setRawCell(g, r, c, nextRaw)
-
-    // 纵向合并首格改字：同步更新下方自动合并的同名重复格（显式【合并上】保持原样不动），防止改字后合并裂开
-    const curCell = cells[r]?.[c]
-    if (curCell?.vmerge === 'restart') {
-      let span = 1
-      while (cells[r + span]?.[c]?.vmerge === 'continue') span += 1
-      if (span > 1) {
-        for (let rr = r + 1; rr < r + span; rr += 1) {
-          const subRaw = getRawCell(g, rr, c)
-          const { text: s1 } = extractCellShading(subRaw)
-          const { text: s2 } = extractCellVAlign(s1)
-          const { text: s3 } = extractCellAlign(s2)
-          const { text: s3b } = extractCellFont(s3)
-          const { text: s4 } = extractCellFontSize(s3b)
-          const { text: subClean } = extractCellBorders(s4)
-          if (EXPLICIT_MERGE_UP_RE.test(subClean.trim())) continue
-          const nextSubRaw = rebuildRawWithMeta(subRaw, cellMd, false)
-          if (nextSubRaw !== subRaw) {
-            setRawCell(g, rr, c, nextSubRaw)
-            changed = true
-          }
-        }
-      }
-    }
-
-    if (!changed) return
+    if (nextRaw === prevRaw) return
+    setRawCell(g, r, c, nextRaw)
     if (g.formulas != null && Object.keys(g.formulas).length > 0) {
       const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
       g.headers = recalc.rows[0] ?? g.headers
@@ -779,11 +748,74 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     if (rangeSelectMode) exitRangeSelectMode()
   }
 
-  const canMerge = (maxR > minR && minR >= 1) || maxC > minC
+  const rowSpanOf = (r: number, c: number): number => {
+    if (cells[r]?.[c]?.vmerge !== 'restart') return 1
+    let n = 1
+    while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
+    return n
+  }
+
+  type CellBox = { r: number; c: number; r0: number; r1: number; c0: number; c1: number }
+  const ownerOf = (r: number, c: number): CellBox | null => {
+    if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return null
+    let tr = r
+    let tc = c
+    while (tc > 0 && cells[tr]?.[tc]?.merged === true) tc -= 1
+    while (tr > 0 && cells[tr]?.[tc]?.vmerge === 'continue') tr -= 1
+    const cell = cells[tr]?.[tc]
+    if (cell == null) return null
+    const rs = rowSpanOf(tr, tc)
+    const cs = Math.max(1, Number(cell.colspan) || 1)
+    return {
+      r: tr,
+      c: tc,
+      r0: tr,
+      r1: Math.min(totalRows - 1, tr + rs - 1),
+      c0: tc,
+      c1: Math.min(totalCols - 1, tc + cs - 1),
+    }
+  }
+
+  const getSelectionBoxes = (): { selR0: number; selR1: number; selC0: number; selC1: number; owners: Map<string, CellBox> } => {
+    let selR0 = minR
+    let selR1 = maxR
+    let selC0 = minC
+    let selC1 = maxC
+    const owners = new Map<string, CellBox>()
+    let expanded = true
+    while (expanded) {
+      expanded = false
+      for (let r = selR0; r <= selR1; r += 1) {
+        for (let c = selC0; c <= selC1; c += 1) {
+          const o = ownerOf(r, c)
+          if (o == null) continue
+          owners.set(cellKey(o.r, o.c), o)
+          if (o.r0 < selR0) { selR0 = o.r0; expanded = true }
+          if (o.r1 > selR1) { selR1 = o.r1; expanded = true }
+          if (o.c0 < selC0) { selC0 = o.c0; expanded = true }
+          if (o.c1 > selC1) { selC1 = o.c1; expanded = true }
+        }
+      }
+    }
+    return { selR0, selR1, selC0, selC1, owners }
+  }
+
+  const showQuickTip = (msg: string): void => {
+    if (props.toast != null) {
+      props.toast(msg)
+      return
+    }
+    setResizeTip(msg)
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => setResizeTip((cur) => (cur === msg ? null : cur)), 2800)
+    }
+  }
+
+  const canMerge = maxR > minR || maxC > minC
   const mergeSelected = (): void => {
     if (!canMerge) return
     const g = cloneGrid()
-    const effMaxR = minR === 0 ? 0 : maxR
+    const { selR0, selR1, selC0, selC1 } = getSelectionBoxes()
     const texts: string[] = []
     let firstShading: string | undefined
     let firstVAlign: TableCellVAlign | undefined
@@ -791,8 +823,8 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     let firstFont: string | undefined
     let firstFontSize: number | undefined
     let firstBorders: TableCellBorders | undefined
-    for (let r = minR; r <= effMaxR; r += 1) {
-      for (let c = minC; c <= maxC; c += 1) {
+    for (let r = selR0; r <= selR1; r += 1) {
+      for (let c = selC0; c <= selC1; c += 1) {
         const raw = getRawCell(g, r, c)
         const { shading, text: afterShading } = extractCellShading(raw)
         const { vAlign, text: afterVAlign } = extractCellVAlign(afterShading)
@@ -806,8 +838,9 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
         if (firstFont == null && font != null) firstFont = font
         if (firstFontSize == null && fontSize != null) firstFontSize = fontSize
         if (firstBorders == null && borders != null) firstBorders = borders
-        const clean = text.trim()
-        if (clean !== '' && !/^[【〖](?:合并|合并上|合并左)/.test(clean)) texts.push(clean)
+        const stripped = r === 0 ? text.replace(/[【〖](?:不合并|合并列)[】〗]/g, '') : text
+        const clean = stripped.trim()
+        if (clean !== '' && !isMergeUpCell(clean) && !isMergeLeftCell(clean)) texts.push(clean)
       }
     }
     let joined = texts.join(' ')
@@ -817,74 +850,66 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     if (firstFontSize != null) joined = setCellFontSize(joined, firstFontSize)
     if (firstShading != null) joined = setCellShading(joined, firstShading)
     if (firstBorders != null) joined = setCellBorders(joined, firstBorders)
-    setRawCell(g, minR, minC, joined)
-    for (let r = minR; r <= effMaxR; r += 1) {
-      for (let c = minC; c <= maxC; c += 1) {
-        if (r === minR && c === minC) continue
-        if (c > minC) setRawCell(g, r, c, '【合并左】')
+    setRawCell(g, selR0, selC0, joined)
+    for (let r = selR0; r <= selR1; r += 1) {
+      for (let c = selC0; c <= selC1; c += 1) {
+        if (r === selR0 && c === selC0) continue
+        if (c > selC0) setRawCell(g, r, c, '【合并左】')
         else setRawCell(g, r, c, '【合并上】')
       }
     }
+    if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+      const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+      g.headers = recalc.rows[0] ?? g.headers
+      g.rows = recalc.rows.slice(1)
+    }
     props.onChange(g)
-    setAnchor({ r: minR, c: minC })
-    setExtent({ r: minR, c: minC })
+    setAnchor({ r: selR0, c: selC0 })
+    setExtent({ r: selR0, c: selC0 })
     if (rangeSelectMode) exitRangeSelectMode()
   }
 
   const splitSelected = (): void => {
     const g = cloneGrid()
-    const ancCell = cells[anchor.r]?.[anchor.c]
-    const spanC = Math.max(1, Number(ancCell?.colspan) || 1)
-    let spanR = 1
-    if (ancCell?.vmerge === 'restart') {
-      while (cells[anchor.r + spanR]?.[anchor.c]?.vmerge === 'continue') spanR += 1
-    }
-    const r0 = Math.min(minR, anchor.r)
-    const r1 = Math.max(maxR, anchor.r + spanR - 1)
-    const c0 = Math.min(minC, anchor.c)
-    const c1 = Math.max(maxC, anchor.c + spanC - 1)
+    const { selR0, selR1, selC0, selC1 } = getSelectionBoxes()
     let changed = false
-    const autoMergedCols = new Set<number>()
-    for (let r = r0; r <= r1; r += 1) {
-      for (let c = c0; c <= c1; c += 1) {
-        const cur = getRawCell(g, r, c).trim()
-        if (/^[【〖](?:合并|合并上|合并左)/.test(cur)) {
+    for (let r = selR0; r <= selR1; r += 1) {
+      for (let c = selC0; c <= selC1; c += 1) {
+        const raw = getRawCell(g, r, c)
+        if (isMergeUpCell(raw) || isMergeLeftCell(raw)) {
           setRawCell(g, r, c, '')
           changed = true
-        } else if (autoMerge && cells[r]?.[c]?.vmerge != null) {
-          autoMergedCols.add(c)
+          continue
         }
-      }
-    }
-    if (!changed && autoMergedCols.size > 0) {
-      for (const c of autoMergedCols) {
-        const headRaw = getRawCell(g, 0, c)
-        if (!/[【〖]不合并[】〗]/.test(headRaw)) {
-          setRawCell(g, 0, c, headRaw + '【不合并】')
+        if (r === 0 && /[【〖](?:不合并|合并列)[】〗]/.test(raw)) {
+          setRawCell(g, 0, c, raw.replace(/[【〖](?:不合并|合并列)[】〗]/g, ''))
           changed = true
         }
-        const headText = cells[r0]?.[c]?.text ?? ''
-        for (let rr = r0 + 1; rr <= r1; rr += 1) {
-          const subRaw = getRawCell(g, rr, c)
-          const { text: s1 } = extractCellShading(subRaw)
-          const { text: s2 } = extractCellVAlign(s1)
-          const { text: s3 } = extractCellAlign(s2)
-          const { text: s3b } = extractCellFont(s3)
-          const { text: s4 } = extractCellFontSize(s3b)
-          const { text: subClean } = extractCellBorders(s4)
-          if (/^(?:—|－|-|–)$/.test(subClean.trim()) && headText !== '') {
-            setRawCell(g, rr, c, rebuildRawWithMeta(subRaw, headText, false))
-            changed = true
-          }
-        }
-      }
-      const msg = '已取消本列自动同名合并，各行已拆分独立编辑'
-      setResizeTip(msg)
-      if (typeof window !== 'undefined') {
-        window.setTimeout(() => setResizeTip((cur) => (cur === msg ? null : cur)), 2800)
       }
     }
     if (changed) props.onChange(g)
+  }
+
+  const mergeVerticalSameSelected = (): void => {
+    const g = cloneGrid()
+    const cols = maxC > minC
+      ? Array.from({ length: maxC - minC + 1 }, (_, i) => minC + i)
+      : [anchor.c]
+    const res = applyVerticalSameMerge([g.headers, ...g.rows], { cols })
+    if (res.mergedCount <= 0) {
+      showQuickTip(cols.length > 1 ? '所选列无相邻同类可合并格' : '当前列无相邻同类可合并格')
+      return
+    }
+    g.headers = res.rows[0] ?? g.headers
+    g.rows = res.rows.slice(1)
+    if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+      const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+      g.headers = recalc.rows[0] ?? g.headers
+      g.rows = recalc.rows.slice(1)
+    }
+    props.onChange(g)
+    if (rangeSelectMode) exitRangeSelectMode()
+    showQuickTip('已纵向合并 ' + String(res.mergedCount) + ' 处同类格（可随时拆分或撤销）')
   }
 
   const setTableStyle = (raw: string): void => {
@@ -948,53 +973,6 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     })
     : undefined
   const cellPad = !isFreeLayout ? tableCellPaddingCss(effStyle === 'borderless') : undefined
-  const rowSpanOf = (r: number, c: number): number => {
-    if (cells[r]?.[c]?.vmerge !== 'restart') return 1
-    let n = 1
-    while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
-    return n
-  }
-
-  type CellBox = { r: number; c: number; r0: number; r1: number; c0: number; c1: number }
-  const ownerOf = (r: number, c: number): CellBox | null => {
-    if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return null
-    let tr = r
-    let tc = c
-    while (tc > 0 && cells[tr]?.[tc]?.merged === true) tc -= 1
-    while (tr > 0 && cells[tr]?.[tc]?.vmerge === 'continue') tr -= 1
-    const cell = cells[tr]?.[tc]
-    if (cell == null) return null
-    const rs = rowSpanOf(tr, tc)
-    const cs = Math.max(1, Number(cell.colspan) || 1)
-    return {
-      r: tr,
-      c: tc,
-      r0: tr,
-      r1: Math.min(totalRows - 1, tr + rs - 1),
-      c0: tc,
-      c1: Math.min(totalCols - 1, tc + cs - 1),
-    }
-  }
-
-  const getSelectionBoxes = (): { selR0: number; selR1: number; selC0: number; selC1: number; owners: Map<string, CellBox> } => {
-    let selR0 = minR
-    let selR1 = maxR
-    let selC0 = minC
-    let selC1 = maxC
-    const owners = new Map<string, CellBox>()
-    for (let r = minR; r <= maxR; r += 1) {
-      for (let c = minC; c <= maxC; c += 1) {
-        const o = ownerOf(r, c)
-        if (o == null) continue
-        owners.set(cellKey(o.r, o.c), o)
-        if (o.r0 < selR0) selR0 = o.r0
-        if (o.r1 > selR1) selR1 = o.r1
-        if (o.c0 < selC0) selC0 = o.c0
-        if (o.c1 > selC1) selC1 = o.c1
-      }
-    }
-    return { selR0, selR1, selC0, selC1, owners }
-  }
 
   const setSelectedFont = (raw: string): void => {
     const g = cloneGrid()
@@ -1472,7 +1450,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     const { text: s3b } = extractCellFont(s3)
     const { text: s4 } = extractCellFontSize(s3b)
     const { text: clean } = extractCellBorders(s4)
-    return clean.replace(/[【〖]不合并[】〗]/g, '').trim()
+    return clean.replace(/[【〖](?:不合并|合并列)[】〗]/g, '').trim()
   }
 
   const execCellFmt = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough'): void => {
@@ -1811,8 +1789,19 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
         else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
       },
     }, rangeSelectMode ? (rangeAwaitingEnd ? '连选·选终点' : '连选·选起点') : '连选多格'),
-    h('button', { key: 'ur-mg', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
+    h('button', { key: 'ur-mg', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格（支持多行表头纵向合并）' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
     h('button', { key: 'ur-sp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
+    h('button', {
+      key: 'ur-vsame',
+      type: 'button',
+      className: btnCls,
+      disabled: table.rows.length < 2,
+      title: maxC > minC
+        ? '将所选列中相邻相同的单元格显式纵向合并（自动跳过表头、汇总行、数字/日期与短横线）'
+        : '将当前列中相邻相同的单元格显式纵向合并（框选多列可批量执行，自动跳过表头、汇总行、数字/日期与短横线）',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: mergeVerticalSameSelected,
+    }, '同类合并'),
     renderTableCaptionBtn('u'),
     h('span', { key: 'us1', className: sepCls }),
     h(ColorSwatchDropdown, {

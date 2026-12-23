@@ -1,7 +1,7 @@
 /**
  * 工作台助手节点产物精细修订工具：Markdown 正文 patch/replace/append（solution_edit_unit）与 Excel 工作簿增量编辑（solution_edit_xlsx）。
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
@@ -9,13 +9,7 @@ import { outputAbs } from '../artifact.js'
 import { emitImEvent } from '../driver.js'
 import { formatCellCoord, recalculateMarkdownTables, type TableFormulaMap } from '../formula.js'
 import { writeFileAtomic } from '../fsretry.js'
-import {
-  knowledgeAssetsDir,
-  parseKbInputId,
-  projectKnowledgeSnapshotDir,
-  readProjectKnowledgeConfig,
-  resolveKnowledgeDataRootForProject,
-} from '../knowledge.js'
+import { parseKbInputId } from '../knowledge.js'
 import { headingNumbersOf } from '../outline.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { isFormUnit, type Board, type Unit } from '../schema.js'
@@ -36,515 +30,68 @@ import {
 import { buildXlsxBuffer, sanitizeSheetName, type XlsxExportSheet } from '../xlsxgen.js'
 import { ensureXlsxSidecar, MAX_XLSX_BYTES, parseCellRef, parseXlsxBuffer, type XlsxWorkbook } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, headingNumOf, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, resolveWhitelistedAttachment, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
-import { checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter, setPendingConfirmContext } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter, setPendingConfirmContext } from './confirm-guard.js'
+import {
+  ABSENT_FILE_SHA1,
+  applyEditModeToText,
+  collectRemainingImageRefHints,
+  collectRemovedLocalImageRels,
+  confirmBaseSha1Of,
+  confirmPendingSvgRelsOf,
+  ensureNewMarkdownImageFigureCaptions,
+  executeBatchEditUnits,
+  MAX_EDIT_UNIT_BYTES,
+  parsePatchEditsInput,
+  planEditUnitImages,
+  sha1OfFileBuf,
+  UNIT_TOCTOU_CONFLICT_ERROR,
+  verifyNewSvgTargetsOnDisk,
+  type BatchEditUnitItemInput,
+  type PatchEditSpec,
+} from './unit-edit-batch.js'
 
-const MAX_EDIT_UNIT_BYTES = 8 * 1024 * 1024
-const ABSENT_FILE_SHA1 = '__absent__'
-const UNIT_TOCTOU_CONFLICT_ERROR = '目标章节在待确认期间已被外部修改，原待确认方案已过期，未覆盖最新正文；请重新读取最新内容后再发起修改'
 const XLSX_TOCTOU_CONFLICT_ERROR = '目标 Excel 表格在待确认期间已被外部修改，原待确认方案已过期，未覆盖最新表格；请重新读取最新内容后再发起修改'
-
-function sha1OfFileBuf(buf: Buffer | null | undefined, exists: boolean): string {
-  if (!exists || buf == null) return ABSENT_FILE_SHA1
-  return createHash('sha1').update(buf).digest('hex')
-}
 
 function sha1OfDiskFile(absPath: string): string {
   if (!existsSync(absPath)) return ABSENT_FILE_SHA1
   return createHash('sha1').update(readFileSync(absPath)).digest('hex')
 }
 
-function confirmBaseSha1Of(exec: unknown, guardCtx?: Record<string, unknown>): string {
-  const fromGuard = typeof guardCtx?.baseSha1 === 'string' ? guardCtx.baseSha1.trim() : ''
-  if (fromGuard !== '') return fromGuard
-  const rawCtx = (exec as { __confirmContext?: Record<string, unknown> } | null | undefined)?.__confirmContext
-  const fromExec = typeof rawCtx?.baseSha1 === 'string' ? rawCtx.baseSha1.trim() : ''
-  return fromExec
-}
-
-interface PatchEditSpec {
-  target: string
-  replacement: string
-  replaceAll?: boolean
-}
-
-function findMatchIndices(haystack: string, needle: string, cap = 5): { count: number; indices: number[] } {
-  if (needle === '') return { count: 0, indices: [] }
-  let count = 0
-  const indices: number[] = []
-  let pos = 0
-  while (pos <= haystack.length) {
-    const idx = haystack.indexOf(needle, pos)
-    if (idx < 0) break
-    count += 1
-    if (indices.length < cap) indices.push(idx)
-    pos = idx + needle.length
-  }
-  return { count, indices }
-}
-
-function formatSnippet(text: string, maxLen = 40): string {
-  const oneLine = text.replace(/\r?\n/g, '↵')
-  return oneLine.length > maxLen ? oneLine.slice(0, maxLen) + '…' : oneLine
-}
-
-function formatMatchContextHints(text: string, indices: readonly number[], needleLen: number): string {
-  const parts: string[] = []
-  for (let i = 0; i < Math.min(indices.length, 3); i += 1) {
-    const idx = indices[i]
-    const start = Math.max(0, idx - 18)
-    const end = Math.min(text.length, idx + needleLen + 18)
-    const prefix = start > 0 ? '…' : ''
-    const suffix = end < text.length ? '…' : ''
-    parts.push(`#${i + 1}「${prefix}${text.slice(start, end).replace(/\r?\n/g, '↵')}${suffix}」`)
-  }
-  return parts.join('；')
-}
-
-const EDIT_UNIT_IMAGE_EXTS = new Set([
-  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'svg', 'emf', 'wmf',
-])
-
-interface PlannedImageCopy {
-  srcAbs: string
-  destAbs: string
-  destRel: string
-}
-
-interface PlanEditUnitImagesResult {
-  ok: true
-  text: string
-  copyOps: PlannedImageCopy[]
-  rewrittenCount: number
-}
-
-function safeDecodeImageUri(raw: string): string {
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
-function splitMarkdownImageInner(innerRaw: string): { rawPath: string; titleSuffix: string; wrapped: boolean } {
-  const s = innerRaw.trim()
-  if (s.startsWith('<')) {
-    const close = s.indexOf('>')
-    if (close > 1) {
-      return {
-        rawPath: s.slice(1, close).trim(),
-        titleSuffix: s.slice(close + 1),
-        wrapped: true,
-      }
-    }
-  }
-  const titleMatch = /(\s+(?:"[^"]*"|'[^']*'))$/.exec(s)
-  if (titleMatch != null) {
-    return {
-      rawPath: s.slice(0, titleMatch.index).trim(),
-      titleSuffix: titleMatch[1],
-      wrapped: false,
-    }
-  }
-  return { rawPath: s, titleSuffix: '', wrapped: false }
-}
-
-function isRemoteOrDataImageTarget(target: string): boolean {
-  return /^(?:https?:|data:|mailto:|#)/i.test(target.trim())
-}
-
-function imageExtOfPath(p: string): string {
-  const clean = p.replace(/[?#].*$/, '')
-  const m = /\.([a-z0-9]+)$/i.exec(clean)
-  return m != null ? m[1].toLowerCase() : ''
-}
-
-function sanitizeMediaFileName(nameRaw: string, fallbackExt: string): string {
-  const base = basename(nameRaw.replace(/\\/g, '/')).trim()
-  const cleaned = base
-    .replace(/\s+/g, '_')
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
-    .replace(/^\.+/, '')
-  if (cleaned === '') return `img.${fallbackExt}`
-  if (imageExtOfPath(cleaned) === '') return `${cleaned}.${fallbackExt}`
-  return cleaned
-}
-
-function sha1OfFile(abs: string): string {
-  return createHash('sha1').update(readFileSync(abs)).digest('hex')
-}
-
-function collectMarkdownImageTargetKeys(md: string): Set<string> {
-  const set = new Set<string>()
-  let inFence = false
-  let fenceChar = ''
-  for (const line of md.split(/\r?\n/)) {
-    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
-    if (fm != null) {
-      const ch = fm[1][0]
-      if (!inFence) { inFence = true; fenceChar = ch }
-      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
-      continue
-    }
-    if (inFence) continue
-    const re = /!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g
-    let m: RegExpExecArray | null
-    while ((m = re.exec(line)) != null) {
-      const { rawPath } = splitMarkdownImageInner(m[2])
-      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) continue
-      set.add(rawPath)
-      set.add(safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, ''))
-    }
-  }
-  return set
-}
-
-function collectProjectKnowledgeAssetDirs(
-  deps: HostToolsDeps,
-  projectDir: string,
-  extraKbIds?: readonly string[],
-): Array<{ kbId: string; dir: string }> {
-  const out: Array<{ kbId: string; dir: string }> = []
-  const seenDir = new Set<string>()
-  const pushDir = (kbId: string, dir: string): void => {
-    if (dir === '' || !existsSync(dir)) return
-    try {
-      if (!statSync(dir).isDirectory()) return
-    } catch {
-      return
-    }
-    const key = resolvePath(dir).toLowerCase()
-    if (seenDir.has(key)) return
-    seenDir.add(key)
-    out.push({ kbId, dir: resolvePath(dir) })
-  }
-
-  const kbIds = new Set<string>()
-  for (const id of extraKbIds ?? []) {
-    const clean = String(id ?? '').trim()
-    if (clean !== '') kbIds.add(clean)
-  }
-  const cfg = readProjectKnowledgeConfig(projectDir)
-  for (const ref of cfg.baseline) kbIds.add(ref.id)
-  for (const list of Object.values(cfg.chapterRefs ?? {})) {
-    for (const ref of list) kbIds.add(ref.id)
-  }
-  for (const list of Object.values(cfg.unitRefs ?? {})) {
-    for (const ref of list) kbIds.add(ref.id)
-  }
-
-  const dataRoot = resolveKnowledgeDataRootForProject(projectDir, deps.dataRoot)
-  for (const kbId of kbIds) {
-    if (dataRoot !== '') pushDir(kbId, knowledgeAssetsDir(dataRoot, kbId))
-    pushDir(kbId, join(projectKnowledgeSnapshotDir(projectDir, kbId), 'assets'))
-  }
-
-  const snapRoot = join(projectDir, '_源', '知识快照')
-  if (existsSync(snapRoot)) {
-    try {
-      for (const ent of readdirSync(snapRoot, { withFileTypes: true })) {
-        if (!ent.isDirectory() || ent.name.startsWith('.')) continue
-        pushDir(ent.name, join(snapRoot, ent.name, 'assets'))
-      }
-    } catch { /* ignore */ }
-  }
-
-  return out
-}
-
-function listAvailableImageSamples(
-  deps: HostToolsDeps,
-  projectDir: string,
-  kbAssetDirs?: ReadonlyArray<{ kbId: string; dir: string }>,
-): string[] {
-  const out: string[] = []
-  const seen = new Set<string>()
-  const scanDir = (dir: string, prefix: string): void => {
-    if (!existsSync(dir)) return
-    try {
-      const ents = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
-      for (const e of ents) {
-        if (e.isFile() && !e.name.startsWith('.') && EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(e.name))) {
-          const label = `${prefix}/${e.name}`
-          if (!seen.has(label)) {
-            seen.add(label)
-            out.push(label)
-          }
-        }
-      }
-    } catch { /* ignore */ }
-  }
-  scanDir(join(projectDir, '素材库', '_im'), '素材库/_im')
-  scanDir(join(projectDir, '素材库'), '素材库')
-  scanDir(join(projectDir, '_源', '媒体'), '_源/媒体')
-  scanDir(join(projectDir, '_源', '图'), '_源/图')
-  scanDir(join(deps.stateDir, 'home-im-uploads'), 'home-im-uploads')
-  for (const entry of kbAssetDirs ?? []) {
-    scanDir(entry.dir, 'assets')
-  }
-  return out.slice(0, 12)
-}
-
-/**
- * 在 solution_edit_unit 校验/落盘阶段自动解析正文里的 Markdown 本地图片引用：
- *  - 自动从项目素材库（含 素材库/_im/、素材库/<unitId>/）、_源/媒体/、_源/图/、项目已绑定知识库 `assets/` 与 home-im-uploads/ 定位图片；
- *  - 需要入库的图片规划复制到 `_源/媒体/`（或显式指定的 `_源/图/`），并把正文路径统一规范为无空格相对路径；
- *  - 若新引入的图片在白名单与项目内均找不到，直接拦截报错并列出可用图片名，避免写出「图未找到」断链。
- */
-function planEditUnitImages(
-  deps: HostToolsDeps,
-  projectDir: string,
-  beforeText: string,
-  nextText: string,
-  fallbackCwd?: string,
-  extraKbIds?: readonly string[],
-): PlanEditUnitImagesResult | { ok: false; error: string } {
-  const beforeTargets = collectMarkdownImageTargetKeys(beforeText)
-  const sourceRoot = resolvePath(join(projectDir, '_源'))
-  const projRoot = resolvePath(projectDir)
-  const copyMap = new Map<string, PlannedImageCopy>()
-  const plannedDestSha = new Map<string, string>()
-  const missing: string[] = []
-  let rewrittenCount = 0
-  let kbAssetDirsCache: Array<{ kbId: string; dir: string }> | null = null
-  const getKbAssetDirs = (): Array<{ kbId: string; dir: string }> => {
-    if (kbAssetDirsCache == null) {
-      kbAssetDirsCache = collectProjectKnowledgeAssetDirs(deps, projectDir, extraKbIds)
-    }
-    return kbAssetDirsCache
-  }
-
-  const resolveExistingImageFile = (abs: string, withinRoot: string): string | null => {
-    if (!isStrictlyWithinDir(withinRoot, abs) || !existsSync(abs)) return null
-    try {
-      const st = statSync(abs)
-      if (!st.isFile()) return null
-    } catch {
-      return null
-    }
-    return EDIT_UNIT_IMAGE_EXTS.has(imageExtOfPath(abs)) ? abs : null
-  }
-
-  const planCopyToProjectMedia = (srcAbs: string, preferredSubdir: '_源/媒体' | '_源/图'): string => {
-    const ext = imageExtOfPath(srcAbs)
-    const safeName = sanitizeMediaFileName(basename(srcAbs), ext || 'png')
-    const srcSha1 = sha1OfFile(srcAbs)
-    const targetDir = resolvePath(join(projectDir, preferredSubdir))
-    let candidateName = safeName
-    let destAbs = resolvePath(join(targetDir, candidateName))
-
-    const existingSha = (): string | null => {
-      const planned = plannedDestSha.get(destAbs)
-      if (planned != null) return planned
-      if (existsSync(destAbs)) {
-        try {
-          if (statSync(destAbs).isFile()) return sha1OfFile(destAbs)
-        } catch { /* ignore */ }
-      }
-      return null
-    }
-
-    const curSha = existingSha()
-    if (curSha != null && curSha !== srcSha1) {
-      const dot = safeName.lastIndexOf('.')
-      const stem = dot > 0 ? safeName.slice(0, dot) : safeName
-      const extPart = dot > 0 ? safeName.slice(dot) : (ext !== '' ? `.${ext}` : '')
-      candidateName = `${stem}-${srcSha1.slice(0, 8)}${extPart}`
-      destAbs = resolvePath(join(targetDir, candidateName))
-    }
-
-    const destRel = `${preferredSubdir}/${candidateName}`
-    const finalExistingSha = existingSha()
-    if (finalExistingSha !== srcSha1) {
-      plannedDestSha.set(destAbs, srcSha1)
-      copyMap.set(destAbs, { srcAbs, destAbs, destRel })
-    }
-    return destRel
-  }
-
-  const lines = nextText.split('\n')
-  let inFence = false
-  let fenceChar = ''
-  const outLines = lines.map((line) => {
-    const fm = /^\s*(`{3,}|~{3,})/.exec(line)
-    if (fm != null) {
-      const ch = fm[1][0]
-      if (!inFence) { inFence = true; fenceChar = ch }
-      else if (ch === fenceChar) { inFence = false; fenceChar = '' }
-      return line
-    }
-    if (inFence) return line
-
-    return line.replace(/!\[([^\]\r\n]*)\]\(([^)\r\n]+)\)/g, (full, alt: string, inner: string) => {
-      const { rawPath, titleSuffix } = splitMarkdownImageInner(inner)
-      if (rawPath === '' || isRemoteOrDataImageTarget(rawPath)) return full
-
-      const decoded = safeDecodeImageUri(rawPath).replace(/\\/g, '/').replace(/^\.\//, '')
-      const ext = imageExtOfPath(decoded)
-      if (!EDIT_UNIT_IMAGE_EXTS.has(ext)) return full
-
-      const preferredSubdir: '_源/媒体' | '_源/图' = decoded.startsWith('_源/图/') ? '_源/图' : '_源/媒体'
-
-      // 1) 目标路径本身已在项目 _源/ 下存在：直接使用并规范化分隔符与空格
-      if (!isAbsolute(decoded) && !/^[A-Za-z]:\//.test(decoded) && !hasPathTraversalToken(decoded)) {
-        const directAbs = resolvePath(join(projectDir, decoded))
-        const hitInSource = resolveExistingImageFile(directAbs, sourceRoot)
-        if (hitInSource != null) {
-          const relNorm = relative(projRoot, hitInSource).replace(/\\/g, '/')
-          const finalTarget = /\s/.test(relNorm)
-            ? planCopyToProjectMedia(hitInSource, preferredSubdir)
-            : relNorm
-          if (finalTarget !== rawPath) rewrittenCount += 1
-          return `![${alt}](${finalTarget}${titleSuffix})`
-        }
-        // 目标路径已在项目内（如 素材库/_im/...）存在：自动入库到 _源/媒体/
-        const hitInProj = resolveExistingImageFile(directAbs, projRoot)
-        if (hitInProj != null) {
-          const destRel = planCopyToProjectMedia(hitInProj, preferredSubdir)
-          if (destRel !== rawPath) rewrittenCount += 1
-          return `![${alt}](${destRel}${titleSuffix})`
-        }
-      }
-
-      // 2) 通过白名单定位（支持 home-im-uploads/、绝对路径、素材库/、_源/）
-      const wlDirect = resolveWhitelistedAttachment(deps, decoded, projectDir, fallbackCwd)
-      if (wlDirect.ok && EDIT_UNIT_IMAGE_EXTS.has(wlDirect.file.ext)) {
-        const destRel = isStrictlyWithinDir(sourceRoot, wlDirect.file.abs) && !/\s/.test(relative(projRoot, wlDirect.file.abs))
-          ? relative(projRoot, wlDirect.file.abs).replace(/\\/g, '/')
-          : planCopyToProjectMedia(wlDirect.file.abs, preferredSubdir)
-        if (destRel !== rawPath) rewrittenCount += 1
-        return `![${alt}](${destRel}${titleSuffix})`
-      }
-
-      // 3) 按纯文件名在 _源/媒体、_源/图、素材库/_im、素材库/*、home-im-uploads 中兜底定位
-      const base = basename(decoded)
-      if (base !== '' && !hasPathTraversalToken(base)) {
-        const inMedia = resolveExistingImageFile(resolvePath(join(projectDir, '_源', '媒体', base)), sourceRoot)
-        if (inMedia != null) {
-          const relNorm = relative(projRoot, inMedia).replace(/\\/g, '/')
-          const finalTarget = /\s/.test(relNorm) ? planCopyToProjectMedia(inMedia, '_源/媒体') : relNorm
-          if (finalTarget !== rawPath) rewrittenCount += 1
-          return `![${alt}](${finalTarget}${titleSuffix})`
-        }
-        const inFig = resolveExistingImageFile(resolvePath(join(projectDir, '_源', '图', base)), sourceRoot)
-        if (inFig != null) {
-          const relNorm = relative(projRoot, inFig).replace(/\\/g, '/')
-          const finalTarget = /\s/.test(relNorm) ? planCopyToProjectMedia(inFig, '_源/图') : relNorm
-          if (finalTarget !== rawPath) rewrittenCount += 1
-          return `![${alt}](${finalTarget}${titleSuffix})`
-        }
-        const wlBase = resolveWhitelistedAttachment(deps, base, projectDir, fallbackCwd)
-        if (wlBase.ok && EDIT_UNIT_IMAGE_EXTS.has(wlBase.file.ext)) {
-          const destRel = planCopyToProjectMedia(wlBase.file.abs, preferredSubdir)
-          if (destRel !== rawPath) rewrittenCount += 1
-          return `![${alt}](${destRel}${titleSuffix})`
-        }
-      }
-
-      // 3.5) 扫描当前项目已绑定知识库全局 `knowledge/items/<id>/assets/` 与离线快照 `_源/知识快照/<id>/assets/`
-      const kbAssetDirs = getKbAssetDirs()
-      if (kbAssetDirs.length > 0) {
-        const cleanDecoded = decoded.replace(/[?#].*$/, '')
-        const absLike = isAbsolute(cleanDecoded) || /^[A-Za-z]:\//.test(cleanDecoded)
-        const findInKbDirByName = (dir: string, targetName: string): string | null => {
-          if (targetName === '' || hasPathTraversalToken(targetName)) return null
-          const direct = resolveExistingImageFile(resolvePath(join(dir, targetName)), dir)
-          if (direct != null) return direct
-          const low = targetName.toLowerCase()
-          try {
-            for (const ent of readdirSync(dir, { withFileTypes: true })) {
-              if (!ent.isFile() || ent.name.startsWith('.')) continue
-              if (ent.name.toLowerCase() === low) {
-                const hit = resolveExistingImageFile(resolvePath(join(dir, ent.name)), dir)
-                if (hit != null) return hit
-              }
-            }
-          } catch { /* ignore */ }
-          return null
-        }
-
-        let hitKb: string | null = null
-        if (absLike) {
-          const absClean = resolvePath(cleanDecoded)
-          for (const entry of kbAssetDirs) {
-            hitKb = resolveExistingImageFile(absClean, entry.dir)
-            if (hitKb != null) break
-          }
-        }
-        if (hitKb == null) {
-          const mKbRel = /^([a-z0-9][a-z0-9_-]{1,62})\/assets\/(.+)$/i.exec(cleanDecoded)
-          if (mKbRel != null && !hasPathTraversalToken(mKbRel[2])) {
-            const targetKbId = mKbRel[1].toLowerCase()
-            const subRel = mKbRel[2]
-            const ordered = [
-              ...kbAssetDirs.filter((x) => x.kbId.toLowerCase() === targetKbId),
-              ...kbAssetDirs.filter((x) => x.kbId.toLowerCase() !== targetKbId),
-            ]
-            for (const entry of ordered) {
-              hitKb = resolveExistingImageFile(resolvePath(join(entry.dir, subRel)), entry.dir)
-                ?? findInKbDirByName(entry.dir, basename(subRel))
-              if (hitKb != null) break
-            }
-          }
-        }
-        if (hitKb == null) {
-          const mAssetsRel = /^assets\/(.+)$/i.exec(cleanDecoded)
-          if (mAssetsRel != null && !hasPathTraversalToken(mAssetsRel[1])) {
-            const subRel = mAssetsRel[1]
-            for (const entry of kbAssetDirs) {
-              hitKb = resolveExistingImageFile(resolvePath(join(entry.dir, subRel)), entry.dir)
-                ?? findInKbDirByName(entry.dir, basename(subRel))
-              if (hitKb != null) break
-            }
-          }
-        }
-        if (hitKb == null && base !== '' && !hasPathTraversalToken(base)) {
-          for (const entry of kbAssetDirs) {
-            hitKb = findInKbDirByName(entry.dir, base)
-            if (hitKb != null) break
-          }
-        }
-        if (hitKb != null) {
-          const destRel = planCopyToProjectMedia(hitKb, preferredSubdir)
-          if (destRel !== rawPath) rewrittenCount += 1
-          return `![${alt}](${destRel}${titleSuffix})`
-        }
-      }
-
-      // 4) 找不到：若是原正文里本就存在的旧断链则放行；若是本次新引入的图片引用则拦截报错
-      if (beforeTargets.has(rawPath) || beforeTargets.has(decoded)) {
-        return full
-      }
-      missing.push(rawPath)
-      return full
-    })
-  })
-
-  if (missing.length > 0) {
-    const samples = listAvailableImageSamples(deps, projectDir, getKbAssetDirs())
-    const sampleHint = samples.length > 0
-      ? `；当前可用图片：${samples.join('、')}`
-      : '（请先在会话中上传/粘贴图片，或确认图片已放入项目素材库 / _源/媒体）'
-    return {
-      ok: false,
-      error: `正文中新引用的图片未找到：${missing.join('、')}${sampleHint}`,
-    }
-  }
-
-  return {
-    ok: true,
-    text: outLines.join('\n'),
-    copyOps: [...copyMap.values()],
-    rewrittenCount,
-  }
-}
-
 export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
-    description: '精准编辑或更新指定方案节点的正文并自动建立版本快照。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。正文排版指令（渲染与导出时自动解析不残留）：1）局部纸张方向与分页（独占一行）：`<!-- orientation: landscape -->` / `<!-- orientation: portrait -->` 将紧随其后的表格或内容切为 A4 横向页面并在结束后切回纵向（把当前项目特定几张宽表改为 A4 横向时的首选方案，零副作用、不影响其他章节与全局格式）；方向指令为跨节持续生效的状态机（一直有效直至遇到下一个方向指令，不会在节点边界自动重置）；置于某节正文首行时引擎会自动提升到该节自身标题前，若需将整章（含父章标题）连续设为横向，把 `<!-- orientation: landscape -->` 放到前一节正文末尾、把 `<!-- orientation: portrait -->` 放到本章末节末尾并移除章内各表独立方向标记即可；Word 切换纸张方向必然产生分节换页（nextPage），整章连续横向仅在章首/章尾切换一次，章内各表之间不再分页；`<!-- pagebreak -->` 在下一块前强制分页（导出为 w:pageBreakBefore，无多余空白页）；2）表级排版与公式指令（紧邻 Markdown 表格上方独占一行）：`<!-- 表格|框线=外双内单|字号=9|列宽=2.5,3,3|行高=20,- -->`（框线可选 外双内单|全网格|三线表|无边框，字号 6–72pt，列宽单位 cm，行高单位 pt 或 - 自动）；新建或整体更新投资估算表、财务分析表等计算表时，建议在表头上一行写入 `<!-- 表格|公式={"C5":"=SUM(C2:C4)"} -->` 元数据，后续仅调整原始参数即可由引擎自动重算合计、税费、IRR 与 NPV；3）段落/标题/图片行内样式：`<!-- fmt: font=黑体; size=14; align=center; indent=0; line=1.5; color=#1E3A8A -->`（置于段首或标题文字前），图片旋转与裁剪 `<!-- fmt: rotate=90; crop=l,t,r,b -->`（置于图片上方独立行或行内 `![...]` 前）；4）选型区分：单个或少量指定表格改横向优先直接用本工具插入 `<!-- orientation: landscape -->` / `<!-- orientation: portrait -->`；需按表名/图名关键词自动匹配整本或多项目复用的 A3/A4 横向规则时，改走格式库的 `image.pageRules`。全部支持的正文排版语法均已完整列于本工具说明中，严禁联网搜索或拉取源码确认语法。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行）、【不合并】（表头关闭该列自动纵向合并）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
+    description: '精准编辑或批量更新方案节点正文并自动建立版本快照。同一轮需修订 2 个及以上章节节点时，**优先使用 batch=[...] 一次性原子提交**（整批干跑预检、仅生成 1 张聚合审批卡，单次确认原子落盘全部节点，且勿对已纳入 batch 改名的同一节点同时混发重叠的 batch_replace + patch）。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。正文排版指令（渲染与导出时自动解析不残留）：1）局部纸张方向与分页（独占一行）：`<!-- orientation: landscape -->` / `<!-- orientation: portrait -->` 将紧随其后的表格或内容切为 A4 横向页面并在结束后切回纵向（把当前项目特定几张宽表改为 A4 横向时的首选方案，零副作用、不影响其他章节与全局格式）；方向指令为跨节持续生效的状态机（一直有效直至遇到下一个方向指令，不会在节点边界自动重置）；置于某节正文首行时引擎会自动提升到该节自身标题前，若需将整章（含父章标题）连续设为横向，把 `<!-- orientation: landscape -->` 放到前一节正文末尾、把 `<!-- orientation: portrait -->` 放到本章末节末尾并移除章内各表独立方向标记即可；Word 切换纸张方向必然产生分节换页（nextPage），整章连续横向仅在章首/章尾切换一次，章内各表之间不再分页；`<!-- pagebreak -->` 在下一块前强制分页（导出为 w:pageBreakBefore，无多余空白页）；2）表级排版与公式指令（紧邻 Markdown 表格上方独占一行）：`<!-- 表格|框线=外双内单|字号=9|列宽=2.5,3,3|行高=20,- -->`（框线可选 外双内单|全网格|三线表|无边框，字号 6–72pt，列宽单位 cm，行高单位 pt 或 - 自动）；表注须独占一行置于表格上方 `〖表〗纯表名〖/表〗`，插图题注须独占一行置于图片下方 `〖图〗纯图名〖/图〗`（`![alt](路径)` 中的 `alt` 仅作隐藏图片说明，不会渲染为图注，且 `〖图〗`/`〖表〗` 内只写纯图名/纯表名、勿写“图4-1/表4-1”等静态编号）；新建或整体更新投资估算表、财务分析表等计算表时，建议在表头上一行写入 `<!-- 表格|公式={"C5":"=SUM(C2:C4)"} -->` 元数据，后续仅调整原始参数即可由引擎自动重算合计、税费、IRR 与 NPV；3）段落/标题/图片行内样式：`<!-- fmt: font=黑体; size=14; align=center; indent=0; line=1.5; color=#1E3A8A -->`（置于段首或标题文字前），图片旋转与裁剪 `<!-- fmt: rotate=90; crop=l,t,r,b -->`（置于图片上方独立行或行内 `![...]` 前）；4）选型区分：单个或少量指定表格改横向优先直接用本工具插入 `<!-- orientation: landscape -->` / `<!-- orientation: portrait -->`；需按表名/图名关键词自动匹配整本或多项目复用的 A3/A4 横向规则时，改走格式库的 `image.pageRules`。全部支持的正文排版语法均已完整列于本工具说明中，严禁联网搜索或拉取源码确认语法。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行，含分类列同类项需要合并时显式填写）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号（如 "4.4.3"）或节点标题' },
+      unit: { type: 'string', description: '单节点编辑时必填：目标节点 unitId、章节编号（如 "4.4.3"）或节点标题（传入 batch 时可省略）' },
+      batch: {
+        type: 'array',
+        description: '可选：多节点原子批量修订（1–30 个互不重复的目标节点）；同一轮修改 ≥2 个章节节点时优先使用，整批预检通过后仅生成 1 张聚合审批卡并一次性原子落盘',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号或节点标题' },
+            mode: { type: 'string', enum: ['patch', 'replace', 'append'], description: "可选：编辑模式，默认 'patch'" },
+            edits: {
+              type: 'array',
+              description: "mode='patch' 时必填：1–30 条局部替换规则",
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  target: { type: 'string', required: true, description: '要查找替换的原文本片段（非空，精确匹配）' },
+                  replacement: { type: 'string', required: true, description: '替换后的新文本片段' },
+                  replaceAll: { type: 'boolean', description: '可选：是否替换全部命中项（默认 false）' },
+                },
+              },
+            },
+            content: { type: 'string', description: "mode='replace' 或 'append' 时必填的新正文内容" },
+            note: { type: 'string', description: '可选：该节点的版本备注（默认沿用顶层 note）' },
+            allowLargeShrink: { type: 'boolean', description: '可选：该节点的大幅缩减防呆开关' },
+          },
+        },
+      },
       mode: {
         type: 'string',
         enum: ['patch', 'replace', 'append'],
@@ -607,6 +154,31 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           wasConfirmed: { type: 'boolean' },
           confirmed: { type: 'boolean' },
           formulaFixed: { type: 'integer' },
+          crossRefHint: { type: 'string' },
+          batchCount: { type: 'integer' },
+          batchResults: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                unitId: { type: 'string', required: true },
+                headingNum: { type: 'string' },
+                title: { type: 'string', required: true },
+                mode: { type: 'string', required: true },
+                fromVersion: { type: 'integer', required: true },
+                toVersion: { type: 'integer', required: true },
+                beforeChars: { type: 'integer', required: true },
+                afterChars: { type: 'integer', required: true },
+                deltaChars: { type: 'integer', required: true },
+                appliedEdits: { type: 'integer', required: true },
+                formulaFixed: { type: 'integer', required: true },
+                unchanged: { type: 'boolean', required: true },
+                wasConfirmed: { type: 'boolean', required: true },
+                confirmed: { type: 'boolean', required: true },
+              },
+            },
+          },
           uiAction: uiActionSchema,
         },
       },
@@ -624,22 +196,56 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           }
           return textBlock(lines.join('\n'))
         }
-        const label = `${value.headingNum != null && value.headingNum !== '' ? value.headingNum + ' ' : ''}${value.title ?? ''}（${value.unitId ?? ''}）`
         const delta = value.deltaChars ?? 0
         const deltaTxt = delta >= 0 ? `+${delta}` : String(delta)
         const formulaTxt = (value.formulaFixed ?? 0) > 0 ? `，自动重算表格公式 ${value.formulaFixed} 处` : ''
+        const crossRefLines = typeof value.crossRefHint === 'string' && value.crossRefHint.trim() !== ''
+          ? ['', value.crossRefHint.trim()]
+          : []
+        if (Array.isArray(value.batchResults) && value.batchResults.length > 0) {
+          const itemLines = value.batchResults.map((it, idx) => {
+            const itLabel = `${it.headingNum != null && it.headingNum !== '' ? it.headingNum + ' ' : ''}${it.title}（${it.unitId}）`
+            const dTxt = it.deltaChars >= 0 ? `+${it.deltaChars}` : String(it.deltaChars)
+            const fTxt = it.formulaFixed > 0 ? `，公式重算 ${it.formulaFixed} 处` : ''
+            return `${idx + 1}. ${itLabel}：v${it.fromVersion} → v${it.toVersion}，${it.beforeChars} → ${it.afterChars} 字（${dTxt} 字，${it.appliedEdits} 处修改${fTxt}）`
+          })
+          if (value.dryRun === true) {
+            return textBlock([
+              `[批量预演未落盘] 共 ${value.batchResults.length} 个节点校验通过（总字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}，${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）：`,
+              ...itemLines,
+              ...crossRefLines,
+            ].join('\n'))
+          }
+          if (value.needsConfirmation === true) {
+            return textBlock([
+              `【待用户确认】${value.preview ?? ''}`,
+              ...itemLines,
+              ...crossRefLines,
+              '',
+              formatConfirmPendingFooter(value.confirmToken),
+            ].join('\n'))
+          }
+          return textBlock([
+            `已批量修订 ${value.batchResults.length} 个章节节点正文（总字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}，${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）：`,
+            ...itemLines,
+            ...crossRefLines,
+          ].join('\n'))
+        }
+        const label = `${value.headingNum != null && value.headingNum !== '' ? value.headingNum + ' ' : ''}${value.title ?? ''}（${value.unitId ?? ''}）`
         if (value.dryRun === true) {
-          return textBlock(
+          return textBlock([
             `[预演未落盘] 节点「${label}」校验通过：预计 v${value.fromVersion ?? 0} → v${value.toVersion ?? 0}，`
             + `字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）`
             + `${value.unchanged === true ? '（内容无变化）' : ''}。`,
-          )
+            ...crossRefLines,
+          ].join('\n'))
         }
         if (value.needsConfirmation === true) {
           const lines = [
             `【待用户确认】${value.preview ?? ''}`,
             `- 目标节点：${label}`,
             `- 预计变更：v${value.fromVersion ?? 0} → v${value.toVersion ?? 0}，字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）`,
+            ...crossRefLines,
             '',
             formatConfirmPendingFooter(value.confirmToken),
           ]
@@ -651,52 +257,70 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           )
         }
         const confirmTxt = value.wasConfirmed === true ? '，已由「已确认」转为「待确认」供红线对比审阅' : '（当前状态：待确认）'
-        return textBlock(
+        return textBlock([
           `已修订节点「${label}」正文：v${value.fromVersion ?? 0} → v${value.toVersion ?? 0}，`
           + `字数 ${value.beforeChars ?? 0} → ${value.afterChars ?? 0}（${deltaTxt} 字，应用 ${value.appliedEdits ?? 0} 处修改${formulaTxt}）${confirmTxt}。`,
-        )
+          ...crossRefLines,
+        ].join('\n'))
       },
     },
     isConcurrencySafe: () => false,
     execute: async (args, exec) => {
       assertNotScopedSubagent('solution_edit_unit', exec)
 
-      const modeRaw = args.mode == null ? 'patch' : String(args.mode).trim()
-      if (modeRaw !== 'patch' && modeRaw !== 'replace' && modeRaw !== 'append') {
-        return { ok: false, error: `不支持的 mode 参数：${modeRaw}（仅支持 patch / replace / append）` }
-      }
-      const mode: 'patch' | 'replace' | 'append' = modeRaw
       const dryRun = args.dryRun === true
       const allowLargeShrink = args.allowLargeShrink === true
       const noteRaw = typeof args.note === 'string' ? args.note.trim() : ''
       const versionNote = (noteRaw !== '' ? noteRaw : 'AI 对话修订').slice(0, 120)
 
+      if (args.batch !== undefined) {
+        if (!Array.isArray(args.batch)) {
+          return { ok: false, error: 'batch 必须是包含 1–30 个节点修订对象的数组' }
+        }
+        const unitArgStr = typeof args.unit === 'string' ? args.unit.trim() : ''
+        if (unitArgStr !== '') {
+          return { ok: false, error: '传入 batch 批量修订时请勿同时传顶层 unit 参数，请将所有待修订节点统一放入 batch 数组' }
+        }
+        const resolvedProj = resolveRegisteredProject(deps, args.project, agentCwdOf(exec))
+        if (!resolvedProj.ok) {
+          return {
+            ok: false,
+            error: resolvedProj.error,
+            projectCandidates: resolvedProj.candidates,
+          }
+        }
+        return executeBatchEditUnits({
+          deps,
+          projectDir: resolvedProj.entry.dir,
+          projectName: resolvedProj.entry.name,
+          rawBatch: args.batch as BatchEditUnitItemInput[],
+          defaultNote: versionNote,
+          defaultAllowLargeShrink: allowLargeShrink,
+          dryRun,
+          confirmed: args.confirmed,
+          confirmToken: args.confirmToken,
+          exec,
+          planImages: planEditUnitImages,
+        })
+      }
+
+      const unitQueryTop = typeof args.unit === 'string' ? args.unit.trim() : ''
+      if (unitQueryTop === '') {
+        return { ok: false, error: '请提供目标节点 unit 参数，或传 batch=[...] 批量修订多个节点' }
+      }
+
+      const modeRaw = args.mode == null ? 'patch' : String(args.mode).trim()
+      if (modeRaw !== 'patch' && modeRaw !== 'replace' && modeRaw !== 'append') {
+        return { ok: false, error: `不支持的 mode 参数：${modeRaw}（仅支持 patch / replace / append）` }
+      }
+      const mode: 'patch' | 'replace' | 'append' = modeRaw
+
       let patchEdits: PatchEditSpec[] = []
       let inputContent = ''
       if (mode === 'patch') {
-        if (!Array.isArray(args.edits) || args.edits.length === 0) {
-          return { ok: false, error: "mode='patch' 时必须提供 1–30 条 edits 局部替换规则" }
-        }
-        if (args.edits.length > 30) {
-          return { ok: false, error: `edits 条数超限：当前 ${args.edits.length} 条，单次最多支持 30 条` }
-        }
-        for (let i = 0; i < args.edits.length; i += 1) {
-          const rawItem = args.edits[i] as Record<string, unknown> | null | undefined
-          if (rawItem == null || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
-            return { ok: false, error: `edits[${i}]（第 ${i + 1} 条）不是合法对象` }
-          }
-          if (typeof rawItem.target !== 'string' || rawItem.target.length === 0) {
-            return { ok: false, error: `edits[${i}]（第 ${i + 1} 条）的 target 不能为空` }
-          }
-          if (typeof rawItem.replacement !== 'string') {
-            return { ok: false, error: `edits[${i}]（第 ${i + 1} 条）的 replacement 必须为字符串` }
-          }
-          patchEdits.push({
-            target: rawItem.target,
-            replacement: rawItem.replacement,
-            replaceAll: rawItem.replaceAll === true,
-          })
-        }
+        const parsed = parsePatchEditsInput(args.edits)
+        if (!parsed.ok) return { ok: false, error: parsed.error }
+        patchEdits = parsed.edits
       } else {
         if (typeof args.content !== 'string' || args.content.trim() === '') {
           return { ok: false, error: `mode='${mode}' 时必须提供非空的 content 正文` }
@@ -791,56 +415,37 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false as const, error: UNIT_TOCTOU_CONFLICT_ERROR }
         }
 
-        let nextRaw = beforeText
-        let appliedEdits = 0
-        if (mode === 'patch') {
-          for (let i = 0; i < patchEdits.length; i += 1) {
-            const ed = patchEdits[i]
-            const found = findMatchIndices(nextRaw, ed.target)
-            if (found.count === 0) {
-              const hint = beforeText.trim() === ''
-                ? '当前节点尚无正文，请改用 mode="replace" 首次写入正文。'
-                : '请先调用 solution_read_unit 核对原文精确字符与换行后再试。'
-              return {
-                ok: false as const,
-                error: `edits[${i}]（第 ${i + 1} 条）未命中目标片段（命中 0 次），已中止且未写盘。target=「${formatSnippet(ed.target)}」。${hint}`,
-              }
-            }
-            if (ed.replaceAll !== true && found.count > 1) {
-              const ctx = formatMatchContextHints(nextRaw, found.indices, ed.target.length)
-              return {
-                ok: false as const,
-                error: `edits[${i}]（第 ${i + 1} 条）命中 ${found.count} 次（默认要求唯一命中 1 次），已中止且未写盘。请补充前后上下文以唯一限定，或显式传 replaceAll=true。命中位置：${ctx}`,
-              }
-            }
-            if (ed.replaceAll === true) {
-              nextRaw = nextRaw.split(ed.target).join(ed.replacement)
-              appliedEdits += found.count
-            } else {
-              const idx = found.indices[0]
-              nextRaw = nextRaw.slice(0, idx) + ed.replacement + nextRaw.slice(idx + ed.target.length)
-              appliedEdits += 1
-            }
-          }
-        } else if (mode === 'replace') {
-          nextRaw = inputContent
-          appliedEdits = 1
-        } else {
-          nextRaw = beforeText.trim() === ''
-            ? inputContent
-            : `${beforeText.replace(/\r?\n+$/, '')}\n\n${inputContent.replace(/^\r?\n+/, '')}`
-          appliedEdits = 1
+        const applied = applyEditModeToText(mode, beforeText, patchEdits, inputContent)
+        if (!applied.ok) {
+          return { ok: false as const, error: applied.error }
         }
+        const nextRaw = applied.nextRaw
+        const appliedEdits = applied.appliedEdits
 
         const unitKbIds = (node.inputs ?? [])
           .map((inp) => parseKbInputId(String(inp)))
           .filter((id): id is string => id != null)
-        const imgPlan = planEditUnitImages(deps, projectDir, beforeText, nextRaw, agentCwdOf(exec), unitKbIds)
+        const isDirectUserConfirm = (exec as { __directUserConfirm?: boolean } | null | undefined)?.__directUserConfirm === true
+        const allowPendingSvg = dryRun || (args.confirmed !== true && !isDirectUserConfirm)
+        if (!allowPendingSvg) {
+          const preRecordedPendingSvgs = confirmPendingSvgRelsOf(exec)
+          if (preRecordedPendingSvgs.length > 0) {
+            const missingErr = verifyNewSvgTargetsOnDisk(projectDir, '', '', [], preRecordedPendingSvgs)
+            if (missingErr != null) {
+              return { ok: false as const, error: missingErr }
+            }
+          }
+        }
+        const imgPlan = planEditUnitImages(deps, projectDir, beforeText, nextRaw, agentCwdOf(exec), unitKbIds, {
+          allowPendingSvg,
+          exec,
+        })
         if (!imgPlan.ok) {
           return { ok: false as const, error: imgPlan.error }
         }
         const recalc = recalculateMarkdownTables(imgPlan.text)
-        const nextText = recalc.text
+        const figEnsured = ensureNewMarkdownImageFigureCaptions(beforeText, recalc.text)
+        const nextText = figEnsured.text
         const formulaFixed = recalc.cellsFixed
         if (nextText.trim() === '') {
           return { ok: false as const, error: '修改后的正文为空，拒绝保存' }
@@ -863,6 +468,10 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
         const hNum = headingNumOf(nums, node.id)
         const wasConfirmed = node.confirmed === true
         const existingVer = listVersions(projectDir, node.id).current
+        const removedImageRels = collectRemovedLocalImageRels(beforeText, nextText)
+        const crossRefHint = removedImageRels.size > 0
+          ? collectRemainingImageRefHints(projectDir, loaded.board, new Set([node.id]), removedImageRels).join('\n')
+          : ''
 
         if (dryRun) {
           const unchanged = hadPrev && nextText === beforeText
@@ -886,6 +495,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             wasConfirmed,
             confirmed: wasConfirmed,
             formulaFixed,
+            ...(crossRefHint !== '' ? { crossRefHint } : {}),
           }
         }
 
@@ -902,13 +512,30 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed,
           args.confirmToken,
+          buildConfirmTargetKey('solution_edit_unit', projectDir, node.id),
         )
         if (!editGuard.ok) {
-          setPendingConfirmContext(editGuard.confirmToken, { baseSha1: currentBaseSha1 })
+          setPendingConfirmContext(editGuard.confirmToken, {
+            baseSha1: currentBaseSha1,
+            ...(imgPlan.pendingSvgRels.length > 0 ? { pendingSvgRels: imgPlan.pendingSvgRels } : {}),
+          })
           const unchanged = hadPrev && nextText === beforeText
           const fromVersion = existingVer > 0 ? existingVer : (hadPrev ? 1 : 0)
           const toVersion = unchanged ? fromVersion : fromVersion + 1
           const deltaTxt = deltaChars >= 0 ? `+${deltaChars}` : String(deltaChars)
+          const cleanNodeLabel = `${hNum !== '' ? hNum + ' ' : ''}${node.title}`
+          const statParts: string[] = []
+          if (deltaChars !== 0) statParts.push(`${deltaTxt} 字`)
+          if (appliedEdits > 0) statParts.push(`改 ${appliedEdits} 处`)
+          const statSuffix = statParts.length > 0 ? `（${statParts.join('，')}）` : ''
+          const sumPrefix = '修改节点「'
+          const sumSuffix = `」正文${statSuffix}`
+          const maxTitleChars = Math.max(6, 48 - sumPrefix.length - sumSuffix.length)
+          const clippedTitle = cleanNodeLabel.length > maxTitleChars
+            ? cleanNodeLabel.slice(0, maxTitleChars - 1) + '…'
+            : cleanNodeLabel
+          const confirmSummary = `${sumPrefix}${clippedTitle}${sumSuffix}`.slice(0, 48)
+          const preview = `将修改节点「${cleanNodeLabel}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${imgPlan.copyOps.length > 0 ? `，自动入库图片 ${imgPlan.copyOps.length} 张` : ''}${figEnsured.autoAddedCaptions.length > 0 ? `，自动补齐图注 ${figEnsured.autoAddedCaptions.length} 处` : ''}${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`
           return {
             ok: true as const,
             dryRun: false,
@@ -929,13 +556,28 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
             wasConfirmed,
             confirmed: wasConfirmed,
             formulaFixed,
-            preview: `将修改节点「${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）」正文（mode=${mode}，字数 ${beforeChars} → ${afterChars}，${deltaTxt} 字，应用 ${appliedEdits} 处修改${imgPlan.copyOps.length > 0 ? `，自动入库图片 ${imgPlan.copyOps.length} 张` : ''}${formulaFixed > 0 ? `，自动重算表格公式 ${formulaFixed} 处` : ''}${wasConfirmed ? '；该节点当前已确认，落盘后将转为待确认供红线对比' : ''}）${confirmBlockSuffix(editGuard)}`,
+            ...(crossRefHint !== '' ? { crossRefHint } : {}),
+            preview,
+            uiAction: {
+              kind: 'confirm_action' as const,
+              label: '确认执行',
+              confirmToken: editGuard.confirmToken,
+              confirmSummary,
+              confirmPreview: preview.slice(0, 160),
+              confirmStatus: 'pending' as const,
+            },
           }
         }
 
         const expectedConfirmBaseSha1 = confirmBaseSha1Of(exec, editGuard.guardContext)
         if (expectedConfirmBaseSha1 !== '' && expectedConfirmBaseSha1 !== currentBaseSha1) {
           return { ok: false as const, error: UNIT_TOCTOU_CONFLICT_ERROR }
+        }
+
+        const expectedPendingSvgs = confirmPendingSvgRelsOf(exec, editGuard.guardContext)
+        const svgDiskErr = verifyNewSvgTargetsOnDisk(projectDir, beforeText, nextText, imgPlan.copyOps, expectedPendingSvgs)
+        if (svgDiskErr != null) {
+          return { ok: false as const, error: svgDiskErr }
         }
 
         const rollbackArtifact = (): void => {
@@ -966,7 +608,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false as const, error: '写入节点正文失败：' + (e instanceof Error ? e.message : String(e)) }
         }
 
-        const arch = archiveVersion(projectDir, node, 'manual', node.attempts ?? 0, { note: versionNote })
+        const arch = archiveVersion(projectDir, node, 'ai', node.attempts ?? 0, { note: versionNote })
         if (!arch.ok) {
           rollbackArtifact()
           return { ok: false as const, error: '归档新版本失败，已回滚原文件：' + String(arch.error) }
@@ -981,7 +623,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           node.lease = null
           node.lastReject = null
           node.evidence = Array.isArray(node.evidence) ? node.evidence : []
-          node.evidence.push({ check: 'file', path: node.output ?? '', ok: true, at, note: 'manual · ' + String(nextBytes) + 'B' })
+          node.evidence.push({ check: 'file', path: node.output ?? '', ok: true, at, note: 'ai · ' + String(nextBytes) + 'B' })
         }
 
         if (!arch.unchanged || statusTransitioned || first?.ok === true) {
@@ -998,20 +640,41 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           kind: 'unit_version',
           id: node.id,
           n: arch.n,
-          outcome: 'manual',
+          outcome: 'ai',
           unchanged: arch.unchanged,
           via: 'host-tool',
         })
 
-        const uiAction: ChatUiAction = {
-          kind: 'open_unit',
-          label: '定位到 ' + (hNum !== '' ? hNum + ' ' : '') + node.title + ' 查看修改 →',
-          project: projectDir,
-          name: projectName,
-          unitId: node.id,
-        }
-
         const doneLabel = `${hNum !== '' ? hNum + ' ' : ''}${node.title}（${node.id}）`
+        const outRel = String(node.output ?? '').trim().replace(/\\/g, '/')
+        const isXlsxOut = /\.xlsx$/i.test(outRel)
+        const uiAction: ChatUiAction = isXlsxOut && outRel !== ''
+          ? {
+            kind: 'open_xlsx',
+            label: `在线查看/编辑「${basename(outRel)}」`,
+            project: projectDir,
+            name: projectName,
+            fileRel: outRel,
+          }
+          : (!arch.unchanged && fromVersion >= 1 && arch.n > fromVersion)
+            ? {
+              kind: 'open_unit',
+              openDiff: true,
+              project: projectDir,
+              name: projectName,
+              unitId: node.id,
+              fromVersion,
+              toVersion: arch.n,
+              label: `查看「${doneLabel}」版本对比（v${fromVersion} → v${arch.n}）→`,
+            }
+            : {
+              kind: 'open_unit',
+              label: '定位到 ' + (hNum !== '' ? hNum + ' ' : '') + node.title + ' 查看 →',
+              project: projectDir,
+              name: projectName,
+              unitId: node.id,
+            }
+
         const donePreview = arch.unchanged
           ? `节点「${doneLabel}」正文无变化（保持 v${arch.n}，${afterChars} 字）`
           : `已修订「${doneLabel}」（v${fromVersion} → v${arch.n}，字数 ${beforeChars} → ${afterChars}）`
@@ -1034,6 +697,7 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           wasConfirmed,
           confirmed: node.confirmed === true,
           formulaFixed,
+          ...(crossRefHint !== '' ? { crossRefHint } : {}),
           preview: donePreview,
           uiAction,
         }
@@ -1856,6 +1520,7 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
         },
         effectiveConfirmed,
         args.confirmToken,
+        buildConfirmTargetKey('solution_edit_xlsx', projectDir, targetRel),
       )
       if (!xlsxGuard.ok) {
         try {
@@ -2002,10 +1667,19 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
               boardDirty = true
             }
 
-            const arch = archiveVersion(projectDir, liveNode, 'manual', liveNode.attempts ?? 0, { force: true, note })
+            const arch = archiveVersion(projectDir, liveNode, 'ai', liveNode.attempts ?? 0, { force: true, note })
             if (arch != null && arch.ok) {
               nextVer = arch.n
               boardDirty = true
+              if (!arch.unchanged) {
+                appendEvent(projectDir, {
+                  kind: 'unit_version',
+                  id: liveNode.id,
+                  n: arch.n,
+                  outcome: 'ai',
+                  via: 'host-tool',
+                })
+              }
             }
             if (boardDirty) {
               liveNode.updatedAt = at
@@ -2055,19 +1729,12 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           ...(nextVer > 0 ? { version: nextVer, previousVersion: prevVer } : {}),
           diffs: edited.diffs,
           warnings: edited.warnings,
-          uiAction: liveNode != null
-            ? {
-              kind: 'open_unit' as const,
-              project: projectDir,
-              unitId: liveNode.id,
-              label: `打开节点「${liveNode.title}」`,
-            }
-            : {
-              kind: 'open_xlsx' as const,
-              project: projectDir,
-              fileRel: targetRel,
-              label: `在线查看/编辑「${basename(targetRel)}」`,
-            },
+          uiAction: {
+            kind: 'open_xlsx' as const,
+            project: projectDir,
+            fileRel: targetRel,
+            label: `在线查看/编辑「${basename(targetRel)}」`,
+          },
         }
       } catch (e) {
         const msg = e instanceof XlsxEditError || e instanceof Error ? e.message : String(e)

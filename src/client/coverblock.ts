@@ -824,7 +824,7 @@ export function coverMdToPreviewLines(
     } else if (b.kind === 'table') {
       tbli += 1
       const rawRows = [b.headers, ...b.rows]
-      const fallbackGrid = parseTableMerges(rawRows, { auto: false })
+      const fallbackGrid = parseTableMerges(rawRows)
       const cells: CoverPreviewCellLite[][] = fallbackGrid.cells.map((row) => row.map((c) => ({
         text: isPlaceholder ? c.text : resolver.resolveText(c.text),
         ...(c.colspan != null && c.colspan > 1 ? { colspan: c.colspan } : {}),

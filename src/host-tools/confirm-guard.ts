@@ -6,10 +6,10 @@ import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { writeFileAtomic } from '../fsretry.js'
-import { clearImThreadStateForProject, imChatGuardOf, imChatTurnOf, imThreadActiveSessionOf, imThreadTurnOf } from '../readscope.js'
-import type { ChatUiAction } from '../session-diag.js'
+import { clearImThreadStateForProject, imChatGuardOf, imChatTurnOf, imThreadTurnOf } from '../readscope.js'
+import { normalizeChatUiAction, type ChatUiAction } from '../session-diag.js'
 
-const LIBRARY_CONFIRM_MAX_ENTRIES = 200
+const LIBRARY_CONFIRM_MAX_ENTRIES = 500
 export const BATCH_CREATE_NODES_MAX = 200
 
 export interface PendingConfirmCommitResult {
@@ -30,6 +30,10 @@ export interface PendingLibraryConfirm {
   scopeProject?: string
   threadId?: string
   action?: string
+  /** 细粒度目标资源键（如 `solution_edit_unit:<projectKey>:<unitId>`），用于按具体作用目标精准替代 */
+  targetKey?: string
+  /** 批量操作的逐资源目标键集合（与单节点/交集批处理按交集精准互斥，不误伤无关节点） */
+  targetKeys?: string[]
   toolName?: string
   origAction?: string
   title?: string
@@ -37,6 +41,10 @@ export interface PendingLibraryConfirm {
   running?: boolean
   /** 签发确认令牌时附带的基线校验上下文（如原文件 baseSha1，确认执行时透传回工具防 TOCTOU） */
   guardContext?: Record<string, unknown>
+  /** 可序列化重放参数（经 JSON 安全克隆，剔除函数与循环引用，供跨进程重启/热重载动态重水化） */
+  serializedArgs?: Record<string, unknown>
+  /** 签发时宿主上下文中的工作目录（供非项目作用域或省略 project 参数时回退解析） */
+  execCwd?: string
   commit?: () => unknown
 }
 
@@ -57,9 +65,164 @@ export interface ResolvedConfirmRecord {
 const RESOLVED_CONFIRM_MAX_ENTRIES = 2000
 const pendingLibraryConfirms: { [token: string]: PendingLibraryConfirm | undefined } = Object.create(null)
 const resolvedConfirmRecords: { [token: string]: ResolvedConfirmRecord | undefined } = Object.create(null)
+const rawExecByWrappedTool = new WeakMap<ToolDefinition, ToolDefinition['execute']>()
+let confirmToolResolver: ((toolName: string) => ToolDefinition | undefined) | null = null
 let confirmStoreFile = ''
 let confirmStoreLastMtimeMs = 0
 let onConfirmStoreWritten: (() => void) | null = null
+
+/** 注册按工具名动态查找原始工具定义的解析器，供重启/热重载后按持久化待确认记录重水化执行 */
+export function registerConfirmToolResolver(
+  resolver: ((toolName: string) => ToolDefinition | undefined) | null,
+): void {
+  confirmToolResolver = typeof resolver === 'function' ? resolver : null
+}
+
+/** 构造规范化的细粒度确认目标资源键（如 `solution_edit_unit:<projectKey>:<unitId>`） */
+export function buildConfirmTargetKey(
+  prefix: string,
+  projectDir?: string | null,
+  ...parts: Array<string | number | undefined | null>
+): string {
+  const head = String(prefix ?? '').trim()
+  if (head === '') return ''
+  const segs: string[] = [head]
+  if (projectDir != null) {
+    const p = normConfirmScopeProject(projectDir)
+    segs.push(p !== '' ? p : '*')
+  }
+  for (const part of parts) {
+    const s = String(part ?? '').trim().replace(/\\/g, '/')
+    if (s !== '') segs.push(s)
+  }
+  return segs.join(':')
+}
+
+function cloneJsonSafeRecord(raw: unknown): Record<string, unknown> | undefined {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const seen = new WeakSet<object>()
+  const sanitize = (val: unknown, depth: number): unknown => {
+    if (depth > 32) return undefined
+    if (val === null || typeof val === 'string' || typeof val === 'boolean') return val
+    if (typeof val === 'number') return Number.isFinite(val) ? val : undefined
+    if (typeof val === 'bigint') return Number(val)
+    if (typeof val !== 'object') return undefined
+    if (seen.has(val as object)) return undefined
+    seen.add(val as object)
+    try {
+      if (Array.isArray(val)) {
+        const arr: unknown[] = []
+        for (const item of val) {
+          const clean = sanitize(item, depth + 1)
+          arr.push(clean === undefined ? null : clean)
+        }
+        return arr
+      }
+      if (val instanceof Date) return val.toISOString()
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        const clean = sanitize(v, depth + 1)
+        if (clean !== undefined) out[k] = clean
+      }
+      return out
+    } finally {
+      seen.delete(val as object)
+    }
+  }
+  const cloned = sanitize(raw, 0)
+  return cloned != null && typeof cloned === 'object' && !Array.isArray(cloned)
+    ? (cloned as Record<string, unknown>)
+    : undefined
+}
+
+function sanitizePendingConfirmRecord(raw: unknown): PendingLibraryConfirm | null {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const o = raw as Record<string, unknown>
+  const sessionKey = typeof o.sessionKey === 'string' ? o.sessionKey.trim() : ''
+  const fingerprint = typeof o.fingerprint === 'string' ? o.fingerprint.trim() : ''
+  if (sessionKey === '' || fingerprint === '') return null
+  const issuedTurn = typeof o.issuedTurn === 'number' && Number.isFinite(o.issuedTurn) ? o.issuedTurn : 0
+  const issuedThreadTurn = typeof o.issuedThreadTurn === 'number' && Number.isFinite(o.issuedThreadTurn) && o.issuedThreadTurn > 0
+    ? o.issuedThreadTurn
+    : undefined
+  const createdAt = typeof o.createdAt === 'number' && Number.isFinite(o.createdAt) ? o.createdAt : 0
+  const scopeProject = typeof o.scopeProject === 'string' && o.scopeProject.trim() !== '' ? o.scopeProject.trim() : undefined
+  const threadId = typeof o.threadId === 'string' && o.threadId.trim() !== '' ? o.threadId.trim() : undefined
+  const action = typeof o.action === 'string' && o.action.trim() !== '' ? o.action.trim() : undefined
+  const targetKey = typeof o.targetKey === 'string' && o.targetKey.trim() !== '' ? o.targetKey.trim() : undefined
+  const targetKeys = normalizeTargetKeys(Array.isArray(o.targetKeys) ? (o.targetKeys as string[]) : undefined)
+  const toolName = typeof o.toolName === 'string' && o.toolName.trim() !== '' ? o.toolName.trim() : undefined
+  const origAction = typeof o.origAction === 'string' && o.origAction.trim() !== '' ? o.origAction.trim() : undefined
+  const title = typeof o.title === 'string' && o.title.trim() !== '' ? o.title.trim() : undefined
+  const preview = typeof o.preview === 'string' && o.preview.trim() !== '' ? o.preview : undefined
+  const execCwd = typeof o.execCwd === 'string' && o.execCwd.trim() !== '' ? o.execCwd.trim() : undefined
+  const guardContext = cloneJsonSafeRecord(o.guardContext)
+  const serializedArgs = cloneJsonSafeRecord(o.serializedArgs)
+  return {
+    sessionKey,
+    fingerprint,
+    issuedTurn,
+    ...(issuedThreadTurn != null ? { issuedThreadTurn } : {}),
+    createdAt,
+    ...(scopeProject != null ? { scopeProject } : {}),
+    ...(threadId != null ? { threadId } : {}),
+    ...(action != null ? { action } : {}),
+    ...(targetKey != null ? { targetKey } : {}),
+    ...(targetKeys != null && targetKeys.length > 0 ? { targetKeys } : {}),
+    ...(toolName != null ? { toolName } : {}),
+    ...(origAction != null ? { origAction } : {}),
+    ...(title != null ? { title } : {}),
+    ...(preview != null ? { preview } : {}),
+    ...(execCwd != null ? { execCwd } : {}),
+    ...(guardContext != null ? { guardContext } : {}),
+    ...(serializedArgs != null ? { serializedArgs } : {}),
+  }
+}
+
+function rehydratePendingConfirm(token: string, entry: PendingLibraryConfirm | undefined): boolean {
+  if (entry == null) return false
+  if (typeof entry.commit === 'function') return true
+  const toolName = typeof entry.toolName === 'string' ? entry.toolName.trim() : ''
+  if (toolName === '' || confirmToolResolver == null) return false
+  let tool: ToolDefinition | undefined
+  try {
+    tool = confirmToolResolver(toolName)
+  } catch {
+    tool = undefined
+  }
+  if (tool == null || typeof tool.execute !== 'function') return false
+  const rawExec = rawExecByWrappedTool.get(tool) ?? tool.execute
+  const baseArgs = entry.serializedArgs != null && typeof entry.serializedArgs === 'object'
+    ? entry.serializedArgs
+    : {}
+  entry.commit = async () => {
+    const replayArgs: Record<string, unknown> = {
+      ...baseArgs,
+      ...(baseArgs.dryRun === true ? { dryRun: false } : {}),
+      confirmed: true,
+      confirmToken: token,
+    }
+    const replayAgent: { id?: string; cwd?: string } = {}
+    if (entry.sessionKey !== '' && entry.sessionKey !== '__global__') {
+      replayAgent.id = entry.sessionKey
+    }
+    const cwdCandidate = entry.scopeProject != null && entry.scopeProject !== '' && entry.scopeProject !== '__home__'
+      ? entry.scopeProject
+      : (entry.execCwd != null && entry.execCwd !== '' ? entry.execCwd : undefined)
+    if (cwdCandidate != null) {
+      replayAgent.cwd = cwdCandidate
+    }
+    const replayExec: Record<string, unknown> = {
+      agent: replayAgent,
+      ...(replayAgent.id != null ? { sessionId: replayAgent.id } : {}),
+      __directUserConfirm: true,
+      ...(entry.guardContext != null ? { __confirmContext: entry.guardContext } : {}),
+    }
+    const commitRes = await rawExec(replayArgs as never, replayExec as never)
+    return commitRes as PendingConfirmCommitResult
+  }
+  return true
+}
 
 function sanitizeResolvedConfirmRecord(raw: unknown): ResolvedConfirmRecord | null {
   if (raw == null || typeof raw !== 'object') return null
@@ -68,9 +231,7 @@ function sanitizeResolvedConfirmRecord(raw: unknown): ResolvedConfirmRecord | nu
   if (status == null) return null
   const message = typeof o.message === 'string' ? o.message : ''
   const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0
-  const uiAction = o.uiAction != null && typeof o.uiAction === 'object' && typeof (o.uiAction as { kind?: unknown }).kind === 'string'
-    ? (o.uiAction as ChatUiAction)
-    : undefined
+  const uiAction = o.uiAction != null ? (normalizeChatUiAction(o.uiAction) ?? undefined) : undefined
   return {
     status,
     message,
@@ -104,8 +265,9 @@ function loadConfirmStoreFromDisk(filePath: string): void {
     confirmStoreLastMtimeMs = st.mtimeMs
     const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
     if (raw == null || typeof raw !== 'object') return
-    const recMap = (raw as { records?: unknown }).records != null && typeof (raw as { records?: unknown }).records === 'object'
-      ? (raw as { records: Record<string, unknown> }).records
+    const rawObj = raw as { records?: unknown; pending?: unknown }
+    const recMap = rawObj.records != null && typeof rawObj.records === 'object'
+      ? (rawObj.records as Record<string, unknown>)
       : (raw as Record<string, unknown>)
     for (const [token, val] of Object.entries(recMap)) {
       const tok = token.trim()
@@ -118,8 +280,23 @@ function loadConfirmStoreFromDisk(filePath: string): void {
       if (prev == null || (cleanFinal && !prevFinal) || (cleanFinal === prevFinal && clean.at >= prev.at)) {
         resolvedConfirmRecords[tok] = clean
       }
+      if (pendingLibraryConfirms[tok] != null && pendingLibraryConfirms[tok]?.running !== true) {
+        delete pendingLibraryConfirms[tok]
+      }
     }
     pruneResolvedConfirmRecords()
+    if (rawObj.pending != null && typeof rawObj.pending === 'object' && !Array.isArray(rawObj.pending)) {
+      for (const [token, val] of Object.entries(rawObj.pending as Record<string, unknown>)) {
+        const tok = token.trim()
+        if (tok === '' || resolvedConfirmRecords[tok] != null) continue
+        if (pendingLibraryConfirms[tok] != null) continue
+        const cleanPending = sanitizePendingConfirmRecord(val)
+        if (cleanPending != null) {
+          pendingLibraryConfirms[tok] = cleanPending
+        }
+      }
+      pruneExpiredLibraryConfirms()
+    }
   } catch { /* 账本缺失或损坏时安全容错，不阻断服务启动 */ }
 }
 
@@ -136,10 +313,42 @@ function maybeReloadConfirmStoreFromDisk(): void {
 function persistConfirmStoreToDisk(): void {
   if (confirmStoreFile === '') return
   try {
+    pruneExpiredLibraryConfirms()
     mkdirSync(dirname(confirmStoreFile), { recursive: true })
+    const serializedPending: Record<string, Record<string, unknown>> = {}
+    for (const tok of Object.keys(pendingLibraryConfirms)) {
+      const entry = pendingLibraryConfirms[tok]
+      if (entry == null) continue
+      const rec: Record<string, unknown> = {
+        sessionKey: entry.sessionKey,
+        fingerprint: entry.fingerprint,
+        issuedTurn: entry.issuedTurn,
+        createdAt: entry.createdAt,
+      }
+      if (typeof entry.issuedThreadTurn === 'number' && entry.issuedThreadTurn > 0) rec.issuedThreadTurn = entry.issuedThreadTurn
+      if (typeof entry.scopeProject === 'string' && entry.scopeProject !== '') rec.scopeProject = entry.scopeProject
+      if (typeof entry.threadId === 'string' && entry.threadId !== '') rec.threadId = entry.threadId
+      if (typeof entry.action === 'string' && entry.action !== '') rec.action = entry.action
+      if (typeof entry.targetKey === 'string' && entry.targetKey !== '') rec.targetKey = entry.targetKey
+      if (Array.isArray(entry.targetKeys) && entry.targetKeys.length > 0) rec.targetKeys = entry.targetKeys
+      if (typeof entry.toolName === 'string' && entry.toolName !== '') rec.toolName = entry.toolName
+      if (typeof entry.origAction === 'string' && entry.origAction !== '') rec.origAction = entry.origAction
+      if (typeof entry.title === 'string' && entry.title !== '') rec.title = entry.title
+      if (typeof entry.preview === 'string' && entry.preview !== '') rec.preview = entry.preview
+      if (typeof entry.execCwd === 'string' && entry.execCwd !== '') rec.execCwd = entry.execCwd
+      if (entry.guardContext != null) {
+        const safeCtx = cloneJsonSafeRecord(entry.guardContext)
+        if (safeCtx != null) rec.guardContext = safeCtx
+      }
+      if (entry.serializedArgs != null) {
+        rec.serializedArgs = entry.serializedArgs
+      }
+      serializedPending[tok] = rec
+    }
     const payload = {
-      version: 1,
+      version: 2,
       updatedAt: new Date().toISOString(),
+      pending: serializedPending,
       records: resolvedConfirmRecords,
     }
     writeFileAtomic(confirmStoreFile, JSON.stringify(payload, null, 2) + '\n', 'utf8')
@@ -167,11 +376,12 @@ export function configureConfirmStoreFile(filePath: string, opts?: { onWritten?:
   loadConfirmStoreFromDisk(next)
 }
 
-/** 仅用于单测模拟进程重启：清空持久化路径与进程内审批状态（不删除磁盘文件） */
+/** 仅用于单测模拟进程重启：清空持久化路径、重放解析器与进程内审批状态（不删除磁盘文件） */
 export function resetConfirmStoreForTest(): void {
   confirmStoreFile = ''
   confirmStoreLastMtimeMs = 0
   onConfirmStoreWritten = null
+  confirmToolResolver = null
   for (const k of Object.keys(resolvedConfirmRecords)) delete resolvedConfirmRecords[k]
   for (const k of Object.keys(pendingLibraryConfirms)) delete pendingLibraryConfirms[k]
 }
@@ -223,7 +433,7 @@ export function getPendingConfirmStatus(tokenRaw: string): {
   if (token === '') return { status: 'expired', message: '无效确认令牌' }
   pruneResolvedConfirmRecords()
   let resolved = resolvedConfirmRecords[token]
-  if (resolved == null && pendingLibraryConfirms[token] == null) {
+  if (resolved == null && (pendingLibraryConfirms[token] == null || typeof pendingLibraryConfirms[token]?.commit !== 'function')) {
     maybeReloadConfirmStoreFromDisk()
     resolved = resolvedConfirmRecords[token]
   }
@@ -236,6 +446,9 @@ export function getPendingConfirmStatus(tokenRaw: string): {
   }
   pruneExpiredLibraryConfirms()
   const pending = pendingLibraryConfirms[token]
+  if (pending != null && typeof pending.commit !== 'function') {
+    rehydratePendingConfirm(token, pending)
+  }
   if (pending != null && typeof pending.commit === 'function') {
     if (pending.running === true) {
       return {
@@ -264,7 +477,7 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   if (token === '') return { ok: false, status: 'expired', message: '缺少确认令牌' }
   pruneResolvedConfirmRecords()
   let resolved = resolvedConfirmRecords[token]
-  if (resolved == null && pendingLibraryConfirms[token] == null) {
+  if (resolved == null && (pendingLibraryConfirms[token] == null || typeof pendingLibraryConfirms[token]?.commit !== 'function')) {
     maybeReloadConfirmStoreFromDisk()
     resolved = resolvedConfirmRecords[token]
   }
@@ -278,6 +491,9 @@ export async function executePendingConfirmAction(tokenRaw: string): Promise<{
   }
   pruneExpiredLibraryConfirms()
   const entry = pendingLibraryConfirms[token]
+  if (entry != null && typeof entry.commit !== 'function') {
+    rehydratePendingConfirm(token, entry)
+  }
   if (entry == null || typeof entry.commit !== 'function') {
     return { ok: false, status: 'expired', message: '服务已重启或该操作已失效，请重新发起' }
   }
@@ -367,10 +583,110 @@ function execSessionIdOf(exec: unknown): string {
   return id
 }
 
+function execCwdOf(exec: unknown): string {
+  const raw = (exec as { agent?: { cwd?: unknown }; cwd?: unknown } | null | undefined)
+  const c = typeof raw?.agent?.cwd === 'string'
+    ? raw.agent.cwd.trim()
+    : (typeof raw?.cwd === 'string' ? raw.cwd.trim() : '')
+  return c
+}
+
 function normConfirmScopeProject(p: string | undefined | null): string {
   const raw = String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
   if (raw === '' || raw === '__home__') return raw
   return /^[A-Za-z]:\//.test(raw) ? raw.toLowerCase() : raw
+}
+
+function isSameConfirmThread(
+  scopeProjectA: string | undefined | null,
+  threadIdA: string | undefined | null,
+  scopeProjectB: string | undefined | null,
+  threadIdB: string | undefined | null,
+): boolean {
+  const projA = normConfirmScopeProject(scopeProjectA)
+  const tidA = String(threadIdA ?? '').trim()
+  const projB = normConfirmScopeProject(scopeProjectB)
+  const tidB = String(threadIdB ?? '').trim()
+  return projA !== '' && tidA !== '' && projA === projB && tidA === tidB
+}
+
+function isSameConfirmScope(
+  entry: PendingLibraryConfirm,
+  currentSessionKey: string,
+  currentGuard: { scopeProject?: string; threadId?: string } | null,
+): { matched: boolean; crossSessionSameThread: boolean } {
+  if (entry.sessionKey === currentSessionKey) {
+    return { matched: true, crossSessionSameThread: false }
+  }
+  if (isSameConfirmThread(entry.scopeProject, entry.threadId, currentGuard?.scopeProject, currentGuard?.threadId)) {
+    return { matched: true, crossSessionSameThread: true }
+  }
+  return { matched: false, crossSessionSameThread: false }
+}
+
+function isSameTurnSelfApprove(
+  entry: PendingLibraryConfirm,
+  inImGuard: boolean,
+  currentTurn: number,
+  currentThreadTurn: number,
+  crossSessionSameThread: boolean,
+): boolean {
+  if (!inImGuard) return false
+  if (crossSessionSameThread) {
+    const issuedThreadTurn = entry.issuedThreadTurn ?? 0
+    if (currentThreadTurn <= 0 || issuedThreadTurn <= 0) return true
+    return issuedThreadTurn >= currentThreadTurn
+  }
+  return currentTurn > 0 && entry.issuedTurn >= currentTurn
+}
+
+function normalizeTargetKeys(raw?: readonly string[]): string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const k = item.trim()
+    if (k === '' || seen.has(k)) continue
+    seen.add(k)
+    out.push(k)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function confirmTargetKeyOf(entry: Pick<PendingLibraryConfirm, 'targetKey' | 'action'>): string {
+  const tk = typeof entry.targetKey === 'string' ? entry.targetKey.trim() : ''
+  if (tk !== '') return tk
+  return typeof entry.action === 'string' ? entry.action.trim() : ''
+}
+
+function confirmTargetKeysOf(entry: Pick<PendingLibraryConfirm, 'targetKey' | 'targetKeys' | 'action'>): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  if (Array.isArray(entry.targetKeys)) {
+    for (const k of entry.targetKeys) {
+      const clean = typeof k === 'string' ? k.trim() : ''
+      if (clean !== '' && !seen.has(clean)) {
+        seen.add(clean)
+        out.push(clean)
+      }
+    }
+  }
+  const single = confirmTargetKeyOf(entry)
+  if (single !== '' && !seen.has(single)) {
+    seen.add(single)
+    out.push(single)
+  }
+  return out
+}
+
+function hasTargetKeyIntersection(keysA: readonly string[], keysB: readonly string[]): boolean {
+  if (keysA.length === 0 || keysB.length === 0) return false
+  const setA = new Set(keysA)
+  for (const k of keysB) {
+    if (setA.has(k)) return true
+  }
+  return false
 }
 
 function pruneSiblingThreadConfirms(entry: PendingLibraryConfirm): void {
@@ -379,30 +695,32 @@ function pruneSiblingThreadConfirms(entry: PendingLibraryConfirm): void {
   }
   const targetProjNorm = normConfirmScopeProject(entry.scopeProject)
   const targetTid = entry.threadId.trim()
+  const entryTargetKeys = confirmTargetKeysOf(entry)
   const supersededTokens: string[] = []
   for (const otherKey of Object.keys(pendingLibraryConfirms)) {
     const other = pendingLibraryConfirms[otherKey]
     if (other == null || other.running === true) continue
     if (normConfirmScopeProject(other.scopeProject) !== targetProjNorm || String(other.threadId ?? '').trim() !== targetTid) continue
-    const olderSession = other.sessionKey !== entry.sessionKey
-    const olderTurn = (entry.issuedThreadTurn ?? 0) > 0 && (other.issuedThreadTurn ?? 0) > 0 && (other.issuedThreadTurn ?? 0) < (entry.issuedThreadTurn ?? 0)
     const samePayload = other.fingerprint === entry.fingerprint
-    if (olderSession || olderTurn || samePayload) {
+    const sameTarget = hasTargetKeyIntersection(entryTargetKeys, confirmTargetKeysOf(other))
+    if (samePayload || sameTarget) {
       delete pendingLibraryConfirms[otherKey]
       supersededTokens.push(otherKey)
     }
   }
   if (supersededTokens.length > 0) {
-    recordSupersededConfirms(supersededTokens, '已由新方案替代')
+    const msg = (entry.targetKey != null && entry.targetKey.trim() !== '') || (entry.targetKeys != null && entry.targetKeys.length > 0)
+      ? '已由同节点/同目标新方案替代'
+      : '已由新方案替代'
+    recordSupersededConfirms(supersededTokens, msg)
   }
 }
 
-/** 判断待确认操作是否因所属会话重建而失效（不设时间超时或穿插追问轮次上限） */
-function isPendingConfirmSuperseded(v: PendingLibraryConfirm): boolean {
-  if (v.scopeProject != null && v.scopeProject !== '' && v.threadId != null && v.threadId !== '') {
-    const activeSess = imThreadActiveSessionOf(v.scopeProject, v.threadId)
-    if (activeSess !== '' && v.sessionKey !== '__global__' && activeSess !== v.sessionKey) return true
-  }
+/**
+ * Prompt 508：空闲句柄回收、agents.resume 失败重建新 sessionId 或切换模型均不得使同一 threadId 内
+ * 尚未被覆盖的待确认审批按钮假过期（线程删除由 clearPendingConfirmsForThread 显式清理）。
+ */
+function isPendingConfirmSuperseded(_v: PendingLibraryConfirm): boolean {
   return false
 }
 
@@ -419,6 +737,9 @@ export function clearPendingConfirmsForThread(scopeProject: string, threadId: st
       delete pendingLibraryConfirms[k]
       removed += 1
     }
+  }
+  if (removed > 0) {
+    persistConfirmStoreToDisk()
   }
   return removed
 }
@@ -497,49 +818,178 @@ function libraryPayloadFingerprint(action: string, payload: unknown): string {
     .slice(0, 24)
 }
 
-function issueLibraryConfirmToken(sessionKey: string, action: string, fingerprint: string, issuedTurn: number): string {
+function issueLibraryConfirmToken(
+  sessionKey: string,
+  action: string,
+  fingerprint: string,
+  issuedTurn: number,
+  targetKeyRaw?: string,
+  targetKeysRaw?: readonly string[],
+): string {
   const now = Date.now()
   pruneExpiredLibraryConfirms()
   const guard = sessionKey !== '__global__' ? imChatGuardOf(sessionKey) : null
-  const issuedThreadTurn = guard?.scopeProject != null && guard.scopeProject !== '' && guard?.threadId != null && guard.threadId !== ''
-    ? imThreadTurnOf(guard.scopeProject, guard.threadId)
-    : 0
-  // 同一会话内重复生成相同载荷、或在新轮次针对同一 action 签发修订提案时，清理旧未运行令牌并记录为 superseded，避免残留幽灵角标或误报已过期
-  const supersededTokens: string[] = []
+  const scopeProject = guard?.scopeProject != null && guard.scopeProject !== '' ? guard.scopeProject : undefined
+  const threadId = guard?.threadId != null && guard.threadId !== '' ? guard.threadId : undefined
+  const hasThread = scopeProject != null && threadId != null
+  const issuedThreadTurn = hasThread ? imThreadTurnOf(scopeProject, threadId) : 0
+  const cleanTargetKey = typeof targetKeyRaw === 'string' ? targetKeyRaw.trim() : ''
+  const cleanTargetKeys = normalizeTargetKeys(targetKeysRaw)
+  const effectiveTargetKeys = confirmTargetKeysOf({
+    action,
+    ...(cleanTargetKey !== '' ? { targetKey: cleanTargetKey } : {}),
+    ...(cleanTargetKeys != null ? { targetKeys: cleanTargetKeys } : {}),
+  })
+
+  const isInSameScope = (prev: PendingLibraryConfirm): boolean => (
+    hasThread
+      ? isSameConfirmThread(prev.scopeProject, prev.threadId, scopeProject, threadId)
+      : prev.sessionKey === sessionKey
+  )
+  const isSameTurn = (prev: PendingLibraryConfirm): boolean => {
+    if (prev.sessionKey === sessionKey) {
+      return prev.issuedTurn === issuedTurn
+    }
+    return hasThread && issuedThreadTurn > 0 && (prev.issuedThreadTurn ?? 0) === issuedThreadTurn
+  }
+  const isSameOrNewerTurn = (prev: PendingLibraryConfirm): boolean => {
+    if (prev.sessionKey === sessionKey) {
+      return issuedTurn >= prev.issuedTurn
+    }
+    return !hasThread || issuedThreadTurn <= 0 || (prev.issuedThreadTurn ?? 0) <= 0 || issuedThreadTurn >= (prev.issuedThreadTurn ?? 0)
+  }
+
+  // 1) 同轮重复调用完全相同载荷：直接幂等复用已有未运行 pending token，避免一死一活两张重复卡
   for (const k of Object.keys(pendingLibraryConfirms)) {
     const prev = pendingLibraryConfirms[k]
-    if (prev == null || prev.running === true || prev.sessionKey !== sessionKey) continue
-    const samePayload = prev.fingerprint === fingerprint
-    const newerTurnSameAction = action !== '' && prev.action === action && prev.issuedTurn > 0 && issuedTurn > prev.issuedTurn
-    if (samePayload || newerTurnSameAction) {
-      delete pendingLibraryConfirms[k]
-      supersededTokens.push(k)
+    if (prev == null || prev.running === true || !isInSameScope(prev)) continue
+    if (prev.fingerprint === fingerprint && isSameTurn(prev)) {
+      return k
     }
   }
-  if (supersededTokens.length > 0) {
-    recordSupersededConfirms(supersededTokens, '已由新方案替代')
+
+  // 2) 新轮次重发相同载荷，或同轮/跨轮对同一细粒度目标资源重发不同载荷：仅替代相同目标/载荷的旧令牌，绝不误伤其它独立节点
+  const supersededSameTargetTokens: string[] = []
+  const supersededGenericTokens: string[] = []
+  for (const k of Object.keys(pendingLibraryConfirms)) {
+    const prev = pendingLibraryConfirms[k]
+    if (prev == null || prev.running === true || !isInSameScope(prev)) continue
+    const samePayload = prev.fingerprint === fingerprint
+    const sameTarget = hasTargetKeyIntersection(effectiveTargetKeys, confirmTargetKeysOf(prev)) && isSameOrNewerTurn(prev)
+    if (samePayload || sameTarget) {
+      delete pendingLibraryConfirms[k]
+      if (!samePayload && (cleanTargetKey !== '' || cleanTargetKeys != null)) {
+        supersededSameTargetTokens.push(k)
+      } else {
+        supersededGenericTokens.push(k)
+      }
+    }
   }
+  if (supersededSameTargetTokens.length > 0) {
+    recordSupersededConfirms(supersededSameTargetTokens, '已由同节点/同目标新方案替代')
+  }
+  if (supersededGenericTokens.length > 0) {
+    recordSupersededConfirms(supersededGenericTokens, '已由新方案替代')
+  }
+
   const token = 'lct-' + randomBytes(6).toString('hex')
   pendingLibraryConfirms[token] = {
     sessionKey,
     fingerprint,
     ...(action !== '' ? { action } : {}),
+    ...(cleanTargetKey !== '' ? { targetKey: cleanTargetKey } : {}),
+    ...(cleanTargetKeys != null ? { targetKeys: cleanTargetKeys } : {}),
     issuedTurn,
     ...(issuedThreadTurn > 0 ? { issuedThreadTurn } : {}),
     createdAt: now,
-    ...(guard?.scopeProject != null && guard.scopeProject !== '' ? { scopeProject: guard.scopeProject } : {}),
-    ...(guard?.threadId != null && guard.threadId !== '' ? { threadId: guard.threadId } : {}),
+    ...(scopeProject != null ? { scopeProject } : {}),
+    ...(threadId != null ? { threadId } : {}),
   }
   return token
 }
 
+/**
+ * 查询当前进程/持久化待确认账本中是否存在指向同一项目内指定 `.svg` 路径的未失效 `solution_edit_svg` 待确认记录。
+ * 用于同轮 `solution_edit_svg` → `solution_edit_unit` 聚合审批的预览阶段放行（不写盘）。
+ */
+export function hasPendingSvgConfirmForPath(
+  projectDir: string,
+  relPath: string,
+  exec?: unknown,
+): boolean {
+  const normProj = normConfirmScopeProject(projectDir)
+  if (normProj === '' || normProj === '__home__') return false
+
+  const rawRel = String(relPath ?? '').trim()
+  if (rawRel === '' || rawRel.startsWith('\\\\') || rawRel.startsWith('//') || /^[A-Za-z]:[\\/]/.test(rawRel)) {
+    return false
+  }
+  const normRel = rawRel.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (normRel === '' || normRel.startsWith('/') || /(?:^|\/)\.\.(?:\/|$)/.test(normRel)) {
+    return false
+  }
+  if (!normRel.toLowerCase().endsWith('.svg')) return false
+  if (!normRel.startsWith('_源/') && !normRel.startsWith('素材库/')) return false
+
+  const normRelLower = normRel.toLowerCase()
+  const expectedKeyPrefix = buildConfirmTargetKey('solution_edit_svg', projectDir) + ':'
+  const sessionId = execSessionIdOf(exec)
+  const currentGuard = sessionId !== '' ? imChatGuardOf(sessionId) : null
+  const hasScopeCheck = sessionId !== '' || currentGuard != null
+
+  const scan = (): boolean => {
+    pruneExpiredLibraryConfirms()
+    for (const tok of Object.keys(pendingLibraryConfirms)) {
+      const entry = pendingLibraryConfirms[tok]
+      if (entry == null || isPendingConfirmSuperseded(entry)) continue
+      const resolved = resolvedConfirmRecords[tok]
+      if (resolved != null && (resolved.status === 'cancelled' || resolved.status === 'superseded')) continue
+      const tk = typeof entry.targetKey === 'string' ? entry.targetKey.trim() : ''
+      const isSvgTool = entry.toolName === 'solution_edit_svg'
+        || entry.action === 'solution_edit_svg'
+        || tk.startsWith('solution_edit_svg:')
+      if (!isSvgTool) continue
+      if (hasScopeCheck && !isSameConfirmScope(entry, sessionId || '__global__', currentGuard).matched) {
+        continue
+      }
+
+      let pathMatched = false
+      if (tk.startsWith(expectedKeyPrefix)) {
+        const entryRel = tk.slice(expectedKeyPrefix.length).trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+        if (entryRel !== '' && entryRel.toLowerCase() === normRelLower) {
+          pathMatched = true
+        }
+      }
+      if (!pathMatched) {
+        const rawEntryProj = typeof entry.serializedArgs?.project === 'string' && entry.serializedArgs.project.trim() !== ''
+          ? entry.serializedArgs.project
+          : entry.scopeProject
+        const entryProj = normConfirmScopeProject(rawEntryProj)
+        const rawEntryFile = typeof entry.serializedArgs?.file === 'string' ? entry.serializedArgs.file : ''
+        const entryRel = rawEntryFile.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+        if (entryProj === normProj && entryRel !== '' && entryRel.toLowerCase() === normRelLower) {
+          pathMatched = true
+        }
+      }
+      if (pathMatched) return true
+    }
+    return false
+  }
+
+  if (scan()) return true
+  maybeReloadConfirmStoreFromDisk()
+  return scan()
+}
+
 /** 汇总所有仍有效的待审批对话，严格按最早产生时间（earliestAt）升序排列 */
 export function listPendingApprovals(): PendingApprovalThreadItem[] {
+  maybeReloadConfirmStoreFromDisk()
   pruneExpiredLibraryConfirms()
   const byKey = new Map<string, PendingApprovalThreadItem>()
   for (const k of Object.keys(pendingLibraryConfirms)) {
     const v = pendingLibraryConfirms[k]
-    if (v == null || typeof v.commit !== 'function' || v.running === true) continue
+    if (v == null || v.running === true) continue
+    if (typeof v.commit !== 'function' && !rehydratePendingConfirm(k, v)) continue
     if (isPendingConfirmSuperseded(v)) continue
     const project = String(v.scopeProject ?? '').trim()
     const threadId = String(v.threadId ?? '').trim()
@@ -563,36 +1013,60 @@ export function checkLibraryConfirmGuard(
   payload: unknown,
   confirmed: boolean,
   tokenRaw: unknown,
+  targetKey?: string,
+  targetKeys?: readonly string[],
 ): { ok: true; guardContext?: Record<string, unknown> } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
   const sessionId = execSessionIdOf(exec)
   const sessionKey = sessionId !== '' ? sessionId : '__global__'
+  const currentGuard = sessionId !== '' ? imChatGuardOf(sessionId) : null
   const currentTurn = sessionId !== '' ? imChatTurnOf(sessionId) : 0
+  const currentThreadTurn = currentGuard?.scopeProject != null && currentGuard.scopeProject !== '' && currentGuard?.threadId != null && currentGuard.threadId !== ''
+    ? imThreadTurnOf(currentGuard.scopeProject, currentGuard.threadId)
+    : 0
   const fingerprint = libraryPayloadFingerprint(action, payload)
   const token = typeof tokenRaw === 'string' ? tokenRaw.trim() : ''
 
   if (!confirmed) {
-    return { ok: false, confirmToken: issueLibraryConfirmToken(sessionKey, action, fingerprint, currentTurn), blockedBypass: false }
+    return {
+      ok: false,
+      confirmToken: issueLibraryConfirmToken(sessionKey, action, fingerprint, currentTurn, targetKey, targetKeys),
+      blockedBypass: false,
+    }
   }
 
-  const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
+  const inImGuard = currentGuard != null
   const requiresStrictToken = inImGuard || token !== ''
   if (!requiresStrictToken) {
     return { ok: true }
   }
 
+  if (token !== '' && pendingLibraryConfirms[token] == null && resolvedConfirmRecords[token] == null) {
+    maybeReloadConfirmStoreFromDisk()
+  }
   pruneExpiredLibraryConfirms()
   const entry = token !== '' ? pendingLibraryConfirms[token] : undefined
-  if (entry == null || entry.sessionKey !== sessionKey || entry.fingerprint !== fingerprint) {
-    return { ok: false, confirmToken: issueLibraryConfirmToken(sessionKey, action, fingerprint, currentTurn), blockedBypass: true }
+  const scopeMatch = entry != null
+    ? isSameConfirmScope(entry, sessionKey, currentGuard)
+    : { matched: false, crossSessionSameThread: false }
+  if (entry == null || !scopeMatch.matched || entry.fingerprint !== fingerprint) {
+    return {
+      ok: false,
+      confirmToken: issueLibraryConfirmToken(sessionKey, action, fingerprint, currentTurn, targetKey, targetKeys),
+      blockedBypass: true,
+    }
   }
   const isDirectUserConfirm = (exec as { __directUserConfirm?: boolean } | null | undefined)?.__directUserConfirm === true
   // 严格跨轮授权：IM 会话内同一轮刚生成的 confirmToken 禁止当轮自批（仅用户点击前端确认按钮触发的 __directUserConfirm 例外）
-  if (!isDirectUserConfirm && inImGuard && currentTurn > 0 && entry.issuedTurn >= currentTurn) {
+  if (
+    !isDirectUserConfirm
+    && isSameTurnSelfApprove(entry, inImGuard, currentTurn, currentThreadTurn, scopeMatch.crossSessionSameThread)
+  ) {
     return { ok: false, confirmToken: token, blockedBypass: true, sameTurnBlocked: true }
   }
   const guardContext = entry.guardContext != null ? { ...entry.guardContext } : undefined
   if (!isDirectUserConfirm) {
     delete pendingLibraryConfirms[token]
+    pruneSiblingThreadConfirms(entry)
     recordResolvedConfirm(token, 'confirmed', '已通过对话确认执行')
   }
   return guardContext != null ? { ok: true, guardContext } : { ok: true }
@@ -604,6 +1078,8 @@ export function checkImRequiredConfirmGuard(
   payload: unknown,
   confirmedRaw: unknown,
   tokenRaw: unknown,
+  targetKey?: string,
+  targetKeys?: readonly string[],
 ): { ok: true; guardContext?: Record<string, unknown> } | { ok: false; confirmToken: string; blockedBypass: boolean; sameTurnBlocked?: boolean } {
   const sessionId = execSessionIdOf(exec)
   const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
@@ -612,7 +1088,7 @@ export function checkImRequiredConfirmGuard(
   if (!inImGuard && confirmedRaw !== false && token === '') {
     return { ok: true }
   }
-  return checkLibraryConfirmGuard(exec, action, payload, confirmedRaw === true, tokenRaw)
+  return checkLibraryConfirmGuard(exec, action, payload, confirmedRaw === true, tokenRaw, targetKey, targetKeys)
 }
 
 export function confirmBlockSuffix(guard: { blockedBypass: boolean; sameTurnBlocked?: boolean }): string {
@@ -625,19 +1101,13 @@ export function confirmBlockSuffix(guard: { blockedBypass: boolean; sameTurnBloc
   return ''
 }
 
-/** 生成待确认工具返回文本的统一收尾纪律：供内部跨轮调用保留 confirmToken，同时明令禁止打印 lct-... 令牌或提前宣称已完成 */
+/** 生成待确认工具返回文本的紧凑高信号收尾纪律（<=90 字）：保留 confirmToken 与三条硬红线 */
 export function formatConfirmPendingFooter(confirmToken?: string): string {
   const tok = typeof confirmToken === 'string' ? confirmToken.trim() : ''
   if (tok !== '') {
-    return [
-      `[内部调用参数，严禁展示给用户] confirmToken=${tok}`,
-      '系统已在界面自动渲染「确认执行 / 取消」审批卡片按钮。若本轮任务仅此 1 项待确认写操作，或本轮全部待确认写操作均已发起，请结束本轮回复，简明说明待确认改动并提示用户点击「确认执行」按钮即可落盘；若本轮任务包含多个互不依赖的待确认写操作（如同时修订多个节点正文、修改项目封面或填写表单），鼓励在同一轮内一次性调用全部写工具生成待确认方案，界面会自动合并为「审批清单」供用户一键「全部确认执行」，待全部方案准备完毕后再统一结束本轮回复：',
-      '1. confirmToken 仅供工具内部调用，严禁在回复用户的正文中打印或提及 lct-... 令牌字符串；',
-      '2. 严禁在用户尚未点击确认前声称“已建好 / 已写入 / 已完成”，必须明确表述为“已准备好待确认方案，请点击确认执行”；',
-      '3. 严禁在同一轮内对已签发项自行调用 confirmed=true（后端会拦截同轮自批）。',
-    ].join('\n')
+    return `[内部参数，严禁展示给用户] confirmToken=${tok}\n待确认：禁打印lct-、禁未确认称已完成、禁同轮confirmed=true。`
   }
-  return '请先简明说明以上待确认改动并等待用户确认，严禁在未确认前声称“已建好 / 已写入 / 已完成”，获明确同意后再传 confirmed=true 执行。'
+  return '待用户确认：简明说明改动，禁未确认先称已完成，同意后再传 confirmed=true。'
 }
 
 /** 从冗长的工具预览文案中剥离固定套话前缀，提炼简洁可读的确认卡片标题（最长 80 字） */
@@ -667,10 +1137,10 @@ export function summarizeConfirmPreview(raw: string): string {
 /** 为支持二次确认的写工具统一挂接前端「确认执行 / 取消」直调落盘动作 */
 export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
   const rawExec = tool.execute
-  return {
+  const wrapped: ToolDefinition = {
     ...tool,
     execute: async (args: unknown, exec?: unknown) => {
-      // Prompt 361：跨轮按 confirmToken 缓存原载荷直执，消除大载荷重传指纹漂移死循环，同时严守同轮防自批与防篡改红线
+      // Prompt 361 / 508：跨轮及跨重启/同线程会话轮换按 confirmToken 缓存原载荷直执，消除大载荷重传指纹漂移死循环，同时严守同轮防自批与防篡改红线
       const isDirectUserConfirm = (exec as { __directUserConfirm?: boolean } | null | undefined)?.__directUserConfirm === true
       const argsObjForToken = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : null
       const reqToken = argsObjForToken != null && typeof argsObjForToken.confirmToken === 'string'
@@ -679,23 +1149,36 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
       if (!isDirectUserConfirm && argsObjForToken?.confirmed === true && reqToken !== '') {
         const sessionId = execSessionIdOf(exec)
         const currentSessionKey = sessionId !== '' ? sessionId : '__global__'
-        const inImGuard = sessionId !== '' && imChatGuardOf(sessionId) != null
+        const currentGuard = sessionId !== '' ? imChatGuardOf(sessionId) : null
+        const inImGuard = currentGuard != null
         const currentTurn = sessionId !== '' ? imChatTurnOf(sessionId) : 0
+        const currentThreadTurn = currentGuard?.scopeProject != null && currentGuard.scopeProject !== '' && currentGuard?.threadId != null && currentGuard.threadId !== ''
+          ? imThreadTurnOf(currentGuard.scopeProject, currentGuard.threadId)
+          : 0
+        if (pendingLibraryConfirms[reqToken] == null && resolvedConfirmRecords[reqToken] == null) {
+          maybeReloadConfirmStoreFromDisk()
+        }
         pruneExpiredLibraryConfirms()
         const entry = pendingLibraryConfirms[reqToken]
+        if (entry != null && typeof entry.commit !== 'function') {
+          rehydratePendingConfirm(reqToken, entry)
+        }
         const argsAction = typeof argsObjForToken.action === 'string' ? argsObjForToken.action.trim() : ''
         const origAction = typeof entry?.origAction === 'string' ? entry.origAction.trim() : ''
         const actionMatched = origAction === '' || argsAction === '' || argsAction === origAction
+        const scopeMatch = entry != null
+          ? isSameConfirmScope(entry, currentSessionKey, currentGuard)
+          : { matched: false, crossSessionSameThread: false }
         if (
           entry != null
-          && entry.sessionKey === currentSessionKey
+          && scopeMatch.matched
           && entry.toolName === tool.name
           && actionMatched
           && typeof entry.commit === 'function'
         ) {
           if (isPendingConfirmSuperseded(entry)) {
             if (entry.running !== true) delete pendingLibraryConfirms[reqToken]
-          } else if (inImGuard && currentTurn > 0 && entry.issuedTurn >= currentTurn) {
+          } else if (isSameTurnSelfApprove(entry, inImGuard, currentTurn, currentThreadTurn, scopeMatch.crossSessionSameThread)) {
             const basePreview = typeof entry.preview === 'string' ? entry.preview : ''
             const suffix = confirmBlockSuffix({ blockedBypass: true, sameTurnBlocked: true })
             const preview = basePreview.includes('已拦截同轮自批') ? basePreview : basePreview + suffix
@@ -759,14 +1242,22 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
             ? obj.uiAction.confirmSummary.trim()
             : ''
           if (entry != null) {
+            const argsObj = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : {}
+            const safeSerializedArgs = cloneJsonSafeRecord(argsObj)
+            const cwdText = execCwdOf(exec)
             entry.toolName = tool.name
             entry.origAction = argsObjForToken != null && typeof argsObjForToken.action === 'string'
               ? argsObjForToken.action.trim()
               : undefined
             entry.title = actionSummary !== '' ? actionSummary : (summaryText !== '' ? summaryText : undefined)
             entry.preview = previewText
+            if (safeSerializedArgs != null) {
+              entry.serializedArgs = safeSerializedArgs
+            }
+            if (cwdText !== '') {
+              entry.execCwd = cwdText
+            }
             entry.commit = async () => {
-              const argsObj = args != null && typeof args === 'object' ? (args as { [k: string]: unknown }) : {}
               const execObj = exec != null && typeof exec === 'object' ? (exec as { [k: string]: unknown }) : {}
               const commitRes = await rawExec(
                 {
@@ -783,6 +1274,7 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
               )
               return commitRes as PendingConfirmCommitResult
             }
+            persistConfirmStoreToDisk()
           }
           if (obj.uiAction == null) {
             const confirmUiAction: ChatUiAction = {
@@ -814,4 +1306,6 @@ export function wrapConfirmableTool(tool: ToolDefinition): ToolDefinition {
       return res
     },
   }
+  rawExecByWrappedTool.set(wrapped, rawExec)
+  return wrapped
 }
