@@ -4,7 +4,7 @@
 import { createElement as h, useEffect, useRef } from 'react'
 import { domToInlineMd } from './blockparse.js'
 import { parseInlineRichRuns } from './doc-render.js'
-import { isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
+import { isNativeHistoryInputType, isUndoRedoShortcut, WORD_ALL_FONT_OPTIONS, WORD_FONT_SIZE_OPTIONS } from './editor-shortcuts.js'
 import { parseTsvClipboard, type MdTableStyle } from './mdtable.js'
 
 export const DEFAULT_TABLE_WIDTH_CM = 14.66
@@ -215,34 +215,6 @@ export function TableCellEditable(props: {
       if (isUndoRedoShortcut(e) != null) {
         e.preventDefault()
         return
-      }
-      if (isModKey(e) && props.multiSelected !== true) {
-        const k = shortcutKeyOf(e)
-        if (!e.shiftKey && (k === 'b' || k === 'i' || k === 'u')) {
-          e.preventDefault()
-          e.stopPropagation()
-          const cmd = k === 'b' ? 'bold' : k === 'i' ? 'italic' : 'underline'
-          try { document.execCommand(cmd, false) } catch { /* ignore */ }
-          emit()
-          props.onSelectionSync()
-          return
-        }
-        if (e.shiftKey && k === 'x') {
-          e.preventDefault()
-          e.stopPropagation()
-          try { document.execCommand('strikeThrough', false) } catch { /* ignore */ }
-          emit()
-          props.onSelectionSync()
-          return
-        }
-        if (!e.shiftKey && k === '\\') {
-          e.preventDefault()
-          e.stopPropagation()
-          try { document.execCommand('removeFormat', false) } catch { /* ignore */ }
-          emit()
-          props.onSelectionSync()
-          return
-        }
       }
       props.onKeyDown(e)
     },

@@ -32,6 +32,21 @@ import {
 } from '../formula.js'
 import { serializeMdTable, type MdTable } from './mdtable.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
+export {
+  buildFullTableSelection,
+  isFullTableSelection,
+  buildColSelection,
+  buildRowSelection,
+  formatTableSelectionCoord,
+  resolveTableCtrlAAction,
+  serializeTableRangeToTsv,
+  clearTableRangeCells,
+  shouldCaptureEditorShortcut,
+  type EditorShortcutGuardContext,
+  type TableCellCoord,
+  type TableGridLike,
+  type TableSelectionRange,
+} from './table-selection-utils.js'
 
 const FORMULA_ERROR_TIPS: Record<FormulaErrorCode, string> = {
   '#DIV/0!': '#DIV/0!：除数不能为 0',
@@ -483,6 +498,10 @@ export interface TableFormulaBarProps {
   currentFmt?: string
   /** 是否显示表格 `A/B/C` 列标与 `1/2/3` 行号 */
   showCoords: boolean
+  /** 当前是否已选中整张表（用于高亮「全选表」按钮） */
+  isFullTableSelected?: boolean
+  /** 点击公式栏「全选表」按钮时触发 */
+  onSelectAll?: () => void
   barHandleRef?: { current: TableFormulaBarHandle | null }
   onDraftChange?: (draft: string, focused: boolean) => void
   onToggleCoords: () => void
@@ -691,7 +710,7 @@ export function TableFormulaBar(props: TableFormulaBarProps): unknown {
   },
     h('span', {
       className: 'sw-tbl-fx-coord',
-      title: '当前单元格坐标 ' + props.coord,
+      title: (props.coord.includes(':') ? '当前选区坐标 ' : '当前单元格坐标 ') + props.coord,
     }, props.coord),
     h('span', {
       className: 'sw-tbl-fx-icon',
@@ -844,6 +863,18 @@ export function TableFormulaBar(props: TableFormulaBarProps): unknown {
       onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
       onClick: props.onToggleCoords,
     }, 'A1 坐标'),
+    props.onSelectAll != null
+      ? h('button', {
+        type: 'button',
+        className: 'sw-tbl-fx-btn' + (props.isFullTableSelected === true ? ' on' : ''),
+        'aria-pressed': props.isFullTableSelected === true,
+        title: props.isFullTableSelected === true
+          ? '已选中整张表（点击任意单元格取消）'
+          : '一键选中整张表（快捷键 Ctrl+A）',
+        onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+        onClick: () => props.onSelectAll?.(),
+      }, '全选表')
+      : null,
     autocompletePortal,
   )
 }
@@ -1027,6 +1058,7 @@ export function useTableFormulaController(args: TableFormulaControllerArgs): Tab
       skipBlurForCellRef.current = null
       return
     }
+    if (formulaDraftRef.current?.key === k) formulaDraftRef.current = null
     setFormulaDraft((cur) => (cur?.key === k ? null : cur))
     const coord = formatCellCoord(r, c)
     const trimmed = nextInlineMd.trim()

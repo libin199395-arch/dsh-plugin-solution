@@ -11,13 +11,32 @@ import { createPortal } from 'react-dom'
 import type { DocFormatRecord } from '../formatlib.js'
 import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../formula.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
-import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, commitCellFormulaOrValue, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
+import {
+  TableExcelActions,
+  TableFormulaBar,
+  TableSelectionStatsBar,
+  buildColSelection,
+  buildFullTableSelection,
+  buildRowSelection,
+  clearTableRangeCells,
+  commitCellFormulaOrValue,
+  formatTableSelectionCoord,
+  formulaErrorTooltip,
+  isFullTableSelection,
+  renderFormulaRefRing,
+  renderTableFillHandle,
+  resolveTableCtrlAAction,
+  serializeTableRangeToTsv,
+  shouldCaptureEditorShortcut,
+  swapRowFormulas,
+  useTableFormulaController,
+} from './table-formula-bar.js'
 import { applyVerticalSameMerge, contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
 import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
 import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, detectExplicitSelectionColorHex, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
 import { computeCellRectRange, stepRangeSelection } from './touch-gestures.js'
-import { isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
+import { isImeComposing, isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
 import {
   applyTableCellFormatToCell,
   consumeSharedFormatPainter,
@@ -27,7 +46,7 @@ import {
   useFormatPainter,
   type FormatPainterSample,
 } from './editor-format-painter.js'
-import { applyTsvPasteToTable, computeTableWidthPct, deleteMdTableCols, deleteMdTableRows, distributeTableColsWidth, equalizeTableRowsHeight, insertMdTableCol, insertMdTableRow, isMergeLeftCell, isMergeUpCell, scaleTableColWidths, scaleTableRowHeights, setTableColsWidth, setTableRowsHeight, updateTableColWidth, updateTableRowHeight, type MdTable, type MdTableAlign, type MdTableStyle } from './mdtable.js'
+import { applyTsvPasteToTable, computeTableWidthPct, deleteMdTableCols, deleteMdTableRows, distributeTableColsWidth, equalizeTableRowsHeight, insertMdTableCol, insertMdTableRow, isMergeLeftCell, isMergeUpCell, parseTsvClipboard, scaleTableColWidths, scaleTableRowHeights, setTableColsWidth, setTableRowsHeight, updateTableColWidth, updateTableRowHeight, type MdTable, type MdTableAlign, type MdTableStyle } from './mdtable.js'
 import { DEFAULT_TABLE_WIDTH_CM, placeCaretAtEnd, TABLE_FONT_OPTIONS, TABLE_SIZE_SELECT_OPTIONS, TABLE_STYLE_OPTIONS, TableCellEditable, tableCellMdToHtml } from './table-editor-cell.js'
 export {
   applyTsvPasteToTable,
@@ -48,6 +67,17 @@ export {
 export {
   tableCellMdToHtml,
 } from './table-editor-cell.js'
+export {
+  buildFullTableSelection,
+  isFullTableSelection,
+  buildColSelection,
+  buildRowSelection,
+  formatTableSelectionCoord,
+  resolveTableCtrlAAction,
+  serializeTableRangeToTsv,
+  clearTableRangeCells,
+  shouldCaptureEditorShortcut,
+} from './table-formula-bar.js'
 
 export function insertTokenIntoTableCell(
   table: MdTable,
@@ -180,6 +210,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const cellRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const savedCellRangeRef = useRef<{ key: string; range: Range } | null>(null)
   const savedCellColorRangeRef = useRef<{ key: string; range: Range } | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const tableRef = useRef<HTMLTableElement | null>(null)
   const resizeDragRef = useRef<
@@ -666,15 +697,6 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
         },
       }),
     )
-  }
-
-  const execSingleCellFmt = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough'): void => {
-    const el = cellRefs.current.get(cellKey(anchor.r, anchor.c))
-    if (el == null) return
-    if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
-    try { document.execCommand(cmd, false) } catch { /* ignore */ }
-    updateCellText(anchor.r, anchor.c, domToInlineMd(el))
-    refreshFmt()
   }
 
   const saveCellColorSelection = (): void => {
@@ -1535,6 +1557,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const hasCustomFontOpt = curCellFont !== '' && !TABLE_FONT_OPTIONS.some((o) => o.value === curCellFont)
   const curCellFontSize = cells[anchor.r]?.[anchor.c]?.fontSize
   const isMultiCellSelected = selRangeBox.selR1 > selRangeBox.selR0 || selRangeBox.selC1 > selRangeBox.selC0
+  const isAllSelected = isFullTableSelection(anchor, extent, totalRows, totalCols)
 
   const extractCleanCellBody = (raw: string): string => {
     const { text: s1 } = extractCellShading(raw)
@@ -1544,6 +1567,61 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     const { text: s4 } = extractCellFontSize(s3b)
     const { text: clean } = extractCellBorders(s4)
     return clean.replace(/[【〖](?:不合并|合并列)[】〗]/g, '').trim()
+  }
+
+  const hasNonEmptySelectionInside = (el: HTMLElement | null): boolean => {
+    if (el == null || typeof window === 'undefined') return false
+    const sel = window.getSelection()
+    if (sel == null || sel.rangeCount === 0 || sel.isCollapsed) return false
+    const range = sel.getRangeAt(0)
+    return el.contains(range.startContainer) && el.contains(range.endContainer) && range.toString().length > 0
+  }
+
+  const execSingleCellFmt = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough'): void => {
+    const o = ownerOf(anchor.r, anchor.c)
+    const tr = o?.r ?? anchor.r
+    const tc = o?.c ?? anchor.c
+    const el = cellRefs.current.get(cellKey(tr, tc)) ?? null
+    if (el != null && hasNonEmptySelectionInside(el)) {
+      if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
+      try { document.execCommand(cmd, false) } catch { /* ignore */ }
+      updateCellText(tr, tc, domToInlineMd(el))
+      refreshFmt()
+      return
+    }
+    const [prefix, suffix] = cmd === 'bold'
+      ? ['**', '**']
+      : cmd === 'italic'
+        ? ['*', '*']
+        : cmd === 'underline'
+          ? ['<u>', '</u>']
+          : ['~~', '~~']
+    const g = cloneGrid()
+    const prevRaw = getRawCell(g, tr, tc)
+    if (isMergeUpCell(prevRaw) || isMergeLeftCell(prevRaw)) return
+    const liveBody = (el != null && typeof document !== 'undefined' && document.activeElement === el)
+      ? domToInlineMd(el)
+      : extractCleanCellBody(prevRaw)
+    if (liveBody.trim() === '') {
+      if (el != null) {
+        if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
+        try { document.execCommand(cmd, false) } catch { /* ignore */ }
+        refreshFmt()
+      }
+      return
+    }
+    const nextBody = toggleTextareaWrap(liveBody, 0, liveBody.length, prefix, suffix).value
+    const nextRaw = rebuildRawWithMeta(prevRaw, nextBody.replace(/\r?\n/g, '<br>'), tr === 0)
+    if (nextRaw !== prevRaw) {
+      setRawCell(g, tr, tc, nextRaw)
+      if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+        const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+        g.headers = recalc.rows[0] ?? g.headers
+        g.rows = recalc.rows.slice(1)
+      }
+      props.onChange(g)
+    }
+    refreshFmt()
   }
 
   const execCellFmt = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough'): void => {
@@ -1588,11 +1666,34 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
 
   const clearSelectedCellFormatting = (): void => {
     if (!isMultiCellSelected) {
-      const el = cellRefs.current.get(cellKey(anchor.r, anchor.c))
-      if (el == null) return
-      if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
-      try { document.execCommand('removeFormat', false) } catch { /* ignore */ }
-      updateCellText(anchor.r, anchor.c, domToInlineMd(el))
+      const o = ownerOf(anchor.r, anchor.c)
+      const tr = o?.r ?? anchor.r
+      const tc = o?.c ?? anchor.c
+      const el = cellRefs.current.get(cellKey(tr, tc)) ?? null
+      if (el != null && hasNonEmptySelectionInside(el)) {
+        if (typeof document !== 'undefined' && document.activeElement !== el) el.focus({ preventScroll: true })
+        try { document.execCommand('removeFormat', false) } catch { /* ignore */ }
+        updateCellText(tr, tc, domToInlineMd(el))
+        refreshFmt()
+        return
+      }
+      const g = cloneGrid()
+      const prevRaw = getRawCell(g, tr, tc)
+      if (isMergeUpCell(prevRaw) || isMergeLeftCell(prevRaw)) return
+      const liveBody = (el != null && typeof document !== 'undefined' && document.activeElement === el)
+        ? domToInlineMd(el)
+        : extractCleanCellBody(prevRaw)
+      const cleaned = stripInlineMarkdownFormatting(liveBody)
+      const nextRaw = rebuildRawWithMeta(prevRaw, cleaned.replace(/\r?\n/g, '<br>'), tr === 0)
+      if (nextRaw !== prevRaw) {
+        setRawCell(g, tr, tc, nextRaw)
+        if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+          const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+          g.headers = recalc.rows[0] ?? g.headers
+          g.rows = recalc.rows.slice(1)
+        }
+        props.onChange(g)
+      }
       refreshFmt()
       return
     }
@@ -1616,44 +1717,281 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     if (changed) props.onChange(g)
   }
 
+  const clearSelectedRangeCells = (): void => {
+    const { selR0, selR1, selC0, selC1 } = getSelectionBoxes()
+    const cleared = clearTableRangeCells(table, selR0, selR1, selC0, selC1)
+    if (!cleared.changed) return
+    fx.clearFormulaDraft()
+    const nextTable = cleared.table
+    if (nextTable.formulas != null && Object.keys(nextTable.formulas).length > 0) {
+      const recalc = recalculateTableGrid([nextTable.headers, ...nextTable.rows], nextTable.formulas)
+      nextTable.headers = recalc.rows[0] ?? nextTable.headers
+      nextTable.rows = recalc.rows.slice(1)
+    }
+    props.onChange(nextTable)
+  }
+
   const stepSelectedFontSize = (delta: 1 | -1): void => {
     const basePt = curCellFontSize ?? effSizePt ?? 10.5
     const nextPt = stepFontSizePt(basePt, delta)
     setSelectedFontSize(String(nextPt))
   }
 
-  const handleTableContainerKeyDown = (e: {
-    key: string
-    code?: string
-    ctrlKey: boolean
-    metaKey: boolean
-    altKey: boolean
-    shiftKey: boolean
-    target: unknown
-    preventDefault(): void
-    stopPropagation(): void
-  }): void => {
-    const tag = ((e.target as HTMLElement | null)?.tagName ?? '').toUpperCase()
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return
-    if (e.altKey && (e.key === '=' || e.key === '+')) {
+  const flushPendingCellFormulaDraft = (): void => {
+    const pending = fx.getPendingFormulaDraft()
+    if (pending != null) {
+      const parts = pending.key.split(':')
+      const pr = Number(parts[0])
+      const pc = Number(parts[1])
+      if (Number.isInteger(pr) && Number.isInteger(pc) && pr >= 0 && pr < totalRows && pc >= 0 && pc < totalCols) {
+        fx.commitCellInput(pr, pc, pending.text)
+      } else {
+        fx.clearFormulaDraft()
+      }
+    }
+  }
+
+  const focusTableContainerAndClearTextSel = (): void => {
+    if (typeof window !== 'undefined') {
+      try { window.getSelection()?.removeAllRanges() } catch { /* ignore */ }
+    }
+    containerRef.current?.focus({ preventScroll: true })
+  }
+
+  const selectAllCells = (): void => {
+    focusTableContainerAndClearTextSel()
+    flushPendingCellFormulaDraft()
+    if (rangeSelectMode) exitRangeSelectMode()
+    const sel = buildFullTableSelection(totalRows, totalCols)
+    anchorRef.current = sel.anchor
+    extentRef.current = sel.extent
+    setAnchor(sel.anchor)
+    setExtent(sel.extent)
+  }
+
+  const selectEntireCol = (ci: number, shiftKey: boolean): void => {
+    focusTableContainerAndClearTextSel()
+    flushPendingCellFormulaDraft()
+    if (rangeSelectMode) exitRangeSelectMode()
+    const sel = buildColSelection(ci, totalRows, totalCols, shiftKey ? anchorRef.current.c : undefined)
+    anchorRef.current = sel.anchor
+    extentRef.current = sel.extent
+    setAnchor(sel.anchor)
+    setExtent(sel.extent)
+  }
+
+  const selectEntireRow = (ri: number, shiftKey: boolean): void => {
+    focusTableContainerAndClearTextSel()
+    flushPendingCellFormulaDraft()
+    if (rangeSelectMode) exitRangeSelectMode()
+    const sel = buildRowSelection(ri, totalRows, totalCols, shiftKey ? anchorRef.current.r : undefined)
+    anchorRef.current = sel.anchor
+    extentRef.current = sel.extent
+    setAnchor(sel.anchor)
+    setExtent(sel.extent)
+  }
+
+  const checkTableCaptureGuard = (targetEl: HTMLElement | null, composing: boolean): boolean => {
+    const rootEl = containerRef.current
+    if (rootEl == null || !rootEl.isConnected || typeof document === 'undefined') return false
+    const inImOverlay = targetEl != null && typeof targetEl.closest === 'function'
+      && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+    const inFormulaInput = targetEl != null && typeof targetEl.closest === 'function'
+      && targetEl.closest('.sw-tbl-fx-input') != null
+    const inlineSuspendedByTableModal = props.mode === 'inline'
+      && document.querySelector('.sw-utbl-modal-inner') != null
+    let inOtherModal = document.querySelector('.sw-tbl-xlsx-mask, .sw-be-ctx, .sw-ap-polish') != null
+    if (!inOtherModal) {
+      const ownDialog = rootEl.closest('[role="dialog"]')
+      if (targetEl != null && typeof targetEl.closest === 'function') {
+        const targetDialog = targetEl.closest('[role="dialog"]')
+        if (targetDialog != null && targetDialog !== ownDialog && !rootEl.contains(targetDialog)) {
+          inOtherModal = true
+        }
+      }
+      if (!inOtherModal) {
+        const dialogs = document.querySelectorAll('[role="dialog"]')
+        for (let i = 0; i < dialogs.length; i += 1) {
+          const dlg = dialogs[i]
+          if (dlg === ownDialog || dlg.contains(rootEl) || rootEl.contains(dlg)) continue
+          if (dlg.classList.contains('sw-im-modal') || dlg.closest('.sw-im-modal') != null) continue
+          if (ownDialog == null || (ownDialog.compareDocumentPosition(dlg) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+            inOtherModal = true
+            break
+          }
+        }
+      }
+    }
+    return shouldCaptureEditorShortcut({
+      targetTag: targetEl?.tagName,
+      inImOverlay,
+      inFormulaInput,
+      inOtherModal,
+      inlineSuspendedByTableModal,
+      isComposing: composing,
+    })
+  }
+
+  const findFocusedCellEl = (): HTMLDivElement | null => {
+    if (typeof document === 'undefined') return null
+    const active = document.activeElement
+    if (active == null) return null
+    for (const el of cellRefs.current.values()) {
+      if (el === active || el.contains(active)) return el
+    }
+    return null
+  }
+
+  const hasNonEmptyCellTextSelection = (): boolean => {
+    if (typeof window === 'undefined') return false
+    const sel = window.getSelection()
+    if (sel == null || sel.rangeCount === 0 || sel.isCollapsed) return false
+    const range = sel.getRangeAt(0)
+    if (range.toString().length === 0) return false
+    for (const el of cellRefs.current.values()) {
+      if (el.contains(range.startContainer) && el.contains(range.endContainer)) return true
+    }
+    return false
+  }
+
+  const captureActionsRef = useRef<{
+    onKeyDown: (e: KeyboardEvent) => void
+    onCopy: (e: ClipboardEvent) => void
+    onCut: (e: ClipboardEvent) => void
+    onPaste: (e: ClipboardEvent) => void
+  }>({
+    onKeyDown: () => {},
+    onCopy: () => {},
+    onCut: () => {},
+    onPaste: () => {},
+  })
+
+  captureActionsRef.current = {
+    onKeyDown: (e: KeyboardEvent) => {
+      const targetEl = e.target as HTMLElement | null
+      if (!checkTableCaptureGuard(targetEl, isImeComposing(e))) return
+      const stopAll = (): void => {
+        e.preventDefault()
+        e.stopPropagation()
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation()
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '=' || e.key === '+')) {
+        stopAll()
+        fx.handleAutoSum()
+        return
+      }
+      const k = shortcutKeyOf(e)
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (k === 'delete' || k === 'backspace')) {
+        const focusedCell = findFocusedCellEl()
+        if (isMultiCellSelected || focusedCell == null) {
+          stopAll()
+          clearSelectedRangeCells()
+        }
+        return
+      }
+      if (!isModKey(e)) return
+      if (!e.shiftKey && !e.altKey && k === 'a') {
+        const focusedCell = findFocusedCellEl()
+        if (focusedCell != null && !isMultiCellSelected) {
+          const plainText = (focusedCell.textContent ?? '').replace(/\u200b/g, '')
+          const cellTextEmpty = plainText.length === 0
+          let cellTextFullySelected = false
+          if (!cellTextEmpty && typeof window !== 'undefined') {
+            const sel = window.getSelection()
+            if (sel != null && sel.rangeCount > 0) {
+              const range = sel.getRangeAt(0)
+              if (focusedCell.contains(range.startContainer) && focusedCell.contains(range.endContainer)) {
+                const selText = range.toString().replace(/\u200b/g, '')
+                cellTextFullySelected = selText.length >= plainText.length && selText === plainText
+              }
+            }
+          }
+          const action = resolveTableCtrlAAction({
+            cellTextEmpty,
+            cellTextFullySelected,
+            fullTableSelected: isAllSelected,
+          })
+          if (action === 'select-cell-text') return
+        }
+        stopAll()
+        selectAllCells()
+        return
+      }
+      if (!e.shiftKey && k === 's' && props.onSave != null) {
+        stopAll()
+        flushPendingEdits()
+        props.onSave()
+        return
+      }
+      if (!e.shiftKey && k === 'b') { stopAll(); execCellFmt('bold'); return }
+      if (!e.shiftKey && k === 'i') { stopAll(); execCellFmt('italic'); return }
+      if (!e.shiftKey && k === 'u') { stopAll(); execCellFmt('underline'); return }
+      if (e.shiftKey && k === 'x') { stopAll(); execCellFmt('strikeThrough'); return }
+      if (!e.shiftKey && k === '\\') { stopAll(); clearSelectedCellFormatting(); return }
+      if (!e.shiftKey && k === 'l') { stopAll(); setSelectedAlign('left'); return }
+      if (!e.shiftKey && k === 'e') { stopAll(); setSelectedAlign('center'); return }
+      if (!e.shiftKey && k === 'r') { stopAll(); setSelectedAlign('right'); return }
+      if (!e.shiftKey && k === ']') { stopAll(); stepSelectedFontSize(1); return }
+      if (!e.shiftKey && k === '[') { stopAll(); stepSelectedFontSize(-1); return }
+    },
+    onCopy: (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null
+      if (!checkTableCaptureGuard(targetEl, false)) return
+      const focusedCell = findFocusedCellEl()
+      if (!isMultiCellSelected && (focusedCell != null || hasNonEmptyCellTextSelection())) return
+      const { selR0, selR1, selC0, selC1 } = getSelectionBoxes()
+      const tsv = serializeTableRangeToTsv(table, selR0, selR1, selC0, selC1)
+      if (e.clipboardData != null) {
+        e.clipboardData.setData('text/plain', tsv)
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    },
+    onCut: (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null
+      if (!checkTableCaptureGuard(targetEl, false)) return
+      const focusedCell = findFocusedCellEl()
+      if (!isMultiCellSelected && (focusedCell != null || hasNonEmptyCellTextSelection())) return
+      const { selR0, selR1, selC0, selC1 } = getSelectionBoxes()
+      const tsv = serializeTableRangeToTsv(table, selR0, selR1, selC0, selC1)
+      if (e.clipboardData != null) {
+        e.clipboardData.setData('text/plain', tsv)
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      clearSelectedRangeCells()
+    },
+    onPaste: (e: ClipboardEvent) => {
+      const targetEl = e.target as HTMLElement | null
+      if (!checkTableCaptureGuard(targetEl, false)) return
+      if (findFocusedCellEl() != null) return
+      const raw = e.clipboardData?.getData('text/plain') ?? ''
+      if (raw === '') return
+      const tsv = parseTsvClipboard(raw)
+      if (tsv.length === 0) return
       e.preventDefault()
       e.stopPropagation()
-      fx.handleAutoSum()
-      return
-    }
-    if (!isModKey(e)) return
-    const k = shortcutKeyOf(e)
-    if (!e.shiftKey && k === 'b') { e.preventDefault(); execCellFmt('bold'); return }
-    if (!e.shiftKey && k === 'i') { e.preventDefault(); execCellFmt('italic'); return }
-    if (!e.shiftKey && k === 'u') { e.preventDefault(); execCellFmt('underline'); return }
-    if (e.shiftKey && k === 'x') { e.preventDefault(); execCellFmt('strikeThrough'); return }
-    if (!e.shiftKey && k === '\\') { e.preventDefault(); clearSelectedCellFormatting(); return }
-    if (!e.shiftKey && k === 'l') { e.preventDefault(); setSelectedAlign('left'); return }
-    if (!e.shiftKey && k === 'e') { e.preventDefault(); setSelectedAlign('center'); return }
-    if (!e.shiftKey && k === 'r') { e.preventDefault(); setSelectedAlign('right'); return }
-    if (!e.shiftKey && k === ']') { e.preventDefault(); stepSelectedFontSize(1); return }
-    if (!e.shiftKey && k === '[') { e.preventDefault(); stepSelectedFontSize(-1); return }
+      props.onChange(applyTsvPasteToTable(table, anchorRef.current.r, anchorRef.current.c, tsv))
+    },
   }
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const handleKey = (e: KeyboardEvent): void => captureActionsRef.current.onKeyDown(e)
+    const handleCopy = (e: ClipboardEvent): void => captureActionsRef.current.onCopy(e)
+    const handleCut = (e: ClipboardEvent): void => captureActionsRef.current.onCut(e)
+    const handlePaste = (e: ClipboardEvent): void => captureActionsRef.current.onPaste(e)
+    document.addEventListener('keydown', handleKey, true)
+    document.addEventListener('copy', handleCopy)
+    document.addEventListener('cut', handleCut)
+    document.addEventListener('paste', handlePaste)
+    return () => {
+      document.removeEventListener('keydown', handleKey, true)
+      document.removeEventListener('copy', handleCopy)
+      document.removeEventListener('cut', handleCut)
+      document.removeEventListener('paste', handlePaste)
+    }
+  }, [])
 
   const renderStyleAndSizeSelects = (keyPrefix: string): unknown[] => [
     h(ToolbarSelect, {
@@ -1882,6 +2220,15 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
         else { setRangeSelectMode(true); setRangeAwaitingEnd(false) }
       },
     }, rangeSelectMode ? (rangeAwaitingEnd ? '连选·选终点' : '连选·选起点') : '连选多格'),
+    h('button', {
+      key: 'ur-selall',
+      type: 'button',
+      className: btnCls + (isAllSelected ? ' on' : ''),
+      'aria-pressed': isAllSelected,
+      title: isAllSelected ? '已选中整张表（点击任意单元格取消）' : '一键选中整张表（快捷键 Ctrl+A）',
+      onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+      onClick: selectAllCells,
+    }, '全选表'),
     h('button', { key: 'ur-mg', type: 'button', className: btnCls, disabled: !canMerge, title: canMerge ? '合并选中的单元格（支持多行表头纵向合并）' : '拖拽、Shift+点击或开启「连选多格」框选多格后合并', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: mergeSelected }, '合并'),
     h('button', { key: 'ur-sp', type: 'button', className: btnCls, title: '拆分当前/选中区域的合并格', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: splitSelected }, '拆分'),
     h('button', {
@@ -1954,20 +2301,22 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
 
   const isTablePainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'table-cell'
   return h('div', {
+    ref: containerRef,
     className: (props.mode === 'inline' ? 'sw-be-tbl-active' : 'sw-utbl-modal-inner')
       + (rangeSelectMode ? ' range-mode' : '')
       + (isTablePainting ? ' is-format-painting' : ''),
     tabIndex: -1,
-    onKeyDown: handleTableContainerKeyDown,
   },
     usePortalBar ? createPortal(toolbarNode, props.toolbarPortalTarget!) : toolbarNode,
     h(TableFormulaBar, {
-      coord: fx.activeCoord,
+      coord: formatTableSelectionCoord(anchor, extent),
       value: fx.activeFormulaValue,
       hasFormula: fx.activeHasFormula,
       result: fx.activeResult,
       currentFmt: fx.activeFmt,
       showCoords: fx.showCoords,
+      isFullTableSelected: isAllSelected,
+      onSelectAll: selectAllCells,
       barHandleRef: fx.barHandleRef,
       onDraftChange: fx.onBarDraftChange,
       onToggleCoords: fx.toggleCoords,
@@ -2013,10 +2362,19 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
         fx.showCoords
           ? h('thead', { className: 'sw-tbl-coord-hd' },
             h('tr', null,
-              h('th', { className: 'sw-tbl-coord-corner', 'aria-hidden': 'true' }, ''),
+              h('th', {
+                className: 'sw-tbl-coord-corner' + (isAllSelected ? ' act' : ''),
+                title: '选中整张表（Ctrl+A）',
+                'aria-label': '选中整张表',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: selectAllCells,
+              }, ''),
               ...Array.from({ length: totalCols }, (_, ci) => h('th', {
                 key: props.tableId + '-ch-' + String(ci),
                 className: 'sw-tbl-coord-th' + (ci >= minC && ci <= maxC ? ' act' : ''),
+                title: '点击选中整列（Shift+点击连选多列）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: (e: { shiftKey: boolean }) => selectEntireCol(ci, e.shiftKey),
               }, colIndexToLetters(ci))),
             ),
           )
@@ -2031,6 +2389,9 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
               ? h('th', {
                 key: props.tableId + '-rn-' + String(ri),
                 className: 'sw-tbl-coord-rn' + (ri >= minR && ri <= maxR ? ' act' : ''),
+                title: '点击选中整行（Shift+点击连选多行）',
+                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                onClick: (e: { shiftKey: boolean }) => selectEntireRow(ri, e.shiftKey),
               }, String(ri + 1))
               : null,
             row.map((cell, ci) => {
@@ -2175,24 +2536,11 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                         fx.commitCellInput(ri, ci, curMd)
                       }
                     }
-                    if (e.altKey && (e.key === '=' || e.key === '+')) {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      fx.handleAutoSum()
-                      return
-                    }
                     if (k === 'escape' && props.onDone != null) {
                       e.preventDefault()
                       e.stopPropagation()
                       fx.clearFormulaDraft()
                       props.onDone()
-                      return
-                    }
-                    if (isModKey(e) && !e.shiftKey && k === 's' && props.onSave != null) {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      flushPendingFormula()
-                      props.onSave()
                       return
                     }
                     if (k === 'tab') {

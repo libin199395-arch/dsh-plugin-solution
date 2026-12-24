@@ -503,10 +503,12 @@ export function RichInlineEditable(props: {
       metaKey: boolean
       altKey: boolean
       shiftKey: boolean
+      defaultPrevented?: boolean
       preventDefault(): void
       stopPropagation(): void
     }) => {
       if (isImeComposing(e, isComposingRef.current)) return
+      if (e.defaultPrevented === true) return
       const k = shortcutKeyOf(e)
       if (isUndoRedoShortcut(e) != null) {
         e.preventDefault()

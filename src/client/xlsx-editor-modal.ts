@@ -30,7 +30,12 @@ import type { FormatPainterSample } from './editor-format-painter-core.js'
 import {
   TableFormulaBar,
   TableSelectionStatsBar,
+  buildColSelection,
+  buildFullTableSelection,
+  buildRowSelection,
   computeSelectionStats,
+  formatTableSelectionCoord,
+  isFullTableSelection,
   type NumberFormatAction,
   type TableFormulaBarHandle,
 } from './table-formula-bar.js'
@@ -432,6 +437,9 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const isMultiSel = selRect.r1 > selRect.r0 || selRect.c1 > selRect.c0
   const selRef = xlsxColLetters(selected.c) + String(selected.r + 1)
   const selRangeRef = formatXlsxRangeRef(selRect)
+  const fullSheetRows = activeSheet != null ? (activeSheet.rowsCount > 0 ? activeSheet.rowsCount : rowCount) : 0
+  const fullSheetCols = activeSheet != null ? (activeSheet.colsCount > 0 ? activeSheet.colsCount : colCount) : 0
+  const isFullSheetSelected = activeSheet != null && isFullTableSelection(selected, selExtent, fullSheetRows, fullSheetCols)
   const selCell = cellMap.get(`${selected.r}:${selected.c}`)
   const activeFormulaValue = formatCellFormulaValue(selCell)
   const activeHasFormula = selCell?.formula != null && selCell.formula !== ''
@@ -552,6 +560,21 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     if (barSnap != null && barSnap.focused) {
       commitCellEdit(selectedRef.current.r, selectedRef.current.c, barSnap.draft)
     }
+  }
+
+  const selectAllSheetCells = (): void => {
+    if (editView !== 'edit') return
+    const curSheet = sheetsRef.current[activeIdxRef.current]
+    if (curSheet == null) return
+    flushActiveInput()
+    exitRangeSelectMode()
+    const totalR = curSheet.rowsCount > 0 ? curSheet.rowsCount : Math.max(12, curSheet.rowsCount + 2)
+    const totalC = curSheet.colsCount > 0 ? curSheet.colsCount : Math.max(6, curSheet.colsCount + 1)
+    const full = buildFullTableSelection(totalR, totalC)
+    selectedRef.current = full.anchor
+    selExtentRef.current = full.extent
+    setSelected(full.anchor)
+    setSelExtent(full.extent)
   }
 
   const handleInsertRow = (atRow1: number): void => {
@@ -1007,6 +1030,12 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       if (editView !== 'edit') return
       const tag = (evtTarget?.tagName ?? '').toUpperCase()
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (!e.shiftKey && !e.altKey && k === 'a') {
+        e.preventDefault()
+        e.stopPropagation()
+        selectAllSheetCells()
+        return
+      }
       if (!e.shiftKey && k === 'b') {
         e.preventDefault()
         e.stopPropagation()
@@ -1070,7 +1099,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     }
     items.push('支持鼠标拖拽、Shift+点击或开启「连选多格」框选矩形区域，批量设置底纹色、加粗、文字颜色或使用格式刷。')
     items.push('双击单元格或通过 fx 公式栏修改并回车提交，支持函数自动补全、Σ 求和与多格选区实时统计。')
-    items.push('快捷键：Ctrl+S 保存 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Ctrl+B 加粗 · Esc 取消输入或退出全屏。')
+    items.push('快捷键：Ctrl+A 全选整表 · Ctrl+S 保存 · Ctrl+Z 撤销 · Ctrl+Y / Ctrl+Shift+Z 重做 · Ctrl+B 加粗 · Esc 取消输入或退出全屏。')
     return items
   }, [effectiveFileRel, sheets.length])
 
@@ -1365,11 +1394,13 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       // 共用公式栏（仅编辑态显示）
       editView === 'edit' && activeSheet != null
         ? h(TableFormulaBar, {
-          coord: isMultiSel ? selRangeRef : selRef,
+          coord: formatTableSelectionCoord(selected, selExtent),
           value: activeFormulaValue,
           hasFormula: activeHasFormula,
           result: activeFormulaResult,
           showCoords,
+          isFullTableSelected: isFullSheetSelected,
+          onSelectAll: selectAllSheetCells,
           barHandleRef: formulaBarHandleRef,
           onToggleCoords: () => setShowCoords((v) => !v),
           onAutoSum: handleAutoSum,
@@ -1394,20 +1425,31 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
                 showCoords
                   ? h('thead', null,
                     h('tr', null,
-                      h('th', { className: 'sw-xlsx-corner' }, '#'),
+                      h('th', {
+                        className: 'sw-xlsx-corner' + (isFullSheetSelected ? ' is-sel' : ''),
+                        title: '全选当前工作表（Ctrl+A）',
+                        'aria-label': '全选当前工作表',
+                        onMouseDown: preventBlur,
+                        onClick: selectAllSheetCells,
+                      }, '#'),
                       Array.from({ length: colCount }, (_, c) => h('th', {
                         key: 'col-' + String(c),
                         className: 'sw-xlsx-colhd' + (c >= selRect.c0 && c <= selRect.c1 ? ' is-sel' : ''),
-                        onClick: () => {
+                        title: '点击选中整列（Shift+点击连选多列）',
+                        onMouseDown: preventBlur,
+                        onClick: (ev: { shiftKey?: boolean }) => {
                           if (inlineEditing) {
                             commitCellEdit(selected.r, selected.c, inlineDraft)
                             setInlineEditing(false)
                           }
-                          const lastR = Math.max(0, activeSheet.rowsCount - 1)
-                          selectedRef.current = { r: 0, c }
-                          selExtentRef.current = { r: lastR, c }
-                          setSelected({ r: 0, c })
-                          setSelExtent({ r: lastR, c })
+                          exitRangeSelectMode()
+                          const effRows = Math.max(1, activeSheet.rowsCount)
+                          const effCols = Math.max(colCount, activeSheet.colsCount)
+                          const sel = buildColSelection(c, effRows, effCols, ev.shiftKey === true ? selectedRef.current.c : undefined)
+                          selectedRef.current = sel.anchor
+                          selExtentRef.current = sel.extent
+                          setSelected(sel.anchor)
+                          setSelExtent(sel.extent)
                         },
                       }, xlsxColLetters(c))),
                     ),
@@ -1418,16 +1460,21 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
                     showCoords
                       ? h('td', {
                         className: 'sw-xlsx-rowhd' + (r >= selRect.r0 && r <= selRect.r1 ? ' is-sel' : ''),
-                        onClick: () => {
+                        title: '点击选中整行（Shift+点击连选多行）',
+                        onMouseDown: preventBlur,
+                        onClick: (ev: { shiftKey?: boolean }) => {
                           if (inlineEditing) {
                             commitCellEdit(selected.r, selected.c, inlineDraft)
                             setInlineEditing(false)
                           }
-                          const lastC = Math.max(0, activeSheet.colsCount - 1)
-                          selectedRef.current = { r, c: 0 }
-                          selExtentRef.current = { r, c: lastC }
-                          setSelected({ r, c: 0 })
-                          setSelExtent({ r, c: lastC })
+                          exitRangeSelectMode()
+                          const effRows = Math.max(rowCount, activeSheet.rowsCount)
+                          const effCols = Math.max(1, activeSheet.colsCount)
+                          const sel = buildRowSelection(r, effRows, effCols, ev.shiftKey === true ? selectedRef.current.r : undefined)
+                          selectedRef.current = sel.anchor
+                          selExtentRef.current = sel.extent
+                          setSelected(sel.anchor)
+                          setSelExtent(sel.extent)
                         },
                       }, String(r + 1))
                       : null,

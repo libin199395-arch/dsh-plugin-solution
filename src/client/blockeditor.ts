@@ -15,7 +15,8 @@ import { DocInsertToolbar, RibbonPlaceholderBar, useFloatingBarClamp } from './u
 import { a4PaperClassName } from './unified-doc-shell.js'
 import { requestEditorAiBlockGenerate } from './ai-block-popover.js'
 import { LONG_PRESS_DELAY_MS, clampCtxMenuPos, isLongPressMoveExceeded, resolvePolishTargetText, type CachedTextSelection } from './ctxmenu-pos.js'
-import { detectExplicitSelectionColorHex, isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
+import { detectExplicitSelectionColorHex, isImeComposing, isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting } from './editor-shortcuts.js'
+import { shouldCaptureEditorShortcut } from './table-selection-utils.js'
 import {
   applyInlineStyleToMd,
   applyTextBlockFormatToBlock,
@@ -33,7 +34,7 @@ import {
 } from './editor-format-painter.js'
 import { deleteSelectionRangeFromMarkdown, resolveBlockEditorSelection, type BlockEditorSelBarState, type BlockSelectionSpec } from './block-selection-delete.js'
 import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, serializeBodyAiBlock, serializeParagraphBlock, splitEditableBlocksIntoSheets, splitParagraphAtCaret, splitParagraphWithDirectives, splitPastedParagraphs, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
-import { autoResizeTextarea, type BlockImageUploadTarget, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
+import { autoResizeTextarea, type BlockImageUploadTarget, escapeHtmlText, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
 import type { UnifiedTableGridHandle } from './table-editor.js'
 
@@ -1773,6 +1774,173 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     }
     return () => { if (props.flushRef != null) props.flushRef.current = null }
   })
+
+  const captureFmtHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  captureFmtHandlerRef.current = (e: KeyboardEvent): void => {
+    if (isImeComposing(e) || !isModKey(e)) return
+    const idx = safeActiveIdxRef.current
+    if (idx == null) return
+    const b = blocksRef.current[idx]
+    if (b == null || (b.kind !== 'paragraph' && b.kind !== 'heading' && b.kind !== 'caption')) return
+    if (polishTargetRef.current != null || ctxMenuOpenRef.current || commentTargetOpenRef.current) return
+    const rootEl = rootRef.current
+    const richEl = activeRichRef.current
+    if (rootEl == null || !rootEl.isConnected || richEl == null || !richEl.isConnected) return
+    const targetEl = e.target as HTMLElement | null
+    const inImOverlay = targetEl != null && typeof targetEl.closest === 'function'
+      && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+    const inFormulaInput = targetEl != null && typeof targetEl.closest === 'function'
+      && targetEl.closest('.sw-tbl-fx-input') != null
+    const inTableEditor = targetEl != null && typeof targetEl.closest === 'function'
+      && targetEl.closest('.sw-be-tbl-active, .sw-utbl-modal-inner') != null
+    const inlineSuspendedByTableModal = typeof document !== 'undefined'
+      && document.querySelector('.sw-utbl-modal-inner') != null
+    let inOtherModal = inTableEditor
+    if (!inOtherModal && typeof document !== 'undefined') {
+      if (document.querySelector('.sw-tbl-xlsx-mask, .sw-be-ctx, .sw-ap-polish') != null) {
+        inOtherModal = true
+      } else {
+        const ownDialog = rootEl.closest('[role="dialog"]')
+        if (targetEl != null && typeof targetEl.closest === 'function') {
+          const targetDialog = targetEl.closest('[role="dialog"]')
+          if (targetDialog != null && targetDialog !== ownDialog && !rootEl.contains(targetDialog)) {
+            inOtherModal = true
+          }
+        }
+        if (!inOtherModal) {
+          const dialogs = document.querySelectorAll('[role="dialog"]')
+          for (let i = 0; i < dialogs.length; i += 1) {
+            const dlg = dialogs[i]
+            if (dlg === ownDialog || dlg.contains(rootEl) || rootEl.contains(dlg)) continue
+            if (dlg.classList.contains('sw-im-modal') || dlg.closest('.sw-im-modal') != null) continue
+            if (ownDialog == null || (ownDialog.compareDocumentPosition(dlg) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0) {
+              inOtherModal = true
+              break
+            }
+          }
+        }
+      }
+    }
+    if (!shouldCaptureEditorShortcut({
+      targetTag: targetEl?.tagName,
+      inImOverlay,
+      inFormulaInput,
+      inOtherModal,
+      inlineSuspendedByTableModal,
+      isComposing: false,
+    })) return
+
+    const k = shortcutKeyOf(e)
+    const stopAll = (): void => {
+      e.preventDefault()
+      e.stopPropagation()
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation()
+    }
+    const singleLine = b.kind === 'heading' || b.kind === 'caption'
+    const saveBlockText = (nextMd: string, styleOverride?: {
+      font?: string
+      size?: number
+      align?: BlockTextAlign
+      firstLineIndent?: number
+      lineSpacing?: number
+      color?: string
+    }): void => {
+      if (b.kind === 'paragraph') {
+        const st = styleOverride ?? { font: b.font, size: b.size, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color }
+        updateBlock(b, serializeParagraphBlock(nextMd, st))
+      } else if (b.kind === 'heading') {
+        const st = styleOverride ?? { font: b.font, size: b.size, align: b.align, lineSpacing: b.lineSpacing, color: b.color }
+        updateBlock(b, '#'.repeat(b.level) + ' ' + formatBlockWithStyle(nextMd.replace(/\r?\n/g, ' '), st))
+      } else {
+        updateBlock(b, '〖' + b.tag + '〗' + nextMd.replace(/\r?\n/g, ' ') + '〖/' + b.tag + '〗')
+      }
+    }
+    const readLiveMd = (): string => {
+      const raw = domToInlineMd(richEl)
+      return singleLine ? raw.replace(/\r?\n/g, ' ') : raw
+    }
+    const runInlineExec = (cmd: 'bold' | 'italic' | 'underline' | 'strikeThrough'): void => {
+      stopAll()
+      if (typeof document !== 'undefined' && document.activeElement !== richEl) {
+        richEl.focus({ preventScroll: true })
+      }
+      try {
+        if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+          document.execCommand(cmd, false)
+        }
+      } catch { /* ignore */ }
+      saveBlockText(readLiveMd())
+      refreshFmtState()
+    }
+
+    if (!e.shiftKey && k === 'b') { runInlineExec('bold'); return }
+    if (!e.shiftKey && k === 'i') { runInlineExec('italic'); return }
+    if (!e.shiftKey && k === 'u') { runInlineExec('underline'); return }
+    if (e.shiftKey && k === 'x') { runInlineExec('strikeThrough'); return }
+    if (!e.shiftKey && k === '\\') {
+      stopAll()
+      if (typeof document !== 'undefined' && document.activeElement !== richEl) {
+        richEl.focus({ preventScroll: true })
+      }
+      const sel = typeof window !== 'undefined' ? window.getSelection() : null
+      if (sel != null && sel.rangeCount > 0 && !sel.isCollapsed && richEl.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0)
+        const plain = range.toString()
+        range.deleteContents()
+        const tn = document.createTextNode(plain)
+        range.insertNode(tn)
+        const nextRange = document.createRange()
+        nextRange.selectNodeContents(tn)
+        sel.removeAllRanges()
+        sel.addRange(nextRange)
+        saveBlockText(readLiveMd())
+      } else {
+        const cleaned = stripInlineMarkdownFormatting(domToInlineMd(richEl))
+        richEl.innerHTML = escapeHtmlText(cleaned).replace(/\r?\n/g, '<br>')
+        const finalMd = singleLine ? cleaned.replace(/\r?\n/g, ' ') : cleaned
+        if (b.kind === 'paragraph') {
+          saveBlockText(finalMd, { font: undefined, size: undefined, align: undefined, firstLineIndent: undefined, lineSpacing: undefined, color: undefined })
+        } else if (b.kind === 'heading') {
+          saveBlockText(finalMd, { font: undefined, size: undefined, align: undefined, lineSpacing: undefined, color: undefined })
+        } else {
+          saveBlockText(finalMd)
+        }
+      }
+      refreshFmtState()
+      return
+    }
+    if (!e.shiftKey && (b.kind === 'paragraph' || b.kind === 'heading')) {
+      if (k === 'l' || k === 'e' || k === 'r' || k === 'j') {
+        stopAll()
+        const align: BlockTextAlign = k === 'l' ? 'left' : k === 'e' ? 'center' : k === 'r' ? 'right' : 'justify'
+        const st = b.kind === 'paragraph'
+          ? { font: b.font, size: b.size, align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color }
+          : { font: b.font, size: b.size, align, lineSpacing: b.lineSpacing, color: b.color }
+        saveBlockText(readLiveMd(), st)
+        return
+      }
+      if (k === '[' || k === ']') {
+        stopAll()
+        const delta: 1 | -1 = k === ']' ? 1 : -1
+        const basePt = b.kind === 'paragraph'
+          ? (b.size ?? effFormat?.body.size ?? 12)
+          : (b.size ?? effFormat?.headings[Math.max(1, Math.min(9, b.level))]?.size ?? Math.max(12, 22 - (b.level - 1) * 2))
+        const nextSize = stepFontSizePt(basePt, delta)
+        const st = b.kind === 'paragraph'
+          ? { font: b.font, size: nextSize, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color }
+          : { font: b.font, size: nextSize, align: b.align, lineSpacing: b.lineSpacing, color: b.color }
+        saveBlockText(readLiveMd(), st)
+        return
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onFmtKey = (e: KeyboardEvent): void => captureFmtHandlerRef.current(e)
+    document.addEventListener('keydown', onFmtKey, true)
+    return () => { document.removeEventListener('keydown', onFmtKey, true) }
+  }, [])
 
   // 空正文入口（开启 hidePendingTips 时仅含 pendingTip 也视作空正文，绝不暴露提示块编辑框）
   const renderEmptyBodyView = (): unknown => {

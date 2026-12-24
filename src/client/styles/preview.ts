@@ -482,7 +482,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-utbl-resize-tip{position:absolute;right:8px;bottom:-28px;z-index:12;padding:2px 8px;border-radius:5px;background:rgba(15,23,42,.88);color:#fff;font-size:11px;font-weight:500;line-height:1.5;white-space:nowrap;pointer-events:none;box-shadow:0 2px 8px rgba(15,23,42,.22)}
 .sw-utbl-modal-inner{display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}
 .sw-tbl-fxbar{display:flex;align-items:center;gap:6px;padding:4px 8px;margin-bottom:4px;background:#fff;border:1px solid #e2e8f0;border-radius:6px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;font-size:12px;line-height:1.4;flex:none}
-.sw-tbl-fx-coord{min-width:34px;padding:1px 6px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;font-family:var(--sw-font-mono);font-size:11.5px;font-weight:600;text-align:center;flex:none}
+.sw-tbl-fx-coord{min-width:44px;padding:1px 7px;border-radius:4px;background:#f1f5f9;border:1px solid #cbd5e1;color:#334155;font-family:var(--sw-font-mono);font-size:11.5px;font-weight:600;text-align:center;white-space:nowrap;flex:none}
 .sw-tbl-fx-icon{font-style:italic;font-family:Georgia,"Times New Roman",serif;font-weight:700;font-size:12.5px;color:#64748b;user-select:none;flex:none;padding:0 2px}
 .sw-tbl-fx-input{flex:1;min-width:120px;height:24px;padding:0 7px;border:1px solid #e2e8f0;border-radius:4px;background:#f8fafc;color:#0f172a;font-size:12px;outline:none;box-sizing:border-box}
 .sw-tbl-fx-input:focus{background:#fff;border-color:#3b82f6;box-shadow:0 0 0 2px rgba(59,130,246,.14)}
@@ -521,9 +521,14 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-tbl-xlsx-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
 .sw-tbl-xlsx-meta{font-size:11.5px;color:#64748b;flex:none}
 .sw-tbl-xlsx-ft{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:10px 14px;border-top:1px solid #e2e8f0;background:#f8fafc}
-.sw-tbl-coord-hd th,.sw-tbl-coord-rn{background:#f8fafc !important;color:#64748b !important;font-family:var(--sw-font-mono) !important;font-size:11px !important;font-weight:600 !important;text-align:center !important;padding:2px 4px !important;border:1px solid #cbd5e1 !important;user-select:none;vertical-align:middle !important}
+.sw-tbl-coord-hd th,.sw-tbl-coord-rn{background:#f8fafc !important;color:#64748b !important;font-family:var(--sw-font-mono) !important;font-size:11px !important;font-weight:600 !important;text-align:center !important;padding:2px 4px !important;border:1px solid #cbd5e1 !important;user-select:none;vertical-align:middle !important;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .sw-tbl-coord-corner,.sw-tbl-coord-rn{width:30px;min-width:30px !important}
-.sw-tbl-coord-th.act,.sw-tbl-coord-rn.act{background:#dbeafe !important;color:#1d4ed8 !important}
+.sw-tbl-coord-corner{position:relative}
+.sw-tbl-coord-corner::after{content:"";position:absolute;right:2px;bottom:2px;width:0;height:0;border-style:solid;border-width:0 0 7px 7px;border-color:transparent transparent #94a3b8 transparent;pointer-events:none}
+.sw-tbl-coord-corner:hover,.sw-tbl-coord-th:hover,.sw-tbl-coord-rn:hover{background:#e2e8f0 !important;color:#0f172a !important}
+.sw-tbl-coord-corner:hover::after{border-color:transparent transparent #475569 transparent}
+.sw-tbl-coord-corner.act,.sw-tbl-coord-th.act,.sw-tbl-coord-rn.act{background:#dbeafe !important;color:#1d4ed8 !important}
+.sw-tbl-coord-corner.act::after{border-color:transparent transparent #2563eb transparent}
 .sw-utbl-cell.has-formula::before{content:"";position:absolute;top:0;right:0;width:0;height:0;border-style:solid;border-width:0 7px 7px 0;border-color:transparent #22c55e transparent transparent;pointer-events:none;z-index:2;opacity:.75}
 .sw-utbl-cell.has-formula-err{background-color:#fef2f2 !important}
 .sw-utbl-cell.has-formula-err::before{border-color:transparent #ef4444 transparent transparent;opacity:.95}
@@ -1336,10 +1341,14 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-xlsx-table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:12.5px;color:var(--sw-ink)}
 .sw-xlsx-table.is-format-painting .sw-xlsx-cell{cursor:crosshair}
 .sw-xlsx-table.range-mode .sw-xlsx-cell{cursor:cell;user-select:none}
-.sw-xlsx-corner{position:sticky;top:0;left:0;z-index:4;width:44px;min-width:44px;padding:5px 6px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-size:12px;font-weight:600;user-select:none;box-sizing:border-box}
-.sw-xlsx-colhd{position:sticky;top:0;z-index:3;min-width:112px;padding:5px 8px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-family:var(--sw-font-mono);font-size:12px;font-weight:600;user-select:none;cursor:pointer;box-sizing:border-box}
-.sw-xlsx-colhd.is-sel{background:#eff6ff;color:#1d4ed8}
-.sw-xlsx-rowhd{position:sticky;left:0;z-index:2;width:44px;min-width:44px;padding:4px 6px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-family:var(--sw-font-mono);font-size:12px;user-select:none;cursor:pointer;box-sizing:border-box}
+.sw-xlsx-corner{position:sticky;top:0;left:0;z-index:4;width:44px;min-width:44px;padding:5px 6px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-size:12px;font-weight:600;user-select:none;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease}
+.sw-xlsx-corner::after{content:"";position:absolute;right:2px;bottom:2px;width:0;height:0;border-style:solid;border-width:0 0 7px 7px;border-color:transparent transparent #94a3b8 transparent;pointer-events:none}
+.sw-xlsx-colhd{position:sticky;top:0;z-index:3;min-width:112px;padding:5px 8px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-family:var(--sw-font-mono);font-size:12px;font-weight:600;user-select:none;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease}
+.sw-xlsx-rowhd{position:sticky;left:0;z-index:2;width:44px;min-width:44px;padding:4px 6px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);color:var(--sw-mut);text-align:center;font-family:var(--sw-font-mono);font-size:12px;user-select:none;cursor:pointer;box-sizing:border-box;transition:background-color .12s ease,color .12s ease}
+.sw-xlsx-corner:hover,.sw-xlsx-colhd:hover,.sw-xlsx-rowhd:hover{background:#e2e8f0;color:#0f172a}
+.sw-xlsx-corner:hover::after{border-color:transparent transparent #475569 transparent}
+.sw-xlsx-corner.is-sel,.sw-xlsx-colhd.is-sel{background:#eff6ff;color:#1d4ed8}
+.sw-xlsx-corner.is-sel::after{border-color:transparent transparent #2563eb transparent}
 .sw-xlsx-rowhd.is-sel{background:#eff6ff;color:#1d4ed8;font-weight:600}
 .sw-xlsx-cell{position:relative;padding:5px 8px;border-right:1px solid var(--sw-line);border-bottom:1px solid var(--sw-line);background:var(--sw-card,#ffffff);color:var(--sw-ink);max-width:280px;white-space:pre-wrap;word-break:break-word;cursor:cell;vertical-align:middle;line-height:1.45;box-sizing:border-box;user-select:none}
 .sw-xlsx-table.is-readonly .sw-xlsx-cell{cursor:default;user-select:text}
